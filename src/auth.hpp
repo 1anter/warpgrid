@@ -181,7 +181,8 @@ inline bool is_socket_write_broken(socket_t fd) {
     pfd.events = POLLWRNORM;
     int rc = ::WSAPoll(&pfd, 1, 0);
     if (rc <= 0) return false;
-    return (pfd.revents & (POLLERR | POLLNVAL | POLLHUP)) != 0;
+    // Match POSIX: do not treat peer half-close (POLLHUP after SD_SEND) as write-broken.
+    return (pfd.revents & (POLLERR | POLLNVAL)) != 0;
 #else
     struct pollfd pfd{};
     pfd.fd = fd;

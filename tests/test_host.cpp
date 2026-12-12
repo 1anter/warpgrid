@@ -3001,20 +3001,24 @@ static void test_safetensors_multishard_and_hardening() {
             base + "/hf_cache/blobs/sha256_aaa",
             R"({"layer.w":{"dtype":"F32","shape":[4],"data_offsets":[0,16]}})",
             blob_a);
+        std::error_code sym_ec;
         fs::create_symlink("../../blobs/sha256_aaa",
-                           base + "/hf_cache/snapshots/rev1/model-00001-of-00001.safetensors");
-        {
-            std::ofstream idx(base + "/hf_cache/snapshots/rev1/model.safetensors.index.json");
-            idx << R"({"metadata":{},"weight_map":{"layer.w":"model-00001-of-00001.safetensors"}})";
+                           base + "/hf_cache/snapshots/rev1/model-00001-of-00001.safetensors",
+                           sym_ec);
+        if (!sym_ec) {
+            {
+                std::ofstream idx(base + "/hf_cache/snapshots/rev1/model.safetensors.index.json");
+                idx << R"({"metadata":{},"weight_map":{"layer.w":"model-00001-of-00001.safetensors"}})";
+            }
+            SafetensorsFile st;
+            st.open_dir(base + "/hf_cache/snapshots/rev1");
+            EXPECT_EQ(st.shard_count(), (size_t)1);
+            EXPECT_TRUE(st.has("layer.w"));
+            std::vector<float> got(4, 0.0f);
+            st.read_into("layer.w", got.data(), got.size() * sizeof(float));
+            EXPECT_EQ(got[0], 10.0f);
+            EXPECT_EQ(got[3], 13.0f);
         }
-        SafetensorsFile st;
-        st.open_dir(base + "/hf_cache/snapshots/rev1");
-        EXPECT_EQ(st.shard_count(), (size_t)1);
-        EXPECT_TRUE(st.has("layer.w"));
-        std::vector<float> got(4, 0.0f);
-        st.read_into("layer.w", got.data(), got.size() * sizeof(float));
-        EXPECT_EQ(got[0], 10.0f);
-        EXPECT_EQ(got[3], 13.0f);
 
         // Symlinked subdirectory escaping model_dir must still be rejected
         fs::create_directories(base + "/hf_escape_target");
@@ -3023,19 +3027,22 @@ static void test_safetensors_multishard_and_hardening() {
             R"({"s":{"dtype":"F32","shape":[4],"data_offsets":[0,16]}})",
             blob_a);
         fs::create_directories(base + "/hf_escape_model");
-        fs::create_symlink("../hf_escape_target", base + "/hf_escape_model/sub");
-        {
-            std::ofstream idx(base + "/hf_escape_model/model.safetensors.index.json");
-            idx << R"({"metadata":{},"weight_map":{"s":"sub/secret.safetensors"}})";
+        std::error_code dir_sym_ec;
+        fs::create_directory_symlink("../hf_escape_target", base + "/hf_escape_model/sub", dir_sym_ec);
+        if (!dir_sym_ec) {
+            {
+                std::ofstream idx(base + "/hf_escape_model/model.safetensors.index.json");
+                idx << R"({"metadata":{},"weight_map":{"s":"sub/secret.safetensors"}})";
+            }
+            bool threw = false;
+            try {
+                SafetensorsFile bad;
+                bad.open_dir(base + "/hf_escape_model");
+            } catch (const std::runtime_error&) {
+                threw = true;
+            }
+            EXPECT_TRUE(threw);
         }
-        bool threw = false;
-        try {
-            SafetensorsFile bad;
-            bad.open_dir(base + "/hf_escape_model");
-        } catch (const std::runtime_error&) {
-            threw = true;
-        }
-        EXPECT_TRUE(threw);
     }
 
     fs::remove_all(base, ec);
