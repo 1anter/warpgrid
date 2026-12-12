@@ -209,7 +209,7 @@ static void test_json_roundtrip_and_escaping() {
 }
 
 static void test_config_inkling2_parse() {
-    std::string tmp = "/tmp/warpgrid_test_config_" + std::to_string((int)getpid()) + ".json";
+    std::string tmp = (std::filesystem::temp_directory_path() / ("warpgrid_test_config_" + std::to_string((int)getpid()) + ".json")).string();
     {
         std::ofstream f(tmp);
         f << R"({
@@ -253,7 +253,7 @@ static void test_config_inkling2_parse() {
 }
 
 static void test_safetensors_portable_read_into_and_errors() {
-    std::string tmp = "/tmp/warpgrid_test_" + std::to_string((int)getpid()) + ".safetensors";
+    std::string tmp = (std::filesystem::temp_directory_path() / ("warpgrid_test_" + std::to_string((int)getpid()) + ".safetensors")).string();
     std::vector<float> payload = {1.25f, -2.5f, 3.75f, 4.0f};
     std::string hdr = R"({"t0":{"dtype":"F32","shape":[2,2],"data_offsets":[0,16]},"__metadata__":{"fmt":"pt"}})";
     {
@@ -443,7 +443,7 @@ static void test_vision_preprocess_and_multimodal_render() {
 }
 
 static void test_tokenizer_bpe_roundtrip_synthetic() {
-    std::string tmp = "/tmp/warpgrid_test_tok_" + std::to_string((int)getpid()) + ".json";
+    std::string tmp = (std::filesystem::temp_directory_path() / ("warpgrid_test_tok_" + std::to_string((int)getpid()) + ".json")).string();
     {
         std::ofstream f(tmp);
         f << R"({
@@ -474,7 +474,7 @@ static void test_tokenizer_bpe_roundtrip_synthetic() {
 }
 
 static void test_tokenizer_encode_chat_literal_special_tokens() {
-    std::string tmp = "/tmp/warpgrid_test_tok_literal_" + std::to_string((int)getpid()) + ".json";
+    std::string tmp = (std::filesystem::temp_directory_path() / ("warpgrid_test_tok_literal_" + std::to_string((int)getpid()) + ".json")).string();
     {
         std::ofstream f(tmp);
         f << "{\n";
@@ -2782,7 +2782,7 @@ static void write_synthetic_safetensors(const std::string& path, const std::stri
 
 static void test_safetensors_multishard_and_hardening() {
     namespace fs = std::filesystem;
-    std::string base = "/tmp/warpgrid_multishard_test_" + std::to_string((int)getpid());
+    std::string base = (fs::temp_directory_path() / ("warpgrid_multishard_test_" + std::to_string((int)getpid()))).string();
     std::error_code ec;
     fs::remove_all(base, ec);
     fs::create_directories(base + "/single01");
@@ -3043,7 +3043,7 @@ static void test_safetensors_multishard_and_hardening() {
 
 static void test_ssd_prefix_cache_store_roundtrip_and_integrity() {
     namespace fs = std::filesystem;
-    std::string dir = "/tmp/warpgrid_ssd_kv_test_" + std::to_string((int)getpid());
+    std::string dir = (fs::temp_directory_path() / ("warpgrid_ssd_kv_test_" + std::to_string((int)getpid()))).string();
     std::error_code ec;
     fs::remove_all(dir, ec);
 
@@ -5242,7 +5242,7 @@ struct GgufBuilder {
 };
 
 static std::string tmp_path(const std::string& name) {
-    return "/tmp/warpgrid_e7_" + std::to_string((long)getpid()) + "_" + name;
+    return (std::filesystem::temp_directory_path() / ("warpgrid_e7_" + std::to_string((long)getpid()) + "_" + name)).string();
 }
 
 static void write_bytes(const std::string& path, const std::vector<uint8_t>& b, size_t n = (size_t)-1) {
@@ -6884,7 +6884,7 @@ static void test_gguf_pretokenizers_contractions_digits_whitespace() {
         EXPECT_EQ(t.decode(ids), std::string("I'm sure they're here, don't worry: 12345"));
         std::string shown;
         for (const auto& pc : pieces) shown += "[" + pc + "]";
-        printf("  [%s] pre=%s: %s\n", std::filesystem::path(r.file).filename().c_str(), r.pre, shown.c_str());
+        printf("  [%s] pre=%s: %s\n", std::filesystem::path(r.file).filename().string().c_str(), r.pre, shown.c_str());
     }
 }
 
@@ -11964,7 +11964,7 @@ int main() {
     });
     run_test("deepseek_ssd_slot_cache_roundtrip_strict_prefix_integrity_lru_restart", []() {
         namespace fs = std::filesystem;
-        std::string base = "/tmp/warpgrid_ds_ssd_slot_test_" + std::to_string((int)getpid());
+        std::string base = (fs::temp_directory_path() / ("warpgrid_ds_ssd_slot_test_" + std::to_string((int)getpid()))).string();
         std::string dir0 = base + "/nvme0";
         std::string dir1 = base + "/nvme1";
         std::error_code ec;
@@ -12087,7 +12087,7 @@ int main() {
     });
     run_test("deepseek_ssd_prefill_boundary_multiturn_chat_and_tools", []() {
         namespace fs = std::filesystem;
-        std::string base = "/tmp/warpgrid_ds_ssd_boundary_test_" + std::to_string((int)getpid());
+        std::string base = (fs::temp_directory_path() / ("warpgrid_ds_ssd_boundary_test_" + std::to_string((int)getpid()))).string();
         std::error_code ec;
         fs::remove_all(base, ec);
 
