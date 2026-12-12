@@ -5,7 +5,7 @@ _HASH := \#
 _UPDATE_VERSION_STAMP := $(shell printf '$(_HASH)pragma once\n$(_HASH)define WARPGRID_VERSION "%s"\n' "$(WARPGRID_VERSION)" > src/version_stamp.hpp.tmp && (cmp -s src/version_stamp.hpp.tmp src/version_stamp.hpp 2>/dev/null && rm -f src/version_stamp.hpp.tmp || mv src/version_stamp.hpp.tmp src/version_stamp.hpp))
 NOCUDA_IS_WIN := $(if $(findstring MINGW,$(UNAME_S))$(findstring MSYS,$(UNAME_S))$(findstring CYGWIN,$(UNAME_S)),1,0)
 COMMON_HDRS := src/auth.hpp src/models/inkling/config.hpp src/models/qwen4/config.hpp src/models/ergo/config.hpp src/dashboard_html.hpp src/http_server_common.hpp src/hw_affinity.hpp src/json.hpp src/loop_guard.hpp src/plugin_abi.h src/plugin_loader.hpp src/prefill_scout.hpp src/prefix_cache.hpp src/ssd_prefix_cache.hpp src/storage_preflight.hpp src/safetensors.hpp src/sampling.hpp src/telemetry.hpp src/runtime_profile.hpp src/models/inkling/cuda/model.hpp src/tokenizer.hpp src/unicode_tables.hpp src/server.hpp src/tp_comm.hpp src/vision_preprocess.hpp src/win32_compat.hpp src/gguf_loader.hpp src/model_family.hpp src/generic_model.hpp src/lifecycle.hpp src/version_stamp.hpp
-COMMON_HDRS += src/models/qwen4/loop_sidecar.hpp src/deepseek_unicode_tables.hpp
+COMMON_HDRS += src/models/qwen4/loop_sidecar.hpp src/deepseek_unicode_tables.hpp src/rank_cache.hpp src/ds_tp_comm.hpp
 
 ifeq ($(UNAME_S),Darwin)
 CXX := clang++
@@ -54,7 +54,7 @@ src/models/qwen4/metal/model.o: src/models/qwen4/metal/model.mm src/models/qwen4
 $(TARGET): src/main.o src/models/inkling/metal/model.o src/models/qwen4/metal/model.o
 	$(CXX) src/main.o src/models/inkling/metal/model.o src/models/qwen4/metal/model.o -o $(TARGET) $(LDFLAGS)
 
-tests/test_host: tests/test_host.cpp tests/test_host_coverage.inc $(COMMON_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp
+tests/test_host: tests/test_host.cpp tests/test_host_coverage.inc $(COMMON_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp src/deepseek_server.hpp
 	$(CXX) $(CXXFLAGS) tests/test_host.cpp -o tests/test_host
 
 tests/test_metal_kernels: tests/test_metal_kernels.mm src/metal/metal_smallbox.hpp src/safetensors.hpp $(METAL_EMBED_HDR)
@@ -65,7 +65,7 @@ test: tests/test_host tests/test_metal_kernels
 	./tests/test_metal_kernels
 
 clean:
-	rm -f $(TARGET) src/main.o src/models/inkling/metal/model.o src/models/qwen4/metal/model.o src/metal/inkling_kernels.air src/metal/qwen4_kernels.air src/metal/kernels.metallib src/metal/kernels_metallib_embed.hpp src/metal/kernels_source_embed.hpp tests/test_host tests/test_metal_kernels
+	rm -rf $(TARGET) src/main.o src/models/inkling/metal/model.o src/models/qwen4/metal/model.o src/metal/inkling_kernels.air src/metal/qwen4_kernels.air src/metal/kernels.metallib src/metal/kernels_metallib_embed.hpp src/metal/kernels_source_embed.hpp tests/test_host tests/test_host_asan tests/test_host_asan.dSYM tests/test_host_cov tests/test_host_cov.dSYM tests/test_host_cov.profraw tests/test_host_cov.profdata tests/test_metal_kernels
 
 else
 HAS_NVCC := $(shell command -v nvcc >/dev/null 2>&1 || test -x /usr/local/cuda/bin/nvcc && echo 1 || echo 0)
@@ -75,15 +75,20 @@ USE_ROCM := $(if $(filter 1,$(ROCM)),1,$(if $(and $(filter 0,$(HAS_NVCC)),$(filt
 ifeq ($(USE_ROCM),1)
 HIPCC ?= hipcc
 comma := ,
+ROCM_PATH ?= $(shell hipconfig --rocmpath 2>/dev/null)
+ROCM_PATH := $(strip $(ROCM_PATH))
+ifeq ($(ROCM_PATH),)
+ROCM_PATH := /opt/rocm
+endif
 ROCM_ARCH ?= $(shell rocminfo 2>/dev/null | awk '/Name:[[:space:]]+gfx/{print $$2; exit}')
 ROCM_ARCHS := $(strip $(subst ;, ,$(subst $(comma), ,$(ROCM_ARCH))))
 ifeq ($(ROCM_ARCHS),)
 ROCM_ARCHS := gfx950
 endif
 ROCM_OFFLOAD_FLAGS := $(foreach arch,$(ROCM_ARCHS),--offload-arch=$(arch))
-CXXFLAGS := -O3 -std=c++20 -Isrc -DWARPGRID_ROCM -DHIPBLAS_V2 -Wall -Wno-unused-function -pthread
+CXXFLAGS := -O3 -std=c++20 -Isrc -I$(ROCM_PATH)/include -DWARPGRID_ROCM -DHIPBLAS_V2 -Wall -Wno-unused-function -pthread
 HIPFLAGS := $(CXXFLAGS) $(ROCM_OFFLOAD_FLAGS)
-LDFLAGS := -lhipblas -lhipblaslt -lamdhip64 -lpthread -ldl
+LDFLAGS := -L$(ROCM_PATH)/lib -Wl,-rpath,$(ROCM_PATH)/lib -lhipblas -lhipblaslt -lamdhip64 -lpthread -ldl
 
 ROCM_HDRS := src/models/inkling/rocm/model.hpp src/models/inkling/rocm/kernels.hpp src/models/inkling/rocm/dspark.hpp src/models/qwen4/rocm/model.hpp src/models/qwen4/rocm/kernels.hpp
 ROCM_OBJS := src/main_rocm.o src/models/inkling/rocm/model.o src/models/inkling/rocm/kernels.o src/models/inkling/rocm/dspark.o src/models/qwen4/rocm/model.o src/models/qwen4/rocm/kernels.o
@@ -111,7 +116,7 @@ src/models/qwen4/rocm/kernels.o: src/models/qwen4/rocm/kernels.hip src/models/qw
 $(TARGET): $(ROCM_OBJS)
 	$(HIPCC) $(HIPFLAGS) $(ROCM_OBJS) -o $(TARGET) $(LDFLAGS)
 
-tests/test_host: tests/test_host.cpp tests/test_host_coverage.inc $(COMMON_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp
+tests/test_host: tests/test_host.cpp tests/test_host_coverage.inc $(COMMON_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp src/deepseek_server.hpp
 	g++ -O3 -std=c++20 -Isrc -pthread -Wall -DWARPGRID_METAL tests/test_host.cpp -o tests/test_host -ldl
 
 tests/test_rocm_kernels: tests/test_rocm_kernels.hip src/models/inkling/rocm/kernels.o src/models/qwen4/rocm/kernels.o src/models/inkling/rocm/kernels.hpp src/models/qwen4/rocm/kernels.hpp src/sampling.hpp
@@ -122,7 +127,7 @@ test: tests/test_host tests/test_rocm_kernels
 	./tests/test_rocm_kernels
 
 clean:
-	rm -f $(TARGET) $(ROCM_OBJS) tests/test_host tests/test_rocm_kernels
+	rm -f $(TARGET) $(ROCM_OBJS) tests/test_host tests/test_host_asan tests/test_host_cov tests/test_host_cov.profraw tests/test_host_cov.profdata tests/test_rocm_kernels
 else
 UNAME_M := $(shell uname -m)
 NVCC ?= /usr/local/cuda/bin/nvcc
@@ -159,7 +164,7 @@ all: $(TARGET)
 $(TARGET): $(SRCS) $(COMMON_HDRS) $(CUDA_HDRS)
 	$(NVCC) $(CXXFLAGS) $(GENCODE) $(SRCS) -o $(TARGET) $(LDFLAGS)
 
-tests/test_host: tests/test_host.cpp tests/test_host_coverage.inc $(COMMON_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp
+tests/test_host: tests/test_host.cpp tests/test_host_coverage.inc $(COMMON_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp src/deepseek_server.hpp
 	g++ -O3 -std=c++20 -Isrc -pthread -Wall $(HOST_SIMD_FLAGS) -DWARPGRID_METAL $(if $(filter 1,$(NOCUDA_IS_WIN)),-DWARPGRID_WIN32_DLOPEN_VULKAN,) tests/test_host.cpp -o tests/test_host $(if $(filter 1,$(NOCUDA_IS_WIN)),-lws2_32,-ldl)
 
 tests/test_dflash2_cuda: tests/test_dflash2_cuda.cu src/models/inkling/cuda/dspark.cu src/models/inkling/cuda/kernels.cu src/models/inkling/cuda/quant_q3_q2.cu src/models/inkling/cuda/vision.cu src/sealkv.cu $(CUDA_HDRS) $(COMMON_HDRS)
@@ -174,7 +179,7 @@ test: tests/test_host tests/test_dflash2_cuda tests/test_cuda_gguf_kernels
 	./tests/test_cuda_gguf_kernels
 
 clean:
-	rm -f $(TARGET) tests/test_host tests/test_dflash2_cuda tests/test_cuda_gguf_kernels
+	rm -f $(TARGET) tests/test_host tests/test_host_asan tests/test_host_cov tests/test_host_cov.profraw tests/test_host_cov.profdata tests/test_dflash2_cuda tests/test_cuda_gguf_kernels
 endif
 endif
 
@@ -255,7 +260,7 @@ endif
 $(NOCUDA_TARGET): src/main.cpp $(NOCUDA_HDRS)
 	$(NOCUDA_CXX) $(NOCUDA_CXXFLAGS) src/main.cpp -o $(NOCUDA_TARGET) $(NOCUDA_STRIP) $(NOCUDA_LDLIBS)
 
-test-nocuda: tests/test_host.cpp tests/test_host_coverage.inc $(COMMON_HDRS) $(NOCUDA_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp src/android/warpgrid_mobile_api.h
+test-nocuda: tests/test_host.cpp tests/test_host_coverage.inc $(COMMON_HDRS) $(NOCUDA_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp src/deepseek_server.hpp src/android/warpgrid_mobile_api.h
 	$(NOCUDA_CXX) $(NOCUDA_CXXFLAGS) -DWARPGRID_METAL tests/test_host.cpp -o tests/test_host $(NOCUDA_LDLIBS)
 	./tests/test_host
 
@@ -328,7 +333,39 @@ clean-android:
 .PHONY: android-all clean-android
 endif
 
-.PHONY: all test clean
+test-host: tests/test_host
+	./tests/test_host
+
+ASAN_CXX ?= $(if $(filter Darwin,$(UNAME_S)),clang++,g++)
+ASAN_SIMD_FLAGS ?= $(if $(filter x86_64,$(shell uname -m)),-mavx2 -mfma -mf16c,)
+ASAN_CXXFLAGS := -O1 -g -std=c++20 -Isrc -pthread -Wall -Wno-unused-function $(ASAN_SIMD_FLAGS) -DWARPGRID_METAL -fsanitize=address,undefined -fno-omit-frame-pointer
+ASAN_LDLIBS := $(if $(filter 1,$(NOCUDA_IS_WIN)),-lws2_32,$(if $(filter Darwin,$(UNAME_S)),,-ldl))
+
+tests/test_host_asan: tests/test_host.cpp tests/test_host_coverage.inc $(COMMON_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp src/deepseek_server.hpp
+	$(ASAN_CXX) $(ASAN_CXXFLAGS) tests/test_host.cpp -o tests/test_host_asan $(ASAN_LDLIBS)
+
+asan: tests/test_host_asan
+	ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./tests/test_host_asan
+
+COV_MIN_LINES ?= 80
+COV_CXX ?= $(if $(filter Darwin,$(UNAME_S)),xcrun clang++,clang++)
+COV_PROFDATA ?= $(if $(filter Darwin,$(UNAME_S)),xcrun llvm-profdata,llvm-profdata)
+COV_LLVM_COV ?= $(if $(filter Darwin,$(UNAME_S)),xcrun llvm-cov,llvm-cov)
+COV_SIMD_FLAGS ?= $(if $(filter x86_64,$(shell uname -m)),-mavx2 -mfma -mf16c,)
+COV_CXXFLAGS := -O1 -g -std=c++20 -Isrc -pthread -Wall -Wno-unused-function $(COV_SIMD_FLAGS) $(if $(filter 1,$(NO_CUDA)),-DWARPGRID_NO_CUDA,) -DWARPGRID_METAL -fprofile-instr-generate -fcoverage-mapping
+COV_LDLIBS := $(if $(filter 1,$(NOCUDA_IS_WIN)),-lws2_32,$(if $(filter Darwin,$(UNAME_S)),,-ldl))
+
+tests/test_host_cov: tests/test_host.cpp tests/test_host_coverage.inc $(COMMON_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp src/deepseek_server.hpp
+	$(COV_CXX) $(COV_CXXFLAGS) tests/test_host.cpp -o tests/test_host_cov $(COV_LDLIBS)
+
+coverage: tests/test_host_cov
+	rm -f tests/test_host_cov.profraw tests/test_host_cov.profdata
+	LLVM_PROFILE_FILE=tests/test_host_cov.profraw ./tests/test_host_cov
+	$(COV_PROFDATA) merge -sparse tests/test_host_cov.profraw -o tests/test_host_cov.profdata
+	$(COV_LLVM_COV) report ./tests/test_host_cov -instr-profile=tests/test_host_cov.profdata --ignore-filename-regex='tests/|third_party/'
+	@$(COV_LLVM_COV) export ./tests/test_host_cov -instr-profile=tests/test_host_cov.profdata --ignore-filename-regex='tests/|third_party/' --summary-only | python3 -c "import json,sys; d=json.load(sys.stdin); pct=d['data'][0]['totals']['lines']['percent']; min_pct=float('$(COV_MIN_LINES)'); print(f'Line coverage: {pct:.2f}% (minimum required: {min_pct:.2f}%)'); sys.exit(0 if pct >= min_pct else 1)"
+
+.PHONY: all test test-host asan coverage clean
 
 bench-test:
 	python3 -m unittest discover -s bench/tests -t .
@@ -340,6 +377,16 @@ bench-check:
 	python3 -m bench.store validate
 	python3 -m bench.render --check
 
+URL ?= http://127.0.0.1:8080
+PROFILE ?= quick
+LABEL ?=
+OUT ?=
+BASELINE ?=
+REGRESSION_PCT ?= 5.0
+
+bench-pr:
+	python3 -m bench.pr_check --url "$(URL)" --profile "$(PROFILE)" --regression-pct "$(REGRESSION_PCT)" $(if $(LABEL),--label "$(LABEL)",) $(if $(OUT),--out "$(OUT)",) $(if $(BASELINE),--baseline "$(BASELINE)",)
+
 test: bench-test
 
-.PHONY: bench-test bench-render bench-check
+.PHONY: bench-test bench-render bench-check bench-pr

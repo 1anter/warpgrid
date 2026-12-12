@@ -18,6 +18,7 @@
 #include <io.h>
 #include <process.h>
 #include <sys/stat.h>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -56,6 +57,47 @@ inline bool ensure_winsock() {
 
 inline int close_socket(socket_t fd) {
     return ::closesocket(fd);
+}
+
+// 64-bit positional read shim for CRT file descriptors on Windows (no POSIX pread).
+inline ssize_t pread_fd(int fd, void* dst, size_t nbytes, int64_t offset) {
+    if (offset < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (nbytes == 0) return 0;
+    HANDLE h = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
+    if (h == INVALID_HANDLE_VALUE) {
+        errno = EBADF;
+        return -1;
+    }
+    const DWORD chunk = static_cast<DWORD>(nbytes > (1ULL << 30) ? (1ULL << 30) : nbytes);
+    OVERLAPPED ov{};
+    const uint64_t uoff = static_cast<uint64_t>(offset);
+    ov.Offset = static_cast<DWORD>(uoff & 0xFFFFFFFFULL);
+    ov.OffsetHigh = static_cast<DWORD>((uoff >> 32) & 0xFFFFFFFFULL);
+    DWORD got = 0;
+    if (!ReadFile(h, dst, chunk, &got, &ov)) {
+        if (GetLastError() == ERROR_HANDLE_EOF) return 0;
+        errno = EIO;
+        return -1;
+    }
+    return static_cast<ssize_t>(got);
+}
+
+// Read-only memory-map shim for CRT file descriptors on Windows (no <sys/mman.h>).
+inline void* mmap_readonly_fd(int fd, size_t /*size*/) {
+    HANDLE h = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
+    if (h == INVALID_HANDLE_VALUE) return nullptr;
+    HANDLE hm = CreateFileMappingW(h, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    if (!hm) return nullptr;
+    void* p = MapViewOfFile(hm, FILE_MAP_READ, 0, 0, 0);
+    CloseHandle(hm);
+    return p;
+}
+
+inline void munmap_readonly(void* addr, size_t /*size*/) noexcept {
+    if (addr) UnmapViewOfFile(addr);
 }
 
 // Convert UTF-8 path/string to UTF-16 for Win32 *W APIs (supports full Unicode paths).

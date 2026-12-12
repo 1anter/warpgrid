@@ -1,6 +1,7 @@
 #pragma once
 #include "models/inkling/config.hpp"
-#include <arpa/inet.h>
+#include "win32_compat.hpp"
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cerrno>
@@ -9,14 +10,17 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
 #include <stdexcept>
 #include <string>
-#include <sys/socket.h>
 #include <thread>
-#include <unistd.h>
 #include <vector>
+#ifndef _WIN32
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 
 #ifndef WARPGRID_METAL
 #include <cuda_runtime.h>
@@ -101,19 +105,19 @@ struct TpStepCmd {
 };
 
 class TpControlLink {
-    int listen_fd_ = -1;
-    std::vector<int> peer_fds_;
-    int master_fd_ = -1;
+    socket_t listen_fd_ = kInvalidSocket;
+    std::vector<socket_t> peer_fds_;
+    socket_t master_fd_ = kInvalidSocket;
 
-    static void set_nodelay(int fd) {
+    static void set_nodelay(socket_t fd) {
         int one = 1;
-        ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof(one));
 #ifdef SO_NOSIGPIPE
-        ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+        ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, reinterpret_cast<const char*>(&one), sizeof(one));
 #endif
     }
 
-    static void send_all(int fd, const void* buf, size_t n) {
+    static void send_all(socket_t fd, const void* buf, size_t n) {
         const uint8_t* p = static_cast<const uint8_t*>(buf);
         size_t sent = 0;
         int flags = 0;
@@ -121,25 +125,43 @@ class TpControlLink {
         flags = MSG_NOSIGNAL;
 #endif
         while (sent < n) {
+#ifdef _WIN32
+            int chunk = static_cast<int>(std::min<size_t>(n - sent, 0x7fffffffULL));
+            int r = ::send(fd, reinterpret_cast<const char*>(p + sent), chunk, flags);
+            if (r < 0) {
+                if (WSAGetLastError() == WSAEINTR) continue;
+                throw std::runtime_error("TpControlLink send failed");
+            }
+#else
             ssize_t r = ::send(fd, p + sent, n - sent, flags);
             if (r < 0) {
                 if (errno == EINTR) continue;
                 throw std::runtime_error("TpControlLink send failed");
             }
+#endif
             if (r == 0) throw std::runtime_error("TpControlLink peer closed during send");
             sent += static_cast<size_t>(r);
         }
     }
 
-    static void recv_all(int fd, void* buf, size_t n) {
+    static void recv_all(socket_t fd, void* buf, size_t n) {
         uint8_t* p = static_cast<uint8_t*>(buf);
         size_t got = 0;
         while (got < n) {
+#ifdef _WIN32
+            int chunk = static_cast<int>(std::min<size_t>(n - got, 0x7fffffffULL));
+            int r = ::recv(fd, reinterpret_cast<char*>(p + got), chunk, 0);
+            if (r < 0) {
+                if (WSAGetLastError() == WSAEINTR) continue;
+                throw std::runtime_error("TpControlLink recv failed");
+            }
+#else
             ssize_t r = ::recv(fd, p + got, n - got, 0);
             if (r < 0) {
                 if (errno == EINTR) continue;
                 throw std::runtime_error("TpControlLink recv failed");
             }
+#endif
             if (r == 0) throw std::runtime_error("TpControlLink peer closed during recv");
             got += static_cast<size_t>(r);
         }
@@ -149,19 +171,22 @@ public:
     ~TpControlLink() { close_all(); }
 
     void close_all() {
-        for (int fd : peer_fds_) {
-            if (fd >= 0) ::close(fd);
+        for (socket_t fd : peer_fds_) {
+            if (fd != kInvalidSocket) ink::win32::close_socket(fd);
         }
         peer_fds_.clear();
-        if (master_fd_ >= 0) { ::close(master_fd_); master_fd_ = -1; }
-        if (listen_fd_ >= 0) { ::close(listen_fd_); listen_fd_ = -1; }
+        if (master_fd_ != kInvalidSocket) { ink::win32::close_socket(master_fd_); master_fd_ = kInvalidSocket; }
+        if (listen_fd_ != kInvalidSocket) { ink::win32::close_socket(listen_fd_); listen_fd_ = kInvalidSocket; }
     }
 
     int listen_on(const std::string& host, int port) {
+#ifdef _WIN32
+        ink::win32::ensure_winsock();
+#endif
         listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
-        if (listen_fd_ < 0) throw std::runtime_error("TpControlLink socket failed");
+        if (listen_fd_ == kInvalidSocket) throw std::runtime_error("TpControlLink socket failed");
         int one = 1;
-        ::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        ::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&one), sizeof(one));
         sockaddr_in addr{};
         addr.sin_family = AF_INET;
         addr.sin_port = htons(static_cast<uint16_t>(port));
@@ -186,15 +211,15 @@ public:
     }
 
     void accept_workers(int tp_size) {
-        peer_fds_.assign(static_cast<size_t>(tp_size - 1), -1);
+        peer_fds_.assign(static_cast<size_t>(tp_size - 1), kInvalidSocket);
         for (int i = 0; i < tp_size - 1; ++i) {
-            int fd = ::accept(listen_fd_, nullptr, nullptr);
-            if (fd < 0) throw std::runtime_error("TpControlLink accept failed");
+            socket_t fd = ::accept(listen_fd_, nullptr, nullptr);
+            if (fd == kInvalidSocket) throw std::runtime_error("TpControlLink accept failed");
             set_nodelay(fd);
             int32_t rank = -1;
             recv_all(fd, &rank, sizeof(rank));
-            if (rank < 1 || rank >= tp_size || peer_fds_[static_cast<size_t>(rank - 1)] >= 0) {
-                ::close(fd);
+            if (rank < 1 || rank >= tp_size || peer_fds_[static_cast<size_t>(rank - 1)] != kInvalidSocket) {
+                ink::win32::close_socket(fd);
                 throw std::runtime_error("TpControlLink invalid worker rank");
             }
             peer_fds_[static_cast<size_t>(rank - 1)] = fd;
@@ -202,6 +227,9 @@ public:
     }
 
     void connect_to(const std::string& host, int port, int32_t rank, int max_retries = 300) {
+#ifdef _WIN32
+        ink::win32::ensure_winsock();
+#endif
         sockaddr_in addr{};
         addr.sin_family = AF_INET;
         addr.sin_port = htons(static_cast<uint16_t>(port));
@@ -209,22 +237,22 @@ public:
             throw std::runtime_error("TpControlLink invalid master host: " + host);
         }
         for (int attempt = 0; attempt < max_retries; ++attempt) {
-            int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-            if (fd < 0) throw std::runtime_error("TpControlLink worker socket failed");
+            socket_t fd = ::socket(AF_INET, SOCK_STREAM, 0);
+            if (fd == kInvalidSocket) throw std::runtime_error("TpControlLink worker socket failed");
             if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
                 set_nodelay(fd);
                 master_fd_ = fd;
                 send_all(master_fd_, &rank, sizeof(rank));
                 return;
             }
-            ::close(fd);
+            ink::win32::close_socket(fd);
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
         throw std::runtime_error("TpControlLink timed out connecting to " + host + ":" + std::to_string(port));
     }
 
     void broadcast_bytes(const void* buf, size_t n) {
-        for (int fd : peer_fds_) send_all(fd, buf, n);
+        for (socket_t fd : peer_fds_) send_all(fd, buf, n);
     }
 
     void recv_bytes(void* buf, size_t n) {
@@ -258,7 +286,7 @@ public:
         if (!slots.empty()) { std::memcpy(pkt.data() + off, slots.data(), slots.size() * sizeof(int32_t)); off += slots.size() * sizeof(int32_t); }
         if (!pos.empty()) { std::memcpy(pkt.data() + off, pos.data(), pos.size() * sizeof(int32_t)); off += pos.size() * sizeof(int32_t); }
         if (extra && extra_bytes > 0) { std::memcpy(pkt.data() + off, extra, extra_bytes); }
-        for (int fd : peer_fds_) {
+        for (socket_t fd : peer_fds_) {
             send_all(fd, pkt.data(), pkt.size());
         }
     }

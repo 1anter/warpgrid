@@ -120,6 +120,8 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "../src/safetensors.hpp"
 #include "../src/sampling.hpp"
 #include "../src/ssd_prefix_cache.hpp"
+#include "../src/rank_cache.hpp"
+#include "../src/ds_tp_comm.hpp"
 #include "../src/storage_preflight.hpp"
 #include "metal/metal_smallbox.hpp"
 #include "../src/telemetry.hpp"
@@ -134,9 +136,12 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "../src/deepseek_server.hpp"
 #define WARPGRID_MOBILE_API_IMPLEMENTATION
 #include "../src/android/warpgrid_mobile_api.h"
+#ifndef _WIN32
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
+#endif
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -149,8 +154,9 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include <stdexcept>
 #include <string>
 #include <thread>
-#include <sys/wait.h>
+#ifndef _WIN32
 #include <unistd.h>
+#endif
 #include <vector>
 
 static int g_passed = 0;
@@ -203,7 +209,7 @@ static void test_json_roundtrip_and_escaping() {
 }
 
 static void test_config_inkling2_parse() {
-    std::string tmp = "/tmp/warpgrid_test_config_" + std::to_string((int)getpid()) + ".json";
+    std::string tmp = (std::filesystem::temp_directory_path() / ("warpgrid_test_config_" + std::to_string((int)getpid()) + ".json")).string();
     {
         std::ofstream f(tmp);
         f << R"({
@@ -247,7 +253,7 @@ static void test_config_inkling2_parse() {
 }
 
 static void test_safetensors_portable_read_into_and_errors() {
-    std::string tmp = "/tmp/warpgrid_test_" + std::to_string((int)getpid()) + ".safetensors";
+    std::string tmp = (std::filesystem::temp_directory_path() / ("warpgrid_test_" + std::to_string((int)getpid()) + ".safetensors")).string();
     std::vector<float> payload = {1.25f, -2.5f, 3.75f, 4.0f};
     std::string hdr = R"({"t0":{"dtype":"F32","shape":[2,2],"data_offsets":[0,16]},"__metadata__":{"fmt":"pt"}})";
     {
@@ -437,7 +443,7 @@ static void test_vision_preprocess_and_multimodal_render() {
 }
 
 static void test_tokenizer_bpe_roundtrip_synthetic() {
-    std::string tmp = "/tmp/warpgrid_test_tok_" + std::to_string((int)getpid()) + ".json";
+    std::string tmp = (std::filesystem::temp_directory_path() / ("warpgrid_test_tok_" + std::to_string((int)getpid()) + ".json")).string();
     {
         std::ofstream f(tmp);
         f << R"({
@@ -468,7 +474,7 @@ static void test_tokenizer_bpe_roundtrip_synthetic() {
 }
 
 static void test_tokenizer_encode_chat_literal_special_tokens() {
-    std::string tmp = "/tmp/warpgrid_test_tok_literal_" + std::to_string((int)getpid()) + ".json";
+    std::string tmp = (std::filesystem::temp_directory_path() / ("warpgrid_test_tok_literal_" + std::to_string((int)getpid()) + ".json")).string();
     {
         std::ofstream f(tmp);
         f << "{\n";
@@ -701,10 +707,10 @@ static void test_telemetry_otlp_payload_and_loopback() {
     EXPECT_EQ(span["traceId"].as_str().size(), (size_t)32);
     EXPECT_EQ(span["spanId"].as_str().size(), (size_t)16);
 
-    int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
-    EXPECT_TRUE(lfd >= 0);
+    ink::socket_t lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+    EXPECT_TRUE(lfd != ink::kInvalidSocket);
     int opt = 1;
-    ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&opt), sizeof(opt));
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -717,8 +723,8 @@ static void test_telemetry_otlp_payload_and_loopback() {
 
     std::string received;
     std::thread srv([&]() {
-        int cfd = ::accept(lfd, nullptr, nullptr);
-        if (cfd >= 0) {
+        ink::socket_t cfd = ::accept(lfd, nullptr, nullptr);
+        if (cfd != ink::kInvalidSocket) {
             char buf[4096];
             ssize_t n = 0;
             while ((n = ::recv(cfd, buf, sizeof(buf), 0)) > 0) {
@@ -733,10 +739,10 @@ static void test_telemetry_otlp_payload_and_loopback() {
                 }
             }
             const char* ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
-            (void)::send(cfd, ok, std::strlen(ok), 0);
-            ::close(cfd);
+            (void)::send(cfd, ok, static_cast<int>(std::strlen(ok)), 0);
+            ink::win32::close_socket(cfd);
         }
-        ::close(lfd);
+        ink::win32::close_socket(lfd);
     });
 
     {
@@ -926,10 +932,10 @@ static void test_sse_keepalive_and_disconnect() {
     EXPECT_TRUE(!frame.empty() && frame.front() == ':');
     EXPECT_TRUE(frame.size() >= 2 && frame.substr(frame.size() - 2) == "\n\n");
     EXPECT_TRUE(ink::kSseKeepaliveIntervalMs > 0 && ink::kSseKeepaliveIntervalMs <= 15000);
-    EXPECT_TRUE(ink::is_socket_write_broken(-1));
+    EXPECT_TRUE(ink::is_socket_write_broken(ink::kInvalidSocket));
 
-    int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
-    EXPECT_TRUE(lfd >= 0);
+    ink::socket_t lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+    EXPECT_TRUE(lfd != ink::kInvalidSocket);
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -939,27 +945,35 @@ static void test_sse_keepalive_and_disconnect() {
     socklen_t alen = sizeof(addr);
     EXPECT_EQ(::getsockname(lfd, (sockaddr*)&addr, &alen), 0);
 
-    int cfd = ::socket(AF_INET, SOCK_STREAM, 0);
-    EXPECT_TRUE(cfd >= 0);
+    ink::socket_t cfd = ::socket(AF_INET, SOCK_STREAM, 0);
+    EXPECT_TRUE(cfd != ink::kInvalidSocket);
     EXPECT_EQ(::connect(cfd, (sockaddr*)&addr, sizeof(addr)), 0);
-    int sfd = ::accept(lfd, nullptr, nullptr);
-    EXPECT_TRUE(sfd >= 0);
+    ink::socket_t sfd = ::accept(lfd, nullptr, nullptr);
+    EXPECT_TRUE(sfd != ink::kInvalidSocket);
     EXPECT_TRUE(!ink::is_socket_write_broken(sfd));
 
+#ifdef _WIN32
+    EXPECT_EQ(::shutdown(cfd, SD_SEND), 0);
+    WSAPOLLFD wait_pfd{};
+    wait_pfd.fd = sfd;
+    wait_pfd.events = POLLRDNORM;
+    ::WSAPoll(&wait_pfd, 1, 200);
+#else
     EXPECT_EQ(::shutdown(cfd, SHUT_WR), 0);
     struct pollfd wait_pfd{};
     wait_pfd.fd = sfd;
     wait_pfd.events = POLLIN;
     ::poll(&wait_pfd, 1, 200);
+#endif
     EXPECT_TRUE(!ink::is_socket_write_broken(sfd));
-    EXPECT_EQ(::send(sfd, frame.data(), frame.size(), 0), (ssize_t)frame.size());
+    EXPECT_EQ(::send(sfd, frame.data(), static_cast<int>(frame.size()), 0), (ssize_t)frame.size());
     char rbuf[32] = {};
-    EXPECT_EQ(::recv(cfd, rbuf, frame.size(), 0), (ssize_t)frame.size());
+    EXPECT_EQ(::recv(cfd, rbuf, static_cast<int>(frame.size()), 0), (ssize_t)frame.size());
     EXPECT_EQ(std::string_view(rbuf, frame.size()), frame);
 
-    ::close(cfd);
-    ::close(sfd);
-    ::close(lfd);
+    ink::win32::close_socket(cfd);
+    ink::win32::close_socket(sfd);
+    ink::win32::close_socket(lfd);
 }
 
 static void test_inplace_slot_prefix_match() {
@@ -2768,7 +2782,7 @@ static void write_synthetic_safetensors(const std::string& path, const std::stri
 
 static void test_safetensors_multishard_and_hardening() {
     namespace fs = std::filesystem;
-    std::string base = "/tmp/warpgrid_multishard_test_" + std::to_string((int)getpid());
+    std::string base = (fs::temp_directory_path() / ("warpgrid_multishard_test_" + std::to_string((int)getpid()))).string();
     std::error_code ec;
     fs::remove_all(base, ec);
     fs::create_directories(base + "/single01");
@@ -2987,20 +3001,24 @@ static void test_safetensors_multishard_and_hardening() {
             base + "/hf_cache/blobs/sha256_aaa",
             R"({"layer.w":{"dtype":"F32","shape":[4],"data_offsets":[0,16]}})",
             blob_a);
+        std::error_code sym_ec;
         fs::create_symlink("../../blobs/sha256_aaa",
-                           base + "/hf_cache/snapshots/rev1/model-00001-of-00001.safetensors");
-        {
-            std::ofstream idx(base + "/hf_cache/snapshots/rev1/model.safetensors.index.json");
-            idx << R"({"metadata":{},"weight_map":{"layer.w":"model-00001-of-00001.safetensors"}})";
+                           base + "/hf_cache/snapshots/rev1/model-00001-of-00001.safetensors",
+                           sym_ec);
+        if (!sym_ec) {
+            {
+                std::ofstream idx(base + "/hf_cache/snapshots/rev1/model.safetensors.index.json");
+                idx << R"({"metadata":{},"weight_map":{"layer.w":"model-00001-of-00001.safetensors"}})";
+            }
+            SafetensorsFile st;
+            st.open_dir(base + "/hf_cache/snapshots/rev1");
+            EXPECT_EQ(st.shard_count(), (size_t)1);
+            EXPECT_TRUE(st.has("layer.w"));
+            std::vector<float> got(4, 0.0f);
+            st.read_into("layer.w", got.data(), got.size() * sizeof(float));
+            EXPECT_EQ(got[0], 10.0f);
+            EXPECT_EQ(got[3], 13.0f);
         }
-        SafetensorsFile st;
-        st.open_dir(base + "/hf_cache/snapshots/rev1");
-        EXPECT_EQ(st.shard_count(), (size_t)1);
-        EXPECT_TRUE(st.has("layer.w"));
-        std::vector<float> got(4, 0.0f);
-        st.read_into("layer.w", got.data(), got.size() * sizeof(float));
-        EXPECT_EQ(got[0], 10.0f);
-        EXPECT_EQ(got[3], 13.0f);
 
         // Symlinked subdirectory escaping model_dir must still be rejected
         fs::create_directories(base + "/hf_escape_target");
@@ -3009,19 +3027,22 @@ static void test_safetensors_multishard_and_hardening() {
             R"({"s":{"dtype":"F32","shape":[4],"data_offsets":[0,16]}})",
             blob_a);
         fs::create_directories(base + "/hf_escape_model");
-        fs::create_symlink("../hf_escape_target", base + "/hf_escape_model/sub");
-        {
-            std::ofstream idx(base + "/hf_escape_model/model.safetensors.index.json");
-            idx << R"({"metadata":{},"weight_map":{"s":"sub/secret.safetensors"}})";
+        std::error_code dir_sym_ec;
+        fs::create_directory_symlink("../hf_escape_target", base + "/hf_escape_model/sub", dir_sym_ec);
+        if (!dir_sym_ec) {
+            {
+                std::ofstream idx(base + "/hf_escape_model/model.safetensors.index.json");
+                idx << R"({"metadata":{},"weight_map":{"s":"sub/secret.safetensors"}})";
+            }
+            bool threw = false;
+            try {
+                SafetensorsFile bad;
+                bad.open_dir(base + "/hf_escape_model");
+            } catch (const std::runtime_error&) {
+                threw = true;
+            }
+            EXPECT_TRUE(threw);
         }
-        bool threw = false;
-        try {
-            SafetensorsFile bad;
-            bad.open_dir(base + "/hf_escape_model");
-        } catch (const std::runtime_error&) {
-            threw = true;
-        }
-        EXPECT_TRUE(threw);
     }
 
     fs::remove_all(base, ec);
@@ -3029,7 +3050,7 @@ static void test_safetensors_multishard_and_hardening() {
 
 static void test_ssd_prefix_cache_store_roundtrip_and_integrity() {
     namespace fs = std::filesystem;
-    std::string dir = "/tmp/warpgrid_ssd_kv_test_" + std::to_string((int)getpid());
+    std::string dir = (fs::temp_directory_path() / ("warpgrid_ssd_kv_test_" + std::to_string((int)getpid()))).string();
     std::error_code ec;
     fs::remove_all(dir, ec);
 
@@ -3173,9 +3194,13 @@ static void test_ssd_cache_dir_list_parsing_and_single_dir_compat() {
     {
         // Trailing comma / duplicates / symlink alias collapse to the real set of directories.
         fs::create_directories(base + "/d0", ec);
-        fs::create_symlink(base + "/d0", base + "/alias0", ec);
+        std::error_code sym_ec;
+        fs::create_directory_symlink(base + "/d0", base + "/alias0", sym_ec);
         ink::SsdPrefixCacheStore s;
-        s.init(base + "/d0," + base + "/d0/," + base + "/alias0," + base + "/d1,", 0x2ULL, 1.0);
+        const std::string spec = sym_ec
+            ? (base + "/d0," + base + "/d0/," + base + "/d1,")
+            : (base + "/d0," + base + "/d0/," + base + "/alias0," + base + "/d1,");
+        s.init(spec, 0x2ULL, 1.0);
         EXPECT_TRUE(s.enabled());
         EXPECT_EQ(s.num_stripes(), 2);
         EXPECT_TRUE(s.dir() == base + "/d0");
@@ -3541,6 +3566,7 @@ static void test_ssd_striped_concurrent_same_key_saves_serialize() {
     s.set_min_stripe_bytes(4096); // ~61 KiB entries -> 8 stripes of 8 KiB: a long rename sequence to interleave
     EXPECT_EQ(s.num_stripes(), 8);
 
+#ifndef _WIN32
     // (a) The commit waits for the cross-process lock another holder (here: this test) owns.
     {
         ink::SsdKvPayload p = make_ssd_payload(2, 300000, 60000, 1000, 1);
@@ -3563,6 +3589,7 @@ static void test_ssd_striped_concurrent_same_key_saves_serialize() {
         EXPECT_TRUE(s.load_longest_match(ssd_query(p), got));
         EXPECT_TRUE(ssd_payload_equal(got, p));
     }
+#endif
 
     // (b) Stress: 8 writers race on one prefix with different contents; the survivor is always one whole save.
     constexpr int kWriters = 8;
@@ -3597,7 +3624,11 @@ static void test_ssd_striped_concurrent_same_key_saves_serialize() {
         stripes += ssd_files_with(dir, ".wgks").size();
         EXPECT_EQ(ssd_files_with(dir, ".tmp.").size(), 0u);
     }
+#ifdef _WIN32
+    EXPECT_EQ(stripes, 8u); // only the raced entry (entry (a) is POSIX flock-only)
+#else
     EXPECT_EQ(stripes, 8u + 8u); // entry (a) + the raced entry, 8 stripes each
+#endif
 }
 
 // Eviction must be LRU: a read promotes an entry over newer but unread ones (legacy single dir and striped).
@@ -4110,12 +4141,14 @@ static void test_ttft_percentiles_poll_only() {
 }
 
 static void test_host_meminfo_reader() {
-    char path[] = "/tmp/wg_meminfo_XXXXXX";
-    int fd = mkstemp(path);
-    EXPECT_TRUE(fd >= 0);
-    const char* body = "MemTotal:       16777216 kB\nMemFree:         1048576 kB\nMemAvailable:    8388608 kB\nBuffers: 1 kB\n";
-    EXPECT_TRUE(write(fd, body, std::strlen(body)) == (ssize_t)std::strlen(body));
-    close(fd);
+    const std::string path_str = (std::filesystem::temp_directory_path() /
+                                  ("wg_meminfo_" + std::to_string((int)getpid()) + ".txt")).string();
+    const char* path = path_str.c_str();
+    {
+        std::ofstream f(path, std::ios::trunc);
+        EXPECT_TRUE(f.good());
+        f << "MemTotal:       16777216 kB\nMemFree:         1048576 kB\nMemAvailable:    8388608 kB\nBuffers: 1 kB\n";
+    }
     double tot = -1.0, avail = -1.0;
     EXPECT_TRUE(ink::parse_meminfo_file(path, tot, avail));
     EXPECT_EQ(tot, 16384.0);
@@ -5224,7 +5257,7 @@ struct GgufBuilder {
 };
 
 static std::string tmp_path(const std::string& name) {
-    return "/tmp/warpgrid_e7_" + std::to_string((long)getpid()) + "_" + name;
+    return (std::filesystem::temp_directory_path() / ("warpgrid_e7_" + std::to_string((long)getpid()) + "_" + name)).string();
 }
 
 static void write_bytes(const std::string& path, const std::vector<uint8_t>& b, size_t n = (size_t)-1) {
@@ -5630,7 +5663,7 @@ static void test_lifecycle_normalize_path_flags() {
     // the semantics via direct make_absolute comparisons instead.
     EXPECT_TRUE(std::filesystem::status("/").type() != std::filesystem::file_type::not_found);
     std::string a = ink::make_absolute("drafts/model.gguf");
-    EXPECT_TRUE(a.rfind("/", 0) == 0);
+    EXPECT_TRUE(std::filesystem::path(a).is_absolute());
     std::string b = ink::make_absolute("/abs/path");
     EXPECT_EQ(b, std::string("/abs/path"));
 }
@@ -5754,6 +5787,7 @@ static void test_lifecycle_read_tail_lines_bounded() {
 }
 
 
+#ifndef _WIN32
 static void test_lifecycle_zombie_detected_as_exited() {
     // Spawn a child that exits immediately and do NOT reap it: it becomes a zombie.
     pid_t child = fork();
@@ -5771,6 +5805,7 @@ static void test_lifecycle_zombie_detected_as_exited() {
     int status = 0;
     ::waitpid(child, &status, 0);
 }
+#endif
 
 static void test_model_family_detection() {
     using ink::ModelFamily;
@@ -6578,7 +6613,8 @@ static void test_generic_tokenizer_templates_and_unsupported_archs() {
 // ---- Codex E7.1 review, H1: GenericTransformerModel must size OpenAIServer's KV block pool ----
 namespace e7 {
 static int free_tcp_port() {
-    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    ink::socket_t fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd == ink::kInvalidSocket) return -1;
     sockaddr_in a{};
     a.sin_family = AF_INET;
     a.sin_addr.s_addr = htonl(INADDR_ANY);
@@ -6586,29 +6622,33 @@ static int free_tcp_port() {
     socklen_t len = sizeof(a);
     int port = -1;
     if (::bind(fd, (sockaddr*)&a, sizeof(a)) == 0 && ::getsockname(fd, (sockaddr*)&a, &len) == 0) port = ntohs(a.sin_port);
-    ::close(fd);
+    ink::win32::close_socket(fd);
     return port;
 }
 
 // One HTTP/1.1 request to 127.0.0.1:port (retries the connect while the server starts); returns the body.
 static std::string http_post(int port, const std::string& path, const std::string& body) {
-    int fd = -1;
-    for (int attempt = 0; attempt < 200 && fd < 0; ++attempt) {
+    ink::socket_t fd = ink::kInvalidSocket;
+    for (int attempt = 0; attempt < 200 && fd == ink::kInvalidSocket; ++attempt) {
         fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (fd == ink::kInvalidSocket) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            continue;
+        }
         sockaddr_in a{};
         a.sin_family = AF_INET;
         a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         a.sin_port = htons((uint16_t)port);
         if (::connect(fd, (sockaddr*)&a, sizeof(a)) != 0) {
-            ::close(fd);
-            fd = -1;
+            ink::win32::close_socket(fd);
+            fd = ink::kInvalidSocket;
             std::this_thread::sleep_for(std::chrono::milliseconds(25));
         }
     }
-    if (fd < 0) return "";
+    if (fd == ink::kInvalidSocket) return "";
     std::string req = "POST " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: " +
                       std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
-    ::send(fd, req.data(), req.size(), 0);
+    ::send(fd, req.data(), static_cast<int>(req.size()), 0);
     std::string resp;
     char buf[4096];
     for (;;) {
@@ -6616,7 +6656,7 @@ static std::string http_post(int port, const std::string& path, const std::strin
         if (n <= 0) break;
         resp.append(buf, (size_t)n);
     }
-    ::close(fd);
+    ink::win32::close_socket(fd);
     size_t p = resp.find("\r\n\r\n");
     return p == std::string::npos ? std::string() : resp.substr(p + 4);
 }
@@ -6859,7 +6899,7 @@ static void test_gguf_pretokenizers_contractions_digits_whitespace() {
         EXPECT_EQ(t.decode(ids), std::string("I'm sure they're here, don't worry: 12345"));
         std::string shown;
         for (const auto& pc : pieces) shown += "[" + pc + "]";
-        printf("  [%s] pre=%s: %s\n", std::filesystem::path(r.file).filename().c_str(), r.pre, shown.c_str());
+        printf("  [%s] pre=%s: %s\n", std::filesystem::path(r.file).filename().string().c_str(), r.pre, shown.c_str());
     }
 }
 
@@ -6964,8 +7004,9 @@ static void test_generic_llama3_rope_scaling() {
     // Explicit metadata overrides the defaults.
     s.extra_f32 = {{"llama.rope.scaling.factor", 32.0f}, {"llama.rope.scaling.low_freq_factor", 2.0f},
                    {"llama.rope.scaling.high_freq_factor", 8.0f}};
-    e7::build_tiny_gguf(s, p_meta);
-    m.load(p_meta, 4096, 64, 1);
+    const std::string p_meta2 = e7::tmp_path("tiny_llama3_rope_override.gguf");
+    e7::build_tiny_gguf(s, p_meta2);
+    m.load(p_meta2, 4096, 64, 1);
     for (int i = 0; i < 32; ++i) {
         const double base = std::pow(10000.0, -2.0 * i / 64.0);
         const double want = e7::ref_llama3_inv_freq(base, 32.0, 2.0, 8.0, 8192.0);
@@ -6997,6 +7038,7 @@ static void test_generic_llama3_rope_scaling() {
     int32_t z[3] = {5, 6, 7};
     EXPECT_TRUE(m.forward_and_greedy(z, 3, 0, 0) >= 0);
     std::remove(p_meta.c_str());
+    std::remove(p_meta2.c_str());
     std::remove(p_freqs.c_str());
     std::remove(p_plain.c_str());
 }
@@ -9952,6 +9994,7 @@ static void test_default_top_k_propagation_and_overrides() {
     }
 }
 
+#ifndef _WIN32
 static void test_lifecycle_lock_fd_has_cloexec() {
     std::string dir = e7::tmp_path("cloexec_test_dir");
     std::error_code ec;
@@ -9964,6 +10007,7 @@ static void test_lifecycle_lock_fd_has_cloexec() {
     ink::release_instance_lock(fd);
     std::filesystem::remove_all(dir, ec);
 }
+#endif
 
 static void test_version_and_health_json() {
     const std::string ver = ink::warpgrid_version();
@@ -11532,6 +11576,9 @@ static void test_qwen4_rocm_nvfp4_prequantized_dequant_and_roundtrip() {
 }
 
 int main() {
+#ifdef _WIN32
+    ink::win32::ensure_winsock();
+#endif
     run_test("test_json_roundtrip_and_escaping", test_json_roundtrip_and_escaping);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
     run_test("test_safetensors_portable_read_into_and_errors", test_safetensors_portable_read_into_and_errors);
@@ -11634,7 +11681,9 @@ int main() {
     run_test("test_lifecycle_status_is_read_only_semantics", test_lifecycle_status_is_read_only_semantics);
     run_test("test_lifecycle_wait_for_confirmed_exit_helper", test_lifecycle_wait_for_confirmed_exit_helper);
     run_test("test_lifecycle_read_tail_lines_bounded", test_lifecycle_read_tail_lines_bounded);
+#ifndef _WIN32
     run_test("test_lifecycle_zombie_detected_as_exited", test_lifecycle_zombie_detected_as_exited);
+#endif
     run_test("test_model_family_detection", test_model_family_detection);
     run_test("test_gguf_loader_synthetic_v3_roundtrip", test_gguf_loader_synthetic_v3_roundtrip);
     run_test("test_generic_model_tiny_forward_and_kv_parity", test_generic_model_tiny_forward_and_kv_parity);
@@ -11692,7 +11741,9 @@ int main() {
     run_test("test_arm64_fp16_bf16_sve2_sme2_dispatch_and_kernels", test_arm64_fp16_bf16_sve2_sme2_dispatch_and_kernels);
     run_test("test_loop_guard_intra_gen_ngram_and_session_analyzer", test_loop_guard_intra_gen_ngram_and_session_analyzer);
     run_test("test_default_top_k_propagation_and_overrides", test_default_top_k_propagation_and_overrides);
+#ifndef _WIN32
     run_test("test_lifecycle_lock_fd_has_cloexec", test_lifecycle_lock_fd_has_cloexec);
+#endif
     run_test("test_version_and_health_json", test_version_and_health_json);
     run_test("test_status_json_and_dashboard_version", test_status_json_and_dashboard_version);
     run_test("test_thinking_budget_qwen4_prompt_open_and_close_tag", test_thinking_budget_qwen4_prompt_open_and_close_tag);
@@ -11930,7 +11981,7 @@ int main() {
     });
     run_test("deepseek_ssd_slot_cache_roundtrip_strict_prefix_integrity_lru_restart", []() {
         namespace fs = std::filesystem;
-        std::string base = "/tmp/warpgrid_ds_ssd_slot_test_" + std::to_string((int)getpid());
+        std::string base = (fs::temp_directory_path() / ("warpgrid_ds_ssd_slot_test_" + std::to_string((int)getpid()))).string();
         std::string dir0 = base + "/nvme0";
         std::string dir1 = base + "/nvme1";
         std::error_code ec;
@@ -12053,7 +12104,7 @@ int main() {
     });
     run_test("deepseek_ssd_prefill_boundary_multiturn_chat_and_tools", []() {
         namespace fs = std::filesystem;
-        std::string base = "/tmp/warpgrid_ds_ssd_boundary_test_" + std::to_string((int)getpid());
+        std::string base = (fs::temp_directory_path() / ("warpgrid_ds_ssd_boundary_test_" + std::to_string((int)getpid()))).string();
         std::error_code ec;
         fs::remove_all(base, ec);
 
@@ -12613,6 +12664,15 @@ int main() {
             std::atomic<int> batch_decode_sampled_calls{0};
             std::atomic<int> batch_prefill_long_calls{0};
             std::atomic<int> forward_logits_decode_calls{0};
+            std::atomic<int> max_draft_batch_width{0};
+            std::atomic<int> max_verify_batch_width{0};
+            std::atomic<int> max_decode_batch_width{0};
+            std::atomic<int> max_prefill_batch_width{0};
+            std::atomic<int> hold_prefill_pending_target{0};
+            std::mutex gate_mu;
+            std::condition_variable gate_cv;
+            bool prefill_gate_entered = false;
+            ink::DeepSeekOpenAIServer* srv_ptr = nullptr;
             int32_t tok_a = (int32_t)'A';
             int32_t tok_b = (int32_t)'B';
             int32_t tok_eos = 130;
@@ -12626,6 +12686,35 @@ int main() {
                 num_snapshots = 0;
                 draft_k = 3;
             }
+            static void record_max(std::atomic<int>& dst, int v) {
+                int prev = dst.load(std::memory_order_relaxed);
+                while (v > prev && !dst.compare_exchange_weak(prev, v, std::memory_order_relaxed)) {}
+            }
+            void maybe_hold_for_pending() {
+                int target = hold_prefill_pending_target.exchange(0, std::memory_order_acq_rel);
+                if (target <= 0 || !srv_ptr) return;
+                {
+                    std::lock_guard<std::mutex> lk(gate_mu);
+                    prefill_gate_entered = true;
+                }
+                gate_cv.notify_all();
+                auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+                while ((int)srv_ptr->pending_count() < target &&
+                       std::chrono::steady_clock::now() < deadline) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+            }
+            void arm_hold(int pending_target) {
+                {
+                    std::lock_guard<std::mutex> lk(gate_mu);
+                    prefill_gate_entered = false;
+                }
+                hold_prefill_pending_target.store(pending_target, std::memory_order_release);
+            }
+            void wait_hold_entered() {
+                std::unique_lock<std::mutex> lk(gate_mu);
+                gate_cv.wait_for(lk, std::chrono::milliseconds(2000), [&]() { return prefill_gate_entered; });
+            }
             std::string arch_name() const override { return "deepseek_v41_mock"; }
             void load(const std::string&, int, int, int) override {}
             void reset_cache(int) override {}
@@ -12634,19 +12723,23 @@ int main() {
             SlotPrefixCacheInfo slot_prefix_cache_info() const override {
                 SlotPrefixCacheInfo info{};
                 info.enabled = true;
-                info.kv_ring_cap = 256;
+                info.kv_ring_cap = 1024;
                 info.sliding_window = 64;
                 info.comp_ratio_align = 4;
                 info.dspark_swa = 64;
                 return info;
             }
-            int32_t forward_and_greedy(const int32_t*, int, int, int) override { return tok_think_end; }
+            int32_t forward_and_greedy(const int32_t*, int, int, int) override {
+                maybe_hold_for_pending();
+                return tok_eos;
+            }
             void forward_batch_decode_greedy(const int32_t*, const int32_t*, const int32_t*, int B, int32_t* out) override {
                 for (int b = 0; b < B; ++b) out[b] = tok_eos;
             }
             bool forward_batch_prefill_greedy(
                 const int32_t*, const int32_t*, const int32_t* h_positions,
                 const int32_t* h_lens, int n_reqs, int32_t* h_out_tokens) override {
+                record_max(max_prefill_batch_width, n_reqs);
                 bool any_long = false;
                 for (int r = 0; r < n_reqs; ++r) {
                     if (h_positions[r] + h_lens[r] > 512) any_long = true;
@@ -12657,6 +12750,7 @@ int main() {
             }
             void forward_logits(const int32_t*, int T, int, std::vector<float>& logits, int) override {
                 if (T == 1) forward_logits_decode_calls.fetch_add(1, std::memory_order_relaxed);
+                else maybe_hold_for_pending();
                 logits.assign(160, -10.0f);
                 logits[(size_t)tok_think_end] = 10.0f;
             }
@@ -12674,6 +12768,7 @@ int main() {
                 const float*, const float*, std::mt19937* const* rngs,
                 int32_t* h_out_drafts, ink::DraftTokenDist* h_out_q, float*) override {
                 draft_batch_sampled_calls.fetch_add(1, std::memory_order_relaxed);
+                record_max(max_draft_batch_width, S);
                 std::vector<std::pair<double, int32_t>> q = {{0.6, tok_a}, {0.4, tok_b}};
                 for (int s = 0; s < S; ++s) {
                     for (int i = 0; i < num_draft; ++i) {
@@ -12699,6 +12794,7 @@ int main() {
                 const std::vector<std::vector<std::pair<double, int32_t>>>* const*,
                 ink::SpecVerifyResult* h_out_results) override {
                 verify_batch_sampled_calls.fetch_add(1, std::memory_order_relaxed);
+                record_max(max_verify_batch_width, B);
                 std::uniform_int_distribution<int> d(0, 1);
                 for (int b = 0; b < B; ++b) {
                     h_out_results[b].accepted = std::max(0, std::min(1, L - 1));
@@ -12710,6 +12806,7 @@ int main() {
                 const float*, const float*, std::mt19937* const* rngs,
                 int32_t* h_out_tokens) override {
                 batch_decode_sampled_calls.fetch_add(1, std::memory_order_relaxed);
+                record_max(max_decode_batch_width, B);
                 std::uniform_int_distribution<int> d(0, 1);
                 for (int b = 0; b < B; ++b) {
                     h_out_tokens[b] = (d(*rngs[b]) == 0) ? tok_a : tok_b;
@@ -12742,11 +12839,13 @@ int main() {
         model->tok_eos = tok_eos;
         model->tok_think_end = tok_think_end;
         int port = cov::start_server<MockSampledDsparkBackend>([&](int p) {
-            return new ink::DeepSeekOpenAIServer(*model, *tok, "ds-sampled", p);
+            auto* s = new ink::DeepSeekOpenAIServer(*model, *tok, "ds-sampled", p);
+            model->srv_ptr = s;
+            return s;
         });
         EXPECT_TRUE(port > 0);
 
-        // C=1 sampled DSpark with deterministic seed
+        // 1. C=1 sampled DSpark with deterministic seed & reference parity outputs
         auto r1 = cov::http_req(port, "POST", "/v1/chat/completions",
                                 cov::chat_body("hi", "\"temperature\":0.7,\"top_p\":0.9,\"seed\":77,\"max_tokens\":8"));
         EXPECT_EQ(r1.status, 200);
@@ -12757,15 +12856,31 @@ int main() {
         EXPECT_TRUE(model->verify_sampled_calls.load() > 0);
         EXPECT_EQ(model->forward_logits_decode_calls.load(), 0);
 
-        // Same seed produces identical output
         auto r2 = cov::http_req(port, "POST", "/v1/chat/completions",
                                 cov::chat_body("hi", "\"temperature\":0.7,\"top_p\":0.9,\"seed\":77,\"max_tokens\":8"));
         EXPECT_EQ(r2.status, 200);
-        auto j2 = json::parse(r2.body);
-        EXPECT_EQ(j2["choices"].arr.at(0)["message"]["content"].as_str(), c1);
+        EXPECT_EQ(json::parse(r2.body)["choices"].arr.at(0)["message"]["content"].as_str(), c1);
 
-        // C=2 concurrent sampled requests complete without falling back to unbatched forward_logits
-        cov::HttpResp cr1, cr2;
+        // Capture C=1 reference outputs for seeds 11 & 22 to verify per-request RNG parity under B=2 batching
+        auto ref11_r = cov::http_req(port, "POST", "/v1/chat/completions",
+                                     cov::chat_body("req one", "\"temperature\":0.7,\"top_p\":0.9,\"seed\":11,\"max_tokens\":10"));
+        auto ref22_r = cov::http_req(port, "POST", "/v1/chat/completions",
+                                     cov::chat_body("req two", "\"temperature\":0.7,\"top_p\":0.9,\"seed\":22,\"max_tokens\":10"));
+        EXPECT_EQ(ref11_r.status, 200);
+        EXPECT_EQ(ref22_r.status, 200);
+        std::string ref11 = json::parse(ref11_r.body)["choices"].arr.at(0)["message"]["content"].as_str();
+        std::string ref22 = json::parse(ref22_r.body)["choices"].arr.at(0)["message"]["content"].as_str();
+
+        // 2. Deterministic C=2 concurrent sampled DSpark: assert batch_width >= 2, non-zero counters & RNG parity.
+        // Hold a short greedy blocker until BOTH sampled requests are queued in pending_, so both are
+        // admitted and enter Step 3b batched sampled DSpark together from step 1 with identical RNG schedules.
+        model->arm_hold(2);
+        cov::HttpResp blk_s, cr1, cr2;
+        std::thread tblk_s([&]() {
+            blk_s = cov::http_req(port, "POST", "/v1/chat/completions",
+                                  cov::chat_body("blk_s", "\"temperature\":0.0,\"max_tokens\":1"));
+        });
+        model->wait_hold_entered();
         std::thread t1([&]() {
             cr1 = cov::http_req(port, "POST", "/v1/chat/completions",
                                 cov::chat_body("req one", "\"temperature\":0.7,\"top_p\":0.9,\"seed\":11,\"max_tokens\":10"));
@@ -12774,11 +12889,120 @@ int main() {
             cr2 = cov::http_req(port, "POST", "/v1/chat/completions",
                                 cov::chat_body("req two", "\"temperature\":0.7,\"top_p\":0.9,\"seed\":22,\"max_tokens\":10"));
         });
+        tblk_s.join();
         t1.join();
         t2.join();
+        EXPECT_EQ(blk_s.status, 200);
         EXPECT_EQ(cr1.status, 200);
         EXPECT_EQ(cr2.status, 200);
+        EXPECT_TRUE(model->draft_batch_sampled_calls.load() > 0);
+        EXPECT_TRUE(model->verify_batch_sampled_calls.load() > 0);
+        EXPECT_TRUE(model->max_draft_batch_width.load() >= 2);
+        EXPECT_TRUE(model->max_verify_batch_width.load() >= 2);
         EXPECT_EQ(model->forward_logits_decode_calls.load(), 0);
+        EXPECT_EQ(json::parse(cr1.body)["choices"].arr.at(0)["message"]["content"].as_str(), ref11);
+        EXPECT_EQ(json::parse(cr2.body)["choices"].arr.at(0)["message"]["content"].as_str(), ref22);
+
+        // 3. Deterministic C=2 long cached prefix (>512) + short uncached suffix -> batch_prefill_long_calls > 0
+        std::string long_p1(560, 'x');
+        std::string long_p2(560, 'y');
+        std::string long_p3(560, 'z');
+        // Warm three distinct slots concurrently (>512 tokens each -> 2 chunks, so all 3 occupy distinct slots 0, 1, 2)
+        model->arm_hold(2);
+        cov::HttpResp w0, w1, w2;
+        std::thread tw0([&]() {
+            w0 = cov::http_req(port, "POST", "/v1/chat/completions",
+                               cov::chat_body(long_p3 + " init3", "\"temperature\":0.0,\"max_tokens\":2"));
+        });
+        model->wait_hold_entered();
+        std::thread tw1([&]() {
+            w1 = cov::http_req(port, "POST", "/v1/chat/completions",
+                               cov::chat_body(long_p1 + " init1", "\"temperature\":0.0,\"max_tokens\":2"));
+        });
+        std::thread tw2([&]() {
+            w2 = cov::http_req(port, "POST", "/v1/chat/completions",
+                               cov::chat_body(long_p2 + " init2", "\"temperature\":0.0,\"max_tokens\":2"));
+        });
+        tw0.join();
+        tw1.join();
+        tw2.join();
+        EXPECT_EQ(w0.status, 200);
+        EXPECT_EQ(w1.status, 200);
+        EXPECT_EQ(w2.status, 200);
+
+        // Hold blk_r on long_p3's slot (cached > 512, never evicting long_p1 or long_p2) until BOTH lp1_r & lp2_r are queued.
+        model->arm_hold(2);
+        cov::HttpResp blk_r, lp1_r, lp2_r;
+        std::thread tblk([&]() {
+            blk_r = cov::http_req(port, "POST", "/v1/chat/completions",
+                                  cov::chat_body(long_p3 + " blk", "\"temperature\":0.0,\"max_tokens\":1"));
+        });
+        model->wait_hold_entered();
+        std::thread tlp1([&]() {
+            lp1_r = cov::http_req(port, "POST", "/v1/chat/completions",
+                                  cov::chat_body(long_p1 + " suffix_a", "\"temperature\":0.0,\"max_tokens\":2"));
+        });
+        std::thread tlp2([&]() {
+            lp2_r = cov::http_req(port, "POST", "/v1/chat/completions",
+                                  cov::chat_body(long_p2 + " suffix_b", "\"temperature\":0.0,\"max_tokens\":2"));
+        });
+        tblk.join();
+        tlp1.join();
+        tlp2.join();
+        EXPECT_EQ(blk_r.status, 200);
+        EXPECT_EQ(lp1_r.status, 200);
+        EXPECT_EQ(lp2_r.status, 200);
+        EXPECT_TRUE(model->batch_prefill_long_calls.load() > 0);
+        EXPECT_TRUE(model->max_prefill_batch_width.load() >= 2);
+
+        // 4. Deterministic C=2 non-spec sampled batch decode: assert batch_decode_sampled_calls > 0, width >= 2 & RNG parity
+        auto* dec_model = new MockSampledDsparkBackend();
+        dec_model->draft_k = 0;
+        dec_model->tok_eos = tok_eos;
+        dec_model->tok_think_end = tok_think_end;
+        int dec_port = cov::start_server<MockSampledDsparkBackend>([&](int p) {
+            auto* s = new ink::DeepSeekOpenAIServer(*dec_model, *tok, "ds-sampled-dec", p);
+            dec_model->srv_ptr = s;
+            return s;
+        });
+        EXPECT_TRUE(dec_port > 0);
+        auto dref1_r = cov::http_req(dec_port, "POST", "/v1/chat/completions",
+                                     cov::chat_body("dec one", "\"temperature\":0.8,\"top_p\":0.9,\"seed\":31,\"max_tokens\":8"));
+        auto dref2_r = cov::http_req(dec_port, "POST", "/v1/chat/completions",
+                                     cov::chat_body("dec two", "\"temperature\":0.8,\"top_p\":0.9,\"seed\":32,\"max_tokens\":8"));
+        EXPECT_EQ(dref1_r.status, 200);
+        EXPECT_EQ(dref2_r.status, 200);
+        std::string dref1 = json::parse(dref1_r.body)["choices"].arr.at(0)["message"]["content"].as_str();
+        std::string dref2 = json::parse(dref2_r.body)["choices"].arr.at(0)["message"]["content"].as_str();
+
+        dec_model->batch_decode_sampled_calls.store(0);
+        dec_model->max_decode_batch_width.store(0);
+        dec_model->arm_hold(2);
+        cov::HttpResp blk_d, dr1, dr2;
+        std::thread tblk_d([&]() {
+            blk_d = cov::http_req(dec_port, "POST", "/v1/chat/completions",
+                                  cov::chat_body("blk_d", "\"temperature\":0.0,\"max_tokens\":1"));
+        });
+        dec_model->wait_hold_entered();
+        std::thread td1([&]() {
+            dr1 = cov::http_req(dec_port, "POST", "/v1/chat/completions",
+                                cov::chat_body("dec one", "\"temperature\":0.8,\"top_p\":0.9,\"seed\":31,\"max_tokens\":8"));
+        });
+        std::thread td2([&]() {
+            dr2 = cov::http_req(dec_port, "POST", "/v1/chat/completions",
+                                cov::chat_body("dec two", "\"temperature\":0.8,\"top_p\":0.9,\"seed\":32,\"max_tokens\":8"));
+        });
+        tblk_d.join();
+        td1.join();
+        td2.join();
+        EXPECT_EQ(blk_d.status, 200);
+        EXPECT_EQ(dr1.status, 200);
+        EXPECT_EQ(dr2.status, 200);
+        EXPECT_TRUE(dec_model->batch_decode_sampled_calls.load() > 0);
+        EXPECT_TRUE(dec_model->max_decode_batch_width.load() >= 2);
+        EXPECT_EQ(dec_model->forward_logits_decode_calls.load(), 0);
+        EXPECT_EQ(json::parse(dr1.body)["choices"].arr.at(0)["message"]["content"].as_str(), dref1);
+        EXPECT_EQ(json::parse(dr2.body)["choices"].arr.at(0)["message"]["content"].as_str(), dref2);
     });
 
     run_test("test_deepseek_server_batched_chained_verify_parity", []() {
@@ -13124,7 +13348,11 @@ int main() {
         std::string long_prompt(1300, 'x');
 
         auto run_case = [&](const char* burst_env, int& out_decode_at_second_prefill) {
+#ifdef _WIN32
+            _putenv_s("WARPGRID_DECODE_BURST_MS", burst_env);
+#else
             setenv("WARPGRID_DECODE_BURST_MS", burst_env, 1);
+#endif
             auto* mp = new MockBurstBackend();
             mp->tok_eos = tok_eos;
             int port = cov::start_server<MockBurstBackend>([&](int p) {
@@ -13149,7 +13377,11 @@ int main() {
             });
             t1.join();
             t2.join();
+#ifdef _WIN32
+            _putenv_s("WARPGRID_DECODE_BURST_MS", "");
+#else
             unsetenv("WARPGRID_DECODE_BURST_MS");
+#endif
             EXPECT_EQ(r1.status, 200);
             EXPECT_EQ(r2.status, 200);
             out_decode_at_second_prefill = mp->decode_calls_at_second_prefill.load();
@@ -13164,6 +13396,1366 @@ int main() {
         int no_burst = -1;
         run_case("0", no_burst);
         EXPECT_TRUE(no_burst >= 1 && no_burst < 7);
+    });
+    run_test("test_worker_exception_boundary_and_fail_closed_health", []() {
+        auto make_ds_tok = []() {
+            auto* tok = new ink::Tokenizer();
+            std::vector<std::string> vocab;
+            std::vector<int32_t> token_types;
+            for (int c = 0; c < 128; ++c) {
+                vocab.push_back(std::string(1, (char)c));
+                token_types.push_back(1);
+            }
+            const int32_t tok_bos = (int32_t)vocab.size();
+            vocab.push_back("<｜begin▁of▁sentence｜>"); token_types.push_back(3);
+            const int32_t tok_eos = (int32_t)vocab.size();
+            vocab.push_back("<｜end▁of▁sentence｜>"); token_types.push_back(3);
+            vocab.push_back("<｜System｜>"); token_types.push_back(3);
+            vocab.push_back("<｜User｜>"); token_types.push_back(3);
+            vocab.push_back("<｜Assistant｜>"); token_types.push_back(3);
+            vocab.push_back("<think>"); token_types.push_back(3);
+            const int32_t tok_think_end = (int32_t)vocab.size();
+            vocab.push_back("</think>"); token_types.push_back(3);
+            tok->load_from_vectors(vocab, {}, token_types, tok_bos, tok_eos, ink::ChatFormat::DeepSeek);
+            tok->think_start_id = tok->find_special_or_vocab("<think>", -1);
+            tok->think_end_id = tok_think_end;
+            return tok;
+        };
+
+        struct FaultyDeepSeekBackend : public ink::ModelBackend {
+            std::atomic<bool> fail_next{false};
+            std::atomic<bool> fail_startup{false};
+            int32_t tok_eos = 129;
+            FaultyDeepSeekBackend() {
+                max_slots = 2;
+                max_seq_len = 512;
+                max_batch_tokens = 256;
+                num_kv_blocks = 16;
+                num_snapshots = 0;
+                draft_k = 0;
+            }
+            std::string arch_name() const override { return "deepseek_fault_mock"; }
+            void load(const std::string&, int, int, int) override {}
+            void reset_cache(int) override {}
+            SlotPrefixCacheInfo slot_prefix_cache_info() const override {
+                if (fail_startup.load(std::memory_order_acquire)) {
+                    throw std::runtime_error("simulated startup slot_prefix_cache_info fault");
+                }
+                SlotPrefixCacheInfo info{};
+                info.enabled = false;
+                return info;
+            }
+            int32_t forward_and_greedy(const int32_t*, int, int, int) override {
+                if (fail_next.load(std::memory_order_acquire)) {
+                    throw std::runtime_error("simulated CUDA/NCCL device fault");
+                }
+                return tok_eos;
+            }
+            void forward_batch_decode_greedy(const int32_t*, const int32_t*, const int32_t*, int B, int32_t* out) override {
+                for (int b = 0; b < B; ++b) out[b] = tok_eos;
+            }
+            void forward_logits(const int32_t*, int, int, std::vector<float>& logits, int) override {
+                logits.assign(160, -10.0f);
+                logits[(size_t)tok_eos] = 10.0f;
+            }
+        };
+
+        // 0. Startup worker exception (slot_prefix_cache_info throws before main loop) -> no std::terminate,
+        //    /health 503 fail-closed, and chat requests fail fast with 503 instead of hanging.
+        {
+            auto* tok = make_ds_tok();
+            auto* m = new FaultyDeepSeekBackend();
+            m->tok_eos = tok->eos_id;
+            m->fail_startup.store(true, std::memory_order_release);
+            int port = cov::start_server<FaultyDeepSeekBackend>([&](int p) {
+                return new ink::DeepSeekOpenAIServer(*m, *tok, "ds-startup-fault", p);
+            });
+            EXPECT_TRUE(port > 0);
+            int h_status = 0;
+            for (int i = 0; i < 40; ++i) {
+                auto hr = cov::http_req(port, "GET", "/health");
+                h_status = hr.status;
+                if (h_status == 503) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            EXPECT_EQ(h_status, 503);
+            auto r_chat = cov::http_req(port, "POST", "/v1/chat/completions",
+                                        cov::chat_body("after startup fault", "\"temperature\":0.0,\"max_tokens\":4"));
+            EXPECT_EQ(r_chat.status, 503);
+            EXPECT_TRUE(r_chat.body.find("simulated startup slot_prefix_cache_info fault") != std::string::npos);
+        }
+
+        // 1. Non-streaming fatal worker exception -> HTTP 503 JSON error + /health 503 fail-closed
+        {
+            auto* tok = make_ds_tok();
+            auto* m = new FaultyDeepSeekBackend();
+            m->tok_eos = tok->eos_id;
+            int port = cov::start_server<FaultyDeepSeekBackend>([&](int p) {
+                return new ink::DeepSeekOpenAIServer(*m, *tok, "ds-fault", p);
+            });
+            EXPECT_TRUE(port > 0);
+            EXPECT_EQ(cov::http_req(port, "GET", "/health").status, 200);
+
+            m->fail_next.store(true, std::memory_order_release);
+            auto r_err = cov::http_req(port, "POST", "/v1/chat/completions",
+                                       cov::chat_body("trigger fault", "\"temperature\":0.0,\"max_tokens\":4"));
+            EXPECT_EQ(r_err.status, 503);
+            EXPECT_TRUE(r_err.body.find("simulated CUDA/NCCL device fault") != std::string::npos);
+
+            // /health must now fail closed with HTTP 503 and status=unhealthy
+            auto h_bad = cov::http_req(port, "GET", "/health");
+            EXPECT_EQ(h_bad.status, 503);
+            EXPECT_TRUE(h_bad.body.find("\"status\":\"unhealthy\"") != std::string::npos);
+            EXPECT_TRUE(h_bad.body.find("simulated CUDA/NCCL device fault") != std::string::npos);
+
+            // Subsequent chat requests fail immediately with HTTP 503 (never hang)
+            auto r_after = cov::http_req(port, "POST", "/v1/chat/completions",
+                                         cov::chat_body("after fault", "\"temperature\":0.0,\"max_tokens\":4"));
+            EXPECT_EQ(r_after.status, 503);
+        }
+
+        // 1b. Fatal exception thrown mid-admission (set_slot_block_table) must unblock admitting request with HTTP 503
+        {
+            struct AdmitFaultBackend : public FaultyDeepSeekBackend {
+                std::atomic<bool> fail_block_table{false};
+                AdmitFaultBackend() { num_snapshots = 2; }
+                void set_slot_block_table(int, const int32_t*, int) override {
+                    if (fail_block_table.load(std::memory_order_acquire)) {
+                        throw std::runtime_error("simulated admission block-table fault");
+                    }
+                }
+            };
+            auto* tok = make_ds_tok();
+            auto* m = new AdmitFaultBackend();
+            m->tok_eos = tok->eos_id;
+            int port = cov::start_server<AdmitFaultBackend>([&](int p) {
+                return new ink::DeepSeekOpenAIServer(*m, *tok, "ds-admit-fault", p);
+            });
+            EXPECT_TRUE(port > 0);
+            // Warm one request to publish a prefix block so the 2nd request hits set_slot_block_table during admission
+            std::string pfx(120, 'm');
+            EXPECT_EQ(cov::http_req(port, "POST", "/v1/chat/completions",
+                                    cov::chat_body(pfx + " a", "\"temperature\":0.0,\"max_tokens\":2")).status, 200);
+            m->fail_block_table.store(true, std::memory_order_release);
+            auto r_admit_err = cov::http_req(port, "POST", "/v1/chat/completions",
+                                             cov::chat_body(pfx + " b", "\"temperature\":0.0,\"max_tokens\":2"));
+            EXPECT_EQ(r_admit_err.status, 503);
+            EXPECT_TRUE(r_admit_err.body.find("simulated admission block-table fault") != std::string::npos);
+            EXPECT_EQ(cov::http_req(port, "GET", "/health").status, 503);
+        }
+
+        // 2. Streaming fatal worker exception -> explicit SSE error event + /health 503
+        {
+            auto* tok = make_ds_tok();
+            auto* m = new FaultyDeepSeekBackend();
+            m->tok_eos = tok->eos_id;
+            m->fail_next.store(true, std::memory_order_release);
+            int port = cov::start_server<FaultyDeepSeekBackend>([&](int p) {
+                return new ink::DeepSeekOpenAIServer(*m, *tok, "ds-fault-sse", p);
+            });
+            EXPECT_TRUE(port > 0);
+            auto r_sse = cov::http_req(port, "POST", "/v1/chat/completions",
+                                       cov::chat_body("trigger sse fault", "\"stream\":true,\"temperature\":0.0,\"max_tokens\":4"));
+            EXPECT_EQ(r_sse.status, 200);
+            EXPECT_TRUE(r_sse.body.find("event: error") != std::string::npos);
+            EXPECT_TRUE(r_sse.body.find("simulated CUDA/NCCL device fault") != std::string::npos);
+            EXPECT_TRUE(r_sse.body.find("[DONE]") == std::string::npos);
+            EXPECT_EQ(cov::http_req(port, "GET", "/health").status, 503);
+        }
+
+        // 3. OpenAIServer fatal worker exception -> HTTP 503 + /health 503
+        {
+            struct FaultyOpenAIModel : public cov::ScriptedModel {
+                std::atomic<bool> fail_next{false};
+                int32_t forward_and_greedy(const int32_t* toks, int T, int pos, int slot) {
+                    if (fail_next.load(std::memory_order_acquire)) {
+                        throw std::runtime_error("simulated Metal/CUDA fault in OpenAIServer");
+                    }
+                    return cov::ScriptedModel::forward_and_greedy(toks, T, pos, slot);
+                }
+            };
+            auto& fx = cov::server_fixture();
+            auto* fm = new FaultyOpenAIModel();
+            fm->quiet = true;
+            fm->n_threads = 1;
+            const std::string path = e7::tmp_path("cov_fault_oai.gguf");
+            e7::TinySpec spec;
+            e7::build_tiny_gguf(spec, path);
+            fm->load(path, 256, 64, 2);
+            std::remove(path.c_str());
+            int port = cov::start_server<FaultyOpenAIModel>([&](int p) {
+                return new ink::OpenAIServer<FaultyOpenAIModel>(*fm, *fx.tok, "oai-fault", p);
+            });
+            EXPECT_TRUE(port > 0);
+            EXPECT_EQ(cov::http_req(port, "GET", "/health").status, 200);
+            fm->fail_next.store(true, std::memory_order_release);
+            auto r_err = cov::http_req(port, "POST", "/v1/chat/completions",
+                                       cov::chat_body("boom", "\"temperature\":0.0,\"max_tokens\":4"));
+            EXPECT_EQ(r_err.status, 503);
+            EXPECT_TRUE(r_err.body.find("simulated Metal/CUDA fault in OpenAIServer") != std::string::npos);
+            EXPECT_EQ(cov::http_req(port, "GET", "/health").status, 503);
+        }
+    });
+
+    run_test("test_kv_cache_exhaustion_recoverable_error", []() {
+        auto* tok = new ink::Tokenizer();
+        std::vector<std::string> vocab;
+        std::vector<int32_t> token_types;
+        for (int c = 0; c < 128; ++c) {
+            vocab.push_back(std::string(1, (char)c));
+            token_types.push_back(1);
+        }
+        const int32_t tok_bos = (int32_t)vocab.size();
+        vocab.push_back("<｜begin▁of▁sentence｜>"); token_types.push_back(3);
+        const int32_t tok_eos = (int32_t)vocab.size();
+        vocab.push_back("<｜end▁of▁sentence｜>"); token_types.push_back(3);
+        vocab.push_back("<｜System｜>"); token_types.push_back(3);
+        vocab.push_back("<｜User｜>"); token_types.push_back(3);
+        vocab.push_back("<｜Assistant｜>"); token_types.push_back(3);
+        vocab.push_back("<think>"); token_types.push_back(3);
+        const int32_t tok_think_end = (int32_t)vocab.size();
+        vocab.push_back("</think>"); token_types.push_back(3);
+        tok->load_from_vectors(vocab, {}, token_types, tok_bos, tok_eos, ink::ChatFormat::DeepSeek);
+        tok->think_start_id = tok->find_special_or_vocab("<think>", -1);
+        tok->think_end_id = tok_think_end;
+
+        struct TinyKvBackend : public ink::ModelBackend {
+            int32_t tok_eos = 129;
+            TinyKvBackend() {
+                max_slots = 2;
+                max_seq_len = 512;
+                max_batch_tokens = 256;
+                num_kv_blocks = 2; // 2 * 64 = 128 tokens max
+                num_snapshots = 0;
+                draft_k = 0;
+            }
+            std::string arch_name() const override { return "deepseek_tiny_kv_mock"; }
+            void load(const std::string&, int, int, int) override {}
+            void reset_cache(int) override {}
+            SlotPrefixCacheInfo slot_prefix_cache_info() const override {
+                SlotPrefixCacheInfo info{};
+                info.enabled = false;
+                return info;
+            }
+            int32_t forward_and_greedy(const int32_t*, int, int, int) override { return tok_eos; }
+            void forward_batch_decode_greedy(const int32_t*, const int32_t*, const int32_t*, int B, int32_t* out) override {
+                for (int b = 0; b < B; ++b) out[b] = tok_eos;
+            }
+            void forward_logits(const int32_t*, int, int, std::vector<float>& logits, int) override {
+                logits.assign(160, -10.0f);
+                logits[(size_t)tok_eos] = 10.0f;
+            }
+        };
+
+        auto* m = new TinyKvBackend();
+        m->tok_eos = tok_eos;
+        int port = cov::start_server<TinyKvBackend>([&](int p) {
+            return new ink::DeepSeekOpenAIServer(*m, *tok, "ds-tiny-kv", p);
+        });
+        EXPECT_TRUE(port > 0);
+
+        // Prompt of ~220 tokens needs 4 KV blocks (> 2 available) -> recoverable HTTP 503 error (never silent HTTP 200!)
+        std::string too_big_for_kv(220, 'a');
+        auto r_oom = cov::http_req(port, "POST", "/v1/chat/completions",
+                                   cov::chat_body(too_big_for_kv, "\"temperature\":0.0,\"max_tokens\":4"));
+        EXPECT_EQ(r_oom.status, 503);
+        EXPECT_TRUE(r_oom.body.find("KV cache block pool exhausted") != std::string::npos);
+
+        // Streaming KV exhaustion returns explicit SSE error event (not silent [DONE])
+        auto r_oom_sse = cov::http_req(port, "POST", "/v1/chat/completions",
+                                       cov::chat_body(too_big_for_kv, "\"stream\":true,\"temperature\":0.0,\"max_tokens\":4"));
+        EXPECT_EQ(r_oom_sse.status, 200);
+        EXPECT_TRUE(r_oom_sse.body.find("event: error") != std::string::npos);
+        EXPECT_TRUE(r_oom_sse.body.find("KV cache block pool exhausted") != std::string::npos);
+        EXPECT_TRUE(r_oom_sse.body.find("[DONE]") == std::string::npos);
+
+        // Server MUST remain healthy and a smaller request MUST succeed cleanly!
+        EXPECT_EQ(cov::http_req(port, "GET", "/health").status, 200);
+        auto r_ok = cov::http_req(port, "POST", "/v1/chat/completions",
+                                  cov::chat_body("hi", "\"temperature\":0.0,\"max_tokens\":4"));
+        EXPECT_EQ(r_ok.status, 200);
+    });
+
+    run_test("test_chunk_prefill_cancellation_and_slot_reuse", []() {
+        auto* tok = new ink::Tokenizer();
+        std::vector<std::string> vocab;
+        std::vector<int32_t> token_types;
+        for (int c = 0; c < 128; ++c) {
+            vocab.push_back(std::string(1, (char)c));
+            token_types.push_back(1);
+        }
+        const int32_t tok_bos = (int32_t)vocab.size();
+        vocab.push_back("<｜begin▁of▁sentence｜>"); token_types.push_back(3);
+        const int32_t tok_eos = (int32_t)vocab.size();
+        vocab.push_back("<｜end▁of▁sentence｜>"); token_types.push_back(3);
+        vocab.push_back("<｜System｜>"); token_types.push_back(3);
+        vocab.push_back("<｜User｜>"); token_types.push_back(3);
+        vocab.push_back("<｜Assistant｜>"); token_types.push_back(3);
+        vocab.push_back("<think>"); token_types.push_back(3);
+        const int32_t tok_think_end = (int32_t)vocab.size();
+        vocab.push_back("</think>"); token_types.push_back(3);
+        tok->load_from_vectors(vocab, {}, token_types, tok_bos, tok_eos, ink::ChatFormat::DeepSeek);
+        tok->think_start_id = tok->find_special_or_vocab("<think>", -1);
+        tok->think_end_id = tok_think_end;
+
+        struct ChunkedCancelBackend : public ink::ModelBackend {
+            int32_t tok_eos = 129;
+            std::atomic<int> prefill_chunks{0};
+            std::atomic<bool> hold_first_chunk{true};
+            std::mutex mu;
+            std::condition_variable cv;
+            bool first_chunk_entered = false;
+            bool allow_continue = false;
+
+            ChunkedCancelBackend() {
+                max_slots = 1;
+                max_seq_len = 1024;
+                max_batch_tokens = 64; // ~450-token prompt -> ~8 chunks
+                num_kv_blocks = 32;
+                num_snapshots = 0;
+                draft_k = 0;
+            }
+            std::string arch_name() const override { return "deepseek_cancel_mock"; }
+            void load(const std::string&, int, int, int) override {}
+            void reset_cache(int) override {}
+            SlotPrefixCacheInfo slot_prefix_cache_info() const override {
+                SlotPrefixCacheInfo info{};
+                info.enabled = true;
+                info.kv_ring_cap = 1024;
+                info.sliding_window = 64;
+                info.comp_ratio_align = 4;
+                info.dspark_swa = 64;
+                return info;
+            }
+            int32_t forward_and_greedy(const int32_t*, int, int, int) override {
+                int c = prefill_chunks.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (c == 1 && hold_first_chunk.load(std::memory_order_acquire)) {
+                    {
+                        std::lock_guard<std::mutex> lk(mu);
+                        first_chunk_entered = true;
+                    }
+                    cv.notify_all();
+                    std::unique_lock<std::mutex> lk(mu);
+                    cv.wait_for(lk, std::chrono::milliseconds(2000), [&]() { return allow_continue; });
+                }
+                return tok_eos;
+            }
+            void forward_batch_decode_greedy(const int32_t*, const int32_t*, const int32_t*, int B, int32_t* out) override {
+                for (int b = 0; b < B; ++b) out[b] = tok_eos;
+            }
+            void forward_logits(const int32_t*, int, int, std::vector<float>& logits, int) override {
+                logits.assign(160, -10.0f);
+                logits[(size_t)tok_eos] = 10.0f;
+            }
+        };
+
+        auto* m = new ChunkedCancelBackend();
+        m->tok_eos = tok_eos;
+        int port = cov::start_server<ChunkedCancelBackend>([&](int p) {
+            auto* s = new ink::DeepSeekOpenAIServer(*m, *tok, "ds-cancel", p);
+            s->set_keepalive_interval_ms(15);
+            return s;
+        });
+        EXPECT_TRUE(port > 0);
+
+        // Connect raw TCP socket, send streaming long-prefill request, read SSE headers, then disconnect mid-prefill!
+        ink::socket_t cfd = cov::connect_port(port);
+        EXPECT_TRUE(cfd != ink::kInvalidSocket);
+        std::string long_msg(450, 'q');
+        std::string body = cov::chat_body(long_msg, "\"stream\":true,\"temperature\":0.0,\"max_tokens\":4");
+        std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: " +
+                          std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+        EXPECT_TRUE(ink::HttpServerBase::send_all(cfd, req));
+
+        // Wait until worker enters prefill chunk 1
+        {
+            std::unique_lock<std::mutex> lk(m->mu);
+            EXPECT_TRUE(m->cv.wait_for(lk, std::chrono::milliseconds(2000), [&]() { return m->first_chunk_entered; }));
+        }
+        // Close client socket abruptly mid-prefill
+        ink::win32::close_socket(cfd);
+        // Give keepalive (15ms interval) time to detect broken socket and set st->cancelled = true
+        std::this_thread::sleep_for(std::chrono::milliseconds(80));
+        // Release chunk 1 -> worker must see cancelled before chunk 2 and skip remaining ~7 chunks!
+        {
+            std::lock_guard<std::mutex> lk(m->mu);
+            m->allow_continue = true;
+        }
+        m->cv.notify_all();
+
+        // Subsequent request must cleanly reuse slot 0 and succeed
+        m->hold_first_chunk.store(false, std::memory_order_release);
+        int chunks_before_reuse = 0;
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+        while (std::chrono::steady_clock::now() < deadline) {
+            auto st_r = cov::http_req(port, "GET", "/status");
+            if (st_r.status == 200) {
+                auto sj_poll = json::parse(st_r.body);
+                if (sj_poll["requests"]["cancelled"].as_int(0) >= 1) {
+                    chunks_before_reuse = m->prefill_chunks.load();
+                    break;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        // Only chunk 1 (or at most 2 if timing overlapped) ran out of ~8 total chunks!
+        EXPECT_TRUE(chunks_before_reuse >= 1 && chunks_before_reuse <= 2);
+
+        auto r_reuse = cov::http_req(port, "POST", "/v1/chat/completions",
+                                     cov::chat_body("reuse slot 0", "\"temperature\":0.0,\"max_tokens\":4"));
+        EXPECT_EQ(r_reuse.status, 200);
+        auto st_after = cov::http_req(port, "GET", "/status");
+        EXPECT_EQ(st_after.status, 200);
+        auto sj = json::parse(st_after.body);
+        EXPECT_EQ(sj["requests"]["pending"].as_int(-1), 0);
+        EXPECT_EQ(sj["requests"]["active"].as_int(-1), 0);
+        EXPECT_TRUE(sj["requests"]["cancelled"].as_int(0) >= 1);
+    });
+
+    run_test("test_server_hygiene_connection_bound_and_req_id", []() {
+        auto* tok = new ink::Tokenizer();
+        std::vector<std::string> vocab;
+        std::vector<int32_t> token_types;
+        for (int c = 0; c < 128; ++c) {
+            vocab.push_back(std::string(1, (char)c));
+            token_types.push_back(1);
+        }
+        const int32_t tok_bos = (int32_t)vocab.size();
+        vocab.push_back("<｜begin▁of▁sentence｜>"); token_types.push_back(3);
+        const int32_t tok_eos = (int32_t)vocab.size();
+        vocab.push_back("<｜end▁of▁sentence｜>"); token_types.push_back(3);
+        vocab.push_back("<｜System｜>"); token_types.push_back(3);
+        vocab.push_back("<｜User｜>"); token_types.push_back(3);
+        vocab.push_back("<｜Assistant｜>"); token_types.push_back(3);
+        vocab.push_back("<think>"); token_types.push_back(3);
+        const int32_t tok_think_end = (int32_t)vocab.size();
+        vocab.push_back("</think>"); token_types.push_back(3);
+        tok->load_from_vectors(vocab, {}, token_types, tok_bos, tok_eos, ink::ChatFormat::DeepSeek);
+        tok->think_start_id = tok->find_special_or_vocab("<think>", -1);
+        tok->think_end_id = tok_think_end;
+
+        struct SimpleHygieneBackend : public ink::ModelBackend {
+            int32_t tok_eos = 129;
+            SimpleHygieneBackend() {
+                max_slots = 2;
+                max_seq_len = 512;
+                max_batch_tokens = 256;
+                num_kv_blocks = 16;
+                num_snapshots = 0;
+                draft_k = 0;
+            }
+            std::string arch_name() const override { return "deepseek_hygiene_mock"; }
+            void load(const std::string&, int, int, int) override {}
+            void reset_cache(int) override {}
+            SlotPrefixCacheInfo slot_prefix_cache_info() const override {
+                SlotPrefixCacheInfo info{};
+                info.enabled = false;
+                return info;
+            }
+            int32_t forward_and_greedy(const int32_t*, int, int, int) override { return tok_eos; }
+            void forward_batch_decode_greedy(const int32_t*, const int32_t*, const int32_t*, int B, int32_t* out) override {
+                for (int b = 0; b < B; ++b) out[b] = tok_eos;
+            }
+            void forward_logits(const int32_t*, int, int, std::vector<float>& logits, int) override {
+                logits.assign(160, -10.0f);
+                logits[(size_t)tok_eos] = 10.0f;
+            }
+        };
+
+        auto* m = new SimpleHygieneBackend();
+        m->tok_eos = tok_eos;
+        const int port = e7::free_tcp_port();
+        auto srv = std::make_unique<ink::DeepSeekOpenAIServer>(*m, *tok, "ds-hygiene", port);
+        srv->set_max_connections(1);
+        std::thread srv_thr([&]() { srv->run(); });
+        struct StopGuard {
+            ink::DeepSeekOpenAIServer* s;
+            std::thread* t;
+            ~StopGuard() {
+                if (s) s->request_stop();
+                if (t && t->joinable()) t->join();
+            }
+        } stop_guard{srv.get(), &srv_thr};
+
+        // Wait for server to listen
+        EXPECT_EQ(cov::http_req(port, "GET", "/health").status, 200);
+
+        // 1. Verify single req_id increment per request (req-1, req-2 — no duplicate increment!)
+        EXPECT_EQ(cov::http_req(port, "POST", "/v1/chat/completions", cov::chat_body("first")).status, 200);
+        EXPECT_EQ(cov::http_req(port, "POST", "/v1/chat/completions", cov::chat_body("second")).status, 200);
+        auto st_r = cov::http_req(port, "GET", "/status");
+        EXPECT_EQ(st_r.status, 200);
+        EXPECT_TRUE(st_r.body.find("\"req-1\"") != std::string::npos);
+        EXPECT_TRUE(st_r.body.find("\"req-2\"") != std::string::npos);
+        EXPECT_TRUE(st_r.body.find("\"req-3\"") == std::string::npos);
+
+        // 2. Verify bounded connection concurrency (max_connections=1):
+        // Hold 1 idle connection open -> 2nd connection is immediately rejected with HTTP 503!
+        ink::socket_t held_fd = cov::connect_port(port);
+        EXPECT_TRUE(held_fd != ink::kInvalidSocket);
+        struct FdGuard {
+            ink::socket_t& fd;
+            ~FdGuard() { if (fd != ink::kInvalidSocket) { ink::win32::close_socket(fd); fd = ink::kInvalidSocket; } }
+        } fd_guard{held_fd};
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1000);
+        while (srv->active_connections() < 1 && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        EXPECT_EQ(srv->active_connections(), 1);
+        auto r_over = cov::http_req(port, "GET", "/health");
+        EXPECT_EQ(r_over.status, 503);
+        EXPECT_TRUE(r_over.body.find("Too many concurrent connections") != std::string::npos);
+
+        // Close held connection -> next request succeeds
+        ink::win32::close_socket(held_fd);
+        held_fd = ink::kInvalidSocket;
+        deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1000);
+        while (srv->active_connections() > 0 && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        EXPECT_EQ(cov::http_req(port, "GET", "/health").status, 200);
+
+        // 3. Clean thread shutdown via request_stop()
+        srv->request_stop();
+        srv_thr.join();
+        stop_guard.s = nullptr;
+        srv.reset();
+    });
+
+    run_test("test_rank_cache_fingerprinting_and_shard_metadata", []() {
+        namespace fs = std::filesystem;
+        fs::path tmp_root = fs::temp_directory_path() / ("wg_rc_fp_" + std::to_string(::getpid()));
+        std::error_code ec;
+        fs::remove_all(tmp_root, ec);
+        fs::create_directories(tmp_root, ec);
+
+        // Create a synthetic EXL3 model directory with config.json and 2 shards.
+        {
+            std::ofstream f(tmp_root / "config.json");
+            f << "{\"hidden_size\":4096,\"num_hidden_layers\":40}";
+        }
+        {
+            std::ofstream f(tmp_root / "model-00002-of-00002.safetensors", std::ios::binary);
+            std::string payload(128, 'B');
+            f.write(payload.data(), (std::streamsize)payload.size());
+        }
+        {
+            std::ofstream f(tmp_root / "model-00001-of-00002.safetensors", std::ios::binary);
+            std::string payload(64, 'A');
+            f.write(payload.data(), (std::streamsize)payload.size());
+        }
+        {
+            std::ofstream f(tmp_root / "README.md");
+            f << "ignored non-shard file";
+        }
+
+        auto shards = ink::collect_model_shard_metadata(tmp_root.string());
+        EXPECT_EQ((int)shards.size(), 3);
+        EXPECT_EQ(shards[0].name, std::string("config.json"));
+        EXPECT_EQ(shards[1].name, std::string("model-00001-of-00002.safetensors"));
+        EXPECT_EQ(shards[1].size_bytes, (uint64_t)64);
+        EXPECT_EQ(shards[2].name, std::string("model-00002-of-00002.safetensors"));
+        EXPECT_EQ(shards[2].size_bytes, (uint64_t)128);
+
+        ink::RankCacheModelSpec spec;
+        spec.model_path = tmp_root.string();
+        spec.tp_size = 2;
+        spec.flags = ink::kRankCacheFlagExl3 | ink::kRankCacheFlagAttnTp | ink::kRankCacheFlagMoeTpParity;
+        spec.vocab_size = 129280;
+        spec.hidden_size = 4096;
+        spec.num_hidden_layers = 40;
+        spec.shards = shards;
+        spec.config_json_bytes = "{\"hidden_size\":4096,\"num_hidden_layers\":40}";
+
+        auto fp1 = ink::compute_model_fingerprint(spec);
+        // Reversing shard order must produce identical fingerprint (deterministic sort).
+        auto spec_rev = spec;
+        std::reverse(spec_rev.shards.begin(), spec_rev.shards.end());
+        auto fp2 = ink::compute_model_fingerprint(spec_rev);
+        EXPECT_TRUE(fp1 == fp2);
+
+        // Changing shard size must change fingerprint.
+        auto spec_sz = spec;
+        spec_sz.shards[1].size_bytes += 1;
+        EXPECT_TRUE(ink::compute_model_fingerprint(spec_sz) != fp1);
+
+        // Changing shard mtime must change fingerprint.
+        auto spec_mt = spec;
+        spec_mt.shards[1].mtime_sec += 10;
+        EXPECT_TRUE(ink::compute_model_fingerprint(spec_mt) != fp1);
+
+        // Changing tp_size must change fingerprint.
+        auto spec_tp = spec;
+        spec_tp.tp_size = 4;
+        EXPECT_TRUE(ink::compute_model_fingerprint(spec_tp) != fp1);
+
+        // Changing sharding flags must change fingerprint.
+        auto spec_fl = spec;
+        spec_fl.flags ^= ink::kRankCacheFlagLmHeadTp;
+        EXPECT_TRUE(ink::compute_model_fingerprint(spec_fl) != fp1);
+
+        // Changing config.json content must change fingerprint.
+        auto spec_cfg = spec;
+        spec_cfg.config_json_bytes += " ";
+        EXPECT_TRUE(ink::compute_model_fingerprint(spec_cfg) != fp1);
+
+        // Per-rank fingerprints must isolate rank 0 vs rank 1.
+        auto rfp0 = ink::derive_rank_fingerprint(fp1, 2, 0);
+        auto rfp1 = ink::derive_rank_fingerprint(fp1, 2, 1);
+        EXPECT_TRUE(rfp0 != rfp1);
+        EXPECT_TRUE(rfp0 != fp1);
+        EXPECT_TRUE(rfp1 != fp1);
+
+        // Streaming checksummer must be chunk-boundary invariant and detect 1-bit flips.
+        std::vector<uint8_t> data(8197);
+        for (size_t i = 0; i < data.size(); ++i) data[i] = static_cast<uint8_t>((i * 37u + 13u) & 0xFFu);
+        uint64_t c_full = ink::RankCacheChecksummer::compute(data.data(), data.size());
+        for (size_t step : {size_t(1), size_t(7), size_t(31), size_t(32), size_t(33), size_t(127), size_t(1024)}) {
+            ink::RankCacheChecksummer cs;
+            for (size_t off = 0; off < data.size(); off += step) {
+                cs.update(data.data() + off, std::min(step, data.size() - off));
+            }
+            EXPECT_EQ(cs.finalize(), c_full);
+        }
+        data[4099] ^= 0x01u;
+        EXPECT_TRUE(ink::RankCacheChecksummer::compute(data.data(), data.size()) != c_full);
+
+        // Multi-shard GGUF discovery must cover all sibling shards whether given shard 1, shard 2, or a bare relative path.
+        {
+            fs::path gguf_dir = tmp_root / "gguf_shards";
+            fs::create_directories(gguf_dir, ec);
+            {
+                std::ofstream f(gguf_dir / "ds-00001-of-00002.gguf", std::ios::binary);
+                f.write("AAAA", 4);
+            }
+            {
+                std::ofstream f(gguf_dir / "ds-00002-of-00002.gguf", std::ios::binary);
+                f.write("BBBBBBBB", 8);
+            }
+            // Test selecting shard 2 explicitly
+            auto s_from_2 = ink::collect_model_shard_metadata((gguf_dir / "ds-00002-of-00002.gguf").string());
+            EXPECT_EQ((int)s_from_2.size(), 2);
+            EXPECT_EQ(s_from_2[0].name, std::string("ds-00001-of-00002.gguf"));
+            EXPECT_EQ(s_from_2[0].size_bytes, (uint64_t)4);
+            EXPECT_EQ(s_from_2[1].name, std::string("ds-00002-of-00002.gguf"));
+            EXPECT_EQ(s_from_2[1].size_bytes, (uint64_t)8);
+
+            // Test bare relative filename (empty parent_path)
+            fs::path old_cwd = fs::current_path(ec);
+            fs::current_path(gguf_dir, ec);
+            auto s_rel = ink::collect_model_shard_metadata("ds-00001-of-00002.gguf");
+            fs::current_path(old_cwd, ec);
+            EXPECT_EQ((int)s_rel.size(), 2);
+            EXPECT_EQ(s_rel[0].name, std::string("ds-00001-of-00002.gguf"));
+            EXPECT_EQ(s_rel[1].name, std::string("ds-00002-of-00002.gguf"));
+
+            ink::RankCacheModelSpec gspec;
+            gspec.model_path = (gguf_dir / "ds-00001-of-00002.gguf").string();
+            gspec.tp_size = 2;
+            gspec.shards = s_rel;
+            auto gfp1 = ink::compute_model_fingerprint(gspec);
+
+            // Mutate sibling shard 2 size -> fingerprint must change
+            {
+                std::ofstream f(gguf_dir / "ds-00002-of-00002.gguf", std::ios::binary | std::ios::app);
+                f.write("CCCC", 4);
+            }
+            gspec.shards = ink::collect_model_shard_metadata(gspec.model_path);
+            EXPECT_EQ(gspec.shards[1].size_bytes, (uint64_t)12);
+            EXPECT_TRUE(ink::compute_model_fingerprint(gspec) != gfp1);
+        }
+
+        // Index-referenced nested safetensors shards & canonical model path isolation.
+        {
+            fs::path nested_dir = tmp_root / "nested_exl3";
+            fs::create_directories(nested_dir / "sub", ec);
+            { std::ofstream f(nested_dir / "config.json"); f << "{}"; }
+            { std::ofstream f(nested_dir / "model.safetensors.index.json"); f << R"({"weight_map":{"a":"sub/a.safetensors"}})"; }
+            { std::ofstream f(nested_dir / "sub/a.safetensors", std::ios::binary); f.write("1234", 4); }
+            auto nshards1 = ink::collect_model_shard_metadata(nested_dir.string());
+            EXPECT_EQ((int)nshards1.size(), 3);
+            ink::RankCacheModelSpec nspec;
+            nspec.model_path = nested_dir.string();
+            nspec.tp_size = 2;
+            nspec.shards = nshards1;
+            auto nfp1 = ink::compute_model_fingerprint(nspec);
+            { std::ofstream f(nested_dir / "sub/a.safetensors", std::ios::binary | std::ios::app); f.write("5678", 4); }
+            nspec.shards = ink::collect_model_shard_metadata(nested_dir.string());
+            EXPECT_TRUE(ink::compute_model_fingerprint(nspec) != nfp1);
+
+            // Relative "--model model" from two different working dirs must produce distinct fingerprints.
+            fs::path d1 = tmp_root / "cwd1" / "model";
+            fs::path d2 = tmp_root / "cwd2" / "model";
+            fs::create_directories(d1, ec);
+            fs::create_directories(d2, ec);
+            { std::ofstream f(d1 / "model.safetensors", std::ios::binary); f.write("AAAA", 4); }
+            { std::ofstream f(d2 / "model.safetensors", std::ios::binary); f.write("BBBB", 4); }
+            auto ts = fs::last_write_time(d1 / "model.safetensors", ec);
+            fs::last_write_time(d2 / "model.safetensors", ts, ec);
+            fs::path old_cwd = fs::current_path(ec);
+            ink::RankCacheModelSpec rspec;
+            rspec.model_path = "model";
+            rspec.tp_size = 2;
+            fs::current_path(tmp_root / "cwd1", ec);
+            rspec.shards = ink::collect_model_shard_metadata(rspec.model_path);
+            auto rfp_a = ink::compute_model_fingerprint(rspec);
+            fs::current_path(tmp_root / "cwd2", ec);
+            rspec.shards = ink::collect_model_shard_metadata(rspec.model_path);
+            auto rfp_b = ink::compute_model_fingerprint(rspec);
+            fs::current_path(old_cwd, ec);
+            EXPECT_TRUE(rfp_a != rfp_b);
+        }
+
+        fs::remove_all(tmp_root, ec);
+    });
+
+    run_test("test_rank_cache_atomic_roundtrip_and_streaming", []() {
+        namespace fs = std::filesystem;
+        fs::path tmp_dir = fs::temp_directory_path() / ("wg_rc_rt_" + std::to_string(::getpid()));
+        std::error_code ec;
+        fs::remove_all(tmp_dir, ec);
+
+        ink::RankCacheModelSpec spec;
+        spec.model_path = "/models/deepseek-v41-flash-exl3";
+        spec.tp_size = 2;
+        spec.flags = ink::kRankCacheFlagExl3 | ink::kRankCacheFlagAttnTp | ink::kRankCacheFlagMoeTpParity;
+        spec.vocab_size = 129280;
+        spec.hidden_size = 4096;
+        spec.num_hidden_layers = 40;
+        auto model_fp = ink::compute_model_fingerprint(spec);
+        auto rank0_fp = ink::derive_rank_fingerprint(model_fp, 2, 0);
+        std::string cache_path = ink::rank_cache_file_path(tmp_dir.string(), 0, rank0_fp);
+
+        // Prepare diverse synthetic tensors.
+        std::vector<float> f32_norm(256);
+        for (size_t i = 0; i < f32_norm.size(); ++i) f32_norm[i] = static_cast<float>(i) * 0.25f - 3.5f;
+
+        std::vector<uint8_t> exl3_trellis(131072 + 17);
+        for (size_t i = 0; i < exl3_trellis.size(); ++i) exl3_trellis[i] = static_cast<uint8_t>((i * 19u + 7u) & 0xFFu);
+
+        std::vector<uint16_t> exl3_suh(512), exl3_svh(256);
+        for (size_t i = 0; i < exl3_suh.size(); ++i) exl3_suh[i] = static_cast<uint16_t>(0x3C00u + (i & 0xFFu));
+        for (size_t i = 0; i < exl3_svh.size(); ++i) exl3_svh[i] = static_cast<uint16_t>(0xBC00u + (i & 0xFFu));
+
+        // Write atomically.
+        {
+            ink::RankCacheWriter writer;
+            std::string err;
+            EXPECT_TRUE(writer.open(cache_path, model_fp, rank0_fp, 2, 0, spec.flags, err, 64));
+
+            ink::RankCacheTensorEntry m_norm{};
+            m_norm.kind = static_cast<uint32_t>(ink::RankCacheTensorKind::Float32);
+            EXPECT_TRUE(writer.write_tensor_bytes("L0.attn_norm", m_norm, f32_norm.data(), f32_norm.size() * sizeof(float), err));
+
+            ink::RankCacheTensorEntry m_wb{};
+            m_wb.kind = static_cast<uint32_t>(ink::RankCacheTensorKind::WeightBuf);
+            m_wb.ggml_type = 0;
+            m_wb.rows = 256;
+            m_wb.cols = 512;
+            m_wb.groups = 128;
+            m_wb.group_stride_bytes = 1024;
+            m_wb.e_start = 0;
+            m_wb.e_count = 256;
+            m_wb.exl3_bits = 3;
+            m_wb.exl3_flags = 1;
+            EXPECT_TRUE(writer.write_tensor_bytes("L0.ffn_gate_exps", m_wb, exl3_trellis.data(), exl3_trellis.size(), err));
+
+            ink::RankCacheTensorEntry m_su{};
+            m_su.kind = static_cast<uint32_t>(ink::RankCacheTensorKind::Exl3Suh);
+            EXPECT_TRUE(writer.write_tensor_bytes("L0.ffn_gate_exps.suh", m_su, exl3_suh.data(), exl3_suh.size() * sizeof(uint16_t), err));
+
+            ink::RankCacheTensorEntry m_sv{};
+            m_sv.kind = static_cast<uint32_t>(ink::RankCacheTensorKind::Exl3Svh);
+            EXPECT_TRUE(writer.write_tensor_bytes("L0.ffn_gate_exps.svh", m_sv, exl3_svh.data(), exl3_svh.size() * sizeof(uint16_t), err));
+
+            ink::RankCacheTensorEntry m_empty{};
+            m_empty.kind = static_cast<uint32_t>(ink::RankCacheTensorKind::RawBytes);
+            EXPECT_TRUE(writer.write_tensor_bytes("empty_blob", m_empty, nullptr, 0, err));
+
+            EXPECT_TRUE(writer.finalize(err));
+            EXPECT_EQ((int)writer.num_tensors(), 5);
+        }
+
+        // Verify no leftover .tmp files exist after atomic rename.
+        int file_count = 0;
+        for (const auto& ent : fs::directory_iterator(tmp_dir, ec)) {
+            ++file_count;
+            EXPECT_TRUE(ent.path().filename().string().find(".tmp.") == std::string::npos);
+        }
+        EXPECT_EQ(file_count, 1);
+
+        // Read back and validate all metadata + payloads via all 3 read APIs.
+        {
+            ink::RankCacheReader reader;
+            std::string err;
+            EXPECT_TRUE(reader.open_and_validate(cache_path, model_fp, rank0_fp, 2, 0, spec.flags, err));
+            EXPECT_EQ((int)reader.num_tensors(), 5);
+
+            const auto* e_wb = reader.find("L0.ffn_gate_exps");
+            EXPECT_TRUE(e_wb != nullptr);
+            EXPECT_EQ(e_wb->rows, 256u);
+            EXPECT_EQ(e_wb->cols, 512u);
+            EXPECT_EQ(e_wb->groups, 128u);
+            EXPECT_EQ(e_wb->group_stride_bytes, 1024u);
+            EXPECT_EQ(e_wb->e_count, 256u);
+            EXPECT_EQ(e_wb->exl3_bits, 3u);
+            EXPECT_EQ(e_wb->exl3_flags, 1u);
+            EXPECT_EQ(e_wb->nbytes, (uint64_t)exl3_trellis.size());
+            EXPECT_EQ(e_wb->data_offset % ink::kRankCacheAlign, 0ull);
+
+            // 1. Direct read_tensor_into
+            std::vector<float> got_norm(f32_norm.size(), 0.0f);
+            EXPECT_TRUE(reader.read_tensor_into("L0.attn_norm", got_norm.data(), got_norm.size() * sizeof(float), err));
+            EXPECT_TRUE(std::memcmp(got_norm.data(), f32_norm.data(), f32_norm.size() * sizeof(float)) == 0);
+
+            // 2. Single-buffered streaming read (small staging buffer to force multi-chunk)
+            std::vector<uint8_t> got_trellis(exl3_trellis.size(), 0);
+            std::vector<uint8_t> stage(4093);
+            EXPECT_TRUE(reader.read_tensor_streamed(
+                "L0.ffn_gate_exps", stage.data(), stage.size(),
+                [&](const void* ptr, size_t n, uint64_t off) -> bool {
+                    std::memcpy(got_trellis.data() + off, ptr, n);
+                    return true;
+                },
+                err));
+            EXPECT_TRUE(got_trellis == exl3_trellis);
+
+            // 3. Double-buffered streaming read
+            std::vector<uint8_t> got_trellis2(exl3_trellis.size(), 0);
+            std::vector<uint8_t> buf0(8192), buf1(8192);
+            int waits = 0;
+            EXPECT_TRUE(reader.read_tensor_double_buffered(
+                "L0.ffn_gate_exps", buf0.data(), buf1.data(), buf0.size(),
+                [&](int /*bi*/, const void* ptr, size_t n, uint64_t off) -> bool {
+                    std::memcpy(got_trellis2.data() + off, ptr, n);
+                    return true;
+                },
+                [&](int /*bi*/) { ++waits; },
+                err));
+            EXPECT_TRUE(got_trellis2 == exl3_trellis);
+            EXPECT_TRUE(waits > 1);
+
+            // 4. Empty blob read
+            EXPECT_TRUE(reader.read_tensor_into("empty_blob", nullptr, 0, err));
+        }
+
+        // Unfinalized writer must clean up its .tmp file on destruction.
+        {
+            std::string unfin_path = (tmp_dir / "never_committed.wgrc").string();
+            {
+                ink::RankCacheWriter w;
+                std::string err;
+                EXPECT_TRUE(w.open(unfin_path, model_fp, rank0_fp, 2, 0, spec.flags, err, 16));
+                ink::RankCacheTensorEntry m{};
+                EXPECT_TRUE(w.write_tensor_bytes("t", m, exl3_suh.data(), exl3_suh.size() * sizeof(uint16_t), err));
+                // intentionally do NOT call w.finalize()
+            }
+            EXPECT_TRUE(!fs::exists(unfin_path, ec));
+            for (const auto& ent : fs::directory_iterator(tmp_dir, ec)) {
+                EXPECT_TRUE(ent.path().filename().string().find(".tmp.") == std::string::npos);
+            }
+        }
+
+        fs::remove_all(tmp_dir, ec);
+    });
+
+    run_test("test_rank_cache_corruption_size_mismatch_and_fallback", []() {
+        namespace fs = std::filesystem;
+        fs::path tmp_dir = fs::temp_directory_path() / ("wg_rc_corrupt_" + std::to_string(::getpid()));
+        std::error_code ec;
+        fs::remove_all(tmp_dir, ec);
+
+        ink::RankCacheModelSpec spec;
+        spec.model_path = "/models/ds-test";
+        spec.tp_size = 2;
+        spec.flags = ink::kRankCacheFlagExl3;
+        auto model_fp = ink::compute_model_fingerprint(spec);
+        auto rank_fp = ink::derive_rank_fingerprint(model_fp, 2, 0);
+        std::string orig_path = ink::rank_cache_file_path(tmp_dir.string(), 0, rank_fp);
+
+        std::vector<uint8_t> payload(16384);
+        for (size_t i = 0; i < payload.size(); ++i) payload[i] = static_cast<uint8_t>((i * 13u + 5u) & 0xFFu);
+
+        {
+            ink::RankCacheWriter w;
+            std::string err;
+            EXPECT_TRUE(w.open(orig_path, model_fp, rank_fp, 2, 0, spec.flags, err, 16));
+            ink::RankCacheTensorEntry m{};
+            m.kind = static_cast<uint32_t>(ink::RankCacheTensorKind::WeightBuf);
+            m.rows = 128;
+            m.cols = 128;
+            EXPECT_TRUE(w.write_tensor_bytes("L0.wq_a", m, payload.data(), payload.size(), err));
+            EXPECT_TRUE(w.finalize(err));
+        }
+
+        auto read_file_bytes = [](const std::string& p) {
+            std::ifstream f(p, std::ios::binary);
+            return std::vector<uint8_t>((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        };
+        auto write_file_bytes = [](const std::string& p, const std::vector<uint8_t>& b) {
+            std::ofstream f(p, std::ios::binary | std::ios::trunc);
+            f.write(reinterpret_cast<const char*>(b.data()), (std::streamsize)b.size());
+        };
+
+        const std::vector<uint8_t> good_bytes = read_file_bytes(orig_path);
+        EXPECT_TRUE(good_bytes.size() > sizeof(ink::RankCacheHeader) + payload.size());
+
+        // 1. Corrupt magic
+        {
+            auto b = good_bytes;
+            b[0] = 'X';
+            std::string p = (tmp_dir / "bad_magic.wgrc").string();
+            write_file_bytes(p, b);
+            ink::RankCacheReader r;
+            std::string err;
+            EXPECT_TRUE(!r.open_and_validate(p, model_fp, rank_fp, 2, 0, spec.flags, err));
+            EXPECT_TRUE(err.find("magic") != std::string::npos);
+        }
+
+        // 2. Corrupt version (with recomputed header checksum so version check specifically fires)
+        {
+            auto b = good_bytes;
+            ink::RankCacheHeader hdr{};
+            std::memcpy(&hdr, b.data(), sizeof(hdr));
+            hdr.version = ink::kRankCacheVersion + 1u;
+            hdr.header_checksum = ink::compute_rank_cache_header_checksum(hdr);
+            std::memcpy(b.data(), &hdr, sizeof(hdr));
+            std::string p = (tmp_dir / "bad_ver.wgrc").string();
+            write_file_bytes(p, b);
+            ink::RankCacheReader r;
+            std::string err;
+            EXPECT_TRUE(!r.open_and_validate(p, model_fp, rank_fp, 2, 0, spec.flags, err));
+            EXPECT_TRUE(err.find("version") != std::string::npos);
+        }
+
+        // 3. Truncated file (size mismatch)
+        {
+            auto b = good_bytes;
+            b.resize(b.size() - 17);
+            std::string p = (tmp_dir / "truncated.wgrc").string();
+            write_file_bytes(p, b);
+            ink::RankCacheReader r;
+            std::string err;
+            EXPECT_TRUE(!r.open_and_validate(p, model_fp, rank_fp, 2, 0, spec.flags, err));
+            EXPECT_TRUE(err.find("size") != std::string::npos);
+        }
+
+        // 4. Extra trailing bytes (size mismatch)
+        {
+            auto b = good_bytes;
+            b.push_back(0xAAu);
+            std::string p = (tmp_dir / "trailing.wgrc").string();
+            write_file_bytes(p, b);
+            ink::RankCacheReader r;
+            std::string err;
+            EXPECT_TRUE(!r.open_and_validate(p, model_fp, rank_fp, 2, 0, spec.flags, err));
+            EXPECT_TRUE(err.find("size") != std::string::npos);
+        }
+
+        // 5. Corrupt header bit (header checksum mismatch)
+        {
+            auto b = good_bytes;
+            b[12] ^= 0x80u; // flip bit in flags without updating header_checksum
+            std::string p = (tmp_dir / "bad_hdr_csum.wgrc").string();
+            write_file_bytes(p, b);
+            ink::RankCacheReader r;
+            std::string err;
+            EXPECT_TRUE(!r.open_and_validate(p, model_fp, rank_fp, 2, 0, spec.flags, err));
+            EXPECT_TRUE(err.find("header checksum") != std::string::npos);
+        }
+
+        // 6. Corrupt tensor table bit (table checksum mismatch)
+        {
+            auto b = good_bytes;
+            b[sizeof(ink::RankCacheHeader) + 3] ^= 0x01u;
+            std::string p = (tmp_dir / "bad_table.wgrc").string();
+            write_file_bytes(p, b);
+            ink::RankCacheReader r;
+            std::string err;
+            EXPECT_TRUE(!r.open_and_validate(p, model_fp, rank_fp, 2, 0, spec.flags, err));
+            EXPECT_TRUE(err.find("table checksum") != std::string::npos);
+        }
+
+        // 7. Corrupt payload byte (caught during read_tensor_into / read_tensor_streamed)
+        {
+            auto b = good_bytes;
+            b[b.size() - 100] ^= 0x40u;
+            std::string p = (tmp_dir / "bad_payload.wgrc").string();
+            write_file_bytes(p, b);
+            ink::RankCacheReader r;
+            std::string err;
+            EXPECT_TRUE(r.open_and_validate(p, model_fp, rank_fp, 2, 0, spec.flags, err));
+            std::vector<uint8_t> dst(payload.size());
+            EXPECT_TRUE(!r.read_tensor_into("L0.wq_a", dst.data(), dst.size(), err));
+            EXPECT_TRUE(err.find("payload checksum") != std::string::npos);
+            std::vector<uint8_t> stage(2048);
+            EXPECT_TRUE(!r.read_tensor_streamed("L0.wq_a", stage.data(), stage.size(), nullptr, err));
+            EXPECT_TRUE(err.find("payload checksum") != std::string::npos);
+        }
+
+        // 8. Stale model fingerprint rejected cleanly
+        {
+            auto stale_fp = model_fp;
+            stale_fp[0] ^= 0xFFu;
+            auto stale_rfp = ink::derive_rank_fingerprint(stale_fp, 2, 0);
+            ink::RankCacheReader r;
+            std::string err;
+            EXPECT_TRUE(!r.open_and_validate(orig_path, stale_fp, stale_rfp, 2, 0, spec.flags, err));
+            EXPECT_TRUE(err.find("fingerprint") != std::string::npos);
+        }
+
+        fs::remove_all(tmp_dir, ec);
+    });
+
+    run_test("test_rank_cache_tp_rank_isolation_and_consensus", []() {
+        namespace fs = std::filesystem;
+        fs::path tmp_dir = fs::temp_directory_path() / ("wg_rc_iso_" + std::to_string(::getpid()));
+        std::error_code ec;
+        fs::remove_all(tmp_dir, ec);
+
+        ink::RankCacheModelSpec spec;
+        spec.model_path = "/models/deepseek-v41-flash-tp2";
+        spec.tp_size = 2;
+        spec.flags = ink::kRankCacheFlagExl3 | ink::kRankCacheFlagAttnTp | ink::kRankCacheFlagLmHeadTp;
+        auto model_fp = ink::compute_model_fingerprint(spec);
+        auto rfp0 = ink::derive_rank_fingerprint(model_fp, 2, 0);
+        auto rfp1 = ink::derive_rank_fingerprint(model_fp, 2, 1);
+
+        std::string p0 = ink::rank_cache_file_path(tmp_dir.string(), 0, rfp0);
+        std::string p1 = ink::rank_cache_file_path(tmp_dir.string(), 1, rfp1);
+        EXPECT_TRUE(p0 != p1);
+
+        std::vector<uint8_t> w_rank0(4096, 0xA0u);
+        std::vector<uint8_t> w_rank1(4096, 0xB1u);
+
+        std::string err;
+        {
+            ink::RankCacheWriter w0, w1;
+            ink::RankCacheTensorEntry m{};
+            m.kind = static_cast<uint32_t>(ink::RankCacheTensorKind::WeightBuf);
+            m.rows = 64;
+            m.cols = 64;
+            EXPECT_TRUE(w0.open(p0, model_fp, rfp0, 2, 0, spec.flags, err, 16));
+            EXPECT_TRUE(w0.write_tensor_bytes("L0.wq_b", m, w_rank0.data(), w_rank0.size(), err));
+            EXPECT_TRUE(w0.finalize(err));
+
+            EXPECT_TRUE(w1.open(p1, model_fp, rfp1, 2, 1, spec.flags, err, 16));
+            EXPECT_TRUE(w1.write_tensor_bytes("L0.wq_b", m, w_rank1.data(), w_rank1.size(), err));
+            EXPECT_TRUE(w1.finalize(err));
+        }
+
+        // Rank 0 reads rank 0's blob; Rank 1 reads rank 1's blob.
+        {
+            ink::RankCacheReader r0, r1;
+            EXPECT_TRUE(r0.open_and_validate(p0, model_fp, rfp0, 2, 0, spec.flags, err));
+            EXPECT_TRUE(r1.open_and_validate(p1, model_fp, rfp1, 2, 1, spec.flags, err));
+            std::vector<uint8_t> got0(4096), got1(4096);
+            EXPECT_TRUE(r0.read_tensor_into("L0.wq_b", got0.data(), got0.size(), err));
+            EXPECT_TRUE(r1.read_tensor_into("L0.wq_b", got1.data(), got1.size(), err));
+            EXPECT_TRUE(got0 == w_rank0);
+            EXPECT_TRUE(got1 == w_rank1);
+        }
+
+        // Cross-rank isolation: opening rank 0's file as rank 1 (or vice versa) MUST fail.
+        {
+            ink::RankCacheReader bad;
+            EXPECT_TRUE(!bad.open_and_validate(p0, model_fp, rfp1, 2, 1, spec.flags, err));
+            EXPECT_TRUE(!bad.open_and_validate(p1, model_fp, rfp0, 2, 0, spec.flags, err));
+        }
+
+        // Verify DsTpControlLink::allreduce_and_u8 / allreduce_or_u8 consensus over loopback TCP.
+        {
+            int port = 39500 + (static_cast<int>(::getpid()) % 10000);
+            ink::DsTpControlLink master, worker;
+            master.listen_on("127.0.0.1", port);
+            uint8_t w_and1 = 0, w_and2 = 0, w_or1 = 0, w_or2 = 0;
+            std::thread wt([&]() {
+                worker.connect_to("127.0.0.1", port, 1, 5);
+                w_and1 = worker.allreduce_and_u8(1, 1); // 1 & 1 -> 1
+                w_and2 = worker.allreduce_and_u8(0, 1); // 1 & 0 -> 0
+                w_or1  = worker.allreduce_or_u8(0, 1);  // 1 | 0 -> 1
+                w_or2  = worker.allreduce_or_u8(0, 1);  // 0 | 0 -> 0
+            });
+            master.accept_workers(2);
+            uint8_t m_and1 = master.allreduce_and_u8(1, 0);
+            uint8_t m_and2 = master.allreduce_and_u8(1, 0);
+            uint8_t m_or1  = master.allreduce_or_u8(1, 0);
+            uint8_t m_or2  = master.allreduce_or_u8(0, 0);
+            wt.join();
+            EXPECT_EQ(m_and1, 1u); EXPECT_EQ(w_and1, 1u);
+            EXPECT_EQ(m_and2, 0u); EXPECT_EQ(w_and2, 0u);
+            EXPECT_EQ(m_or1,  1u); EXPECT_EQ(w_or1,  1u);
+            EXPECT_EQ(m_or2,  0u); EXPECT_EQ(w_or2,  0u);
+        }
+
+        fs::remove_all(tmp_dir, ec);
+    });
+
+    run_test("test_stop_sequence_parser_and_matcher", []() {
+        std::vector<std::string> stops;
+        std::string err;
+
+        // Absent / null / empty string
+        EXPECT_TRUE(ink::parse_stop_sequences(json::parse("{}"), stops, err));
+        EXPECT_TRUE(stops.empty());
+        EXPECT_TRUE(ink::parse_stop_sequences(json::parse("{\"stop\":null}"), stops, err));
+        EXPECT_TRUE(stops.empty());
+        EXPECT_TRUE(ink::parse_stop_sequences(json::parse("{\"stop\":\"\"}"), stops, err));
+        EXPECT_TRUE(stops.empty());
+
+        // Single string
+        EXPECT_TRUE(ink::parse_stop_sequences(json::parse("{\"stop\":\"END\"}"), stops, err));
+        EXPECT_EQ(stops.size(), (size_t)1);
+        EXPECT_EQ(stops[0], std::string("END"));
+
+        // Array of up to 4 strings (skips empty, deduplicates)
+        EXPECT_TRUE(ink::parse_stop_sequences(json::parse("{\"stop\":[\"\\n\\n\",\"END\",\"\",\"END\"]}"), stops, err));
+        EXPECT_EQ(stops.size(), (size_t)2);
+        EXPECT_EQ(stops[0], std::string("\n\n"));
+        EXPECT_EQ(stops[1], std::string("END"));
+
+        // Invalid: >4 strings, non-string array element, non-string/non-array type
+        EXPECT_TRUE(!ink::parse_stop_sequences(json::parse("{\"stop\":[\"a\",\"b\",\"c\",\"d\",\"e\"]}"), stops, err));
+        EXPECT_TRUE(!err.empty());
+        EXPECT_TRUE(!ink::parse_stop_sequences(json::parse("{\"stop\":[\"ok\", 123]}"), stops, err));
+        EXPECT_TRUE(!err.empty());
+        EXPECT_TRUE(!ink::parse_stop_sequences(json::parse("{\"stop\":42}"), stops, err));
+        EXPECT_TRUE(!err.empty());
+
+        // Matcher: empty stops -> direct pass-through
+        {
+            ink::StopSequenceMatcher m(std::vector<std::string>{});
+            EXPECT_TRUE(!m.active());
+            auto r = m.push("hello world");
+            EXPECT_EQ(r.emit, std::string("hello world"));
+            EXPECT_TRUE(!r.matched);
+        }
+
+        // Matcher: single-token match strips stop sequence and trailing text
+        {
+            ink::StopSequenceMatcher m({"END"});
+            auto r = m.push("hello END world");
+            EXPECT_EQ(r.emit, std::string("hello "));
+            EXPECT_TRUE(r.matched);
+            EXPECT_TRUE(m.flush().empty());
+        }
+
+        // Matcher: multi-token split match holds back prefix then strips cleanly
+        {
+            ink::StopSequenceMatcher m({"END"});
+            auto r1 = m.push("foo E");
+            EXPECT_EQ(r1.emit, std::string("foo "));
+            EXPECT_TRUE(!r1.matched);
+            auto r2 = m.push("ND bar");
+            EXPECT_EQ(r2.emit, std::string(""));
+            EXPECT_TRUE(r2.matched);
+        }
+
+        // Matcher: partial prefix false alarm emits held suffix
+        {
+            ink::StopSequenceMatcher m({"END"});
+            auto r1 = m.push("foo E");
+            EXPECT_EQ(r1.emit, std::string("foo "));
+            EXPECT_TRUE(!r1.matched);
+            auto r2 = m.push("X");
+            EXPECT_EQ(r2.emit, std::string("EX"));
+            EXPECT_TRUE(!r2.matched);
+            EXPECT_TRUE(m.flush().empty());
+        }
+
+        // Matcher: partial prefix at EOS flushes cleanly
+        {
+            ink::StopSequenceMatcher m({"END"});
+            auto r1 = m.push("foo EN");
+            EXPECT_EQ(r1.emit, std::string("foo "));
+            EXPECT_TRUE(!r1.matched);
+            EXPECT_EQ(m.flush(), std::string("EN"));
+        }
+
+        // Matcher: multiple stop sequences -> earliest match wins, overlapping prefixes handled
+        {
+            ink::StopSequenceMatcher m({"\n\n", "STOP", "</s>", "END"});
+            auto r = m.push("ab STOP cd END");
+            EXPECT_EQ(r.emit, std::string("ab "));
+            EXPECT_TRUE(r.matched);
+
+            ink::StopSequenceMatcher ov({"aab", "ab"});
+            auto o1 = ov.push("xxa");
+            EXPECT_EQ(o1.emit, std::string("xx"));
+            EXPECT_TRUE(!o1.matched);
+            auto o2 = ov.push("a");
+            EXPECT_EQ(o2.emit, std::string(""));
+            EXPECT_TRUE(!o2.matched);
+            auto o3 = ov.push("b!");
+            EXPECT_EQ(o3.emit, std::string(""));
+            EXPECT_TRUE(o3.matched);
+        }
+
+        // Matcher: 1-byte stop sequence & multi-byte UTF-8 stop sequence split across tokens
+        {
+            ink::StopSequenceMatcher s1({";"});
+            auto r1 = s1.push("abc");
+            EXPECT_EQ(r1.emit, std::string("abc"));
+            EXPECT_TRUE(!r1.matched);
+            auto r2 = s1.push("d;ef");
+            EXPECT_EQ(r2.emit, std::string("d"));
+            EXPECT_TRUE(r2.matched);
+
+            ink::StopSequenceMatcher u8({"\xE3\x80\x82"}); // U+3002 "。"
+            auto u1 = u8.push("ok\xE3");
+            EXPECT_EQ(u1.emit, std::string("ok"));
+            EXPECT_TRUE(!u1.matched);
+            auto u2 = u8.push("\x80\x82more");
+            EXPECT_EQ(u2.emit, std::string(""));
+            EXPECT_TRUE(u2.matched);
+        }
+    });
+    run_test("test_openai_and_deepseek_server_stop_sequences", []() {
+        // Shared byte-level tokenizer (ASCII 0..127 + DeepSeek special tokens)
+        auto* ds_tok = new ink::Tokenizer();
+        std::vector<std::string> vocab;
+        std::vector<int32_t> token_types;
+        for (int c = 0; c < 128; ++c) {
+            vocab.push_back(std::string(1, (char)c));
+            token_types.push_back(1);
+        }
+        const int32_t tok_bos = (int32_t)vocab.size();
+        vocab.push_back("<｜begin▁of▁sentence｜>"); token_types.push_back(3);
+        const int32_t tok_eos = (int32_t)vocab.size();
+        vocab.push_back("<｜end▁of▁sentence｜>"); token_types.push_back(3);
+        vocab.push_back("<｜System｜>"); token_types.push_back(3);
+        vocab.push_back("<｜User｜>"); token_types.push_back(3);
+        vocab.push_back("<｜Assistant｜>"); token_types.push_back(3);
+        vocab.push_back("<think>"); token_types.push_back(3);
+        const int32_t tok_think_end = (int32_t)vocab.size();
+        vocab.push_back("</think>"); token_types.push_back(3);
+        ds_tok->load_from_vectors(vocab, {}, token_types, tok_bos, tok_eos, ink::ChatFormat::DeepSeek);
+        ds_tok->think_start_id = ds_tok->find_special_or_vocab("<think>", -1);
+        ds_tok->think_end_id = tok_think_end;
+
+        auto str_to_toks = [&](const std::string& s, bool add_eos) {
+            std::vector<int32_t> out;
+            out.push_back(tok_think_end); // close initial <think>
+            for (unsigned char c : s) out.push_back((int32_t)c);
+            if (add_eos) out.push_back(tok_eos);
+            return out;
+        };
+
+        struct MockStopBackend : public ink::ModelBackend {
+            std::mutex mu;
+            std::vector<int32_t> script;
+            size_t cursor = 0;
+            MockStopBackend() {
+                max_slots = 2; max_seq_len = 256; max_batch_tokens = 256;
+                num_kv_blocks = 16; num_snapshots = 0; draft_k = 0;
+            }
+            void set_script(std::vector<int32_t> s) {
+                std::lock_guard<std::mutex> lk(mu);
+                script = std::move(s);
+                cursor = 0;
+            }
+            int32_t next_tok() {
+                std::lock_guard<std::mutex> lk(mu);
+                if (script.empty()) return 0;
+                int32_t t = script[std::min(cursor, script.size() - 1)];
+                if (cursor + 1 < script.size()) ++cursor;
+                return t;
+            }
+            std::string arch_name() const override { return "deepseek_stop_mock"; }
+            void load(const std::string&, int, int, int) override {}
+            void reset_cache(int) override {}
+            int32_t forward_and_greedy(const int32_t*, int, int, int) override { return next_tok(); }
+            void forward_batch_decode_greedy(const int32_t*, const int32_t*, const int32_t*, int B, int32_t* out) override {
+                for (int b = 0; b < B; ++b) out[b] = next_tok();
+            }
+            void forward_logits(const int32_t*, int, int, std::vector<float>& logits, int) override {
+                logits.assign(256, -10.0f);
+                int32_t t = next_tok();
+                if (t >= 0 && t < 256) logits[(size_t)t] = 10.0f;
+            }
+        };
+
+        auto* ds_model = new MockStopBackend();
+        const int ds_port = cov::start_server<MockStopBackend>([&](int p) {
+            return new ink::DeepSeekOpenAIServer(*ds_model, *ds_tok, "ds-stop", p);
+        });
+        EXPECT_TRUE(ds_port > 0);
+
+        auto& fx = cov::server_fixture();
+        const int oai_port = cov::start_server<cov::ScriptedModel>([&](int p) {
+            return new ink::OpenAIServer<cov::ScriptedModel>(*fx.model, *fx.tok, "oai-stop", p);
+        });
+        EXPECT_TRUE(oai_port > 0);
+
+        auto parse_sse = [](const std::string& body, std::string& content_out, std::string& fin_out, bool& saw_done) {
+            content_out.clear();
+            fin_out.clear();
+            saw_done = false;
+            size_t pos = 0;
+            while (pos < body.size()) {
+                size_t nl = body.find('\n', pos);
+                std::string line = (nl == std::string::npos) ? body.substr(pos) : body.substr(pos, nl - pos);
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                pos = (nl == std::string::npos) ? body.size() : nl + 1;
+                if (line.rfind("data: ", 0) != 0) continue;
+                std::string payload = line.substr(6);
+                if (payload == "[DONE]") { saw_done = true; break; }
+                auto j = json::parse(payload);
+                const auto& ch = j["choices"].arr[0];
+                if (ch["delta"].contains("content") && ch["delta"]["content"].is_string()) {
+                    content_out += ch["delta"]["content"].as_str();
+                }
+                if (ch.contains("finish_reason") && ch["finish_reason"].is_string()) {
+                    fin_out = ch["finish_reason"].as_str();
+                }
+            }
+        };
+
+        auto verify_server = [&](int port, int partial_max_tokens, std::function<void(const std::string&, bool)> set_seq) {
+            // 1. Non-streaming JSON with single string stop (multi-token split "E","N","D")
+            set_seq("Hello World END trailing", true);
+            auto r1 = cov::http_req(port, "POST", "/v1/chat/completions",
+                                    cov::chat_body("hi", "\"temperature\":0.0,\"max_tokens\":40,\"stop\":\"END\""));
+            EXPECT_EQ(r1.status, 200);
+            auto j1 = json::parse(r1.body);
+            EXPECT_EQ(j1["choices"].arr[0]["message"]["content"].as_str(), std::string("Hello World "));
+            EXPECT_EQ(j1["choices"].arr[0]["finish_reason"].as_str(), std::string("stop"));
+
+            // 2. Streaming SSE with array of 4 stop sequences
+            set_seq("Alpha Beta STOP Gamma", true);
+            auto r2 = cov::http_req(port, "POST", "/v1/chat/completions",
+                                    cov::chat_body("hi", "\"stream\":true,\"temperature\":0.0,\"max_tokens\":40,\"stop\":[\"\\n\\n\",\"STOP\",\"END\",\"###\"]"));
+            EXPECT_EQ(r2.status, 200);
+            std::string sse_content, sse_fin;
+            bool saw_done = false;
+            parse_sse(r2.body, sse_content, sse_fin, saw_done);
+            EXPECT_EQ(sse_content, std::string("Alpha Beta "));
+            EXPECT_EQ(sse_fin, std::string("stop"));
+            EXPECT_TRUE(saw_done);
+
+            // 3. Partial prefix at max_tokens (no match) flushes held suffix and returns finish_reason="length"
+            set_seq("Hi EN", false);
+            auto r3 = cov::http_req(port, "POST", "/v1/chat/completions",
+                                    cov::chat_body("hi", "\"temperature\":0.0,\"max_tokens\":" + std::to_string(partial_max_tokens) + ",\"stop\":\"END\""));
+            EXPECT_EQ(r3.status, 200);
+            auto j3 = json::parse(r3.body);
+            EXPECT_EQ(j3["choices"].arr[0]["message"]["content"].as_str(), std::string("Hi EN"));
+            EXPECT_EQ(j3["choices"].arr[0]["finish_reason"].as_str(), std::string("length"));
+
+            // 4. Invalid stop (>4 items) returns HTTP 400
+            auto r4 = cov::http_req(port, "POST", "/v1/chat/completions",
+                                    cov::chat_body("hi", "\"stop\":[\"a\",\"b\",\"c\",\"d\",\"e\"]"));
+            EXPECT_EQ(r4.status, 400);
+        };
+
+        verify_server(ds_port, 6, [&](const std::string& s, bool add_eos) {
+            ds_model->set_script(str_to_toks(s, add_eos));
+        });
+        verify_server(oai_port, 5, [&](const std::string& s, bool add_eos) {
+            auto ids = cov::byte_ids(*fx.tok, s);
+            if (add_eos) ids.push_back(fx.tok->eos_id);
+            fx.model->set_script(std::move(ids));
+        });
     });
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

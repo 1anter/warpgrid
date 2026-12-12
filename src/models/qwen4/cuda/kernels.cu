@@ -131,8 +131,8 @@ __global__ void qwen4_rmsnorm_kernel(
     int num_groups = total_dim / group_size;
     int row = blockIdx.x / num_groups;
     int g   = blockIdx.x % num_groups;
-    int base = row * total_dim + g * group_size;
-    int wbase = g * group_size;
+    size_t base = (size_t)row * total_dim + (size_t)g * group_size;
+    size_t wbase = (size_t)g * group_size;
 
     __shared__ float smem[32];
     float ss = 0.0f;
@@ -253,7 +253,7 @@ __global__ void qwen4_hc_mix_kernel(
     int d = idx % D;
     float acc = 0.0f;
     for (int s = 0; s < hc_count; ++s) {
-        int off = (t * hc_count + s) * D + d;
+        size_t off = ((size_t)t * hc_count + s) * D + d;
         float w = q4_sigmoid(__bfloat162float(up_logits[off]));
         acc += w * __bfloat162float(x_norm[off]);
     }
@@ -319,8 +319,8 @@ __global__ void qwen4_hc_inject_kernel(
     int ts = idx / D;
     int t = ts / hc_count;
     int s = ts % hc_count;
-    float w = 2.0f * q4_sigmoid(__bfloat162float(inj_logits[t * hc_count + s]) / (float)hc_count);
-    float val = __bfloat162float(hyper_in[idx]) + w * __bfloat162float(sub_out[t * D + d]);
+    float w = 2.0f * q4_sigmoid(__bfloat162float(inj_logits[(size_t)t * hc_count + s]) / (float)hc_count);
+    float val = __bfloat162float(hyper_in[idx]) + w * __bfloat162float(sub_out[(size_t)t * D + d]);
     hyper_out[idx] = __float2bfloat16(val);
 }
 
@@ -1832,7 +1832,7 @@ __global__ void qwen4_repeat_hc_kernel(
     if (idx >= T * hc_count * D) return;
     int d = idx % D;
     int t = (idx / D) / hc_count;
-    hyper_out[idx] = embed[t * D + d];
+    hyper_out[idx] = embed[(size_t)t * D + d];
 }
 
 void launch_qwen4_repeat_hc(
@@ -1930,7 +1930,7 @@ __global__ void qwen4_ple_gate_kernel(
     int hc_count, int D) {
     int ts = blockIdx.x;
     int t = ts / hc_count;
-    int base = ts * D;
+    size_t base = (size_t)ts * D;
 
     __shared__ float smem[32];
     float dot = 0.0f;
@@ -1942,7 +1942,7 @@ __global__ void qwen4_ple_gate_kernel(
     float gs = copysignf(sqrtf(fmaxf(fabsf(g), 1e-6f)), g);
     float gate = q4_sigmoid(gs);
     for (int d = threadIdx.x; d < D; d += blockDim.x) {
-        gated_out[base + d] = __float2bfloat16(gate * __bfloat162float(value[t * D + d]));
+        gated_out[base + d] = __float2bfloat16(gate * __bfloat162float(value[(size_t)t * D + d]));
     }
 }
 
@@ -5559,13 +5559,13 @@ __global__ void qwen4_moe_router_kernel(
                     best_i = e;
                 }
             }
-            topk_ids[t * K + k] = best_i;
-            topk_weights[t * K + k] = best_v;
+            topk_ids[(size_t)t * K + k] = best_i;
+            topk_weights[(size_t)t * K + k] = best_v;
             wsum += best_v;
             s_prob[best_i] = -2.0f;
         }
         if (norm_topk_prob && wsum > 0.0f) {
-            for (int k = 0; k < K; ++k) topk_weights[t * K + k] /= wsum;
+            for (int k = 0; k < K; ++k) topk_weights[(size_t)t * K + k] /= wsum;
         }
     }
 }

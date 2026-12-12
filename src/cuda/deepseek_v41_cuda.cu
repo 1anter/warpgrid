@@ -6,6 +6,7 @@
 #include "../prefix_cache.hpp"
 #include "../models/inkling/cuda/kernels.cuh"
 #include "../safetensors.hpp"
+#include "../rank_cache.hpp"
 #include "../ssd_prefix_cache.hpp"
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -294,6 +295,7 @@ struct DeepSeekV41Model::Impl {
     int32_t* b_lm_idx_local = nullptr;
     int32_t* b_lm_idx_ag = nullptr;
     std::vector<void*> owned_allocs;
+    std::unordered_map<const void*, size_t> alloc_nbytes;
     std::vector<void*> registered_shards;
     std::vector<const uint8_t*> shard_dev_ptrs;
     uint8_t* d_xfer_stage = nullptr;
@@ -718,7 +720,425 @@ struct DeepSeekV41Model::Impl {
         cuda_check(cudaMalloc(&p, bytes), "cudaMalloc");
         cuda_check(cudaMemset(p, 0, bytes), "cudaMemset");
         owned_allocs.push_back(p);
+        alloc_nbytes[p] = count * sizeof(T);
         return static_cast<T*>(p);
+    }
+
+    void free_allocs_since(size_t mark) {
+        while (owned_allocs.size() > mark) {
+            void* p = owned_allocs.back();
+            owned_allocs.pop_back();
+            alloc_nbytes.erase(p);
+            cudaFree(p);
+        }
+    }
+
+    size_t lookup_dev_nbytes(const void* p) const {
+        if (!p) return 0u;
+        auto it = alloc_nbytes.find(p);
+        return it != alloc_nbytes.end() ? it->second : 0u;
+    }
+
+    bool save_rank_cache(const std::string& cache_path,
+                         const std::array<uint8_t, 32>& model_fp,
+                         const std::array<uint8_t, 32>& rank_fp,
+                         uint32_t tp_size_u,
+                         uint32_t tp_rank_u,
+                         uint32_t rc_flags,
+                         const DeepSeekConfig& cfg,
+                         std::string& err,
+                         uint64_t& out_bytes) {
+        out_bytes = 0;
+        uint32_t reserved_slots = std::max<uint32_t>(
+            kRankCacheDefaultReservedSlots,
+            static_cast<uint32_t>(cfg.num_hidden_layers) * 128u + 64u);
+        RankCacheWriter writer;
+        if (!writer.open(cache_path, model_fp, rank_fp, tp_size_u, tp_rank_u, rc_flags, err, reserved_slots)) {
+            return false;
+        }
+
+        const size_t stage_bytes = 32ull * 1024ull * 1024ull;
+        uint8_t* h_stage_pin = nullptr;
+        std::vector<uint8_t> h_stage_vec;
+        uint8_t* h_stage = nullptr;
+        if (cudaMallocHost(&h_stage_pin, stage_bytes) == cudaSuccess) {
+            h_stage = h_stage_pin;
+        } else {
+            h_stage_vec.resize(stage_bytes);
+            h_stage = h_stage_vec.data();
+        }
+        auto free_stage = [&]() {
+            if (h_stage_pin) {
+                cudaFreeHost(h_stage_pin);
+                h_stage_pin = nullptr;
+            }
+        };
+
+        auto save_dev_blob = [&](const std::string& name,
+                                 const RankCacheTensorEntry& meta_in,
+                                 const void* d_ptr,
+                                 size_t nbytes) -> bool {
+            RankCacheTensorEntry entry{};
+            if (!writer.begin_tensor(name, meta_in, static_cast<uint64_t>(nbytes), entry, err)) return false;
+            RankCacheChecksummer csum;
+            const uint8_t* src = static_cast<const uint8_t*>(d_ptr);
+            size_t off = 0;
+            while (off < nbytes) {
+                size_t chunk = std::min<size_t>(stage_bytes, nbytes - off);
+                cudaError_t cerr = cudaMemcpy(h_stage, src + off, chunk, cudaMemcpyDeviceToHost);
+                if (cerr != cudaSuccess) {
+                    err = std::string("cudaMemcpy D2H failed for ") + name + ": " + cudaGetErrorString(cerr);
+                    return false;
+                }
+                if (!writer.write_tensor_chunk(entry.data_offset + static_cast<uint64_t>(off), h_stage, chunk, csum, err)) {
+                    return false;
+                }
+                off += chunk;
+            }
+            return writer.finish_tensor(entry, csum, err);
+        };
+
+        auto save_f32 = [&](const std::string& name, const float* d_ptr) -> bool {
+            if (!d_ptr) return true;
+            size_t nbytes = lookup_dev_nbytes(d_ptr);
+            RankCacheTensorEntry meta{};
+            meta.kind = static_cast<uint32_t>(RankCacheTensorKind::Float32);
+            return save_dev_blob(name, meta, d_ptr, nbytes);
+        };
+
+        auto save_wb = [&](const std::string& name, const CudaWeightBuf& wb) -> bool {
+            if (!wb.ptr) return true;
+            size_t ptr_bytes = lookup_dev_nbytes(wb.ptr);
+            if (ptr_bytes == 0u) {
+                if (wb.groups > 1u && wb.group_stride_bytes > 0u) {
+                    ptr_bytes = static_cast<size_t>(wb.groups) * static_cast<size_t>(wb.group_stride_bytes);
+                } else {
+                    ptr_bytes = wb.weight_nbytes();
+                }
+            }
+            RankCacheTensorEntry meta{};
+            meta.kind = static_cast<uint32_t>(RankCacheTensorKind::WeightBuf);
+            meta.ggml_type = static_cast<uint32_t>(wb.type);
+            meta.rows = wb.rows;
+            meta.cols = wb.cols;
+            meta.groups = wb.groups;
+            meta.group_stride_bytes = wb.group_stride_bytes;
+            meta.e_start = wb.e_start;
+            meta.e_count = wb.e_count;
+            meta.exl3_bits = wb.exl3_bits;
+            meta.exl3_flags = wb.exl3_n_major ? 1u : 0u;
+            if (!save_dev_blob(name, meta, wb.ptr, ptr_bytes)) return false;
+
+            if (wb.exl3_suh) {
+                size_t suh_bytes = lookup_dev_nbytes(wb.exl3_suh);
+                RankCacheTensorEntry smeta{};
+                smeta.kind = static_cast<uint32_t>(RankCacheTensorKind::Exl3Suh);
+                if (!save_dev_blob(name + ".suh", smeta, wb.exl3_suh, suh_bytes)) return false;
+            }
+            if (wb.exl3_svh) {
+                size_t svh_bytes = lookup_dev_nbytes(wb.exl3_svh);
+                RankCacheTensorEntry smeta{};
+                smeta.kind = static_cast<uint32_t>(RankCacheTensorKind::Exl3Svh);
+                if (!save_dev_blob(name + ".svh", smeta, wb.exl3_svh, svh_bytes)) return false;
+            }
+            return true;
+        };
+
+        bool ok = true;
+        if (ok && d_embed_bf16) {
+            RankCacheTensorEntry meta{};
+            meta.kind = static_cast<uint32_t>(RankCacheTensorKind::RawBytes);
+            ok = save_dev_blob("embed_bf16", meta, d_embed_bf16, lookup_dev_nbytes(d_embed_bf16));
+        }
+        if (ok) ok = save_f32("output_norm", output_norm);
+        if (ok) ok = save_wb("lm_head", lm_head);
+
+        for (int l = 0; ok && l < cfg.num_hidden_layers; ++l) {
+            const auto& lw = layers[static_cast<size_t>(l)];
+            std::string p = "L" + std::to_string(l) + ".";
+            ok = save_f32(p + "attn_norm", lw.attn_norm) &&
+                 save_f32(p + "attn_sinks", lw.attn_sinks) &&
+                 save_wb(p + "wq_a", lw.wq_a) &&
+                 save_f32(p + "attn_q_a_norm", lw.attn_q_a_norm) &&
+                 save_wb(p + "wq_b", lw.wq_b) &&
+                 save_wb(p + "wkv", lw.wkv) &&
+                 save_f32(p + "attn_kv_norm", lw.attn_kv_norm) &&
+                 save_wb(p + "wo_a", lw.wo_a) &&
+                 save_wb(p + "wo_b", lw.wo_b) &&
+                 save_wb(p + "hc_attn_fn", lw.hc_attn_fn) &&
+                 save_f32(p + "hc_attn_base", lw.hc_attn_base) &&
+                 save_f32(p + "hc_attn_scale", lw.hc_attn_scale) &&
+                 save_wb(p + "hc_ffn_fn", lw.hc_ffn_fn) &&
+                 save_f32(p + "hc_ffn_base", lw.hc_ffn_base) &&
+                 save_f32(p + "hc_ffn_scale", lw.hc_ffn_scale) &&
+                 save_wb(p + "comp_wkv", lw.comp_wkv) &&
+                 save_wb(p + "comp_wgate", lw.comp_wgate) &&
+                 save_f32(p + "comp_norm", lw.comp_norm) &&
+                 save_wb(p + "idx_k", lw.idx_k) &&
+                 save_f32(p + "idx_k_norm", lw.idx_k_norm) &&
+                 save_wb(p + "idx_q_b", lw.idx_q_b) &&
+                 save_wb(p + "idx_proj", lw.idx_proj) &&
+                 save_wb(p + "engram_kv", lw.engram_kv) &&
+                 save_f32(p + "engram_gate", lw.engram_gate) &&
+                 save_f32(p + "ffn_norm", lw.ffn_norm) &&
+                 save_wb(p + "router", lw.router) &&
+                 save_f32(p + "router_bias", lw.router_bias) &&
+                 save_wb(p + "ffn_gate_exps", lw.ffn_gate_exps) &&
+                 save_wb(p + "ffn_up_exps", lw.ffn_up_exps) &&
+                 save_wb(p + "ffn_down_exps", lw.ffn_down_exps) &&
+                 save_wb(p + "ffn_gate_exps_odd", lw.ffn_gate_exps_odd) &&
+                 save_wb(p + "ffn_up_exps_odd", lw.ffn_up_exps_odd) &&
+                 save_wb(p + "ffn_down_exps_odd", lw.ffn_down_exps_odd) &&
+                 save_wb(p + "ffn_gate_shexp", lw.ffn_gate_shexp) &&
+                 save_wb(p + "ffn_up_shexp", lw.ffn_up_shexp) &&
+                 save_wb(p + "ffn_down_shexp", lw.ffn_down_shexp);
+        }
+
+        free_stage();
+        if (!ok) return false;
+        if (!writer.finalize(err)) return false;
+        out_bytes = writer.total_bytes_written();
+        return true;
+    }
+
+    bool load_rank_cache(RankCacheReader& reader,
+                         const DeepSeekConfig& cfg,
+                         int tp_size_i,
+                         int tp_rank_i,
+                         bool moe_tp_parity,
+                         std::string& err,
+                         uint64_t& out_bytes) {
+        out_bytes = 0;
+        const size_t stage_bytes = 32ull * 1024ull * 1024ull;
+        uint8_t* h_pin[2] = {nullptr, nullptr};
+        cudaEvent_t ev[2] = {nullptr, nullptr};
+        bool ev_pending[2] = {false, false};
+        std::vector<uint8_t> h_fallback;
+        bool double_buf = false;
+
+        if (cudaMallocHost(&h_pin[0], stage_bytes) == cudaSuccess &&
+            cudaMallocHost(&h_pin[1], stage_bytes) == cudaSuccess &&
+            cudaEventCreateWithFlags(&ev[0], cudaEventDisableTiming) == cudaSuccess &&
+            cudaEventCreateWithFlags(&ev[1], cudaEventDisableTiming) == cudaSuccess) {
+            double_buf = true;
+        } else {
+            for (int i = 0; i < 2; ++i) {
+                if (ev[i]) { cudaEventDestroy(ev[i]); ev[i] = nullptr; }
+                if (h_pin[i]) { cudaFreeHost(h_pin[i]); h_pin[i] = nullptr; }
+            }
+            h_fallback.resize(stage_bytes);
+        }
+
+        auto wait_buf = [&](int bi) {
+            if (ev_pending[bi]) {
+                cudaEventSynchronize(ev[bi]);
+                ev_pending[bi] = false;
+            }
+        };
+        auto cleanup_staging = [&]() {
+            if (double_buf) {
+                wait_buf(0);
+                wait_buf(1);
+                for (int i = 0; i < 2; ++i) {
+                    if (ev[i]) { cudaEventDestroy(ev[i]); ev[i] = nullptr; }
+                    if (h_pin[i]) { cudaFreeHost(h_pin[i]); h_pin[i] = nullptr; }
+                }
+            }
+        };
+
+        auto stream_to_dev = [&](const std::string& name, uint8_t* d_dst, uint64_t nbytes) -> bool {
+            if (nbytes == 0) {
+                return reader.read_tensor_streamed(name, nullptr, 0, nullptr, err);
+            }
+            if (double_buf) {
+                bool ok = reader.read_tensor_double_buffered(
+                    name, h_pin[0], h_pin[1], stage_bytes,
+                    [&](int bi, const void* ptr, size_t chunk, uint64_t off) -> bool {
+                        cudaError_t cerr = cudaMemcpyAsync(d_dst + off, ptr, chunk, cudaMemcpyHostToDevice, stream);
+                        if (cerr != cudaSuccess) {
+                            err = std::string("cudaMemcpyAsync H2D failed for ") + name + ": " + cudaGetErrorString(cerr);
+                            return false;
+                        }
+                        cudaEventRecord(ev[bi], stream);
+                        ev_pending[bi] = true;
+                        return true;
+                    },
+                    wait_buf, err);
+                if (ok) out_bytes += nbytes;
+                return ok;
+            } else {
+                bool ok = reader.read_tensor_streamed(
+                    name, h_fallback.data(), h_fallback.size(),
+                    [&](const void* ptr, size_t chunk, uint64_t off) -> bool {
+                        cudaError_t cerr = cudaMemcpy(d_dst + off, ptr, chunk, cudaMemcpyHostToDevice);
+                        if (cerr != cudaSuccess) {
+                            err = std::string("cudaMemcpy H2D failed for ") + name + ": " + cudaGetErrorString(cerr);
+                            return false;
+                        }
+                        return true;
+                    },
+                    err);
+                if (ok) out_bytes += nbytes;
+                return ok;
+            }
+        };
+
+        auto load_f32 = [&](const std::string& name, bool required, float*& out_ptr) -> bool {
+            const RankCacheTensorEntry* e = reader.find(name);
+            if (!e) {
+                if (required) {
+                    err = "missing required float tensor: " + name;
+                    return false;
+                }
+                out_ptr = nullptr;
+                return true;
+            }
+            if (e->kind != static_cast<uint32_t>(RankCacheTensorKind::Float32) || (e->nbytes % sizeof(float)) != 0) {
+                err = "invalid float tensor metadata: " + name;
+                return false;
+            }
+            out_ptr = alloc_dev<float>(static_cast<size_t>(e->nbytes / sizeof(float)));
+            return stream_to_dev(name, reinterpret_cast<uint8_t*>(out_ptr), e->nbytes);
+        };
+
+        auto load_wb = [&](const std::string& name, bool required, CudaWeightBuf& out_wb,
+                           bool require_suh = true, bool require_svh = true) -> bool {
+            const RankCacheTensorEntry* e = reader.find(name);
+            if (!e) {
+                if (required) {
+                    err = "missing required weight tensor: " + name;
+                    return false;
+                }
+                out_wb = CudaWeightBuf{};
+                return true;
+            }
+            if (e->kind != static_cast<uint32_t>(RankCacheTensorKind::WeightBuf)) {
+                err = "invalid weight tensor kind: " + name;
+                return false;
+            }
+            uint8_t* d_ptr = alloc_dev<uint8_t>(static_cast<size_t>(e->nbytes));
+            if (!stream_to_dev(name, d_ptr, e->nbytes)) return false;
+
+            out_wb = CudaWeightBuf{};
+            out_wb.ptr = d_ptr;
+            out_wb.owned = true;
+            out_wb.type = static_cast<GgmlType>(e->ggml_type);
+            out_wb.rows = e->rows;
+            out_wb.cols = e->cols;
+            out_wb.groups = e->groups;
+            out_wb.group_stride_bytes = e->group_stride_bytes;
+            out_wb.e_start = e->e_start;
+            out_wb.e_count = e->e_count;
+            out_wb.exl3_bits = e->exl3_bits;
+            out_wb.exl3_n_major = (e->exl3_flags & 1u) != 0u;
+
+            if (out_wb.is_exl3()) {
+                const RankCacheTensorEntry* esu = reader.find(name + ".suh");
+                if (esu) {
+                    if (esu->kind != static_cast<uint32_t>(RankCacheTensorKind::Exl3Suh) || (esu->nbytes % sizeof(uint16_t)) != 0) {
+                        err = "invalid exl3 suh metadata: " + name;
+                        return false;
+                    }
+                    uint16_t* d_su = alloc_dev<uint16_t>(static_cast<size_t>(esu->nbytes / sizeof(uint16_t)));
+                    if (!stream_to_dev(name + ".suh", reinterpret_cast<uint8_t*>(d_su), esu->nbytes)) return false;
+                    out_wb.exl3_suh = d_su;
+                } else if (require_suh) {
+                    err = "missing exl3 suh tensor: " + name + ".suh";
+                    return false;
+                }
+
+                const RankCacheTensorEntry* esv = reader.find(name + ".svh");
+                if (esv) {
+                    if (esv->kind != static_cast<uint32_t>(RankCacheTensorKind::Exl3Svh) || (esv->nbytes % sizeof(uint16_t)) != 0) {
+                        err = "invalid exl3 svh metadata: " + name;
+                        return false;
+                    }
+                    uint16_t* d_sv = alloc_dev<uint16_t>(static_cast<size_t>(esv->nbytes / sizeof(uint16_t)));
+                    if (!stream_to_dev(name + ".svh", reinterpret_cast<uint8_t*>(d_sv), esv->nbytes)) return false;
+                    out_wb.exl3_svh = d_sv;
+                } else if (require_svh) {
+                    err = "missing exl3 svh tensor: " + name + ".svh";
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        bool ok = true;
+        if (is_exl3) {
+            const RankCacheTensorEntry* e_emb = reader.find("embed_bf16");
+            size_t expected_emb_bytes = static_cast<size_t>(cfg.vocab_size) * static_cast<size_t>(cfg.hidden_size) * sizeof(uint16_t);
+            if (!e_emb || e_emb->kind != static_cast<uint32_t>(RankCacheTensorKind::RawBytes) || e_emb->nbytes != expected_emb_bytes) {
+                err = "missing or invalid embed_bf16 in rank cache";
+                ok = false;
+            } else {
+                d_embed_bf16 = alloc_dev<uint16_t>(expected_emb_bytes / sizeof(uint16_t));
+                ok = stream_to_dev("embed_bf16", reinterpret_cast<uint8_t*>(d_embed_bf16), e_emb->nbytes);
+                if (ok && tp_size_i > 1) workers_local_embed = true;
+            }
+        }
+
+        bool has_lm = (lm_head_tp || tp_size_i <= 1 || tp_rank_i == 0);
+        if (ok) ok = load_f32("output_norm", has_lm, output_norm);
+        if (ok) ok = load_wb("lm_head", has_lm, lm_head);
+
+        layers.assign(static_cast<size_t>(cfg.num_hidden_layers), CudaLayerWeights{});
+        for (int l = 0; ok && l < cfg.num_hidden_layers; ++l) {
+            auto& lw = layers[static_cast<size_t>(l)];
+            int ratio = cfg.compress_ratio_for(l);
+            bool need_comp = (ratio > 0 && cfg.kv_src[static_cast<size_t>(l)] == l);
+            bool need_topk = (ratio > 0 && cfg.topk_src[static_cast<size_t>(l)] == l);
+            bool need_engram = (cfg.engram_index(l) >= 0 && (is_exl3 ? has_engram : true));
+            bool need_shexp = (shexp_tp || tp_size_i <= 1 || tp_rank_i == 0);
+            std::string p = "L" + std::to_string(l) + ".";
+
+            ok = load_f32(p + "attn_norm", true, lw.attn_norm) &&
+                 load_f32(p + "attn_sinks", true, lw.attn_sinks) &&
+                 load_wb(p + "wq_a", true, lw.wq_a) &&
+                 load_f32(p + "attn_q_a_norm", true, lw.attn_q_a_norm) &&
+                 load_wb(p + "wq_b", true, lw.wq_b) &&
+                 load_wb(p + "wkv", true, lw.wkv) &&
+                 load_f32(p + "attn_kv_norm", true, lw.attn_kv_norm) &&
+                 load_wb(p + "wo_a", true, lw.wo_a) &&
+                 load_wb(p + "wo_b", true, lw.wo_b) &&
+                 load_wb(p + "hc_attn_fn", true, lw.hc_attn_fn) &&
+                 load_f32(p + "hc_attn_base", true, lw.hc_attn_base) &&
+                 load_f32(p + "hc_attn_scale", true, lw.hc_attn_scale) &&
+                 load_wb(p + "hc_ffn_fn", true, lw.hc_ffn_fn) &&
+                 load_f32(p + "hc_ffn_base", true, lw.hc_ffn_base) &&
+                 load_f32(p + "hc_ffn_scale", true, lw.hc_ffn_scale) &&
+                 load_wb(p + "comp_wkv", need_comp, lw.comp_wkv) &&
+                 load_f32(p + "comp_norm", need_comp, lw.comp_norm) &&
+                 load_wb(p + "comp_wgate", need_comp && ratio > 1, lw.comp_wgate) &&
+                 load_wb(p + "idx_k", need_comp, lw.idx_k) &&
+                 load_f32(p + "idx_k_norm", need_comp, lw.idx_k_norm) &&
+                 load_wb(p + "idx_q_b", need_topk, lw.idx_q_b) &&
+                 load_wb(p + "idx_proj", need_topk, lw.idx_proj) &&
+                 load_wb(p + "engram_kv", need_engram, lw.engram_kv) &&
+                 load_f32(p + "engram_gate", need_engram, lw.engram_gate) &&
+                 load_f32(p + "ffn_norm", true, lw.ffn_norm) &&
+                 load_wb(p + "router", true, lw.router) &&
+                 load_f32(p + "router_bias", true, lw.router_bias) &&
+                 load_wb(p + "ffn_gate_exps", true, lw.ffn_gate_exps) &&
+                 load_wb(p + "ffn_up_exps", true, lw.ffn_up_exps) &&
+                 load_wb(p + "ffn_down_exps", true, lw.ffn_down_exps) &&
+                 load_wb(p + "ffn_gate_exps_odd", is_exl3 && moe_tp_parity, lw.ffn_gate_exps_odd, false, true) &&
+                 load_wb(p + "ffn_up_exps_odd", is_exl3 && moe_tp_parity, lw.ffn_up_exps_odd, false, true) &&
+                 load_wb(p + "ffn_down_exps_odd", is_exl3 && moe_tp_parity, lw.ffn_down_exps_odd, true, false) &&
+                 load_wb(p + "ffn_gate_shexp", need_shexp, lw.ffn_gate_shexp) &&
+                 load_wb(p + "ffn_up_shexp", need_shexp, lw.ffn_up_shexp) &&
+                 load_wb(p + "ffn_down_shexp", need_shexp, lw.ffn_down_shexp);
+        }
+
+        if (ok) {
+            cudaError_t cerr = cudaStreamSynchronize(stream);
+            if (cerr != cudaSuccess) {
+                err = std::string("cudaStreamSynchronize failed after rank cache load: ") + cudaGetErrorString(cerr);
+                ok = false;
+            }
+        }
+        cleanup_staging();
+        return ok;
     }
 
     void init_shard_mappings(const GgufFile& gf, size_t skip_shard) {
@@ -3118,6 +3538,7 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
     }
 
     ShardedSafetensors st_exl3;
+    std::string exl3_config_json_text;
     if (tp_size <= 1 || tp_rank == 0) {
         namespace fs = std::filesystem;
         std::error_code ec;
@@ -3126,9 +3547,8 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
         if (dir_exl3) {
             std::ifstream cf(fs::path(model_path) / "config.json");
             if (!cf) throw std::runtime_error("Cannot open EXL3 config.json in " + model_path);
-            std::string ctext((std::istreambuf_iterator<char>(cf)), std::istreambuf_iterator<char>());
-            cfg = DeepSeekConfig::from_hf_json(json::parse(ctext));
-            st_exl3.open_dir(model_path);
+            exl3_config_json_text.assign((std::istreambuf_iterator<char>(cf)), std::istreambuf_iterator<char>());
+            cfg = DeepSeekConfig::from_hf_json(json::parse(exl3_config_json_text));
             impl_->has_engram = false;
             if (!engram_path.empty()) {
                 engram.open(engram_path, 131072);
@@ -3153,10 +3573,6 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
             } else if (!cfg.ple_layers.empty()) {
                 fprintf(stderr, "[warpgrid-ds-exl3] External Engram tables not provided; running with Engram disabled\n");
             }
-            const auto& em = st_exl3.info("embed.weight");
-            if (em.dtype != "BF16") throw std::runtime_error("Expected BF16 embed.weight, got " + em.dtype);
-            impl_->h_embed_bf16.resize(em.nbytes / sizeof(uint16_t));
-            st_exl3.read_into("embed.weight", impl_->h_embed_bf16.data(), em.nbytes);
         } else {
             gguf.open(model_path, false);
             cfg = DeepSeekConfig::from_gguf(gguf);
@@ -3341,24 +3757,6 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
             if (h.n_topk_src > 0) impl_->comm.ctrl.recv_bytes(cfg.topk_src.data(), h.n_topk_src * sizeof(int));
             if (h.n_ple_layers > 0) impl_->comm.ctrl.recv_bytes(cfg.ple_layers.data(), h.n_ple_layers * sizeof(int));
         }
-        if (impl_->is_exl3) {
-            size_t emb_elems = (size_t)cfg.vocab_size * (size_t)cfg.hidden_size;
-            if (tp_rank == 0) {
-                impl_->comm.ctrl.broadcast_bytes(impl_->h_embed_bf16.data(), emb_elems * sizeof(uint16_t));
-            } else {
-                impl_->h_embed_bf16.resize(emb_elems);
-                impl_->comm.ctrl.recv_bytes(impl_->h_embed_bf16.data(), emb_elems * sizeof(uint16_t));
-            }
-            impl_->workers_local_embed = true;
-        }
-    }
-    if (impl_->is_exl3 && !impl_->h_embed_bf16.empty()) {
-        size_t emb_elems = impl_->h_embed_bf16.size();
-        impl_->d_embed_bf16 = impl_->alloc_dev<uint16_t>(emb_elems);
-        cuda_check(cudaMemcpy(impl_->d_embed_bf16, impl_->h_embed_bf16.data(),
-                              emb_elems * sizeof(uint16_t), cudaMemcpyHostToDevice), "upload_embed_bf16");
-        impl_->h_embed_bf16.clear();
-        impl_->h_embed_bf16.shrink_to_fit();
     }
 
     impl_->ep_plan = DsEpPlan::make(cfg.n_routed_experts, tp_size, tp_rank);
@@ -3382,24 +3780,133 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
     impl_->lm_head_local_v = impl_->lm_head_tp ? (uint32_t)(cfg.vocab_size / tp_size) : (uint32_t)cfg.vocab_size;
     impl_->local_heads = impl_->attn_tp ? (uint32_t)(cfg.num_attention_heads / tp_size) : (uint32_t)cfg.num_attention_heads;
     impl_->local_o_groups = impl_->attn_tp ? (uint32_t)(cfg.o_group_count / tp_size) : (uint32_t)cfg.o_group_count;
+    const bool moe_tp = (impl_->is_exl3 && tp_size > 1 && cfg.expert_intermediate_size > 0 &&
+                         (cfg.expert_intermediate_size % 128) == 0 &&
+                         (cfg.expert_intermediate_size / 128) >= tp_size);
+    const bool moe_tp_parity = (moe_tp && tp_size == 2 &&
+                                ((cfg.expert_intermediate_size / 128) % 2) == 1 &&
+                                ((cfg.expert_intermediate_size / 128 + 1) / 2) <= 24 &&
+                                cfg.hidden_size >= 1024 &&
+                                cfg.n_routed_experts <= 512 &&
+                                (cfg.n_routed_experts % 2) == 0);
     max_blocks_per_seq = (max_seq_len + 63) / 64;
     num_kv_blocks = max_slots * max_blocks_per_seq;
     num_snapshots = 0;
 
-    if (impl_->lm_head_tp) {
-        impl_->output_norm = impl_->load_st_f32(st_exl3, "norm.weight", true);
-        impl_->lm_head = impl_->load_st_exl3_row_sharded(st_exl3, "head");
-    } else if (tp_size <= 1 || tp_rank == 0) {
-        if (impl_->is_exl3) {
-            impl_->output_norm = impl_->load_st_f32(st_exl3, "norm.weight", false);
-            impl_->lm_head = impl_->load_st_exl3(st_exl3, "head", false);
+    uint32_t rc_flags = 0u;
+    if (impl_->is_exl3) rc_flags |= kRankCacheFlagExl3;
+    if (impl_->attn_tp) rc_flags |= kRankCacheFlagAttnTp;
+    if (impl_->shexp_tp) rc_flags |= kRankCacheFlagShexpTp;
+    if (impl_->lm_head_tp) rc_flags |= kRankCacheFlagLmHeadTp;
+    if (impl_->engram_tp) rc_flags |= kRankCacheFlagEngramTp;
+    if (moe_tp) rc_flags |= kRankCacheFlagMoeTp;
+    if (moe_tp_parity) rc_flags |= kRankCacheFlagMoeTpParity;
+
+    const bool skip_mapped_single_gguf = (!impl_->is_exl3 && tp_size <= 1 && !impl_->registered_shards.empty());
+    if (skip_mapped_single_gguf && !rank_cache_dir.empty()) {
+        fprintf(stderr, "[warpgrid-rank-cache] Skipping rank cache for single-rank host-mapped GGUF (zero-copy mmap active)\n");
+    }
+    const bool rank_cache_eligible = (!rank_cache_dir.empty() && !skip_mapped_single_gguf);
+    const bool any_rank_cache = (tp_size <= 1)
+        ? rank_cache_eligible
+        : (impl_->comm.ctrl.allreduce_or_u8(rank_cache_eligible ? 1u : 0u, tp_rank) != 0u);
+    std::array<uint8_t, 32> rc_model_fp{};
+    std::array<uint8_t, 32> rc_rank_fp{};
+    std::string rc_path;
+    bool rc_local_hit = false;
+    bool loaded_from_rank_cache = false;
+
+    if (any_rank_cache) {
+        if (tp_size <= 1 || tp_rank == 0) {
+            RankCacheModelSpec spec;
+            spec.model_path = model_path;
+            spec.tp_size = static_cast<uint32_t>(tp_size);
+            spec.flags = rc_flags;
+            spec.vocab_size = cfg.vocab_size;
+            spec.hidden_size = cfg.hidden_size;
+            spec.num_hidden_layers = cfg.num_hidden_layers;
+            spec.num_attention_heads = cfg.num_attention_heads;
+            spec.o_group_count = cfg.o_group_count;
+            spec.o_lora_rank = cfg.o_lora_rank;
+            spec.ffn_intermediate_size = cfg.ffn_intermediate_size;
+            spec.expert_intermediate_size = cfg.expert_intermediate_size;
+            spec.n_routed_experts = cfg.n_routed_experts;
+            spec.has_engram = impl_->has_engram ? 1 : 0;
+            spec.compress_ratios = cfg.compress_ratios;
+            spec.kv_src = cfg.kv_src;
+            spec.topk_src = cfg.topk_src;
+            spec.ple_layers = cfg.ple_layers;
+            spec.shards = collect_model_shard_metadata(model_path);
+            spec.config_json_bytes = exl3_config_json_text;
+            rc_model_fp = compute_model_fingerprint(spec);
+            if (tp_size > 1) {
+                impl_->comm.ctrl.broadcast_bytes(rc_model_fp.data(), rc_model_fp.size());
+            }
         } else {
-            impl_->output_norm = impl_->load_f32_required(gguf, "output_norm.weight", false);
-            impl_->lm_head = impl_->load_weight_required(gguf, gguf.has_tensor("output.weight") ? "output.weight" : "token_embd.weight", 0, false);
+            impl_->comm.ctrl.recv_bytes(rc_model_fp.data(), rc_model_fp.size());
         }
+        rc_rank_fp = derive_rank_fingerprint(rc_model_fp, static_cast<uint32_t>(tp_size), static_cast<uint32_t>(tp_rank));
+
+        RankCacheReader rc_reader;
+        if (!rank_cache_dir.empty()) {
+            rc_path = rank_cache_file_path(rank_cache_dir, static_cast<uint32_t>(tp_rank), rc_rank_fp);
+            std::error_code ec;
+            bool exists = std::filesystem::exists(rc_path, ec);
+            if (exists) {
+                std::string val_err;
+                if (rc_reader.open_and_validate(rc_path, rc_model_fp, rc_rank_fp,
+                                                static_cast<uint32_t>(tp_size),
+                                                static_cast<uint32_t>(tp_rank),
+                                                rc_flags, val_err)) {
+                    rc_local_hit = true;
+                } else {
+                    fprintf(stderr, "[warpgrid-rank-cache] WARN: rank %d/%d rejected invalid cache %s (%s); falling back to normal load\n",
+                            tp_rank, tp_size, rc_path.c_str(), val_err.c_str());
+                }
+            }
+        }
+
+        const bool all_hit = (tp_size <= 1)
+            ? rc_local_hit
+            : (impl_->comm.ctrl.allreduce_and_u8(rc_local_hit ? 1u : 0u, tp_rank) != 0u);
+        if (all_hit) {
+            const auto t_rc0 = std::chrono::steady_clock::now();
+            const size_t allocs_mark = impl_->owned_allocs.size();
+            std::string load_err;
+            uint64_t loaded_bytes = 0;
+            bool load_ok = false;
+            try {
+                load_ok = impl_->load_rank_cache(rc_reader, cfg, tp_size, tp_rank, moe_tp_parity, load_err, loaded_bytes);
+            } catch (const std::exception& e) {
+                load_ok = false;
+                load_err = e.what();
+            }
+            if (!load_ok) {
+                fprintf(stderr, "[warpgrid-rank-cache] WARN: rank %d/%d cache load failed for %s (%s); falling back to normal load\n",
+                        tp_rank, tp_size, rc_path.c_str(), load_err.c_str());
+            }
+            const bool all_loaded = (tp_size <= 1)
+                ? load_ok
+                : (impl_->comm.ctrl.allreduce_and_u8(load_ok ? 1u : 0u, tp_rank) != 0u);
+            if (all_loaded) {
+                loaded_from_rank_cache = true;
+                double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_rc0).count();
+                double gib = static_cast<double>(loaded_bytes) / (1024.0 * 1024.0 * 1024.0);
+                fprintf(stderr, "[warpgrid-rank-cache] rank %d/%d loaded %.2f GiB from %s in %.2fs (%.2f GiB/s, cache HIT)\n",
+                        tp_rank, tp_size, gib, rc_path.c_str(), dt, dt > 0.0 ? gib / dt : 0.0);
+            } else {
+                impl_->free_allocs_since(allocs_mark);
+                impl_->d_embed_bf16 = nullptr;
+                impl_->output_norm = nullptr;
+                impl_->lm_head = CudaWeightBuf{};
+                impl_->layers.clear();
+                impl_->workers_local_embed = false;
+                rc_local_hit = false;
+            }
+        }
+        rc_reader.close();
     }
 
-    impl_->layers.resize((size_t)cfg.num_hidden_layers);
     impl_->kv_caches.resize((size_t)cfg.num_hidden_layers);
     impl_->slot_tok_history.assign((size_t)max_slots, {});
 
@@ -3423,189 +3930,235 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
     size_t comp_raw_layer_elems = (size_t)max_slots * impl_->comp_raw_cap * (size_t)cfg.head_dim;
     uint32_t topk_cap = (uint32_t)std::max(1, cfg.index_topk);
 
-    for (int l = 0; l < cfg.num_hidden_layers; ++l) {
-        auto& lw = impl_->layers[(size_t)l];
-        int ratio = cfg.compress_ratio_for(l);
-
+    if (!loaded_from_rank_cache) {
         if (impl_->is_exl3) {
-            std::string p = "layers." + std::to_string(l) + ".";
-            lw.attn_norm = impl_->load_st_f32(st_exl3, p + "attn_norm.weight", true);
-            lw.attn_sinks = impl_->attn_tp ? impl_->load_st_f32_sharded(st_exl3, p + "attn.attn_sink")
-                                           : impl_->load_st_f32(st_exl3, p + "attn.attn_sink", true);
-            lw.wq_a = impl_->load_st_exl3(st_exl3, p + "attn.wq_a", true);
-            lw.attn_q_a_norm = impl_->load_st_f32(st_exl3, p + "attn.q_norm.weight", true);
-            lw.wq_b = impl_->attn_tp ? impl_->load_st_exl3_row_sharded(st_exl3, p + "attn.wq_b")
-                                     : impl_->load_st_exl3(st_exl3, p + "attn.wq_b", true);
-            lw.wkv = impl_->load_st_exl3(st_exl3, p + "attn.wkv", true);
-            lw.attn_kv_norm = impl_->load_st_f32(st_exl3, p + "attn.kv_norm.weight", true);
-            lw.wo_a = impl_->load_st_exl3_groups(st_exl3, p + "attn.wo_a.slice.", "", (uint32_t)std::max(1, cfg.o_group_count), impl_->attn_tp);
-            lw.wo_b = impl_->attn_tp ? impl_->load_st_exl3_col_sharded(st_exl3, p + "attn.wo_b")
-                                     : impl_->load_st_exl3(st_exl3, p + "attn.wo_b", true);
-
-            lw.hc_attn_fn = impl_->load_st_dense(st_exl3, p + "hc_attn_fn", true);
-            lw.hc_attn_base = impl_->load_st_f32(st_exl3, p + "hc_attn_base", true);
-            lw.hc_attn_scale = impl_->load_st_f32(st_exl3, p + "hc_attn_scale", true);
-            lw.hc_ffn_fn = impl_->load_st_dense(st_exl3, p + "hc_ffn_fn", true);
-            lw.hc_ffn_base = impl_->load_st_f32(st_exl3, p + "hc_ffn_base", true);
-            lw.hc_ffn_scale = impl_->load_st_f32(st_exl3, p + "hc_ffn_scale", true);
-
-            if (ratio > 0 && cfg.kv_src[(size_t)l] == l) {
-                lw.comp_wkv = impl_->load_st_exl3(st_exl3, p + "attn.compressor.wkv", true);
-                lw.comp_norm = impl_->load_st_f32(st_exl3, p + "attn.compressor.norm.weight", true);
-                if (ratio > 1) lw.comp_wgate = impl_->load_st_exl3(st_exl3, p + "attn.compressor.wgate", true);
-                lw.idx_k = impl_->load_st_exl3(st_exl3, p + "attn.indexer.wk", true);
-                lw.idx_k_norm = impl_->load_st_f32(st_exl3, p + "attn.indexer.k_norm.weight", true);
-
-                size_t max_comp = (size_t)(max_seq_len / ratio) + 16;
-                impl_->kv_caches[(size_t)l].comp_raw_kv = impl_->alloc_dev<float>(comp_raw_layer_elems);
-                if (ratio > 1) {
-                    impl_->kv_caches[(size_t)l].comp_raw_score = impl_->alloc_dev<float>(comp_raw_layer_elems);
-                }
-                if (cfg.head_dim == 512) {
-                    impl_->kv_caches[(size_t)l].comp_kv = impl_->alloc_dev<uint8_t>((size_t)max_slots * max_comp * (size_t)cfg.head_dim);
-                    impl_->kv_caches[(size_t)l].comp_kv_scales = impl_->alloc_dev<float>((size_t)max_slots * max_comp * 8u);
+            if (tp_size <= 1 || tp_rank == 0) {
+                st_exl3.open_dir(model_path);
+                const auto& em = st_exl3.info("embed.weight");
+                if (em.dtype != "BF16") throw std::runtime_error("Expected BF16 embed.weight, got " + em.dtype);
+                impl_->h_embed_bf16.resize(em.nbytes / sizeof(uint16_t));
+                st_exl3.read_into("embed.weight", impl_->h_embed_bf16.data(), em.nbytes);
+            }
+            if (tp_size > 1) {
+                size_t emb_elems = (size_t)cfg.vocab_size * (size_t)cfg.hidden_size;
+                if (tp_rank == 0) {
+                    impl_->comm.ctrl.broadcast_bytes(impl_->h_embed_bf16.data(), emb_elems * sizeof(uint16_t));
                 } else {
-                    impl_->kv_caches[(size_t)l].comp_kv_f16 = impl_->alloc_dev<uint16_t>((size_t)max_slots * max_comp * (size_t)cfg.head_dim);
+                    impl_->h_embed_bf16.resize(emb_elems);
+                    impl_->comm.ctrl.recv_bytes(impl_->h_embed_bf16.data(), emb_elems * sizeof(uint16_t));
                 }
-                impl_->kv_caches[(size_t)l].comp_ik = impl_->alloc_dev<float>((size_t)max_slots * max_comp * (size_t)cfg.index_head_dim);
+                impl_->workers_local_embed = true;
             }
-            if (ratio > 0 && cfg.topk_src[(size_t)l] == l) {
-                lw.idx_q_b = impl_->load_st_exl3(st_exl3, p + "attn.indexer.wq_b", true);
-                lw.idx_proj = impl_->load_st_dense(st_exl3, p + "attn.indexer.weights_proj.weight", true);
-                impl_->kv_caches[(size_t)l].topk_sel = impl_->alloc_dev<int32_t>((size_t)max_batch_tokens * topk_cap);
-            }
-            if (cfg.engram_index(l) >= 0 && impl_->has_engram) {
-                // Replicating the tiny EXL3 engram.wkv (~12 MB) avoids two 191 MB AllReduces in prefill_4k
-                // and two RDMA AllReduces per decode step across all concurrencies.
-                impl_->engram_tp = false;
-                lw.engram_kv = impl_->load_st_exl3(st_exl3, p + "engram.wkv", true);
-                lw.engram_gate = impl_->load_st_engram_gate(st_exl3, p + "engram.k_weight", p + "engram.q_weight");
-            }
-
-            lw.ffn_norm = impl_->load_st_f32(st_exl3, p + "ffn_norm.weight", true);
-            lw.router = impl_->load_st_dense(st_exl3, p + "ffn.gate.weight", true);
-            lw.router_bias = impl_->load_st_f32(st_exl3, p + "ffn.gate.bias", true);
-            bool moe_tp = (tp_size > 1 && cfg.expert_intermediate_size > 0 &&
-                           (cfg.expert_intermediate_size % 128) == 0 &&
-                           (cfg.expert_intermediate_size / 128) >= tp_size);
-            bool moe_tp_parity = (moe_tp && tp_size == 2 &&
-                                  ((cfg.expert_intermediate_size / 128) % 2) == 1 &&
-                                  ((cfg.expert_intermediate_size / 128 + 1) / 2) <= 24 &&
-                                  cfg.hidden_size >= 1024 &&
-                                  cfg.n_routed_experts <= 512 &&
-                                  (cfg.n_routed_experts % 2) == 0);
-            if (moe_tp_parity) {
-                impl_->load_st_exl3_groups_tp_parity(st_exl3, p + "ffn.experts.", ".w1", (uint32_t)cfg.n_routed_experts, false, lw.ffn_gate_exps, lw.ffn_gate_exps_odd);
-                impl_->load_st_exl3_groups_tp_parity(st_exl3, p + "ffn.experts.", ".w3", (uint32_t)cfg.n_routed_experts, false, lw.ffn_up_exps, lw.ffn_up_exps_odd);
-                impl_->load_st_exl3_groups_tp_parity(st_exl3, p + "ffn.experts.", ".w2", (uint32_t)cfg.n_routed_experts, true, lw.ffn_down_exps, lw.ffn_down_exps_odd);
-            } else if (moe_tp) {
-                lw.ffn_gate_exps = impl_->load_st_exl3_groups_tp(st_exl3, p + "ffn.experts.", ".w1", (uint32_t)cfg.n_routed_experts, false, l);
-                lw.ffn_up_exps = impl_->load_st_exl3_groups_tp(st_exl3, p + "ffn.experts.", ".w3", (uint32_t)cfg.n_routed_experts, false, l);
-                lw.ffn_down_exps = impl_->load_st_exl3_groups_tp(st_exl3, p + "ffn.experts.", ".w2", (uint32_t)cfg.n_routed_experts, true, l);
-            } else {
-                lw.ffn_gate_exps = impl_->load_st_exl3_groups(st_exl3, p + "ffn.experts.", ".w1", (uint32_t)cfg.n_routed_experts, tp_size > 1);
-                lw.ffn_up_exps = impl_->load_st_exl3_groups(st_exl3, p + "ffn.experts.", ".w3", (uint32_t)cfg.n_routed_experts, tp_size > 1);
-                lw.ffn_down_exps = impl_->load_st_exl3_groups(st_exl3, p + "ffn.experts.", ".w2", (uint32_t)cfg.n_routed_experts, tp_size > 1);
-            }
-            if (impl_->shexp_tp) {
-                lw.ffn_gate_shexp = impl_->load_st_exl3_row_sharded(st_exl3, p + "ffn.shared_experts.w1");
-                lw.ffn_up_shexp = impl_->load_st_exl3_row_sharded(st_exl3, p + "ffn.shared_experts.w3");
-                lw.ffn_down_shexp = impl_->load_st_exl3_col_sharded(st_exl3, p + "ffn.shared_experts.w2");
-            } else if (tp_size <= 1 || tp_rank == 0) {
-                lw.ffn_gate_shexp = impl_->load_st_exl3(st_exl3, p + "ffn.shared_experts.w1", false);
-                lw.ffn_up_shexp = impl_->load_st_exl3(st_exl3, p + "ffn.shared_experts.w3", false);
-                lw.ffn_down_shexp = impl_->load_st_exl3(st_exl3, p + "ffn.shared_experts.w2", false);
-            }
-            if ((tp_size <= 1 || tp_rank == 0) && (((l + 1) % 4 == 0) || l + 1 == cfg.num_hidden_layers)) {
-                st_exl3.evict_all_pages();
-            }
-        } else {
-            std::string p = "blk." + std::to_string(l) + ".";
-            lw.attn_norm = impl_->load_f32_required(gguf, p + "attn_norm.weight", true);
-            lw.attn_sinks = impl_->attn_tp ? impl_->load_f32_sharded(gguf, p + "attn_sinks.weight")
-                                           : impl_->load_f32_required(gguf, p + "attn_sinks.weight", true);
-            lw.wq_a = impl_->load_weight_required(gguf, p + "attn_q_a.weight", 0, true);
-            lw.attn_q_a_norm = impl_->load_f32_required(gguf, p + "attn_q_a_norm.weight", true);
-            lw.wq_b = impl_->attn_tp ? impl_->load_weight_row_sharded(gguf, p + "attn_q_b.weight")
-                                     : impl_->load_weight_required(gguf, p + "attn_q_b.weight", 0, true);
-            lw.wkv = impl_->load_weight_required(gguf, p + "attn_kv.weight", 0, true);
-            lw.attn_kv_norm = impl_->load_f32_required(gguf, p + "attn_kv_a_norm.weight", true);
-            lw.wo_a = impl_->attn_tp ? impl_->load_weight_ep_sharded(gguf, p + "attn_output_a.weight", (uint32_t)std::max(1, cfg.o_group_count))
-                                     : impl_->load_weight_required(gguf, p + "attn_output_a.weight", (uint32_t)std::max(1, cfg.o_group_count), true);
-            lw.wo_b = impl_->attn_tp ? impl_->load_weight_col_sharded(gguf, p + "attn_output_b.weight")
-                                     : impl_->load_weight_required(gguf, p + "attn_output_b.weight", 0, true);
-
-            lw.hc_attn_fn = impl_->load_weight_required(gguf, p + "hc_attn_fn.weight", 0, true);
-            lw.hc_attn_base = impl_->load_f32_required(gguf, p + "hc_attn_base.weight", true);
-            lw.hc_attn_scale = impl_->load_f32_required(gguf, p + "hc_attn_scale.weight", true);
-            lw.hc_ffn_fn = impl_->load_weight_required(gguf, p + "hc_ffn_fn.weight", 0, true);
-            lw.hc_ffn_base = impl_->load_f32_required(gguf, p + "hc_ffn_base.weight", true);
-            lw.hc_ffn_scale = impl_->load_f32_required(gguf, p + "hc_ffn_scale.weight", true);
-
-            if (ratio > 0 && cfg.kv_src[(size_t)l] == l) {
-                lw.comp_wkv = impl_->load_weight_required(gguf, p + "attn_compressor_kv.weight", 0, true);
-                lw.comp_norm = impl_->load_f32_required(gguf, p + "attn_compressor_norm.weight", true);
-                if (ratio > 1) lw.comp_wgate = impl_->load_weight_required(gguf, p + "attn_compressor_gate.weight", 0, true);
-                lw.idx_k = impl_->load_weight_required(gguf, p + "indexer.attn_k.weight", 0, true);
-                lw.idx_k_norm = impl_->load_f32_required(gguf, p + "indexer.k_norm.weight", true);
-
-                size_t max_comp = (size_t)(max_seq_len / ratio) + 16;
-                impl_->kv_caches[(size_t)l].comp_raw_kv = impl_->alloc_dev<float>(comp_raw_layer_elems);
-                if (ratio > 1) {
-                    impl_->kv_caches[(size_t)l].comp_raw_score = impl_->alloc_dev<float>(comp_raw_layer_elems);
-                }
-                if (cfg.head_dim == 512) {
-                    impl_->kv_caches[(size_t)l].comp_kv = impl_->alloc_dev<uint8_t>((size_t)max_slots * max_comp * (size_t)cfg.head_dim);
-                    impl_->kv_caches[(size_t)l].comp_kv_scales = impl_->alloc_dev<float>((size_t)max_slots * max_comp * 8u);
-                } else {
-                    impl_->kv_caches[(size_t)l].comp_kv_f16 = impl_->alloc_dev<uint16_t>((size_t)max_slots * max_comp * (size_t)cfg.head_dim);
-                }
-                impl_->kv_caches[(size_t)l].comp_ik = impl_->alloc_dev<float>((size_t)max_slots * max_comp * (size_t)cfg.index_head_dim);
-            }
-            if (ratio > 0 && cfg.topk_src[(size_t)l] == l) {
-                lw.idx_q_b = impl_->load_weight_required(gguf, p + "indexer.attn_q_b.weight", 0, true);
-                lw.idx_proj = impl_->load_weight_required(gguf, p + "indexer.proj.weight", 0, true);
-                impl_->kv_caches[(size_t)l].topk_sel = impl_->alloc_dev<int32_t>((size_t)max_batch_tokens * topk_cap);
-            }
-            if (cfg.engram_index(l) >= 0) {
-                lw.engram_kv = impl_->load_weight_required(gguf, p + "engram_kv.weight", 0, true);
-                lw.engram_gate = impl_->load_f32_required(gguf, p + "engram_gate.weight", true);
-            }
-
-            lw.ffn_norm = impl_->load_f32_required(gguf, p + "ffn_norm.weight", true);
-            lw.router = impl_->load_weight_required(gguf, p + "ffn_gate_inp.weight", 0, true);
-            lw.router_bias = impl_->load_f32_required(gguf, p + "exp_probs_b.bias", true);
-            lw.ffn_gate_exps = impl_->load_weight_ep_sharded(gguf, p + "ffn_gate_exps.weight");
-            lw.ffn_up_exps = impl_->load_weight_ep_sharded(gguf, p + "ffn_up_exps.weight");
-            lw.ffn_down_exps = impl_->load_weight_ep_sharded(gguf, p + "ffn_down_exps.weight");
-            if (impl_->shexp_tp) {
-                lw.ffn_gate_shexp = impl_->load_weight_row_range_sharded(gguf, p + "ffn_gate_shexp.weight", 256u);
-                lw.ffn_up_shexp = impl_->load_weight_row_range_sharded(gguf, p + "ffn_up_shexp.weight", 256u);
-                lw.ffn_down_shexp = impl_->load_weight_col_range_sharded(gguf, p + "ffn_down_shexp.weight", 256u);
-            } else if (tp_size <= 1 || tp_rank == 0) {
-                lw.ffn_gate_shexp = impl_->load_weight_required(gguf, p + "ffn_gate_shexp.weight", 0, false);
-                lw.ffn_up_shexp = impl_->load_weight_required(gguf, p + "ffn_up_shexp.weight", 0, false);
-                lw.ffn_down_shexp = impl_->load_weight_required(gguf, p + "ffn_down_shexp.weight", 0, false);
+            if (!impl_->h_embed_bf16.empty()) {
+                size_t emb_elems = impl_->h_embed_bf16.size();
+                impl_->d_embed_bf16 = impl_->alloc_dev<uint16_t>(emb_elems);
+                cuda_check(cudaMemcpy(impl_->d_embed_bf16, impl_->h_embed_bf16.data(),
+                                      emb_elems * sizeof(uint16_t), cudaMemcpyHostToDevice), "upload_embed_bf16");
+                impl_->h_embed_bf16.clear();
+                impl_->h_embed_bf16.shrink_to_fit();
             }
         }
 
+        if (impl_->lm_head_tp) {
+            impl_->output_norm = impl_->load_st_f32(st_exl3, "norm.weight", true);
+            impl_->lm_head = impl_->load_st_exl3_row_sharded(st_exl3, "head");
+        } else if (tp_size <= 1 || tp_rank == 0) {
+            if (impl_->is_exl3) {
+                impl_->output_norm = impl_->load_st_f32(st_exl3, "norm.weight", false);
+                impl_->lm_head = impl_->load_st_exl3(st_exl3, "head", false);
+            } else {
+                impl_->output_norm = impl_->load_f32_required(gguf, "output_norm.weight", false);
+                impl_->lm_head = impl_->load_weight_required(gguf, gguf.has_tensor("output.weight") ? "output.weight" : "token_embd.weight", 0, false);
+            }
+        }
+
+        impl_->layers.assign((size_t)cfg.num_hidden_layers, CudaLayerWeights{});
+        for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+            auto& lw = impl_->layers[(size_t)l];
+            int ratio = cfg.compress_ratio_for(l);
+
+            if (impl_->is_exl3) {
+                std::string p = "layers." + std::to_string(l) + ".";
+                lw.attn_norm = impl_->load_st_f32(st_exl3, p + "attn_norm.weight", true);
+                lw.attn_sinks = impl_->attn_tp ? impl_->load_st_f32_sharded(st_exl3, p + "attn.attn_sink")
+                                               : impl_->load_st_f32(st_exl3, p + "attn.attn_sink", true);
+                lw.wq_a = impl_->load_st_exl3(st_exl3, p + "attn.wq_a", true);
+                lw.attn_q_a_norm = impl_->load_st_f32(st_exl3, p + "attn.q_norm.weight", true);
+                lw.wq_b = impl_->attn_tp ? impl_->load_st_exl3_row_sharded(st_exl3, p + "attn.wq_b")
+                                         : impl_->load_st_exl3(st_exl3, p + "attn.wq_b", true);
+                lw.wkv = impl_->load_st_exl3(st_exl3, p + "attn.wkv", true);
+                lw.attn_kv_norm = impl_->load_st_f32(st_exl3, p + "attn.kv_norm.weight", true);
+                lw.wo_a = impl_->load_st_exl3_groups(st_exl3, p + "attn.wo_a.slice.", "", (uint32_t)std::max(1, cfg.o_group_count), impl_->attn_tp);
+                lw.wo_b = impl_->attn_tp ? impl_->load_st_exl3_col_sharded(st_exl3, p + "attn.wo_b")
+                                         : impl_->load_st_exl3(st_exl3, p + "attn.wo_b", true);
+
+                lw.hc_attn_fn = impl_->load_st_dense(st_exl3, p + "hc_attn_fn", true);
+                lw.hc_attn_base = impl_->load_st_f32(st_exl3, p + "hc_attn_base", true);
+                lw.hc_attn_scale = impl_->load_st_f32(st_exl3, p + "hc_attn_scale", true);
+                lw.hc_ffn_fn = impl_->load_st_dense(st_exl3, p + "hc_ffn_fn", true);
+                lw.hc_ffn_base = impl_->load_st_f32(st_exl3, p + "hc_ffn_base", true);
+                lw.hc_ffn_scale = impl_->load_st_f32(st_exl3, p + "hc_ffn_scale", true);
+
+                if (ratio > 0 && cfg.kv_src[(size_t)l] == l) {
+                    lw.comp_wkv = impl_->load_st_exl3(st_exl3, p + "attn.compressor.wkv", true);
+                    lw.comp_norm = impl_->load_st_f32(st_exl3, p + "attn.compressor.norm.weight", true);
+                    if (ratio > 1) lw.comp_wgate = impl_->load_st_exl3(st_exl3, p + "attn.compressor.wgate", true);
+                    lw.idx_k = impl_->load_st_exl3(st_exl3, p + "attn.indexer.wk", true);
+                    lw.idx_k_norm = impl_->load_st_f32(st_exl3, p + "attn.indexer.k_norm.weight", true);
+                }
+                if (ratio > 0 && cfg.topk_src[(size_t)l] == l) {
+                    lw.idx_q_b = impl_->load_st_exl3(st_exl3, p + "attn.indexer.wq_b", true);
+                    lw.idx_proj = impl_->load_st_dense(st_exl3, p + "attn.indexer.weights_proj.weight", true);
+                }
+                if (cfg.engram_index(l) >= 0 && impl_->has_engram) {
+                    // Replicating the tiny EXL3 engram.wkv (~12 MB) avoids two 191 MB AllReduces in prefill_4k
+                    // and two RDMA AllReduces per decode step across all concurrencies.
+                    impl_->engram_tp = false;
+                    lw.engram_kv = impl_->load_st_exl3(st_exl3, p + "engram.wkv", true);
+                    lw.engram_gate = impl_->load_st_engram_gate(st_exl3, p + "engram.k_weight", p + "engram.q_weight");
+                }
+
+                lw.ffn_norm = impl_->load_st_f32(st_exl3, p + "ffn_norm.weight", true);
+                lw.router = impl_->load_st_dense(st_exl3, p + "ffn.gate.weight", true);
+                lw.router_bias = impl_->load_st_f32(st_exl3, p + "ffn.gate.bias", true);
+                if (moe_tp_parity) {
+                    impl_->load_st_exl3_groups_tp_parity(st_exl3, p + "ffn.experts.", ".w1", (uint32_t)cfg.n_routed_experts, false, lw.ffn_gate_exps, lw.ffn_gate_exps_odd);
+                    impl_->load_st_exl3_groups_tp_parity(st_exl3, p + "ffn.experts.", ".w3", (uint32_t)cfg.n_routed_experts, false, lw.ffn_up_exps, lw.ffn_up_exps_odd);
+                    impl_->load_st_exl3_groups_tp_parity(st_exl3, p + "ffn.experts.", ".w2", (uint32_t)cfg.n_routed_experts, true, lw.ffn_down_exps, lw.ffn_down_exps_odd);
+                } else if (moe_tp) {
+                    lw.ffn_gate_exps = impl_->load_st_exl3_groups_tp(st_exl3, p + "ffn.experts.", ".w1", (uint32_t)cfg.n_routed_experts, false, l);
+                    lw.ffn_up_exps = impl_->load_st_exl3_groups_tp(st_exl3, p + "ffn.experts.", ".w3", (uint32_t)cfg.n_routed_experts, false, l);
+                    lw.ffn_down_exps = impl_->load_st_exl3_groups_tp(st_exl3, p + "ffn.experts.", ".w2", (uint32_t)cfg.n_routed_experts, true, l);
+                } else {
+                    lw.ffn_gate_exps = impl_->load_st_exl3_groups(st_exl3, p + "ffn.experts.", ".w1", (uint32_t)cfg.n_routed_experts, tp_size > 1);
+                    lw.ffn_up_exps = impl_->load_st_exl3_groups(st_exl3, p + "ffn.experts.", ".w3", (uint32_t)cfg.n_routed_experts, tp_size > 1);
+                    lw.ffn_down_exps = impl_->load_st_exl3_groups(st_exl3, p + "ffn.experts.", ".w2", (uint32_t)cfg.n_routed_experts, tp_size > 1);
+                }
+                if (impl_->shexp_tp) {
+                    lw.ffn_gate_shexp = impl_->load_st_exl3_row_sharded(st_exl3, p + "ffn.shared_experts.w1");
+                    lw.ffn_up_shexp = impl_->load_st_exl3_row_sharded(st_exl3, p + "ffn.shared_experts.w3");
+                    lw.ffn_down_shexp = impl_->load_st_exl3_col_sharded(st_exl3, p + "ffn.shared_experts.w2");
+                } else if (tp_size <= 1 || tp_rank == 0) {
+                    lw.ffn_gate_shexp = impl_->load_st_exl3(st_exl3, p + "ffn.shared_experts.w1", false);
+                    lw.ffn_up_shexp = impl_->load_st_exl3(st_exl3, p + "ffn.shared_experts.w3", false);
+                    lw.ffn_down_shexp = impl_->load_st_exl3(st_exl3, p + "ffn.shared_experts.w2", false);
+                }
+                if ((tp_size <= 1 || tp_rank == 0) && (((l + 1) % 4 == 0) || l + 1 == cfg.num_hidden_layers)) {
+                    st_exl3.evict_all_pages();
+                }
+            } else {
+                std::string p = "blk." + std::to_string(l) + ".";
+                lw.attn_norm = impl_->load_f32_required(gguf, p + "attn_norm.weight", true);
+                lw.attn_sinks = impl_->attn_tp ? impl_->load_f32_sharded(gguf, p + "attn_sinks.weight")
+                                               : impl_->load_f32_required(gguf, p + "attn_sinks.weight", true);
+                lw.wq_a = impl_->load_weight_required(gguf, p + "attn_q_a.weight", 0, true);
+                lw.attn_q_a_norm = impl_->load_f32_required(gguf, p + "attn_q_a_norm.weight", true);
+                lw.wq_b = impl_->attn_tp ? impl_->load_weight_row_sharded(gguf, p + "attn_q_b.weight")
+                                         : impl_->load_weight_required(gguf, p + "attn_q_b.weight", 0, true);
+                lw.wkv = impl_->load_weight_required(gguf, p + "attn_kv.weight", 0, true);
+                lw.attn_kv_norm = impl_->load_f32_required(gguf, p + "attn_kv_a_norm.weight", true);
+                lw.wo_a = impl_->attn_tp ? impl_->load_weight_ep_sharded(gguf, p + "attn_output_a.weight", (uint32_t)std::max(1, cfg.o_group_count))
+                                         : impl_->load_weight_required(gguf, p + "attn_output_a.weight", (uint32_t)std::max(1, cfg.o_group_count), true);
+                lw.wo_b = impl_->attn_tp ? impl_->load_weight_col_sharded(gguf, p + "attn_output_b.weight")
+                                         : impl_->load_weight_required(gguf, p + "attn_output_b.weight", 0, true);
+
+                lw.hc_attn_fn = impl_->load_weight_required(gguf, p + "hc_attn_fn.weight", 0, true);
+                lw.hc_attn_base = impl_->load_f32_required(gguf, p + "hc_attn_base.weight", true);
+                lw.hc_attn_scale = impl_->load_f32_required(gguf, p + "hc_attn_scale.weight", true);
+                lw.hc_ffn_fn = impl_->load_weight_required(gguf, p + "hc_ffn_fn.weight", 0, true);
+                lw.hc_ffn_base = impl_->load_f32_required(gguf, p + "hc_ffn_base.weight", true);
+                lw.hc_ffn_scale = impl_->load_f32_required(gguf, p + "hc_ffn_scale.weight", true);
+
+                if (ratio > 0 && cfg.kv_src[(size_t)l] == l) {
+                    lw.comp_wkv = impl_->load_weight_required(gguf, p + "attn_compressor_kv.weight", 0, true);
+                    lw.comp_norm = impl_->load_f32_required(gguf, p + "attn_compressor_norm.weight", true);
+                    if (ratio > 1) lw.comp_wgate = impl_->load_weight_required(gguf, p + "attn_compressor_gate.weight", 0, true);
+                    lw.idx_k = impl_->load_weight_required(gguf, p + "indexer.attn_k.weight", 0, true);
+                    lw.idx_k_norm = impl_->load_f32_required(gguf, p + "indexer.k_norm.weight", true);
+                }
+                if (ratio > 0 && cfg.topk_src[(size_t)l] == l) {
+                    lw.idx_q_b = impl_->load_weight_required(gguf, p + "indexer.attn_q_b.weight", 0, true);
+                    lw.idx_proj = impl_->load_weight_required(gguf, p + "indexer.proj.weight", 0, true);
+                }
+                if (cfg.engram_index(l) >= 0) {
+                    lw.engram_kv = impl_->load_weight_required(gguf, p + "engram_kv.weight", 0, true);
+                    lw.engram_gate = impl_->load_f32_required(gguf, p + "engram_gate.weight", true);
+                }
+
+                lw.ffn_norm = impl_->load_f32_required(gguf, p + "ffn_norm.weight", true);
+                lw.router = impl_->load_weight_required(gguf, p + "ffn_gate_inp.weight", 0, true);
+                lw.router_bias = impl_->load_f32_required(gguf, p + "exp_probs_b.bias", true);
+                lw.ffn_gate_exps = impl_->load_weight_ep_sharded(gguf, p + "ffn_gate_exps.weight");
+                lw.ffn_up_exps = impl_->load_weight_ep_sharded(gguf, p + "ffn_up_exps.weight");
+                lw.ffn_down_exps = impl_->load_weight_ep_sharded(gguf, p + "ffn_down_exps.weight");
+                if (impl_->shexp_tp) {
+                    lw.ffn_gate_shexp = impl_->load_weight_row_range_sharded(gguf, p + "ffn_gate_shexp.weight", 256u);
+                    lw.ffn_up_shexp = impl_->load_weight_row_range_sharded(gguf, p + "ffn_up_shexp.weight", 256u);
+                    lw.ffn_down_shexp = impl_->load_weight_col_range_sharded(gguf, p + "ffn_down_shexp.weight", 256u);
+                } else if (tp_size <= 1 || tp_rank == 0) {
+                    lw.ffn_gate_shexp = impl_->load_weight_required(gguf, p + "ffn_gate_shexp.weight", 0, false);
+                    lw.ffn_up_shexp = impl_->load_weight_required(gguf, p + "ffn_up_shexp.weight", 0, false);
+                    lw.ffn_down_shexp = impl_->load_weight_required(gguf, p + "ffn_down_shexp.weight", 0, false);
+                }
+            }
+
+            if ((tp_size > 1 || impl_->is_exl3) && ((l + 1) % 10 == 0 || l + 1 == cfg.num_hidden_layers)) {
+                if (lw.ffn_gate_exps.e_count == (uint32_t)cfg.n_routed_experts && tp_size > 1) {
+                    fprintf(stderr, "[warpgrid-ds%s] rank %d/%d loaded layer %d/%d (TP=%d MoE local_I=%u)\n",
+                            impl_->is_exl3 ? "-exl3" : "-ep",
+                            tp_rank, tp_size, l + 1, cfg.num_hidden_layers, tp_size, lw.ffn_gate_exps.rows);
+                } else {
+                    fprintf(stderr, "[warpgrid-ds%s] rank %d/%d loaded layer %d/%d (local experts %u..%u)\n",
+                            impl_->is_exl3 ? "-exl3" : "-ep",
+                            tp_rank, tp_size, l + 1, cfg.num_hidden_layers,
+                            impl_->ep_plan.e_start, impl_->ep_plan.e_start + impl_->ep_plan.e_count);
+                }
+            }
+        }
+
+        if (rank_cache_eligible && !rc_local_hit) {
+            const auto t_w0 = std::chrono::steady_clock::now();
+            std::string save_err;
+            uint64_t saved_bytes = 0;
+            if (impl_->save_rank_cache(rc_path, rc_model_fp, rc_rank_fp,
+                                       static_cast<uint32_t>(tp_size),
+                                       static_cast<uint32_t>(tp_rank),
+                                       rc_flags, cfg, save_err, saved_bytes)) {
+                double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_w0).count();
+                double gib = static_cast<double>(saved_bytes) / (1024.0 * 1024.0 * 1024.0);
+                fprintf(stderr, "[warpgrid-rank-cache] rank %d/%d wrote %.2f GiB to %s in %.2fs (%.2f GiB/s)\n",
+                        tp_rank, tp_size, gib, rc_path.c_str(), dt, dt > 0.0 ? gib / dt : 0.0);
+            } else {
+                fprintf(stderr, "[warpgrid-rank-cache] WARN: rank %d/%d failed to write cache %s (%s)\n",
+                        tp_rank, tp_size, rc_path.c_str(), save_err.c_str());
+            }
+        }
+    }
+
+    for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+        int ratio = cfg.compress_ratio_for(l);
+        if (ratio > 0 && cfg.kv_src[(size_t)l] == l) {
+            size_t max_comp = (size_t)(max_seq_len / ratio) + 16;
+            impl_->kv_caches[(size_t)l].comp_raw_kv = impl_->alloc_dev<float>(comp_raw_layer_elems);
+            if (ratio > 1) {
+                impl_->kv_caches[(size_t)l].comp_raw_score = impl_->alloc_dev<float>(comp_raw_layer_elems);
+            }
+            if (cfg.head_dim == 512) {
+                impl_->kv_caches[(size_t)l].comp_kv = impl_->alloc_dev<uint8_t>((size_t)max_slots * max_comp * (size_t)cfg.head_dim);
+                impl_->kv_caches[(size_t)l].comp_kv_scales = impl_->alloc_dev<float>((size_t)max_slots * max_comp * 8u);
+            } else {
+                impl_->kv_caches[(size_t)l].comp_kv_f16 = impl_->alloc_dev<uint16_t>((size_t)max_slots * max_comp * (size_t)cfg.head_dim);
+            }
+            impl_->kv_caches[(size_t)l].comp_ik = impl_->alloc_dev<float>((size_t)max_slots * max_comp * (size_t)cfg.index_head_dim);
+        }
+        if (ratio > 0 && cfg.topk_src[(size_t)l] == l) {
+            impl_->kv_caches[(size_t)l].topk_sel = impl_->alloc_dev<int32_t>((size_t)max_batch_tokens * topk_cap);
+        }
         if (cfg.head_dim == 512) {
             impl_->kv_caches[(size_t)l].kv_cache = impl_->alloc_dev<uint8_t>(kv_layer_elems);
             impl_->kv_caches[(size_t)l].kv_scales = impl_->alloc_dev<float>((size_t)max_slots * impl_->kv_ring_cap * 8u);
         } else {
             impl_->kv_caches[(size_t)l].kv_cache_f16 = impl_->alloc_dev<uint16_t>(kv_layer_elems);
-        }
-        if ((tp_size > 1 || impl_->is_exl3) && ((l + 1) % 10 == 0 || l + 1 == cfg.num_hidden_layers)) {
-            if (lw.ffn_gate_exps.e_count == (uint32_t)cfg.n_routed_experts && tp_size > 1) {
-                fprintf(stderr, "[warpgrid-ds%s] rank %d/%d loaded layer %d/%d (TP=%d MoE local_I=%u)\n",
-                        impl_->is_exl3 ? "-exl3" : "-ep",
-                        tp_rank, tp_size, l + 1, cfg.num_hidden_layers, tp_size, lw.ffn_gate_exps.rows);
-            } else {
-                fprintf(stderr, "[warpgrid-ds%s] rank %d/%d loaded layer %d/%d (local experts %u..%u)\n",
-                        impl_->is_exl3 ? "-exl3" : "-ep",
-                        tp_rank, tp_size, l + 1, cfg.num_hidden_layers,
-                        impl_->ep_plan.e_start, impl_->ep_plan.e_start + impl_->ep_plan.e_count);
-            }
         }
     }
 
@@ -3790,6 +4343,9 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
     uint8_t load_exl3_dspark = 0u;
     if (impl_->is_exl3) {
         if (tp_size <= 1 || tp_rank == 0) {
+            if (loaded_from_rank_cache && dspark_path.empty() && draft_k > 0) {
+                st_exl3.open_dir(model_path);
+            }
             load_exl3_dspark = (dspark_path.empty() && draft_k > 0 && st_exl3.has("mtp.0.main_proj.trellis")) ? 1u : 0u;
             if (tp_size > 1) impl_->comm.ctrl.broadcast_bytes(&load_exl3_dspark, 1);
         } else {

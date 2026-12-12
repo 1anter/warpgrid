@@ -5,10 +5,22 @@
 #elif !defined(WARPGRID_METAL)
 #include <cuda_runtime.h>
 #endif
+#ifdef _WIN32
+#include "win32_compat.hpp"
+#include <fcntl.h>
+#include <sys/stat.h>
+#ifndef S_ISREG
+#define S_ISREG(m) (((m) & _S_IFMT) == _S_IFREG)
+#endif
+#ifndef S_ISDIR
+#define S_ISDIR(m) (((m) & _S_IFMT) == _S_IFDIR)
+#endif
+#else
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -96,17 +108,47 @@ class SafetensorsFile {
         }
     }
 
-    static void pread_exact(int fd, void* dst, size_t nbytes, off_t offset, const std::string& ctx) {
+    static void pread_exact(int fd, void* dst, size_t nbytes, int64_t offset, const std::string& ctx) {
         uint8_t* out = static_cast<uint8_t*>(dst);
         size_t got = 0;
         while (got < nbytes) {
-            ssize_t r = ::pread(fd, out + got, nbytes - got, offset + static_cast<off_t>(got));
+#ifdef _WIN32
+            ssize_t r = ink::win32::pread_fd(fd, out + got, nbytes - got, offset + static_cast<int64_t>(got));
+#else
+            ssize_t r = ::pread(fd, out + got, nbytes - got, static_cast<off_t>(offset + static_cast<int64_t>(got)));
+#endif
             if (r <= 0) throw std::runtime_error("pread failed for " + ctx);
             got += static_cast<size_t>(r);
         }
     }
 
     size_t open_shard(const std::string& path, std::unordered_map<std::string, TensorMeta>& shard_meta) {
+#ifdef _WIN32
+        int fd = ::_open(path.c_str(), _O_RDONLY | _O_BINARY);
+        if (fd < 0) throw std::runtime_error("Failed to open safetensors: " + path);
+
+        struct __stat64 st_buf{};
+        if (::_fstat64(fd, &st_buf) != 0 || !S_ISREG(st_buf.st_mode) || st_buf.st_size < 8) {
+            ::_close(fd);
+            throw std::runtime_error("Invalid safetensors file: " + path);
+        }
+        const size_t file_size = static_cast<size_t>(st_buf.st_size);
+
+        uint64_t hlen = 0;
+        if (ink::win32::pread_fd(fd, &hlen, 8, 0) != 8) {
+            ::_close(fd);
+            throw std::runtime_error("Failed to read safetensors header length: " + path);
+        }
+        if (hlen == 0 || hlen > kMaxHeaderBytes || hlen > file_size - 8) {
+            ::_close(fd);
+            throw std::runtime_error("Invalid safetensors header length in " + path);
+        }
+
+        const size_t data_base = 8 + static_cast<size_t>(hlen);
+        const size_t data_size = file_size - data_base;
+
+        void* mapped = ink::win32::mmap_readonly_fd(fd, file_size);
+#else
         int fd = ::open(path.c_str(), O_RDONLY);
         if (fd < 0) throw std::runtime_error("Failed to open safetensors: " + path);
 
@@ -134,6 +176,7 @@ class SafetensorsFile {
         if (mapped == MAP_FAILED) {
             mapped = nullptr;
         }
+#endif
 
         std::string hbuf;
         try {
@@ -222,8 +265,13 @@ class SafetensorsFile {
             shards_.push_back(std::move(sh));
             return shard_idx;
         } catch (...) {
+#ifdef _WIN32
+            if (mapped != nullptr) ink::win32::munmap_readonly(mapped, file_size);
+            ::_close(fd);
+#else
             if (mapped != nullptr) ::munmap(mapped, file_size);
             ::close(fd);
+#endif
             throw;
         }
     }
@@ -279,6 +327,20 @@ public:
         gpu_ptrs_.clear();
 #endif
         for (auto& sh : shards_) {
+#ifdef _WIN32
+            if (sh.mapped != nullptr && sh.file_size > 0) {
+                ink::win32::munmap_readonly(sh.mapped, sh.file_size);
+            }
+            if (sh.fd >= 0) {
+                ::_close(sh.fd);
+            }
+            if (sh.fd_nocache >= 0) {
+                ::_close(sh.fd_nocache);
+            }
+            if (sh.fd_direct >= 0) {
+                ::_close(sh.fd_direct);
+            }
+#else
             if (sh.mapped != nullptr && sh.file_size > 0) {
                 ::munmap(sh.mapped, sh.file_size);
             }
@@ -291,17 +353,26 @@ public:
             if (sh.fd_direct >= 0) {
                 ::close(sh.fd_direct);
             }
+#endif
         }
         shards_.clear();
         meta_.clear();
     }
 
     void open(const std::string& path) {
+#ifdef _WIN32
+        struct __stat64 st_buf{};
+        if (::_stat64(path.c_str(), &st_buf) == 0 && S_ISDIR(st_buf.st_mode)) {
+            open_dir(path);
+            return;
+        }
+#else
         struct stat st_buf{};
         if (::stat(path.c_str(), &st_buf) == 0 && S_ISDIR(st_buf.st_mode)) {
             open_dir(path);
             return;
         }
+#endif
         close_all();
         try {
             std::unordered_map<std::string, TensorMeta> shard_meta;
@@ -478,7 +549,7 @@ public:
         if (sh.mapped != nullptr) {
             std::memcpy(dst, static_cast<const uint8_t*>(sh.mapped) + sh.data_base + m.offset + byte_offset, nbytes);
         } else {
-            pread_exact(sh.fd, dst, nbytes, static_cast<off_t>(sh.data_base + m.offset + byte_offset), name);
+            pread_exact(sh.fd, dst, nbytes, static_cast<int64_t>(sh.data_base + m.offset + byte_offset), name);
         }
     }
 
@@ -489,14 +560,14 @@ public:
         }
         if (nbytes == 0) return;
         const auto& sh = shards_.at(m.shard_idx);
-        pread_exact(sh.fd, dst, nbytes, static_cast<off_t>(sh.data_base + m.offset + byte_offset), name);
+        pread_exact(sh.fd, dst, nbytes, static_cast<int64_t>(sh.data_base + m.offset + byte_offset), name);
     }
 
     struct ResolvedSlice {
         int fd = -1;
         int fd_nocache = -1;
         size_t shard_idx = 0;
-        off_t file_offset = 0;
+        int64_t file_offset = 0;
         size_t nbytes = 0;
     };
 
@@ -510,7 +581,7 @@ public:
         rs.fd = sh.fd;
         rs.fd_nocache = (sh.fd_nocache >= 0) ? sh.fd_nocache : sh.fd;
         rs.shard_idx = m.shard_idx;
-        rs.file_offset = static_cast<off_t>(sh.data_base + m.offset);
+        rs.file_offset = static_cast<int64_t>(sh.data_base + m.offset);
         rs.nbytes = m.nbytes;
         return rs;
     }
@@ -521,7 +592,7 @@ public:
         }
         if (nbytes == 0) return;
         int use_fd = nocache ? rs.fd_nocache : rs.fd;
-        pread_exact(use_fd, dst, nbytes, rs.file_offset + static_cast<off_t>(byte_offset), "resolved_slice");
+        pread_exact(use_fd, dst, nbytes, rs.file_offset + static_cast<int64_t>(byte_offset), "resolved_slice");
     }
 
     void pread_nocache_slice(const std::string& name, size_t byte_offset, void* dst, size_t nbytes) const {
@@ -532,15 +603,17 @@ public:
         if (nbytes == 0) return;
         const auto& sh = shards_.at(m.shard_idx);
         int use_fd = (sh.fd_nocache >= 0) ? sh.fd_nocache : sh.fd;
-        pread_exact(use_fd, dst, nbytes, static_cast<off_t>(sh.data_base + m.offset + byte_offset), name);
+        pread_exact(use_fd, dst, nbytes, static_cast<int64_t>(sh.data_base + m.offset + byte_offset), name);
     }
 
     void advise_dontneed() const noexcept {
+#ifndef _WIN32
         for (const auto& sh : shards_) {
             if (sh.mapped != nullptr && sh.file_size > 0) {
                 ::madvise(sh.mapped, sh.file_size, MADV_DONTNEED);
             }
         }
+#endif
     }
 
     void read_into(const std::string& name, void* dst, size_t dst_bytes) const {
@@ -591,14 +664,18 @@ public:
             size_t aligned_len = (rel + nbytes + 4095ull) & ~4095ull;
             alignas(4096) uint8_t buf[8192];
             if (aligned_len <= sizeof(buf)) {
-                ssize_t r = ::pread(sh.fd_direct, buf, aligned_len, (off_t)aligned_off);
+#ifdef _WIN32
+                ssize_t r = ink::win32::pread_fd(sh.fd_direct, buf, aligned_len, static_cast<int64_t>(aligned_off));
+#else
+                ssize_t r = ::pread(sh.fd_direct, buf, aligned_len, static_cast<off_t>(aligned_off));
+#endif
                 if (r >= (ssize_t)(rel + nbytes)) {
                     std::memcpy(dst, buf + rel, nbytes);
                     return;
                 }
             }
         }
-        pread_exact(sh.fd, dst, nbytes, (off_t)abs_off, "abs_slice");
+        pread_exact(sh.fd, dst, nbytes, static_cast<int64_t>(abs_off), "abs_slice");
     }
 
     void evict_pages() const {

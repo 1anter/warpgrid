@@ -18,6 +18,7 @@ struct DeepSeekV41Model : public ModelBackend {
     int tp_size = 1;
     int tp_rank = 0;
     std::string tp_master = "127.0.0.1:29500";
+    std::string rank_cache_dir;
     float router_top_p = 1.0f;
     int router_min_k = 0;
 

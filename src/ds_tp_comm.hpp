@@ -1,6 +1,6 @@
 #pragma once
+#include "win32_compat.hpp"
 #include <algorithm>
-#include <arpa/inet.h>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -9,14 +9,17 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#ifndef _WIN32
+#include <arpa/inet.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
-#include <stdexcept>
-#include <string>
 #include <sys/socket.h>
-#include <thread>
 #include <unistd.h>
+#endif
 #ifdef __linux__
 #include <pthread.h>
 #include <sched.h>
@@ -98,19 +101,19 @@ inline bool ds_parse_host_port(const std::string& spec, std::string& host, int& 
 }
 
 class DsTpControlLink {
-    int listen_fd_ = -1;
-    std::vector<int> peer_fds_;
-    int master_fd_ = -1;
+    socket_t listen_fd_ = kInvalidSocket;
+    std::vector<socket_t> peer_fds_;
+    socket_t master_fd_ = kInvalidSocket;
 
-    static void set_nodelay(int fd) {
+    static void set_nodelay(socket_t fd) {
         int one = 1;
-        ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof(one));
 #ifdef SO_NOSIGPIPE
-        ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+        ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, reinterpret_cast<const char*>(&one), sizeof(one));
 #endif
     }
 
-    static void send_all(int fd, const void* buf, size_t n) {
+    static void send_all(socket_t fd, const void* buf, size_t n) {
         const uint8_t* p = static_cast<const uint8_t*>(buf);
         size_t sent = 0;
         int flags = 0;
@@ -118,25 +121,43 @@ class DsTpControlLink {
         flags = MSG_NOSIGNAL;
 #endif
         while (sent < n) {
+#ifdef _WIN32
+            int chunk = static_cast<int>(std::min<size_t>(n - sent, 0x7fffffffULL));
+            int r = ::send(fd, reinterpret_cast<const char*>(p + sent), chunk, flags);
+            if (r < 0) {
+                if (WSAGetLastError() == WSAEINTR) continue;
+                throw std::runtime_error("DsTpControlLink send failed");
+            }
+#else
             ssize_t r = ::send(fd, p + sent, n - sent, flags);
             if (r < 0) {
                 if (errno == EINTR) continue;
                 throw std::runtime_error("DsTpControlLink send failed: " + std::string(std::strerror(errno)));
             }
+#endif
             if (r == 0) throw std::runtime_error("DsTpControlLink peer closed during send");
             sent += (size_t)r;
         }
     }
 
-    static void recv_all(int fd, void* buf, size_t n) {
+    static void recv_all(socket_t fd, void* buf, size_t n) {
         uint8_t* p = static_cast<uint8_t*>(buf);
         size_t got = 0;
         while (got < n) {
+#ifdef _WIN32
+            int chunk = static_cast<int>(std::min<size_t>(n - got, 0x7fffffffULL));
+            int r = ::recv(fd, reinterpret_cast<char*>(p + got), chunk, 0);
+            if (r < 0) {
+                if (WSAGetLastError() == WSAEINTR) continue;
+                throw std::runtime_error("DsTpControlLink recv failed");
+            }
+#else
             ssize_t r = ::recv(fd, p + got, n - got, 0);
             if (r < 0) {
                 if (errno == EINTR) continue;
                 throw std::runtime_error("DsTpControlLink recv failed: " + std::string(std::strerror(errno)));
             }
+#endif
             if (r == 0) throw std::runtime_error("DsTpControlLink peer closed during recv");
             got += (size_t)r;
         }
@@ -146,21 +167,24 @@ public:
     ~DsTpControlLink() { close_all(); }
 
     void close_all() {
-        for (int fd : peer_fds_) {
-            if (fd >= 0) ::close(fd);
+        for (socket_t fd : peer_fds_) {
+            if (fd != kInvalidSocket) ink::win32::close_socket(fd);
         }
         peer_fds_.clear();
-        if (master_fd_ >= 0) {
-            ::close(master_fd_);
-            master_fd_ = -1;
+        if (master_fd_ != kInvalidSocket) {
+            ink::win32::close_socket(master_fd_);
+            master_fd_ = kInvalidSocket;
         }
-        if (listen_fd_ >= 0) {
-            ::close(listen_fd_);
-            listen_fd_ = -1;
+        if (listen_fd_ != kInvalidSocket) {
+            ink::win32::close_socket(listen_fd_);
+            listen_fd_ = kInvalidSocket;
         }
     }
 
     static sockaddr_in resolve_ipv4(const std::string& host, int port) {
+#ifdef _WIN32
+        ink::win32::ensure_winsock();
+#endif
         sockaddr_in addr{};
         addr.sin_family = AF_INET;
         addr.sin_port = htons((uint16_t)port);
@@ -187,9 +211,9 @@ public:
     void listen_on(const std::string& bind_host, int port) {
         sockaddr_in addr = resolve_ipv4(bind_host, port);
         listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
-        if (listen_fd_ < 0) throw std::runtime_error("DsTpControlLink socket failed");
+        if (listen_fd_ == kInvalidSocket) throw std::runtime_error("DsTpControlLink socket failed");
         int one = 1;
-        ::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        ::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&one), sizeof(one));
         if (::bind(listen_fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
             std::string msg = std::strerror(errno);
             close_all();
@@ -203,15 +227,15 @@ public:
     }
 
     void accept_workers(int tp_size) {
-        peer_fds_.assign((size_t)(tp_size - 1), -1);
+        peer_fds_.assign((size_t)(tp_size - 1), kInvalidSocket);
         for (int i = 0; i < tp_size - 1; ++i) {
-            int fd = ::accept(listen_fd_, nullptr, nullptr);
-            if (fd < 0) throw std::runtime_error("DsTpControlLink accept failed");
+            socket_t fd = ::accept(listen_fd_, nullptr, nullptr);
+            if (fd == kInvalidSocket) throw std::runtime_error("DsTpControlLink accept failed");
             set_nodelay(fd);
             int32_t wrank = -1;
             recv_all(fd, &wrank, sizeof(wrank));
-            if (wrank < 1 || wrank >= tp_size || peer_fds_[(size_t)(wrank - 1)] >= 0) {
-                ::close(fd);
+            if (wrank < 1 || wrank >= tp_size || peer_fds_[(size_t)(wrank - 1)] != kInvalidSocket) {
+                ink::win32::close_socket(fd);
                 throw std::runtime_error("Invalid or duplicate TP worker rank: " + std::to_string(wrank));
             }
             peer_fds_[(size_t)(wrank - 1)] = fd;
@@ -222,8 +246,8 @@ public:
         sockaddr_in addr = resolve_ipv4(host, port);
         auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(timeout_sec);
         while (true) {
-            int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-            if (fd < 0) throw std::runtime_error("DsTpControlLink socket failed");
+            socket_t fd = ::socket(AF_INET, SOCK_STREAM, 0);
+            if (fd == kInvalidSocket) throw std::runtime_error("DsTpControlLink socket failed");
             if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
                 set_nodelay(fd);
                 master_fd_ = fd;
@@ -231,7 +255,7 @@ public:
                 send_all(master_fd_, &r, sizeof(r));
                 return;
             }
-            ::close(fd);
+            ink::win32::close_socket(fd);
             if (std::chrono::steady_clock::now() >= deadline) {
                 throw std::runtime_error("Timed out connecting to TP master " + host + ":" + std::to_string(port));
             }
@@ -240,7 +264,7 @@ public:
     }
 
     void broadcast_bytes(const void* buf, size_t n) {
-        for (int fd : peer_fds_) send_all(fd, buf, n);
+        for (socket_t fd : peer_fds_) send_all(fd, buf, n);
     }
 
     void recv_bytes(void* buf, size_t n) {
@@ -254,6 +278,44 @@ public:
         } else {
             recv_all(master_fd_, recv_buf, n);
             send_all(master_fd_, send_buf, n);
+        }
+    }
+
+    uint8_t allreduce_and_u8(uint8_t local_val, int tp_rank) {
+        if (tp_rank == 0) {
+            uint8_t acc = local_val ? 1u : 0u;
+            for (socket_t fd : peer_fds_) {
+                uint8_t v = 0;
+                recv_all(fd, &v, 1);
+                acc = (acc && v) ? 1u : 0u;
+            }
+            broadcast_bytes(&acc, 1);
+            return acc;
+        } else {
+            uint8_t v = local_val ? 1u : 0u;
+            send_all(master_fd_, &v, 1);
+            uint8_t acc = 0;
+            recv_all(master_fd_, &acc, 1);
+            return acc;
+        }
+    }
+
+    uint8_t allreduce_or_u8(uint8_t local_val, int tp_rank) {
+        if (tp_rank == 0) {
+            uint8_t acc = local_val ? 1u : 0u;
+            for (socket_t fd : peer_fds_) {
+                uint8_t v = 0;
+                recv_all(fd, &v, 1);
+                acc = (acc || v) ? 1u : 0u;
+            }
+            broadcast_bytes(&acc, 1);
+            return acc;
+        } else {
+            uint8_t v = local_val ? 1u : 0u;
+            send_all(master_fd_, &v, 1);
+            uint8_t acc = 0;
+            recv_all(master_fd_, &acc, 1);
+            return acc;
         }
     }
 

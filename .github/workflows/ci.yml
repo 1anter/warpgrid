@@ -1,0 +1,80 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-nocuda:
+    name: Linux NO_CUDA + bench tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build and run NO_CUDA host tests
+        run: make NO_CUDA=1 test-nocuda
+      - name: Run benchmark harness unit tests
+        run: make bench-test
+
+  macos-host:
+    name: macOS Apple Silicon host tests
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and run host tests
+        run: make test-host
+
+  linux-asan:
+    name: Linux ASan + UBSan host tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and run host tests under ASan/UBSan
+        run: make asan
+
+  linux-coverage:
+    name: Linux host line coverage (>= 80%)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ensure clang and llvm-cov are installed
+        run: |
+          if ! command -v clang++ >/dev/null 2>&1 || ! command -v llvm-profdata >/dev/null 2>&1 || ! command -v llvm-cov >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y clang llvm
+          fi
+      - name: Run host tests with LLVM coverage gate (>= 80%)
+        run: make NO_CUDA=1 coverage COV_MIN_LINES=80
+
+  macos-coverage:
+    name: macOS Apple Silicon host line coverage (>= 80%)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run host tests with LLVM coverage gate (>= 80%)
+        run: make coverage COV_MIN_LINES=80
+
+  windows-mingw:
+    name: Windows MSYS2/MinGW NO_CUDA host tests
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: mingw-w64-ucrt-x86_64-gcc make
+      - name: Build and run NO_CUDA host tests
+        run: make NO_CUDA=1 test-nocuda

@@ -1,0 +1,41 @@
+name: Feature request
+description: Suggest a new backend optimization, model support, or OpenAI API feature
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What workflow, model, or hardware target does this unlock or improve?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the CLI flags, API behavior, or implementation approach you have in mind.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - OpenAI HTTP / SSE API
+        - CUDA backend
+        - ROCm / HIP backend
+        - Apple Metal backend
+        - CPU / Vulkan backend
+        - Speculative decoding / Prefix cache
+        - Benchmarking / CLI / Docs
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Any workarounds or alternative designs you considered.

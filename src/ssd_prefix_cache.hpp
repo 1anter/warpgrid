@@ -266,7 +266,14 @@ inline std::vector<std::string> parse_ssd_cache_dirs(const std::string& spec) {
         item = (b == std::string::npos) ? std::string() : item.substr(b, e - b + 1);
         if (!item.empty()) {
             std::string key = std::filesystem::path(item).lexically_normal().string();
+#ifdef _WIN32
+            while (key.size() > 1 && (key.back() == '/' || key.back() == '\\')) {
+                if (key.size() == 3 && key[1] == ':') break; // preserve drive root (e.g. C:\)
+                key.pop_back();
+            }
+#else
             while (key.size() > 1 && key.back() == '/') key.pop_back();
+#endif
             if (std::find(keys.begin(), keys.end(), key) == keys.end()) {
                 keys.push_back(key);
                 out.push_back(item);
@@ -422,7 +429,7 @@ class SsdPrefixCacheStore {
         HANDLE h = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
         if (h != INVALID_HANDLE_VALUE) {
             FILETIME ft{};
-            GetSystemTimeAsFileTime(&ft);
+            GetSystemTimePreciseAsFileTime(&ft);
             SetFileTime(h, nullptr, &ft, &ft);
         }
 #else
@@ -437,7 +444,7 @@ class SsdPrefixCacheStore {
             std::wstring wpath((size_t)wlen, L'\0');
             MultiByteToWideChar(CP_UTF8, 0, path_u8.c_str(), -1, wpath.data(), wlen);
             wpath.pop_back();
-            HANDLE h = CreateFileW(wpath.c_str(), FILE_WRITE_ATTRIBUTES,
+            HANDLE h = CreateFileW(wpath.c_str(), FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                    nullptr, OPEN_EXISTING,
                                    FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
@@ -445,7 +452,7 @@ class SsdPrefixCacheStore {
                 BY_HANDLE_FILE_INFORMATION info{};
                 if (GetFileInformationByHandle(h, &info) && !(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
                     FILETIME ft{};
-                    GetSystemTimeAsFileTime(&ft);
+                    GetSystemTimePreciseAsFileTime(&ft);
                     SetFileTime(h, nullptr, &ft, &ft);
                 }
                 CloseHandle(h);
@@ -611,11 +618,38 @@ class SsdPrefixCacheStore {
         k = std::max<uint64_t>(1, (total + unit - 1) / unit);
     }
 
-    void enforce_quota_striped() const {
+    // High-resolution mtime key for LRU eviction. On MinGW/Windows, libstdc++
+    // std::filesystem::last_write_time() truncates to 1s via _wstat64, so read
+    // NTFS 100ns FILETIME directly via GetFileAttributesExW.
+    static int64_t file_mtime_key(const std::filesystem::path& p, bool& ok) {
+#ifdef _WIN32
+        WIN32_FILE_ATTRIBUTE_DATA fad{};
+        if (!GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &fad)) {
+            ok = false;
+            return 0;
+        }
+        ULARGE_INTEGER ui{};
+        ui.LowPart = fad.ftLastWriteTime.dwLowDateTime;
+        ui.HighPart = fad.ftLastWriteTime.dwHighDateTime;
+        ok = true;
+        return static_cast<int64_t>(ui.QuadPart);
+#else
+        std::error_code ec;
+        auto mt = std::filesystem::last_write_time(p, ec);
+        if (ec) {
+            ok = false;
+            return 0;
+        }
+        ok = true;
+        return static_cast<int64_t>(mt.time_since_epoch().count());
+#endif
+    }
+
+    void enforce_quota_striped(uint64_t keep_hash = 0) const {
         namespace fs = std::filesystem;
         struct Group {
             uint64_t size = 0;
-            fs::file_time_type mtime{};
+            int64_t mtime = 0;
             std::vector<fs::path> files;
         };
         // All stripes of one prefix hash are accounted and evicted together (never a half entry).
@@ -629,8 +663,9 @@ class SsdPrefixCacheStore {
                 const std::string stem = de.path().stem().string(); // "<hash>.<i>"
                 const uint64_t sz = (uint64_t)de.file_size(ec);
                 if (ec) continue;
-                const auto mt = de.last_write_time(ec);
-                if (ec) continue;
+                bool mt_ok = false;
+                const int64_t mt = file_mtime_key(de.path(), mt_ok);
+                if (!mt_ok) continue;
                 Group& g = groups[stem.substr(0, stem.find('.'))];
                 if (g.files.empty() || mt > g.mtime) g.mtime = mt;
                 g.size += sz;
@@ -639,11 +674,18 @@ class SsdPrefixCacheStore {
             }
         }
         if (total <= max_bytes_) return;
-        std::vector<const Group*> order;
+        const std::string keep_key = keep_hash ? hash_hex(keep_hash) : std::string();
+        std::vector<std::pair<const std::string*, const Group*>> order;
         order.reserve(groups.size());
-        for (const auto& kv : groups) order.push_back(&kv.second);
-        std::sort(order.begin(), order.end(), [](const Group* a, const Group* b) { return a->mtime < b->mtime; });
-        for (const Group* g : order) {
+        for (const auto& kv : groups) order.push_back({&kv.first, &kv.second});
+        std::sort(order.begin(), order.end(), [&](const auto& a, const auto& b) {
+            const bool a_keep = (!keep_key.empty() && *a.first == keep_key);
+            const bool b_keep = (!keep_key.empty() && *b.first == keep_key);
+            if (a_keep != b_keep) return !a_keep;
+            return a.second->mtime < b.second->mtime;
+        });
+        for (const auto& item : order) {
+            const Group* g = item.second;
             if (total <= max_bytes_) break;
             for (const auto& f : g->files) {
                 std::error_code ec;
@@ -653,10 +695,10 @@ class SsdPrefixCacheStore {
         }
     }
 
-    void enforce_quota() const {
+    void enforce_quota(uint64_t keep_hash = 0) const {
         if (!enabled_ || max_bytes_ == 0) return;
         if (dirs_.size() > 1) {
-            enforce_quota_striped();
+            enforce_quota_striped(keep_hash);
             return;
         }
         namespace fs = std::filesystem;
@@ -664,7 +706,7 @@ class SsdPrefixCacheStore {
         struct FileItem {
             fs::path path;
             size_t size;
-            fs::file_time_type mtime;
+            int64_t mtime;
         };
         std::vector<FileItem> files;
         size_t total = 0;
@@ -672,14 +714,20 @@ class SsdPrefixCacheStore {
             if (!de.is_regular_file(ec)) continue;
             if (de.path().extension() != ".wgkv") continue;
             size_t sz = (size_t)de.file_size(ec);
-            auto mt = de.last_write_time(ec);
-            if (!ec) {
+            if (ec) continue;
+            bool mt_ok = false;
+            int64_t mt = file_mtime_key(de.path(), mt_ok);
+            if (mt_ok) {
                 files.push_back({de.path(), sz, mt});
                 total += sz;
             }
         }
         if (total <= max_bytes_) return;
-        std::sort(files.begin(), files.end(), [](const FileItem& a, const FileItem& b) {
+        const fs::path keep_path = keep_hash ? entry_path(keep_hash) : fs::path();
+        std::sort(files.begin(), files.end(), [&](const FileItem& a, const FileItem& b) {
+            const bool a_keep = (!keep_path.empty() && a.path == keep_path);
+            const bool b_keep = (!keep_path.empty() && b.path == keep_path);
+            if (a_keep != b_keep) return !a_keep;
             return a.mtime < b.mtime;
         });
         for (const auto& f : files) {
@@ -854,7 +902,7 @@ public:
             if (r != 0) return false;
         }
 #endif
-        enforce_quota();
+        enforce_quota(payload.hdr.prefix_hash);
         count_io(true, 0, sizeof(payload.hdr) + payload.tokens.size() * sizeof(int64_t) +
                               payload.global_kv_raw.size() + payload.local_snap_raw.size());
         tel_->saves.fetch_add(1, std::memory_order_relaxed);
@@ -1014,7 +1062,7 @@ private:
 #endif
         }
         if (!durable) return false;
-        enforce_quota();
+        enforce_quota(h);
         tel_->saves.fetch_add(1, std::memory_order_relaxed);
         tel_->write_ns.fetch_add(now_ns() - t0, std::memory_order_relaxed);
         return true;

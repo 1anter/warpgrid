@@ -1,0 +1,68 @@
+name: Bug report
+description: Report a crash, incorrect output, build failure, or API issue in warpgrid
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: A clear and concise description of the bug.
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What you expected to happen instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Exact build command, CLI flags, and request payload (if applicable).
+      placeholder: |
+        1. Build with `make ...`
+        2. Run `./warpgrid ...`
+        3. Send request `curl ...`
+    validations:
+      required: true
+
+  - type: dropdown
+    id: backend
+    attributes:
+      label: Backend
+      options:
+        - NVIDIA CUDA
+        - AMD ROCm / HIP
+        - Apple Metal
+        - Portable CPU (NO_CUDA=1)
+        - Vulkan (VULKAN=1)
+        - Android NDK
+    validations:
+      required: true
+
+  - type: input
+    id: hardware
+    attributes:
+      label: Hardware & OS
+      description: GPU/CPU model, VRAM/RAM, OS, and compiler/driver version.
+      placeholder: "e.g., Apple M4 Mac mini 16 GB, macOS 15.3, clang 16 / RTX 5090, Ubuntu 24.04, CUDA 12.8"
+    validations:
+      required: true
+
+  - type: input
+    id: model
+    attributes:
+      label: Model & Quantization
+      placeholder: "e.g., Qwen4-35B-A3B-NVFP4, DeepSeek-V4.1-Flash EXL3, GGUF Q4_K_M"
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / Output
+      description: Relevant stdout/stderr output or stack trace.
+      render: shell

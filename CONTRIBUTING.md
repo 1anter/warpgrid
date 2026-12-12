@@ -43,8 +43,43 @@ make bench-test
 4. **Open a Pull Request against `main`** with:
    - What changed and why.
    - Hardware, OS, and toolchain used to test (e.g., `Ubuntu 24.04, CUDA 13.5, RTX 5090` or `macOS 15, M4 Max`).
-   - Before/after benchmarks for performance-related changes.
+   - Standardized quality + throughput evidence from `make bench-pr` (or before/after `--baseline` delta for kernel / performance PRs).
 5. **Review:** All pull requests to `main` require maintainer approval (`@dpolistwm` or `@cglab-public`).
+
+## Standardized PR Benchmarks & Quality Gate
+
+Use `make bench-pr` (`python3 -m bench.pr_check`) against a live WarpGrid server so external contributors (e.g., 6 GB laptop GPUs) and workstation / datacenter contributors (Apple Silicon, DGX Spark, RTX PRO 6000) report throughput and quality in one apples-to-apples format:
+
+```bash
+# Quick profile (~2 min; fits 6 GB GPUs & 16 GB M4 Mac mini):
+# p512 + p2048 prefill/decode (c=1, 3 repeats -> p50/mean/min & TTFT p50) + quality checks
+make bench-pr URL=http://127.0.0.1:8080 PROFILE=quick LABEL="RTX 4050 6GB / Q4_K_M"
+
+# Full profile (workstations, M5 Max, DGX Spark, RTX PRO 6000):
+# adds p4096 prefill/decode and c=4 concurrent batching
+make bench-pr URL=http://127.0.0.1:8080 PROFILE=full LABEL="DGX Spark / NVFP4"
+```
+
+### A/B Regression Check for Kernel & Performance PRs
+
+Record a baseline on `main` (before your change), then compare your PR branch against it:
+
+```bash
+# 1. On main:
+make bench-pr URL=http://127.0.0.1:8080 PROFILE=full LABEL="M5 Max / Q4" OUT=/tmp/base.json
+
+# 2. On your PR branch (exits non-zero if any p50 throughput/TTFT regresses >5% or quality regresses):
+make bench-pr URL=http://127.0.0.1:8080 PROFILE=full LABEL="M5 Max / Q4" BASELINE=/tmp/base.json
+```
+
+Paste the generated Markdown PR evidence block directly into your PR description. Always report `p50`, `mean`, and `min` (never cherry-pick max).
+
+### Full Release & Quantization Quality Gate
+
+For releases, new quantization formats, or sampler / attention kernel changes that can affect logits, maintainers additionally run the full quality gate before tagging:
+
+- **Code & reasoning accuracy:** `HumanEval` / `HumanEval+` and `gbench` (`avg@3`).
+- **Quantization / kernel numerical fidelity:** `KL(BF16 || Q)` divergence and perplexity (`PPL`) against the reference `BF16` weights.
 
 ## Reporting Issues
 
