@@ -71,8 +71,29 @@ names its source and keeps its original commit, shape and notes. These files may
 labels and `[low, high]` ranges. They are never compared with suite results. A suite run on the same box
 supersedes them as the latest result, and the legacy tables stay in the document as history.
 
+## PR quality + throughput check (`bench.pr_check`)
+
+For day-to-day PRs (including external contributors on 6 GB GPUs as well as Apple Silicon, DGX Spark, and RTX PRO 6000 workstations), run the lightweight standardized PR harness against any live OpenAI-compatible WarpGrid server:
+
+```bash
+# Quick profile (~2 min): p512 + p2048 (c=1, 3 repeats -> p50/mean/min + TTFT p50) + quality checks
+make bench-pr URL=http://127.0.0.1:8080 PROFILE=quick LABEL="RTX 4050 6GB / Q4_K_M"
+
+# Full profile: adds p4096 (c=1) + c=4 concurrent batching (agg tok/s, turn p50, TTFT p50, error rate)
+make bench-pr URL=http://127.0.0.1:8080 PROFILE=full LABEL="DGX Spark / NVFP4"
+
+# A/B comparison for kernel / optimization PRs (exits non-zero on >5% throughput/TTFT or quality regression)
+python3 -m bench.pr_check --url http://127.0.0.1:8080 --profile full --label "M5 Max / Q4" --out /tmp/base.json
+python3 -m bench.pr_check --url http://127.0.0.1:8080 --profile full --label "M5 Max / Q4" --baseline /tmp/base.json --regression-pct 5.0
+```
+
+All throughput runs use `temp=0`, thinking off, and a unique prefix salt per request. Quality checks (enabled by default; disable with `--skip-quality`) verify `/health` and `/v1/models`, SSE (`[DONE]`) vs non-streaming parity, OpenAI string and array `stop` sequences (`finish_reason == "stop"` with zero leaked stop tokens), and deterministic `temp=0` prose coherence + corpus code compilation (gracefully skipping compilers not installed locally). The command prints a copy-paste Markdown PR evidence block.
+
+For releases and quantization changes, maintainers pair `bench.pr_check` and `bench.run` with the full quality gate: `HumanEval` / `HumanEval+`, `gbench` (`avg@3`), and `KL(BF16 || Q)` + `PPL`.
+
 ## Checks
 
-- `make bench-test`: unit tests for the spec, store, runner and renderer (part of `make test`).
+- `make bench-test`: unit tests for the spec, store, runner, PR check harness, and renderer (part of `make test`).
 - `make bench-check`: validates every result file and fails if either document differs from a fresh render.
   CI runs both (`.github/workflows/bench.yml`).
+- `make bench-pr`: runs `python3 -m bench.pr_check` against a live server (`URL`, `PROFILE`, `LABEL`, `OUT`, `BASELINE`, `REGRESSION_PCT`).

@@ -377,6 +377,16 @@ bench-check:
 	python3 -m bench.store validate
 	python3 -m bench.render --check
 
+URL ?= http://127.0.0.1:8080
+PROFILE ?= quick
+LABEL ?=
+OUT ?=
+BASELINE ?=
+REGRESSION_PCT ?= 5.0
+
+bench-pr:
+	python3 -m bench.pr_check --url "$(URL)" --profile "$(PROFILE)" --regression-pct "$(REGRESSION_PCT)" $(if $(LABEL),--label "$(LABEL)",) $(if $(OUT),--out "$(OUT)",) $(if $(BASELINE),--baseline "$(BASELINE)",)
+
 test: bench-test
 
-.PHONY: bench-test bench-render bench-check
+.PHONY: bench-test bench-render bench-check bench-pr
