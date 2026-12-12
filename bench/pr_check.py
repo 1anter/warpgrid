@@ -826,11 +826,12 @@ def check_coherence_and_code(base_url: str, model: str, suite: Suite, *, profile
     skipped_langs: list[str] = []
     failed_prompts: list[str] = []
 
+    code_max_tokens = max(2048, suite.workloads["code"].max_tokens if "code" in suite.workloads else 1024)
     for item in selected:
         try:
             code_res = stream_chat_detailed(
                 base_url,
-                make_payload(model, item.text(), salt=f"{salt}-code-{item.id}", max_tokens=512, stream=True),
+                make_payload(model, item.text(), salt=f"{salt}-code-{item.id}", max_tokens=code_max_tokens, stream=True),
                 timeout=timeout,
             )
         except PrCheckError as exc:
