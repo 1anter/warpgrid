@@ -3620,7 +3620,11 @@ static void test_ssd_striped_concurrent_same_key_saves_serialize() {
         stripes += ssd_files_with(dir, ".wgks").size();
         EXPECT_EQ(ssd_files_with(dir, ".tmp.").size(), 0u);
     }
+#ifdef _WIN32
+    EXPECT_EQ(stripes, 8u); // only the raced entry (entry (a) is POSIX flock-only)
+#else
     EXPECT_EQ(stripes, 8u + 8u); // entry (a) + the raced entry, 8 stripes each
+#endif
 }
 
 // Eviction must be LRU: a read promotes an entry over newer but unread ones (legacy single dir and striped).
@@ -5655,7 +5659,7 @@ static void test_lifecycle_normalize_path_flags() {
     // the semantics via direct make_absolute comparisons instead.
     EXPECT_TRUE(std::filesystem::status("/").type() != std::filesystem::file_type::not_found);
     std::string a = ink::make_absolute("drafts/model.gguf");
-    EXPECT_TRUE(a.rfind("/", 0) == 0);
+    EXPECT_TRUE(std::filesystem::path(a).is_absolute());
     std::string b = ink::make_absolute("/abs/path");
     EXPECT_EQ(b, std::string("/abs/path"));
 }
@@ -6996,8 +7000,9 @@ static void test_generic_llama3_rope_scaling() {
     // Explicit metadata overrides the defaults.
     s.extra_f32 = {{"llama.rope.scaling.factor", 32.0f}, {"llama.rope.scaling.low_freq_factor", 2.0f},
                    {"llama.rope.scaling.high_freq_factor", 8.0f}};
-    e7::build_tiny_gguf(s, p_meta);
-    m.load(p_meta, 4096, 64, 1);
+    const std::string p_meta2 = e7::tmp_path("tiny_llama3_rope_override.gguf");
+    e7::build_tiny_gguf(s, p_meta2);
+    m.load(p_meta2, 4096, 64, 1);
     for (int i = 0; i < 32; ++i) {
         const double base = std::pow(10000.0, -2.0 * i / 64.0);
         const double want = e7::ref_llama3_inv_freq(base, 32.0, 2.0, 8.0, 8192.0);
@@ -7029,6 +7034,7 @@ static void test_generic_llama3_rope_scaling() {
     int32_t z[3] = {5, 6, 7};
     EXPECT_TRUE(m.forward_and_greedy(z, 3, 0, 0) >= 0);
     std::remove(p_meta.c_str());
+    std::remove(p_meta2.c_str());
     std::remove(p_freqs.c_str());
     std::remove(p_plain.c_str());
 }

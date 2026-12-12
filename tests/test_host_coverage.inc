@@ -4,8 +4,9 @@
 namespace cov {
 
 static std::string tmp_dir(const std::string& tag) {
-    std::string d = "/tmp/warpgrid_cov_" + std::to_string((int)getpid()) + "_" + tag;
-    std::filesystem::remove_all(d);
+    std::string d = (std::filesystem::temp_directory_path() / ("warpgrid_cov_" + std::to_string((int)getpid()) + "_" + tag)).string();
+    std::error_code ec;
+    std::filesystem::remove_all(d, ec);
     std::filesystem::create_directories(d);
     return d;
 }
@@ -259,6 +260,7 @@ static void test_safetensors_header_validation_errors() {
         R"("f8":{"dtype":"F8_E4M3","shape":[4],"data_offsets":[24,28]},)"
         R"("empty":{"dtype":"F32","shape":[0,7],"data_offsets":[28,28]}})";
     cov::write_file(dir + "/ok.st", cov::st_blob(ok_hdr, 28, 1));
+    {
     SafetensorsFile st;
     st.open(dir + "/ok.st");
     EXPECT_EQ(st.shard_count(), (size_t)1);
@@ -319,6 +321,7 @@ static void test_safetensors_header_validation_errors() {
     // open() on a file replaces a previously opened checkpoint.
     assigned.open(dir + "/one.st");
     EXPECT_TRUE(assigned.has("x") && !assigned.has("u8"));
+    }
 
     std::filesystem::remove_all(dir);
 }
@@ -337,13 +340,15 @@ static void test_safetensors_sharded_directory_index() {
 
     // Happy path: two shards (one in a subdirectory), tensors not listed in the index are dropped.
     write_index(R"({"a":"model-00001-of-00002.safetensors","b":"sub/model-00002-of-00002.safetensors"})");
-    SafetensorsFile st;
-    st.open(dir); // open() on a directory goes through open_dir
-    EXPECT_EQ(st.shard_count(), (size_t)2);
-    EXPECT_TRUE(st.has("a") && st.has("b") && !st.has("extra"));
-    uint8_t buf[4] = {0, 0, 0, 0};
-    st.read_slice("b", 0, buf, 4);
-    EXPECT_TRUE(buf[0] == 50 && buf[3] == 53);
+    {
+        SafetensorsFile st;
+        st.open(dir); // open() on a directory goes through open_dir
+        EXPECT_EQ(st.shard_count(), (size_t)2);
+        EXPECT_TRUE(st.has("a") && st.has("b") && !st.has("extra"));
+        uint8_t buf[4] = {0, 0, 0, 0};
+        st.read_slice("b", 0, buf, 4);
+        EXPECT_TRUE(buf[0] == 50 && buf[3] == 53);
+    }
 
     auto expect_dir_throws = [&](const std::string& wmap_or_raw, bool raw, const std::string& needle) {
         if (raw) cov::write_file(dir + "/model.safetensors.index.json", wmap_or_raw);
@@ -368,28 +373,38 @@ static void test_safetensors_sharded_directory_index() {
     // A subdirectory symlinked outside the model dir is rejected (canonical containment check).
     const std::string outside = cov::tmp_dir("stoutside");
     cov::write_file(outside + "/o.safetensors", cov::st_blob(b_hdr, 4));
-    fs::create_directory_symlink(outside, dir + "/link");
-    EXPECT_TRUE(expect_dir_throws(R"({"b":"link/o.safetensors"})", false, "escapes model directory"));
-    // ... while a leaf-file symlink (Hugging Face snapshot style) is allowed.
-    fs::create_symlink(outside + "/o.safetensors", dir + "/leaf.safetensors");
-    write_index(R"({"b":"leaf.safetensors"})");
-    SafetensorsFile leaf;
-    leaf.open_dir(dir);
-    EXPECT_TRUE(leaf.has("b"));
+    {
+        std::error_code sym_ec;
+        fs::create_directory_symlink(outside, dir + "/link", sym_ec);
+        if (!sym_ec) {
+            EXPECT_TRUE(expect_dir_throws(R"({"b":"link/o.safetensors"})", false, "escapes model directory"));
+        }
+        // ... while a leaf-file symlink (Hugging Face snapshot style) is allowed.
+        sym_ec.clear();
+        fs::create_symlink(outside + "/o.safetensors", dir + "/leaf.safetensors", sym_ec);
+        if (!sym_ec) {
+            write_index(R"({"b":"leaf.safetensors"})");
+            SafetensorsFile leaf;
+            leaf.open_dir(dir);
+            EXPECT_TRUE(leaf.has("b"));
+        }
+    }
 
     // Single-file fallbacks, in priority order, and the no-checkpoint error.
     const std::string single = cov::tmp_dir("stsingle");
-    SafetensorsFile none;
-    EXPECT_TRUE(cov::throws_with([&] { none.open_dir(single); }, "No safetensors checkpoint found"));
-    cov::write_file(single + "/model.safetensors", cov::st_blob(R"({"plain":{"dtype":"U8","shape":[1],"data_offsets":[0,1]}})", 1));
-    SafetensorsFile plain;
-    plain.open_dir(single);
-    EXPECT_TRUE(plain.has("plain"));
-    cov::write_file(single + "/model-00001-of-00001.safetensors",
-                    cov::st_blob(R"({"one":{"dtype":"U8","shape":[1],"data_offsets":[0,1]}})", 1));
-    SafetensorsFile one;
-    one.open_dir(single);
-    EXPECT_TRUE(one.has("one") && !one.has("plain"));
+    {
+        SafetensorsFile none;
+        EXPECT_TRUE(cov::throws_with([&] { none.open_dir(single); }, "No safetensors checkpoint found"));
+        cov::write_file(single + "/model.safetensors", cov::st_blob(R"({"plain":{"dtype":"U8","shape":[1],"data_offsets":[0,1]}})", 1));
+        SafetensorsFile plain;
+        plain.open_dir(single);
+        EXPECT_TRUE(plain.has("plain"));
+        cov::write_file(single + "/model-00001-of-00001.safetensors",
+                        cov::st_blob(R"({"one":{"dtype":"U8","shape":[1],"data_offsets":[0,1]}})", 1));
+        SafetensorsFile one;
+        one.open_dir(single);
+        EXPECT_TRUE(one.has("one") && !one.has("plain"));
+    }
 
     fs::remove_all(dir);
     fs::remove_all(outside);

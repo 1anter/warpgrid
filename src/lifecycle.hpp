@@ -296,7 +296,7 @@ inline bool read_state(const std::string& path, std::vector<std::string>& argv, 
 
 inline std::string make_absolute(const std::string& p) {
     if (p.empty()) return p;
-    if (p[0] == '/') return p;
+    if (p[0] == '/' || std::filesystem::path(p).is_absolute()) return p;
     std::error_code ec;
     auto abs = std::filesystem::absolute(p, ec);
     if (ec) return p;
@@ -417,8 +417,13 @@ inline std::vector<std::string> read_tail_lines(const std::string& path, int max
     std::string cur;
     for (size_t i = 0; i < buf_all.size(); ++i) {
         char c = buf_all[i];
-        if (c == '\n') { lines.push_back(cur); cur.clear(); }
-        else cur.push_back(c);
+        if (c == '\n') {
+            if (!cur.empty() && cur.back() == '\r') cur.pop_back();
+            lines.push_back(cur);
+            cur.clear();
+        } else {
+            cur.push_back(c);
+        }
     }
     if (!cur.empty()) lines.push_back(cur);
     if ((int)lines.size() > max_lines) lines.erase(lines.begin(), lines.begin() + ((int)lines.size() - max_lines));
