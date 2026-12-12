@@ -444,7 +444,7 @@ class SsdPrefixCacheStore {
             std::wstring wpath((size_t)wlen, L'\0');
             MultiByteToWideChar(CP_UTF8, 0, path_u8.c_str(), -1, wpath.data(), wlen);
             wpath.pop_back();
-            HANDLE h = CreateFileW(wpath.c_str(), FILE_WRITE_ATTRIBUTES,
+            HANDLE h = CreateFileW(wpath.c_str(), FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                    nullptr, OPEN_EXISTING,
                                    FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
@@ -618,11 +618,38 @@ class SsdPrefixCacheStore {
         k = std::max<uint64_t>(1, (total + unit - 1) / unit);
     }
 
+    // High-resolution mtime key for LRU eviction. On MinGW/Windows, libstdc++
+    // std::filesystem::last_write_time() truncates to 1s via _wstat64, so read
+    // NTFS 100ns FILETIME directly via GetFileAttributesExW.
+    static int64_t file_mtime_key(const std::filesystem::path& p, bool& ok) {
+#ifdef _WIN32
+        WIN32_FILE_ATTRIBUTE_DATA fad{};
+        if (!GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &fad)) {
+            ok = false;
+            return 0;
+        }
+        ULARGE_INTEGER ui{};
+        ui.LowPart = fad.ftLastWriteTime.dwLowDateTime;
+        ui.HighPart = fad.ftLastWriteTime.dwHighDateTime;
+        ok = true;
+        return static_cast<int64_t>(ui.QuadPart);
+#else
+        std::error_code ec;
+        auto mt = std::filesystem::last_write_time(p, ec);
+        if (ec) {
+            ok = false;
+            return 0;
+        }
+        ok = true;
+        return static_cast<int64_t>(mt.time_since_epoch().count());
+#endif
+    }
+
     void enforce_quota_striped(uint64_t keep_hash = 0) const {
         namespace fs = std::filesystem;
         struct Group {
             uint64_t size = 0;
-            fs::file_time_type mtime{};
+            int64_t mtime = 0;
             std::vector<fs::path> files;
         };
         // All stripes of one prefix hash are accounted and evicted together (never a half entry).
@@ -636,8 +663,9 @@ class SsdPrefixCacheStore {
                 const std::string stem = de.path().stem().string(); // "<hash>.<i>"
                 const uint64_t sz = (uint64_t)de.file_size(ec);
                 if (ec) continue;
-                const auto mt = de.last_write_time(ec);
-                if (ec) continue;
+                bool mt_ok = false;
+                const int64_t mt = file_mtime_key(de.path(), mt_ok);
+                if (!mt_ok) continue;
                 Group& g = groups[stem.substr(0, stem.find('.'))];
                 if (g.files.empty() || mt > g.mtime) g.mtime = mt;
                 g.size += sz;
@@ -678,7 +706,7 @@ class SsdPrefixCacheStore {
         struct FileItem {
             fs::path path;
             size_t size;
-            fs::file_time_type mtime;
+            int64_t mtime;
         };
         std::vector<FileItem> files;
         size_t total = 0;
@@ -686,8 +714,10 @@ class SsdPrefixCacheStore {
             if (!de.is_regular_file(ec)) continue;
             if (de.path().extension() != ".wgkv") continue;
             size_t sz = (size_t)de.file_size(ec);
-            auto mt = de.last_write_time(ec);
-            if (!ec) {
+            if (ec) continue;
+            bool mt_ok = false;
+            int64_t mt = file_mtime_key(de.path(), mt_ok);
+            if (mt_ok) {
                 files.push_back({de.path(), sz, mt});
                 total += sz;
             }

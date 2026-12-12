@@ -3194,9 +3194,13 @@ static void test_ssd_cache_dir_list_parsing_and_single_dir_compat() {
     {
         // Trailing comma / duplicates / symlink alias collapse to the real set of directories.
         fs::create_directories(base + "/d0", ec);
-        fs::create_symlink(base + "/d0", base + "/alias0", ec);
+        std::error_code sym_ec;
+        fs::create_directory_symlink(base + "/d0", base + "/alias0", sym_ec);
         ink::SsdPrefixCacheStore s;
-        s.init(base + "/d0," + base + "/d0/," + base + "/alias0," + base + "/d1,", 0x2ULL, 1.0);
+        const std::string spec = sym_ec
+            ? (base + "/d0," + base + "/d0/," + base + "/d1,")
+            : (base + "/d0," + base + "/d0/," + base + "/alias0," + base + "/d1,");
+        s.init(spec, 0x2ULL, 1.0);
         EXPECT_TRUE(s.enabled());
         EXPECT_EQ(s.num_stripes(), 2);
         EXPECT_TRUE(s.dir() == base + "/d0");
