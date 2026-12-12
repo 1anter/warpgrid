@@ -88,12 +88,12 @@ MODE=fast-fp8 ./recipes/inkling/dgx-spark.sh
 Set your RoCE interface and HCA names (`ip -br a`, `ibv_devinfo`). If `libnccl.so.2` is not in the default dynamic linker path, set `WARPGRID_NCCL_LIB=/path/to/libnccl.so.2`.
 
 ```bash
-# Qwen4-35B-A3B (lossless default, DFlash2 k=7)
-# Worker (Rank 1):
-TP_RANK=1 TP_MASTER=192.168.100.59:29500 NCCL_SOCKET_IFNAME=enp1s0f0np0 \
-  ./recipes/qwen4/dgx-spark-tp2.sh
-# Master (Rank 0, serves HTTP/SSE on :8888):
+# Qwen4-35B-A3B (lossless default, DFlash2 k=7 — start Rank 0 first)
+# 1. Master (Rank 0, serves HTTP/SSE on :8888):
 TP_RANK=0 TP_MASTER=192.168.100.59:29500 NCCL_SOCKET_IFNAME=enp1s0f0np0 \
+  ./recipes/qwen4/dgx-spark-tp2.sh
+# 2. Worker (Rank 1):
+TP_RANK=1 TP_MASTER=192.168.100.59:29500 NCCL_SOCKET_IFNAME=enp1s0f0np0 \
   ./recipes/qwen4/dgx-spark-tp2.sh
 
 # Opt-in speed tiers (pass the same MODE on both ranks):
@@ -103,20 +103,20 @@ MODE=draft-nvfp4 TP_RANK=0 TP_MASTER=192.168.100.59:29500 ./recipes/qwen4/dgx-sp
 ```
 
 ```bash
-# Inkling-2-Mini (lossless default, DFlash2 k=7; or MODE=fast-fp8)
-TP_RANK=1 TP_MASTER=192.168.100.59:29500 ./recipes/inkling/dgx-spark-tp2.sh
+# Inkling-2-Mini (lossless default, DFlash2 k=7; or MODE=fast-fp8 — start Rank 0 first)
 TP_RANK=0 TP_MASTER=192.168.100.59:29500 ./recipes/inkling/dgx-spark-tp2.sh
+TP_RANK=1 TP_MASTER=192.168.100.59:29500 ./recipes/inkling/dgx-spark-tp2.sh
 ```
 
 ```bash
-# DeepSeek-V4.1-Flash (EXL3 2.9 bpw, 8x 300K KV slots + 64 GiB SSD prefix spill + DSpark k=5)
-# Worker (Rank 1):
-TP_RANK=1 TP_MASTER=192.168.100.59:29500 NCCL_SOCKET_IFNAME=enp1s0f0np0 \
-  ./recipes/deepseek/dgx-spark-tp2.sh
-# Master (Rank 0, serves OpenAI API + /dashboard on :8000):
+# DeepSeek-V4.1-Flash (EXL3 2.9 bpw, 8x 300K KV slots + 64 GiB SSD prefix spill + DSpark k=5 — start Rank 0 first)
+# 1. Master (Rank 0, serves OpenAI API + /dashboard on :8000):
 TP_RANK=0 TP_MASTER=192.168.100.59:29500 NCCL_SOCKET_IFNAME=enp1s0f0np0 \
   MODEL_DIR=/path/to/DeepSeek-V4.1-Flash-1017-EXL3-EAQ-v1-2.9-bpw \
   ENGRAM_DIR=/path/to/engram \
+  ./recipes/deepseek/dgx-spark-tp2.sh
+# 2. Worker (Rank 1):
+TP_RANK=1 TP_MASTER=192.168.100.59:29500 NCCL_SOCKET_IFNAME=enp1s0f0np0 \
   ./recipes/deepseek/dgx-spark-tp2.sh
 ```
 

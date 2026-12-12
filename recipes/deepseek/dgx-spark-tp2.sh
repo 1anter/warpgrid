@@ -5,15 +5,15 @@
 # Build (on both nodes):
 #   make -j CUDA_ARCH=sm_121a
 #
-# Usage:
-#   # On Worker (Rank 1):
-#   TP_RANK=1 TP_MASTER=192.168.100.59:29500 ./recipes/deepseek/dgx-spark-tp2.sh
-#
-#   # On Master (Rank 0, serves OpenAI API + /dashboard on :8000):
+# Usage (always start Rank 0 first so it binds TP_MASTER before Rank 1 connects):
+#   # 1. On Master (Rank 0, serves OpenAI API + /dashboard on :8000):
 #   TP_RANK=0 TP_MASTER=192.168.100.59:29500 \
 #     MODEL_DIR=/path/to/DeepSeek-V4.1-Flash-EXL3-2.9bpw \
 #     ENGRAM_DIR=/path/to/engram \
 #     ./recipes/deepseek/dgx-spark-tp2.sh
+#
+#   # 2. On Worker (Rank 1):
+#   TP_RANK=1 TP_MASTER=192.168.100.59:29500 ./recipes/deepseek/dgx-spark-tp2.sh
 #
 # Notes:
 #   - Defaults to 8 resident 300K KV slots + 64 GiB NVMe prefix spill (--ssd-cache) for 9+ devs.
