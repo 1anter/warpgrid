@@ -159,7 +159,7 @@ SRCS := src/main.cpp $(INKLING_CUDA_SRCS) $(QWEN4_CUDA_SRCS) $(ERGO_CUDA_SRCS)
 DEEPSEEK_CUDA_SRCS := src/cuda/kernels_gguf.cu src/cuda/kernels_exl3.cu src/cuda/deepseek_v41_cuda.cu
 SRCS += $(DEEPSEEK_CUDA_SRCS)
 
-CUDA_HDRS := src/models/inkling/cuda/kernels.cuh src/models/inkling/cuda/quant_q3_q2.cuh src/sealkv.cuh src/cpu_moe.hpp src/tier_manager.hpp src/models/inkling/cuda/dspark.hpp src/models/inkling/cuda/vision.hpp src/models/qwen4/cuda/model.hpp src/models/qwen4/cuda/kernels.cuh src/models/qwen4/cuda/dflash2.hpp src/models/qwen4/cuda/tier_manager.hpp src/models/ergo/hot_experts.hpp src/models/ergo/cuda/model.hpp src/models/ergo/cuda/kernels.cuh src/models/ergo/cuda/tier_pool.hpp src/models/ergo/cuda/cpu_expert.hpp src/models/ergo/cuda/dspark.hpp
+CUDA_HDRS := src/models/inkling/cuda/kernels.cuh src/models/inkling/cuda/quant_q3_q2.cuh src/sealkv.cuh src/cpu_moe.hpp src/tier_manager.hpp src/async_io.hpp src/predictive_tier_orchestrator.hpp src/models/inkling/cuda/dspark.hpp src/models/inkling/cuda/vision.hpp src/models/qwen4/cuda/model.hpp src/models/qwen4/cuda/kernels.cuh src/models/qwen4/cuda/dflash2.hpp src/models/qwen4/cuda/tier_manager.hpp src/models/qwen4/qwen4_tier_pool.hpp src/models/ergo/hot_experts.hpp src/models/ergo/cuda/model.hpp src/models/ergo/cuda/kernels.cuh src/models/ergo/cuda/tier_pool.hpp src/models/ergo/cuda/cpu_expert.hpp src/models/ergo/cuda/dspark.hpp
 DEEPSEEK_CUDA_HDRS := src/cuda/kernels_gguf.cuh src/cuda/kernels_exl3.cuh src/cuda/deepseek_v41_cuda.hpp src/cuda/ds_slot_state_io.cuh src/deepseek_config.hpp src/deepseek_profile.hpp src/deepseek_server.hpp src/ds_tp_comm.hpp src/engram.hpp src/gguf.hpp src/gguf_iq_tables.hpp src/model_backend.hpp
 CUDA_HDRS += $(DEEPSEEK_CUDA_HDRS)
 
@@ -182,8 +182,26 @@ test: tests/test_host tests/test_dflash2_cuda tests/test_cuda_gguf_kernels
 	./tests/test_dflash2_cuda
 	./tests/test_cuda_gguf_kernels
 
+tests/test_spec10b_qwen4_3tier: tests/test_spec10b_qwen4_3tier.cpp src/models/qwen4/cuda/kernels.cu src/models/qwen4/cuda/kernels.cuh src/models/qwen4/qwen4_tier_pool.hpp src/async_io.hpp src/predictive_tier_orchestrator.hpp src/safetensors.hpp src/json.hpp
+	$(NVCC) $(CXXFLAGS) $(GENCODE) -x cu tests/test_spec10b_qwen4_3tier.cpp src/models/qwen4/cuda/kernels.cu -o tests/test_spec10b_qwen4_3tier $(LDFLAGS)
+
+test-spec10b: tests/test_spec10b_qwen4_3tier
+	./tests/test_spec10b_qwen4_3tier
+
+tests/test_spec14_unlocked_tc_moe: tests/test_spec14_unlocked_tc_moe.cpp src/models/qwen4/cuda/kernels.cu src/models/qwen4/cuda/kernels.cuh src/models/qwen4/qwen4_tier_pool.hpp src/async_io.hpp src/predictive_tier_orchestrator.hpp src/safetensors.hpp src/json.hpp
+	$(NVCC) $(CXXFLAGS) $(GENCODE) -x cu tests/test_spec14_unlocked_tc_moe.cpp src/models/qwen4/cuda/kernels.cu -o tests/test_spec14_unlocked_tc_moe $(LDFLAGS)
+
+test-spec14: tests/test_spec14_unlocked_tc_moe
+	./tests/test_spec14_unlocked_tc_moe
+
+tests/test_spec15a_l2_tc_moe: tests/test_spec15a_l2_tc_moe.cpp src/models/qwen4/cuda/kernels.cu src/models/qwen4/cuda/kernels.cuh src/models/qwen4/qwen4_tier_pool.hpp src/async_io.hpp src/predictive_tier_orchestrator.hpp src/safetensors.hpp src/json.hpp
+	$(NVCC) $(CXXFLAGS) $(GENCODE) -x cu tests/test_spec15a_l2_tc_moe.cpp src/models/qwen4/cuda/kernels.cu -o tests/test_spec15a_l2_tc_moe $(LDFLAGS)
+
+test-spec15a: tests/test_spec15a_l2_tc_moe
+	./tests/test_spec15a_l2_tc_moe
+
 clean:
-	rm -f $(TARGET) tests/test_host tests/test_host_asan tests/test_host_cov tests/test_host_cov.profraw tests/test_host_cov.profdata tests/test_dflash2_cuda tests/test_cuda_gguf_kernels
+	rm -f $(TARGET) tests/test_host tests/test_host_asan tests/test_host_cov tests/test_host_cov.profraw tests/test_host_cov.profdata tests/test_dflash2_cuda tests/test_cuda_gguf_kernels tests/test_spec10b_qwen4_3tier tests/test_spec14_unlocked_tc_moe tests/test_spec15a_l2_tc_moe
 endif
 endif
 

@@ -4,6 +4,7 @@
 #include "models/qwen4/cuda/dflash2.hpp"
 #include "models/qwen4/cuda/kernels.cuh"
 #include "models/qwen4/cuda/tier_manager.hpp"
+#include "models/qwen4/qwen4_tier_pool.hpp"
 #include "models/inkling/cuda/kernels.cuh"
 #include "prefix_cache.hpp"
 #include "safetensors.hpp"
@@ -16,6 +17,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -30,6 +32,9 @@ struct Qwen4Nvfp4Weight {
     uint8_t* fp4 = nullptr;
     uint8_t* sc = nullptr;
     float global_scale = 1.0f;
+    bool has_custom_gs = false;
+    int split_row = 0;         // SPEC-15A.3: >0 for dual-gscale stacked U8 pairs
+    float global_scale_2 = 0.0f;
     int N = 0;
     int K = 0;
 };
@@ -82,6 +87,7 @@ struct Qwen4PLEWeights {
     std::vector<const uint8_t*> shard_mmaps;
     std::vector<int64_t> shard_rows;
     std::array<uint16_t, 256> fp8_to_bf16_lut{};
+    std::unique_ptr<ink::Qwen4PleOffload> offload;
 };
 
 struct Qwen4LayerWeights {
@@ -269,22 +275,33 @@ public:
     double vram_budget_gb = 0.0;
     double ram_budget_gb = 0.0;
     int cpu_threads = 0;
+    enum class TcDtype : int { BF16 = 0, FP16 = 1, TF32 = 2 };
+    TcDtype tc_dtype = TcDtype::BF16;
+    Qwen4MoeTierPool::MoeTcDtype moe_tc_dtype = Qwen4MoeTierPool::MoeTcDtype::FP16;
+    int moe_tc_thresh = 8;
 
     // Low-mem / 3-Tier Hybrid MoE & Q3_G32 runtime state
     bool checkpoint_moe_q3 = false;
     bool dense_nvfp4_prequant = false;
+    bool any_custom_gs_dense = false;
+    bool tiered_moe_q3 = false;
     bool nvme_embed_active = false;
     bool nvme_ple_active = false;
     const uint8_t* embed_mmap_ptr = nullptr;
     uint16_t* h_embed_pinned = nullptr;
     uint16_t* h_ple_pinned = nullptr;
-    __nv_bfloat16* d_nvfp4_dequant_scratch = nullptr;
-    static constexpr size_t kNvfp4DeqScratchElems = 8192ULL * 4096ULL; // 64 MiB max (covers [8192, 4096] & [256, 8192])
+    void* d_dense_dequant_scratch = nullptr;
+    size_t dense_dequant_max_elems = 0;
+    void* d_dense_act_scratch = nullptr;
+    size_t dense_act_max_elems = 0;
+    float* d_dense_out_f32 = nullptr;
+    size_t dense_out_max_elems = 0;
     std::vector<std::array<int64_t, 2>> h_ple_tok_hist;
     std::vector<std::array<int64_t, 2>> h_ple_tok_hist_pre;
     std::vector<std::array<int64_t, 2>> h_snap_ple_tok_hist;
     std::vector<int32_t> h_active_tokens;
     Qwen4TierManager tier_mgr;
+    Qwen4MoeTierPool moe_tier_pool;
 
     // Weights
     __nv_bfloat16* embed_w = nullptr;       // [vocab, D]
@@ -601,6 +618,9 @@ private:
                      const Qwen4Mxfp8Weight* B_mxfp8 = nullptr, bool reuse_quant_x = false);
     void linear_proj_on_stream(int M, int N, int K, const __nv_bfloat16* A, const __nv_bfloat16* B_bf16,
                                const Qwen4Nvfp4Weight& B_fp4, __nv_bfloat16* C, cudaStream_t s);
+    void run_dense_nvfp4_tc_slice(int M, int N, int K, const __nv_bfloat16* A,
+                                  const uint8_t* w_fp4, const uint8_t* w_sc, float gs,
+                                  __nv_bfloat16* C, int ldc);
     void run_embed_lookup(const int32_t* h_tokens, int T);
     void run_ple_ngram_lookup_single(const Qwen4PLEWeights& ple, const int32_t* h_tokens, int T, int slot_id);
     void run_ple_ngram_lookup_batch(const Qwen4PLEWeights& ple, const int32_t* h_tokens, const int32_t* h_slots, int B, int L);

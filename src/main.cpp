@@ -782,6 +782,18 @@ int main(int argc, char** argv) {
     ink::DsColdMoeConfig ds_cold_moe;
     ink::CacheRetentionConfig cache_retention;
     std::string prefill_mode = "exact";
+    [[maybe_unused]] std::string tc_dtype_str = "bf16";
+    [[maybe_unused]] std::string moe_tc_dtype_str = "fp16";
+    [[maybe_unused]] int moe_tc_thresh = 8;
+    if (const char* mt = std::getenv("WARPGRID_Q4_MOE_TC_THRESH")) {
+        char* endp = nullptr;
+        long v = std::strtol(mt, &endp, 10);
+        if (mt[0] && endp && *endp == '\0' && v >= 1 && v <= 65536) {
+            moe_tc_thresh = static_cast<int>(v);
+        } else {
+            fprintf(stderr, "[warpgrid] Warning: ignoring invalid WARPGRID_Q4_MOE_TC_THRESH='%s'\n", mt);
+        }
+    }
     std::string bench_prompt = "What is 17 * 19? Reply with just the number.";
 
     for (int i = 1; i < argc; ++i) {
@@ -928,6 +940,22 @@ int main(int argc, char** argv) {
         else if (a == "--ssd-cache" && i + 1 < argc) { ssd_cache_dir = argv[++i]; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::SsdCacheDir); }
         else if (a == "--ssd-cache-gb" && i + 1 < argc) { ssd_cache_gb = std::stod(argv[++i]); ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::SsdCacheGb); }
         else if (a == "--prefill-mode" && i + 1 < argc) prefill_mode = argv[++i];
+        else if (a == "--tc-dtype" && i + 1 < argc) tc_dtype_str = argv[++i];
+        else if (a == "--moe-tc-dtype" && i + 1 < argc) moe_tc_dtype_str = argv[++i];
+        else if (a == "--moe-tc-thresh") {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Error: --moe-tc-thresh requires a positive integer\n");
+                return 1;
+            }
+            const char* raw = argv[++i];
+            char* endp = nullptr;
+            long v = std::strtol(raw, &endp, 10);
+            if (!raw[0] || !endp || *endp != '\0' || v < 1 || v > 65536) {
+                fprintf(stderr, "Error: invalid --moe-tc-thresh '%s' (expected positive integer in [1, 65536])\n", raw);
+                return 1;
+            }
+            moe_tc_thresh = static_cast<int>(v);
+        }
         else if (a == "--help" || a == "-h") {
             fprintf(stderr,
                     "Usage: %s --model <snapshot_dir> [options]\n"
@@ -961,6 +989,9 @@ int main(int argc, char** argv) {
                     "  --export-expert-profile <file> Export online per-layer expert routing hit counters on shutdown\n"
                     "  --prefill-mode <M>     Prefill quality/speed preset: exact (default, 100%% lossless), fast (top-4 MoE prefill, exact tail+decode),\n"
                     "                         or turbo (fast + Prefill Scout: lossy chunk pruning; best for long prose/RAG, not dense code)\n"
+                    "  --tc-dtype <D>         Qwen4 CUDA dense NVFP4 TC dtype: bf16 (default), fp16, or tf32\n"
+                    "  --moe-tc-dtype <D>     Qwen4 CUDA 3-tier Q3 MoE L2-hot TC dtype: fp16 (default), bf16, or off (exact SIMT)\n"
+                    "  --moe-tc-thresh <N>    Qwen4 CUDA 3-tier Q3 MoE min tokens/expert for TC path (default: 8)\n"
                     "  --bench [--bench-tokens N] [--bench-prefill N] [--profile]\n"
                     "  --vulkan               GGUF engine: offload projections to a Vulkan GPU (make NO_CUDA=1 VULKAN=1)\n"
                     "  --vulkan-device <D>    Vulkan device index or name/vendor substring (intel, rtx, amd, llvmpipe);\n"
@@ -1423,6 +1454,27 @@ int main(int argc, char** argv) {
             qmodel.vram_budget_gb = vram_budget_gb;
             qmodel.ram_budget_gb = ram_budget_gb;
             qmodel.cpu_threads = cpu_threads;
+            if (tc_dtype_str == "bf16") {
+                qmodel.tc_dtype = ink::Qwen4Model::TcDtype::BF16;
+            } else if (tc_dtype_str == "fp16") {
+                qmodel.tc_dtype = ink::Qwen4Model::TcDtype::FP16;
+            } else if (tc_dtype_str == "tf32") {
+                qmodel.tc_dtype = ink::Qwen4Model::TcDtype::TF32;
+            } else {
+                fprintf(stderr, "Error: invalid --tc-dtype '%s' (expected: bf16, fp16, or tf32)\n", tc_dtype_str.c_str());
+                return 1;
+            }
+            if (moe_tc_dtype_str == "fp16") {
+                qmodel.moe_tc_dtype = ink::Qwen4MoeTierPool::MoeTcDtype::FP16;
+            } else if (moe_tc_dtype_str == "bf16") {
+                qmodel.moe_tc_dtype = ink::Qwen4MoeTierPool::MoeTcDtype::BF16;
+            } else if (moe_tc_dtype_str == "off") {
+                qmodel.moe_tc_dtype = ink::Qwen4MoeTierPool::MoeTcDtype::OFF;
+            } else {
+                fprintf(stderr, "Error: invalid --moe-tc-dtype '%s' (expected: fp16, bf16, or off)\n", moe_tc_dtype_str.c_str());
+                return 1;
+            }
+            qmodel.moe_tc_thresh = moe_tc_thresh;
             int q4_chunk = max_chunk_explicit ? max_chunk : 4096;
 #elif defined(WARPGRID_METAL)
             qmodel.fast_fp8 = head_nvfp4 || dense_nvfp4;
@@ -1472,13 +1524,14 @@ int main(int argc, char** argv) {
                 step_chunk = std::max(step_chunk, qmodel.prefill_mega_chunk_size());
 #endif
                 int pos = 0;
+                int32_t next_tok = 0;
                 while (pos < eff_prefill) {
                     int n = std::min(step_chunk, eff_prefill - pos);
 #if defined(WARPGRID_METAL)
                     qmodel.set_prefill_tail_remaining(eff_prefill - (pos + n));
                     qmodel.set_next_forward_is_prefill(true);
 #endif
-                    qmodel.forward_and_greedy(ptoks.data() + pos, n, pos);
+                    next_tok = qmodel.forward_and_greedy(ptoks.data() + pos, n, pos);
                     pos += n;
                 }
                 auto t1 = std::chrono::steady_clock::now();
@@ -1491,6 +1544,21 @@ int main(int argc, char** argv) {
                 } else {
                     printf("Prefill %d tokens (chunk=%d): %.3f s -> %.1f tok/s\n",
                            bench_prefill, step_chunk, s, bench_prefill / s);
+                }
+                if (bench_mode && bench_tokens > 0 && pos < qmodel.max_seq_len) {
+                    if (profile_mode) { qmodel.reset_profile(); qmodel.profile_stages = true; }
+                    auto td0 = std::chrono::steady_clock::now();
+                    int dec_done = 0;
+                    int max_dec = std::min(bench_tokens, qmodel.max_seq_len - pos);
+                    for (int step = 0; step < max_dec; ++step) {
+                        next_tok = qmodel.forward_and_greedy(&next_tok, 1, pos++);
+                        ++dec_done;
+                    }
+                    auto td1 = std::chrono::steady_clock::now();
+                    if (profile_mode) { qmodel.print_profile(); qmodel.profile_stages = false; }
+                    double ds = std::chrono::duration<double>(td1 - td0).count();
+                    printf("Decode %d tokens: %.3f s -> %.2f tok/s (%.2f ms/tok)\n",
+                           dec_done, ds, dec_done / ds, (ds * 1000.0) / dec_done);
                 }
                 qmodel.print_loop_stats();
                 qmodel.shutdown_tp_workers();

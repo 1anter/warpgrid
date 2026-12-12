@@ -601,6 +601,26 @@ public:
         pread_exact(sh.fd, dst, nbytes, static_cast<int64_t>(sh.data_base + m.offset + byte_offset), name);
     }
 
+    bool slice_location(const std::string& name, size_t byte_offset, size_t nbytes,
+                        int& out_fd, uint64_t& out_file_off) const noexcept {
+        auto it = meta_.find(name);
+        if (it == meta_.end()) return false;
+        const auto& m = it->second;
+        if (byte_offset > m.nbytes || nbytes > m.nbytes - byte_offset) return false;
+        if (m.shard_idx >= shards_.size()) return false;
+        const auto& sh = shards_[m.shard_idx];
+        if (sh.fd < 0) return false;
+        if (m.offset > sh.file_size) return false;
+        uint64_t tensor_off = static_cast<uint64_t>(m.offset) + static_cast<uint64_t>(byte_offset);
+        if (tensor_off < m.offset) return false;
+        uint64_t file_off = static_cast<uint64_t>(sh.data_base) + tensor_off;
+        if (file_off < sh.data_base) return false;
+        if (file_off > sh.file_size || static_cast<uint64_t>(nbytes) > sh.file_size - file_off) return false;
+        out_fd = sh.fd;
+        out_file_off = file_off;
+        return true;
+    }
+
     struct ResolvedSlice {
         int fd = -1;
         int fd_nocache = -1;

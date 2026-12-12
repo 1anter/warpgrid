@@ -1,0 +1,1938 @@
+#pragma once
+
+#include <algorithm>
+#include <cerrno>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+#ifdef __linux__
+#include <fcntl.h>
+#endif
+
+#include <cublas_v2.h>
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include "async_io.hpp"
+#include "predictive_tier_orchestrator.hpp"
+#include "safetensors.hpp"
+#include "models/qwen4/cuda/kernels.cuh"
+
+namespace ink {
+
+#ifndef Q4_TIER_CUDA_CHECK
+#define Q4_TIER_CUDA_CHECK(call)                                                      \
+    do {                                                                              \
+        cudaError_t _err = (call);                                                    \
+        if (_err != cudaSuccess) {                                                    \
+            throw std::runtime_error(std::string("CUDA error at ") + __FILE__ + ":" + \
+                                     std::to_string(__LINE__) + " - " +               \
+                                     cudaGetErrorString(_err));                       \
+        }                                                                             \
+    } while (0)
+#endif
+
+#ifndef Q4_TIER_CUBLAS_CHECK
+#define Q4_TIER_CUBLAS_CHECK(call)                                                      \
+    do {                                                                                \
+        cublasStatus_t _st = (call);                                                    \
+        if (_st != CUBLAS_STATUS_SUCCESS) {                                             \
+            throw std::runtime_error(std::string("cuBLAS error at ") + __FILE__ + ":" + \
+                                     std::to_string(__LINE__) + " - status=" +          \
+                                     std::to_string(static_cast<int>(_st)));            \
+        }                                                                               \
+    } while (0)
+#endif
+
+// ---------------------------------------------------------------------------
+// 1. Bit-Exact CPU PLE N-Gram Hash & History Helpers (Rules 1 & 2)
+// ---------------------------------------------------------------------------
+
+inline void qwen4_ple_ngram_locate(
+    const int32_t* h_tokens, int T, int32_t eos_token_id,
+    const int64_t h_hist_in[2],
+    const int64_t mult[3],
+    const int64_t head_vs[16],
+    const int64_t head_off[16],
+    int64_t* out_global_rows /*[T * 16]*/) noexcept {
+    if (!out_global_rows || T <= 0) return;
+
+    auto get_hist = [&](int idx) noexcept -> int64_t {
+        if (idx < 2) return h_hist_in[idx];
+        return static_cast<int64_t>(h_tokens[idx - 2]);
+    };
+
+    for (int t = 0; t < T; ++t) {
+        int cur_idx = t + 2;
+        int64_t s0 = get_hist(cur_idx);
+        int64_t prev1 = get_hist(cur_idx - 1);
+        int64_t prev2 = get_hist(cur_idx - 2);
+
+        int64_t s1 = (prev1 == static_cast<int64_t>(eos_token_id)) ? static_cast<int64_t>(eos_token_id) : prev1;
+        int64_t s2 = (prev1 == static_cast<int64_t>(eos_token_id) || prev2 == static_cast<int64_t>(eos_token_id))
+                         ? static_cast<int64_t>(eos_token_id)
+                         : prev2;
+
+        for (int h = 0; h < 16; ++h) {
+            int64_t mixed = (s0 * mult[0]) ^ (s1 * mult[1]);
+            if (h >= 8) {
+                mixed ^= (s2 * mult[2]);
+            }
+            int64_t vs = head_vs[h];
+            int64_t r = (vs > 0) ? (mixed % vs) : 0;
+            if (r < 0) r += vs;
+            out_global_rows[static_cast<size_t>(t) * 16 + h] = r + head_off[h];
+        }
+    }
+}
+
+inline void qwen4_ple_advance_hist(int64_t h_hist[2], const int32_t* h_tokens, int T) noexcept {
+    if (!h_hist) return;
+    if (T >= 2 && h_tokens) {
+        h_hist[0] = static_cast<int64_t>(h_tokens[T - 2]);
+        h_hist[1] = static_cast<int64_t>(h_tokens[T - 1]);
+    } else if (T == 1 && h_tokens) {
+        h_hist[0] = h_hist[1];
+        h_hist[1] = static_cast<int64_t>(h_tokens[0]);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Qwen4PleOffload (Rule 1 + Rule 2)
+// ---------------------------------------------------------------------------
+
+class Qwen4PleOffload {
+    int split_ngram_parts_ = 0;
+    int max_T_ = 0;
+    int64_t rows_per_shard_ = 1250028;
+    float weight_scale_ = 1.0f;
+
+    int64_t mult_[3] = {0, 0, 0};
+    int64_t head_vs_[16] = {0};
+    int64_t head_off_[16] = {0};
+
+    std::vector<int> shard_fds_;
+    std::vector<uint64_t> shard_base_offs_;
+    ink::tier::DeterministicNgramPrefetcher::TableSpec table_spec_;
+
+    ink::AsyncBlockReader reader_{64, true};
+
+    // Double-buffered pinned host staging (max_T * 2048 B)
+    ink::AlignedPinnedBuffer h_staged_fp8_[2];
+    // Double-buffered device staging (max_T * 2048 B)
+    uint8_t* d_staged_fp8_[2] = {nullptr, nullptr};
+    cudaEvent_t h2d_done_[2] = {nullptr, nullptr};
+    bool buf_in_flight_[2] = {false, false};
+    int next_buf_ = 0;
+
+    int last_slot_id_ = -1;
+    uint64_t last_epoch_ = 0;
+
+public:
+    uint64_t logical_bytes = 0;
+    uint64_t physical_bytes = 0;
+    uint64_t batch_reads = 0;
+    uint64_t unique_rows_read = 0;
+    uint64_t total_rows_requested = 0;
+
+    Qwen4PleOffload() = default;
+
+    ~Qwen4PleOffload() {
+        release();
+    }
+
+    Qwen4PleOffload(const Qwen4PleOffload&) = delete;
+    Qwen4PleOffload& operator=(const Qwen4PleOffload&) = delete;
+
+    Qwen4PleOffload(Qwen4PleOffload&& o) noexcept
+        : split_ngram_parts_(o.split_ngram_parts_),
+          max_T_(o.max_T_),
+          rows_per_shard_(o.rows_per_shard_),
+          weight_scale_(o.weight_scale_),
+          shard_fds_(std::move(o.shard_fds_)),
+          shard_base_offs_(std::move(o.shard_base_offs_)),
+          table_spec_(o.table_spec_),
+          reader_(std::move(o.reader_)),
+          next_buf_(o.next_buf_),
+          last_slot_id_(o.last_slot_id_),
+          last_epoch_(o.last_epoch_),
+          logical_bytes(o.logical_bytes),
+          physical_bytes(o.physical_bytes),
+          batch_reads(o.batch_reads),
+          unique_rows_read(o.unique_rows_read),
+          total_rows_requested(o.total_rows_requested) {
+        std::memcpy(mult_, o.mult_, sizeof(mult_));
+        std::memcpy(head_vs_, o.head_vs_, sizeof(head_vs_));
+        std::memcpy(head_off_, o.head_off_, sizeof(head_off_));
+        for (int b = 0; b < 2; ++b) {
+            h_staged_fp8_[b] = std::move(o.h_staged_fp8_[b]);
+            d_staged_fp8_[b] = o.d_staged_fp8_[b];
+            h2d_done_[b] = o.h2d_done_[b];
+            buf_in_flight_[b] = o.buf_in_flight_[b];
+            o.d_staged_fp8_[b] = nullptr;
+            o.h2d_done_[b] = nullptr;
+            o.buf_in_flight_[b] = false;
+        }
+    }
+
+    Qwen4PleOffload& operator=(Qwen4PleOffload&& o) noexcept {
+        if (this != &o) {
+            release();
+            split_ngram_parts_ = o.split_ngram_parts_;
+            max_T_ = o.max_T_;
+            rows_per_shard_ = o.rows_per_shard_;
+            weight_scale_ = o.weight_scale_;
+            shard_fds_ = std::move(o.shard_fds_);
+            shard_base_offs_ = std::move(o.shard_base_offs_);
+            table_spec_ = o.table_spec_;
+            reader_ = std::move(o.reader_);
+            next_buf_ = o.next_buf_;
+            last_slot_id_ = o.last_slot_id_;
+            last_epoch_ = o.last_epoch_;
+            logical_bytes = o.logical_bytes;
+            physical_bytes = o.physical_bytes;
+            batch_reads = o.batch_reads;
+            unique_rows_read = o.unique_rows_read;
+            total_rows_requested = o.total_rows_requested;
+            std::memcpy(mult_, o.mult_, sizeof(mult_));
+            std::memcpy(head_vs_, o.head_vs_, sizeof(head_vs_));
+            std::memcpy(head_off_, o.head_off_, sizeof(head_off_));
+            for (int b = 0; b < 2; ++b) {
+                h_staged_fp8_[b] = std::move(o.h_staged_fp8_[b]);
+                d_staged_fp8_[b] = o.d_staged_fp8_[b];
+                h2d_done_[b] = o.h2d_done_[b];
+                buf_in_flight_[b] = o.buf_in_flight_[b];
+                o.d_staged_fp8_[b] = nullptr;
+                o.h2d_done_[b] = nullptr;
+                o.buf_in_flight_[b] = false;
+            }
+        }
+        return *this;
+    }
+
+    void release() noexcept {
+        for (int b = 0; b < 2; ++b) {
+            if (buf_in_flight_[b] && h2d_done_[b]) {
+                cudaEventSynchronize(h2d_done_[b]);
+            }
+            if (d_staged_fp8_[b]) {
+                cudaFree(d_staged_fp8_[b]);
+                d_staged_fp8_[b] = nullptr;
+            }
+            if (h2d_done_[b]) {
+                cudaEventDestroy(h2d_done_[b]);
+                h2d_done_[b] = nullptr;
+            }
+            h_staged_fp8_[b].release();
+            buf_in_flight_[b] = false;
+        }
+        shard_fds_.clear();
+        shard_base_offs_.clear();
+    }
+
+    void init(const SafetensorsFile& st, const std::string& ep, int split_ngram_parts, int max_T, bool allow_io_uring = true) {
+        release();
+        split_ngram_parts_ = split_ngram_parts;
+        max_T_ = max_T;
+
+        reader_ = ink::AsyncBlockReader(64, allow_io_uring);
+
+        st.read_into(ep + ".layer_multipliers", mult_, sizeof(mult_));
+        st.read_into(ep + ".ngram_heads_vocab_sizes", head_vs_, sizeof(head_vs_));
+        st.read_into(ep + ".ngram_heads_offsets", head_off_, sizeof(head_off_));
+
+        weight_scale_ = 1.0f;
+        if (st.has(ep + ".ngram_embedding.weight_scale")) {
+            st.read_into(ep + ".ngram_embedding.weight_scale", &weight_scale_, sizeof(float));
+        }
+
+        shard_fds_.resize(split_ngram_parts_);
+        shard_base_offs_.resize(split_ngram_parts_);
+
+        for (int s = 0; s < split_ngram_parts_; ++s) {
+            std::string sname = ep + ".ngram_embedding.shard_" + std::to_string(s) + ".weight";
+            const auto& m = st.info(sname);
+            if (s == 0) {
+                rows_per_shard_ = m.shape[0];
+            }
+            int fd = -1;
+            uint64_t file_off = 0;
+            if (!st.slice_location(sname, 0, m.nbytes, fd, file_off)) {
+                throw std::runtime_error("Qwen4PleOffload::init: slice_location failed for " + sname);
+            }
+            shard_fds_[s] = fd;
+            shard_base_offs_[s] = file_off;
+        }
+
+        table_spec_.num_shards = split_ngram_parts_;
+        table_spec_.rows_per_shard = rows_per_shard_;
+        table_spec_.row_bytes = 128;
+
+        size_t stage_bytes = static_cast<size_t>(max_T_) * 2048ULL;
+        h_staged_fp8_[0].allocate(stage_bytes, true);
+        h_staged_fp8_[1].allocate(stage_bytes, true);
+
+        Q4_TIER_CUDA_CHECK(cudaMalloc(&d_staged_fp8_[0], stage_bytes));
+        Q4_TIER_CUDA_CHECK(cudaMalloc(&d_staged_fp8_[1], stage_bytes));
+
+        Q4_TIER_CUDA_CHECK(cudaEventCreateWithFlags(&h2d_done_[0], cudaEventDisableTiming));
+        Q4_TIER_CUDA_CHECK(cudaEventCreateWithFlags(&h2d_done_[1], cudaEventDisableTiming));
+        buf_in_flight_[0] = false;
+        buf_in_flight_[1] = false;
+        next_buf_ = 0;
+    }
+
+    bool stage_and_upload(
+        const int32_t* h_tokens, int T, int32_t eos_token_id,
+        const int64_t h_hist_in[2], int slot_id, uint64_t ple_epoch,
+        cudaStream_t stream, uint8_t** out_d_fp8) {
+        if (!out_d_fp8) return false;
+        if (T <= 0 || T > max_T_) return false;
+
+        std::vector<int64_t> global_rows(static_cast<size_t>(T) * 16ULL);
+        qwen4_ple_ngram_locate(h_tokens, T, eos_token_id, h_hist_in, mult_, head_vs_, head_off_, global_rows.data());
+
+        auto slices = ink::tier::DeterministicNgramPrefetcher::plan_reads(global_rows.data(), T * 16, table_spec_);
+        if (slices.empty()) return false;
+
+        std::vector<uint8_t> unique_buf(slices.size() * 128ULL);
+        std::vector<ink::ReadReq> reqs;
+        reqs.reserve(slices.size());
+
+        struct PageKey {
+            int fd;
+            uint64_t page;
+            bool operator==(const PageKey& o) const noexcept { return fd == o.fd && page == o.page; }
+        };
+        struct PageKeyHash {
+            size_t operator()(const PageKey& k) const noexcept {
+                return (static_cast<size_t>(k.fd) << 32) ^ static_cast<size_t>(k.page);
+            }
+        };
+        std::unordered_set<PageKey, PageKeyHash> touched_pages;
+
+        for (size_t i = 0; i < slices.size(); ++i) {
+            const auto& s = slices[i];
+            uint64_t off = shard_base_offs_[s.shard_idx] + s.byte_offset;
+            ink::ReadReq r;
+            r.fd = shard_fds_[s.shard_idx];
+            r.offset = off;
+            r.dst = unique_buf.data() + i * 128ULL;
+            r.nbytes = 128ULL;
+            reqs.push_back(r);
+
+            uint64_t p_start = off / 4096ULL;
+            uint64_t p_end = (off + 127ULL) / 4096ULL;
+            for (uint64_t p = p_start; p <= p_end; ++p) {
+                touched_pages.insert({r.fd, p});
+            }
+        }
+
+        reader_.read_batch(reqs);
+
+        // Telemetry accounting
+        logical_bytes += static_cast<uint64_t>(T) * 16ULL * 128ULL;
+        total_rows_requested += static_cast<uint64_t>(T) * 16ULL;
+        unique_rows_read += static_cast<uint64_t>(slices.size());
+        ++batch_reads;
+        physical_bytes += static_cast<uint64_t>(touched_pages.size()) * 4096ULL;
+
+        int b = next_buf_;
+        next_buf_ ^= 1;
+        if (buf_in_flight_[b]) {
+            Q4_TIER_CUDA_CHECK(cudaEventSynchronize(h2d_done_[b]));
+            buf_in_flight_[b] = false;
+        }
+
+        uint8_t* h_dst = static_cast<uint8_t*>(h_staged_fp8_[b].data());
+        for (int t = 0; t < T; ++t) {
+            for (int h = 0; h < 16; ++h) {
+                int64_t row = global_rows[static_cast<size_t>(t) * 16 + h];
+                auto it = std::lower_bound(slices.begin(), slices.end(), row,
+                                           [](const ink::tier::DeterministicNgramPrefetcher::ShardSlice& s, int64_t val) noexcept {
+                                               return s.global_row < val;
+                                           });
+                if (it != slices.end() && it->global_row == row) {
+                    size_t slice_idx = std::distance(slices.begin(), it);
+                    const uint8_t* src_ptr = unique_buf.data() + slice_idx * 128ULL;
+                    uint8_t* dst_ptr = h_dst + (static_cast<size_t>(t) * 2048ULL + static_cast<size_t>(h) * 128ULL);
+                    std::memcpy(dst_ptr, src_ptr, 128ULL);
+                }
+            }
+        }
+
+        size_t upload_bytes = static_cast<size_t>(T) * 2048ULL;
+        Q4_TIER_CUDA_CHECK(cudaMemcpyAsync(d_staged_fp8_[b], h_staged_fp8_[b].data(),
+                                           upload_bytes, cudaMemcpyHostToDevice, stream));
+        Q4_TIER_CUDA_CHECK(cudaEventRecord(h2d_done_[b], stream));
+        buf_in_flight_[b] = true;
+        last_slot_id_ = slot_id;
+        last_epoch_ = ple_epoch;
+
+        *out_d_fp8 = d_staged_fp8_[b];
+        return true;
+    }
+
+    bool lookup_and_dequant_to_bf16(
+        const int32_t* h_tokens, int T, int32_t eos_token_id,
+        const int64_t h_hist_in[2], int slot_id, uint64_t ple_epoch,
+        __nv_bfloat16* d_out, cudaStream_t stream) {
+        uint8_t* d_fp8 = nullptr;
+        if (!stage_and_upload(h_tokens, T, eos_token_id, h_hist_in, slot_id, ple_epoch, stream, &d_fp8)) {
+            return false;
+        }
+        int last_buf = next_buf_ ^ 1;
+        launch_qwen4_ple_staged_fp8_to_bf16(d_fp8, T * 2048, weight_scale_, d_out, stream);
+        if (h2d_done_[last_buf]) {
+            Q4_TIER_CUDA_CHECK(cudaEventRecord(h2d_done_[last_buf], stream));
+        }
+        return true;
+    }
+
+    const std::string& io_path() const noexcept { return reader_.effective_io_path(); }
+    float weight_scale() const noexcept { return weight_scale_; }
+    int64_t rows_per_shard() const noexcept { return rows_per_shard_; }
+    int split_ngram_parts() const noexcept { return split_ngram_parts_; }
+    int last_slot_id() const noexcept { return last_slot_id_; }
+    uint64_t last_epoch() const noexcept { return last_epoch_; }
+};
+
+// ---------------------------------------------------------------------------
+// 3. Qwen4MoeTierPool (Rules 3, 4, 5)
+// ---------------------------------------------------------------------------
+
+class Qwen4MoeTierPool {
+public:
+    enum class MoeTcDtype : int { OFF = 0, FP16 = 1, BF16 = 2 };
+
+    struct Telemetry {
+        uint64_t vram_hits = 0;
+        uint64_t ram_hits = 0;
+        uint64_t nvme_reads = 0;
+        uint64_t prefetch_useful_bytes = 0;
+        uint64_t prefetch_wasted_bytes = 0;
+        uint64_t governor_throttles = 0;
+        uint64_t prefill_waves = 0;
+        uint64_t decode_steps = 0;
+        uint64_t bypass_inserts = 0;
+        uint64_t tc_experts_executed = 0;
+        uint64_t simt_experts_executed = 0;
+        int num_vram_slots = 0;
+        int num_ram_slots = 0;
+        int total_experts = 0;
+        int soft_pin_layers = 0;
+        int decode_bypass_slots = 0;
+    };
+
+private:
+    struct ExpertDiskInfo {
+        int fd = -1;
+        uint64_t file_off = 0;
+        size_t total_bytes = 0;
+        bool contiguous_on_disk = false;
+        int sub_fd[9] = {-1, -1, -1, -1, -1, -1, -1, -1, -1};
+        uint64_t sub_off[9] = {0};
+        size_t rel_off[9] = {0};
+        size_t nbytes[9] = {0};
+    };
+
+    struct VramSlotMeta {
+        int layer = -1;
+        int expert = -1;
+        uint64_t generation = 0;
+        uint64_t last_use_step = 0;
+        int pin_count = 0;
+        cudaEvent_t compute_done = nullptr;
+        bool event_recorded = false;
+        bool soft_pinned = false;
+    };
+
+    struct RamSlotMeta {
+        int layer = -1;
+        int expert = -1;
+        uint64_t generation = 0;
+        uint64_t last_use_step = 0;
+        int pin_count = 0;
+        bool was_prefetched = false;
+        bool prefetch_used = false;
+    };
+
+    int num_layers_ = 0;
+    int num_experts_ = 0;
+    int total_experts_ = 0;
+    int D_ = 0;
+    int inter_ = 0;
+    int num_vram_slots_ = 0;
+    int num_ram_slots_ = 0;
+    int max_T_ = 0;
+    int K_ = 0;
+    int prefetch_depth_ = 2;
+
+    Qwen4Q3ExpertSlotLayout layout_;
+    uint64_t step_ = 0;
+    Telemetry telemetry_;
+
+    // Tier-1 VRAM Pool
+    uint8_t* d_vram_pool_ = nullptr;
+    const uint8_t** d_vram_slot_ptrs_ = nullptr;
+    std::vector<VramSlotMeta> vram_slots_;
+
+    // Tier-2 Host RAM Pool
+    uint8_t* h_ram_pool_ = nullptr;
+    std::vector<RamSlotMeta> ram_slots_;
+
+    // Pinned H2D staging ring (kPinRing = 128 = 2x wave_cap to eliminate mid-wave host stalls)
+    static constexpr int kPinRing = 128;
+    ink::AlignedPinnedBuffer h_staging_ring_[kPinRing];
+    cudaEvent_t staging_h2d_done_[kPinRing] = {nullptr};
+    bool staging_in_flight_[kPinRing] = {false};
+    int next_staging_slot_ = 0;
+
+    // SPEC-14C: Dedicated async H2D stream + 2 device wave banks (zero host sync on compute_done)
+    cudaStream_t h2d_stream_ = nullptr;
+    int32_t* d_work_tk_[2] = {nullptr, nullptr};
+    int32_t* d_work_slot_[2] = {nullptr, nullptr};
+    int4* d_grp_meta_[2] = {nullptr, nullptr};
+    cudaEvent_t wave_h2d_done_[2] = {nullptr, nullptr};
+    cudaEvent_t wave_compute_done_[2] = {nullptr, nullptr};
+    bool wave_compute_recorded_[2] = {false, false};
+    cudaEvent_t decode_h2d_done_ = nullptr;
+    int32_t* d_slot_for_k_ = nullptr;
+    float* d_down_tk_f32_ = nullptr;
+    cudaEvent_t topk_ready_ev_ = nullptr;
+
+    // Host pinned transfer buffers (double-buffered worklists protected by per-buffer cudaEvent)
+    ink::AlignedPinnedBuffer h_topk_ids_pin_;
+    ink::AlignedPinnedBuffer h_topk_weights_pin_;
+    ink::AlignedPinnedBuffer h_work_tk_pin_[2];
+    ink::AlignedPinnedBuffer h_work_slot_pin_[2];
+    ink::AlignedPinnedBuffer h_grp_meta_pin_[2];
+    ink::AlignedPinnedBuffer h_slot_for_k_pin_[2];
+    cudaEvent_t work_h2d_done_[2] = {nullptr, nullptr};
+    bool work_in_flight_[2] = {false, false};
+    int next_work_buf_ = 0;
+
+    // Reusable NVMe batch read scratch (avoids per-wave mmap/munmap page-fault churn)
+    std::vector<uint8_t> nvme_raw_scratch_;
+
+    // SPEC-14C: Regime-aware cache policy (dynamic prefill soft-pin <=6 layers -> flush-free TinyLFU/LFU + bypass ring)
+    int max_soft_pin_layers_ = 0;
+    bool has_active_soft_pins_ = false;
+    int decode_bypass_count_ = 0;
+    int decode_bypass_cursor_ = 0;
+    uint64_t decode_decay_counter_ = 0;
+    static constexpr uint64_t kFreqDecayInterval = 2560; // ~64 decode tokens x 40 layers
+    std::vector<uint32_t> expert_freq_;
+
+    // SPEC-15A.2: L2-hot 4 MiB single-address Q3 -> FP16/BF16 Tensor-Core MoE scratch (8.25 MiB total <= 12 MiB L2)
+    static constexpr int kMaxTcTileM = 256;
+    MoeTcDtype moe_tc_dtype_ = MoeTcDtype::OFF;
+    int moe_tc_thresh_ = 8;
+    void* d_moe_tc_w_ = nullptr;        // [max(2*inter*D, D*inter)] x 2B = 4 MiB (gate+up fused, overwritten by down!)
+    void* d_moe_tc_x_ = nullptr;        // [kMaxTcTileM, D] x 2B = 1 MiB
+    float* d_moe_tc_gu_f32_ = nullptr;  // [kMaxTcTileM, 2*inter] x 4B = 1 MiB
+    void* d_moe_tc_act_ = nullptr;      // [kMaxTcTileM, inter] x 2B = 0.25 MiB
+    float* d_moe_tc_down_f32_ = nullptr;// [kMaxTcTileM, D] x 4B = 2 MiB
+
+    // Tier-3 NVMe reader & policy
+    ink::AsyncBlockReader nvme_reader_{128, true};
+    ink::tier::BeladyPinPolicy vram_belady_{0.40};
+    ink::tier::BeladyPinPolicy ram_belady_{0.40};
+    ink::tier::AdaptiveRooflineGovernor governor_;
+
+    // Global lookups: (layer * num_experts + expert) -> slot index (-1 if absent)
+    std::vector<int> vram_map_;
+    std::vector<int> ram_map_;
+    std::vector<ExpertDiskInfo> disk_info_;
+    std::mutex exec_mu_;
+
+    void unpack_expert_to_slot(const uint8_t* raw_buf, uint8_t* dst_slot, const ExpertDiskInfo& info) noexcept {
+        // Map disk subtensors strictly to 256-byte aligned layout offsets
+        std::memcpy(dst_slot + layout_.gate_q3_off, raw_buf + info.rel_off[0], info.nbytes[0]);
+        std::memcpy(dst_slot + layout_.gate_sc_off, raw_buf + info.rel_off[1], info.nbytes[1]);
+        std::memcpy(dst_slot + layout_.gate_gs_off, raw_buf + info.rel_off[2], info.nbytes[2]);
+        std::memcpy(dst_slot + layout_.up_q3_off,   raw_buf + info.rel_off[3], info.nbytes[3]);
+        std::memcpy(dst_slot + layout_.up_sc_off,   raw_buf + info.rel_off[4], info.nbytes[4]);
+        std::memcpy(dst_slot + layout_.up_gs_off,   raw_buf + info.rel_off[5], info.nbytes[5]);
+        std::memcpy(dst_slot + layout_.down_q3_off, raw_buf + info.rel_off[6], info.nbytes[6]);
+        std::memcpy(dst_slot + layout_.down_sc_off, raw_buf + info.rel_off[7], info.nbytes[7]);
+        std::memcpy(dst_slot + layout_.down_gs_off, raw_buf + info.rel_off[8], info.nbytes[8]);
+    }
+
+    void fetch_expert_to_ram(int layer, int expert, int ram_slot, bool was_prefetched) {
+        int e_id = layer * num_experts_ + expert;
+        const auto& info = disk_info_[e_id];
+        uint8_t* dst_slot = h_ram_pool_ + static_cast<size_t>(ram_slot) * layout_.slot_stride;
+
+        if (info.contiguous_on_disk) {
+            std::vector<uint8_t> raw_buf(info.total_bytes);
+            ink::ReadReq r;
+            r.fd = info.fd;
+            r.offset = info.file_off;
+            r.dst = raw_buf.data();
+            r.nbytes = info.total_bytes;
+            nvme_reader_.read_batch({r});
+            unpack_expert_to_slot(raw_buf.data(), dst_slot, info);
+        } else {
+            std::vector<ink::ReadReq> reqs;
+            std::vector<std::vector<uint8_t>> piece_bufs(9);
+            for (int i = 0; i < 9; ++i) {
+                piece_bufs[i].resize(info.nbytes[i]);
+                ink::ReadReq r;
+                r.fd = info.sub_fd[i];
+                r.offset = info.sub_off[i];
+                r.dst = piece_bufs[i].data();
+                r.nbytes = info.nbytes[i];
+                reqs.push_back(r);
+            }
+            nvme_reader_.read_batch(reqs);
+            std::memcpy(dst_slot + layout_.gate_q3_off, piece_bufs[0].data(), info.nbytes[0]);
+            std::memcpy(dst_slot + layout_.gate_sc_off, piece_bufs[1].data(), info.nbytes[1]);
+            std::memcpy(dst_slot + layout_.gate_gs_off, piece_bufs[2].data(), info.nbytes[2]);
+            std::memcpy(dst_slot + layout_.up_q3_off,   piece_bufs[3].data(), info.nbytes[3]);
+            std::memcpy(dst_slot + layout_.up_sc_off,   piece_bufs[4].data(), info.nbytes[4]);
+            std::memcpy(dst_slot + layout_.up_gs_off,   piece_bufs[5].data(), info.nbytes[5]);
+            std::memcpy(dst_slot + layout_.down_q3_off, piece_bufs[6].data(), info.nbytes[6]);
+            std::memcpy(dst_slot + layout_.down_sc_off, piece_bufs[7].data(), info.nbytes[7]);
+            std::memcpy(dst_slot + layout_.down_gs_off, piece_bufs[8].data(), info.nbytes[8]);
+        }
+
+        ram_slots_[ram_slot].layer = layer;
+        ram_slots_[ram_slot].expert = expert;
+        ram_slots_[ram_slot].generation++;
+        ram_slots_[ram_slot].last_use_step = step_;
+        ram_slots_[ram_slot].was_prefetched = was_prefetched;
+        ram_slots_[ram_slot].prefetch_used = false;
+        ram_map_[e_id] = ram_slot;
+    }
+
+    void batch_fetch_experts_to_ram(const std::vector<std::pair<int, int>>& missing_experts,
+                                    const std::vector<int>& target_ram_slots,
+                                    bool was_prefetched) {
+        if (missing_experts.empty()) return;
+        size_t count = missing_experts.size();
+
+        size_t total_contig_bytes = 0;
+        std::vector<size_t> scratch_offs(count, 0);
+        for (size_t i = 0; i < count; ++i) {
+            int l = missing_experts[i].first;
+            int e = missing_experts[i].second;
+            int e_id = l * num_experts_ + e;
+            const auto& info = disk_info_[e_id];
+            if (info.contiguous_on_disk) {
+                scratch_offs[i] = total_contig_bytes;
+                total_contig_bytes += info.total_bytes;
+            }
+        }
+        if (total_contig_bytes > nvme_raw_scratch_.size()) {
+            nvme_raw_scratch_.resize(total_contig_bytes);
+        }
+
+        std::vector<ink::ReadReq> reqs;
+        reqs.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            int l = missing_experts[i].first;
+            int e = missing_experts[i].second;
+            int e_id = l * num_experts_ + e;
+            const auto& info = disk_info_[e_id];
+
+            if (info.contiguous_on_disk) {
+                ink::ReadReq r;
+                r.fd = info.fd;
+                r.offset = info.file_off;
+                r.dst = nvme_raw_scratch_.data() + scratch_offs[i];
+                r.nbytes = info.total_bytes;
+                reqs.push_back(r);
+            }
+        }
+
+        if (!reqs.empty()) {
+            nvme_reader_.read_batch(reqs);
+        }
+
+        for (size_t i = 0; i < count; ++i) {
+            int l = missing_experts[i].first;
+            int e = missing_experts[i].second;
+            int ram_slot = target_ram_slots[i];
+            int e_id = l * num_experts_ + e;
+            const auto& info = disk_info_[e_id];
+            uint8_t* dst_slot = h_ram_pool_ + static_cast<size_t>(ram_slot) * layout_.slot_stride;
+
+            if (info.contiguous_on_disk) {
+                unpack_expert_to_slot(nvme_raw_scratch_.data() + scratch_offs[i], dst_slot, info);
+            } else {
+                fetch_expert_to_ram(l, e, ram_slot, was_prefetched);
+                continue;
+            }
+
+            ram_slots_[ram_slot].layer = l;
+            ram_slots_[ram_slot].expert = e;
+            ram_slots_[ram_slot].generation++;
+            ram_slots_[ram_slot].last_use_step = step_;
+            ram_slots_[ram_slot].was_prefetched = was_prefetched;
+            ram_slots_[ram_slot].prefetch_used = false;
+            ram_map_[e_id] = ram_slot;
+        }
+    }
+
+    void stage_ram_to_vram_async(int ram_slot, int vram_slot, cudaStream_t stream) {
+        int ring_idx = next_staging_slot_;
+        next_staging_slot_ = (next_staging_slot_ + 1) % kPinRing;
+
+        if (staging_in_flight_[ring_idx]) {
+            Q4_TIER_CUDA_CHECK(cudaEventSynchronize(staging_h2d_done_[ring_idx]));
+            staging_in_flight_[ring_idx] = false;
+        }
+
+        uint8_t* ram_ptr = h_ram_pool_ + static_cast<size_t>(ram_slot) * layout_.slot_stride;
+        std::memcpy(h_staging_ring_[ring_idx].data(), ram_ptr, layout_.slot_stride);
+
+        uint8_t* vram_dst = d_vram_pool_ + static_cast<size_t>(vram_slot) * layout_.slot_stride;
+        Q4_TIER_CUDA_CHECK(cudaMemcpyAsync(vram_dst, h_staging_ring_[ring_idx].data(),
+                                           layout_.slot_stride, cudaMemcpyHostToDevice, stream));
+        Q4_TIER_CUDA_CHECK(cudaEventRecord(staging_h2d_done_[ring_idx], stream));
+        staging_in_flight_[ring_idx] = true;
+    }
+
+public:
+    Qwen4MoeTierPool() = default;
+
+    ~Qwen4MoeTierPool() {
+        release();
+    }
+
+    Qwen4MoeTierPool(const Qwen4MoeTierPool&) = delete;
+    Qwen4MoeTierPool& operator=(const Qwen4MoeTierPool&) = delete;
+
+    Qwen4MoeTierPool(Qwen4MoeTierPool&&) = delete;
+    Qwen4MoeTierPool& operator=(Qwen4MoeTierPool&&) = delete;
+
+    void release() noexcept {
+        if (h2d_stream_) {
+            cudaStreamSynchronize(h2d_stream_);
+        }
+        for (int i = 0; i < kPinRing; ++i) {
+            if (staging_in_flight_[i] && staging_h2d_done_[i]) {
+                cudaEventSynchronize(staging_h2d_done_[i]);
+            }
+            if (staging_h2d_done_[i]) {
+                cudaEventDestroy(staging_h2d_done_[i]);
+                staging_h2d_done_[i] = nullptr;
+            }
+            h_staging_ring_[i].release();
+            staging_in_flight_[i] = false;
+        }
+
+        for (int b = 0; b < 2; ++b) {
+            if (work_in_flight_[b] && work_h2d_done_[b]) {
+                cudaEventSynchronize(work_h2d_done_[b]);
+            }
+            if (work_h2d_done_[b]) {
+                cudaEventDestroy(work_h2d_done_[b]);
+                work_h2d_done_[b] = nullptr;
+            }
+            if (wave_compute_recorded_[b] && wave_compute_done_[b]) {
+                cudaEventSynchronize(wave_compute_done_[b]);
+            }
+            if (wave_h2d_done_[b]) {
+                cudaEventDestroy(wave_h2d_done_[b]);
+                wave_h2d_done_[b] = nullptr;
+            }
+            if (wave_compute_done_[b]) {
+                cudaEventDestroy(wave_compute_done_[b]);
+                wave_compute_done_[b] = nullptr;
+            }
+            wave_compute_recorded_[b] = false;
+            work_in_flight_[b] = false;
+            h_work_tk_pin_[b].release();
+            h_work_slot_pin_[b].release();
+            h_grp_meta_pin_[b].release();
+            h_slot_for_k_pin_[b].release();
+            if (d_work_tk_[b]) { cudaFree(d_work_tk_[b]); d_work_tk_[b] = nullptr; }
+            if (d_work_slot_[b]) { cudaFree(d_work_slot_[b]); d_work_slot_[b] = nullptr; }
+            if (d_grp_meta_[b]) { cudaFree(d_grp_meta_[b]); d_grp_meta_[b] = nullptr; }
+        }
+        next_work_buf_ = 0;
+
+        if (decode_h2d_done_) {
+            cudaEventDestroy(decode_h2d_done_);
+            decode_h2d_done_ = nullptr;
+        }
+
+        for (auto& s : vram_slots_) {
+            if (s.event_recorded && s.compute_done) {
+                cudaEventSynchronize(s.compute_done);
+            }
+            if (s.compute_done) {
+                cudaEventDestroy(s.compute_done);
+                s.compute_done = nullptr;
+            }
+        }
+        vram_slots_.clear();
+
+        if (h2d_stream_) {
+            cudaStreamDestroy(h2d_stream_);
+            h2d_stream_ = nullptr;
+        }
+
+        if (d_vram_pool_) {
+            cudaFree(d_vram_pool_);
+            d_vram_pool_ = nullptr;
+        }
+        if (d_vram_slot_ptrs_) {
+            cudaFree(const_cast<uint8_t**>(d_vram_slot_ptrs_));
+            d_vram_slot_ptrs_ = nullptr;
+        }
+        if (d_slot_for_k_) { cudaFree(d_slot_for_k_); d_slot_for_k_ = nullptr; }
+        if (d_down_tk_f32_) { cudaFree(d_down_tk_f32_); d_down_tk_f32_ = nullptr; }
+        if (d_moe_tc_w_) { cudaFree(d_moe_tc_w_); d_moe_tc_w_ = nullptr; }
+        if (d_moe_tc_x_) { cudaFree(d_moe_tc_x_); d_moe_tc_x_ = nullptr; }
+        if (d_moe_tc_gu_f32_) { cudaFree(d_moe_tc_gu_f32_); d_moe_tc_gu_f32_ = nullptr; }
+        if (d_moe_tc_act_) { cudaFree(d_moe_tc_act_); d_moe_tc_act_ = nullptr; }
+        if (d_moe_tc_down_f32_) { cudaFree(d_moe_tc_down_f32_); d_moe_tc_down_f32_ = nullptr; }
+        if (topk_ready_ev_) { cudaEventDestroy(topk_ready_ev_); topk_ready_ev_ = nullptr; }
+
+        if (h_ram_pool_) {
+            std::free(h_ram_pool_);
+            h_ram_pool_ = nullptr;
+        }
+        ram_slots_.clear();
+
+        h_topk_ids_pin_.release();
+        h_topk_weights_pin_.release();
+
+        nvme_raw_scratch_.clear();
+        expert_freq_.clear();
+        max_soft_pin_layers_ = 0;
+        has_active_soft_pins_ = false;
+        decode_bypass_count_ = 0;
+        decode_bypass_cursor_ = 0;
+        decode_decay_counter_ = 0;
+
+        vram_map_.clear();
+        ram_map_.clear();
+        disk_info_.clear();
+    }
+
+    void init(
+        const SafetensorsFile& st,
+        int num_layers, int num_experts, int D, int inter,
+        int num_vram_slots, int num_ram_slots, int max_T, int K,
+        int prefetch_depth = 2,
+        bool preload_all_ram = false,
+        bool allow_io_uring = true,
+        MoeTcDtype moe_tc_dtype = MoeTcDtype::OFF,
+        int moe_tc_thresh = 8) {
+        release();
+        moe_tc_dtype_ = moe_tc_dtype;
+        moe_tc_thresh_ = std::max(1, moe_tc_thresh);
+
+        num_layers_ = num_layers;
+        num_experts_ = num_experts;
+        total_experts_ = num_layers * num_experts;
+        D_ = D;
+        inter_ = inter;
+        if (max_T <= 0 || K <= 0 || D_ <= 0 || inter_ <= 0) {
+            throw std::runtime_error("Qwen4MoeTierPool::init: invalid non-positive dimensions");
+        }
+        max_T_ = max_T;
+        K_ = K;
+
+        int min_slots = std::max(1, std::min(K_, num_experts_));
+        if (num_vram_slots < min_slots) {
+            throw std::runtime_error("Qwen4MoeTierPool::init: num_vram_slots (" +
+                std::to_string(num_vram_slots) + ") < min_slots (" +
+                std::to_string(min_slots) + ")");
+        }
+        if (num_ram_slots < min_slots) {
+            throw std::runtime_error("Qwen4MoeTierPool::init: num_ram_slots (" +
+                std::to_string(num_ram_slots) + ") < min_slots (" +
+                std::to_string(min_slots) + ")");
+        }
+        num_vram_slots_ = num_vram_slots;
+        num_ram_slots_ = num_ram_slots;
+
+        prefetch_depth_ = prefetch_depth;
+        step_ = 0;
+
+        layout_ = Qwen4Q3ExpertSlotLayout::compute(D_, inter_);
+
+        // H4: Reset policy instances & configure governor
+        vram_belady_ = ink::tier::BeladyPinPolicy(0.40);
+        ram_belady_ = ink::tier::BeladyPinPolicy(0.40);
+        governor_ = ink::tier::AdaptiveRooflineGovernor();
+        governor_.configure(prefetch_depth_);
+        nvme_reader_ = ink::AsyncBlockReader(128, allow_io_uring);
+
+        telemetry_ = Telemetry{};
+        telemetry_.num_vram_slots = num_vram_slots_;
+        telemetry_.num_ram_slots = num_ram_slots_;
+        telemetry_.total_experts = total_experts_;
+
+        // Determine tensor name prefix ("model.language_model.layers." vs "model.layers.")
+        std::string prefix = "model.language_model.layers.";
+        std::string test_k = prefix + "0.mlp.experts.0.gate_proj.weight_q3";
+        if (!st.has(test_k)) {
+            prefix = "model.layers.";
+        }
+
+        const char* kSubtensors[9] = {
+            "gate_proj.weight_q3",
+            "gate_proj.weight_q3_scale",
+            "gate_proj.weight_q3_scale_2",
+            "up_proj.weight_q3",
+            "up_proj.weight_q3_scale",
+            "up_proj.weight_q3_scale_2",
+            "down_proj.weight_q3",
+            "down_proj.weight_q3_scale",
+            "down_proj.weight_q3_scale_2"
+        };
+
+        const size_t expected_bytes[9] = {
+            static_cast<size_t>(inter_) * (static_cast<size_t>(D_ / 8) * 3ULL), // gate_q3
+            static_cast<size_t>(inter_) * static_cast<size_t>(D_ / 32),          // gate_sc
+            sizeof(float),                                                      // gate_gs (4)
+            static_cast<size_t>(inter_) * (static_cast<size_t>(D_ / 8) * 3ULL), // up_q3
+            static_cast<size_t>(inter_) * static_cast<size_t>(D_ / 32),          // up_sc
+            sizeof(float),                                                      // up_gs (4)
+            static_cast<size_t>(D_) * (static_cast<size_t>(inter_ / 8) * 3ULL), // down_q3
+            static_cast<size_t>(D_) * static_cast<size_t>(inter_ / 32),          // down_sc
+            sizeof(float)                                                       // down_gs (4)
+        };
+
+        const size_t layout_offs[9] = {
+            layout_.gate_q3_off,
+            layout_.gate_sc_off,
+            layout_.gate_gs_off,
+            layout_.up_q3_off,
+            layout_.up_sc_off,
+            layout_.up_gs_off,
+            layout_.down_q3_off,
+            layout_.down_sc_off,
+            layout_.down_gs_off
+        };
+
+        disk_info_.resize(total_experts_);
+        for (int l = 0; l < num_layers_; ++l) {
+            for (int e = 0; e < num_experts_; ++e) {
+                int e_id = l * num_experts_ + e;
+                auto& info = disk_info_[e_id];
+
+                int common_fd = -1;
+                uint64_t min_off = std::numeric_limits<uint64_t>::max();
+                uint64_t max_end = 0;
+                bool same_fd = true;
+                uint64_t tensor_offs[9] = {0};
+
+                for (int i = 0; i < 9; ++i) {
+                    std::string tname = prefix + std::to_string(l) + ".mlp.experts." + std::to_string(e) + "." + kSubtensors[i];
+                    const auto& m = st.info(tname);
+                    if (m.nbytes != expected_bytes[i]) {
+                        throw std::runtime_error("Qwen4MoeTierPool::init: exact size mismatch for tensor " + tname +
+                                                 ": got " + std::to_string(m.nbytes) +
+                                                 ", expected " + std::to_string(expected_bytes[i]));
+                    }
+                    if (layout_offs[i] + m.nbytes > layout_.slot_stride) {
+                        throw std::runtime_error("Qwen4MoeTierPool::init: tensor offset + size exceeds slot_stride for " + tname +
+                                                 ": layout_off=" + std::to_string(layout_offs[i]) +
+                                                 ", nbytes=" + std::to_string(m.nbytes) +
+                                                 ", slot_stride=" + std::to_string(layout_.slot_stride));
+                    }
+                    info.nbytes[i] = m.nbytes;
+                    int fd = -1;
+                    uint64_t file_off = 0;
+                    if (!st.slice_location(tname, 0, m.nbytes, fd, file_off)) {
+                        throw std::runtime_error("Qwen4MoeTierPool::init: slice_location failed for " + tname);
+                    }
+                    info.sub_fd[i] = fd;
+                    info.sub_off[i] = file_off;
+                    tensor_offs[i] = file_off;
+                    if (i == 0) common_fd = fd;
+                    else if (fd != common_fd) same_fd = false;
+
+                    if (file_off < min_off) min_off = file_off;
+                    uint64_t end = file_off + m.nbytes;
+                    if (end > max_end) max_end = end;
+                }
+
+                info.fd = common_fd;
+                info.file_off = min_off;
+                info.total_bytes = (max_end >= min_off) ? static_cast<size_t>(max_end - min_off) : 0;
+                bool bounds_ok = true;
+                for (int i = 0; i < 9; ++i) {
+                    info.rel_off[i] = static_cast<size_t>(tensor_offs[i] - min_off);
+                    if (info.total_bytes < info.rel_off[i] + info.nbytes[i]) {
+                        bounds_ok = false;
+                    }
+                }
+                info.contiguous_on_disk = same_fd && bounds_ok && (info.total_bytes <= 1280000ULL);
+            }
+        }
+
+        // Allocate Tier-1 VRAM pool
+        size_t vram_bytes = static_cast<size_t>(num_vram_slots_) * layout_.slot_stride;
+        Q4_TIER_CUDA_CHECK(cudaMalloc(&d_vram_pool_, vram_bytes));
+
+        std::vector<const uint8_t*> h_slot_ptrs(num_vram_slots_);
+        for (int s = 0; s < num_vram_slots_; ++s) {
+            h_slot_ptrs[s] = d_vram_pool_ + static_cast<size_t>(s) * layout_.slot_stride;
+        }
+        Q4_TIER_CUDA_CHECK(cudaMalloc(&d_vram_slot_ptrs_, sizeof(const uint8_t*) * num_vram_slots_));
+        Q4_TIER_CUDA_CHECK(cudaMemcpy(const_cast<uint8_t**>(d_vram_slot_ptrs_), h_slot_ptrs.data(),
+                                     sizeof(const uint8_t*) * num_vram_slots_, cudaMemcpyHostToDevice));
+
+        vram_slots_.resize(num_vram_slots_);
+        for (int s = 0; s < num_vram_slots_; ++s) {
+            Q4_TIER_CUDA_CHECK(cudaEventCreateWithFlags(&vram_slots_[s].compute_done, cudaEventDisableTiming));
+            vram_slots_[s].event_recorded = false;
+        }
+
+        // Allocate Tier-2 Host RAM pool (aligned posix_memalign, no global cudaHostRegister)
+        size_t total_ram_bytes = static_cast<size_t>(num_ram_slots_) * layout_.slot_stride;
+        void* p_ram = nullptr;
+        int ret = ::posix_memalign(&p_ram, 4096, total_ram_bytes);
+        if (ret != 0 || !p_ram) {
+            throw std::bad_alloc();
+        }
+        h_ram_pool_ = static_cast<uint8_t*>(p_ram);
+        std::memset(h_ram_pool_, 0, total_ram_bytes);
+        ram_slots_.resize(num_ram_slots_);
+
+        // Allocate Pinned H2D staging ring
+        for (int i = 0; i < kPinRing; ++i) {
+            h_staging_ring_[i].allocate(layout_.slot_stride, true);
+            Q4_TIER_CUDA_CHECK(cudaEventCreateWithFlags(&staging_h2d_done_[i], cudaEventDisableTiming));
+            staging_in_flight_[i] = false;
+        }
+        next_staging_slot_ = 0;
+
+        // Allocate device scratch buffers with checked multiplication
+        size_t work_elems = 0;
+        if (__builtin_mul_overflow(static_cast<size_t>(max_T_), static_cast<size_t>(K_), &work_elems)) {
+            throw std::runtime_error("Qwen4MoeTierPool::init: integer overflow in work_elems calculation");
+        }
+        size_t work_tk_bytes = 0;
+        if (__builtin_mul_overflow(work_elems, sizeof(int32_t), &work_tk_bytes)) {
+            throw std::runtime_error("Qwen4MoeTierPool::init: integer overflow in work_tk_bytes calculation");
+        }
+        size_t slot_for_k_bytes = 0;
+        if (__builtin_mul_overflow(static_cast<size_t>(K_), sizeof(int32_t), &slot_for_k_bytes)) {
+            throw std::runtime_error("Qwen4MoeTierPool::init: integer overflow in slot_for_k_bytes calculation");
+        }
+        size_t d_down_elems = 0;
+        if (__builtin_mul_overflow(work_elems, static_cast<size_t>(D_), &d_down_elems)) {
+            throw std::runtime_error("Qwen4MoeTierPool::init: integer overflow in d_down_elems calculation");
+        }
+        size_t d_down_bytes = 0;
+        if (__builtin_mul_overflow(d_down_elems, sizeof(float), &d_down_bytes)) {
+            throw std::runtime_error("Qwen4MoeTierPool::init: integer overflow in d_down_bytes calculation");
+        }
+
+        Q4_TIER_CUDA_CHECK(cudaStreamCreateWithFlags(&h2d_stream_, cudaStreamNonBlocking));
+        for (int b = 0; b < 2; ++b) {
+            Q4_TIER_CUDA_CHECK(cudaMalloc(&d_work_tk_[b], work_tk_bytes));
+            Q4_TIER_CUDA_CHECK(cudaMalloc(&d_work_slot_[b], work_tk_bytes));
+            Q4_TIER_CUDA_CHECK(cudaMalloc(&d_grp_meta_[b], work_elems * sizeof(int4)));
+            Q4_TIER_CUDA_CHECK(cudaEventCreateWithFlags(&wave_h2d_done_[b], cudaEventDisableTiming));
+            Q4_TIER_CUDA_CHECK(cudaEventCreateWithFlags(&wave_compute_done_[b], cudaEventDisableTiming));
+            wave_compute_recorded_[b] = false;
+        }
+        Q4_TIER_CUDA_CHECK(cudaEventCreateWithFlags(&decode_h2d_done_, cudaEventDisableTiming));
+        Q4_TIER_CUDA_CHECK(cudaMalloc(&d_slot_for_k_, slot_for_k_bytes));
+        Q4_TIER_CUDA_CHECK(cudaMalloc(&d_down_tk_f32_, d_down_bytes));
+        Q4_TIER_CUDA_CHECK(cudaEventCreateWithFlags(&topk_ready_ev_, cudaEventDisableTiming));
+
+        // SPEC-15A.2: Allocate L2-hot 4 MiB single-address TC scratch (8.25 MiB total) when MoE TC enabled
+        if (moe_tc_dtype_ != MoeTcDtype::OFF) {
+            ensure_moe_tc_scratch();
+        }
+
+        // Allocate host transfer pinned buffers (double-buffered worklists)
+        h_topk_ids_pin_.allocate(work_tk_bytes, true);
+        size_t topk_weights_bytes = 0;
+        if (__builtin_mul_overflow(work_elems, sizeof(float), &topk_weights_bytes)) {
+            throw std::runtime_error("Qwen4MoeTierPool::init: integer overflow in topk_weights_bytes calculation");
+        }
+        h_topk_weights_pin_.allocate(topk_weights_bytes, true);
+        for (int b = 0; b < 2; ++b) {
+            h_work_tk_pin_[b].allocate(work_tk_bytes, true);
+            h_work_slot_pin_[b].allocate(work_tk_bytes, true);
+            h_grp_meta_pin_[b].allocate(work_elems * sizeof(int4), true);
+            h_slot_for_k_pin_[b].allocate(slot_for_k_bytes, true);
+            Q4_TIER_CUDA_CHECK(cudaEventCreateWithFlags(&work_h2d_done_[b], cudaEventDisableTiming));
+            work_in_flight_[b] = false;
+        }
+        next_work_buf_ = 0;
+
+        // SPEC-14C: Dynamic prefill soft-pin budget (<= 6 layers, leaving >= 2*wave_cap working slots)
+        // and decode TinyLFU/LFU bypass ring (>= 2*K slots when pool >= 64 slots)
+        int init_wave_cap = std::max(1, std::min(num_vram_slots_ / 2, 64));
+        int working_reserve = std::max(2 * init_wave_cap, 128);
+        int avail_for_pin = (num_vram_slots_ > working_reserve) ? (num_vram_slots_ - working_reserve) : 0;
+        max_soft_pin_layers_ = std::min(6, std::min(num_layers_, avail_for_pin / std::max(1, num_experts_)));
+        has_active_soft_pins_ = false;
+
+        int desired_bypass = std::max(2 * K_, 32);
+        decode_bypass_count_ = (num_vram_slots_ >= std::max(64, desired_bypass * 2)) ? desired_bypass : 0;
+        decode_bypass_cursor_ = 0;
+        decode_decay_counter_ = 0;
+        expert_freq_.assign(total_experts_, 0u);
+        telemetry_.soft_pin_layers = max_soft_pin_layers_;
+        telemetry_.decode_bypass_slots = decode_bypass_count_;
+
+        // Lookup maps initialized to -1 (absent)
+        vram_map_.assign(total_experts_, -1);
+        ram_map_.assign(total_experts_, -1);
+
+        // Preload all experts into Tier-2 RAM if requested and budget permits
+        if (preload_all_ram && num_ram_slots_ >= total_experts_) {
+            for (int start = 0; start < total_experts_; start += 64) {
+                int end = std::min(total_experts_, start + 64);
+                std::vector<std::pair<int, int>> batch_experts;
+                std::vector<int> target_ram_slots;
+                for (int idx = start; idx < end; ++idx) {
+                    int l = idx / num_experts_;
+                    int e = idx % num_experts_;
+                    batch_experts.push_back({l, e});
+                    target_ram_slots.push_back(idx);
+                }
+                batch_fetch_experts_to_ram(batch_experts, target_ram_slots, false);
+            }
+#ifdef __linux__
+            // Drop duplicate OS page cache for preloaded MoE shards so cgroup memory
+            // accounting (anon + file) does not double-count the 12+ GiB expert pool.
+            std::vector<int> seen_fds;
+            for (const auto& info : disk_info_) {
+                if (info.fd >= 0 && std::find(seen_fds.begin(), seen_fds.end(), info.fd) == seen_fds.end()) {
+                    seen_fds.push_back(info.fd);
+                    (void)::posix_fadvise(info.fd, 0, 0, POSIX_FADV_DONTNEED);
+                }
+            }
+#endif
+        }
+    }
+
+    void ensure_moe_tc_scratch() {
+        if (d_moe_tc_w_ != nullptr) return;
+        size_t w_elems = std::max<size_t>(
+            static_cast<size_t>(2) * static_cast<size_t>(inter_) * static_cast<size_t>(D_),
+            static_cast<size_t>(D_) * static_cast<size_t>(inter_));
+        Q4_TIER_CUDA_CHECK(cudaMalloc(&d_moe_tc_w_, w_elems * 2ULL));
+        Q4_TIER_CUDA_CHECK(cudaMalloc(&d_moe_tc_x_, static_cast<size_t>(kMaxTcTileM) * static_cast<size_t>(D_) * 2ULL));
+        Q4_TIER_CUDA_CHECK(cudaMalloc(&d_moe_tc_gu_f32_, static_cast<size_t>(kMaxTcTileM) * 2ULL * static_cast<size_t>(inter_) * sizeof(float)));
+        Q4_TIER_CUDA_CHECK(cudaMalloc(&d_moe_tc_act_, static_cast<size_t>(kMaxTcTileM) * static_cast<size_t>(inter_) * 2ULL));
+        Q4_TIER_CUDA_CHECK(cudaMalloc(&d_moe_tc_down_f32_, static_cast<size_t>(kMaxTcTileM) * static_cast<size_t>(D_) * sizeof(float)));
+    }
+
+    void set_moe_tc_config(MoeTcDtype dtype, int thresh = 8) {
+        std::lock_guard<std::mutex> lk(exec_mu_);
+        moe_tc_dtype_ = dtype;
+        moe_tc_thresh_ = std::max(1, thresh);
+        if (moe_tc_dtype_ != MoeTcDtype::OFF && D_ > 0 && inter_ > 0) {
+            ensure_moe_tc_scratch();
+        }
+    }
+
+    MoeTcDtype moe_tc_dtype() const noexcept { return moe_tc_dtype_; }
+    int moe_tc_thresh() const noexcept { return moe_tc_thresh_; }
+
+    void execute_layer(
+        int layer,
+        const __nv_bfloat16* d_x,
+        const int32_t* d_topk_ids,
+        const float* d_topk_weights,
+        __nv_bfloat16* d_act_buf,
+        __nv_bfloat16* d_out,
+        int T,
+        cudaStream_t stream,
+        const float* h_lookahead_hidden = nullptr,
+        const float* h_next_router_w = nullptr,
+        cublasHandle_t cublas = nullptr) {
+        std::lock_guard<std::mutex> lk(exec_mu_);
+        if (T <= 0) return;
+        if (T > max_T_) {
+            throw std::invalid_argument("Qwen4MoeTierPool::execute_layer: T (" + std::to_string(T) +
+                                        ") exceeds max_T_ (" + std::to_string(max_T_) + ")");
+        }
+        ++step_;
+
+        // Step 1: Copy topk_ids to pinned host memory and synchronize ONLY lightweight event
+        size_t topk_count = static_cast<size_t>(T) * static_cast<size_t>(K_);
+        Q4_TIER_CUDA_CHECK(cudaMemcpyAsync(h_topk_ids_pin_.data(), d_topk_ids,
+                                           topk_count * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+        Q4_TIER_CUDA_CHECK(cudaEventRecord(topk_ready_ev_, stream));
+        Q4_TIER_CUDA_CHECK(cudaEventSynchronize(topk_ready_ev_));
+        const int32_t* topk_ids = reinterpret_cast<const int32_t*>(h_topk_ids_pin_.data());
+
+        // -------------------------------------------------------------------
+        // Fast path: Decode (T == 1)
+        // -------------------------------------------------------------------
+        if (T == 1) {
+            ++telemetry_.decode_steps;
+
+            // SPEC-14C (Codex M2): Release all prefill soft-pin flags once on flush-free transition
+            // to decode while preserving vram_map_, resident experts, and TinyLFU frequencies.
+            if (has_active_soft_pins_) {
+                for (auto& s : vram_slots_) s.soft_pinned = false;
+                has_active_soft_pins_ = false;
+            }
+
+            // Collect unique experts for this step
+            std::vector<int> unique_experts;
+            unique_experts.reserve(K_);
+            for (int k = 0; k < K_; ++k) {
+                int e = topk_ids[k];
+                if (e >= 0 && e < num_experts_) {
+                    if (std::find(unique_experts.begin(), unique_experts.end(), e) == unique_experts.end()) {
+                        unique_experts.push_back(e);
+                    }
+                }
+            }
+
+            // RAII guard for pinned slots in decode (zero pin_count leak on exception)
+            struct DecodePinGuard {
+                std::vector<VramSlotMeta>& vslots;
+                std::vector<RamSlotMeta>& rslots;
+                std::vector<int> ram;
+                std::vector<int> vram;
+                void release_all() noexcept {
+                    for (int vs : vram) vslots[vs].pin_count--;
+                    for (int rs : ram) rslots[rs].pin_count--;
+                    vram.clear();
+                    ram.clear();
+                }
+                ~DecodePinGuard() { release_all(); }
+            } dec_pins{vram_slots_, ram_slots_};
+            auto& pinned_ram_slots = dec_pins.ram;
+            auto& pinned_vram_slots = dec_pins.vram;
+            pinned_ram_slots.reserve(unique_experts.size());
+            pinned_vram_slots.reserve(unique_experts.size());
+
+            // Check VRAM and RAM hits vs misses; pin RAM hits before allocating RAM misses
+            std::vector<std::pair<int, int>> missing_ram;
+            std::vector<int> ram_targets;
+            for (int e : unique_experts) {
+                int e_id = layer * num_experts_ + e;
+                if (vram_map_[e_id] >= 0) {
+                    ++telemetry_.vram_hits;
+                    int vs = vram_map_[e_id];
+                    vram_slots_[vs].last_use_step = step_;
+                    vram_slots_[vs].pin_count++;
+                    pinned_vram_slots.push_back(vs);
+                } else if (ram_map_[e_id] >= 0) {
+                    ++telemetry_.ram_hits;
+                    int rs = ram_map_[e_id];
+                    if (ram_slots_[rs].was_prefetched && !ram_slots_[rs].prefetch_used) {
+                        ram_slots_[rs].prefetch_used = true;
+                        telemetry_.prefetch_useful_bytes += layout_.slot_stride;
+                        governor_.record_useful(layout_.slot_stride);
+                    }
+                    ram_slots_[rs].last_use_step = step_;
+                    ram_slots_[rs].pin_count++;
+                    pinned_ram_slots.push_back(rs);
+                } else {
+                    ++telemetry_.nvme_reads;
+                }
+            }
+
+            // Batch fetch RAM misses into Tier-2 RAM
+            for (int e : unique_experts) {
+                int e_id = layer * num_experts_ + e;
+                if (vram_map_[e_id] < 0 && ram_map_[e_id] < 0) {
+                    int victim = ram_belady_.select_victim(
+                        num_ram_slots_, true /* is_demand */, step_,
+                        [&](int s) noexcept { return ram_slots_[s].layer >= 0; },
+                        [&](int s) noexcept { return std::make_pair(ram_slots_[s].layer, ram_slots_[s].expert); },
+                        [&](int s) noexcept { return ram_slots_[s].last_use_step; },
+                        [&](int s) noexcept { return ram_slots_[s].pin_count > 0; });
+                    if (victim < 0) {
+                        throw std::runtime_error("Qwen4MoeTierPool: RAM pool exhausted / all pinned!");
+                    }
+                    if (ram_slots_[victim].layer >= 0) {
+                        int old_id = ram_slots_[victim].layer * num_experts_ + ram_slots_[victim].expert;
+                        if (ram_slots_[victim].was_prefetched && !ram_slots_[victim].prefetch_used) {
+                            telemetry_.prefetch_wasted_bytes += layout_.slot_stride;
+                            governor_.record_wasted(layout_.slot_stride);
+                        }
+                        ram_map_[old_id] = -1;
+                    }
+                    ram_slots_[victim].pin_count++;
+                    pinned_ram_slots.push_back(victim);
+                    missing_ram.push_back({layer, e});
+                    ram_targets.push_back(victim);
+                }
+            }
+            if (!missing_ram.empty()) {
+                batch_fetch_experts_to_ram(missing_ram, ram_targets, false);
+            }
+
+            // SPEC-14C: Flush-free transition to TinyLFU/LFU with periodic decay + bypass ring (>= 2K)
+            if (++decode_decay_counter_ >= kFreqDecayInterval) {
+                decode_decay_counter_ = 0;
+                for (uint32_t& f : expert_freq_) f >>= 1;
+            }
+            for (int e : unique_experts) {
+                int e_id = layer * num_experts_ + e;
+                if (expert_freq_[e_id] < 0xFFFFFFFCu) expert_freq_[e_id] += 2u;
+            }
+
+            // Promote VRAM misses into Tier-1 VRAM via async h2d_stream_ (zero host sync on compute_done)
+            const int main_slots = num_vram_slots_ - decode_bypass_count_;
+            bool any_decode_h2d = false;
+            for (int e : unique_experts) {
+                int e_id = layer * num_experts_ + e;
+                if (vram_map_[e_id] < 0) {
+                    int victim = vram_belady_.select_victim(
+                        main_slots, true /* is_demand */, step_,
+                        [&](int s) noexcept { return vram_slots_[s].layer >= 0; },
+                        [&](int s) noexcept { return std::make_pair(vram_slots_[s].layer, vram_slots_[s].expert); },
+                        [&](int s) noexcept {
+                            if (vram_slots_[s].layer < 0) return 0ULL;
+                            int sid = vram_slots_[s].layer * num_experts_ + vram_slots_[s].expert;
+                            uint64_t f = static_cast<uint64_t>(expert_freq_[sid]);
+                            return (f << 32) | (vram_slots_[s].last_use_step & 0xFFFFFFFFULL);
+                        },
+                        [&](int s) noexcept { return vram_slots_[s].pin_count > 0; });
+
+                    // TinyLFU admission gate: if candidate is colder than coldest main slot, use bypass ring
+                    if (decode_bypass_count_ > 0 && victim >= 0 && vram_slots_[victim].layer >= 0) {
+                        int vic_id = vram_slots_[victim].layer * num_experts_ + vram_slots_[victim].expert;
+                        if (expert_freq_[e_id] < expert_freq_[vic_id]) {
+                            int bypass_slot = -1;
+                            for (int tries = 0; tries < decode_bypass_count_; ++tries) {
+                                int cand = main_slots + ((decode_bypass_cursor_ + tries) % decode_bypass_count_);
+                                if (vram_slots_[cand].pin_count == 0) {
+                                    bypass_slot = cand;
+                                    decode_bypass_cursor_ = (decode_bypass_cursor_ + tries + 1) % decode_bypass_count_;
+                                    break;
+                                }
+                            }
+                            if (bypass_slot >= 0) {
+                                victim = bypass_slot;
+                                ++telemetry_.bypass_inserts;
+                            }
+                        }
+                    }
+
+                    if (victim < 0) {
+                        victim = vram_belady_.select_victim(
+                            num_vram_slots_, true /* is_demand */, step_,
+                            [&](int s) noexcept { return vram_slots_[s].layer >= 0; },
+                            [&](int s) noexcept { return std::make_pair(vram_slots_[s].layer, vram_slots_[s].expert); },
+                            [&](int s) noexcept { return vram_slots_[s].last_use_step; },
+                            [&](int s) noexcept { return vram_slots_[s].pin_count > 0; });
+                    }
+                    if (victim < 0) {
+                        throw std::runtime_error("Qwen4MoeTierPool: VRAM pool exhausted / all pinned!");
+                    }
+                    if (vram_slots_[victim].event_recorded) {
+                        Q4_TIER_CUDA_CHECK(cudaStreamWaitEvent(h2d_stream_, vram_slots_[victim].compute_done, 0));
+                        vram_slots_[victim].event_recorded = false;
+                    }
+                    if (vram_slots_[victim].layer >= 0) {
+                        int old_id = vram_slots_[victim].layer * num_experts_ + vram_slots_[victim].expert;
+                        vram_map_[old_id] = -1;
+                    }
+                    int rs = ram_map_[e_id];
+                    stage_ram_to_vram_async(rs, victim, h2d_stream_);
+                    any_decode_h2d = true;
+                    vram_slots_[victim].layer = layer;
+                    vram_slots_[victim].expert = e;
+                    vram_slots_[victim].generation++;
+                    vram_slots_[victim].last_use_step = step_;
+                    vram_slots_[victim].soft_pinned = false;
+                    vram_slots_[victim].pin_count++;
+                    pinned_vram_slots.push_back(victim);
+                    vram_map_[e_id] = victim;
+                }
+            }
+
+            if (any_decode_h2d) {
+                Q4_TIER_CUDA_CHECK(cudaEventRecord(decode_h2d_done_, h2d_stream_));
+                Q4_TIER_CUDA_CHECK(cudaStreamWaitEvent(stream, decode_h2d_done_, 0));
+            }
+
+            // SPEC-14C: Pass K=8 slot IDs directly by value (eliminates 3 H2D metadata copies/layer)
+            if (K_ == 8) {
+                Qwen4SlotIdsK8 slot_ids{};
+                for (int k = 0; k < 8; ++k) {
+                    int e = topk_ids[k];
+                    slot_ids.s[k] = (e >= 0 && e < num_experts_) ? vram_map_[layer * num_experts_ + e] : -1;
+                }
+                launch_qwen4_moe_q3_gate_up_slot_t1_val(d_x, slot_ids, d_vram_slot_ptrs_, layout_, d_act_buf, D_, inter_, stream);
+                launch_qwen4_moe_q3_down_slot_t1_val(d_act_buf, slot_ids, d_topk_weights, d_vram_slot_ptrs_, layout_, d_out, D_, inter_, stream);
+            } else {
+                // Fallback for K != 8: double-buffered worklist H2D upload
+                int wb = next_work_buf_;
+                next_work_buf_ ^= 1;
+                if (work_in_flight_[wb]) {
+                    Q4_TIER_CUDA_CHECK(cudaEventSynchronize(work_h2d_done_[wb]));
+                    work_in_flight_[wb] = false;
+                }
+                int32_t* h_work_tk = reinterpret_cast<int32_t*>(h_work_tk_pin_[wb].data());
+                int32_t* h_work_slot = reinterpret_cast<int32_t*>(h_work_slot_pin_[wb].data());
+                int32_t* h_slot_for_k = reinterpret_cast<int32_t*>(h_slot_for_k_pin_[wb].data());
+
+                for (int k = 0; k < K_; ++k) {
+                    int e = topk_ids[k];
+                    int vs = -1;
+                    if (e >= 0 && e < num_experts_) {
+                        vs = vram_map_[layer * num_experts_ + e];
+                    }
+                    h_work_tk[k] = k;
+                    h_work_slot[k] = vs;
+                    h_slot_for_k[k] = vs;
+                }
+
+                Q4_TIER_CUDA_CHECK(cudaMemcpyAsync(d_work_tk_[wb], h_work_tk, K_ * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+                Q4_TIER_CUDA_CHECK(cudaMemcpyAsync(d_work_slot_[wb], h_work_slot, K_ * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+                Q4_TIER_CUDA_CHECK(cudaMemcpyAsync(d_slot_for_k_, h_slot_for_k, K_ * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+                Q4_TIER_CUDA_CHECK(cudaEventRecord(work_h2d_done_[wb], stream));
+                work_in_flight_[wb] = true;
+
+                launch_qwen4_moe_q3_gate_up_slot(d_x, d_work_tk_[wb], d_work_slot_[wb], K_, d_vram_slot_ptrs_, layout_, d_act_buf, D_, inter_, K_, stream);
+                launch_qwen4_moe_q3_down_slot_t1(d_act_buf, d_slot_for_k_, d_topk_weights, d_vram_slot_ptrs_, layout_, d_out, D_, inter_, K_, stream);
+            }
+
+            // Record compute_done event on each active VRAM slot and unpin exact pinned sets
+            for (int vs : pinned_vram_slots) {
+                Q4_TIER_CUDA_CHECK(cudaEventRecord(vram_slots_[vs].compute_done, stream));
+                vram_slots_[vs].event_recorded = true;
+            }
+            dec_pins.release_all();
+
+            // Asynchronous prefetch lookahead for layer L+1
+            if (prefetch_depth_ > 0 && h_lookahead_hidden && h_next_router_w && layer + 1 < num_layers_ && num_ram_slots_ < total_experts_) {
+                governor_.on_step();
+                int depth = governor_.effective_depth();
+                if (depth > 0) {
+                    std::vector<int32_t> pred_ids(depth);
+                    ink::tier::ResidualRouterLookahead::predict_topk(
+                        h_lookahead_hidden, h_next_router_w, num_experts_, D_, depth, pred_ids.data());
+                    std::vector<std::pair<int, int>> missing_la;
+                    std::vector<int> targets_la;
+                    std::vector<int> temp_pinned_victims;
+
+                    for (int p = 0; p < depth; ++p) {
+                        int pe = pred_ids[p];
+                        int next_id = (layer + 1) * num_experts_ + pe;
+                        if (ram_map_[next_id] >= 0) {
+                            ram_belady_.pin_lookahead(layer + 1, pe, step_ + 1, step_, 2);
+                        } else {
+                            int victim = ram_belady_.select_victim(
+                                num_ram_slots_, false /* is_demand = false */, step_,
+                                [&](int s) noexcept { return ram_slots_[s].layer >= 0; },
+                                [&](int s) noexcept { return std::make_pair(ram_slots_[s].layer, ram_slots_[s].expert); },
+                                [&](int s) noexcept { return ram_slots_[s].last_use_step; },
+                                [&](int s) noexcept { return ram_slots_[s].pin_count > 0; });
+                            if (victim >= 0) {
+                                ram_belady_.pin_lookahead(layer + 1, pe, step_ + 1, step_, 2);
+                                if (ram_slots_[victim].layer >= 0) {
+                                    int old_id = ram_slots_[victim].layer * num_experts_ + ram_slots_[victim].expert;
+                                    if (ram_slots_[victim].was_prefetched && !ram_slots_[victim].prefetch_used) {
+                                        telemetry_.prefetch_wasted_bytes += layout_.slot_stride;
+                                        governor_.record_wasted(layout_.slot_stride);
+                                    }
+                                    ram_map_[old_id] = -1;
+                                }
+                                ram_slots_[victim].pin_count++;
+                                temp_pinned_victims.push_back(victim);
+                                missing_la.push_back({layer + 1, pe});
+                                targets_la.push_back(victim);
+                            }
+                        }
+                    }
+                    for (int v : temp_pinned_victims) {
+                        ram_slots_[v].pin_count--;
+                    }
+                    if (!missing_la.empty()) {
+                        batch_fetch_experts_to_ram(missing_la, targets_la, true /* was_prefetched */);
+                    }
+                } else if (governor_.cooldown_remaining() > 0) {
+                    ++telemetry_.governor_throttles;
+                }
+            }
+            return;
+        }
+
+        // -------------------------------------------------------------------
+        // Wave-Pinned Prefill path (T > 1, Rule 4: zero thrashing / zero UAF)
+        // -------------------------------------------------------------------
+        std::vector<std::vector<int32_t>> expert_to_tk(num_experts_);
+        bool had_invalid_route = false;
+        for (int t = 0; t < T; ++t) {
+            for (int k = 0; k < K_; ++k) {
+                int32_t e = topk_ids[t * K_ + k];
+                if (e >= 0 && e < num_experts_) {
+                    expert_to_tk[e].push_back(t * K_ + k);
+                } else {
+                    had_invalid_route = true;
+                }
+            }
+        }
+
+        if (had_invalid_route) {
+            Q4_TIER_CUDA_CHECK(cudaMemsetAsync(d_down_tk_f32_, 0,
+                                               topk_count * static_cast<size_t>(D_) * sizeof(float), stream));
+        }
+
+        std::vector<int> active_experts;
+        active_experts.reserve(num_experts_);
+        for (int e = 0; e < num_experts_; ++e) {
+            if (!expert_to_tk[e].empty()) {
+                active_experts.push_back(e);
+                // SPEC-14C: Seed global frequency histogram from prefill expert_to_tk for decode TinyLFU.
+                // Only raise frequency upward up to 6 so subsequent prefills never demote hot decode experts.
+                int e_id = layer * num_experts_ + e;
+                uint32_t add = std::min<uint32_t>(3u, static_cast<uint32_t>(expert_to_tk[e].size()));
+                if (expert_freq_[e_id] < 6u) {
+                    expert_freq_[e_id] = std::min<uint32_t>(6u, expert_freq_[e_id] + add);
+                }
+            }
+        }
+
+        int wave_cap = std::max(1, std::min(num_vram_slots_ / 2, 64));
+        if (num_ram_slots_ < wave_cap) {
+            wave_cap = std::max(1, num_ram_slots_ / 2);
+        }
+
+        // Only engage multi-chunk prefill soft-pin for real prefill chunks (T >= 16), not small batched decode
+        const bool layer_soft_pin = (T >= 16) && (layer < max_soft_pin_layers_);
+        const int non_soft_pin_vram = num_vram_slots_ - max_soft_pin_layers_ * num_experts_;
+        const bool hold_prev_bank = (2 * wave_cap <= non_soft_pin_vram) && (2 * wave_cap <= num_ram_slots_);
+
+        // RAII guard for 2-bank pinned slot tracking (prevents pin_count leak on exception)
+        struct BankPinGuard {
+            std::vector<VramSlotMeta>& vslots;
+            std::vector<RamSlotMeta>& rslots;
+            std::vector<int> vram[2];
+            std::vector<int> ram[2];
+            void unpin_bank(int b) noexcept {
+                for (int vs : vram[b]) vslots[vs].pin_count--;
+                for (int rs : ram[b]) rslots[rs].pin_count--;
+                vram[b].clear();
+                ram[b].clear();
+            }
+            ~BankPinGuard() {
+                unpin_bank(0);
+                unpin_bank(1);
+            }
+        } bank_pins{vram_slots_, ram_slots_};
+
+        size_t wave_idx = 0;
+        for (size_t wave_start = 0; wave_start < active_experts.size(); wave_start += static_cast<size_t>(wave_cap), ++wave_idx) {
+            size_t wave_end = std::min(active_experts.size(), wave_start + static_cast<size_t>(wave_cap));
+            int bank = static_cast<int>(wave_idx & 1ULL);
+
+            // Release bank from wave w-2 (and wave w-1 if pool cannot hold two concurrent banks)
+            bank_pins.unpin_bank(bank);
+            if (!hold_prev_bank) {
+                bank_pins.unpin_bank(bank ^ 1);
+            }
+
+            auto& pinned_ram_slots = bank_pins.ram[bank];
+            auto& pinned_vram_slots = bank_pins.vram[bank];
+            pinned_ram_slots.reserve(wave_end - wave_start);
+            pinned_vram_slots.reserve(wave_end - wave_start);
+
+            // Pass A: Pin existing VRAM hits and RAM hits FIRST so misses never evict this wave's hits
+            for (size_t i = wave_start; i < wave_end; ++i) {
+                int e = active_experts[i];
+                int e_id = layer * num_experts_ + e;
+                if (vram_map_[e_id] >= 0) {
+                    ++telemetry_.vram_hits;
+                    int vs = vram_map_[e_id];
+                    vram_slots_[vs].last_use_step = step_;
+                    if (layer_soft_pin) {
+                        vram_slots_[vs].soft_pinned = true;
+                        has_active_soft_pins_ = true;
+                    }
+                    vram_slots_[vs].pin_count++;
+                    pinned_vram_slots.push_back(vs);
+                } else if (ram_map_[e_id] >= 0) {
+                    ++telemetry_.ram_hits;
+                    int rs = ram_map_[e_id];
+                    if (ram_slots_[rs].was_prefetched && !ram_slots_[rs].prefetch_used) {
+                        ram_slots_[rs].prefetch_used = true;
+                        telemetry_.prefetch_useful_bytes += layout_.slot_stride;
+                        governor_.record_useful(layout_.slot_stride);
+                    }
+                    ram_slots_[rs].last_use_step = step_;
+                    ram_slots_[rs].pin_count++;
+                    pinned_ram_slots.push_back(rs);
+                }
+            }
+
+            // Pass B: Batch-fetch RAM misses with 1 nvme_reader_.read_batch
+            std::vector<std::pair<int, int>> missing_ram;
+            std::vector<int> ram_targets;
+            for (size_t i = wave_start; i < wave_end; ++i) {
+                int e = active_experts[i];
+                int e_id = layer * num_experts_ + e;
+                if (vram_map_[e_id] < 0 && ram_map_[e_id] < 0) {
+                    ++telemetry_.nvme_reads;
+                    int victim = ram_belady_.select_victim(
+                        num_ram_slots_, true /* is_demand */, step_,
+                        [&](int s) noexcept { return ram_slots_[s].layer >= 0; },
+                        [&](int s) noexcept { return std::make_pair(ram_slots_[s].layer, ram_slots_[s].expert); },
+                        [&](int s) noexcept { return ram_slots_[s].last_use_step; },
+                        [&](int s) noexcept { return ram_slots_[s].pin_count > 0; });
+                    if (victim < 0) {
+                        throw std::runtime_error("Qwen4MoeTierPool: RAM pool exhausted / all pinned in prefill wave!");
+                    }
+                    if (ram_slots_[victim].layer >= 0) {
+                        int old_id = ram_slots_[victim].layer * num_experts_ + ram_slots_[victim].expert;
+                        if (ram_slots_[victim].was_prefetched && !ram_slots_[victim].prefetch_used) {
+                            telemetry_.prefetch_wasted_bytes += layout_.slot_stride;
+                            governor_.record_wasted(layout_.slot_stride);
+                        }
+                        ram_map_[old_id] = -1;
+                    }
+                    ram_slots_[victim].pin_count++;
+                    pinned_ram_slots.push_back(victim);
+                    missing_ram.push_back({layer, e});
+                    ram_targets.push_back(victim);
+                }
+            }
+            if (!missing_ram.empty()) {
+                batch_fetch_experts_to_ram(missing_ram, ram_targets, false);
+            }
+
+            // Pass C: Promote VRAM misses into Tier-1 VRAM on dedicated h2d_stream_
+            // (zero host sync on compute_done; respects soft-pinned layers 0..max_soft_pin_layers_-1)
+            for (size_t i = wave_start; i < wave_end; ++i) {
+                int e = active_experts[i];
+                int e_id = layer * num_experts_ + e;
+                if (vram_map_[e_id] < 0) {
+                    int victim = vram_belady_.select_victim(
+                        num_vram_slots_, true /* is_demand */, step_,
+                        [&](int s) noexcept { return vram_slots_[s].layer >= 0; },
+                        [&](int s) noexcept { return std::make_pair(vram_slots_[s].layer, vram_slots_[s].expert); },
+                        [&](int s) noexcept { return vram_slots_[s].last_use_step; },
+                        [&](int s) noexcept { return vram_slots_[s].pin_count > 0 || vram_slots_[s].soft_pinned; });
+                    if (victim < 0) {
+                        victim = vram_belady_.select_victim(
+                            num_vram_slots_, true /* is_demand */, step_,
+                            [&](int s) noexcept { return vram_slots_[s].layer >= 0; },
+                            [&](int s) noexcept { return std::make_pair(vram_slots_[s].layer, vram_slots_[s].expert); },
+                            [&](int s) noexcept { return vram_slots_[s].last_use_step; },
+                            [&](int s) noexcept { return vram_slots_[s].pin_count > 0; });
+                    }
+                    if (victim < 0) {
+                        throw std::runtime_error("Qwen4MoeTierPool: VRAM pool exhausted / all pinned in prefill wave!");
+                    }
+                    if (vram_slots_[victim].event_recorded) {
+                        Q4_TIER_CUDA_CHECK(cudaStreamWaitEvent(h2d_stream_, vram_slots_[victim].compute_done, 0));
+                        vram_slots_[victim].event_recorded = false;
+                    }
+                    if (vram_slots_[victim].layer >= 0) {
+                        int old_id = vram_slots_[victim].layer * num_experts_ + vram_slots_[victim].expert;
+                        vram_map_[old_id] = -1;
+                    }
+                    int rs = ram_map_[e_id];
+                    stage_ram_to_vram_async(rs, victim, h2d_stream_);
+                    vram_slots_[victim].layer = layer;
+                    vram_slots_[victim].expert = e;
+                    vram_slots_[victim].generation++;
+                    vram_slots_[victim].last_use_step = step_;
+                    vram_slots_[victim].soft_pinned = layer_soft_pin;
+                    if (layer_soft_pin) has_active_soft_pins_ = true;
+                    vram_slots_[victim].pin_count++;
+                    pinned_vram_slots.push_back(victim);
+                    vram_map_[e_id] = victim;
+                }
+            }
+
+            // Build contiguous expert-grouped worklist:
+            // SPEC-15A.2: Experts with cnt >= moe_tc_thresh_ use L2-hot 4 MiB TC path (when cublas != nullptr & dtype != OFF);
+            // small-M experts (cnt < moe_tc_thresh_) fall back to exact SIMT grouped tiles (BM <= 8).
+            struct TcExpertSpan {
+                int slot;
+                int start;
+                int cnt;
+            };
+            const bool use_moe_tc = (cublas != nullptr && moe_tc_dtype_ != MoeTcDtype::OFF &&
+                                     d_moe_tc_w_ != nullptr && (D_ % 32) == 0 && (inter_ % 32) == 0);
+            std::vector<int32_t> wave_tk;
+            std::vector<int4> wave_groups;
+            std::vector<TcExpertSpan> wave_tc_experts;
+            for (size_t i = wave_start; i < wave_end; ++i) {
+                int e = active_experts[i];
+                int e_id = layer * num_experts_ + e;
+                int vs = vram_map_[e_id];
+                const auto& tks = expert_to_tk[e];
+                int base_idx = static_cast<int>(wave_tk.size());
+                for (int tk : tks) {
+                    wave_tk.push_back(tk);
+                }
+                int total_e = static_cast<int>(tks.size());
+                if (use_moe_tc && total_e >= moe_tc_thresh_) {
+                    wave_tc_experts.push_back({vs, base_idx, total_e});
+                } else {
+                    ++telemetry_.simt_experts_executed;
+                    for (int off = 0; off < total_e; off += 8) {
+                        int cnt = std::min(8, total_e - off);
+                        wave_groups.push_back(make_int4(vs, base_idx + off, cnt, 0));
+                    }
+                }
+            }
+
+            int num_work = static_cast<int>(wave_tk.size());
+            int num_groups = static_cast<int>(wave_groups.size());
+            if (num_work > 0 && (num_groups > 0 || !wave_tc_experts.empty())) {
+                // Wait on h2d_stream_ (GPU-side!) for bank's previous compute to finish before overwriting d_work_tk_[bank]/d_grp_meta_[bank]
+                if (wave_compute_recorded_[bank]) {
+                    Q4_TIER_CUDA_CHECK(cudaStreamWaitEvent(h2d_stream_, wave_compute_done_[bank], 0));
+                    wave_compute_recorded_[bank] = false;
+                }
+                if (work_in_flight_[bank]) {
+                    Q4_TIER_CUDA_CHECK(cudaEventSynchronize(work_h2d_done_[bank]));
+                    work_in_flight_[bank] = false;
+                }
+                int32_t* h_work_tk = reinterpret_cast<int32_t*>(h_work_tk_pin_[bank].data());
+                std::memcpy(h_work_tk, wave_tk.data(), num_work * sizeof(int32_t));
+                Q4_TIER_CUDA_CHECK(cudaMemcpyAsync(d_work_tk_[bank], h_work_tk, num_work * sizeof(int32_t), cudaMemcpyHostToDevice, h2d_stream_));
+                if (num_groups > 0) {
+                    int4* h_grp_meta = reinterpret_cast<int4*>(h_grp_meta_pin_[bank].data());
+                    std::memcpy(h_grp_meta, wave_groups.data(), num_groups * sizeof(int4));
+                    Q4_TIER_CUDA_CHECK(cudaMemcpyAsync(d_grp_meta_[bank], h_grp_meta, num_groups * sizeof(int4), cudaMemcpyHostToDevice, h2d_stream_));
+                }
+                Q4_TIER_CUDA_CHECK(cudaEventRecord(work_h2d_done_[bank], h2d_stream_));
+                work_in_flight_[bank] = true;
+
+                // Signal compute stream that bank's expert weights + metadata H2D are complete
+                Q4_TIER_CUDA_CHECK(cudaEventRecord(wave_h2d_done_[bank], h2d_stream_));
+                Q4_TIER_CUDA_CHECK(cudaStreamWaitEvent(stream, wave_h2d_done_[bank], 0));
+
+                // 1) Small-M exact SIMT grouped fallback
+                if (num_groups > 0) {
+                    launch_qwen4_moe_q3_gate_up_grouped(d_x, d_work_tk_[bank], d_grp_meta_[bank], num_groups, d_vram_slot_ptrs_, layout_, d_act_buf, D_, inter_, K_, stream);
+                    launch_qwen4_moe_q3_down_grouped(d_act_buf, d_work_tk_[bank], d_grp_meta_[bank], num_groups, d_vram_slot_ptrs_, layout_, d_down_tk_f32_, D_, inter_, stream);
+                }
+
+                // 2) SPEC-15A.2 L2-hot 4 MiB single-address Tensor-Core MoE (CUBLAS_COMPUTE_32F, C in FP32)
+                if (!wave_tc_experts.empty()) {
+                    struct CublasStreamGuard {
+                        cublasHandle_t handle = nullptr;
+                        cudaStream_t prev = nullptr;
+                        bool restore = false;
+                        CublasStreamGuard(cublasHandle_t h, cudaStream_t s) : handle(h) {
+                            Q4_TIER_CUBLAS_CHECK(cublasGetStream(handle, &prev));
+                            if (prev != s) {
+                                Q4_TIER_CUBLAS_CHECK(cublasSetStream(handle, s));
+                                restore = true;
+                            }
+                        }
+                        ~CublasStreamGuard() {
+                            if (restore && handle) {
+                                (void)cublasSetStream(handle, prev);
+                            }
+                        }
+                    } cublas_stream_guard(cublas, stream);
+                    const bool to_fp16 = (moe_tc_dtype_ == MoeTcDtype::FP16);
+                    const cudaDataType_t dt16 = to_fp16 ? CUDA_R_16F : CUDA_R_16BF;
+                    const float alpha = 1.0f;
+                    const float beta = 0.0f;
+
+                    for (const auto& sp : wave_tc_experts) {
+                        ++telemetry_.tc_experts_executed;
+                        for (int m_off = 0; m_off < sp.cnt; m_off += kMaxTcTileM) {
+                            const int tile_cnt = std::min(kMaxTcTileM, sp.cnt - m_off);
+                            const int M_pad = ((tile_cnt + 7) / 8) * 8;
+
+                            // Dequant gate+up [2*inter, D] = 4 MiB into single L2-hot address
+                            launch_qwen4_dequant_q3_gate_up_slot(
+                                d_vram_slot_ptrs_, sp.slot, layout_, d_moe_tc_w_, D_, inter_, to_fp16, stream);
+                            launch_qwen4_moe_tc_gather_x(
+                                d_x, d_work_tk_[bank], sp.start + m_off, tile_cnt, M_pad, d_moe_tc_x_, D_, K_, to_fp16, stream);
+                            Q4_TIER_CUBLAS_CHECK(cublasGemmEx(
+                                cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                                2 * inter_, M_pad, D_,
+                                &alpha,
+                                d_moe_tc_w_, dt16, D_,
+                                d_moe_tc_x_, dt16, D_,
+                                &beta,
+                                d_moe_tc_gu_f32_, CUDA_R_32F, 2 * inter_,
+                                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                            launch_qwen4_moe_tc_swiglu_f32(
+                                d_moe_tc_gu_f32_, d_vram_slot_ptrs_, sp.slot, layout_,
+                                tile_cnt, M_pad, inter_, to_fp16, d_moe_tc_act_, stream);
+
+                            // Overwrite the SAME 4 MiB L2-hot buffer with down [D, inter] = 2 MiB
+                            launch_qwen4_dequant_q3_down_slot(
+                                d_vram_slot_ptrs_, sp.slot, layout_, d_moe_tc_w_, D_, inter_, to_fp16, stream);
+                            Q4_TIER_CUBLAS_CHECK(cublasGemmEx(
+                                cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                                D_, M_pad, inter_,
+                                &alpha,
+                                d_moe_tc_w_, dt16, inter_,
+                                d_moe_tc_act_, dt16, inter_,
+                                &beta,
+                                d_moe_tc_down_f32_, CUDA_R_32F, D_,
+                                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                            launch_qwen4_moe_tc_scatter_down_f32(
+                                d_moe_tc_down_f32_, d_work_tk_[bank], sp.start + m_off, tile_cnt,
+                                d_vram_slot_ptrs_, sp.slot, layout_, d_down_tk_f32_, D_, stream);
+                        }
+                    }
+                }
+
+                Q4_TIER_CUDA_CHECK(cudaEventRecord(wave_compute_done_[bank], stream));
+                wave_compute_recorded_[bank] = true;
+            }
+
+            // Record compute_done on every VRAM slot in this wave (unpinned when this bank cycles or at layer end)
+            for (int vs : pinned_vram_slots) {
+                Q4_TIER_CUDA_CHECK(cudaEventRecord(vram_slots_[vs].compute_done, stream));
+                vram_slots_[vs].event_recorded = true;
+            }
+            ++telemetry_.prefill_waves;
+        }
+        bank_pins.unpin_bank(0);
+        bank_pins.unpin_bank(1);
+
+        // Deterministic exact-k reduction: FP32 d_down_tk_f32_ -> BF16 d_out
+        launch_qwen4_moe_reduce_tk_f32_to_bf16(d_down_tk_f32_, d_topk_weights, d_out, T, D_, K_, stream);
+    }
+
+    bool fetch_expert_host(int layer, int expert, uint8_t* dst_slot) {
+        if (!dst_slot || layer < 0 || layer >= num_layers_ || expert < 0 || expert >= num_experts_) {
+            return false;
+        }
+        int e_id = layer * num_experts_ + expert;
+        if (e_id >= static_cast<int>(disk_info_.size())) return false;
+        const auto& info = disk_info_[e_id];
+        if (info.contiguous_on_disk) {
+            std::vector<uint8_t> raw_buf(info.total_bytes);
+            ink::ReadReq r;
+            r.fd = info.fd;
+            r.offset = info.file_off;
+            r.dst = raw_buf.data();
+            r.nbytes = info.total_bytes;
+            nvme_reader_.read_batch({r});
+            unpack_expert_to_slot(raw_buf.data(), dst_slot, info);
+            return true;
+        }
+        std::vector<ink::ReadReq> reqs;
+        std::vector<std::vector<uint8_t>> piece_bufs(9);
+        for (int i = 0; i < 9; ++i) {
+            piece_bufs[i].resize(info.nbytes[i]);
+            ink::ReadReq r;
+            r.fd = info.sub_fd[i];
+            r.offset = info.sub_off[i];
+            r.dst = piece_bufs[i].data();
+            r.nbytes = info.nbytes[i];
+            reqs.push_back(r);
+        }
+        nvme_reader_.read_batch(reqs);
+        std::memcpy(dst_slot + layout_.gate_q3_off, piece_bufs[0].data(), info.nbytes[0]);
+        std::memcpy(dst_slot + layout_.gate_sc_off, piece_bufs[1].data(), info.nbytes[1]);
+        std::memcpy(dst_slot + layout_.gate_gs_off, piece_bufs[2].data(), info.nbytes[2]);
+        std::memcpy(dst_slot + layout_.up_q3_off,   piece_bufs[3].data(), info.nbytes[3]);
+        std::memcpy(dst_slot + layout_.up_sc_off,   piece_bufs[4].data(), info.nbytes[4]);
+        std::memcpy(dst_slot + layout_.up_gs_off,   piece_bufs[5].data(), info.nbytes[5]);
+        std::memcpy(dst_slot + layout_.down_q3_off, piece_bufs[6].data(), info.nbytes[6]);
+        std::memcpy(dst_slot + layout_.down_sc_off, piece_bufs[7].data(), info.nbytes[7]);
+        std::memcpy(dst_slot + layout_.down_gs_off, piece_bufs[8].data(), info.nbytes[8]);
+        return true;
+    }
+
+    bool preload_expert_into_slot_for_test(int layer, int expert, int vram_slot, cudaStream_t stream = nullptr) {
+        if (vram_slot < 0 || vram_slot >= num_vram_slots_) return false;
+        std::vector<uint8_t> h_slot(layout_.slot_stride);
+        if (!fetch_expert_host(layer, expert, h_slot.data())) return false;
+
+        if (h2d_stream_) {
+            cudaStreamSynchronize(h2d_stream_);
+        }
+        if (vram_slots_[vram_slot].event_recorded && vram_slots_[vram_slot].compute_done) {
+            cudaEventSynchronize(vram_slots_[vram_slot].compute_done);
+            vram_slots_[vram_slot].event_recorded = false;
+        }
+        if (vram_slots_[vram_slot].layer >= 0) {
+            int old_id = vram_slots_[vram_slot].layer * num_experts_ + vram_slots_[vram_slot].expert;
+            vram_map_[old_id] = -1;
+        }
+
+        int e_id = layer * num_experts_ + expert;
+        int prev_slot = vram_map_[e_id];
+        if (prev_slot >= 0 && prev_slot != vram_slot) {
+            if (vram_slots_[prev_slot].event_recorded && vram_slots_[prev_slot].compute_done) {
+                cudaEventSynchronize(vram_slots_[prev_slot].compute_done);
+                vram_slots_[prev_slot].event_recorded = false;
+            }
+            vram_slots_[prev_slot].layer = -1;
+            vram_slots_[prev_slot].expert = -1;
+            vram_slots_[prev_slot].soft_pinned = false;
+            vram_map_[e_id] = -1;
+        }
+
+        uint8_t* d_slot = d_vram_pool_ + static_cast<size_t>(vram_slot) * layout_.slot_stride;
+        cudaError_t err = cudaMemcpyAsync(d_slot, h_slot.data(), layout_.slot_stride, cudaMemcpyHostToDevice, stream);
+        if (err != cudaSuccess) return false;
+        if (stream) cudaStreamSynchronize(stream);
+        else cudaDeviceSynchronize();
+
+        vram_slots_[vram_slot].layer = layer;
+        vram_slots_[vram_slot].expert = expert;
+        vram_slots_[vram_slot].generation++;
+        vram_slots_[vram_slot].last_use_step = step_;
+        vram_slots_[vram_slot].soft_pinned = false;
+        vram_map_[e_id] = vram_slot;
+        return true;
+    }
+
+    int get_vram_slot_for_expert(int layer, int expert) const noexcept {
+        if (layer < 0 || layer >= num_layers_ || expert < 0 || expert >= num_experts_) return -1;
+        int e_id = layer * num_experts_ + expert;
+        return (e_id >= 0 && e_id < (int)vram_map_.size()) ? vram_map_[e_id] : -1;
+    }
+
+    std::pair<int, int> get_vram_slot_occupant(int vram_slot) const noexcept {
+        if (vram_slot < 0 || vram_slot >= num_vram_slots_) return {-1, -1};
+        return {vram_slots_[vram_slot].layer, vram_slots_[vram_slot].expert};
+    }
+
+    const Telemetry& telemetry() const noexcept { return telemetry_; }
+    void reset_telemetry() noexcept {
+        telemetry_.vram_hits = 0;
+        telemetry_.ram_hits = 0;
+        telemetry_.nvme_reads = 0;
+        telemetry_.prefetch_useful_bytes = 0;
+        telemetry_.prefetch_wasted_bytes = 0;
+        telemetry_.governor_throttles = 0;
+        telemetry_.prefill_waves = 0;
+        telemetry_.decode_steps = 0;
+        telemetry_.bypass_inserts = 0;
+        telemetry_.tc_experts_executed = 0;
+        telemetry_.simt_experts_executed = 0;
+    }
+
+    const Qwen4Q3ExpertSlotLayout& layout() const noexcept { return layout_; }
+    int num_vram_slots() const noexcept { return num_vram_slots_; }
+    int num_ram_slots() const noexcept { return num_ram_slots_; }
+    int total_experts() const noexcept { return total_experts_; }
+    int max_soft_pin_layers() const noexcept { return max_soft_pin_layers_; }
+    int decode_bypass_count() const noexcept { return decode_bypass_count_; }
+    uint32_t expert_frequency(int layer, int expert) const noexcept {
+        if (layer < 0 || layer >= num_layers_ || expert < 0 || expert >= num_experts_) return 0;
+        int e_id = layer * num_experts_ + expert;
+        return (e_id >= 0 && e_id < (int)expert_freq_.size()) ? expert_freq_[e_id] : 0;
+    }
+    const uint8_t* const* d_vram_slot_ptrs() const noexcept { return d_vram_slot_ptrs_; }
+    uint8_t* d_vram_pool() noexcept { return d_vram_pool_; }
+    uint8_t* h_ram_pool() noexcept { return h_ram_pool_; }
+};
+
+} // namespace ink
