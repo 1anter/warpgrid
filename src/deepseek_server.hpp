@@ -153,6 +153,9 @@ class DeepSeekOpenAIServer : public HttpServerBase {
     }
 
     void worker_loop() {
+        std::vector<std::shared_ptr<RequestState>> active;
+        std::shared_ptr<RequestState> admitting_req;
+        run_worker_with_boundary([&]() {
         int max_slots = model_.max_slots;
         std::vector<bool> slot_used(max_slots, false);
         std::vector<bool> slot_dspark_valid(max_slots, false);
@@ -166,8 +169,6 @@ class DeepSeekOpenAIServer : public HttpServerBase {
             slot_pc.init(max_slots, slot_pc_info.kv_ring_cap, slot_pc_info.sliding_window,
                          slot_pc_info.comp_ratio_align, slot_pc_info.dspark_swa);
         }
-        std::vector<std::shared_ptr<RequestState>> active;
-        std::shared_ptr<RequestState> admitting_req;
         std::vector<float> logits;
 
         auto ensure_blocks = [&](int sid, int end_pos) -> bool {
@@ -323,7 +324,6 @@ class DeepSeekOpenAIServer : public HttpServerBase {
             return false;
         };
 
-        run_worker_with_boundary([&]() {
         // Pre-warm decode & speculative CUDA graphs at startup so the first request pays zero capture latency.
         const char* skip_wu = std::getenv("WARPGRID_SKIP_WARMUP");
         bool do_warmup = !(skip_wu && skip_wu[0] == '1' && skip_wu[1] == '\0');
@@ -1688,7 +1688,20 @@ class DeepSeekOpenAIServer : public HttpServerBase {
             }
         }
         }, [&](const std::string& reason) {
-            drain_all_requests(reason, 503, "server_error", "worker_unhealthy");
+            if (admitting_req) {
+                auto r = std::move(admitting_req);
+                metrics_.on_dequeue();
+                r->mark_done(reason, 503, "server_error", "worker_unhealthy");
+            }
+            while (!active.empty()) {
+                auto r = std::move(active.back());
+                active.pop_back();
+                if (r) {
+                    if (r->slot_id >= 0) metrics_.clear_slot(r->slot_id);
+                    r->mark_done(reason, 503, "server_error", "worker_unhealthy");
+                }
+            }
+            drain_pending_requests(sched_mu_, pending_, reason, 503, "server_error", "worker_unhealthy");
         });
     }
 

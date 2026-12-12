@@ -116,6 +116,9 @@ class OpenAIServer : public HttpServerBase {
     std::thread worker_;
 
     void worker_loop() {
+        std::vector<std::shared_ptr<RequestState>> active;
+        std::shared_ptr<RequestState> admitting_req;
+        run_worker_with_boundary([&]() {
         int max_slots = model_.max_slots;
         const bool use_inplace_cache = (model_.num_snapshots == 0 && max_slots == 1);
         std::vector<bool> slot_used(max_slots, false);
@@ -129,8 +132,6 @@ class OpenAIServer : public HttpServerBase {
         prefix_cache.init(model_.num_kv_blocks, model_.num_snapshots);
         metrics_.update_kv_usage(prefix_cache.total_blocks() - prefix_cache.free_block_count(),
                                  prefix_cache.total_blocks());
-        std::vector<std::shared_ptr<RequestState>> active;
-        std::shared_ptr<RequestState> admitting_req;
         std::vector<float> logits;
         std::vector<float> verify_logits;
 
@@ -225,7 +226,6 @@ class OpenAIServer : public HttpServerBase {
 
         VcapCostTracker vcap_cost_tracker;
 
-        run_worker_with_boundary([&]() {
         while (!stop_worker_) {
             // 1. Admit pending requests into free slots using cross-slot paged RadixPrefixCache!
             {
@@ -1265,7 +1265,20 @@ class OpenAIServer : public HttpServerBase {
             drain_all_requests("server shutting down", 503, "server_error", "service_unavailable");
         }
         }, [&](const std::string& reason) {
-            drain_all_requests(reason, 503, "server_error", "worker_unhealthy");
+            if (admitting_req) {
+                auto r = std::move(admitting_req);
+                metrics_.on_dequeue();
+                r->mark_done(reason, 503, "server_error", "worker_unhealthy");
+            }
+            while (!active.empty()) {
+                auto r = std::move(active.back());
+                active.pop_back();
+                if (r) {
+                    if (r->slot_id >= 0) metrics_.clear_slot(r->slot_id);
+                    r->mark_done(reason, 503, "server_error", "worker_unhealthy");
+                }
+            }
+            drain_pending_requests(sched_mu_, pending_, reason, 503, "server_error", "worker_unhealthy");
         });
     }
 

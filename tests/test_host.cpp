@@ -13414,6 +13414,7 @@ int main() {
 
         struct FaultyDeepSeekBackend : public ink::ModelBackend {
             std::atomic<bool> fail_next{false};
+            std::atomic<bool> fail_startup{false};
             int32_t tok_eos = 129;
             FaultyDeepSeekBackend() {
                 max_slots = 2;
@@ -13427,6 +13428,9 @@ int main() {
             void load(const std::string&, int, int, int) override {}
             void reset_cache(int) override {}
             SlotPrefixCacheInfo slot_prefix_cache_info() const override {
+                if (fail_startup.load(std::memory_order_acquire)) {
+                    throw std::runtime_error("simulated startup slot_prefix_cache_info fault");
+                }
                 SlotPrefixCacheInfo info{};
                 info.enabled = false;
                 return info;
@@ -13445,6 +13449,31 @@ int main() {
                 logits[(size_t)tok_eos] = 10.0f;
             }
         };
+
+        // 0. Startup worker exception (slot_prefix_cache_info throws before main loop) -> no std::terminate,
+        //    /health 503 fail-closed, and chat requests fail fast with 503 instead of hanging.
+        {
+            auto* tok = make_ds_tok();
+            auto* m = new FaultyDeepSeekBackend();
+            m->tok_eos = tok->eos_id;
+            m->fail_startup.store(true, std::memory_order_release);
+            int port = cov::start_server<FaultyDeepSeekBackend>([&](int p) {
+                return new ink::DeepSeekOpenAIServer(*m, *tok, "ds-startup-fault", p);
+            });
+            EXPECT_TRUE(port > 0);
+            int h_status = 0;
+            for (int i = 0; i < 40; ++i) {
+                auto hr = cov::http_req(port, "GET", "/health");
+                h_status = hr.status;
+                if (h_status == 503) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            EXPECT_EQ(h_status, 503);
+            auto r_chat = cov::http_req(port, "POST", "/v1/chat/completions",
+                                        cov::chat_body("after startup fault", "\"temperature\":0.0,\"max_tokens\":4"));
+            EXPECT_EQ(r_chat.status, 503);
+            EXPECT_TRUE(r_chat.body.find("simulated startup slot_prefix_cache_info fault") != std::string::npos);
+        }
 
         // 1. Non-streaming fatal worker exception -> HTTP 503 JSON error + /health 503 fail-closed
         {
