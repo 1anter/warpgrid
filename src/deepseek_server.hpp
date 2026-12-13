@@ -108,6 +108,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
     std::condition_variable sched_cv_;
     std::deque<std::shared_ptr<RequestState>> pending_;
     std::atomic<bool> stop_worker_{false};
+    bool ssd_profile_dirty_ = false;
     std::thread worker_;
 
     static int32_t sample_token(const std::vector<float>& logits, float temp, float top_p, std::mt19937& rng) {
@@ -155,6 +156,11 @@ class DeepSeekOpenAIServer : public HttpServerBase {
     void worker_loop() {
         std::vector<std::shared_ptr<RequestState>> active;
         std::shared_ptr<RequestState> admitting_req;
+        struct SsdFlushGuard {
+            DeepSeekSsdSlotCache* cache;
+            ~SsdFlushGuard() { if (cache != nullptr) cache->flush(); }
+        } ssd_flush_guard{ssd_cache_};
+
         run_worker_with_boundary([&]() {
         int max_slots = model_.max_slots;
         std::vector<bool> slot_used(max_slots, false);
@@ -292,7 +298,17 @@ class DeepSeekOpenAIServer : public HttpServerBase {
         const bool ssd_spill_enabled = (ssd_cache_ != nullptr && ssd_cache_->enabled() &&
                                         slot_pc_info.enabled && model_.supports_slot_state_spill());
 
-        auto try_spill_slot = [&](int sid) {
+        size_t last_published_ssd_entries = ssd_spill_enabled ? ssd_cache_->entry_count() : 0;
+        auto maybe_refresh_ssd_profile = [&]() {
+            if (!ssd_spill_enabled) return;
+            size_t cur = ssd_cache_->entry_count();
+            if (cur != last_published_ssd_entries) {
+                last_published_ssd_entries = cur;
+                publish_runtime_profile();
+            }
+        };
+
+        auto try_spill_slot = [&](int sid, bool sync = false) {
             if (!ssd_spill_enabled || sid < 0 || sid >= max_slots) return;
             const auto& toks = slot_pc.slot_tokens(sid);
             int valid_len = (int)toks.size();
@@ -307,11 +323,39 @@ class DeepSeekOpenAIServer : public HttpServerBase {
             auto t0 = std::chrono::steady_clock::now();
             std::vector<uint8_t> payload;
             if (!model_.export_slot_state(sid, valid_len, payload)) return;
-            if (ssd_cache_->save(toks, payload)) {
-                double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-                fprintf(stderr, "[warpgrid-ssd] spilled slot %d: %d tokens (%.1f MiB) in %.1f ms\n",
-                        sid, valid_len, (double)payload.size() / (1024.0 * 1024.0), ms);
-                publish_runtime_profile();
+            const double export_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t0).count();
+            const double payload_mib = (double)payload.size() / (1024.0 * 1024.0);
+            if (sync) {
+                if (ssd_cache_->save(toks, payload)) {
+                    double ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t0).count();
+                    fprintf(stderr, "[warpgrid-ssd] spilled slot %d: %d tokens (%.1f MiB) in %.1f ms\n",
+                            sid, valid_len, payload_mib, ms);
+                    maybe_refresh_ssd_profile();
+                }
+                return;
+            }
+            std::vector<int32_t> toks_copy = toks;
+            bool queued = ssd_cache_->save_async(
+                std::move(toks_copy), std::move(payload),
+                [this, sid, valid_len, payload_mib, export_ms](bool ok, double io_ms) {
+                    if (ok) {
+                        fprintf(stderr, "[warpgrid-ssd] spilled slot %d: %d tokens (%.1f MiB) async (export %.1f ms, disk %.1f ms)\n",
+                                sid, valid_len, payload_mib, export_ms, io_ms);
+                        {
+                            std::lock_guard<std::mutex> lk(sched_mu_);
+                            ssd_profile_dirty_ = true;
+                        }
+                        sched_cv_.notify_one();
+                    } else {
+                        fprintf(stderr, "[warpgrid-ssd] async spill failed for slot %d: %d tokens (%.1f MiB)\n",
+                                sid, valid_len, payload_mib);
+                    }
+                });
+            if (!queued) {
+                fprintf(stderr, "[warpgrid-ssd] skipped async spill for slot %d: %d tokens (%.1f MiB) (queue full or duplicate)\n",
+                        sid, valid_len, payload_mib);
             }
         };
 
@@ -407,6 +451,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
         auto decode_burst_start = std::chrono::steady_clock::now();
 
         while (!stop_worker_) {
+            maybe_refresh_ssd_profile();
             // Decode-priority bounded burst: when at least one request is already decoding,
             // let active decoders run uninterrupted for up to `decode_burst_budget_ms` before
             // admitting/prefilling incoming requests. Short turns finish at full decode tok/s
@@ -456,8 +501,14 @@ class DeepSeekOpenAIServer : public HttpServerBase {
             if (!defer_prefill_for_decode) {
                 std::unique_lock<std::mutex> lk(sched_mu_);
                 if (active.empty() && pending_.empty()) {
-                    sched_cv_.wait(lk, [&]() { return stop_worker_ || !pending_.empty(); });
+                    sched_cv_.wait(lk, [&]() { return stop_worker_ || ssd_profile_dirty_ || !pending_.empty(); });
                     if (stop_worker_) break;
+                    if (ssd_profile_dirty_) {
+                        ssd_profile_dirty_ = false;
+                        lk.unlock();
+                        maybe_refresh_ssd_profile();
+                        continue;
+                    }
                     if (max_slots >= 2 && pending_.size() == 1 && pending_[0]->prompt_ids.size() <= (size_t)kShortBatchPrefillMaxTokens) {
                         auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(1500);
                         sched_cv_.wait_until(lk, deadline, [&]() { return stop_worker_ || (int)pending_.size() >= max_slots; });
@@ -1684,10 +1735,13 @@ class DeepSeekOpenAIServer : public HttpServerBase {
         }
         if (ssd_spill_enabled) {
             for (int s = 0; s < max_slots; ++s) {
-                if (!slot_used[s]) try_spill_slot(s);
+                if (!slot_used[s]) try_spill_slot(s, /*sync=*/true);
             }
+            ssd_cache_->flush();
+            maybe_refresh_ssd_profile();
         }
         }, [&](const std::string& reason) {
+            if (ssd_cache_ != nullptr) ssd_cache_->flush();
             if (admitting_req) {
                 auto r = std::move(admitting_req);
                 metrics_.on_dequeue();

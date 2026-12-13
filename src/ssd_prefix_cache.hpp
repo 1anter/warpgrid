@@ -31,8 +31,11 @@
 #include <unistd.h>
 #endif
 #include <cerrno>
+#include <condition_variable>
+#include <deque>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <limits>
 #include <map>
@@ -1329,14 +1332,50 @@ class DeepSeekSsdSlotCache {
         uint64_t last_used_ts = 0;
     };
 
+    struct PendingWrite {
+        std::vector<int32_t> tokens;
+        std::vector<uint8_t> payload;
+        uint64_t token_hash = 0;
+        uint64_t file_bytes = 0;
+        uint64_t mem_bytes = 0;
+        std::filesystem::path dst;
+        std::function<void(bool, double)> on_done;
+    };
+
+    struct DiskWriteResult {
+        bool ok = false;
+        std::filesystem::path dst;
+        uint64_t file_bytes = 0;
+        uint64_t elapsed_ns = 0;
+    };
+
     mutable std::mutex mu_;
+    std::condition_variable cv_;
+    std::condition_variable flush_cv_;
     std::vector<std::string> dirs_;
     uint64_t model_fingerprint_ = 0;
     uint64_t max_bytes_ = 0; // 0 = unlimited
     uint64_t total_bytes_ = 0;
     uint64_t clock_ = 0;
+    uint64_t generation_ = 0;
     bool enabled_ = false;
     std::vector<Entry> entries_;
+
+    // Bounded async writer state (all guarded by mu_).
+    // 1 GiB default byte cap accommodates full 300K-context snapshots (~760 MiB) while preventing
+    // multiple concurrent large snapshots from exhausting host RAM on memory-constrained systems.
+    size_t max_pending_entries_ = 2;
+    uint64_t max_pending_bytes_ = 1024ULL * 1024ULL * 1024ULL;
+    uint64_t pending_bytes_ = 0;
+    std::deque<std::shared_ptr<PendingWrite>> pending_;
+    std::shared_ptr<const PendingWrite> in_flight_;
+    std::vector<std::filesystem::path> sync_in_flight_paths_;
+    size_t active_sync_writes_ = 0;
+    bool reinit_in_progress_ = false;
+    bool worker_busy_ = false;
+    bool stop_ = false;
+    bool pause_writer_ = false;
+    std::thread writer_thread_;
 
     std::atomic<uint64_t> saves_{0};
     std::atomic<uint64_t> loads_{0};
@@ -1345,6 +1384,7 @@ class DeepSeekSsdSlotCache {
     std::atomic<uint64_t> write_ns_{0};
     std::atomic<uint64_t> read_ns_{0};
     std::atomic<uint64_t> tmp_seq_{0};
+    std::atomic<uint64_t> async_drops_{0};
 
     static uint64_t now_ns() {
         return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -1521,11 +1561,325 @@ class DeepSeekSsdSlotCache {
         return -1;
     }
 
+    bool find_pending_or_inflight_exact_locked(uint64_t token_hash,
+                                               const std::vector<int32_t>& tokens) const {
+        auto matches = [&](const std::shared_ptr<const PendingWrite>& w) {
+            return w && w->token_hash == token_hash &&
+                   w->tokens.size() == tokens.size() &&
+                   std::memcmp(w->tokens.data(), tokens.data(), tokens.size() * sizeof(int32_t)) == 0;
+        };
+        if (matches(in_flight_)) return true;
+        for (const auto& p : pending_) {
+            if (matches(p)) return true;
+        }
+        return false;
+    }
+
+    bool has_pending_or_inflight_path_locked(const std::filesystem::path& dst) const {
+        if (in_flight_ && in_flight_->dst == dst) return true;
+        for (const auto& p : pending_) {
+            if (p && p->dst == dst) return true;
+        }
+        return false;
+    }
+
+    bool has_sync_inflight_path_locked(const std::filesystem::path& dst) const {
+        for (const auto& p : sync_in_flight_paths_) {
+            if (p == dst) return true;
+        }
+        return false;
+    }
+
+    void remove_sync_inflight_path_locked(const std::filesystem::path& dst) {
+        for (size_t i = 0; i < sync_in_flight_paths_.size(); ++i) {
+            if (sync_in_flight_paths_[i] == dst) {
+                sync_in_flight_paths_.erase(sync_in_flight_paths_.begin() + (ptrdiff_t)i);
+                return;
+            }
+        }
+    }
+
+    DiskWriteResult write_snapshot_file(const std::filesystem::path& dst,
+                                        uint64_t model_fingerprint,
+                                        uint64_t token_hash,
+                                        const std::vector<int32_t>& tokens,
+                                        const std::vector<uint8_t>& payload) {
+        DiskWriteResult res{};
+        res.dst = dst;
+        res.file_bytes = (uint64_t)sizeof(DeepSeekSsdSlotHeader) +
+                         (uint64_t)tokens.size() * sizeof(int32_t) +
+                         (uint64_t)payload.size();
+
+        DeepSeekSsdSlotHeader hdr{};
+        hdr.num_tokens = (uint32_t)tokens.size();
+        hdr.model_fingerprint = model_fingerprint;
+        hdr.token_hash = token_hash;
+        hdr.payload_bytes = (uint64_t)payload.size();
+        hdr.payload_checksum = compute_ds_ssd_checksum(hdr, tokens.data(), tokens.size(),
+                                                       payload.data(), payload.size());
+
+        uint64_t seq = tmp_seq_.fetch_add(1, std::memory_order_relaxed);
+#ifdef _WIN32
+        unsigned long pid = (unsigned long)::_getpid();
+#else
+        unsigned long pid = (unsigned long)::getpid();
+#endif
+        std::filesystem::path tmp = dst;
+        tmp += ".tmp." + std::to_string(pid) + "." + std::to_string(seq);
+
+        const uint64_t t0 = now_ns();
+#ifdef _WIN32
+        int fd = ::_open(tmp.string().c_str(), _O_CREAT | _O_EXCL | _O_WRONLY | _O_BINARY, _S_IREAD | _S_IWRITE);
+#else
+        int fd = ::open(tmp.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0600);
+#endif
+        if (fd < 0) return res;
+
+        bool ok = write_all_fd(fd, &hdr, sizeof(hdr)) &&
+                  write_all_fd(fd, tokens.data(), tokens.size() * sizeof(int32_t)) &&
+                  write_all_fd(fd, payload.data(), payload.size());
+#ifndef _WIN32
+        if (ok && ::fsync(fd) != 0) ok = false;
+#endif
+#ifdef _WIN32
+        if (::_close(fd) != 0) ok = false;
+#else
+        if (::close(fd) != 0) ok = false;
+#endif
+        if (!ok) {
+            std::error_code ec;
+            std::filesystem::remove(tmp, ec);
+            return res;
+        }
+        std::error_code ec;
+        std::filesystem::rename(tmp, dst, ec);
+        if (ec) {
+            std::filesystem::remove(tmp, ec);
+            return res;
+        }
+        res.ok = true;
+        res.elapsed_ns = now_ns() - t0;
+        return res;
+    }
+
+    bool commit_entry_locked(const std::vector<int32_t>& tokens,
+                             uint64_t token_hash,
+                             const std::filesystem::path& dst,
+                             uint64_t fsz,
+                             uint64_t elapsed_ns) {
+        if (max_bytes_ > 0 && fsz > max_bytes_) {
+            std::error_code ec;
+            std::filesystem::remove(dst, ec);
+            return false;
+        }
+        int existing = find_exact_locked(token_hash, tokens);
+        if (existing >= 0) {
+            entries_[(size_t)existing].last_used_ts = ++clock_;
+            return true;
+        }
+        // Remove any prior entry at the same path (hash collision with same length)
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            if (entries_[i].path == dst) {
+                total_bytes_ = (total_bytes_ > entries_[i].file_bytes)
+                    ? (total_bytes_ - entries_[i].file_bytes) : 0;
+                entries_.erase(entries_.begin() + (ptrdiff_t)i);
+                break;
+            }
+        }
+        Entry e{};
+        e.tokens = tokens;
+        e.token_hash = token_hash;
+        e.path = dst;
+        e.file_bytes = fsz;
+        e.last_used_ts = ++clock_;
+        total_bytes_ += fsz;
+        entries_.push_back(std::move(e));
+        evict_locked(&dst);
+
+        saves_.fetch_add(1, std::memory_order_relaxed);
+        bytes_written_.fetch_add(fsz, std::memory_order_relaxed);
+        write_ns_.fetch_add(elapsed_ns, std::memory_order_relaxed);
+        return true;
+    }
+
+    bool ensure_writer_started_locked() {
+        if (writer_thread_.joinable()) return true;
+        stop_ = false;
+        try {
+            writer_thread_ = std::thread(&DeepSeekSsdSlotCache::writer_loop, this);
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    void writer_loop() {
+        for (;;) {
+            std::shared_ptr<PendingWrite> job;
+            std::filesystem::path dst;
+            uint64_t fp = 0;
+            uint64_t gen = 0;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [&]() { return stop_ || (!pause_writer_ && !pending_.empty()); });
+                if (stop_) break;
+                job = std::move(pending_.front());
+                pending_.pop_front();
+                in_flight_ = job;
+                worker_busy_ = true;
+
+                // Wait if a synchronous save is currently writing to the exact same destination path.
+                flush_cv_.wait(lk, [&]() {
+                    return stop_ || !has_sync_inflight_path_locked(job->dst);
+                });
+                if (stop_) {
+                    pending_bytes_ = (pending_bytes_ > job->mem_bytes) ? (pending_bytes_ - job->mem_bytes) : 0;
+                    in_flight_.reset();
+                    worker_busy_ = false;
+                    flush_cv_.notify_all();
+                    break;
+                }
+
+                // Re-check if disabled or already committed while queued.
+                if (!enabled_ || find_exact_locked(job->token_hash, job->tokens) >= 0) {
+                    const bool already = enabled_;
+                    pending_bytes_ = (pending_bytes_ > job->mem_bytes) ? (pending_bytes_ - job->mem_bytes) : 0;
+                    in_flight_.reset();
+                    std::function<void(bool, double)> cb;
+                    if (!stop_ && job->on_done) cb = std::move(job->on_done);
+                    job.reset();
+                    if (!cb) {
+                        worker_busy_ = false;
+                        if (pending_.empty()) flush_cv_.notify_all();
+                        continue;
+                    }
+                    lk.unlock();
+                    cb(already, 0.0);
+                    lk.lock();
+                    worker_busy_ = false;
+                    if (pending_.empty() || stop_) flush_cv_.notify_all();
+                    continue;
+                }
+                dst = job->dst;
+                fp = model_fingerprint_;
+                gen = generation_;
+            }
+
+            // Perform checksum + tmp write + fsync + atomic rename completely outside mu_.
+            DiskWriteResult res = write_snapshot_file(dst, fp, job->token_hash, job->tokens, job->payload);
+
+            std::function<void(bool, double)> cb;
+            bool final_ok = false;
+            const double elapsed_ms = (double)res.elapsed_ns / 1e6;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (res.ok && enabled_ && gen == generation_) {
+                    final_ok = commit_entry_locked(job->tokens, job->token_hash, res.dst, res.file_bytes, res.elapsed_ns);
+                } else if (res.ok) {
+                    std::error_code ec;
+                    std::filesystem::remove(res.dst, ec);
+                    final_ok = false;
+                }
+                pending_bytes_ = (pending_bytes_ > job->mem_bytes) ? (pending_bytes_ - job->mem_bytes) : 0;
+                in_flight_.reset();
+                if (!stop_ && job->on_done) {
+                    cb = std::move(job->on_done);
+                }
+                if (!cb) {
+                    worker_busy_ = false;
+                    if (pending_.empty() || stop_) flush_cv_.notify_all();
+                }
+            }
+            // Release payload memory before invoking optional completion callback.
+            job.reset();
+            if (cb) {
+                cb(final_ok, elapsed_ms);
+                std::lock_guard<std::mutex> lk(mu_);
+                worker_busy_ = false;
+                if (pending_.empty() || stop_) flush_cv_.notify_all();
+            }
+        }
+    }
+
+    void stop_writer() {
+        std::thread to_join;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+            pause_writer_ = false;
+            while (!pending_.empty()) {
+                auto& j = pending_.front();
+                if (j) {
+                    pending_bytes_ = (pending_bytes_ > j->mem_bytes) ? (pending_bytes_ - j->mem_bytes) : 0;
+                }
+                pending_.pop_front();
+            }
+            to_join = std::move(writer_thread_);
+        }
+        cv_.notify_all();
+        flush_cv_.notify_all();
+        if (to_join.joinable()) {
+            to_join.join();
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = false;
+            worker_busy_ = false;
+            in_flight_.reset();
+            pending_bytes_ = 0;
+        }
+        flush_cv_.notify_all();
+    }
+
 public:
     DeepSeekSsdSlotCache() = default;
+    DeepSeekSsdSlotCache(const DeepSeekSsdSlotCache&) = delete;
+    DeepSeekSsdSlotCache& operator=(const DeepSeekSsdSlotCache&) = delete;
+    DeepSeekSsdSlotCache(DeepSeekSsdSlotCache&&) = delete;
+    DeepSeekSsdSlotCache& operator=(DeepSeekSsdSlotCache&&) = delete;
+
+    ~DeepSeekSsdSlotCache() {
+        stop_writer();
+    }
+
+    void shutdown() {
+        stop_writer();
+    }
+
+    // Waits until all currently queued and in-flight async writes (and their callbacks) complete.
+    void flush() {
+        std::unique_lock<std::mutex> lk(mu_);
+        flush_cv_.wait(lk, [&]() {
+            if (stop_) return !in_flight_ && !worker_busy_;
+            return pending_.empty() && !in_flight_ && !worker_busy_;
+        });
+    }
+
+    void set_async_limits(size_t max_pending_entries, uint64_t max_pending_bytes) {
+        std::lock_guard<std::mutex> lk(mu_);
+        max_pending_entries_ = max_pending_entries;
+        max_pending_bytes_ = max_pending_bytes;
+    }
+
+    void pause_writer_for_test(bool paused) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            pause_writer_ = paused;
+        }
+        if (!paused) cv_.notify_all();
+    }
 
     void init(const std::string& cache_dir, uint64_t model_fingerprint, double max_gb = 8.0) {
-        std::lock_guard<std::mutex> lk(mu_);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            reinit_in_progress_ = true;
+        }
+        flush_cv_.notify_all();
+        stop_writer();
+        std::unique_lock<std::mutex> lk(mu_);
+        // Wait for any in-flight synchronous save() calls to finish before mutating state or bumping generation_.
+        flush_cv_.wait(lk, [&]() { return active_sync_writes_ == 0; });
+        ++generation_;
         model_fingerprint_ = model_fingerprint;
         max_bytes_ = (max_gb > 0.0) ? static_cast<uint64_t>(max_gb * 1024.0 * 1024.0 * 1024.0) : 0ULL;
         dirs_.clear();
@@ -1533,7 +1887,12 @@ public:
         total_bytes_ = 0;
         clock_ = 0;
         enabled_ = false;
-        if (cache_dir.empty()) return;
+        if (cache_dir.empty()) {
+            reinit_in_progress_ = false;
+            lk.unlock();
+            flush_cv_.notify_all();
+            return;
+        }
 
         namespace fs = std::filesystem;
         std::error_code ec;
@@ -1563,9 +1922,13 @@ public:
 #endif
             dirs_.push_back(d);
         }
-        if (dirs_.empty()) return;
-        enabled_ = true;
-        scan_existing_locked();
+        if (!dirs_.empty()) {
+            enabled_ = true;
+            scan_existing_locked();
+        }
+        reinit_in_progress_ = false;
+        lk.unlock();
+        flush_cv_.notify_all();
     }
 
     void set_max_bytes(uint64_t max_bytes) {
@@ -1589,6 +1952,20 @@ public:
         return entries_.size();
     }
 
+    size_t pending_count() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return pending_.size() + (in_flight_ ? 1u : 0u);
+    }
+
+    uint64_t pending_bytes() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return pending_bytes_;
+    }
+
+    uint64_t async_drops() const {
+        return async_drops_.load(std::memory_order_relaxed);
+    }
+
     int num_dirs() const {
         std::lock_guard<std::mutex> lk(mu_);
         return (int)dirs_.size();
@@ -1601,7 +1978,10 @@ public:
 
     SsdCacheStats stats() const {
         SsdCacheStats s;
-        s.num_stripes = (int)dirs_.size();
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            s.num_stripes = (int)dirs_.size();
+        }
         s.saves = saves_.load(std::memory_order_relaxed);
         s.loads = loads_.load(std::memory_order_relaxed);
         s.bytes_written = bytes_written_.load(std::memory_order_relaxed);
@@ -1616,7 +1996,8 @@ public:
         uint64_t th = compute_ds_ssd_token_hash(tokens.data(), tokens.size());
         std::lock_guard<std::mutex> lk(mu_);
         if (!enabled_) return false;
-        return find_exact_locked(th, tokens) >= 0;
+        if (find_exact_locked(th, tokens) >= 0) return true;
+        return find_pending_or_inflight_exact_locked(th, tokens);
     }
 
     // Returns the longest exact snapshot length strictly less than prompt.size() (>= min_match_len), or 0.
@@ -1625,102 +2006,144 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         if (!enabled_) return 0;
         size_t best_len = 0;
-        for (const auto& e : entries_) {
-            size_t elen = e.tokens.size();
-            if (elen < (size_t)min_match_len || elen >= prompt.size() || elen <= best_len) continue;
-            if (std::memcmp(e.tokens.data(), prompt.data(), elen * sizeof(int32_t)) == 0) {
+        auto consider = [&](const std::vector<int32_t>& toks) {
+            size_t elen = toks.size();
+            if (elen < (size_t)min_match_len || elen >= prompt.size() || elen <= best_len) return;
+            if (std::memcmp(toks.data(), prompt.data(), elen * sizeof(int32_t)) == 0) {
                 best_len = elen;
             }
+        };
+        for (const auto& e : entries_) consider(e.tokens);
+        if (in_flight_) consider(in_flight_->tokens);
+        for (const auto& p : pending_) {
+            if (p) consider(p->tokens);
         }
         return (int)best_len;
     }
 
+    // Non-blocking bounded async save. Returns true if enqueued for background disk persistence,
+    // or false if disabled, duplicate (already on disk/queued/in-flight), oversized, or queue full.
+    bool save_async(std::vector<int32_t> tokens,
+                    std::vector<uint8_t> payload,
+                    std::function<void(bool, double)> on_done = nullptr) {
+        if (tokens.empty() || payload.empty()) return false;
+        const uint64_t th = compute_ds_ssd_token_hash(tokens.data(), tokens.size());
+        const uint64_t fsz = (uint64_t)sizeof(DeepSeekSsdSlotHeader) +
+                             (uint64_t)tokens.size() * sizeof(int32_t) +
+                             (uint64_t)payload.size();
+        const uint64_t mem_bytes = (uint64_t)tokens.size() * sizeof(int32_t) +
+                                   (uint64_t)payload.size();
+
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!enabled_ || stop_ || reinit_in_progress_) return false;
+            if (max_bytes_ > 0 && fsz > max_bytes_) return false;
+
+            int existing = find_exact_locked(th, tokens);
+            if (existing >= 0) {
+                entries_[(size_t)existing].last_used_ts = ++clock_;
+                return false;
+            }
+            if (find_pending_or_inflight_exact_locked(th, tokens)) {
+                return false;
+            }
+
+            const size_t queued_total = pending_.size() + (in_flight_ ? 1u : 0u);
+            if ((max_pending_entries_ > 0 && queued_total >= max_pending_entries_) ||
+                (max_pending_bytes_ > 0 && pending_bytes_ + mem_bytes > max_pending_bytes_)) {
+                async_drops_.fetch_add(1, std::memory_order_relaxed);
+                return false;
+            }
+
+            if (!ensure_writer_started_locked()) {
+                async_drops_.fetch_add(1, std::memory_order_relaxed);
+                return false;
+            }
+
+            auto job = std::make_shared<PendingWrite>();
+            job->dst = entry_path_for(th, tokens.size());
+            job->tokens = std::move(tokens);
+            job->payload = std::move(payload);
+            job->token_hash = th;
+            job->file_bytes = fsz;
+            job->mem_bytes = mem_bytes;
+            job->on_done = std::move(on_done);
+            pending_bytes_ += mem_bytes;
+            pending_.push_back(std::move(job));
+        }
+        cv_.notify_one();
+        return true;
+    }
+
     bool save(const std::vector<int32_t>& tokens, const std::vector<uint8_t>& payload) {
         if (tokens.empty() || payload.empty()) return false;
-        uint64_t th = compute_ds_ssd_token_hash(tokens.data(), tokens.size());
-        uint64_t fsz = (uint64_t)sizeof(DeepSeekSsdSlotHeader) +
-                       (uint64_t)tokens.size() * sizeof(int32_t) +
-                       (uint64_t)payload.size();
+        const uint64_t th = compute_ds_ssd_token_hash(tokens.data(), tokens.size());
+        const uint64_t fsz = (uint64_t)sizeof(DeepSeekSsdSlotHeader) +
+                             (uint64_t)tokens.size() * sizeof(int32_t) +
+                             (uint64_t)payload.size();
 
-        std::lock_guard<std::mutex> lk(mu_);
-        if (!enabled_) return false;
-        if (max_bytes_ > 0 && fsz > max_bytes_) return false;
+        std::filesystem::path dst;
+        uint64_t fp = 0;
+        uint64_t gen = 0;
+        {
+            std::unique_lock<std::mutex> lk(mu_);
+            if (!enabled_ || reinit_in_progress_) return false;
+            if (max_bytes_ > 0 && fsz > max_bytes_) return false;
+            dst = entry_path_for(th, tokens.size());
 
-        int existing = find_exact_locked(th, tokens);
-        if (existing >= 0) {
-            entries_[(size_t)existing].last_used_ts = ++clock_;
-            touch_file(entries_[(size_t)existing].path);
-            return true;
-        }
+            // Wait if an async or sync write for the same path is queued or in-flight to avoid concurrent renames.
+            flush_cv_.wait(lk, [&]() {
+                return stop_ || reinit_in_progress_ || !enabled_ ||
+                       (!has_pending_or_inflight_path_locked(dst) && !has_sync_inflight_path_locked(dst));
+            });
+            if (!enabled_ || reinit_in_progress_) return false;
+            if (max_bytes_ > 0 && fsz > max_bytes_) return false;
 
-        DeepSeekSsdSlotHeader hdr{};
-        hdr.num_tokens = (uint32_t)tokens.size();
-        hdr.model_fingerprint = model_fingerprint_;
-        hdr.token_hash = th;
-        hdr.payload_bytes = (uint64_t)payload.size();
-        hdr.payload_checksum = compute_ds_ssd_checksum(hdr, tokens.data(), tokens.size(),
-                                                       payload.data(), payload.size());
-
-        std::filesystem::path dst = entry_path_for(th, tokens.size());
-        uint64_t seq = tmp_seq_.fetch_add(1, std::memory_order_relaxed);
-#ifdef _WIN32
-        unsigned long pid = (unsigned long)::_getpid();
-#else
-        unsigned long pid = (unsigned long)::getpid();
-#endif
-        std::filesystem::path tmp = dst;
-        tmp += ".tmp." + std::to_string(pid) + "." + std::to_string(seq);
-
-        const uint64_t t0 = now_ns();
-#ifdef _WIN32
-        int fd = ::_open(tmp.string().c_str(), _O_CREAT | _O_EXCL | _O_WRONLY | _O_BINARY, _S_IREAD | _S_IWRITE);
-#else
-        int fd = ::open(tmp.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0600);
-#endif
-        if (fd < 0) return false;
-
-        bool ok = write_all_fd(fd, &hdr, sizeof(hdr)) &&
-                  write_all_fd(fd, tokens.data(), tokens.size() * sizeof(int32_t)) &&
-                  write_all_fd(fd, payload.data(), payload.size());
-#ifndef _WIN32
-        if (ok && ::fsync(fd) != 0) ok = false;
-#endif
-        ::close(fd);
-        if (!ok) {
-            std::error_code ec;
-            std::filesystem::remove(tmp, ec);
-            return false;
-        }
-        std::error_code ec;
-        std::filesystem::rename(tmp, dst, ec);
-        if (ec) {
-            std::filesystem::remove(tmp, ec);
-            return false;
-        }
-
-        // Remove any prior entry at the same path (hash collision with same length)
-        for (size_t i = 0; i < entries_.size(); ++i) {
-            if (entries_[i].path == dst) {
-                total_bytes_ = (total_bytes_ > entries_[i].file_bytes)
-                    ? (total_bytes_ - entries_[i].file_bytes) : 0;
-                entries_.erase(entries_.begin() + (ptrdiff_t)i);
-                break;
+            int existing = find_exact_locked(th, tokens);
+            if (existing >= 0) {
+                entries_[(size_t)existing].last_used_ts = ++clock_;
+                touch_file(entries_[(size_t)existing].path);
+                return true;
             }
+            dst = entry_path_for(th, tokens.size());
+            fp = model_fingerprint_;
+            gen = generation_;
+            ++active_sync_writes_;
+            sync_in_flight_paths_.push_back(dst);
         }
-        Entry e{};
-        e.tokens = tokens;
-        e.token_hash = th;
-        e.path = dst;
-        e.file_bytes = fsz;
-        e.last_used_ts = ++clock_;
-        total_bytes_ += fsz;
-        entries_.push_back(std::move(e));
-        evict_locked(&dst);
 
-        saves_.fetch_add(1, std::memory_order_relaxed);
-        bytes_written_.fetch_add(fsz, std::memory_order_relaxed);
-        write_ns_.fetch_add(now_ns() - t0, std::memory_order_relaxed);
-        return true;
+        struct SyncWriteGuard {
+            DeepSeekSsdSlotCache* self;
+            const std::filesystem::path& dst;
+            bool active = true;
+            ~SyncWriteGuard() {
+                if (!active) return;
+                {
+                    std::lock_guard<std::mutex> lk(self->mu_);
+                    self->remove_sync_inflight_path_locked(dst);
+                    if (self->active_sync_writes_ > 0) --self->active_sync_writes_;
+                }
+                self->flush_cv_.notify_all();
+            }
+        } sync_guard{this, dst, true};
+
+        DiskWriteResult res = write_snapshot_file(dst, fp, th, tokens, payload);
+
+        bool committed = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (res.ok && enabled_ && gen == generation_) {
+                committed = commit_entry_locked(tokens, th, res.dst, res.file_bytes, res.elapsed_ns);
+            } else if (res.ok) {
+                std::error_code ec;
+                std::filesystem::remove(res.dst, ec);
+            }
+            remove_sync_inflight_path_locked(dst);
+            if (active_sync_writes_ > 0) --active_sync_writes_;
+            sync_guard.active = false;
+        }
+        flush_cv_.notify_all();
+        return committed;
     }
 
     bool load_best_match(const std::vector<int32_t>& prompt,
@@ -1728,8 +2151,23 @@ public:
                          std::vector<uint8_t>& out_payload,
                          int min_match_len = 1024) {
         if (prompt.size() <= (size_t)std::max(1, min_match_len)) return false;
-        std::lock_guard<std::mutex> lk(mu_);
+        std::unique_lock<std::mutex> lk(mu_);
         if (!enabled_) return false;
+
+        // Check in-memory queued/in-flight snapshots first (read-your-writes without waiting for fsync).
+        std::shared_ptr<const PendingWrite> best_mem;
+        size_t best_mem_len = 0;
+        auto consider_mem = [&](const std::shared_ptr<const PendingWrite>& w) {
+            if (!w) return;
+            size_t elen = w->tokens.size();
+            if (elen < (size_t)min_match_len || elen >= prompt.size() || elen <= best_mem_len) return;
+            if (std::memcmp(w->tokens.data(), prompt.data(), elen * sizeof(int32_t)) == 0) {
+                best_mem = w;
+                best_mem_len = elen;
+            }
+        };
+        consider_mem(in_flight_);
+        for (const auto& p : pending_) consider_mem(p);
 
         std::vector<size_t> cands;
         for (size_t i = 0; i < entries_.size(); ++i) {
@@ -1739,7 +2177,6 @@ public:
                 cands.push_back(i);
             }
         }
-        if (cands.empty()) return false;
         std::sort(cands.begin(), cands.end(), [&](size_t a, size_t b) {
             if (entries_[a].tokens.size() != entries_[b].tokens.size()) {
                 return entries_[a].tokens.size() > entries_[b].tokens.size();
@@ -1747,9 +2184,23 @@ public:
             return entries_[a].last_used_ts > entries_[b].last_used_ts;
         });
 
+        // If an in-memory pending/in-flight snapshot is at least as long as the best on-disk match, serve it directly.
+        if (best_mem && (cands.empty() || best_mem_len >= entries_[cands[0]].tokens.size())) {
+            lk.unlock();
+            out_tokens = best_mem->tokens;
+            out_payload = best_mem->payload;
+            loads_.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+        if (cands.empty()) return false;
+
         std::vector<size_t> bad_indices;
         bool loaded = false;
         for (size_t idx : cands) {
+            if (best_mem && entries_[idx].tokens.size() <= best_mem_len) {
+                // Remaining disk candidates are no longer than our verified in-memory match.
+                break;
+            }
             const uint64_t t0 = now_ns();
             const auto& e = entries_[idx];
             uint64_t fsz = 0;
@@ -1808,6 +2259,13 @@ public:
                     ? (total_bytes_ - entries_[bi].file_bytes) : 0;
                 entries_.erase(entries_.begin() + (ptrdiff_t)bi);
             }
+        }
+        if (!loaded && best_mem) {
+            lk.unlock();
+            out_tokens = best_mem->tokens;
+            out_payload = best_mem->payload;
+            loads_.fetch_add(1, std::memory_order_relaxed);
+            return true;
         }
         return loaded;
     }

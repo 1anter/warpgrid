@@ -12226,6 +12226,180 @@ int main() {
 
         fs::remove_all(base, ec);
     });
+    run_test("deepseek_ssd_slot_cache_async_spill_dedup_backpressure_shutdown", []() {
+        namespace fs = std::filesystem;
+        std::string base = (fs::temp_directory_path() / ("warpgrid_ds_ssd_async_test_" + std::to_string((int)getpid()))).string();
+        std::error_code ec;
+        fs::remove_all(base, ec);
+
+        const uint64_t fp = 0x1122334455667788ULL;
+        auto make_toks = [](int base_val, int n) {
+            std::vector<int32_t> t((size_t)n);
+            for (int i = 0; i < n; ++i) t[(size_t)i] = base_val + i;
+            return t;
+        };
+        auto make_payload = [](uint8_t seed, size_t n) {
+            std::vector<uint8_t> p(n);
+            for (size_t i = 0; i < n; ++i) p[i] = (uint8_t)((seed + i * 31u) & 0xFFu);
+            return p;
+        };
+
+        auto t1024 = make_toks(2000, 1024);
+        auto p1024 = make_payload(0x10, 4096);
+        auto t2048 = make_toks(2000, 2048); // extends t1024
+        auto p2048 = make_payload(0x20, 4096);
+        auto t3072 = make_toks(90000, 1200);
+        auto p3072 = make_payload(0x30, 4096);
+
+        // 1. save_async + flush persists to disk, invokes callback, and rehydrates in a fresh cache.
+        {
+            ink::DeepSeekSsdSlotCache cache;
+            cache.init(base, fp, 1.0);
+            EXPECT_TRUE(cache.enabled());
+
+            std::atomic<int> done_calls{0};
+            std::atomic<bool> done_ok{false};
+            EXPECT_TRUE(cache.save_async(t1024, p1024, [&](bool ok, double ms) {
+                done_ok.store(ok);
+                (void)ms;
+                done_calls.fetch_add(1);
+            }));
+            cache.flush();
+            EXPECT_EQ(done_calls.load(), 1);
+            EXPECT_TRUE(done_ok.load());
+            EXPECT_EQ(cache.entry_count(), (size_t)1);
+            EXPECT_EQ(cache.pending_count(), (size_t)0);
+            EXPECT_EQ(cache.pending_bytes(), (uint64_t)0);
+
+            // Rehydrate in a fresh instance
+            ink::DeepSeekSsdSlotCache fresh;
+            fresh.init(base, fp, 1.0);
+            EXPECT_EQ(fresh.entry_count(), (size_t)1);
+            auto prompt1100 = make_toks(2000, 1100);
+            std::vector<int32_t> out_toks;
+            std::vector<uint8_t> out_pay;
+            EXPECT_TRUE(fresh.load_best_match(prompt1100, out_toks, out_pay, 1024));
+            EXPECT_EQ(out_toks.size(), (size_t)1024);
+            EXPECT_TRUE(out_pay == p1024);
+        }
+
+        // 2. Deterministic queued visibility (has_exact_snapshot, peek_best_match, load_best_match),
+        //    in-flight dedup, and entry-cap backpressure.
+        {
+            ink::DeepSeekSsdSlotCache cache;
+            cache.init(base, fp, 1.0);
+            EXPECT_EQ(cache.entry_count(), (size_t)1); // t1024 already on disk
+            cache.set_async_limits(2, 64ULL * 1024ULL * 1024ULL);
+            cache.pause_writer_for_test(true);
+
+            // Duplicate of already-committed on-disk entry returns false and does not queue.
+            EXPECT_TRUE(!cache.save_async(t1024, p1024));
+            EXPECT_EQ(cache.pending_count(), (size_t)0);
+
+            // Queue t2048 (longer prefix than on-disk t1024) while writer is paused.
+            std::atomic<int> cb_count{0};
+            EXPECT_TRUE(cache.save_async(t2048, p2048, [&](bool ok, double) {
+                if (ok) cb_count.fetch_add(1);
+            }));
+            EXPECT_EQ(cache.pending_count(), (size_t)1);
+            EXPECT_EQ(cache.entry_count(), (size_t)1); // not yet written to disk
+
+            // Duplicate while queued must NOT double-queue.
+            EXPECT_TRUE(!cache.save_async(t2048, p2048));
+            EXPECT_EQ(cache.pending_count(), (size_t)1);
+
+            // Visibility while queued: has_exact_snapshot, peek_best_match, load_best_match all see t2048!
+            EXPECT_TRUE(cache.has_exact_snapshot(t2048));
+            auto prompt2100 = make_toks(2000, 2100);
+            EXPECT_EQ(cache.peek_best_match(prompt2100, 1024), 2048);
+            std::vector<int32_t> out_toks;
+            std::vector<uint8_t> out_pay;
+            EXPECT_TRUE(cache.load_best_match(prompt2100, out_toks, out_pay, 1024));
+            EXPECT_EQ(out_toks.size(), (size_t)2048);
+            EXPECT_TRUE(out_pay == p2048);
+
+            // Fill 2nd slot of bounded queue (max_pending_entries = 2).
+            EXPECT_TRUE(cache.save_async(t3072, p3072, [&](bool ok, double) {
+                if (ok) cb_count.fetch_add(1);
+            }));
+            EXPECT_EQ(cache.pending_count(), (size_t)2);
+
+            // 3rd distinct entry must hit entry-cap backpressure immediately without blocking.
+            auto t_drop = make_toks(70000, 1024);
+            auto p_drop = make_payload(0x40, 4096);
+            EXPECT_TRUE(!cache.save_async(t_drop, p_drop));
+            EXPECT_EQ(cache.pending_count(), (size_t)2);
+            EXPECT_EQ(cache.async_drops(), (uint64_t)1);
+            EXPECT_TRUE(!cache.has_exact_snapshot(t_drop));
+
+            // Unpause and flush -> both queued entries persist and fire callbacks.
+            cache.pause_writer_for_test(false);
+            cache.flush();
+            EXPECT_EQ(cb_count.load(), 2);
+            EXPECT_EQ(cache.pending_count(), (size_t)0);
+            EXPECT_EQ(cache.pending_bytes(), (uint64_t)0);
+            EXPECT_EQ(cache.entry_count(), (size_t)3);
+        }
+
+        // 3. Byte-cap backpressure.
+        {
+            ink::DeepSeekSsdSlotCache cache;
+            cache.init(base + "/bytecap", fp, 1.0);
+            // Allow 10 entries, but only 12 KiB of pending bytes.
+            cache.set_async_limits(10, 12u * 1024u);
+            cache.pause_writer_for_test(true);
+
+            // 1024 tokens * 4B = 4096B + 4096B payload = 8192B <= 12 KiB -> fits
+            EXPECT_TRUE(cache.save_async(t1024, p1024));
+            EXPECT_EQ(cache.pending_count(), (size_t)1);
+            // Second 8192B entry would total 16384B > 12 KiB -> rejected immediately
+            auto t_second = make_toks(30000, 1024);
+            auto p_second = make_payload(0x55, 4096);
+            EXPECT_TRUE(!cache.save_async(t_second, p_second));
+            EXPECT_EQ(cache.async_drops(), (uint64_t)1);
+
+            // Clean destructor join WITHOUT calling flush() or unpausing!
+        }
+
+        // 4. Clean destructor join without calling flush() on active unpaused writes.
+        {
+            ink::DeepSeekSsdSlotCache cache;
+            cache.init(base + "/noflush", fp, 1.0);
+            EXPECT_TRUE(cache.save_async(t1024, p1024));
+            EXPECT_TRUE(cache.save_async(t2048, p2048));
+            // Destructor must join cleanly without deadlock or UAF.
+        }
+
+        // 5. Concurrent sync save() + init() reinitialization must never corrupt or delete the new generation's entry.
+        {
+            ink::DeepSeekSsdSlotCache cache;
+            const std::string reinit_dir = base + "/reinit_race";
+            auto big_pay_old = make_payload(0x61, 256 * 1024);
+            auto big_pay_new = make_payload(0x72, 256 * 1024);
+            auto prompt1100 = make_toks(2000, 1100);
+            for (int iter = 0; iter < 16; ++iter) {
+                cache.init(reinit_dir, fp + (uint64_t)(iter * 2), 1.0);
+                std::atomic<bool> started{false};
+                std::thread t_old([&]() {
+                    started.store(true, std::memory_order_release);
+                    (void)cache.save(t1024, big_pay_old);
+                });
+                while (!started.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+                cache.init(reinit_dir, fp + (uint64_t)(iter * 2 + 1), 1.0);
+                EXPECT_TRUE(cache.save(t1024, big_pay_new));
+                t_old.join();
+                EXPECT_EQ(cache.entry_count(), (size_t)1);
+                std::vector<int32_t> out_toks;
+                std::vector<uint8_t> out_pay;
+                EXPECT_TRUE(cache.load_best_match(prompt1100, out_toks, out_pay, 1024));
+                EXPECT_TRUE(out_pay == big_pay_new || out_pay == big_pay_old);
+            }
+        }
+
+        fs::remove_all(base, ec);
+    });
     run_test("unified_http_transport_parity_openai_and_deepseek", []() {
         struct MockDeepSeekBackend : public ink::ModelBackend {
             std::mutex mu;
