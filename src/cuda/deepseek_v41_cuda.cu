@@ -4646,22 +4646,35 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
                 lw.hc_ffn_base = impl_->load_st_f32(st_exl3, p + "hc_ffn_base", true);
                 lw.hc_ffn_scale = impl_->load_st_f32(st_exl3, p + "hc_ffn_scale", true);
 
+                auto load_exl3_or_dense = [&](const std::string& prefix, bool replicate_tp) -> CudaWeightBuf {
+                    uint8_t is_exl3 = 1;
+                    if (impl_->comm.tp_size <= 1 || impl_->comm.tp_rank == 0) {
+                        is_exl3 = st_exl3.has(prefix + ".trellis") ? 1u : 0u;
+                        if (impl_->comm.tp_size > 1) impl_->comm.ctrl.broadcast_bytes(&is_exl3, 1);
+                    } else {
+                        impl_->comm.ctrl.recv_bytes(&is_exl3, 1);
+                    }
+                    return is_exl3
+                        ? impl_->load_st_exl3(st_exl3, prefix, replicate_tp)
+                        : impl_->load_st_dense(st_exl3, prefix + ".weight", replicate_tp);
+                };
                 if (ratio > 0 && cfg.kv_src[(size_t)l] == l) {
-                    lw.comp_wkv = impl_->load_st_exl3(st_exl3, p + "attn.compressor.wkv", true);
+                    lw.comp_wkv = load_exl3_or_dense(p + "attn.compressor.wkv", true);
                     lw.comp_norm = impl_->load_st_f32(st_exl3, p + "attn.compressor.norm.weight", true);
-                    if (ratio > 1) lw.comp_wgate = impl_->load_st_exl3(st_exl3, p + "attn.compressor.wgate", true);
-                    lw.idx_k = impl_->load_st_exl3(st_exl3, p + "attn.indexer.wk", true);
+                    if (ratio > 1) lw.comp_wgate = load_exl3_or_dense(p + "attn.compressor.wgate", true);
+                    lw.idx_k = load_exl3_or_dense(p + "attn.indexer.wk", true);
                     lw.idx_k_norm = impl_->load_st_f32(st_exl3, p + "attn.indexer.k_norm.weight", true);
                 }
                 if (ratio > 0 && cfg.topk_src[(size_t)l] == l) {
-                    lw.idx_q_b = impl_->load_st_exl3(st_exl3, p + "attn.indexer.wq_b", true);
+                    lw.idx_q_b = load_exl3_or_dense(p + "attn.indexer.wq_b", true);
                     lw.idx_proj = impl_->load_st_dense(st_exl3, p + "attn.indexer.weights_proj.weight", true);
                 }
                 if (cfg.engram_index(l) >= 0 && impl_->has_engram) {
-                    // Replicating the tiny EXL3 engram.wkv (~12 MB) avoids two 191 MB AllReduces in prefill_4k
+                    // Replicating engram.wkv avoids two 191 MB AllReduces in prefill_4k
                     // and two RDMA AllReduces per decode step across all concurrencies.
+                    // Support both EXL3-quantized (.trellis) and lossless dense FP16/BF16 (.weight, e.g. -eb 16).
                     impl_->engram_tp = false;
-                    lw.engram_kv = impl_->load_st_exl3(st_exl3, p + "engram.wkv", true);
+                    lw.engram_kv = load_exl3_or_dense(p + "engram.wkv", true);
                     lw.engram_gate = impl_->load_st_engram_gate(st_exl3, p + "engram.k_weight", p + "engram.q_weight");
                 }
 
@@ -5062,15 +5075,21 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
         ds.enc_output_norm = impl_->load_st_f32(st_exl3, "mtp.0.main_norm.weight", ds_tp);
         ds.output_norm = impl_->load_st_f32(st_exl3, "mtp.2.norm.weight", ds_tp);
         if (tp_size <= 1 || tp_rank == 0) {
-            ds.markov_w1 = impl_->load_st_bf16_raw(st_exl3, "mtp.2.markov_head.embed.weight");
+            const char* markov_w1_key = st_exl3.has("mtp.2.markov_head.embed.weight")
+                ? "mtp.2.markov_head.embed.weight"
+                : "mtp.2.markov_head.markov_w1.weight";
+            const char* markov_w2_key = st_exl3.has("mtp.2.markov_head.head.weight")
+                ? "mtp.2.markov_head.head.weight"
+                : "mtp.2.markov_head.markov_w2.weight";
+            ds.markov_w1 = impl_->load_st_bf16_raw(st_exl3, markov_w1_key);
             bool can_markov_tp = (impl_->lm_head_tp && tp_size == 2 &&
-                                  (size_t)st_exl3.info("mtp.2.markov_head.head.weight").shape[0] == (size_t)impl_->lm_head_local_v * (size_t)tp_size);
+                                  (size_t)st_exl3.info(markov_w2_key).shape[0] == (size_t)impl_->lm_head_local_v * (size_t)tp_size);
             if (can_markov_tp) {
-                ds.markov_w2 = impl_->load_st_bf16_row_sharded(st_exl3, "mtp.2.markov_head.head.weight",
+                ds.markov_w2 = impl_->load_st_bf16_row_sharded(st_exl3, markov_w2_key,
                                                                (uint32_t)tp_rank * impl_->lm_head_local_v, impl_->lm_head_local_v);
                 ds.markov_tp = true;
             } else {
-                ds.markov_w2 = impl_->load_st_bf16_raw(st_exl3, "mtp.2.markov_head.head.weight");
+                ds.markov_w2 = impl_->load_st_bf16_raw(st_exl3, markov_w2_key);
             }
             ds.markov_rank = (int)ds.markov_w1.cols;
             if (st_exl3.has("mtp.2.confidence_head.proj.weight")) {
@@ -5272,7 +5291,10 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
                 std::vector<uint16_t> h_w1(w1_elems);
                 cuda_check(cudaMemcpy(h_w1.data(), impl_->dspark.markov_w1.ptr, w1_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost), "d2h_markov_w1");
                 impl_->comm.ctrl.broadcast_bytes(h_w1.data(), w1_elems * sizeof(uint16_t));
-                std::vector<uint16_t> h_w2 = impl_->read_st_bf16_slice(st_exl3, "mtp.2.markov_head.head.weight", mhdr[1], mhdr[1]);
+                const char* markov_w2_key = st_exl3.has("mtp.2.markov_head.head.weight")
+                    ? "mtp.2.markov_head.head.weight"
+                    : "mtp.2.markov_head.markov_w2.weight";
+                std::vector<uint16_t> h_w2 = impl_->read_st_bf16_slice(st_exl3, markov_w2_key, mhdr[1], mhdr[1]);
                 impl_->comm.ctrl.broadcast_bytes(h_w2.data(), h_w2.size() * sizeof(uint16_t));
                 st_exl3.evict_all_pages();
             }
