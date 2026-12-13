@@ -78,3 +78,30 @@ jobs:
           install: mingw-w64-ucrt-x86_64-gcc make
       - name: Build and run NO_CUDA host tests
         run: make NO_CUDA=1 test-nocuda
+
+  linux-rocm-compile:
+    name: Linux ROCm/HIP compile-only (gfx950 + gfx1100)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    container:
+      image: rocm/dev-ubuntu-24.04:7.2.4
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install hipBLAS / hipBLASLt dev packages and configure PATH
+        run: |
+          echo "/opt/rocm/bin" >> "$GITHUB_PATH"
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            -o APT::Keep-Downloaded-Packages=false \
+            git hipblas-dev hipblaslt-dev
+          apt-get clean
+          rm -rf /var/lib/apt/lists/*
+      - name: Verify ROCm toolchain
+        run: |
+          hipcc --version
+          hipconfig --rocmpath
+      - name: Compile warpgrid and ROCm kernel tests (no GPU execution)
+        run: |
+          make -j"$(nproc)" ROCM=1 ROCM_ARCH=gfx950,gfx1100 warpgrid tests/test_rocm_kernels
+          test -x ./warpgrid
+          test -x ./tests/test_rocm_kernels

@@ -96,7 +96,7 @@ ROCM_OBJS := src/main_rocm.o src/models/inkling/rocm/model.o src/models/inkling/
 all: $(TARGET)
 
 src/main_rocm.o: src/main.cpp $(COMMON_HDRS) $(ROCM_HDRS)
-	$(HIPCC) $(CXXFLAGS) -c src/main.cpp -o src/main_rocm.o
+	$(HIPCC) $(HIPFLAGS) -c src/main.cpp -o src/main_rocm.o
 
 src/models/inkling/rocm/model.o: src/models/inkling/rocm/model.hip $(COMMON_HDRS) $(ROCM_HDRS)
 	$(HIPCC) $(HIPFLAGS) -x hip -c src/models/inkling/rocm/model.hip -o src/models/inkling/rocm/model.o
