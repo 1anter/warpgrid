@@ -1374,6 +1374,7 @@ public:
                 if (vram_map_[e_id] >= 0) {
                     ++telemetry_.vram_hits;
                     int vs = vram_map_[e_id];
+                    vram_belady_.clear_demoted(layer, e);
                     vram_slots_[vs].last_use_step = step_;
                     vram_slots_[vs].pin_count++;
                     pinned_vram_slots.push_back(vs);
@@ -1453,8 +1454,10 @@ public:
                         },
                         [&](int s) noexcept { return vram_slots_[s].pin_count > 0; });
 
-                    // TinyLFU admission gate: if candidate is colder than coldest main slot, use bypass ring
-                    if (decode_bypass_count_ > 0 && victim >= 0 && vram_slots_[victim].owner >= 0) {
+                    // TinyLFU admission gate: if candidate is colder than coldest main slot, use bypass ring.
+                    // SPEC-16B: never protect a demoted wrong-prefetch victim with TinyLFU bypass!
+                    if (decode_bypass_count_ > 0 && victim >= 0 && vram_slots_[victim].owner >= 0 &&
+                        !vram_belady_.is_demoted(vram_slots_[victim].layer, vram_slots_[victim].expert)) {
                         int vic_id = vram_slots_[victim].owner;
                         if (expert_freq_[e_id] < expert_freq_[vic_id]) {
                             int bypass_off = ink::expert_victim(
@@ -1752,6 +1755,7 @@ public:
                 if (vram_map_[e_id] >= 0) {
                     ++telemetry_.vram_hits;
                     int vs = vram_map_[e_id];
+                    vram_belady_.clear_demoted(layer, e);
                     vram_slots_[vs].last_use_step = step_;
                     if (layer_soft_pin) {
                         vram_slots_[vs].soft_pinned = true;

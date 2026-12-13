@@ -1,4 +1,5 @@
 #pragma once
+#include "certified_lm_head.hpp"
 #include "models/qwen4/config.hpp"
 #include "models/qwen4/loop_sidecar.hpp"
 #include "models/qwen4/cuda/dflash2.hpp"
@@ -265,6 +266,8 @@ public:
     double load_time_s = 0.0; // recorded once by load() for the dashboard runtime profile
     bool fast_fp8 = false;
     bool head_nvfp4 = false;
+    bool head_screen = false;
+    bool head_screen_offload = false;
     bool draft_nvfp4 = false;
     bool batch_spec_enabled = true;
     bool low_mem = false;
@@ -302,6 +305,31 @@ public:
     std::vector<int32_t> h_active_tokens;
     Qwen4TierManager tier_mgr;
     Qwen4MoeTierPool moe_tier_pool;
+
+    // SPEC-16A: Certified LM-Head Screen runtime state (opt-in via --head-screen / --head-screen-offload)
+    struct Qwen4HeadScreenState {
+        static constexpr int kMaxSurvivors = screen::kDefaultMaxSurvivors;
+        static constexpr int kChunkRows = 8192;
+        bool active = false;
+        bool host_offload = false;
+        int8_t* d_q = nullptr;               // [V, K]
+        float* d_scale = nullptr;            // [V]
+        float* d_err_l2 = nullptr;           // [V]
+        float* d_yhat = nullptr;             // [V]
+        float* d_x_norm = nullptr;           // [1]
+        int32_t* d_lmax_ord = nullptr;       // [1]
+        int32_t* d_survivors = nullptr;      // [kMaxSurvivors]
+        int32_t* d_surv_count = nullptr;     // [1]
+        int32_t* d_nonfinite = nullptr;      // [1]
+        float* d_surv_logits = nullptr;      // [kMaxSurvivors]
+        int32_t* d_need_fallback = nullptr;  // [1]
+        __nv_bfloat16* d_packed_surv_bf16 = nullptr; // [kMaxSurvivors, K] (host_offload mode)
+        __nv_bfloat16* d_chunk_bf16 = nullptr;       // [kChunkRows, K] (host_offload chunked fallback)
+        std::vector<uint16_t> h_lm_head_bf16;        // [V, K] exact BF16 in Host RAM (host_offload mode)
+        uint16_t* h_packed_surv_pinned = nullptr;    // [kMaxSurvivors, K] pinned H2D staging
+        int32_t* h_meta_pinned = nullptr;            // [4 + kMaxSurvivors] pinned D2H staging
+        HeadScreenStats stats{};
+    } head_screen_state;
 
     // Weights
     __nv_bfloat16* embed_w = nullptr;       // [vocab, D]
@@ -616,6 +644,8 @@ private:
     void linear_proj(int M, int N, int K, const __nv_bfloat16* A, const __nv_bfloat16* B_bf16,
                      const Qwen4Nvfp4Weight& B_fp4, __nv_bfloat16* C,
                      const Qwen4Mxfp8Weight* B_mxfp8 = nullptr, bool reuse_quant_x = false);
+    void compute_lm_head_logits(int M, const __nv_bfloat16* A, __nv_bfloat16* C);
+    int32_t compute_lm_head_greedy_screened(const __nv_bfloat16* last_h);
     void linear_proj_on_stream(int M, int N, int K, const __nv_bfloat16* A, const __nv_bfloat16* B_bf16,
                                const Qwen4Nvfp4Weight& B_fp4, __nv_bfloat16* C, cudaStream_t s);
     void run_dense_nvfp4_tc_slice(int M, int N, int K, const __nv_bfloat16* A,

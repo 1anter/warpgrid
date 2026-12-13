@@ -864,4 +864,34 @@ void launch_qwen4_loop_kv_snap_dpos(
     const int32_t* d_pos, int kv_dim, int idx_dim, int compress_ratio,
     bool is_restore, cudaStream_t stream);
 
+// SPEC-16A: Certified LM-Head Screening (Clean-Room Apache-2.0)
+// Quantizes BF16 weight rows to symmetric int8 + FP32 scale + FP64-computed Cauchy-Schwarz + Higham L2 bound.
+void launch_qwen4_quantize_bf16_to_q8_certified(
+    const __nv_bfloat16* w_bf16, int8_t* out_q, float* out_scale, float* out_err_l2,
+    int N, int K, cudaStream_t stream);
+
+// Runs Pass 0 (||x||_2 + init), Pass 1 (Q8 screen + monotonic atomicMax L_max), Pass 2 (collect certified survivors).
+// Returns survivor list in d_survivors[0..min(*d_surv_count, max_survivors)-1].
+void launch_qwen4_lm_head_q8_screen(
+    const __nv_bfloat16* x,
+    const int8_t* q_w, const float* scale_w, const float* err_l2,
+    float* d_yhat, float* d_x_norm, int32_t* d_lmax_ord,
+    int32_t* d_survivors, int32_t* d_surv_count, int32_t* d_nonfinite,
+    int V, int K, int max_survivors, cudaStream_t stream);
+
+// Pass 3 (VRAM BF16 mode): exact BF16-rounded refinement over certified survivors (or early-exit if |S|==1) + pick argmax.
+// Sets *d_need_fallback = 1 if nonfinite || surv_count == 0 || surv_count > max_survivors.
+void launch_qwen4_lm_head_screen_refine_vram(
+    const __nv_bfloat16* x, const __nv_bfloat16* w_bf16,
+    const int32_t* d_survivors, const int32_t* d_surv_count, const int32_t* d_nonfinite,
+    float* d_surv_logits, int32_t* d_argmax, int32_t* d_need_fallback,
+    int K, int max_survivors, cudaStream_t stream);
+
+// Pass 3 (Host-offloaded packed BF16 mode): exact BF16-rounded refinement over sc contiguous rows in d_packed_rows[sc, K].
+void launch_qwen4_lm_head_screen_refine_packed(
+    const __nv_bfloat16* x, const __nv_bfloat16* d_packed_rows,
+    const int32_t* d_survivors, int sc,
+    float* d_surv_logits, int32_t* d_argmax,
+    int K, cudaStream_t stream);
+
 } // namespace ink

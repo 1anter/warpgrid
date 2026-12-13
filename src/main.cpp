@@ -707,6 +707,8 @@ int main(int argc, char** argv) {
     bool no_gemv = false;
     bool no_graph = false;
     bool head_nvfp4 = false;
+    [[maybe_unused]] bool head_screen = false;
+    [[maybe_unused]] bool head_screen_offload = false;
     bool draft_nvfp4 = false;
     bool dense_nvfp4 = false;
     bool moe_nvfp4 = false;
@@ -909,6 +911,8 @@ int main(int argc, char** argv) {
         else if (a == "--no-graph") no_graph = true;
         else if (a == "--kv-budget-gb" && i + 1 < argc) kv_budget_gb = std::stod(argv[++i]);
         else if (a == "--head-nvfp4") head_nvfp4 = true;
+        else if (a == "--head-screen") head_screen = true;
+        else if (a == "--head-screen-offload") { head_screen = true; head_screen_offload = true; }
         else if (a == "--draft-nvfp4") draft_nvfp4 = true;
         else if (a == "--dense-nvfp4") dense_nvfp4 = true;
         else if (a == "--moe-nvfp4") moe_nvfp4 = true;
@@ -1445,6 +1449,8 @@ int main(int argc, char** argv) {
 #if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
             qmodel.fast_fp8 = dense_nvfp4;
             qmodel.head_nvfp4 = head_nvfp4;
+            qmodel.head_screen = head_screen;
+            qmodel.head_screen_offload = head_screen_offload;
             qmodel.draft_nvfp4 = draft_nvfp4;
             qmodel.low_mem = low_mem;
             qmodel.hybrid_moe = hybrid_moe;

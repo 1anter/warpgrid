@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <limits>
 #include <unordered_map>
 #include <unordered_set>
@@ -74,6 +75,7 @@ private:
     double max_pinned_fraction_ = 0.50;
     uint64_t generation_counter_ = 0;
     std::unordered_map<uint64_t, PinEntry> pins_;
+    std::unordered_set<uint64_t> demoted_;
 
     static uint64_t make_key(int layer, int expert) noexcept {
         return (static_cast<uint64_t>(static_cast<uint32_t>(layer)) << 32) |
@@ -99,6 +101,7 @@ public:
 
     void pin_lookahead(int layer, int expert, uint64_t predicted_step, uint64_t current_step, uint64_t ttl_steps) {
         uint64_t k = make_key(layer, expert);
+        demoted_.erase(k);
         PinEntry& e = pins_[k];
         e.predicted_step = predicted_step;
         e.expiry_step = current_step + ttl_steps;
@@ -107,6 +110,26 @@ public:
 
     void unpin(int layer, int expert) noexcept {
         pins_.erase(make_key(layer, expert));
+    }
+
+    // SPEC-16B: Demote an unused wrong-prefetch entry to the eviction tail (only call for was_prefetched && !used).
+    void demote_to_eviction_tail(int layer, int expert) {
+        uint64_t k = make_key(layer, expert);
+        pins_.erase(k);
+        demoted_.insert(k);
+    }
+
+    // Clear demoted state on cache hit, reload, or eviction so reloaded experts are never penalized.
+    void clear_demoted(int layer, int expert) noexcept {
+        demoted_.erase(make_key(layer, expert));
+    }
+
+    bool is_demoted(int layer, int expert) const noexcept {
+        return demoted_.count(make_key(layer, expert)) > 0;
+    }
+
+    size_t demoted_count() const noexcept {
+        return demoted_.size();
     }
 
     void clear_expired(uint64_t current_step) {
@@ -143,6 +166,7 @@ public:
 
     void reset() noexcept {
         pins_.clear();
+        demoted_.clear();
         generation_counter_ = 0;
     }
 
@@ -158,6 +182,11 @@ public:
         auto slot_is_pinned = [&](int i) noexcept -> bool {
             auto [l, e] = key_of_slot(i);
             return (l >= 0 && e >= 0) && is_pinned(l, e, current_step);
+        };
+
+        auto slot_is_demoted = [&](int i) noexcept -> bool {
+            auto [l, e] = key_of_slot(i);
+            return (l >= 0 && e >= 0) && !is_pinned(l, e, current_step) && is_demoted(l, e);
         };
 
         auto belady_priority = [&](int i) noexcept -> uint64_t {
@@ -183,9 +212,24 @@ public:
         // still allow filling a free eligible slot, but reject evicting occupied slots.
         const bool reject_eviction = (!is_demand && pinned_in_cache >= max_pinned_slots(num_slots));
 
-        const int victim = ink::expert_victim(
+        // Precedence via ink::expert_victim: empty > eligible demoted (not pinned) > unpinned > pinned (demand only).
+        const int free_or_demoted = ink::expert_victim(
             num_slots,
             [&](int i) noexcept { return !is_ineligible(i) && !is_occupied(i); },
+            [&](int i) noexcept { return !reject_eviction && !is_ineligible(i) && slot_is_demoted(i); },
+            [](int) noexcept { return uint64_t(0); },
+            rank_of_slot);
+        if (free_or_demoted >= 0) {
+            if (is_occupied(free_or_demoted)) {
+                auto [vl, ve] = key_of_slot(free_or_demoted);
+                if (vl >= 0 && ve >= 0) clear_demoted(vl, ve);
+            }
+            return free_or_demoted;
+        }
+
+        const int victim = ink::expert_victim(
+            num_slots,
+            [](int) noexcept { return false; },
             [&](int i) noexcept { return !reject_eviction && !is_ineligible(i) && !slot_is_pinned(i); },
             belady_priority,
             rank_of_slot);
@@ -428,6 +472,351 @@ struct DeterministicNgramPrefetcher {
 
         return slices;
     }
+};
+
+// 5. PieceIoCoordinator (SPEC-16B, Clean-Room Apache-2.0):
+// Piece-level 3-queue priority I/O scheduler (Demand > Predicted > Background) with
+// atomic 6-state routing settlement (Hit, Takeover, Promote, Cancel, Abandon, Demote)
+// and monotonic op_gen tags so abandoned in-flight buffers are never freed before CQE arrival.
+class PieceIoCoordinator {
+public:
+    enum class Priority : uint8_t { Demand = 0, Predicted = 1, Background = 2 };
+
+    struct PieceTask {
+        int layer = -1;
+        int expert = -1;
+        int piece_idx = 0;
+        int total_pieces = 1;
+        uint64_t bytes = 0;
+        Priority priority = Priority::Demand;
+        uint64_t op_gen = 0;       // Assigned at dispatch; unique anti-ABA token
+        int stage_slot = -1;       // Owned staging buffer slot until CQE lands
+    };
+
+    struct SettlementReport {
+        uint64_t hits = 0;
+        uint64_t takeovers = 0;
+        uint64_t promotions = 0;
+        uint64_t cancels = 0;
+        uint64_t abandons = 0;
+        uint64_t demotes = 0;
+        std::vector<std::pair<int, int>> experts_to_demote;
+    };
+
+    struct Stats {
+        uint64_t demand_bytes = 0;
+        uint64_t prefetch_useful_bytes = 0;
+        uint64_t prefetch_wasted_bytes = 0;
+        uint64_t background_bytes = 0;
+        uint64_t hits = 0;
+        uint64_t takeovers = 0;
+        uint64_t promotions = 0;
+        uint64_t cancels = 0;
+        uint64_t abandons = 0;
+        uint64_t demotes = 0;
+    };
+
+private:
+    struct ExpertJob {
+        int layer = -1;
+        int expert = -1;
+        int total_pieces = 0;
+        uint64_t bytes_per_piece = 0;
+        Priority priority = Priority::Predicted;
+        int pieces_submitted = 0;
+        int pieces_completed = 0;
+        bool abandoned = false;
+        bool settled = false;
+        bool selected = false;
+    };
+
+    struct InFlightEntry {
+        PieceTask task;
+        uint64_t expert_key = 0;
+        bool abandoned_after_submit = false;
+    };
+
+    int max_inflight_ = 16;
+    int max_predicted_inflight_ = 8;
+    int max_background_inflight_ = 2;
+    uint64_t next_op_gen_ = 1;
+
+    int demand_inflight_ = 0;
+    int predicted_inflight_ = 0;
+    int background_inflight_ = 0;
+
+    std::deque<PieceTask> demand_q_;
+    std::deque<PieceTask> predicted_q_;
+    std::deque<PieceTask> background_q_;
+    std::deque<int> free_stage_slots_;
+    std::unordered_map<uint64_t, ExpertJob> jobs_;
+    std::unordered_map<uint64_t, InFlightEntry> inflight_; // op_gen -> entry
+    std::unordered_set<uint64_t> published_experts_;       // completed & valid (not abandoned)
+    Stats stats_{};
+
+    static uint64_t make_key(int layer, int expert) noexcept {
+        return (static_cast<uint64_t>(static_cast<uint32_t>(layer)) << 32) |
+               static_cast<uint64_t>(static_cast<uint32_t>(expert));
+    }
+
+public:
+    explicit PieceIoCoordinator(int max_inflight = 16,
+                                int max_predicted_inflight = 8,
+                                int max_background_inflight = 2)
+        : max_inflight_(std::max(1, max_inflight)),
+          max_predicted_inflight_(std::clamp(max_predicted_inflight, 0, std::max(1, max_inflight) / 2)),
+          max_background_inflight_(std::clamp(max_background_inflight, 0, 2)) {
+        for (int i = 0; i < max_inflight_; ++i) free_stage_slots_.push_back(i);
+    }
+
+    // Queue an expert split into `total_pieces` pieces under the requested priority.
+    // Returns false if already queued/in-flight/published at same or higher priority.
+    bool enqueue_expert(int layer, int expert, int total_pieces, uint64_t bytes_per_piece, Priority prio) {
+        if (layer < 0 || expert < 0 || total_pieces <= 0) return false;
+        const uint64_t key = make_key(layer, expert);
+        if (published_experts_.count(key) > 0) return false;
+        if (jobs_.count(key) > 0) return false;
+
+        ExpertJob job{};
+        job.layer = layer;
+        job.expert = expert;
+        job.total_pieces = total_pieces;
+        job.bytes_per_piece = bytes_per_piece;
+        job.priority = prio;
+        job.selected = (prio == Priority::Demand);
+        jobs_[key] = job;
+
+        auto& q = (prio == Priority::Demand) ? demand_q_
+                 : (prio == Priority::Predicted ? predicted_q_ : background_q_);
+        for (int p = 0; p < total_pieces; ++p) {
+            PieceTask t{};
+            t.layer = layer;
+            t.expert = expert;
+            t.piece_idx = p;
+            t.total_pieces = total_pieces;
+            t.bytes = bytes_per_piece;
+            t.priority = prio;
+            q.push_back(t);
+        }
+        return true;
+    }
+
+    // Pop the highest-priority eligible piece respecting strict queue caps and staging slot ownership.
+    bool dispatch_next(PieceTask& out_task) {
+        if (free_stage_slots_.empty()) return false;
+        if (total_inflight() >= max_inflight_) return false;
+
+        std::deque<PieceTask>* src_q = nullptr;
+        if (!demand_q_.empty()) {
+            src_q = &demand_q_;
+        } else if (!predicted_q_.empty() && predicted_inflight_ < max_predicted_inflight_) {
+            src_q = &predicted_q_;
+        } else if (!background_q_.empty() &&
+                   demand_inflight_ == 0 && demand_q_.empty() && predicted_q_.empty() &&
+                   background_inflight_ < max_background_inflight_) {
+            src_q = &background_q_;
+        } else {
+            return false;
+        }
+
+        PieceTask t = src_q->front();
+        src_q->pop_front();
+        const uint64_t key = make_key(t.layer, t.expert);
+        auto it = jobs_.find(key);
+        if (it == jobs_.end() || it->second.abandoned) {
+            return dispatch_next(out_task); // skip stale/abandoned queued piece
+        }
+
+        t.op_gen = next_op_gen_++;
+        t.stage_slot = free_stage_slots_.front();
+        free_stage_slots_.pop_front();
+        it->second.pieces_submitted++;
+
+        if (t.priority == Priority::Demand) ++demand_inflight_;
+        else if (t.priority == Priority::Predicted) ++predicted_inflight_;
+        else ++background_inflight_;
+
+        inflight_[t.op_gen] = InFlightEntry{t, key, false};
+        out_task = t;
+        return true;
+    }
+
+    // Complete an in-flight piece by its unique op_gen token.
+    // Releases its staging slot ONLY here (guaranteeing zero UAF on abandoned pieces).
+    // Returns true if this completion finished and published a non-abandoned expert.
+    bool on_piece_completed(uint64_t op_gen, bool io_ok = true) {
+        auto it = inflight_.find(op_gen);
+        if (it == inflight_.end()) return false;
+
+        InFlightEntry ent = it->second;
+        inflight_.erase(it);
+
+        // Return staging buffer slot now that kernel/DMA CQE has landed
+        if (ent.task.stage_slot >= 0) {
+            free_stage_slots_.push_back(ent.task.stage_slot);
+        }
+        if (ent.task.priority == Priority::Demand && demand_inflight_ > 0) --demand_inflight_;
+        else if (ent.task.priority == Priority::Predicted && predicted_inflight_ > 0) --predicted_inflight_;
+        else if (ent.task.priority == Priority::Background && background_inflight_ > 0) --background_inflight_;
+
+        auto jit = jobs_.find(ent.expert_key);
+        if (jit == jobs_.end()) {
+            stats_.prefetch_wasted_bytes += ent.task.bytes;
+            return false;
+        }
+
+        ExpertJob& job = jit->second;
+        if (job.abandoned || ent.abandoned_after_submit || !io_ok) {
+            stats_.prefetch_wasted_bytes += ent.task.bytes;
+            // Garbage-collect abandoned job once all submitted pieces have landed
+            if (job.pieces_submitted > 0) --job.pieces_submitted;
+            if (job.pieces_submitted == 0) jobs_.erase(jit);
+            return false;
+        }
+
+        if (ent.task.priority == Priority::Demand) {
+            stats_.demand_bytes += ent.task.bytes;
+        } else if (ent.task.priority == Priority::Predicted) {
+            if (job.selected) stats_.prefetch_useful_bytes += ent.task.bytes;
+            else stats_.prefetch_useful_bytes += ent.task.bytes; // adjusted on Demote if unselected
+        } else {
+            stats_.background_bytes += ent.task.bytes;
+        }
+
+        ++job.pieces_completed;
+        if (job.pieces_completed >= job.total_pieces) {
+            published_experts_.insert(ent.expert_key);
+            return true;
+        }
+        return false;
+    }
+
+    // Idempotent 6-state routing settlement when layer `layer`'s real routing arrives.
+    SettlementReport settle_layer_routing(int layer, const std::vector<int>& real_experts) {
+        SettlementReport rep{};
+        std::unordered_set<uint64_t> real_set;
+        real_set.reserve(real_experts.size());
+        for (int e : real_experts) {
+            if (e >= 0) real_set.insert(make_key(layer, e));
+        }
+
+        // Collect all unsettled Predicted jobs for this layer
+        std::vector<uint64_t> layer_keys;
+        for (const auto& kv : jobs_) {
+            if (kv.second.layer == layer && kv.second.priority == Priority::Predicted && !kv.second.settled) {
+                layer_keys.push_back(kv.first);
+            }
+        }
+
+        for (uint64_t key : layer_keys) {
+            auto jit = jobs_.find(key);
+            if (jit == jobs_.end()) continue;
+            ExpertJob& job = jit->second;
+            job.settled = true;
+            const bool is_real = (real_set.count(key) > 0);
+            job.selected = is_real;
+            const bool is_done = (published_experts_.count(key) > 0) || (job.pieces_completed >= job.total_pieces);
+            const bool any_submitted = (job.pieces_submitted > 0);
+
+            if (is_real) {
+                if (is_done) {
+                    // 1. HIT
+                    ++rep.hits;
+                    ++stats_.hits;
+                } else if (!any_submitted) {
+                    // 2. TAKEOVER: move all queued pieces from Predicted -> Demand
+                    ++rep.takeovers;
+                    ++stats_.takeovers;
+                    job.priority = Priority::Demand;
+                    std::deque<PieceTask> kept;
+                    while (!predicted_q_.empty()) {
+                        PieceTask t = predicted_q_.front();
+                        predicted_q_.pop_front();
+                        if (make_key(t.layer, t.expert) == key) {
+                            t.priority = Priority::Demand;
+                            demand_q_.push_back(t);
+                        } else {
+                            kept.push_back(t);
+                        }
+                    }
+                    predicted_q_.swap(kept);
+                } else {
+                    // 3. PROMOTE: keep submitted/completed pieces, move unsent pieces -> Demand
+                    ++rep.promotions;
+                    ++stats_.promotions;
+                    job.priority = Priority::Demand;
+                    std::deque<PieceTask> kept;
+                    while (!predicted_q_.empty()) {
+                        PieceTask t = predicted_q_.front();
+                        predicted_q_.pop_front();
+                        if (make_key(t.layer, t.expert) == key) {
+                            t.priority = Priority::Demand;
+                            demand_q_.push_back(t);
+                        } else {
+                            kept.push_back(t);
+                        }
+                    }
+                    predicted_q_.swap(kept);
+                }
+            } else {
+                if (is_done) {
+                    // 6. DEMOTE: completed wrong prefetch -> mark for Belady eviction tail
+                    ++rep.demotes;
+                    ++stats_.demotes;
+                    uint64_t total_b = static_cast<uint64_t>(job.total_pieces) * job.bytes_per_piece;
+                    if (stats_.prefetch_useful_bytes >= total_b) stats_.prefetch_useful_bytes -= total_b;
+                    stats_.prefetch_wasted_bytes += total_b;
+                    rep.experts_to_demote.emplace_back(job.layer, job.expert);
+                } else if (!any_submitted) {
+                    // 4. CANCEL: remove queued pieces immediately (0 bytes wasted)
+                    ++rep.cancels;
+                    ++stats_.cancels;
+                    job.abandoned = true;
+                    std::deque<PieceTask> kept;
+                    while (!predicted_q_.empty()) {
+                        PieceTask t = predicted_q_.front();
+                        predicted_q_.pop_front();
+                        if (make_key(t.layer, t.expert) != key) kept.push_back(t);
+                    }
+                    predicted_q_.swap(kept);
+                    jobs_.erase(jit);
+                } else {
+                    // 5. ABANDON: drop unsent pieces; retain in-flight slots until CQEs land!
+                    ++rep.abandons;
+                    ++stats_.abandons;
+                    job.abandoned = true;
+                    std::deque<PieceTask> kept;
+                    while (!predicted_q_.empty()) {
+                        PieceTask t = predicted_q_.front();
+                        predicted_q_.pop_front();
+                        if (make_key(t.layer, t.expert) != key) kept.push_back(t);
+                    }
+                    predicted_q_.swap(kept);
+                    int still_inflight = 0;
+                    for (auto& ikv : inflight_) {
+                        if (ikv.second.expert_key == key) {
+                            ikv.second.abandoned_after_submit = true;
+                            ++still_inflight;
+                        }
+                    }
+                    job.pieces_submitted = still_inflight;
+                    if (still_inflight == 0) jobs_.erase(jit);
+                }
+            }
+        }
+        return rep;
+    }
+
+    int total_inflight() const noexcept { return demand_inflight_ + predicted_inflight_ + background_inflight_; }
+    int demand_inflight() const noexcept { return demand_inflight_; }
+    int predicted_inflight() const noexcept { return predicted_inflight_; }
+    int background_inflight() const noexcept { return background_inflight_; }
+    size_t demand_queued() const noexcept { return demand_q_.size(); }
+    size_t predicted_queued() const noexcept { return predicted_q_.size(); }
+    size_t background_queued() const noexcept { return background_q_.size(); }
+    size_t free_stage_slots() const noexcept { return free_stage_slots_.size(); }
+    bool is_published(int layer, int expert) const noexcept { return published_experts_.count(make_key(layer, expert)) > 0; }
+    const Stats& stats() const noexcept { return stats_; }
 };
 
 } // namespace tier
