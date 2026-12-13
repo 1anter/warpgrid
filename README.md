@@ -26,7 +26,14 @@ Modern LLM serving frameworks like vLLM are extraordinary pieces of software —
 
 ---
 
-## What's New in `v0.8.0` — `DeepSeek-V4.1-Flash` TP=2 &amp; Adaptive-Looped `Qwen4-35B-A3B`
+## Recent Highlights
+
+> Always see **[GitHub Releases (latest)](https://github.com/cglab-public/warpgrid/releases/latest)** for the newest prebuilt binaries and release notes.
+
+### Production Hardening, Async SSD Spill &amp; Contributor Tooling
+- **Unattended Server Reliability &amp; HTTP-Edge Security:** Bounded concurrent connections (`503 server_overloaded`), tracked/joined client threads, fail-closed worker exception boundaries, bounded HTTP header (`64 KiB` / `431`) &amp; body (`64 MiB` / `413`) caps, portable `SO_RCVTIMEO`/`SO_SNDTIMEO`, strict RFC 7230 framing &amp; `Content-Length` validation, JSON depth cap (`128`), and OpenAI `stop` sequences.
+- **Non-Blocking Async DeepSeek SSD Spill &amp; `--rank-cache`:** Background bounded writer thread cuts multi-turn NVMe spill TTFT blocking from `2–7 s` to `~11–29 ms` (with RAM read-your-writes &amp; dedup), plus fingerprinted per-rank WGRC weight caching for faster TP=2 restarts.
+- **Standardized PR Benchmarks &amp; 8-Job CI:** `make bench-pr` (`PROFILE=quick|full` quality + throughput A/B harness), `make asan`, `make coverage`, and CI across Linux, macOS Apple Silicon, Windows MSYS2/MinGW, and Linux ROCm/HIP (`gfx950` + `gfx1100`).
 
 ### `DeepSeek-V4.1-Flash` (`EXL3 2.9 bpw` &amp; GGUF) on 2× NVIDIA DGX Spark (`TP=2`, `sm_121a`)
 
@@ -46,7 +53,7 @@ Native TP=2 CUDA serving with custom EXL3 trellis GEMM/GEMV, 2-stage multi-CTA C
 
 ### Adaptive-Looped `Qwen4-35B-A3B` (`--loop-sidecar`, Metal 4 &amp; CUDA)
 
-Load the Apache-2.0 `rapid-mlx/Adaptive-Looped-Qwen4-35B-A3B` sidecar (`23.9 MB`, `1.00×` KV/GDN cache footprint) via `--loop-sidecar <path> --loop-mode auto|t1|t2|t3`, with automatic CUDA pinned host-mapped PLE fallback on `< 46 GiB` GPUs (e.g., 32 GB RTX 5090). Measured quality gains on `google-deepmind/gbench` (`RTX 5090`, lossless NVFP4 `t1` → `auto`): **LiveCodeBench `+12.50 pp`** (`52.5% → 65.0%`), **IFEval `+10.00 pp`** (`74.0% → 84.0%`), **SEAL-Tools `+5.66 pp`** (`68.7% → 74.3%`). See [RELEASE_NOTES_v0.8.0.md](RELEASE_NOTES_v0.8.0.md) for full details.
+Load the Apache-2.0 `rapid-mlx/Adaptive-Looped-Qwen4-35B-A3B` sidecar (`23.9 MB`, `1.00×` KV/GDN cache footprint) via `--loop-sidecar <path> --loop-mode auto|t1|t2|t3`, with automatic CUDA pinned host-mapped PLE fallback on `< 46 GiB` GPUs (e.g., 32 GB RTX 5090). Measured quality gains on `google-deepmind/gbench` (`RTX 5090`, lossless NVFP4 `t1` → `auto`): **LiveCodeBench `+12.50 pp`** (`52.5% → 65.0%`), **IFEval `+10.00 pp`** (`74.0% → 84.0%`), **SEAL-Tools `+5.66 pp`** (`68.7% → 74.3%`). See [GitHub Releases](https://github.com/cglab-public/warpgrid/releases/latest) for full details.
 
 ---
 
@@ -174,7 +181,7 @@ Measured end-to-end on **`warpgrid`** (`make ROCM=1` / auto-detected via `hipcc`
 
 ### 1. Install (Prebuilt Binary or Build from Source)
 
-**Option A — Download a release** from [GitHub Releases (`v0.8.0`)](https://github.com/cglab-public/warpgrid/releases/tag/v0.8.0) (`darwin-arm64`, `linux-aarch64-sm121a-cuda13.0`, `linux-aarch64-sm121a-cuda13.5` + `SHA256SUMS`) or [GitLab Releases](https://gitlab.com/opensource_cglab/warpgrid/-/releases). Prebuilt binaries from earlier releases are archived on GitHub Releases.
+**Option A — Download the latest release** from [GitHub Releases (latest)](https://github.com/cglab-public/warpgrid/releases/latest) (`darwin-arm64`, `linux-aarch64-sm121a-cuda13.0`, `linux-aarch64-sm121a-cuda13.5` + `SHA256SUMS`) or [GitLab Releases](https://gitlab.com/opensource_cglab/warpgrid/-/releases). Prebuilt binaries from earlier releases are archived on GitHub Releases.
 
 **Option B — Build from source** (auto-detects macOS/Metal, Linux/CUDA, or Linux/ROCm):
 - **macOS (Apple Silicon M3/M4/M5):** Requires Xcode Command Line Tools (`clang++`, Metal framework; optional `xcrun metal` toolchain for precompiled `.metallib` embedding).
