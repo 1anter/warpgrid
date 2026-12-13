@@ -409,6 +409,21 @@ inline int match_inplace_slot_prefix(const std::vector<int64_t>& slot_toks,
     return slen;
 }
 
+inline int match_inplace_slot_prefix_lcp(const std::vector<int64_t>& slot_toks,
+                                         const std::vector<int64_t>& prompt_ids,
+                                         int max_truncate) {
+    if (max_truncate <= 0) return match_inplace_slot_prefix(slot_toks, prompt_ids);
+    int slen = static_cast<int>(slot_toks.size());
+    int plen = static_cast<int>(prompt_ids.size());
+    if (slen <= 0 || plen <= 1) return 0;
+    int lim = std::min(slen, plen - 1);
+    int lcp = 0;
+    while (lcp < lim && slot_toks[lcp] == prompt_ids[lcp]) ++lcp;
+    if (lcp <= 0) return 0;
+    if (slen - lcp > max_truncate) return 0;
+    return lcp;
+}
+
 inline int match_inplace_slot_prefix(const std::vector<int32_t>& slot_toks,
                                      const std::vector<int32_t>& prompt_ids) {
     int slen = static_cast<int>(slot_toks.size());

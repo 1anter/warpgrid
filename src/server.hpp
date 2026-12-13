@@ -120,7 +120,11 @@ class OpenAIServer : public HttpServerBase {
         std::shared_ptr<RequestState> admitting_req;
         run_worker_with_boundary([&]() {
         int max_slots = model_.max_slots;
-        const bool use_inplace_cache = (model_.num_snapshots == 0 && max_slots == 1);
+        const bool use_inplace_cache = (model_.num_snapshots == 0);
+        int inplace_max_trunc = 0;
+        if constexpr (requires { model_.inplace_prefix_max_truncate(); }) {
+            inplace_max_trunc = model_.inplace_prefix_max_truncate();
+        }
         std::vector<bool> slot_used(max_slots, false);
         std::vector<bool> slot_dspark_valid(max_slots, false);
         std::vector<int> slot_dspark_written(max_slots, 0);
@@ -128,6 +132,7 @@ class OpenAIServer : public HttpServerBase {
         std::vector<int> snap_dspark_pos(std::max(0, model_.num_snapshots), 0);
         std::vector<std::vector<int32_t>> slot_blocks(max_slots);
         std::vector<std::vector<int64_t>> slot_inplace_toks(max_slots);
+        std::vector<int> slot_inplace_hwm(max_slots, 0);
         RadixPrefixCache prefix_cache;
         prefix_cache.init(model_.num_kv_blocks, model_.num_snapshots);
         metrics_.update_kv_usage(prefix_cache.total_blocks() - prefix_cache.free_block_count(),
@@ -138,9 +143,35 @@ class OpenAIServer : public HttpServerBase {
         auto ensure_blocks = [&](int sid, int end_pos) -> bool {
             int needed = (end_pos + kKvBlockSize - 1) / kKvBlockSize;
             if ((int)slot_blocks[sid].size() >= needed) return true;
+            auto evict_idle_inplace_slot = [&]() -> bool {
+                if (!use_inplace_cache) return false;
+                int victim = -1;
+                size_t victim_len = std::numeric_limits<size_t>::max();
+                for (int s = 0; s < max_slots; ++s) {
+                    if (s == sid || slot_used[s] || slot_blocks[s].empty()) continue;
+                    if (slot_inplace_toks[s].size() < victim_len) {
+                        victim_len = slot_inplace_toks[s].size();
+                        victim = s;
+                    }
+                }
+                if (victim < 0) return false;
+                prefix_cache.release_slot_blocks(slot_blocks[victim]);
+                slot_inplace_toks[victim].clear();
+                slot_inplace_hwm[victim] = 0;
+                slot_dspark_valid[victim] = false;
+                slot_dspark_written[victim] = 0;
+                return true;
+            };
             while ((int)slot_blocks[sid].size() < needed) {
                 int32_t blk = prefix_cache.alloc_block();
-                if (blk < 0) return false;
+                while (blk < 0 && evict_idle_inplace_slot()) {
+                    blk = prefix_cache.alloc_block();
+                }
+                if (blk < 0) {
+                    metrics_.update_kv_usage(prefix_cache.total_blocks() - prefix_cache.free_block_count(),
+                                             prefix_cache.total_blocks());
+                    return false;
+                }
                 slot_blocks[sid].push_back(blk);
             }
             model_.set_slot_block_table(sid, slot_blocks[sid].data(), (int)slot_blocks[sid].size());
@@ -166,8 +197,11 @@ class OpenAIServer : public HttpServerBase {
             if (!(use_inplace_cache && keep_inplace && !slot_inplace_toks[sid].empty())) {
                 prefix_cache.release_slot_blocks(slot_blocks[sid]);
                 slot_inplace_toks[sid].clear();
+                slot_inplace_hwm[sid] = 0;
                 slot_dspark_valid[sid] = false;
                 slot_dspark_written[sid] = 0;
+            } else {
+                slot_inplace_hwm[sid] = std::max(slot_inplace_hwm[sid], (int)slot_inplace_toks[sid].size());
             }
             slot_used[sid] = false;
             metrics_.clear_slot(sid);
@@ -247,16 +281,36 @@ class OpenAIServer : public HttpServerBase {
                     size_t best_idx = 0;
                     int best_rem = std::numeric_limits<int>::max();
                     int best_peek_hit = 0;
+                    int best_slot = first_free;
                     for (size_t i = 0; i < pending_.size(); ++i) {
                         const auto& cview = pending_[i]->cache_keys;
-                        int hit = use_inplace_cache
-                            ? match_inplace_slot_prefix(slot_inplace_toks[first_free], cview)
-                            : prefix_cache.peek_prefix_hit(cview);
+                        int hit = 0;
+                        int chosen_slot = first_free;
+                        if (use_inplace_cache) {
+                            int best_s_hit = -1;
+                            size_t best_s_len = std::numeric_limits<size_t>::max();
+                            for (int s = 0; s < max_slots; ++s) {
+                                if (slot_used[s]) continue;
+                                int hwm = std::max(slot_inplace_hwm[s], (int)slot_inplace_toks[s].size());
+                                int sh = match_inplace_slot_prefix_lcp(slot_inplace_toks[s], cview, inplace_max_trunc);
+                                if (inplace_max_trunc > 0 && sh > 0 && sh < hwm - inplace_max_trunc) sh = 0;
+                                size_t slen = slot_inplace_toks[s].size();
+                                if (sh > best_s_hit || (sh == best_s_hit && slen < best_s_len)) {
+                                    best_s_hit = sh;
+                                    best_s_len = slen;
+                                    chosen_slot = s;
+                                }
+                            }
+                            hit = std::max(0, best_s_hit);
+                        } else {
+                            hit = prefix_cache.peek_prefix_hit(cview);
+                        }
                         int rem = (int)pending_[i]->prompt_ids.size() - hit;
                         if (rem < best_rem) {
                             best_rem = rem;
                             best_idx = i;
                             best_peek_hit = hit;
+                            best_slot = chosen_slot;
                         }
                     }
 
@@ -276,19 +330,24 @@ class OpenAIServer : public HttpServerBase {
                     admitting_req = req;
                     pending_.erase(pending_.begin() + (ptrdiff_t)best_idx);
                     if (use_inplace_cache) {
-                        int inplace_hit = match_inplace_slot_prefix(slot_inplace_toks[first_free], req_cview);
-                        slot_used[first_free] = true;
-                        req->slot_id = first_free;
+                        int hwm = std::max(slot_inplace_hwm[best_slot], (int)slot_inplace_toks[best_slot].size());
+                        int inplace_hit = match_inplace_slot_prefix_lcp(slot_inplace_toks[best_slot], req_cview, inplace_max_trunc);
+                        if (inplace_max_trunc > 0 && inplace_hit > 0 && inplace_hit < hwm - inplace_max_trunc) inplace_hit = 0;
+                        slot_used[best_slot] = true;
+                        req->slot_id = best_slot;
                         req->hit_snap_id = -1;
                         req->shared_checkpoint_pos = 0;
                         if (inplace_hit > 0) {
+                            slot_inplace_hwm[best_slot] = hwm;
+                            slot_inplace_toks[best_slot].resize(inplace_hit);
                             req->cached_tokens = inplace_hit;
                             req->in_place_hit = true;
                         } else {
-                            prefix_cache.release_slot_blocks(slot_blocks[first_free]);
-                            slot_inplace_toks[first_free].clear();
-                            slot_dspark_valid[first_free] = false;
-                            slot_dspark_written[first_free] = 0;
+                            prefix_cache.release_slot_blocks(slot_blocks[best_slot]);
+                            slot_inplace_toks[best_slot].clear();
+                            slot_inplace_hwm[best_slot] = 0;
+                            slot_dspark_valid[best_slot] = false;
+                            slot_dspark_written[best_slot] = 0;
                             req->cached_tokens = 0;
                             req->in_place_hit = false;
                         }
@@ -311,9 +370,10 @@ class OpenAIServer : public HttpServerBase {
                             req->shared_checkpoint_pos = shared_lcp;
                         }
                     }
-                    if (!slot_blocks[first_free].empty()) {
-                        model_.set_slot_block_table(first_free, slot_blocks[first_free].data(),
-                                                    (int)slot_blocks[first_free].size());
+                    int admitted_slot = req->slot_id;
+                    if (!slot_blocks[admitted_slot].empty()) {
+                        model_.set_slot_block_table(admitted_slot, slot_blocks[admitted_slot].data(),
+                                                    (int)slot_blocks[admitted_slot].size());
                     }
                     active.push_back(req);
                     admitting_req.reset();
@@ -408,8 +468,14 @@ class OpenAIServer : public HttpServerBase {
                         slot_dspark_written[r->slot_id] = 0;
                         r->can_commit_ds = true;
                     } else if ((r->in_place_hit || restored_df2) && slot_dspark_valid[r->slot_id] &&
-                               slot_dspark_written[r->slot_id] == r->cached_tokens) {
-                        r->can_commit_ds = true;
+                               slot_dspark_written[r->slot_id] >= r->cached_tokens) {
+                        int df2_swa = model_.dspark_swa_window();
+                        bool exact_match = (slot_dspark_written[r->slot_id] == r->cached_tokens);
+                        bool ring_unwrapped = (df2_swa <= 0 || slot_dspark_written[r->slot_id] <= df2_swa);
+                        if (exact_match || ring_unwrapped) {
+                            slot_dspark_written[r->slot_id] = r->cached_tokens;
+                            r->can_commit_ds = true;
+                        }
                     }
                 }
                 bool unhashed_images = !r->images.empty() && r->cache_keys.empty();
@@ -823,6 +889,7 @@ class OpenAIServer : public HttpServerBase {
                 int emitted = std::min(acc + 1, std::max(1, rem));
                 if (emitted < verify_k + 1) model_.rollback_conv_states(emitted);
                 if (use_inplace_cache && (r->images.empty() || !r->cache_keys.empty())) {
+                    slot_inplace_hwm[r->slot_id] = std::max(slot_inplace_hwm[r->slot_id], r->pos + verify_k + 1);
                     slot_inplace_toks[r->slot_id].insert(
                         slot_inplace_toks[r->slot_id].end(),
                         verify_in,
@@ -1078,6 +1145,7 @@ class OpenAIServer : public HttpServerBase {
                             ++rb_n;
                         }
                         if (use_inplace_cache && (r->images.empty() || !r->cache_keys.empty())) {
+                            slot_inplace_hwm[r->slot_id] = std::max(slot_inplace_hwm[r->slot_id], r->pos + L);
                             slot_inplace_toks[r->slot_id].insert(
                                 slot_inplace_toks[r->slot_id].end(),
                                 verify_in + b * L,
@@ -1265,6 +1333,9 @@ class OpenAIServer : public HttpServerBase {
             drain_all_requests("server shutting down", 503, "server_error", "service_unavailable");
         }
         }, [&](const std::string& reason) {
+            if constexpr (requires { model_.abort_tp(); }) {
+                model_.abort_tp();
+            }
             if (admitting_req) {
                 auto r = std::move(admitting_req);
                 metrics_.on_dequeue();

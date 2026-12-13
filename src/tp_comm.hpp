@@ -18,6 +18,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
@@ -167,6 +168,34 @@ class TpControlLink {
         }
     }
 
+    static bool recv_all_until(socket_t fd, void* buf, size_t n,
+                               std::chrono::steady_clock::time_point deadline) {
+        uint8_t* p = static_cast<uint8_t*>(buf);
+        size_t got = 0;
+        while (got < n) {
+            int rem_ms = (int)std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline - std::chrono::steady_clock::now()).count();
+            if (rem_ms <= 0 || !wait_readable(fd, rem_ms)) return false;
+#ifdef _WIN32
+            int chunk = static_cast<int>(std::min<size_t>(n - got, 0x7fffffffULL));
+            int r = ::recv(fd, reinterpret_cast<char*>(p + got), chunk, 0);
+            if (r < 0) {
+                if (WSAGetLastError() == WSAEINTR) continue;
+                throw std::runtime_error("TpControlLink recv failed");
+            }
+#else
+            ssize_t r = ::recv(fd, p + got, n - got, 0);
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                throw std::runtime_error("TpControlLink recv failed");
+            }
+#endif
+            if (r == 0) throw std::runtime_error("TpControlLink peer closed during recv");
+            got += static_cast<size_t>(r);
+        }
+        return true;
+    }
+
 public:
     ~TpControlLink() { close_all(); }
 
@@ -210,23 +239,103 @@ public:
         return listen_on(host, 0);
     }
 
-    void accept_workers(int tp_size) {
-        peer_fds_.assign(static_cast<size_t>(tp_size - 1), kInvalidSocket);
-        for (int i = 0; i < tp_size - 1; ++i) {
-            socket_t fd = ::accept(listen_fd_, nullptr, nullptr);
-            if (fd == kInvalidSocket) throw std::runtime_error("TpControlLink accept failed");
-            set_nodelay(fd);
-            int32_t rank = -1;
-            recv_all(fd, &rank, sizeof(rank));
-            if (rank < 1 || rank >= tp_size || peer_fds_[static_cast<size_t>(rank - 1)] != kInvalidSocket) {
-                ink::win32::close_socket(fd);
-                throw std::runtime_error("TpControlLink invalid worker rank");
-            }
-            peer_fds_[static_cast<size_t>(rank - 1)] = fd;
+    struct TpHello {
+        int32_t rank = -1;
+        int32_t tp_size = 0;
+    };
+
+    static int default_accept_timeout_ms() {
+        if (const char* ev = std::getenv("WARPGRID_TP_ACCEPT_TIMEOUT_MS"); ev && ev[0] != '\0') {
+            int v = std::atoi(ev);
+            if (v > 0) return v;
+        }
+        return 60000;
+    }
+
+    static int default_startup_timeout_ms() {
+        if (const char* ev = std::getenv("WARPGRID_TP_STARTUP_TIMEOUT_MS"); ev && ev[0] != '\0') {
+            int v = std::atoi(ev);
+            if (v > 0) return v;
+        }
+        return 600000;
+    }
+
+    static bool wait_readable(socket_t fd, int timeout_ms) {
+        if (timeout_ms < 0) return true;
+        pollfd pfd{};
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        while (true) {
+            auto now = std::chrono::steady_clock::now();
+            int rem = (int)std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+            if (rem < 0) rem = 0;
+#ifdef _WIN32
+            int r = ::WSAPoll(&pfd, 1, rem);
+#else
+            int r = ::poll(&pfd, 1, rem);
+#endif
+            if (r > 0) return true;
+            if (r == 0) return false;
+#ifndef _WIN32
+            if (errno == EINTR) continue;
+#endif
+            return false;
         }
     }
 
-    void connect_to(const std::string& host, int port, int32_t rank, int max_retries = 300) {
+    void accept_workers(int tp_size, int accept_timeout_ms = -1) {
+        const int timeout_ms = (accept_timeout_ms > 0) ? accept_timeout_ms : default_accept_timeout_ms();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        peer_fds_.assign(static_cast<size_t>(tp_size - 1), kInvalidSocket);
+        for (int i = 0; i < tp_size - 1; ++i) {
+            auto now = std::chrono::steady_clock::now();
+            int rem_ms = (int)std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+            if (rem_ms <= 0 || !wait_readable(listen_fd_, rem_ms)) {
+                close_all();
+                throw std::runtime_error("TpControlLink timed out waiting for worker " +
+                                         std::to_string(i + 1) + "/" + std::to_string(tp_size - 1));
+            }
+            socket_t fd = ::accept(listen_fd_, nullptr, nullptr);
+            if (fd == kInvalidSocket) {
+                close_all();
+                throw std::runtime_error("TpControlLink accept failed");
+            }
+            set_nodelay(fd);
+            auto now_h = std::chrono::steady_clock::now();
+            auto hello_deadline = std::min(deadline, now_h + std::chrono::milliseconds(5000));
+            TpHello hello{};
+            try {
+                if (!recv_all_until(fd, &hello, sizeof(hello), hello_deadline)) {
+                    throw std::runtime_error("TpControlLink timed out waiting for worker hello");
+                }
+                int32_t master_tp = tp_size;
+                send_all(fd, &master_tp, sizeof(master_tp));
+            } catch (...) {
+                ink::win32::close_socket(fd);
+                close_all();
+                throw;
+            }
+            if (hello.tp_size > 0 && hello.tp_size != tp_size) {
+                ink::win32::close_socket(fd);
+                close_all();
+                throw std::runtime_error("TpControlLink world-size mismatch: master tp_size=" +
+                                         std::to_string(tp_size) + " vs worker tp_size=" +
+                                         std::to_string(hello.tp_size));
+            }
+            if (hello.rank < 1 || hello.rank >= tp_size ||
+                peer_fds_[static_cast<size_t>(hello.rank - 1)] != kInvalidSocket) {
+                ink::win32::close_socket(fd);
+                close_all();
+                throw std::runtime_error("TpControlLink invalid worker rank " + std::to_string(hello.rank) +
+                                         " for tp_size=" + std::to_string(tp_size));
+            }
+            peer_fds_[static_cast<size_t>(hello.rank - 1)] = fd;
+        }
+    }
+
+    void connect_to(const std::string& host, int port, int32_t rank,
+                    int max_retries = 300, int expected_tp_size = 0, int handshake_timeout_ms = -1) {
 #ifdef _WIN32
         ink::win32::ensure_winsock();
 #endif
@@ -236,19 +345,147 @@ public:
         if (::inet_pton(AF_INET, host.c_str(), &addr.sin_addr) != 1) {
             throw std::runtime_error("TpControlLink invalid master host: " + host);
         }
+        const int hs_timeout = (handshake_timeout_ms > 0) ? handshake_timeout_ms : default_accept_timeout_ms();
         for (int attempt = 0; attempt < max_retries; ++attempt) {
             socket_t fd = ::socket(AF_INET, SOCK_STREAM, 0);
             if (fd == kInvalidSocket) throw std::runtime_error("TpControlLink worker socket failed");
             if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
                 set_nodelay(fd);
                 master_fd_ = fd;
-                send_all(master_fd_, &rank, sizeof(rank));
+                TpHello hello{rank, expected_tp_size};
+                send_all(master_fd_, &hello, sizeof(hello));
+                auto hs_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(hs_timeout);
+                int32_t master_tp = 0;
+                if (!recv_all_until(master_fd_, &master_tp, sizeof(master_tp), hs_deadline)) {
+                    close_all();
+                    throw std::runtime_error("TpControlLink timed out waiting for master world-size handshake");
+                }
+                if (expected_tp_size > 0 && master_tp != expected_tp_size) {
+                    close_all();
+                    throw std::runtime_error("TpControlLink world-size mismatch: worker tp_size=" +
+                                             std::to_string(expected_tp_size) + " vs master tp_size=" +
+                                             std::to_string(master_tp));
+                }
                 return;
             }
             ink::win32::close_socket(fd);
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
         throw std::runtime_error("TpControlLink timed out connecting to " + host + ":" + std::to_string(port));
+    }
+
+    // Dedicated startup boolean OR negotiation across all ranks with model-load-appropriate deadline.
+    // Throws and closes control link on timeout or disconnect (never conflates error with out_any=true).
+    void sync_startup_bool_or(int tp_size, int tp_rank, bool local_val, bool& out_any, int timeout_ms = -1) {
+        if (tp_size <= 1) {
+            out_any = local_val;
+            return;
+        }
+        const int eff_timeout = (timeout_ms > 0) ? timeout_ms : default_startup_timeout_ms();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(eff_timeout);
+        if (tp_rank == 0) {
+            uint8_t any = local_val ? 1u : 0u;
+            for (size_t i = 0; i < peer_fds_.size(); ++i) {
+                socket_t fd = peer_fds_[i];
+                uint8_t peer_val = 0;
+                try {
+                    if (fd == kInvalidSocket || !recv_all_until(fd, &peer_val, 1, deadline)) {
+                        close_all();
+                        throw std::runtime_error("TpControlLink startup bool OR timed out waiting for worker " +
+                                                 std::to_string(i + 1));
+                    }
+                } catch (...) {
+                    close_all();
+                    throw;
+                }
+                if (peer_val != 0u) any = 1u;
+            }
+            for (socket_t fd : peer_fds_) {
+                try {
+                    send_all(fd, &any, 1);
+                } catch (...) {
+                    close_all();
+                    throw;
+                }
+            }
+            for (size_t i = 0; i < peer_fds_.size(); ++i) {
+                socket_t fd = peer_fds_[i];
+                uint8_t ack = 0u;
+                try {
+                    if (fd == kInvalidSocket || !recv_all_until(fd, &ack, 1, deadline) || ack != 1u) {
+                        throw std::runtime_error("TpControlLink startup bool OR missing ack from worker " +
+                                                 std::to_string(i + 1));
+                    }
+                } catch (...) {
+                    close_all();
+                    throw;
+                }
+            }
+            out_any = (any != 0u);
+        } else {
+            uint8_t my_val = local_val ? 1u : 0u;
+            uint8_t any = 0u;
+            uint8_t ack = 1u;
+            try {
+                send_all(master_fd_, &my_val, 1);
+                if (!recv_all_until(master_fd_, &any, 1, deadline)) {
+                    throw std::runtime_error("TpControlLink startup bool OR timed out waiting for master");
+                }
+                send_all(master_fd_, &ack, 1);
+            } catch (...) {
+                close_all();
+                throw;
+            }
+            out_any = (any != 0u);
+        }
+    }
+
+    // Bounded all-ranks status barrier before entering blocking GPU collectives.
+    // Returns true iff every rank reported local_ok == true within timeout_ms.
+    bool sync_step_status(int tp_size, int tp_rank, bool local_ok, int timeout_ms = 5000) {
+        if (tp_size <= 1) return local_ok;
+        if (tp_rank == 0) {
+            bool all_ok = local_ok;
+            for (size_t i = 0; i < peer_fds_.size(); ++i) {
+                socket_t fd = peer_fds_[i];
+                if (fd == kInvalidSocket || !wait_readable(fd, timeout_ms)) {
+                    all_ok = false;
+                    continue;
+                }
+                uint8_t peer_ok = 0;
+                try {
+                    recv_all(fd, &peer_ok, 1);
+                    if (peer_ok == 0) all_ok = false;
+                } catch (...) {
+                    all_ok = false;
+                }
+            }
+            uint8_t verdict = all_ok ? 1u : 0u;
+            for (socket_t fd : peer_fds_) {
+                if (fd == kInvalidSocket) continue;
+                try {
+                    send_all(fd, &verdict, 1);
+                } catch (...) {
+                    all_ok = false;
+                }
+            }
+            return all_ok;
+        } else {
+            uint8_t my_ok = local_ok ? 1u : 0u;
+            try {
+                send_all(master_fd_, &my_ok, 1);
+            } catch (...) {
+                return false;
+            }
+            if (!wait_readable(master_fd_, timeout_ms)) return false;
+            uint8_t verdict = 0;
+            try {
+                recv_all(master_fd_, &verdict, 1);
+            } catch (...) {
+                return false;
+            }
+            return verdict != 0u;
+        }
     }
 
     void broadcast_bytes(const void* buf, size_t n) {
@@ -856,13 +1093,17 @@ class TpNcclComm {
     struct UniqueId { char internal[128]; };
     using CommHandle = void*;
     using Result = int;
+    static constexpr int kNcclFloat32 = 7;
     static constexpr int kNcclBfloat16 = 9;
     static constexpr int kNcclSum = 0;
 
     using FnGetUniqueId = Result (*)(UniqueId*);
     using FnCommInitRank = Result (*)(CommHandle*, int, UniqueId, int);
     using FnCommDestroy = Result (*)(CommHandle);
+    using FnCommAbort = Result (*)(CommHandle);
     using FnAllReduce = Result (*)(const void*, void*, size_t, int, int, CommHandle, cudaStream_t);
+    using FnAllGather = Result (*)(const void*, void*, size_t, int, CommHandle, cudaStream_t);
+    using FnGroupOp = Result (*)();
     using FnGetErrorString = const char* (*)(Result);
 
     void* dl_ = nullptr;
@@ -870,7 +1111,11 @@ class TpNcclComm {
     FnGetUniqueId fn_get_uid_ = nullptr;
     FnCommInitRank fn_init_rank_ = nullptr;
     FnCommDestroy fn_destroy_ = nullptr;
+    FnCommAbort fn_abort_ = nullptr;
     FnAllReduce fn_allreduce_ = nullptr;
+    FnAllGather fn_allgather_ = nullptr;
+    FnGroupOp fn_group_start_ = nullptr;
+    FnGroupOp fn_group_end_ = nullptr;
     FnGetErrorString fn_err_str_ = nullptr;
 #ifdef WARPGRID_HAS_IBVERBS
     mutable TpRdmaDirect rdma_;
@@ -889,6 +1134,18 @@ public:
     int tp_rank = 0;
 
     ~TpNcclComm() { shutdown(); }
+
+    void abort() {
+        ctrl.close_all();
+#ifdef WARPGRID_HAS_IBVERBS
+        rdma_.shutdown();
+#endif
+        if (comm_) {
+            if (fn_abort_) fn_abort_(comm_);
+            else if (fn_destroy_) fn_destroy_(comm_);
+            comm_ = nullptr;
+        }
+    }
 
     void shutdown() {
 #ifdef WARPGRID_HAS_IBVERBS
@@ -930,9 +1187,13 @@ public:
         fn_get_uid_ = reinterpret_cast<FnGetUniqueId>(::dlsym(dl_, "ncclGetUniqueId"));
         fn_init_rank_ = reinterpret_cast<FnCommInitRank>(::dlsym(dl_, "ncclCommInitRank"));
         fn_destroy_ = reinterpret_cast<FnCommDestroy>(::dlsym(dl_, "ncclCommDestroy"));
+        fn_abort_ = reinterpret_cast<FnCommAbort>(::dlsym(dl_, "ncclCommAbort"));
         fn_allreduce_ = reinterpret_cast<FnAllReduce>(::dlsym(dl_, "ncclAllReduce"));
+        fn_allgather_ = reinterpret_cast<FnAllGather>(::dlsym(dl_, "ncclAllGather"));
+        fn_group_start_ = reinterpret_cast<FnGroupOp>(::dlsym(dl_, "ncclGroupStart"));
+        fn_group_end_ = reinterpret_cast<FnGroupOp>(::dlsym(dl_, "ncclGroupEnd"));
         fn_err_str_ = reinterpret_cast<FnGetErrorString>(::dlsym(dl_, "ncclGetErrorString"));
-        if (!fn_get_uid_ || !fn_init_rank_ || !fn_destroy_ || !fn_allreduce_) {
+        if (!fn_get_uid_ || !fn_init_rank_ || !fn_destroy_ || !fn_allreduce_ || !fn_allgather_) {
             throw std::runtime_error("Loaded libnccl is missing required NCCL symbols");
         }
 
@@ -945,11 +1206,12 @@ public:
             ctrl.broadcast_bytes(uid.internal, sizeof(uid.internal));
         } else {
             fprintf(stderr, "[warpgrid-tp] Rank %d connecting to %s:%d...\n", tp_rank, host.c_str(), port);
-            ctrl.connect_to(host, port, tp_rank);
+            ctrl.connect_to(host, port, tp_rank, 300, tp_size);
             ctrl.recv_bytes(uid.internal, sizeof(uid.internal));
         }
 
         ::setenv("NCCL_MAX_NCHANNELS", "4", 0);
+        ::setenv("NCCL_ASYNC_ERROR_HANDLING", "1", 0);
         check(fn_init_rank_(&comm_, tp_size, uid, tp_rank), "ncclCommInitRank");
         void* d_warm = nullptr;
         if (cudaMalloc(&d_warm, 64) == cudaSuccess && d_warm) {
@@ -1021,6 +1283,34 @@ public:
         }
 #endif
         check(fn_allreduce_(buf, buf, count, kNcclBfloat16, kNcclSum, comm_, stream), "ncclAllReduce");
+    }
+
+    void allreduce_f32_sum(void* buf, size_t count, cudaStream_t stream) const {
+        if (tp_size <= 1 || !comm_) return;
+        check(fn_allreduce_(buf, buf, count, kNcclFloat32, kNcclSum, comm_, stream), "ncclAllReduce(f32)");
+    }
+
+    void allgather_bf16(const void* sendbuf, void* recvbuf, size_t send_count, cudaStream_t stream) const {
+        if (tp_size <= 1 || !comm_) return;
+        check(fn_allgather_(sendbuf, recvbuf, send_count, kNcclBfloat16, comm_, stream), "ncclAllGather(bf16)");
+    }
+
+    void allgather_bf16_rows(const void* sendbuf, void* recvbuf, int rows, size_t local_cols, cudaStream_t stream) const {
+        if (tp_size <= 1 || !comm_ || rows <= 0) return;
+        if (rows == 1) {
+            allgather_bf16(sendbuf, recvbuf, local_cols, stream);
+            return;
+        }
+        const auto* src = static_cast<const uint16_t*>(sendbuf);
+        auto* dst = static_cast<uint16_t*>(recvbuf);
+        const size_t full_cols = local_cols * static_cast<size_t>(tp_size);
+        if (fn_group_start_ && fn_group_end_) check(fn_group_start_(), "ncclGroupStart");
+        for (int r = 0; r < rows; ++r) {
+            check(fn_allgather_(src + static_cast<size_t>(r) * local_cols,
+                                dst + static_cast<size_t>(r) * full_cols,
+                                local_cols, kNcclBfloat16, comm_, stream), "ncclAllGather(bf16 row)");
+        }
+        if (fn_group_start_ && fn_group_end_) check(fn_group_end_(), "ncclGroupEnd");
     }
 };
 #endif

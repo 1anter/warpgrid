@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <fstream>
 #include <initializer_list>
+#include <queue>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -218,6 +219,7 @@ private:
     std::vector<std::string> id_to_token_;
     std::unordered_map<std::string, int32_t> merges_;
     std::vector<std::pair<std::string, int32_t>> special_tokens_;
+    std::vector<std::pair<std::string, int32_t>> non_special_added_tokens_;
     std::unordered_map<int32_t, std::string> special_id_to_str_;
     std::unordered_map<int32_t, std::string> added_id_to_str_;
     bool ignore_merges_ = false;
@@ -282,7 +284,16 @@ private:
 
     void bpe_encode_piece(const std::string& piece, std::vector<int32_t>& out) const {
         if (piece.empty()) return;
-        std::string bpe = bytes_to_bpe_str(piece);
+        std::string bpe;
+        if (chat_template == ChatTemplate::Ergo) {
+            bpe.reserve(piece.size() * 2);
+            for (char ch : piece) {
+                if (ch == ' ') bpe += "\xE2\x96\x81";
+                else bpe.push_back(ch);
+            }
+        } else {
+            bpe = bytes_to_bpe_str(piece);
+        }
         if (ignore_merges_ || pre_tokenizer == PreTokenizer::Llama3) {
             auto whole = vocab_.find(bpe);
             if (whole != vocab_.end()) {
@@ -304,28 +315,81 @@ private:
         }
         if (syms.size() == 1) {
             auto it = vocab_.find(syms[0]);
-            if (it != vocab_.end()) out.push_back(it->second);
-            return;
-        }
-        while (syms.size() > 1) {
-            int32_t best_rank = INT32_MAX;
-            size_t best_idx = SIZE_MAX;
-            for (size_t i = 0; i + 1 < syms.size(); ++i) {
-                std::string pair = syms[i] + " " + syms[i + 1];
-                auto it = merges_.find(pair);
-                if (it != merges_.end() && it->second < best_rank) {
-                    best_rank = it->second;
-                    best_idx = i;
-                }
+            if (it != vocab_.end()) {
+                out.push_back(it->second);
+                return;
             }
-            if (best_idx == SIZE_MAX) break;
-            std::string merged = syms[best_idx] + syms[best_idx + 1];
-            syms[best_idx] = std::move(merged);
-            syms.erase(syms.begin() + (ptrdiff_t)(best_idx + 1));
+        }
+        if (syms.size() > 1) {
+            const size_t n = syms.size();
+            std::vector<int32_t> prev(n), next(n);
+            std::vector<uint32_t> ver(n, 0u);
+            std::vector<uint8_t> alive(n, 1u);
+            for (size_t i = 0; i < n; ++i) {
+                prev[i] = (int32_t)i - 1;
+                next[i] = (i + 1 < n) ? (int32_t)(i + 1) : -1;
+            }
+            struct Cand {
+                int32_t rank;
+                int32_t left;
+                uint32_t vl;
+                uint32_t vr;
+                bool operator>(const Cand& o) const {
+                    if (rank != o.rank) return rank > o.rank;
+                    return left > o.left;
+                }
+            };
+            std::priority_queue<Cand, std::vector<Cand>, std::greater<Cand>> pq;
+            auto push_pair = [&](int32_t l) {
+                if (l < 0 || !alive[l]) return;
+                int32_t r = next[l];
+                if (r < 0 || !alive[r]) return;
+                std::string pair;
+                pair.reserve(syms[l].size() + 1 + syms[r].size());
+                pair.append(syms[l]);
+                pair.push_back(' ');
+                pair.append(syms[r]);
+                auto it = merges_.find(pair);
+                if (it != merges_.end()) {
+                    pq.push(Cand{it->second, l, ver[l], ver[r]});
+                }
+            };
+            for (size_t i = 0; i + 1 < n; ++i) push_pair((int32_t)i);
+            while (!pq.empty()) {
+                Cand c = pq.top();
+                pq.pop();
+                int32_t l = c.left;
+                if (!alive[l] || ver[l] != c.vl) continue;
+                int32_t r = next[l];
+                if (r < 0 || !alive[r] || ver[r] != c.vr) continue;
+                syms[l].append(syms[r]);
+                ver[l]++;
+                alive[r] = 0u;
+                int32_t nr = next[r];
+                next[l] = nr;
+                if (nr >= 0) prev[nr] = l;
+                if (prev[l] >= 0) push_pair(prev[l]);
+                if (nr >= 0) push_pair(l);
+            }
+            std::vector<std::string> compacted;
+            compacted.reserve(n);
+            for (int32_t cur = 0; cur >= 0; cur = next[cur]) {
+                if (alive[cur]) compacted.push_back(std::move(syms[cur]));
+            }
+            syms.swap(compacted);
         }
         for (const auto& s : syms) {
             auto it = vocab_.find(s);
-            if (it != vocab_.end()) out.push_back(it->second);
+            if (it != vocab_.end()) {
+                out.push_back(it->second);
+            } else if (chat_template == ChatTemplate::Ergo) {
+                char buf[8];
+                for (unsigned char b : s) {
+                    std::snprintf(buf, sizeof(buf), "<0x%02X>", (unsigned)b);
+                    auto bit = vocab_.find(buf);
+                    if (bit != vocab_.end()) out.push_back(bit->second);
+                }
+            }
         }
     }
 
@@ -1069,7 +1133,7 @@ public:
     // Templates whose assistant turns use <think>...</think> and <tool_call> tags (stream parser mode).
     bool uses_think_tags() const {
         return chat_template == ChatTemplate::Qwen4 || chat_template == ChatTemplate::ChatML ||
-               chat_template == ChatTemplate::DeepSeekR1;
+               chat_template == ChatTemplate::DeepSeekR1 || chat_template == ChatTemplate::Ergo;
     }
 
     // True when the rendered prompt leaves a <think> block open (generation starts inside reasoning).
@@ -1192,6 +1256,7 @@ public:
                 special_id_to_str_[id] = content;
             } else {
                 added_id_to_str_[id] = content;
+                if (!content.empty()) non_special_added_tokens_.push_back({content, id});
             }
             if (id > max_id) max_id = id;
             if (content == "<|content_model_end_sampling|>") eos_id = id;
@@ -1204,6 +1269,8 @@ public:
         }
         // Sort special tokens longest-first for greedy matching
         std::sort(special_tokens_.begin(), special_tokens_.end(),
+                  [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
+        std::sort(non_special_added_tokens_.begin(), non_special_added_tokens_.end(),
                   [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
 
         id_to_token_.resize((size_t)max_id + 1);
@@ -1233,6 +1300,7 @@ public:
         vocab_.clear();
         merges_.clear();
         special_tokens_.clear();
+        non_special_added_tokens_.clear();
         special_id_to_str_.clear();
         vocab_.reserve(tokens.size() * 2);
         for (size_t i = 0; i < tokens.size(); ++i) {
@@ -1269,6 +1337,7 @@ public:
         vocab_.clear();
         merges_.clear();
         special_tokens_.clear();
+        non_special_added_tokens_.clear();
         special_id_to_str_.clear();
         added_id_to_str_.clear();
         id_to_token_.assign(tokens.size(), "");
@@ -1345,7 +1414,12 @@ public:
 
     void encode_into(const std::string& text, std::vector<int32_t>& ids, bool allow_special = true) const {
         if (text.empty()) return;
-        if (!allow_special) {
+        const auto& match_tokens = allow_special ? special_tokens_ : non_special_added_tokens_;
+        if (match_tokens.empty()) {
+            if (chat_template == ChatTemplate::Ergo) {
+                bpe_encode_piece(text, ids);
+                return;
+            }
             std::vector<std::string> pieces;
             if (chat_format == ChatFormat::DeepSeek) pretokenize_deepseek(text, pieces);
             else if (pre_tokenizer != PreTokenizer::Legacy) pretokenize(pre_tokenizer, text, pieces);
@@ -1359,7 +1433,8 @@ public:
             size_t next_pos = std::string::npos;
             int32_t next_id = -1;
             size_t next_len = 0;
-            for (const auto& sp : special_tokens_) {
+            for (const auto& sp : match_tokens) {
+                if (sp.first.empty()) continue;
                 size_t p = text.find(sp.first, pos);
                 if (p != std::string::npos && (p < next_pos || (p == next_pos && sp.first.size() > next_len))) {
                     next_pos = p;
@@ -1369,12 +1444,16 @@ public:
             }
             std::string chunk = (next_pos == std::string::npos) ? text.substr(pos) : text.substr(pos, next_pos - pos);
             if (!chunk.empty()) {
-                std::vector<std::string> pieces;
-                if (chat_format == ChatFormat::DeepSeek) pretokenize_deepseek(chunk, pieces);
-                else if (pre_tokenizer != PreTokenizer::Legacy) pretokenize(pre_tokenizer, chunk, pieces);
-                else if (chat_template == ChatTemplate::Qwen4) pretokenize_qwen4(chunk, pieces);
-                else pretokenize_o200k(chunk, pieces);
-                for (const auto& pc : pieces) bpe_encode_piece(pc, ids);
+                if (chat_template == ChatTemplate::Ergo) {
+                    bpe_encode_piece(chunk, ids);
+                } else {
+                    std::vector<std::string> pieces;
+                    if (chat_format == ChatFormat::DeepSeek) pretokenize_deepseek(chunk, pieces);
+                    else if (pre_tokenizer != PreTokenizer::Legacy) pretokenize(pre_tokenizer, chunk, pieces);
+                    else if (chat_template == ChatTemplate::Qwen4) pretokenize_qwen4(chunk, pieces);
+                    else pretokenize_o200k(chunk, pieces);
+                    for (const auto& pc : pieces) bpe_encode_piece(pc, ids);
+                }
             }
             if (next_pos == std::string::npos) break;
             ids.push_back(next_id);
@@ -1394,6 +1473,27 @@ public:
         if (sit != special_id_to_str_.end()) return skip_special ? "" : sit->second;
         auto ait = added_id_to_str_.find(id);
         if (ait != added_id_to_str_.end()) return ait->second;
+        if (chat_template == ChatTemplate::Ergo) {
+            const std::string& raw = id_to_token_[id];
+            if (raw.size() == 6 && raw[0] == '<' && raw[1] == '0' && raw[2] == 'x' && raw[5] == '>') {
+                unsigned int bv = 0;
+                if (std::sscanf(raw.c_str() + 3, "%02X", &bv) == 1) {
+                    return std::string(1, (char)(bv & 0xFFu));
+                }
+            }
+            std::string out;
+            out.reserve(raw.size());
+            for (size_t i = 0; i < raw.size(); ) {
+                if (i + 3 <= raw.size() && (unsigned char)raw[i] == 0xE2 &&
+                    (unsigned char)raw[i + 1] == 0x96 && (unsigned char)raw[i + 2] == 0x81) {
+                    out.push_back(' ');
+                    i += 3;
+                } else {
+                    out.push_back(raw[i++]);
+                }
+            }
+            return out;
+        }
         return bpe_str_to_bytes(id_to_token_[id]);
     }
 
@@ -1935,8 +2035,40 @@ public:
         std::vector<ChatSegment> segs;
         auto sp = [&](const std::string& s) { segs.push_back({s, true}); };
         auto lit = [&](const std::string& s) { if (!s.empty()) segs.push_back({s, false}); };
+        const bool has_tools = req.contains("tools") && req["tools"].is_array() && !req["tools"].arr.empty();
+        auto emit_tools_block = [&](bool need_sep) {
+            if (!has_tools) return;
+            lit(std::string(need_sep ? "\n\n" : "") +
+                "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+                "You are provided with function signatures within <tools></tools> XML tags:\n<tools>");
+            for (const auto& t : req["tools"].arr) lit("\n" + json::dump(t));
+            lit("\n</tools>\n\nFor each function call, return a json object with function name and arguments "
+                "between ");
+            sp("<ctrl3>");
+            lit(" and ");
+            sp("<ctrl4>");
+            lit(" tokens:\n");
+            sp("<ctrl3>");
+            lit("{\"name\": <function-name>, \"arguments\": <args-json-object>}");
+            sp("<ctrl4>");
+        };
+
         bool started = false;
+        bool tools_emitted = false;
         if (req.contains("messages") && req["messages"].is_array()) {
+            bool has_sys = false;
+            for (const auto& m : req["messages"].arr) {
+                std::string role = m.contains("role") ? m["role"].as_str() : "user";
+                if (role == "system" || role == "developer") { has_sys = true; break; }
+            }
+            if (has_tools && !has_sys) {
+                started = true;
+                lit("System");
+                sp("<ctrl0>");
+                emit_tools_block(false);
+                sp("<ctrl100>");
+                tools_emitted = true;
+            }
             for (const auto& m : req["messages"].arr) {
                 std::string role = m.contains("role") ? m["role"].as_str() : "user";
                 std::string label = "User";
@@ -1954,8 +2086,27 @@ public:
                     lit(reasoning);
                     sp("<ctrl2>");
                     lit(content);
+                    if (m.contains("tool_calls") && m["tool_calls"].is_array()) {
+                        for (const auto& tc : m["tool_calls"].arr) {
+                            if (!tc.is_object() || !tc.contains("function") || !tc["function"].is_object()) continue;
+                            const auto& fn = tc["function"];
+                            std::string fname = fn.contains("name") ? fn["name"].as_str() : "";
+                            std::string fargs = "{}";
+                            if (fn.contains("arguments")) {
+                                fargs = fn["arguments"].is_string() ? fn["arguments"].as_str() : json::dump(fn["arguments"]);
+                                if (fargs.empty()) fargs = "{}";
+                            }
+                            sp("<ctrl3>");
+                            lit("{\"name\": " + json::escape_str(fname) + ", \"arguments\": " + fargs + "}");
+                            sp("<ctrl4>");
+                        }
+                    }
                 } else {
                     lit(content);
+                    if (has_tools && !tools_emitted && (role == "system" || role == "developer")) {
+                        emit_tools_block(!content.empty());
+                        tools_emitted = true;
+                    }
                 }
                 sp("<ctrl100>");
             }

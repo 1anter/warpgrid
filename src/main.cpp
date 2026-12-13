@@ -1497,10 +1497,23 @@ int main(int argc, char** argv) {
             tok.set_chat_template(ink::Tokenizer::ChatTemplate::Ergo);
 
             ink::ErgoModel emodel;
+            emodel.tp_size = tp_size;
+            emodel.tp_rank = tp_rank;
+            emodel.tp_master = tp_master;
+            if (!dflash2_dir.empty()) {
+                emodel.dflash2_dir = dflash2_dir;
+            } else if (const char* ev = std::getenv("WARPGRID_ERGO_DSPARK_DIR"); ev && ev[0] != '\0') {
+                emodel.dflash2_dir = ev;
+            }
             if (vram_budget_gb > 0.0) {
                 emodel.vram_expert_budget_bytes = (size_t)(vram_budget_gb * 1024.0 * 1024.0 * 1024.0);
             }
-            emodel.load(model_dir, max_seq, max_chunk, max_slots);
+            int ergo_chunk = max_chunk_explicit ? max_chunk : 4096;
+            emodel.load(model_dir, max_seq, ergo_chunk, max_slots);
+            if (tp_size > 1 && tp_rank > 0) {
+                emodel.run_tp_worker_loop();
+                return 0;
+            }
 
             if (!default_temp_explicit) default_temp = 1.0f;
             if (!default_top_p_explicit) default_top_p = 0.99f;
