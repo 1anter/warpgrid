@@ -773,6 +773,8 @@ struct ErgoTpLaunchConfig {
     int32_t first_dense_intermediate_size = 0;
     int32_t shared_intermediate_size = 0;
     int32_t local_attention_window = 0;
+    int32_t num_dense_blocks = 0;
+    int32_t global_attention_every_n_layers = 0;
 
     static ErgoTpLaunchConfig make(const ErgoConfig& cfg, int tp_size, int max_seq_len, int max_chunk, int max_slots) {
         ErgoTpLaunchConfig c{};
@@ -792,6 +794,8 @@ struct ErgoTpLaunchConfig {
         c.first_dense_intermediate_size = cfg.first_dense_intermediate_size;
         c.shared_intermediate_size = cfg.shared_intermediate_size;
         c.local_attention_window = cfg.local_attention_window;
+        c.num_dense_blocks = cfg.num_dense_blocks;
+        c.global_attention_every_n_layers = cfg.global_attention_every_n_layers;
         return c;
     }
 
@@ -820,7 +824,9 @@ struct ErgoTpLaunchConfig {
                chk("moe_intermediate_size", a.moe_intermediate_size, b.moe_intermediate_size) &&
                chk("first_dense_intermediate_size", a.first_dense_intermediate_size, b.first_dense_intermediate_size) &&
                chk("shared_intermediate_size", a.shared_intermediate_size, b.shared_intermediate_size) &&
-               chk("local_attention_window", a.local_attention_window, b.local_attention_window);
+               chk("local_attention_window", a.local_attention_window, b.local_attention_window) &&
+               chk("num_dense_blocks", a.num_dense_blocks, b.num_dense_blocks) &&
+               chk("global_attention_every_n_layers", a.global_attention_every_n_layers, b.global_attention_every_n_layers);
     }
 };
 

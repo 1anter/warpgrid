@@ -84,6 +84,7 @@ public:
     bool use_uva_zerocopy = false;
     bool kv_fp8_global = true;
     bool has_hadamard_experts = false;
+    bool tp_any_nvme = false;
     double model_load_s = 0.0;
 
     static constexpr int kMaxPeerGpus = ErgoTierPool::kMaxPeerGpus;
@@ -191,6 +192,7 @@ public:
 
     void load(const std::string& model_dir, int max_seq = 32768, int chunk = 512, int n_slots = 1);
     void run_tp_worker_loop();
+    void abort_tp() { if (tp_size > 1) tp_comm.abort(); }
     void reset_cache(int slot_id = 0);
 
     int32_t forward_and_greedy(const int32_t* h_tokens, int T, int start_pos, int slot_id = 0);

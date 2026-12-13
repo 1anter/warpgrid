@@ -11294,6 +11294,121 @@ static void test_ergo_tp_config_agreement_handshake() {
         EXPECT_TRUE(worker_threw.load());
         master.close_all();
     }
+
+    // 3. Mismatched num_dense_blocks and global_attention_every_n_layers are caught.
+    {
+        auto bad_dense = base_cfg;
+        bad_dense.num_dense_blocks = base_cfg.num_dense_blocks + 1;
+        std::string reason;
+        EXPECT_TRUE(!ink::ErgoTpLaunchConfig::matches(base_cfg, bad_dense, &reason));
+        EXPECT_TRUE(reason.find("num_dense_blocks") != std::string::npos);
+
+        auto bad_global = base_cfg;
+        bad_global.global_attention_every_n_layers = base_cfg.global_attention_every_n_layers + 2;
+        reason.clear();
+        EXPECT_TRUE(!ink::ErgoTpLaunchConfig::matches(base_cfg, bad_global, &reason));
+        EXPECT_TRUE(reason.find("global_attention_every_n_layers") != std::string::npos);
+    }
+
+    // 4. World-size mismatch (TP2 master vs TP4 worker) fails fast before NCCL init.
+    {
+        ink::TpControlLink master;
+        int port = master.listen_ephemeral("127.0.0.1");
+        std::atomic<bool> worker_threw{false};
+        std::thread w([&]() {
+            ink::TpControlLink cl;
+            try {
+                cl.connect_to("127.0.0.1", port, 1, 20, /*expected_tp_size=*/4, 1000);
+            } catch (const std::runtime_error& e) {
+                worker_threw.store(std::string(e.what()).find("world-size mismatch") != std::string::npos);
+            }
+        });
+        bool master_threw = false;
+        try {
+            master.accept_workers(/*tp_size=*/2, 1000);
+        } catch (const std::runtime_error& e) {
+            master_threw = (std::string(e.what()).find("world-size mismatch") != std::string::npos);
+        }
+        w.join();
+        EXPECT_TRUE(master_threw);
+        EXPECT_TRUE(worker_threw.load());
+        master.close_all();
+    }
+
+    // 5. Missing rank times out boundedly instead of hanging forever.
+    {
+        ink::TpControlLink master;
+        (void)master.listen_ephemeral("127.0.0.1");
+        auto t0 = std::chrono::steady_clock::now();
+        bool timed_out = false;
+        try {
+            master.accept_workers(/*tp_size=*/4, /*accept_timeout_ms=*/120);
+        } catch (const std::runtime_error& e) {
+            timed_out = (std::string(e.what()).find("timed out") != std::string::npos);
+        }
+        auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        EXPECT_TRUE(timed_out);
+        EXPECT_TRUE(elapsed_ms < 2000);
+        master.close_all();
+    }
+}
+
+static void test_ergo_tp_single_rank_nvme_fault_unblocks_all_ranks() {
+    auto run_case = [](bool fail_rank0, bool fail_rank1) {
+        ink::TpControlLink master;
+        int port = master.listen_ephemeral("127.0.0.1");
+        std::atomic<bool> worker_aborted{false};
+        std::thread w([&]() {
+            ink::TpControlLink cl;
+            cl.connect_to("127.0.0.1", port, 1, 20, 2, 1000);
+            ink::ErgoAsyncSlotQueue<4> nvme;
+            nvme.start(1);
+            bool local_ok = true;
+            nvme.submit(0, [&]() {
+                if (fail_rank1) throw std::runtime_error("rank1 NVMe short read");
+            });
+            try {
+                nvme.wait(0, true);
+            } catch (const std::exception&) {
+                local_ok = false;
+            }
+            bool all_ok = cl.sync_step_status(2, 1, local_ok, 1000);
+            if (!all_ok) {
+                cl.close_all();
+                worker_aborted.store(true);
+            }
+            nvme.shutdown();
+        });
+
+        master.accept_workers(2, 1000);
+        ink::ErgoAsyncSlotQueue<4> nvme0;
+        nvme0.start(1);
+        bool local0_ok = true;
+        nvme0.submit(0, [&]() {
+            if (fail_rank0) throw std::runtime_error("rank0 NVMe short read");
+        });
+        try {
+            nvme0.wait(0, true);
+        } catch (const std::exception&) {
+            local0_ok = false;
+        }
+        bool all_ok = master.sync_step_status(2, 0, local0_ok, 1000);
+        bool master_aborted = false;
+        if (!all_ok) {
+            master.close_all();
+            master_aborted = true;
+        }
+        nvme0.shutdown();
+        w.join();
+        EXPECT_TRUE(master_aborted);
+        EXPECT_TRUE(worker_aborted.load());
+    };
+
+    // Worker short read unblocks master cleanly.
+    run_case(false, true);
+    // Master short read unblocks worker cleanly.
+    run_case(true, false);
 }
 
 static void test_ergo_packed_expert_validation_rejects_malformed() {
@@ -12672,6 +12787,7 @@ int main() {
     run_test("test_ergo_tp4_control_link_handshake_broadcast_and_shutdown", test_ergo_tp4_control_link_handshake_broadcast_and_shutdown);
     run_test("test_ergo_async_read_queue_and_parallel_runner_errors", test_ergo_async_read_queue_and_parallel_runner_errors);
     run_test("test_ergo_tp_config_agreement_handshake", test_ergo_tp_config_agreement_handshake);
+    run_test("test_ergo_tp_single_rank_nvme_fault_unblocks_all_ranks", test_ergo_tp_single_rank_nvme_fault_unblocks_all_ranks);
     run_test("test_ergo_packed_expert_validation_rejects_malformed", test_ergo_packed_expert_validation_rejects_malformed);
     run_test("test_ergo_kv_plan_includes_max_chunk", test_ergo_kv_plan_includes_max_chunk);
     run_test("test_ergo_tokenizer_encode_chat_non_special_added_token", test_ergo_tokenizer_encode_chat_non_special_added_token);
@@ -16354,7 +16470,7 @@ int main() {
         //    Request 1 completes and leaves slot 0 idle holding private KV blocks.
         //    Request 2 (different prompt) must reclaim slot 0's idle blocks instead of returning 503.
         struct TightInplaceModel : cov::ScriptedModel {
-            int inplace_prefix_max_truncate() const { return 8; }
+            int inplace_prefix_max_truncate() const { return 10; }
             void set_slot_block_table(int, const int32_t*, int) {}
         };
         auto& fx = cov::server_fixture();
@@ -16381,34 +16497,94 @@ int main() {
         auto r2 = cov::http_req(port, "POST", "/v1/chat/completions", body2);
         EXPECT_EQ(r2.status, 200);
 
-        // 2. Rejected speculative tail + repeated LCP truncation across sliding-window wrap:
-        //    With max_trunc=8, committed tokens=1001, but speculative verify wrote KV through hwm=1008.
-        //    A follow-up matching 993 (< hwm - 8 = 1000) MUST be rejected so overwritten ring entries are never reused.
-        std::vector<int64_t> slot_toks(1001);
-        std::iota(slot_toks.begin(), slot_toks.end(), 1);
-        int slot_hwm = 1008; // 1000 + verify_k(7) + 1
-        std::vector<int64_t> next_prompt(1010);
-        std::iota(next_prompt.begin(), next_prompt.end(), 1);
-        next_prompt[993] = 999999; // diverges at 993
-        int lcp = ink::match_inplace_slot_prefix_lcp(slot_toks, next_prompt, 8);
-        EXPECT_EQ(lcp, 993);
-        int gated_hit = (lcp > 0 && lcp < slot_hwm - 8) ? 0 : lcp;
-        EXPECT_EQ(gated_hit, 0);
+        // 2. End-to-end production OpenAIServer speculative-tail HWM regression test:
+        //    Request 1 prefills P tokens, then runs forward_verify_greedy with verify_k=4 (writing 5 KV positions
+        //    [P, P+5)) and rejects all 4 drafts (committing only 1 token -> slot_inplace_toks.size() = P+1,
+        //    while slot_inplace_hwm = P+5).
+        //    Request 2 diverges at P-4 (5 tokens behind committed P+1, <= max_trunc=8, BUT 9 tokens behind
+        //    hwm=P+5 -> MUST be rejected with cached_tokens == 0 so overwritten KV ring entries are never reused!).
+        //    Request 3 diverges at P-1 (within hwm-8) -> MUST reuse cached prefix (cached_tokens > 0).
+        struct SpecTailHwmModel : cov::ScriptedModel {
+            std::vector<int> first_prefill_starts;
+            int32_t eos_tok = 0;
+            int max_trunc = 10;
+            bool next_req_new = true;
 
-        // Repeated LCP truncation: first truncates 1001 -> 1000 (allowed since >= 1008 - 8),
-        // second tries to truncate 1000 -> 995 (must still check against preserved hwm=1008 and reject!).
-        next_prompt[993] = 994;
-        next_prompt[1000] = 888888;
-        int lcp1 = ink::match_inplace_slot_prefix_lcp(slot_toks, next_prompt, 8);
-        EXPECT_EQ(lcp1, 1000);
-        int gated1 = (lcp1 > 0 && lcp1 < slot_hwm - 8) ? 0 : lcp1;
-        EXPECT_EQ(gated1, 1000);
-        slot_toks.resize(1000); // HWM remains 1008!
-        next_prompt[995] = 777777;
-        int lcp2 = ink::match_inplace_slot_prefix_lcp(slot_toks, next_prompt, 8);
-        EXPECT_EQ(lcp2, 995);
-        int gated2 = (lcp2 > 0 && lcp2 < slot_hwm - 8) ? 0 : lcp2;
-        EXPECT_EQ(gated2, 0);
+            int inplace_prefix_max_truncate() const { return max_trunc; }
+            int max_dspark_slots() const { return 1; }
+            int dspark_swa_window() const { return 32; }
+            void set_slot_block_table(int, const int32_t*, int) {}
+            void commit_dspark_context(int, int, int = 0, int = 0) {}
+
+            int32_t forward_and_greedy(const int32_t* h_tokens, int T, int start_pos, int slot_id = 0) {
+                (void)h_tokens; (void)T; (void)slot_id;
+                if (next_req_new) {
+                    first_prefill_starts.push_back(start_pos);
+                    next_req_new = false;
+                }
+                return 5; // non-EOS token so server enters speculative decode step
+            }
+
+            void draft_tokens(int32_t, int, int k, int32_t* h_out_drafts, int = 0,
+                              const ink::DFlash2SelectParams* = nullptr, ink::DraftTokenDist* = nullptr) {
+                for (int i = 0; i < k; ++i) h_out_drafts[i] = 10 + i;
+            }
+
+            void forward_verify_greedy(const int32_t*, int T, int, int32_t* h_out_tokens, int = 0) {
+                // Reject all drafts: emit eos_tok at index 0 (acc = 0, emitted = 1, while T = verify_k + 1 KV writes occurred).
+                for (int i = 0; i < T; ++i) h_out_tokens[i] = eos_tok;
+                next_req_new = true;
+            }
+        };
+
+        std::string base24 = "abcdefghijklmnopqrstuvwx";
+        std::string s_req1 = base24 + "01234567";
+        std::string s_req2 = base24 + "01XXXXXX";
+        std::string s_req3 = base24 + "01XXXXXY";
+        auto mk_spec_body = [](const std::string& msg) {
+            return R"({"model":"spec-hwm","max_tokens":6,"temperature":0,"messages":[{"role":"user","content":")" + msg + R"("}]})";
+        };
+        auto ids1 = fx.tok->encode_chat(json::parse(mk_spec_body(s_req1)));
+        auto ids2 = fx.tok->encode_chat(json::parse(mk_spec_body(s_req2)));
+        auto ids3 = fx.tok->encode_chat(json::parse(mk_spec_body(s_req3)));
+        int lcp12 = 0;
+        while (lcp12 < (int)std::min(ids1.size(), ids2.size()) && ids1[lcp12] == ids2[lcp12]) ++lcp12;
+        int lcp23 = 0;
+        while (lcp23 < (int)std::min(ids2.size(), ids3.size()) && ids2[lcp23] == ids3[lcp23]) ++lcp23;
+        EXPECT_TRUE(lcp23 >= lcp12 + 5);
+
+        auto* sm = new SpecTailHwmModel();
+        sm->cfg = fx.model->cfg;
+        sm->eos_tok = fx.tok->eos_id;
+        // Set max_trunc = (P + 1) - lcp12 so:
+        //  - Without speculative HWM tracking (hwm == P + 1), Req 2 would falsely reuse lcp12.
+        //  - With speculative HWM tracking (hwm == P + 5), Req 2 is rejected (lcp12 < P + 5 - max_trunc),
+        //    while Req 3 (lcp23 >= lcp12 + 5) is safely accepted!
+        sm->max_trunc = (int)ids1.size() + 1 - lcp12;
+        sm->max_slots = 1;
+        sm->num_snapshots = 0;
+        sm->num_kv_blocks = 32;
+        sm->max_seq_len = 512;
+        sm->max_batch_tokens = 64;
+        sm->draft_k = 4;
+        sm->dflash2_dir = "mock-dspark";
+
+        const int spec_port = cov::start_server<SpecTailHwmModel>([&](int p) {
+            return new ink::OpenAIServer<SpecTailHwmModel>(*sm, *fx.tok, "spec-hwm", p);
+        });
+        EXPECT_TRUE(spec_port > 0);
+
+        auto sr1 = cov::http_req(spec_port, "POST", "/v1/chat/completions", mk_spec_body(s_req1));
+        EXPECT_EQ(sr1.status, 200);
+        auto sr2 = cov::http_req(spec_port, "POST", "/v1/chat/completions", mk_spec_body(s_req2));
+        EXPECT_EQ(sr2.status, 200);
+        auto sr3 = cov::http_req(spec_port, "POST", "/v1/chat/completions", mk_spec_body(s_req3));
+        EXPECT_EQ(sr3.status, 200);
+
+        EXPECT_EQ(sm->first_prefill_starts.size(), (size_t)3);
+        EXPECT_EQ(sm->first_prefill_starts[0], 0);
+        EXPECT_EQ(sm->first_prefill_starts[1], 0);
+        EXPECT_EQ(sm->first_prefill_starts[2], lcp23);
     });
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

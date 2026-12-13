@@ -1064,6 +1064,9 @@ void ErgoModel::load(const std::string& model_dir, int max_seq, int chunk, int n
 
     cudaStreamSynchronize(stream);
     st_backing.advise_dontneed();
+    if (tp_size > 1) {
+        tp_any_nvme = !tp_comm.ctrl.sync_step_status(tp_size, tp_rank, tier_pool.num_nvme_experts() == 0);
+    }
     model_load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::fprintf(stderr,
         "[warpgrid-ergo] Loaded in %.2fs | GPU0_VRAM=%d (dyn=%d) | PeerGPUs=%d(VRAM=%d) | DDR5_pinned=%d (%.1f GiB / %.1f GiB cap) | NVMe_overflow=%d | cpu_thr=%d cpu_exp=%d\n",
@@ -1458,16 +1461,34 @@ void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, in
                         }
                     }
 
-                    for (int i = first_nvme; i < n_gpu0; ++i) {
-                        auto acq = tier_pool.acquire_prefetched(lw.moe_layer_idx, gpu0_jobs[i].eid, i, stream);
-                        const auto& layout = tier_pool.layout_for(acq.quant);
-                        const bool h64 = ergo_expert_is_hadamard(layout.quant);
-                        ergo_moe_expert_up_relu2(h64 ? d_norm_h64 : d_norm, acq.ptr, layout, d_expert_inter, stream);
-                        if (h64) ergo_hadamard64_rows_f32(d_expert_inter, d_expert_inter, 1, cfg.moe_intermediate_size, stream);
-                        ergo_moe_expert_down(d_expert_inter, acq.ptr, layout, d_expert_out, stream);
-                        tier_pool.release_stage(acq.stage_buf, stream);
-                        const float* e_norm = lw.expert_out_norm + (int64_t)tp_plan.local_expert_index(gpu0_jobs[i].eid) * D;
-                        ergo_expert_output_rmsnorm_accum(d_expert_out, e_norm, gpu0_jobs[i].wt, d_moe_accum, D, cfg.rms_norm_eps, stream);
+                    std::exception_ptr moe_local_err;
+                    try {
+                        for (int i = first_nvme; i < n_gpu0; ++i) {
+                            auto acq = tier_pool.acquire_prefetched(lw.moe_layer_idx, gpu0_jobs[i].eid, i, stream);
+                            const auto& layout = tier_pool.layout_for(acq.quant);
+                            const bool h64 = ergo_expert_is_hadamard(layout.quant);
+                            ergo_moe_expert_up_relu2(h64 ? d_norm_h64 : d_norm, acq.ptr, layout, d_expert_inter, stream);
+                            if (h64) ergo_hadamard64_rows_f32(d_expert_inter, d_expert_inter, 1, cfg.moe_intermediate_size, stream);
+                            ergo_moe_expert_down(d_expert_inter, acq.ptr, layout, d_expert_out, stream);
+                            tier_pool.release_stage(acq.stage_buf, stream);
+                            const float* e_norm = lw.expert_out_norm + (int64_t)tp_plan.local_expert_index(gpu0_jobs[i].eid) * D;
+                            ergo_expert_output_rmsnorm_accum(d_expert_out, e_norm, gpu0_jobs[i].wt, d_moe_accum, D, cfg.rms_norm_eps, stream);
+                        }
+                    } catch (...) {
+                        moe_local_err = std::current_exception();
+                    }
+
+                    if (tp_size > 1 && tp_any_nvme) {
+                        const bool all_ok = tp_comm.ctrl.sync_step_status(tp_size, tp_rank, moe_local_err == nullptr);
+                        if (!all_ok) {
+                            tp_comm.abort();
+                            if (moe_local_err) std::rethrow_exception(moe_local_err);
+                            throw std::runtime_error("Ergo TP peer failed during decode MoE before allreduce (rank " +
+                                                     std::to_string(tp_rank) + ")");
+                        }
+                    } else if (moe_local_err) {
+                        if (tp_size > 1) tp_comm.abort();
+                        std::rethrow_exception(moe_local_err);
                     }
 
                     double t_pw0 = 0.0;
@@ -1509,6 +1530,7 @@ void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, in
                         }
                     }
 
+                    std::exception_ptr prefill_moe_err;
                     if (cur_T <= max_verify_t && (num_peer_gpus > 0 || cpu_drain_max_experts > 0)) {
                         struct BatchItem { int eid; int t; float wt; };
                         std::vector<int> peer_eids[kMaxPeerGpus];
@@ -1856,25 +1878,29 @@ void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, in
                             tier_pool.prefetch_nvme_slot(lw.moe_layer_idx, g0_eids[p], p);
                         }
                         if (n_g0 > 0) tier_pool.prefetch_expert(lw.moe_layer_idx, g0_eids[0], 0);
-                        for (int i = 0; i < n_g0; ++i) {
-                            if (i + kNvmeAhead < n_g0) {
-                                tier_pool.prefetch_nvme_slot(lw.moe_layer_idx, g0_eids[i + kNvmeAhead], i + kNvmeAhead);
+                        try {
+                            for (int i = 0; i < n_g0; ++i) {
+                                if (i + kNvmeAhead < n_g0) {
+                                    tier_pool.prefetch_nvme_slot(lw.moe_layer_idx, g0_eids[i + kNvmeAhead], i + kNvmeAhead);
+                                }
+                                if (i + 1 < n_g0) {
+                                    tier_pool.prefetch_expert(lw.moe_layer_idx, g0_eids[i + 1], i + 1);
+                                }
+                                int eid = g0_eids[i];
+                                const float* e_norm = lw.expert_out_norm + (int64_t)tp_plan.local_expert_index(eid) * D;
+                                auto acq = tier_pool.acquire_prefetched(lw.moe_layer_idx, eid, i, stream);
+                                const auto& layout = tier_pool.layout_for(acq.quant);
+                                int poff = exp_pack_off[eid];
+                                run_expert_batched(
+                                    cublas, stream, d_norm, d_norm_h64, acq.ptr, layout,
+                                    d_fp8_dequant_scratch, d_prefill_exp_x, d_prefill_exp_inter, d_prefill_exp_out,
+                                    d_expert_inter, d_expert_out, e_norm,
+                                    d_prefill_row_ids + poff, d_prefill_row_wts + poff,
+                                    groups[eid], d_moe_accum);
+                                tier_pool.release_stage(acq.stage_buf, stream);
                             }
-                            if (i + 1 < n_g0) {
-                                tier_pool.prefetch_expert(lw.moe_layer_idx, g0_eids[i + 1], i + 1);
-                            }
-                            int eid = g0_eids[i];
-                            const float* e_norm = lw.expert_out_norm + (int64_t)tp_plan.local_expert_index(eid) * D;
-                            auto acq = tier_pool.acquire_prefetched(lw.moe_layer_idx, eid, i, stream);
-                            const auto& layout = tier_pool.layout_for(acq.quant);
-                            int poff = exp_pack_off[eid];
-                            run_expert_batched(
-                                cublas, stream, d_norm, d_norm_h64, acq.ptr, layout,
-                                d_fp8_dequant_scratch, d_prefill_exp_x, d_prefill_exp_inter, d_prefill_exp_out,
-                                d_expert_inter, d_expert_out, e_norm,
-                                d_prefill_row_ids + poff, d_prefill_row_wts + poff,
-                                groups[eid], d_moe_accum);
-                            tier_pool.release_stage(acq.stage_buf, stream);
+                        } catch (...) {
+                            prefill_moe_err = std::current_exception();
                         }
 
                         for (int pi = 0; pi < num_peer_gpus; ++pi) {
@@ -1883,6 +1909,18 @@ void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, in
                             cudaStreamWaitEvent(stream, pg.ev_done, 0);
                             ergo_add_f32_inplace(d_moe_accum, pg.d_prefill_accum_on_0, (int64_t)cur_T * D, stream);
                         }
+                    }
+                    if (tp_size > 1 && tp_any_nvme) {
+                        const bool all_ok = tp_comm.ctrl.sync_step_status(tp_size, tp_rank, prefill_moe_err == nullptr);
+                        if (!all_ok) {
+                            tp_comm.abort();
+                            if (prefill_moe_err) std::rethrow_exception(prefill_moe_err);
+                            throw std::runtime_error("Ergo TP peer failed during prefill MoE before allreduce (rank " +
+                                                     std::to_string(tp_rank) + ")");
+                        }
+                    } else if (prefill_moe_err) {
+                        if (tp_size > 1) tp_comm.abort();
+                        std::rethrow_exception(prefill_moe_err);
                     }
                     if (tp_size > 1) {
                         tp_comm.allreduce_f32_sum(d_moe_accum, (size_t)cur_T * D, stream);
@@ -2196,31 +2234,39 @@ void ErgoModel::run_tp_worker_loop() {
             std::fflush(stderr);
             return;
         }
-        switch (cmd.op) {
-            case TpOp::Shutdown:
-                std::fprintf(stderr, "[warpgrid-ergo-tp] Worker rank %d shutting down\n", tp_rank);
-                std::fflush(stderr);
-                return;
-            case TpOp::ResetCache:
-                reset_cache(cmd.slot_id);
-                break;
-            case TpOp::ForwardGreedy:
-                (void)forward_and_greedy(toks.data(), cmd.T, cmd.start_pos, cmd.slot_id);
-                break;
-            case TpOp::ForwardLogits:
-                forward_logits(toks.data(), cmd.T, cmd.start_pos, dummy_logits, cmd.slot_id);
-                break;
-            case TpOp::ForwardBatchDecode:
-                dummy_out.resize((size_t)std::max(0, cmd.B));
-                forward_batch_decode_greedy(toks.data(), s_ids.data(), pos.data(), cmd.B, dummy_out.data());
-                break;
-            case TpOp::ForwardVerifyGreedy:
-            case TpOp::ForwardVerifySampled:
-                dummy_out.resize((size_t)std::max(0, cmd.L));
-                forward_verify_greedy(toks.data(), cmd.L, cmd.start_pos, dummy_out.data(), cmd.slot_id);
-                break;
-            default:
-                break;
+        try {
+            switch (cmd.op) {
+                case TpOp::Shutdown:
+                    std::fprintf(stderr, "[warpgrid-ergo-tp] Worker rank %d shutting down\n", tp_rank);
+                    std::fflush(stderr);
+                    return;
+                case TpOp::ResetCache:
+                    reset_cache(cmd.slot_id);
+                    break;
+                case TpOp::ForwardGreedy:
+                    (void)forward_and_greedy(toks.data(), cmd.T, cmd.start_pos, cmd.slot_id);
+                    break;
+                case TpOp::ForwardLogits:
+                    forward_logits(toks.data(), cmd.T, cmd.start_pos, dummy_logits, cmd.slot_id);
+                    break;
+                case TpOp::ForwardBatchDecode:
+                    dummy_out.resize((size_t)std::max(0, cmd.B));
+                    forward_batch_decode_greedy(toks.data(), s_ids.data(), pos.data(), cmd.B, dummy_out.data());
+                    break;
+                case TpOp::ForwardVerifyGreedy:
+                case TpOp::ForwardVerifySampled:
+                    dummy_out.resize((size_t)std::max(0, cmd.L));
+                    forward_verify_greedy(toks.data(), cmd.L, cmd.start_pos, dummy_out.data(), cmd.slot_id);
+                    break;
+                default:
+                    break;
+            }
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[warpgrid-ergo-tp] Worker rank %d fatal error (%s); aborting TP\n",
+                         tp_rank, e.what());
+            std::fflush(stderr);
+            tp_comm.abort();
+            return;
         }
     }
 }

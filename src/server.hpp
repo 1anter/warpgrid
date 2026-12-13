@@ -1333,6 +1333,9 @@ class OpenAIServer : public HttpServerBase {
             drain_all_requests("server shutting down", 503, "server_error", "service_unavailable");
         }
         }, [&](const std::string& reason) {
+            if constexpr (requires { model_.abort_tp(); }) {
+                model_.abort_tp();
+            }
             if (admitting_req) {
                 auto r = std::move(admitting_req);
                 metrics_.on_dequeue();
