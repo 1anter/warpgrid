@@ -11352,6 +11352,100 @@ static void test_ergo_tp_config_agreement_handshake() {
         EXPECT_TRUE(elapsed_ms < 2000);
         master.close_all();
     }
+
+    // 6. Partial TpHello (only 4 bytes sent, socket held open past deadline) times out boundedly.
+    {
+        ink::TpControlLink master;
+        int port = master.listen_ephemeral("127.0.0.1");
+        std::atomic<bool> stop_peer{false};
+        std::thread partial_peer([&]() {
+            ink::socket_t fd = ::socket(AF_INET, SOCK_STREAM, 0);
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_port = htons(static_cast<uint16_t>(port));
+            ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+            if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
+                int32_t half_hello = 1;
+                (void)::send(fd, reinterpret_cast<const char*>(&half_hello), sizeof(half_hello), 0);
+                while (!stop_peer.load(std::memory_order_acquire)) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+            }
+            ink::win32::close_socket(fd);
+        });
+        auto t0 = std::chrono::steady_clock::now();
+        bool timed_out = false;
+        try {
+            master.accept_workers(/*tp_size=*/2, /*accept_timeout_ms=*/150);
+        } catch (const std::runtime_error& e) {
+            timed_out = (std::string(e.what()).find("timed out") != std::string::npos);
+        }
+        auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        stop_peer.store(true, std::memory_order_release);
+        partial_peer.join();
+        EXPECT_TRUE(timed_out);
+        EXPECT_TRUE(elapsed_ms < 2000);
+        master.close_all();
+    }
+
+    // 7. sync_startup_bool_or: delayed startup on worker/master, first command alignment, and disconnect abort.
+    {
+        auto run_startup_case = [](int delay_r0_ms, int delay_r1_ms, bool r0_val, bool r1_val, bool expect_any) {
+            ink::TpControlLink master;
+            int port = master.listen_ephemeral("127.0.0.1");
+            std::atomic<bool> w_ok{false};
+            std::thread w([&]() {
+                ink::TpControlLink cl;
+                cl.connect_to("127.0.0.1", port, 1, 20, 2, 1000);
+                if (delay_r1_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(delay_r1_ms));
+                bool any = !expect_any;
+                cl.sync_startup_bool_or(2, 1, r1_val, any, 2000);
+                ink::TpStepCmd cmd{};
+                std::vector<int32_t> toks, slots, pos;
+                cl.recv_cmd(cmd, toks, slots, pos);
+                if (any == expect_any && cmd.op == ink::TpOp::ForwardGreedy && cmd.T == 3 && toks.size() == 3 && toks[1] == 42) {
+                    w_ok.store(true);
+                }
+            });
+            master.accept_workers(2, 1000);
+            if (delay_r0_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(delay_r0_ms));
+            bool any0 = !expect_any;
+            master.sync_startup_bool_or(2, 0, r0_val, any0, 2000);
+            EXPECT_EQ(any0, expect_any);
+            ink::TpStepCmd cmd{};
+            cmd.op = ink::TpOp::ForwardGreedy;
+            cmd.T = 3;
+            master.broadcast_cmd(cmd, {11, 42, 99}, {}, {});
+            w.join();
+            EXPECT_TRUE(w_ok.load());
+            master.close_all();
+        };
+        // Delayed worker, OR=true
+        run_startup_case(0, 80, false, true, true);
+        // Delayed master, OR=false
+        run_startup_case(80, 0, false, false, false);
+
+        // Disconnected peer during sync_startup_bool_or throws & aborts (never conflates with out_any=true).
+        ink::TpControlLink master;
+        int port = master.listen_ephemeral("127.0.0.1");
+        std::thread w_drop([&]() {
+            ink::TpControlLink cl;
+            cl.connect_to("127.0.0.1", port, 1, 20, 2, 1000);
+            cl.close_all();
+        });
+        master.accept_workers(2, 1000);
+        w_drop.join();
+        bool any_drop = false;
+        bool threw = false;
+        try {
+            master.sync_startup_bool_or(2, 0, false, any_drop, 1000);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        EXPECT_TRUE(threw);
+        EXPECT_TRUE(!any_drop);
+    }
 }
 
 static void test_ergo_tp_single_rank_nvme_fault_unblocks_all_ranks() {

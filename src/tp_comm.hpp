@@ -168,6 +168,34 @@ class TpControlLink {
         }
     }
 
+    static bool recv_all_until(socket_t fd, void* buf, size_t n,
+                               std::chrono::steady_clock::time_point deadline) {
+        uint8_t* p = static_cast<uint8_t*>(buf);
+        size_t got = 0;
+        while (got < n) {
+            int rem_ms = (int)std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline - std::chrono::steady_clock::now()).count();
+            if (rem_ms <= 0 || !wait_readable(fd, rem_ms)) return false;
+#ifdef _WIN32
+            int chunk = static_cast<int>(std::min<size_t>(n - got, 0x7fffffffULL));
+            int r = ::recv(fd, reinterpret_cast<char*>(p + got), chunk, 0);
+            if (r < 0) {
+                if (WSAGetLastError() == WSAEINTR) continue;
+                throw std::runtime_error("TpControlLink recv failed");
+            }
+#else
+            ssize_t r = ::recv(fd, p + got, n - got, 0);
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                throw std::runtime_error("TpControlLink recv failed");
+            }
+#endif
+            if (r == 0) throw std::runtime_error("TpControlLink peer closed during recv");
+            got += static_cast<size_t>(r);
+        }
+        return true;
+    }
+
 public:
     ~TpControlLink() { close_all(); }
 
@@ -224,6 +252,14 @@ public:
         return 60000;
     }
 
+    static int default_startup_timeout_ms() {
+        if (const char* ev = std::getenv("WARPGRID_TP_STARTUP_TIMEOUT_MS"); ev && ev[0] != '\0') {
+            int v = std::atoi(ev);
+            if (v > 0) return v;
+        }
+        return 600000;
+    }
+
     static bool wait_readable(socket_t fd, int timeout_ms) {
         if (timeout_ms < 0) return true;
         pollfd pfd{};
@@ -266,16 +302,15 @@ public:
                 throw std::runtime_error("TpControlLink accept failed");
             }
             set_nodelay(fd);
-            int hello_rem = (int)std::chrono::duration_cast<std::chrono::milliseconds>(
-                deadline - std::chrono::steady_clock::now()).count();
-            if (hello_rem <= 0 || !wait_readable(fd, std::min(hello_rem, 5000))) {
-                ink::win32::close_socket(fd);
-                close_all();
-                throw std::runtime_error("TpControlLink timed out waiting for worker hello");
-            }
+            auto now_h = std::chrono::steady_clock::now();
+            auto hello_deadline = std::min(deadline, now_h + std::chrono::milliseconds(5000));
             TpHello hello{};
             try {
-                recv_all(fd, &hello, sizeof(hello));
+                if (!recv_all_until(fd, &hello, sizeof(hello), hello_deadline)) {
+                    ink::win32::close_socket(fd);
+                    close_all();
+                    throw std::runtime_error("TpControlLink timed out waiting for worker hello");
+                }
                 int32_t master_tp = tp_size;
                 send_all(fd, &master_tp, sizeof(master_tp));
             } catch (...) {
@@ -321,12 +356,12 @@ public:
                 master_fd_ = fd;
                 TpHello hello{rank, expected_tp_size};
                 send_all(master_fd_, &hello, sizeof(hello));
-                if (!wait_readable(master_fd_, hs_timeout)) {
+                auto hs_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(hs_timeout);
+                int32_t master_tp = 0;
+                if (!recv_all_until(master_fd_, &master_tp, sizeof(master_tp), hs_deadline)) {
                     close_all();
                     throw std::runtime_error("TpControlLink timed out waiting for master world-size handshake");
                 }
-                int32_t master_tp = 0;
-                recv_all(master_fd_, &master_tp, sizeof(master_tp));
                 if (expected_tp_size > 0 && master_tp != expected_tp_size) {
                     close_all();
                     throw std::runtime_error("TpControlLink world-size mismatch: worker tp_size=" +
@@ -339,6 +374,58 @@ public:
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
         throw std::runtime_error("TpControlLink timed out connecting to " + host + ":" + std::to_string(port));
+    }
+
+    // Dedicated startup boolean OR negotiation across all ranks with model-load-appropriate deadline.
+    // Throws and closes control link on timeout or disconnect (never conflates error with out_any=true).
+    void sync_startup_bool_or(int tp_size, int tp_rank, bool local_val, bool& out_any, int timeout_ms = -1) {
+        if (tp_size <= 1) {
+            out_any = local_val;
+            return;
+        }
+        const int eff_timeout = (timeout_ms > 0) ? timeout_ms : default_startup_timeout_ms();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(eff_timeout);
+        if (tp_rank == 0) {
+            uint8_t any = local_val ? 1u : 0u;
+            for (size_t i = 0; i < peer_fds_.size(); ++i) {
+                socket_t fd = peer_fds_[i];
+                uint8_t peer_val = 0;
+                try {
+                    if (fd == kInvalidSocket || !recv_all_until(fd, &peer_val, 1, deadline)) {
+                        close_all();
+                        throw std::runtime_error("TpControlLink startup bool OR timed out waiting for worker " +
+                                                 std::to_string(i + 1));
+                    }
+                } catch (...) {
+                    close_all();
+                    throw;
+                }
+                if (peer_val != 0u) any = 1u;
+            }
+            for (socket_t fd : peer_fds_) {
+                try {
+                    send_all(fd, &any, 1);
+                } catch (...) {
+                    close_all();
+                    throw;
+                }
+            }
+            out_any = (any != 0u);
+        } else {
+            uint8_t my_val = local_val ? 1u : 0u;
+            uint8_t any = 0u;
+            try {
+                send_all(master_fd_, &my_val, 1);
+                if (!recv_all_until(master_fd_, &any, 1, deadline)) {
+                    close_all();
+                    throw std::runtime_error("TpControlLink startup bool OR timed out waiting for master");
+                }
+            } catch (...) {
+                close_all();
+                throw;
+            }
+            out_any = (any != 0u);
+        }
     }
 
     // Bounded all-ranks status barrier before entering blocking GPU collectives.
@@ -676,18 +763,6 @@ public:
         if (gpu_driven_ && ctrl_host_ &&
             __atomic_load_n(&ctrl_host_->error_flag, __ATOMIC_ACQUIRE) != 0u) {
             throw std::runtime_error("Direct RDMA poller error");
-        }
-    }
-
-    void abort() {
-        ctrl.close_all();
-#ifdef WARPGRID_HAS_IBVERBS
-        rdma_.shutdown();
-#endif
-        if (comm_) {
-            if (fn_abort_) fn_abort_(comm_);
-            else if (fn_destroy_) fn_destroy_(comm_);
-            comm_ = nullptr;
         }
     }
 

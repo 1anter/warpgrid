@@ -1065,7 +1065,7 @@ void ErgoModel::load(const std::string& model_dir, int max_seq, int chunk, int n
     cudaStreamSynchronize(stream);
     st_backing.advise_dontneed();
     if (tp_size > 1) {
-        tp_any_nvme = !tp_comm.ctrl.sync_step_status(tp_size, tp_rank, tier_pool.num_nvme_experts() == 0);
+        tp_comm.ctrl.sync_startup_bool_or(tp_size, tp_rank, tier_pool.num_nvme_experts() > 0, tp_any_nvme);
     }
     model_load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::fprintf(stderr,
