@@ -43,10 +43,12 @@ static int test_spec16a_certified_screen_exact_and_adversarial() {
     std::vector<float> W(static_cast<size_t>(V) * K);
     for (auto& v : W) v = round_f32_to_bf16_f32(nd(rng));
 
-    // Create two rows with an ultra-tight adversarial gap (1e-4) and two identical tie rows
+    // Create two identical tie rows (42 & 77) AND an ultra-tight adversarial gap=1e-5 pair (88 & 89)
     for (int j = 0; j < K; ++j) {
         W[static_cast<size_t>(77) * K + j] = W[static_cast<size_t>(42) * K + j];
+        W[static_cast<size_t>(89) * K + j] = W[static_cast<size_t>(88) * K + j];
     }
+    W[static_cast<size_t>(89) * K + 0] += 1e-5f; // ultra-tight gap = 1e-5 on unit x[0]!
 
     CertifiedLmHeadHost screen;
     screen.build_from_f32(W.data(), V, K, 256);
@@ -151,6 +153,23 @@ static int test_spec16a_certified_screen_exact_and_adversarial() {
     CHECK(fb_zero == true);
     CHECK(z_id == 0);
 
+    // 6. Adversarial ultra-tight gap = 1e-5 test (row 89 beats row 88 by 1e-5 in FP32)
+    std::vector<float> x_gap(K, 0.0f);
+    for (int j = 0; j < K; ++j) x_gap[j] = W[static_cast<size_t>(88) * K + j] * 50.0f;
+    x_gap[0] = 1.0f;
+    auto dot_gap = exact_dot(x_gap.data());
+    CHECK(dot_gap(89) > dot_gap(88));
+    CHECK(std::fabs((dot_gap(89) - dot_gap(88)) - 1e-5f) < 1e-4f);
+    int32_t gap_id = screen.greedy_argmax(x_gap.data(), dot_gap, false);
+    // Brute-force check
+    float best_gv = -std::numeric_limits<float>::infinity();
+    int32_t best_gi = 0;
+    for (int r = 0; r < V; ++r) {
+        float v = dot_gap(r);
+        if (r == 0 || v > best_gv) { best_gv = v; best_gi = r; }
+    }
+    CHECK(gap_id == best_gi);
+
     ++g_pass;
     std::printf("[PASS] test_spec16a_certified_screen_exact_and_adversarial (early1=%d, prune=%.2f%%)\n",
                 early1_hits, screen.stats().prune_pct());
@@ -237,6 +256,22 @@ static int test_spec16b_async_io_fixed_buffers_and_nonblocking() {
     oob.buf_index = 0;
     reader.read_batch({oob});
     CHECK(std::memcmp(heap_buf.data(), golden.data() + 4096, 4096) == 0);
+
+    // 3b. Regression H2: read_batch while submit_async is pending MUST NOT steal async CQEs!
+    {
+        std::vector<uint8_t> async_dst(4096, 0), batch_dst(4096, 0);
+        ink::ReadReq ra{};
+        ra.fd = fd; ra.fallback_fd = fd; ra.offset = 0; ra.dst = async_dst.data(); ra.nbytes = 4096;
+        CHECK(reader.submit_async(ra, 7777ULL));
+        ink::ReadReq rb{};
+        rb.fd = fd; rb.fallback_fd = fd; rb.offset = 8192; rb.dst = batch_dst.data(); rb.nbytes = 4096;
+        reader.read_batch({rb});
+        CHECK(std::memcmp(batch_dst.data(), golden.data() + 8192, 4096) == 0);
+        std::vector<ink::AsyncCompletion> ac;
+        while (ac.empty()) reader.poll_completions(ac, 1);
+        CHECK(ac.size() == 1 && ac[0].user_data == 7777ULL && ac[0].res == 4096);
+        CHECK(std::memcmp(async_dst.data(), golden.data(), 4096) == 0);
+    }
 
     // 4. Clean move + unregister lifecycle (verified under ASan/UBSan)
     ink::AsyncBlockReader moved(std::move(reader));
@@ -361,7 +396,48 @@ static int test_spec16b_piece_coordinator_and_belady_demote() {
     CHECK(c5.on_piece_completed(d2.op_gen, true));
     CHECK(c5.on_piece_completed(d3.op_gen, true));
 
-    // Test BeladyPinPolicy::demote_to_eviction_tail precedence & lifecycle
+    // Regression H3: partial piece I/O error MUST NOT wedge expert forever; re-enqueue must succeed!
+    {
+        PieceIoCoordinator ch3(4, 2, 1);
+        CHECK(ch3.enqueue_expert(2, 50, 2, 1024, PieceIoCoordinator::Priority::Demand));
+        PieceIoCoordinator::PieceTask hp0{}, hp1{};
+        CHECK(ch3.dispatch_next(hp0));
+        CHECK(ch3.dispatch_next(hp1));
+        CHECK(!ch3.on_piece_completed(hp0.op_gen, false)); // I/O failure on p0!
+        CHECK(!ch3.on_piece_completed(hp1.op_gen, true));  // p1 abandoned, must not publish
+        CHECK(!ch3.is_published(2, 50));
+        CHECK(ch3.free_stage_slots() == 4);
+        CHECK(ch3.enqueue_expert(2, 50, 2, 1024, PieceIoCoordinator::Priority::Demand)); // retry succeeds!
+    }
+
+    // Regression H4: Demand upgrades existing Predicted job, succeeds after Abandon, and succeeds after evict_expert()!
+    {
+        PieceIoCoordinator ch4(4, 2, 1);
+        CHECK(ch4.enqueue_expert(9, 11, 2, 1024, PieceIoCoordinator::Priority::Predicted));
+        CHECK(ch4.enqueue_expert(9, 11, 2, 1024, PieceIoCoordinator::Priority::Demand)); // upgrades to Demand!
+        CHECK(ch4.demand_queued() == 2 && ch4.predicted_queued() == 0);
+
+        // After Abandon while in-flight, immediate Demand re-enqueue MUST succeed without waiting for old CQE!
+        CHECK(ch4.enqueue_expert(9, 22, 2, 1024, PieceIoCoordinator::Priority::Predicted));
+        PieceIoCoordinator::PieceTask d1{}, d2{}, p22{};
+        CHECK(ch4.dispatch_next(d1) && d1.expert == 11);
+        CHECK(ch4.dispatch_next(d2) && d2.expert == 11);
+        CHECK(ch4.dispatch_next(p22) && p22.expert == 22);
+        auto ab = ch4.settle_layer_routing(9, {11});
+        CHECK(ab.abandons == 1);
+        CHECK(ch4.enqueue_expert(9, 22, 2, 1024, PieceIoCoordinator::Priority::Demand)); // immediate re-enqueue!
+        CHECK(!ch4.on_piece_completed(p22.op_gen, true)); // old abandoned CQE ignored cleanly!
+
+        // After publish + evict_expert, re-enqueue MUST succeed!
+        CHECK(!ch4.on_piece_completed(d1.op_gen, true));
+        CHECK(ch4.on_piece_completed(d2.op_gen, true));
+        CHECK(ch4.is_published(9, 11));
+        ch4.evict_expert(9, 11);
+        CHECK(!ch4.is_published(9, 11));
+        CHECK(ch4.enqueue_expert(9, 11, 2, 1024, PieceIoCoordinator::Priority::Demand));
+    }
+
+    // Test BeladyPinPolicy::demote_to_eviction_tail precedence & M1 out_was_demoted flag
     BeladyPinPolicy bp(0.50);
     std::vector<std::pair<int, int>> slots = {{5, 1}, {5, 2}, {5, 3}, {5, 4}};
     std::vector<uint64_t> ranks = {10, 99999, 20, 30}; // slot 1 (5,2) has highest rank, yet is demoted!
@@ -369,23 +445,27 @@ static int test_spec16b_piece_coordinator_and_belady_demote() {
     CHECK(bp.is_demoted(5, 2));
 
     // Ineligible demoted slot (pin_count > 0) MUST NOT be evicted!
+    bool was_dem_inelig = true;
     int v_inelig = bp.select_victim(
         4, true, 100,
         [](int) { return true; },
         [&](int s) { return slots[s]; },
         [&](int s) { return ranks[s]; },
-        [](int s) { return s == 1; });
-    CHECK(v_inelig == 0); // lowest rank unpinned slot (not slot 1!)
+        [](int s) { return s == 1; },
+        &was_dem_inelig);
+    CHECK(v_inelig == 0 && !was_dem_inelig); // lowest rank unpinned slot (not slot 1!)
     CHECK(bp.is_demoted(5, 2)); // still demoted since not evicted
 
-    // Eligible demoted slot (5,2) MUST be evicted before lower-rank normal slots and demote mark cleared!
+    // Eligible demoted slot (5,2) MUST be evicted before lower-rank normal slots, report out_was_demoted=true, and clear mark!
+    bool was_dem = false;
     int v_dem = bp.select_victim(
         4, true, 100,
         [](int) { return true; },
         [&](int s) { return slots[s]; },
         [&](int s) { return ranks[s]; },
-        [](int) { return false; });
-    CHECK(v_dem == 1);
+        [](int) { return false; },
+        &was_dem);
+    CHECK(v_dem == 1 && was_dem == true);
     CHECK(!bp.is_demoted(5, 2)); // cleared on eviction!
 
     // pin_lookahead and clear_demoted clear demote state

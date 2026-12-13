@@ -176,7 +176,8 @@ public:
     template <typename IsOccupied, typename KeyOfSlot, typename RankOfSlot, typename IsIneligible>
     int select_victim(int num_slots, bool is_demand, uint64_t current_step,
                       IsOccupied&& is_occupied, KeyOfSlot&& key_of_slot, RankOfSlot&& rank_of_slot,
-                      IsIneligible&& is_ineligible) {
+                      IsIneligible&& is_ineligible, bool* out_was_demoted = nullptr) {
+        if (out_was_demoted) *out_was_demoted = false;
         if (num_slots <= 0) return -1;
 
         auto slot_is_pinned = [&](int i) noexcept -> bool {
@@ -221,6 +222,7 @@ public:
             rank_of_slot);
         if (free_or_demoted >= 0) {
             if (is_occupied(free_or_demoted)) {
+                if (out_was_demoted) *out_was_demoted = true;
                 auto [vl, ve] = key_of_slot(free_or_demoted);
                 if (vl >= 0 && ve >= 0) clear_demoted(vl, ve);
             }
@@ -569,13 +571,45 @@ public:
         for (int i = 0; i < max_inflight_; ++i) free_stage_slots_.push_back(i);
     }
 
+    // Evict/invalidate a previously published expert (e.g. after Demote or cache eviction) so it can be re-enqueued (fixes H4).
+    void evict_expert(int layer, int expert) {
+        const uint64_t key = make_key(layer, expert);
+        published_experts_.erase(key);
+        auto it = jobs_.find(key);
+        if (it != jobs_.end() && it->second.pieces_completed >= it->second.total_pieces) {
+            jobs_.erase(it);
+        }
+    }
+
     // Queue an expert split into `total_pieces` pieces under the requested priority.
-    // Returns false if already queued/in-flight/published at same or higher priority.
+    // For Demand: if a Predicted/Background job already exists for this expert, upgrades/promotes it to Demand (fixes H4).
     bool enqueue_expert(int layer, int expert, int total_pieces, uint64_t bytes_per_piece, Priority prio) {
         if (layer < 0 || expert < 0 || total_pieces <= 0) return false;
         const uint64_t key = make_key(layer, expert);
         if (published_experts_.count(key) > 0) return false;
-        if (jobs_.count(key) > 0) return false;
+        auto existing = jobs_.find(key);
+        if (existing != jobs_.end()) {
+            if (prio == Priority::Demand && existing->second.priority != Priority::Demand) {
+                // Upgrade queued Predicted/Background pieces to Demand immediately (fixes H4)
+                auto& src_q = (existing->second.priority == Priority::Predicted) ? predicted_q_ : background_q_;
+                existing->second.priority = Priority::Demand;
+                existing->second.selected = true;
+                std::deque<PieceTask> kept;
+                while (!src_q.empty()) {
+                    PieceTask t = src_q.front();
+                    src_q.pop_front();
+                    if (make_key(t.layer, t.expert) == key) {
+                        t.priority = Priority::Demand;
+                        demand_q_.push_back(t);
+                    } else {
+                        kept.push_back(t);
+                    }
+                }
+                src_q.swap(kept);
+                return true;
+            }
+            return false;
+        }
 
         ExpertJob job{};
         job.layer = layer;
@@ -660,17 +694,34 @@ public:
         else if (ent.task.priority == Priority::Background && background_inflight_ > 0) --background_inflight_;
 
         auto jit = jobs_.find(ent.expert_key);
-        if (jit == jobs_.end()) {
+        if (ent.abandoned_after_submit || jit == jobs_.end()) {
             stats_.prefetch_wasted_bytes += ent.task.bytes;
             return false;
         }
 
         ExpertJob& job = jit->second;
-        if (job.abandoned || ent.abandoned_after_submit || !io_ok) {
+        if (job.abandoned || !io_ok) {
+            // I/O failure or abandoned job: purge remaining queued pieces, mark all other in-flight
+            // pieces of this expert as abandoned, and remove job so future Demand enqueues are never blocked (fixes H3/H4)!
             stats_.prefetch_wasted_bytes += ent.task.bytes;
-            // Garbage-collect abandoned job once all submitted pieces have landed
-            if (job.pieces_submitted > 0) --job.pieces_submitted;
-            if (job.pieces_submitted == 0) jobs_.erase(jit);
+            auto purge_q = [&](std::deque<PieceTask>& q) {
+                std::deque<PieceTask> kept;
+                while (!q.empty()) {
+                    PieceTask pt = q.front();
+                    q.pop_front();
+                    if (make_key(pt.layer, pt.expert) != ent.expert_key) kept.push_back(pt);
+                }
+                q.swap(kept);
+            };
+            purge_q(demand_q_);
+            purge_q(predicted_q_);
+            purge_q(background_q_);
+            for (auto& ikv : inflight_) {
+                if (ikv.second.expert_key == ent.expert_key) {
+                    ikv.second.abandoned_after_submit = true;
+                }
+            }
+            jobs_.erase(jit);
             return false;
         }
 
@@ -781,10 +832,13 @@ public:
                     predicted_q_.swap(kept);
                     jobs_.erase(jit);
                 } else {
-                    // 5. ABANDON: drop unsent pieces; retain in-flight slots until CQEs land!
+                    // 5. ABANDON: drop unsent pieces; mark submitted pieces abandoned so their staging slots
+                    // stay held until CQE lands, and erase job immediately so future Demand enqueues succeed (fixes H4/M4)!
                     ++rep.abandons;
                     ++stats_.abandons;
-                    job.abandoned = true;
+                    uint64_t completed_b = static_cast<uint64_t>(job.pieces_completed) * job.bytes_per_piece;
+                    if (stats_.prefetch_useful_bytes >= completed_b) stats_.prefetch_useful_bytes -= completed_b;
+                    stats_.prefetch_wasted_bytes += completed_b;
                     std::deque<PieceTask> kept;
                     while (!predicted_q_.empty()) {
                         PieceTask t = predicted_q_.front();
@@ -792,15 +846,12 @@ public:
                         if (make_key(t.layer, t.expert) != key) kept.push_back(t);
                     }
                     predicted_q_.swap(kept);
-                    int still_inflight = 0;
                     for (auto& ikv : inflight_) {
                         if (ikv.second.expert_key == key) {
                             ikv.second.abandoned_after_submit = true;
-                            ++still_inflight;
                         }
                     }
-                    job.pieces_submitted = still_inflight;
-                    if (still_inflight == 0) jobs_.erase(jit);
+                    jobs_.erase(jit);
                 }
             }
         }

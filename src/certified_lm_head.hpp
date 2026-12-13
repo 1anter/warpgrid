@@ -9,7 +9,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <limits>
+#include <utility>
 #include <vector>
 
 namespace ink {
@@ -348,7 +350,10 @@ public:
         const int K_eff = std::min(top_k, V_);
 
         auto cmp_pair = [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) {
-            if (a.first != b.first) return a.first > b.first;
+            const bool a_nan = std::isnan(a.first);
+            const bool b_nan = std::isnan(b.first);
+            if (a_nan != b_nan) return !a_nan; // Finite values always sort before NaN (strict weak ordering)
+            if (!a_nan && a.first != b.first) return a.first > b.first;
             return a.second < b.second;
         };
 

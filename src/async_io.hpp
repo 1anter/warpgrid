@@ -514,7 +514,8 @@ public:
         if (ring_fd_ >= 0) {
             uint32_t head = __atomic_load_n(sq_khead_, __ATOMIC_ACQUIRE);
             uint32_t tail = __atomic_load_n(sq_ktail_, __ATOMIC_ACQUIRE);
-            if ((tail - head) >= sq_entries_) {
+            // Guard both SQ capacity and CQ capacity via async_inflight_ (fixes H1/M2)
+            if ((tail - head) >= sq_entries_ || async_inflight_ >= sq_entries_) {
                 return false;
             }
             uint32_t mask = *sq_kring_mask_;
@@ -535,15 +536,23 @@ public:
             sq_karray_[index] = index;
 
             __atomic_store_n(sq_ktail_, tail + 1, __ATOMIC_RELEASE);
-            for (;;) {
+            for (int tries = 0; tries < 8; ++tries) {
                 int ret = static_cast<int>(::syscall(__NR_io_uring_enter, ring_fd_, 1u, 0u, 0u, nullptr));
-                if (ret >= 0) {
+                if (ret > 0) {
                     ++async_inflight_;
                     return true;
                 }
-                if (errno == EINTR) continue;
+                if (ret == 0) {
+                    continue;
+                }
+                if (errno == EINTR || errno == EAGAIN || errno == EBUSY) continue;
                 break;
             }
+            // Fatal io_uring_enter error AFTER publishing SQE: MUST tear down ring before pread fallback
+            // so the unsubmitted SQE can never be flushed into a freed dst on a future submit (fixes H1)!
+            cleanup_ring();
+            effective_io_path_ = "pread_fallback";
+            fallback_reason_ = "submit_async_enter_failed";
         }
 #endif
         // Portable synchronous fallback (stores completion for poll_completions)
@@ -603,6 +612,7 @@ public:
         if (reqs.empty()) return;
 
 #ifdef __linux__
+        // Never mix synchronous read_batch CQEs with pending submit_async CQEs on the same ring (fixes H2)!
         if (ring_fd_ >= 0 && async_inflight_ == 0) {
             size_t total_reqs = reqs.size();
             size_t req_idx = 0;
