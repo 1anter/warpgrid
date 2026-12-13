@@ -829,10 +829,28 @@ protected:
                     std::string_view hdrs(buf.data(), header_end);
                     std::string_view req_line = hdrs.substr(0, hdrs.find("\r\n"));
                     bool valid_req_line = parse_request_line(req_line, method, path);
+                    if (!valid_req_line) {
+                        metrics_.on_request_error();
+                        send_json(fd, 400,
+                                  format_openai_error_json("Malformed HTTP request line",
+                                                           "invalid_request_error",
+                                                           "bad_request"),
+                                  dashboard_cors_headers());
+                        return;
+                    }
+                    if (has_invalid_header_name_ows(hdrs)) {
+                        metrics_.on_request_error();
+                        send_json(fd, 400,
+                                  format_openai_error_json("Invalid HTTP header name whitespace",
+                                                           "invalid_request_error",
+                                                           "invalid_header"),
+                                  dashboard_cors_headers());
+                        return;
+                    }
                     if (!api_key_.empty()) {
-                        bool is_pub = valid_req_line &&
-                            (is_public_endpoint(method, path) ||
-                             is_dashboard_public_path(method, path, dashboard_enabled_));
+                        bool is_pub =
+                            is_public_endpoint(method, path) ||
+                            is_dashboard_public_path(method, path, dashboard_enabled_);
                         if (!is_pub && !is_request_authorized(hdrs, api_key_)) {
                             send_unauthorized(fd, dashboard_cors_headers());
                             return;

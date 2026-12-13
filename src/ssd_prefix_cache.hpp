@@ -1674,7 +1674,16 @@ class DeepSeekSsdSlotCache {
         }
         int existing = find_exact_locked(token_hash, tokens);
         if (existing >= 0) {
-            entries_[(size_t)existing].last_used_ts = ++clock_;
+            Entry& e = entries_[(size_t)existing];
+            if (e.file_bytes != fsz) {
+                total_bytes_ = (total_bytes_ > e.file_bytes)
+                    ? (total_bytes_ - e.file_bytes) : 0;
+                e.file_bytes = fsz;
+                total_bytes_ += fsz;
+            }
+            e.path = dst;
+            e.last_used_ts = ++clock_;
+            evict_locked(&dst);
             return true;
         }
         // Remove any prior entry at the same path (hash collision with same length)
@@ -1750,9 +1759,10 @@ class DeepSeekSsdSlotCache {
                     job.reset();
                     if (!cb) {
                         worker_busy_ = false;
-                        if (pending_.empty()) flush_cv_.notify_all();
+                        flush_cv_.notify_all();
                         continue;
                     }
+                    flush_cv_.notify_all();
                     lk.unlock();
                     cb(already, 0.0);
                     lk.lock();
@@ -1787,8 +1797,8 @@ class DeepSeekSsdSlotCache {
                 }
                 if (!cb) {
                     worker_busy_ = false;
-                    if (pending_.empty() || stop_) flush_cv_.notify_all();
                 }
+                flush_cv_.notify_all();
             }
             // Release payload memory before invoking optional completion callback.
             job.reset();
@@ -1867,6 +1877,14 @@ public:
             pause_writer_ = paused;
         }
         if (!paused) cv_.notify_all();
+    }
+
+    bool commit_entry_for_test(const std::vector<int32_t>& tokens, uint64_t fsz) {
+        if (tokens.empty()) return false;
+        const uint64_t th = compute_ds_ssd_token_hash(tokens.data(), tokens.size());
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!enabled_) return false;
+        return commit_entry_locked(tokens, th, entry_path_for(th, tokens.size()), fsz, 0);
     }
 
     void init(const std::string& cache_dir, uint64_t model_fingerprint, double max_gb = 8.0) {

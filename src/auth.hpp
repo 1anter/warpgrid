@@ -138,6 +138,37 @@ inline ContentLengthResult parse_content_length_strict(std::string_view header_b
     return {ContentLengthStatus::Valid, parsed_len};
 }
 
+// RFC 7230 §3.2.4: reject any HTTP header line whose field-name contains
+// whitespace (SP / HTAB / CR) before ':', including obs-fold (leading OWS)
+// and whitespace between field-name and ':' (request smuggling vector).
+inline bool has_invalid_header_name_ows(std::string_view header_block) {
+    size_t pos = header_block.find('\n');
+    if (pos == std::string_view::npos) return false;
+    ++pos; // Skip request line
+    while (pos < header_block.size()) {
+        size_t eol = header_block.find('\n', pos);
+        std::string_view line = (eol == std::string_view::npos)
+            ? header_block.substr(pos)
+            : header_block.substr(pos, eol - pos);
+        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+        size_t colon = line.find(':');
+        if (colon != std::string_view::npos) {
+            std::string_view name = line.substr(0, colon);
+            for (char c : name) {
+                if (c == ' ' || c == '\t' || c == '\r') {
+                    return true;
+                }
+            }
+        } else if (!line.empty() && (line.front() == ' ' || line.front() == '\t')) {
+            // obs-fold continuation line without ':'
+            return true;
+        }
+        if (eol == std::string_view::npos) break;
+        pos = eol + 1;
+    }
+    return false;
+}
+
 // Return true if any Transfer-Encoding header is present in an HTTP header block.
 inline bool has_transfer_encoding(std::string_view header_block) {
     size_t pos = header_block.find('\n');

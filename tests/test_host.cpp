@@ -15235,6 +15235,199 @@ int main() {
             ink::win32::close_socket(lfd);
         }
     });
+
+    run_test("test_http_malformed_request_line_and_header_name_ows", []() {
+        // Unit tests for RFC 7230 §3.2.4 header-name whitespace helper
+        EXPECT_TRUE(!ink::has_invalid_header_name_ows("GET /health HTTP/1.1"));
+        EXPECT_TRUE(!ink::has_invalid_header_name_ows("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer tok"));
+        EXPECT_TRUE(!ink::has_invalid_header_name_ows("POST /v1/chat/completions HTTP/1.1\r\nContent-Length:   42"));
+        EXPECT_TRUE(ink::has_invalid_header_name_ows("POST /v1/chat/completions HTTP/1.1\r\nContent-Length : 42"));
+        EXPECT_TRUE(ink::has_invalid_header_name_ows("POST /v1/chat/completions HTTP/1.1\r\nContent-Length\t: 42"));
+        EXPECT_TRUE(ink::has_invalid_header_name_ows("GET /health HTTP/1.1\r\n Host: 127.0.0.1"));
+        EXPECT_TRUE(ink::has_invalid_header_name_ows("GET /health HTTP/1.1\r\n\tHost: 127.0.0.1"));
+        EXPECT_TRUE(ink::has_invalid_header_name_ows("GET /health HTTP/1.1\r\nX-Foo Bar: 1"));
+        EXPECT_TRUE(ink::has_invalid_header_name_ows("GET /health HTTP/1.1\r\nHost: a\r\n folded-continuation"));
+
+        // Live server with API key enabled: malformed request line and header-name OWS must return 400 BEFORE auth/framing
+        struct AuthEdgeServer : public ink::HttpServerBase {
+            AuthEdgeServer(int port)
+                : ink::HttpServerBase("edge-auth", port, "", "secret-key", false, "", "mock", 1, 512, false) {}
+            void handle_chat(ink::socket_t fd, const json::Value&) override {
+                send_json(fd, 200, "{\"ok\":true}");
+            }
+            void log_listening() const override {}
+        };
+
+        const int port = e7::free_tcp_port();
+        auto srv = std::make_unique<AuthEdgeServer>(port);
+        std::thread srv_thr([&]() { srv->run(); });
+        struct StopGuard {
+            AuthEdgeServer* s;
+            std::thread* t;
+            ~StopGuard() {
+                if (s) s->request_stop();
+                if (t && t->joinable()) t->join();
+            }
+        } stop_guard{srv.get(), &srv_thr};
+
+        bool ready = false;
+        for (int i = 0; i < 100; ++i) {
+            auto r = cov::http_req(port, "GET", "/health");
+            if (r.status == 200) { ready = true; break; }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        EXPECT_TRUE(ready);
+
+        auto send_raw_and_read = [&](const std::string& raw) -> std::string {
+            ink::socket_t cfd = cov::connect_port(port);
+            if (cfd == ink::kInvalidSocket) return "";
+            ink::HttpServerBase::set_socket_timeout_ms(cfd, SO_RCVTIMEO, 1000);
+            (void)ink::HttpServerBase::send_all(cfd, raw);
+            std::string resp;
+            char buf[2048];
+            while (true) {
+                ssize_t n = ::recv(cfd, buf, static_cast<int>(sizeof(buf)), 0);
+                if (n <= 0) break;
+                resp.append(buf, static_cast<size_t>(n));
+            }
+            ink::win32::close_socket(cfd);
+            return resp;
+        };
+
+        // Malformed request line -> 400 (not 401/404)
+        {
+            std::string r1 = send_raw_and_read("MALFORMED\r\nHost: 127.0.0.1\r\n\r\n");
+            EXPECT_TRUE(r1.find("HTTP/1.1 400 ") != std::string::npos);
+
+            std::string r2 = send_raw_and_read("GET\r\n\r\n");
+            EXPECT_TRUE(r2.find("HTTP/1.1 400 ") != std::string::npos);
+        }
+
+        // Header-name whitespace before ':' -> 400
+        {
+            std::string r_sp = send_raw_and_read(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length : 5\r\n\r\nhello");
+            EXPECT_TRUE(r_sp.find("HTTP/1.1 400 ") != std::string::npos);
+
+            std::string r_tab = send_raw_and_read(
+                "GET /health HTTP/1.1\r\nHost\t: 127.0.0.1\r\n\r\n");
+            EXPECT_TRUE(r_tab.find("HTTP/1.1 400 ") != std::string::npos);
+
+            std::string r_lead = send_raw_and_read(
+                "GET /health HTTP/1.1\r\n Host: 127.0.0.1\r\n\r\n");
+            EXPECT_TRUE(r_lead.find("HTTP/1.1 400 ") != std::string::npos);
+        }
+
+        // Valid request with valid headers still works as expected
+        {
+            std::string r_ok = send_raw_and_read("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+            EXPECT_TRUE(r_ok.find("HTTP/1.1 200 ") != std::string::npos);
+        }
+    });
+
+    run_test("deepseek_ssd_slot_cache_flush_wakeup_and_duplicate_commit_reconcile", []() {
+        namespace fs = std::filesystem;
+        std::string base = (fs::temp_directory_path() / ("warpgrid_ds_ssd_polish_test_" + std::to_string((int)getpid()))).string();
+        std::error_code ec;
+        fs::remove_all(base, ec);
+
+        const uint64_t fp = 0xCAFEBABE12345678ULL;
+        auto make_toks = [](int base_val, int n) {
+            std::vector<int32_t> t((size_t)n);
+            for (int i = 0; i < n; ++i) t[(size_t)i] = base_val + i;
+            return t;
+        };
+        auto make_payload = [](uint8_t seed, size_t n) {
+            std::vector<uint8_t> p(n);
+            for (size_t i = 0; i < n; ++i) p[i] = (uint8_t)((seed + i * 17u) & 0xFFu);
+            return p;
+        };
+
+        auto t1 = make_toks(1000, 1024);
+        auto p1 = make_payload(0x11, 4096);
+        auto t2 = make_toks(5000, 1024);
+        auto p2 = make_payload(0x22, 4096);
+
+        // 1. flush_cv_ wakeup: sync save(t1) wakes immediately when t1's in_flight_ clears,
+        //    even while t2 remains in pending_ and t1's on_done callback is still running.
+        {
+            ink::DeepSeekSsdSlotCache cache;
+            cache.init(base + "/wakeup", fp, 1.0);
+            cache.pause_writer_for_test(true);
+
+            std::mutex sync_mu;
+            std::condition_variable sync_cv;
+            bool sync_done = false;
+            bool sync_ok = false;
+            std::atomic<bool> woke_before_cb_timeout{false};
+
+            EXPECT_TRUE(cache.save_async(t1, p1, [&](bool ok, double) {
+                if (!ok) return;
+                // Wait for the concurrent sync save(t1) to finish while t2 is still in pending_.
+                // Without unconditional flush_cv_.notify_all() on in_flight_.reset(), this deadlocks/times out.
+                std::unique_lock<std::mutex> lk(sync_mu);
+                bool finished = sync_cv.wait_for(lk, std::chrono::milliseconds(2000), [&]() { return sync_done; });
+                woke_before_cb_timeout.store(finished, std::memory_order_release);
+            }));
+            // Second unrelated entry ensures pending_ is non-empty when t1 finishes.
+            EXPECT_TRUE(cache.save_async(t2, p2));
+
+            std::atomic<bool> sync_started{false};
+            std::thread sync_thr([&]() {
+                sync_started.store(true, std::memory_order_release);
+                bool ok = cache.save(t1, p1);
+                {
+                    std::lock_guard<std::mutex> lk(sync_mu);
+                    sync_ok = ok;
+                    sync_done = true;
+                }
+                sync_cv.notify_all();
+            });
+            while (!sync_started.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            // Give sync_thr a moment to enter flush_cv_.wait() before unpausing writer.
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            cache.pause_writer_for_test(false);
+
+            sync_thr.join();
+            cache.flush();
+            EXPECT_TRUE(sync_ok);
+            EXPECT_TRUE(woke_before_cb_timeout.load(std::memory_order_acquire));
+            EXPECT_EQ(cache.entry_count(), (size_t)2);
+        }
+
+        // 2. commit_entry_locked duplicate reconciliation: total_bytes_ and file_bytes stay exact
+        //    and evict_locked(&dst) enforces max_bytes_ when an existing entry grows.
+        {
+            ink::DeepSeekSsdSlotCache cache;
+            cache.init(base + "/reconcile", fp, 1.0);
+            EXPECT_TRUE(cache.save(t1, p1));
+            const uint64_t bytes_t1 = cache.total_bytes();
+            EXPECT_TRUE(cache.save(t2, p2));
+            const uint64_t bytes_both = cache.total_bytes();
+            const uint64_t bytes_t2 = bytes_both - bytes_t1;
+            EXPECT_EQ(cache.entry_count(), (size_t)2);
+
+            // Cap max_bytes_ to just above bytes_both, then grow t2 by 8192 bytes via duplicate commit.
+            // t1 (older) must be evicted while t2 is kept and total_bytes_ equals the new t2 size.
+            const uint64_t grown_t2 = bytes_t2 + 8192ULL;
+            cache.set_max_bytes(bytes_both + 1024ULL);
+            EXPECT_TRUE(cache.commit_entry_for_test(t2, grown_t2));
+            EXPECT_EQ(cache.entry_count(), (size_t)1);
+            EXPECT_EQ(cache.total_bytes(), grown_t2);
+            EXPECT_TRUE(!cache.has_exact_snapshot(t1));
+            EXPECT_TRUE(cache.has_exact_snapshot(t2));
+
+            // Shrinking t2 via duplicate commit reconciles total_bytes_ downward without drift.
+            const uint64_t shrunk_t2 = bytes_t2 - 512ULL;
+            EXPECT_TRUE(cache.commit_entry_for_test(t2, shrunk_t2));
+            EXPECT_EQ(cache.entry_count(), (size_t)1);
+            EXPECT_EQ(cache.total_bytes(), shrunk_t2);
+        }
+
+        fs::remove_all(base, ec);
+    });
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

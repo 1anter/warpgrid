@@ -1218,11 +1218,11 @@ static void test_server_http_routing_auth_and_dashboard() {
     // OPTIONS on a non-dashboard path is not public.
     EXPECT_EQ(cov::http_req(port, "OPTIONS", "/v1/chat/completions").status, 401);
 
-    // Unknown routes are 404 once authorized; a malformed request line is never public.
+    // Unknown routes are 404 once authorized; a malformed request line is rejected with 400 before auth/routing.
     auto nf = cov::http_req(port, "GET", "/nope", "", key_hdr);
     EXPECT_EQ(nf.status, 404);
     EXPECT_TRUE(nf.body.find("not found") != std::string::npos);
-    EXPECT_EQ(cov::http_raw(port, {"BROKEN\r\n\r\n"}).status, 401);
+    EXPECT_EQ(cov::http_raw(port, {"BROKEN\r\n\r\n"}).status, 400);
 
     // Invalid JSON in a chat request is a 400 with the parse error, and counts as a request error.
     auto bad = cov::http_req(port, "POST", "/v1/chat/completions", "{not json", key_hdr);
