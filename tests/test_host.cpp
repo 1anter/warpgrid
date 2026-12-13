@@ -108,6 +108,8 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #endif
 #include "../src/auth.hpp"
 #include "../src/bf16x.hpp"
+#include "../src/ds_cold_moe.hpp"
+#include "../src/ds_slot_state_format.hpp"
 #include "models/inkling/config.hpp"
 #include "models/qwen4/config.hpp"
 #include "models/qwen4/loop_sidecar.hpp"
@@ -16706,6 +16708,411 @@ int main() {
         EXPECT_EQ(sm->first_prefill_starts[0], 0);
         EXPECT_EQ(sm->first_prefill_starts[1], 0);
         EXPECT_EQ(sm->first_prefill_starts[2], lcp23);
+    });
+
+    run_test("deepseek_comp_ik_fp16_rn_rounding_and_topk_parity", [] {
+        // 1. IEEE 754 FP32 -> FP16 round-to-nearest-even edge cases
+        EXPECT_EQ(ink::ds_fp32_to_fp16_rn(0.0f), (uint16_t)0x0000u);
+        EXPECT_EQ(ink::ds_fp32_to_fp16_rn(-0.0f), (uint16_t)0x8000u);
+        EXPECT_EQ(ink::ds_fp32_to_fp16_rn(1.0f), (uint16_t)0x3C00u);
+        EXPECT_EQ(ink::ds_fp32_to_fp16_rn(-2.0f), (uint16_t)0xC000u);
+        EXPECT_EQ(ink::ds_fp32_to_fp16_rn(65504.0f), (uint16_t)0x7BFFu);
+        EXPECT_EQ(ink::ds_fp32_to_fp16_rn(65519.99609375f), (uint16_t)0x7BFFu);
+        EXPECT_EQ(ink::ds_fp32_to_fp16_rn(65520.0f), (uint16_t)0x7C00u); // overflow to +inf
+        EXPECT_EQ(ink::ds_fp32_to_fp16_rn(-65520.0f), (uint16_t)0xFC00u);
+        EXPECT_EQ(ink::ds_fp32_to_fp16_rn(std::numeric_limits<float>::infinity()), (uint16_t)0x7C00u);
+        EXPECT_EQ(ink::ds_fp32_to_fp16_rn(-std::numeric_limits<float>::infinity()), (uint16_t)0xFC00u);
+        EXPECT_TRUE((ink::ds_fp32_to_fp16_rn(std::numeric_limits<float>::quiet_NaN()) & 0x7C00u) == 0x7C00u);
+        EXPECT_TRUE((ink::ds_fp32_to_fp16_rn(std::numeric_limits<float>::quiet_NaN()) & 0x03FFu) != 0u);
+        // Ties-to-even: 1.0 + 2^-11 (tie between 0x3C00 even and 0x3C01 odd) -> 0x3C00
+        EXPECT_EQ(ink::ds_fp32_to_fp16_rn(1.0f + std::ldexp(1.0f, -11)), (uint16_t)0x3C00u);
+        // 1.0 + 3*2^-11 (tie between 0x3C01 odd and 0x3C02 even) -> 0x3C02
+        EXPECT_EQ(ink::ds_fp32_to_fp16_rn(1.0f + std::ldexp(3.0f, -11)), (uint16_t)0x3C02u);
+        // Subnormals: 2^-24 -> 0x0001, 2^-25 (tie to even 0) -> 0x0000
+        EXPECT_EQ(ink::ds_fp32_to_fp16_rn(std::ldexp(1.0f, -24)), (uint16_t)0x0001u);
+        EXPECT_EQ(ink::ds_fp32_to_fp16_rn(std::ldexp(1.0f, -25)), (uint16_t)0x0000u);
+        EXPECT_EQ(ink::ds_fp16_to_fp32(0x3C00u), 1.0f);
+        EXPECT_EQ(ink::ds_fp16_to_fp32(0x0001u), std::ldexp(1.0f, -24));
+
+        // 2. Bit-identical CSA2 indexer scoring + top-k parity:
+        //    old path (FP32 comp_ik rounded to FP16 RN on MMA read) vs new path (stored FP16 RN comp_ik).
+        constexpr uint32_t n_comp = 96u, n_head = 8u, dim = 128u, top_k = 16u;
+        std::mt19937 rng(20261213);
+        std::normal_distribution<float> nd(0.0f, 1.5f);
+        std::vector<float> q(n_head * dim), w(n_head), ik_f32(n_comp * dim);
+        std::vector<uint16_t> ik_f16(n_comp * dim);
+        for (auto& v : q) v = nd(rng);
+        for (auto& v : w) v = std::fabs(nd(rng)) + 0.1f;
+        for (size_t i = 0; i < ik_f32.size(); ++i) {
+            ik_f32[i] = nd(rng);
+            ik_f16[i] = ink::ds_fp32_to_fp16_rn(ik_f32[i]);
+        }
+        auto score_all = [&](bool from_stored_f16) {
+            std::vector<float> scores(n_comp, 0.0f);
+            for (uint32_t c = 0; c < n_comp; ++c) {
+                float tot = 0.0f;
+                for (uint32_t h = 0; h < n_head; ++h) {
+                    float dot = 0.0f;
+                    for (uint32_t d = 0; d < dim; ++d) {
+                        float qv = ink::ds_fp16_to_fp32(ink::ds_fp32_to_fp16_rn(q[h * dim + d]));
+                        uint16_t kh = from_stored_f16
+                            ? ik_f16[c * dim + d]
+                            : ink::ds_fp32_to_fp16_rn(ik_f32[c * dim + d]);
+                        dot += qv * ink::ds_fp16_to_fp32(kh);
+                    }
+                    if (dot > 0.0f) tot += w[h] * dot;
+                }
+                scores[c] = tot;
+            }
+            return scores;
+        };
+        auto s_old = score_all(false);
+        auto s_new = score_all(true);
+        for (uint32_t c = 0; c < n_comp; ++c) {
+            EXPECT_TRUE(std::memcmp(&s_old[c], &s_new[c], sizeof(float)) == 0);
+        }
+        std::vector<uint32_t> idx_old(n_comp), idx_new(n_comp);
+        std::iota(idx_old.begin(), idx_old.end(), 0u);
+        std::iota(idx_new.begin(), idx_new.end(), 0u);
+        auto cmp_old = [&](uint32_t a, uint32_t b) { return s_old[a] > s_old[b]; };
+        auto cmp_new = [&](uint32_t a, uint32_t b) { return s_new[a] > s_new[b]; };
+        std::partial_sort(idx_old.begin(), idx_old.begin() + top_k, idx_old.end(), cmp_old);
+        std::partial_sort(idx_new.begin(), idx_new.begin() + top_k, idx_new.end(), cmp_new);
+        for (uint32_t k = 0; k < top_k; ++k) EXPECT_EQ(idx_old[k], idx_new[k]);
+    });
+
+    run_test("deepseek_slot_state_io_v2_roundtrip_and_v1_legacy_compat", [] {
+        ink::DsSlotStateLayout layout{};
+        layout.max_slots = 2;
+        layout.max_seq_len = 128;
+        layout.num_layers = 2;
+        layout.head_dim = 64;
+        layout.index_head_dim = 16;
+        layout.sliding_window = 32;
+        layout.kv_ring_cap = 32;
+        layout.comp_raw_cap = 8;
+
+        const int valid_len = 50; // wraps SWA ring (start=18, rows=32), ratio=4 -> n_comp=12, tail=2
+        const int ratio = 4;
+        const size_t max_comp = (size_t)(layout.max_seq_len / ratio) + 16u;
+
+        struct LayerBufs {
+            std::vector<uint8_t> kv_cache;
+            std::vector<float> kv_scales;
+            std::vector<uint8_t> comp_kv;
+            std::vector<float> comp_kv_scales;
+            std::vector<uint16_t> comp_ik;
+            std::vector<float> comp_raw_kv;
+            std::vector<float> comp_raw_score;
+        };
+        auto alloc_layers = [&](std::vector<LayerBufs>& bufs, std::vector<ink::DsSlotLayerView>& views) {
+            bufs.resize(2);
+            views.resize(2);
+            for (int l = 0; l < 2; ++l) {
+                bufs[l].kv_cache.assign((size_t)layout.max_slots * layout.kv_ring_cap * layout.head_dim, 0u);
+                bufs[l].kv_scales.assign((size_t)layout.max_slots * layout.kv_ring_cap * 8u, 0.0f);
+                views[l].kv_cache = bufs[l].kv_cache.data();
+                views[l].kv_scales = bufs[l].kv_scales.data();
+                if (l == 0) {
+                    views[l].compress_ratio = ratio;
+                    bufs[l].comp_kv.assign((size_t)layout.max_slots * max_comp * layout.head_dim, 0u);
+                    bufs[l].comp_kv_scales.assign((size_t)layout.max_slots * max_comp * 8u, 0.0f);
+                    bufs[l].comp_ik.assign((size_t)layout.max_slots * max_comp * layout.index_head_dim, 0u);
+                    bufs[l].comp_raw_kv.assign((size_t)layout.max_slots * layout.comp_raw_cap * layout.head_dim, 0.0f);
+                    bufs[l].comp_raw_score.assign((size_t)layout.max_slots * layout.comp_raw_cap * layout.head_dim, 0.0f);
+                    views[l].comp_kv = bufs[l].comp_kv.data();
+                    views[l].comp_kv_scales = bufs[l].comp_kv_scales.data();
+                    views[l].comp_ik = bufs[l].comp_ik.data();
+                    views[l].comp_raw_kv = bufs[l].comp_raw_kv.data();
+                    views[l].comp_raw_score = bufs[l].comp_raw_score.data();
+                }
+            }
+        };
+
+        std::vector<LayerBufs> src_bufs, dst_bufs;
+        std::vector<ink::DsSlotLayerView> src_views, dst_views;
+        alloc_layers(src_bufs, src_views);
+        alloc_layers(dst_bufs, dst_views);
+
+        // Populate slot 0 with deterministic non-trivial values
+        std::vector<float> orig_ik_f32((size_t)(valid_len / ratio) * layout.index_head_dim);
+        for (size_t i = 0; i < src_bufs[0].kv_cache.size(); ++i) src_bufs[0].kv_cache[i] = (uint8_t)((i * 37u + 11u) & 0xFFu);
+        for (size_t i = 0; i < src_bufs[0].comp_kv.size(); ++i) src_bufs[0].comp_kv[i] = (uint8_t)((i * 17u + 3u) & 0xFFu);
+        for (size_t i = 0; i < orig_ik_f32.size(); ++i) {
+            orig_ik_f32[i] = std::sin((float)i * 0.31f) * 7.5f;
+            src_bufs[0].comp_ik[i] = ink::ds_fp32_to_fp16_rn(orig_ik_f32[i]);
+        }
+        std::vector<int32_t> tok_hist(valid_len);
+        for (int i = 0; i < valid_len; ++i) tok_hist[i] = 1000 + i;
+
+        // 1. Export v2 and verify size savings vs v1
+        std::vector<uint8_t> blob_v2;
+        EXPECT_TRUE(ink::ds_export_slot_state_host(layout, src_views, tok_hist, 0, valid_len, blob_v2));
+        size_t sz_v1 = ink::ds_slot_state_compute_bytes(layout, src_views, valid_len, ink::kDsSlotStateVersionV1);
+        size_t sz_v2 = ink::ds_slot_state_compute_bytes(layout, src_views, valid_len, ink::kDsSlotStateVersionV2);
+        EXPECT_EQ(blob_v2.size(), sz_v2);
+        EXPECT_EQ(sz_v1 - sz_v2, (size_t)(valid_len / ratio) * (size_t)layout.index_head_dim * 2u);
+
+        // 2. Import v2 into slot 1 and verify bit-exact parity
+        std::vector<int32_t> restored_hist;
+        EXPECT_TRUE(ink::ds_import_slot_state_host(layout, dst_views, restored_hist, 1, valid_len, blob_v2));
+        EXPECT_EQ(restored_hist.size(), tok_hist.size());
+        for (size_t i = 0; i < tok_hist.size(); ++i) EXPECT_EQ(restored_hist[i], tok_hist[i]);
+        size_t slot1_ik_off = max_comp * (size_t)layout.index_head_dim;
+        for (size_t i = 0; i < orig_ik_f32.size(); ++i) {
+            EXPECT_EQ(dst_bufs[0].comp_ik[slot1_ik_off + i], src_bufs[0].comp_ik[i]);
+        }
+
+        // 3. Synthesize a legacy v1 blob (FP32 comp_ik) and verify v1->v2 restore converts to bit-identical FP16 RN
+        std::vector<uint8_t> blob_v1;
+        {
+            ink::DsSlotStateHeader hdr{};
+            std::memcpy(&hdr, blob_v2.data(), sizeof(hdr));
+            hdr.version = ink::kDsSlotStateVersionV1;
+            hdr.flags &= ~ink::kDsSlotFlagFp16CompIk;
+
+            // Locate layer 0 comp_ik offset inside blob_v2:
+            size_t l0_ik_off = sizeof(hdr) + (size_t)valid_len * sizeof(int32_t)
+                + (size_t)hdr.swa_rows * layout.head_dim * sizeof(uint8_t)
+                + (size_t)hdr.swa_rows * 8u * sizeof(float)
+                + (size_t)(valid_len / ratio) * layout.head_dim * sizeof(uint8_t)
+                + (size_t)(valid_len / ratio) * 8u * sizeof(float);
+            size_t l0_ik_v2_bytes = orig_ik_f32.size() * sizeof(uint16_t);
+            blob_v1.insert(blob_v1.end(), blob_v2.begin(), blob_v2.begin() + (ptrdiff_t)l0_ik_off);
+            std::memcpy(blob_v1.data(), &hdr, sizeof(hdr));
+            const uint8_t* f32p = reinterpret_cast<const uint8_t*>(orig_ik_f32.data());
+            blob_v1.insert(blob_v1.end(), f32p, f32p + orig_ik_f32.size() * sizeof(float));
+            blob_v1.insert(blob_v1.end(), blob_v2.begin() + (ptrdiff_t)(l0_ik_off + l0_ik_v2_bytes), blob_v2.end());
+        }
+        EXPECT_EQ(blob_v1.size(), sz_v1);
+        EXPECT_TRUE(ink::ds_validate_slot_state(layout, dst_views, valid_len, blob_v1));
+        std::fill(dst_bufs[0].comp_ik.begin(), dst_bufs[0].comp_ik.end(), (uint16_t)0xFFFFu);
+        EXPECT_TRUE(ink::ds_import_slot_state_host(layout, dst_views, restored_hist, 1, valid_len, blob_v1));
+        for (size_t i = 0; i < orig_ik_f32.size(); ++i) {
+            EXPECT_EQ(dst_bufs[0].comp_ik[slot1_ik_off + i], ink::ds_fp32_to_fp16_rn(orig_ik_f32[i]));
+        }
+
+        // 4. Reject invalid version / inconsistent flags / truncated blob
+        {
+            auto bad = blob_v2;
+            ink::DsSlotStateHeader h{};
+            std::memcpy(&h, bad.data(), sizeof(h));
+            h.version = 3u;
+            std::memcpy(bad.data(), &h, sizeof(h));
+            EXPECT_TRUE(!ink::ds_validate_slot_state(layout, dst_views, valid_len, bad));
+
+            bad = blob_v2;
+            std::memcpy(&h, bad.data(), sizeof(h));
+            h.flags &= ~ink::kDsSlotFlagFp16CompIk;
+            std::memcpy(bad.data(), &h, sizeof(h));
+            EXPECT_TRUE(!ink::ds_validate_slot_state(layout, dst_views, valid_len, bad));
+
+            bad = blob_v2;
+            bad.pop_back();
+            EXPECT_TRUE(!ink::ds_validate_slot_state(layout, dst_views, valid_len, bad));
+        }
+    });
+
+    run_test("deepseek_idx_score_tile_32_bounds", [] {
+        constexpr uint32_t kTile = 32u;
+        for (uint32_t T : {1u, 7u, 31u, 32u, 33u, 64u, 512u, 4096u}) {
+            uint32_t covered = 0u;
+            for (uint32_t tc = 0u; tc < T; tc += kTile) {
+                uint32_t tn = std::min<uint32_t>(kTile, T - tc);
+                EXPECT_TRUE(tn > 0u && tn <= kTile);
+                EXPECT_EQ(tc, covered);
+                covered += tn;
+            }
+            EXPECT_EQ(covered, T);
+        }
+        // Safe idx_score_rows sizing: 32 for max_slots <= 32, expands cleanly for max_slots > 32
+        auto calc_rows = [](size_t Tmax, size_t max_slots) {
+            size_t cap = std::max<size_t>(32u, max_slots);
+            return std::min<size_t>(std::max<size_t>(Tmax, cap), cap);
+        };
+        EXPECT_EQ(calc_rows(512u, 1u), (size_t)32u);
+        EXPECT_EQ(calc_rows(512u, 8u), (size_t)32u);
+        EXPECT_EQ(calc_rows(512u, 24u), (size_t)32u);
+        EXPECT_EQ(calc_rows(512u, 48u), (size_t)48u);
+    });
+
+    run_test("deepseek_cold_moe_partition_nvme_roundtrip_and_parity", [] {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        std::string base = (fs::temp_directory_path() / ("wg_ds_cold_moe_test_" + std::to_string((long)::getpid()))).string();
+        fs::remove_all(base, ec);
+        fs::create_directories(base, ec);
+
+        constexpr int L = 3;
+        constexpr uint32_t E = 64u;
+        constexpr int pct = 15; // 15% of 64 = 9 (non-parity) or 2 * (32*15/100) = 8 (parity)
+
+        // 1. Default deterministic partition (non-parity & parity)
+        auto p_nopar = ink::DsColdMoePlan::build(L, E, pct, false, nullptr);
+        EXPECT_TRUE(p_nopar.active());
+        EXPECT_EQ(p_nopar.layers[0].n_cold, 9u);
+        EXPECT_EQ(p_nopar.layers[0].n_hot, 55u);
+        for (uint32_t e = 0; e < 55u; ++e) EXPECT_EQ(p_nopar.layers[0].expert_to_hot[e], (int32_t)e);
+        for (uint32_t e = 55u; e < E; ++e) EXPECT_EQ(p_nopar.layers[0].expert_to_hot[e], -1);
+
+        auto p_par = ink::DsColdMoePlan::build(L, E, pct, true, nullptr);
+        EXPECT_TRUE(p_par.active());
+        EXPECT_EQ(p_par.layers[0].n_cold, 8u);
+        EXPECT_EQ(p_par.layers[0].n_hot, 56u);
+        EXPECT_EQ(p_par.layers[0].hot_even_orig.size(), (size_t)28u);
+        EXPECT_EQ(p_par.layers[0].hot_odd_orig.size(), (size_t)28u);
+        for (uint32_t e = 0; e < E; ++e) {
+            int32_t h = p_par.layers[0].expert_to_hot[e];
+            int32_t c = p_par.layers[0].expert_to_cold[e];
+            EXPECT_TRUE((h >= 0) != (c >= 0));
+            if (h >= 0) EXPECT_EQ((uint32_t)h & 1u, e & 1u); // parity preserved!
+        }
+
+        // 2. Profile-guided partition: give high hit counts to highest expert IDs -> they MUST stay hot!
+        std::vector<uint64_t> counts((size_t)L * E, 1ull);
+        for (int l = 0; l < L; ++l) {
+            counts[(size_t)l * E + 60u] = 100000ull;
+            counts[(size_t)l * E + 61u] = 90000ull;
+            counts[(size_t)l * E + 0u] = 0ull;
+            counts[(size_t)l * E + 1u] = 0ull;
+        }
+        std::string prof_path = base + "/expert_hits.txt";
+        std::string err;
+        EXPECT_TRUE(ink::save_ds_expert_profile(prof_path, L, (int)E, counts, err));
+        std::vector<uint64_t> loaded_counts;
+        EXPECT_TRUE(ink::load_ds_expert_profile(prof_path, L, (int)E, loaded_counts, err));
+        EXPECT_EQ(loaded_counts, counts);
+
+        auto p_prof = ink::DsColdMoePlan::build(L, E, pct, true, &loaded_counts);
+        EXPECT_TRUE(p_prof.fingerprint != p_par.fingerprint);
+        EXPECT_TRUE(p_prof.layers[0].expert_to_hot[60] >= 0);
+        EXPECT_TRUE(p_prof.layers[0].expert_to_hot[61] >= 0);
+        EXPECT_EQ(p_prof.layers[0].expert_to_hot[0], -1); // 0 hits -> evicted to NVMe
+        EXPECT_EQ(p_prof.layers[0].expert_to_hot[1], -1);
+
+        // 3. NVMe backing store write + validate + bit-exact pread roundtrip
+        const uint64_t model_fp = 0x123456789ABCDEF0ull;
+        std::string wgcm_path = ink::ds_cold_moe_file_path(base, 0u, p_prof.fingerprint);
+        uint64_t max_recs = 0;
+        for (const auto& lp : p_prof.layers) max_recs += lp.n_cold;
+
+        std::vector<std::vector<uint8_t>> expected_payloads((size_t)L * E);
+        {
+            ink::DsColdMoeStoreWriter w;
+            EXPECT_TRUE(w.begin(wgcm_path, 2u, 0u, p_prof, model_fp, max_recs, err));
+            for (int l = 0; l < L; ++l) {
+                for (uint32_t oe : p_prof.layers[(size_t)l].cold_orig) {
+                    ink::DsColdMoeRecord rec{};
+                    rec.layer = (uint32_t)l;
+                    rec.orig_expert_id = oe;
+                    rec.is_odd = oe & 1u;
+                    rec.gate_bits = 3u; rec.up_bits = 3u; rec.down_bits = 3u;
+                    rec.gate_rows = (oe & 1u) ? 512u : 640u;
+                    rec.gate_cols = 256u;
+                    rec.down_rows = 256u;
+                    rec.down_cols = rec.gate_rows;
+                    rec.gate_t_bytes = 1024u + (oe & 1u) * 128u;
+                    rec.up_t_bytes = rec.gate_t_bytes;
+                    rec.down_t_bytes = rec.gate_t_bytes;
+                    rec.suh_gate_bytes = rec.gate_cols * 2u;
+                    rec.svh_gate_bytes = rec.gate_rows * 2u;
+                    rec.suh_up_bytes = rec.gate_cols * 2u;
+                    rec.svh_up_bytes = rec.gate_rows * 2u;
+                    rec.suh_down_bytes = rec.down_cols * 2u;
+                    rec.svh_down_bytes = rec.down_rows * 2u;
+                    auto& buf = expected_payloads[(size_t)l * E + oe];
+                    buf.resize((size_t)rec.expected_total_bytes());
+                    for (size_t i = 0; i < buf.size(); ++i) {
+                        buf[i] = (uint8_t)((l * 131u + oe * 17u + i * 7u) & 0xFFu);
+                    }
+                    EXPECT_TRUE(w.append_expert(rec, buf.data(), err));
+                }
+            }
+            uint64_t written_bytes = 0;
+            EXPECT_TRUE(w.finalize(err, &written_bytes));
+            EXPECT_TRUE(written_bytes > 0u);
+        }
+
+        {
+            ink::DsColdMoeStoreReader r;
+            EXPECT_TRUE(r.open_and_validate(wgcm_path, 2u, 0u, p_prof, model_fp, err));
+            EXPECT_EQ(r.num_records(), (size_t)max_recs);
+            std::vector<uint8_t> stage(65536u);
+            for (int l = 0; l < L; ++l) {
+                for (uint32_t oe : p_prof.layers[(size_t)l].cold_orig) {
+                    ink::DsColdMoeRecord rec{};
+                    EXPECT_TRUE(r.read_expert((uint32_t)l, oe, stage.data(), stage.size(), rec, err, true));
+                    const auto& exp = expected_payloads[(size_t)l * E + oe];
+                    EXPECT_EQ(rec.total_bytes, (uint64_t)exp.size());
+                    EXPECT_TRUE(std::memcmp(stage.data(), exp.data(), exp.size()) == 0);
+                }
+                // Hot expert must NOT be in cold store
+                EXPECT_TRUE(r.find_record((uint32_t)l, 60u) == nullptr);
+            }
+            // Reject wrong rank / wrong model_fp / wrong plan
+            ink::DsColdMoeStoreReader bad_r;
+            EXPECT_TRUE(!bad_r.open_and_validate(wgcm_path, 2u, 1u, p_prof, model_fp, err));
+            EXPECT_TRUE(!bad_r.open_and_validate(wgcm_path, 2u, 0u, p_prof, model_fp ^ 1ull, err));
+            EXPECT_TRUE(!bad_r.open_and_validate(wgcm_path, 2u, 0u, p_par, model_fp, err));
+        }
+
+        // 4. Symlink safety: predictable .tmp.<pid> symlink must never be followed or truncated
+        {
+            std::string victim = base + "/victim.txt";
+            {
+                std::ofstream vf(victim, std::ios::binary);
+                vf << "DO_NOT_TRUNCATE";
+            }
+            std::string trap_wgcm = wgcm_path + ".tmp." + std::to_string((long)::getpid());
+            fs::create_symlink(victim, trap_wgcm, ec);
+            ink::DsColdMoeStoreWriter w;
+            EXPECT_TRUE(w.begin(wgcm_path, 2u, 0u, p_prof, model_fp, max_recs, err));
+            w.abort();
+            std::ifstream vf(victim, std::ios::binary);
+            std::string contents((std::istreambuf_iterator<char>(vf)), std::istreambuf_iterator<char>());
+            EXPECT_EQ(contents, std::string("DO_NOT_TRUNCATE"));
+        }
+
+        fs::remove_all(base, ec);
+    });
+
+    run_test("deepseek_cold_moe_cli_flag_parsing", [] {
+        ink::DsColdMoeConfig cfg;
+        std::string err;
+        const char* argv_ok[] = {
+            "warpgrid", "--cold-moe-pct", "15",
+            "--moe-nvme-dir", "/mnt/nvme/cold",
+            "--hot-experts", "/tmp/hot.txt",
+            "--export-expert-profile", "/tmp/out.txt"
+        };
+        int argc_ok = (int)(sizeof(argv_ok) / sizeof(argv_ok[0]));
+        for (int i = 1; i < argc_ok; ++i) {
+            int rc = ink::parse_ds_cold_moe_cli_flag(argc_ok, argv_ok, i, cfg, err);
+            EXPECT_EQ(rc, 1);
+        }
+        EXPECT_EQ(cfg.cold_pct, 15);
+        EXPECT_EQ(cfg.nvme_dir, std::string("/mnt/nvme/cold"));
+        EXPECT_EQ(cfg.hot_experts_path, std::string("/tmp/hot.txt"));
+        EXPECT_EQ(cfg.export_profile_path, std::string("/tmp/out.txt"));
+        EXPECT_EQ(ink::ds_cold_moe_resolve_dir(cfg, "/mnt/rc"), std::string("/mnt/nvme/cold"));
+
+        ink::DsColdMoeConfig cfg_def;
+        EXPECT_EQ(ink::ds_cold_moe_resolve_dir(cfg_def, "/mnt/rc"), std::string("/mnt/rc"));
+        EXPECT_EQ(ink::ds_cold_moe_resolve_dir(cfg_def, ""), std::string("/tmp/wg-ds-moe-nvme"));
+
+        // Reject out-of-range and malformed values
+        const char* bad1[] = {"warpgrid", "--cold-moe-pct", "51"};
+        int idx = 1;
+        EXPECT_EQ(ink::parse_ds_cold_moe_cli_flag(3, bad1, idx, cfg_def, err), -1);
+        const char* bad2[] = {"warpgrid", "--cold-moe-pct", "-5"};
+        idx = 1;
+        EXPECT_EQ(ink::parse_ds_cold_moe_cli_flag(3, bad2, idx, cfg_def, err), -1);
+        const char* bad3[] = {"warpgrid", "--cold-moe-pct", "abc"};
+        idx = 1;
+        EXPECT_EQ(ink::parse_ds_cold_moe_cli_flag(3, bad3, idx, cfg_def, err), -1);
+        const char* bad4[] = {"warpgrid", "--cold-moe-pct"};
+        idx = 1;
+        EXPECT_EQ(ink::parse_ds_cold_moe_cli_flag(2, bad4, idx, cfg_def, err), -1);
     });
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

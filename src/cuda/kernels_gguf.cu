@@ -2356,7 +2356,7 @@ __global__ void k_ds_comp_group_reduce(const float* raw_kv, const float* raw_sco
     }
 }
 
-__global__ void k_ds_indexer_score_topk(const float* idx_q, const float* comp_ik, const float* idx_w,
+__global__ void k_ds_indexer_score_topk(const float* idx_q, const uint16_t* comp_ik, const float* idx_w,
                                         float* scratch_scores, int32_t* out_topk,
                                         uint32_t T, uint32_t start_pos, uint32_t n_comp, uint32_t max_comp,
                                         uint32_t n_idx_head, uint32_t idx_dim, uint32_t ratio,
@@ -2394,11 +2394,11 @@ __global__ void k_ds_indexer_score_topk(const float* idx_q, const float* comp_ik
         __syncthreads();
 
         for (uint32_t c = warp; c < n_elig; c += 8u) {
-            const float* kp = comp_ik + (size_t)c * 128u;
-            float k0 = kp[lane];
-            float k1 = kp[lane + 32u];
-            float k2 = kp[lane + 64u];
-            float k3 = kp[lane + 96u];
+            const uint16_t* kp = comp_ik + (size_t)c * 128u;
+            float k0 = __half2float(__ushort_as_half(kp[lane]));
+            float k1 = __half2float(__ushort_as_half(kp[lane + 32u]));
+            float k2 = __half2float(__ushort_as_half(kp[lane + 64u]));
+            float k3 = __half2float(__ushort_as_half(kp[lane + 96u]));
             float tot = 0.0f;
             for (uint32_t h = 0; h < n_idx_head; ++h) {
                 const __half* qh = s_q[h];
@@ -2413,12 +2413,12 @@ __global__ void k_ds_indexer_score_topk(const float* idx_q, const float* comp_ik
         }
     } else {
         for (uint32_t c = warp; c < n_elig; c += 8u) {
-            const float* kp = comp_ik + (size_t)c * idx_dim;
+            const uint16_t* kp = comp_ik + (size_t)c * idx_dim;
             float tot = 0.0f;
             for (uint32_t h = 0; h < n_idx_head; ++h) {
                 const float* qh = qp + (size_t)h * idx_dim;
                 float dot = 0.0f;
-                for (uint32_t d = lane; d < idx_dim; d += 32u) dot = fmaf(qh[d], kp[d], dot);
+                for (uint32_t d = lane; d < idx_dim; d += 32u) dot = fmaf(qh[d], __half2float(__ushort_as_half(kp[d])), dot);
                 float s = warp_sum(dot);
                 if (lane == 0u && s > 0.0f) tot = fmaf(wp[h] * iw_scale, s, tot);
             }
@@ -3735,7 +3735,7 @@ __device__ __forceinline__ void ds_indexer_dpos_resolve_elig(
 }
 
 __device__ __forceinline__ void ds_indexer_score_tiles_mma_impl(
-    const float* __restrict__ qp, const float* __restrict__ comp_ik, const float* __restrict__ wp,
+    const float* __restrict__ qp, const uint16_t* __restrict__ comp_ik, const float* __restrict__ wp,
     float* __restrict__ score_ptr,
     uint32_t n_elig, uint32_t tile_begin, uint32_t tile_end,
     uint32_t n_idx_head, float iw_scale,
@@ -3783,7 +3783,7 @@ __device__ __forceinline__ void ds_indexer_score_tiles_mma_impl(
 
     __shared__ alignas(16) __half k_smem[32][136];
     __shared__ float s_partial[4][32];
-    bool k_aligned = ((reinterpret_cast<uintptr_t>(comp_ik) & 15u) == 0u);
+    bool k_aligned = ((reinterpret_cast<uintptr_t>(comp_ik) & 7u) == 0u);
     bool warp_active = (warp * 16u < n_idx_head);
 
     for (uint32_t tile = tile_begin; tile < tile_end; ++tile) {
@@ -3796,18 +3796,13 @@ __device__ __forceinline__ void ds_indexer_score_tiles_mma_impl(
             uint2 packed = {0u, 0u};
             if (c < n_elig) {
                 uint32_t src_blk = (tree_blks != nullptr && c >= prefix_blks) ? (uint32_t)tree_blks[c - prefix_blks] : c;
-                const float* kp = comp_ik + (size_t)src_blk * 128u + d4;
-                float f0, f1, f2, f3;
+                const uint16_t* kp = comp_ik + (size_t)src_blk * 128u + d4;
                 if (k_aligned) {
-                    float4 fv = *reinterpret_cast<const float4*>(kp);
-                    f0 = fv.x; f1 = fv.y; f2 = fv.z; f3 = fv.w;
+                    packed = *reinterpret_cast<const uint2*>(kp);
                 } else {
-                    f0 = kp[0]; f1 = kp[1]; f2 = kp[2]; f3 = kp[3];
+                    packed.x = (uint32_t)kp[0] | ((uint32_t)kp[1] << 16);
+                    packed.y = (uint32_t)kp[2] | ((uint32_t)kp[3] << 16);
                 }
-                half2 h01 = __floats2half2_rn(f0, f1);
-                half2 h23 = __floats2half2_rn(f2, f3);
-                packed.x = *reinterpret_cast<const uint32_t*>(&h01);
-                packed.y = *reinterpret_cast<const uint32_t*>(&h23);
             }
             *reinterpret_cast<uint2*>(&k_smem[r][d4]) = packed;
         }
@@ -4049,7 +4044,7 @@ __device__ __forceinline__ void ds_indexer_topk_radix_impl(
 }
 
 __device__ __forceinline__ void ds_indexer_score_topk_mma_impl(
-    const float* __restrict__ qp, const float* __restrict__ comp_ik, const float* __restrict__ wp,
+    const float* __restrict__ qp, const uint16_t* __restrict__ comp_ik, const float* __restrict__ wp,
     float* __restrict__ sc_buf, int32_t* __restrict__ dst,
     uint32_t n_elig, uint32_t n_idx_head, uint32_t top_k, float iw_scale,
     uint32_t prefix_blks = 0u, const int32_t* __restrict__ tree_blks = nullptr) {
@@ -4067,7 +4062,7 @@ __device__ __forceinline__ void ds_indexer_score_topk_mma_impl(
     ds_indexer_topk_radix_impl<128u>(score_ptr, dst, n_elig, top_k, prefix_blks, tree_blks);
 }
 
-__global__ void k_ds_indexer_score_split_mma(const float* __restrict__ idx_q, const float* __restrict__ comp_ik,
+__global__ void k_ds_indexer_score_split_mma(const float* __restrict__ idx_q, const uint16_t* __restrict__ comp_ik,
                                              const float* __restrict__ idx_w, float* __restrict__ scratch_scores,
                                              uint32_t T, uint32_t start_pos, uint32_t n_comp, uint32_t max_comp,
                                              uint32_t n_idx_head, uint32_t ratio, uint32_t top_k, float iw_scale) {
@@ -4109,7 +4104,7 @@ __global__ void k_ds_indexer_topk_radix(const float* __restrict__ scratch_scores
         n_elig, top_k);
 }
 
-__global__ void k_ds_indexer_score_dpos_split_mma(const float* __restrict__ idx_q, const float* __restrict__ comp_ik_base,
+__global__ void k_ds_indexer_score_dpos_split_mma(const float* __restrict__ idx_q, const uint16_t* __restrict__ comp_ik_base,
                                                   const float* __restrict__ idx_w, float* __restrict__ scratch_scores,
                                                   const int32_t* __restrict__ d_pos_slot,
                                                   uint32_t T, uint32_t max_comp, uint32_t n_idx_head, uint32_t ratio,
@@ -4165,7 +4160,7 @@ __global__ void k_ds_indexer_topk_dpos_radix(const float* __restrict__ scratch_s
         n_elig, top_k, prefix_blks, tree_blks_ptr);
 }
 
-__global__ void k_ds_indexer_score_batched_split_mma(const float* __restrict__ idx_q, const float* __restrict__ comp_ik_base,
+__global__ void k_ds_indexer_score_batched_split_mma(const float* __restrict__ idx_q, const uint16_t* __restrict__ comp_ik_base,
                                                      const float* __restrict__ idx_w, float* __restrict__ scratch_scores,
                                                      const int32_t* __restrict__ d_slots, const int32_t* __restrict__ d_pos,
                                                      uint32_t B, uint32_t max_comp, uint32_t n_idx_head, uint32_t ratio,
@@ -4209,7 +4204,7 @@ __global__ void k_ds_indexer_topk_batched_radix(const float* __restrict__ scratc
         n_elig, top_k);
 }
 
-__global__ void k_ds_indexer_score_topk_mma(const float* __restrict__ idx_q, const float* __restrict__ comp_ik,
+__global__ void k_ds_indexer_score_topk_mma(const float* __restrict__ idx_q, const uint16_t* __restrict__ comp_ik,
                                             const float* __restrict__ idx_w, float* __restrict__ scratch_scores,
                                             int32_t* __restrict__ out_topk,
                                             uint32_t T, uint32_t start_pos, uint32_t n_comp, uint32_t max_comp,
@@ -4232,7 +4227,7 @@ __global__ void k_ds_indexer_score_topk_mma(const float* __restrict__ idx_q, con
         n_elig, n_idx_head, top_k, iw_scale);
 }
 
-__global__ void k_ds_indexer_score_topk_dpos_mma(const float* __restrict__ idx_q, const float* __restrict__ comp_ik_base,
+__global__ void k_ds_indexer_score_topk_dpos_mma(const float* __restrict__ idx_q, const uint16_t* __restrict__ comp_ik_base,
                                                  const float* __restrict__ idx_w, float* __restrict__ scratch_scores,
                                                  int32_t* __restrict__ out_topk, const int32_t* __restrict__ d_pos_slot,
                                                  uint32_t T, uint32_t max_comp, uint32_t n_idx_head, uint32_t ratio,
@@ -4261,7 +4256,7 @@ __global__ void k_ds_indexer_score_topk_dpos_mma(const float* __restrict__ idx_q
         prefix_blks, tree_blks_ptr);
 }
 
-__global__ void k_ds_indexer_score_topk_batched_mma(const float* __restrict__ idx_q, const float* __restrict__ comp_ik_base,
+__global__ void k_ds_indexer_score_topk_batched_mma(const float* __restrict__ idx_q, const uint16_t* __restrict__ comp_ik_base,
                                                     const float* __restrict__ idx_w, float* __restrict__ scratch_scores,
                                                     int32_t* __restrict__ out_topk,
                                                     const int32_t* __restrict__ d_slots, const int32_t* __restrict__ d_pos,
@@ -4284,7 +4279,7 @@ __global__ void k_ds_indexer_score_topk_batched_mma(const float* __restrict__ id
         n_elig, n_idx_head, top_k, iw_scale);
 }
 
-void launch_indexer_score_topk(const float* idx_q, const float* comp_ik, const float* idx_w,
+void launch_indexer_score_topk(const float* idx_q, const uint16_t* comp_ik, const float* idx_w,
                                float* scratch_scores, int32_t* out_topk,
                                uint32_t T, uint32_t start_pos, uint32_t n_comp, uint32_t max_comp,
                                uint32_t n_idx_head, uint32_t idx_dim, uint32_t ratio,
@@ -6742,7 +6737,7 @@ __global__ void k_ds_comp_group_reduce_dpos(const float* __restrict__ raw_kv_bas
 __global__ void k_ds_comp_scatter_rope_dpos(const float* __restrict__ new_kv,
                                             const float* __restrict__ new_ik,
                                             uint16_t* __restrict__ dst_comp_kv_base,
-                                            float* __restrict__ dst_comp_ik_base,
+                                            uint16_t* __restrict__ dst_comp_ik_base,
                                             const int32_t* __restrict__ d_pos_slot,
                                             uint32_t T, uint32_t max_new, uint32_t max_comp,
                                             uint32_t ratio, uint32_t head_dim, uint32_t idx_dim,
@@ -6783,7 +6778,8 @@ __global__ void k_ds_comp_scatter_rope_dpos(const float* __restrict__ new_kv,
     uint32_t ik_nope = (idx_dim > n_rot) ? (idx_dim - n_rot) : 0u;
     if (d < idx_dim) {
         const float* sik = new_ik + (size_t)b * idx_dim;
-        float* dik = dst_comp_ik_base + ((size_t)slot * max_comp + blk) * idx_dim;
+        uint16_t* dik = dst_comp_ik_base + ((size_t)slot * max_comp + blk) * idx_dim;
+        float ik_val;
         if (n_rot >= 2u && d >= ik_nope) {
             uint32_t rel = d - ik_nope;
             uint32_t pair = rel >> 1;
@@ -6792,14 +6788,15 @@ __global__ void k_ds_comp_scatter_rope_dpos(const float* __restrict__ new_kv,
             float s = sinf(theta);
             float x0 = sik[ik_nope + pair * 2u];
             float x1 = sik[ik_nope + pair * 2u + 1u];
-            dik[d] = (rel & 1u) ? (x0 * s + x1 * c) : (x0 * c - x1 * s);
+            ik_val = (rel & 1u) ? (x0 * s + x1 * c) : (x0 * c - x1 * s);
         } else {
-            dik[d] = sik[d];
+            ik_val = sik[d];
         }
+        dik[d] = __half_as_ushort(__float2half_rn(ik_val));
     }
 }
 
-__global__ void k_ds_indexer_score_topk_dpos(const float* idx_q, const float* comp_ik_base, const float* idx_w,
+__global__ void k_ds_indexer_score_topk_dpos(const float* idx_q, const uint16_t* comp_ik_base, const float* idx_w,
                                              float* scratch_scores, int32_t* out_topk,
                                              const int32_t* d_pos_slot, uint32_t T, uint32_t max_comp,
                                              uint32_t n_idx_head, uint32_t idx_dim, uint32_t ratio,
@@ -6855,7 +6852,7 @@ __global__ void k_ds_indexer_score_topk_dpos(const float* idx_q, const float* co
         return;
     }
 
-    const float* comp_ik = comp_ik_base + (size_t)slot * max_comp * idx_dim;
+    const uint16_t* comp_ik = comp_ik_base + (size_t)slot * max_comp * idx_dim;
     float* sc_buf = scratch_scores + (size_t)t * max_comp;
     const float* qp = idx_q + (size_t)t * n_idx_head * idx_dim;
     const float* wp = idx_w + (size_t)t * n_idx_head;
@@ -6872,11 +6869,11 @@ __global__ void k_ds_indexer_score_topk_dpos(const float* idx_q, const float* co
 
         for (uint32_t c = warp; c < n_elig; c += 8u) {
             uint32_t src_blk = (has_tree_map && c >= prefix_blks) ? (uint32_t)s_tree_blks[c - prefix_blks] : c;
-            const float* kp = comp_ik + (size_t)src_blk * 128u;
-            float k0 = kp[lane];
-            float k1 = kp[lane + 32u];
-            float k2 = kp[lane + 64u];
-            float k3 = kp[lane + 96u];
+            const uint16_t* kp = comp_ik + (size_t)src_blk * 128u;
+            float k0 = __half2float(__ushort_as_half(kp[lane]));
+            float k1 = __half2float(__ushort_as_half(kp[lane + 32u]));
+            float k2 = __half2float(__ushort_as_half(kp[lane + 64u]));
+            float k3 = __half2float(__ushort_as_half(kp[lane + 96u]));
             float tot = 0.0f;
             for (uint32_t h = 0; h < n_idx_head; ++h) {
                 const __half* qh = s_q[h];
@@ -6892,12 +6889,12 @@ __global__ void k_ds_indexer_score_topk_dpos(const float* idx_q, const float* co
     } else {
         for (uint32_t c = warp; c < n_elig; c += 8u) {
             uint32_t src_blk = (has_tree_map && c >= prefix_blks) ? (uint32_t)s_tree_blks[c - prefix_blks] : c;
-            const float* kp = comp_ik + (size_t)src_blk * idx_dim;
+            const uint16_t* kp = comp_ik + (size_t)src_blk * idx_dim;
             float tot = 0.0f;
             for (uint32_t h = 0; h < n_idx_head; ++h) {
                 const float* qh = qp + (size_t)h * idx_dim;
                 float dot = 0.0f;
-                for (uint32_t d = lane; d < idx_dim; d += 32u) dot = fmaf(qh[d], kp[d], dot);
+                for (uint32_t d = lane; d < idx_dim; d += 32u) dot = fmaf(qh[d], __half2float(__ushort_as_half(kp[d])), dot);
                 float s = warp_sum(dot);
                 if (lane == 0u && s > 0.0f) tot = fmaf(wp[h] * iw_scale, s, tot);
             }
@@ -7500,7 +7497,7 @@ __global__ void k_ds_comp_group_reduce_batched(const float* __restrict__ raw_kv_
 __global__ void k_ds_comp_scatter_rope_batched(const float* __restrict__ new_kv,
                                                const float* __restrict__ new_ik,
                                                uint16_t* __restrict__ dst_comp_kv_base,
-                                               float* __restrict__ dst_comp_ik_base,
+                                               uint16_t* __restrict__ dst_comp_ik_base,
                                                const int32_t* __restrict__ slots,
                                                const int32_t* __restrict__ positions,
                                                uint32_t B, uint32_t max_comp,
@@ -7538,7 +7535,8 @@ __global__ void k_ds_comp_scatter_rope_batched(const float* __restrict__ new_kv,
     uint32_t ik_nope = (idx_dim > n_rot) ? (idx_dim - n_rot) : 0u;
     if (d < idx_dim) {
         const float* sik = new_ik + (size_t)b * idx_dim;
-        float* dik = dst_comp_ik_base + ((size_t)slot * max_comp + blk) * idx_dim;
+        uint16_t* dik = dst_comp_ik_base + ((size_t)slot * max_comp + blk) * idx_dim;
+        float ik_val;
         if (n_rot >= 2u && d >= ik_nope) {
             uint32_t rel = d - ik_nope;
             uint32_t pair = rel >> 1;
@@ -7547,10 +7545,11 @@ __global__ void k_ds_comp_scatter_rope_batched(const float* __restrict__ new_kv,
             float s = sinf(theta);
             float x0 = sik[ik_nope + pair * 2u];
             float x1 = sik[ik_nope + pair * 2u + 1u];
-            dik[d] = (rel & 1u) ? (x0 * s + x1 * c) : (x0 * c - x1 * s);
+            ik_val = (rel & 1u) ? (x0 * s + x1 * c) : (x0 * c - x1 * s);
         } else {
-            dik[d] = sik[d];
+            ik_val = sik[d];
         }
+        dik[d] = __half_as_ushort(__float2half_rn(ik_val));
     }
 }
 
@@ -7566,7 +7565,7 @@ void launch_comp_group_reduce_dpos(const float* raw_kv_base, const float* raw_sc
 }
 
 void launch_comp_scatter_rope_dpos(const float* new_kv, const float* new_ik,
-                                   uint16_t* dst_comp_kv_base, float* dst_comp_ik_base,
+                                   uint16_t* dst_comp_kv_base, uint16_t* dst_comp_ik_base,
                                    const int32_t* d_pos_slot, uint32_t T, uint32_t max_new,
                                    uint32_t max_comp, uint32_t ratio, uint32_t head_dim,
                                    uint32_t idx_dim, uint32_t n_rot, float freq_base, cudaStream_t stream) {
@@ -7587,7 +7586,7 @@ void launch_comp_group_reduce_batched(const float* raw_kv_base, const float* raw
 }
 
 void launch_comp_scatter_rope_batched(const float* new_kv, const float* new_ik,
-                                      uint16_t* dst_comp_kv_base, float* dst_comp_ik_base,
+                                      uint16_t* dst_comp_kv_base, uint16_t* dst_comp_ik_base,
                                       const int32_t* slots, const int32_t* positions,
                                       uint32_t B, uint32_t max_comp, uint32_t ratio, uint32_t head_dim,
                                       uint32_t idx_dim, uint32_t n_rot, float freq_base, cudaStream_t stream) {
@@ -7598,7 +7597,7 @@ void launch_comp_scatter_rope_batched(const float* new_kv, const float* new_ik,
         ratio, head_dim, idx_dim, n_rot, freq_base);
 }
 
-void launch_indexer_score_topk_dpos(const float* idx_q, const float* comp_ik_base, const float* idx_w,
+void launch_indexer_score_topk_dpos(const float* idx_q, const uint16_t* comp_ik_base, const float* idx_w,
                                     float* scratch_scores, int32_t* out_topk, const int32_t* d_pos_slot,
                                     uint32_t T, uint32_t max_comp, uint32_t n_idx_head, uint32_t idx_dim,
                                     uint32_t ratio, uint32_t sliding_window, uint32_t top_k,
@@ -7890,7 +7889,7 @@ __global__ void k_ds_kv_write_f16(const float* __restrict__ src, uint16_t* __res
     uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
     uint32_t t = blockIdx.y;
     if (d >= head_dim || t >= T) return;
-    __half h = __float2half(src[(size_t)t * head_dim + d]);
+    __half h = __float2half_rn(src[(size_t)t * head_dim + d]);
     size_t pos = (size_t)kv_ring_pos(start_pos + t, ring_cap);
     reinterpret_cast<__half*>(kv_cache_slot)[pos * head_dim + d] = h;
 }
@@ -7904,7 +7903,7 @@ __global__ void k_ds_kv_write_f16_dpos(const float* __restrict__ src, uint16_t* 
     uint32_t start_pos = (uint32_t)d_pos_slot[0];
     size_t slot = (size_t)(uint32_t)d_pos_slot[1];
     size_t pos = (size_t)kv_ring_pos(start_pos + t, max_seq_len);
-    __half h = __float2half(src[(size_t)t * head_dim + d]);
+    __half h = __float2half_rn(src[(size_t)t * head_dim + d]);
     reinterpret_cast<__half*>(kv_cache)[(slot * (size_t)max_seq_len + pos) * (size_t)head_dim + d] = h;
 }
 
@@ -8440,7 +8439,7 @@ void launch_dspark_confidence_f16(const float* h_norm, const uint16_t* markov_w1
         h_norm, markov_w1_bf16, conf_w_f16, markov_toks, out_probs, S, L, D, rank, vocab_size);
 }
 
-__global__ void k_ds_indexer_score_topk_batched(const float* idx_q, const float* comp_ik_base, const float* idx_w,
+__global__ void k_ds_indexer_score_topk_batched(const float* idx_q, const uint16_t* comp_ik_base, const float* idx_w,
                                                 float* scratch_scores, int32_t* out_topk,
                                                 const int32_t* d_slots, const int32_t* d_pos, uint32_t B,
                                                 uint32_t max_comp, uint32_t n_idx_head, uint32_t idx_dim,
@@ -8465,7 +8464,7 @@ __global__ void k_ds_indexer_score_topk_batched(const float* idx_q, const float*
         return;
     }
 
-    const float* comp_ik = comp_ik_base + (size_t)slot * max_comp * idx_dim;
+    const uint16_t* comp_ik = comp_ik_base + (size_t)slot * max_comp * idx_dim;
     float* sc_buf = scratch_scores + (size_t)t * max_comp;
     const float* qp = idx_q + (size_t)t * n_idx_head * idx_dim;
     const float* wp = idx_w + (size_t)t * n_idx_head;
@@ -8481,11 +8480,11 @@ __global__ void k_ds_indexer_score_topk_batched(const float* idx_q, const float*
         __syncthreads();
 
         for (uint32_t c = warp; c < n_elig; c += 8u) {
-            const float* kp = comp_ik + (size_t)c * 128u;
-            float k0 = kp[lane];
-            float k1 = kp[lane + 32u];
-            float k2 = kp[lane + 64u];
-            float k3 = kp[lane + 96u];
+            const uint16_t* kp = comp_ik + (size_t)c * 128u;
+            float k0 = __half2float(__ushort_as_half(kp[lane]));
+            float k1 = __half2float(__ushort_as_half(kp[lane + 32u]));
+            float k2 = __half2float(__ushort_as_half(kp[lane + 64u]));
+            float k3 = __half2float(__ushort_as_half(kp[lane + 96u]));
             float tot = 0.0f;
             for (uint32_t h = 0; h < n_idx_head; ++h) {
                 const __half* qh = s_q[h];
@@ -8500,12 +8499,12 @@ __global__ void k_ds_indexer_score_topk_batched(const float* idx_q, const float*
         }
     } else {
         for (uint32_t c = warp; c < n_elig; c += 8u) {
-            const float* kp = comp_ik + (size_t)c * idx_dim;
+            const uint16_t* kp = comp_ik + (size_t)c * idx_dim;
             float tot = 0.0f;
             for (uint32_t h = 0; h < n_idx_head; ++h) {
                 const float* qh = qp + (size_t)h * idx_dim;
                 float dot = 0.0f;
-                for (uint32_t d = lane; d < idx_dim; d += 32u) dot = fmaf(qh[d], kp[d], dot);
+                for (uint32_t d = lane; d < idx_dim; d += 32u) dot = fmaf(qh[d], __half2float(__ushort_as_half(kp[d])), dot);
                 float s = warp_sum(dot);
                 if (lane == 0u && s > 0.0f) tot = fmaf(wp[h] * iw_scale, s, tot);
             }
@@ -8714,7 +8713,7 @@ __global__ void k_ds_mqa_sink_comp_attn_8w_batched(const float* __restrict__ Q,
     }
 }
 
-void launch_indexer_score_topk_batched(const float* idx_q, const float* comp_ik_base, const float* idx_w,
+void launch_indexer_score_topk_batched(const float* idx_q, const uint16_t* comp_ik_base, const float* idx_w,
                                        float* scratch_scores, int32_t* out_topk,
                                        const int32_t* d_slots, const int32_t* d_pos, uint32_t B,
                                        uint32_t max_comp, uint32_t n_idx_head, uint32_t idx_dim,
@@ -9228,7 +9227,7 @@ __global__ void k_ds_comp_scatter_rope_fp8(const float* __restrict__ new_kv,
                                            const float* __restrict__ new_ik,
                                            uint8_t* __restrict__ dst_comp_kv_base,
                                            float* __restrict__ dst_comp_scales_base,
-                                           float* __restrict__ dst_comp_ik_base,
+                                           uint16_t* __restrict__ dst_comp_ik_base,
                                            const int32_t* __restrict__ d_arg0,
                                            const int32_t* __restrict__ d_arg1,
                                            uint32_t T_or_B, uint32_t max_new, uint32_t max_comp,
@@ -9294,7 +9293,8 @@ __global__ void k_ds_comp_scatter_rope_fp8(const float* __restrict__ new_kv,
     uint32_t ik_nope = (idx_dim > n_rot) ? (idx_dim - n_rot) : 0u;
     if (tid < idx_dim) {
         const float* sik = new_ik + (size_t)b * idx_dim;
-        float* dik = dst_comp_ik_base + row * idx_dim;
+        uint16_t* dik = dst_comp_ik_base + row * idx_dim;
+        float ik_val;
         if (n_rot >= 2u && tid >= ik_nope) {
             uint32_t rel = tid - ik_nope;
             uint32_t pair = rel >> 1;
@@ -9303,10 +9303,11 @@ __global__ void k_ds_comp_scatter_rope_fp8(const float* __restrict__ new_kv,
             sincosf(theta, &s, &c);
             float x0 = sik[ik_nope + pair * 2u];
             float x1 = sik[ik_nope + pair * 2u + 1u];
-            dik[tid] = (rel & 1u) ? (x0 * s + x1 * c) : (x0 * c - x1 * s);
+            ik_val = (rel & 1u) ? (x0 * s + x1 * c) : (x0 * c - x1 * s);
         } else {
-            dik[tid] = sik[tid];
+            ik_val = sik[tid];
         }
+        dik[tid] = __half_as_ushort(__float2half_rn(ik_val));
     }
 }
 
@@ -9344,7 +9345,7 @@ void launch_kv_norm_rope_write_fp8_batched(const float* kv_in, const float* norm
 
 void launch_comp_scatter_rope_fp8_dpos(const float* new_kv, const float* new_ik,
                                        uint8_t* dst_comp_kv_base, float* dst_comp_scales_base,
-                                       float* dst_comp_ik_base,
+                                       uint16_t* dst_comp_ik_base,
                                        const int32_t* d_pos_slot, uint32_t T, uint32_t max_new,
                                        uint32_t max_comp, uint32_t ratio, uint32_t head_dim,
                                        uint32_t idx_dim, uint32_t n_rot, float freq_base, cudaStream_t stream,
@@ -9357,7 +9358,7 @@ void launch_comp_scatter_rope_fp8_dpos(const float* new_kv, const float* new_ik,
 
 void launch_comp_scatter_rope_fp8_batched(const float* new_kv, const float* new_ik,
                                           uint8_t* dst_comp_kv_base, float* dst_comp_scales_base,
-                                          float* dst_comp_ik_base,
+                                          uint16_t* dst_comp_ik_base,
                                           const int32_t* d_slots, const int32_t* d_pos, uint32_t B,
                                           uint32_t max_comp, uint32_t ratio, uint32_t head_dim,
                                           uint32_t idx_dim, uint32_t n_rot, float freq_base, cudaStream_t stream) {
@@ -10321,6 +10322,43 @@ void launch_slice_cols_f32(const float* src, float* dst, uint32_t T, uint32_t fu
         uint32_t total = T * local_K;
         k_slice_cols_f32<<<(total + 255u) / 256u, 256, 0, stream>>>(src, dst, T, full_K, local_K, col_off);
     }
+}
+
+__global__ void k_cold_moe_remap_ids(const int32_t* __restrict__ topk_ids,
+                                     const int32_t* __restrict__ expert_to_hot,
+                                     int32_t* __restrict__ out_hot_ids,
+                                     uint32_t* __restrict__ out_cold_flag,
+                                     uint64_t* __restrict__ layer_hit_counts,
+                                     uint32_t n_slots, uint32_t n_experts) {
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_slots) return;
+    int32_t e = topk_ids[i];
+    if (e >= 0 && (uint32_t)e < n_experts) {
+        if (layer_hit_counts != nullptr) {
+            atomicAdd(reinterpret_cast<unsigned long long*>(&layer_hit_counts[(uint32_t)e]), 1ULL);
+        }
+        if (expert_to_hot != nullptr) {
+            int32_t h = expert_to_hot[(uint32_t)e];
+            if (out_hot_ids != nullptr) out_hot_ids[i] = h;
+            if (h < 0 && out_cold_flag != nullptr) {
+                atomicOr(out_cold_flag, 1u);
+            }
+        } else if (out_hot_ids != nullptr) {
+            out_hot_ids[i] = e;
+        }
+    } else if (out_hot_ids != nullptr) {
+        out_hot_ids[i] = -1;
+    }
+}
+
+void launch_cold_moe_remap_ids(const int32_t* topk_ids, const int32_t* expert_to_hot,
+                               int32_t* out_hot_ids, uint32_t* out_cold_flag,
+                               uint64_t* layer_hit_counts,
+                               uint32_t n_slots, uint32_t n_experts,
+                               cudaStream_t stream) {
+    if (n_slots == 0u || n_experts == 0u) return;
+    k_cold_moe_remap_ids<<<(n_slots + 255u) / 256u, 256, 0, stream>>>(
+        topk_ids, expert_to_hot, out_hot_ids, out_cold_flag, layer_hit_counts, n_slots, n_experts);
 }
 
 }
