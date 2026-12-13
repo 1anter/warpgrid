@@ -14931,6 +14931,310 @@ int main() {
             fx.model->set_script(std::move(ids));
         });
     });
+
+    run_test("test_json_depth_limit_and_numeric_bounds", []() {
+        // 1. Exact depth kMaxJsonDepth (128) succeeds for both arrays and objects.
+        {
+            std::string nested_arr(json::kMaxJsonDepth, '[');
+            nested_arr += "42";
+            nested_arr.append(json::kMaxJsonDepth, ']');
+            auto v = json::parse(nested_arr);
+            EXPECT_TRUE(v.is_array());
+
+            std::string nested_obj;
+            for (int i = 0; i < json::kMaxJsonDepth; ++i) nested_obj += "{\"a\":";
+            nested_obj += "1";
+            nested_obj.append(json::kMaxJsonDepth, '}');
+            auto vo = json::parse(nested_obj);
+            EXPECT_TRUE(vo.is_object());
+        }
+        // 2. Depth kMaxJsonDepth + 1 (129) and extreme depth (10000) throw cleanly without stack overflow.
+        for (int depth : {json::kMaxJsonDepth + 1, 512, 10000}) {
+            std::string too_deep_arr(static_cast<size_t>(depth), '[');
+            too_deep_arr += "1";
+            too_deep_arr.append(static_cast<size_t>(depth), ']');
+            bool threw = false;
+            try {
+                (void)json::parse(too_deep_arr);
+            } catch (const std::runtime_error& e) {
+                threw = std::string(e.what()).find("depth") != std::string::npos;
+            }
+            EXPECT_TRUE(threw);
+        }
+        {
+            std::string too_deep_obj;
+            for (int i = 0; i < json::kMaxJsonDepth + 1; ++i) too_deep_obj += "{\"k\":";
+            too_deep_obj += "null";
+            too_deep_obj.append(json::kMaxJsonDepth + 1, '}');
+            bool threw = false;
+            try {
+                (void)json::parse(too_deep_obj);
+            } catch (const std::runtime_error& e) {
+                threw = std::string(e.what()).find("depth") != std::string::npos;
+            }
+            EXPECT_TRUE(threw);
+        }
+
+        // 3. Non-finite and out-of-range JSON numbers in as_int / as_i64 return default without UB.
+        {
+            auto pos_inf = json::parse("1e999");
+            auto neg_inf = json::parse("-1e999");
+            auto huge_pos = json::parse("1e30");
+            auto huge_neg = json::parse("-1e30");
+            auto int_over = json::parse("2147483648");
+            auto int_under = json::parse("-2147483649");
+            auto i64_over = json::parse("9223372036854775808");
+            json::Value nan_v;
+            nan_v.type = json::Value::Number;
+            nan_v.num = std::numeric_limits<double>::quiet_NaN();
+
+            EXPECT_EQ(pos_inf.as_int(77), 77);
+            EXPECT_EQ(neg_inf.as_int(77), 77);
+            EXPECT_EQ(huge_pos.as_int(77), 77);
+            EXPECT_EQ(huge_neg.as_int(77), 77);
+            EXPECT_EQ(int_over.as_int(77), 77);
+            EXPECT_EQ(int_under.as_int(77), 77);
+            EXPECT_EQ(nan_v.as_int(77), 77);
+
+            EXPECT_EQ(pos_inf.as_i64(99), (int64_t)99);
+            EXPECT_EQ(neg_inf.as_i64(99), (int64_t)99);
+            EXPECT_EQ(huge_pos.as_i64(99), (int64_t)99);
+            EXPECT_EQ(huge_neg.as_i64(99), (int64_t)99);
+            EXPECT_EQ(i64_over.as_i64(99), (int64_t)99);
+            EXPECT_EQ(nan_v.as_i64(99), (int64_t)99);
+
+            // Boundary valid values must succeed.
+            auto int_max_v = json::parse("2147483647");
+            auto int_min_v = json::parse("-2147483648");
+            EXPECT_EQ(int_max_v.as_int(-1), INT_MAX);
+            EXPECT_EQ(int_min_v.as_int(1), INT_MIN);
+            json::Value i64_min_v;
+            i64_min_v.type = json::Value::Number;
+            i64_min_v.num = -9223372036854775808.0;
+            EXPECT_EQ(i64_min_v.as_i64(0), INT64_MIN);
+            json::Value i64_near_max_v;
+            i64_near_max_v.type = json::Value::Number;
+            i64_near_max_v.num = 9223372036854774784.0;
+            EXPECT_EQ(i64_near_max_v.as_i64(0), (int64_t)9223372036854774784LL);
+        }
+    });
+
+    run_test("test_auth_strict_content_length_and_transfer_encoding", []() {
+        using ink::ContentLengthStatus;
+        auto r_abs = ink::parse_content_length_strict("GET /health HTTP/1.1\r\nHost: localhost");
+        EXPECT_TRUE(r_abs.status == ContentLengthStatus::Absent);
+        EXPECT_EQ(r_abs.value, (size_t)0);
+
+        auto r_ok = ink::parse_content_length_strict("POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 42");
+        EXPECT_TRUE(r_ok.status == ContentLengthStatus::Valid);
+        EXPECT_EQ(r_ok.value, (size_t)42);
+
+        auto r_dup_same = ink::parse_content_length_strict(
+            "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 42\r\ncontent-length: 42");
+        EXPECT_TRUE(r_dup_same.status == ContentLengthStatus::Valid);
+        EXPECT_EQ(r_dup_same.value, (size_t)42);
+
+        auto r_dup_diff = ink::parse_content_length_strict(
+            "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 42\r\nContent-Length: 10");
+        EXPECT_TRUE(r_dup_diff.status == ContentLengthStatus::Invalid);
+
+        auto r_neg = ink::parse_content_length_strict("POST /v1/chat/completions HTTP/1.1\r\nContent-Length: -5");
+        EXPECT_TRUE(r_neg.status == ContentLengthStatus::Invalid);
+
+        auto r_junk = ink::parse_content_length_strict("POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 12abc");
+        EXPECT_TRUE(r_junk.status == ContentLengthStatus::Invalid);
+
+        auto r_empty = ink::parse_content_length_strict("POST /v1/chat/completions HTTP/1.1\r\nContent-Length:   ");
+        EXPECT_TRUE(r_empty.status == ContentLengthStatus::Invalid);
+
+        auto r_ovf = ink::parse_content_length_strict(
+            "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 99999999999999999999999999999999");
+        EXPECT_TRUE(r_ovf.status == ContentLengthStatus::Overflow);
+        EXPECT_EQ(ink::parse_content_length(
+            "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 99999999999999999999999999999999"), (size_t)0);
+
+        EXPECT_TRUE(ink::has_transfer_encoding("POST /v1/chat/completions HTTP/1.1\r\nTransfer-Encoding: chunked"));
+        EXPECT_TRUE(ink::has_transfer_encoding("POST /v1/chat/completions HTTP/1.1\r\ntransfer-encoding: gzip, chunked"));
+        EXPECT_TRUE(!ink::has_transfer_encoding("POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 10"));
+    });
+
+    run_test("test_http_edge_hardening_caps_framing_and_timeouts", []() {
+        struct MinimalEdgeServer : public ink::HttpServerBase {
+            MinimalEdgeServer(int port)
+                : ink::HttpServerBase("edge-test", port, "", "", false, "", "mock", 1, 512, false) {}
+            void handle_chat(ink::socket_t fd, const json::Value&) override {
+                send_json(fd, 200, "{\"ok\":true}");
+            }
+            void log_listening() const override {}
+        };
+
+        const int port = e7::free_tcp_port();
+        auto srv = std::make_unique<MinimalEdgeServer>(port);
+        srv->set_read_timeout_ms(80);
+        srv->set_write_timeout_ms(500);
+        std::thread srv_thr([&]() { srv->run(); });
+        struct StopGuard {
+            MinimalEdgeServer* s;
+            std::thread* t;
+            ~StopGuard() {
+                if (s) s->request_stop();
+                if (t && t->joinable()) t->join();
+            }
+        } stop_guard{srv.get(), &srv_thr};
+
+        // Wait until server accepts /health
+        bool ready = false;
+        for (int i = 0; i < 100; ++i) {
+            auto r = cov::http_req(port, "GET", "/health");
+            if (r.status == 200) { ready = true; break; }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        EXPECT_TRUE(ready);
+
+        auto send_raw_and_read = [&](const std::string& raw) -> std::string {
+            ink::socket_t cfd = cov::connect_port(port);
+            if (cfd == ink::kInvalidSocket) return "";
+            ink::HttpServerBase::set_socket_timeout_ms(cfd, SO_RCVTIMEO, 1000);
+            (void)ink::HttpServerBase::send_all(cfd, raw);
+            std::string resp;
+            char buf[2048];
+            while (true) {
+                ssize_t n = ::recv(cfd, buf, static_cast<int>(sizeof(buf)), 0);
+                if (n <= 0) break;
+                resp.append(buf, static_cast<size_t>(n));
+            }
+            ink::win32::close_socket(cfd);
+            return resp;
+        };
+
+        // 1. Oversized header (> 64 KiB) -> HTTP 431 (both with and without terminator)
+        {
+            std::string big_hdr = "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pad: ";
+            big_hdr.append(ink::HttpServerBase::kMaxHttpHeaderBytes + 256, 'A');
+            big_hdr += "\r\n\r\n";
+            std::string resp = send_raw_and_read(big_hdr);
+            EXPECT_TRUE(resp.find("HTTP/1.1 431 ") != std::string::npos);
+        }
+        {
+            std::string big_unterminated = "GET /health HTTP/1.1\r\nX-Pad: ";
+            big_unterminated.append(ink::HttpServerBase::kMaxHttpHeaderBytes + 512, 'B');
+            std::string resp = send_raw_and_read(big_unterminated);
+            EXPECT_TRUE(resp.find("HTTP/1.1 431 ") != std::string::npos);
+        }
+
+        // 2. Oversized Content-Length (> 64 MiB) -> HTTP 413 immediately without sending body
+        {
+            std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: " +
+                              std::to_string(ink::HttpServerBase::kMaxHttpBodyBytes + 1) + "\r\n\r\n";
+            std::string resp = send_raw_and_read(req);
+            EXPECT_TRUE(resp.find("HTTP/1.1 413 ") != std::string::npos);
+        }
+
+        // 3. Content-Length overflow, malformed, conflicting -> HTTP 400; Transfer-Encoding -> 501 / 400
+        {
+            std::string r_ovf = send_raw_and_read(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 99999999999999999999999999\r\n\r\n");
+            EXPECT_TRUE(r_ovf.find("HTTP/1.1 400 ") != std::string::npos);
+
+            std::string r_neg = send_raw_and_read(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: -10\r\n\r\n");
+            EXPECT_TRUE(r_neg.find("HTTP/1.1 400 ") != std::string::npos);
+
+            std::string r_dup = send_raw_and_read(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello");
+            EXPECT_TRUE(r_dup.find("HTTP/1.1 400 ") != std::string::npos);
+
+            std::string r_te = send_raw_and_read(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n");
+            EXPECT_TRUE(r_te.find("HTTP/1.1 501 ") != std::string::npos);
+
+            std::string r_te_cl = send_raw_and_read(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\nhello");
+            EXPECT_TRUE(r_te_cl.find("HTTP/1.1 400 ") != std::string::npos);
+        }
+
+        // 4. Deeply nested JSON over HTTP -> HTTP 400 (no stack overflow)
+        {
+            std::string deep(200, '[');
+            deep += "1";
+            deep.append(200, ']');
+            auto r = cov::http_req(port, "POST", "/v1/chat/completions", deep);
+            EXPECT_EQ(r.status, 400);
+        }
+
+        // 5. Slowloris read timeout (SO_RCVTIMEO = 80ms) closes connection & releases slot quickly
+        {
+            ink::socket_t slow_fd = cov::connect_port(port);
+            EXPECT_TRUE(slow_fd != ink::kInvalidSocket);
+            EXPECT_TRUE(ink::HttpServerBase::send_all(slow_fd, "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"));
+            // Wait for server to time out and drop active_connections back to 0 (well under 1s)
+            auto t0 = std::chrono::steady_clock::now();
+            bool released = false;
+            while (std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(1000)) {
+                char probe[16];
+                ink::HttpServerBase::set_socket_timeout_ms(slow_fd, SO_RCVTIMEO, 50);
+                ssize_t nr = ::recv(slow_fd, probe, sizeof(probe), 0);
+                if (nr == 0) {
+                    released = true;
+                    break;
+                }
+            }
+            EXPECT_TRUE(released);
+            ink::win32::close_socket(slow_fd);
+
+            // Confirm active_connections returns to 0
+            auto t1 = std::chrono::steady_clock::now();
+            while (srv->active_connections() > 0 &&
+                   std::chrono::steady_clock::now() - t1 < std::chrono::milliseconds(500)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            EXPECT_EQ(srv->active_connections(), 0);
+        }
+
+        // 6. Stalled-write timeout (SO_SNDTIMEO = 50ms) causes send_all() to fail cleanly without hanging
+        {
+            ink::socket_t lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+            EXPECT_TRUE(lfd != ink::kInvalidSocket);
+            int opt = 1;
+            ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&opt), sizeof(opt));
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            addr.sin_port = 0;
+            int small_buf = 4096;
+            ::setsockopt(lfd, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&small_buf), sizeof(small_buf));
+            EXPECT_EQ(::bind(lfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)), 0);
+            EXPECT_EQ(::listen(lfd, 1), 0);
+            socklen_t alen = sizeof(addr);
+            EXPECT_EQ(::getsockname(lfd, reinterpret_cast<sockaddr*>(&addr), &alen), 0);
+            int peer_port = ntohs(addr.sin_port);
+
+            ink::socket_t sender = cov::connect_port(peer_port);
+            EXPECT_TRUE(sender != ink::kInvalidSocket);
+            ink::socket_t stalled_peer = ::accept(lfd, nullptr, nullptr);
+            EXPECT_TRUE(stalled_peer != ink::kInvalidSocket);
+
+            ::setsockopt(sender, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&small_buf), sizeof(small_buf));
+            ::setsockopt(stalled_peer, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&small_buf), sizeof(small_buf));
+            EXPECT_TRUE(ink::HttpServerBase::set_socket_timeout_ms(sender, SO_SNDTIMEO, 50));
+
+            // Loopback buffers (notably Windows AFD) can absorb >8 MiB before backpressure kicks in.
+            std::string chunk(1024 * 1024, 'Z');
+            auto t0 = std::chrono::steady_clock::now();
+            bool ok = true;
+            for (int iter = 0; iter < 128 && ok; ++iter) {
+                ok = ink::HttpServerBase::send_all(sender, chunk);
+            }
+            auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+            EXPECT_TRUE(!ok);
+            EXPECT_TRUE(elapsed_ms < 4000);
+
+            ink::win32::close_socket(sender);
+            ink::win32::close_socket(stalled_peer);
+            ink::win32::close_socket(lfd);
+        }
+    });
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

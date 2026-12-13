@@ -9,11 +9,14 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 #endif
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <climits>
 #include <condition_variable>
 #include <csignal>
 #include <cstdio>
@@ -138,6 +141,10 @@ class HttpServerBase {
 public:
     static constexpr int kDefaultMaxConcurrentConnections = 256;
     static constexpr int kMaxConfigurableConnections = 4096;
+    static constexpr size_t kMaxHttpHeaderBytes = 64 * 1024;
+    static constexpr size_t kMaxHttpBodyBytes = 64 * 1024 * 1024;
+    static constexpr int kDefaultSocketReadTimeoutMs = 30000;
+    static constexpr int kDefaultSocketWriteTimeoutMs = 30000;
 
 protected:
     struct ClientConnState {
@@ -173,6 +180,8 @@ protected:
     int max_connections_ = kDefaultMaxConcurrentConnections;
     std::vector<ClientThreadEntry> client_threads_;
     std::atomic<int> keepalive_interval_ms_{kSseKeepaliveIntervalMs};
+    std::atomic<int> read_timeout_ms_{kDefaultSocketReadTimeoutMs};
+    std::atomic<int> write_timeout_ms_{kDefaultSocketWriteTimeoutMs};
 
     void reap_finished_client_threads_locked() {
         for (auto it = client_threads_.begin(); it != client_threads_.end(); ) {
@@ -259,6 +268,36 @@ public:
         keepalive_interval_ms_.store(std::max(5, ms), std::memory_order_relaxed);
     }
 
+    void set_read_timeout_ms(int ms) {
+        read_timeout_ms_.store(std::max(0, ms), std::memory_order_relaxed);
+    }
+
+    int read_timeout_ms() const {
+        return read_timeout_ms_.load(std::memory_order_relaxed);
+    }
+
+    void set_write_timeout_ms(int ms) {
+        write_timeout_ms_.store(std::max(0, ms), std::memory_order_relaxed);
+    }
+
+    int write_timeout_ms() const {
+        return write_timeout_ms_.load(std::memory_order_relaxed);
+    }
+
+    static bool set_socket_timeout_ms(socket_t fd, int optname, int timeout_ms) {
+        if (fd == kInvalidSocket || timeout_ms < 0) return false;
+#ifdef _WIN32
+        DWORD tv_ms = static_cast<DWORD>(timeout_ms);
+        return ::setsockopt(fd, SOL_SOCKET, optname,
+                            reinterpret_cast<const char*>(&tv_ms), sizeof(tv_ms)) == 0;
+#else
+        struct timeval tv{};
+        tv.tv_sec = timeout_ms / 1000;
+        tv.tv_usec = (timeout_ms % 1000) * 1000;
+        return ::setsockopt(fd, SOL_SOCKET, optname, &tv, sizeof(tv)) == 0;
+#endif
+    }
+
     void mark_unhealthy(const std::string& reason) {
         {
             std::lock_guard<std::mutex> lk(health_mu_);
@@ -320,8 +359,20 @@ public:
 #else
             int flags = 0;
 #endif
-            ssize_t n = ::send(fd, data.data() + sent, static_cast<int>(data.size() - sent), flags);
-            if (n <= 0) return false;
+            const size_t rem = data.size() - sent;
+#ifdef _WIN32
+            const int chunk = static_cast<int>(std::min<size_t>(rem, static_cast<size_t>(INT_MAX)));
+            ssize_t n = ::send(fd, data.data() + sent, chunk, flags);
+#else
+            ssize_t n = ::send(fd, data.data() + sent, rem, flags);
+#endif
+            if (n < 0) {
+#ifndef _WIN32
+                if (errno == EINTR) continue;
+#endif
+                return false;
+            }
+            if (n == 0) return false;
             sent += static_cast<size_t>(n);
         }
         return true;
@@ -334,7 +385,10 @@ public:
             case 400: return "Bad Request";
             case 401: return "Unauthorized";
             case 404: return "Not Found";
+            case 413: return "Content Too Large";
+            case 431: return "Request Header Fields Too Large";
             case 500: return "Internal Server Error";
+            case 501: return "Not Implemented";
             case 503: return "Service Unavailable";
             default:  return "Error";
         }
@@ -499,6 +553,15 @@ public:
             socket_t cfd = ::accept(sfd, nullptr, nullptr);
             if (cfd == kInvalidSocket) {
                 if (stop_requested_.load(std::memory_order_acquire)) break;
+#ifdef _WIN32
+                if (::WSAGetLastError() == WSAEMFILE) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+#else
+                if (errno == EMFILE || errno == ENFILE) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+#endif
                 continue;
             }
 #ifdef SO_NOSIGPIPE
@@ -551,6 +614,7 @@ public:
             }
             if (rejected) {
                 metrics_.on_request_error();
+                set_socket_timeout_ms(cfd, SO_SNDTIMEO, 100);
                 send_json(cfd, 503,
                           format_openai_error_json("Too many concurrent connections",
                                                    "server_error", "server_overloaded"));
@@ -715,19 +779,53 @@ protected:
     }
 
     void handle_client(socket_t fd) {
+        const int rcv_timeout = read_timeout_ms_.load(std::memory_order_relaxed);
+        const int snd_timeout = write_timeout_ms_.load(std::memory_order_relaxed);
+        if (rcv_timeout > 0) {
+            set_socket_timeout_ms(fd, SO_RCVTIMEO, rcv_timeout);
+        }
+        if (snd_timeout > 0) {
+            set_socket_timeout_ms(fd, SO_SNDTIMEO, snd_timeout);
+        }
+
         std::string buf;
         char tmp[4096];
         size_t header_end = std::string::npos;
         size_t content_len = 0;
+        size_t expected_total = 0;
         std::string method, path;
 
         while (true) {
-            ssize_t n = ::recv(fd, tmp, static_cast<int>(sizeof(tmp)), 0);
-            if (n <= 0) break;
+            size_t to_read = sizeof(tmp);
+            if (header_end != std::string::npos) {
+                if (buf.size() >= expected_total) break;
+                to_read = std::min<size_t>(sizeof(tmp), expected_total - buf.size());
+            }
+            ssize_t n = ::recv(fd, tmp, static_cast<int>(to_read), 0);
+            if (n < 0) {
+#ifndef _WIN32
+                if (errno == EINTR) {
+                    if (stop_requested_.load(std::memory_order_acquire)) break;
+                    continue;
+                }
+#endif
+                break;
+            }
+            if (n == 0) break;
+            const size_t prev_size = buf.size();
             buf.append(tmp, static_cast<size_t>(n));
             if (header_end == std::string::npos) {
-                header_end = buf.find("\r\n\r\n");
+                const size_t search_from = (prev_size >= 3) ? (prev_size - 3) : 0;
+                header_end = buf.find("\r\n\r\n", search_from);
                 if (header_end != std::string::npos) {
+                    if (header_end > kMaxHttpHeaderBytes) {
+                        metrics_.on_request_error();
+                        send_json(fd, 431,
+                                  format_openai_error_json("Request headers too large",
+                                                           "invalid_request_error",
+                                                           "request_header_fields_too_large"));
+                        return;
+                    }
                     std::string_view hdrs(buf.data(), header_end);
                     std::string_view req_line = hdrs.substr(0, hdrs.find("\r\n"));
                     bool valid_req_line = parse_request_line(req_line, method, path);
@@ -740,12 +838,53 @@ protected:
                             return;
                         }
                     }
-                    content_len = parse_content_length(hdrs);
+                    const auto cl_res = parse_content_length_strict(hdrs);
+                    if (has_transfer_encoding(hdrs)) {
+                        metrics_.on_request_error();
+                        if (cl_res.status != ContentLengthStatus::Absent) {
+                            send_json(fd, 400,
+                                      format_openai_error_json("Conflicting Transfer-Encoding and Content-Length headers",
+                                                               "invalid_request_error",
+                                                               "invalid_framing"));
+                        } else {
+                            send_json(fd, 501,
+                                      format_openai_error_json("Transfer-Encoding is not supported; use Content-Length",
+                                                               "invalid_request_error",
+                                                               "unsupported_transfer_encoding"));
+                        }
+                        return;
+                    }
+                    if (cl_res.status == ContentLengthStatus::Invalid ||
+                        cl_res.status == ContentLengthStatus::Overflow) {
+                        metrics_.on_request_error();
+                        send_json(fd, 400,
+                                  format_openai_error_json("Invalid Content-Length header",
+                                                           "invalid_request_error",
+                                                           "invalid_content_length"));
+                        return;
+                    }
+                    content_len = (cl_res.status == ContentLengthStatus::Valid) ? cl_res.value : 0;
+                    if (content_len > kMaxHttpBodyBytes) {
+                        metrics_.on_request_error();
+                        send_json(fd, 413,
+                                  format_openai_error_json("Request body too large",
+                                                           "invalid_request_error",
+                                                           "content_too_large"));
+                        return;
+                    }
+                    expected_total = header_end + 4 + content_len;
+                } else if (buf.size() >= kMaxHttpHeaderBytes + 4) {
+                    metrics_.on_request_error();
+                    send_json(fd, 431,
+                              format_openai_error_json("Request headers too large",
+                                                       "invalid_request_error",
+                                                       "request_header_fields_too_large"));
+                    return;
                 }
             }
-            if (header_end != std::string::npos && buf.size() >= header_end + 4 + content_len) break;
+            if (header_end != std::string::npos && buf.size() >= expected_total) break;
         }
-        if (header_end == std::string::npos) return;
+        if (header_end == std::string::npos || buf.size() < expected_total) return;
 
         std::string body = buf.substr(header_end + 4, content_len);
 

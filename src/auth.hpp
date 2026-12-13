@@ -7,6 +7,7 @@
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <string_view>
 
@@ -78,11 +79,26 @@ inline bool is_dashboard_public_path(std::string_view method, std::string_view p
     return false;
 }
 
-// Extract Content-Length from an HTTP header block (case-insensitive header name).
-inline size_t parse_content_length(std::string_view header_block) {
+enum class ContentLengthStatus {
+    Absent,
+    Valid,
+    Invalid,
+    Overflow,
+};
+
+struct ContentLengthResult {
+    ContentLengthStatus status = ContentLengthStatus::Absent;
+    size_t value = 0;
+};
+
+// Strictly parse Content-Length from an HTTP header block (case-insensitive header name).
+// Rejects empty/non-digit/negative values, size_t overflow, and conflicting duplicate headers.
+inline ContentLengthResult parse_content_length_strict(std::string_view header_block) {
     size_t pos = header_block.find('\n');
-    if (pos == std::string_view::npos) return 0;
+    if (pos == std::string_view::npos) return {};
     ++pos;
+    bool found = false;
+    size_t parsed_len = 0;
     while (pos < header_block.size()) {
         size_t eol = header_block.find('\n', pos);
         std::string_view line = (eol == std::string_view::npos)
@@ -94,18 +110,62 @@ inline size_t parse_content_length(std::string_view header_block) {
             std::string_view name = line.substr(0, colon);
             if (ascii_iequals(name, "content-length")) {
                 std::string_view val = trim_http_ows(line.substr(colon + 1));
+                if (val.empty()) {
+                    return {ContentLengthStatus::Invalid, 0};
+                }
                 size_t len = 0;
                 for (char c : val) {
-                    if (c < '0' || c > '9') break;
-                    len = len * 10 + static_cast<size_t>(c - '0');
+                    if (c < '0' || c > '9') {
+                        return {ContentLengthStatus::Invalid, 0};
+                    }
+                    const size_t digit = static_cast<size_t>(c - '0');
+                    if (len > (std::numeric_limits<size_t>::max() - digit) / 10) {
+                        return {ContentLengthStatus::Overflow, 0};
+                    }
+                    len = len * 10 + digit;
                 }
-                return len;
+                if (found && len != parsed_len) {
+                    return {ContentLengthStatus::Invalid, 0};
+                }
+                found = true;
+                parsed_len = len;
             }
         }
         if (eol == std::string_view::npos) break;
         pos = eol + 1;
     }
-    return 0;
+    if (!found) return {};
+    return {ContentLengthStatus::Valid, parsed_len};
+}
+
+// Return true if any Transfer-Encoding header is present in an HTTP header block.
+inline bool has_transfer_encoding(std::string_view header_block) {
+    size_t pos = header_block.find('\n');
+    if (pos == std::string_view::npos) return false;
+    ++pos;
+    while (pos < header_block.size()) {
+        size_t eol = header_block.find('\n', pos);
+        std::string_view line = (eol == std::string_view::npos)
+            ? header_block.substr(pos)
+            : header_block.substr(pos, eol - pos);
+        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+        size_t colon = line.find(':');
+        if (colon != std::string_view::npos && colon > 0) {
+            std::string_view name = line.substr(0, colon);
+            if (ascii_iequals(name, "transfer-encoding")) {
+                return true;
+            }
+        }
+        if (eol == std::string_view::npos) break;
+        pos = eol + 1;
+    }
+    return false;
+}
+
+// Backward-compatible helper: returns parsed Content-Length or 0 if absent/invalid.
+inline size_t parse_content_length(std::string_view header_block) {
+    const auto res = parse_content_length_strict(header_block);
+    return res.status == ContentLengthStatus::Valid ? res.value : 0;
 }
 
 // Validate an HTTP header block (request line + headers, without trailing \r\n\r\n)

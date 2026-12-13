@@ -4,12 +4,15 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <map>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace json {
+
+inline constexpr int kMaxJsonDepth = 128;
 
 struct Value {
     enum Type { Null, Bool, Number, String, Array, Object } type = Null;
@@ -26,8 +29,19 @@ struct Value {
     bool is_array() const { return type == Array; }
     bool is_object() const { return type == Object; }
 
-    int64_t as_i64(int64_t def = 0) const { return type == Number ? (int64_t)num : def; }
-    int as_int(int def = 0) const { return type == Number ? (int)num : def; }
+    int64_t as_i64(int64_t def = 0) const {
+        if (type != Number || !std::isfinite(num)) return def;
+        // -2^63 is exact in IEEE-754 double; +2^63 is exact while INT64_MAX rounds up to 2^63.
+        if (num < -9223372036854775808.0 || num >= 9223372036854775808.0) return def;
+        return static_cast<int64_t>(num);
+    }
+    int as_int(int def = 0) const {
+        if (type != Number || !std::isfinite(num)) return def;
+        constexpr double kMinInt = static_cast<double>(std::numeric_limits<int>::min());
+        constexpr double kMaxInt = static_cast<double>(std::numeric_limits<int>::max());
+        if (num < kMinInt || num > kMaxInt) return def;
+        return static_cast<int>(num);
+    }
     double as_double(double def = 0.0) const { return type == Number ? num : def; }
     bool as_bool(bool def = false) const { return type == Bool ? b : def; }
     const std::string& as_str() const { static const std::string e; return type == String ? str : e; }
@@ -119,7 +133,7 @@ class Parser {
         }
         throw std::runtime_error("JSON: unterminated string");
     }
-    Value parse_value() {
+    Value parse_value(int depth = 0) {
         skip_ws();
         if (p_ >= end_) throw std::runtime_error("JSON: unexpected EOF");
         char c = *p_;
@@ -127,6 +141,7 @@ class Parser {
             Value v; v.type = Value::String; v.str = parse_string(); return v;
         }
         if (c == '{') {
+            if (depth >= kMaxJsonDepth) throw std::runtime_error("JSON: nesting depth exceeded");
             ++p_;
             Value v; v.type = Value::Object;
             skip_ws();
@@ -137,7 +152,7 @@ class Parser {
                 skip_ws();
                 if (p_ >= end_ || *p_ != ':') throw std::runtime_error("JSON: expected ':'");
                 ++p_;
-                v.obj.emplace(std::move(k), parse_value());
+                v.obj.emplace(std::move(k), parse_value(depth + 1));
                 skip_ws();
                 if (p_ < end_ && *p_ == ',') { ++p_; continue; }
                 if (p_ < end_ && *p_ == '}') { ++p_; return v; }
@@ -145,12 +160,13 @@ class Parser {
             }
         }
         if (c == '[') {
+            if (depth >= kMaxJsonDepth) throw std::runtime_error("JSON: nesting depth exceeded");
             ++p_;
             Value v; v.type = Value::Array;
             skip_ws();
             if (p_ < end_ && *p_ == ']') { ++p_; return v; }
             while (true) {
-                v.arr.push_back(parse_value());
+                v.arr.push_back(parse_value(depth + 1));
                 skip_ws();
                 if (p_ < end_ && *p_ == ',') { ++p_; continue; }
                 if (p_ < end_ && *p_ == ']') { ++p_; return v; }
