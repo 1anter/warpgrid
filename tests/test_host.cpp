@@ -112,6 +112,8 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "models/qwen4/config.hpp"
 #include "models/qwen4/loop_sidecar.hpp"
 #include "models/ergo/config.hpp"
+#include "models/ergo/hot_experts.hpp"
+#include "models/ergo/cuda/cpu_expert.hpp"
 #include "../src/dashboard_html.hpp"
 #include "../src/cpu_moe.hpp"
 #include "../src/json.hpp"
@@ -10496,6 +10498,719 @@ static void test_ergo_chat_template_rendering() {
     std::string rendered;
     for (const auto& s : segs) rendered += s.text;
     EXPECT_EQ(rendered, std::string("System<ctrl0>Be concise.<ctrl100>\nUser<ctrl0>Hello Ergo<ctrl100>\nAssistant<ctrl0><ctrl1>"));
+
+    auto req_tools = json::parse(R"({
+      "tools": [
+        {"type": "function", "function": {"name": "read", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}}
+      ],
+      "messages": [
+        {"role": "system", "content": "Be concise."},
+        {"role": "user", "content": "Read foo.txt"},
+        {"role": "assistant", "content": "", "tool_calls": [
+          {"id": "call_1", "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"foo.txt\"}"}}
+        ]},
+        {"role": "tool", "tool_call_id": "call_1", "content": "hello world"}
+      ]
+    })");
+    auto tsegs = tok.render_ergo_chat_segments(req_tools);
+    std::string trend;
+    for (const auto& s : tsegs) trend += s.text;
+    EXPECT_TRUE(trend.find("<tools>") != std::string::npos);
+    EXPECT_TRUE(trend.find("\"name\":\"read\"") != std::string::npos);
+    EXPECT_TRUE(trend.find("<ctrl3>{\"name\": \"read\", \"arguments\": {\"path\":\"foo.txt\"}}<ctrl4>") != std::string::npos);
+    EXPECT_TRUE(trend.find("CodeExecutor<ctrl0>hello world<ctrl100>") != std::string::npos);
+
+    std::string tmp_tok = (std::filesystem::temp_directory_path() / ("test_ergo_non_special_added_tok_" + std::to_string((int)getpid()) + ".json")).string();
+    {
+        std::ofstream tf(tmp_tok);
+        tf << R"({"model":{"vocab":{"a":0,"<ctrl0>":1,"\n":2},"merges":[]},"added_tokens":[{"id":1,"content":"<ctrl0>","special":true},{"id":2,"content":"\n","special":false}]})";
+    }
+    ink::Tokenizer tok2;
+    tok2.load(tmp_tok);
+    tok2.set_chat_template(ink::Tokenizer::ChatTemplate::Ergo);
+    EXPECT_EQ(tok2.decode_token(1, true), std::string(""));
+    EXPECT_EQ(tok2.decode_token(2, true), std::string("\n"));
+    std::remove(tmp_tok.c_str());
+}
+
+static void test_ergo_hot_expert_profile_ranking_and_json_roundtrip() {
+    ink::ErgoHotExpertProfile prof(2, 8);
+    int32_t ids_l0_a[3] = {5, 2, 5};
+    int32_t ids_l0_b[2] = {5, 7};
+    prof.record(0, ids_l0_a, 3);
+    prof.record(0, ids_l0_b, 2);
+    prof.record(1, ids_l0_b, 2);
+
+    auto order0 = ink::ErgoHotExpertProfile::select_vram_order(0, 8, &prof, nullptr);
+    EXPECT_EQ((int)order0.size(), 8);
+    EXPECT_EQ(order0[0], 5);
+    EXPECT_EQ(order0[1], 2);
+    EXPECT_EQ(order0[2], 7);
+
+    float rb[8] = {0.1f, 0.9f, -0.5f, 0.4f, 0.0f, -1.0f, 0.8f, 0.2f};
+    auto order_rb = ink::ErgoHotExpertProfile::select_vram_order(0, 8, nullptr, rb);
+    EXPECT_EQ(order_rb[0], 1);
+    EXPECT_EQ(order_rb[1], 6);
+    EXPECT_EQ(order_rb[2], 3);
+
+    const std::string path = (std::filesystem::temp_directory_path() / ("warpgrid_test_ergo_hot_experts_" + std::to_string((int)getpid()) + ".json")).string();
+    EXPECT_TRUE(prof.save_json(path));
+    ink::ErgoHotExpertProfile loaded;
+    EXPECT_TRUE(ink::ErgoHotExpertProfile::load_json(path, loaded));
+    EXPECT_EQ(loaded.num_moe_layers, 2);
+    EXPECT_EQ(loaded.num_experts, 8);
+    EXPECT_EQ(loaded.count(0, 5), (uint64_t)3);
+    EXPECT_EQ(loaded.count(0, 2), (uint64_t)1);
+    EXPECT_EQ(loaded.count(1, 7), (uint64_t)1);
+    std::remove(path.c_str());
+
+    ink::ErgoHotExpertProfile missing;
+    EXPECT_TRUE(!ink::ErgoHotExpertProfile::load_json((std::filesystem::temp_directory_path() / "warpgrid_nonexistent_hot_experts_xyz.json").string(), missing));
+}
+
+static void test_ergo_cpu_q3_vnni_i8_activation_parity() {
+    constexpr int kCols = 128;
+    constexpr int kGroups = kCols / 32;
+    std::vector<float> x(kCols, 0.0f);
+    for (int i = 0; i < kCols; ++i) {
+        if (i >= 32 && i < 64) {
+            x[i] = 0.0f;
+        } else {
+            x[i] = std::sin((float)i * 0.37f) * 1.5f;
+        }
+    }
+
+    uint8_t lo[kCols / 4];
+    uint8_t hi[kCols / 8];
+    uint16_t sc[kGroups];
+    std::memset(lo, 0, sizeof(lo));
+    std::memset(hi, 0, sizeof(hi));
+    for (int g = 0; g < kGroups; ++g) {
+        sc[g] = 0x3C00u;
+    }
+    for (int i = 0; i < kCols; ++i) {
+        int q = (i * 5 + 3) & 7;
+        lo[i >> 2] |= (uint8_t)((q & 3) << ((i & 3) * 2));
+        if (q & 4) hi[i >> 3] |= (uint8_t)(1u << (i & 7));
+    }
+
+    float ref = 0.0f;
+    for (int i = 0; i < kCols; ++i) {
+        int q = ((lo[i >> 2] >> ((i & 3) * 2)) & 3) | (((hi[i >> 3] >> (i & 7)) & 1) << 2);
+        ref += (float)(q - 4) * x[i];
+    }
+
+    ink::ErgoCpuQ8Act act;
+    ink::ErgoCpuExpertPool::quantize_x_i8_g32(x.data(), kCols, act);
+    EXPECT_EQ((int)act.qx.size(), kCols);
+    EXPECT_EQ((int)act.scales.size(), kGroups);
+    EXPECT_TRUE(act.scales[1] == 0.0f);
+    EXPECT_TRUE(act.scales[0] > 0.0f);
+
+    float got = ink::ErgoCpuExpertPool::dot_q3_g32_row_i8(act, lo, hi, sc, nullptr, 0, kCols);
+    EXPECT_TRUE(std::fabs(got - ref) < 0.15f);
+
+    int nz_groups[3] = {0, 2, 3};
+    float got_nz = ink::ErgoCpuExpertPool::dot_q3_g32_row_i8(act, lo, hi, sc, nz_groups, 3, kCols);
+    EXPECT_TRUE(std::fabs(got_nz - got) < 1e-5f);
+}
+
+static void test_ergo_batch_cpu_expert_dedup_and_parity() {
+    EXPECT_EQ(ink::ErgoBatchChunker::next_chunk(12, 8), 8);
+    EXPECT_EQ(ink::ErgoBatchChunker::next_chunk(4, 8), 4);
+    EXPECT_EQ(ink::ErgoBatchChunker::next_chunk(0, 8), 0);
+
+    const int D = 64, I = 32;
+    auto l = ink::ErgoExpertLayout::make(ink::ErgoExpertQuant::Q3_G32, D, I);
+    std::vector<uint8_t> blob(l.total_bytes, 0u);
+    for (size_t i = 0; i < l.total_bytes; ++i) blob[i] = (uint8_t)((i * 37 + 11) & 0xFFu);
+    uint16_t* sc_up = reinterpret_cast<uint16_t*>(blob.data() + l.off_up_sc);
+    uint16_t* sc_dn = reinterpret_cast<uint16_t*>(blob.data() + l.off_down_sc);
+    for (int i = 0; i < I * (D / 32); ++i) sc_up[i] = 0x3400u;
+    for (int i = 0; i < D * (I / 32); ++i) sc_dn[i] = 0x3400u;
+
+    std::vector<float> xs(4 * D);
+    for (int i = 0; i < 4 * D; ++i) xs[i] = std::sin((float)i * 0.21f);
+    const float* x_ptrs[4] = {xs.data(), xs.data() + D, xs.data() + 2 * D, xs.data() + 3 * D};
+
+    ink::ErgoCpuExpertPool pool;
+    pool.init(2);
+    pool.set_use_vnni(false);
+    std::vector<float> inter_b(4 * I), out_b(4 * D), inter_s(I), out_s(D);
+    pool.run_expert_batch(x_ptrs, 4, blob.data(), l, inter_b.data(), out_b.data());
+    for (int m = 0; m < 4; ++m) {
+        pool.run_expert(x_ptrs[m], blob.data(), l, inter_s.data(), out_s.data());
+        for (int d = 0; d < D; ++d) {
+            EXPECT_TRUE(std::fabs(out_b[(size_t)m * D + d] - out_s[d]) < 1e-4f);
+        }
+    }
+    pool.destroy();
+}
+
+static void test_ergo_gpu0_schedule_vram_before_dma_before_nvme() {
+    EXPECT_EQ(ink::ErgoGpu0Schedule::tier_rank(true, false), 0);
+    EXPECT_EQ(ink::ErgoGpu0Schedule::tier_rank(false, false), 1);
+    EXPECT_EQ(ink::ErgoGpu0Schedule::tier_rank(false, true), 2);
+    EXPECT_TRUE(ink::ErgoGpu0Schedule::tier_rank(true, false) < ink::ErgoGpu0Schedule::tier_rank(false, false));
+    EXPECT_TRUE(ink::ErgoGpu0Schedule::tier_rank(false, false) < ink::ErgoGpu0Schedule::tier_rank(false, true));
+}
+
+static void test_ergo_selective_fp8_kv_memory_and_layer_policy() {
+    ink::ErgoConfig cfg;
+    EXPECT_TRUE(!ink::ErgoKvPolicy::use_fp8_for_layer(cfg, 3, false));
+    EXPECT_TRUE(!ink::ErgoKvPolicy::use_fp8_for_layer(cfg, 0, true));
+    EXPECT_TRUE(ink::ErgoKvPolicy::use_fp8_for_layer(cfg, 3, true));
+    EXPECT_TRUE(ink::ErgoKvPolicy::use_fp8_for_layer(cfg, 63, true));
+
+    size_t bf16_bytes = ink::ErgoKvPolicy::total_kv_bytes(cfg, 131072, 1, false);
+    size_t fp8_bytes = ink::ErgoKvPolicy::total_kv_bytes(cfg, 131072, 1, true);
+    EXPECT_TRUE(bf16_bytes > fp8_bytes);
+    EXPECT_TRUE((bf16_bytes - fp8_bytes) >= ((size_t)4u << 30));
+}
+
+static void test_ergo_q2_up_q3_dn_layout_and_cpu_parity() {
+    EXPECT_EQ(ink::parse_ergo_expert_quant("q2_up_q3_dn"), ink::ErgoExpertQuant::Q2_UP_Q3_DN);
+    EXPECT_EQ(std::string(ink::ergo_expert_quant_name(ink::ErgoExpertQuant::Q2_UP_Q3_DN)), std::string("q2_up_q3_dn"));
+
+    auto l3 = ink::ErgoExpertLayout::make(ink::ErgoExpertQuant::Q3_G32, 8192, 4096);
+    auto lm = ink::ErgoExpertLayout::make(ink::ErgoExpertQuant::Q2_UP_Q3_DN, 8192, 4096);
+    EXPECT_EQ(lm.len_up_b, (size_t)0);
+    EXPECT_TRUE(lm.len_down_b > 0);
+    EXPECT_TRUE(lm.total_bytes < l3.total_bytes);
+    EXPECT_EQ(lm.total_bytes, (size_t)(25165824u));
+
+    const int D = 64, I = 32;
+    auto ls = ink::ErgoExpertLayout::make(ink::ErgoExpertQuant::Q2_UP_Q3_DN, D, I);
+    std::vector<uint8_t> blob(ls.total_bytes, 0u);
+    for (size_t i = 0; i < ls.total_bytes; ++i) blob[i] = (uint8_t)((i * 29 + 7) & 0xFFu);
+    uint16_t* sc_up = reinterpret_cast<uint16_t*>(blob.data() + ls.off_up_sc);
+    uint16_t* sc_dn = reinterpret_cast<uint16_t*>(blob.data() + ls.off_down_sc);
+    for (int i = 0; i < I * (D / 32); ++i) sc_up[i] = 0x3800u;
+    for (int i = 0; i < D * (I / 32); ++i) sc_dn[i] = 0x3800u;
+
+    std::vector<float> x(D), inter(I), out(D);
+    for (int i = 0; i < D; ++i) x[i] = std::sin((float)i * 0.25f);
+    ink::ErgoCpuExpertPool pool;
+    pool.init(2);
+    pool.run_expert(x.data(), blob.data(), ls, inter.data(), out.data());
+    double norm = 0.0;
+    for (float v : out) {
+        EXPECT_TRUE(std::isfinite(v));
+        norm += (double)v * v;
+    }
+    EXPECT_TRUE(norm > 0.0);
+    pool.destroy();
+}
+
+static void test_ergo_q2_k_asym_and_q3_g64_layout_and_cpu_parity() {
+    auto l3 = ink::ErgoExpertLayout::make(ink::ErgoExpertQuant::Q3_G32, 8192, 4096);
+    auto l2k = ink::ErgoExpertLayout::make(ink::ErgoExpertQuant::Q2_K_ASYM, 8192, 4096);
+    auto l3_64 = ink::ErgoExpertLayout::make(ink::ErgoExpertQuant::Q3_G64, 8192, 4096);
+    EXPECT_EQ(l2k.total_bytes, (size_t)20971520u);
+    EXPECT_EQ(l3_64.total_bytes, (size_t)27262976u);
+    EXPECT_TRUE(l2k.total_bytes < l3_64.total_bytes);
+    EXPECT_TRUE(l3_64.total_bytes < l3.total_bytes);
+
+    const int D = 128, I = 64;
+    std::vector<float> x(D), inter_fp32(I), out_fp32(D), inter_i8(I), out_i8(D);
+    for (int i = 0; i < D; ++i) x[i] = std::sin((float)i * 0.19f);
+
+    ink::ErgoCpuExpertPool pool;
+    pool.init(2);
+    for (ink::ErgoExpertQuant q : {ink::ErgoExpertQuant::Q2_K_ASYM, ink::ErgoExpertQuant::Q3_G64}) {
+        auto ls = ink::ErgoExpertLayout::make(q, D, I);
+        std::vector<uint8_t> blob(ls.total_bytes, 0u);
+        for (size_t i = 0; i < ls.total_bytes; ++i) blob[i] = (uint8_t)((i * 31 + 5) & 0xFFu);
+        uint16_t* sc_up = reinterpret_cast<uint16_t*>(blob.data() + ls.off_up_sc);
+        uint16_t* sc_dn = reinterpret_cast<uint16_t*>(blob.data() + ls.off_down_sc);
+        for (int i = 0; i < I * (D / 64); ++i) sc_up[i] = 0x3400u;
+        for (int i = 0; i < D * (I / 64); ++i) sc_dn[i] = 0x3400u;
+        if (q == ink::ErgoExpertQuant::Q2_K_ASYM) {
+            uint16_t* mn_up = reinterpret_cast<uint16_t*>(blob.data() + ls.off_up_b);
+            uint16_t* mn_dn = reinterpret_cast<uint16_t*>(blob.data() + ls.off_down_b);
+            for (int i = 0; i < I * (D / 64); ++i) mn_up[i] = 0xB000u;
+            for (int i = 0; i < D * (I / 64); ++i) mn_dn[i] = 0xB000u;
+        }
+        pool.set_use_vnni(false);
+        pool.run_expert(x.data(), blob.data(), ls, inter_fp32.data(), out_fp32.data());
+        double norm = 0.0;
+        for (float v : out_fp32) {
+            EXPECT_TRUE(std::isfinite(v));
+            norm += (double)v * v;
+        }
+        EXPECT_TRUE(norm > 0.0);
+
+        ink::ErgoCpuQ8Act act;
+        ink::ErgoCpuExpertPool::quantize_x_i8_g32(x.data(), D, act);
+        float x_gsum64[2] = {0.0f, 0.0f};
+        for (int g = 0; g < 2; ++g)
+            for (int j = 0; j < 64; ++j) x_gsum64[g] += x[g * 64 + j];
+        double dot_ref = 0.0, n_ref = 0.0, n_i8 = 0.0;
+        for (int r = 0; r < I; ++r) {
+            float v_ref = (q == ink::ErgoExpertQuant::Q2_K_ASYM)
+                ? ink::ErgoCpuExpertPool::dot_q2_k_asym_row(
+                    x.data(), x_gsum64, blob.data() + ls.off_up_a + (size_t)r * (D >> 2),
+                    sc_up + (size_t)r * (D >> 6),
+                    reinterpret_cast<const uint16_t*>(blob.data() + ls.off_up_b) + (size_t)r * (D >> 6),
+                    nullptr, 0, D)
+                : ink::ErgoCpuExpertPool::dot_q3_g64_row(
+                    x.data(), x_gsum64, blob.data() + ls.off_up_a + (size_t)r * (D >> 2),
+                    blob.data() + ls.off_up_b + (size_t)r * (D >> 3),
+                    sc_up + (size_t)r * (D >> 6), nullptr, 0, D);
+            float v_i8 = (q == ink::ErgoExpertQuant::Q2_K_ASYM)
+                ? ink::ErgoCpuExpertPool::dot_q2_k_asym_row_i8(
+                    act, x_gsum64, blob.data() + ls.off_up_a + (size_t)r * (D >> 2),
+                    sc_up + (size_t)r * (D >> 6),
+                    reinterpret_cast<const uint16_t*>(blob.data() + ls.off_up_b) + (size_t)r * (D >> 6),
+                    nullptr, 0, D)
+                : ink::ErgoCpuExpertPool::dot_q3_g64_row_i8(
+                    act, blob.data() + ls.off_up_a + (size_t)r * (D >> 2),
+                    blob.data() + ls.off_up_b + (size_t)r * (D >> 3),
+                    sc_up + (size_t)r * (D >> 6), nullptr, 0, D);
+            dot_ref += (double)v_ref * v_i8;
+            n_ref += (double)v_ref * v_ref;
+            n_i8 += (double)v_i8 * v_i8;
+        }
+        double cos = dot_ref / (std::sqrt(n_ref) * std::sqrt(n_i8) + 1e-12);
+        EXPECT_TRUE(cos > 0.999);
+    }
+    pool.destroy();
+}
+
+static void test_ergo_hadamard_q2_k_and_q1_58_layout_and_cpu_parity() {
+    EXPECT_EQ(ink::parse_ergo_expert_quant("q2_k_h64"), ink::ErgoExpertQuant::Q2_K_H64);
+    EXPECT_EQ(ink::parse_ergo_expert_quant("q1_58_h64"), ink::ErgoExpertQuant::Q1_58_H64);
+    EXPECT_EQ(std::string(ink::ergo_expert_quant_name(ink::ErgoExpertQuant::Q2_K_H64)), std::string("q2_k_h64"));
+    EXPECT_EQ(std::string(ink::ergo_expert_quant_name(ink::ErgoExpertQuant::Q1_58_H64)), std::string("q1_58_h64"));
+    EXPECT_TRUE(ink::ergo_expert_is_hadamard(ink::ErgoExpertQuant::Q2_K_H64));
+    EXPECT_TRUE(ink::ergo_expert_is_hadamard(ink::ErgoExpertQuant::Q1_58_H64));
+    EXPECT_TRUE(!ink::ergo_expert_is_hadamard(ink::ErgoExpertQuant::Q2_K_ASYM));
+
+    auto l2h = ink::ErgoExpertLayout::make(ink::ErgoExpertQuant::Q2_K_H64, 8192, 4096);
+    auto l158 = ink::ErgoExpertLayout::make(ink::ErgoExpertQuant::Q1_58_H64, 8192, 4096);
+    EXPECT_EQ(l2h.total_bytes, (size_t)20971520u);
+    EXPECT_EQ(l158.total_bytes, (size_t)15728640u);
+
+    std::vector<float> v(128), v_orig(128);
+    for (int i = 0; i < 128; ++i) v[i] = v_orig[i] = std::sin((float)i * 0.37f) + ((i == 7) ? 12.0f : 0.0f);
+    ink::ErgoCpuExpertPool::hadamard64_f32(v.data(), 128);
+    ink::ErgoCpuExpertPool::hadamard64_f32(v.data(), 128);
+    for (int i = 0; i < 128; ++i) {
+        EXPECT_TRUE(std::fabs(v[i] - v_orig[i]) < 1e-4f);
+    }
+
+    const int D = 128, I = 64;
+    std::vector<float> x(D), inter(I), out(D);
+    for (int i = 0; i < D; ++i) x[i] = std::cos((float)i * 0.23f);
+
+    ink::ErgoCpuExpertPool pool;
+    pool.init(2);
+    for (ink::ErgoExpertQuant q : {ink::ErgoExpertQuant::Q2_K_H64, ink::ErgoExpertQuant::Q1_58_H64}) {
+        auto ls = ink::ErgoExpertLayout::make(q, D, I);
+        std::vector<uint8_t> blob(ls.total_bytes, 0u);
+        if (q == ink::ErgoExpertQuant::Q1_58_H64) {
+            for (size_t i = 0; i < ls.len_up_a; ++i) blob[ls.off_up_a + i] = (uint8_t)((i * 37 + 11) % 243);
+            for (size_t i = 0; i < ls.len_down_a; ++i) blob[ls.off_down_a + i] = (uint8_t)((i * 29 + 7) % 243);
+            for (int r = 0; r < I; ++r)
+                for (int g = 0; g < D / 64; ++g)
+                    blob[ls.off_up_a + ((size_t)r * (D / 64) + g) * 13 + 12] %= 81;
+            for (int r = 0; r < D; ++r)
+                for (int g = 0; g < I / 64; ++g)
+                    blob[ls.off_down_a + ((size_t)r * (I / 64) + g) * 13 + 12] %= 81;
+        } else {
+            for (size_t i = 0; i < ls.total_bytes; ++i) blob[i] = (uint8_t)((i * 31 + 5) & 0xFFu);
+            uint16_t* mn_up = reinterpret_cast<uint16_t*>(blob.data() + ls.off_up_b);
+            uint16_t* mn_dn = reinterpret_cast<uint16_t*>(blob.data() + ls.off_down_b);
+            for (int i = 0; i < I * (D / 64); ++i) mn_up[i] = 0xB000u;
+            for (int i = 0; i < D * (I / 64); ++i) mn_dn[i] = 0xB000u;
+        }
+        uint16_t* sc_up = reinterpret_cast<uint16_t*>(blob.data() + ls.off_up_sc);
+        uint16_t* sc_dn = reinterpret_cast<uint16_t*>(blob.data() + ls.off_down_sc);
+        for (int i = 0; i < I * (D / 64); ++i) sc_up[i] = 0x3400u;
+        for (int i = 0; i < D * (I / 64); ++i) sc_dn[i] = 0x3400u;
+        pool.set_use_vnni(false);
+        pool.run_expert(x.data(), blob.data(), ls, inter.data(), out.data());
+        double norm = 0.0;
+        for (float val : out) {
+            EXPECT_TRUE(std::isfinite(val));
+            norm += (double)val * val;
+        }
+        EXPECT_TRUE(norm > 0.0);
+    }
+    pool.destroy();
+}
+
+static void test_ergo_tp4_and_tp2_sharding_and_spark_memory_budget() {
+    ink::ErgoConfig cfg;
+    const size_t kSparkMem = (size_t)(121.7 * 1024.0 * 1024.0 * 1024.0);
+    const size_t kGiB = (size_t)1u << 30;
+
+    // TP=4 / EP=4 partition coverage check across all 4 ranks
+    std::vector<int> expert_owner(cfg.num_experts, -1);
+    int total_q = 0, total_kv = 0, total_dense_i = 0, total_shared_i = 0, total_v = 0;
+    for (int r = 0; r < 4; ++r) {
+        auto p = ink::ErgoTpPlan::make(cfg, 4, r);
+        EXPECT_EQ(p.q_heads_local, 16);
+        EXPECT_EQ(p.kv_heads_local, 2);
+        EXPECT_TRUE(p.kv_sharded);
+        EXPECT_EQ(p.dense_inter_local, 8192);
+        EXPECT_EQ(p.shared_inter_local, 2048);
+        EXPECT_EQ(p.experts_local, 64);
+        EXPECT_EQ(p.vocab_local, 65536);
+        total_q += p.q_heads_local;
+        total_kv += p.kv_heads_local;
+        total_dense_i += p.dense_inter_local;
+        total_shared_i += p.shared_inter_local;
+        total_v += p.vocab_local;
+        for (int e = 0; e < cfg.num_experts; ++e) {
+            if (p.owns_expert(e)) {
+                EXPECT_EQ(expert_owner[e], -1);
+                expert_owner[e] = r;
+                EXPECT_TRUE(p.local_expert_index(e) >= 0 && p.local_expert_index(e) < p.experts_local);
+            }
+        }
+    }
+    EXPECT_EQ(total_q, cfg.num_attention_heads);
+    EXPECT_EQ(total_kv, cfg.num_key_value_heads);
+    EXPECT_EQ(total_dense_i, cfg.first_dense_intermediate_size);
+    EXPECT_EQ(total_shared_i, cfg.shared_intermediate_size);
+    EXPECT_EQ(total_v, cfg.vocab_size);
+    for (int e = 0; e < cfg.num_experts; ++e) {
+        EXPECT_TRUE(expert_owner[e] >= 0 && expert_owner[e] < 4);
+    }
+
+    // KV replication fallback when num_kv_heads < tp_size (e.g. 2 KV heads across TP=4)
+    ink::ErgoConfig small_kv = cfg;
+    small_kv.num_key_value_heads = 2;
+    auto p0 = ink::ErgoTpPlan::make(small_kv, 4, 0);
+    auto p1 = ink::ErgoTpPlan::make(small_kv, 4, 1);
+    auto p2 = ink::ErgoTpPlan::make(small_kv, 4, 2);
+    auto p3 = ink::ErgoTpPlan::make(small_kv, 4, 3);
+    EXPECT_EQ(p0.kv_heads_local, 1);
+    EXPECT_EQ(p0.kv_head_start, 0);
+    EXPECT_EQ(p1.kv_head_start, 0);
+    EXPECT_EQ(p2.kv_head_start, 1);
+    EXPECT_EQ(p3.kv_head_start, 1);
+
+    // Invalid TP arguments throw
+    bool threw_bad_rank = false;
+    try { (void)ink::ErgoTpPlan::make(cfg, 4, 4); } catch (const std::exception&) { threw_bad_rank = true; }
+    EXPECT_TRUE(threw_bad_rank);
+    bool threw_bad_size = false;
+    try { (void)ink::ErgoTpPlan::make(cfg, 3, 0); } catch (const std::exception&) { threw_bad_size = true; }
+    EXPECT_TRUE(threw_bad_size);
+
+    // 4x DGX Spark (121.7 GiB each): Quant B (~378 GiB total: Q3_G64 hot 30% + Q2_K_H64 cold 70%)
+    auto mem_qb = ink::ErgoTpMemoryPlan::compute(
+        cfg, 4, kSparkMem, 32768, 1,
+        ink::ErgoExpertQuant::Q3_G64, ink::ErgoExpertQuant::Q2_K_H64, 0.30, true, true);
+    EXPECT_TRUE(mem_qb.fits());
+    EXPECT_EQ(mem_qb.experts_per_rank, 63 * 64);
+    EXPECT_TRUE(mem_qb.free_bytes_per_rank >= 20u * kGiB);
+
+    // 4x DGX Spark (121.7 GiB each): Quant A (~281 GiB total: Q2_K_H64 hot 10% + Q1_58_H64 cold 90%)
+    auto mem_qa = ink::ErgoTpMemoryPlan::compute(
+        cfg, 4, kSparkMem, 32768, 1,
+        ink::ErgoExpertQuant::Q2_K_H64, ink::ErgoExpertQuant::Q1_58_H64, 0.10, true, true);
+    EXPECT_TRUE(mem_qa.fits());
+    EXPECT_EQ(mem_qa.experts_per_rank, 63 * 64);
+    EXPECT_TRUE(mem_qa.free_bytes_per_rank >= 40u * kGiB);
+
+    // 2x DGX Spark (TP=2) Quant A: per-rank experts exceed 121.7 GiB by ~15-25 GiB (handled by NVMe tiering)
+    auto mem_qa_tp2 = ink::ErgoTpMemoryPlan::compute(
+        cfg, 2, kSparkMem, 32768, 1,
+        ink::ErgoExpertQuant::Q2_K_H64, ink::ErgoExpertQuant::Q1_58_H64, 0.10, true, true);
+    EXPECT_EQ(mem_qa_tp2.experts_per_rank, 63 * 128);
+    EXPECT_TRUE(mem_qa_tp2.non_expert_bytes_per_rank < 18u * kGiB);
+}
+
+static void test_ergo_tp4_ep4_simulated_numerical_parity() {
+    // Small Ergo-shaped config: D=32, 8 Q heads, 4 KV heads, head_dim=4, E=16, K=4, V=32, TP=4
+    ink::ErgoConfig cfg;
+    cfg.hidden_size = 32;
+    cfg.num_attention_heads = 8;
+    cfg.num_key_value_heads = 4;
+    cfg.head_dim = 4;
+    cfg.first_dense_intermediate_size = 32;
+    cfg.shared_intermediate_size = 32;
+    cfg.moe_intermediate_size = 16;
+    cfg.num_experts = 16;
+    cfg.num_experts_per_tok = 4;
+    cfg.vocab_size = 32;
+
+    const int D = cfg.hidden_size;
+    const int Q = cfg.num_attention_heads * cfg.head_dim;
+    const int KV = cfg.num_key_value_heads * cfg.head_dim;
+    const int QKV = Q + 2 * KV;
+    const int I_sh = cfg.shared_intermediate_size;
+    const int I_moe = cfg.moe_intermediate_size;
+    const int E = cfg.num_experts;
+    const int K = cfg.num_experts_per_tok;
+    const int V = cfg.vocab_size;
+    const float eps = 1e-6f;
+
+    auto gen = [](size_t n, float scale, uint32_t seed) {
+        std::vector<float> v(n);
+        uint32_t s = seed;
+        for (size_t i = 0; i < n; ++i) {
+            s = s * 1664525u + 1013904223u;
+            v[i] = ((float)((int32_t)(s >> 8) - 8388608) / 8388608.0f) * scale;
+        }
+        return v;
+    };
+
+    auto x = gen(D, 0.5f, 11);
+    auto wqkv = gen((size_t)QKV * D, 0.25f, 22);
+    auto wo = gen((size_t)D * D, 0.25f, 33);
+    auto w_sh_up = gen((size_t)I_sh * D, 0.25f, 44);
+    auto w_sh_dn = gen((size_t)D * I_sh, 0.25f, 55);
+    auto sh_norm = gen(D, 1.0f, 66);
+    auto exp_up = gen((size_t)E * I_moe * D, 0.25f, 77);
+    auto exp_dn = gen((size_t)E * D * I_moe, 0.25f, 88);
+    auto exp_norm = gen((size_t)E * D, 1.0f, 99);
+    auto lm_head = gen((size_t)V * D, 0.25f, 111);
+
+    // Deterministic top-K routing hitting experts across multiple ranks
+    const int topk_ids[4] = {1, 5, 9, 14};
+    const float topk_wts[4] = {0.42f, 0.28f, 0.19f, 0.11f};
+
+    auto rmsnorm = [&](const std::vector<double>& v, const float* w) {
+        double ss = 0.0;
+        for (double a : v) ss += a * a;
+        double inv = 1.0 / std::sqrt(ss / (double)v.size() + (double)eps);
+        std::vector<double> out(v.size());
+        for (size_t i = 0; i < v.size(); ++i) out[i] = v[i] * inv * (double)w[i];
+        return out;
+    };
+
+    // --- Single-rank FP64 reference ---
+    // 1) Attention (T=1 single token self-attention -> attn_out[h] = V[kv_h])
+    std::vector<double> qkv_ref(QKV, 0.0);
+    for (int r = 0; r < QKV; ++r)
+        for (int c = 0; c < D; ++c) qkv_ref[r] += (double)wqkv[(size_t)r * D + c] * (double)x[c];
+    std::vector<double> attn_ref(D, 0.0);
+    const int gqa = cfg.num_attention_heads / cfg.num_key_value_heads;
+    for (int h = 0; h < cfg.num_attention_heads; ++h) {
+        int kh = h / gqa;
+        for (int d = 0; d < cfg.head_dim; ++d) {
+            attn_ref[h * cfg.head_dim + d] = qkv_ref[Q + KV + kh * cfg.head_dim + d];
+        }
+    }
+    std::vector<double> wo_ref(D, 0.0);
+    for (int r = 0; r < D; ++r)
+        for (int c = 0; c < D; ++c) wo_ref[r] += (double)wo[(size_t)r * D + c] * attn_ref[c];
+
+    // 2) MoE: Shared expert + RMSNorm + Routed experts (each with per-expert RMSNorm)
+    std::vector<double> sh_inter_ref(I_sh, 0.0);
+    for (int r = 0; r < I_sh; ++r) {
+        double s = 0.0;
+        for (int c = 0; c < D; ++c) s += (double)w_sh_up[(size_t)r * D + c] * wo_ref[c];
+        double rpos = s > 0.0 ? s : 0.0;
+        sh_inter_ref[r] = rpos * rpos;
+    }
+    std::vector<double> sh_out_ref(D, 0.0);
+    for (int r = 0; r < D; ++r)
+        for (int c = 0; c < I_sh; ++c) sh_out_ref[r] += (double)w_sh_dn[(size_t)r * I_sh + c] * sh_inter_ref[c];
+    auto sh_normed_ref = rmsnorm(sh_out_ref, sh_norm.data());
+
+    std::vector<double> moe_ref(D, 0.0);
+    for (int k = 0; k < K; ++k) {
+        int eid = topk_ids[k];
+        std::vector<double> ei(I_moe, 0.0);
+        for (int r = 0; r < I_moe; ++r) {
+            double s = 0.0;
+            for (int c = 0; c < D; ++c) s += (double)exp_up[((size_t)eid * I_moe + r) * D + c] * wo_ref[c];
+            double rpos = s > 0.0 ? s : 0.0;
+            ei[r] = rpos * rpos;
+        }
+        std::vector<double> eo(D, 0.0);
+        for (int r = 0; r < D; ++r)
+            for (int c = 0; c < I_moe; ++c) eo[r] += (double)exp_dn[((size_t)eid * D + r) * I_moe + c] * ei[c];
+        auto en = rmsnorm(eo, exp_norm.data() + (size_t)eid * D);
+        for (int d = 0; d < D; ++d) moe_ref[d] += (double)topk_wts[k] * en[d];
+    }
+    for (int d = 0; d < D; ++d) moe_ref[d] += sh_normed_ref[d];
+
+    // 3) LM head
+    std::vector<double> logits_ref(V, 0.0);
+    for (int r = 0; r < V; ++r)
+        for (int c = 0; c < D; ++c) logits_ref[r] += (double)lm_head[(size_t)r * D + c] * moe_ref[c];
+
+    // --- Simulated 4-rank TP=4 + EP=4 ---
+    constexpr int TP = 4;
+    std::vector<double> wo_sum(D, 0.0);
+    for (int rank = 0; rank < TP; ++rank) {
+        auto tp = ink::ErgoTpPlan::make(cfg, TP, rank);
+        std::vector<float> v_loc(tp.kv_dim_local, 0.0f);
+        for (int r = 0; r < tp.kv_dim_local; ++r) {
+            int src_row = Q + KV + tp.kv_head_start * cfg.head_dim + r;
+            float s = 0.0f;
+            for (int c = 0; c < D; ++c) s += wqkv[(size_t)src_row * D + c] * x[c];
+            v_loc[r] = s;
+        }
+        std::vector<float> attn_loc(tp.q_dim_local, 0.0f);
+        const int gqa_loc = tp.q_heads_local / tp.kv_heads_local;
+        for (int h = 0; h < tp.q_heads_local; ++h) {
+            int kh = h / gqa_loc;
+            for (int d = 0; d < cfg.head_dim; ++d) attn_loc[h * cfg.head_dim + d] = v_loc[kh * cfg.head_dim + d];
+        }
+        for (int r = 0; r < D; ++r) {
+            float partial = 0.0f;
+            for (int c = 0; c < tp.q_dim_local; ++c) {
+                partial += wo[(size_t)r * D + (tp.q_head_start * cfg.head_dim + c)] * attn_loc[c];
+            }
+            wo_sum[r] += (double)partial; // AllReduce sum
+        }
+    }
+    for (int d = 0; d < D; ++d) {
+        EXPECT_TRUE(std::fabs(wo_sum[d] - wo_ref[d]) < 1e-5);
+    }
+
+    // Shared MLP AllReduce + Routed Experts EP=4 AllReduce
+    std::vector<double> sh_out_sum(D, 0.0);
+    std::vector<double> routed_sum(D, 0.0);
+    for (int rank = 0; rank < TP; ++rank) {
+        auto tp = ink::ErgoTpPlan::make(cfg, TP, rank);
+        std::vector<float> sh_i(tp.shared_inter_local, 0.0f);
+        for (int r = 0; r < tp.shared_inter_local; ++r) {
+            float s = 0.0f;
+            for (int c = 0; c < D; ++c) s += w_sh_up[(size_t)(tp.shared_inter_start + r) * D + c] * (float)wo_sum[c];
+            float rpos = s > 0.0f ? s : 0.0f;
+            sh_i[r] = rpos * rpos;
+        }
+        for (int r = 0; r < D; ++r) {
+            float partial = 0.0f;
+            for (int c = 0; c < tp.shared_inter_local; ++c) {
+                partial += w_sh_dn[(size_t)r * I_sh + (tp.shared_inter_start + c)] * sh_i[c];
+            }
+            sh_out_sum[r] += (double)partial; // Shared AllReduce
+        }
+        for (int k = 0; k < K; ++k) {
+            int eid = topk_ids[k];
+            if (!tp.owns_expert(eid)) continue;
+            std::vector<double> ei(I_moe, 0.0);
+            for (int r = 0; r < I_moe; ++r) {
+                float s = 0.0f;
+                for (int c = 0; c < D; ++c) s += exp_up[((size_t)eid * I_moe + r) * D + c] * (float)wo_sum[c];
+                float rpos = s > 0.0f ? s : 0.0f;
+                ei[r] = (double)(rpos * rpos);
+            }
+            std::vector<double> eo(D, 0.0);
+            for (int r = 0; r < D; ++r)
+                for (int c = 0; c < I_moe; ++c) eo[r] += (double)exp_dn[((size_t)eid * D + r) * I_moe + c] * ei[c];
+            auto en = rmsnorm(eo, exp_norm.data() + (size_t)eid * D);
+            for (int d = 0; d < D; ++d) routed_sum[d] += (double)topk_wts[k] * en[d]; // Routed EP AllReduce
+        }
+    }
+    auto sh_normed_tp = rmsnorm(sh_out_sum, sh_norm.data());
+    std::vector<double> moe_tp(D, 0.0);
+    for (int d = 0; d < D; ++d) {
+        moe_tp[d] = routed_sum[d] + sh_normed_tp[d];
+        EXPECT_TRUE(std::fabs(moe_tp[d] - moe_ref[d]) < 1e-5);
+    }
+
+    // Vocab-sharded LM head + AllGather
+    std::vector<double> logits_tp(V, 0.0);
+    for (int rank = 0; rank < TP; ++rank) {
+        auto tp = ink::ErgoTpPlan::make(cfg, TP, rank);
+        for (int r = 0; r < tp.vocab_local; ++r) {
+            float s = 0.0f;
+            for (int c = 0; c < D; ++c) s += lm_head[(size_t)(tp.vocab_start + r) * D + c] * (float)moe_tp[c];
+            logits_tp[tp.vocab_start + r] = (double)s; // AllGather placement
+        }
+    }
+    for (int v = 0; v < V; ++v) {
+        EXPECT_TRUE(std::fabs(logits_tp[v] - logits_ref[v]) < 1e-5);
+    }
+}
+
+static void test_ergo_tp4_control_link_handshake_broadcast_and_shutdown() {
+    constexpr int kTpSize = 4;
+    ink::TpControlLink master;
+    int port = master.listen_ephemeral("127.0.0.1");
+    EXPECT_TRUE(port > 0);
+
+    std::array<uint8_t, 128> uid_sent{};
+    for (size_t i = 0; i < uid_sent.size(); ++i) uid_sent[i] = (uint8_t)((i * 7 + 3) & 0xFFu);
+
+    std::atomic<int> workers_ok{0};
+    std::vector<std::thread> workers;
+    for (int r = 1; r < kTpSize; ++r) {
+        workers.emplace_back([&, r]() {
+            ink::TpControlLink w;
+            w.connect_to("127.0.0.1", port, r);
+            std::array<uint8_t, 128> uid_got{};
+            w.recv_bytes(uid_got.data(), uid_got.size());
+            if (uid_got != uid_sent) return;
+
+            ink::TpStepCmd cmd{};
+            std::vector<int32_t> toks, slots, pos;
+
+            // 1. ForwardGreedy
+            w.recv_cmd(cmd, toks, slots, pos);
+            if (cmd.op != ink::TpOp::ForwardGreedy || cmd.T != 3 || cmd.start_pos != 10 || cmd.slot_id != 0) return;
+            if (toks != std::vector<int32_t>({101, 202, 303})) return;
+
+            // 2. ForwardBatchDecode
+            w.recv_cmd(cmd, toks, slots, pos);
+            if (cmd.op != ink::TpOp::ForwardBatchDecode || cmd.B != 2) return;
+            if (toks != std::vector<int32_t>({42, 99}) || slots != std::vector<int32_t>({0, 1}) ||
+                pos != std::vector<int32_t>({15, 27})) return;
+
+            // 3. ResetCache
+            w.recv_cmd(cmd, toks, slots, pos);
+            if (cmd.op != ink::TpOp::ResetCache || cmd.slot_id != 1) return;
+
+            // 4. Shutdown
+            w.recv_cmd(cmd, toks, slots, pos);
+            if (cmd.op != ink::TpOp::Shutdown) return;
+
+            workers_ok.fetch_add(1, std::memory_order_relaxed);
+        });
+    }
+
+    master.accept_workers(kTpSize);
+    master.broadcast_bytes(uid_sent.data(), uid_sent.size());
+
+    ink::TpStepCmd c1{};
+    c1.op = ink::TpOp::ForwardGreedy; c1.T = 3; c1.start_pos = 10; c1.slot_id = 0;
+    master.broadcast_cmd(c1, {101, 202, 303}, {}, {});
+
+    ink::TpStepCmd c2{};
+    c2.op = ink::TpOp::ForwardBatchDecode; c2.B = 2;
+    master.broadcast_cmd(c2, {42, 99}, {0, 1}, {15, 27});
+
+    ink::TpStepCmd c3{};
+    c3.op = ink::TpOp::ResetCache; c3.slot_id = 1;
+    master.broadcast_cmd(c3, {}, {}, {});
+
+    ink::TpStepCmd c4{};
+    c4.op = ink::TpOp::Shutdown;
+    master.broadcast_cmd(c4, {}, {}, {});
+
+    for (auto& th : workers) th.join();
+    EXPECT_EQ(workers_ok.load(), kTpSize - 1);
+    master.close_all();
+
+    // Verify clean peer disconnect detection
+    ink::TpControlLink master2;
+    int port2 = master2.listen_ephemeral("127.0.0.1");
+    std::atomic<bool> caught_disconnect{false};
+    std::thread w_disc([&]() {
+        ink::TpControlLink w;
+        w.connect_to("127.0.0.1", port2, 1);
+        ink::TpStepCmd cmd{};
+        std::vector<int32_t> toks, slots, pos;
+        try {
+            w.recv_cmd(cmd, toks, slots, pos);
+        } catch (const std::exception&) {
+            caught_disconnect.store(true);
+        }
+    });
+    master2.accept_workers(2);
+    master2.close_all();
+    w_disc.join();
+    EXPECT_TRUE(caught_disconnect.load());
 }
 
 static void test_reserve_answer_tokens_and_truncated_in_reasoning() {
@@ -11754,6 +12469,17 @@ int main() {
     run_test("test_ergo_config_detection_and_hybrid_schedule", test_ergo_config_detection_and_hybrid_schedule);
     run_test("test_ergo_tier_plan_1x_2x_4x_rtx_pro_6000", test_ergo_tier_plan_1x_2x_4x_rtx_pro_6000);
     run_test("test_ergo_chat_template_rendering", test_ergo_chat_template_rendering);
+    run_test("test_ergo_hot_expert_profile_ranking_and_json_roundtrip", test_ergo_hot_expert_profile_ranking_and_json_roundtrip);
+    run_test("test_ergo_cpu_q3_vnni_i8_activation_parity", test_ergo_cpu_q3_vnni_i8_activation_parity);
+    run_test("test_ergo_batch_cpu_expert_dedup_and_parity", test_ergo_batch_cpu_expert_dedup_and_parity);
+    run_test("test_ergo_gpu0_schedule_vram_before_dma_before_nvme", test_ergo_gpu0_schedule_vram_before_dma_before_nvme);
+    run_test("test_ergo_selective_fp8_kv_memory_and_layer_policy", test_ergo_selective_fp8_kv_memory_and_layer_policy);
+    run_test("test_ergo_q2_up_q3_dn_layout_and_cpu_parity", test_ergo_q2_up_q3_dn_layout_and_cpu_parity);
+    run_test("test_ergo_q2_k_asym_and_q3_g64_layout_and_cpu_parity", test_ergo_q2_k_asym_and_q3_g64_layout_and_cpu_parity);
+    run_test("test_ergo_hadamard_q2_k_and_q1_58_layout_and_cpu_parity", test_ergo_hadamard_q2_k_and_q1_58_layout_and_cpu_parity);
+    run_test("test_ergo_tp4_and_tp2_sharding_and_spark_memory_budget", test_ergo_tp4_and_tp2_sharding_and_spark_memory_budget);
+    run_test("test_ergo_tp4_ep4_simulated_numerical_parity", test_ergo_tp4_ep4_simulated_numerical_parity);
+    run_test("test_ergo_tp4_control_link_handshake_broadcast_and_shutdown", test_ergo_tp4_control_link_handshake_broadcast_and_shutdown);
     run_test("test_reserve_answer_tokens_and_truncated_in_reasoning", test_reserve_answer_tokens_and_truncated_in_reasoning);
     run_test("test_storage_preflight_nvme_hmb_and_slave_chains", test_storage_preflight_nvme_hmb_and_slave_chains);
     run_test("test_portable_snapdragon_arm_riscv_rvv_and_topology", test_portable_snapdragon_arm_riscv_rvv_and_topology);

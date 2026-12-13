@@ -1,14 +1,83 @@
 #include "models/ergo/cuda/model.hpp"
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <stdexcept>
+#include <unistd.h>
 
 namespace ink {
 
 ErgoModel::~ErgoModel() {
+    if (tp_size > 1 && tp_rank == 0) {
+        try {
+            TpStepCmd cmd{};
+            cmd.op = TpOp::Shutdown;
+            tp_comm.ctrl.broadcast_cmd(cmd, {}, {}, {});
+        } catch (...) {}
+    }
+    tp_comm.shutdown();
+    if (!hot_log_path.empty() && !hot_profile.empty()) {
+        hot_profile.save_json(hot_log_path);
+    }
+    cpu_pool.destroy();
     tier_pool.destroy();
+    for (int pi = 0; pi < kMaxPeerGpus; ++pi) {
+        auto& pg = peer_gpus[pi];
+        if (!pg.active) continue;
+        cudaSetDevice(pg.dev);
+        if (pg.cublas) { cublasDestroy(pg.cublas); pg.cublas = nullptr; }
+        if (pg.stream) { cudaStreamDestroy(pg.stream); pg.stream = nullptr; }
+        if (pg.dma_stream) { cudaStreamDestroy(pg.dma_stream); pg.dma_stream = nullptr; }
+        if (pg.ev_done) { cudaEventDestroy(pg.ev_done); pg.ev_done = nullptr; }
+        if (pg.d_norm) { cudaFree(pg.d_norm); pg.d_norm = nullptr; }
+        if (pg.d_norm_h64) { cudaFree(pg.d_norm_h64); pg.d_norm_h64 = nullptr; }
+        if (pg.d_inter) { cudaFree(pg.d_inter); pg.d_inter = nullptr; }
+        if (pg.d_out) { cudaFree(pg.d_out); pg.d_out = nullptr; }
+        if (pg.d_expert_w_bf16) { cudaFree(pg.d_expert_w_bf16); pg.d_expert_w_bf16 = nullptr; }
+        if (pg.d_prefill_exp_x) { cudaFree(pg.d_prefill_exp_x); pg.d_prefill_exp_x = nullptr; }
+        if (pg.d_prefill_exp_inter) { cudaFree(pg.d_prefill_exp_inter); pg.d_prefill_exp_inter = nullptr; }
+        if (pg.d_prefill_exp_out) { cudaFree(pg.d_prefill_exp_out); pg.d_prefill_exp_out = nullptr; }
+        if (pg.d_moe_accum) { cudaFree(pg.d_moe_accum); pg.d_moe_accum = nullptr; }
+        if (pg.d_expert_norm) { cudaFree(pg.d_expert_norm); pg.d_expert_norm = nullptr; }
+        for (float* p : pg.d_layer_expert_norm) {
+            if (p) cudaFree(p);
+        }
+        pg.d_layer_expert_norm.clear();
+        if (pg.d_prefill_row_ids) { cudaFree(pg.d_prefill_row_ids); pg.d_prefill_row_ids = nullptr; }
+        if (pg.d_prefill_row_wts) { cudaFree(pg.d_prefill_row_wts); pg.d_prefill_row_wts = nullptr; }
+        for (int s = 0; s < 2; ++s) {
+            if (pg.d_stage[s]) { cudaFree(pg.d_stage[s]); pg.d_stage[s] = nullptr; }
+            if (pg.ev_dma[s]) { cudaEventDestroy(pg.ev_dma[s]); pg.ev_dma[s] = nullptr; }
+            if (pg.ev_comp[s]) { cudaEventDestroy(pg.ev_comp[s]); pg.ev_comp[s] = nullptr; }
+        }
+        if (pg.h_out_pinned) { cudaFreeHost(pg.h_out_pinned); pg.h_out_pinned = nullptr; }
+        pg.active = false;
+    }
+    cudaSetDevice(0);
+    if (ev_norm_ready_g0) { cudaEventDestroy(ev_norm_ready_g0); ev_norm_ready_g0 = nullptr; }
+    num_peer_gpus = 0;
+    if (h_prefill_row_ids_pinned) {
+        cudaFreeHost(h_prefill_row_ids_pinned);
+        h_prefill_row_ids_pinned = nullptr;
+    }
+    if (h_prefill_row_wts_pinned) {
+        cudaFreeHost(h_prefill_row_wts_pinned);
+        h_prefill_row_wts_pinned = nullptr;
+    }
+    if (h_norm_bf16_pinned) {
+        cudaFreeHost(h_norm_bf16_pinned);
+        h_norm_bf16_pinned = nullptr;
+    }
+    if (h_cpu_out_pinned) {
+        cudaFreeHost(h_cpu_out_pinned);
+        h_cpu_out_pinned = nullptr;
+    }
+    if (!h_topk_ids.empty()) cudaHostUnregister(h_topk_ids.data());
+    if (!h_topk_wts.empty()) cudaHostUnregister(h_topk_wts.data());
     for (void* p : owned_allocs) {
         if (p) cudaFree(p);
     }
@@ -44,6 +113,17 @@ float* ErgoModel::upload_f32(const SafetensorsFile& st, const std::string& name)
     return d;
 }
 
+float* ErgoModel::upload_f32_rows(const SafetensorsFile& st, const std::string& name,
+                                  int row_start, int local_rows, int row_elems) {
+    const size_t byte_off = (size_t)row_start * (size_t)row_elems * sizeof(float);
+    const size_t byte_len = (size_t)local_rows * (size_t)row_elems * sizeof(float);
+    std::vector<uint8_t> buf(byte_len);
+    st.read_slice(name, byte_off, buf.data(), byte_len);
+    float* d = static_cast<float*>(gpu_alloc(byte_len));
+    cudaMemcpy(d, buf.data(), byte_len, cudaMemcpyHostToDevice);
+    return d;
+}
+
 __nv_bfloat16* ErgoModel::upload_bf16(const SafetensorsFile& st, const std::string& name) {
     const auto& meta = st.info(name);
     std::vector<uint8_t> buf(meta.nbytes);
@@ -64,12 +144,23 @@ __nv_bfloat16* ErgoModel::upload_bf16(const SafetensorsFile& st, const std::stri
     return d;
 }
 
-ErgoLinearWeight ErgoModel::upload_linear(const SafetensorsFile& st, const std::string& name, int rows, int cols) {
+static bool is_transposed_bf16_shared_proj(const std::string& name, const TensorMeta& meta, int logical_cols) {
+    const bool is_shared =
+        (name.size() >= 14 && name.compare(name.size() - 14, 14, "shared_up_proj") == 0) ||
+        (name.size() >= 16 && name.compare(name.size() - 16, 16, "shared_down_proj") == 0);
+    if (!is_shared || meta.shape.size() != 2) return false;
+    // Raw Amazon-FMR/Ergo stores BF16 shared_up_proj / shared_down_proj as [in, out] = [logical_cols, logical_rows].
+    return static_cast<int>(meta.shape[0]) == logical_cols &&
+           static_cast<int>(meta.shape[1]) != logical_cols;
+}
+
+ErgoLinearWeight ErgoModel::upload_linear(const SafetensorsFile& st, const std::string& name, int rows, int cols, bool need_gemm_scratch) {
     ErgoLinearWeight w{};
     w.rows = rows;
     w.cols = cols;
     const std::string fp8_name = name + "_fp8";
-    const std::string sc_name = name + "_scale";
+    std::string sc_name = name + "_scale";
+    if (!st.has(sc_name) && st.has(name + "_fp8_scale")) sc_name = name + "_fp8_scale";
     if (st.has(fp8_name) && st.has(sc_name)) {
         const auto& m_fp8 = st.info(fp8_name);
         std::vector<uint8_t> buf(m_fp8.nbytes);
@@ -77,11 +168,251 @@ ErgoLinearWeight ErgoModel::upload_linear(const SafetensorsFile& st, const std::
         w.fp8 = static_cast<uint8_t*>(gpu_alloc(m_fp8.nbytes));
         cudaMemcpy(w.fp8, buf.data(), m_fp8.nbytes, cudaMemcpyHostToDevice);
         w.scale = upload_f32(st, sc_name);
-        fp8_scratch_elems = std::max(fp8_scratch_elems, (size_t)rows * (size_t)cols);
+        if (need_gemm_scratch) {
+            fp8_scratch_elems = std::max(fp8_scratch_elems, (size_t)rows * (size_t)cols);
+        }
+        return w;
+    }
+    const auto& meta = st.info(name);
+    if (is_transposed_bf16_shared_proj(name, meta, cols) && static_cast<int>(meta.shape[1]) == rows) {
+        std::vector<uint8_t> buf(meta.nbytes);
+        st.read_into(name, buf.data(), buf.size());
+        std::vector<__nv_bfloat16> dst((size_t)rows * (size_t)cols);
+        if (meta.dtype == "F32") {
+            const float* src = reinterpret_cast<const float*>(buf.data());
+            for (int c = 0; c < cols; ++c) {
+                for (int r = 0; r < rows; ++r) {
+                    dst[(size_t)r * (size_t)cols + (size_t)c] = __float2bfloat16(src[(size_t)c * (size_t)rows + (size_t)r]);
+                }
+            }
+        } else {
+            const __nv_bfloat16* src = reinterpret_cast<const __nv_bfloat16*>(buf.data());
+            for (int c = 0; c < cols; ++c) {
+                for (int r = 0; r < rows; ++r) {
+                    dst[(size_t)r * (size_t)cols + (size_t)c] = src[(size_t)c * (size_t)rows + (size_t)r];
+                }
+            }
+        }
+        w.bf16 = static_cast<__nv_bfloat16*>(gpu_alloc(dst.size() * sizeof(__nv_bfloat16)));
+        cudaMemcpy(w.bf16, dst.data(), dst.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice);
         return w;
     }
     w.bf16 = upload_bf16(st, name);
     return w;
+}
+
+ErgoLinearWeight ErgoModel::upload_linear_rows(const SafetensorsFile& st, const std::string& name,
+                                               int row_start, int local_rows, int cols, bool need_gemm_scratch) {
+    if (tp_size <= 1) {
+        return upload_linear(st, name, local_rows, cols, need_gemm_scratch);
+    }
+    ErgoLinearWeight w{};
+    w.rows = local_rows;
+    w.cols = cols;
+    const std::string fp8_name = name + "_fp8";
+    std::string sc_name = name + "_scale";
+    if (!st.has(sc_name) && st.has(name + "_fp8_scale")) sc_name = name + "_fp8_scale";
+    if (st.has(fp8_name) && st.has(sc_name)) {
+        const size_t w_off = (size_t)row_start * (size_t)cols;
+        const size_t w_len = (size_t)local_rows * (size_t)cols;
+        std::vector<uint8_t> buf(w_len);
+        st.read_slice(fp8_name, w_off, buf.data(), w_len);
+        w.fp8 = static_cast<uint8_t*>(gpu_alloc(w_len));
+        cudaMemcpy(w.fp8, buf.data(), w_len, cudaMemcpyHostToDevice);
+        w.scale = upload_f32_rows(st, sc_name, row_start, local_rows, 1);
+        if (need_gemm_scratch) {
+            fp8_scratch_elems = std::max(fp8_scratch_elems, (size_t)local_rows * (size_t)cols);
+        }
+        return w;
+    }
+    const auto& meta = st.info(name);
+    const size_t n = (size_t)local_rows * (size_t)cols;
+    if (is_transposed_bf16_shared_proj(name, meta, cols)) {
+        // Stored as [cols, total_rows]; extract columns [row_start, row_start + local_rows) and transpose to [local_rows, cols].
+        const int total_rows = static_cast<int>(meta.shape[1]);
+        std::vector<uint8_t> full(meta.nbytes);
+        st.read_into(name, full.data(), full.size());
+        std::vector<__nv_bfloat16> dst(n);
+        if (meta.dtype == "F32") {
+            const float* src = reinterpret_cast<const float*>(full.data());
+            for (int c = 0; c < cols; ++c) {
+                const float* srow = src + (size_t)c * (size_t)total_rows + (size_t)row_start;
+                for (int r = 0; r < local_rows; ++r) {
+                    dst[(size_t)r * (size_t)cols + (size_t)c] = __float2bfloat16(srow[r]);
+                }
+            }
+        } else {
+            const __nv_bfloat16* src = reinterpret_cast<const __nv_bfloat16*>(full.data());
+            for (int c = 0; c < cols; ++c) {
+                const __nv_bfloat16* srow = src + (size_t)c * (size_t)total_rows + (size_t)row_start;
+                for (int r = 0; r < local_rows; ++r) {
+                    dst[(size_t)r * (size_t)cols + (size_t)c] = srow[r];
+                }
+            }
+        }
+        w.bf16 = static_cast<__nv_bfloat16*>(gpu_alloc(dst.size() * sizeof(__nv_bfloat16)));
+        cudaMemcpy(w.bf16, dst.data(), dst.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice);
+        return w;
+    }
+    if (meta.dtype == "F32") {
+        std::vector<float> fbuf(n);
+        st.read_slice(name, (size_t)row_start * (size_t)cols * sizeof(float), fbuf.data(), n * sizeof(float));
+        std::vector<__nv_bfloat16> bf(n);
+        for (size_t i = 0; i < n; ++i) bf[i] = __float2bfloat16(fbuf[i]);
+        w.bf16 = static_cast<__nv_bfloat16*>(gpu_alloc(n * sizeof(__nv_bfloat16)));
+        cudaMemcpy(w.bf16, bf.data(), n * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice);
+    } else {
+        std::vector<uint8_t> buf(n * sizeof(__nv_bfloat16));
+        st.read_slice(name, (size_t)row_start * (size_t)cols * sizeof(__nv_bfloat16), buf.data(), buf.size());
+        w.bf16 = static_cast<__nv_bfloat16*>(gpu_alloc(buf.size()));
+        cudaMemcpy(w.bf16, buf.data(), buf.size(), cudaMemcpyHostToDevice);
+    }
+    return w;
+}
+
+ErgoLinearWeight ErgoModel::upload_linear_cols(const SafetensorsFile& st, const std::string& name,
+                                               int rows, int total_cols, int col_start, int local_cols,
+                                               bool need_gemm_scratch) {
+    if (col_start == 0 && local_cols == total_cols) {
+        return upload_linear(st, name, rows, total_cols, need_gemm_scratch);
+    }
+    ErgoLinearWeight w{};
+    w.rows = rows;
+    w.cols = local_cols;
+    const std::string fp8_name = name + "_fp8";
+    std::string sc_name = name + "_scale";
+    if (!st.has(sc_name) && st.has(name + "_fp8_scale")) sc_name = name + "_fp8_scale";
+    if (st.has(fp8_name) && st.has(sc_name)) {
+        const auto& m_fp8 = st.info(fp8_name);
+        std::vector<uint8_t> full(m_fp8.nbytes);
+        st.read_into(fp8_name, full.data(), full.size());
+        std::vector<uint8_t> sliced((size_t)rows * (size_t)local_cols);
+        for (int r = 0; r < rows; ++r) {
+            std::memcpy(sliced.data() + (size_t)r * (size_t)local_cols,
+                        full.data() + (size_t)r * (size_t)total_cols + (size_t)col_start,
+                        (size_t)local_cols);
+        }
+        w.fp8 = static_cast<uint8_t*>(gpu_alloc(sliced.size()));
+        cudaMemcpy(w.fp8, sliced.data(), sliced.size(), cudaMemcpyHostToDevice);
+        w.scale = upload_f32(st, sc_name);
+        if (need_gemm_scratch) {
+            fp8_scratch_elems = std::max(fp8_scratch_elems, (size_t)rows * (size_t)local_cols);
+        }
+        return w;
+    }
+    const auto& meta = st.info(name);
+    std::vector<uint8_t> full(meta.nbytes);
+    st.read_into(name, full.data(), full.size());
+    std::vector<__nv_bfloat16> sliced((size_t)rows * (size_t)local_cols);
+    if (is_transposed_bf16_shared_proj(name, meta, total_cols) && static_cast<int>(meta.shape[1]) == rows) {
+        // Stored as [total_cols, rows]; extract rows [col_start, col_start + local_cols) and transpose to [rows, local_cols].
+        if (meta.dtype == "F32") {
+            const float* src = reinterpret_cast<const float*>(full.data());
+            for (int c = 0; c < local_cols; ++c) {
+                const float* srow = src + (size_t)(col_start + c) * (size_t)rows;
+                for (int r = 0; r < rows; ++r) {
+                    sliced[(size_t)r * (size_t)local_cols + (size_t)c] = __float2bfloat16(srow[r]);
+                }
+            }
+        } else {
+            const __nv_bfloat16* src = reinterpret_cast<const __nv_bfloat16*>(full.data());
+            for (int c = 0; c < local_cols; ++c) {
+                const __nv_bfloat16* srow = src + (size_t)(col_start + c) * (size_t)rows;
+                for (int r = 0; r < rows; ++r) {
+                    sliced[(size_t)r * (size_t)local_cols + (size_t)c] = srow[r];
+                }
+            }
+        }
+    } else if (meta.dtype == "F32") {
+        const float* src = reinterpret_cast<const float*>(full.data());
+        for (int r = 0; r < rows; ++r) {
+            const float* srow = src + (size_t)r * (size_t)total_cols + (size_t)col_start;
+            __nv_bfloat16* drow = sliced.data() + (size_t)r * (size_t)local_cols;
+            for (int c = 0; c < local_cols; ++c) drow[c] = __float2bfloat16(srow[c]);
+        }
+    } else {
+        const __nv_bfloat16* src = reinterpret_cast<const __nv_bfloat16*>(full.data());
+        for (int r = 0; r < rows; ++r) {
+            std::memcpy(sliced.data() + (size_t)r * (size_t)local_cols,
+                        src + (size_t)r * (size_t)total_cols + (size_t)col_start,
+                        (size_t)local_cols * sizeof(__nv_bfloat16));
+        }
+    }
+    w.bf16 = static_cast<__nv_bfloat16*>(gpu_alloc(sliced.size() * sizeof(__nv_bfloat16)));
+    cudaMemcpy(w.bf16, sliced.data(), sliced.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice);
+    return w;
+}
+
+ErgoLinearWeight ErgoModel::upload_linear_qkv(const SafetensorsFile& st, const std::string& name,
+                                              int q_start_row, int q_local_rows, int q_total_rows,
+                                              int kv_start_row, int kv_local_rows, int kv_total_rows,
+                                              int cols, bool need_gemm_scratch) {
+    const int local_rows = q_local_rows + 2 * kv_local_rows;
+    if (q_start_row == 0 && q_local_rows == q_total_rows &&
+        kv_start_row == 0 && kv_local_rows == kv_total_rows) {
+        return upload_linear(st, name, local_rows, cols, need_gemm_scratch);
+    }
+    ErgoLinearWeight w{};
+    w.rows = local_rows;
+    w.cols = cols;
+    const int k_base = q_total_rows + kv_start_row;
+    const int v_base = q_total_rows + kv_total_rows + kv_start_row;
+
+    const std::string fp8_name = name + "_fp8";
+    std::string sc_name = name + "_scale";
+    if (!st.has(sc_name) && st.has(name + "_fp8_scale")) sc_name = name + "_fp8_scale";
+    if (st.has(fp8_name) && st.has(sc_name)) {
+        std::vector<uint8_t> buf((size_t)local_rows * (size_t)cols);
+        const size_t q_bytes = (size_t)q_local_rows * (size_t)cols;
+        const size_t kv_bytes = (size_t)kv_local_rows * (size_t)cols;
+        st.read_slice(fp8_name, (size_t)q_start_row * (size_t)cols, buf.data(), q_bytes);
+        st.read_slice(fp8_name, (size_t)k_base * (size_t)cols, buf.data() + q_bytes, kv_bytes);
+        st.read_slice(fp8_name, (size_t)v_base * (size_t)cols, buf.data() + q_bytes + kv_bytes, kv_bytes);
+        w.fp8 = static_cast<uint8_t*>(gpu_alloc(buf.size()));
+        cudaMemcpy(w.fp8, buf.data(), buf.size(), cudaMemcpyHostToDevice);
+
+        std::vector<float> sc((size_t)local_rows);
+        st.read_slice(sc_name, (size_t)q_start_row * sizeof(float), sc.data(), (size_t)q_local_rows * sizeof(float));
+        st.read_slice(sc_name, (size_t)k_base * sizeof(float), sc.data() + q_local_rows, (size_t)kv_local_rows * sizeof(float));
+        st.read_slice(sc_name, (size_t)v_base * sizeof(float), sc.data() + q_local_rows + kv_local_rows, (size_t)kv_local_rows * sizeof(float));
+        w.scale = static_cast<float*>(gpu_alloc(sc.size() * sizeof(float)));
+        cudaMemcpy(w.scale, sc.data(), sc.size() * sizeof(float), cudaMemcpyHostToDevice);
+        if (need_gemm_scratch) {
+            fp8_scratch_elems = std::max(fp8_scratch_elems, (size_t)local_rows * (size_t)cols);
+        }
+        return w;
+    }
+
+    const auto& meta = st.info(name);
+    const size_t q_elems = (size_t)q_local_rows * (size_t)cols;
+    const size_t kv_elems = (size_t)kv_local_rows * (size_t)cols;
+    const size_t tot_elems = q_elems + 2u * kv_elems;
+    if (meta.dtype == "F32") {
+        std::vector<float> fbuf(tot_elems);
+        st.read_slice(name, (size_t)q_start_row * (size_t)cols * sizeof(float), fbuf.data(), q_elems * sizeof(float));
+        st.read_slice(name, (size_t)k_base * (size_t)cols * sizeof(float), fbuf.data() + q_elems, kv_elems * sizeof(float));
+        st.read_slice(name, (size_t)v_base * (size_t)cols * sizeof(float), fbuf.data() + q_elems + kv_elems, kv_elems * sizeof(float));
+        std::vector<__nv_bfloat16> bf(tot_elems);
+        for (size_t i = 0; i < tot_elems; ++i) bf[i] = __float2bfloat16(fbuf[i]);
+        w.bf16 = static_cast<__nv_bfloat16*>(gpu_alloc(tot_elems * sizeof(__nv_bfloat16)));
+        cudaMemcpy(w.bf16, bf.data(), tot_elems * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice);
+    } else {
+        std::vector<__nv_bfloat16> bf(tot_elems);
+        st.read_slice(name, (size_t)q_start_row * (size_t)cols * sizeof(__nv_bfloat16), bf.data(), q_elems * sizeof(__nv_bfloat16));
+        st.read_slice(name, (size_t)k_base * (size_t)cols * sizeof(__nv_bfloat16), bf.data() + q_elems, kv_elems * sizeof(__nv_bfloat16));
+        st.read_slice(name, (size_t)v_base * (size_t)cols * sizeof(__nv_bfloat16), bf.data() + q_elems + kv_elems, kv_elems * sizeof(__nv_bfloat16));
+        w.bf16 = static_cast<__nv_bfloat16*>(gpu_alloc(tot_elems * sizeof(__nv_bfloat16)));
+        cudaMemcpy(w.bf16, bf.data(), tot_elems * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice);
+    }
+    return w;
+}
+
+void ErgoModel::bcast_tp_cmd(const TpStepCmd& cmd,
+                             const std::vector<int32_t>& toks,
+                             const std::vector<int32_t>& slot_ids,
+                             const std::vector<int32_t>& pos) {
+    if (tp_size <= 1 || tp_rank != 0) return;
+    tp_comm.ctrl.broadcast_cmd(cmd, toks, slot_ids, pos);
 }
 
 void ErgoModel::gemm_bf16(int M, int N, int K, const __nv_bfloat16* A, const __nv_bfloat16* B, __nv_bfloat16* C) {
@@ -120,6 +451,10 @@ void ErgoModel::linear_proj(int M, const __nv_bfloat16* A, const ErgoLinearWeigh
             ergo_fp8_rowwise_gemv(A, W.fp8, W.scale, C, W.rows, W.cols, stream);
             return;
         }
+        if (M <= 8) {
+            ergo_fp8_rowwise_gemm_small(A, W.fp8, W.scale, C, M, W.rows, W.cols, stream);
+            return;
+        }
         ergo_fp8_rowwise_dequant_bf16(W.fp8, W.scale, d_fp8_dequant_scratch, W.rows, W.cols, stream);
         gemm_bf16(M, W.rows, W.cols, A, d_fp8_dequant_scratch, C);
         return;
@@ -130,25 +465,49 @@ void ErgoModel::linear_proj(int M, const __nv_bfloat16* A, const ErgoLinearWeigh
 void ErgoModel::load(const std::string& model_dir, int max_seq, int chunk, int n_slots) {
     auto t0 = std::chrono::steady_clock::now();
     cfg = ErgoConfig::load(model_dir + "/config.json");
+    if (cfg.warpgrid_smart_quant && cfg.smart_quant_version < 2 &&
+        (cfg.hot_expert_quant != ErgoExpertQuant::MXFP4 || cfg.cold_expert_quant != ErgoExpertQuant::MXFP4)) {
+        throw std::runtime_error(
+            "Ergo smart-quant checkpoint format_version=" + std::to_string(cfg.smart_quant_version) +
+            " is incompatible with exact-zero Q3/Q2 kernels (requires format_version >= 2)");
+    }
     max_seq_len = std::min(max_seq, cfg.max_position_embeddings);
-    max_chunk = std::max(1, chunk);
+    max_chunk = std::max(max_verify_t, chunk);
     max_batch_tokens = max_chunk;
     max_slots = std::max(1, n_slots);
+    num_kv_blocks = max_slots * ((max_seq_len + 63) / 64 + 2);
+    num_snapshots = 0;
+
+    tp_plan = ErgoTpPlan::make(cfg, tp_size, tp_rank);
+    if (tp_size > 1) {
+        tp_comm.init(tp_size, tp_rank, tp_master);
+        std::fprintf(stderr,
+            "[warpgrid-ergo-tp] Rank %d/%d | Q=%d/%d KV=%d/%d | DenseI=%d SharedI=%d | Experts=[%d,%d) (%d/%d) | Vocab=[%d,%d)\n",
+            tp_rank, tp_size,
+            tp_plan.q_heads_local, cfg.num_attention_heads,
+            tp_plan.kv_heads_local, cfg.num_key_value_heads,
+            tp_plan.dense_inter_local, tp_plan.shared_inter_local,
+            tp_plan.expert_start, tp_plan.expert_end, tp_plan.experts_local, cfg.num_experts,
+            tp_plan.vocab_start, tp_plan.vocab_start + tp_plan.vocab_local);
+        std::fflush(stderr);
+    }
 
     cudaStreamCreate(&stream);
     cublasCreate(&cublas);
     cublasSetStream(cublas, stream);
 
-    SafetensorsFile st;
-    st.open_dir(model_dir);
+    st_backing.open_dir(model_dir);
+    auto& st = st_backing;
 
     const int D = cfg.hidden_size;
     const int V = cfg.vocab_size;
-    const int QKV = (cfg.num_attention_heads + 2 * cfg.num_key_value_heads) * cfg.head_dim;
+    const int QKV_loc = tp_plan.qkv_dim_local;
+    const int Q_total = cfg.num_attention_heads * cfg.head_dim;
+    const int KV_total = cfg.num_key_value_heads * cfg.head_dim;
 
     d_tok_embeddings = upload_bf16(st, "tok_embeddings.weight");
     d_final_norm = upload_f32(st, "norm.weight");
-    lm_head = upload_linear(st, "output.weight", V, D);
+    lm_head = upload_linear_rows(st, "output.weight", tp_plan.vocab_start, tp_plan.vocab_local, D, false);
 
     layers.resize(cfg.num_hidden_layers);
     int moe_idx = 0;
@@ -167,71 +526,182 @@ void ErgoModel::load(const std::string& model_dir, int max_seq, int chunk, int n
 
         lw.q_norm = upload_f32(st, p + "attention.q_norm.weight");
         lw.k_norm = upload_f32(st, p + "attention.k_norm.weight");
-        lw.wqkv = upload_linear(st, p + "attention.wqkv.weight", QKV, D);
-        lw.wo = upload_linear(st, p + "attention.wo.weight", D, D);
+        lw.wqkv = upload_linear_qkv(
+            st, p + "attention.wqkv.weight",
+            tp_plan.q_head_start * cfg.head_dim, tp_plan.q_dim_local, Q_total,
+            tp_plan.kv_head_start * cfg.head_dim, tp_plan.kv_dim_local, KV_total, D);
+        lw.wo = upload_linear_cols(
+            st, p + "attention.wo.weight",
+            D, D, tp_plan.q_head_start * cfg.head_dim, tp_plan.q_dim_local);
 
         if (lw.is_dense) {
-            lw.dense_up = upload_linear(st, p + "feed_forward.up.weight", cfg.first_dense_intermediate_size, D);
-            lw.dense_down = upload_linear(st, p + "feed_forward.down.weight", D, cfg.first_dense_intermediate_size);
+            lw.dense_up = upload_linear_rows(
+                st, p + "feed_forward.up.weight",
+                tp_plan.dense_inter_start, tp_plan.dense_inter_local, D);
+            lw.dense_down = upload_linear_cols(
+                st, p + "feed_forward.down.weight",
+                D, cfg.first_dense_intermediate_size,
+                tp_plan.dense_inter_start, tp_plan.dense_inter_local);
         } else {
             lw.moe_layer_idx = moe_idx++;
             lw.gate_kernel = upload_bf16(st, p + "feed_forward.gate_kernel");
             lw.router_bias = upload_f32(st, p + "feed_forward.router_bias");
-            lw.shared_up = upload_linear(st, p + "feed_forward.shared_up_proj", cfg.shared_intermediate_size, D);
-            lw.shared_down = upload_linear(st, p + "feed_forward.shared_down_proj", D, cfg.shared_intermediate_size);
+            lw.shared_up = upload_linear_rows(
+                st, p + "feed_forward.shared_up_proj",
+                tp_plan.shared_inter_start, tp_plan.shared_inter_local, D);
+            lw.shared_down = upload_linear_cols(
+                st, p + "feed_forward.shared_down_proj",
+                D, cfg.shared_intermediate_size,
+                tp_plan.shared_inter_start, tp_plan.shared_inter_local);
             lw.shared_out_norm = upload_f32(st, p + "feed_forward.shared_expert_output_norm.scale");
-            lw.expert_out_norm = upload_f32(st, p + "feed_forward.expert_output_norm.scale");
+            lw.expert_out_norm = upload_f32_rows(
+                st, p + "feed_forward.expert_output_norm.scale",
+                tp_plan.expert_start, tp_plan.experts_local, D);
         }
     }
 
-    if (fp8_scratch_elems > 0) {
-        d_fp8_dequant_scratch = static_cast<__nv_bfloat16*>(gpu_alloc(fp8_scratch_elems * sizeof(__nv_bfloat16)));
-    }
+    fp8_scratch_elems = std::max(fp8_scratch_elems, (size_t)cfg.moe_intermediate_size * (size_t)D);
+    d_fp8_dequant_scratch = static_cast<__nv_bfloat16*>(gpu_alloc(fp8_scratch_elems * sizeof(__nv_bfloat16)));
 
+    if (const char* ev = std::getenv("WARPGRID_ERGO_KV_FP8"); ev && ev[0] == '0') {
+        kv_fp8_global = false;
+    }
     slots.resize(max_slots);
-    const int kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+    const int kv_dim = tp_plan.kv_dim_local;
     for (int s = 0; s < max_slots; ++s) {
         slots[s].k_cache.resize(cfg.num_hidden_layers, nullptr);
         slots[s].v_cache.resize(cfg.num_hidden_layers, nullptr);
+        slots[s].k_cache_fp8.resize(cfg.num_hidden_layers, nullptr);
+        slots[s].v_cache_fp8.resize(cfg.num_hidden_layers, nullptr);
         slots[s].kv_capacity.resize(cfg.num_hidden_layers, 0);
         for (int l = 0; l < cfg.num_hidden_layers; ++l) {
             int cap = cfg.is_global_attention(l)
                 ? max_seq_len
                 : std::min(max_seq_len, cfg.local_attention_window + max_chunk);
             slots[s].kv_capacity[l] = cap;
-            size_t kv_bytes = (size_t)cap * (size_t)kv_dim * sizeof(__nv_bfloat16);
-            slots[s].k_cache[l] = static_cast<__nv_bfloat16*>(gpu_alloc(kv_bytes));
-            slots[s].v_cache[l] = static_cast<__nv_bfloat16*>(gpu_alloc(kv_bytes));
-            cudaMemsetAsync(slots[s].k_cache[l], 0, kv_bytes, stream);
-            cudaMemsetAsync(slots[s].v_cache[l], 0, kv_bytes, stream);
+            if (ErgoKvPolicy::use_fp8_for_layer(cfg, l, kv_fp8_global)) {
+                size_t kv_bytes = (size_t)cap * (size_t)kv_dim * sizeof(uint8_t);
+                slots[s].k_cache_fp8[l] = static_cast<uint8_t*>(gpu_alloc(kv_bytes));
+                slots[s].v_cache_fp8[l] = static_cast<uint8_t*>(gpu_alloc(kv_bytes));
+                cudaMemsetAsync(slots[s].k_cache_fp8[l], 0, kv_bytes, stream);
+                cudaMemsetAsync(slots[s].v_cache_fp8[l], 0, kv_bytes, stream);
+            } else {
+                size_t kv_bytes = (size_t)cap * (size_t)kv_dim * sizeof(__nv_bfloat16);
+                slots[s].k_cache[l] = static_cast<__nv_bfloat16*>(gpu_alloc(kv_bytes));
+                slots[s].v_cache[l] = static_cast<__nv_bfloat16*>(gpu_alloc(kv_bytes));
+                cudaMemsetAsync(slots[s].k_cache[l], 0, kv_bytes, stream);
+                cudaMemsetAsync(slots[s].v_cache[l], 0, kv_bytes, stream);
+            }
         }
     }
 
     d_tok_ids = static_cast<int32_t*>(gpu_alloc((size_t)max_chunk * sizeof(int32_t)));
     d_hidden = static_cast<__nv_bfloat16*>(gpu_alloc((size_t)max_chunk * D * sizeof(__nv_bfloat16)));
     d_norm = static_cast<__nv_bfloat16*>(gpu_alloc((size_t)max_chunk * D * sizeof(__nv_bfloat16)));
-    d_qkv = static_cast<__nv_bfloat16*>(gpu_alloc((size_t)max_chunk * QKV * sizeof(__nv_bfloat16)));
+    d_norm_h64 = static_cast<__nv_bfloat16*>(gpu_alloc((size_t)max_chunk * D * sizeof(__nv_bfloat16)));
+    d_qkv = static_cast<__nv_bfloat16*>(gpu_alloc((size_t)max_chunk * QKV_loc * sizeof(__nv_bfloat16)));
     d_attn_out = static_cast<__nv_bfloat16*>(gpu_alloc((size_t)max_chunk * D * sizeof(__nv_bfloat16)));
+    d_attn_split = static_cast<float*>(gpu_alloc((size_t)tp_plan.q_heads_local * 8 * (2 + cfg.head_dim) * sizeof(float)));
     d_proj_out = static_cast<__nv_bfloat16*>(gpu_alloc((size_t)max_chunk * D * sizeof(__nv_bfloat16)));
-    d_ffn_inter = static_cast<__nv_bfloat16*>(gpu_alloc((size_t)max_chunk * cfg.first_dense_intermediate_size * sizeof(__nv_bfloat16)));
-    d_shared_inter = static_cast<__nv_bfloat16*>(gpu_alloc((size_t)max_chunk * cfg.shared_intermediate_size * sizeof(__nv_bfloat16)));
+    d_ffn_inter = static_cast<__nv_bfloat16*>(gpu_alloc((size_t)max_chunk * tp_plan.dense_inter_local * sizeof(__nv_bfloat16)));
+    d_shared_inter = static_cast<__nv_bfloat16*>(gpu_alloc((size_t)max_chunk * tp_plan.shared_inter_local * sizeof(__nv_bfloat16)));
 
     d_router_logits = static_cast<float*>(gpu_alloc((size_t)max_chunk * cfg.num_experts * sizeof(float)));
     d_topk_ids = static_cast<int32_t*>(gpu_alloc((size_t)max_chunk * cfg.num_experts_per_tok * sizeof(int32_t)));
     d_topk_wts = static_cast<float*>(gpu_alloc((size_t)max_chunk * cfg.num_experts_per_tok * sizeof(float)));
     h_topk_ids.resize((size_t)max_chunk * cfg.num_experts_per_tok);
     h_topk_wts.resize((size_t)max_chunk * cfg.num_experts_per_tok);
+    cudaHostRegister(h_topk_ids.data(), h_topk_ids.size() * sizeof(int32_t), cudaHostRegisterDefault);
+    cudaHostRegister(h_topk_wts.data(), h_topk_wts.size() * sizeof(float), cudaHostRegisterDefault);
 
-    d_expert_inter = static_cast<float*>(gpu_alloc((size_t)cfg.moe_intermediate_size * sizeof(float)));
-    d_expert_out = static_cast<float*>(gpu_alloc((size_t)D * sizeof(float)));
-    d_moe_accum = static_cast<float*>(gpu_alloc((size_t)D * sizeof(float)));
+    d_expert_inter = static_cast<float*>(gpu_alloc((size_t)max_verify_t * cfg.moe_intermediate_size * sizeof(float)));
+    d_expert_out = static_cast<float*>(gpu_alloc((size_t)max_verify_t * D * sizeof(float)));
+    d_cpu_out = static_cast<float*>(gpu_alloc((size_t)D * max_batch_cpu_out * sizeof(float)));
+    d_moe_accum = static_cast<float*>(gpu_alloc((size_t)max_chunk * D * sizeof(float)));
+    d_prefill_exp_x = static_cast<__nv_bfloat16*>(gpu_alloc((size_t)max_chunk * D * sizeof(__nv_bfloat16)));
+    d_prefill_exp_inter = static_cast<__nv_bfloat16*>(gpu_alloc((size_t)max_chunk * cfg.moe_intermediate_size * sizeof(__nv_bfloat16)));
+    d_prefill_exp_out = static_cast<float*>(gpu_alloc((size_t)max_chunk * D * sizeof(float)));
+    d_prefill_row_ids = static_cast<int32_t*>(gpu_alloc((size_t)max_chunk * cfg.num_experts_per_tok * sizeof(int32_t)));
+    d_prefill_row_wts = static_cast<float*>(gpu_alloc((size_t)max_chunk * cfg.num_experts_per_tok * sizeof(float)));
+    cudaHostAlloc(&h_prefill_row_ids_pinned, (size_t)max_chunk * cfg.num_experts_per_tok * sizeof(int32_t), cudaHostAllocDefault);
+    cudaHostAlloc(&h_prefill_row_wts_pinned, (size_t)max_chunk * cfg.num_experts_per_tok * sizeof(float), cudaHostAllocDefault);
     d_logits = static_cast<__nv_bfloat16*>(gpu_alloc((size_t)V * sizeof(__nv_bfloat16)));
     d_argmax_out = static_cast<int32_t*>(gpu_alloc(sizeof(int32_t)));
+    d_verify_logits = static_cast<__nv_bfloat16*>(gpu_alloc((size_t)max_verify_t * V * sizeof(__nv_bfloat16)));
+    d_verify_argmax = static_cast<int32_t*>(gpu_alloc((size_t)max_verify_t * sizeof(int32_t)));
+    if (tp_size > 1) {
+        d_logits_local = static_cast<__nv_bfloat16*>(gpu_alloc((size_t)tp_plan.vocab_local * sizeof(__nv_bfloat16)));
+        d_verify_logits_local = static_cast<__nv_bfloat16*>(gpu_alloc((size_t)max_verify_t * tp_plan.vocab_local * sizeof(__nv_bfloat16)));
+    }
 
+    cudaHostAlloc(&h_norm_bf16_pinned, (size_t)max_verify_t * D * sizeof(__nv_bfloat16), cudaHostAllocDefault);
+    h_norm_f32.resize((size_t)max_verify_t * D);
+    h_cpu_inter.resize((size_t)max_verify_t * cfg.moe_intermediate_size);
+    cudaHostAlloc(&h_cpu_out_pinned, (size_t)D * max_batch_cpu_out * sizeof(float), cudaHostAllocDefault);
+
+    if (!dflash2_dir.empty()) {
+        if (tp_size > 1) {
+            std::fprintf(stderr, "[warpgrid-ergo-tp] Note: DSpark speculative decoding is disabled when --tp-size > 1 (sharded lm_head)\n");
+            std::fflush(stderr);
+        } else {
+            dspark.load(
+                dflash2_dir, d_tok_embeddings,
+                lm_head.fp8, lm_head.scale, lm_head.bf16,
+                V, cublas, stream, max_seq_len, max_chunk, max_slots,
+                model_dir + "/tokenizer.json", true);
+            int max_dk = std::max(1, std::min(max_verify_t - 1, dspark.block_size - 1));
+            draft_k = max_dk;
+            if (const char* ev = std::getenv("WARPGRID_ERGO_DRAFT_K"); ev && ev[0] != '\0') {
+                draft_k = std::max(1, std::min(max_dk, std::atoi(ev)));
+            }
+            aux_tap_stride = max_chunk;
+            d_aux_taps = static_cast<__nv_bfloat16*>(gpu_alloc(
+                (size_t)dspark.target_layer_ids.size() * (size_t)aux_tap_stride * (size_t)D * sizeof(__nv_bfloat16)));
+        }
+    }
+
+    int cpu_drain_en = (tp_size > 1) ? 0 : 1;
+    if (const char* ev = std::getenv("WARPGRID_ERGO_CPU_DRAIN"); ev && ev[0] == '0') {
+        cpu_drain_en = 0;
+    }
+    cpu_drain_max_experts = cpu_drain_en ? 4 : 0;
+    if (const char* ev = std::getenv("WARPGRID_ERGO_CPU_EXPERTS"); ev && ev[0] != '\0') {
+        cpu_drain_max_experts = std::max(0, std::min(cfg.num_experts_per_tok, std::atoi(ev)));
+    }
+    if (cpu_drain_max_experts > 0) {
+        int hw = (int)std::thread::hardware_concurrency();
+        int nt = std::max(1, std::min(32, hw > 4 ? hw - 4 : hw));
+        if (const char* ev = std::getenv("WARPGRID_ERGO_CPU_THREADS"); ev && ev[0] != '\0') {
+            nt = std::max(1, std::atoi(ev));
+        }
+        cpu_pool.init(nt);
+    }
+
+    cudaDeviceProp dev_prop0{};
+    const bool is_unified_mem = (cudaGetDeviceProperties(&dev_prop0, 0) == cudaSuccess && dev_prop0.integrated != 0);
     size_t vram_free = 0, vram_total = 0;
     cudaMemGetInfo(&vram_free, &vram_total);
-    size_t auto_budget = (vram_free > ((size_t)4u << 30)) ? (vram_free - ((size_t)4u << 30)) : (vram_free / 2u);
+    const size_t auto_reserve = is_unified_mem ? ((size_t)6144u << 20) : ((size_t)2560u << 20);
+    size_t auto_budget = (vram_free > auto_reserve) ? (vram_free - auto_reserve) : (vram_free / 2u);
     size_t pool_budget = (vram_expert_budget_bytes > 0) ? vram_expert_budget_bytes : auto_budget;
+
+    size_t phys_ram_bytes = 0;
+    long pages = ::sysconf(_SC_PHYS_PAGES);
+    long psize = ::sysconf(_SC_PAGE_SIZE);
+    if (pages > 0 && psize > 0) phys_ram_bytes = (size_t)pages * (size_t)psize;
+    // On unified-memory GPUs (e.g. DGX Spark GB10), VRAM and host RAM share one physical pool,
+    // so experts that do not fit in tier_pool VRAM spill directly to NVMe instead of double-allocating RAM.
+    size_t pinned_ram_budget = is_unified_mem
+        ? 0u
+        : ((phys_ram_bytes > ((size_t)40u << 30))
+            ? (phys_ram_bytes - ((size_t)40u << 30))
+            : (phys_ram_bytes * 3u / 4u));
+    if (const char* ev = std::getenv("WARPGRID_ERGO_PINNED_GB"); ev && ev[0] != '\0') {
+        double gb = std::atof(ev);
+        if (gb >= 0.0) pinned_ram_budget = (size_t)(gb * 1024.0 * 1024.0 * 1024.0);
+    }
+    size_t pinned_ram_used = 0;
+    int ram_experts_count = 0;
 
     const auto mxfp4_layout = ErgoExpertLayout::make(ErgoExpertQuant::MXFP4, D, cfg.moe_intermediate_size);
     size_t max_blob_bytes = cfg.warpgrid_smart_quant
@@ -239,14 +709,145 @@ void ErgoModel::load(const std::string& model_dir, int max_seq, int chunk, int n
                    ErgoExpertLayout::make(cfg.cold_expert_quant, D, cfg.moe_intermediate_size).total_bytes)
         : mxfp4_layout.total_bytes;
 
+    int dyn_slots = 64;
+    if (const char* ev = std::getenv("WARPGRID_ERGO_DYN_SLOTS"); ev && ev[0] != '\0') {
+        dyn_slots = std::max(0, std::atoi(ev));
+    }
+    size_t exact_local_expert_bytes = 0;
+    std::vector<size_t> layer_local_expert_bytes((size_t)cfg.num_moe_layers(), 0u);
+    if (tp_size > 1) {
+        std::vector<int64_t> scan_offsets(cfg.num_experts + 1);
+        for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+            if (layers[l].is_dense) continue;
+            const int ml = layers[l].moe_layer_idx;
+            const std::string p = "layers." + std::to_string(l) + ".feed_forward.";
+            size_t l_bytes = 0;
+            if (st.has(p + "expert_offsets")) {
+                st.read_into(p + "expert_offsets", scan_offsets.data(), scan_offsets.size() * sizeof(int64_t));
+                for (int e = tp_plan.expert_start; e < tp_plan.expert_end; ++e) {
+                    l_bytes += ErgoExpertLayout::align64((size_t)(scan_offsets[e + 1] - scan_offsets[e]));
+                }
+            } else {
+                l_bytes = (size_t)tp_plan.experts_local * mxfp4_layout.total_bytes;
+            }
+            layer_local_expert_bytes[(size_t)ml] = l_bytes;
+            exact_local_expert_bytes += l_bytes;
+        }
+    }
+    const int local_experts_total = (tp_size > 1) ? (cfg.num_moe_layers() * tp_plan.experts_local) : 0;
     tier_pool.init(cfg.num_moe_layers(), cfg.num_experts, D, cfg.moe_intermediate_size,
-                   pool_budget, max_blob_bytes, use_uva_zerocopy);
+                   pool_budget, max_blob_bytes, use_uva_zerocopy, dyn_slots,
+                   local_experts_total, exact_local_expert_bytes);
+    const bool all_local_fit_vram =
+        (tp_size > 1 && exact_local_expert_bytes > 0 &&
+         tier_pool.remaining_pinned_vram_bytes() >= exact_local_expert_bytes);
+
+    int req_gpus = 1;
+    if (tp_size == 1) {
+        if (const char* ev = std::getenv("WARPGRID_ERGO_NUM_GPUS"); ev && ev[0] != '\0') {
+            req_gpus = std::max(1, std::atoi(ev));
+        }
+    }
+    int dev_cnt = 0;
+    if (req_gpus >= 2 && cudaGetDeviceCount(&dev_cnt) == cudaSuccess && dev_cnt >= 2) {
+        int use_gpus = std::min(std::min(req_gpus, dev_cnt), kMaxPeerGpus + 1);
+        cudaEventCreateWithFlags(&ev_norm_ready_g0, cudaEventDisableTiming);
+        size_t stage_bytes_peer = ErgoExpertLayout::make(ErgoExpertQuant::MXFP4, D, cfg.moe_intermediate_size).total_bytes;
+        for (int dev = 1; dev < use_gpus; ++dev) {
+            int can0d = 0, cand0 = 0;
+            cudaDeviceCanAccessPeer(&can0d, 0, dev);
+            cudaDeviceCanAccessPeer(&cand0, dev, 0);
+            if (can0d) cudaDeviceEnablePeerAccess(dev, 0);
+            cudaSetDevice(dev);
+            if (cand0) cudaDeviceEnablePeerAccess(0, 0);
+            size_t fd = 0, td = 0;
+            cudaMemGetInfo(&fd, &td);
+            size_t gd_budget = (fd > ((size_t)3072u << 20)) ? (fd - ((size_t)3072u << 20)) : (fd / 2u);
+            auto& pg = peer_gpus[num_peer_gpus];
+            pg.dev = dev;
+            cudaMalloc(&pg.d_norm, (size_t)max_chunk * D * sizeof(__nv_bfloat16));
+            cudaMalloc(&pg.d_norm_h64, (size_t)max_chunk * D * sizeof(__nv_bfloat16));
+            cudaMalloc(&pg.d_inter, (size_t)max_verify_t * cfg.moe_intermediate_size * sizeof(float));
+            cudaMalloc(&pg.d_out, (size_t)D * max_batch_g1_out * sizeof(float));
+            cudaMalloc(&pg.d_expert_w_bf16, (size_t)cfg.moe_intermediate_size * D * sizeof(__nv_bfloat16));
+            cudaMalloc(&pg.d_prefill_exp_x, (size_t)max_chunk * D * sizeof(__nv_bfloat16));
+            cudaMalloc(&pg.d_prefill_exp_inter, (size_t)max_chunk * cfg.moe_intermediate_size * sizeof(__nv_bfloat16));
+            cudaMalloc(&pg.d_prefill_exp_out, (size_t)max_chunk * D * sizeof(float));
+            cudaMalloc(&pg.d_moe_accum, (size_t)max_chunk * D * sizeof(float));
+            cudaMalloc(&pg.d_expert_norm, (size_t)cfg.num_experts * D * sizeof(float));
+            pg.d_layer_expert_norm.assign((size_t)cfg.num_moe_layers(), nullptr);
+            for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+                if (layers[l].is_dense) continue;
+                int ml = layers[l].moe_layer_idx;
+                size_t nb = (size_t)cfg.num_experts * D * sizeof(float);
+                cudaMalloc(&pg.d_layer_expert_norm[ml], nb);
+                cudaMemcpyPeer(pg.d_layer_expert_norm[ml], dev, layers[l].expert_out_norm, 0, nb);
+            }
+            cudaMemGetInfo(&fd, &td);
+            gd_budget = (fd > ((size_t)3072u << 20)) ? (fd - ((size_t)3072u << 20)) : (fd / 2u);
+            cudaMalloc(&pg.d_prefill_row_ids, (size_t)max_chunk * cfg.num_experts_per_tok * sizeof(int32_t));
+            cudaMalloc(&pg.d_prefill_row_wts, (size_t)max_chunk * cfg.num_experts_per_tok * sizeof(float));
+            for (int s = 0; s < 2; ++s) {
+                cudaMalloc(&pg.d_stage[s], stage_bytes_peer);
+                cudaEventCreateWithFlags(&pg.ev_dma[s], cudaEventDisableTiming);
+                cudaEventCreateWithFlags(&pg.ev_comp[s], cudaEventDisableTiming);
+            }
+            cudaStreamCreateWithFlags(&pg.stream, cudaStreamNonBlocking);
+            cudaStreamCreateWithFlags(&pg.dma_stream, cudaStreamNonBlocking);
+            cublasCreate(&pg.cublas);
+            cublasSetStream(pg.cublas, pg.stream);
+            cudaEventCreateWithFlags(&pg.ev_done, cudaEventDisableTiming);
+            cudaHostAlloc(&pg.h_out_pinned, (size_t)D * max_batch_g1_out * sizeof(float), cudaHostAllocDefault);
+            cudaSetDevice(0);
+            pg.d_out_on_0 = static_cast<float*>(gpu_alloc((size_t)D * max_batch_g1_out * sizeof(float)));
+            pg.d_prefill_accum_on_0 = static_cast<float*>(gpu_alloc((size_t)max_chunk * D * sizeof(float)));
+            if (tier_pool.init_peer_gpu(dev, gd_budget)) {
+                pg.active = true;
+                ++num_peer_gpus;
+            } else {
+                break;
+            }
+        }
+    }
+    tier_pool.set_nvme_reader([this](const std::string& tname, size_t off, uint8_t* dst, size_t len) {
+        st_backing.pread_slice(tname, off, dst, len);
+    });
+
+    ErgoHotExpertProfile loaded_hot;
+    bool has_loaded_hot = false;
+    {
+        std::string map_path;
+        if (const char* ev = std::getenv("WARPGRID_ERGO_HOT_MAP"); ev && ev[0] != '\0') {
+            map_path = ev;
+        } else {
+            map_path = model_dir + "/hot_experts.json";
+        }
+        if (ErgoHotExpertProfile::load_json(map_path, loaded_hot) &&
+            loaded_hot.num_moe_layers == cfg.num_moe_layers() &&
+            loaded_hot.num_experts == cfg.num_experts) {
+            has_loaded_hot = true;
+            std::fprintf(stderr, "[warpgrid-ergo] Loaded hot-expert VRAM profile from %s\n", map_path.c_str());
+        }
+        if (const char* ev = std::getenv("WARPGRID_ERGO_HOT_LOG"); ev && ev[0] != '\0') {
+            hot_log_path = ev;
+            hot_profile.reset(cfg.num_moe_layers(), cfg.num_experts);
+            std::fprintf(stderr, "[warpgrid-ergo] Logging MoE routing histogram to %s\n", hot_log_path.c_str());
+        }
+    }
 
     std::vector<uint8_t> tmp_expert(max_blob_bytes);
+    std::vector<float> h_router_bias(cfg.num_experts, 0.0f);
     for (int l = 0; l < cfg.num_hidden_layers; ++l) {
         if (layers[l].is_dense) continue;
         const int ml = layers[l].moe_layer_idx;
         const std::string p = "layers." + std::to_string(l) + ".feed_forward.";
+        const float* rb_ptr = nullptr;
+        if (st.has(p + "router_bias")) {
+            st.read_into(p + "router_bias", h_router_bias.data(), h_router_bias.size() * sizeof(float));
+            rb_ptr = h_router_bias.data();
+        }
+        auto vram_order = ErgoHotExpertProfile::select_vram_order(
+            ml, cfg.num_experts, has_loaded_hot ? &loaded_hot : nullptr, rb_ptr);
         if (st.has(p + "experts_packed") && st.has(p + "expert_quant_map") && st.has(p + "expert_offsets")) {
             std::vector<uint8_t> qmap(cfg.num_experts);
             std::vector<int64_t> offsets(cfg.num_experts + 1);
@@ -254,55 +855,171 @@ void ErgoModel::load(const std::string& model_dir, int max_seq, int chunk, int n
             st.read_into(p + "expert_offsets", offsets.data(), offsets.size() * sizeof(int64_t));
 
             std::vector<bool> to_vram(cfg.num_experts, false);
-            int rem_slots = tier_pool.remaining_pinned_vram_slots();
-            int per_layer_quota = std::max(0, rem_slots / std::max(1, cfg.num_moe_layers() - ml));
-            for (int e = 0; e < cfg.num_experts && per_layer_quota > 0; ++e) {
-                if (static_cast<ErgoExpertQuant>(qmap[e]) == cfg.hot_expert_quant) {
-                    to_vram[e] = true;
-                    --per_layer_quota;
+            std::vector<int> to_peer_dev(cfg.num_experts, 0);
+            size_t rem_vram_bytes = tier_pool.remaining_pinned_vram_bytes();
+            size_t per_layer_vram_bytes = all_local_fit_vram
+                ? layer_local_expert_bytes[(size_t)ml]
+                : (rem_vram_bytes / (size_t)std::max(1, cfg.num_moe_layers() - ml));
+            size_t vram_bytes_chosen = 0;
+
+            if (num_peer_gpus == 0) {
+                for (int e : vram_order) {
+                    if (!tp_plan.owns_expert(e)) continue;
+                    if (static_cast<ErgoExpertQuant>(qmap[e]) == cfg.hot_expert_quant) {
+                        size_t aligned = ErgoExpertLayout::align64((size_t)(offsets[e + 1] - offsets[e]));
+                        if (vram_bytes_chosen + aligned <= per_layer_vram_bytes) {
+                            to_vram[e] = true;
+                            vram_bytes_chosen += aligned;
+                        }
+                    }
                 }
-            }
-            for (int e = 0; e < cfg.num_experts && per_layer_quota > 0; ++e) {
-                if (!to_vram[e]) {
-                    to_vram[e] = true;
-                    --per_layer_quota;
+                for (int e : vram_order) {
+                    if (!tp_plan.owns_expert(e)) continue;
+                    if (!to_vram[e]) {
+                        size_t aligned = ErgoExpertLayout::align64((size_t)(offsets[e + 1] - offsets[e]));
+                        if (vram_bytes_chosen + aligned <= per_layer_vram_bytes) {
+                            to_vram[e] = true;
+                            vram_bytes_chosen += aligned;
+                        }
+                    }
+                }
+            } else {
+                size_t peer_cap[kMaxPeerGpus] = {};
+                size_t peer_used[kMaxPeerGpus] = {};
+                for (int pi = 0; pi < num_peer_gpus; ++pi) {
+                    size_t rem_gd = tier_pool.remaining_peer_vram_bytes(peer_gpus[pi].dev);
+                    peer_cap[pi] = rem_gd / (size_t)std::max(1, cfg.num_moe_layers() - ml);
+                }
+                std::vector<int> stripe;
+                stripe.reserve((size_t)num_peer_gpus * 3 + 2);
+                for (int r = 0; r < 3; ++r) {
+                    for (int pi = 0; pi < num_peer_gpus; ++pi) stripe.push_back(pi + 1);
+                    if (r < 2) stripe.push_back(0);
+                }
+                size_t rr = (size_t)ml % stripe.size();
+                auto try_place = [&](int e) {
+                    size_t aligned = ErgoExpertLayout::align64((size_t)(offsets[e + 1] - offsets[e]));
+                    for (size_t attempt = 0; attempt < stripe.size(); ++attempt) {
+                        int target = stripe[(rr + attempt) % stripe.size()];
+                        if (target == 0) {
+                            if (vram_bytes_chosen + aligned <= per_layer_vram_bytes) {
+                                to_vram[e] = true;
+                                vram_bytes_chosen += aligned;
+                                rr = (rr + attempt + 1) % stripe.size();
+                                return true;
+                            }
+                        } else {
+                            int pi = target - 1;
+                            if (peer_used[pi] + aligned <= peer_cap[pi]) {
+                                to_peer_dev[e] = peer_gpus[pi].dev;
+                                peer_used[pi] += aligned;
+                                rr = (rr + attempt + 1) % stripe.size();
+                                return true;
+                            }
+                        }
+                    }
+                    return false;
+                };
+                for (int e : vram_order) {
+                    if (static_cast<ErgoExpertQuant>(qmap[e]) == cfg.hot_expert_quant) {
+                        try_place(e);
+                    }
+                }
+                for (int e : vram_order) {
+                    if (!to_vram[e] && to_peer_dev[e] == 0) {
+                        try_place(e);
+                    }
                 }
             }
 
+            std::vector<bool> to_ram(cfg.num_experts, false);
             size_t ram_bytes = 0;
             for (int e = 0; e < cfg.num_experts; ++e) {
-                if (!to_vram[e]) ram_bytes += (size_t)(offsets[e + 1] - offsets[e]);
+                if (!tp_plan.owns_expert(e)) continue;
+                if (to_vram[e] || to_peer_dev[e] != 0) continue;
+                size_t len = (size_t)(offsets[e + 1] - offsets[e]);
+                if (pinned_ram_used + ram_bytes + len <= pinned_ram_budget) {
+                    to_ram[e] = true;
+                    ram_bytes += len;
+                }
             }
             uint8_t* h_pin = tier_pool.alloc_layer_pinned_buffer(ram_bytes);
+            pinned_ram_used += ram_bytes;
+            const auto rs_packed = st.resolve(p + "experts_packed");
+            struct RamReadTask {
+                int e;
+                size_t off;
+                size_t len;
+                uint8_t* dst;
+            };
+            std::vector<RamReadTask> ram_tasks;
+            ram_tasks.reserve(cfg.num_experts);
             size_t ram_cur = 0;
             for (int e = 0; e < cfg.num_experts; ++e) {
+                if (!tp_plan.owns_expert(e)) continue;
                 size_t off = (size_t)offsets[e];
                 size_t len = (size_t)(offsets[e + 1] - offsets[e]);
                 ErgoExpertQuant q = static_cast<ErgoExpertQuant>(qmap[e]);
+                if (ergo_expert_is_hadamard(q)) has_hadamard_experts = true;
                 if (to_vram[e]) {
                     if (tmp_expert.size() < len) tmp_expert.resize(len);
-                    st.read_slice(p + "experts_packed", off, tmp_expert.data(), len);
+                    SafetensorsFile::pread_resolved(rs_packed, off, tmp_expert.data(), len);
                     tier_pool.register_vram_pinned_expert(ml, e, q, tmp_expert.data(), len, stream);
                     cudaStreamSynchronize(stream);
-                } else {
-                    st.read_slice(p + "experts_packed", off, h_pin + ram_cur, len);
+                } else if (to_peer_dev[e] > 0) {
+                    int dev = to_peer_dev[e];
+                    auto& pg = peer_gpus[dev - 1];
+                    if (tmp_expert.size() < len) tmp_expert.resize(len);
+                    SafetensorsFile::pread_resolved(rs_packed, off, tmp_expert.data(), len);
+                    tier_pool.register_vram_pinned_expert_peer(dev, ml, e, q, tmp_expert.data(), len, pg.stream);
+                    cudaSetDevice(dev);
+                    cudaStreamSynchronize(pg.stream);
+                    cudaSetDevice(0);
+                } else if (to_ram[e]) {
+                    ram_tasks.push_back(RamReadTask{e, off, len, h_pin + ram_cur});
                     tier_pool.register_ram_expert(ml, e, q, h_pin + ram_cur, len);
                     ram_cur += len;
+                    ++ram_experts_count;
+                } else {
+                    tier_pool.register_nvme_expert(ml, e, q, p + "experts_packed", off, len);
                 }
             }
+            if (!ram_tasks.empty()) {
+                const int n_rd = std::min<int>(8, (int)ram_tasks.size());
+                std::atomic<size_t> next_task{0};
+                std::vector<std::thread> readers;
+                readers.reserve(n_rd);
+                for (int r = 0; r < n_rd; ++r) {
+                    readers.emplace_back([&]() {
+                        while (true) {
+                            size_t idx = next_task.fetch_add(1, std::memory_order_relaxed);
+                            if (idx >= ram_tasks.size()) break;
+                            const auto& rt = ram_tasks[idx];
+                            SafetensorsFile::pread_resolved(rs_packed, rt.off, rt.dst, rt.len);
+                        }
+                    });
+                }
+                for (auto& th : readers) th.join();
+            }
+#ifdef __linux__
+            if (rs_packed.fd >= 0) {
+                ::posix_fadvise(rs_packed.fd, rs_packed.file_offset, (off_t)rs_packed.nbytes, POSIX_FADV_DONTNEED);
+            }
+#endif
         } else {
             int rem_slots = tier_pool.remaining_pinned_vram_slots();
-            int vram_n = std::min(cfg.num_experts, std::max(0, rem_slots / std::max(1, cfg.num_moe_layers() - ml)));
-            size_t ram_bytes = (size_t)(cfg.num_experts - vram_n) * mxfp4_layout.total_bytes;
+            int vram_n = std::min(tp_plan.experts_local, std::max(0, rem_slots / std::max(1, cfg.num_moe_layers() - ml)));
+            size_t ram_bytes = (size_t)(tp_plan.experts_local - vram_n) * mxfp4_layout.total_bytes;
             uint8_t* h_pin = tier_pool.alloc_layer_pinned_buffer(ram_bytes);
             size_t ram_cur = 0;
-            for (int e = 0; e < cfg.num_experts; ++e) {
-                uint8_t* dst = (e < vram_n) ? tmp_expert.data() : (h_pin + ram_cur);
+            for (int e = tp_plan.expert_start; e < tp_plan.expert_end; ++e) {
+                const int le = e - tp_plan.expert_start;
+                uint8_t* dst = (le < vram_n) ? tmp_expert.data() : (h_pin + ram_cur);
                 st.read_slice(p + "up_proj", (size_t)e * mxfp4_layout.len_up_a, dst + mxfp4_layout.off_up_a, mxfp4_layout.len_up_a);
                 st.read_slice(p + "up_proj_scale", (size_t)e * mxfp4_layout.len_up_sc, dst + mxfp4_layout.off_up_sc, mxfp4_layout.len_up_sc);
                 st.read_slice(p + "down_proj", (size_t)e * mxfp4_layout.len_down_a, dst + mxfp4_layout.off_down_a, mxfp4_layout.len_down_a);
                 st.read_slice(p + "down_proj_scale", (size_t)e * mxfp4_layout.len_down_sc, dst + mxfp4_layout.off_down_sc, mxfp4_layout.len_down_sc);
-                if (e < vram_n) {
+                if (le < vram_n) {
                     tier_pool.register_vram_pinned_expert(ml, e, ErgoExpertQuant::MXFP4, dst, mxfp4_layout.total_bytes, stream);
                     cudaStreamSynchronize(stream);
                 } else {
@@ -314,23 +1031,69 @@ void ErgoModel::load(const std::string& model_dir, int max_seq, int chunk, int n
     }
 
     cudaStreamSynchronize(stream);
+    st_backing.advise_dontneed();
     model_load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::fprintf(stderr,
+        "[warpgrid-ergo] Loaded in %.2fs | GPU0_VRAM=%d (dyn=%d) | PeerGPUs=%d(VRAM=%d) | DDR5_pinned=%d (%.1f GiB / %.1f GiB cap) | NVMe_overflow=%d | cpu_thr=%d cpu_exp=%d\n",
+        model_load_s, tier_pool.num_pinned_vram_slots(),
+        tier_pool.num_vram_slots() - tier_pool.max_pinned_vram_slots(),
+        num_peer_gpus, tier_pool.total_peer_vram_experts(),
+        ram_experts_count, (double)pinned_ram_used / (1024.0 * 1024.0 * 1024.0),
+        (double)pinned_ram_budget / (1024.0 * 1024.0 * 1024.0),
+        tier_pool.num_nvme_experts(),
+        cpu_pool.num_threads(), cpu_drain_max_experts);
+    std::fflush(stderr);
 }
 
 void ErgoModel::reset_cache(int slot_id) {
+    if (tp_size > 1 && tp_rank == 0) {
+        TpStepCmd cmd{};
+        cmd.op = TpOp::ResetCache;
+        cmd.slot_id = slot_id;
+        bcast_tp_cmd(cmd);
+    }
     if (slot_id < 0 || slot_id >= max_slots) return;
-    const int kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+    const int kv_dim = tp_plan.kv_dim_local;
     for (int l = 0; l < cfg.num_hidden_layers; ++l) {
-        size_t kv_bytes = (size_t)slots[slot_id].kv_capacity[l] * (size_t)kv_dim * sizeof(__nv_bfloat16);
-        cudaMemsetAsync(slots[slot_id].k_cache[l], 0, kv_bytes, stream);
-        cudaMemsetAsync(slots[slot_id].v_cache[l], 0, kv_bytes, stream);
+        if (slots[slot_id].k_cache_fp8[l]) {
+            size_t kv_bytes = (size_t)slots[slot_id].kv_capacity[l] * (size_t)kv_dim * sizeof(uint8_t);
+            cudaMemsetAsync(slots[slot_id].k_cache_fp8[l], 0, kv_bytes, stream);
+            cudaMemsetAsync(slots[slot_id].v_cache_fp8[l], 0, kv_bytes, stream);
+        } else if (slots[slot_id].k_cache[l]) {
+            size_t kv_bytes = (size_t)slots[slot_id].kv_capacity[l] * (size_t)kv_dim * sizeof(__nv_bfloat16);
+            cudaMemsetAsync(slots[slot_id].k_cache[l], 0, kv_bytes, stream);
+            cudaMemsetAsync(slots[slot_id].v_cache[l], 0, kv_bytes, stream);
+        }
     }
     cudaStreamSynchronize(stream);
 }
 
-void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, int slot_id) {
+void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, int slot_id, bool all_logits,
+                               const int32_t* batch_slots, const int32_t* batch_positions, int aux_write_offset) {
     const int D = cfg.hidden_size;
     const int K = cfg.num_experts_per_tok;
+    const int QKV_loc = tp_plan.qkv_dim_local;
+    const int Q_dim_loc = tp_plan.q_dim_local;
+
+    static const int prof_limit = []() {
+        const char* ev = std::getenv("WARPGRID_ERGO_PROFILE");
+        if (!ev || ev[0] == '\0' || ev[0] == '0') return 0;
+        int v = std::atoi(ev);
+        return v > 1 ? v : 1000000;
+    }();
+    static const bool gpu1_ram_dma = []() {
+        const char* ev = std::getenv("WARPGRID_ERGO_GPU1_RAM_DMA");
+        return !(ev && ev[0] == '0');
+    }();
+    static int prof_tok_count = 0;
+    const bool do_prof = (prof_limit > 0 && prof_tok_count < prof_limit);
+    double prof_attn_ms = 0.0, prof_wqkv_ms = 0.0, prof_kv_ms = 0.0, prof_wo_ms = 0.0;
+    double prof_shared_ms = 0.0, prof_moe_ms = 0.0, prof_shmlp_ms = 0.0, prof_g0exp_ms = 0.0, prof_pwait_ms = 0.0;
+    double prof_cpu_ms = 0.0, prof_lm_ms = 0.0;
+    int prof_vram0 = 0, prof_vram1 = 0, prof_dma0 = 0, prof_dma1 = 0, prof_cpu = 0, prof_nvme = 0;
+    auto now_ms = []() {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    };
 
     int offset = 0;
     while (offset < T) {
@@ -339,85 +1102,856 @@ void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, in
 
         cudaMemcpyAsync(d_tok_ids, h_tokens + offset, (size_t)cur_T * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
         ergo_embed_lookup(d_tok_embeddings, d_tok_ids, d_hidden, cur_T, D, stream);
+        static const bool dbg_layers = []() {
+            const char* ev = std::getenv("WARPGRID_ERGO_DEBUG");
+            return ev && ev[0] == '1';
+        }();
+        auto dump_rms = [&](const char* tag) {
+            if (!dbg_layers || offset != 0) return;
+            cudaStreamSynchronize(stream);
+            std::vector<__nv_bfloat16> h(D);
+            cudaMemcpy(h.data(), d_hidden + (int64_t)(cur_T - 1) * D, (size_t)D * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost);
+            double ss = 0.0, mx = 0.0;
+            int nans = 0;
+            for (int i = 0; i < D; ++i) {
+                float v = __bfloat162float(h[i]);
+                if (std::isnan(v) || std::isinf(v)) ++nans;
+                else { ss += (double)v * v; if (std::fabs(v) > mx) mx = std::fabs(v); }
+            }
+            std::fprintf(stderr, "[ergo-dbg T=%d %s] rms=%.4f max=%.4f nan=%d first3=(%.3f,%.3f,%.3f)\n",
+                         cur_T, tag, std::sqrt(ss / D), mx, nans,
+                         __bfloat162float(h[0]), __bfloat162float(h[1]), __bfloat162float(h[2]));
+            std::fflush(stderr);
+        };
+        if (dbg_layers && offset == 0) {
+            std::fprintf(stderr, "[ergo-dbg tokens T=%d]:", cur_T);
+            for (int i = 0; i < std::min(cur_T, 24); ++i) std::fprintf(stderr, " %d", h_tokens[i]);
+            std::fprintf(stderr, "\n");
+            dump_rms("embed");
+        }
 
         for (int l = 0; l < cfg.num_hidden_layers; ++l) {
             const auto& lw = layers[l];
+            double t_attn0 = do_prof ? now_ms() : 0.0;
 
             ergo_rmsnorm_f32w(d_hidden, lw.attn_norm, d_norm, cur_T, D, cfg.rms_norm_eps, stream);
             linear_proj(cur_T, d_norm, lw.wqkv, d_qkv);
-            ergo_qk_norm_rope(
-                d_qkv, lw.q_norm, lw.k_norm, cur_T, cur_pos,
-                cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim,
-                cfg.uses_rope(l), cfg.rope_theta, cfg.rms_norm_eps, stream);
-
+            double t_kv0 = 0.0;
+            if (do_prof) { cudaStreamSynchronize(stream); t_kv0 = now_ms(); prof_wqkv_ms += t_kv0 - t_attn0; }
             int win = lw.is_global_attn ? 0 : cfg.local_attention_window;
-            ergo_kv_write_and_attn(
-                d_qkv, slots[slot_id].k_cache[l], slots[slot_id].v_cache[l], d_attn_out,
-                cur_T, cur_pos, slots[slot_id].kv_capacity[l],
-                cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim,
-                win, cfg.attention_scale(l), stream);
+            const bool use_fp8_kv = ErgoKvPolicy::use_fp8_for_layer(cfg, l, kv_fp8_global);
+            if (batch_slots && batch_positions) {
+                for (int b = 0; b < cur_T; ++b) {
+                    const int sb = batch_slots[offset + b];
+                    const int pb = batch_positions[offset + b];
+                    __nv_bfloat16* qkv_b = d_qkv + (int64_t)b * QKV_loc;
+                    __nv_bfloat16* att_b = d_attn_out + (int64_t)b * Q_dim_loc;
+                    ergo_qk_norm_rope(
+                        qkv_b, lw.q_norm, lw.k_norm, 1, pb,
+                        tp_plan.q_heads_local, tp_plan.kv_heads_local, cfg.head_dim,
+                        cfg.uses_rope(l), cfg.rope_theta, cfg.rms_norm_eps, stream);
+                    if (use_fp8_kv) {
+                        ergo_kv_write_and_attn_fp8(
+                            qkv_b, slots[sb].k_cache_fp8[l], slots[sb].v_cache_fp8[l], att_b,
+                            1, pb, slots[sb].kv_capacity[l],
+                            tp_plan.q_heads_local, tp_plan.kv_heads_local, cfg.head_dim,
+                            win, cfg.attention_scale(l), stream, d_attn_split);
+                    } else {
+                        ergo_kv_write_and_attn(
+                            qkv_b, slots[sb].k_cache[l], slots[sb].v_cache[l], att_b,
+                            1, pb, slots[sb].kv_capacity[l],
+                            tp_plan.q_heads_local, tp_plan.kv_heads_local, cfg.head_dim,
+                            win, cfg.attention_scale(l), stream, d_attn_split);
+                    }
+                }
+            } else {
+                ergo_qk_norm_rope(
+                    d_qkv, lw.q_norm, lw.k_norm, cur_T, cur_pos,
+                    tp_plan.q_heads_local, tp_plan.kv_heads_local, cfg.head_dim,
+                    cfg.uses_rope(l), cfg.rope_theta, cfg.rms_norm_eps, stream);
+                if (use_fp8_kv) {
+                    ergo_kv_write_and_attn_fp8(
+                        d_qkv, slots[slot_id].k_cache_fp8[l], slots[slot_id].v_cache_fp8[l], d_attn_out,
+                        cur_T, cur_pos, slots[slot_id].kv_capacity[l],
+                        tp_plan.q_heads_local, tp_plan.kv_heads_local, cfg.head_dim,
+                        win, cfg.attention_scale(l), stream, d_attn_split);
+                } else {
+                    ergo_kv_write_and_attn(
+                        d_qkv, slots[slot_id].k_cache[l], slots[slot_id].v_cache[l], d_attn_out,
+                        cur_T, cur_pos, slots[slot_id].kv_capacity[l],
+                        tp_plan.q_heads_local, tp_plan.kv_heads_local, cfg.head_dim,
+                        win, cfg.attention_scale(l), stream, d_attn_split);
+                }
+            }
 
+            double t_wo0 = 0.0;
+            if (do_prof) { cudaStreamSynchronize(stream); t_wo0 = now_ms(); prof_kv_ms += t_wo0 - t_kv0; }
             linear_proj(cur_T, d_attn_out, lw.wo, d_proj_out);
-            ergo_rmsnorm_f32w(d_proj_out, lw.post_attn_norm, d_norm, cur_T, D, cfg.rms_norm_eps, stream);
-            ergo_residual_scale_add(d_hidden, lw.post_attn_res_scale, d_norm, d_hidden, cur_T, D, stream);
-
-            ergo_rmsnorm_f32w(d_hidden, lw.ffn_norm, d_norm, cur_T, D, cfg.rms_norm_eps, stream);
+            if (tp_size > 1) {
+                tp_comm.allreduce_bf16_sum(d_proj_out, (size_t)cur_T * D, stream);
+            }
+            ergo_post_norm_res_add_next_norm(
+                d_hidden, d_proj_out, lw.post_attn_norm, lw.post_attn_res_scale,
+                lw.ffn_norm, d_norm, cur_T, D, cfg.rms_norm_eps, stream);
+            if (do_prof) {
+                cudaStreamSynchronize(stream);
+                double t_aend = now_ms();
+                prof_wo_ms += t_aend - t_wo0;
+                prof_attn_ms += t_aend - t_attn0;
+            }
 
             if (lw.is_dense) {
                 linear_proj(cur_T, d_norm, lw.dense_up, d_ffn_inter);
-                ergo_relu2_inplace(d_ffn_inter, (int64_t)cur_T * cfg.first_dense_intermediate_size, stream);
+                ergo_relu2_inplace(d_ffn_inter, (int64_t)cur_T * tp_plan.dense_inter_local, stream);
                 linear_proj(cur_T, d_ffn_inter, lw.dense_down, d_proj_out);
+                if (tp_size > 1) {
+                    tp_comm.allreduce_bf16_sum(d_proj_out, (size_t)cur_T * D, stream);
+                }
             } else {
-                gemm_bf16_to_f32_nt(cur_T, cfg.num_experts, D, d_norm, lw.gate_kernel, d_router_logits);
+                double t_sh0 = do_prof ? now_ms() : 0.0;
+                if (cur_T == 1 && cfg.num_experts <= 256) {
+                    ergo_bf16_gemv_f32_col(d_norm, lw.gate_kernel, d_router_logits, cfg.num_experts, D, stream);
+                } else {
+                    gemm_bf16_to_f32_nt(cur_T, cfg.num_experts, D, d_norm, lw.gate_kernel, d_router_logits);
+                }
                 ergo_router_sigmoid_topk(
                     d_router_logits, lw.router_bias, d_topk_ids, d_topk_wts,
                     cur_T, cfg.num_experts, K, cfg.moe_routed_scaling_factor, stream);
 
-                linear_proj(cur_T, d_norm, lw.shared_up, d_shared_inter);
-                ergo_relu2_inplace(d_shared_inter, (int64_t)cur_T * cfg.shared_intermediate_size, stream);
-                linear_proj(cur_T, d_shared_inter, lw.shared_down, d_attn_out);
+                if (cur_T != 1) {
+                    linear_proj(cur_T, d_norm, lw.shared_up, d_shared_inter);
+                    ergo_relu2_inplace(d_shared_inter, (int64_t)cur_T * tp_plan.shared_inter_local, stream);
+                    linear_proj(cur_T, d_shared_inter, lw.shared_down, d_attn_out);
+                    if (tp_size > 1) {
+                        tp_comm.allreduce_bf16_sum(d_attn_out, (size_t)cur_T * D, stream);
+                    }
+                }
 
                 cudaMemcpyAsync(h_topk_ids.data(), d_topk_ids, (size_t)cur_T * K * sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
                 cudaMemcpyAsync(h_topk_wts.data(), d_topk_wts, (size_t)cur_T * K * sizeof(float), cudaMemcpyDeviceToHost, stream);
+                if (cur_T <= max_verify_t && (cpu_drain_max_experts > 0 || (cur_T > 1 && num_peer_gpus > 0))) {
+                    cudaMemcpyAsync(h_norm_bf16_pinned, d_norm, (size_t)cur_T * D * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost, stream);
+                }
                 cudaStreamSynchronize(stream);
-
-                for (int t = 0; t < cur_T; ++t) {
-                    cudaMemsetAsync(d_moe_accum, 0, (size_t)D * sizeof(float), stream);
-                    const __nv_bfloat16* x_t = d_norm + (int64_t)t * D;
-                    for (int k = 0; k < K; ++k) {
-                        int eid = h_topk_ids[t * K + k];
-                        float wt = h_topk_wts[t * K + k];
-                        ErgoExpertQuant eq = ErgoExpertQuant::MXFP4;
-                        const uint8_t* blob = tier_pool.acquire_expert_blob(lw.moe_layer_idx, eid, eq, stream);
-                        const auto& layout = tier_pool.layout_for(eq);
-                        ergo_moe_expert_up_relu2(x_t, blob, layout, d_expert_inter, stream);
-                        ergo_moe_expert_down(d_expert_inter, blob, layout, d_expert_out, stream);
-                        const float* e_norm = lw.expert_out_norm + (int64_t)eid * D;
-                        ergo_expert_output_rmsnorm_accum(d_expert_out, e_norm, wt, d_moe_accum, D, cfg.rms_norm_eps, stream);
+                if (!hot_log_path.empty()) {
+                    hot_profile.record(lw.moe_layer_idx, h_topk_ids.data(), cur_T * K);
+                    if (lw.moe_layer_idx + 1 == cfg.num_moe_layers()) {
+                        hot_log_tokens += (uint64_t)cur_T;
+                        if ((hot_log_tokens % 64ULL) == 0ULL) {
+                            hot_profile.save_json(hot_log_path);
+                        }
                     }
+                }
+                if (do_prof) prof_shared_ms += now_ms() - t_sh0;
+
+                double t_moe0 = do_prof ? now_ms() : 0.0;
+                if (has_hadamard_experts) {
+                    ergo_hadamard64_rows_bf16(d_norm, d_norm_h64, cur_T, D, stream);
+                }
+                if (cur_T == 1) {
+                    struct ExpertJob {
+                        int eid;
+                        float wt;
+                        const uint8_t* ptr;
+                        ErgoExpertQuant q;
+                        bool is_vram;
+                    };
+                    ExpertJob gpu0_jobs[16];
+                    ExpertJob peer_jobs[kMaxPeerGpus][16];
+                    int n_peer_jobs[kMaxPeerGpus] = {};
+                    ExpertJob cpu_jobs[16];
+                    int n_gpu0 = 0;
+                    int n_cpu = 0;
+                    int n_ram_total = 0;
+                    for (int k = 0; k < K; ++k) {
+                        if (!tp_plan.owns_expert(h_topk_ids[k])) continue;
+                        const uint8_t* tmp_ptr = nullptr;
+                        ErgoExpertQuant tmp_q = ErgoExpertQuant::MXFP4;
+                        if (tier_pool.is_ram_only_expert(lw.moe_layer_idx, h_topk_ids[k], tmp_ptr, tmp_q)) {
+                            ++n_ram_total;
+                        }
+                    }
+                    int dyn_cpu_cap = std::min(cpu_drain_max_experts, (n_ram_total * 4 + 3) / 7);
+                    int ram_dma_rr = l;
+                    for (int k = 0; k < K; ++k) {
+                        int eid = h_topk_ids[k];
+                        if (!tp_plan.owns_expert(eid)) continue;
+                        float wt = h_topk_wts[k];
+                        int pdev = 0;
+                        const uint8_t* ptr = nullptr;
+                        ErgoExpertQuant eq = ErgoExpertQuant::MXFP4;
+                        if (num_peer_gpus > 0 && tier_pool.is_peer_vram_expert(lw.moe_layer_idx, eid, pdev, ptr, eq) &&
+                            pdev >= 1 && pdev <= num_peer_gpus) {
+                            int pi = pdev - 1;
+                            peer_jobs[pi][n_peer_jobs[pi]++] = ExpertJob{eid, wt, ptr, eq, true};
+                            if (do_prof) ++prof_vram1;
+                        } else if (n_cpu < dyn_cpu_cap &&
+                                   tier_pool.is_ram_only_expert(lw.moe_layer_idx, eid, ptr, eq)) {
+                            cpu_jobs[n_cpu++] = ExpertJob{eid, wt, ptr, eq, false};
+                            if (do_prof) ++prof_cpu;
+                        } else if (num_peer_gpus > 0 && gpu1_ram_dma &&
+                                   tier_pool.is_ram_only_expert(lw.moe_layer_idx, eid, ptr, eq) &&
+                                   ((ram_dma_rr++) % (num_peer_gpus + 1)) != 0) {
+                            int pi = (ram_dma_rr - 1) % num_peer_gpus;
+                            peer_jobs[pi][n_peer_jobs[pi]++] = ExpertJob{eid, wt, ptr, eq, false};
+                            if (do_prof) ++prof_dma1;
+                        } else {
+                            bool g0_vram = tier_pool.is_vram_resident(lw.moe_layer_idx, eid);
+                            gpu0_jobs[n_gpu0++] = ExpertJob{eid, wt, nullptr, ErgoExpertQuant::MXFP4, g0_vram};
+                            if (do_prof) {
+                                if (g0_vram) ++prof_vram0;
+                                else if (tier_pool.is_nvme_expert(lw.moe_layer_idx, eid)) ++prof_nvme;
+                                else ++prof_dma0;
+                            }
+                        }
+                    }
+
+                    std::stable_sort(gpu0_jobs, gpu0_jobs + n_gpu0, [&](const ExpertJob& a, const ExpertJob& b) {
+                        int ra = ErgoGpu0Schedule::tier_rank(a.is_vram, tier_pool.is_nvme_expert(lw.moe_layer_idx, a.eid));
+                        int rb = ErgoGpu0Schedule::tier_rank(b.is_vram, tier_pool.is_nvme_expert(lw.moe_layer_idx, b.eid));
+                        return ra < rb;
+                    });
+
+                    int first_ram = n_gpu0;
+                    int first_nvme = n_gpu0;
+                    for (int i = 0; i < n_gpu0; ++i) {
+                        if (!gpu0_jobs[i].is_vram && !tier_pool.is_nvme_expert(lw.moe_layer_idx, gpu0_jobs[i].eid)) {
+                            if (first_ram == n_gpu0) first_ram = i;
+                        } else if (tier_pool.is_nvme_expert(lw.moe_layer_idx, gpu0_jobs[i].eid)) {
+                            if (first_nvme == n_gpu0) first_nvme = i;
+                            tier_pool.prefetch_nvme_slot(lw.moe_layer_idx, gpu0_jobs[i].eid, i);
+                        }
+                    }
+                    if (first_ram < first_nvme) {
+                        tier_pool.prefetch_expert(lw.moe_layer_idx, gpu0_jobs[first_ram].eid, first_ram);
+                    }
+
+                    for (int pi = 0; pi < num_peer_gpus; ++pi) {
+                        if (n_peer_jobs[pi] <= 0) continue;
+                        std::stable_sort(peer_jobs[pi], peer_jobs[pi] + n_peer_jobs[pi],
+                                         [](const ExpertJob& a, const ExpertJob& b) { return a.is_vram > b.is_vram; });
+                        int first_pram = n_peer_jobs[pi];
+                        for (int g = 0; g < n_peer_jobs[pi]; ++g) {
+                            if (!peer_jobs[pi][g].is_vram) { first_pram = g; break; }
+                        }
+                        auto& pg = peer_gpus[pi];
+                        cudaSetDevice(pg.dev);
+                        if (first_pram < n_peer_jobs[pi]) {
+                            const auto& l0 = tier_pool.layout_for(peer_jobs[pi][first_pram].q);
+                            cudaMemcpyAsync(pg.d_stage[0], peer_jobs[pi][first_pram].ptr, l0.total_bytes,
+                                            cudaMemcpyHostToDevice, pg.dma_stream);
+                            cudaEventRecord(pg.ev_dma[0], pg.dma_stream);
+                        }
+                        cudaMemsetAsync(pg.d_moe_accum, 0, (size_t)D * sizeof(float), pg.stream);
+                        cudaMemcpyPeerAsync(pg.d_norm, pg.dev, d_norm, 0,
+                                            (size_t)D * sizeof(__nv_bfloat16), pg.stream);
+                        if (has_hadamard_experts) {
+                            ergo_hadamard64_rows_bf16(pg.d_norm, pg.d_norm_h64, 1, D, pg.stream);
+                        }
+                        const float* peer_enorm_base = pg.d_layer_expert_norm[lw.moe_layer_idx];
+                        for (int g = 0; g < n_peer_jobs[pi]; ++g) {
+                            const auto& layout = tier_pool.layout_for(peer_jobs[pi][g].q);
+                            const uint8_t* blob_ptr = peer_jobs[pi][g].ptr;
+                            int cur_s = -1;
+                            if (!peer_jobs[pi][g].is_vram) {
+                                int ri = g - first_pram;
+                                cur_s = ri & 1;
+                                if (g + 1 < n_peer_jobs[pi]) {
+                                    int nxt_s = cur_s ^ 1;
+                                    if (ri >= 1) cudaStreamWaitEvent(pg.dma_stream, pg.ev_comp[nxt_s], 0);
+                                    const auto& ln = tier_pool.layout_for(peer_jobs[pi][g + 1].q);
+                                    cudaMemcpyAsync(pg.d_stage[nxt_s], peer_jobs[pi][g + 1].ptr, ln.total_bytes,
+                                                    cudaMemcpyHostToDevice, pg.dma_stream);
+                                    cudaEventRecord(pg.ev_dma[nxt_s], pg.dma_stream);
+                                }
+                                cudaStreamWaitEvent(pg.stream, pg.ev_dma[cur_s], 0);
+                                blob_ptr = pg.d_stage[cur_s];
+                            }
+                            const bool h64 = ergo_expert_is_hadamard(layout.quant);
+                            ergo_moe_expert_up_relu2(h64 ? pg.d_norm_h64 : pg.d_norm, blob_ptr, layout, pg.d_inter, pg.stream);
+                            if (h64) ergo_hadamard64_rows_f32(pg.d_inter, pg.d_inter, 1, cfg.moe_intermediate_size, pg.stream);
+                            ergo_moe_expert_down(pg.d_inter, blob_ptr, layout, pg.d_out, pg.stream);
+                            if (cur_s >= 0) cudaEventRecord(pg.ev_comp[cur_s], pg.stream);
+                            ergo_expert_output_rmsnorm_accum(
+                                pg.d_out, peer_enorm_base + (int64_t)peer_jobs[pi][g].eid * D,
+                                peer_jobs[pi][g].wt, pg.d_moe_accum, D, cfg.rms_norm_eps, pg.stream);
+                        }
+                        cudaMemcpyPeerAsync(pg.d_out_on_0, 0, pg.d_moe_accum, pg.dev,
+                                            (size_t)D * sizeof(float), pg.stream);
+                        cudaEventRecord(pg.ev_done, pg.stream);
+                    }
+                    if (num_peer_gpus > 0) cudaSetDevice(0);
+
+                    double t_shmlp0 = do_prof ? now_ms() : 0.0;
+                    cudaMemsetAsync(d_moe_accum, 0, (size_t)D * sizeof(float), stream);
+                    linear_proj(1, d_norm, lw.shared_up, d_shared_inter);
+                    ergo_relu2_inplace(d_shared_inter, (int64_t)tp_plan.shared_inter_local, stream);
+                    linear_proj(1, d_shared_inter, lw.shared_down, d_attn_out);
+                    if (tp_size > 1) {
+                        tp_comm.allreduce_bf16_sum(d_attn_out, (size_t)D, stream);
+                    }
+                    double t_g0e0 = 0.0;
+                    if (do_prof) { cudaStreamSynchronize(stream); t_g0e0 = now_ms(); prof_shmlp_ms += t_g0e0 - t_shmlp0; }
+
+                    for (int i = 0; i < first_nvme; ++i) {
+                        if (i >= first_ram && i + 1 < first_nvme) {
+                            tier_pool.prefetch_expert(lw.moe_layer_idx, gpu0_jobs[i + 1].eid, i + 1);
+                        }
+                        auto acq = tier_pool.acquire_prefetched(lw.moe_layer_idx, gpu0_jobs[i].eid, i, stream);
+                        const auto& layout = tier_pool.layout_for(acq.quant);
+                        const bool h64 = ergo_expert_is_hadamard(layout.quant);
+                        ergo_moe_expert_up_relu2(h64 ? d_norm_h64 : d_norm, acq.ptr, layout, d_expert_inter, stream);
+                        if (h64) ergo_hadamard64_rows_f32(d_expert_inter, d_expert_inter, 1, cfg.moe_intermediate_size, stream);
+                        ergo_moe_expert_down(d_expert_inter, acq.ptr, layout, d_expert_out, stream);
+                        tier_pool.release_stage(acq.stage_buf, stream);
+                        const float* e_norm = lw.expert_out_norm + (int64_t)tp_plan.local_expert_index(gpu0_jobs[i].eid) * D;
+                        ergo_expert_output_rmsnorm_accum(d_expert_out, e_norm, gpu0_jobs[i].wt, d_moe_accum, D, cfg.rms_norm_eps, stream);
+                    }
+
+                    if (n_cpu > 0) {
+                        double t_cpu0 = do_prof ? now_ms() : 0.0;
+                        for (int d = 0; d < D; ++d) {
+                            h_norm_f32[d] = __bfloat162float(h_norm_bf16_pinned[d]);
+                        }
+                        for (int c = 0; c < n_cpu; ++c) {
+                            const auto& layout = tier_pool.layout_for(cpu_jobs[c].q);
+                            float* out_dst = h_cpu_out_pinned + (size_t)c * D;
+                            cpu_pool.run_expert(h_norm_f32.data(), cpu_jobs[c].ptr, layout, h_cpu_inter.data(), out_dst);
+                        }
+                        if (do_prof) prof_cpu_ms += now_ms() - t_cpu0;
+                        cudaMemcpyAsync(d_cpu_out, h_cpu_out_pinned, (size_t)n_cpu * D * sizeof(float), cudaMemcpyHostToDevice, stream);
+                        for (int c = 0; c < n_cpu; ++c) {
+                            const float* e_norm = lw.expert_out_norm + (int64_t)tp_plan.local_expert_index(cpu_jobs[c].eid) * D;
+                            ergo_expert_output_rmsnorm_accum(d_cpu_out + (size_t)c * D, e_norm, cpu_jobs[c].wt, d_moe_accum, D, cfg.rms_norm_eps, stream);
+                        }
+                    }
+
+                    for (int i = first_nvme; i < n_gpu0; ++i) {
+                        auto acq = tier_pool.acquire_prefetched(lw.moe_layer_idx, gpu0_jobs[i].eid, i, stream);
+                        const auto& layout = tier_pool.layout_for(acq.quant);
+                        const bool h64 = ergo_expert_is_hadamard(layout.quant);
+                        ergo_moe_expert_up_relu2(h64 ? d_norm_h64 : d_norm, acq.ptr, layout, d_expert_inter, stream);
+                        if (h64) ergo_hadamard64_rows_f32(d_expert_inter, d_expert_inter, 1, cfg.moe_intermediate_size, stream);
+                        ergo_moe_expert_down(d_expert_inter, acq.ptr, layout, d_expert_out, stream);
+                        tier_pool.release_stage(acq.stage_buf, stream);
+                        const float* e_norm = lw.expert_out_norm + (int64_t)tp_plan.local_expert_index(gpu0_jobs[i].eid) * D;
+                        ergo_expert_output_rmsnorm_accum(d_expert_out, e_norm, gpu0_jobs[i].wt, d_moe_accum, D, cfg.rms_norm_eps, stream);
+                    }
+
+                    double t_pw0 = 0.0;
+                    if (do_prof) { cudaStreamSynchronize(stream); t_pw0 = now_ms(); prof_g0exp_ms += t_pw0 - t_g0e0; }
+                    for (int pi = 0; pi < num_peer_gpus; ++pi) {
+                        if (n_peer_jobs[pi] <= 0) continue;
+                        auto& pg = peer_gpus[pi];
+                        cudaStreamWaitEvent(stream, pg.ev_done, 0);
+                        ergo_add_f32_inplace(d_moe_accum, pg.d_out_on_0, D, stream);
+                    }
+                    if (tp_size > 1) {
+                        tp_comm.allreduce_f32_sum(d_moe_accum, (size_t)D, stream);
+                    }
+                    if (do_prof) { cudaStreamSynchronize(stream); prof_pwait_ms += now_ms() - t_pw0; }
+
                     ergo_bf16_output_rmsnorm_accum(
-                        d_attn_out + (int64_t)t * D,
+                        d_attn_out,
                         lw.shared_out_norm,
                         1.0f,
                         d_moe_accum,
                         D, cfg.rms_norm_eps, stream);
-                    ergo_f32_to_bf16(d_moe_accum, d_proj_out + (int64_t)t * D, D, stream);
+                    ergo_f32_to_bf16(d_moe_accum, d_proj_out, D, stream);
+                    if (do_prof) {
+                        cudaStreamSynchronize(stream);
+                        prof_moe_ms += now_ms() - t_moe0;
+                    }
+                } else {
+                    cudaMemsetAsync(d_moe_accum, 0, (size_t)cur_T * D * sizeof(float), stream);
+                    std::vector<std::vector<std::pair<int, float>>> groups(cfg.num_experts);
+                    std::vector<int> active_eids;
+                    active_eids.reserve(cur_T * K);
+                    for (int t = 0; t < cur_T; ++t) {
+                        for (int k = 0; k < K; ++k) {
+                            int eid = h_topk_ids[t * K + k];
+                            if (!tp_plan.owns_expert(eid)) continue;
+                            float wt = h_topk_wts[t * K + k];
+                            if (groups[eid].empty()) active_eids.push_back(eid);
+                            groups[eid].push_back({t, wt});
+                        }
+                    }
+
+                    if (cur_T <= max_verify_t && (num_peer_gpus > 0 || cpu_drain_max_experts > 0)) {
+                        struct BatchItem { int eid; int t; float wt; };
+                        std::vector<int> peer_eids[kMaxPeerGpus];
+                        std::vector<BatchItem> peer_items[kMaxPeerGpus];
+                        std::vector<const uint8_t*> peer_ptrs[kMaxPeerGpus];
+                        std::vector<ErgoExpertQuant> peer_qs[kMaxPeerGpus];
+                        std::vector<int> cpu_eids;
+                        std::vector<BatchItem> cpu_items;
+                        std::vector<int> g0_eids;
+                        std::vector<const uint8_t*> cpu_ptrs;
+                        std::vector<ErgoExpertQuant> cpu_qs;
+
+                        int ram_seen = 0;
+                        for (int eid : active_eids) {
+                            int pdev = 0;
+                            const uint8_t* ptr = nullptr;
+                            ErgoExpertQuant eq = ErgoExpertQuant::MXFP4;
+                            if (num_peer_gpus > 0 && tier_pool.is_peer_vram_expert(lw.moe_layer_idx, eid, pdev, ptr, eq) &&
+                                pdev >= 1 && pdev <= num_peer_gpus &&
+                                (int)(peer_items[pdev - 1].size() + groups[eid].size()) <= max_batch_g1_out) {
+                                int pi = pdev - 1;
+                                peer_eids[pi].push_back(eid);
+                                peer_ptrs[pi].push_back(ptr);
+                                peer_qs[pi].push_back(eq);
+                                for (const auto& tw : groups[eid]) peer_items[pi].push_back({eid, tw.first, tw.second});
+                                if (do_prof) ++prof_vram1;
+                            } else if (cpu_drain_max_experts > 0 &&
+                                       tier_pool.is_ram_only_expert(lw.moe_layer_idx, eid, ptr, eq) &&
+                                       ((ram_seen++ & 1) == 0) &&
+                                       (int)(cpu_items.size() + groups[eid].size()) <= max_batch_cpu_out) {
+                                cpu_eids.push_back(eid);
+                                cpu_ptrs.push_back(ptr);
+                                cpu_qs.push_back(eq);
+                                for (const auto& tw : groups[eid]) cpu_items.push_back({eid, tw.first, tw.second});
+                                if (do_prof) ++prof_cpu;
+                            } else {
+                                g0_eids.push_back(eid);
+                                if (do_prof) {
+                                    if (tier_pool.is_vram_resident(lw.moe_layer_idx, eid)) ++prof_vram0;
+                                    else if (tier_pool.is_nvme_expert(lw.moe_layer_idx, eid)) ++prof_nvme;
+                                    else ++prof_dma0;
+                                }
+                            }
+                        }
+
+                        for (int pi = 0; pi < num_peer_gpus; ++pi) {
+                            if (peer_items[pi].empty()) continue;
+                            auto& pg = peer_gpus[pi];
+                            cudaSetDevice(pg.dev);
+                            cudaMemcpyPeerAsync(pg.d_norm, pg.dev, d_norm, 0,
+                                                (size_t)cur_T * D * sizeof(__nv_bfloat16), pg.stream);
+                            if (has_hadamard_experts) {
+                                ergo_hadamard64_rows_bf16(pg.d_norm, pg.d_norm_h64, cur_T, D, pg.stream);
+                            }
+                            int out_idx = 0;
+                            for (size_t gi = 0; gi < peer_eids[pi].size(); ++gi) {
+                                int eid = peer_eids[pi][gi];
+                                const auto& layout = tier_pool.layout_for(peer_qs[pi][gi]);
+                                const auto& grp = groups[eid];
+                                ErgoBatchRows br{};
+                                br.m = (int)grp.size();
+                                for (int m = 0; m < br.m; ++m) br.idx[m] = grp[m].first;
+                                const bool h64 = ergo_expert_is_hadamard(layout.quant);
+                                ergo_moe_expert_up_relu2_batch(
+                                    h64 ? pg.d_norm_h64 : pg.d_norm, br, D, peer_ptrs[pi][gi], layout, pg.d_inter, pg.stream);
+                                if (h64) ergo_hadamard64_rows_f32(pg.d_inter, pg.d_inter, br.m, cfg.moe_intermediate_size, pg.stream);
+                                ergo_moe_expert_down_batch(
+                                    pg.d_inter, br.m, peer_ptrs[pi][gi], layout, pg.d_out + (size_t)out_idx * D, pg.stream);
+                                out_idx += br.m;
+                            }
+                            cudaMemcpyPeerAsync(pg.d_out_on_0, 0, pg.d_out, pg.dev,
+                                                (size_t)peer_items[pi].size() * D * sizeof(float), pg.stream);
+                            cudaEventRecord(pg.ev_done, pg.stream);
+                        }
+                        if (num_peer_gpus > 0) cudaSetDevice(0);
+
+                        const int n_g0 = (int)g0_eids.size();
+                        if (n_g0 > 0) tier_pool.prefetch_expert(lw.moe_layer_idx, g0_eids[0], 0);
+                        for (int i = 0; i < n_g0; ++i) {
+                            if (i + 1 < n_g0) tier_pool.prefetch_expert(lw.moe_layer_idx, g0_eids[i + 1], i + 1);
+                            int eid = g0_eids[i];
+                            const float* e_norm = lw.expert_out_norm + (int64_t)tp_plan.local_expert_index(eid) * D;
+                            auto acq = tier_pool.acquire_prefetched(lw.moe_layer_idx, eid, i, stream);
+                            const auto& layout = tier_pool.layout_for(acq.quant);
+                            const auto& grp = groups[eid];
+                            ErgoBatchRows br{};
+                            br.m = (int)grp.size();
+                            for (int m = 0; m < br.m; ++m) br.idx[m] = grp[m].first;
+                            const bool h64 = ergo_expert_is_hadamard(layout.quant);
+                            ergo_moe_expert_up_relu2_batch(
+                                h64 ? d_norm_h64 : d_norm, br, D, acq.ptr, layout, d_expert_inter, stream);
+                            if (h64) ergo_hadamard64_rows_f32(d_expert_inter, d_expert_inter, br.m, cfg.moe_intermediate_size, stream);
+                            ergo_moe_expert_down_batch(
+                                d_expert_inter, br.m, acq.ptr, layout, d_expert_out, stream);
+                            for (int m = 0; m < br.m; ++m) {
+                                ergo_expert_output_rmsnorm_accum(
+                                    d_expert_out + (size_t)m * D, e_norm, grp[m].second,
+                                    d_moe_accum + (int64_t)grp[m].first * D, D, cfg.rms_norm_eps, stream);
+                            }
+                            tier_pool.release_stage(acq.stage_buf, stream);
+                        }
+
+                        if (!cpu_items.empty()) {
+                            double t_cpu0 = do_prof ? now_ms() : 0.0;
+                            for (int i = 0; i < cur_T * D; ++i) {
+                                h_norm_f32[i] = __bfloat162float(h_norm_bf16_pinned[i]);
+                            }
+                            int out_idx = 0;
+                            for (size_t ci = 0; ci < cpu_eids.size(); ++ci) {
+                                int eid = cpu_eids[ci];
+                                const auto& layout = tier_pool.layout_for(cpu_qs[ci]);
+                                const auto& grp = groups[eid];
+                                const int M = (int)grp.size();
+                                const float* x_ptrs[8];
+                                for (int m = 0; m < M; ++m) {
+                                    x_ptrs[m] = h_norm_f32.data() + (size_t)grp[m].first * D;
+                                }
+                                cpu_pool.run_expert_batch(
+                                    x_ptrs, M, cpu_ptrs[ci], layout,
+                                    h_cpu_inter.data(),
+                                    h_cpu_out_pinned + (size_t)out_idx * D);
+                                out_idx += M;
+                            }
+                            if (do_prof) prof_cpu_ms += now_ms() - t_cpu0;
+                            cudaMemcpyAsync(d_cpu_out, h_cpu_out_pinned,
+                                            (size_t)cpu_items.size() * D * sizeof(float), cudaMemcpyHostToDevice, stream);
+                            for (size_t ci = 0; ci < cpu_items.size(); ++ci) {
+                                const auto& it = cpu_items[ci];
+                                const float* e_norm = lw.expert_out_norm + (int64_t)tp_plan.local_expert_index(it.eid) * D;
+                                ergo_expert_output_rmsnorm_accum(
+                                    d_cpu_out + ci * D, e_norm, it.wt,
+                                    d_moe_accum + (int64_t)it.t * D, D, cfg.rms_norm_eps, stream);
+                            }
+                        }
+
+                        for (int pi = 0; pi < num_peer_gpus; ++pi) {
+                            if (peer_items[pi].empty()) continue;
+                            auto& pg = peer_gpus[pi];
+                            cudaStreamWaitEvent(stream, pg.ev_done, 0);
+                            for (size_t gi = 0; gi < peer_items[pi].size(); ++gi) {
+                                const auto& it = peer_items[pi][gi];
+                                const float* e_norm = lw.expert_out_norm + (int64_t)tp_plan.local_expert_index(it.eid) * D;
+                                ergo_expert_output_rmsnorm_accum(
+                                    pg.d_out_on_0 + gi * D, e_norm, it.wt,
+                                    d_moe_accum + (int64_t)it.t * D, D, cfg.rms_norm_eps, stream);
+                            }
+                        }
+                    } else {
+                        std::vector<int> peer_eids[kMaxPeerGpus], peer_ram_eids[kMaxPeerGpus];
+                        std::vector<const uint8_t*> peer_ptrs[kMaxPeerGpus], peer_ram_hptrs[kMaxPeerGpus];
+                        std::vector<ErgoExpertQuant> peer_qs[kMaxPeerGpus], peer_ram_qs[kMaxPeerGpus];
+                        std::vector<int> g0_eids, ram_eids;
+                        std::vector<const uint8_t*> ram_hptrs;
+                        std::vector<ErgoExpertQuant> ram_qs;
+                        g0_eids.reserve(active_eids.size());
+                        ram_eids.reserve(active_eids.size());
+                        for (int eid : active_eids) {
+                            int pdev = 0;
+                            const uint8_t* gp = nullptr;
+                            ErgoExpertQuant gq = ErgoExpertQuant::MXFP4;
+                            if (num_peer_gpus > 0 && tier_pool.is_peer_vram_expert(lw.moe_layer_idx, eid, pdev, gp, gq) &&
+                                pdev >= 1 && pdev <= num_peer_gpus) {
+                                int pi = pdev - 1;
+                                peer_eids[pi].push_back(eid);
+                                peer_ptrs[pi].push_back(gp);
+                                peer_qs[pi].push_back(gq);
+                            } else if (num_peer_gpus > 0 && tier_pool.is_ram_only_expert(lw.moe_layer_idx, eid, gp, gq)) {
+                                ram_eids.push_back(eid);
+                                ram_hptrs.push_back(gp);
+                                ram_qs.push_back(gq);
+                            } else {
+                                g0_eids.push_back(eid);
+                            }
+                        }
+                        const int total_gpus = num_peer_gpus + 1;
+                        for (size_t ri = 0; ri < ram_eids.size(); ++ri) {
+                            int target = (int)(ri % (size_t)total_gpus);
+                            if (target == 0) {
+                                g0_eids.push_back(ram_eids[ri]);
+                            } else {
+                                int pi = target - 1;
+                                peer_ram_eids[pi].push_back(ram_eids[ri]);
+                                peer_ram_hptrs[pi].push_back(ram_hptrs[ri]);
+                                peer_ram_qs[pi].push_back(ram_qs[ri]);
+                            }
+                        }
+                        std::stable_sort(g0_eids.begin(), g0_eids.end(), [&](int a, int b) {
+                            int ra = ErgoGpu0Schedule::tier_rank(
+                                tier_pool.is_vram_resident(lw.moe_layer_idx, a),
+                                tier_pool.is_nvme_expert(lw.moe_layer_idx, a));
+                            int rb = ErgoGpu0Schedule::tier_rank(
+                                tier_pool.is_vram_resident(lw.moe_layer_idx, b),
+                                tier_pool.is_nvme_expert(lw.moe_layer_idx, b));
+                            return ra < rb;
+                        });
+
+                        std::vector<int> exp_pack_off(cfg.num_experts, 0);
+                        int total_packed = 0;
+                        auto pack_eids = [&](const std::vector<int>& vec) {
+                            for (int eid : vec) {
+                                exp_pack_off[eid] = total_packed;
+                                for (const auto& tw : groups[eid]) {
+                                    h_prefill_row_ids_pinned[total_packed] = tw.first;
+                                    h_prefill_row_wts_pinned[total_packed] = tw.second;
+                                    ++total_packed;
+                                }
+                            }
+                        };
+                        pack_eids(g0_eids);
+                        for (int pi = 0; pi < num_peer_gpus; ++pi) {
+                            pack_eids(peer_eids[pi]);
+                            pack_eids(peer_ram_eids[pi]);
+                        }
+                        if (total_packed > 0) {
+                            cudaMemcpyAsync(d_prefill_row_ids, h_prefill_row_ids_pinned,
+                                            (size_t)total_packed * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+                            cudaMemcpyAsync(d_prefill_row_wts, h_prefill_row_wts_pinned,
+                                            (size_t)total_packed * sizeof(float), cudaMemcpyHostToDevice, stream);
+                        }
+
+                        const int I_moe = cfg.moe_intermediate_size;
+                        const float gemm_alpha = 1.0f;
+                        const float gemm_beta = 0.0f;
+                        auto run_expert_batched = [&](cublasHandle_t handle, cudaStream_t st_exec,
+                                                      const __nv_bfloat16* norm_buf, const __nv_bfloat16* norm_h64_buf,
+                                                      const uint8_t* blob_ptr,
+                                                      const ErgoExpertLayout& layout, __nv_bfloat16* w_scratch,
+                                                      __nv_bfloat16* exp_x, __nv_bfloat16* exp_inter, float* exp_out,
+                                                      float* gemv_inter, float* gemv_out,
+                                                      const float* e_norm, const int32_t* d_rids, const float* d_rwts,
+                                                      const std::vector<std::pair<int, float>>& grp, float* accum_buf) {
+                            const int M = (int)grp.size();
+                            const bool h64 = ergo_expert_is_hadamard(layout.quant);
+                            if (M >= 4) {
+                                ergo_gather_rows_bf16(norm_buf, d_rids, exp_x, M, D, st_exec);
+                                if (h64) ergo_hadamard64_rows_bf16(exp_x, exp_x, M, D, st_exec);
+                                ergo_moe_expert_dequant_bf16(blob_ptr, layout, false, w_scratch, st_exec);
+                                cublasGemmEx(
+                                    handle, CUBLAS_OP_T, CUBLAS_OP_N,
+                                    I_moe, M, D, &gemm_alpha,
+                                    w_scratch, CUDA_R_16BF, D,
+                                    exp_x, CUDA_R_16BF, D, &gemm_beta,
+                                    exp_inter, CUDA_R_16BF, I_moe,
+                                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                                ergo_relu2_inplace(exp_inter, (int64_t)M * I_moe, st_exec);
+                                if (h64) ergo_hadamard64_rows_bf16(exp_inter, exp_inter, M, I_moe, st_exec);
+                                ergo_moe_expert_dequant_bf16(blob_ptr, layout, true, w_scratch, st_exec);
+                                cublasGemmEx(
+                                    handle, CUBLAS_OP_T, CUBLAS_OP_N,
+                                    D, M, I_moe, &gemm_alpha,
+                                    w_scratch, CUDA_R_16BF, I_moe,
+                                    exp_inter, CUDA_R_16BF, I_moe, &gemm_beta,
+                                    exp_out, CUDA_R_32F, D,
+                                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                                ergo_expert_batch_rmsnorm_accum(
+                                    exp_out, e_norm, d_rids, d_rwts, accum_buf, M, D, cfg.rms_norm_eps, st_exec);
+                            } else {
+                                const __nv_bfloat16* x_src = h64 ? norm_h64_buf : norm_buf;
+                                for (const auto& tw : grp) {
+                                    ergo_moe_expert_up_relu2(x_src + (int64_t)tw.first * D, blob_ptr, layout, gemv_inter, st_exec);
+                                    if (h64) ergo_hadamard64_rows_f32(gemv_inter, gemv_inter, 1, I_moe, st_exec);
+                                    ergo_moe_expert_down(gemv_inter, blob_ptr, layout, gemv_out, st_exec);
+                                    ergo_expert_output_rmsnorm_accum(
+                                        gemv_out, e_norm, tw.second, accum_buf + (int64_t)tw.first * D, D, cfg.rms_norm_eps, st_exec);
+                                }
+                            }
+                        };
+
+                        bool any_peer_work = false;
+                        for (int pi = 0; pi < num_peer_gpus; ++pi) {
+                            if (!peer_eids[pi].empty() || !peer_ram_eids[pi].empty()) {
+                                any_peer_work = true;
+                                break;
+                            }
+                        }
+                        if (any_peer_work) {
+                            cudaEventRecord(ev_norm_ready_g0, stream);
+                            for (int pi = 0; pi < num_peer_gpus; ++pi) {
+                                if (peer_eids[pi].empty() && peer_ram_eids[pi].empty()) continue;
+                                auto& pg = peer_gpus[pi];
+                                cudaSetDevice(pg.dev);
+                                cudaStreamWaitEvent(pg.stream, ev_norm_ready_g0, 0);
+                                cudaMemcpyPeerAsync(pg.d_norm, pg.dev, d_norm, 0,
+                                                    (size_t)cur_T * D * sizeof(__nv_bfloat16), pg.stream);
+                                if (has_hadamard_experts) {
+                                    ergo_hadamard64_rows_bf16(pg.d_norm, pg.d_norm_h64, cur_T, D, pg.stream);
+                                }
+                                const float* peer_enorm_pf = pg.d_layer_expert_norm[lw.moe_layer_idx];
+                                if (total_packed > 0) {
+                                    cudaMemcpyAsync(pg.d_prefill_row_ids, h_prefill_row_ids_pinned,
+                                                    (size_t)total_packed * sizeof(int32_t), cudaMemcpyHostToDevice, pg.stream);
+                                    cudaMemcpyAsync(pg.d_prefill_row_wts, h_prefill_row_wts_pinned,
+                                                    (size_t)total_packed * sizeof(float), cudaMemcpyHostToDevice, pg.stream);
+                                }
+                                cudaMemsetAsync(pg.d_moe_accum, 0, (size_t)cur_T * D * sizeof(float), pg.stream);
+                                if (!peer_ram_eids[pi].empty()) {
+                                    const auto& l0 = tier_pool.layout_for(peer_ram_qs[pi][0]);
+                                    cudaMemcpyAsync(pg.d_stage[0], peer_ram_hptrs[pi][0], l0.total_bytes,
+                                                    cudaMemcpyHostToDevice, pg.dma_stream);
+                                    cudaEventRecord(pg.ev_dma[0], pg.dma_stream);
+                                }
+                                for (size_t gi = 0; gi < peer_eids[pi].size(); ++gi) {
+                                    int eid = peer_eids[pi][gi];
+                                    const auto& layout = tier_pool.layout_for(peer_qs[pi][gi]);
+                                    int poff = exp_pack_off[eid];
+                                    run_expert_batched(
+                                        pg.cublas, pg.stream, pg.d_norm, pg.d_norm_h64, peer_ptrs[pi][gi], layout,
+                                        pg.d_expert_w_bf16, pg.d_prefill_exp_x, pg.d_prefill_exp_inter, pg.d_prefill_exp_out,
+                                        pg.d_inter, pg.d_out, peer_enorm_pf + (int64_t)eid * D,
+                                        pg.d_prefill_row_ids + poff, pg.d_prefill_row_wts + poff,
+                                        groups[eid], pg.d_moe_accum);
+                                }
+                                for (size_t ri = 0; ri < peer_ram_eids[pi].size(); ++ri) {
+                                    int cur_s = (int)(ri & 1u);
+                                    if (ri + 1 < peer_ram_eids[pi].size()) {
+                                        int nxt_s = (int)((ri + 1) & 1u);
+                                        if (ri >= 1) cudaStreamWaitEvent(pg.dma_stream, pg.ev_comp[nxt_s], 0);
+                                        const auto& ln = tier_pool.layout_for(peer_ram_qs[pi][ri + 1]);
+                                        cudaMemcpyAsync(pg.d_stage[nxt_s], peer_ram_hptrs[pi][ri + 1], ln.total_bytes,
+                                                        cudaMemcpyHostToDevice, pg.dma_stream);
+                                        cudaEventRecord(pg.ev_dma[nxt_s], pg.dma_stream);
+                                    }
+                                    cudaStreamWaitEvent(pg.stream, pg.ev_dma[cur_s], 0);
+                                    int eid = peer_ram_eids[pi][ri];
+                                    const auto& layout = tier_pool.layout_for(peer_ram_qs[pi][ri]);
+                                    int poff = exp_pack_off[eid];
+                                    run_expert_batched(
+                                        pg.cublas, pg.stream, pg.d_norm, pg.d_norm_h64, pg.d_stage[cur_s], layout,
+                                        pg.d_expert_w_bf16, pg.d_prefill_exp_x, pg.d_prefill_exp_inter, pg.d_prefill_exp_out,
+                                        pg.d_inter, pg.d_out, peer_enorm_pf + (int64_t)eid * D,
+                                        pg.d_prefill_row_ids + poff, pg.d_prefill_row_wts + poff,
+                                        groups[eid], pg.d_moe_accum);
+                                    cudaEventRecord(pg.ev_comp[cur_s], pg.stream);
+                                }
+                                cudaMemcpyPeerAsync(pg.d_prefill_accum_on_0, 0, pg.d_moe_accum, pg.dev,
+                                                    (size_t)cur_T * D * sizeof(float), pg.stream);
+                                cudaEventRecord(pg.ev_done, pg.stream);
+                            }
+                            cudaSetDevice(0);
+                        }
+
+                        const int n_g0 = (int)g0_eids.size();
+                        const int kNvmeAhead = 4;
+                        for (int p = 0; p < std::min(n_g0, kNvmeAhead); ++p) {
+                            tier_pool.prefetch_nvme_slot(lw.moe_layer_idx, g0_eids[p], p);
+                        }
+                        if (n_g0 > 0) tier_pool.prefetch_expert(lw.moe_layer_idx, g0_eids[0], 0);
+                        for (int i = 0; i < n_g0; ++i) {
+                            if (i + kNvmeAhead < n_g0) {
+                                tier_pool.prefetch_nvme_slot(lw.moe_layer_idx, g0_eids[i + kNvmeAhead], i + kNvmeAhead);
+                            }
+                            if (i + 1 < n_g0) {
+                                tier_pool.prefetch_expert(lw.moe_layer_idx, g0_eids[i + 1], i + 1);
+                            }
+                            int eid = g0_eids[i];
+                            const float* e_norm = lw.expert_out_norm + (int64_t)tp_plan.local_expert_index(eid) * D;
+                            auto acq = tier_pool.acquire_prefetched(lw.moe_layer_idx, eid, i, stream);
+                            const auto& layout = tier_pool.layout_for(acq.quant);
+                            int poff = exp_pack_off[eid];
+                            run_expert_batched(
+                                cublas, stream, d_norm, d_norm_h64, acq.ptr, layout,
+                                d_fp8_dequant_scratch, d_prefill_exp_x, d_prefill_exp_inter, d_prefill_exp_out,
+                                d_expert_inter, d_expert_out, e_norm,
+                                d_prefill_row_ids + poff, d_prefill_row_wts + poff,
+                                groups[eid], d_moe_accum);
+                            tier_pool.release_stage(acq.stage_buf, stream);
+                        }
+
+                        for (int pi = 0; pi < num_peer_gpus; ++pi) {
+                            if (peer_eids[pi].empty() && peer_ram_eids[pi].empty()) continue;
+                            auto& pg = peer_gpus[pi];
+                            cudaStreamWaitEvent(stream, pg.ev_done, 0);
+                            ergo_add_f32_inplace(d_moe_accum, pg.d_prefill_accum_on_0, (int64_t)cur_T * D, stream);
+                        }
+                    }
+                    if (tp_size > 1) {
+                        tp_comm.allreduce_f32_sum(d_moe_accum, (size_t)cur_T * D, stream);
+                    }
+                    ergo_bf16_output_rmsnorm_accum(
+                        d_attn_out,
+                        lw.shared_out_norm,
+                        1.0f,
+                        d_moe_accum,
+                        D, cfg.rms_norm_eps, stream, cur_T);
+                    ergo_f32_to_bf16(d_moe_accum, d_proj_out, (int64_t)cur_T * D, stream);
+                    if (do_prof) {
+                        cudaStreamSynchronize(stream);
+                        prof_moe_ms += now_ms() - t_moe0;
+                    }
                 }
             }
 
             ergo_rmsnorm_f32w(d_proj_out, lw.post_ffn_norm, d_norm, cur_T, D, cfg.rms_norm_eps, stream);
             ergo_residual_scale_add(d_hidden, lw.post_ffn_res_scale, d_norm, d_hidden, cur_T, D, stream);
+            if (dbg_layers && (l == 0 || l == 1 || l == 2 || l == 16 || l == 32 || l == 63)) {
+                char buf[32];
+                std::snprintf(buf, sizeof(buf), "L%d", l);
+                dump_rms(buf);
+            }
+
+            if (dspark.loaded && d_aux_taps && offset == 0 && aux_write_offset >= 0 && aux_write_offset + cur_T <= aux_tap_stride) {
+                static const int tap_offset = []() {
+                    const char* ev = std::getenv("WARPGRID_ERGO_TAP_OFFSET");
+                    return (ev && ev[0] != '\0') ? std::atoi(ev) : 0;
+                }();
+                for (size_t ti = 0; ti < dspark.target_layer_ids.size(); ++ti) {
+                    if (dspark.target_layer_ids[ti] + tap_offset == l) {
+                        cudaMemcpyAsync(
+                            d_aux_taps + ((size_t)ti * aux_tap_stride + (size_t)aux_write_offset) * D,
+                            d_hidden, (size_t)cur_T * D * sizeof(__nv_bfloat16),
+                            cudaMemcpyDeviceToDevice, stream);
+                        break;
+                    }
+                }
+            }
         }
+        if (offset == 0) aux_tap_count = aux_write_offset + cur_T;
         offset += cur_T;
     }
 
-    int last_row = (T - 1) % max_chunk;
-    ergo_rmsnorm_f32w(d_hidden + (int64_t)last_row * D, d_final_norm, d_norm, 1, D, cfg.rms_norm_eps, stream);
-    linear_proj(1, d_norm, lm_head, d_logits);
+    double t_lm0 = do_prof ? now_ms() : 0.0;
+    if (all_logits && T <= max_verify_t) {
+        ergo_rmsnorm_f32w(d_hidden, d_final_norm, d_norm, T, D, cfg.rms_norm_eps, stream);
+        if (tp_size > 1) {
+            linear_proj(T, d_norm, lm_head, d_verify_logits_local);
+            tp_comm.allgather_bf16_rows(d_verify_logits_local, d_verify_logits, T, (size_t)tp_plan.vocab_local, stream);
+        } else {
+            linear_proj(T, d_norm, lm_head, d_verify_logits);
+        }
+    } else {
+        int last_row = (T - 1) % max_chunk;
+        ergo_rmsnorm_f32w(d_hidden + (int64_t)last_row * D, d_final_norm, d_norm, 1, D, cfg.rms_norm_eps, stream);
+        if (tp_size > 1) {
+            linear_proj(1, d_norm, lm_head, d_logits_local);
+            tp_comm.allgather_bf16(d_logits_local, d_logits, (size_t)tp_plan.vocab_local, stream);
+        } else {
+            linear_proj(1, d_norm, lm_head, d_logits);
+        }
+    }
+    if (do_prof) {
+        cudaStreamSynchronize(stream);
+        prof_lm_ms = now_ms() - t_lm0;
+        ++prof_tok_count;
+        if (T > 1 || (prof_tok_count % 4) == 1) {
+            double tot = prof_attn_ms + prof_shared_ms + prof_moe_ms + prof_lm_ms;
+            std::fprintf(stderr,
+                         "[ergo-prof tok=%d T=%d] total=%.1fms (%.2f tok/s) | attn=%.1fms(qkv=%.1f kv=%.1f wo=%.1f) shared=%.1fms moe=%.1fms(shmlp=%.1f g0=%.1f pwait=%.1f cpu=%.1f) lm=%.1fms | vram0=%d vram1=%d dma0=%d dma1=%d cpu=%d nvme=%d\n",
+                         prof_tok_count, T, tot, tot > 0.0 ? (1000.0 * T) / tot : 0.0,
+                         prof_attn_ms, prof_wqkv_ms, prof_kv_ms, prof_wo_ms,
+                         prof_shared_ms, prof_moe_ms, prof_shmlp_ms, prof_g0exp_ms, prof_pwait_ms, prof_cpu_ms, prof_lm_ms,
+                         prof_vram0, prof_vram1, prof_dma0, prof_dma1, prof_cpu, prof_nvme);
+            std::fflush(stderr);
+        }
+    }
+    cudaError_t ferr = cudaGetLastError();
+    if (ferr != cudaSuccess) {
+        std::fprintf(stderr, "[warpgrid-ergo] CUDA error in forward_hidden: %s\n", cudaGetErrorString(ferr));
+        std::fflush(stderr);
+    }
 }
 
 int32_t ErgoModel::forward_and_greedy(const int32_t* h_tokens, int T, int start_pos, int slot_id) {
+    if (tp_size > 1 && tp_rank == 0) {
+        TpStepCmd cmd{};
+        cmd.op = TpOp::ForwardGreedy;
+        cmd.T = T;
+        cmd.start_pos = start_pos;
+        cmd.slot_id = slot_id;
+        bcast_tp_cmd(cmd, std::vector<int32_t>(h_tokens, h_tokens + T));
+    }
     forward_hidden(h_tokens, T, start_pos, slot_id);
+    if (tp_size > 1 && tp_rank != 0) {
+        cudaStreamSynchronize(stream);
+        return 0;
+    }
     ergo_argmax_bf16(d_logits, d_argmax_out, cfg.vocab_size, stream);
     int32_t tok = 0;
     cudaMemcpyAsync(&tok, d_argmax_out, sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
@@ -426,7 +1960,19 @@ int32_t ErgoModel::forward_and_greedy(const int32_t* h_tokens, int T, int start_
 }
 
 void ErgoModel::forward_logits(const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits, int slot_id) {
+    if (tp_size > 1 && tp_rank == 0) {
+        TpStepCmd cmd{};
+        cmd.op = TpOp::ForwardLogits;
+        cmd.T = T;
+        cmd.start_pos = start_pos;
+        cmd.slot_id = slot_id;
+        bcast_tp_cmd(cmd, std::vector<int32_t>(h_tokens, h_tokens + T));
+    }
     forward_hidden(h_tokens, T, start_pos, slot_id);
+    if (tp_size > 1 && tp_rank != 0) {
+        cudaStreamSynchronize(stream);
+        return;
+    }
     std::vector<__nv_bfloat16> bf(cfg.vocab_size);
     cudaMemcpyAsync(bf.data(), d_logits, (size_t)cfg.vocab_size * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost, stream);
     cudaStreamSynchronize(stream);
@@ -439,19 +1985,66 @@ void ErgoModel::forward_logits(const int32_t* h_tokens, int T, int start_pos, st
 void ErgoModel::forward_batch_decode_greedy(
     const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions, int B, int32_t* h_out_tokens)
 {
-    for (int b = 0; b < B; ++b) {
-        h_out_tokens[b] = forward_and_greedy(h_tokens + b, 1, h_positions[b], h_slots[b]);
+    if (B <= 1) {
+        if (B == 1) h_out_tokens[0] = forward_and_greedy(h_tokens, 1, h_positions[0], h_slots[0]);
+        return;
+    }
+    if (tp_size > 1 && tp_rank == 0) {
+        TpStepCmd cmd{};
+        cmd.op = TpOp::ForwardBatchDecode;
+        cmd.B = B;
+        bcast_tp_cmd(cmd,
+                     std::vector<int32_t>(h_tokens, h_tokens + B),
+                     std::vector<int32_t>(h_slots, h_slots + B),
+                     std::vector<int32_t>(h_positions, h_positions + B));
+    }
+    int off = 0;
+    while (off < B) {
+        int step = ErgoBatchChunker::next_chunk(B - off, max_verify_t);
+        forward_hidden(h_tokens + off, step, 0, 0, true, h_slots + off, h_positions + off, off);
+        if (tp_size > 1 && tp_rank != 0) {
+            cudaStreamSynchronize(stream);
+        } else {
+            for (int t = 0; t < step; ++t) {
+                ergo_argmax_bf16(d_verify_logits + (int64_t)t * cfg.vocab_size, d_verify_argmax + t, cfg.vocab_size, stream);
+            }
+            cudaMemcpyAsync(h_out_tokens + off, d_verify_argmax, (size_t)step * sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
+            cudaStreamSynchronize(stream);
+        }
+        off += step;
     }
 }
 
 void ErgoModel::forward_batch_decode_logits(
     const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions, int B, std::vector<float>& h_logits_flat)
 {
-    h_logits_flat.resize((size_t)B * cfg.vocab_size);
-    std::vector<float> row;
-    for (int b = 0; b < B; ++b) {
-        forward_logits(h_tokens + b, 1, h_positions[b], row, h_slots[b]);
-        std::memcpy(h_logits_flat.data() + (size_t)b * cfg.vocab_size, row.data(), (size_t)cfg.vocab_size * sizeof(float));
+    const int V = cfg.vocab_size;
+    h_logits_flat.resize((size_t)B * V);
+    if (B <= 1) {
+        if (B == 1) forward_logits(h_tokens, 1, h_positions[0], h_logits_flat, h_slots[0]);
+        return;
+    }
+    if (tp_size > 1 && tp_rank == 0) {
+        TpStepCmd cmd{};
+        cmd.op = TpOp::ForwardBatchDecode;
+        cmd.B = B;
+        bcast_tp_cmd(cmd,
+                     std::vector<int32_t>(h_tokens, h_tokens + B),
+                     std::vector<int32_t>(h_slots, h_slots + B),
+                     std::vector<int32_t>(h_positions, h_positions + B));
+    }
+    std::vector<__nv_bfloat16> bf((size_t)max_verify_t * V);
+    int off = 0;
+    while (off < B) {
+        int step = ErgoBatchChunker::next_chunk(B - off, max_verify_t);
+        forward_hidden(h_tokens + off, step, 0, 0, true, h_slots + off, h_positions + off, off);
+        cudaMemcpyAsync(bf.data(), d_verify_logits, (size_t)step * V * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost, stream);
+        cudaStreamSynchronize(stream);
+        float* dst = h_logits_flat.data() + (size_t)off * V;
+        for (size_t i = 0; i < (size_t)step * V; ++i) {
+            dst[i] = __bfloat162float(bf[i]);
+        }
+        off += step;
     }
 }
 
@@ -461,9 +2054,12 @@ void ErgoModel::forward_batch_decode_sampled(
     const ThinkingBudgetTracker* const* think_trackers, int32_t* h_out_tokens,
     const int* top_ks, const float* min_ps, const DryRepetitionTracker* const* dry_trackers)
 {
-    std::vector<float> row;
+    const int V = cfg.vocab_size;
+    std::vector<float> all_logits;
+    forward_batch_decode_logits(h_tokens, h_slots, h_positions, B, all_logits);
+    std::vector<float> row(V);
     for (int b = 0; b < B; ++b) {
-        forward_logits(h_tokens + b, 1, h_positions[b], row, h_slots[b]);
+        std::memcpy(row.data(), all_logits.data() + (size_t)b * V, (size_t)V * sizeof(float));
         int32_t bias_tok = -1;
         float bias_val = 0.0f;
         if (think_trackers && think_trackers[b]) {
@@ -483,22 +2079,157 @@ void ErgoModel::forward_batch_decode_sampled(
     }
 }
 
+void ErgoModel::commit_dspark_context(int T, int start_pos, int slot_id, int aux_offset) {
+    if (!dspark.loaded || !d_aux_taps || T <= 0) return;
+    int avail = aux_tap_count - aux_offset;
+    if (avail <= 0) return;
+    int cur_T = std::min(T, avail);
+    dspark.store_context_kv(d_aux_taps + (size_t)aux_offset * cfg.hidden_size, aux_tap_stride, cur_T, start_pos, slot_id);
+}
+
+void ErgoModel::draft_tokens(
+    int32_t anchor_tok, int anchor_pos, int k, int32_t* h_out_drafts,
+    int slot_id, const DFlash2SelectParams* sel_params, DraftTokenDist* h_out_q) {
+    if (!dspark.loaded || k <= 0) return;
+    dspark.draft_tokens(anchor_tok, anchor_pos, k, h_out_drafts, slot_id, sel_params, h_out_q);
+}
+
+void ErgoModel::forward_verify_greedy(
+    const int32_t* h_tokens, int T, int start_pos, int32_t* h_out_tokens, int slot_id) {
+    if (tp_size > 1 && tp_rank == 0) {
+        TpStepCmd cmd{};
+        cmd.op = TpOp::ForwardVerifyGreedy;
+        cmd.L = T;
+        cmd.start_pos = start_pos;
+        cmd.slot_id = slot_id;
+        bcast_tp_cmd(cmd, std::vector<int32_t>(h_tokens, h_tokens + T));
+    }
+    forward_hidden(h_tokens, T, start_pos, slot_id, true);
+    if (tp_size > 1 && tp_rank != 0) {
+        cudaStreamSynchronize(stream);
+        return;
+    }
+    for (int t = 0; t < T; ++t) {
+        ergo_argmax_bf16(d_verify_logits + (int64_t)t * cfg.vocab_size, d_verify_argmax + t, cfg.vocab_size, stream);
+    }
+    cudaMemcpyAsync(h_out_tokens, d_verify_argmax, (size_t)T * sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
+    cudaStreamSynchronize(stream);
+}
+
+SpecVerifyResult ErgoModel::forward_verify_sampled(
+    const int32_t* h_tokens, int T, int start_pos, float temp, float top_p,
+    std::mt19937& rng, const ThinkingBudgetTracker* think_tracker, int top_k,
+    const std::vector<std::vector<std::pair<double, int32_t>>>* draft_dists,
+    float min_p, const DryRepetitionTracker* dry_tracker, int slot_id) {
+    if (tp_size > 1 && tp_rank == 0) {
+        TpStepCmd cmd{};
+        cmd.op = TpOp::ForwardVerifySampled;
+        cmd.L = T;
+        cmd.start_pos = start_pos;
+        cmd.slot_id = slot_id;
+        bcast_tp_cmd(cmd, std::vector<int32_t>(h_tokens, h_tokens + T));
+    }
+    forward_hidden(h_tokens, T, start_pos, slot_id, true);
+    if (tp_size > 1 && tp_rank != 0) {
+        cudaStreamSynchronize(stream);
+        return SpecVerifyResult{};
+    }
+    const int V = cfg.vocab_size;
+    std::vector<__nv_bfloat16> bf((size_t)T * V);
+    cudaMemcpyAsync(bf.data(), d_verify_logits, (size_t)T * V * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost, stream);
+    cudaStreamSynchronize(stream);
+
+    std::vector<float> logits_f32((size_t)T * V);
+    for (size_t i = 0; i < bf.size(); ++i) logits_f32[i] = __bfloat162float(bf[i]);
+    return speculative_verify_sequence(
+        logits_f32.data(), T - 1, V, h_tokens + 1,
+        temp, top_p, rng, 0.0f, draft_dists, think_tracker, top_k, min_p, dry_tracker);
+}
+
+void ErgoModel::run_tp_worker_loop() {
+    if (tp_size <= 1 || tp_rank == 0) return;
+    std::fprintf(stderr, "[warpgrid-ergo-tp] Worker rank %d/%d ready (experts=[%d,%d))\n",
+                 tp_rank, tp_size, tp_plan.expert_start, tp_plan.expert_end);
+    std::fflush(stderr);
+    std::vector<int32_t> toks, s_ids, pos;
+    std::vector<int32_t> dummy_out;
+    std::vector<float> dummy_logits;
+    while (true) {
+        TpStepCmd cmd{};
+        try {
+            tp_comm.ctrl.recv_cmd(cmd, toks, s_ids, pos);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[warpgrid-ergo-tp] Worker rank %d peer disconnected (%s); exiting cleanly\n",
+                         tp_rank, e.what());
+            std::fflush(stderr);
+            return;
+        }
+        switch (cmd.op) {
+            case TpOp::Shutdown:
+                std::fprintf(stderr, "[warpgrid-ergo-tp] Worker rank %d shutting down\n", tp_rank);
+                std::fflush(stderr);
+                return;
+            case TpOp::ResetCache:
+                reset_cache(cmd.slot_id);
+                break;
+            case TpOp::ForwardGreedy:
+                (void)forward_and_greedy(toks.data(), cmd.T, cmd.start_pos, cmd.slot_id);
+                break;
+            case TpOp::ForwardLogits:
+                forward_logits(toks.data(), cmd.T, cmd.start_pos, dummy_logits, cmd.slot_id);
+                break;
+            case TpOp::ForwardBatchDecode:
+                dummy_out.resize((size_t)std::max(0, cmd.B));
+                forward_batch_decode_greedy(toks.data(), s_ids.data(), pos.data(), cmd.B, dummy_out.data());
+                break;
+            case TpOp::ForwardVerifyGreedy:
+            case TpOp::ForwardVerifySampled:
+                dummy_out.resize((size_t)std::max(0, cmd.L));
+                forward_verify_greedy(toks.data(), cmd.L, cmd.start_pos, dummy_out.data(), cmd.slot_id);
+                break;
+            default:
+                break;
+        }
+    }
+}
+
 void ErgoModel::fill_runtime_profile(RuntimeProfile& p) const {
-    p.kv_format = "BF16 (3:1 SWA-512 + NoPE)";
-    p.kv_compression_ratio = 4.0;
-    p.kv_bytes_per_token = (double)(cfg.num_global_layers() * 2 * cfg.num_key_value_heads * cfg.head_dim * 2);
-    p.kv_total_mib = (double)cfg.kv_cache_bytes_for(max_seq_len, max_slots, false) / (1024.0 * 1024.0);
+    p.kv_format = kv_fp8_global ? "FP8 global + BF16 SWA-512 (3:1)" : "BF16 (3:1 SWA-512 + NoPE)";
+    p.kv_compression_ratio = kv_fp8_global ? 8.0 : 4.0;
+    p.kv_bytes_per_token = (double)(cfg.num_global_layers() * 2 * cfg.num_key_value_heads * cfg.head_dim * (kv_fp8_global ? 1 : 2));
+    size_t kv_bytes_total = 0;
+    const size_t kv_dim = (size_t)tp_plan.kv_dim_local;
+    for (int s = 0; s < (int)slots.size(); ++s) {
+        for (int l = 0; l < cfg.num_hidden_layers && l < (int)slots[s].kv_capacity.size(); ++l) {
+            size_t elem = (kv_fp8_global && cfg.is_global_attention(l)) ? 1u : 2u;
+            kv_bytes_total += (size_t)slots[s].kv_capacity[l] * 2u * kv_dim * elem;
+        }
+    }
+    p.kv_total_mib = (double)(kv_bytes_total * (size_t)std::max(1, tp_size)) / (1024.0 * 1024.0);
     p.weight_format = cfg.warpgrid_smart_quant
         ? (cfg.dense_quant + "+" + ergo_expert_quant_name(cfg.hot_expert_quant) + "/" + ergo_expert_quant_name(cfg.cold_expert_quant))
         : cfg.quant_method;
     p.model_load_s = model_load_s;
     p.hybrid_moe = true;
-    p.vram_expert_slots = tier_pool.num_vram_slots();
+    p.vram_expert_slots = (tier_pool.num_vram_slots() + tier_pool.total_peer_vram_experts()) * std::max(1, tp_size);
     p.total_experts = cfg.num_moe_layers() * cfg.num_experts;
-    cudaDeviceProp prop{};
-    if (cudaGetDeviceProperties(&prop, 0) == cudaSuccess) {
-        p.gpu_name = prop.name;
-        p.vram_total_mib = (double)prop.totalGlobalMem / (1024.0 * 1024.0);
+    p.cpu_threads = cpu_pool.num_threads();
+    cudaDeviceProp prop0{};
+    if (cudaGetDeviceProperties(&prop0, 0) == cudaSuccess) {
+        int active_gpus = (tp_size > 1) ? tp_size : (1 + num_peer_gpus);
+        double total_vram_bytes = (tp_size > 1)
+            ? ((double)prop0.totalGlobalMem * (double)tp_size)
+            : (double)prop0.totalGlobalMem;
+        if (tp_size <= 1) {
+            for (int pi = 0; pi < num_peer_gpus; ++pi) {
+                cudaDeviceProp pp{};
+                if (cudaGetDeviceProperties(&pp, peer_gpus[pi].dev) == cudaSuccess) {
+                    total_vram_bytes += (double)pp.totalGlobalMem;
+                }
+            }
+        }
+        p.gpu_name = (active_gpus > 1 ? (std::to_string(active_gpus) + "x ") : std::string()) + prop0.name;
+        p.vram_total_mib = total_vram_bytes / (1024.0 * 1024.0);
     }
 }
 

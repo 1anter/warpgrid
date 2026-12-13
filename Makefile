@@ -54,7 +54,7 @@ src/models/qwen4/metal/model.o: src/models/qwen4/metal/model.mm src/models/qwen4
 $(TARGET): src/main.o src/models/inkling/metal/model.o src/models/qwen4/metal/model.o
 	$(CXX) src/main.o src/models/inkling/metal/model.o src/models/qwen4/metal/model.o -o $(TARGET) $(LDFLAGS)
 
-tests/test_host: tests/test_host.cpp tests/test_host_coverage.inc $(COMMON_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp src/deepseek_server.hpp
+tests/test_host: tests/test_host.cpp tests/test_host_coverage.inc $(COMMON_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp src/deepseek_server.hpp src/models/ergo/hot_experts.hpp src/models/ergo/cuda/cpu_expert.hpp
 	$(CXX) $(CXXFLAGS) tests/test_host.cpp -o tests/test_host
 
 tests/test_metal_kernels: tests/test_metal_kernels.mm src/metal/metal_smallbox.hpp src/safetensors.hpp $(METAL_EMBED_HDR)
@@ -116,7 +116,7 @@ src/models/qwen4/rocm/kernels.o: src/models/qwen4/rocm/kernels.hip src/models/qw
 $(TARGET): $(ROCM_OBJS)
 	$(HIPCC) $(HIPFLAGS) $(ROCM_OBJS) -o $(TARGET) $(LDFLAGS)
 
-tests/test_host: tests/test_host.cpp tests/test_host_coverage.inc $(COMMON_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp src/deepseek_server.hpp
+tests/test_host: tests/test_host.cpp tests/test_host_coverage.inc $(COMMON_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp src/deepseek_server.hpp src/models/ergo/hot_experts.hpp src/models/ergo/cuda/cpu_expert.hpp
 	g++ -O3 -std=c++20 -Isrc -pthread -Wall -DWARPGRID_METAL tests/test_host.cpp -o tests/test_host -ldl
 
 tests/test_rocm_kernels: tests/test_rocm_kernels.hip src/models/inkling/rocm/kernels.o src/models/qwen4/rocm/kernels.o src/models/inkling/rocm/kernels.hpp src/models/qwen4/rocm/kernels.hpp src/sampling.hpp
@@ -135,8 +135,12 @@ ARCH ?= sm_121a
 CUDA_ARCH ?= $(ARCH)
 ARCH_NUM := $(patsubst sm_%,%,$(CUDA_ARCH))
 GENCODE := -gencode arch=compute_$(ARCH_NUM),code=sm_$(ARCH_NUM)
-HOST_SIMD_FLAGS ?= $(if $(filter x86_64,$(UNAME_M)),-mavx2 -mfma -mf16c,)
-NVCC_SIMD_FLAGS ?= $(if $(filter x86_64,$(UNAME_M)),-Xcompiler -mavx2 -Xcompiler -mfma -Xcompiler -mf16c,)
+HAS_AVX512 := $(if $(filter Linux,$(UNAME_S)),$(shell grep -qw avx512f /proc/cpuinfo 2>/dev/null && grep -qw avx512dq /proc/cpuinfo 2>/dev/null && echo 1 || echo 0),0)
+HAS_AVX512_VNNI := $(if $(filter Linux,$(UNAME_S)),$(shell grep -qw avx512_vnni /proc/cpuinfo 2>/dev/null && echo 1 || echo 0),0)
+HOST_VNNI_FLAG := $(if $(filter 1,$(HAS_AVX512_VNNI)),-mavx512vnni,)
+NVCC_VNNI_FLAG := $(if $(filter 1,$(HAS_AVX512_VNNI)),-Xcompiler -mavx512vnni,)
+HOST_SIMD_FLAGS ?= $(if $(filter x86_64,$(UNAME_M)),$(if $(filter 1,$(HAS_AVX512)),-mavx512f -mavx512dq -mavx512bw -mavx512vl $(HOST_VNNI_FLAG) -mfma -mf16c,-mavx2 -mfma -mf16c),)
+NVCC_SIMD_FLAGS ?= $(if $(filter x86_64,$(UNAME_M)),$(if $(filter 1,$(HAS_AVX512)),-Xcompiler -mavx512f -Xcompiler -mavx512dq -Xcompiler -mavx512bw -Xcompiler -mavx512vl $(NVCC_VNNI_FLAG) -Xcompiler -mfma -Xcompiler -mf16c,-Xcompiler -mavx2 -Xcompiler -mfma -Xcompiler -mf16c),)
 HAS_LIBURING := $(shell printf '#include <liburing.h>\nint main(){return 0;}\n' | g++ -x c++ - -luring -o /dev/null 2>/dev/null && echo 1 || echo 0)
 URING_CXXFLAGS := $(if $(filter 1,$(HAS_LIBURING)),-DWARPGRID_USE_IO_URING,)
 URING_LDFLAGS := $(if $(filter 1,$(HAS_LIBURING)),-luring,)
@@ -150,12 +154,12 @@ LDFLAGS := $(CUDA_LIB_FLAGS) -lcublas -lcublasLt -lpthread -ldl $(URING_LDFLAGS)
 
 INKLING_CUDA_SRCS := src/models/inkling/cuda/model.cu src/models/inkling/cuda/kernels.cu src/models/inkling/cuda/quant_q3_q2.cu src/models/inkling/cuda/dspark.cu src/models/inkling/cuda/vision.cu src/sealkv.cu
 QWEN4_CUDA_SRCS := src/models/qwen4/cuda/model.cu src/models/qwen4/cuda/kernels.cu src/models/qwen4/cuda/dflash2.cu
-ERGO_CUDA_SRCS := src/models/ergo/cuda/model.cu src/models/ergo/cuda/kernels.cu
+ERGO_CUDA_SRCS := src/models/ergo/cuda/model.cu src/models/ergo/cuda/kernels.cu src/models/ergo/cuda/dspark.cu
 SRCS := src/main.cpp $(INKLING_CUDA_SRCS) $(QWEN4_CUDA_SRCS) $(ERGO_CUDA_SRCS)
 DEEPSEEK_CUDA_SRCS := src/cuda/kernels_gguf.cu src/cuda/kernels_exl3.cu src/cuda/deepseek_v41_cuda.cu
 SRCS += $(DEEPSEEK_CUDA_SRCS)
 
-CUDA_HDRS := src/models/inkling/cuda/kernels.cuh src/models/inkling/cuda/quant_q3_q2.cuh src/sealkv.cuh src/cpu_moe.hpp src/tier_manager.hpp src/models/inkling/cuda/dspark.hpp src/models/inkling/cuda/vision.hpp src/models/qwen4/cuda/model.hpp src/models/qwen4/cuda/kernels.cuh src/models/qwen4/cuda/dflash2.hpp src/models/qwen4/cuda/tier_manager.hpp src/models/ergo/cuda/model.hpp src/models/ergo/cuda/kernels.cuh src/models/ergo/cuda/tier_pool.hpp
+CUDA_HDRS := src/models/inkling/cuda/kernels.cuh src/models/inkling/cuda/quant_q3_q2.cuh src/sealkv.cuh src/cpu_moe.hpp src/tier_manager.hpp src/models/inkling/cuda/dspark.hpp src/models/inkling/cuda/vision.hpp src/models/qwen4/cuda/model.hpp src/models/qwen4/cuda/kernels.cuh src/models/qwen4/cuda/dflash2.hpp src/models/qwen4/cuda/tier_manager.hpp src/models/ergo/hot_experts.hpp src/models/ergo/cuda/model.hpp src/models/ergo/cuda/kernels.cuh src/models/ergo/cuda/tier_pool.hpp src/models/ergo/cuda/cpu_expert.hpp src/models/ergo/cuda/dspark.hpp
 DEEPSEEK_CUDA_HDRS := src/cuda/kernels_gguf.cuh src/cuda/kernels_exl3.cuh src/cuda/deepseek_v41_cuda.hpp src/cuda/ds_slot_state_io.cuh src/deepseek_config.hpp src/deepseek_profile.hpp src/deepseek_server.hpp src/ds_tp_comm.hpp src/engram.hpp src/gguf.hpp src/gguf_iq_tables.hpp src/model_backend.hpp
 CUDA_HDRS += $(DEEPSEEK_CUDA_HDRS)
 
@@ -164,7 +168,7 @@ all: $(TARGET)
 $(TARGET): $(SRCS) $(COMMON_HDRS) $(CUDA_HDRS)
 	$(NVCC) $(CXXFLAGS) $(GENCODE) $(SRCS) -o $(TARGET) $(LDFLAGS)
 
-tests/test_host: tests/test_host.cpp tests/test_host_coverage.inc $(COMMON_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp src/deepseek_server.hpp
+tests/test_host: tests/test_host.cpp tests/test_host_coverage.inc $(COMMON_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp src/deepseek_server.hpp src/models/ergo/hot_experts.hpp src/models/ergo/cuda/cpu_expert.hpp
 	g++ -O3 -std=c++20 -Isrc -pthread -Wall $(HOST_SIMD_FLAGS) -DWARPGRID_METAL $(if $(filter 1,$(NOCUDA_IS_WIN)),-DWARPGRID_WIN32_DLOPEN_VULKAN,) tests/test_host.cpp -o tests/test_host $(if $(filter 1,$(NOCUDA_IS_WIN)),-lws2_32,-ldl)
 
 tests/test_dflash2_cuda: tests/test_dflash2_cuda.cu src/models/inkling/cuda/dspark.cu src/models/inkling/cuda/kernels.cu src/models/inkling/cuda/quant_q3_q2.cu src/models/inkling/cuda/vision.cu src/sealkv.cu $(CUDA_HDRS) $(COMMON_HDRS)
@@ -260,7 +264,7 @@ endif
 $(NOCUDA_TARGET): src/main.cpp $(NOCUDA_HDRS)
 	$(NOCUDA_CXX) $(NOCUDA_CXXFLAGS) src/main.cpp -o $(NOCUDA_TARGET) $(NOCUDA_STRIP) $(NOCUDA_LDLIBS)
 
-test-nocuda: tests/test_host.cpp tests/test_host_coverage.inc $(COMMON_HDRS) $(NOCUDA_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp src/deepseek_server.hpp src/android/warpgrid_mobile_api.h
+test-nocuda: tests/test_host.cpp tests/test_host_coverage.inc $(COMMON_HDRS) $(NOCUDA_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp src/deepseek_server.hpp src/android/warpgrid_mobile_api.h src/models/ergo/hot_experts.hpp src/models/ergo/cuda/cpu_expert.hpp
 	$(NOCUDA_CXX) $(NOCUDA_CXXFLAGS) -DWARPGRID_METAL tests/test_host.cpp -o tests/test_host $(NOCUDA_LDLIBS)
 	./tests/test_host
 
@@ -341,7 +345,7 @@ ASAN_SIMD_FLAGS ?= $(if $(filter x86_64,$(shell uname -m)),-mavx2 -mfma -mf16c,)
 ASAN_CXXFLAGS := -O1 -g -std=c++20 -Isrc -pthread -Wall -Wno-unused-function $(ASAN_SIMD_FLAGS) -DWARPGRID_METAL -fsanitize=address,undefined -fno-omit-frame-pointer
 ASAN_LDLIBS := $(if $(filter 1,$(NOCUDA_IS_WIN)),-lws2_32,$(if $(filter Darwin,$(UNAME_S)),,-ldl))
 
-tests/test_host_asan: tests/test_host.cpp tests/test_host_coverage.inc $(COMMON_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp src/deepseek_server.hpp
+tests/test_host_asan: tests/test_host.cpp tests/test_host_coverage.inc $(COMMON_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp src/deepseek_server.hpp src/models/ergo/hot_experts.hpp src/models/ergo/cuda/cpu_expert.hpp
 	$(ASAN_CXX) $(ASAN_CXXFLAGS) tests/test_host.cpp -o tests/test_host_asan $(ASAN_LDLIBS)
 
 asan: tests/test_host_asan
@@ -355,7 +359,7 @@ COV_SIMD_FLAGS ?= $(if $(filter x86_64,$(shell uname -m)),-mavx2 -mfma -mf16c,)
 COV_CXXFLAGS := -O1 -g -std=c++20 -Isrc -pthread -Wall -Wno-unused-function $(COV_SIMD_FLAGS) $(if $(filter 1,$(NO_CUDA)),-DWARPGRID_NO_CUDA,) -DWARPGRID_METAL -fprofile-instr-generate -fcoverage-mapping
 COV_LDLIBS := $(if $(filter 1,$(NOCUDA_IS_WIN)),-lws2_32,$(if $(filter Darwin,$(UNAME_S)),,-ldl))
 
-tests/test_host_cov: tests/test_host.cpp tests/test_host_coverage.inc $(COMMON_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp src/deepseek_server.hpp
+tests/test_host_cov: tests/test_host.cpp tests/test_host_coverage.inc $(COMMON_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp src/deepseek_server.hpp src/models/ergo/hot_experts.hpp src/models/ergo/cuda/cpu_expert.hpp
 	$(COV_CXX) $(COV_CXXFLAGS) tests/test_host.cpp -o tests/test_host_cov $(COV_LDLIBS)
 
 coverage: tests/test_host_cov

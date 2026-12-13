@@ -46,6 +46,7 @@ html,body{margin:0;padding:0;height:100%;background:var(--bg);color:var(--text);
 .pill.warn{background:var(--warn-soft);color:#b45309}
 .pill.err{background:var(--danger-soft);color:#b91c1c}
 .pill.ver{background:var(--surface-alt);color:var(--muted);border:1px solid var(--border);font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+.pill.model{background:var(--surface);color:var(--text);border:1px solid var(--border);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;max-width:360px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .dot{width:7px;height:7px;border-radius:50%;background:currentColor;display:inline-block}
 .controls{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 select,input[type=text],input[type=password],input[type=search]{background:var(--surface);border:1px solid var(--border);border-radius:9px;padding:7px 11px;font:inherit;font-size:13px;color:var(--text);outline:none}
@@ -149,6 +150,7 @@ tbody tr:hover{background:#f8fbfa}
     <header class="topbar">
       <div class="title-row">
         <h1>Inference Observability</h1>
+        <span class="pill model" id="model-pill" style="display:none"></span>
         <span class="pill" id="cluster-pill"><span class="dot"></span><span id="cluster-pill-text">Connecting…</span></span>
         <span class="pill ver" id="version-pill" style="display:none"></span>
       </div>
@@ -648,20 +650,47 @@ tbody tr:hover{background:#f8fbfa}
     document.getElementById(id).replaceChildren(...els);
   }
 
+  function aggregateGpuNames(okSnaps){
+    const counts = new Map();
+    for (const { snap } of okSnaps) {
+      const raw = ((snap.data.runtime_profile || {}).gpu_name || "").trim();
+      if (!raw) continue;
+      const m = raw.match(/^(\d+)x\s+(.+)$/);
+      const cnt = m ? parseInt(m[1], 10) : 1;
+      const name = m ? m[2].trim() : raw;
+      counts.set(name, (counts.get(name) || 0) + cnt);
+    }
+    if (counts.size === 0) return "—";
+    return Array.from(counts.entries()).map(([name, cnt]) => (cnt > 1 ? cnt + "x " : "") + name).join(" + ");
+  }
+
   function renderRuntimeProfile(okSnaps){
     const first = okSnaps[0];
+    const isCluster = okSnaps.length > 1;
     const d = first ? first.snap.data : {};
     const p = d.runtime_profile || {};
-    const hm = d.host_memory || {};
     const lat = d.latency || {};
     const has = p.available === true;
     const pos = v => num(v) > 0;
-    document.getElementById("hardware-node").textContent = first ? first.node.name : "—";
+    document.getElementById("hardware-node").textContent = isCluster ? (okSnaps.length + " nodes (cluster)") : (first ? first.node.name : "—");
     document.getElementById("kv-format-badge").textContent = "KV " + (p.kv_format || "—");
 
-    const kvMib = num(p.kv_total_mib), kvBpt = num(p.kv_bytes_per_token);
+    let kvMib = 0, memTot = 0, memAvail = 0, vramTot = 0, cpuThreads = 0, vramSlots = 0, totExperts = 0;
+    for (const { snap } of okSnaps) {
+      const sd = snap.data || {};
+      const sp = sd.runtime_profile || {};
+      const shm = sd.host_memory || {};
+      kvMib += num(sp.kv_total_mib);
+      memTot += num(shm.total_mib);
+      memAvail += num(shm.available_mib);
+      vramTot += num(sp.vram_total_mib);
+      cpuThreads += num(sp.cpu_threads);
+      vramSlots += num(sp.vram_expert_slots);
+      totExperts += num(sp.total_experts);
+    }
+    const kvBpt = num(p.kv_bytes_per_token);
     const kvFoot = kvMib > 0
-      ? fmtNum(kvMib, 0) + " MiB" + (kvBpt > 0 ? " · " + fmtNum(kvBpt / 1024, 1) + " KB/tok" : "")
+      ? fmtNum(kvMib, 0) + " MiB" + (!isCluster && kvBpt > 0 ? " · " + fmtNum(kvBpt / 1024, 1) + " KB/tok" : "")
       : "—";
     renderStatList("compression-stats", [
       ["KV Compression", pos(p.kv_compression_ratio) ? fmtNum(p.kv_compression_ratio, 2) + "x vs BF16" : "—"],
@@ -671,20 +700,19 @@ tbody tr:hover{background:#f8fbfa}
       ["TTFT p50 / p95", pos(lat.ttft_p50_ms) ? fmtNum(lat.ttft_p50_ms, 0) + " / " + fmtNum(lat.ttft_p95_ms, 0) + " ms" : "—"]
     ]);
 
-    const memTot = num(hm.total_mib), memAvail = num(hm.available_mib);
     const memPct = memTot > 0 ? Math.min(100, 100 * memAvail / memTot) : 0;
     document.getElementById("host-mem-label").textContent = memTot > 0
       ? "Host RAM available: " + fmtNum(memAvail / 1024, 1) + " / " + fmtNum(memTot / 1024, 1) + " GiB (" + fmtNum(memPct, 0) + "%)"
       : "Host RAM available: —";
     document.getElementById("host-mem-bar").style.width = memPct.toFixed(1) + "%";
 
-    const hotPool = pos(p.total_experts)
-      ? fmtNum(p.vram_expert_slots, 0) + " / " + fmtNum(p.total_experts, 0) + " experts"
+    const hotPool = totExperts > 0
+      ? fmtNum(vramSlots, 0) + " / " + fmtNum(totExperts, 0) + " experts"
       : (has ? (p.hybrid_moe ? "On" : "Off") : "—");
     renderStatList("hardware-stats", [
-      ["GPU", p.gpu_name || "—", true],
-      ["VRAM", pos(p.vram_total_mib) ? fmtNum(p.vram_total_mib / 1024, 1) + " GiB" + (p.low_mem ? " · low-mem" : "") : "—"],
-      ["CPU ISA / Threads", (p.cpu_isa || "—") + (pos(p.cpu_threads) ? " · " + fmtNum(p.cpu_threads, 0) + " thr" : ""), true],
+      ["GPU", aggregateGpuNames(okSnaps), true],
+      ["VRAM", vramTot > 0 ? fmtNum(vramTot / 1024, 1) + " GiB" + (p.low_mem ? " · low-mem" : "") : "—"],
+      ["CPU ISA / Threads", (p.cpu_isa || "—") + (cpuThreads > 0 ? " · " + fmtNum(cpuThreads, 0) + " thr" : ""), true],
       ["Hybrid MoE Hot Pool", hotPool, true],
       ["H2D per Expert", pos(p.cal_h2d_ms) ? fmtNum(p.cal_h2d_ms, 3) + " ms" : "—"],
       ["CPU M=1 / M=4", pos(p.cal_cpu_m1_ms) ? fmtNum(p.cal_cpu_m1_ms, 2) + " / " + fmtNum(p.cal_cpu_m4_ms, 2) + " ms" : "—"],
@@ -727,11 +755,15 @@ tbody tr:hover{background:#f8fbfa}
     let allLogs = [];
     let allSlots = [];
     const versions = [];
+    const models = [];
 
     for (const { node, snap } of okSnaps) {
       const d = snap.data;
       if (typeof d.version === "string" && d.version.trim() && !versions.includes(d.version.trim())) {
         versions.push(d.version.trim());
+      }
+      if (typeof d.model === "string" && d.model.trim() && !models.includes(d.model.trim())) {
+        models.push(d.model.trim());
       }
       const lat = d.latency || {};
       const kv = d.kv_cache || {};
@@ -785,6 +817,17 @@ tbody tr:hover{background:#f8fbfa}
     document.getElementById("kpi-queue-cap").textContent = "/ " + maxSlots + " slots";
     const qState = reqPending > 0 ? ("Queued (" + reqPending + " waiting)") : (reqActive > 0 ? "Active" : "Stable");
     document.getElementById("kpi-queue-sub").innerHTML = '<span class="dot" style="color:' + (reqPending > 0 ? '#f59e0b' : '#10b981') + '"></span><span>' + esc(qState) + '</span>';
+    const modelPill = document.getElementById("model-pill");
+    const modelText = models.join(" · ");
+    if (modelText) {
+      modelPill.textContent = modelText;
+      modelPill.title = modelText;
+      modelPill.style.display = "";
+    } else {
+      modelPill.textContent = "";
+      modelPill.title = "";
+      modelPill.style.display = "none";
+    }
     const verPill = document.getElementById("version-pill");
     const verText = versions.join(" · ");
     if (verText) {

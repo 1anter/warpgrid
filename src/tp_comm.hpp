@@ -856,6 +856,7 @@ class TpNcclComm {
     struct UniqueId { char internal[128]; };
     using CommHandle = void*;
     using Result = int;
+    static constexpr int kNcclFloat32 = 7;
     static constexpr int kNcclBfloat16 = 9;
     static constexpr int kNcclSum = 0;
 
@@ -863,6 +864,8 @@ class TpNcclComm {
     using FnCommInitRank = Result (*)(CommHandle*, int, UniqueId, int);
     using FnCommDestroy = Result (*)(CommHandle);
     using FnAllReduce = Result (*)(const void*, void*, size_t, int, int, CommHandle, cudaStream_t);
+    using FnAllGather = Result (*)(const void*, void*, size_t, int, CommHandle, cudaStream_t);
+    using FnGroupOp = Result (*)();
     using FnGetErrorString = const char* (*)(Result);
 
     void* dl_ = nullptr;
@@ -871,6 +874,9 @@ class TpNcclComm {
     FnCommInitRank fn_init_rank_ = nullptr;
     FnCommDestroy fn_destroy_ = nullptr;
     FnAllReduce fn_allreduce_ = nullptr;
+    FnAllGather fn_allgather_ = nullptr;
+    FnGroupOp fn_group_start_ = nullptr;
+    FnGroupOp fn_group_end_ = nullptr;
     FnGetErrorString fn_err_str_ = nullptr;
 #ifdef WARPGRID_HAS_IBVERBS
     mutable TpRdmaDirect rdma_;
@@ -931,8 +937,11 @@ public:
         fn_init_rank_ = reinterpret_cast<FnCommInitRank>(::dlsym(dl_, "ncclCommInitRank"));
         fn_destroy_ = reinterpret_cast<FnCommDestroy>(::dlsym(dl_, "ncclCommDestroy"));
         fn_allreduce_ = reinterpret_cast<FnAllReduce>(::dlsym(dl_, "ncclAllReduce"));
+        fn_allgather_ = reinterpret_cast<FnAllGather>(::dlsym(dl_, "ncclAllGather"));
+        fn_group_start_ = reinterpret_cast<FnGroupOp>(::dlsym(dl_, "ncclGroupStart"));
+        fn_group_end_ = reinterpret_cast<FnGroupOp>(::dlsym(dl_, "ncclGroupEnd"));
         fn_err_str_ = reinterpret_cast<FnGetErrorString>(::dlsym(dl_, "ncclGetErrorString"));
-        if (!fn_get_uid_ || !fn_init_rank_ || !fn_destroy_ || !fn_allreduce_) {
+        if (!fn_get_uid_ || !fn_init_rank_ || !fn_destroy_ || !fn_allreduce_ || !fn_allgather_) {
             throw std::runtime_error("Loaded libnccl is missing required NCCL symbols");
         }
 
@@ -1021,6 +1030,34 @@ public:
         }
 #endif
         check(fn_allreduce_(buf, buf, count, kNcclBfloat16, kNcclSum, comm_, stream), "ncclAllReduce");
+    }
+
+    void allreduce_f32_sum(void* buf, size_t count, cudaStream_t stream) const {
+        if (tp_size <= 1 || !comm_) return;
+        check(fn_allreduce_(buf, buf, count, kNcclFloat32, kNcclSum, comm_, stream), "ncclAllReduce(f32)");
+    }
+
+    void allgather_bf16(const void* sendbuf, void* recvbuf, size_t send_count, cudaStream_t stream) const {
+        if (tp_size <= 1 || !comm_) return;
+        check(fn_allgather_(sendbuf, recvbuf, send_count, kNcclBfloat16, comm_, stream), "ncclAllGather(bf16)");
+    }
+
+    void allgather_bf16_rows(const void* sendbuf, void* recvbuf, int rows, size_t local_cols, cudaStream_t stream) const {
+        if (tp_size <= 1 || !comm_ || rows <= 0) return;
+        if (rows == 1) {
+            allgather_bf16(sendbuf, recvbuf, local_cols, stream);
+            return;
+        }
+        const auto* src = static_cast<const uint16_t*>(sendbuf);
+        auto* dst = static_cast<uint16_t*>(recvbuf);
+        const size_t full_cols = local_cols * static_cast<size_t>(tp_size);
+        if (fn_group_start_ && fn_group_end_) check(fn_group_start_(), "ncclGroupStart");
+        for (int r = 0; r < rows; ++r) {
+            check(fn_allgather_(src + static_cast<size_t>(r) * local_cols,
+                                dst + static_cast<size_t>(r) * full_cols,
+                                local_cols, kNcclBfloat16, comm_, stream), "ncclAllGather(bf16 row)");
+        }
+        if (fn_group_start_ && fn_group_end_) check(fn_group_end_(), "ncclGroupEnd");
     }
 };
 #endif

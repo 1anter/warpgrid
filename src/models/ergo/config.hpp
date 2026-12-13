@@ -17,7 +17,16 @@ enum class ErgoExpertQuant : uint8_t {
     Q3_G32 = 1,
     Q2_G32 = 2,
     Q2_G64 = 3,
+    Q2_UP_Q3_DN = 4,
+    Q2_K_ASYM = 5,
+    Q3_G64 = 6,
+    Q2_K_H64 = 7,
+    Q1_58_H64 = 8,
 };
+
+inline bool ergo_expert_is_hadamard(ErgoExpertQuant q) {
+    return q == ErgoExpertQuant::Q2_K_H64 || q == ErgoExpertQuant::Q1_58_H64;
+}
 
 inline const char* ergo_expert_quant_name(ErgoExpertQuant q) {
     switch (q) {
@@ -25,6 +34,11 @@ inline const char* ergo_expert_quant_name(ErgoExpertQuant q) {
         case ErgoExpertQuant::Q3_G32: return "q3_g32";
         case ErgoExpertQuant::Q2_G32: return "q2_g32";
         case ErgoExpertQuant::Q2_G64: return "q2_g64";
+        case ErgoExpertQuant::Q2_UP_Q3_DN: return "q2_up_q3_dn";
+        case ErgoExpertQuant::Q2_K_ASYM: return "q2_k_asym";
+        case ErgoExpertQuant::Q3_G64: return "q3_g64";
+        case ErgoExpertQuant::Q2_K_H64: return "q2_k_h64";
+        case ErgoExpertQuant::Q1_58_H64: return "q1_58_h64";
     }
     return "mxfp4";
 }
@@ -33,6 +47,11 @@ inline ErgoExpertQuant parse_ergo_expert_quant(const std::string& s) {
     if (s == "q3_g32" || s == "Q3_G32") return ErgoExpertQuant::Q3_G32;
     if (s == "q2_g32" || s == "Q2_G32") return ErgoExpertQuant::Q2_G32;
     if (s == "q2_g64" || s == "Q2_G64") return ErgoExpertQuant::Q2_G64;
+    if (s == "q2_up_q3_dn" || s == "Q2_UP_Q3_DN") return ErgoExpertQuant::Q2_UP_Q3_DN;
+    if (s == "q2_k_asym" || s == "Q2_K_ASYM") return ErgoExpertQuant::Q2_K_ASYM;
+    if (s == "q3_g64" || s == "Q3_G64") return ErgoExpertQuant::Q3_G64;
+    if (s == "q2_k_h64" || s == "Q2_K_H64") return ErgoExpertQuant::Q2_K_H64;
+    if (s == "q1_58_h64" || s == "Q1_58_H64") return ErgoExpertQuant::Q1_58_H64;
     return ErgoExpertQuant::MXFP4;
 }
 
@@ -81,6 +100,31 @@ struct ErgoExpertLayout {
             add(l.off_up_sc, l.len_up_sc, (size_t)I * (D / 32) * sizeof(uint16_t));
             add(l.off_down_a, l.len_down_a, (size_t)D * (I / 4));
             add(l.off_down_sc, l.len_down_sc, (size_t)D * (I / 32) * sizeof(uint16_t));
+        } else if (q == ErgoExpertQuant::Q2_UP_Q3_DN) {
+            add(l.off_up_a, l.len_up_a, (size_t)I * (D / 4));
+            add(l.off_up_sc, l.len_up_sc, (size_t)I * (D / 32) * sizeof(uint16_t));
+            add(l.off_down_a, l.len_down_a, (size_t)D * (I / 4));
+            add(l.off_down_b, l.len_down_b, (size_t)D * (I / 8));
+            add(l.off_down_sc, l.len_down_sc, (size_t)D * (I / 32) * sizeof(uint16_t));
+        } else if (q == ErgoExpertQuant::Q2_K_ASYM || q == ErgoExpertQuant::Q2_K_H64) {
+            add(l.off_up_a, l.len_up_a, (size_t)I * (D / 4));
+            add(l.off_up_sc, l.len_up_sc, (size_t)I * (D / 64) * sizeof(uint16_t));
+            add(l.off_up_b, l.len_up_b, (size_t)I * (D / 64) * sizeof(uint16_t));
+            add(l.off_down_a, l.len_down_a, (size_t)D * (I / 4));
+            add(l.off_down_sc, l.len_down_sc, (size_t)D * (I / 64) * sizeof(uint16_t));
+            add(l.off_down_b, l.len_down_b, (size_t)D * (I / 64) * sizeof(uint16_t));
+        } else if (q == ErgoExpertQuant::Q1_58_H64) {
+            add(l.off_up_a, l.len_up_a, (size_t)I * (D / 64) * 13u);
+            add(l.off_up_sc, l.len_up_sc, (size_t)I * (D / 64) * sizeof(uint16_t));
+            add(l.off_down_a, l.len_down_a, (size_t)D * (I / 64) * 13u);
+            add(l.off_down_sc, l.len_down_sc, (size_t)D * (I / 64) * sizeof(uint16_t));
+        } else if (q == ErgoExpertQuant::Q3_G64) {
+            add(l.off_up_a, l.len_up_a, (size_t)I * (D / 4));
+            add(l.off_up_b, l.len_up_b, (size_t)I * (D / 8));
+            add(l.off_up_sc, l.len_up_sc, (size_t)I * (D / 64) * sizeof(uint16_t));
+            add(l.off_down_a, l.len_down_a, (size_t)D * (I / 4));
+            add(l.off_down_b, l.len_down_b, (size_t)D * (I / 8));
+            add(l.off_down_sc, l.len_down_sc, (size_t)D * (I / 64) * sizeof(uint16_t));
         } else {
             add(l.off_up_a, l.len_up_a, (size_t)I * (D / 4));
             add(l.off_up_sc, l.len_up_sc, (size_t)I * (D / 64) * sizeof(uint16_t));
@@ -157,6 +201,7 @@ struct ErgoConfig {
     std::string quant_method = "mxfp4";
 
     bool warpgrid_smart_quant = false;
+    int smart_quant_version = 1;
     std::string dense_quant = "bf16";
     ErgoExpertQuant hot_expert_quant = ErgoExpertQuant::MXFP4;
     ErgoExpertQuant cold_expert_quant = ErgoExpertQuant::MXFP4;
@@ -404,6 +449,7 @@ struct ErgoConfig {
         if (root.contains("warpgrid_smart_quant") && root["warpgrid_smart_quant"].is_object()) {
             const auto& wq = root["warpgrid_smart_quant"];
             c.warpgrid_smart_quant = true;
+            c.smart_quant_version = wq["format_version"].as_int(1);
             if (wq.contains("dense_quant") && wq["dense_quant"].is_string()) {
                 c.dense_quant = wq["dense_quant"].as_str();
             }
@@ -418,6 +464,226 @@ struct ErgoConfig {
             }
         }
         return c;
+    }
+};
+
+struct ErgoBatchChunker {
+    static int next_chunk(int remaining, int max_batch) {
+        if (remaining <= 0 || max_batch <= 0) return 0;
+        return remaining < max_batch ? remaining : max_batch;
+    }
+};
+
+struct ErgoGpu0Schedule {
+    static int tier_rank(bool is_vram, bool is_nvme) {
+        if (is_vram) return 0;
+        if (!is_nvme) return 1;
+        return 2;
+    }
+};
+
+struct ErgoKvPolicy {
+    static bool use_fp8_for_layer(const ErgoConfig& cfg, int layer_idx, bool fp8_kv_enabled) {
+        return fp8_kv_enabled && cfg.is_global_attention(layer_idx);
+    }
+
+    static size_t total_kv_bytes(const ErgoConfig& cfg, int max_seq_len, int max_slots, bool fp8_kv_enabled,
+                                 int kv_heads_override = 0) {
+        const int n_kv = (kv_heads_override > 0) ? kv_heads_override : cfg.num_key_value_heads;
+        const size_t kv_dim = (size_t)n_kv * (size_t)cfg.head_dim;
+        const size_t local_len = (size_t)std::min(max_seq_len, cfg.local_attention_window);
+        const size_t global_len = (size_t)std::max(1, max_seq_len);
+        const size_t global_elem = fp8_kv_enabled ? 1u : 2u;
+        const size_t per_slot =
+            (size_t)cfg.num_local_layers() * local_len * 2u * kv_dim * 2u +
+            (size_t)cfg.num_global_layers() * global_len * 2u * kv_dim * global_elem;
+        return per_slot * (size_t)std::max(1, max_slots);
+    }
+};
+
+struct ErgoTpPlan {
+    int tp_size = 1;
+    int tp_rank = 0;
+
+    int q_head_start = 0;
+    int q_heads_local = 0;
+    int kv_head_start = 0;
+    int kv_heads_local = 0;
+    bool kv_sharded = false;
+
+    int q_dim_local = 0;
+    int kv_dim_local = 0;
+    int qkv_dim_local = 0;
+
+    int dense_inter_start = 0;
+    int dense_inter_local = 0;
+    int shared_inter_start = 0;
+    int shared_inter_local = 0;
+
+    int expert_start = 0;
+    int expert_end = 0;
+    int experts_local = 0;
+
+    int vocab_start = 0;
+    int vocab_local = 0;
+
+    bool owns_expert(int eid) const {
+        return eid >= expert_start && eid < expert_end;
+    }
+
+    int local_expert_index(int eid) const {
+        return eid - expert_start;
+    }
+
+    static ErgoTpPlan make(const ErgoConfig& cfg, int tp_size, int tp_rank) {
+        if (tp_size < 1) {
+            throw std::runtime_error("ErgoTpPlan: tp_size must be >= 1");
+        }
+        if (tp_rank < 0 || tp_rank >= tp_size) {
+            throw std::runtime_error("ErgoTpPlan: tp_rank out of range");
+        }
+        if (cfg.num_attention_heads % tp_size != 0) {
+            throw std::runtime_error("ErgoTpPlan: num_attention_heads not divisible by tp_size");
+        }
+        if (cfg.num_experts % tp_size != 0) {
+            throw std::runtime_error("ErgoTpPlan: num_experts not divisible by tp_size");
+        }
+        if (cfg.first_dense_intermediate_size % tp_size != 0) {
+            throw std::runtime_error("ErgoTpPlan: first_dense_intermediate_size not divisible by tp_size");
+        }
+        if (cfg.shared_intermediate_size % tp_size != 0) {
+            throw std::runtime_error("ErgoTpPlan: shared_intermediate_size not divisible by tp_size");
+        }
+        if (cfg.vocab_size % tp_size != 0) {
+            throw std::runtime_error("ErgoTpPlan: vocab_size not divisible by tp_size");
+        }
+
+        ErgoTpPlan p{};
+        p.tp_size = tp_size;
+        p.tp_rank = tp_rank;
+
+        p.q_heads_local = cfg.num_attention_heads / tp_size;
+        p.q_head_start = tp_rank * p.q_heads_local;
+
+        if (cfg.num_key_value_heads % tp_size == 0) {
+            p.kv_heads_local = cfg.num_key_value_heads / tp_size;
+            p.kv_head_start = tp_rank * p.kv_heads_local;
+            p.kv_sharded = (tp_size > 1);
+        } else if (cfg.num_key_value_heads > 0 && (tp_size % cfg.num_key_value_heads == 0)) {
+            int ranks_per_kv = tp_size / cfg.num_key_value_heads;
+            p.kv_heads_local = 1;
+            p.kv_head_start = tp_rank / ranks_per_kv;
+            p.kv_sharded = (cfg.num_key_value_heads > 1);
+        } else {
+            throw std::runtime_error("ErgoTpPlan: num_key_value_heads incompatible with tp_size GQA sharding");
+        }
+
+        p.q_dim_local = p.q_heads_local * cfg.head_dim;
+        p.kv_dim_local = p.kv_heads_local * cfg.head_dim;
+        p.qkv_dim_local = (p.q_heads_local + 2 * p.kv_heads_local) * cfg.head_dim;
+
+        p.dense_inter_local = cfg.first_dense_intermediate_size / tp_size;
+        p.dense_inter_start = tp_rank * p.dense_inter_local;
+
+        p.shared_inter_local = cfg.shared_intermediate_size / tp_size;
+        p.shared_inter_start = tp_rank * p.shared_inter_local;
+
+        p.experts_local = cfg.num_experts / tp_size;
+        p.expert_start = tp_rank * p.experts_local;
+        p.expert_end = p.expert_start + p.experts_local;
+
+        p.vocab_local = cfg.vocab_size / tp_size;
+        p.vocab_start = tp_rank * p.vocab_local;
+        return p;
+    }
+};
+
+struct ErgoTpMemoryPlan {
+    int tp_size = 1;
+    size_t rank_mem_bytes = 0;
+    size_t non_expert_bytes_per_rank = 0;
+    size_t expert_bytes_per_rank = 0;
+    size_t kv_cache_bytes_per_rank = 0;
+    size_t activation_reserve_bytes = 0;
+    size_t total_used_bytes_per_rank = 0;
+    size_t free_bytes_per_rank = 0;
+    int experts_per_rank = 0;
+    int total_experts_cluster = 0;
+
+    bool fits() const { return total_used_bytes_per_rank <= rank_mem_bytes; }
+
+    static ErgoTpMemoryPlan compute(const ErgoConfig& cfg,
+                                    int tp_size,
+                                    size_t rank_mem_bytes,
+                                    int max_seq_len = 32768,
+                                    int max_slots = 1,
+                                    ErgoExpertQuant hot_q = ErgoExpertQuant::Q2_K_H64,
+                                    ErgoExpertQuant cold_q = ErgoExpertQuant::Q2_K_H64,
+                                    double hot_ratio = 1.0,
+                                    bool dense_fp8 = true,
+                                    bool fp8_kv = true,
+                                    size_t activation_reserve_bytes = (size_t)2560u << 20) {
+        auto tp = ErgoTpPlan::make(cfg, tp_size, 0);
+        const size_t D = (size_t)cfg.hidden_size;
+        const size_t V = (size_t)cfg.vocab_size;
+        const size_t V_loc = (size_t)tp.vocab_local;
+        const size_t QKV_loc = (size_t)tp.qkv_dim_local;
+        const size_t Q_loc = (size_t)tp.q_dim_local;
+        const size_t w_elem = dense_fp8 ? 1u : 2u;
+
+        size_t non_exp = 0;
+        // Replicated tok_embeddings (BF16) + final norm (F32)
+        non_exp += V * D * 2u;
+        non_exp += D * 4u;
+        // Row-sharded lm_head
+        if (!cfg.tie_word_embeddings) {
+            non_exp += V_loc * D * (dense_fp8 ? 1u : 2u);
+            if (dense_fp8) non_exp += V_loc * 4u;
+        }
+        for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+            non_exp += QKV_loc * D * w_elem;
+            non_exp += D * Q_loc * w_elem;
+            if (dense_fp8) non_exp += (QKV_loc + D) * 4u;
+            non_exp += (size_t)cfg.head_dim * 2u * 4u;
+            non_exp += D * 6u * 4u;
+            if (cfg.is_dense_layer(l)) {
+                non_exp += (size_t)tp.dense_inter_local * D * 2u * w_elem;
+                if (dense_fp8) non_exp += ((size_t)tp.dense_inter_local + D) * 4u;
+            } else {
+                non_exp += (size_t)tp.shared_inter_local * D * 2u * w_elem;
+                if (dense_fp8) non_exp += ((size_t)tp.shared_inter_local + D) * 4u;
+                // Replicated router
+                non_exp += D * (size_t)cfg.num_experts * 2u;
+                non_exp += (size_t)cfg.num_experts * 4u;
+                if (cfg.moe_expert_output_rms_norm) {
+                    // Shared out norm + sharded expert_out_norm [experts_local, D]
+                    non_exp += (size_t)(tp.experts_local + 1) * D * 4u;
+                }
+            }
+        }
+
+        const int total_exp = cfg.num_moe_layers() * cfg.num_experts;
+        const int exp_per_rank = cfg.num_moe_layers() * tp.experts_local;
+        const double clamped = std::max(0.0, std::min(1.0, hot_ratio));
+        const int hot_per_rank = (int)std::llround((double)exp_per_rank * clamped);
+        const int cold_per_rank = exp_per_rank - hot_per_rank;
+        const size_t hot_blob = ErgoExpertLayout::make(hot_q, cfg.hidden_size, cfg.moe_intermediate_size).total_bytes;
+        const size_t cold_blob = ErgoExpertLayout::make(cold_q, cfg.hidden_size, cfg.moe_intermediate_size).total_bytes;
+
+        ErgoTpMemoryPlan m{};
+        m.tp_size = tp_size;
+        m.rank_mem_bytes = rank_mem_bytes;
+        m.non_expert_bytes_per_rank = non_exp;
+        m.expert_bytes_per_rank = (size_t)hot_per_rank * hot_blob + (size_t)cold_per_rank * cold_blob;
+        m.kv_cache_bytes_per_rank = ErgoKvPolicy::total_kv_bytes(cfg, max_seq_len, max_slots, fp8_kv, tp.kv_heads_local);
+        m.activation_reserve_bytes = activation_reserve_bytes;
+        m.total_used_bytes_per_rank = m.non_expert_bytes_per_rank + m.expert_bytes_per_rank +
+                                      m.kv_cache_bytes_per_rank + m.activation_reserve_bytes;
+        m.free_bytes_per_rank = (rank_mem_bytes > m.total_used_bytes_per_rank)
+            ? (rank_mem_bytes - m.total_used_bytes_per_rank) : 0u;
+        m.experts_per_rank = exp_per_rank;
+        m.total_experts_cluster = total_exp;
+        return m;
     }
 };
 
