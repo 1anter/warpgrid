@@ -11358,6 +11358,7 @@ static void test_ergo_tp_config_agreement_handshake() {
         ink::TpControlLink master;
         int port = master.listen_ephemeral("127.0.0.1");
         std::atomic<bool> stop_peer{false};
+        std::atomic<bool> sent_half{false};
         std::thread partial_peer([&]() {
             ink::socket_t fd = ::socket(AF_INET, SOCK_STREAM, 0);
             sockaddr_in addr{};
@@ -11366,8 +11367,11 @@ static void test_ergo_tp_config_agreement_handshake() {
             ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
             if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
                 int32_t half_hello = 1;
-                (void)::send(fd, reinterpret_cast<const char*>(&half_hello), sizeof(half_hello), 0);
-                while (!stop_peer.load(std::memory_order_acquire)) {
+                ssize_t n = ::send(fd, reinterpret_cast<const char*>(&half_hello), sizeof(half_hello), 0);
+                if (n == (ssize_t)sizeof(half_hello)) sent_half.store(true, std::memory_order_release);
+                auto peer_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+                while (!stop_peer.load(std::memory_order_acquire) &&
+                       std::chrono::steady_clock::now() < peer_deadline) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(10));
                 }
             }
@@ -11384,6 +11388,7 @@ static void test_ergo_tp_config_agreement_handshake() {
             std::chrono::steady_clock::now() - t0).count();
         stop_peer.store(true, std::memory_order_release);
         partial_peer.join();
+        EXPECT_TRUE(sent_half.load());
         EXPECT_TRUE(timed_out);
         EXPECT_TRUE(elapsed_ms < 2000);
         master.close_all();
@@ -11445,6 +11450,28 @@ static void test_ergo_tp_config_agreement_handshake() {
         }
         EXPECT_TRUE(threw);
         EXPECT_TRUE(!any_drop);
+
+        // Worker sends its initial 1-byte value and disconnects before acking verdict -> Rank 0 MUST fail!
+        ink::TpControlLink master2;
+        int port2 = master2.listen_ephemeral("127.0.0.1");
+        std::thread w_drop_after_send([&]() {
+            ink::TpControlLink cl;
+            cl.connect_to("127.0.0.1", port2, 1, 20, 2, 1000);
+            uint8_t my_val = 1u;
+            cl.send_to_master(&my_val, 1);
+            cl.close_all();
+        });
+        master2.accept_workers(2, 1000);
+        w_drop_after_send.join();
+        bool any_drop2 = false;
+        bool threw2 = false;
+        try {
+            master2.sync_startup_bool_or(2, 0, false, any_drop2, 1000);
+        } catch (const std::runtime_error&) {
+            threw2 = true;
+        }
+        EXPECT_TRUE(threw2);
+        EXPECT_TRUE(!any_drop2);
     }
 }
 

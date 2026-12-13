@@ -756,7 +756,7 @@ inline void ergo_validate_packed_experts(
 
 struct ErgoTpLaunchConfig {
     uint32_t magic = 0x4552474Fu;
-    uint32_t version = 1u;
+    uint32_t version = 2u;
     int32_t tp_size = 1;
     int32_t max_seq_len = 0;
     int32_t max_chunk = 0;

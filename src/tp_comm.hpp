@@ -307,8 +307,6 @@ public:
             TpHello hello{};
             try {
                 if (!recv_all_until(fd, &hello, sizeof(hello), hello_deadline)) {
-                    ink::win32::close_socket(fd);
-                    close_all();
                     throw std::runtime_error("TpControlLink timed out waiting for worker hello");
                 }
                 int32_t master_tp = tp_size;
@@ -410,16 +408,30 @@ public:
                     throw;
                 }
             }
+            for (size_t i = 0; i < peer_fds_.size(); ++i) {
+                socket_t fd = peer_fds_[i];
+                uint8_t ack = 0u;
+                try {
+                    if (fd == kInvalidSocket || !recv_all_until(fd, &ack, 1, deadline) || ack != 1u) {
+                        throw std::runtime_error("TpControlLink startup bool OR missing ack from worker " +
+                                                 std::to_string(i + 1));
+                    }
+                } catch (...) {
+                    close_all();
+                    throw;
+                }
+            }
             out_any = (any != 0u);
         } else {
             uint8_t my_val = local_val ? 1u : 0u;
             uint8_t any = 0u;
+            uint8_t ack = 1u;
             try {
                 send_all(master_fd_, &my_val, 1);
                 if (!recv_all_until(master_fd_, &any, 1, deadline)) {
-                    close_all();
                     throw std::runtime_error("TpControlLink startup bool OR timed out waiting for master");
                 }
+                send_all(master_fd_, &ack, 1);
             } catch (...) {
                 close_all();
                 throw;
