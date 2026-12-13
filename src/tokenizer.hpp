@@ -219,6 +219,7 @@ private:
     std::vector<std::string> id_to_token_;
     std::unordered_map<std::string, int32_t> merges_;
     std::vector<std::pair<std::string, int32_t>> special_tokens_;
+    std::vector<std::pair<std::string, int32_t>> non_special_added_tokens_;
     std::unordered_map<int32_t, std::string> special_id_to_str_;
     std::unordered_map<int32_t, std::string> added_id_to_str_;
     bool ignore_merges_ = false;
@@ -1255,6 +1256,7 @@ public:
                 special_id_to_str_[id] = content;
             } else {
                 added_id_to_str_[id] = content;
+                if (!content.empty()) non_special_added_tokens_.push_back({content, id});
             }
             if (id > max_id) max_id = id;
             if (content == "<|content_model_end_sampling|>") eos_id = id;
@@ -1267,6 +1269,8 @@ public:
         }
         // Sort special tokens longest-first for greedy matching
         std::sort(special_tokens_.begin(), special_tokens_.end(),
+                  [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
+        std::sort(non_special_added_tokens_.begin(), non_special_added_tokens_.end(),
                   [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
 
         id_to_token_.resize((size_t)max_id + 1);
@@ -1296,6 +1300,7 @@ public:
         vocab_.clear();
         merges_.clear();
         special_tokens_.clear();
+        non_special_added_tokens_.clear();
         special_id_to_str_.clear();
         vocab_.reserve(tokens.size() * 2);
         for (size_t i = 0; i < tokens.size(); ++i) {
@@ -1332,6 +1337,7 @@ public:
         vocab_.clear();
         merges_.clear();
         special_tokens_.clear();
+        non_special_added_tokens_.clear();
         special_id_to_str_.clear();
         added_id_to_str_.clear();
         id_to_token_.assign(tokens.size(), "");
@@ -1408,7 +1414,8 @@ public:
 
     void encode_into(const std::string& text, std::vector<int32_t>& ids, bool allow_special = true) const {
         if (text.empty()) return;
-        if (!allow_special) {
+        const auto& match_tokens = allow_special ? special_tokens_ : non_special_added_tokens_;
+        if (match_tokens.empty()) {
             if (chat_template == ChatTemplate::Ergo) {
                 bpe_encode_piece(text, ids);
                 return;
@@ -1426,7 +1433,8 @@ public:
             size_t next_pos = std::string::npos;
             int32_t next_id = -1;
             size_t next_len = 0;
-            for (const auto& sp : special_tokens_) {
+            for (const auto& sp : match_tokens) {
+                if (sp.first.empty()) continue;
                 size_t p = text.find(sp.first, pos);
                 if (p != std::string::npos && (p < next_pos || (p == next_pos && sp.first.size() > next_len))) {
                     next_pos = p;

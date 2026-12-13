@@ -105,12 +105,7 @@ class ErgoTierPool {
     cudaStream_t dma_stream_ = nullptr;
     std::function<void(const std::string&, size_t, uint8_t*, size_t)> nvme_reader_;
 
-    std::vector<std::thread> nvme_threads_;
-    std::mutex nvme_mtx_;
-    std::condition_variable nvme_cv_;
-    bool nvme_stop_ = false;
-    bool nvme_busy_[kNvmeSlots] = {};
-    std::vector<NvmeJob> nvme_queue_;
+    ErgoAsyncSlotQueue<kNvmeSlots> nvme_queue_;
 
     std::vector<uint8_t*> pinned_blocks_;
     std::vector<ErgoExpertEntry> entries_;
@@ -128,35 +123,11 @@ class ErgoTierPool {
     }
 
     void start_nvme_threads() {
-        if (!nvme_threads_.empty()) return;
-        nvme_stop_ = false;
-        nvme_threads_.reserve(kNvmeThreads);
-        for (int t = 0; t < kNvmeThreads; ++t) {
-            nvme_threads_.emplace_back([this]() {
-                while (true) {
-                    NvmeJob job;
-                    {
-                        std::unique_lock<std::mutex> lk(nvme_mtx_);
-                        nvme_cv_.wait(lk, [&]() { return nvme_stop_ || !nvme_queue_.empty(); });
-                        if (nvme_stop_ && nvme_queue_.empty()) return;
-                        job = std::move(nvme_queue_.front());
-                        nvme_queue_.erase(nvme_queue_.begin());
-                    }
-                    cudaEventSynchronize(nvme_stage_ev_[job.buf]);
-                    nvme_reader_(job.tensor, job.off, h_nvme_stage_[job.buf], job.len);
-                    {
-                        std::lock_guard<std::mutex> lk(nvme_mtx_);
-                        nvme_busy_[job.buf] = false;
-                    }
-                    nvme_cv_.notify_all();
-                }
-            });
-        }
+        nvme_queue_.start(kNvmeThreads);
     }
 
-    void wait_nvme_buf(int buf) {
-        std::unique_lock<std::mutex> lk(nvme_mtx_);
-        nvme_cv_.wait(lk, [&]() { return !nvme_busy_[buf]; });
+    void wait_nvme_buf(int buf, bool rethrow = true) {
+        nvme_queue_.wait(buf, rethrow);
     }
 
     void maybe_promote(int moe_layer, int expert, int idx, uint32_t score,
@@ -199,17 +170,7 @@ public:
 
     void destroy() {
         if (!initialized_) return;
-        if (!nvme_threads_.empty()) {
-            {
-                std::lock_guard<std::mutex> lk(nvme_mtx_);
-                nvme_stop_ = true;
-            }
-            nvme_cv_.notify_all();
-            for (auto& th : nvme_threads_) {
-                if (th.joinable()) th.join();
-            }
-            nvme_threads_.clear();
-        }
+        nvme_queue_.shutdown();
         if (promo_stream_) {
             cudaStreamSynchronize(promo_stream_);
             cudaStreamDestroy(promo_stream_);
@@ -536,6 +497,10 @@ public:
     }
 
     void register_ram_expert(int moe_layer, int expert, ErgoExpertQuant q, uint8_t* h_pinned_ptr, size_t blob_bytes) {
+        if (blob_bytes > slot_stride_) {
+            throw std::runtime_error("ErgoTierPool RAM expert blob (" + std::to_string(blob_bytes) +
+                                     " bytes) exceeds staging stride (" + std::to_string(slot_stride_) + " bytes)");
+        }
         int idx = flat_idx(moe_layer, expert);
         auto& e = entries_[idx];
         e.quant = q;
@@ -558,6 +523,10 @@ public:
 
     void register_nvme_expert(int moe_layer, int expert, ErgoExpertQuant q,
                               const std::string& tensor, size_t off, size_t blob_bytes) {
+        if (blob_bytes > slot_stride_) {
+            throw std::runtime_error("ErgoTierPool NVMe expert blob (" + std::to_string(blob_bytes) +
+                                     " bytes) exceeds staging stride (" + std::to_string(slot_stride_) + " bytes)");
+        }
         int idx = flat_idx(moe_layer, expert);
         auto& e = entries_[idx];
         e.quant = q;
@@ -606,15 +575,21 @@ public:
         const auto& ent = entries_[flat_idx(moe_layer, expert)];
         if (ent.vram_pinned || ent.vram_slot >= 0 || ent.h_pinned != nullptr) return;
         start_nvme_threads();
-        wait_nvme_buf(nvme_slot);
-        {
-            std::lock_guard<std::mutex> lk(nvme_mtx_);
-            nvme_busy_[nvme_slot] = true;
-            nvme_slot_layer_[nvme_slot] = moe_layer;
-            nvme_slot_expert_[nvme_slot] = expert;
-            nvme_queue_.push_back(NvmeJob{nvme_slot, ent.nvme_tensor, ent.nvme_off, ent.blob_bytes});
-        }
-        nvme_cv_.notify_one();
+        nvme_slot_layer_[nvme_slot] = moe_layer;
+        nvme_slot_expert_[nvme_slot] = expert;
+        const std::string tensor = ent.nvme_tensor;
+        const size_t off = ent.nvme_off;
+        const size_t len = ent.blob_bytes;
+        nvme_queue_.submit(nvme_slot, [this, nvme_slot, tensor, off, len]() {
+            cudaError_t serr = cudaEventSynchronize(nvme_stage_ev_[nvme_slot]);
+            if (serr != cudaSuccess) {
+                throw std::runtime_error(std::string("ErgoTierPool NVMe stage sync failed: ") + cudaGetErrorString(serr));
+            }
+            if (!nvme_reader_) {
+                throw std::runtime_error("ErgoTierPool NVMe reader is not configured");
+            }
+            nvme_reader_(tensor, off, h_nvme_stage_[nvme_slot], len);
+        });
     }
 
     void prefetch_expert(int moe_layer, int expert, int buf) {
@@ -698,9 +673,9 @@ public:
         if ((pf.moe_layer == moe_layer && pf.expert == expert && pf.kind == PrefetchKind::NVME) ||
             (nvme_slot_layer_[nvme_slot] == moe_layer && nvme_slot_expert_[nvme_slot] == expert)) {
             if (pf.moe_layer == moe_layer && pf.expert == expert) pf = PrefetchSlot{};
-            wait_nvme_buf(nvme_slot);
             nvme_slot_layer_[nvme_slot] = -1;
             nvme_slot_expert_[nvme_slot] = -1;
+            wait_nvme_buf(nvme_slot, true);
             cudaStreamWaitEvent(dma_stream_, stage_done_ev_[buf], 0);
             cudaMemcpyAsync(d_stage_[buf], h_nvme_stage_[nvme_slot], ent.blob_bytes, cudaMemcpyHostToDevice, dma_stream_);
             cudaEventRecord(nvme_stage_ev_[nvme_slot], dma_stream_);
@@ -722,7 +697,7 @@ public:
             return ErgoAcquiredExpert{d_stage_[buf], ent.quant, buf, false};
         }
 
-        wait_nvme_buf(nvme_slot);
+        wait_nvme_buf(nvme_slot, false);
         cudaEventSynchronize(nvme_stage_ev_[nvme_slot]);
         nvme_reader_(ent.nvme_tensor, ent.nvme_off, h_nvme_stage_[nvme_slot], ent.blob_bytes);
         cudaStreamWaitEvent(dma_stream_, stage_done_ev_[buf], 0);

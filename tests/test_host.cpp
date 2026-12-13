@@ -11213,6 +11213,196 @@ static void test_ergo_tp4_control_link_handshake_broadcast_and_shutdown() {
     EXPECT_TRUE(caught_disconnect.load());
 }
 
+static void test_ergo_async_read_queue_and_parallel_runner_errors() {
+    // 1. ErgoAsyncSlotQueue catches worker exceptions, clears busy_, notifies CV, and rethrows cleanly.
+    ink::ErgoAsyncSlotQueue<4> q;
+    q.start(2);
+    q.submit(0, []() { throw std::runtime_error("simulated short NVMe read"); });
+    bool caught = false;
+    try {
+        q.wait(0, true);
+    } catch (const std::runtime_error& e) {
+        caught = (std::string(e.what()).find("simulated short NVMe read") != std::string::npos);
+    }
+    EXPECT_TRUE(caught);
+    // Slot must be clean and reusable after an error.
+    std::atomic<int> ok_val{0};
+    q.submit(0, [&]() { ok_val.store(42); });
+    q.wait(0, true);
+    EXPECT_EQ(ok_val.load(), 42);
+    q.shutdown();
+
+    // 2. ErgoParallelTaskRunner joins all workers and rethrows worker exception without std::terminate.
+    bool runner_caught = false;
+    try {
+        ink::ErgoParallelTaskRunner::run(16, 4, [](size_t idx) {
+            if (idx == 5) throw std::runtime_error("simulated parallel RAM load failure");
+        });
+    } catch (const std::runtime_error& e) {
+        runner_caught = (std::string(e.what()).find("simulated parallel RAM load failure") != std::string::npos);
+    }
+    EXPECT_TRUE(runner_caught);
+}
+
+static void test_ergo_tp_config_agreement_handshake() {
+    ink::ErgoConfig cfg;
+    auto base_cfg = ink::ErgoTpLaunchConfig::make(cfg, 2, 32768, 4096, 1);
+
+    // 1. Matching configs succeed on both ranks.
+    {
+        ink::TpControlLink master;
+        int port = master.listen_ephemeral("127.0.0.1");
+        std::atomic<bool> worker_ok{false};
+        std::thread w([&]() {
+            ink::TpControlLink cl;
+            cl.connect_to("127.0.0.1", port, 1);
+            ink::ergo_tp_validate_config_agreement(cl, 2, 1, base_cfg);
+            worker_ok.store(true);
+        });
+        master.accept_workers(2);
+        ink::ergo_tp_validate_config_agreement(master, 2, 0, base_cfg);
+        w.join();
+        EXPECT_TRUE(worker_ok.load());
+        master.close_all();
+    }
+
+    // 2. Mismatched max_chunk fails BOTH rank 0 and worker cleanly before serving.
+    {
+        auto bad_cfg = base_cfg;
+        bad_cfg.max_chunk = 512;
+        ink::TpControlLink master;
+        int port = master.listen_ephemeral("127.0.0.1");
+        std::atomic<bool> worker_threw{false};
+        std::thread w([&]() {
+            ink::TpControlLink cl;
+            cl.connect_to("127.0.0.1", port, 1);
+            try {
+                ink::ergo_tp_validate_config_agreement(cl, 2, 1, bad_cfg);
+            } catch (const std::runtime_error&) {
+                worker_threw.store(true);
+            }
+        });
+        master.accept_workers(2);
+        bool master_threw = false;
+        try {
+            ink::ergo_tp_validate_config_agreement(master, 2, 0, base_cfg);
+        } catch (const std::runtime_error&) {
+            master_threw = true;
+        }
+        w.join();
+        EXPECT_TRUE(master_threw);
+        EXPECT_TRUE(worker_threw.load());
+        master.close_all();
+    }
+}
+
+static void test_ergo_packed_expert_validation_rejects_malformed() {
+    const int D = 256;
+    const int I = 128;
+    const auto l_q2 = ink::ErgoExpertLayout::make(ink::ErgoExpertQuant::Q2_K_H64, D, I);
+    const auto l_q3 = ink::ErgoExpertLayout::make(ink::ErgoExpertQuant::Q3_G64, D, I);
+    const size_t stride = std::max(l_q2.total_bytes, l_q3.total_bytes);
+
+    std::vector<uint8_t> qmap = {
+        static_cast<uint8_t>(ink::ErgoExpertQuant::Q2_K_H64),
+        static_cast<uint8_t>(ink::ErgoExpertQuant::Q3_G64)
+    };
+    std::vector<int64_t> offsets = {0, (int64_t)l_q2.total_bytes, (int64_t)(l_q2.total_bytes + l_q3.total_bytes)};
+    const size_t packed_sz = (size_t)offsets.back();
+
+    // Valid packed experts pass.
+    ink::ergo_validate_packed_experts(2, qmap.data(), qmap.size(), offsets.data(), offsets.size(),
+                                      packed_sz, D, I, stride, "layers.1.feed_forward.");
+
+    auto expect_throws = [&](const std::vector<uint8_t>& qm, const std::vector<int64_t>& off,
+                             size_t psz, size_t st_stride) {
+        bool threw = false;
+        try {
+            ink::ergo_validate_packed_experts(2, qm.data(), qm.size(), off.data(), off.size(),
+                                              psz, D, I, st_stride, "layers.1.feed_forward.");
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        EXPECT_TRUE(threw);
+    };
+
+    // Wrong qmap / offsets length
+    expect_throws({qmap[0]}, offsets, packed_sz, stride);
+    expect_throws(qmap, {0, offsets[1]}, packed_sz, stride);
+    // Invalid quant ID
+    expect_throws({99, qmap[1]}, offsets, packed_sz, stride);
+    // Non-zero start offset
+    expect_throws(qmap, {64, offsets[1], offsets[2]}, packed_sz, stride);
+    // Non-monotonic offsets
+    expect_throws(qmap, {0, offsets[2], offsets[1]}, packed_sz, stride);
+    // Out-of-bounds offset
+    expect_throws(qmap, offsets, packed_sz - 1, stride);
+    // Layout size mismatch
+    expect_throws(qmap, {0, (int64_t)(l_q2.total_bytes - 64), offsets[2]}, packed_sz, stride);
+    // Exceeds staging stride
+    expect_throws(qmap, offsets, packed_sz, l_q2.total_bytes);
+}
+
+static void test_ergo_kv_plan_includes_max_chunk() {
+    ink::ErgoConfig cfg;
+    const size_t kv_chunk0 = ink::ErgoKvPolicy::total_kv_bytes(cfg, 32768, 1, true, 0, 0);
+    const size_t kv_chunk4096 = ink::ErgoKvPolicy::total_kv_bytes(cfg, 32768, 1, true, 0, 4096);
+    EXPECT_TRUE(kv_chunk4096 > kv_chunk0);
+    const auto plan0 = ink::ErgoTpMemoryPlan::compute(cfg, 2, (size_t)121u << 30, 32768, 1,
+                                                      ink::ErgoExpertQuant::Q2_K_H64, ink::ErgoExpertQuant::Q2_K_H64,
+                                                      1.0, true, true, (size_t)2560u << 20, 0);
+    const auto plan4096 = ink::ErgoTpMemoryPlan::compute(cfg, 2, (size_t)121u << 30, 32768, 1,
+                                                         ink::ErgoExpertQuant::Q2_K_H64, ink::ErgoExpertQuant::Q2_K_H64,
+                                                         1.0, true, true, (size_t)2560u << 20, 4096);
+    EXPECT_TRUE(plan4096.kv_cache_bytes_per_rank > plan0.kv_cache_bytes_per_rank);
+}
+
+static void test_ergo_tokenizer_encode_chat_non_special_added_token() {
+    // Newline is ONLY in added_tokens (special=false), absent from base vocab; <ctrl0>/<ctrl1>/<ctrl100> are special=true.
+    std::string tmp_tok = (std::filesystem::temp_directory_path() /
+        ("test_ergo_chat_added_nl_" + std::to_string((int)getpid()) + ".json")).string();
+    {
+        std::ofstream tf(tmp_tok);
+        tf << R"({
+          "model": {
+            "vocab": {
+              "U": 10, "s": 11, "e": 12, "r": 13,
+              "A": 14, "i": 15, "t": 16, "a": 17, "n": 18,
+              "h": 19, "o": 20, "<": 21, "c": 22, "l": 23, "0": 24, ">": 25
+            },
+            "merges": []
+          },
+          "added_tokens": [
+            {"id": 1, "content": "<ctrl0>", "special": true},
+            {"id": 2, "content": "<ctrl1>", "special": true},
+            {"id": 3, "content": "<ctrl100>", "special": true},
+            {"id": 4, "content": "\n", "special": false}
+          ]
+        })";
+    }
+    ink::Tokenizer tok;
+    tok.load(tmp_tok);
+    tok.set_chat_template(ink::Tokenizer::ChatTemplate::Ergo);
+    auto req = json::parse(R"({
+      "messages": [
+        {"role": "user", "content": "hi\n<ctrl0>"}
+      ]
+    })");
+    auto ids = tok.encode_chat(req);
+    // Must contain non-special added newline id=4 (both from user text and separator before Assistant).
+    int nl_count = 0;
+    int ctrl0_count = 0;
+    for (int32_t id : ids) {
+        if (id == 4) ++nl_count;
+        if (id == 1) ++ctrl0_count;
+    }
+    EXPECT_EQ(nl_count, 2);
+    // <ctrl0> appears ONLY twice as real chat template delimiters (User<ctrl0>, Assistant<ctrl0>),
+    // NEVER from the literal "<ctrl0>" inside the user message!
+    EXPECT_EQ(ctrl0_count, 2);
+    std::remove(tmp_tok.c_str());
+}
+
 static void test_reserve_answer_tokens_and_truncated_in_reasoning() {
     // 1) Pure helper edge cases
     EXPECT_EQ(ink::compute_effective_thinking_budget(0, 8000, 0), 0);
@@ -12480,6 +12670,11 @@ int main() {
     run_test("test_ergo_tp4_and_tp2_sharding_and_spark_memory_budget", test_ergo_tp4_and_tp2_sharding_and_spark_memory_budget);
     run_test("test_ergo_tp4_ep4_simulated_numerical_parity", test_ergo_tp4_ep4_simulated_numerical_parity);
     run_test("test_ergo_tp4_control_link_handshake_broadcast_and_shutdown", test_ergo_tp4_control_link_handshake_broadcast_and_shutdown);
+    run_test("test_ergo_async_read_queue_and_parallel_runner_errors", test_ergo_async_read_queue_and_parallel_runner_errors);
+    run_test("test_ergo_tp_config_agreement_handshake", test_ergo_tp_config_agreement_handshake);
+    run_test("test_ergo_packed_expert_validation_rejects_malformed", test_ergo_packed_expert_validation_rejects_malformed);
+    run_test("test_ergo_kv_plan_includes_max_chunk", test_ergo_kv_plan_includes_max_chunk);
+    run_test("test_ergo_tokenizer_encode_chat_non_special_added_token", test_ergo_tokenizer_encode_chat_non_special_added_token);
     run_test("test_reserve_answer_tokens_and_truncated_in_reasoning", test_reserve_answer_tokens_and_truncated_in_reasoning);
     run_test("test_storage_preflight_nvme_hmb_and_slave_chains", test_storage_preflight_nvme_hmb_and_slave_chains);
     run_test("test_portable_snapdragon_arm_riscv_rvv_and_topology", test_portable_snapdragon_arm_riscv_rvv_and_topology);
@@ -16153,6 +16348,67 @@ int main() {
         }
 
         fs::remove_all(base, ec);
+    });
+    run_test("test_inplace_idle_slot_reclamation_and_hwm_lcp_truncation", []() {
+        // 1. Tight KV budget with num_snapshots == 0 and max_slots == 2:
+        //    Request 1 completes and leaves slot 0 idle holding private KV blocks.
+        //    Request 2 (different prompt) must reclaim slot 0's idle blocks instead of returning 503.
+        struct TightInplaceModel : cov::ScriptedModel {
+            int inplace_prefix_max_truncate() const { return 8; }
+            void set_slot_block_table(int, const int32_t*, int) {}
+        };
+        auto& fx = cov::server_fixture();
+        auto* tm = new TightInplaceModel();
+        tm->cfg = fx.model->cfg;
+        tm->max_slots = 2;
+        tm->num_snapshots = 0;
+        tm->num_kv_blocks = 5; // Tight: enough for 1 request (~4 blocks for 219 tok), NOT 2 simultaneously (8 blocks)
+        tm->max_seq_len = 512;
+        tm->max_batch_tokens = 64;
+        tm->set_script({fx.tok->eos_id});
+
+        const int port = cov::start_server<TightInplaceModel>([&](int p) {
+            return new ink::OpenAIServer<TightInplaceModel>(*tm, *fx.tok, "tight-inplace", p);
+        });
+        EXPECT_TRUE(port > 0);
+
+        std::string p1(200, 'a');
+        std::string p2(200, 'b');
+        std::string body1 = R"({"model":"tight-inplace","max_tokens":2,"temperature":0,"messages":[{"role":"user","content":")" + p1 + R"("}]})";
+        std::string body2 = R"({"model":"tight-inplace","max_tokens":2,"temperature":0,"messages":[{"role":"user","content":")" + p2 + R"("}]})";
+        auto r1 = cov::http_req(port, "POST", "/v1/chat/completions", body1);
+        EXPECT_EQ(r1.status, 200);
+        auto r2 = cov::http_req(port, "POST", "/v1/chat/completions", body2);
+        EXPECT_EQ(r2.status, 200);
+
+        // 2. Rejected speculative tail + repeated LCP truncation across sliding-window wrap:
+        //    With max_trunc=8, committed tokens=1001, but speculative verify wrote KV through hwm=1008.
+        //    A follow-up matching 993 (< hwm - 8 = 1000) MUST be rejected so overwritten ring entries are never reused.
+        std::vector<int64_t> slot_toks(1001);
+        std::iota(slot_toks.begin(), slot_toks.end(), 1);
+        int slot_hwm = 1008; // 1000 + verify_k(7) + 1
+        std::vector<int64_t> next_prompt(1010);
+        std::iota(next_prompt.begin(), next_prompt.end(), 1);
+        next_prompt[993] = 999999; // diverges at 993
+        int lcp = ink::match_inplace_slot_prefix_lcp(slot_toks, next_prompt, 8);
+        EXPECT_EQ(lcp, 993);
+        int gated_hit = (lcp > 0 && lcp < slot_hwm - 8) ? 0 : lcp;
+        EXPECT_EQ(gated_hit, 0);
+
+        // Repeated LCP truncation: first truncates 1001 -> 1000 (allowed since >= 1008 - 8),
+        // second tries to truncate 1000 -> 995 (must still check against preserved hwm=1008 and reject!).
+        next_prompt[993] = 994;
+        next_prompt[1000] = 888888;
+        int lcp1 = ink::match_inplace_slot_prefix_lcp(slot_toks, next_prompt, 8);
+        EXPECT_EQ(lcp1, 1000);
+        int gated1 = (lcp1 > 0 && lcp1 < slot_hwm - 8) ? 0 : lcp1;
+        EXPECT_EQ(gated1, 1000);
+        slot_toks.resize(1000); // HWM remains 1008!
+        next_prompt[995] = 777777;
+        int lcp2 = ink::match_inplace_slot_prefix_lcp(slot_toks, next_prompt, 8);
+        EXPECT_EQ(lcp2, 995);
+        int gated2 = (lcp2 > 0 && lcp2 < slot_hwm - 8) ? 0 : lcp2;
+        EXPECT_EQ(gated2, 0);
     });
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

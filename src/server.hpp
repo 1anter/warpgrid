@@ -143,9 +143,35 @@ class OpenAIServer : public HttpServerBase {
         auto ensure_blocks = [&](int sid, int end_pos) -> bool {
             int needed = (end_pos + kKvBlockSize - 1) / kKvBlockSize;
             if ((int)slot_blocks[sid].size() >= needed) return true;
+            auto evict_idle_inplace_slot = [&]() -> bool {
+                if (!use_inplace_cache) return false;
+                int victim = -1;
+                size_t victim_len = std::numeric_limits<size_t>::max();
+                for (int s = 0; s < max_slots; ++s) {
+                    if (s == sid || slot_used[s] || slot_blocks[s].empty()) continue;
+                    if (slot_inplace_toks[s].size() < victim_len) {
+                        victim_len = slot_inplace_toks[s].size();
+                        victim = s;
+                    }
+                }
+                if (victim < 0) return false;
+                prefix_cache.release_slot_blocks(slot_blocks[victim]);
+                slot_inplace_toks[victim].clear();
+                slot_inplace_hwm[victim] = 0;
+                slot_dspark_valid[victim] = false;
+                slot_dspark_written[victim] = 0;
+                return true;
+            };
             while ((int)slot_blocks[sid].size() < needed) {
                 int32_t blk = prefix_cache.alloc_block();
-                if (blk < 0) return false;
+                while (blk < 0 && evict_idle_inplace_slot()) {
+                    blk = prefix_cache.alloc_block();
+                }
+                if (blk < 0) {
+                    metrics_.update_kv_usage(prefix_cache.total_blocks() - prefix_cache.free_block_count(),
+                                             prefix_cache.total_blocks());
+                    return false;
+                }
                 slot_blocks[sid].push_back(blk);
             }
             model_.set_slot_block_table(sid, slot_blocks[sid].data(), (int)slot_blocks[sid].size());
@@ -344,9 +370,10 @@ class OpenAIServer : public HttpServerBase {
                             req->shared_checkpoint_pos = shared_lcp;
                         }
                     }
-                    if (!slot_blocks[first_free].empty()) {
-                        model_.set_slot_block_table(first_free, slot_blocks[first_free].data(),
-                                                    (int)slot_blocks[first_free].size());
+                    int admitted_slot = req->slot_id;
+                    if (!slot_blocks[admitted_slot].empty()) {
+                        model_.set_slot_block_table(admitted_slot, slot_blocks[admitted_slot].data(),
+                                                    (int)slot_blocks[admitted_slot].size());
                     }
                     active.push_back(req);
                     admitting_req.reset();

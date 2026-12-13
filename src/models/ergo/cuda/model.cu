@@ -481,6 +481,9 @@ void ErgoModel::load(const std::string& model_dir, int max_seq, int chunk, int n
     tp_plan = ErgoTpPlan::make(cfg, tp_size, tp_rank);
     if (tp_size > 1) {
         tp_comm.init(tp_size, tp_rank, tp_master);
+        ergo_tp_validate_config_agreement(
+            tp_comm.ctrl, tp_size, tp_rank,
+            ErgoTpLaunchConfig::make(cfg, tp_size, max_seq_len, max_chunk, max_slots));
         std::fprintf(stderr,
             "[warpgrid-ergo-tp] Rank %d/%d | Q=%d/%d KV=%d/%d | DenseI=%d SharedI=%d | Experts=[%d,%d) (%d/%d) | Vocab=[%d,%d)\n",
             tp_rank, tp_size,
@@ -623,8 +626,15 @@ void ErgoModel::load(const std::string& model_dir, int max_seq, int chunk, int n
     d_prefill_exp_out = static_cast<float*>(gpu_alloc((size_t)max_chunk * D * sizeof(float)));
     d_prefill_row_ids = static_cast<int32_t*>(gpu_alloc((size_t)max_chunk * cfg.num_experts_per_tok * sizeof(int32_t)));
     d_prefill_row_wts = static_cast<float*>(gpu_alloc((size_t)max_chunk * cfg.num_experts_per_tok * sizeof(float)));
-    cudaHostAlloc(&h_prefill_row_ids_pinned, (size_t)max_chunk * cfg.num_experts_per_tok * sizeof(int32_t), cudaHostAllocDefault);
-    cudaHostAlloc(&h_prefill_row_wts_pinned, (size_t)max_chunk * cfg.num_experts_per_tok * sizeof(float), cudaHostAllocDefault);
+    auto checked_host_alloc = [](auto** ptr, size_t bytes, const char* what) {
+        cudaError_t err = cudaHostAlloc(ptr, bytes, cudaHostAllocDefault);
+        if (err != cudaSuccess || *ptr == nullptr) {
+            throw std::runtime_error(std::string("ErgoModel pinned host alloc failed for ") + what +
+                                     " (" + std::to_string(bytes) + " bytes): " + cudaGetErrorString(err));
+        }
+    };
+    checked_host_alloc(&h_prefill_row_ids_pinned, (size_t)max_chunk * cfg.num_experts_per_tok * sizeof(int32_t), "prefill_row_ids");
+    checked_host_alloc(&h_prefill_row_wts_pinned, (size_t)max_chunk * cfg.num_experts_per_tok * sizeof(float), "prefill_row_wts");
     d_logits = static_cast<__nv_bfloat16*>(gpu_alloc((size_t)V * sizeof(__nv_bfloat16)));
     d_argmax_out = static_cast<int32_t*>(gpu_alloc(sizeof(int32_t)));
     d_verify_logits = static_cast<__nv_bfloat16*>(gpu_alloc((size_t)max_verify_t * V * sizeof(__nv_bfloat16)));
@@ -634,10 +644,10 @@ void ErgoModel::load(const std::string& model_dir, int max_seq, int chunk, int n
         d_verify_logits_local = static_cast<__nv_bfloat16*>(gpu_alloc((size_t)max_verify_t * tp_plan.vocab_local * sizeof(__nv_bfloat16)));
     }
 
-    cudaHostAlloc(&h_norm_bf16_pinned, (size_t)max_verify_t * D * sizeof(__nv_bfloat16), cudaHostAllocDefault);
+    checked_host_alloc(&h_norm_bf16_pinned, (size_t)max_verify_t * D * sizeof(__nv_bfloat16), "norm_bf16");
     h_norm_f32.resize((size_t)max_verify_t * D);
     h_cpu_inter.resize((size_t)max_verify_t * cfg.moe_intermediate_size);
-    cudaHostAlloc(&h_cpu_out_pinned, (size_t)D * max_batch_cpu_out * sizeof(float), cudaHostAllocDefault);
+    checked_host_alloc(&h_cpu_out_pinned, (size_t)D * max_batch_cpu_out * sizeof(float), "cpu_out");
 
     if (!dflash2_dir.empty()) {
         if (tp_size > 1) {
@@ -647,7 +657,7 @@ void ErgoModel::load(const std::string& model_dir, int max_seq, int chunk, int n
             dspark.load(
                 dflash2_dir, d_tok_embeddings,
                 lm_head.fp8, lm_head.scale, lm_head.bf16,
-                V, cublas, stream, max_seq_len, max_chunk, max_slots,
+                V, cublas, stream, max_seq_len, max_chunk, 1,
                 model_dir + "/tokenizer.json", true);
             int max_dk = std::max(1, std::min(max_verify_t - 1, dspark.block_size - 1));
             draft_k = max_dk;
@@ -709,29 +719,51 @@ void ErgoModel::load(const std::string& model_dir, int max_seq, int chunk, int n
                    ErgoExpertLayout::make(cfg.cold_expert_quant, D, cfg.moe_intermediate_size).total_bytes)
         : mxfp4_layout.total_bytes;
 
-    int dyn_slots = 64;
+    int dyn_slots = (pinned_ram_budget == 0) ? 0 : 64;
     if (const char* ev = std::getenv("WARPGRID_ERGO_DYN_SLOTS"); ev && ev[0] != '\0') {
         dyn_slots = std::max(0, std::atoi(ev));
     }
     size_t exact_local_expert_bytes = 0;
     std::vector<size_t> layer_local_expert_bytes((size_t)cfg.num_moe_layers(), 0u);
-    if (tp_size > 1) {
-        std::vector<int64_t> scan_offsets(cfg.num_experts + 1);
+    {
+        std::vector<uint8_t> scan_qmap((size_t)cfg.num_experts);
+        std::vector<int64_t> scan_offsets((size_t)cfg.num_experts + 1u);
         for (int l = 0; l < cfg.num_hidden_layers; ++l) {
             if (layers[l].is_dense) continue;
             const int ml = layers[l].moe_layer_idx;
             const std::string p = "layers." + std::to_string(l) + ".feed_forward.";
             size_t l_bytes = 0;
-            if (st.has(p + "expert_offsets")) {
-                st.read_into(p + "expert_offsets", scan_offsets.data(), scan_offsets.size() * sizeof(int64_t));
-                for (int e = tp_plan.expert_start; e < tp_plan.expert_end; ++e) {
-                    l_bytes += ErgoExpertLayout::align64((size_t)(scan_offsets[e + 1] - scan_offsets[e]));
+            if (st.has(p + "experts_packed") && st.has(p + "expert_quant_map") && st.has(p + "expert_offsets")) {
+                const size_t qmap_nbytes = st.info(p + "expert_quant_map").nbytes;
+                const size_t off_nbytes = st.info(p + "expert_offsets").nbytes;
+                const size_t packed_nbytes = st.info(p + "experts_packed").nbytes;
+                if (qmap_nbytes != scan_qmap.size()) {
+                    throw std::runtime_error(p + "expert_quant_map byte size mismatch: expected " +
+                                             std::to_string(scan_qmap.size()) + ", got " + std::to_string(qmap_nbytes));
                 }
-            } else {
+                if (off_nbytes != scan_offsets.size() * sizeof(int64_t)) {
+                    throw std::runtime_error(p + "expert_offsets byte size mismatch: expected " +
+                                             std::to_string(scan_offsets.size() * sizeof(int64_t)) + ", got " +
+                                             std::to_string(off_nbytes));
+                }
+                st.read_into(p + "expert_quant_map", scan_qmap.data(), qmap_nbytes);
+                st.read_into(p + "expert_offsets", scan_offsets.data(), off_nbytes);
+                ergo_validate_packed_experts(
+                    cfg.num_experts, scan_qmap.data(), scan_qmap.size(),
+                    scan_offsets.data(), scan_offsets.size(), packed_nbytes,
+                    D, cfg.moe_intermediate_size, ErgoExpertLayout::align64(max_blob_bytes), p);
+                if (tp_size > 1) {
+                    for (int e = tp_plan.expert_start; e < tp_plan.expert_end; ++e) {
+                        l_bytes += ErgoExpertLayout::align64((size_t)(scan_offsets[e + 1] - scan_offsets[e]));
+                    }
+                }
+            } else if (tp_size > 1) {
                 l_bytes = (size_t)tp_plan.experts_local * mxfp4_layout.total_bytes;
             }
-            layer_local_expert_bytes[(size_t)ml] = l_bytes;
-            exact_local_expert_bytes += l_bytes;
+            if (tp_size > 1) {
+                layer_local_expert_bytes[(size_t)ml] = l_bytes;
+                exact_local_expert_bytes += l_bytes;
+            }
         }
     }
     const int local_experts_total = (tp_size > 1) ? (cfg.num_moe_layers() * tp_plan.experts_local) : 0;
@@ -964,14 +996,22 @@ void ErgoModel::load(const std::string& model_dir, int max_seq, int chunk, int n
                 if (to_vram[e]) {
                     if (tmp_expert.size() < len) tmp_expert.resize(len);
                     SafetensorsFile::pread_resolved(rs_packed, off, tmp_expert.data(), len);
-                    tier_pool.register_vram_pinned_expert(ml, e, q, tmp_expert.data(), len, stream);
+                    if (!tier_pool.register_vram_pinned_expert(ml, e, q, tmp_expert.data(), len, stream)) {
+                        throw std::runtime_error("ErgoModel: VRAM expert registration failed at layer " +
+                                                 std::to_string(l) + " expert " + std::to_string(e) +
+                                                 " (blob=" + std::to_string(len) + " bytes)");
+                    }
                     cudaStreamSynchronize(stream);
                 } else if (to_peer_dev[e] > 0) {
                     int dev = to_peer_dev[e];
                     auto& pg = peer_gpus[dev - 1];
                     if (tmp_expert.size() < len) tmp_expert.resize(len);
                     SafetensorsFile::pread_resolved(rs_packed, off, tmp_expert.data(), len);
-                    tier_pool.register_vram_pinned_expert_peer(dev, ml, e, q, tmp_expert.data(), len, pg.stream);
+                    if (!tier_pool.register_vram_pinned_expert_peer(dev, ml, e, q, tmp_expert.data(), len, pg.stream)) {
+                        throw std::runtime_error("ErgoModel: peer GPU " + std::to_string(dev) +
+                                                 " VRAM expert registration failed at layer " +
+                                                 std::to_string(l) + " expert " + std::to_string(e));
+                    }
                     cudaSetDevice(dev);
                     cudaStreamSynchronize(pg.stream);
                     cudaSetDevice(0);
@@ -985,21 +1025,10 @@ void ErgoModel::load(const std::string& model_dir, int max_seq, int chunk, int n
                 }
             }
             if (!ram_tasks.empty()) {
-                const int n_rd = std::min<int>(8, (int)ram_tasks.size());
-                std::atomic<size_t> next_task{0};
-                std::vector<std::thread> readers;
-                readers.reserve(n_rd);
-                for (int r = 0; r < n_rd; ++r) {
-                    readers.emplace_back([&]() {
-                        while (true) {
-                            size_t idx = next_task.fetch_add(1, std::memory_order_relaxed);
-                            if (idx >= ram_tasks.size()) break;
-                            const auto& rt = ram_tasks[idx];
-                            SafetensorsFile::pread_resolved(rs_packed, rt.off, rt.dst, rt.len);
-                        }
-                    });
-                }
-                for (auto& th : readers) th.join();
+                ErgoParallelTaskRunner::run(ram_tasks.size(), 8, [&](size_t idx) {
+                    const auto& rt = ram_tasks[idx];
+                    SafetensorsFile::pread_resolved(rs_packed, rt.off, rt.dst, rt.len);
+                });
             }
 #ifdef __linux__
             if (rs_packed.fd >= 0) {
@@ -1020,7 +1049,10 @@ void ErgoModel::load(const std::string& model_dir, int max_seq, int chunk, int n
                 st.read_slice(p + "down_proj", (size_t)e * mxfp4_layout.len_down_a, dst + mxfp4_layout.off_down_a, mxfp4_layout.len_down_a);
                 st.read_slice(p + "down_proj_scale", (size_t)e * mxfp4_layout.len_down_sc, dst + mxfp4_layout.off_down_sc, mxfp4_layout.len_down_sc);
                 if (le < vram_n) {
-                    tier_pool.register_vram_pinned_expert(ml, e, ErgoExpertQuant::MXFP4, dst, mxfp4_layout.total_bytes, stream);
+                    if (!tier_pool.register_vram_pinned_expert(ml, e, ErgoExpertQuant::MXFP4, dst, mxfp4_layout.total_bytes, stream)) {
+                        throw std::runtime_error("ErgoModel: MXFP4 VRAM expert registration failed at layer " +
+                                                 std::to_string(l) + " expert " + std::to_string(e));
+                    }
                     cudaStreamSynchronize(stream);
                 } else {
                     tier_pool.register_ram_expert(ml, e, ErgoExpertQuant::MXFP4, dst, mxfp4_layout.total_bytes);
