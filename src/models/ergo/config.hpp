@@ -6,6 +6,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <fstream>
 #include <functional>
@@ -14,6 +15,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace ink {
@@ -28,6 +30,7 @@ enum class ErgoExpertQuant : uint8_t {
     Q3_G64 = 6,
     Q2_K_H64 = 7,
     Q1_58_H64 = 8,
+    EXL3 = 9,
 };
 
 inline bool ergo_expert_is_hadamard(ErgoExpertQuant q) {
@@ -45,6 +48,7 @@ inline const char* ergo_expert_quant_name(ErgoExpertQuant q) {
         case ErgoExpertQuant::Q3_G64: return "q3_g64";
         case ErgoExpertQuant::Q2_K_H64: return "q2_k_h64";
         case ErgoExpertQuant::Q1_58_H64: return "q1_58_h64";
+        case ErgoExpertQuant::EXL3: return "exl3";
     }
     return "mxfp4";
 }
@@ -58,13 +62,175 @@ inline ErgoExpertQuant parse_ergo_expert_quant(const std::string& s) {
     if (s == "q3_g64" || s == "Q3_G64") return ErgoExpertQuant::Q3_G64;
     if (s == "q2_k_h64" || s == "Q2_K_H64") return ErgoExpertQuant::Q2_K_H64;
     if (s == "q1_58_h64" || s == "Q1_58_H64") return ErgoExpertQuant::Q1_58_H64;
+    if (s == "exl3" || s == "EXL3") return ErgoExpertQuant::EXL3;
     return ErgoExpertQuant::MXFP4;
 }
+
+// EXL3 (mul1 trellis) bit-width and byte-size utilities.
+// A trellis tensor has shape [K_in/16, N_out/16, bpb] with dtype=I16, where bpb = int(16 * K_bpw)
+// is an even integer in [16, 128] (supporting 1.0..8.0 bpw in 1/8-bit steps: integer 1..8,
+// half-bit 1.5/2.5/3.5, quarter-bit 2.25/2.75/3.25, eighth-bit 2.625, etc.).
+struct ErgoExl3Spec {
+    static constexpr bool is_valid_bpb(uint16_t bpb) {
+        return bpb >= 16u && bpb <= 128u && ((bpb & 1u) == 0u);
+    }
+
+    static constexpr bool is_integer_bpb(uint16_t bpb) {
+        return is_valid_bpb(bpb) && ((bpb & 15u) == 0u);
+    }
+
+    static constexpr bool is_half_bpb(uint16_t bpb) {
+        return is_valid_bpb(bpb) && ((bpb & 15u) == 8u);
+    }
+
+    static inline uint16_t bpb_from_bpw(double bpw) {
+        long long v = std::llround(bpw * 16.0);
+        if (v < 16) v = 16;
+        if (v > 128) v = 128;
+        if ((v & 1LL) != 0) ++v;
+        return static_cast<uint16_t>(v);
+    }
+
+    static constexpr double bpw_from_bpb(uint16_t bpb) {
+        return static_cast<double>(bpb) / 16.0;
+    }
+
+    static constexpr uint32_t frac_mask_for_bpb(uint16_t bpb) {
+        const uint32_t extra = bpb & 15u;
+        if (extra == 0u) return 0u;
+        if (extra == 8u) return 0xAAAAu;
+        uint32_t mask = 0u;
+        for (uint32_t j = 0u; j < 16u; ++j) {
+            if ((((j + 1u) * extra) >> 4) > ((j * extra) >> 4)) {
+                mask |= (1u << j);
+            }
+        }
+        return mask;
+    }
+
+    static constexpr size_t trellis_bytes(int rows_out, int cols_in, uint16_t bpb) {
+        return (size_t)(cols_in / 16) * (size_t)(rows_out / 16) * (size_t)bpb * sizeof(uint16_t);
+    }
+
+    static constexpr size_t linear_bytes(int rows_out, int cols_in, uint16_t bpb) {
+        return trellis_bytes(rows_out, cols_in, bpb) +
+               ((size_t)cols_in + (size_t)rows_out) * sizeof(uint16_t);
+    }
+
+    static inline float f16_bits_to_f32(uint16_t h) {
+        uint32_t s = (uint32_t)(h & 0x8000u) << 16;
+        uint32_t e = (h >> 10) & 0x1Fu;
+        uint32_t m = h & 0x3FFu;
+        uint32_t u = 0;
+        if (e == 0) {
+            if (m == 0) {
+                u = s;
+            } else {
+                float f = (float)m * (1.0f / 16777216.0f);
+                return s ? -f : f;
+            }
+        } else if (e == 31) {
+            u = s | 0x7F800000u | (m << 13);
+        } else {
+            u = s | ((e + 112u) << 23) | (m << 13);
+        }
+        float out = 0.0f;
+        std::memcpy(&out, &u, sizeof(out));
+        return out;
+    }
+
+    static inline uint16_t f32_to_f16_bits(float f) {
+        uint32_t x = 0;
+        std::memcpy(&x, &f, sizeof(x));
+        uint16_t sign = (uint16_t)((x >> 16) & 0x8000u);
+        int exp = (int)((x >> 23) & 0xFFu) - 127 + 15;
+        uint32_t mant = x & 0x007FFFFFu;
+        if (exp <= 0) {
+            if (exp < -10) return sign;
+            mant = (mant | 0x00800000u) >> (1 - exp);
+            uint32_t rb = (mant + 0x00000FFFu + ((mant >> 13) & 1u)) >> 13;
+            return (uint16_t)(sign | rb);
+        }
+        if (exp >= 31) {
+            if (((x >> 23) & 0xFFu) == 0xFFu && mant != 0) {
+                return (uint16_t)(sign | 0x7E00u | (mant >> 13));
+            }
+            return (uint16_t)(sign | 0x7C00u);
+        }
+        uint32_t rounded = mant + 0x00000FFFu + ((mant >> 13) & 1u);
+        if (rounded & 0x00800000u) {
+            rounded = 0;
+            ++exp;
+            if (exp >= 31) return (uint16_t)(sign | 0x7C00u);
+        }
+        return (uint16_t)(sign | ((uint16_t)exp << 10) | (uint16_t)(rounded >> 13));
+    }
+
+    static inline float decode_mul1_host(uint16_t state) {
+        uint32_t x = (uint32_t)state * 0x83DCD12Du;
+        uint32_t sum = (x & 0xFFu) + ((x >> 8) & 0xFFu) + ((x >> 16) & 0xFFu) + ((x >> 24) & 0xFFu) + 0x6400u;
+        float fsum = f16_bits_to_f32((uint16_t)sum);
+        float k_inv = f16_bits_to_f32(0x1EEEu);
+        float k_bias = f16_bits_to_f32(0xC931u);
+        return f16_bits_to_f32(f32_to_f16_bits(fsum * k_inv + k_bias));
+    }
+
+    static inline void decode_tile_host(const uint32_t* tile_words, uint16_t bpb, float out_16x16[16][16]) {
+        const int nw = (int)(bpb >> 1);
+        const int ka = (int)(bpb >> 4);
+        const uint32_t mask = frac_mask_for_bpb(bpb);
+        const int R = nw * 32;
+        int prefix[16];
+        int acc = 0;
+        for (int j = 0; j < 16; ++j) {
+            acc += ka + (int)((mask >> j) & 1u);
+            prefix[j] = acc;
+        }
+        for (int i = 0; i < 256; ++i) {
+            const int end_bit = (i >> 4) * (int)bpb + prefix[i & 15];
+            int start = (end_bit - 16) % R;
+            if (start < 0) start += R;
+            const int wi = start >> 5;
+            const int o = start & 31;
+            const uint64_t v = ((uint64_t)tile_words[wi] << 32) | (uint64_t)tile_words[(wi + 1) % nw];
+            const uint16_t state = (uint16_t)((v >> (48 - o)) & 0xFFFFu);
+            const int lane = i >> 3;
+            const int j = i & 7;
+            const int r0 = (lane & 3) * 2;
+            const int c0 = lane >> 2;
+            const int r = r0 + (j & 1) + ((j & 2) ? 8 : 0);
+            const int c = c0 + ((j & 4) ? 8 : 0);
+            out_16x16[r][c] = decode_mul1_host(state);
+        }
+    }
+
+    static inline void fwht128_host(float* v, size_t n) {
+        if ((n & 127u) != 0u) {
+            throw std::invalid_argument("ErgoExl3Spec::fwht128_host: length must be a multiple of 128");
+        }
+        const float inv_sqrt128 = 0.08838834764831845f;
+        for (size_t base = 0; base < n; base += 128) {
+            for (size_t len = 1; len < 128; len <<= 1) {
+                for (size_t i = 0; i < 128; i += (len << 1)) {
+                    for (size_t j = 0; j < len; ++j) {
+                        float a = v[base + i + j];
+                        float b = v[base + i + j + len];
+                        v[base + i + j] = a + b;
+                        v[base + i + j + len] = a - b;
+                    }
+                }
+            }
+            for (size_t i = 0; i < 128; ++i) v[base + i] *= inv_sqrt128;
+        }
+    }
+};
 
 struct ErgoExpertLayout {
     ErgoExpertQuant quant = ErgoExpertQuant::MXFP4;
     int hidden_size = 8192;
     int moe_inter = 4096;
+    uint16_t up_bpb = 0;
+    uint16_t down_bpb = 0;
 
     size_t off_up_a = 0, len_up_a = 0;
     size_t off_up_b = 0, len_up_b = 0;
@@ -78,7 +244,39 @@ struct ErgoExpertLayout {
 
     static size_t align64(size_t x) { return (x + 63u) & ~size_t(63u); }
 
+    static ErgoExpertLayout make_exl3(int D, int I, uint16_t up_bpb_in, uint16_t down_bpb_in) {
+        if (!ErgoExl3Spec::is_valid_bpb(up_bpb_in) || !ErgoExl3Spec::is_valid_bpb(down_bpb_in)) {
+            throw std::runtime_error("ErgoExpertLayout::make_exl3: invalid EXL3 bpb (" +
+                                     std::to_string(up_bpb_in) + ", " + std::to_string(down_bpb_in) + ")");
+        }
+        ErgoExpertLayout l{};
+        l.quant = ErgoExpertQuant::EXL3;
+        l.hidden_size = D;
+        l.moe_inter = I;
+        l.up_bpb = up_bpb_in;
+        l.down_bpb = down_bpb_in;
+        size_t cur = 0;
+        auto add = [&](size_t& off, size_t& len, size_t bytes) {
+            off = cur;
+            len = bytes;
+            cur = align64(cur + bytes);
+        };
+        // up_proj: [I, D], trellis [D/16, I/16, up_bpb] I16, suh [D] F16, svh [I] F16
+        add(l.off_up_a, l.len_up_a, ErgoExl3Spec::trellis_bytes(I, D, up_bpb_in));
+        add(l.off_up_sc, l.len_up_sc, (size_t)D * sizeof(uint16_t));
+        add(l.off_up_b, l.len_up_b, (size_t)I * sizeof(uint16_t));
+        // down_proj: [D, I], trellis [I/16, D/16, down_bpb] I16, suh [I] F16, svh [D] F16
+        add(l.off_down_a, l.len_down_a, ErgoExl3Spec::trellis_bytes(D, I, down_bpb_in));
+        add(l.off_down_sc, l.len_down_sc, (size_t)I * sizeof(uint16_t));
+        add(l.off_down_b, l.len_down_b, (size_t)D * sizeof(uint16_t));
+        l.total_bytes = cur;
+        return l;
+    }
+
     static ErgoExpertLayout make(ErgoExpertQuant q, int D, int I) {
+        if (q == ErgoExpertQuant::EXL3) {
+            return make_exl3(D, I, 40u, 40u);
+        }
         ErgoExpertLayout l{};
         l.quant = q;
         l.hidden_size = D;
@@ -205,6 +403,14 @@ struct ErgoConfig {
 
     std::string model_flavor = "55b";
     std::string quant_method = "mxfp4";
+    std::string exl3_codebook = "mul1";
+    std::string exl3_out_scales = "always";
+    double exl3_dense_bits = 5.0;
+    double exl3_head_bits = 6.0;
+    double exl3_up_bits = 2.5;
+    double exl3_down_bits = 2.5;
+
+    bool is_exl3() const { return quant_method == "exl3" || quant_method == "EXL3"; }
 
     bool warpgrid_smart_quant = false;
     int smart_quant_version = 1;
@@ -451,6 +657,31 @@ struct ErgoConfig {
             if (qc.contains("quant_method") && qc["quant_method"].is_string()) {
                 c.quant_method = qc["quant_method"].as_str();
             }
+            if (qc.contains("codebook") && qc["codebook"].is_string()) {
+                c.exl3_codebook = qc["codebook"].as_str();
+            }
+            if (c.is_exl3() && c.exl3_codebook != "mul1") {
+                throw std::runtime_error("Unsupported EXL3 codebook '" + c.exl3_codebook +
+                                         "' in Ergo config.json (only 'mul1' is supported)");
+            }
+            if (qc.contains("out_scales") && qc["out_scales"].is_string()) {
+                c.exl3_out_scales = qc["out_scales"].as_str();
+            }
+            if (qc.contains("dense_bits") && qc["dense_bits"].is_number()) {
+                c.exl3_dense_bits = qc["dense_bits"].as_double(c.exl3_dense_bits);
+            }
+            if (qc.contains("head_bits") && qc["head_bits"].is_number()) {
+                c.exl3_head_bits = qc["head_bits"].as_double(c.exl3_head_bits);
+            }
+            if (qc.contains("bits_per_projection") && qc["bits_per_projection"].is_object()) {
+                const auto& bpp = qc["bits_per_projection"];
+                if (bpp.contains("up_proj") && bpp["up_proj"].is_number()) {
+                    c.exl3_up_bits = bpp["up_proj"].as_double(c.exl3_up_bits);
+                }
+                if (bpp.contains("down_proj") && bpp["down_proj"].is_number()) {
+                    c.exl3_down_bits = bpp["down_proj"].as_double(c.exl3_down_bits);
+                }
+            }
         }
         if (root.contains("warpgrid_smart_quant") && root["warpgrid_smart_quant"].is_object()) {
             const auto& wq = root["warpgrid_smart_quant"];
@@ -686,6 +917,134 @@ struct ErgoTpMemoryPlan {
         m.kv_cache_bytes_per_rank = ErgoKvPolicy::total_kv_bytes(
             cfg, max_seq_len, max_slots, fp8_kv, tp.kv_heads_local, max_chunk);
         m.activation_reserve_bytes = activation_reserve_bytes;
+        m.total_used_bytes_per_rank = m.non_expert_bytes_per_rank + m.expert_bytes_per_rank +
+                                      m.kv_cache_bytes_per_rank + m.activation_reserve_bytes;
+        m.free_bytes_per_rank = (rank_mem_bytes > m.total_used_bytes_per_rank)
+            ? (rank_mem_bytes - m.total_used_bytes_per_rank) : 0u;
+        m.experts_per_rank = exp_per_rank;
+        m.total_experts_cluster = total_exp;
+        return m;
+    }
+
+    static ErgoTpMemoryPlan compute_exl3(const ErgoConfig& cfg,
+                                         int tp_size,
+                                         size_t rank_mem_bytes,
+                                         int max_seq_len = 32768,
+                                         int max_slots = 1,
+                                         const std::vector<std::pair<uint16_t, uint16_t>>& per_expert_bpb = {},
+                                         bool fp8_kv = true,
+                                         size_t activation_reserve_bytes = (size_t)6144u << 20,
+                                         int max_chunk = 4096,
+                                         bool unified_memory = true,
+                                         bool dense_exl3 = true) {
+        auto tp = ErgoTpPlan::make(cfg, tp_size, 0);
+        if ((cfg.hidden_size & 127) != 0 || (cfg.moe_intermediate_size & 127) != 0) {
+            throw std::runtime_error("ErgoTpMemoryPlan::compute_exl3: hidden_size and moe_intermediate_size must be 128-aligned");
+        }
+        if (dense_exl3) {
+            if ((tp.q_dim_local & 127) != 0 || (tp.kv_dim_local & 127) != 0 ||
+                (tp.dense_inter_local & 127) != 0 || (tp.shared_inter_local & 127) != 0 ||
+                (!cfg.tie_word_embeddings && (tp.vocab_local & 127) != 0)) {
+                throw std::runtime_error("ErgoTpMemoryPlan::compute_exl3: EXL3 sharded projection dims must be 128-aligned");
+            }
+        }
+        const size_t D = (size_t)cfg.hidden_size;
+        const size_t V = (size_t)cfg.vocab_size;
+        const uint16_t dense_bpb = ErgoExl3Spec::bpb_from_bpw(cfg.exl3_dense_bits);
+        const uint16_t head_bpb = ErgoExl3Spec::bpb_from_bpw(cfg.exl3_head_bits);
+        auto dense_proj_bytes = [&](int rows_out, int cols_in, uint16_t bpb) -> size_t {
+            return dense_exl3
+                ? ErgoExl3Spec::linear_bytes(rows_out, cols_in, bpb)
+                : ((size_t)rows_out * (size_t)cols_in * sizeof(uint16_t));
+        };
+
+        size_t non_exp = 0;
+        // Replicated tok_embeddings (BF16 on GPU) + final norm (F32) + output head (always allocated separately)
+        non_exp += V * D * 2u;
+        non_exp += D * 4u;
+        non_exp += dense_proj_bytes(tp.vocab_local, cfg.hidden_size, head_bpb);
+        for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+            non_exp += dense_proj_bytes(tp.qkv_dim_local, cfg.hidden_size, dense_bpb);
+            non_exp += dense_proj_bytes(cfg.hidden_size, tp.q_dim_local, dense_bpb);
+            non_exp += (size_t)cfg.head_dim * 2u * 4u;
+            non_exp += D * 6u * 4u;
+            if (cfg.is_dense_layer(l)) {
+                non_exp += dense_proj_bytes(tp.dense_inter_local, cfg.hidden_size, dense_bpb);
+                non_exp += dense_proj_bytes(cfg.hidden_size, tp.dense_inter_local, dense_bpb);
+            } else {
+                non_exp += dense_proj_bytes(tp.shared_inter_local, cfg.hidden_size, dense_bpb);
+                non_exp += dense_proj_bytes(cfg.hidden_size, tp.shared_inter_local, dense_bpb);
+                non_exp += D * (size_t)cfg.num_experts * 2u;
+                non_exp += (size_t)cfg.num_experts * 4u;
+                if (cfg.moe_expert_output_rms_norm) {
+                    non_exp += (size_t)(tp.experts_local + 1) * D * 4u;
+                }
+            }
+        }
+
+        const int total_exp = cfg.num_moe_layers() * cfg.num_experts;
+        const int exp_per_rank = cfg.num_moe_layers() * tp.experts_local;
+        size_t exp_bytes_per_rank = 0;
+        size_t max_expert_blob_bytes = 0;
+        if (!per_expert_bpb.empty()) {
+            for (int r = 0; r < tp_size; ++r) {
+                auto tpr = ErgoTpPlan::make(cfg, tp_size, r);
+                size_t rank_bytes = 0;
+                for (int ml = 0; ml < cfg.num_moe_layers(); ++ml) {
+                    for (int e = tpr.expert_start; e < tpr.expert_end; ++e) {
+                        size_t idx = (size_t)(ml * cfg.num_experts + e) % per_expert_bpb.size();
+                        const auto& pr = per_expert_bpb[idx];
+                        const size_t blob = ErgoExpertLayout::make_exl3(
+                            cfg.hidden_size, cfg.moe_intermediate_size, pr.first, pr.second).total_bytes;
+                        max_expert_blob_bytes = std::max(max_expert_blob_bytes, blob);
+                        rank_bytes += blob;
+                    }
+                }
+                exp_bytes_per_rank = std::max(exp_bytes_per_rank, rank_bytes);
+            }
+        } else {
+            const uint16_t up_bpb = ErgoExl3Spec::bpb_from_bpw(cfg.exl3_up_bits);
+            const uint16_t dn_bpb = ErgoExl3Spec::bpb_from_bpw(cfg.exl3_down_bits);
+            const size_t blob = ErgoExpertLayout::make_exl3(
+                cfg.hidden_size, cfg.moe_intermediate_size, up_bpb, dn_bpb).total_bytes;
+            max_expert_blob_bytes = blob;
+            exp_bytes_per_rank = (size_t)exp_per_rank * blob;
+        }
+
+        const size_t chunk_u = (size_t)std::max(1, max_chunk);
+        const size_t max_exl3_k = (size_t)std::max({
+            cfg.hidden_size, tp.q_dim_local, tp.dense_inter_local, tp.shared_inter_local, cfg.moe_intermediate_size});
+        const size_t attn_out_w = std::max(D, (size_t)tp.q_dim_local);
+        const size_t proj_out_w = std::max(D, (size_t)tp.kv_dim_local);
+        const size_t min_chunk_scratch =
+            (dense_exl3 ? (chunk_u * max_exl3_k * sizeof(float))
+                        : ((size_t)std::max(cfg.hidden_size, cfg.moe_intermediate_size) * sizeof(float))) + // d_exl3_xh
+            chunk_u * D * sizeof(float) * 2u +                                 // d_moe_accum + d_prefill_exp_out
+            chunk_u * (D * 4u + attn_out_w + proj_out_w + (size_t)tp.qkv_dim_local +
+                       (size_t)tp.dense_inter_local + (size_t)tp.shared_inter_local +
+                       (size_t)cfg.moe_intermediate_size) * sizeof(uint16_t);  // BF16 activation buffers
+        const size_t dequant_elems = std::max<size_t>(
+            (size_t)cfg.moe_intermediate_size * D,
+            (dense_exl3 && (!ErgoExl3Spec::is_integer_bpb(dense_bpb) || dense_bpb == 16u || dense_bpb == 112u))
+                ? std::max({(size_t)tp.dense_inter_local * D,
+                            (size_t)tp.shared_inter_local * D,
+                            (size_t)tp.qkv_dim_local * D,
+                            (size_t)tp.q_dim_local * D})
+                : 0u);
+        const size_t dequant_scratch_bytes = dequant_elems * sizeof(uint16_t);
+        const size_t runtime_reserve = std::max(
+            activation_reserve_bytes,
+            unified_memory ? ((size_t)6144u << 20) : ((size_t)2560u << 20));
+        const size_t staging_slots = unified_memory ? 10u : 2u; // 2x device stage + 8x pinned NVMe stage on UMA
+        const size_t staging_bytes = ErgoExpertLayout::align64(max_expert_blob_bytes) * staging_slots;
+
+        ErgoTpMemoryPlan m{};
+        m.tp_size = tp_size;
+        m.rank_mem_bytes = rank_mem_bytes;
+        m.non_expert_bytes_per_rank = non_exp;
+        m.expert_bytes_per_rank = exp_bytes_per_rank;
+        m.kv_cache_bytes_per_rank = ErgoKvPolicy::total_kv_bytes(cfg, max_seq_len, max_slots, fp8_kv, tp.kv_heads_local, max_chunk);
+        m.activation_reserve_bytes = runtime_reserve + min_chunk_scratch + dequant_scratch_bytes + staging_bytes;
         m.total_used_bytes_per_rank = m.non_expert_bytes_per_rank + m.expert_bytes_per_rank +
                                       m.kv_cache_bytes_per_rank + m.activation_reserve_bytes;
         m.free_bytes_per_rank = (rank_mem_bytes > m.total_used_bytes_per_rank)

@@ -23,9 +23,14 @@ struct ErgoLinearWeight {
     __nv_bfloat16* bf16 = nullptr;
     uint8_t* fp8 = nullptr;
     float* scale = nullptr;
+    uint8_t* exl3_trellis = nullptr;
+    uint16_t* exl3_suh = nullptr;
+    uint16_t* exl3_svh = nullptr;
+    uint16_t exl3_bpb = 0;
     int rows = 0;
     int cols = 0;
     bool is_fp8() const { return fp8 != nullptr && scale != nullptr; }
+    bool is_exl3() const { return exl3_trellis != nullptr && exl3_suh != nullptr && exl3_svh != nullptr && exl3_bpb >= 16u; }
 };
 
 struct ErgoLayerWeights {
@@ -43,6 +48,9 @@ struct ErgoLayerWeights {
     float* q_norm = nullptr;
     float* k_norm = nullptr;
     ErgoLinearWeight wqkv;
+    ErgoLinearWeight wq;
+    ErgoLinearWeight wk;
+    ErgoLinearWeight wv;
     ErgoLinearWeight wo;
 
     ErgoLinearWeight dense_up;
@@ -85,6 +93,9 @@ public:
     bool kv_fp8_global = true;
     bool has_hadamard_experts = false;
     bool tp_any_nvme = false;
+    bool has_exl3_weights = false;
+    bool has_exl3_dense = false;
+    bool has_exl3_experts = false;
     double model_load_s = 0.0;
 
     static constexpr int kMaxPeerGpus = ErgoTierPool::kMaxPeerGpus;
@@ -101,6 +112,7 @@ public:
         __nv_bfloat16* d_norm_h64 = nullptr;
         float* d_inter = nullptr;
         float* d_out = nullptr;
+        float* d_exl3_xh = nullptr;
         __nv_bfloat16* d_expert_w_bf16 = nullptr;
         __nv_bfloat16* d_prefill_exp_x = nullptr;
         __nv_bfloat16* d_prefill_exp_inter = nullptr;
@@ -160,6 +172,9 @@ public:
     __nv_bfloat16* d_shared_inter = nullptr;
     __nv_bfloat16* d_fp8_dequant_scratch = nullptr;
     size_t fp8_scratch_elems = 0;
+    float* d_exl3_xh = nullptr;
+    float* d_exl3_x_f32 = nullptr;
+    float* d_exl3_y_f32 = nullptr;
 
     float* d_router_logits = nullptr;
     int32_t* d_topk_ids = nullptr;
@@ -250,7 +265,7 @@ private:
     float* upload_f32_rows(const SafetensorsFile& st, const std::string& name, int row_start, int local_rows, int row_elems);
     __nv_bfloat16* upload_bf16(const SafetensorsFile& st, const std::string& name);
     ErgoLinearWeight upload_linear(const SafetensorsFile& st, const std::string& name, int rows, int cols, bool need_gemm_scratch = true);
-    ErgoLinearWeight upload_linear_rows(const SafetensorsFile& st, const std::string& name, int row_start, int local_rows, int cols, bool need_gemm_scratch = true);
+    ErgoLinearWeight upload_linear_rows(const SafetensorsFile& st, const std::string& name, int row_start, int local_rows, int cols, bool need_gemm_scratch = true, int total_rows = 0);
     ErgoLinearWeight upload_linear_cols(const SafetensorsFile& st, const std::string& name, int rows, int total_cols, int col_start, int local_cols, bool need_gemm_scratch = true);
     ErgoLinearWeight upload_linear_qkv(const SafetensorsFile& st, const std::string& name,
                                        int q_start_row, int q_local_rows, int q_total_rows,
@@ -260,6 +275,13 @@ private:
                       const std::vector<int32_t>& toks = {},
                       const std::vector<int32_t>& slot_ids = {},
                       const std::vector<int32_t>& pos = {});
+    static std::string resolve_exl3_prefix(const SafetensorsFile& st, const std::string& name);
+    static std::string resolve_exl3_expert_prefix(const SafetensorsFile& st, int layer_idx, int expert_idx);
+    void run_exl3_expert_single(const __nv_bfloat16* x_bf16, const uint8_t* blob, const ErgoExpertLayout& layout,
+                                float* xh_buf, float* inter_out, float* out_f32, cudaStream_t st_exec);
+    void run_exl3_expert_batch_small(const __nv_bfloat16* x_table, ErgoBatchRows rows, int x_stride,
+                                     const uint8_t* blob, const ErgoExpertLayout& layout,
+                                     float* xh_buf, float* inter_out, float* out_f32, cudaStream_t st_exec);
     void gemm_bf16(int M, int N, int K, const __nv_bfloat16* A, const __nv_bfloat16* B, __nv_bfloat16* C);
     void gemm_bf16_to_f32_nt(int M, int N, int K, const __nv_bfloat16* A, const __nv_bfloat16* B, float* C);
     void linear_proj(int M, const __nv_bfloat16* A, const ErgoLinearWeight& W, __nv_bfloat16* C);

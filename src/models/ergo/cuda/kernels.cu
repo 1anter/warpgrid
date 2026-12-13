@@ -2,6 +2,7 @@
 #include <cuda_fp8.h>
 #include <cmath>
 #include <cfloat>
+#include <type_traits>
 
 namespace ink {
 namespace {
@@ -2487,6 +2488,523 @@ void ergo_hadamard64_rows_f32(
 
 void ergo_argmax_bf16(const __nv_bfloat16* logits, int32_t* d_out_tok, int V, cudaStream_t stream) {
     argmax_bf16_kernel<<<1, 256, 0, stream>>>(logits, d_out_tok, V);
+}
+
+// ============================================================================
+// EXL3 (mul1 trellis, out_scales="always") CUDA kernels for ErgoModel
+// Supports integer 1..8 bpw, fast half-integer 1.5/2.5/3.5 bpw, and arbitrary
+// even bpb in [16, 128] (quarter-bit 2.25/2.75/3.25, eighth-bit 2.625, etc.).
+// ============================================================================
+
+namespace {
+
+static constexpr float kExl3InvSqrt128 = 0.08838834764831845f;
+
+__global__ void bf16_to_f32_kernel(const __nv_bfloat16* __restrict__ src, float* __restrict__ dst, int64_t n) {
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) dst[idx] = __bfloat162float(src[idx]);
+}
+
+__device__ __forceinline__ void ergo_warp_fwht128_f4(float& v0, float& v1, float& v2, float& v3, int lane) {
+    float a0 = v0 + v1;
+    float a1 = v0 - v1;
+    float a2 = v2 + v3;
+    float a3 = v2 - v3;
+    v0 = a0 + a2;
+    v1 = a1 + a3;
+    v2 = a0 - a2;
+    v3 = a1 - a3;
+    #pragma unroll
+    for (int s = 1; s < 32; s <<= 1) {
+        float p0 = __shfl_xor_sync(0xFFFFFFFFu, v0, s);
+        float p1 = __shfl_xor_sync(0xFFFFFFFFu, v1, s);
+        float p2 = __shfl_xor_sync(0xFFFFFFFFu, v2, s);
+        float p3 = __shfl_xor_sync(0xFFFFFFFFu, v3, s);
+        bool neg = (lane & s) != 0;
+        v0 = neg ? (p0 - v0) : (v0 + p0);
+        v1 = neg ? (p1 - v1) : (v1 + p1);
+        v2 = neg ? (p2 - v2) : (v2 + p2);
+        v3 = neg ? (p3 - v3) : (v3 + p3);
+    }
+    v0 *= kExl3InvSqrt128;
+    v1 *= kExl3InvSqrt128;
+    v2 *= kExl3InvSqrt128;
+    v3 *= kExl3InvSqrt128;
+}
+
+__device__ __forceinline__ half2 ergo_decode_mul1_pair(uint32_t w0, uint32_t w1) {
+    uint32_t x0 = w0 * 0x83DCD12Du;
+    uint32_t x1 = w1 * 0x83DCD12Du;
+    uint32_t sum0 = __dp4a(x0, 0x01010101u, 0x6400u);
+    uint32_t sum1 = __dp4a(x1, 0x01010101u, 0x6400u);
+    half2 k_inv = __half2half2(__ushort_as_half(0x1EEEu));
+    half2 k_bias = __half2half2(__ushort_as_half(0xC931u));
+    return __hfma2(__halves2half2(__ushort_as_half((uint16_t)sum0), __ushort_as_half((uint16_t)sum1)), k_inv, k_bias);
+}
+
+__device__ __forceinline__ int exl3_wrap_words(int idx, int nwords) {
+    return (idx >= nwords) ? (idx - nwords) : idx;
+}
+
+template <int BITS>
+__device__ __forceinline__ void ergo_dq8_int(const uint32_t* __restrict__ tptr, int t_offset, float d[8]) {
+    constexpr int words = BITS * 8;
+    if constexpr (BITS <= 4) {
+        #pragma unroll
+        for (int g = 0; g < 2; ++g) {
+            int b0 = (t_offset + g * 4 + 257) * BITS - 16;
+            int b2 = b0 + 3 * BITS + 16;
+            int i0 = b0 >> 5;
+            int i2 = (b2 - 1) >> 5;
+            uint32_t s2 = (uint32_t)((-b2) & 31);
+            uint32_t a = tptr[exl3_wrap_words(i0, words)];
+            uint32_t b = tptr[exl3_wrap_words(i2, words)];
+            uint32_t bits32 = __funnelshift_r(b, a, s2);
+            uint32_t w3 = bits32 & 0xFFFFu;
+            uint32_t w2 = (bits32 >> BITS) & 0xFFFFu;
+            uint32_t w1 = (bits32 >> (BITS * 2)) & 0xFFFFu;
+            uint32_t w0 = (bits32 >> (BITS * 3)) & 0xFFFFu;
+            float2 f01 = __half22float2(ergo_decode_mul1_pair(w0, w1));
+            float2 f23 = __half22float2(ergo_decode_mul1_pair(w2, w3));
+            d[g * 4 + 0] = f01.x;
+            d[g * 4 + 1] = f01.y;
+            d[g * 4 + 2] = f23.x;
+            d[g * 4 + 3] = f23.y;
+        }
+    } else {
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            int b0 = (t_offset + g * 2 + 257) * BITS - 16;
+            int b2 = b0 + BITS + 16;
+            int i0 = b0 >> 5;
+            int i2 = (b2 - 1) >> 5;
+            uint32_t s2 = (uint32_t)((-b2) & 31);
+            uint32_t a = tptr[exl3_wrap_words(i0, words)];
+            uint32_t b = tptr[exl3_wrap_words(i2, words)];
+            uint32_t bits32 = __funnelshift_r(b, a, s2);
+            uint32_t w1 = bits32 & 0xFFFFu;
+            uint32_t w0 = (bits32 >> BITS) & 0xFFFFu;
+            float2 f01 = __half22float2(ergo_decode_mul1_pair(w0, w1));
+            d[g * 2 + 0] = f01.x;
+            d[g * 2 + 1] = f01.y;
+        }
+    }
+}
+
+template <int KA>
+__device__ __forceinline__ void ergo_dq8_half(const uint32_t* __restrict__ tptr, int t_offset, float d[8]) {
+    constexpr int bits2 = 2 * KA + 1;
+    constexpr int words = 4 * bits2;
+    constexpr int gspan = 18 + 3 * KA;
+    const int e7 = ((t_offset >> 1) + 4) * bits2 + 128 * bits2;
+    const int e3 = e7 - 2 * bits2;
+    uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
+    {
+        int hi = (e7 - 1) >> 5;
+        int lo = (e7 - gspan) >> 5;
+        uint32_t s = (uint32_t)((-e7) & 31);
+        uint32_t t = __funnelshift_r(tptr[exl3_wrap_words(hi, words)], tptr[exl3_wrap_words(lo, words)], s);
+        w7 = t & 0xFFFFu;
+        w6 = (t >> (KA + 1)) & 0xFFFFu;
+        w5 = (t >> (2 * KA + 1)) & 0xFFFFu;
+        w4 = (t >> (3 * KA + 2)) & 0xFFFFu;
+    }
+    {
+        int hi = (e3 - 1) >> 5;
+        int lo = (e3 - gspan) >> 5;
+        uint32_t s = (uint32_t)((-e3) & 31);
+        uint32_t t = __funnelshift_r(tptr[exl3_wrap_words(hi, words)], tptr[exl3_wrap_words(lo, words)], s);
+        w3 = t & 0xFFFFu;
+        w2 = (t >> (KA + 1)) & 0xFFFFu;
+        w1 = (t >> (2 * KA + 1)) & 0xFFFFu;
+        w0 = (t >> (3 * KA + 2)) & 0xFFFFu;
+    }
+    float2 f01 = __half22float2(ergo_decode_mul1_pair(w0, w1));
+    float2 f23 = __half22float2(ergo_decode_mul1_pair(w2, w3));
+    float2 f45 = __half22float2(ergo_decode_mul1_pair(w4, w5));
+    float2 f67 = __half22float2(ergo_decode_mul1_pair(w6, w7));
+    d[0] = f01.x; d[1] = f01.y; d[2] = f23.x; d[3] = f23.y;
+    d[4] = f45.x; d[5] = f45.y; d[6] = f67.x; d[7] = f67.y;
+}
+
+__device__ __forceinline__ void ergo_dq8_generic(const uint32_t* __restrict__ tptr, int t_offset,
+                                                 int bpb, int ka, uint32_t mask, float d[8]) {
+    const int nw = bpb >> 1;
+    const int R = nw * 32;
+    int prefix[16];
+    int acc = 0;
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        acc += ka + (int)((mask >> j) & 1u);
+        prefix[j] = acc;
+    }
+    uint32_t w[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        int i = t_offset + j;
+        int end_bit = (i >> 4) * bpb + prefix[i & 15];
+        int start = (end_bit - 16) % R;
+        if (start < 0) start += R;
+        int wi = start >> 5;
+        int o = start & 31;
+        int wi1 = (wi + 1 < nw) ? (wi + 1) : 0;
+        uint64_t v = ((uint64_t)tptr[wi] << 32) | (uint64_t)tptr[wi1];
+        w[j] = (uint32_t)((v >> (48 - o)) & 0xFFFFu);
+    }
+    float2 f01 = __half22float2(ergo_decode_mul1_pair(w[0], w[1]));
+    float2 f23 = __half22float2(ergo_decode_mul1_pair(w[2], w[3]));
+    float2 f45 = __half22float2(ergo_decode_mul1_pair(w[4], w[5]));
+    float2 f67 = __half22float2(ergo_decode_mul1_pair(w[6], w[7]));
+    d[0] = f01.x; d[1] = f01.y; d[2] = f23.x; d[3] = f23.y;
+    d[4] = f45.x; d[5] = f45.y; d[6] = f67.x; d[7] = f67.y;
+}
+
+template <typename InT, typename OutT>
+__global__ void ergo_exl3_hadamard128_pre_kernel(
+    const InT* x, const uint16_t* __restrict__ suh_f16,
+    OutT* out, int M, int K)
+{
+    int m = blockIdx.y;
+    int blk = blockIdx.x;
+    int lane = threadIdx.x;
+    int k0 = blk * 128 + lane * 4;
+    if (m >= M || k0 >= K) return;
+    const InT* xp = x + (int64_t)m * K + k0;
+    float v0, v1, v2, v3;
+    if constexpr (std::is_same<InT, __nv_bfloat16>::value) {
+        v0 = __bfloat162float(xp[0]);
+        v1 = __bfloat162float(xp[1]);
+        v2 = __bfloat162float(xp[2]);
+        v3 = __bfloat162float(xp[3]);
+    } else {
+        float4 f = *reinterpret_cast<const float4*>(xp);
+        v0 = f.x; v1 = f.y; v2 = f.z; v3 = f.w;
+    }
+    v0 *= __half2float(__ushort_as_half(suh_f16[k0 + 0]));
+    v1 *= __half2float(__ushort_as_half(suh_f16[k0 + 1]));
+    v2 *= __half2float(__ushort_as_half(suh_f16[k0 + 2]));
+    v3 *= __half2float(__ushort_as_half(suh_f16[k0 + 3]));
+    ergo_warp_fwht128_f4(v0, v1, v2, v3, lane);
+    OutT* op = out + (int64_t)m * K + k0;
+    if constexpr (std::is_same<OutT, __nv_bfloat16>::value) {
+        op[0] = __float2bfloat16(v0);
+        op[1] = __float2bfloat16(v1);
+        op[2] = __float2bfloat16(v2);
+        op[3] = __float2bfloat16(v3);
+    } else {
+        *reinterpret_cast<float4*>(op) = make_float4(v0, v1, v2, v3);
+    }
+}
+
+template <typename ValT>
+__global__ void ergo_exl3_hadamard128_post_svh_kernel(
+    ValT* __restrict__ y, const uint16_t* __restrict__ svh_f16,
+    int M, int N, bool apply_relu2)
+{
+    int m = blockIdx.y;
+    int blk = blockIdx.x;
+    int lane = threadIdx.x;
+    int n0 = blk * 128 + lane * 4;
+    if (m >= M || n0 >= N) return;
+    ValT* yp = y + (int64_t)m * N + n0;
+    float v0, v1, v2, v3;
+    if constexpr (std::is_same<ValT, __nv_bfloat16>::value) {
+        v0 = __bfloat162float(yp[0]);
+        v1 = __bfloat162float(yp[1]);
+        v2 = __bfloat162float(yp[2]);
+        v3 = __bfloat162float(yp[3]);
+    } else {
+        float4 f = *reinterpret_cast<const float4*>(yp);
+        v0 = f.x; v1 = f.y; v2 = f.z; v3 = f.w;
+    }
+    ergo_warp_fwht128_f4(v0, v1, v2, v3, lane);
+    v0 *= __half2float(__ushort_as_half(svh_f16[n0 + 0]));
+    v1 *= __half2float(__ushort_as_half(svh_f16[n0 + 1]));
+    v2 *= __half2float(__ushort_as_half(svh_f16[n0 + 2]));
+    v3 *= __half2float(__ushort_as_half(svh_f16[n0 + 3]));
+    if (apply_relu2) {
+        v0 = (v0 > 0.0f) ? (v0 * v0) : 0.0f;
+        v1 = (v1 > 0.0f) ? (v1 * v1) : 0.0f;
+        v2 = (v2 > 0.0f) ? (v2 * v2) : 0.0f;
+        v3 = (v3 > 0.0f) ? (v3 * v3) : 0.0f;
+    }
+    if constexpr (std::is_same<ValT, __nv_bfloat16>::value) {
+        yp[0] = __float2bfloat16(v0);
+        yp[1] = __float2bfloat16(v1);
+        yp[2] = __float2bfloat16(v2);
+        yp[3] = __float2bfloat16(v3);
+    } else {
+        *reinterpret_cast<float4*>(yp) = make_float4(v0, v1, v2, v3);
+    }
+}
+
+// MODE: 0 = integer (PARAM = BITS 1..8), 1 = half-integer (PARAM = KA 1..3), 2 = generic (runtime bpb/mask)
+template <int MODE, int PARAM>
+__global__ void ergo_exl3_gemv_128_kernel(
+    const float* __restrict__ xh,
+    const uint32_t* __restrict__ trellis,
+    const uint16_t* __restrict__ svh_f16,
+    float* __restrict__ y_f32,
+    __nv_bfloat16* __restrict__ y_bf16,
+    int M, int N, int K,
+    int bpb_rt, int ka_rt, uint32_t mask_rt,
+    bool apply_relu2)
+{
+    __shared__ uint32_t s_tile[8][64];
+    __shared__ float s_out[128];
+
+    const int n_blk = blockIdx.x;
+    const int m = blockIdx.y;
+    if (m >= M) return;
+    const int n_base = n_blk * 128;
+    if (n_base >= N) return;
+
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int tn = n_blk * 8 + warp;
+    const int tiles_k = K >> 4;
+    const int tiles_n = N >> 4;
+    const int nw = (MODE == 0) ? (PARAM * 8) : ((MODE == 1) ? (4 * (2 * PARAM + 1)) : (bpb_rt >> 1));
+    const float* xh_row = xh + (int64_t)m * K;
+
+    const int r0 = (lane & 3) * 2;
+    const int c0 = lane >> 2;
+    const int t_off = lane * 8;
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+
+    uint32_t* my_tile = s_tile[warp];
+    for (int tk = 0; tk < tiles_k; ++tk) {
+        const uint32_t* g_tile = trellis + ((size_t)tk * (size_t)tiles_n + (size_t)tn) * (size_t)nw;
+        if (lane < nw) my_tile[lane] = __ldcs(g_tile + lane);
+        if (lane + 32 < nw) my_tile[lane + 32] = __ldcs(g_tile + lane + 32);
+        __syncwarp();
+
+        float d[8];
+        if constexpr (MODE == 0) {
+            ergo_dq8_int<PARAM>(my_tile, t_off, d);
+        } else if constexpr (MODE == 1) {
+            ergo_dq8_half<PARAM>(my_tile, t_off, d);
+        } else {
+            ergo_dq8_generic(my_tile, t_off, bpb_rt, ka_rt, mask_rt, d);
+        }
+
+        const int k_base = tk * 16;
+        const float xr0 = xh_row[k_base + r0];
+        const float xr1 = xh_row[k_base + r0 + 1];
+        const float xr8 = xh_row[k_base + r0 + 8];
+        const float xr9 = xh_row[k_base + r0 + 9];
+
+        acc0 = fmaf(xr0, d[0], acc0);
+        acc0 = fmaf(xr1, d[1], acc0);
+        acc0 = fmaf(xr8, d[2], acc0);
+        acc0 = fmaf(xr9, d[3], acc0);
+
+        acc1 = fmaf(xr0, d[4], acc1);
+        acc1 = fmaf(xr1, d[5], acc1);
+        acc1 = fmaf(xr8, d[6], acc1);
+        acc1 = fmaf(xr9, d[7], acc1);
+        __syncwarp();
+    }
+
+    acc0 += __shfl_xor_sync(0xFFFFFFFFu, acc0, 1);
+    acc0 += __shfl_xor_sync(0xFFFFFFFFu, acc0, 2);
+    acc1 += __shfl_xor_sync(0xFFFFFFFFu, acc1, 1);
+    acc1 += __shfl_xor_sync(0xFFFFFFFFu, acc1, 2);
+
+    if ((lane & 3) == 0) {
+        s_out[warp * 16 + c0] = acc0;
+        s_out[warp * 16 + c0 + 8] = acc1;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        const int o0 = lane * 4;
+        float v0 = s_out[o0 + 0];
+        float v1 = s_out[o0 + 1];
+        float v2 = s_out[o0 + 2];
+        float v3 = s_out[o0 + 3];
+        ergo_warp_fwht128_f4(v0, v1, v2, v3, lane);
+        v0 *= __half2float(__ushort_as_half(svh_f16[n_base + o0 + 0]));
+        v1 *= __half2float(__ushort_as_half(svh_f16[n_base + o0 + 1]));
+        v2 *= __half2float(__ushort_as_half(svh_f16[n_base + o0 + 2]));
+        v3 *= __half2float(__ushort_as_half(svh_f16[n_base + o0 + 3]));
+        if (apply_relu2) {
+            v0 = (v0 > 0.0f) ? (v0 * v0) : 0.0f;
+            v1 = (v1 > 0.0f) ? (v1 * v1) : 0.0f;
+            v2 = (v2 > 0.0f) ? (v2 * v2) : 0.0f;
+            v3 = (v3 > 0.0f) ? (v3 * v3) : 0.0f;
+        }
+        if (y_f32) {
+            *reinterpret_cast<float4*>(y_f32 + (int64_t)m * N + n_base + o0) = make_float4(v0, v1, v2, v3);
+        }
+        if (y_bf16) {
+            __nv_bfloat16* ob = y_bf16 + (int64_t)m * N + n_base + o0;
+            ob[0] = __float2bfloat16(v0);
+            ob[1] = __float2bfloat16(v1);
+            ob[2] = __float2bfloat16(v2);
+            ob[3] = __float2bfloat16(v3);
+        }
+    }
+}
+
+template <int MODE, int PARAM>
+__global__ void ergo_exl3_dequant_inner_bf16_kernel(
+    const uint32_t* __restrict__ trellis,
+    __nv_bfloat16* __restrict__ out_bf16,
+    int N, int K,
+    int bpb_rt, int ka_rt, uint32_t mask_rt)
+{
+    __shared__ uint32_t s_tile[64];
+    const int tn = blockIdx.x;
+    const int tk = blockIdx.y;
+    const int tiles_n = N >> 4;
+    const int nw = (MODE == 0) ? (PARAM * 8) : ((MODE == 1) ? (4 * (2 * PARAM + 1)) : (bpb_rt >> 1));
+    const int lane = threadIdx.x;
+
+    const uint32_t* g_tile = trellis + ((size_t)tk * (size_t)tiles_n + (size_t)tn) * (size_t)nw;
+    if (lane < nw) s_tile[lane] = __ldcs(g_tile + lane);
+    if (lane + 32 < nw) s_tile[lane + 32] = __ldcs(g_tile + lane + 32);
+    __syncwarp();
+
+    float d[8];
+    const int t_off = lane * 8;
+    if constexpr (MODE == 0) {
+        ergo_dq8_int<PARAM>(s_tile, t_off, d);
+    } else if constexpr (MODE == 1) {
+        ergo_dq8_half<PARAM>(s_tile, t_off, d);
+    } else {
+        ergo_dq8_generic(s_tile, t_off, bpb_rt, ka_rt, mask_rt, d);
+    }
+
+    const int r0 = (lane & 3) * 2;
+    const int c0 = lane >> 2;
+    const int k_base = tk * 16;
+    const int n_base = tn * 16;
+    const int n0 = n_base + c0;
+    const int n1 = n_base + c0 + 8;
+
+    out_bf16[(int64_t)n0 * K + k_base + r0]     = __float2bfloat16(d[0]);
+    out_bf16[(int64_t)n0 * K + k_base + r0 + 1] = __float2bfloat16(d[1]);
+    out_bf16[(int64_t)n0 * K + k_base + r0 + 8] = __float2bfloat16(d[2]);
+    out_bf16[(int64_t)n0 * K + k_base + r0 + 9] = __float2bfloat16(d[3]);
+
+    out_bf16[(int64_t)n1 * K + k_base + r0]     = __float2bfloat16(d[4]);
+    out_bf16[(int64_t)n1 * K + k_base + r0 + 1] = __float2bfloat16(d[5]);
+    out_bf16[(int64_t)n1 * K + k_base + r0 + 8] = __float2bfloat16(d[6]);
+    out_bf16[(int64_t)n1 * K + k_base + r0 + 9] = __float2bfloat16(d[7]);
+}
+
+static void dispatch_ergo_exl3_gemv(
+    const float* xh, const uint8_t* trellis, const uint16_t* svh_f16,
+    float* y_f32, __nv_bfloat16* y_bf16,
+    int M, int N, int K, uint16_t bpb, bool apply_relu2, cudaStream_t stream)
+{
+    if (M <= 0 || N <= 0 || K <= 0) return;
+    dim3 grid(N / 128, M);
+    const uint32_t* tp = reinterpret_cast<const uint32_t*>(trellis);
+    switch (bpb) {
+        case 16:  ergo_exl3_gemv_128_kernel<0, 1><<<grid, 256, 0, stream>>>(xh, tp, svh_f16, y_f32, y_bf16, M, N, K, 16, 1, 0u, apply_relu2); break;
+        case 24:  ergo_exl3_gemv_128_kernel<1, 1><<<grid, 256, 0, stream>>>(xh, tp, svh_f16, y_f32, y_bf16, M, N, K, 24, 1, 0xAAAAu, apply_relu2); break;
+        case 32:  ergo_exl3_gemv_128_kernel<0, 2><<<grid, 256, 0, stream>>>(xh, tp, svh_f16, y_f32, y_bf16, M, N, K, 32, 2, 0u, apply_relu2); break;
+        case 40:  ergo_exl3_gemv_128_kernel<1, 2><<<grid, 256, 0, stream>>>(xh, tp, svh_f16, y_f32, y_bf16, M, N, K, 40, 2, 0xAAAAu, apply_relu2); break;
+        case 48:  ergo_exl3_gemv_128_kernel<0, 3><<<grid, 256, 0, stream>>>(xh, tp, svh_f16, y_f32, y_bf16, M, N, K, 48, 3, 0u, apply_relu2); break;
+        case 56:  ergo_exl3_gemv_128_kernel<1, 3><<<grid, 256, 0, stream>>>(xh, tp, svh_f16, y_f32, y_bf16, M, N, K, 56, 3, 0xAAAAu, apply_relu2); break;
+        case 64:  ergo_exl3_gemv_128_kernel<0, 4><<<grid, 256, 0, stream>>>(xh, tp, svh_f16, y_f32, y_bf16, M, N, K, 64, 4, 0u, apply_relu2); break;
+        case 80:  ergo_exl3_gemv_128_kernel<0, 5><<<grid, 256, 0, stream>>>(xh, tp, svh_f16, y_f32, y_bf16, M, N, K, 80, 5, 0u, apply_relu2); break;
+        case 96:  ergo_exl3_gemv_128_kernel<0, 6><<<grid, 256, 0, stream>>>(xh, tp, svh_f16, y_f32, y_bf16, M, N, K, 96, 6, 0u, apply_relu2); break;
+        case 112: ergo_exl3_gemv_128_kernel<0, 7><<<grid, 256, 0, stream>>>(xh, tp, svh_f16, y_f32, y_bf16, M, N, K, 112, 7, 0u, apply_relu2); break;
+        case 128: ergo_exl3_gemv_128_kernel<0, 8><<<grid, 256, 0, stream>>>(xh, tp, svh_f16, y_f32, y_bf16, M, N, K, 128, 8, 0u, apply_relu2); break;
+        default: {
+            const int ka = (int)(bpb >> 4);
+            const uint32_t mask = ErgoExl3Spec::frac_mask_for_bpb(bpb);
+            ergo_exl3_gemv_128_kernel<2, 0><<<grid, 256, 0, stream>>>(xh, tp, svh_f16, y_f32, y_bf16, M, N, K, (int)bpb, ka, mask, apply_relu2);
+            break;
+        }
+    }
+}
+
+} // namespace
+
+void ergo_bf16_to_f32(const __nv_bfloat16* src, float* dst, int64_t n, cudaStream_t stream) {
+    if (n <= 0) return;
+    bf16_to_f32_kernel<<<(int)((n + 255) / 256), 256, 0, stream>>>(src, dst, n);
+}
+
+void ergo_exl3_hadamard128_pre_bf16_to_bf16(
+    const __nv_bfloat16* x, const uint16_t* suh_f16, __nv_bfloat16* out_bf16,
+    int M, int K, cudaStream_t stream)
+{
+    if (M <= 0 || K <= 0) return;
+    dim3 grid(K / 128, M);
+    ergo_exl3_hadamard128_pre_kernel<__nv_bfloat16, __nv_bfloat16><<<grid, 32, 0, stream>>>(x, suh_f16, out_bf16, M, K);
+}
+
+void ergo_exl3_hadamard128_post_svh_bf16(
+    __nv_bfloat16* y, const uint16_t* svh_f16, int M, int N, bool apply_relu2, cudaStream_t stream)
+{
+    if (M <= 0 || N <= 0) return;
+    dim3 grid(N / 128, M);
+    ergo_exl3_hadamard128_post_svh_kernel<__nv_bfloat16><<<grid, 32, 0, stream>>>(y, svh_f16, M, N, apply_relu2);
+}
+
+void ergo_exl3_hadamard128_post_svh_f32(
+    float* y, const uint16_t* svh_f16, int M, int N, cudaStream_t stream)
+{
+    if (M <= 0 || N <= 0) return;
+    dim3 grid(N / 128, M);
+    ergo_exl3_hadamard128_post_svh_kernel<float><<<grid, 32, 0, stream>>>(y, svh_f16, M, N, false);
+}
+
+void ergo_exl3_dequant_inner_bf16(
+    const uint8_t* trellis, uint16_t bpb, int N, int K, __nv_bfloat16* out_bf16, cudaStream_t stream)
+{
+    if (N <= 0 || K <= 0) return;
+    dim3 grid(N >> 4, K >> 4);
+    const uint32_t* tp = reinterpret_cast<const uint32_t*>(trellis);
+    switch (bpb) {
+        case 16:  ergo_exl3_dequant_inner_bf16_kernel<0, 1><<<grid, 32, 0, stream>>>(tp, out_bf16, N, K, 16, 1, 0u); break;
+        case 24:  ergo_exl3_dequant_inner_bf16_kernel<1, 1><<<grid, 32, 0, stream>>>(tp, out_bf16, N, K, 24, 1, 0xAAAAu); break;
+        case 32:  ergo_exl3_dequant_inner_bf16_kernel<0, 2><<<grid, 32, 0, stream>>>(tp, out_bf16, N, K, 32, 2, 0u); break;
+        case 40:  ergo_exl3_dequant_inner_bf16_kernel<1, 2><<<grid, 32, 0, stream>>>(tp, out_bf16, N, K, 40, 2, 0xAAAAu); break;
+        case 48:  ergo_exl3_dequant_inner_bf16_kernel<0, 3><<<grid, 32, 0, stream>>>(tp, out_bf16, N, K, 48, 3, 0u); break;
+        case 56:  ergo_exl3_dequant_inner_bf16_kernel<1, 3><<<grid, 32, 0, stream>>>(tp, out_bf16, N, K, 56, 3, 0xAAAAu); break;
+        case 64:  ergo_exl3_dequant_inner_bf16_kernel<0, 4><<<grid, 32, 0, stream>>>(tp, out_bf16, N, K, 64, 4, 0u); break;
+        case 80:  ergo_exl3_dequant_inner_bf16_kernel<0, 5><<<grid, 32, 0, stream>>>(tp, out_bf16, N, K, 80, 5, 0u); break;
+        case 96:  ergo_exl3_dequant_inner_bf16_kernel<0, 6><<<grid, 32, 0, stream>>>(tp, out_bf16, N, K, 96, 6, 0u); break;
+        case 112: ergo_exl3_dequant_inner_bf16_kernel<0, 7><<<grid, 32, 0, stream>>>(tp, out_bf16, N, K, 112, 7, 0u); break;
+        case 128: ergo_exl3_dequant_inner_bf16_kernel<0, 8><<<grid, 32, 0, stream>>>(tp, out_bf16, N, K, 128, 8, 0u); break;
+        default: {
+            const int ka = (int)(bpb >> 4);
+            const uint32_t mask = ErgoExl3Spec::frac_mask_for_bpb(bpb);
+            ergo_exl3_dequant_inner_bf16_kernel<2, 0><<<grid, 32, 0, stream>>>(tp, out_bf16, N, K, (int)bpb, ka, mask);
+            break;
+        }
+    }
+}
+
+void ergo_exl3_gemv_bf16_in(
+    const __nv_bfloat16* x_bf16, const uint8_t* trellis,
+    const uint16_t* suh_f16, const uint16_t* svh_f16,
+    float* xh_scratch, float* y_f32, __nv_bfloat16* y_bf16,
+    int M, int N, int K, uint16_t bpb, bool apply_relu2, cudaStream_t stream)
+{
+    if (M <= 0 || N <= 0 || K <= 0) return;
+    dim3 pre_grid(K / 128, M);
+    ergo_exl3_hadamard128_pre_kernel<__nv_bfloat16, float><<<pre_grid, 32, 0, stream>>>(x_bf16, suh_f16, xh_scratch, M, K);
+    dispatch_ergo_exl3_gemv(xh_scratch, trellis, svh_f16, y_f32, y_bf16, M, N, K, bpb, apply_relu2, stream);
+}
+
+void ergo_exl3_gemv_f32_in(
+    const float* x_f32, const uint8_t* trellis,
+    const uint16_t* suh_f16, const uint16_t* svh_f16,
+    float* xh_scratch, float* y_f32,
+    int M, int N, int K, uint16_t bpb, bool apply_relu2, cudaStream_t stream)
+{
+    if (M <= 0 || N <= 0 || K <= 0) return;
+    dim3 pre_grid(K / 128, M);
+    ergo_exl3_hadamard128_pre_kernel<float, float><<<pre_grid, 32, 0, stream>>>(x_f32, suh_f16, xh_scratch, M, K);
+    dispatch_ergo_exl3_gemv(xh_scratch, trellis, svh_f16, y_f32, nullptr, M, N, K, bpb, apply_relu2, stream);
 }
 
 }

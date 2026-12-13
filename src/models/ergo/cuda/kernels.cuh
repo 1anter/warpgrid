@@ -97,6 +97,55 @@ void ergo_bf16_gemv_f32_col(
     int N, int K, cudaStream_t stream);
 
 void ergo_f32_to_bf16(const float* src, __nv_bfloat16* dst, int64_t n, cudaStream_t stream);
+void ergo_bf16_to_f32(const __nv_bfloat16* src, float* dst, int64_t n, cudaStream_t stream);
+
+void ergo_exl3_hadamard128_pre_bf16_to_bf16(
+    const __nv_bfloat16* x,
+    const uint16_t* suh_f16,
+    __nv_bfloat16* out_bf16,
+    int M, int K, cudaStream_t stream);
+
+void ergo_exl3_hadamard128_post_svh_bf16(
+    __nv_bfloat16* y,
+    const uint16_t* svh_f16,
+    int M, int N, bool apply_relu2, cudaStream_t stream);
+
+void ergo_exl3_hadamard128_post_svh_f32(
+    float* y,
+    const uint16_t* svh_f16,
+    int M, int N, cudaStream_t stream);
+
+void ergo_exl3_dequant_inner_bf16(
+    const uint8_t* trellis,
+    uint16_t bpb,
+    int N, int K,
+    __nv_bfloat16* out_bf16,
+    cudaStream_t stream);
+
+void ergo_exl3_gemv_bf16_in(
+    const __nv_bfloat16* x_bf16,
+    const uint8_t* trellis,
+    const uint16_t* suh_f16,
+    const uint16_t* svh_f16,
+    float* xh_scratch,
+    float* y_f32,
+    __nv_bfloat16* y_bf16,
+    int M, int N, int K,
+    uint16_t bpb,
+    bool apply_relu2,
+    cudaStream_t stream);
+
+void ergo_exl3_gemv_f32_in(
+    const float* x_f32,
+    const uint8_t* trellis,
+    const uint16_t* suh_f16,
+    const uint16_t* svh_f16,
+    float* xh_scratch,
+    float* y_f32,
+    int M, int N, int K,
+    uint16_t bpb,
+    bool apply_relu2,
+    cudaStream_t stream);
 
 void ergo_fp8_rowwise_dequant_bf16(
     const uint8_t* w_fp8,

@@ -11591,6 +11591,11 @@ static void test_ergo_kv_plan_includes_max_chunk() {
                                                          ink::ErgoExpertQuant::Q2_K_H64, ink::ErgoExpertQuant::Q2_K_H64,
                                                          1.0, true, true, (size_t)2560u << 20, 4096);
     EXPECT_TRUE(plan4096.kv_cache_bytes_per_rank > plan0.kv_cache_bytes_per_rank);
+    const auto exl3_plan0 = ink::ErgoTpMemoryPlan::compute_exl3(cfg, 4, (size_t)121u << 30, 32768, 1, {}, true, (size_t)2560u << 20, 0);
+    const auto exl3_plan8192 = ink::ErgoTpMemoryPlan::compute_exl3(cfg, 4, (size_t)121u << 30, 32768, 1, {}, true, (size_t)2560u << 20, 8192);
+    EXPECT_TRUE(exl3_plan8192.kv_cache_bytes_per_rank > exl3_plan0.kv_cache_bytes_per_rank);
+    const auto exl3_plan32k = ink::ErgoTpMemoryPlan::compute_exl3(cfg, 4, (size_t)121u << 30, 32768, 1, {}, true, (size_t)2560u << 20, 32768);
+    EXPECT_TRUE(exl3_plan32k.activation_reserve_bytes > ((size_t)2560u << 20));
 }
 
 static void test_ergo_tokenizer_encode_chat_non_special_added_token() {
@@ -11637,6 +11642,372 @@ static void test_ergo_tokenizer_encode_chat_non_special_added_token() {
     // NEVER from the literal "<ctrl0>" inside the user message!
     EXPECT_EQ(ctrl0_count, 2);
     std::remove(tmp_tok.c_str());
+}
+
+static void write_minimal_safetensors(const std::filesystem::path& path,
+                                      const std::vector<std::tuple<std::string, std::string, std::vector<int64_t>, size_t>>& specs) {
+    std::string hdr = "{";
+    size_t off = 0;
+    for (size_t i = 0; i < specs.size(); ++i) {
+        if (i > 0) hdr += ",";
+        const auto& [name, dtype, shape, nbytes] = specs[i];
+        hdr += "\"" + name + "\":{\"dtype\":\"" + dtype + "\",\"shape\":[";
+        for (size_t j = 0; j < shape.size(); ++j) {
+            if (j > 0) hdr += ",";
+            hdr += std::to_string(shape[j]);
+        }
+        hdr += "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(off + nbytes) + "]}";
+        off += nbytes;
+    }
+    hdr += "}";
+    uint64_t hlen = (uint64_t)hdr.size();
+    std::ofstream f(path, std::ios::binary);
+    f.write(reinterpret_cast<const char*>(&hlen), 8);
+    f.write(hdr.data(), (std::streamsize)hdr.size());
+    std::vector<uint8_t> zeros(off, 0u);
+    if (!zeros.empty()) f.write(reinterpret_cast<const char*>(zeros.data()), (std::streamsize)zeros.size());
+}
+
+static void test_ergo_exl3_config_detection_and_index_free_safetensors() {
+    namespace fs = std::filesystem;
+    fs::path dir = fs::temp_directory_path() / ("wg_ergo_exl3_cfg_" + std::to_string((long)getpid()));
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    {
+        std::ofstream cf(dir / "config.json");
+        cf << R"({
+          "architectures": ["ErgoForCausalLM"],
+          "model_type": "ergo",
+          "vocab_size": 262144,
+          "hidden_size": 8192,
+          "num_hidden_layers": 64,
+          "num_dense_blocks": 1,
+          "first_dense_intermediate_size": 32768,
+          "moe_intermediate_size": 4096,
+          "shared_intermediate_size": 8192,
+          "num_attention_heads": 64,
+          "num_key_value_heads": 8,
+          "head_dim": 128,
+          "num_experts": 256,
+          "num_experts_per_tok": 8,
+          "quantization_config": {
+            "quant_method": "exl3",
+            "codebook": "mul1",
+            "out_scales": "always",
+            "dense_bits": 5.0,
+            "head_bits": 6.0,
+            "bits_per_projection": {
+              "up_proj": 2.5,
+              "down_proj": 2.5
+            }
+          }
+        })";
+    }
+
+    EXPECT_TRUE(ink::ErgoConfig::is_ergo_model_dir(dir.string()));
+    auto cfg = ink::ErgoConfig::load((dir / "config.json").string());
+    EXPECT_TRUE(cfg.is_exl3());
+    EXPECT_EQ(cfg.quant_method, std::string("exl3"));
+    EXPECT_EQ(cfg.exl3_codebook, std::string("mul1"));
+    EXPECT_EQ(cfg.exl3_out_scales, std::string("always"));
+    EXPECT_TRUE(std::fabs(cfg.exl3_dense_bits - 5.0) < 1e-6);
+    EXPECT_TRUE(std::fabs(cfg.exl3_head_bits - 6.0) < 1e-6);
+    EXPECT_TRUE(std::fabs(cfg.exl3_up_bits - 2.5) < 1e-6);
+    EXPECT_TRUE(std::fabs(cfg.exl3_down_bits - 2.5) < 1e-6);
+    EXPECT_EQ(ink::parse_ergo_expert_quant("exl3"), ink::ErgoExpertQuant::EXL3);
+    EXPECT_EQ(std::string(ink::ergo_expert_quant_name(ink::ErgoExpertQuant::EXL3)), std::string("exl3"));
+
+    // Index-free multi-shard safetensors directory (model-dense + model-experts without index.json)
+    write_minimal_safetensors(dir / "model-dense-00001.safetensors", {
+        {"layers.0.attention.wqkv.trellis", "I16", {8, 10, 80}, 8u * 10u * 80u * 2u},
+        {"layers.0.attention.wqkv.suh", "F16", {128}, 128u * 2u},
+        {"layers.0.attention.wqkv.svh", "F16", {160}, 160u * 2u},
+        {"layers.0.attention.wqkv.mul1", "I32", {}, 4u},
+        {"output.trellis", "I16", {8, 8, 96}, 8u * 8u * 96u * 2u},
+        {"output.suh", "F16", {128}, 128u * 2u},
+        {"output.svh", "F16", {128}, 128u * 2u},
+    });
+    write_minimal_safetensors(dir / "model-experts-01.safetensors", {
+        {"model.layers.1.mlp.experts.0.up_proj.trellis", "I16", {8, 8, 40}, 8u * 8u * 40u * 2u},
+        {"model.layers.1.mlp.experts.0.up_proj.suh", "F16", {128}, 128u * 2u},
+        {"model.layers.1.mlp.experts.0.up_proj.svh", "F16", {128}, 128u * 2u},
+        {"model.layers.1.mlp.experts.0.down_proj.trellis", "I16", {8, 8, 52}, 8u * 8u * 52u * 2u},
+        {"model.layers.1.mlp.experts.0.down_proj.suh", "F16", {128}, 128u * 2u},
+        {"model.layers.1.mlp.experts.0.down_proj.svh", "F16", {128}, 128u * 2u},
+    });
+
+    SafetensorsFile st;
+    st.open_dir(dir.string());
+    EXPECT_EQ(st.shard_count(), (size_t)2u);
+    EXPECT_TRUE(st.has("layers.0.attention.wqkv.trellis"));
+    EXPECT_TRUE(st.has("output.trellis"));
+    EXPECT_TRUE(st.has("model.layers.1.mlp.experts.0.up_proj.trellis"));
+    EXPECT_TRUE(st.has("model.layers.1.mlp.experts.0.down_proj.trellis"));
+    EXPECT_EQ(st.info("model.layers.1.mlp.experts.0.up_proj.trellis").shape[2], (int64_t)40);
+    EXPECT_EQ(st.info("model.layers.1.mlp.experts.0.down_proj.trellis").shape[2], (int64_t)52);
+    st.close_all();
+
+    // Duplicate tensor name across index-free shards must be rejected
+    write_minimal_safetensors(dir / "model-experts-02.safetensors", {
+        {"output.suh", "F16", {128}, 128u * 2u},
+    });
+    bool threw_dup = false;
+    try {
+        SafetensorsFile st_dup;
+        st_dup.open_dir(dir.string());
+    } catch (const std::runtime_error& e) {
+        threw_dup = (std::string(e.what()).find("Duplicate tensor") != std::string::npos);
+    }
+    EXPECT_TRUE(threw_dup);
+
+    // Unsupported EXL3 codebook (e.g. "mcg") must be rejected at config load
+    {
+        std::ofstream cf(dir / "config_bad_cb.json");
+        cf << R"({"model_type":"ergo","quantization_config":{"quant_method":"exl3","codebook":"mcg"}})";
+    }
+    bool threw_cb = false;
+    try {
+        (void)ink::ErgoConfig::load((dir / "config_bad_cb.json").string());
+    } catch (const std::runtime_error& e) {
+        threw_cb = (std::string(e.what()).find("Unsupported EXL3 codebook") != std::string::npos);
+    }
+    EXPECT_TRUE(threw_cb);
+
+    fs::remove_all(dir);
+}
+
+static void test_ergo_exl3_heterogeneous_bitwidth_layout_and_tp_memory_plan() {
+    // Validate bit-width encoding across integer, half, quarter, and eighth-bit widths
+    const double valid_bpws[] = {1.0, 1.5, 2.0, 2.25, 2.5, 2.625, 2.75, 3.0, 3.25, 3.5, 4.0, 5.0, 6.0, 7.0, 8.0};
+    for (double bpw : valid_bpws) {
+        uint16_t bpb = ink::ErgoExl3Spec::bpb_from_bpw(bpw);
+        EXPECT_TRUE(ink::ErgoExl3Spec::is_valid_bpb(bpb));
+        EXPECT_TRUE(std::fabs(ink::ErgoExl3Spec::bpw_from_bpb(bpb) - bpw) < 1e-9);
+    }
+    EXPECT_TRUE(!ink::ErgoExl3Spec::is_valid_bpb(0));
+    EXPECT_TRUE(!ink::ErgoExl3Spec::is_valid_bpb(14));
+    EXPECT_TRUE(!ink::ErgoExl3Spec::is_valid_bpb(41)); // odd bpb rejected
+    EXPECT_TRUE(!ink::ErgoExl3Spec::is_valid_bpb(130));
+    EXPECT_EQ(ink::ErgoExl3Spec::frac_mask_for_bpb(40), 0xAAAAu); // 2.5 bpw exact exllamav3 mask
+    EXPECT_EQ(ink::ErgoExl3Spec::frac_mask_for_bpb(36), 0x8888u); // 2.25 bpw quarter-bit mask
+
+    // Uniform 2.5 bpw expert blob sizing (D=8192, I=4096)
+    auto l_25 = ink::ErgoExpertLayout::make_exl3(8192, 4096, 40, 40);
+    EXPECT_EQ(l_25.len_up_a, (size_t)10485760u);
+    EXPECT_EQ(l_25.len_down_a, (size_t)10485760u);
+    EXPECT_EQ(l_25.len_up_sc, (size_t)16384u);
+    EXPECT_EQ(l_25.len_up_b, (size_t)8192u);
+    EXPECT_EQ(l_25.total_bytes % 64u, (size_t)0u);
+
+    // Heterogeneous per-expert bit-widths (up_proj != down_proj)
+    auto l_20_25 = ink::ErgoExpertLayout::make_exl3(8192, 4096, 32, 40);
+    auto l_2625_30 = ink::ErgoExpertLayout::make_exl3(8192, 4096, 42, 48);
+    auto l_30_325 = ink::ErgoExpertLayout::make_exl3(8192, 4096, 48, 52);
+    EXPECT_TRUE(l_20_25.total_bytes < l_25.total_bytes);
+    EXPECT_TRUE(l_25.total_bytes < l_2625_30.total_bytes);
+    EXPECT_TRUE(l_2625_30.total_bytes < l_30_325.total_bytes);
+    EXPECT_EQ(l_30_325.up_bpb, (uint16_t)48u);
+    EXPECT_EQ(l_30_325.down_bpb, (uint16_t)52u);
+
+    // TP=4 on 4x DGX Spark (121.7 GiB/rank): uniform 2.5 bpw (~336.8 GiB) fits 100% RAM-resident
+    ink::ErgoConfig cfg;
+    cfg.quant_method = "exl3";
+    cfg.exl3_dense_bits = 5.0;
+    cfg.exl3_head_bits = 6.0;
+    cfg.exl3_up_bits = 2.5;
+    cfg.exl3_down_bits = 2.5;
+    const size_t kSparkMem = (size_t)(121.7 * 1024.0 * 1024.0 * 1024.0);
+    const size_t kGiB = (size_t)1u << 30;
+
+    auto tp4_u = ink::ErgoTpMemoryPlan::compute_exl3(cfg, 4, kSparkMem, 32768, 1);
+    EXPECT_TRUE(tp4_u.fits());
+    EXPECT_EQ(tp4_u.experts_per_rank, 63 * 64);
+    EXPECT_TRUE(tp4_u.free_bytes_per_rank >= 25u * kGiB);
+
+    // Heterogeneous mixed 2.0-3.25 bpw map on TP=4 (fits) and TP=2 (exceeds 121.7 GiB -> Cold-MoE NVMe)
+    std::vector<std::pair<uint16_t, uint16_t>> mixed = {
+        {32, 36}, // 2.0 / 2.25
+        {36, 40}, // 2.25 / 2.5
+        {40, 42}, // 2.5 / 2.625
+        {44, 48}, // 2.75 / 3.0
+        {48, 52}, // 3.0 / 3.25
+    };
+    auto tp4_m = ink::ErgoTpMemoryPlan::compute_exl3(cfg, 4, kSparkMem, 32768, 1, mixed);
+    EXPECT_TRUE(tp4_m.fits());
+    auto tp2_m = ink::ErgoTpMemoryPlan::compute_exl3(cfg, 2, kSparkMem, 32768, 1, mixed);
+    EXPECT_TRUE(!tp2_m.fits()); // triggers Cold-MoE NVMe offload on 2x Sparks
+    EXPECT_EQ(tp2_m.experts_per_rank, 63 * 128);
+
+    // Imbalanced per-rank heterogeneous map: rank 0 at 1.0 bpw, ranks 1..3 at 8.0 bpw must report !fits()
+    std::vector<std::pair<uint16_t, uint16_t>> imbalanced(256, {128, 128});
+    for (int e = 0; e < 64; ++e) imbalanced[e] = {16, 16};
+    auto tp4_imb = ink::ErgoTpMemoryPlan::compute_exl3(cfg, 4, kSparkMem, 32768, 1, imbalanced);
+    EXPECT_TRUE(!tp4_imb.fits());
+}
+
+static void test_ergo_exl3_mul1_tile_decode_and_half_bit_parity() {
+    // 0) Independent golden mul1 codebook state -> weight reference values
+    const std::pair<uint16_t, float> golden_mul1[] = {
+        {0x0000u, -3.453125f},
+        {0x0001u, 0.641113281f},
+        {0x1234u, -0.577148438f},
+        {0x7FFFu, 1.94726562f},
+        {0x8000u, -0.868164062f},
+        {0xFFFFu, -0.651367188f},
+    };
+    for (const auto& [st_u16, want_f32] : golden_mul1) {
+        EXPECT_TRUE(std::fabs(ink::ErgoExl3Spec::decode_mul1_host(st_u16) - want_f32) < 1e-6f);
+    }
+
+    // 1) FWHT-128 involution property
+    std::vector<float> hv(256), hv_orig(256);
+    for (size_t i = 0; i < 256; ++i) hv[i] = hv_orig[i] = std::sin((float)i * 0.27f) + ((i == 13) ? 7.5f : 0.0f);
+    ink::ErgoExl3Spec::fwht128_host(hv.data(), hv.size());
+    ink::ErgoExl3Spec::fwht128_host(hv.data(), hv.size());
+    for (size_t i = 0; i < 256; ++i) {
+        EXPECT_TRUE(std::fabs(hv[i] - hv_orig[i]) < 1e-4f);
+    }
+    bool threw_unaligned = false;
+    try {
+        std::vector<float> bad_hv(129, 0.0f);
+        ink::ErgoExl3Spec::fwht128_host(bad_hv.data(), bad_hv.size());
+    } catch (const std::invalid_argument&) {
+        threw_unaligned = true;
+    }
+    EXPECT_TRUE(threw_unaligned);
+
+    // 2) Integer bitrate parity (1..8 bpw) against independent integer ring formula
+    auto make_words = [](size_t nw, uint32_t seed) {
+        std::vector<uint32_t> w(nw);
+        uint32_t s = seed;
+        for (size_t i = 0; i < nw; ++i) {
+            s = s * 1664525u + 1013904223u;
+            w[i] = s;
+        }
+        return w;
+    };
+
+    for (int bits : {1, 2, 3, 4, 5, 6, 7, 8}) {
+        const uint16_t bpb = (uint16_t)(bits * 16);
+        const int nw = bits * 8;
+        auto words = make_words((size_t)nw, 100u + (uint32_t)bits);
+        float got[16][16];
+        ink::ErgoExl3Spec::decode_tile_host(words.data(), bpb, got);
+        for (int lane = 0; lane < 32; ++lane) {
+            int r0 = (lane % 4) * 2;
+            int c0 = lane / 4;
+            int rows[8] = {r0, r0 + 1, r0 + 8, r0 + 9, r0, r0 + 1, r0 + 8, r0 + 9};
+            int cols[8] = {c0, c0, c0, c0, c0 + 8, c0 + 8, c0 + 8, c0 + 8};
+            for (int j = 0; j < 8; ++j) {
+                int t_off = lane * 8 + j;
+                int b0 = (t_off + 257) * bits - 16;
+                int b1 = b0 + 16;
+                int i0 = b0 / 32;
+                int i1 = (b1 - 1) / 32;
+                int s0 = (i1 + 1) * 32 - b1;
+                uint64_t merged = ((uint64_t)words[i0 % nw] << 32) | (uint64_t)words[i1 % nw];
+                uint16_t state = (uint16_t)((merged >> s0) & 0xFFFFu);
+                float ref = ink::ErgoExl3Spec::decode_mul1_host(state);
+                EXPECT_TRUE(std::fabs(got[rows[j]][cols[j]] - ref) == 0.0f);
+            }
+        }
+    }
+
+    // 3) Half-integer bitrate parity (1.5, 2.5, 3.5 bpw) against exllamav3 dq8_half<KA> formula
+    for (int ka : {1, 2, 3}) {
+        const uint16_t bpb = (uint16_t)(ka * 16 + 8);
+        const int bits2 = 2 * ka + 1;
+        const int nw = 4 * bits2;
+        const int gspan = 18 + 3 * ka;
+        auto words = make_words((size_t)nw, 700u + (uint32_t)ka);
+        float got[16][16];
+        ink::ErgoExl3Spec::decode_tile_host(words.data(), bpb, got);
+
+        auto fshf_r = [](uint32_t lo, uint32_t hi, uint32_t s) -> uint32_t {
+            uint64_t merged = ((uint64_t)hi << 32) | (uint64_t)lo;
+            return (uint32_t)(merged >> (s & 31u));
+        };
+        for (int lane = 0; lane < 32; ++lane) {
+            int t_off = lane * 8;
+            int e7 = ((t_off >> 1) + 4) * bits2 + 128 * bits2;
+            int e3 = e7 - 2 * bits2;
+            uint32_t w[8];
+            {
+                int hi = (e7 - 1) >> 5, lo = (e7 - gspan) >> 5;
+                uint32_t s = (uint32_t)((-e7) & 31);
+                uint32_t t = fshf_r(words[hi % nw], words[lo % nw], s);
+                w[7] = t & 0xFFFFu;
+                w[6] = (t >> (ka + 1)) & 0xFFFFu;
+                w[5] = (t >> (2 * ka + 1)) & 0xFFFFu;
+                w[4] = (t >> (3 * ka + 2)) & 0xFFFFu;
+            }
+            {
+                int hi = (e3 - 1) >> 5, lo = (e3 - gspan) >> 5;
+                uint32_t s = (uint32_t)((-e3) & 31);
+                uint32_t t = fshf_r(words[hi % nw], words[lo % nw], s);
+                w[3] = t & 0xFFFFu;
+                w[2] = (t >> (ka + 1)) & 0xFFFFu;
+                w[1] = (t >> (2 * ka + 1)) & 0xFFFFu;
+                w[0] = (t >> (3 * ka + 2)) & 0xFFFFu;
+            }
+            int r0 = (lane & 3) * 2;
+            int c0 = lane >> 2;
+            int rows[8] = {r0, r0 + 1, r0 + 8, r0 + 9, r0, r0 + 1, r0 + 8, r0 + 9};
+            int cols[8] = {c0, c0, c0, c0, c0 + 8, c0 + 8, c0 + 8, c0 + 8};
+            for (int j = 0; j < 8; ++j) {
+                float ref = ink::ErgoExl3Spec::decode_mul1_host((uint16_t)w[j]);
+                EXPECT_TRUE(std::fabs(got[rows[j]][cols[j]] - ref) == 0.0f);
+            }
+        }
+    }
+
+    // 4) Quarter-bit / eighth-bit (2.25, 2.625, 2.75, 3.25 bpw) exact pack->decode reference parity
+    //    using independently specified period-16 bit schedules (not sourced from frac_mask_for_bpb)
+    const std::pair<uint16_t, uint32_t> frac_cases[] = {
+        {36u, 0x8888u}, // 2.25  bpw: 4 extra bits at positions 3,7,11,15
+        {42u, 0xDADAu}, // 2.625 bpw: 10 extra bits at positions 1,3,4,6,7,9,11,12,14,15
+        {44u, 0xEEEEu}, // 2.75  bpw: 12 extra bits at positions 1,2,3,5,6,7,9,10,11,13,14,15
+        {52u, 0x8888u}, // 3.25  bpw: 4 extra bits at positions 3,7,11,15
+    };
+    for (const auto& [bpb, mask] : frac_cases) {
+        const int nw = (int)(bpb >> 1);
+        const int ka = (int)(bpb >> 4);
+        const int R = nw * 32;
+        std::vector<uint32_t> words((size_t)nw, 0u);
+        std::vector<uint8_t> ring_bits((size_t)R, 0u);
+        uint32_t seed = 900u + bpb;
+        int pos = 0;
+        for (int i = 0; i < 256; ++i) {
+            const int d = ka + (int)((mask >> (i & 15)) & 1u);
+            seed = seed * 1664525u + 1013904223u;
+            const uint32_t v = (seed >> 16) & ((1u << d) - 1u);
+            for (int b = d - 1; b >= 0; --b, ++pos) {
+                uint8_t bit = (uint8_t)((v >> b) & 1u);
+                ring_bits[(size_t)pos] = bit;
+                if (bit) words[(size_t)(pos >> 5)] |= (1u << (31 - (pos & 31)));
+            }
+        }
+        EXPECT_EQ(pos, R);
+
+        float got[16][16];
+        ink::ErgoExl3Spec::decode_tile_host(words.data(), bpb, got);
+        int end_bit = 0;
+        for (int i = 0; i < 256; ++i) {
+            end_bit += ka + (int)((mask >> (i & 15)) & 1u);
+            uint16_t ref_state = 0u;
+            for (int b = 0; b < 16; ++b) {
+                int rp = (end_bit - 16 + b) % R;
+                if (rp < 0) rp += R;
+                ref_state = (uint16_t)((ref_state << 1) | ring_bits[(size_t)rp]);
+            }
+            const int lane = i >> 3;
+            const int j = i & 7;
+            const int r = (lane & 3) * 2 + (j & 1) + ((j & 2) ? 8 : 0);
+            const int c = (lane >> 2) + ((j & 4) ? 8 : 0);
+            const float ref = ink::ErgoExl3Spec::decode_mul1_host(ref_state);
+            EXPECT_TRUE(std::fabs(got[r][c] - ref) == 0.0f);
+        }
+    }
 }
 
 static void test_reserve_answer_tokens_and_truncated_in_reasoning() {
@@ -12912,6 +13283,9 @@ int main() {
     run_test("test_ergo_packed_expert_validation_rejects_malformed", test_ergo_packed_expert_validation_rejects_malformed);
     run_test("test_ergo_kv_plan_includes_max_chunk", test_ergo_kv_plan_includes_max_chunk);
     run_test("test_ergo_tokenizer_encode_chat_non_special_added_token", test_ergo_tokenizer_encode_chat_non_special_added_token);
+    run_test("test_ergo_exl3_config_detection_and_index_free_safetensors", test_ergo_exl3_config_detection_and_index_free_safetensors);
+    run_test("test_ergo_exl3_heterogeneous_bitwidth_layout_and_tp_memory_plan", test_ergo_exl3_heterogeneous_bitwidth_layout_and_tp_memory_plan);
+    run_test("test_ergo_exl3_mul1_tile_decode_and_half_bit_parity", test_ergo_exl3_mul1_tile_decode_and_half_bit_parity);
     run_test("test_reserve_answer_tokens_and_truncated_in_reasoning", test_reserve_answer_tokens_and_truncated_in_reasoning);
     run_test("test_storage_preflight_nvme_hmb_and_slave_chains", test_storage_preflight_nvme_hmb_and_slave_chains);
     run_test("test_portable_snapdragon_arm_riscv_rvv_and_topology", test_portable_snapdragon_arm_riscv_rvv_and_topology);
