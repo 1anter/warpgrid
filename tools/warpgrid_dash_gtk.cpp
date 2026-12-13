@@ -1,0 +1,310 @@
+// WarpGrid Opt-In Native GTK4 Ultralight Dashboard (`warpgrid-dash`).
+// Separate optional binary (~100 KiB, zero Electron/browser overhead).
+// Automatically falls back via execvp() to `warpgrid-tui` when headless
+// ($DISPLAY and $WAYLAND_DISPLAY both unset) or when `--tui` is passed.
+// Browser dashboard (src/dashboard_html.hpp) remains completely untouched.
+
+#include "ultralight_dash.hpp"
+
+#include <gtk/gtk.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <iomanip>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <unistd.h>
+
+namespace {
+
+struct AppState {
+    std::string endpoint = "http://127.0.0.1:8080";
+    std::string api_key;
+    int interval_ms = 500;
+
+    std::mutex mu;
+    warpgrid::dash::StatusSnapshot latest;
+    std::vector<double> tps_ring;
+    std::atomic<bool> running{true};
+    std::thread poller;
+
+    GtkWidget* lbl_header = nullptr;
+    GtkWidget* lbl_device = nullptr;
+    GtkWidget* lbl_perf = nullptr;
+    GtkWidget* lbl_cache = nullptr;
+    GtkWidget* bar_kv = nullptr;
+    GtkWidget* bar_ram = nullptr;
+    GtkWidget* draw_spark = nullptr;
+    GtkWidget* lbl_recent = nullptr;
+};
+
+void draw_sparkline_cb(GtkDrawingArea*, cairo_t* cr, int width, int height, gpointer user_data) {
+    auto* st = static_cast<AppState*>(user_data);
+    std::vector<double> samples;
+    {
+        std::lock_guard<std::mutex> lk(st->mu);
+        samples = st->tps_ring;
+    }
+
+    // Dark subtle background
+    cairo_set_source_rgb(cr, 0.08, 0.10, 0.14);
+    cairo_rectangle(cr, 0, 0, width, height);
+    cairo_fill(cr);
+
+    // Subtle horizontal midline
+    cairo_set_source_rgba(cr, 0.35, 0.45, 0.58, 0.25);
+    cairo_set_line_width(cr, 1.0);
+    cairo_move_to(cr, 0, height * 0.5);
+    cairo_line_to(cr, width, height * 0.5);
+    cairo_stroke(cr);
+
+    if (samples.size() < 2 || width <= 8 || height <= 8) return;
+
+    double max_v = 1.0;
+    for (double v : samples) max_v = std::max(max_v, v);
+    const double pad = 6.0;
+    const double usable_w = std::max(1.0, width - 2.0 * pad);
+    const double usable_h = std::max(1.0, height - 2.0 * pad);
+
+    cairo_set_source_rgb(cr, 0.22, 0.82, 0.96);
+    cairo_set_line_width(cr, 2.0);
+    for (size_t i = 0; i < samples.size(); ++i) {
+        double x = pad + (usable_w * static_cast<double>(i)) / static_cast<double>(samples.size() - 1);
+        double y = height - pad - (std::clamp(samples[i] / max_v, 0.0, 1.0) * usable_h);
+        if (i == 0) cairo_move_to(cr, x, y);
+        else cairo_line_to(cr, x, y);
+    }
+    cairo_stroke(cr);
+}
+
+gboolean ui_tick(gpointer user_data) {
+    auto* st = static_cast<AppState*>(user_data);
+    warpgrid::dash::StatusSnapshot s;
+    {
+        std::lock_guard<std::mutex> lk(st->mu);
+        s = st->latest;
+    }
+
+    if (!s.ok) {
+        std::string msg = "OFFLINE — " + (s.error.empty() ? "connecting..." : s.error);
+        gtk_label_set_text(GTK_LABEL(st->lbl_header), msg.c_str());
+        gtk_label_set_text(GTK_LABEL(st->lbl_device), st->endpoint.c_str());
+        gtk_label_set_text(GTK_LABEL(st->lbl_perf), "Live: -- tok/s | TTFT P50/P95: --");
+        gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(st->bar_kv), 0.0);
+        gtk_progress_bar_set_text(GTK_PROGRESS_BAR(st->bar_kv), "KV Pool: --");
+        gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(st->bar_ram), 0.0);
+        gtk_progress_bar_set_text(GTK_PROGRESS_BAR(st->bar_ram), "Host RAM: --");
+        gtk_widget_queue_draw(st->draw_spark);
+        return G_SOURCE_CONTINUE;
+    }
+
+    std::ostringstream hdr;
+    hdr << (s.model.empty() ? "WarpGrid" : s.model)
+        << "  (" << (s.backend.empty() ? "?" : s.backend)
+        << " · " << (s.version.empty() ? "dev" : s.version)
+        << " · up " << warpgrid::dash::format_uptime(s.uptime_s) << ")";
+    gtk_label_set_text(GTK_LABEL(st->lbl_header), hdr.str().c_str());
+
+    std::ostringstream dev;
+    dev << std::fixed << std::setprecision(1);
+    dev << (s.gpu_name.empty() ? st->endpoint : s.gpu_name);
+    if (s.vram_total_mib > 0.0) dev << " · " << (s.vram_total_mib / 1024.0) << " GiB VRAM";
+    if (!s.weight_format.empty()) dev << " · W=" << s.weight_format;
+    if (!s.kv_format.empty()) dev << " · KV=" << s.kv_format;
+    if (s.hybrid_moe) dev << " · MoE " << s.vram_expert_slots << "/" << s.total_experts;
+    gtk_label_set_text(GTK_LABEL(st->lbl_device), dev.str().c_str());
+
+    std::ostringstream perf;
+    perf << std::fixed << std::setprecision(2)
+         << "Live: " << s.live_tok_per_sec << " tok/s  |  Decode avg: " << s.decode_tok_per_sec
+         << " tok/s  |  TTFT P50/P95: " << std::setprecision(1) << s.ttft_p50_ms << "/" << s.ttft_p95_ms << " ms";
+    gtk_label_set_text(GTK_LABEL(st->lbl_perf), perf.str().c_str());
+
+    std::ostringstream cache;
+    cache << std::fixed << std::setprecision(1)
+          << "Prefix Hit: " << (s.cache_hit_ratio * 100.0) << "%  |  Active: "
+          << s.req_active << "/" << s.max_slots << "  |  Pending: " << s.req_pending
+          << "  |  Total: " << s.req_total << "  |  Gen: " << s.generated_tokens_total << " tok";
+    gtk_label_set_text(GTK_LABEL(st->lbl_cache), cache.str().c_str());
+
+    gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(st->bar_kv), std::clamp(s.kv_util_pct / 100.0, 0.0, 1.0));
+    std::ostringstream kv_txt;
+    kv_txt << std::fixed << std::setprecision(1)
+           << "KV Pool: " << s.kv_util_pct << "% (" << s.kv_blocks_used << "/" << s.kv_blocks_total << " blocks)";
+    gtk_progress_bar_set_text(GTK_PROGRESS_BAR(st->bar_kv), kv_txt.str().c_str());
+
+    if (s.host_mem_total_mib > 0.0) {
+        double used_mib = std::max(0.0, s.host_mem_total_mib - s.host_mem_avail_mib);
+        double frac = std::clamp(used_mib / s.host_mem_total_mib, 0.0, 1.0);
+        gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(st->bar_ram), frac);
+        std::ostringstream ram_txt;
+        ram_txt << std::fixed << std::setprecision(1)
+                << "Host RAM: " << (used_mib / 1024.0) << " / " << (s.host_mem_total_mib / 1024.0)
+                << " GiB (" << (frac * 100.0) << "%)";
+        gtk_progress_bar_set_text(GTK_PROGRESS_BAR(st->bar_ram), ram_txt.str().c_str());
+    }
+
+    std::ostringstream rec;
+    rec << std::fixed << std::setprecision(1);
+    if (s.recent_requests.empty()) {
+        rec << "No requests recorded yet.";
+    } else {
+        size_t start = s.recent_requests.size() > 4 ? s.recent_requests.size() - 4 : 0;
+        for (size_t i = s.recent_requests.size(); i > start; --i) {
+            const auto& r = s.recent_requests[i - 1];
+            rec << (r.req_id.empty() ? "-" : r.req_id)
+                << "  p=" << r.prompt_tokens << "(c=" << r.cached_tokens << ")"
+                << "  g=" << r.completion_tokens
+                << "  ttft=" << r.ttft_ms << "ms  dec=" << r.decode_tps << "t/s  ["
+                << (r.finish_reason.empty() ? "ok" : r.finish_reason) << "]\n";
+        }
+    }
+    gtk_label_set_text(GTK_LABEL(st->lbl_recent), rec.str().c_str());
+    gtk_widget_queue_draw(st->draw_spark);
+    return G_SOURCE_CONTINUE;
+}
+
+void on_activate(GtkApplication* app, gpointer user_data) {
+    auto* st = static_cast<AppState*>(user_data);
+    GtkWidget* win = gtk_application_window_new(app);
+    gtk_window_set_title(GTK_WINDOW(win), "WarpGrid Ultralight Dashboard");
+    gtk_window_set_default_size(GTK_WINDOW(win), 620, 390);
+
+    GtkWidget* box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    gtk_widget_set_margin_top(box, 12);
+    gtk_widget_set_margin_bottom(box, 12);
+    gtk_widget_set_margin_start(box, 14);
+    gtk_widget_set_margin_end(box, 14);
+    gtk_window_set_child(GTK_WINDOW(win), box);
+
+    st->lbl_header = gtk_label_new("Connecting to WarpGrid...");
+    gtk_widget_set_halign(st->lbl_header, GTK_ALIGN_START);
+    gtk_box_append(GTK_BOX(box), st->lbl_header);
+
+    st->lbl_device = gtk_label_new(st->endpoint.c_str());
+    gtk_widget_set_halign(st->lbl_device, GTK_ALIGN_START);
+    gtk_box_append(GTK_BOX(box), st->lbl_device);
+
+    st->lbl_perf = gtk_label_new("Live: -- tok/s");
+    gtk_widget_set_halign(st->lbl_perf, GTK_ALIGN_START);
+    gtk_box_append(GTK_BOX(box), st->lbl_perf);
+
+    st->draw_spark = gtk_drawing_area_new();
+    gtk_widget_set_size_request(st->draw_spark, -1, 78);
+    gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(st->draw_spark), draw_sparkline_cb, st, nullptr);
+    gtk_box_append(GTK_BOX(box), st->draw_spark);
+
+    st->bar_kv = gtk_progress_bar_new();
+    gtk_progress_bar_set_show_text(GTK_PROGRESS_BAR(st->bar_kv), TRUE);
+    gtk_box_append(GTK_BOX(box), st->bar_kv);
+
+    st->bar_ram = gtk_progress_bar_new();
+    gtk_progress_bar_set_show_text(GTK_PROGRESS_BAR(st->bar_ram), TRUE);
+    gtk_box_append(GTK_BOX(box), st->bar_ram);
+
+    st->lbl_cache = gtk_label_new("Prefix Hit: --");
+    gtk_widget_set_halign(st->lbl_cache, GTK_ALIGN_START);
+    gtk_box_append(GTK_BOX(box), st->lbl_cache);
+
+    st->lbl_recent = gtk_label_new("Waiting for requests...");
+    gtk_widget_set_halign(st->lbl_recent, GTK_ALIGN_START);
+    gtk_label_set_selectable(GTK_LABEL(st->lbl_recent), TRUE);
+    gtk_box_append(GTK_BOX(box), st->lbl_recent);
+
+    g_timeout_add(static_cast<guint>(std::clamp(st->interval_ms, 100, 10000)), ui_tick, st);
+    gtk_window_present(GTK_WINDOW(win));
+}
+
+void exec_tui_fallback(const std::string& self_argv0, const std::string& url,
+                       const std::string& api_key, int interval_ms, bool once) {
+    std::string tui_bin = "warpgrid-tui";
+    size_t slash = self_argv0.rfind('/');
+    if (slash != std::string::npos) {
+        std::string sibling = self_argv0.substr(0, slash + 1) + "warpgrid-tui";
+        if (::access(sibling.c_str(), X_OK) == 0) tui_bin = sibling;
+    }
+    std::vector<std::string> args = {tui_bin, "--url", url, "--interval", std::to_string(interval_ms)};
+    if (!api_key.empty()) {
+        args.push_back("--api-key");
+        args.push_back(api_key);
+    }
+    if (once) args.push_back("--once");
+    std::vector<char*> cargs;
+    for (auto& s : args) cargs.push_back(s.data());
+    cargs.push_back(nullptr);
+    ::execvp(tui_bin.c_str(), cargs.data());
+    std::fprintf(stderr, "Headless fallback failed to exec %s; build with `make warpgrid-tui`.\n", tui_bin.c_str());
+    std::exit(127);
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    AppState st;
+    if (const char* env_url = std::getenv("WARPGRID_URL"); env_url && env_url[0] != '\0') st.endpoint = env_url;
+    if (const char* env_key = std::getenv("WARPGRID_API_KEY"); env_key && env_key[0] != '\0') st.api_key = env_key;
+    bool force_tui = false;
+    bool once = false;
+
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        if ((a == "--url" || a == "-u") && i + 1 < argc) st.endpoint = argv[++i];
+        else if (a == "--api-key" && i + 1 < argc) st.api_key = argv[++i];
+        else if (a == "--interval" && i + 1 < argc) st.interval_ms = std::clamp(std::atoi(argv[++i]), 100, 10000);
+        else if (a == "--tui") force_tui = true;
+        else if (a == "--once") { force_tui = true; once = true; }
+        else if (a == "-h" || a == "--help") {
+            std::fprintf(stderr,
+                         "Usage: %s [--url http://127.0.0.1:8080] [--api-key KEY] [--interval 500] [--tui] [--once]\n",
+                         argv[0]);
+            return 0;
+        }
+    }
+
+    const char* disp = std::getenv("DISPLAY");
+    const char* wayl = std::getenv("WAYLAND_DISPLAY");
+    const bool headless = (!disp || disp[0] == '\0') && (!wayl || wayl[0] == '\0');
+    if (force_tui || headless) {
+        exec_tui_fallback(argv[0], st.endpoint, st.api_key, st.interval_ms, once);
+    }
+
+    st.poller = std::thread([&st]() {
+        while (st.running.load()) {
+            auto snap = warpgrid::dash::fetch_status(st.endpoint, st.api_key);
+            {
+                std::lock_guard<std::mutex> lk(st.mu);
+                st.latest = snap;
+                if (snap.ok) {
+                    if (!snap.history.empty() && st.tps_ring.empty()) {
+                        for (const auto& h : snap.history) st.tps_ring.push_back(h.tok_per_sec);
+                    } else {
+                        st.tps_ring.push_back(snap.live_tok_per_sec);
+                    }
+                    if (st.tps_ring.size() > 60) {
+                        st.tps_ring.erase(st.tps_ring.begin(),
+                                          st.tps_ring.begin() + static_cast<std::ptrdiff_t>(st.tps_ring.size() - 60));
+                    }
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(st.interval_ms));
+        }
+    });
+
+    GtkApplication* app = gtk_application_new("org.warpgrid.ultralightdash", G_APPLICATION_DEFAULT_FLAGS);
+    g_signal_connect(app, "activate", G_CALLBACK(on_activate), &st);
+    char* gtk_argv[2] = {argv[0], nullptr};
+    int status = g_application_run(G_APPLICATION(app), 1, gtk_argv);
+    g_object_unref(app);
+
+    st.running.store(false);
+    if (st.poller.joinable()) st.poller.join();
+    return status;
+}
