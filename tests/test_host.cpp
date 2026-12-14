@@ -3911,6 +3911,20 @@ static void test_metal_cold_expert_lru_prefill_does_not_pollute() {
     // Decode-learned experts {0, 1} survive; streamed-only {2, 3} were evicted.
     stream_lru.prepare_batch(0, dec_hot, 2, slots, misses, true);
     EXPECT_EQ(misses.size(), 0u);
+
+    // Relocating a hot decode expert via populate_contiguous(..., false) preserves its decode priority.
+    ink::MetalColdExpertLru reloc;
+    reloc.init(6);
+    int32_t seed_other[4] = {10, 11, 12, 13};
+    reloc.prepare_batch(1, seed_other, 4, slots, misses, true); // occupies slots 0..3
+    int32_t hot_l0[1] = {2};
+    reloc.prepare_batch(0, hot_l0, 1, slots, misses, true);     // occupies slot 4 (outside 0..3)
+    reloc.prepare_batch(0, hot_l0, 1, slots, misses, true);     // freq=2
+    reloc.populate_contiguous(0, 0, 4, false);                  // relocates (0,2) into slot 2
+    int32_t pf_fill[3] = {30, 31, 32};
+    reloc.prepare_batch(2, pf_fill, 3, slots, misses, false);   // should evict empty slot 4/5 and prefill-only {0,1,3}, keeping (0,2)
+    reloc.prepare_batch(0, hot_l0, 1, slots, misses, true);
+    EXPECT_EQ(misses.size(), 0u);
 }
 
 static void test_tier_lfu_aged_lru_policy_learned_score() {

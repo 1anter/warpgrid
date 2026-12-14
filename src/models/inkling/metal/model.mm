@@ -1701,7 +1701,9 @@ struct Inkling2Model::Impl {
             }
         } cold_stream;
 
-        if (T >= 64 && cold_pool_slots >= cfg.n_routed_experts &&
+        const bool cold_is_decode_like = (batched_seq ? (batch_L <= 8) : (T <= 8)) || save_conv_snaps;
+
+        if (!cold_is_decode_like && T >= 64 && cold_pool_slots >= cfg.n_routed_experts &&
             !profile_stages && !capture_imatrix && cold_io_queue != nil) {
             for (const auto& vis : visits) {
                 if (layers[static_cast<size_t>(vis.first)].is_cold_moe) {
@@ -3195,8 +3197,7 @@ struct Inkling2Model::Impl {
                         cb = [queue commandBuffer];
                         enc = [cb computeCommandEncoder];
                     } else {
-                        const bool is_decode_like = (batched_seq ? (batch_L <= 8) : (T <= 8)) || save_conv_snaps;
-                        dispatch_cold_moe(cb, enc, concurrent_t1, i, lw, cfg, T, D, mp, sync_b, is_decode_like);
+                        dispatch_cold_moe(cb, enc, concurrent_t1, i, lw, cfg, T, D, mp, sync_b, cold_is_decode_like);
                     }
                     flush_stage(prof_moe_nvfp4_ms);
                 } else if (lw.is_q3 && T >= 2) {

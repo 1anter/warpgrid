@@ -282,6 +282,21 @@ public:
             start_slot + num_experts > static_cast<int>(slots_.size())) {
             return;
         }
+        struct SavedDecodeMeta {
+            uint64_t last_used = 0;
+            uint32_t freq = 0;
+        };
+        std::vector<SavedDecodeMeta> saved(static_cast<size_t>(num_experts));
+        for (int e = 0; e < num_experts; ++e) {
+            uint64_t key = make_key(layer_id, e);
+            auto it = key_to_slot_.find(key);
+            if (it != key_to_slot_.end()) {
+                const auto& prev = slots_[static_cast<size_t>(it->second)];
+                if (prev.last_used > 0u || prev.freq > 0u) {
+                    saved[static_cast<size_t>(e)] = {prev.last_used, prev.freq};
+                }
+            }
+        }
         invalidate_slot_range(start_slot, num_experts);
         for (int e = 0; e < num_experts; ++e) {
             uint64_t key = make_key(layer_id, e);
@@ -298,10 +313,15 @@ public:
             int s = start_slot + e;
             auto& entry = slots_[static_cast<size_t>(s)];
             entry.key = key;
+            const auto& prev = saved[static_cast<size_t>(e)];
             if (is_decode_like) {
                 entry.last_used = ++tick_;
                 entry.prefill_order = 0;
-                entry.freq = 1;
+                entry.freq = (prev.freq > 0u) ? std::min<uint32_t>(32u, prev.freq + 1u) : 1u;
+            } else if (prev.last_used > 0u || prev.freq > 0u) {
+                entry.last_used = prev.last_used;
+                entry.prefill_order = 0;
+                entry.freq = prev.freq;
             } else {
                 entry.last_used = 0;
                 entry.prefill_order = ++prefill_tick_;
