@@ -2654,11 +2654,21 @@ void Qwen4Model::capture_tiered_decode_graphs(int slot_id) {
 
                     Q4_CUDA_CHECK(cudaEventRecord(fork_ev, stream));
                     Q4_CUDA_CHECK(cudaStreamWaitEvent(aux_stream, fork_ev, 0));
-                    launch_qwen4_attn_qk_prep_decode_dpos(
-                        d_attn_qproj, p_k, p_v, lw.attn_q_norm, lw.attn_k_norm,
-                        d_attn_q, d_attn_gate, sl.k_cache[lw.full_idx], sl.v_cache[lw.full_idx],
-                        d_pos, q_heads_loc, kv_heads_loc, cfg.head_dim,
-                        cfg.rotary_dim, cfg.rope_theta, cfg.rms_norm_eps, stream);
+                    if (kv_dtype == KvDtype::FP8) {
+                        launch_qwen4_attn_qk_prep_decode_fp8_dpos(
+                            d_attn_qproj, p_k, p_v, lw.attn_q_norm, lw.attn_k_norm,
+                            d_attn_q, d_attn_gate,
+                            sl.k_cache_fp8[lw.full_idx], sl.v_cache_fp8[lw.full_idx],
+                            sl.k_scale[lw.full_idx], sl.v_scale[lw.full_idx],
+                            d_pos, q_heads_loc, kv_heads_loc, cfg.head_dim,
+                            cfg.rotary_dim, cfg.rope_theta, cfg.rms_norm_eps, stream);
+                    } else {
+                        launch_qwen4_attn_qk_prep_decode_dpos(
+                            d_attn_qproj, p_k, p_v, lw.attn_q_norm, lw.attn_k_norm,
+                            d_attn_q, d_attn_gate, sl.k_cache[lw.full_idx], sl.v_cache[lw.full_idx],
+                            d_pos, q_heads_loc, kv_heads_loc, cfg.head_dim,
+                            cfg.rotary_dim, cfg.rope_theta, cfg.rms_norm_eps, stream);
+                    }
                     launch_qwen4_qsa_prep_and_compress_dpos(
                         d_idx_qk, lw.idx_q_norm, lw.idx_k_norm,
                         d_idx_q, sl.idx_k_tail[lw.full_idx], sl.idx_comp_k[lw.full_idx],
@@ -2667,13 +2677,25 @@ void Qwen4Model::capture_tiered_decode_graphs(int slot_id) {
                     Q4_CUDA_CHECK(cudaEventRecord(join_ev, aux_stream));
                     Q4_CUDA_CHECK(cudaStreamWaitEvent(stream, join_ev, 0));
 
-                    launch_qwen4_sparse_attn_dpos(
-                        d_attn_q, d_attn_gate, sl.k_cache[lw.full_idx], sl.v_cache[lw.full_idx],
-                        d_idx_q, sl.idx_comp_k[lw.full_idx], d_qsa_scores, d_qsa_sel,
-                        d_attn_part_o, d_attn_part_ml, d_attn_out,
-                        1, d_pos, max_groups_stride, q_heads_loc, kv_heads_loc, cfg.head_dim,
-                        cfg.indexer_n_heads, cfg.indexer_head_dim, cfg.indexer_compress_ratio, cfg.indexer_budget,
-                        stream);
+                    if (kv_dtype == KvDtype::FP8) {
+                        launch_qwen4_sparse_attn_fp8_dpos(
+                            d_attn_q, d_attn_gate,
+                            sl.k_cache_fp8[lw.full_idx], sl.v_cache_fp8[lw.full_idx],
+                            sl.k_scale[lw.full_idx], sl.v_scale[lw.full_idx],
+                            d_idx_q, sl.idx_comp_k[lw.full_idx], d_qsa_scores, d_qsa_sel,
+                            d_attn_part_o, d_attn_part_ml, d_attn_out,
+                            1, d_pos, max_groups_stride, q_heads_loc, kv_heads_loc, cfg.head_dim,
+                            cfg.indexer_n_heads, cfg.indexer_head_dim, cfg.indexer_compress_ratio, cfg.indexer_budget,
+                            stream);
+                    } else {
+                        launch_qwen4_sparse_attn_dpos(
+                            d_attn_q, d_attn_gate, sl.k_cache[lw.full_idx], sl.v_cache[lw.full_idx],
+                            d_idx_q, sl.idx_comp_k[lw.full_idx], d_qsa_scores, d_qsa_sel,
+                            d_attn_part_o, d_attn_part_ml, d_attn_out,
+                            1, d_pos, max_groups_stride, q_heads_loc, kv_heads_loc, cfg.head_dim,
+                            cfg.indexer_n_heads, cfg.indexer_head_dim, cfg.indexer_compress_ratio, cfg.indexer_budget,
+                            stream);
+                    }
                     linear_proj(1, D, q_dim, d_attn_out, lw.attn_o_proj, lw.attn_o_fp4, d_sub_out);
                 }
 
