@@ -409,11 +409,23 @@ public:
             }
             uint64_t key = make_key(layer_id, unique_experts[i]);
             entry.key = key;
+            SavedDecodeMeta prev{};
+            bool had_saved = false;
+            auto sit = saved_decode_meta_.find(key);
+            if (sit != saved_decode_meta_.end()) {
+                prev = sit->second;
+                had_saved = (prev.last_used > 0u || prev.freq > 0u);
+                saved_decode_meta_.erase(sit);
+            }
             if (is_decode_like) {
                 entry.last_used = ++tick_;
                 entry.prefill_order = 0;
-                entry.freq = 1u;
+                entry.freq = had_saved ? std::min<uint32_t>(32u, prev.freq + 1u) : 1u;
                 maybe_decay_freq();
+            } else if (had_saved) {
+                entry.last_used = prev.last_used;
+                entry.prefill_order = 0;
+                entry.freq = prev.freq;
             } else {
                 entry.last_used = 0;
                 entry.prefill_order = ++prefill_tick_;

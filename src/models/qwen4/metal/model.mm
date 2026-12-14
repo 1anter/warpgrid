@@ -6510,6 +6510,8 @@ int32_t Qwen4Model::forward_and_greedy(const int32_t* h_tokens, int T, int start
 
     const int saved_tail_rem = prefill_tail_remaining;
     prefill_tail_remaining = 0;
+    const bool explicit_prefill = next_forward_is_prefill;
+    next_forward_is_prefill = false;
     const bool allow_prune = (prefill_topk > 0 && prefill_topk < cfg.num_experts_per_tok && (T + saved_tail_rem) >= 32);
     const int exact_tail = std::max(0, prefill_exact_tail);
     const uint32_t eff_prune_k = allow_prune ? (uint32_t)prefill_topk : 0u;
@@ -6535,7 +6537,7 @@ int32_t Qwen4Model::forward_and_greedy(const int32_t* h_tokens, int T, int start
             }
         }
         const bool prev_cold_prefill_ctx = impl_->cold_prefill_context;
-        impl_->cold_prefill_context = ((T + saved_tail_rem) > 8);
+        impl_->cold_prefill_context = explicit_prefill || ((T + saved_tail_rem) > 8);
         struct ColdPrefillCtxGuard {
             bool& flag;
             bool prev;
@@ -6610,6 +6612,8 @@ void Qwen4Model::forward_logits(const int32_t* h_tokens, int T, int start_pos, s
 
     const int saved_tail_rem = prefill_tail_remaining;
     prefill_tail_remaining = 0;
+    const bool explicit_prefill = next_forward_is_prefill;
+    next_forward_is_prefill = false;
     const bool allow_prune = (prefill_topk > 0 && prefill_topk < cfg.num_experts_per_tok && (T + saved_tail_rem) >= 32);
     const int exact_tail = std::max(0, prefill_exact_tail);
     const uint32_t eff_prune_k = allow_prune ? (uint32_t)prefill_topk : 0u;
@@ -6635,7 +6639,7 @@ void Qwen4Model::forward_logits(const int32_t* h_tokens, int T, int start_pos, s
             }
         }
         const bool prev_cold_prefill_ctx = impl_->cold_prefill_context;
-        impl_->cold_prefill_context = ((T + saved_tail_rem) > 8);
+        impl_->cold_prefill_context = explicit_prefill || ((T + saved_tail_rem) > 8);
         struct ColdPrefillCtxGuard {
             bool& flag;
             bool prev;

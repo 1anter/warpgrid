@@ -58,6 +58,8 @@ public:
     int prefill_tail_remaining = 0;
 
     void set_prefill_tail_remaining(int rem) { prefill_tail_remaining = rem > 0 ? rem : 0; }
+    bool next_forward_is_prefill = false;
+    void set_next_forward_is_prefill(bool pf) { next_forward_is_prefill = pf; }
 
     Inkling2Model();
     ~Inkling2Model();

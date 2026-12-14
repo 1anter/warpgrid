@@ -3938,6 +3938,23 @@ static void test_metal_cold_expert_lru_prefill_does_not_pollute() {
     ring.prepare_batch(1, ring_pf, 2, slots, misses, false); // should evict prefill-only {0, 2}, keeping {1, 3}
     ring.prepare_batch(0, ring_hot, 2, slots, misses, true);
     EXPECT_EQ(misses.size(), 0u);
+
+    // Streamed-out decode expert reloaded later via prepare_batch recovers its saved decode history.
+    ink::MetalColdExpertLru reload_lru;
+    reload_lru.init(4);
+    int32_t l0_hot[1] = {1};
+    reload_lru.prepare_batch(0, l0_hot, 1, slots, misses, true);
+    reload_lru.prepare_batch(0, l0_hot, 1, slots, misses, true);
+    reload_lru.prepare_batch(0, l0_hot, 1, slots, misses, true); // freq=3
+    reload_lru.invalidate_slot_range(0, 4);
+    reload_lru.populate_contiguous(5, 0, 4, false); // ring ends holding layer 5, not layer 0
+    // Reloading (0, 1) during prefill still recovers its decode priority over prefill-only layer 5 entries.
+    reload_lru.prepare_batch(0, l0_hot, 1, slots, misses, false);
+    EXPECT_EQ(misses.size(), 1u);
+    int32_t l6_pf[3] = {10, 11, 12};
+    reload_lru.prepare_batch(6, l6_pf, 3, slots, misses, false); // evicts remaining 3 prefill-only slots
+    reload_lru.prepare_batch(0, l0_hot, 1, slots, misses, true);
+    EXPECT_EQ(misses.size(), 0u);
 }
 
 static void test_tier_lfu_aged_lru_policy_learned_score() {
