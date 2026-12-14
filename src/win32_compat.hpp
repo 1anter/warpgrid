@@ -85,6 +85,31 @@ inline ssize_t pread_fd(int fd, void* dst, size_t nbytes, int64_t offset) {
     return static_cast<ssize_t>(got);
 }
 
+// 64-bit positional write shim for CRT file descriptors on Windows (no POSIX pwrite).
+inline ssize_t pwrite_fd(int fd, const void* src, size_t nbytes, int64_t offset) {
+    if (offset < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (nbytes == 0) return 0;
+    HANDLE h = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
+    if (h == INVALID_HANDLE_VALUE) {
+        errno = EBADF;
+        return -1;
+    }
+    const DWORD chunk = static_cast<DWORD>(nbytes > (1ULL << 30) ? (1ULL << 30) : nbytes);
+    OVERLAPPED ov{};
+    const uint64_t uoff = static_cast<uint64_t>(offset);
+    ov.Offset = static_cast<DWORD>(uoff & 0xFFFFFFFFULL);
+    ov.OffsetHigh = static_cast<DWORD>((uoff >> 32) & 0xFFFFFFFFULL);
+    DWORD written = 0;
+    if (!WriteFile(h, src, chunk, &written, &ov)) {
+        errno = EIO;
+        return -1;
+    }
+    return static_cast<ssize_t>(written);
+}
+
 // Read-only memory-map shim for CRT file descriptors on Windows (no <sys/mman.h>).
 inline void* mmap_readonly_fd(int fd, size_t /*size*/) {
     HANDLE h = reinterpret_cast<HANDLE>(_get_osfhandle(fd));

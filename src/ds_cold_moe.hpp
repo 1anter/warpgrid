@@ -1,6 +1,7 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -14,6 +15,10 @@
 
 #ifdef _WIN32
 #include "win32_compat.hpp"
+#include <fcntl.h>
+#include <io.h>
+#include <process.h>
+#include <sys/stat.h>
 #else
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -111,6 +116,10 @@ inline std::string ds_cold_moe_file_path(const std::string& dir, uint32_t tp_ran
     return (std::filesystem::path(dir) / fname).string();
 }
 
+inline std::filesystem::path ds_cold_moe_fs_path(const std::string& p) {
+    return std::filesystem::path(p);
+}
+
 // Parse optional expert routing frequency profile:
 // Lines of "layer expert hits" (comments start with '#').
 inline bool load_ds_expert_profile(const std::string& path,
@@ -119,7 +128,7 @@ inline bool load_ds_expert_profile(const std::string& path,
                                    std::string& err) {
     out_counts.assign(static_cast<size_t>(std::max(0, num_layers)) * static_cast<size_t>(std::max(0, n_experts)), 0ull);
     if (path.empty()) return true;
-    std::ifstream f(path);
+    std::ifstream f(ds_cold_moe_fs_path(path));
     if (!f) {
         err = "failed to open expert profile: " + path;
         return false;
@@ -147,6 +156,69 @@ inline bool load_ds_expert_profile(const std::string& path,
     return true;
 }
 
+// Atomically create a unique temporary file with exclusive flags (never follows symlinks).
+inline bool ds_cold_moe_create_unique_temp(const std::string& base_path,
+                                           int& out_fd,
+                                           std::string& out_tmp_path,
+                                           std::string& err) {
+    out_fd = -1;
+    out_tmp_path.clear();
+#ifdef _WIN32
+    static std::atomic<uint64_t> s_seq{0};
+    const int pid = ::_getpid();
+    for (int attempt = 0; attempt < 64; ++attempt) {
+        uint64_t seq = s_seq.fetch_add(1ull, std::memory_order_relaxed);
+        std::string cand = base_path + ".tmp." + std::to_string(pid) + "." + std::to_string(seq);
+        std::filesystem::path pcand = ds_cold_moe_fs_path(cand);
+        HANDLE h = CreateFileW(pcand.c_str(), GENERIC_READ | GENERIC_WRITE,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h != INVALID_HANDLE_VALUE) {
+            int fd = ::_open_osfhandle(reinterpret_cast<intptr_t>(h), _O_RDWR | _O_BINARY);
+            if (fd < 0) {
+                CloseHandle(h);
+                DeleteFileW(pcand.c_str());
+                err = std::string("_open_osfhandle failed for ") + cand + ": " + std::strerror(errno);
+                return false;
+            }
+            out_fd = fd;
+            out_tmp_path = std::move(cand);
+            return true;
+        }
+        DWORD le = GetLastError();
+        if (le != ERROR_FILE_EXISTS && le != ERROR_ALREADY_EXISTS) {
+            err = "CreateFileW failed for " + cand + " (error " + std::to_string(le) + ")";
+            return false;
+        }
+    }
+    err = "failed to create unique temp file for " + base_path;
+    return false;
+#else
+    std::string tmpl = base_path + ".tmp.XXXXXX";
+    std::vector<char> tmpl_buf(tmpl.begin(), tmpl.end());
+    tmpl_buf.push_back('\0');
+    int fd = ::mkstemp(tmpl_buf.data());
+    if (fd < 0) {
+        err = std::string("mkstemp failed for ") + base_path + ": " + std::strerror(errno);
+        return false;
+    }
+    out_fd = fd;
+    out_tmp_path = std::string(tmpl_buf.data());
+    return true;
+#endif
+}
+
+inline void ds_cold_moe_close_fd(int& fd) noexcept {
+    if (fd >= 0) {
+#ifdef _WIN32
+        ::_close(fd);
+#else
+        ::close(fd);
+#endif
+        fd = -1;
+    }
+}
+
 // Atomically write per-layer expert routing hit counters.
 inline bool save_ds_expert_profile(const std::string& path,
                                    int num_layers, int n_experts,
@@ -161,43 +233,15 @@ inline bool save_ds_expert_profile(const std::string& path,
         return false;
     }
     std::error_code ec;
-    std::filesystem::path dst(path);
+    std::filesystem::path dst = ds_cold_moe_fs_path(path);
     if (dst.has_parent_path()) {
         std::filesystem::create_directories(dst.parent_path(), ec);
     }
-    std::string tmpl = path + ".tmp.XXXXXX";
-    std::vector<char> tmpl_buf(tmpl.begin(), tmpl.end());
-    tmpl_buf.push_back('\0');
-#ifdef _WIN32
-    std::string tmp_path = path + ".tmp.0";
-    {
-        std::ofstream f(tmp_path, std::ios::binary | std::ios::trunc);
-        if (!f) {
-            err = "failed to create temp profile file: " + tmp_path;
-            return false;
-        }
-        f << "# warpgrid-ds-expert-profile v1\n";
-        f << "# layer expert hits\n";
-        for (int l = 0; l < num_layers; ++l) {
-            for (int e = 0; e < n_experts; ++e) {
-                uint64_t c = counts[static_cast<size_t>(l) * static_cast<size_t>(n_experts) + static_cast<size_t>(e)];
-                if (c > 0ull) f << l << ' ' << e << ' ' << c << '\n';
-            }
-        }
-        f.flush();
-        if (!f.good()) {
-            err = "failed writing temp profile file: " + tmp_path;
-            std::filesystem::remove(tmp_path, ec);
-            return false;
-        }
-    }
-#else
-    int fd = ::mkstemp(tmpl_buf.data());
-    if (fd < 0) {
-        err = std::string("mkstemp failed for ") + path + ": " + std::strerror(errno);
+    int fd = -1;
+    std::string tmp_path;
+    if (!ds_cold_moe_create_unique_temp(path, fd, tmp_path, err)) {
         return false;
     }
-    std::string tmp_path(tmpl_buf.data());
     std::ostringstream oss;
     oss << "# warpgrid-ds-expert-profile v1\n";
     oss << "# layer expert hits\n";
@@ -210,23 +254,43 @@ inline bool save_ds_expert_profile(const std::string& path,
     const std::string data = oss.str();
     size_t written = 0;
     while (written < data.size()) {
+#ifdef _WIN32
+        unsigned int chunk = static_cast<unsigned int>(std::min<size_t>(data.size() - written, 1u << 30));
+        int w = ::_write(fd, data.data() + written, chunk);
+#else
         ssize_t w = ::write(fd, data.data() + written, data.size() - written);
-        if (w < 0) {
-            if (errno == EINTR) continue;
-            err = std::string("write failed for ") + tmp_path + ": " + std::strerror(errno);
-            ::close(fd);
-            std::filesystem::remove(tmp_path, ec);
+#endif
+        if (w <= 0) {
+#ifndef _WIN32
+            if (w < 0 && errno == EINTR) continue;
+#endif
+            err = std::string("write failed for ") + tmp_path + ": " + (w < 0 ? std::strerror(errno) : "wrote 0 bytes");
+            ds_cold_moe_close_fd(fd);
+            std::filesystem::remove(ds_cold_moe_fs_path(tmp_path), ec);
             return false;
         }
         written += static_cast<size_t>(w);
     }
-    ::fsync(fd);
-    ::close(fd);
+#ifdef _WIN32
+    if (::_commit(fd) != 0) {
+        err = std::string("_commit failed for ") + tmp_path + ": " + std::strerror(errno);
+        ds_cold_moe_close_fd(fd);
+        std::filesystem::remove(ds_cold_moe_fs_path(tmp_path), ec);
+        return false;
+    }
+#else
+    if (::fsync(fd) != 0) {
+        err = std::string("fsync failed for ") + tmp_path + ": " + std::strerror(errno);
+        ds_cold_moe_close_fd(fd);
+        std::filesystem::remove(ds_cold_moe_fs_path(tmp_path), ec);
+        return false;
+    }
 #endif
-    std::filesystem::rename(tmp_path, dst, ec);
+    ds_cold_moe_close_fd(fd);
+    std::filesystem::rename(ds_cold_moe_fs_path(tmp_path), dst, ec);
     if (ec) {
         err = "failed renaming profile file: " + ec.message();
-        std::filesystem::remove(tmp_path, ec);
+        std::filesystem::remove(ds_cold_moe_fs_path(tmp_path), ec);
         return false;
     }
     return true;
@@ -440,12 +504,14 @@ inline bool ds_cold_moe_pwrite_exact(int fd, const void* src, size_t nbytes, uin
     size_t done = 0;
     while (done < nbytes) {
 #ifdef _WIN32
-        err = "pwrite unsupported on win32";
-        return false;
+        ssize_t w = ink::win32::pwrite_fd(fd, p + done, nbytes - done, static_cast<int64_t>(off + done));
 #else
         ssize_t w = ::pwrite(fd, p + done, nbytes - done, static_cast<off_t>(off + done));
+#endif
         if (w < 0) {
+#ifndef _WIN32
             if (errno == EINTR) continue;
+#endif
             err = std::string("pwrite failed: ") + std::strerror(errno);
             return false;
         }
@@ -454,7 +520,6 @@ inline bool ds_cold_moe_pwrite_exact(int fd, const void* src, size_t nbytes, uin
             return false;
         }
         done += static_cast<size_t>(w);
-#endif
     }
     return true;
 }
@@ -507,7 +572,7 @@ public:
         abort();
         final_path_ = path;
         std::error_code ec;
-        std::filesystem::path p(path);
+        std::filesystem::path p = ds_cold_moe_fs_path(path);
         if (p.has_parent_path()) {
             std::filesystem::create_directories(p.parent_path(), ec);
             if (ec) {
@@ -515,20 +580,9 @@ public:
                 return false;
             }
         }
-#ifdef _WIN32
-        err = "DsColdMoeStoreWriter unsupported on win32";
-        return false;
-#else
-        std::string tmpl = path + ".tmp.XXXXXX";
-        std::vector<char> tmpl_buf(tmpl.begin(), tmpl.end());
-        tmpl_buf.push_back('\0');
-        fd_ = ::mkstemp(tmpl_buf.data());
-        if (fd_ < 0) {
-            err = std::string("mkstemp failed for ") + path + ": " + std::strerror(errno);
+        if (!ds_cold_moe_create_unique_temp(path, fd_, tmp_path_, err)) {
             return false;
         }
-        tmp_path_ = std::string(tmpl_buf.data());
-#endif
         hdr_ = DsColdMoeFileHeader{};
         hdr_.tp_size = tp_size;
         hdr_.tp_rank = tp_rank;
@@ -596,39 +650,65 @@ public:
         if (!ds_cold_moe_pwrite_exact(fd_, &hdr_, sizeof(hdr_), 0ull, err)) {
             return false;
         }
-#ifndef _WIN32
-        if (::ftruncate(fd_, static_cast<off_t>(hdr_.file_size)) != 0) {
-            err = std::string("ftruncate failed: ") + std::strerror(errno);
+#ifdef _WIN32
+        errno_t ch_rc = ::_chsize_s(fd_, static_cast<__int64>(hdr_.file_size));
+        if (ch_rc != 0) {
+            err = std::string("_chsize_s failed: ") + std::strerror(ch_rc);
+            abort();
             return false;
         }
-        ::fsync(fd_);
+        if (::_commit(fd_) != 0) {
+            err = std::string("_commit failed: ") + std::strerror(errno);
+            abort();
+            return false;
+        }
+        ds_cold_moe_close_fd(fd_);
+#else
+        if (::ftruncate(fd_, static_cast<off_t>(hdr_.file_size)) != 0) {
+            err = std::string("ftruncate failed: ") + std::strerror(errno);
+            abort();
+            return false;
+        }
+        if (::fsync(fd_) != 0) {
+            err = std::string("fsync failed: ") + std::strerror(errno);
+            abort();
+            return false;
+        }
 #ifdef __linux__
         ::posix_fadvise(fd_, 0, 0, POSIX_FADV_DONTNEED);
 #endif
-        ::close(fd_);
-        fd_ = -1;
+        ds_cold_moe_close_fd(fd_);
 #endif
         std::error_code ec;
-        std::filesystem::rename(tmp_path_, final_path_, ec);
-        if (ec) {
-            err = "rename failed: " + ec.message();
-            std::filesystem::remove(tmp_path_, ec);
+#ifdef _WIN32
+        std::filesystem::path ptmp = ds_cold_moe_fs_path(tmp_path_);
+        std::filesystem::path pdst = ds_cold_moe_fs_path(final_path_);
+        if (!MoveFileExW(ptmp.c_str(), pdst.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            DWORD le = GetLastError();
+            DeleteFileW(ptmp.c_str());
+            tmp_path_.clear();
+            err = "MoveFileExW failed (error " + std::to_string(le) + ")";
             return false;
         }
+#else
+        std::filesystem::rename(ds_cold_moe_fs_path(tmp_path_), ds_cold_moe_fs_path(final_path_), ec);
+        if (ec) {
+            err = "rename failed: " + ec.message();
+            std::filesystem::remove(ds_cold_moe_fs_path(tmp_path_), ec);
+            tmp_path_.clear();
+            return false;
+        }
+#endif
+        tmp_path_.clear();
         if (out_bytes) *out_bytes = hdr_.file_size;
         return true;
     }
 
     void abort() noexcept {
-        if (fd_ >= 0) {
-#ifndef _WIN32
-            ::close(fd_);
-#endif
-            fd_ = -1;
-        }
+        ds_cold_moe_close_fd(fd_);
         if (!tmp_path_.empty()) {
             std::error_code ec;
-            std::filesystem::remove(tmp_path_, ec);
+            std::filesystem::remove(ds_cold_moe_fs_path(tmp_path_), ec);
             tmp_path_.clear();
         }
     }
@@ -648,12 +728,7 @@ public:
     DsColdMoeStoreReader& operator=(const DsColdMoeStoreReader&) = delete;
 
     void close() noexcept {
-        if (fd_ >= 0) {
-#ifndef _WIN32
-            ::close(fd_);
-#endif
-            fd_ = -1;
-        }
+        ds_cold_moe_close_fd(fd_);
         records_.clear();
         lookup_.clear();
     }
@@ -671,8 +746,26 @@ public:
         close();
         path_ = path;
 #ifdef _WIN32
-        err = "DsColdMoeStoreReader unsupported on win32";
-        return false;
+        std::filesystem::path p = ds_cold_moe_fs_path(path);
+        HANDLE h = CreateFileW(p.c_str(), GENERIC_READ,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            err = "CreateFileW failed (error " + std::to_string(GetLastError()) + ")";
+            return false;
+        }
+        fd_ = ::_open_osfhandle(reinterpret_cast<intptr_t>(h), _O_RDONLY | _O_BINARY);
+        if (fd_ < 0) {
+            CloseHandle(h);
+            err = std::string("_open_osfhandle failed: ") + std::strerror(errno);
+            return false;
+        }
+        struct _stat64 st{};
+        if (::_fstat64(fd_, &st) != 0 || st.st_size < static_cast<__int64>(sizeof(DsColdMoeFileHeader))) {
+            err = "file too small or fstat failed";
+            close();
+            return false;
+        }
 #else
         fd_ = ::open(path.c_str(), O_RDONLY);
         if (fd_ < 0) {
@@ -685,6 +778,7 @@ public:
             close();
             return false;
         }
+#endif
         const uint64_t actual_sz = static_cast<uint64_t>(st.st_size);
         if (!ds_cold_moe_pread_exact(fd_, &hdr_, sizeof(hdr_), 0ull, err)) {
             close();
@@ -770,7 +864,6 @@ public:
         ::posix_fadvise(fd_, 0, 0, POSIX_FADV_RANDOM);
 #endif
         return true;
-#endif
     }
 
     const DsColdMoeRecord* find_record(uint32_t layer, uint32_t orig_expert_id) const noexcept {

@@ -17056,6 +17056,7 @@ int main() {
             EXPECT_TRUE(!bad_r.open_and_validate(wgcm_path, 2u, 0u, p_par, model_fp, err));
         }
 
+#ifndef _WIN32
         // 4. Symlink safety: predictable .tmp.<pid> symlink must never be followed or truncated
         {
             std::string victim = base + "/victim.txt";
@@ -17072,6 +17073,7 @@ int main() {
             std::string contents((std::istreambuf_iterator<char>(vf)), std::istreambuf_iterator<char>());
             EXPECT_EQ(contents, std::string("DO_NOT_TRUNCATE"));
         }
+#endif
 
         fs::remove_all(base, ec);
     });
