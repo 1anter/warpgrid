@@ -1401,16 +1401,9 @@ void Inkling2Model::fill_cold_moe_metrics(ColdMoeMetrics& cm) const {
     cm.active = tier_mgr.active();
     if (!cm.active) return;
     const auto& s = tier_mgr.stats();
-    cm.total_expert_calls = s.total_expert_calls;
-    cm.vram_hits = s.vram_hits;
-    cm.cpu_executions = s.cpu_executions;
-    cm.pcie_streams = s.pcie_streams;
-    cm.vram_promotions = s.vram_promotions;
-    cm.ram_lru_misses = s.ram_lru_misses;
-    cm.lfu_decays = s.lfu_decays;
+    cm.set_tier_stats(s);
     cm.ghost_hits = s.ghost_hits;
     cm.scan_rejections = s.scan_rejections;
-    cm.nvme_bytes_read = s.nvme_bytes_read;
 }
 
 uint64_t Inkling2Model::compute_model_fingerprint(const std::string& model_dir) const {

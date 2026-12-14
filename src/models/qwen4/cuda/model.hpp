@@ -22,6 +22,8 @@
 
 namespace ink {
 
+struct ColdMoeMetrics;
+
 struct RuntimeProfile;
 
 struct Qwen4Nvfp4Weight {
@@ -506,6 +508,7 @@ public:
     // Optional features (variadic stubs until wired in hill-climbing)
     bool has_vision() const { return false; }
     bool ssd_cache_enabled() const { return false; }
+    void fill_cold_moe_metrics(ColdMoeMetrics& cm) const;
     void fill_runtime_profile(RuntimeProfile& p) const; // startup only
     bool supports_ragged_prefill() const { return false; }
     int  max_dspark_slots() const { return df2.loaded ? (batch_spec_enabled ? max_slots : 1) : 0; }

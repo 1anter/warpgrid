@@ -4,6 +4,8 @@
 //   Tier 2: Host RAM + P-Core CPU AVX2/FMA Parallel Execution & Pinned PCIe Staging
 //   Tier 3: NVMe SSD Backing (zero-copy mmap-direct OR --ram-budget bounded pread LRU)
 #include "hw_affinity.hpp"
+#include "expert_offload.hpp"
+#include "tier_policy.hpp"
 #include "models/qwen4/cuda/kernels.cuh"
 #include "safetensors.hpp"
 
@@ -44,6 +46,7 @@ struct Qwen4TierStats {
     uint64_t pcie_streams = 0;
     uint64_t vram_promotions = 0;
     uint64_t ram_lru_misses = 0;
+    uint64_t nvme_bytes_read = 0;
     uint64_t lfu_decays = 0;
     double cal_h2d_ms = 0.0;
     double cal_cpu_m1_ms = 0.0;
@@ -422,14 +425,9 @@ public:
             sizeof(float) * (size_t)max_T_ * K_ * inter_ + (4ULL << 20);
         const size_t pool_budget = (vram_budget_bytes > fp32_aux_bytes) ? (vram_budget_bytes - fp32_aux_bytes) : 0;
         const int min_slots = kStageSlots + std::max(K_ * 2, 16);
-        int total_pool_slots = (int)(pool_budget / layout_.off.slot_stride);
-        if (total_pool_slots < min_slots) {
-            total_pool_slots = min_slots;
-        }
-        if (total_pool_slots > total_exp + kStageSlots) {
-            total_pool_slots = total_exp + kStageSlots;
-        }
-        total_vram_slots_ = total_pool_slots;
+        const int max_slots = total_exp + kStageSlots;
+        const int slots_fit = expert_slot_count(pool_budget, layout_.off.slot_stride, max_slots);
+        total_vram_slots_ = std::min(max_slots, std::max(min_slots, slots_fit));
         num_vram_slots_ = total_vram_slots_ - kStageSlots; // [0..num_vram_slots_) = hot LFU cache, [num_vram_slots_..total_vram_slots_) = PCIe stage
 
         cudaError_t err = cudaMalloc(&d_vram_pool_, (size_t)total_vram_slots_ * layout_.off.slot_stride);
@@ -461,7 +459,7 @@ public:
             size_t ram_bytes = (ram_budget_gb > 0.0)
                 ? (size_t)(ram_budget_gb * 1024.0 * 1024.0 * 1024.0)
                 : (size_t)(2ULL * 1024ULL * 1024ULL * 1024ULL);
-            ram_lru_slots_ = std::max(64, std::min(total_exp, (int)(ram_bytes / layout_.off.slot_stride)));
+            ram_lru_slots_ = std::max(64, expert_slot_count(ram_bytes, layout_.off.slot_stride, total_exp));
             ram_lru_buf_.resize((size_t)ram_lru_slots_ * layout_.off.slot_stride);
             ram_lru_slot_expert_.assign(ram_lru_slots_, -1);
             ram_lru_slot_stamp_.assign(ram_lru_slots_, 0);
@@ -538,7 +536,7 @@ public:
         stats_.total_expert_calls += (uint64_t)n_tk;
         ++layer_call_counter_;
         if ((layer_call_counter_ & 1023u) == 0u) {
-            for (uint32_t& f : vram_slot_freq_) f >>= 1;
+            TierLfuAgedLruPolicy::decay(vram_slot_freq_);
             ++stats_.lfu_decays;
         }
 
@@ -748,7 +746,7 @@ public:
                         install_vram_slot(target_slot, gid);
                         ++stats_.vram_promotions;
                     }
-                    ++stats_.pcie_streams;
+                    stats_.pcie_streams += (uint64_t)pcie_groups[gid].size();
                     for (const auto& tw : pcie_groups[gid]) {
                         batch_tok_jobs[tw.first].push_back({target_slot, tw.second});
                     }
@@ -813,12 +811,10 @@ private:
 
     void pack_expert_direct(int gid, uint8_t* dst) {
         const auto& ref = experts_[gid];
+        ExpertReadBatch<6> batch(dst, layout_.off.slot_stride);
         auto copy_t = [&](const uint8_t* ptr, const std::string& name, size_t off, size_t len) {
-            if (ptr) {
-                std::memcpy(dst + off, ptr, len);
-            } else {
-                st_->pread_slice(name, 0, dst + off, len);
-            }
+            if (ptr) batch.mapped(ptr, st_->info(name).nbytes, 0, off, len);
+            else batch.tensor(*st_, name, 0, off, len);
         };
         copy_t(ref.p_gw,  ref.t_gw,  layout_.off.off_gate_w,  layout_.gate_w_bytes);
         copy_t(ref.p_gsc, ref.t_gsc, layout_.off.off_gate_sc, layout_.gate_sc_bytes);
@@ -826,6 +822,7 @@ private:
         copy_t(ref.p_usc, ref.t_usc, layout_.off.off_up_sc,   layout_.gate_sc_bytes);
         copy_t(ref.p_dw,  ref.t_dw,  layout_.off.off_down_w,  layout_.down_w_bytes);
         copy_t(ref.p_dsc, ref.t_dsc, layout_.off.off_down_sc, layout_.down_sc_bytes);
+        stats_.nvme_bytes_read += batch.execute().file_bytes;
         float gs[3] = {ref.gs_gate, ref.gs_up, ref.gs_down};
         std::memcpy(dst + layout_.off.off_gs, gs, sizeof(gs));
     }
@@ -837,22 +834,15 @@ private:
             return ram_lru_buf_.data() + (size_t)slot * layout_.off.slot_stride;
         }
         ++stats_.ram_lru_misses;
-        int victim = -1;
-        uint64_t best_stamp = std::numeric_limits<uint64_t>::max();
-        for (int s = 0; s < ram_lru_slots_; ++s) {
-            if (ram_lru_slot_expert_[s] < 0) { victim = s; break; }
-            if (ram_lru_slot_stamp_[s] > protected_after_clock) continue;
-            if (ram_lru_slot_stamp_[s] < best_stamp) {
-                best_stamp = ram_lru_slot_stamp_[s];
-                victim = s;
-            }
-        }
-        if (victim < 0) victim = 0;
+        const int victim = expert_victim(ram_lru_slots_,
+            [&](int i) { return ram_lru_slot_expert_[i] < 0; },
+            [&](int i) { return ram_lru_slot_stamp_[i] <= protected_after_clock; },
+            [](int) { return 0; }, [&](int i) { return ram_lru_slot_stamp_[i]; });
+        if (victim < 0) throw std::runtime_error("All Qwen4 RAM slots are protected");
         int old_gid = ram_lru_slot_expert_[victim];
         if (old_gid >= 0) expert_to_ram_slot_[old_gid] = -1;
         uint8_t* dst = ram_lru_buf_.data() + (size_t)victim * layout_.off.slot_stride;
-        pack_expert_direct(gid, dst);
-        ram_lru_slot_expert_[victim] = gid;
+        replace_expert_slot(ram_lru_slot_expert_[victim], gid, [&] { pack_expert_direct(gid, dst); });
         ram_lru_slot_stamp_[victim] = ++clock_;
         expert_to_ram_slot_[gid] = victim;
         return dst;
@@ -860,20 +850,10 @@ private:
 
     // Pick an LFU/LRU victim slot that was NOT touched during the current layer (stamp <= min_protected_stamp)
     int pick_vram_victim(uint64_t protected_after_clock) {
-        int victim = -1;
-        uint32_t best_freq = std::numeric_limits<uint32_t>::max();
-        uint64_t best_stamp = std::numeric_limits<uint64_t>::max();
-        for (int s = 0; s < num_vram_slots_; ++s) {
-            if (vram_slot_expert_[s] < 0) return s;
-            if (vram_slot_stamp_[s] > protected_after_clock) continue;
-            if (vram_slot_freq_[s] < best_freq ||
-                (vram_slot_freq_[s] == best_freq && vram_slot_stamp_[s] < best_stamp)) {
-                best_freq = vram_slot_freq_[s];
-                best_stamp = vram_slot_stamp_[s];
-                victim = s;
-            }
-        }
-        return victim;
+        return expert_victim(num_vram_slots_,
+            [&](int i) { return vram_slot_expert_[i] < 0; },
+            [&](int i) { return vram_slot_stamp_[i] <= protected_after_clock; },
+            [&](int i) { return vram_slot_freq_[i]; }, [&](int i) { return vram_slot_stamp_[i]; });
     }
 
     void install_vram_slot(int slot, int gid) {

@@ -1,5 +1,6 @@
 #pragma once
 #include "cold_moe_cache.hpp"
+#include "expert_offload.hpp"
 #include "cpu_moe.hpp"
 #include "models/inkling/cuda/kernels.cuh"
 #include "models/inkling/cuda/quant_q3_q2.cuh"
@@ -199,8 +200,7 @@ class MoeTierManager {
     uint8_t* ram_pool_pinned_ = nullptr;
     uint8_t* ram_pool_dev_ = nullptr;
     bool enable_uva_zerocopy_ = false;
-    std::vector<int> ram_slot_layer_;
-    std::vector<int> ram_slot_expert_;
+    std::vector<int> ram_slot_owner_;
     std::vector<uint64_t> ram_slot_touch_;
     std::vector<int32_t> ram_slot_of_; // [num_layers * E] -> ram slot or -1
     std::vector<cudaEvent_t> ram_slot_done_ev_;
@@ -265,21 +265,32 @@ class MoeTierManager {
         ram_slot_busy_[slot] = 1;
     }
 
-    void copy_expert_subtensor(const std::string& tname, const uint8_t* mapped,
-                               int expert, size_t len, uint8_t* dst) {
-        if (len == 0) return;
-        size_t off = (size_t)expert * len;
-        if (mapped != nullptr && !bounded_ram_mode_) {
-            std::memcpy(dst, mapped + off, len);
-        } else {
-            st_->read_slice(tname, off, dst, len);
-            stats_.nvme_bytes_read += static_cast<uint64_t>(len);
-        }
+    void read_expert_blob(const TieredLayerBacking& lb, int expert, uint8_t* dst) {
+        const auto& lo = lb.layout;
+        ExpertReadBatch<8> batch(dst, lo.total_bytes);
+        auto add = [&](const std::string& name, const uint8_t* ptr, size_t len, size_t offset) {
+            if (!len) return;
+            const size_t available = st_->info(name).nbytes;
+            if (expert < 0 || static_cast<size_t>(expert) >= available / len)
+                throw std::out_of_range("Inkling expert slice out of bounds");
+            const size_t start = static_cast<size_t>(expert) * len;
+            if (ptr) batch.mapped(ptr, available, start, offset, len);
+            else batch.tensor(*st_, name, start, offset, len);
+        };
+        add(lb.t_w13_a, lb.p_w13_a, lo.len_w13_a, lo.off_w13_a);
+        add(lb.t_w13_b, lb.p_w13_b, lo.len_w13_b, lo.off_w13_b);
+        add(lb.t_w13_sc, lb.p_w13_sc, lo.len_w13_sc, lo.off_w13_sc);
+        add(lb.t_w13_mn, lb.p_w13_mn, lo.len_w13_mn, lo.off_w13_mn);
+        add(lb.t_w2_a, lb.p_w2_a, lo.len_w2_a, lo.off_w2_a);
+        add(lb.t_w2_b, lb.p_w2_b, lo.len_w2_b, lo.off_w2_b);
+        add(lb.t_w2_sc, lb.p_w2_sc, lo.len_w2_sc, lo.off_w2_sc);
+        add(lb.t_w2_mn, lb.p_w2_mn, lo.len_w2_mn, lo.off_w2_mn);
+        const auto traffic = batch.execute();
+        stats_.nvme_bytes_read += traffic.file_bytes + (bounded_ram_mode_ ? traffic.mapped_bytes : 0);
     }
 
     int ensure_ram_expert(int layer, int expert) {
         const auto& lb = layers_[layer];
-        const auto& lo = lb.layout;
         const int key = key_idx(layer, expert);
         int slot = ram_slot_of_[key];
         if (slot >= 0) {
@@ -314,31 +325,18 @@ class MoeTierManager {
             }
         }
         if (victim < 0) {
-            uint64_t best_touch = std::numeric_limits<uint64_t>::max();
-            for (int i = 0; i < num_ram_slots_; ++i) {
-                if (!ram_slot_cpu_pin_.empty() && ram_slot_cpu_pin_[i]) continue;
-                if (ram_slot_touch_[i] < best_touch) {
-                    best_touch = ram_slot_touch_[i];
-                    victim = i;
-                }
-            }
+            victim = expert_victim(num_ram_slots_, [](int) { return false; },
+                [&](int i) { return ram_slot_cpu_pin_.empty() || !ram_slot_cpu_pin_[i]; },
+                [](int) { return 0; }, [&](int i) { return ram_slot_touch_[i]; });
+            if (victim < 0) throw std::runtime_error("All Inkling RAM slots are pinned");
             wait_ram_slot_idle(victim);
         }
 
-        if (ram_slot_layer_[victim] >= 0) {
-            ram_slot_of_[key_idx(ram_slot_layer_[victim], ram_slot_expert_[victim])] = -1;
-        }
+        int& owner = ram_slot_owner_[victim];
+        if (owner >= 0) ram_slot_of_[owner] = -1;
         uint8_t* dst = ram_pool_data() + static_cast<size_t>(victim) * slot_stride_;
-        copy_expert_subtensor(lb.t_w13_a,  nullptr, expert, lo.len_w13_a,  dst + lo.off_w13_a);
-        copy_expert_subtensor(lb.t_w13_b,  nullptr, expert, lo.len_w13_b,  dst + lo.off_w13_b);
-        copy_expert_subtensor(lb.t_w13_sc, nullptr, expert, lo.len_w13_sc, dst + lo.off_w13_sc);
-        copy_expert_subtensor(lb.t_w13_mn, nullptr, expert, lo.len_w13_mn, dst + lo.off_w13_mn);
-        copy_expert_subtensor(lb.t_w2_a,   nullptr, expert, lo.len_w2_a,   dst + lo.off_w2_a);
-        copy_expert_subtensor(lb.t_w2_b,   nullptr, expert, lo.len_w2_b,   dst + lo.off_w2_b);
-        copy_expert_subtensor(lb.t_w2_sc,  nullptr, expert, lo.len_w2_sc,  dst + lo.off_w2_sc);
-        copy_expert_subtensor(lb.t_w2_mn,  nullptr, expert, lo.len_w2_mn,  dst + lo.off_w2_mn);
-        ram_slot_layer_[victim] = layer;
-        ram_slot_expert_[victim] = expert;
+        replace_expert_slot(owner, key, [&] { read_expert_blob(lb, expert, dst); },
+                            [&] { ram_victim_sel_.release_slot(victim); });
         ram_slot_touch_[victim] = ++ram_touch_clock_;
         ram_slot_of_[key] = victim;
         ram_victim_sel_.upsert(victim, ram_slot_touch_[victim], ram_slot_touch_[victim]);
@@ -379,14 +377,7 @@ class MoeTierManager {
             std::memcpy(dst, ram_pool_data() + static_cast<size_t>(rs) * slot_stride_, lo.total_bytes);
             return;
         }
-        copy_expert_subtensor(lb.t_w13_a,  lb.p_w13_a,  expert, lo.len_w13_a,  dst + lo.off_w13_a);
-        copy_expert_subtensor(lb.t_w13_b,  lb.p_w13_b,  expert, lo.len_w13_b,  dst + lo.off_w13_b);
-        copy_expert_subtensor(lb.t_w13_sc, lb.p_w13_sc, expert, lo.len_w13_sc, dst + lo.off_w13_sc);
-        copy_expert_subtensor(lb.t_w13_mn, lb.p_w13_mn, expert, lo.len_w13_mn, dst + lo.off_w13_mn);
-        copy_expert_subtensor(lb.t_w2_a,   lb.p_w2_a,   expert, lo.len_w2_a,   dst + lo.off_w2_a);
-        copy_expert_subtensor(lb.t_w2_b,   lb.p_w2_b,   expert, lo.len_w2_b,   dst + lo.off_w2_b);
-        copy_expert_subtensor(lb.t_w2_sc,  lb.p_w2_sc,  expert, lo.len_w2_sc,  dst + lo.off_w2_sc);
-        copy_expert_subtensor(lb.t_w2_mn,  lb.p_w2_mn,  expert, lo.len_w2_mn,  dst + lo.off_w2_mn);
+        read_expert_blob(lb, expert, dst);
     }
 
     // Build zero-copy ExpertWeightView for CpuMoeExecutor (either direct mmap or bounded RAM LRU slot).
@@ -680,7 +671,7 @@ public:
     }
     int populated_ram_slots() const {
         int n = 0;
-        for (int l : ram_slot_layer_) if (l >= 0) ++n;
+        for (int owner : ram_slot_owner_) if (owner >= 0) ++n;
         return n;
     }
     int cpu_pcie_threshold() const { return cpu_pcie_threshold_; }
@@ -835,7 +826,7 @@ public:
         }
 
         const int total_experts = num_layers_ * E_;
-        num_vram_slots_ = std::min(total_experts, static_cast<int>(avail_for_pool / slot_stride_));
+        num_vram_slots_ = expert_slot_count(avail_for_pool, slot_stride_, total_experts);
         if (max_vram_slots_cap_ >= 0) {
             num_vram_slots_ = std::min(num_vram_slots_, max_vram_slots_cap_);
         }
@@ -860,7 +851,7 @@ public:
             if (ram_bytes < total_model_expert_bytes()) {
                 constexpr size_t kMaxPinnedRamBytes = 16ULL * 1024ULL * 1024ULL * 1024ULL;
                 const size_t pool_budget = std::min(ram_bytes, kMaxPinnedRamBytes);
-                size_t slots_fit = pool_budget / slot_stride_;
+                int slots_fit = expert_slot_count(pool_budget, slot_stride_, total_experts);
                 if (slots_fit == 0) {
                     throw std::runtime_error(
                         "--ram-budget (" + std::to_string(ram_budget_gb) +
@@ -868,7 +859,7 @@ public:
                         std::to_string((double)slot_stride_ / (1024.0 * 1024.0)) + " MiB)");
                 }
                 bounded_ram_mode_ = true;
-                num_ram_slots_ = static_cast<int>(std::min<size_t>(slots_fit, static_cast<size_t>(total_experts)));
+                num_ram_slots_ = slots_fit;
                 const size_t total_ram_bytes = static_cast<size_t>(num_ram_slots_) * slot_stride_;
                 cudaError_t pin_status = cudaHostAlloc(&ram_pool_pinned_, total_ram_bytes, cudaHostAllocMapped);
                 if (pin_status != cudaSuccess) {
@@ -888,8 +879,7 @@ public:
                         }
                     }
                 }
-                ram_slot_layer_.assign((size_t)num_ram_slots_, -1);
-                ram_slot_expert_.assign((size_t)num_ram_slots_, -1);
+                ram_slot_owner_.assign((size_t)num_ram_slots_, -1);
                 ram_slot_touch_.assign((size_t)num_ram_slots_, 0);
                 ram_slot_of_.assign((size_t)total_experts, -1);
                 ram_slot_done_ev_.assign((size_t)num_ram_slots_, nullptr);

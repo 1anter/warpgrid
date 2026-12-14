@@ -1,4 +1,5 @@
 #pragma once
+#include "expert_offload.hpp"
 #include "json.hpp"
 #include <algorithm>
 #include <atomic>
@@ -1263,95 +1264,6 @@ struct ErgoParallelTaskRunner {
 };
 
 template <int kSlots>
-class ErgoAsyncSlotQueue {
-    struct Job {
-        int slot = 0;
-        std::function<void()> fn;
-    };
-    std::vector<std::thread> threads_;
-    std::mutex mtx_;
-    std::condition_variable cv_;
-    bool stop_ = false;
-    bool busy_[kSlots] = {};
-    std::exception_ptr errs_[kSlots] = {};
-    std::vector<Job> queue_;
-
-public:
-    ~ErgoAsyncSlotQueue() { shutdown(); }
-
-    void start(int num_threads) {
-        if (!threads_.empty()) return;
-        stop_ = false;
-        const int n = std::max(1, num_threads);
-        threads_.reserve((size_t)n);
-        for (int t = 0; t < n; ++t) {
-            threads_.emplace_back([this]() {
-                while (true) {
-                    Job job;
-                    {
-                        std::unique_lock<std::mutex> lk(mtx_);
-                        cv_.wait(lk, [&]() { return stop_ || !queue_.empty(); });
-                        if (stop_ && queue_.empty()) return;
-                        job = std::move(queue_.front());
-                        queue_.erase(queue_.begin());
-                    }
-                    std::exception_ptr err;
-                    try {
-                        if (job.fn) job.fn();
-                    } catch (...) {
-                        err = std::current_exception();
-                    }
-                    {
-                        std::lock_guard<std::mutex> lk(mtx_);
-                        errs_[job.slot] = err;
-                        busy_[job.slot] = false;
-                    }
-                    cv_.notify_all();
-                }
-            });
-        }
-    }
-
-    void submit(int slot, std::function<void()> fn) {
-        wait(slot, false);
-        {
-            std::lock_guard<std::mutex> lk(mtx_);
-            busy_[slot] = true;
-            errs_[slot] = nullptr;
-            queue_.push_back(Job{slot, std::move(fn)});
-        }
-        cv_.notify_one();
-    }
-
-    void wait(int slot, bool rethrow = true) {
-        std::exception_ptr err;
-        {
-            std::unique_lock<std::mutex> lk(mtx_);
-            cv_.wait(lk, [&]() { return !busy_[slot]; });
-            err = errs_[slot];
-            errs_[slot] = nullptr;
-        }
-        if (rethrow && err) std::rethrow_exception(err);
-    }
-
-    void shutdown() {
-        if (!threads_.empty()) {
-            {
-                std::lock_guard<std::mutex> lk(mtx_);
-                stop_ = true;
-            }
-            cv_.notify_all();
-            for (auto& th : threads_) {
-                if (th.joinable()) th.join();
-            }
-            threads_.clear();
-        }
-        for (int i = 0; i < kSlots; ++i) {
-            busy_[i] = false;
-            errs_[i] = nullptr;
-        }
-        queue_.clear();
-    }
-};
+using ErgoAsyncSlotQueue = ExpertReadQueue<kSlots>;
 
 }

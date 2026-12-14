@@ -3,6 +3,7 @@
 #include "kernels_exl3.cuh"
 #include "kernels_gguf.cuh"
 #include "../ds_cold_moe.hpp"
+#include "../telemetry.hpp"
 #include "../ds_tp_comm.hpp"
 #include "../prefix_cache.hpp"
 #include "../models/inkling/cuda/kernels.cuh"
@@ -688,6 +689,7 @@ struct DeepSeekV41Model::Impl {
     int cold_moe_n_experts = 0;
     uint64_t cold_moe_graph_replays = 0;
     uint64_t cold_moe_expert_fetches = 0;
+    uint64_t cold_moe_read_bytes = 0;
     uint64_t cold_moe_profile_steps = 0;
     static constexpr uint64_t kColdMoeProfileFlushInterval = 256ull;
     int32_t* d_cold_expert_to_hot = nullptr;
@@ -3168,33 +3170,27 @@ struct DeepSeekV41Model::Impl {
 
             for (size_t base = 0; base < cvec.size(); base += kColdMoeStageSlots) {
                 uint32_t chunk_n = (uint32_t)std::min<size_t>(kColdMoeStageSlots, cvec.size() - base);
-                for (uint32_t s = 0u; s < chunk_n; ++s) {
-                    uint32_t orig_e = cvec[base + s];
-                    DsColdMoeRecord rec{};
-                    std::string err;
-                    if (!cold_moe_reader.read_expert((uint32_t)layer_idx, orig_e,
-                                                     h_cold_read_buf.data(), h_cold_read_buf.size(),
-                                                     rec, err)) {
-                        throw std::runtime_error("Cold-MoE NVMe read failed (layer=" + std::to_string(layer_idx) +
-                                                 " expert=" + std::to_string(orig_e) + "): " + err);
-                    }
-                    ++cold_moe_expert_fetches;
-                    size_t off = 0u;
-                    auto push = [&](void* d_dst, size_t nb) {
-                        cuda_check(cudaMemcpy(d_dst, h_cold_read_buf.data() + off, nb,
-                                              cudaMemcpyHostToDevice), "cold_moe_h2d_stage");
-                        off += nb;
-                    };
-                    push(d_cold_gate_t + (size_t)s * wg.group_stride_bytes, rec.gate_t_bytes);
-                    push(d_cold_gate_suh + (size_t)s * wg.cols, rec.suh_gate_bytes);
-                    push(d_cold_gate_svh + (size_t)s * wg.rows, rec.svh_gate_bytes);
-                    push(d_cold_up_t + (size_t)s * wu.group_stride_bytes, rec.up_t_bytes);
-                    push(d_cold_up_suh + (size_t)s * wu.cols, rec.suh_up_bytes);
-                    push(d_cold_up_svh + (size_t)s * wu.rows, rec.svh_up_bytes);
-                    push(d_cold_down_t + (size_t)s * wd.group_stride_bytes, rec.down_t_bytes);
-                    push(d_cold_down_suh + (size_t)s * wd.cols, rec.suh_down_bytes);
-                    push(d_cold_down_svh + (size_t)s * wd.rows, rec.svh_down_bytes);
-                }
+                cold_moe_reader.stage_experts(static_cast<uint32_t>(layer_idx), cvec.data() + base,
+                    chunk_n, h_cold_read_buf,
+                    [&](size_t s, const DsColdMoeRecord& rec, const uint8_t* bytes) {
+                        ++cold_moe_expert_fetches;
+                        cold_moe_read_bytes += rec.total_bytes;
+                        size_t off = 0u;
+                        auto push = [&](void* d_dst, size_t nb) {
+                            cuda_check(cudaMemcpy(d_dst, bytes + off, nb,
+                                                  cudaMemcpyHostToDevice), "cold_moe_h2d_stage");
+                            off += nb;
+                        };
+                        push(d_cold_gate_t + (size_t)s * wg.group_stride_bytes, rec.gate_t_bytes);
+                        push(d_cold_gate_suh + (size_t)s * wg.cols, rec.suh_gate_bytes);
+                        push(d_cold_gate_svh + (size_t)s * wg.rows, rec.svh_gate_bytes);
+                        push(d_cold_up_t + (size_t)s * wu.group_stride_bytes, rec.up_t_bytes);
+                        push(d_cold_up_suh + (size_t)s * wu.cols, rec.suh_up_bytes);
+                        push(d_cold_up_svh + (size_t)s * wu.rows, rec.svh_up_bytes);
+                        push(d_cold_down_t + (size_t)s * wd.group_stride_bytes, rec.down_t_bytes);
+                        push(d_cold_down_suh + (size_t)s * wd.cols, rec.suh_down_bytes);
+                        push(d_cold_down_svh + (size_t)s * wd.rows, rec.svh_down_bytes);
+                });
                 for (size_t i = 0; i < slots; ++i) {
                     int32_t e = h_topk_ids_tmp[i];
                     int32_t mapped = -1;
@@ -5747,6 +5743,16 @@ bool DeepSeekV41Model::supports_slot_state_spill() const {
 
 uint64_t DeepSeekV41Model::slot_state_fingerprint() const {
     return impl_->model_fingerprint;
+}
+
+void DeepSeekV41Model::fill_cold_moe_metrics(ColdMoeMetrics& cm) const {
+    cm.available = true;
+    cm.active = impl_ && impl_->cold_moe_plan.active();
+    if (cm.active) {
+        cm.total_expert_calls = impl_->cold_moe_expert_fetches;
+        cm.pcie_streams = impl_->cold_moe_expert_fetches;
+        cm.nvme_bytes_read = impl_->cold_moe_read_bytes;
+    }
 }
 
 RuntimeProfile DeepSeekV41Model::runtime_profile() const {

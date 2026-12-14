@@ -8,6 +8,8 @@
 
 namespace ink {
 
+struct ColdMoeMetrics;
+
 class ModelBackend {
 public:
     int max_slots = 8;
@@ -28,6 +30,7 @@ public:
     bool profile_stages = false;
 
     virtual ~ModelBackend() = default;
+    virtual void fill_cold_moe_metrics(ColdMoeMetrics&) const {}
 
     virtual std::string arch_name() const = 0;
 

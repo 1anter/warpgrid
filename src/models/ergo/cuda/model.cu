@@ -1,3 +1,4 @@
+#include "telemetry.hpp"
 #include "models/ergo/cuda/model.hpp"
 #include "cuda/kernels_exl3.cuh"
 #include <atomic>
@@ -243,12 +244,14 @@ static uint16_t validate_exl3_triple(const SafetensorsFile& st, const std::strin
 
 static void read_exl3_expert_blob(const SafetensorsFile& st, const std::string& ep,
                                   const ErgoExpertLayout& layout, uint8_t* dst) {
-    st.pread_slice(ep + "up_proj.trellis", 0, dst + layout.off_up_a, layout.len_up_a);
-    st.pread_slice(ep + "up_proj.suh", 0, dst + layout.off_up_sc, layout.len_up_sc);
-    st.pread_slice(ep + "up_proj.svh", 0, dst + layout.off_up_b, layout.len_up_b);
-    st.pread_slice(ep + "down_proj.trellis", 0, dst + layout.off_down_a, layout.len_down_a);
-    st.pread_slice(ep + "down_proj.suh", 0, dst + layout.off_down_sc, layout.len_down_sc);
-    st.pread_slice(ep + "down_proj.svh", 0, dst + layout.off_down_b, layout.len_down_b);
+    ExpertReadBatch<6> batch(dst, layout.total_bytes);
+    batch.tensor(st, ep + "up_proj.trellis", 0, layout.off_up_a, layout.len_up_a);
+    batch.tensor(st, ep + "up_proj.suh", 0, layout.off_up_sc, layout.len_up_sc);
+    batch.tensor(st, ep + "up_proj.svh", 0, layout.off_up_b, layout.len_up_b);
+    batch.tensor(st, ep + "down_proj.trellis", 0, layout.off_down_a, layout.len_down_a);
+    batch.tensor(st, ep + "down_proj.suh", 0, layout.off_down_sc, layout.len_down_sc);
+    batch.tensor(st, ep + "down_proj.svh", 0, layout.off_down_b, layout.len_down_b);
+    batch.execute();
 }
 
 ErgoLinearWeight ErgoModel::upload_linear(const SafetensorsFile& st, const std::string& name, int rows, int cols, bool need_gemm_scratch) {
@@ -1297,7 +1300,9 @@ void ErgoModel::load(const std::string& model_dir, int max_seq, int chunk, int n
         }
     }
     tier_pool.set_nvme_reader([this](const std::string& tname, size_t off, uint8_t* dst, size_t len) {
-        st_backing.pread_slice(tname, off, dst, len);
+        ExpertReadBatch<1> batch(dst, len);
+        batch.tensor(st_backing, tname, off, 0, len);
+        batch.execute();
     });
     tier_pool.set_exl3_nvme_reader([this, D](const std::string& ep, uint16_t up_bpb, uint16_t dn_bpb, uint8_t* dst, size_t len) {
         const auto layout = ErgoExpertLayout::make_exl3(D, cfg.moe_intermediate_size, up_bpb, dn_bpb);
@@ -1993,14 +1998,22 @@ void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, in
                         return ra < rb;
                     });
 
+                    std::exception_ptr moe_local_err;
                     int first_ram = n_gpu0;
                     int first_nvme = n_gpu0;
+                    constexpr int kDecodeNvmeAhead = 8;
                     for (int i = 0; i < n_gpu0; ++i) {
                         if (!gpu0_jobs[i].is_vram && !tier_pool.is_nvme_expert(lw.moe_layer_idx, gpu0_jobs[i].eid)) {
                             if (first_ram == n_gpu0) first_ram = i;
                         } else if (tier_pool.is_nvme_expert(lw.moe_layer_idx, gpu0_jobs[i].eid)) {
                             if (first_nvme == n_gpu0) first_nvme = i;
-                            tier_pool.prefetch_nvme_slot(lw.moe_layer_idx, gpu0_jobs[i].eid, i);
+                            if (i - first_nvme < kDecodeNvmeAhead && !moe_local_err) {
+                                try {
+                                    tier_pool.prefetch_nvme_slot(lw.moe_layer_idx, gpu0_jobs[i].eid, i);
+                                } catch (...) {
+                                    moe_local_err = std::current_exception();
+                                }
+                            }
                         }
                     }
                     if (first_ram < first_nvme) {
@@ -2015,6 +2028,8 @@ void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, in
                         for (int g = 0; g < n_peer_jobs[pi]; ++g) {
                             if (!peer_jobs[pi][g].is_vram) { first_pram = g; break; }
                         }
+                        tier_pool.record_peer_execution(static_cast<uint64_t>(first_pram),
+                                                        static_cast<uint64_t>(n_peer_jobs[pi] - first_pram));
                         auto& pg = peer_gpus[pi];
                         cudaSetDevice(pg.dev);
                         if (first_pram < n_peer_jobs[pi]) {
@@ -2098,6 +2113,7 @@ void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, in
                     }
 
                     if (n_cpu > 0) {
+                        tier_pool.record_cpu_execution(static_cast<uint64_t>(n_cpu));
                         double t_cpu0 = do_prof ? now_ms() : 0.0;
                         for (int d = 0; d < D; ++d) {
                             h_norm_f32[d] = __bfloat162float(h_norm_bf16_pinned[d]);
@@ -2115,25 +2131,30 @@ void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, in
                         }
                     }
 
-                    std::exception_ptr moe_local_err;
-                    try {
-                        for (int i = first_nvme; i < n_gpu0; ++i) {
-                            auto acq = tier_pool.acquire_prefetched(lw.moe_layer_idx, gpu0_jobs[i].eid, i, stream);
-                            const auto layout = tier_pool.layout_for_expert(acq.quant, acq.up_bpb, acq.down_bpb);
-                            if (layout.quant == ErgoExpertQuant::EXL3) {
-                                run_exl3_expert_single(d_norm, acq.ptr, layout, d_exl3_xh, d_expert_inter, d_expert_out, stream);
-                            } else {
-                                const bool h64 = ergo_expert_is_hadamard(layout.quant);
-                                ergo_moe_expert_up_relu2(h64 ? d_norm_h64 : d_norm, acq.ptr, layout, d_expert_inter, stream);
-                                if (h64) ergo_hadamard64_rows_f32(d_expert_inter, d_expert_inter, 1, cfg.moe_intermediate_size, stream);
-                                ergo_moe_expert_down(d_expert_inter, acq.ptr, layout, d_expert_out, stream);
+                    if (!moe_local_err) {
+                        try {
+                            for (int i = first_nvme; i < n_gpu0; ++i) {
+                                auto acq = tier_pool.acquire_prefetched(lw.moe_layer_idx, gpu0_jobs[i].eid, i, stream);
+                                if (i + kDecodeNvmeAhead < n_gpu0) {
+                                    tier_pool.prefetch_nvme_slot(lw.moe_layer_idx, gpu0_jobs[i + kDecodeNvmeAhead].eid,
+                                                                 i + kDecodeNvmeAhead);
+                                }
+                                const auto layout = tier_pool.layout_for_expert(acq.quant, acq.up_bpb, acq.down_bpb);
+                                if (layout.quant == ErgoExpertQuant::EXL3) {
+                                    run_exl3_expert_single(d_norm, acq.ptr, layout, d_exl3_xh, d_expert_inter, d_expert_out, stream);
+                                } else {
+                                    const bool h64 = ergo_expert_is_hadamard(layout.quant);
+                                    ergo_moe_expert_up_relu2(h64 ? d_norm_h64 : d_norm, acq.ptr, layout, d_expert_inter, stream);
+                                    if (h64) ergo_hadamard64_rows_f32(d_expert_inter, d_expert_inter, 1, cfg.moe_intermediate_size, stream);
+                                    ergo_moe_expert_down(d_expert_inter, acq.ptr, layout, d_expert_out, stream);
+                                }
+                                tier_pool.release_stage(acq.stage_buf, stream);
+                                const float* e_norm = lw.expert_out_norm + (int64_t)tp_plan.local_expert_index(gpu0_jobs[i].eid) * D;
+                                ergo_expert_output_rmsnorm_accum(d_expert_out, e_norm, gpu0_jobs[i].wt, d_moe_accum, D, cfg.rms_norm_eps, stream);
                             }
-                            tier_pool.release_stage(acq.stage_buf, stream);
-                            const float* e_norm = lw.expert_out_norm + (int64_t)tp_plan.local_expert_index(gpu0_jobs[i].eid) * D;
-                            ergo_expert_output_rmsnorm_accum(d_expert_out, e_norm, gpu0_jobs[i].wt, d_moe_accum, D, cfg.rms_norm_eps, stream);
+                        } catch (...) {
+                            moe_local_err = std::current_exception();
                         }
-                    } catch (...) {
-                        moe_local_err = std::current_exception();
                     }
 
                     if (tp_size > 1 && tp_any_nvme) {
@@ -2237,6 +2258,7 @@ void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, in
 
                         for (int pi = 0; pi < num_peer_gpus; ++pi) {
                             if (peer_items[pi].empty()) continue;
+                            tier_pool.record_peer_execution(static_cast<uint64_t>(peer_eids[pi].size()), 0);
                             auto& pg = peer_gpus[pi];
                             cudaSetDevice(pg.dev);
                             cudaMemcpyPeerAsync(pg.d_norm, pg.dev, d_norm, 0,
@@ -2325,6 +2347,7 @@ void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, in
                                     h_cpu_out_pinned + (size_t)out_idx * D);
                                 out_idx += M;
                             }
+                            tier_pool.record_cpu_execution(static_cast<uint64_t>(cpu_eids.size()));
                             if (do_prof) prof_cpu_ms += now_ms() - t_cpu0;
                             cudaMemcpyAsync(d_cpu_out, h_cpu_out_pinned,
                                             (size_t)cpu_items.size() * D * sizeof(float), cudaMemcpyHostToDevice, stream);
@@ -2533,6 +2556,8 @@ void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, in
                             cudaEventRecord(ev_norm_ready_g0, stream);
                             for (int pi = 0; pi < num_peer_gpus; ++pi) {
                                 if (peer_eids[pi].empty() && peer_ram_eids[pi].empty()) continue;
+                                tier_pool.record_peer_execution(static_cast<uint64_t>(peer_eids[pi].size()),
+                                                                static_cast<uint64_t>(peer_ram_eids[pi].size()));
                                 auto& pg = peer_gpus[pi];
                                 cudaSetDevice(pg.dev);
                                 cudaStreamWaitEvent(pg.stream, ev_norm_ready_g0, 0);
@@ -2992,6 +3017,10 @@ void ErgoModel::run_tp_worker_loop() {
             return;
         }
     }
+}
+
+void ErgoModel::fill_cold_moe_metrics(ColdMoeMetrics& cm) const {
+    if (tier_pool.has_offloaded_experts()) cm.set_tier_stats(tier_pool.stats());
 }
 
 void ErgoModel::fill_runtime_profile(RuntimeProfile& p) const {

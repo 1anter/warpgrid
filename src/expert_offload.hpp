@@ -1,0 +1,299 @@
+#pragma once
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <condition_variable>
+#include <cstdint>
+#include <cstring>
+#include <exception>
+#include <functional>
+#include <limits>
+#include <mutex>
+#include <stdexcept>
+#include <system_error>
+#include <thread>
+#include <utility>
+#include <vector>
+#ifdef _WIN32
+#include "win32_compat.hpp"
+#else
+#include <unistd.h>
+#endif
+
+namespace ink {
+
+template<class Budget, class Stride>
+inline int expert_slot_count(Budget budget, Stride stride, int limit) {
+    if (!(budget > 0) || !(stride > 0) || limit <= 0) return 0;
+    const auto count = budget / stride;
+    return count >= static_cast<decltype(count)>(limit) ? limit : static_cast<int>(count);
+}
+
+template<class Free, class Eligible, class Frequency, class Stamp>
+int expert_victim(int count, Free free_slot, Eligible eligible, Frequency frequency, Stamp stamp) {
+    int best = -1;
+    for (int slot = 0; slot < count; ++slot) {
+        if (free_slot(slot)) return slot;
+        if (!eligible(slot)) continue;
+        if (best < 0 || frequency(slot) < frequency(best) ||
+            (frequency(slot) == frequency(best) && stamp(slot) < stamp(best))) best = slot;
+    }
+    return best;
+}
+
+template<class Fill, class Rollback>
+void replace_expert_slot(int& owner, int key, Fill fill, Rollback rollback) {
+    owner = -1;
+    try {
+        fill();
+    } catch (...) {
+        rollback();
+        throw;
+    }
+    owner = key;
+}
+
+template<class Fill>
+void replace_expert_slot(int& owner, int key, Fill fill) {
+    replace_expert_slot(owner, key, std::move(fill), [] {});
+}
+
+struct ExpertReadStats {
+    uint64_t file_bytes = 0;
+    uint64_t mapped_bytes = 0;
+    uint64_t reused_bytes = 0;
+};
+
+template<size_t Capacity>
+class ExpertReadBatch {
+    struct Part {
+        const uint8_t* ptr;
+        int fd;
+        uint64_t offset;
+        size_t dest;
+        size_t size;
+        size_t source;
+    };
+    std::array<Part, Capacity> parts_;
+    size_t count_ = 0;
+    uint8_t* dst_;
+    size_t capacity_;
+
+    void add(Part part) {
+        if (!part.size) return;
+        if (!dst_ || part.dest > capacity_ || part.size > capacity_ - part.dest)
+            throw std::out_of_range("Expert destination out of bounds");
+        for (size_t i = 0; i < count_; ++i) {
+            const auto& prev = parts_[i];
+            if (part.offset == prev.offset && part.fd == prev.fd &&
+                part.ptr == prev.ptr && part.size == prev.size) {
+                if (prev.dest == part.dest) return;
+                part.source = prev.source;
+            }
+            if (part.dest < prev.dest + prev.size && prev.dest < part.dest + part.size)
+                throw std::invalid_argument("Overlapping expert destinations");
+        }
+        if (count_ == Capacity) throw std::length_error("Expert read batch full");
+        parts_[count_++] = part;
+    }
+
+    static size_t read_at(int fd, uint64_t offset, uint8_t* dst, size_t size) {
+        for (;;) {
+#ifdef _WIN32
+            const auto n = win32::pread_fd(fd, dst, size, static_cast<int64_t>(offset));
+#else
+            const auto n = ::pread(fd, dst, size, static_cast<off_t>(offset));
+#endif
+            if (n >= 0) return static_cast<size_t>(n);
+            const int err = errno;
+            if (err != EINTR) {
+                throw std::system_error(err, std::generic_category(),
+                    "Expert pread failed (offset=" + std::to_string(offset) +
+                    " size=" + std::to_string(size) + ")");
+            }
+        }
+    }
+
+public:
+    ExpertReadBatch(void* dst, size_t capacity)
+        : dst_(static_cast<uint8_t*>(dst)), capacity_(capacity) {}
+
+    void mapped(const uint8_t* ptr, size_t available, size_t offset, size_t dest, size_t size) {
+        if (!size) return;
+        if (!ptr || offset > available || size > available - offset)
+            throw std::out_of_range("Mapped expert slice out of bounds");
+        add({ptr, -1, offset, dest, size, count_});
+    }
+
+    void file(int fd, uint64_t offset, size_t dest, size_t size) {
+        if (!size) return;
+        if (fd < 0 || offset > INT64_MAX || size - 1 > uint64_t(INT64_MAX) - offset)
+            throw std::out_of_range("Invalid expert file range");
+        add({nullptr, fd, offset, dest, size, count_});
+    }
+
+    template<class Store, class Name>
+    void tensor(const Store& st, const Name& name, size_t offset, size_t dest, size_t size) {
+        if (!size) return;
+        const auto rs = st.resolve(name);
+        if (rs.file_offset < 0 || offset > rs.nbytes || size > rs.nbytes - offset ||
+            offset > uint64_t(INT64_MAX) - uint64_t(rs.file_offset))
+            throw std::out_of_range("Expert tensor slice out of bounds");
+        file(rs.fd, uint64_t(rs.file_offset) + offset, dest, size);
+    }
+
+    template<class ReadAt>
+    ExpertReadStats execute(ReadAt read) const {
+        ExpertReadStats stats;
+        for (size_t i = 0; i < count_; ++i) {
+            const auto& p = parts_[i];
+            auto* out = dst_ + p.dest;
+            if (p.source != i) {
+                std::memcpy(out, dst_ + parts_[p.source].dest, p.size);
+                stats.reused_bytes += p.size;
+            } else if (p.ptr) {
+                std::memcpy(out, p.ptr + p.offset, p.size);
+                stats.mapped_bytes += p.size;
+            } else {
+                size_t done = 0;
+                while (done < p.size) {
+                    const size_t n = read(p.fd, p.offset + done, out + done, p.size - done);
+                    if (!n || n > p.size - done) throw std::runtime_error("Incomplete expert read");
+                    done += n;
+                }
+                stats.file_bytes += done;
+            }
+        }
+        return stats;
+    }
+
+    ExpertReadStats execute() const { return execute(read_at); }
+};
+
+template <int kSlots>
+class ExpertReadQueue {
+    static_assert(kSlots > 0);
+    struct Job {
+        int slot = 0;
+        std::function<void()> fn;
+    };
+    std::vector<std::thread> threads_;
+    std::mutex mtx_;
+    std::condition_variable cv_;
+    bool stop_ = false;
+    bool busy_[kSlots] = {};
+    std::exception_ptr errs_[kSlots] = {};
+    std::vector<Job> queue_;
+
+public:
+    ~ExpertReadQueue() { shutdown(); }
+
+    void start(int num_threads) {
+        if (!threads_.empty()) return;
+        stop_ = false;
+        const int n = std::max(1, num_threads);
+        threads_.reserve((size_t)n);
+        for (int t = 0; t < n; ++t) {
+            threads_.emplace_back([this]() {
+                while (true) {
+                    Job job;
+                    {
+                        std::unique_lock<std::mutex> lk(mtx_);
+                        cv_.wait(lk, [&]() { return stop_ || !queue_.empty(); });
+                        if (stop_ && queue_.empty()) return;
+                        job = std::move(queue_.front());
+                        queue_.erase(queue_.begin());
+                    }
+                    std::exception_ptr err;
+                    try {
+                        if (job.fn) job.fn();
+                    } catch (...) {
+                        err = std::current_exception();
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(mtx_);
+                        errs_[job.slot] = err;
+                        busy_[job.slot] = false;
+                    }
+                    cv_.notify_all();
+                }
+            });
+        }
+    }
+
+    void submit(int slot, std::function<void()> fn) {
+        if (slot < 0 || slot >= kSlots) throw std::out_of_range("Invalid expert slot");
+        {
+            std::unique_lock<std::mutex> lk(mtx_);
+            if (threads_.empty() || stop_) throw std::logic_error("Expert queue is stopped");
+            cv_.wait(lk, [&] { return !busy_[slot]; });
+            if (errs_[slot]) std::rethrow_exception(std::exchange(errs_[slot], nullptr));
+            queue_.push_back(Job{slot, std::move(fn)});
+            busy_[slot] = true;
+        }
+        cv_.notify_all();
+    }
+
+    void wait(int slot, bool rethrow = true) {
+        if (slot < 0 || slot >= kSlots) throw std::out_of_range("Invalid expert slot");
+        std::exception_ptr err;
+        {
+            std::unique_lock<std::mutex> lk(mtx_);
+            cv_.wait(lk, [&]() { return !busy_[slot]; });
+            err = errs_[slot];
+            errs_[slot] = nullptr;
+        }
+        if (rethrow && err) std::rethrow_exception(err);
+    }
+
+    template<class Read, class Consume>
+    void pipeline(size_t count, Read read, Consume consume) {
+        if (count <= 1 || threads_.empty()) {
+            if (count > 0 && !threads_.empty()) wait(0);
+            for (size_t i = 0; i < count; ++i) {
+                read(i, 0);
+                consume(i, 0);
+            }
+            return;
+        }
+        size_t i = 0;
+        size_t next = 0;
+        try {
+            for (; i < count; ++i) {
+                while (next < count && next - i < kSlots) {
+                    const size_t index = next;
+                    submit(static_cast<int>(index % kSlots), [&, index] { read(index, index % kSlots); });
+                    ++next;
+                }
+                wait(static_cast<int>(i % kSlots));
+                consume(i, i % kSlots);
+            }
+        } catch (...) {
+            for (size_t j = i; j < next; ++j) {
+                wait(static_cast<int>(j % kSlots), false);
+            }
+            throw;
+        }
+    }
+
+    void shutdown() {
+        if (!threads_.empty()) {
+            {
+                std::lock_guard<std::mutex> lk(mtx_);
+                stop_ = true;
+            }
+            cv_.notify_all();
+            for (auto& th : threads_) {
+                if (th.joinable()) th.join();
+            }
+            threads_.clear();
+        }
+        for (int i = 0; i < kSlots; ++i) {
+            busy_[i] = false;
+            errs_[i] = nullptr;
+        }
+        queue_.clear();
+    }
+};
+
+}

@@ -39,6 +39,7 @@ struct DeepSeekV41Model : public ModelBackend {
     SlotPrefixCacheInfo slot_prefix_cache_info() const override;
     bool supports_slot_state_spill() const override;
     uint64_t slot_state_fingerprint() const override;
+    void fill_cold_moe_metrics(ColdMoeMetrics& cm) const override;
     RuntimeProfile runtime_profile() const override;
     bool export_slot_state(int slot_id, int valid_len, std::vector<uint8_t>& out) override;
     bool import_slot_state(int slot_id, int valid_len, const std::vector<uint8_t>& in) override;

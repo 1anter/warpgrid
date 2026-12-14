@@ -4321,6 +4321,16 @@ static void test_cold_moe_telemetry_counters_export() {
     EXPECT_TRUE(prom.find("warpgrid_cold_moe_metal_evictions_total 64\n") != std::string::npos);
     EXPECT_TRUE(prom.find("warpgrid_cold_moe_nvme_bytes_read_total 52428800\n") != std::string::npos);
 
+    struct TierSample {
+        uint64_t total_expert_calls = 42, vram_hits = 23, cpu_executions = 2, pcie_streams = 17;
+        uint64_t vram_promotions = 5, ram_lru_misses = 8, lfu_decays = 1, nvme_bytes_read = 4096;
+    };
+    ink::ColdMoeMetrics tier;
+    tier.set_tier_stats(TierSample{});
+    EXPECT_TRUE(tier.active);
+    EXPECT_EQ(tier.vram_hits, 23u);
+    EXPECT_EQ(tier.nvme_bytes_read, 4096u);
+    EXPECT_EQ(tier.total_expert_calls, tier.vram_hits + tier.cpu_executions + tier.pcie_streams);
     struct WithColdMoe {
         void fill_cold_moe_metrics(ink::ColdMoeMetrics& out) const {
             out.active = true;
@@ -13589,7 +13599,14 @@ static void test_qwen4_rocm_nvfp4_prequantized_dequant_and_roundtrip() {
     EXPECT_EQ(scaled_gemv_out, 0.01f);
 }
 
+#include "test_expert_offload.inc"
+
 int main() {
+    run_test("test_expert_read_slices_and_packed_records", test_expert_read_slices_and_packed_records);
+    run_test("test_expert_read_bounds_and_failure", test_expert_read_bounds_and_failure);
+    run_test("test_expert_pool_limits_and_protection", test_expert_pool_limits_and_protection);
+    run_test("test_expert_pipeline_completion_and_recovery", test_expert_pipeline_completion_and_recovery);
+    run_test("test_expert_slot_failed_replacement", test_expert_slot_failed_replacement);
 #ifdef _WIN32
     ink::win32::ensure_winsock();
 #endif
@@ -17940,6 +17957,30 @@ int main() {
                 // Hot expert must NOT be in cold store
                 EXPECT_TRUE(r.find_record((uint32_t)l, 60u) == nullptr);
             }
+            const auto& cold = p_prof.layers.front().cold_orig;
+            size_t seen = 0;
+            r.stage_experts(0, nullptr, 0, stage,
+                [&](size_t, const ink::DsColdMoeRecord&, const uint8_t*) { ++seen; });
+            EXPECT_EQ(seen, 0u);
+            r.stage_experts(0, cold.data(), cold.size(), stage,
+                [&](size_t i, const ink::DsColdMoeRecord& rec, const uint8_t* bytes) {
+                    EXPECT_EQ(i, seen);
+                    EXPECT_EQ(rec.orig_expert_id, cold[i]);
+                    const auto& payload = expected_payloads[cold[i]];
+                    EXPECT_TRUE(std::equal(payload.begin(), payload.end(), bytes));
+                    ++seen;
+                });
+            EXPECT_TRUE(seen > 1);
+            EXPECT_EQ(seen, cold.size());
+            EXPECT_TRUE(offload_throws([&] {
+                r.stage_experts(0, nullptr, 1, stage,
+                    [](size_t, const ink::DsColdMoeRecord&, const uint8_t*) {});
+            }));
+            EXPECT_TRUE(offload_throws([&] {
+                uint32_t missing = 60;
+                r.stage_experts(0, &missing, 1, stage,
+                    [](size_t, const ink::DsColdMoeRecord&, const uint8_t*) {});
+            }));
             // Reject wrong rank / wrong model_fp / wrong plan
             ink::DsColdMoeStoreReader bad_r;
             EXPECT_TRUE(!bad_r.open_and_validate(wgcm_path, 2u, 1u, p_prof, model_fp, err));

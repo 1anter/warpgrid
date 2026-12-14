@@ -1,3 +1,4 @@
+#include "telemetry.hpp"
 #include "models/qwen4/cuda/model.hpp"
 #include "runtime_profile.hpp"
 #include <chrono>
@@ -1468,6 +1469,10 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
     double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     load_time_s = load_s;
     fprintf(stderr, "[warpgrid-qwen4] Loaded in %.2f s\n", load_s);
+}
+
+void Qwen4Model::fill_cold_moe_metrics(ColdMoeMetrics& cm) const {
+    if (tier_mgr.active()) cm.set_tier_stats(tier_mgr.stats());
 }
 
 void Qwen4Model::fill_runtime_profile(RuntimeProfile& p) const {

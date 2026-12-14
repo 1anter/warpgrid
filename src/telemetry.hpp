@@ -329,6 +329,19 @@ struct ColdMoeMetrics {
     uint64_t metal_misses = 0;
     uint64_t metal_evictions = 0;
     uint64_t nvme_bytes_read = 0;
+
+    template<class Stats>
+    void set_tier_stats(const Stats& stats) {
+        active = true;
+        total_expert_calls = stats.total_expert_calls;
+        vram_hits = stats.vram_hits;
+        cpu_executions = stats.cpu_executions;
+        pcie_streams = stats.pcie_streams;
+        vram_promotions = stats.vram_promotions;
+        ram_lru_misses = stats.ram_lru_misses;
+        lfu_decays = stats.lfu_decays;
+        nvme_bytes_read = stats.nvme_bytes_read;
+    }
 };
 
 template <typename ModelT>
