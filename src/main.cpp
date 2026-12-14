@@ -1031,7 +1031,7 @@ int main(int argc, char** argv) {
         else if (a == "--tp-rank" && i + 1 < argc) tp_rank = std::stoi(argv[++i]);
         else if (a == "--tp-master" && i + 1 < argc) tp_master = argv[++i];
         else if (a == "--rank-cache" && i + 1 < argc) { rank_cache_dir = argv[++i]; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::RankCacheDir); }
-        else if (a == "--cold-moe-pct" || a == "--moe-nvme-dir" || a == "--hot-experts" || a == "--export-expert-profile") {
+        else if (a == "--cold-moe-pct" || a == "--cold-moe-cache-mb" || a == "--moe-nvme-dir" || a == "--hot-experts" || a == "--export-expert-profile") {
             std::string cm_err;
             if (ink::parse_ds_cold_moe_cli_flag(argc, argv, i, ds_cold_moe, cm_err) < 0) {
                 fprintf(stderr, "Error: %s\n", cm_err.c_str());
@@ -1155,6 +1155,7 @@ int main(int argc, char** argv) {
                     "  --rank-cache <dir>     Pre-sharded per-rank weight cache directory for fast TP cold starts\n"
                     "  --rank-cache-max-gb N  Optional disk quota in GiB for .wgrc rank caches (0 = unlimited)\n"
                     "  --cold-moe-pct <0..50> Offload N%% of DeepSeek EXL3 MoE experts per layer to local NVMe (default: 0 = off)\n"
+                   "  --cold-moe-cache-mb <N|auto> Dynamic VRAM cache budget for DeepSeek cold experts (0=off [default], N=MiB, auto=25%% spare above 4 GiB)\n"
                     "  --moe-nvme-dir <dir>   Directory for DeepSeek cold-MoE NVMe backing files (default: --rank-cache or /tmp/wg-ds-moe-nvme)\n"
                     "  --moe-nvme-max-gb N    Optional disk quota in GiB for .wgcm cold-MoE partitions (0 = unlimited)\n"
                     "  --cache-keep-latest N  Retain at most N fingerprints per rank on replacement (default: 1)\n"

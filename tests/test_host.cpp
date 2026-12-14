@@ -4665,6 +4665,8 @@ static void test_cold_moe_telemetry_counters_export() {
     cm.metal_misses = 120;
     cm.metal_evictions = 64;
     cm.nvme_bytes_read = 52428800ULL;
+    cm.graph_replays = 11;
+    cm.graph_replays_suppressed = 247;
     m.update_cold_moe_metrics(cm);
 
     auto j = json::parse(m.format_status_json());
@@ -4682,6 +4684,8 @@ static void test_cold_moe_telemetry_counters_export() {
     EXPECT_EQ(jc["metal_misses"].as_int(), 120);
     EXPECT_EQ(jc["metal_evictions"].as_int(), 64);
     EXPECT_EQ(static_cast<uint64_t>(jc["nvme_bytes_read"].as_double()), 52428800ULL);
+    EXPECT_EQ(jc["graph_replays"].as_int(), 11);
+    EXPECT_EQ(jc["graph_replays_suppressed"].as_int(), 247);
 
     std::string prom = m.format_prometheus();
     EXPECT_TRUE(prom.find("warpgrid_cold_moe_vram_hits_total 950\n") != std::string::npos);
@@ -4694,6 +4698,8 @@ static void test_cold_moe_telemetry_counters_export() {
     EXPECT_TRUE(prom.find("warpgrid_cold_moe_metal_misses_total 120\n") != std::string::npos);
     EXPECT_TRUE(prom.find("warpgrid_cold_moe_metal_evictions_total 64\n") != std::string::npos);
     EXPECT_TRUE(prom.find("warpgrid_cold_moe_nvme_bytes_read_total 52428800\n") != std::string::npos);
+    EXPECT_TRUE(prom.find("warpgrid_cold_moe_graph_replays_total 11\n") != std::string::npos);
+    EXPECT_TRUE(prom.find("warpgrid_cold_moe_graph_replays_suppressed_total 247\n") != std::string::npos);
 
     struct TierSample {
         uint64_t total_expert_calls = 42, vram_hits = 23, cpu_executions = 2, pcie_streams = 17;
@@ -19813,6 +19819,7 @@ int main() {
         std::string err;
         const char* argv_ok[] = {
             "warpgrid", "--cold-moe-pct", "15",
+            "--cold-moe-cache-mb", "1024",
             "--moe-nvme-dir", "/mnt/nvme/cold",
             "--hot-experts", "/tmp/hot.txt",
             "--export-expert-profile", "/tmp/out.txt"
@@ -19823,12 +19830,14 @@ int main() {
             EXPECT_EQ(rc, 1);
         }
         EXPECT_EQ(cfg.cold_pct, 15);
+        EXPECT_EQ(cfg.cache_mb, 1024);
         EXPECT_EQ(cfg.nvme_dir, std::string("/mnt/nvme/cold"));
         EXPECT_EQ(cfg.hot_experts_path, std::string("/tmp/hot.txt"));
         EXPECT_EQ(cfg.export_profile_path, std::string("/tmp/out.txt"));
         EXPECT_EQ(ink::ds_cold_moe_resolve_dir(cfg, "/mnt/rc"), std::string("/mnt/nvme/cold"));
 
         ink::DsColdMoeConfig cfg_def;
+        EXPECT_EQ(cfg_def.cache_mb, 0); // opt-in by default
         EXPECT_EQ(ink::ds_cold_moe_resolve_dir(cfg_def, "/mnt/rc"), std::string("/mnt/rc"));
         EXPECT_EQ(ink::ds_cold_moe_resolve_dir(cfg_def, ""), std::string("/tmp/wg-ds-moe-nvme"));
 
@@ -19845,6 +19854,308 @@ int main() {
         const char* bad4[] = {"warpgrid", "--cold-moe-pct"};
         idx = 1;
         EXPECT_EQ(ink::parse_ds_cold_moe_cli_flag(2, bad4, idx, cfg_def, err), -1);
+        const char* bad5[] = {"warpgrid", "--cold-moe-cache-mb", "-1"};
+        idx = 1;
+        EXPECT_EQ(ink::parse_ds_cold_moe_cli_flag(3, bad5, idx, cfg_def, err), -1);
+        const char* bad6[] = {"warpgrid", "--cold-moe-cache-mb", "abc"};
+        idx = 1;
+        EXPECT_EQ(ink::parse_ds_cold_moe_cli_flag(3, bad6, idx, cfg_def, err), -1);
+        const char* bad7[] = {"warpgrid", "--cold-moe-cache-mb"};
+        idx = 1;
+        EXPECT_EQ(ink::parse_ds_cold_moe_cli_flag(2, bad7, idx, cfg_def, err), -1);
+        const char* ok_auto[] = {"warpgrid", "--cold-moe-cache-mb", "auto"};
+        idx = 1;
+        EXPECT_EQ(ink::parse_ds_cold_moe_cli_flag(3, ok_auto, idx, cfg_def, err), 1);
+        EXPECT_EQ(cfg_def.cache_mb, -1);
+        const char* ok_zero[] = {"warpgrid", "--cold-moe-cache-mb", "0"};
+        idx = 1;
+        EXPECT_EQ(ink::parse_ds_cold_moe_cli_flag(3, ok_zero, idx, cfg_def, err), 1);
+        EXPECT_EQ(cfg_def.cache_mb, 0);
+    });
+
+    run_test("test_ds_cold_moe_batched_iouring_staging", [] {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        std::string base = (fs::temp_directory_path() / ("wg_ds_cold_batched_test_" + std::to_string((long)::getpid()))).string();
+        fs::remove_all(base, ec);
+        fs::create_directories(base, ec);
+
+        constexpr int L = 2;
+        constexpr uint32_t E = 64u;
+        constexpr int pct = 25; // 16 cold experts per layer (8 even + 8 odd)
+        auto plan = ink::DsColdMoePlan::build(L, E, pct, true, nullptr);
+        EXPECT_TRUE(plan.active());
+        EXPECT_EQ(plan.layers[0].n_cold, 16u);
+
+        const uint64_t model_fp = 0xCAFEBABE12345678ull;
+        std::string wgcm_path = ink::ds_cold_moe_file_path(base, 0u, plan.fingerprint);
+        std::string err;
+        uint64_t max_recs = 0;
+        for (const auto& lp : plan.layers) max_recs += lp.n_cold;
+
+        std::vector<std::vector<uint8_t>> expected((size_t)L * E);
+        {
+            ink::DsColdMoeStoreWriter w;
+            EXPECT_TRUE(w.begin(wgcm_path, 1u, 0u, plan, model_fp, max_recs, err));
+            for (int l = 0; l < L; ++l) {
+                for (uint32_t oe : plan.layers[(size_t)l].cold_orig) {
+                    ink::DsColdMoeRecord rec{};
+                    rec.layer = (uint32_t)l;
+                    rec.orig_expert_id = oe;
+                    rec.is_odd = oe & 1u;
+                    rec.gate_bits = 3u; rec.up_bits = 3u; rec.down_bits = 3u;
+                    rec.gate_rows = (oe & 1u) ? 512u : 640u;
+                    rec.gate_cols = 256u;
+                    rec.down_rows = 256u;
+                    rec.down_cols = rec.gate_rows;
+                    rec.gate_t_bytes = 2048u + (oe & 1u) * 256u;
+                    rec.up_t_bytes = rec.gate_t_bytes;
+                    rec.down_t_bytes = rec.gate_t_bytes;
+                    rec.suh_gate_bytes = rec.gate_cols * 2u;
+                    rec.svh_gate_bytes = rec.gate_rows * 2u;
+                    rec.suh_up_bytes = rec.gate_cols * 2u;
+                    rec.svh_up_bytes = rec.gate_rows * 2u;
+                    rec.suh_down_bytes = rec.down_cols * 2u;
+                    rec.svh_down_bytes = rec.down_rows * 2u;
+                    auto& buf = expected[(size_t)l * E + oe];
+                    buf.resize((size_t)rec.expected_total_bytes());
+                    for (size_t i = 0; i < buf.size(); ++i) {
+                        buf[i] = static_cast<uint8_t>((l * 97u + oe * 31u + i * 13u + 5u) & 0xFFu);
+                    }
+                    EXPECT_TRUE(w.append_expert(rec, buf.data(), err));
+                }
+            }
+            EXPECT_TRUE(w.finalize(err));
+        }
+
+        ink::DsColdMoeStoreReader reader;
+        EXPECT_TRUE(reader.open_and_validate(wgcm_path, 1u, 0u, plan, model_fp, err));
+
+        const auto& cold0 = plan.layers[0].cold_orig;
+        EXPECT_EQ(cold0.size(), (size_t)16u);
+
+        // Reference via serial stage_experts
+        std::vector<uint8_t> serial_scratch(65536u);
+        std::vector<std::vector<uint8_t>> serial_out(cold0.size());
+        reader.stage_experts(0u, cold0.data(), cold0.size(), serial_scratch,
+            [&](size_t i, const ink::DsColdMoeRecord& rec, const uint8_t* bytes) {
+                serial_out[i].assign(bytes, bytes + rec.total_bytes);
+            });
+
+        // 1. Batched io_uring (Linux) / auto transport path
+        ink::AlignedPinnedBuffer stage_buf(cold0.size() * 16384u, false);
+        ink::AsyncBlockReader io_uring_reader(128u, true);
+        std::vector<std::vector<uint8_t>> batched_uring_out(cold0.size());
+        size_t seen_uring = 0u;
+        auto stats_uring = reader.stage_experts_batched<16u>(
+            0u, cold0.data(), cold0.size(),
+            static_cast<uint8_t*>(stage_buf.data()), stage_buf.size(),
+            io_uring_reader,
+            [&](size_t i, const ink::DsColdMoeRecord& rec, const uint8_t* bytes) {
+                EXPECT_EQ(i, seen_uring);
+                EXPECT_EQ(rec.orig_expert_id, cold0[i]);
+                batched_uring_out[i].assign(bytes, bytes + rec.total_bytes);
+                ++seen_uring;
+            },
+            /*verify_checksum=*/true);
+        EXPECT_EQ(seen_uring, cold0.size());
+        EXPECT_TRUE(stats_uring.file_bytes > 0u);
+        EXPECT_EQ(stats_uring.reused_bytes, 0u);
+        for (size_t i = 0; i < cold0.size(); ++i) {
+            EXPECT_EQ(batched_uring_out[i], serial_out[i]);
+        }
+
+        // 2. Batched pread fallback path (allow_io_uring = false)
+        ink::AsyncBlockReader pread_reader(128u, false);
+        EXPECT_EQ(pread_reader.effective_io_path(), std::string("pread_fallback"));
+        std::vector<std::vector<uint8_t>> batched_pread_out(cold0.size());
+        size_t seen_pread = 0u;
+        auto stats_pread = reader.stage_experts_batched<16u>(
+            0u, cold0.data(), cold0.size(),
+            static_cast<uint8_t*>(stage_buf.data()), stage_buf.size(),
+            pread_reader,
+            [&](size_t i, const ink::DsColdMoeRecord& rec, const uint8_t* bytes) {
+                batched_pread_out[i].assign(bytes, bytes + rec.total_bytes);
+                ++seen_pread;
+            },
+            /*verify_checksum=*/true);
+        EXPECT_EQ(seen_pread, cold0.size());
+        EXPECT_EQ(stats_pread.file_bytes, stats_uring.file_bytes);
+        for (size_t i = 0; i < cold0.size(); ++i) {
+            EXPECT_EQ(batched_pread_out[i], serial_out[i]);
+        }
+
+        // 3. Deduplication above transport: repeated IDs issue 1 file read + reuse memcpy
+        std::array<uint32_t, 3> dup_ids{cold0[0], cold0[1], cold0[0]};
+        size_t transport_calls = 0u;
+        size_t transport_ranges = 0u;
+        std::vector<std::vector<uint8_t>> dup_out(3);
+        auto dup_stats = reader.stage_experts_batched<8u>(
+            0u, dup_ids.data(), dup_ids.size(),
+            static_cast<uint8_t*>(stage_buf.data()), stage_buf.size(),
+            [&](const ink::ExpertFileRange* ranges, size_t cnt, int64_t* results) -> bool {
+                ++transport_calls;
+                transport_ranges += cnt;
+                return io_uring_reader.submit_expert_ranges(ranges, cnt, results);
+            },
+            [&](size_t i, const ink::DsColdMoeRecord& rec, const uint8_t* bytes) {
+                dup_out[i].assign(bytes, bytes + rec.total_bytes);
+            },
+            true);
+        EXPECT_EQ(transport_calls, 1u);
+        EXPECT_EQ(transport_ranges, 2u); // 2 distinct records, 3rd reused!
+        EXPECT_EQ(dup_stats.reused_bytes, serial_out[0].size());
+        EXPECT_EQ(dup_out[0], serial_out[0]);
+        EXPECT_EQ(dup_out[1], serial_out[1]);
+        EXPECT_EQ(dup_out[2], serial_out[0]);
+
+        // 4. Error & cancellation handling
+        std::atomic<bool> canceled{true};
+        EXPECT_TRUE(offload_throws([&] {
+            reader.stage_experts_batched<8u>(
+                0u, cold0.data(), 2u,
+                static_cast<uint8_t*>(stage_buf.data()), stage_buf.size(),
+                io_uring_reader,
+                [](size_t, const ink::DsColdMoeRecord&, const uint8_t*) {},
+                false, &canceled);
+        }));
+        EXPECT_TRUE(offload_throws([&] {
+            reader.stage_experts_batched<8u>(
+                0u, nullptr, 1u,
+                static_cast<uint8_t*>(stage_buf.data()), stage_buf.size(),
+                io_uring_reader,
+                [](size_t, const ink::DsColdMoeRecord&, const uint8_t*) {});
+        }));
+        uint8_t tiny[16]{};
+        EXPECT_TRUE(offload_throws([&] {
+            reader.stage_experts_batched<8u>(
+                0u, cold0.data(), 1u, tiny, sizeof(tiny),
+                io_uring_reader,
+                [](size_t, const ink::DsColdMoeRecord&, const uint8_t*) {});
+        }));
+
+        fs::remove_all(base, ec);
+    });
+
+    run_test("test_ds_cold_vram_cache_graph_directory", [] {
+        constexpr int L = 2;
+        constexpr uint32_t E = 32u;
+        constexpr int pct = 25; // parity: 8 cold per layer (4 even + 4 odd), 24 hot per layer
+        auto plan = ink::DsColdMoePlan::build(L, E, pct, true, nullptr);
+        EXPECT_TRUE(plan.active());
+        const uint32_t n_hot = plan.layers[0].n_hot;
+        EXPECT_EQ(n_hot, 24u);
+        EXPECT_EQ(plan.layers[0].n_cold, 8u);
+
+        // Budget for 4 dynamic slots (2 even + 2 odd) via ink::expert_slot_count
+        constexpr uint64_t kSlotStride = 1024ull * 1024ull;
+        ink::DsColdVramCache cache;
+        cache.init(plan, 4ull * kSlotStride + 512ull, kSlotStride, 64u);
+        EXPECT_TRUE(cache.active());
+        EXPECT_EQ(cache.dyn_slots(), 4u);
+        EXPECT_TRUE(cache.dirty());
+
+        // Flush initial directory to simulated fixed-address device table d_expert_to_slot
+        std::vector<int32_t> d_expert_to_slot((size_t)L * E, -999);
+        auto sync_to_device = [&]() -> size_t {
+            return cache.flush_dirty_layers([&](int l, const int32_t* row, uint32_t n_exp) {
+                std::memcpy(d_expert_to_slot.data() + (size_t)l * n_exp, row, (size_t)n_exp * sizeof(int32_t));
+            });
+        };
+        EXPECT_EQ(sync_to_device(), (size_t)L);
+        EXPECT_TRUE(!cache.dirty());
+
+        // Pick an even and an odd cold expert in layer 0 and layer 1
+        uint32_t cold_e0 = 0, cold_o0 = 0, cold_e1 = 0, cold_e2 = 0;
+        for (uint32_t oe : plan.layers[0].cold_orig) {
+            if ((oe & 1u) == 0u) {
+                if (cold_e0 == 0) cold_e0 = oe;
+                else if (cold_e1 == 0) cold_e1 = oe;
+                else if (cold_e2 == 0) cold_e2 = oe;
+            } else if (cold_o0 == 0) {
+                cold_o0 = oe;
+            }
+        }
+        uint32_t hot_e0 = plan.layers[0].hot_even_orig[0];
+        EXPECT_TRUE(cold_e0 != 0 && cold_o0 != 0 && cold_e1 != 0 && cold_e2 != 0);
+        EXPECT_EQ(cache.lookup_slot(0, hot_e0), plan.layers[0].expert_to_hot[hot_e0]);
+        EXPECT_EQ(cache.lookup_slot(0, cold_e0), -1);
+        EXPECT_EQ(cache.lookup_slot(0, cold_o0), -1);
+
+        // Step 1: Simulated CUDA Graph routes [hot_e0, cold_e0, cold_o0] -> MISS (triggers replay)
+        std::array<uint32_t, 3> routed{hot_e0, cold_e0, cold_o0};
+        uint32_t dyn_hits = 0u;
+        EXPECT_TRUE(!cache.check_graph_resident(0, routed.data(), routed.size(), &dyn_hits));
+        EXPECT_EQ(dyn_hits, 0u);
+
+        // Eager fallback promotes cold_e0 and cold_o0 into dynamic VRAM cache (preserving parity!)
+        cache.begin_step();
+        std::array<int, 4> fake_vram_owner{-1, -1, -1, -1};
+        auto p_e0 = cache.promote(0, cold_e0, [&](int slot) { fake_vram_owner[(size_t)slot] = (int)cold_e0; });
+        EXPECT_TRUE(p_e0.dyn_slot >= 0 && !p_e0.already_resident && !p_e0.evicted);
+        EXPECT_EQ((uint32_t)p_e0.dyn_slot & 1u, 0u); // even expert -> even dynamic slot!
+        EXPECT_EQ(cache.lookup_slot(0, cold_e0), (int32_t)n_hot + p_e0.dyn_slot);
+
+        auto p_o0 = cache.promote(0, cold_o0, [&](int slot) { fake_vram_owner[(size_t)slot] = (int)cold_o0; });
+        EXPECT_TRUE(p_o0.dyn_slot >= 0 && !p_o0.already_resident && !p_o0.evicted);
+        EXPECT_EQ((uint32_t)p_o0.dyn_slot & 1u, 1u); // odd expert -> odd dynamic slot!
+        EXPECT_EQ(cache.lookup_slot(0, cold_o0), (int32_t)n_hot + p_o0.dyn_slot);
+
+        // Only layer 0 should be dirty!
+        EXPECT_TRUE(cache.dirty());
+        EXPECT_TRUE(cache.layer_dirty(0));
+        EXPECT_TRUE(!cache.layer_dirty(1));
+        EXPECT_EQ(sync_to_device(), 1u);
+        EXPECT_EQ(d_expert_to_slot[cold_e0], (int32_t)n_hot + p_e0.dyn_slot);
+        EXPECT_EQ(d_expert_to_slot[cold_o0], (int32_t)n_hot + p_o0.dyn_slot);
+
+        // Step 2: Repeated routing of [hot_e0, cold_e0, cold_o0] -> GRAPH-RESIDENT HIT, ZERO REPLAY!
+        EXPECT_TRUE(cache.check_graph_resident(0, routed.data(), routed.size(), &dyn_hits));
+        EXPECT_EQ(dyn_hits, 2u);
+
+        // Step 3: Fill second even slot with cold_e1, then feed device-side per-slot hits for cold_e0
+        // (simulating CUDA Graph-resident hits via d_cold_dyn_slot_hits -> record_device_hits) so cold_e1 is LFU victim!
+        cache.begin_step();
+        auto p_e1 = cache.promote(0, cold_e1, [&](int slot) { fake_vram_owner[(size_t)slot] = (int)cold_e1; });
+        EXPECT_TRUE(p_e1.dyn_slot >= 0 && !p_e1.evicted);
+        EXPECT_EQ((uint32_t)p_e1.dyn_slot & 1u, 0u);
+        EXPECT_TRUE(p_e1.dyn_slot != p_e0.dyn_slot);
+
+        std::array<uint32_t, 4> dev_slot_hits{0u, 0u, 0u, 0u};
+        dev_slot_hits[(size_t)p_e0.dyn_slot] = 7u;
+        EXPECT_EQ(cache.record_device_hits(dev_slot_hits.data(), dev_slot_hits.size()), 7ull);
+        EXPECT_EQ(cache.stats().hits, 7ull);
+
+        // Same-step epoch protection: promoting a 3rd even expert while both even slots are pinned in this epoch skips eviction!
+        EXPECT_TRUE(cache.record_hit(0, cold_e0)); // pins cold_e0 in current epoch alongside newly promoted cold_e1
+        auto p_skip = cache.promote(0, cold_e2, [&](int) { throw std::runtime_error("should not fill"); }, true);
+        EXPECT_EQ(p_skip.dyn_slot, -1);
+
+        // Next step: epoch advances -> cold_e1 (freq=1) is evicted instead of cold_e0 (freq=9 from device hits)!
+        cache.begin_step();
+        auto p_e2 = cache.promote(0, cold_e2, [&](int slot) { fake_vram_owner[(size_t)slot] = (int)cold_e2; });
+        EXPECT_TRUE(p_e2.evicted);
+        EXPECT_EQ(p_e2.dyn_slot, p_e1.dyn_slot);
+        EXPECT_EQ(p_e2.evicted_layer, 0);
+        EXPECT_EQ(p_e2.evicted_expert, cold_e1);
+        EXPECT_EQ(cache.lookup_slot(0, cold_e1), -1); // evicted entry invalidated!
+        EXPECT_EQ(cache.lookup_slot(0, cold_e0), (int32_t)n_hot + p_e0.dyn_slot); // hotter expert kept!
+        EXPECT_EQ(cache.lookup_slot(0, cold_e2), (int32_t)n_hot + p_e2.dyn_slot);
+
+        // Step 4: Transactional rollback on fill failure -> never publishes partial slot, old victim stays invalidated!
+        cache.begin_step();
+        int rolled_back_slot = -1;
+        EXPECT_TRUE(offload_throws([&] {
+            cache.promote(
+                1, cold_e0,
+                [](int) { throw std::runtime_error("simulated H2D failure"); },
+                [&](int s) { rolled_back_slot = s; });
+        }));
+        EXPECT_EQ(rolled_back_slot, p_e2.dyn_slot);
+        EXPECT_EQ(cache.slot_owner((uint32_t)rolled_back_slot), -1);
+        EXPECT_EQ(cache.lookup_slot(0, cold_e2), -1); // overwritten victim stays invalidated
+        EXPECT_EQ(cache.lookup_slot(1, cold_e0), -1); // failed candidate NOT published!
+        EXPECT_EQ(cache.stats().rollbacks, 1u);
     });
     run_test("test_cold_moe_freq_profile_persistence_and_prewarm", test_cold_moe_freq_profile_persistence_and_prewarm);
     run_test("test_cold_moe_cold_start_prefill_warmup", test_cold_moe_cold_start_prefill_warmup);

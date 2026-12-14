@@ -319,6 +319,25 @@ public:
         }
     }
 
+    uint32_t allreduce_min_u32(uint32_t local_val, int tp_rank) {
+        if (tp_rank == 0) {
+            uint32_t acc = local_val;
+            for (socket_t fd : peer_fds_) {
+                uint32_t v = 0u;
+                recv_all(fd, &v, sizeof(v));
+                if (v < acc) acc = v;
+            }
+            broadcast_bytes(&acc, sizeof(acc));
+            return acc;
+        } else {
+            uint32_t v = local_val;
+            send_all(master_fd_, &v, sizeof(v));
+            uint32_t acc = 0u;
+            recv_all(master_fd_, &acc, sizeof(acc));
+            return acc;
+        }
+    }
+
     void broadcast_cmd(const DsTpStepCmd& cmd, const int32_t* toks = nullptr, size_t n_toks = 0) {
         DsTpStepCmd wire = cmd;
         wire.n_toks = (int32_t)n_toks;

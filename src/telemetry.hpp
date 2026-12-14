@@ -330,6 +330,8 @@ struct ColdMoeMetrics {
     uint64_t metal_misses = 0;
     uint64_t metal_evictions = 0;
     uint64_t nvme_bytes_read = 0;
+    uint64_t graph_replays = 0;
+    uint64_t graph_replays_suppressed = 0;
 
     template<class Stats>
     void set_tier_stats(const Stats& stats) {
@@ -816,6 +818,8 @@ public:
             jc["metal_misses"] = json::Value{json::Value::Number, false, (double)cm.metal_misses};
             jc["metal_evictions"] = json::Value{json::Value::Number, false, (double)cm.metal_evictions};
             jc["nvme_bytes_read"] = json::Value{json::Value::Number, false, (double)cm.nvme_bytes_read};
+            jc["graph_replays"] = json::Value{json::Value::Number, false, (double)cm.graph_replays};
+            jc["graph_replays_suppressed"] = json::Value{json::Value::Number, false, (double)cm.graph_replays_suppressed};
         }
 
         {
@@ -1012,6 +1016,8 @@ public:
         counter("warpgrid_cold_moe_metal_misses_total", "Cold-MoE Metal expert pool misses.", cm.metal_misses);
         counter("warpgrid_cold_moe_metal_evictions_total", "Cold-MoE Metal expert pool evictions.", cm.metal_evictions);
         counter("warpgrid_cold_moe_nvme_bytes_read_total", "Cold-MoE NVMe expert bytes read from storage.", cm.nvme_bytes_read);
+        counter("warpgrid_cold_moe_graph_replays_total", "Cold-MoE CUDA Graph forward replays triggered by uncached cold misses.", cm.graph_replays);
+        counter("warpgrid_cold_moe_graph_replays_suppressed_total", "Cold-MoE CUDA Graph forward steps hitting dynamic VRAM cache with zero replay.", cm.graph_replays_suppressed);
         if (s.profile_set) {
             o << "# HELP warpgrid_runtime_info Static runtime profile (labels only).\n"
               << "# TYPE warpgrid_runtime_info gauge\n"

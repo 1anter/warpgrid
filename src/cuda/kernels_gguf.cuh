@@ -493,12 +493,18 @@ void launch_gemv_xbf16_hc_mixes(const uint16_t* streams, const uint8_t* fn_bf16,
 void launch_slice_cols_f32(const float* src, float* dst, uint32_t T, uint32_t full_K,
                            uint32_t local_K, uint32_t col_off, cudaStream_t stream);
 
-// Remap routed expert IDs to packed hot expert IDs (setting cold IDs to -1 and flagging out_cold_flag)
-// and optionally increment per-layer online routing hit counters. CUDA-graph safe.
-void launch_cold_moe_remap_ids(const int32_t* topk_ids, const int32_t* expert_to_hot,
+// Remap routed expert IDs to packed static-hot IDs [0..n_hot) and optional dynamic VRAM cache IDs
+// [n_hot..n_hot+dyn_slots) -> [0..dyn_slots), flagging out_cold_flag only on genuine misses (< 0),
+// and optionally incrementing per-layer online hit counters and dynamic VRAM hit counters.
+// CUDA-graph safe (reads mutable device indirection table at a fixed address).
+void launch_cold_moe_remap_ids(const int32_t* topk_ids, const int32_t* expert_to_slot,
                                int32_t* out_hot_ids, uint32_t* out_cold_flag,
                                uint64_t* layer_hit_counts,
                                uint32_t n_slots, uint32_t n_experts,
-                               cudaStream_t stream);
+                               cudaStream_t stream,
+                               int32_t* out_dyn_ids = nullptr,
+                               uint32_t n_hot = 0u,
+                               uint32_t* out_dyn_hit_count = nullptr,
+                               uint32_t* out_dyn_slot_hits = nullptr);
 
 }
