@@ -1499,19 +1499,15 @@ public:
             int layer_ram_misses = 0;
             int layer_cold_misses = 0;
             if (use_cpu_miss_t1) {
-                // Estimate coldest main-pool frequency threshold via read-only scan (no Belady mutation)
-                uint32_t cold_thresh = 0u;
-                bool have_cold = false;
-                for (int s = 0; s < main_slots; ++s) {
-                    if (vram_slots_[s].layer < 0 || vram_slots_[s].pin_count > 0) continue;
-                    int sid = vram_slots_[s].layer * num_experts_ + vram_slots_[s].expert;
-                    uint32_t f = expert_freq_[sid];
-                    if (!have_cold || f < cold_thresh) {
-                        cold_thresh = f;
-                        have_cold = true;
-                        if (cold_thresh == 0u) break;
-                    }
-                }
+                // Estimate coldest main-pool frequency threshold via shared ink::expert_victim (read-only, no Belady mutation)
+                const int coldest_slot = ink::expert_victim(
+                    main_slots,
+                    [](int) noexcept { return false; },
+                    [&](int s) noexcept { return vram_slots_[s].owner >= 0 && vram_slots_[s].pin_count == 0; },
+                    [&](int s) noexcept { return expert_freq_[vram_slots_[s].owner]; },
+                    [&](int s) noexcept { return vram_slots_[s].last_use_step; });
+                const uint32_t cold_thresh =
+                    (coldest_slot >= 0) ? expert_freq_[vram_slots_[coldest_slot].owner] : 0u;
                 for (int e : unique_experts) {
                     int e_id = layer * num_experts_ + e;
                     if (vram_map_[e_id] < 0 && ram_map_[e_id] >= 0) {
@@ -1600,11 +1596,11 @@ public:
                         bool victim_was_demoted = false;
                         int victim = vram_belady_.select_victim(
                             main_slots, true /* is_demand */, step_,
-                            [&](int s) noexcept { return vram_slots_[s].layer >= 0; },
+                            [&](int s) noexcept { return vram_slots_[s].owner >= 0; },
                             [&](int s) noexcept { return std::make_pair(vram_slots_[s].layer, vram_slots_[s].expert); },
                             [&](int s) noexcept {
-                                if (vram_slots_[s].layer < 0) return 0ULL;
-                                int sid = vram_slots_[s].layer * num_experts_ + vram_slots_[s].expert;
+                                if (vram_slots_[s].owner < 0) return 0ULL;
+                                int sid = vram_slots_[s].owner;
                                 uint64_t f = static_cast<uint64_t>(expert_freq_[sid]);
                                 return (f << 32) | (vram_slots_[s].last_use_step & 0xFFFFFFFFULL);
                             },
@@ -1612,9 +1608,9 @@ public:
                             &victim_was_demoted);
                         if (victim < 0) continue;
                         // Admit only if slot is empty, victim was demoted, or candidate is strictly hotter
-                        bool admit = (vram_slots_[victim].layer < 0) || victim_was_demoted;
+                        bool admit = (vram_slots_[victim].owner < 0) || victim_was_demoted;
                         if (!admit) {
-                            int vic_id = vram_slots_[victim].layer * num_experts_ + vram_slots_[victim].expert;
+                            int vic_id = vram_slots_[victim].owner;
                             admit = (expert_freq_[e_id] >= expert_freq_[vic_id]);
                         }
                         if (!admit) continue;
@@ -1622,11 +1618,18 @@ public:
                             Q4_TIER_CUDA_CHECK(cudaStreamWaitEvent(h2d_stream_, vram_slots_[victim].compute_done, 0));
                             vram_slots_[victim].event_recorded = false;
                         }
-                        if (vram_slots_[victim].layer >= 0) {
-                            int old_id = vram_slots_[victim].layer * num_experts_ + vram_slots_[victim].expert;
-                            vram_map_[old_id] = -1;
+                        if (vram_slots_[victim].owner >= 0) {
+                            vram_map_[vram_slots_[victim].owner] = -1;
                         }
-                        stage_ram_to_vram_async(rs, victim, h2d_stream_);
+                        ink::replace_expert_slot(
+                            vram_slots_[victim].owner, e_id,
+                            [&] {
+                                stage_ram_to_vram_async(rs, victim, h2d_stream_);
+                            },
+                            [&] {
+                                clear_vram_slot_meta(victim);
+                                vram_map_[e_id] = -1;
+                            });
                         any_bg_promo = true;
                         vram_slots_[victim].layer = layer;
                         vram_slots_[victim].expert = e;
