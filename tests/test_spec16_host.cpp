@@ -22,6 +22,9 @@
 #ifndef _WIN32
 #include <fcntl.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/eventfd.h>
+#endif
 #endif
 
 static int g_pass = 0;
@@ -514,10 +517,423 @@ static int test_spec16b_piece_coordinator_and_belady_demote() {
     return 0;
 }
 
+static int test_spec16b_m1_m2_async_error_drain_and_fallback_fd() {
+#ifndef _WIN32
+    namespace fs = std::filesystem;
+    const std::string path = (fs::temp_directory_path() / ("wg_spec16_m1m2_" + std::to_string(::getpid()) + ".bin")).string();
+    constexpr size_t kFileBytes = 32768;
+    std::vector<uint8_t> golden(kFileBytes);
+    for (size_t i = 0; i < kFileBytes; ++i) {
+        golden[i] = static_cast<uint8_t>((i * 97u + 31u) & 0xFFu);
+    }
+    {
+        std::ofstream out(path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(golden.data()), static_cast<std::streamsize>(golden.size()));
+    }
+    int fd = ::open(path.c_str(), O_RDONLY);
+    CHECK(fd >= 0);
+
+    // M2a: Sync fallback path (allow_io_uring=false) MUST use fallback_fd when >= 0
+    {
+        ink::AsyncBlockReader sync_reader(8, false);
+        std::vector<uint8_t> buf(4096, 0);
+        ink::ExpertFileRange r{};
+        r.fd = 999999; // invalid primary fd; fallback_fd must be used
+        r.fallback_fd = fd;
+        r.offset = 123;
+        r.dst = buf.data();
+        r.size = 4096;
+        CHECK(sync_reader.submit_expert_range_async(r, 42ULL));
+        std::vector<ink::AsyncCompletion> done;
+        CHECK(sync_reader.poll_completions(done, 1) == 1u);
+        CHECK(done[0].user_data == 42ULL && done[0].res == 4096);
+        CHECK(std::memcmp(buf.data(), golden.data() + 123, 4096) == 0);
+    }
+
+#ifdef __linux__
+    // M2b: Async io_uring -EINVAL recovery via fallback_fd (eventfd read with size < 8 always returns -EINVAL on Linux)
+    {
+        ink::AsyncBlockReader reader(8, true);
+        if (reader.has_io_uring()) {
+            int efd = ::eventfd(0, 0);
+            CHECK(efd >= 0);
+            std::vector<uint8_t> buf(4, 0);
+            ink::ExpertFileRange r{};
+            r.fd = efd;
+            r.fallback_fd = fd;
+            r.offset = 17;
+            r.dst = buf.data();
+            r.size = 4; // < 8 bytes on eventfd -> io_uring CQE returns -EINVAL -> recovers via fallback_fd!
+            CHECK(reader.submit_expert_range_async(r, 2001ULL));
+            std::vector<ink::AsyncCompletion> done;
+            while (done.empty()) reader.poll_completions(done, 1);
+            CHECK(done.size() == 1u);
+            CHECK(done[0].user_data == 2001ULL && done[0].res == 4);
+            CHECK(std::memcmp(buf.data(), golden.data() + 17, 4) == 0);
+            ::close(efd);
+
+            // Also test real O_DIRECT unaligned read -> -EINVAL -> fallback_fd if filesystem allows O_DIRECT
+#ifdef O_DIRECT
+            int dfd = ::open(path.c_str(), O_RDONLY | O_DIRECT);
+            if (dfd >= 0) {
+                std::vector<uint8_t> dbuf(17, 0);
+                ink::ExpertFileRange dr{};
+                dr.fd = dfd;
+                dr.fallback_fd = fd;
+                dr.offset = 3; // unaligned for O_DIRECT
+                dr.dst = dbuf.data();
+                dr.size = 17;  // unaligned for O_DIRECT
+                CHECK(reader.submit_expert_range_async(dr, 2002ULL));
+                done.clear();
+                while (done.empty()) reader.poll_completions(done, 1);
+                CHECK(done.size() == 1u);
+                CHECK(done[0].user_data == 2002ULL && done[0].res == 17);
+                CHECK(std::memcmp(dbuf.data(), golden.data() + 3, 17) == 0);
+                ::close(dfd);
+            }
+#endif
+        }
+    }
+
+    // M2c: Async io_uring short read (0 < res < expected) completed via fallback_fd
+    {
+        ink::AsyncBlockReader reader(8, true);
+        if (reader.has_io_uring()) {
+            int pfd[2] = {-1, -1};
+            CHECK(::pipe(pfd) == 0);
+            CHECK(::write(pfd[1], golden.data(), 2) == 2);
+            std::vector<uint8_t> buf(64, 0);
+            ink::ExpertFileRange r{};
+            r.fd = pfd[0];
+            r.fallback_fd = fd;
+            r.offset = 0;
+            r.dst = buf.data();
+            r.size = 64;
+            CHECK(reader.submit_expert_range_async(r, 2003ULL));
+            std::vector<ink::AsyncCompletion> done;
+            while (done.empty()) reader.poll_completions(done, 1);
+            CHECK(done.size() == 1u);
+            CHECK(done[0].user_data == 2003ULL && done[0].res == 64);
+            CHECK(std::memcmp(buf.data(), golden.data(), 64) == 0);
+            ::close(pfd[0]);
+            ::close(pfd[1]);
+        }
+    }
+
+    // M1a: >8 EAGAIN retries on 3rd submit triggers cleanup_ring(preserve_completions=true):
+    //      first 2 drained in-flight completions MUST be preserved in fallback_completions_ (never discarded)
+    //      and PieceIoCoordinator MUST recover every stage slot without hanging!
+    {
+        ink::AsyncBlockReader reader(8, true);
+        if (reader.has_io_uring()) {
+            ink::tier::PieceIoCoordinator coord(4, 2, 1);
+            CHECK(coord.enqueue_expert(0, 1, 3, 4096, ink::tier::PieceIoCoordinator::Priority::Demand));
+            std::vector<uint8_t> buf(3 * 4096, 0);
+            ink::tier::PieceIoCoordinator::PieceTask t0{}, t1{}, t2{};
+            CHECK(coord.dispatch_next(t0));
+            CHECK(coord.dispatch_next(t1));
+            CHECK(coord.dispatch_next(t2));
+            CHECK(coord.free_stage_slots() == 1u);
+
+            int enter_submits = 0;
+            reader.set_enter_hook_for_test([&](int rfd, unsigned to_submit, unsigned min_complete, unsigned flags) -> int {
+                if (to_submit > 0) {
+                    ++enter_submits;
+                    if (enter_submits > 2) {
+                        errno = EAGAIN;
+                        return -1; // Exhaust >8 EAGAIN retries on the 3rd submit!
+                    }
+                }
+                return static_cast<int>(::syscall(__NR_io_uring_enter, rfd, to_submit, min_complete, flags, nullptr));
+            });
+
+            auto make_r = [&](const ink::tier::PieceIoCoordinator::PieceTask& t) {
+                return ink::tier::PieceIoCoordinator::make_expert_range(
+                    t, fd, t.piece_offset, buf.data() + t.piece_offset, -1, fd);
+            };
+            CHECK(reader.submit_expert_range_async(make_r(t0), t0.op_gen));
+            CHECK(reader.submit_expert_range_async(make_r(t1), t1.op_gen));
+            CHECK(reader.async_inflight() == 2u);
+            // 3rd submit fails io_uring_enter (>8 EAGAIN) -> drains t0 & t1 into fallback_completions_ and runs t2 via pread
+            CHECK(reader.submit_expert_range_async(make_r(t2), t2.op_gen));
+            CHECK(!reader.has_io_uring());
+            CHECK(reader.async_inflight() == 0u);
+
+            std::vector<ink::AsyncCompletion> done;
+            CHECK(reader.poll_completions(done, 1) == 3u);
+            bool published = false;
+            for (const auto& c : done) {
+                CHECK(c.res == 4096);
+                if (coord.on_piece_completed(c.user_data, c.res == 4096)) published = true;
+            }
+            CHECK(published);
+            CHECK(coord.is_published(0, 1));
+            CHECK(coord.free_stage_slots() == 4u);
+            CHECK(std::memcmp(buf.data(), golden.data(), 3 * 4096) == 0);
+        }
+    }
+
+    // M1b: Fatal io_uring_enter error during poll_completions on blocked in-flight ops MUST synthesize
+    //      error completions (-EIO) into fallback_completions_, reset async_inflight_ to 0, never hang,
+    //      and let PieceIoCoordinator recover all stage slots!
+    {
+        int pfd[2] = {-1, -1};
+        CHECK(::pipe(pfd) == 0);
+        std::vector<uint8_t> buf(2 * 1024, 0); // outlives reader
+        {
+            ink::AsyncBlockReader reader(8, true);
+            if (reader.has_io_uring()) {
+                ink::tier::PieceIoCoordinator coord(4, 2, 1);
+                CHECK(coord.enqueue_expert(1, 7, 2, 1024, ink::tier::PieceIoCoordinator::Priority::Demand));
+                ink::tier::PieceIoCoordinator::PieceTask t0{}, t1{};
+                CHECK(coord.dispatch_next(t0));
+                CHECK(coord.dispatch_next(t1));
+                CHECK(coord.free_stage_slots() == 2u);
+
+                auto make_p = [&](const ink::tier::PieceIoCoordinator::PieceTask& t) {
+                    return ink::tier::PieceIoCoordinator::make_expert_range(
+                        t, pfd[0], 0, buf.data() + t.piece_offset, -1, -1);
+                };
+                CHECK(reader.submit_expert_range_async(make_p(t0), t0.op_gen));
+                CHECK(reader.submit_expert_range_async(make_p(t1), t1.op_gen));
+                CHECK(reader.async_inflight() == 2u);
+
+                // Inject fatal EIO on GETEVENTS so poll_completions cannot reap from kernel
+                reader.set_enter_hook_for_test([](int, unsigned, unsigned, unsigned) -> int {
+                    errno = EIO;
+                    return -1;
+                });
+
+                std::vector<ink::AsyncCompletion> done;
+                const size_t n = reader.poll_completions(done, 1);
+                CHECK(n == 2u);
+                CHECK(done.size() == 2u);
+                CHECK(reader.async_inflight() == 0u);
+                CHECK(!reader.has_io_uring());
+                for (const auto& c : done) {
+                    CHECK(c.res == -EIO);
+                    CHECK(!coord.on_piece_completed(c.user_data, c.res > 0));
+                }
+                CHECK(!coord.is_published(1, 7));
+                CHECK(coord.free_stage_slots() == 4u);
+                // Re-enqueue must succeed immediately after error recovery!
+                CHECK(coord.enqueue_expert(1, 7, 2, 1024, ink::tier::PieceIoCoordinator::Priority::Demand));
+            }
+        }
+        ::close(pfd[0]);
+        ::close(pfd[1]);
+    }
+#endif
+
+    ::close(fd);
+    fs::remove(path);
+#endif
+    ++g_pass;
+    std::printf("[PASS] test_spec16b_m1_m2_async_error_drain_and_fallback_fd\n");
+    return 0;
+}
+
+static int test_spec16b_m3_m4_tail_clamping_and_speculative_isolation() {
+#ifndef _WIN32
+    using namespace ink::tier;
+    namespace fs = std::filesystem;
+    const std::string path = (fs::temp_directory_path() / ("wg_spec16_m3m4_" + std::to_string(::getpid()) + ".bin")).string();
+    // Exact non-multiple of 32768 piece size: 70000 = 32768 + 32768 + 4464
+    constexpr size_t kExpertBytes = 70000;
+    constexpr size_t kPieceBytes = 32768;
+    constexpr size_t kTailBytes = kExpertBytes - 2 * kPieceBytes; // 4464
+    std::vector<uint8_t> golden(kExpertBytes);
+    for (size_t i = 0; i < kExpertBytes; ++i) {
+        golden[i] = static_cast<uint8_t>((i * 53u + 11u) & 0xFFu);
+    }
+    {
+        std::ofstream out(path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(golden.data()), static_cast<std::streamsize>(golden.size()));
+    }
+    int fd = ::open(path.c_str(), O_RDONLY);
+    CHECK(fd >= 0);
+
+    // M3: Non-multiple-of-piece-size expert last piece MUST use actual_piece_bytes (4464), never read past EOF or overwrite canary!
+    {
+        ink::AsyncBlockReader reader(16, true);
+        PieceIoCoordinator coord(8, 4, 2);
+        CHECK(coord.enqueue_expert_bytes(0, 5, kExpertBytes, kPieceBytes, PieceIoCoordinator::Priority::Demand));
+        // Buffer has 16 canary bytes immediately after kExpertBytes
+        std::vector<uint8_t> dst(kExpertBytes + 16, 0xA5);
+        std::vector<uint64_t> seen_offsets;
+        std::vector<uint64_t> seen_sizes;
+        size_t dispatched = 0;
+        size_t spec_failures = 99;
+        const auto stats = coord.dispatch_and_execute_batch<8>(
+            dst.data(), dst.size(),
+            [&](const PieceIoCoordinator::PieceTask& t,
+                int& out_fd, uint64_t& out_off, size_t& out_dest, int& out_buf, int& out_fb) {
+                seen_offsets.push_back(t.piece_offset);
+                seen_sizes.push_back(t.bytes);
+                out_fd = fd;
+                out_off = t.piece_offset;
+                out_dest = static_cast<size_t>(t.piece_offset);
+                out_buf = -1;
+                out_fb = fd;
+            },
+            reader.batch_transport(),
+            &dispatched,
+            &spec_failures);
+        CHECK(dispatched == 3u);
+        CHECK(spec_failures == 0u);
+        CHECK(stats.file_bytes == kExpertBytes);
+        CHECK((seen_offsets == std::vector<uint64_t>{0ULL, 32768ULL, 65536ULL}));
+        CHECK((seen_sizes == std::vector<uint64_t>{kPieceBytes, kPieceBytes, kTailBytes}));
+        CHECK(coord.is_published(0, 5));
+        CHECK(coord.free_stage_slots() == 8u);
+        CHECK(std::memcmp(dst.data(), golden.data(), kExpertBytes) == 0);
+        for (size_t i = kExpertBytes; i < dst.size(); ++i) CHECK(dst[i] == 0xA5);
+
+        // Verify exact byte accounting on DEMOTE for non-multiple-of-piece-size Predicted expert
+        PieceIoCoordinator coord_dem(8, 4, 2);
+        CHECK(coord_dem.enqueue_expert(2, 9, 3, kPieceBytes, PieceIoCoordinator::Priority::Predicted, kExpertBytes));
+        PieceIoCoordinator::PieceTask p{};
+        while (coord_dem.dispatch_next(p)) {
+            (void)coord_dem.on_piece_completed(p.op_gen, true);
+        }
+        CHECK(coord_dem.is_published(2, 9));
+        CHECK(coord_dem.stats().prefetch_useful_bytes == kExpertBytes);
+        auto rep = coord_dem.settle_layer_routing(2, {1}); // unselected -> DEMOTE
+        CHECK(rep.demotes == 1u);
+        CHECK(coord_dem.stats().prefetch_useful_bytes == 0ULL);
+        CHECK(coord_dem.stats().prefetch_wasted_bytes == kExpertBytes);
+    }
+
+    // M4a: Predicted/Background mapping & bounds/overlap failures MUST be isolated; Demand & valid Predicted succeed!
+    {
+        ink::AsyncBlockReader reader(16, true);
+        PieceIoCoordinator coord(8, 4, 2);
+        CHECK(coord.enqueue_expert(0, 0, 2, 4096, PieceIoCoordinator::Priority::Demand));    // valid Demand
+        CHECK(coord.enqueue_expert(0, 1, 1, 4096, PieceIoCoordinator::Priority::Predicted)); // bad fd=-1
+        CHECK(coord.enqueue_expert(0, 2, 1, 4096, PieceIoCoordinator::Priority::Predicted)); // overlaps Demand dst!
+        CHECK(coord.enqueue_expert(0, 3, 1, 4096, PieceIoCoordinator::Priority::Predicted)); // valid Predicted
+
+        std::vector<uint8_t> dst(16384, 0);
+        size_t dispatched = 0;
+        size_t spec_failures = 0;
+        const auto stats = coord.dispatch_and_execute_batch<8>(
+            dst.data(), dst.size(),
+            [&](const PieceIoCoordinator::PieceTask& t,
+                int& out_fd, uint64_t& out_off, size_t& out_dest, int& out_buf, int& out_fb) {
+                out_buf = -1;
+                if (t.expert == 0) {
+                    out_fd = fd; out_fb = fd;
+                    out_off = t.piece_offset;
+                    out_dest = static_cast<size_t>(t.piece_offset);
+                } else if (t.expert == 1) {
+                    out_fd = -1; out_fb = -1; // invalid fd -> isolated!
+                    out_off = 0; out_dest = 8192;
+                } else if (t.expert == 2) {
+                    out_fd = fd; out_fb = fd;
+                    out_off = 0; out_dest = 2048; // overlaps Demand [0..8192) -> isolated!
+                } else {
+                    out_fd = fd; out_fb = fd;
+                    out_off = 8192; out_dest = 8192; // valid Predicted [8192..12288)
+                }
+            },
+            reader.batch_transport(),
+            &dispatched,
+            &spec_failures);
+
+        CHECK(dispatched == 5u);
+        CHECK(spec_failures == 2u);
+        CHECK(stats.file_bytes == 3u * 4096u);
+        CHECK(coord.is_published(0, 0));
+        CHECK(!coord.is_published(0, 1));
+        CHECK(!coord.is_published(0, 2));
+        CHECK(coord.is_published(0, 3));
+        CHECK(coord.free_stage_slots() == 8u);
+        CHECK(std::memcmp(dst.data(), golden.data(), 12288) == 0);
+    }
+
+    // M4b: Execution-time I/O failure on a Predicted piece (past EOF) MUST be isolated; Demand & valid Predicted succeed!
+    {
+        ink::AsyncBlockReader reader(16, true);
+        PieceIoCoordinator coord(8, 4, 2);
+        CHECK(coord.enqueue_expert(1, 0, 1, 4096, PieceIoCoordinator::Priority::Demand));    // valid Demand
+        CHECK(coord.enqueue_expert(1, 1, 1, 4096, PieceIoCoordinator::Priority::Predicted)); // past EOF -> fails at execute_batched!
+        CHECK(coord.enqueue_expert(1, 2, 1, 4096, PieceIoCoordinator::Priority::Predicted)); // valid Predicted
+
+        std::vector<uint8_t> dst(16384, 0);
+        size_t dispatched = 0;
+        size_t spec_failures = 0;
+        const auto stats = coord.dispatch_and_execute_batch<8>(
+            dst.data(), dst.size(),
+            [&](const PieceIoCoordinator::PieceTask& t,
+                int& out_fd, uint64_t& out_off, size_t& out_dest, int& out_buf, int& out_fb) {
+                out_fd = fd; out_fb = fd; out_buf = -1;
+                if (t.expert == 0) {
+                    out_off = 0; out_dest = 0;
+                } else if (t.expert == 1) {
+                    out_off = kExpertBytes + 4096; out_dest = 4096; // past EOF!
+                } else {
+                    out_off = 4096; out_dest = 8192;
+                }
+            },
+            reader.batch_transport(),
+            &dispatched,
+            &spec_failures);
+
+        CHECK(dispatched == 3u);
+        CHECK(spec_failures == 1u);
+        CHECK(stats.file_bytes == 2u * 4096u);
+        CHECK(coord.is_published(1, 0));
+        CHECK(!coord.is_published(1, 1));
+        CHECK(coord.is_published(1, 2));
+        CHECK(coord.free_stage_slots() == 8u);
+        CHECK(std::memcmp(dst.data(), golden.data(), 4096) == 0);
+        CHECK(std::memcmp(dst.data() + 8192, golden.data() + 4096, 4096) == 0);
+        // Failed Predicted expert can be cleanly re-enqueued as Demand
+        CHECK(coord.enqueue_expert(1, 1, 1, 4096, PieceIoCoordinator::Priority::Demand));
+    }
+
+    // M4c: Demand execution failure MUST throw, release all stage slots (including staged speculative), and allow retry!
+    {
+        ink::AsyncBlockReader reader(16, true);
+        PieceIoCoordinator coord(8, 4, 2);
+        CHECK(coord.enqueue_expert(2, 0, 1, 4096, PieceIoCoordinator::Priority::Demand));    // past EOF!
+        CHECK(coord.enqueue_expert(2, 1, 1, 4096, PieceIoCoordinator::Priority::Predicted)); // staged alongside
+
+        std::vector<uint8_t> dst(8192, 0);
+        bool threw = false;
+        try {
+            (void)coord.dispatch_and_execute_batch<8>(
+                dst.data(), dst.size(),
+                [&](const PieceIoCoordinator::PieceTask& t,
+                    int& out_fd, uint64_t& out_off, size_t& out_dest, int& out_buf, int& out_fb) {
+                    out_fd = fd; out_fb = fd; out_buf = -1;
+                    if (t.expert == 0) { out_off = kExpertBytes + 4096; out_dest = 0; }
+                    else { out_off = 0; out_dest = 4096; }
+                },
+                reader.batch_transport());
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        CHECK(threw);
+        CHECK(!coord.is_published(2, 0));
+        CHECK(coord.free_stage_slots() == 8u);
+        CHECK(coord.enqueue_expert(2, 0, 1, 4096, PieceIoCoordinator::Priority::Demand));
+    }
+
+    ::close(fd);
+    fs::remove(path);
+#endif
+    ++g_pass;
+    std::printf("[PASS] test_spec16b_m3_m4_tail_clamping_and_speculative_isolation\n");
+    return 0;
+}
+
 int main() {
     if (test_spec16a_certified_screen_exact_and_adversarial() != 0) return 1;
     if (test_spec16b_async_io_fixed_buffers_and_nonblocking() != 0) return 1;
     if (test_spec16b_piece_coordinator_and_belady_demote() != 0) return 1;
+    if (test_spec16b_m1_m2_async_error_drain_and_fallback_fd() != 0) return 1;
+    if (test_spec16b_m3_m4_tail_clamping_and_speculative_isolation() != 0) return 1;
     std::printf("SPEC-16 host tests: %d passed, 0 failed\n", g_pass);
     return 0;
 }

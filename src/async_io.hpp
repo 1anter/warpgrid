@@ -188,6 +188,16 @@ class AsyncBlockReader {
     uint32_t async_inflight_ = 0;
     std::deque<AsyncCompletion> fallback_completions_;
 
+    struct PendingAsyncOp {
+        uint64_t user_data = 0;
+        ExpertFileRange req{};
+    };
+    std::vector<PendingAsyncOp> pending_async_;
+
+#ifdef __linux__
+    std::function<int(int, unsigned, unsigned, unsigned)> enter_hook_for_test_;
+#endif
+
     bool is_valid_fixed_slice(int buf_index, const void* dst, size_t nbytes) const noexcept {
         if (!fixed_buffers_registered_ || buf_index < 0 ||
             static_cast<size_t>(buf_index) >= registered_spans_.size() || !dst) {
@@ -220,18 +230,143 @@ class AsyncBlockReader {
     uint32_t* cq_ktail_ = nullptr;
     uint32_t* cq_kring_mask_ = nullptr;
     struct io_uring_cqe* cq_cqes_ = nullptr;
-#endif
 
-    void cleanup_ring() {
-#ifdef __linux__
-        if (ring_fd_ >= 0 && async_inflight_ > 0) {
-            // Drain pending async CQEs before tearing down ring/buffers (prevents kernel DMA UAF)
-            std::vector<AsyncCompletion> drain;
-            while (async_inflight_ > 0) {
-                if (poll_completions(drain, 1) == 0) break;
-                drain.clear();
+    int io_uring_enter_call(unsigned to_submit, unsigned min_complete, unsigned flags) {
+        if (enter_hook_for_test_) {
+            return enter_hook_for_test_(ring_fd_, to_submit, min_complete, flags);
+        }
+        return static_cast<int>(::syscall(
+            __NR_io_uring_enter, ring_fd_, to_submit, min_complete, flags, nullptr));
+    }
+
+    static int32_t pread_remaining_async(int fd, uint64_t offset, uint8_t* dst,
+                                         size_t expected, size_t done,
+                                         bool allow_short_on_pipe_einval) noexcept {
+        while (done < expected) {
+            const ssize_t n = ::pread(fd, dst + done, expected - done,
+                                      static_cast<off_t>(offset + done));
+            if (n > 0) {
+                done += static_cast<size_t>(n);
+                continue;
+            }
+            if (n == 0) {
+                break; // EOF before expected
+            }
+            const int err = errno;
+            if (err == EINTR) continue;
+            if (allow_short_on_pipe_einval && done > 0 && (err == ESPIPE || err == EINVAL)) {
+                break;
+            }
+            return -((err > 0) ? err : EIO);
+        }
+        return static_cast<int32_t>(
+            std::min<size_t>(done, static_cast<size_t>(std::numeric_limits<int32_t>::max())));
+    }
+
+    AsyncCompletion complete_pending_async(uint64_t user_data, int32_t res, bool allow_fallback) {
+        ExpertFileRange req{};
+        bool found = false;
+        for (auto it = pending_async_.begin(); it != pending_async_.end(); ++it) {
+            if (it->user_data == user_data) {
+                req = it->req;
+                pending_async_.erase(it);
+                found = true;
+                break;
             }
         }
+        if (!found || !allow_fallback) {
+            return AsyncCompletion{user_data, res};
+        }
+        const size_t expected = req.size;
+        if (res > 0 && static_cast<size_t>(res) == expected) {
+            return AsyncCompletion{user_data, res};
+        }
+        // Short completion (0 < res < expected): complete remaining tail via fallback_fd (or req.fd).
+        if (res > 0 && static_cast<size_t>(res) < expected) {
+            const bool has_fb = (req.fallback_fd >= 0);
+            const int fb_fd = has_fb ? req.fallback_fd : req.fd;
+            const int32_t final_res = pread_remaining_async(
+                fb_fd, req.offset, req.dst, expected, static_cast<size_t>(res), !has_fb);
+            return AsyncCompletion{user_data, final_res};
+        }
+        // O_DIRECT -EINVAL or unsupported/transient async error with buffered fallback_fd (expert_offload.hpp:74).
+        if (req.fallback_fd >= 0 &&
+            (res == -EINVAL || res == -EOPNOTSUPP || res == -ENOSYS || res == -EPERM || res == -EAGAIN)) {
+            const int32_t final_res = pread_remaining_async(
+                req.fallback_fd, req.offset, req.dst, expected, 0u, false);
+            return AsyncCompletion{user_data, final_res};
+        }
+        return AsyncCompletion{user_data, res};
+    }
+
+    size_t reap_ready_cqes(std::vector<AsyncCompletion>* out, bool preserve) {
+        if (ring_fd_ < 0 || !cq_khead_ || !cq_ktail_ || !cq_kring_mask_ || !cq_cqes_) {
+            return 0;
+        }
+        size_t reaped = 0;
+        uint32_t head = __atomic_load_n(cq_khead_, __ATOMIC_ACQUIRE);
+        uint32_t tail = __atomic_load_n(cq_ktail_, __ATOMIC_ACQUIRE);
+        while (head != tail) {
+            uint32_t c_idx = head & (*cq_kring_mask_);
+            struct io_uring_cqe* cqe = &cq_cqes_[c_idx];
+            const uint64_t udata = cqe->user_data;
+            const int32_t res = cqe->res;
+            ++head;
+            ++reaped;
+            if (async_inflight_ > 0) --async_inflight_;
+            AsyncCompletion comp = complete_pending_async(udata, res, preserve);
+            if (preserve) {
+                if (out) out->push_back(comp);
+                else fallback_completions_.push_back(comp);
+            }
+        }
+        __atomic_store_n(cq_khead_, head, __ATOMIC_RELEASE);
+        return reaped;
+    }
+#endif
+
+    void cleanup_ring(bool preserve_completions = false, int failure_errno = EIO) {
+#ifdef __linux__
+        int drain_errno = 0;
+        if (ring_fd_ >= 0 && async_inflight_ > 0) {
+            // Drain pending async CQEs before tearing down ring/buffers (prevents kernel DMA UAF).
+            // When preserve_completions==true, move drained completions into fallback_completions_
+            // (never discard them) and synthesize error completions for any uncompleted inflight ops.
+            (void)reap_ready_cqes(nullptr, preserve_completions);
+            int retries = 0;
+            int zero_progress = 0;
+            while (async_inflight_ > 0) {
+                const int ret = io_uring_enter_call(0u, 1u, IORING_ENTER_GETEVENTS);
+                if (ret < 0) {
+                    const int err = errno;
+                    if (err == EINTR) continue;
+                    if (err == EAGAIN || err == EBUSY) {
+                        if (++retries <= 8) continue;
+                    }
+                    drain_errno = (err > 0) ? err : EIO;
+                    break;
+                }
+                retries = 0;
+                const size_t got = reap_ready_cqes(nullptr, preserve_completions);
+                if (got == 0) {
+                    if (++zero_progress > 8) {
+                        drain_errno = EIO;
+                        break;
+                    }
+                } else {
+                    zero_progress = 0;
+                }
+            }
+        }
+        if (preserve_completions && !pending_async_.empty()) {
+            const int err_code = (drain_errno > 0) ? drain_errno : ((failure_errno > 0) ? failure_errno : EIO);
+            const int32_t err_res = -static_cast<int32_t>(err_code);
+            for (const auto& op : pending_async_) {
+                fallback_completions_.push_back(AsyncCompletion{op.user_data, err_res});
+            }
+        }
+        pending_async_.clear();
+        async_inflight_ = 0;
         if (ring_fd_ >= 0 && fixed_buffers_registered_) {
             (void)::syscall(__NR_io_uring_register, ring_fd_, IORING_UNREGISTER_BUFFERS, nullptr, 0);
             fixed_buffers_registered_ = false;
@@ -257,6 +392,11 @@ class AsyncBlockReader {
             ::close(ring_fd_);
             ring_fd_ = -1;
         }
+#else
+        (void)preserve_completions;
+        (void)failure_errno;
+        pending_async_.clear();
+        async_inflight_ = 0;
 #endif
     }
 
@@ -326,6 +466,7 @@ public:
         cq_cqes_ = reinterpret_cast<struct io_uring_cqe*>(static_cast<char*>(cq_ptr_) + p.cq_off.cqes);
 
         sq_entries_ = p.sq_entries > 0 ? p.sq_entries : queue_depth_;
+        pending_async_.reserve(sq_entries_);
         effective_io_path_ = "io_uring";
         fallback_reason_.clear();
 #else
@@ -350,10 +491,14 @@ public:
           fixed_buffers_reason_(std::move(other.fixed_buffers_reason_)),
           registered_spans_(std::move(other.registered_spans_)),
           async_inflight_(other.async_inflight_),
-          fallback_completions_(std::move(other.fallback_completions_)) {
+          fallback_completions_(std::move(other.fallback_completions_)),
+          pending_async_(std::move(other.pending_async_)) {
         other.fixed_buffers_registered_ = false;
         other.async_inflight_ = 0;
+        other.pending_async_.clear();
 #ifdef __linux__
+        enter_hook_for_test_ = std::move(other.enter_hook_for_test_);
+        other.enter_hook_for_test_ = nullptr;
         sq_entries_ = other.sq_entries_;
         sq_ring_sz_ = other.sq_ring_sz_;
         cq_ring_sz_ = other.cq_ring_sz_;
@@ -392,9 +537,13 @@ public:
             registered_spans_ = std::move(other.registered_spans_);
             async_inflight_ = other.async_inflight_;
             fallback_completions_ = std::move(other.fallback_completions_);
+            pending_async_ = std::move(other.pending_async_);
             other.fixed_buffers_registered_ = false;
             other.async_inflight_ = 0;
+            other.pending_async_.clear();
 #ifdef __linux__
+            enter_hook_for_test_ = std::move(other.enter_hook_for_test_);
+            other.enter_hook_for_test_ = nullptr;
             sq_entries_ = other.sq_entries_;
             sq_ring_sz_ = other.sq_ring_sz_;
             cq_ring_sz_ = other.cq_ring_sz_;
@@ -513,21 +662,27 @@ public:
             sq_karray_[index] = index;
 
             __atomic_store_n(sq_ktail_, tail + 1, __ATOMIC_RELEASE);
+            int last_errno = EIO;
             for (int tries = 0; tries < 8; ++tries) {
-                int ret = static_cast<int>(::syscall(__NR_io_uring_enter, ring_fd_, 1u, 0u, 0u, nullptr));
+                int ret = io_uring_enter_call(1u, 0u, 0u);
                 if (ret > 0) {
                     ++async_inflight_;
+                    pending_async_.push_back(PendingAsyncOp{user_data, req});
                     return true;
                 }
                 if (ret == 0) {
+                    last_errno = EAGAIN;
                     continue;
                 }
-                if (errno == EINTR || errno == EAGAIN || errno == EBUSY) continue;
+                last_errno = (errno > 0) ? errno : EIO;
+                if (last_errno == EINTR || last_errno == EAGAIN || last_errno == EBUSY) continue;
                 break;
             }
-            // Fatal io_uring_enter error AFTER publishing SQE: MUST tear down ring before pread fallback
-            // so the unsubmitted SQE can never be flushed into a freed dst on a future submit (fixes H1)!
-            cleanup_ring();
+            // Fatal io_uring_enter error or >8 EAGAIN/EBUSY retries AFTER publishing SQE:
+            // Preserve drained in-flight completions (and fail any uncompleted ones with -last_errno)
+            // into fallback_completions_ before tearing down ring so callers never hang and the
+            // unsubmitted SQE can never be flushed into a freed dst on a future submit!
+            cleanup_ring(/*preserve_completions=*/true, last_errno);
             effective_io_path_ = "pread_fallback";
             fallback_reason_ = "submit_async_enter_failed";
         }
@@ -542,6 +697,8 @@ public:
             const auto stats = batch.execute();
             c.res = static_cast<int32_t>(
                 std::min<uint64_t>(stats.file_bytes, static_cast<uint64_t>(std::numeric_limits<int32_t>::max())));
+        } catch (const std::system_error& e) {
+            c.res = (e.code().value() > 0) ? -e.code().value() : -EIO;
         } catch (...) {
             c.res = -EIO;
         }
@@ -559,34 +716,49 @@ public:
         }
 #ifdef __linux__
         if (ring_fd_ >= 0 && async_inflight_ > 0) {
-            uint32_t head = __atomic_load_n(cq_khead_, __ATOMIC_ACQUIRE);
-            uint32_t tail = __atomic_load_n(cq_ktail_, __ATOMIC_ACQUIRE);
-            if (head == tail && min_wait > 0) {
-                uint32_t want = std::min(min_wait, async_inflight_);
+            added += reap_ready_cqes(&out, /*preserve=*/true);
+            if (async_inflight_ > 0 && added < min_wait) {
+                uint32_t want = std::min(min_wait - static_cast<uint32_t>(added), async_inflight_);
+                int enter_errno = 0;
+                int retries = 0;
+                bool enter_failed = false;
                 for (;;) {
-                    int ret = static_cast<int>(::syscall(
-                        __NR_io_uring_enter, ring_fd_, 0u, want, IORING_ENTER_GETEVENTS, nullptr));
+                    int ret = io_uring_enter_call(0u, want, IORING_ENTER_GETEVENTS);
                     if (ret >= 0) break;
-                    if (errno == EINTR || errno == EAGAIN) continue;
+                    int err = errno;
+                    if (err == EINTR) continue;
+                    if (err == EAGAIN || err == EBUSY) {
+                        if (++retries <= 8) continue;
+                    }
+                    enter_errno = (err > 0) ? err : EIO;
+                    enter_failed = true;
                     break;
                 }
-                tail = __atomic_load_n(cq_ktail_, __ATOMIC_ACQUIRE);
+                added += reap_ready_cqes(&out, /*preserve=*/true);
+                if (enter_failed && async_inflight_ > 0) {
+                    cleanup_ring(/*preserve_completions=*/true, enter_errno);
+                    effective_io_path_ = "pread_fallback";
+                    fallback_reason_ = "poll_async_enter_failed: " + std::string(::strerror(enter_errno));
+                    while (!fallback_completions_.empty()) {
+                        out.push_back(fallback_completions_.front());
+                        fallback_completions_.pop_front();
+                        ++added;
+                    }
+                }
             }
-            while (head != tail) {
-                uint32_t c_idx = head & (*cq_kring_mask_);
-                struct io_uring_cqe* cqe = &cq_cqes_[c_idx];
-                out.push_back(AsyncCompletion{cqe->user_data, cqe->res});
-                ++head;
-                ++added;
-                if (async_inflight_ > 0) --async_inflight_;
-            }
-            __atomic_store_n(cq_khead_, head, __ATOMIC_RELEASE);
         }
 #else
         (void)min_wait;
 #endif
         return added;
     }
+
+#ifdef __linux__
+    // Deterministic test hook for injecting io_uring_enter errors/retries without UB.
+    void set_enter_hook_for_test(std::function<int(int, unsigned, unsigned, unsigned)> fn) {
+        enter_hook_for_test_ = std::move(fn);
+    }
+#endif
 
 private:
 #ifdef __linux__

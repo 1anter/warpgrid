@@ -489,7 +489,8 @@ public:
         int expert = -1;
         int piece_idx = 0;
         int total_pieces = 1;
-        uint64_t bytes = 0;
+        uint64_t piece_offset = 0; // Byte offset within the expert (p * bytes_per_piece)
+        uint64_t bytes = 0;        // Actual bytes for this piece (clamped on the last piece)
         Priority priority = Priority::Demand;
         uint64_t op_gen = 0;       // Assigned at dispatch; unique anti-ABA token
         int stage_slot = -1;       // Owned staging buffer slot until CQE lands
@@ -524,6 +525,8 @@ private:
         int expert = -1;
         int total_pieces = 0;
         uint64_t bytes_per_piece = 0;
+        uint64_t expert_bytes = 0;
+        uint64_t bytes_completed = 0;
         Priority priority = Priority::Predicted;
         int pieces_submitted = 0;
         int pieces_completed = 0;
@@ -582,9 +585,26 @@ public:
     }
 
     // Queue an expert split into `total_pieces` pieces under the requested priority.
+    // When `expert_bytes > 0`, matches ExpertReadBatch::file_pieces(...): each piece `p` starts at
+    // `piece_offset = p * bytes_per_piece` with `actual_piece_bytes = min(bytes_per_piece, expert_bytes - piece_offset)`
+    // so the final piece never reads past the expert end into a neighbor slot or past EOF.
+    // When `expert_bytes == 0`, defaults to `total_pieces * bytes_per_piece`.
     // For Demand: if a Predicted/Background job already exists for this expert, upgrades/promotes it to Demand (fixes H4).
-    bool enqueue_expert(int layer, int expert, int total_pieces, uint64_t bytes_per_piece, Priority prio) {
-        if (layer < 0 || expert < 0 || total_pieces <= 0) return false;
+    bool enqueue_expert(int layer, int expert, int total_pieces, uint64_t bytes_per_piece,
+                        Priority prio, uint64_t expert_bytes = 0) {
+        if (layer < 0 || expert < 0 || bytes_per_piece == 0) return false;
+        if (expert_bytes == 0) {
+            if (total_pieces <= 0) return false;
+            if (static_cast<uint64_t>(total_pieces) > std::numeric_limits<uint64_t>::max() / bytes_per_piece) {
+                return false;
+            }
+            expert_bytes = static_cast<uint64_t>(total_pieces) * bytes_per_piece;
+        } else {
+            const uint64_t required = 1ULL + (expert_bytes - 1ULL) / bytes_per_piece;
+            if (required > static_cast<uint64_t>(std::numeric_limits<int>::max())) return false;
+            if (total_pieces <= 0 || static_cast<uint64_t>(total_pieces) < required) return false;
+            total_pieces = static_cast<int>(required);
+        }
         const uint64_t key = make_key(layer, expert);
         if (published_experts_.count(key) > 0) return false;
         auto existing = jobs_.find(key);
@@ -616,6 +636,7 @@ public:
         job.expert = expert;
         job.total_pieces = total_pieces;
         job.bytes_per_piece = bytes_per_piece;
+        job.expert_bytes = expert_bytes;
         job.priority = prio;
         job.selected = (prio == Priority::Demand);
         jobs_[key] = job;
@@ -623,16 +644,29 @@ public:
         auto& q = (prio == Priority::Demand) ? demand_q_
                  : (prio == Priority::Predicted ? predicted_q_ : background_q_);
         for (int p = 0; p < total_pieces; ++p) {
+            const uint64_t piece_offset = static_cast<uint64_t>(p) * bytes_per_piece;
+            const uint64_t actual_piece_bytes = std::min(bytes_per_piece, expert_bytes - piece_offset);
             PieceTask t{};
             t.layer = layer;
             t.expert = expert;
             t.piece_idx = p;
             t.total_pieces = total_pieces;
-            t.bytes = bytes_per_piece;
+            t.piece_offset = piece_offset;
+            t.bytes = actual_piece_bytes;
             t.priority = prio;
             q.push_back(t);
         }
         return true;
+    }
+
+    // Convenience helper matching ExpertReadBatch::file_pieces(...): splits `expert_bytes` into
+    // ceil(expert_bytes / bytes_per_piece) pieces with the final piece clamped to the remainder.
+    bool enqueue_expert_bytes(int layer, int expert, uint64_t expert_bytes,
+                              uint64_t bytes_per_piece, Priority prio) {
+        if (expert_bytes == 0 || bytes_per_piece == 0) return false;
+        const uint64_t pieces = 1ULL + (expert_bytes - 1ULL) / bytes_per_piece;
+        if (pieces > static_cast<uint64_t>(std::numeric_limits<int>::max())) return false;
+        return enqueue_expert(layer, expert, static_cast<int>(pieces), bytes_per_piece, prio, expert_bytes);
     }
 
     // Pop the highest-priority eligible piece respecting strict queue caps and staging slot ownership.
@@ -735,6 +769,7 @@ public:
         }
 
         ++job.pieces_completed;
+        job.bytes_completed += ent.task.bytes;
         if (job.pieces_completed >= job.total_pieces) {
             published_experts_.insert(ent.expert_key);
             return true;
@@ -814,7 +849,7 @@ public:
                     // 6. DEMOTE: completed wrong prefetch -> mark for Belady eviction tail
                     ++rep.demotes;
                     ++stats_.demotes;
-                    uint64_t total_b = static_cast<uint64_t>(job.total_pieces) * job.bytes_per_piece;
+                    const uint64_t total_b = job.bytes_completed;
                     if (stats_.prefetch_useful_bytes >= total_b) stats_.prefetch_useful_bytes -= total_b;
                     stats_.prefetch_wasted_bytes += total_b;
                     rep.experts_to_demote.emplace_back(job.layer, job.expert);
@@ -836,7 +871,7 @@ public:
                     // stay held until CQE lands, and erase job immediately so future Demand enqueues succeed (fixes H4/M4)!
                     ++rep.abandons;
                     ++stats_.abandons;
-                    uint64_t completed_b = static_cast<uint64_t>(job.pieces_completed) * job.bytes_per_piece;
+                    const uint64_t completed_b = job.bytes_completed;
                     if (stats_.prefetch_useful_bytes >= completed_b) stats_.prefetch_useful_bytes -= completed_b;
                     stats_.prefetch_wasted_bytes += completed_b;
                     std::deque<PieceTask> kept;
@@ -890,43 +925,182 @@ public:
     }
 
     // Dispatch up to Capacity eligible pieces in strict priority order, execute them through
-    // ink::ExpertReadBatch<Capacity>::execute_batched(batch_read), and settle piece completions
-    // (marking pieces failed on exception so staging slots and jobs are never leaked).
+    // ink::ExpertReadBatch<Capacity>::execute_batched(batch_read), and settle piece completions.
+    // Demand pieces are isolated from Predicted/Background pieces: a failing speculative piece
+    // (bad fd/bounds/overlap in map_piece or I/O failure) is isolated and reported via
+    // `out_speculative_failures` without dropping or aborting Demand jobs.
     // `map_piece(const PieceTask&, int& fd, uint64_t& file_offset, size_t& dest_offset, int& buf_index, int& fallback_fd)`
     template <size_t Capacity, class MapPiece, class BatchRead>
     ink::ExpertReadStats dispatch_and_execute_batch(void* dst, size_t capacity,
                                                     MapPiece&& map_piece,
                                                     BatchRead&& batch_read,
-                                                    size_t* out_dispatched = nullptr) {
-        ink::ExpertReadBatch<Capacity> batch(dst, capacity);
-        std::vector<PieceTask> dispatched;
-        dispatched.reserve(Capacity);
-        try {
-            while (dispatched.size() < Capacity) {
-                PieceTask t{};
-                if (!dispatch_next(t)) break;
-                dispatched.push_back(t);
-                int fd = -1;
-                uint64_t file_offset = 0;
-                size_t dest_offset = 0;
-                int buf_index = -1;
-                int fallback_fd = -1;
-                map_piece(t, fd, file_offset, dest_offset, buf_index, fallback_fd);
-                add_piece_to_batch(batch, t, fd, file_offset, dest_offset, buf_index, fallback_fd);
+                                                    size_t* out_dispatched = nullptr,
+                                                    size_t* out_speculative_failures = nullptr) {
+        struct MappedPiece {
+            PieceTask task;
+            int fd = -1;
+            uint64_t file_offset = 0;
+            size_t dest_offset = 0;
+            int buf_index = -1;
+            int fallback_fd = -1;
+        };
+
+        ink::ExpertReadBatch<Capacity> demand_batch(dst, capacity);
+        ink::ExpertReadBatch<Capacity> spec_batch(dst, capacity);
+        std::vector<MappedPiece> demand_mapped;
+        std::vector<MappedPiece> spec_mapped;
+        demand_mapped.reserve(Capacity);
+        spec_mapped.reserve(Capacity);
+
+        size_t dispatched_count = 0;
+        size_t spec_failures = 0;
+
+        auto overlaps_demand = [&](size_t dest_off, size_t len) noexcept -> bool {
+            for (const auto& d : demand_mapped) {
+                const size_t d_len = static_cast<size_t>(d.task.bytes);
+                if (dest_off < d.dest_offset + d_len && d.dest_offset < dest_off + len) {
+                    return true;
+                }
             }
-            if (out_dispatched) *out_dispatched = dispatched.size();
-            if (dispatched.empty()) return {};
-            const auto stats = batch.execute_batched(std::forward<BatchRead>(batch_read));
-            for (const auto& t : dispatched) {
-                (void)on_piece_completed(t.op_gen, true);
+            return false;
+        };
+
+        auto fail_all = [&](std::vector<MappedPiece>& list) {
+            for (const auto& m : list) {
+                (void)on_piece_completed(m.task.op_gen, false);
             }
-            return stats;
-        } catch (...) {
-            for (const auto& t : dispatched) {
-                (void)on_piece_completed(t.op_gen, false);
+            list.clear();
+        };
+
+        auto publish_outputs = [&]() noexcept {
+            if (out_dispatched) *out_dispatched = dispatched_count;
+            if (out_speculative_failures) *out_speculative_failures = spec_failures;
+        };
+
+        while (dispatched_count < Capacity) {
+            PieceTask t{};
+            if (!dispatch_next(t)) break;
+            ++dispatched_count;
+
+            int fd = -1;
+            uint64_t file_offset = 0;
+            size_t dest_offset = 0;
+            int buf_index = -1;
+            int fallback_fd = -1;
+
+            if (t.priority == Priority::Demand) {
+                try {
+                    map_piece(t, fd, file_offset, dest_offset, buf_index, fallback_fd);
+                    add_piece_to_batch(demand_batch, t, fd, file_offset, dest_offset, buf_index, fallback_fd);
+                    demand_mapped.push_back(MappedPiece{t, fd, file_offset, dest_offset, buf_index, fallback_fd});
+                } catch (...) {
+                    (void)on_piece_completed(t.op_gen, false);
+                    fail_all(demand_mapped);
+                    fail_all(spec_mapped);
+                    publish_outputs();
+                    throw;
+                }
+            } else {
+                // Isolate Predicted/Background mapping & bounds failures so Demand jobs are never dropped.
+                try {
+                    map_piece(t, fd, file_offset, dest_offset, buf_index, fallback_fd);
+                    if (overlaps_demand(dest_offset, static_cast<size_t>(t.bytes))) {
+                        throw std::invalid_argument("Speculative piece overlaps demand destination");
+                    }
+                    add_piece_to_batch(spec_batch, t, fd, file_offset, dest_offset, buf_index, fallback_fd);
+                    spec_mapped.push_back(MappedPiece{t, fd, file_offset, dest_offset, buf_index, fallback_fd});
+                } catch (...) {
+                    (void)on_piece_completed(t.op_gen, false);
+                    ++spec_failures;
+                }
             }
-            throw;
         }
+
+        ink::ExpertReadStats total_stats{};
+
+        // 1. Execute Demand pieces first so Demand succeeds and publishes independently of speculative I/O.
+        if (!demand_mapped.empty()) {
+            try {
+                const auto d_stats = demand_batch.execute_batched(batch_read);
+                total_stats.file_bytes += d_stats.file_bytes;
+                total_stats.mapped_bytes += d_stats.mapped_bytes;
+                total_stats.reused_bytes += d_stats.reused_bytes;
+                for (const auto& d : demand_mapped) {
+                    (void)on_piece_completed(d.task.op_gen, true);
+                }
+                demand_mapped.clear();
+            } catch (...) {
+                fail_all(demand_mapped);
+                fail_all(spec_mapped);
+                publish_outputs();
+                throw;
+            }
+        }
+
+        // 2. Execute Predicted/Background pieces; on non-cancellation error, isolate per piece so
+        //    Demand (already completed) and valid speculative pieces are preserved cleanly.
+        auto isolate_speculative = [&]() {
+            if (spec_mapped.size() == 1) {
+                ++spec_failures;
+                fail_all(spec_mapped);
+                return;
+            }
+            for (size_t i = 0; i < spec_mapped.size(); ++i) {
+                const auto& s = spec_mapped[i];
+                try {
+                    ink::ExpertReadBatch<1> single(dst, capacity);
+                    add_piece_to_batch(single, s.task, s.fd, s.file_offset,
+                                       s.dest_offset, s.buf_index, s.fallback_fd);
+                    const auto one_stats = single.execute_batched(batch_read);
+                    total_stats.file_bytes += one_stats.file_bytes;
+                    total_stats.mapped_bytes += one_stats.mapped_bytes;
+                    total_stats.reused_bytes += one_stats.reused_bytes;
+                    (void)on_piece_completed(s.task.op_gen, true);
+                } catch (const std::system_error& se) {
+                    if (se.code().value() == ECANCELED) {
+                        for (size_t j = i; j < spec_mapped.size(); ++j) {
+                            (void)on_piece_completed(spec_mapped[j].task.op_gen, false);
+                            ++spec_failures;
+                        }
+                        spec_mapped.clear();
+                        publish_outputs();
+                        throw;
+                    }
+                    (void)on_piece_completed(s.task.op_gen, false);
+                    ++spec_failures;
+                } catch (...) {
+                    (void)on_piece_completed(s.task.op_gen, false);
+                    ++spec_failures;
+                }
+            }
+            spec_mapped.clear();
+        };
+
+        if (!spec_mapped.empty()) {
+            try {
+                const auto s_stats = spec_batch.execute_batched(batch_read);
+                total_stats.file_bytes += s_stats.file_bytes;
+                total_stats.mapped_bytes += s_stats.mapped_bytes;
+                total_stats.reused_bytes += s_stats.reused_bytes;
+                for (const auto& s : spec_mapped) {
+                    (void)on_piece_completed(s.task.op_gen, true);
+                }
+                spec_mapped.clear();
+            } catch (const std::system_error& e) {
+                if (e.code().value() == ECANCELED) {
+                    spec_failures += spec_mapped.size();
+                    fail_all(spec_mapped);
+                    publish_outputs();
+                    throw;
+                }
+                isolate_speculative();
+            } catch (...) {
+                isolate_speculative();
+            }
+        }
+
+        publish_outputs();
+        return total_stats;
     }
 
     int total_inflight() const noexcept { return demand_inflight_ + predicted_inflight_ + background_inflight_; }
