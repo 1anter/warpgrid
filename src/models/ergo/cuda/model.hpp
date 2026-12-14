@@ -19,6 +19,8 @@
 
 namespace ink {
 
+struct ColdMoeMetrics;
+
 struct ErgoLinearWeight {
     __nv_bfloat16* bf16 = nullptr;
     uint8_t* fp8 = nullptr;
@@ -231,6 +233,7 @@ public:
     int max_dspark_slots() const { return dspark.loaded ? 1 : 0; }
     int dspark_swa_window() const { return dspark.loaded ? dspark.window_size : 0; }
     int effective_batch_draft_k(int, int, bool = false) const { return 0; }
+    void fill_cold_moe_metrics(ColdMoeMetrics& cm) const;
     void fill_runtime_profile(RuntimeProfile& p) const;
 
     template <typename... Args> void clear_slot_vision(Args&&...) {}

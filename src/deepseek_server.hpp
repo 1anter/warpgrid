@@ -190,6 +190,9 @@ class DeepSeekOpenAIServer : public HttpServerBase {
         };
 
         auto publish_kv_usage = [&]() {
+            ColdMoeMetrics cold;
+            model_.fill_cold_moe_metrics(cold);
+            if (cold.available) metrics_.update_cold_moe_metrics(cold);
             if (slot_pc_info.enabled) {
                 int blocks_per_slot = (model_.max_seq_len + kKvBlockSize - 1) / kKvBlockSize;
                 int total_blocks = max_slots * blocks_per_slot;

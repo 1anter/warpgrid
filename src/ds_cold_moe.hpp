@@ -1,4 +1,5 @@
 #pragma once
+#include "expert_offload.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -872,6 +873,23 @@ public:
         return (idx >= 0) ? &records_[static_cast<size_t>(idx)] : nullptr;
     }
 
+    template<class Consume>
+    void stage_experts(uint32_t layer, const uint32_t* ids, size_t count, ExpertReadQueue<2>& queue,
+                       std::vector<uint8_t>& first, std::vector<uint8_t>& second, Consume consume) const {
+        std::array<DsColdMoeRecord, 2> records{};
+        std::vector<uint8_t>* buffers[] = {&first, &second};
+        queue.pipeline(count, [&](size_t i, size_t slot) {
+            auto& buffer = *buffers[slot];
+            std::string error;
+            if (!read_expert(layer, ids[i], buffer.data(), buffer.size(), records[slot], error)) {
+                throw std::runtime_error("Cold-MoE NVMe read failed (layer=" + std::to_string(layer) +
+                                         " expert=" + std::to_string(ids[i]) + "): " + error);
+            }
+        }, [&](size_t i, size_t slot) {
+            consume(i, records[slot], buffers[slot]->data());
+        });
+    }
+
     bool read_expert(uint32_t layer, uint32_t orig_expert_id,
                      void* dst, size_t dst_cap,
                      DsColdMoeRecord& out_rec,
@@ -890,7 +908,12 @@ public:
             err = "staging buffer too small for cold expert";
             return false;
         }
-        if (!ds_cold_moe_pread_exact(fd_, dst, static_cast<size_t>(rec->total_bytes), rec->file_offset, err)) {
+        try {
+            ExpertReadBatch<1> batch(dst, dst_cap);
+            batch.file(fd_, rec->file_offset, 0, static_cast<size_t>(rec->total_bytes));
+            batch.execute();
+        } catch (const std::exception& e) {
+            err = e.what();
             return false;
         }
         if (verify_checksum) {
