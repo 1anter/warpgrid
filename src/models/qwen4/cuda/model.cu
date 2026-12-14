@@ -1781,7 +1781,8 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             std::string tok_path = model_dir + "/tokenizer-compat/tokenizer.json";
             if (!std::filesystem::exists(tok_path)) tok_path = model_dir + "/tokenizer.json";
             df2.load(dflash2_dir, embed_w, lm_head_w, cfg.vocab_size, cublas, stream,
-                     max_batch_tokens, max_slots, tok_path, df2_nvfp4, h_emb, h_unemb);
+                     max_batch_tokens, max_slots, tok_path, df2_nvfp4, h_emb, h_unemb,
+                     /*low_mem_diet=*/low_mem);
             int n_taps = (int)df2.target_layer_ids.size();
             d_aux_taps = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * (size_t)n_taps * T * D));
             int max_k = std::min(7, std::max(1, df2.block_size - 1));
@@ -1798,31 +1799,41 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         size_t conv_one = sizeof(__nv_bfloat16) * (cfg.linear_conv_kernel_dim - 1) * lin_conv_dim;
         size_t qsa_tail_one = sizeof(__nv_bfloat16) * cfg.indexer_compress_ratio * cfg.indexer_head_dim;
         const bool compact_verify_snaps = low_mem && tp_size == 1;
-        const int ssm_snaps = compact_verify_snaps ? std::max(1, draft_k) : 7;
+        const bool alloc_dn_replay = use_cuda_graph || compact_verify_snaps;
+        const int ssm_snaps = compact_verify_snaps ? 1 : 7;
+        const int qsa_snaps = compact_verify_snaps ? std::max(1, draft_k) : 7;
         const int conv_snaps = compact_verify_snaps ? std::max(2, draft_k + 1) : 8;
         int snap_slots = batch_spec_enabled ? max_slots : 1;
         for (int s = 0; s < snap_slots; ++s) {
             auto& sl = slots[s];
             sl.verify_ssm_snaps.resize(n_lin);
             sl.verify_conv_snaps.resize(n_lin);
-            if (use_cuda_graph) {
+            sl.verify_ssm_snap_cap = ssm_snaps;
+            if (alloc_dn_replay) {
                 sl.verify_dn_qkv.resize(n_lin);
                 sl.verify_dn_ab.resize(n_lin);
             }
             for (int i = 0; i < n_lin; ++i) {
                 sl.verify_ssm_snaps[i] = reinterpret_cast<float*>(gpu_alloc(ssm_one * (size_t)ssm_snaps));
                 sl.verify_conv_snaps[i] = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(conv_one * (size_t)conv_snaps));
-                if (use_cuda_graph) {
+                if (alloc_dn_replay) {
                     sl.verify_dn_qkv[i] = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * 8 * lin_conv_dim));
                     sl.verify_dn_ab[i] = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * 8 * 2 * lin_vh_loc));
                 }
             }
             sl.verify_qsa_tail_snaps.resize(n_full);
             for (int i = 0; i < n_full; ++i) {
-                sl.verify_qsa_tail_snaps[i] = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(qsa_tail_one * (size_t)ssm_snaps));
+                sl.verify_qsa_tail_snaps[i] = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(qsa_tail_one * (size_t)qsa_snaps));
             }
             sl.verify_ple_conv_snaps = reinterpret_cast<__nv_bfloat16*>(
                 gpu_alloc(sizeof(__nv_bfloat16) * (size_t)conv_snaps * ple_conv_state_len * hc_D));
+        }
+        if (compact_verify_snaps) {
+            const double full_mib = (double)snap_slots * n_lin * std::max(1, draft_k) * ssm_one / (1024.0 * 1024.0);
+            const double diet_mib = (double)snap_slots * n_lin *
+                (ssm_one + sizeof(__nv_bfloat16) * 8 * (lin_conv_dim + 2 * lin_vh_loc)) / (1024.0 * 1024.0);
+            fprintf(stderr, "[warpgrid-qwen4] SPEC-19A compact verify SSM replay: ssm_snaps=1 (%.1f MiB vs %.1f MiB, saved %.1f MiB)\n",
+                    diet_mib, full_mib, std::max(0.0, full_mib - diet_mib));
         }
     } else if (draft_k > 0) {
         fprintf(stderr, "[warpgrid-qwen4] Ignoring --draft-k %d because --dflash2 was not provided\n", draft_k);
@@ -2993,12 +3004,37 @@ void Qwen4Model::forward_hidden(const int32_t* h_tokens, int T, int start_pos, i
         // 3. Linear Attention (Gated DeltaNet) or Full Attention (QSA)
         if (lw.is_linear) {
             mark_start();
+            const bool use_ssm_replay = (save_verify_snaps && !sl.verify_dn_qkv.empty() && T <= 8);
+            __nv_bfloat16* conv_dst = use_ssm_replay ? sl.verify_dn_qkv[lw.linear_idx] : d_lin_qkv_conv;
+            __nv_bfloat16* ab_dst   = use_ssm_replay ? sl.verify_dn_ab[lw.linear_idx]  : d_lin_ab;
             __nv_bfloat16* p_qkv = d_lin_qkv;
             __nv_bfloat16* p_z   = d_lin_z;
             __nv_bfloat16* p_a   = d_lin_a;
             __nv_bfloat16* p_b   = d_lin_b;
+            int qkv_stride = 0;
+            int z_stride   = 0;
+            int ab_stride  = 0;
             const bool has_qkvz_stacked = (lw.lin_in_proj_qkvz != nullptr || lw.lin_qkvz_fp4.fp4 != nullptr);
-            if (T == 1 && has_qkvz_stacked) {
+            if (use_ssm_replay) {
+                if (has_qkvz_stacked) {
+                    linear_proj(T, lin_conv_dim + val_dim, D, d_mixed, lw.lin_in_proj_qkvz, lw.lin_qkvz_fp4, d_lin_qkvz);
+                    p_qkv = d_lin_qkvz;
+                    p_z   = d_lin_qkvz + lin_conv_dim;
+                    qkv_stride = lin_conv_dim + val_dim;
+                    z_stride   = lin_conv_dim + val_dim;
+                } else {
+                    linear_proj(T, lin_conv_dim, D, d_mixed, lw.lin_in_proj_qkv, lw.lin_qkv_fp4, d_lin_qkv, &lw.lin_qkv_mxfp8, attn_mixed_mxfp8);
+                    linear_proj(T, val_dim, D, d_mixed, lw.lin_in_proj_z, lw.lin_z_fp4, d_lin_z, &lw.lin_z_mxfp8, true);
+                }
+                if (T >= 2 && T <= 8 && (2 * lin_vh_loc) <= 256 && (D % 8) == 0) {
+                    launch_qwen4_bf16_gemm_small_mn(d_mixed, lw.lin_in_proj_ab, ab_dst, T, 2 * lin_vh_loc, D, stream);
+                } else {
+                    gemm_bf16(T, 2 * lin_vh_loc, D, d_mixed, lw.lin_in_proj_ab, ab_dst);
+                }
+                p_a = ab_dst;
+                p_b = ab_dst + lin_vh_loc;
+                ab_stride = 2 * lin_vh_loc;
+            } else if (T == 1 && has_qkvz_stacked) {
                 linear_proj(1, lin_conv_dim + val_dim, D, d_mixed, lw.lin_in_proj_qkvz, lw.lin_qkvz_fp4, d_lin_qkvz);
                 gemm_bf16(1, 2 * lin_vh_loc, D, d_mixed, lw.lin_in_proj_ab, d_lin_ab);
                 p_qkv = d_lin_qkvz;
@@ -3020,9 +3056,10 @@ void Qwen4Model::forward_hidden(const int32_t* h_tokens, int T, int start_pos, i
 
             mark_start();
             launch_qwen4_causal_conv1d_silu(
-                p_qkv, lw.lin_conv1d_w, sl.lin_conv_state[lw.linear_idx], d_lin_qkv_conv,
+                p_qkv, lw.lin_conv1d_w, sl.lin_conv_state[lw.linear_idx], conv_dst,
                 T, lin_conv_dim, cfg.linear_conv_kernel_dim, stream,
-                save_verify_snaps ? sl.verify_conv_snaps[lw.linear_idx] : nullptr);
+                save_verify_snaps ? sl.verify_conv_snaps[lw.linear_idx] : nullptr,
+                qkv_stride);
 
             if (T >= 64 && !save_verify_snaps && cfg.linear_value_head_dim == 128) {
                 constexpr int C = 64;
@@ -3080,15 +3117,21 @@ void Qwen4Model::forward_hidden(const int32_t* h_tokens, int T, int start_pos, i
                 if (tp_size > 1) tp_comm.allreduce_bf16_sum(d_sub_out, (size_t)T * D, stream);
                 sync_mark(prof.lin_proj_ms, ev0, ev1);
             } else {
+                if (save_verify_snaps && !use_ssm_replay && T > 1 && sl.verify_ssm_snap_cap < T - 1) {
+                    throw std::runtime_error("Qwen4Model: verify_ssm_snaps capacity exceeded in forward_hidden");
+                }
                 launch_qwen4_gated_delta_rule(
-                    d_lin_qkv_conv, p_a, p_b, lw.lin_A_log, lw.lin_dt_bias,
+                    conv_dst, p_a, p_b, lw.lin_A_log, lw.lin_dt_bias,
                     sl.lin_ssm_state[lw.linear_idx], d_lin_out,
                     T, lin_kh_loc, lin_vh_loc, cfg.linear_value_head_dim, stream,
-                    save_verify_snaps ? sl.verify_ssm_snaps[lw.linear_idx] : nullptr);
+                    save_verify_snaps ? sl.verify_ssm_snaps[lw.linear_idx] : nullptr,
+                    /*snap_pre_only=*/use_ssm_replay,
+                    /*ab_row_stride=*/ab_stride);
                 bool use_sig = (cfg.output_gate_type == "sigmoid");
                 launch_qwen4_rmsnorm_gated(
                     d_lin_out, p_z, lw.lin_norm_w, d_lin_out,
-                    T * lin_vh_loc, cfg.linear_value_head_dim, cfg.rms_norm_eps, use_sig, stream);
+                    T * lin_vh_loc, cfg.linear_value_head_dim, cfg.rms_norm_eps, use_sig, stream,
+                    /*z_tok_stride=*/z_stride, /*num_v_heads=*/(z_stride > 0) ? lin_vh_loc : 0);
                 sync_mark(prof.deltanet_ms, ev0, ev1);
 
                 mark_start();
@@ -4542,7 +4585,7 @@ void Qwen4Model::forward_verify_greedy(const int32_t* h_tokens, int L, int start
         Q4_CUDA_CHECK(cudaStreamSynchronize(stream));
         return;
     }
-    sl.verify_ssm_replay = false;
+    sl.verify_ssm_replay = (!sl.verify_dn_qkv.empty() && L <= 8);
 
     forward_hidden(h_tokens, L, start_pos, slot_id, true);
     if (tp_rank == 0) {
@@ -4606,7 +4649,7 @@ SpecVerifyResult Qwen4Model::forward_verify_sampled(
             linear_proj(L, cfg.vocab_size, cfg.hidden_size, d_mixed, lm_head_w, lm_head_fp4, d_logits);
         }
     } else {
-        sl.verify_ssm_replay = false;
+        sl.verify_ssm_replay = (!sl.verify_dn_qkv.empty() && L <= 8);
         forward_hidden(h_tokens, L, start_pos, slot_id, true);
         if (tp_rank == 0) {
             compute_lm_head_logits(L, d_mixed, d_logits);
@@ -4773,6 +4816,9 @@ void Qwen4Model::forward_batch_hidden(
     for (int b = 0; b < B; ++b) {
         int sid = h_slots[b];
         auto& sl = slots[sid];
+        if (save_verify_snaps && L > 1 && !sl.verify_ssm_snaps.empty() && sl.verify_ssm_snap_cap < L - 1) {
+            throw std::runtime_error("Qwen4Model: forward_batch_hidden verify_ssm_snaps capacity exceeded");
+        }
         if (h_positions[b] + L > cfg.indexer_budget) all_dense_attn = false;
         h_batch_ple_hist_ptrs[b] = sl.ple_tok_hist;
         h_batch_ple_conv_ptrs[b] = sl.ple_conv_state;
@@ -5604,6 +5650,23 @@ void Qwen4Model::forward_batch_verify_greedy(
         forward_verify_greedy(h_tokens, L, h_positions[0], h_out_tokens, h_slots[0]);
         return;
     }
+    if (L > 1) {
+        bool need_serial_replay = false;
+        for (int b = 0; b < B; ++b) {
+            const auto& sl = slots[h_slots[b]];
+            if (!sl.verify_ssm_snaps.empty() && sl.verify_ssm_snap_cap < L - 1) {
+                need_serial_replay = true;
+                break;
+            }
+        }
+        if (need_serial_replay) {
+            for (int b = 0; b < B; ++b) {
+                forward_verify_greedy(h_tokens + (size_t)b * L, L, h_positions[b],
+                                      h_out_tokens + (size_t)b * L, h_slots[b]);
+            }
+            return;
+        }
+    }
     if (tp_size > 1 && tp_rank == 0) {
         TpStepCmd cmd{};
         cmd.op = TpOp::ForwardBatchVerify;
@@ -5731,6 +5794,29 @@ void Qwen4Model::forward_batch_verify_sampled(
             dry_trackers ? dry_trackers[0] : nullptr,
             h_slots[0]);
         return;
+    }
+    if (L > 1) {
+        bool need_serial_replay = false;
+        for (int b = 0; b < B; ++b) {
+            const auto& sl = slots[h_slots[b]];
+            if (!sl.verify_ssm_snaps.empty() && sl.verify_ssm_snap_cap < L - 1) {
+                need_serial_replay = true;
+                break;
+            }
+        }
+        if (need_serial_replay) {
+            for (int b = 0; b < B; ++b) {
+                h_out_results[b] = forward_verify_sampled(
+                    h_tokens + (size_t)b * L, L, h_positions[b], temps[b], top_ps[b], *rngs[b],
+                    think_trackers ? think_trackers[b] : nullptr,
+                    top_ks ? top_ks[b] : 0,
+                    draft_dists ? draft_dists[b] : nullptr,
+                    min_ps ? min_ps[b] : 0.0f,
+                    dry_trackers ? dry_trackers[b] : nullptr,
+                    h_slots[b]);
+            }
+            return;
+        }
     }
     if (tp_size > 1 && tp_rank == 0) {
         TpStepCmd cmd{};

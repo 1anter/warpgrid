@@ -146,7 +146,8 @@ public:
               const std::string& tokenizer_json_path,
               bool fast_nvfp4,
               const uint16_t* host_embed_bf16 = nullptr,
-              const uint16_t* host_unembed_bf16 = nullptr);
+              const uint16_t* host_unembed_bf16 = nullptr,
+              bool low_mem_diet = false);
 
     void store_context_kv(const __nv_bfloat16* aux_taps, int aux_stride, int T, int start_pos, int slot_id = 0);
     void store_context_kv_batch(const __nv_bfloat16* aux_taps, int aux_stride,

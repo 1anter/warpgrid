@@ -224,8 +224,14 @@ tests/test_spec18b_kv_fp8: tests/test_spec18b_kv_fp8.cu src/models/qwen4/cuda/ke
 test-spec18b-kv-fp8: tests/test_spec18b_kv_fp8
 	./tests/test_spec18b_kv_fp8
 
+tests/test_spec19_verify_hybrid: tests/test_spec19_verify_hybrid.cu src/models/qwen4/cuda/kernels.cu src/models/qwen4/cuda/kernels.cuh src/models/qwen4/qwen4_q3_cpu_avx2.hpp src/models/qwen4/qwen4_tier_pool.hpp src/expert_offload.hpp src/async_io.hpp src/predictive_tier_orchestrator.hpp src/safetensors.hpp src/json.hpp
+	$(NVCC) $(CXXFLAGS) $(GENCODE) tests/test_spec19_verify_hybrid.cu src/models/qwen4/cuda/kernels.cu -o tests/test_spec19_verify_hybrid $(LDFLAGS)
+
+test-spec19: tests/test_spec19_verify_hybrid
+	./tests/test_spec19_verify_hybrid
+
 clean:
-	rm -f $(TARGET) tests/test_host tests/test_host_asan tests/test_host_cov tests/test_host_cov.profraw tests/test_host_cov.profdata tests/test_dflash2_cuda tests/test_cuda_gguf_kernels tests/test_spec10b_qwen4_3tier tests/test_spec14_unlocked_tc_moe tests/test_spec15a_l2_tc_moe tests/test_spec16_cuda tests/test_spec16_host tests/test_spec16_host_asan tests/test_spec17_cpu_miss tests/test_spec18a_subgraphs tests/test_spec18b_kv_fp8
+	rm -f $(TARGET) tests/test_host tests/test_host_asan tests/test_host_cov tests/test_host_cov.profraw tests/test_host_cov.profdata tests/test_dflash2_cuda tests/test_cuda_gguf_kernels tests/test_spec10b_qwen4_3tier tests/test_spec14_unlocked_tc_moe tests/test_spec15a_l2_tc_moe tests/test_spec16_cuda tests/test_spec16_host tests/test_spec16_host_asan tests/test_spec17_cpu_miss tests/test_spec18a_subgraphs tests/test_spec18b_kv_fp8 tests/test_spec19_verify_hybrid
 endif
 endif
 
@@ -445,4 +451,4 @@ test-spec16-host-asan: tests/test_spec16_host.cpp src/certified_lm_head.hpp src/
 	g++ -O1 -g -std=c++20 -Isrc -pthread -Wall -Wextra -Wno-unused-function -DWARPGRID_NO_CUDA -fsanitize=address,undefined -fno-omit-frame-pointer tests/test_spec16_host.cpp -o tests/test_spec16_host_asan
 	ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./tests/test_spec16_host_asan
 
-.PHONY: bench-test bench-render bench-check bench-pr test-spec16-host test-spec16-host-asan test-spec16-cuda test-spec17-cpu-miss test-spec18a test-spec18b-kv-fp8
+.PHONY: bench-test bench-render bench-check bench-pr test-spec16-host test-spec16-host-asan test-spec16-cuda test-spec17-cpu-miss test-spec18a test-spec18b-kv-fp8 test-spec19

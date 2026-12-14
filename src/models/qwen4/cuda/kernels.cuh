@@ -610,6 +610,16 @@ void launch_qwen4_moe_reduce_tk_f32_to_bf16(
     int T, int D, int K,
     cudaStream_t stream);
 
+// SPEC-19B: Scatter unweighted FP32 CPU-computed M==1 expert outputs [n_tasks, D]
+// into d_down_tk_f32[d_tk_ids[c] * D + d] prior to single-rounding exact-k reduction.
+void launch_qwen4_moe_scatter_cpu_down_f32(
+    const float* src_down,
+    const int32_t* d_tk_ids,
+    int n_tasks,
+    float* d_down_tk_f32,
+    int D,
+    cudaStream_t stream);
+
 // Shared expert SiLU(gate) * up and final sigmoid(shared_gate) * down + routed_out
 void launch_qwen4_swiglu(
     const __nv_bfloat16* gate, const __nv_bfloat16* up, __nv_bfloat16* out,

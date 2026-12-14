@@ -333,7 +333,7 @@ Qwen4Df2Nvfp4 Qwen4DFlash2::quant_nvfp4(const __nv_bfloat16* w, int N, int K) {
 void Qwen4DFlash2::linear_proj(
     const __nv_bfloat16* X, const __nv_bfloat16* W_bf16, const Qwen4Df2Nvfp4& W_fp4,
     __nv_bfloat16* Y, int M, int N, int K) {
-    if (use_nvfp4 && W_fp4.fp4 && M <= 8) {
+    if (use_nvfp4 && W_fp4.fp4 && (M <= 8 || W_bf16 == nullptr)) {
         static int has_sm120 = -1;
         if (has_sm120 < 0) {
             int dev = 0, maj = 0, sms = 0;
@@ -343,10 +343,15 @@ void Qwen4DFlash2::linear_proj(
             has_sm120 = (maj >= 10 && sms >= 128) ? 1 : 0;
             if (has_sm120) init_qwen4_w4a4_scratch();
         }
-        if (has_sm120 && M >= 7 && (K % 128) == 0 && (N % 32) == 0 && K <= 8192) {
-            launch_qwen4_nvfp4_w4a4_small_gemm(X, W_fp4.fp4, W_fp4.sc, Y, M, N, K, stream);
-        } else {
-            launch_nvfp4_w4a16_gemm(X, W_fp4.fp4, W_fp4.sc, Y, nullptr, M, N, K, stream);
+        for (int off = 0; off < M; off += 8) {
+            int cur_m = std::min(8, M - off);
+            const __nv_bfloat16* cur_x = X + (size_t)off * K;
+            __nv_bfloat16* cur_y = Y + (size_t)off * N;
+            if (has_sm120 && cur_m >= 7 && (K % 128) == 0 && (N % 32) == 0 && K <= 8192) {
+                launch_qwen4_nvfp4_w4a4_small_gemm(cur_x, W_fp4.fp4, W_fp4.sc, cur_y, cur_m, N, K, stream);
+            } else {
+                launch_nvfp4_w4a16_gemm(cur_x, W_fp4.fp4, W_fp4.sc, cur_y, nullptr, cur_m, N, K, stream);
+            }
         }
     } else {
         float alpha = 1.0f, beta = 0.0f;
@@ -368,7 +373,8 @@ void Qwen4DFlash2::load(
     const std::string& tokenizer_json_path,
     bool fast_nvfp4,
     const uint16_t* host_embed_bf16,
-    const uint16_t* host_unembed_bf16) {
+    const uint16_t* host_unembed_bf16,
+    bool low_mem_diet) {
     target_embed_w = embed_w;
     target_unembed_w = unembed_w;
     host_embed_w = host_embed_bf16;
@@ -444,8 +450,13 @@ void Qwen4DFlash2::load(
     };
 
     int n_taps = (int)target_layer_ids.size();
-    df2_fc = load_bf16("fc.weight");
-    df2_fc_fp4 = quant_nvfp4(df2_fc, hidden_size, n_taps * hidden_size);
+    if (low_mem_diet && use_nvfp4 && ((n_taps * hidden_size) % 16) == 0) {
+        // SPEC-19A: Free 40 MiB BF16 fc.weight on low-mem GPUs (linear_proj tiles M>8 via NVFP4)
+        load_m8_proj("fc.weight", hidden_size, n_taps * hidden_size, df2_fc, df2_fc_fp4);
+    } else {
+        df2_fc = load_bf16("fc.weight");
+        df2_fc_fp4 = quant_nvfp4(df2_fc, hidden_size, n_taps * hidden_size);
+    }
     df2_hidden_norm = load_bf16("hidden_norm.weight");
     df2_final_norm = load_bf16("norm.weight");
     load_m8_proj("candidate_selector.hidden_projection.weight", sel_rank, hidden_size, df2_sel_hproj, df2_sel_hproj_fp4);
@@ -468,11 +479,16 @@ void Qwen4DFlash2::load(
         load_m8_proj(p + "attention_conv.kernel_projection.weight", dyn_out, hidden_size, lw.attn_conv_proj, lw.attn_conv_proj_fp4);
         load_m8_proj(p + "mlp_conv.kernel_projection.weight", dyn_out, hidden_size, lw.mlp_conv_proj, lw.mlp_conv_proj_fp4);
 
-        // k_proj and v_proj are used by store_context_kv with M > 8, so keep BF16 (~10 MiB total across 5 layers)
-        lw.k_proj = load_bf16(p + "self_attn.k_proj.weight");
-        lw.v_proj = load_bf16(p + "self_attn.v_proj.weight");
-        lw.k_fp4 = quant_nvfp4(lw.k_proj, kv_dim, hidden_size);
-        lw.v_fp4 = quant_nvfp4(lw.v_proj, kv_dim, hidden_size);
+        // k_proj and v_proj: free 10 MiB BF16 in low-mem NVFP4 diet (linear_proj tiles M>8 via NVFP4)
+        if (low_mem_diet && use_nvfp4 && (hidden_size % 16) == 0) {
+            load_m8_proj(p + "self_attn.k_proj.weight", kv_dim, hidden_size, lw.k_proj, lw.k_fp4);
+            load_m8_proj(p + "self_attn.v_proj.weight", kv_dim, hidden_size, lw.v_proj, lw.v_fp4);
+        } else {
+            lw.k_proj = load_bf16(p + "self_attn.k_proj.weight");
+            lw.v_proj = load_bf16(p + "self_attn.v_proj.weight");
+            lw.k_fp4 = quant_nvfp4(lw.k_proj, kv_dim, hidden_size);
+            lw.v_fp4 = quant_nvfp4(lw.v_proj, kv_dim, hidden_size);
+        }
 
         load_m8_proj(p + "self_attn.q_proj.weight", q_dim, hidden_size, lw.q_proj, lw.q_fp4);
         load_m8_proj(p + "self_attn.o_proj.weight", hidden_size, q_dim, lw.o_proj, lw.o_fp4);
@@ -569,8 +585,10 @@ void Qwen4DFlash2::load(
         v_cache[l] = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(bytes));
     }
 
-    // Allocate workspace
-    size_t mc = (size_t)std::max(max_ctx_chunk, 64);
+    // Allocate workspace (SPEC-19A: cap context scratch to 64 tokens in low-mem diet; store_context_kv chunks T)
+    size_t mc = (low_mem_diet && use_nvfp4)
+        ? (size_t)std::max(64, std::min(max_ctx_chunk, 64))
+        : (size_t)std::max(max_ctx_chunk, 64);
     max_ctx_cap = (int)mc;
     d_ctx_cat  = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * mc * n_taps * hidden_size));
     d_ctx_fc   = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * mc * hidden_size));
@@ -617,22 +635,28 @@ void Qwen4DFlash2::store_context_kv(const __nv_bfloat16* aux_taps, int aux_strid
     if (!loaded || T <= 0) return;
     int n_taps = (int)target_layer_ids.size();
     int kv_dim = num_kv_heads * head_dim;
-    q4df_concat_5taps_kernel<<<dim3((n_taps * hidden_size + 255) / 256, T), 256, 0, stream>>>(
-        aux_taps, aux_stride, d_ctx_cat, T, hidden_size, n_taps);
-    linear_proj(d_ctx_cat, df2_fc, df2_fc_fp4, d_ctx_fc, T, hidden_size, n_taps * hidden_size);
-    q4df_rmsnorm_1centered_kernel<<<T, 256, 0, stream>>>(d_ctx_fc, df2_hidden_norm, d_ctx_norm, hidden_size, rms_norm_eps);
+    const int chunk_cap = std::max(1, max_ctx_cap);
+    for (int off = 0; off < T; off += chunk_cap) {
+        int cur_T = std::min(T - off, chunk_cap);
+        const __nv_bfloat16* cur_taps = aux_taps + (size_t)off * hidden_size;
+        int cur_start = start_pos + off;
+        q4df_concat_5taps_kernel<<<dim3((n_taps * hidden_size + 255) / 256, cur_T), 256, 0, stream>>>(
+            cur_taps, aux_stride, d_ctx_cat, cur_T, hidden_size, n_taps);
+        linear_proj(d_ctx_cat, df2_fc, df2_fc_fp4, d_ctx_fc, cur_T, hidden_size, n_taps * hidden_size);
+        q4df_rmsnorm_1centered_kernel<<<cur_T, 256, 0, stream>>>(d_ctx_fc, df2_hidden_norm, d_ctx_norm, hidden_size, rms_norm_eps);
 
-    for (int l = 0; l < num_layers; ++l) {
-        const auto& lw = layers[l];
-        linear_proj(d_ctx_norm, lw.k_proj, lw.k_fp4, d_ctx_k, T, kv_dim, hidden_size);
-        linear_proj(d_ctx_norm, lw.v_proj, lw.v_fp4, d_ctx_v, T, kv_dim, hidden_size);
-        q4df_head_norm_rope_kernel<<<dim3(T, num_kv_heads), head_dim, 0, stream>>>(
-            d_ctx_k, lw.k_norm, T, num_kv_heads, head_dim, start_pos, nullptr, rope_theta, rms_norm_eps);
-        __nv_bfloat16* kc = k_cache[l] + (size_t)slot_id * kv_cap * kv_dim;
-        __nv_bfloat16* vc = v_cache[l] + (size_t)slot_id * kv_cap * kv_dim;
-        int n = T * kv_dim;
-        q4df_store_ring_kv_kernel<<<(n + 255) / 256, 256, 0, stream>>>(
-            d_ctx_k, d_ctx_v, kc, vc, T, start_pos, kv_cap, kv_dim);
+        for (int l = 0; l < num_layers; ++l) {
+            const auto& lw = layers[l];
+            linear_proj(d_ctx_norm, lw.k_proj, lw.k_fp4, d_ctx_k, cur_T, kv_dim, hidden_size);
+            linear_proj(d_ctx_norm, lw.v_proj, lw.v_fp4, d_ctx_v, cur_T, kv_dim, hidden_size);
+            q4df_head_norm_rope_kernel<<<dim3(cur_T, num_kv_heads), head_dim, 0, stream>>>(
+                d_ctx_k, lw.k_norm, cur_T, num_kv_heads, head_dim, cur_start, nullptr, rope_theta, rms_norm_eps);
+            __nv_bfloat16* kc = k_cache[l] + (size_t)slot_id * kv_cap * kv_dim;
+            __nv_bfloat16* vc = v_cache[l] + (size_t)slot_id * kv_cap * kv_dim;
+            int n = cur_T * kv_dim;
+            q4df_store_ring_kv_kernel<<<(n + 255) / 256, 256, 0, stream>>>(
+                d_ctx_k, d_ctx_v, kc, vc, cur_T, cur_start, kv_cap, kv_dim);
+        }
     }
 }
 

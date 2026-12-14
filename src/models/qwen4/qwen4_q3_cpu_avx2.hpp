@@ -164,6 +164,12 @@ public:
         float weight = 0.0f;
     };
 
+    // SPEC-19B: Single-token (M==1) RAM-miss expert task during speculative verify (2 <= T <= 8)
+    struct BatchM1Task {
+        const uint8_t* base = nullptr;
+        int token_idx = 0;
+    };
+
     explicit Qwen4CpuMissExecutor(int num_threads = 0) {
         int hw = static_cast<int>(std::thread::hardware_concurrency());
         if (hw <= 0) hw = 4;
@@ -248,6 +254,50 @@ public:
         run_parallel(2);
     }
 
+    // SPEC-19B: Compute `n_tasks` RAM-resident M==1 Q3_G32_SYM_FP8 experts for speculative verify (2 <= T <= 8).
+    // Each task `c` uses token `tasks[c].token_idx` in [0, T-1] and writes its unweighted FP32 down projection
+    // into `out_down_f32[c * D .. (c+1) * D - 1]`. GPU scatters into d_down_tk_f32_ for exact-k single-round BF16 merge.
+    void execute_batch_m1(
+        const uint16_t* x_bf16_u16,
+        int T,
+        const BatchM1Task* tasks,
+        int n_tasks,
+        const Qwen4Q3ExpertSlotLayout& layout,
+        int D,
+        int inter,
+        float* out_down_f32) {
+        if (n_tasks <= 0 || T <= 0 || D <= 0 || inter <= 0) return;
+
+        const size_t x_elems = static_cast<size_t>(T) * static_cast<size_t>(D);
+        if (x_f32_.size() < x_elems) x_f32_.resize(x_elems);
+        size_t i = 0;
+#if defined(__AVX2__)
+        for (; i + 8 <= x_elems; i += 8) {
+            __m128i u16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(x_bf16_u16 + i));
+            __m256i u32 = _mm256_slli_epi32(_mm256_cvtepu16_epi32(u16), 16);
+            _mm256_storeu_ps(x_f32_.data() + i, _mm256_castsi256_ps(u32));
+        }
+#endif
+        for (; i < x_elems; ++i) {
+            x_f32_[i] = q4_cpu_detail::bf16_u16_to_f32(x_bf16_u16[i]);
+        }
+
+        const size_t act_need = static_cast<size_t>(n_tasks) * static_cast<size_t>(inter);
+        if (act_buf_.size() < act_need) act_buf_.resize(act_need);
+
+        cur_batch_tasks_ = tasks;
+        cur_n_experts_ = n_tasks;
+        cur_layout_ = layout;
+        cur_D_ = D;
+        cur_inter_ = inter;
+        cur_out_ = out_down_f32;
+
+        // Phase 3: Gate + Up + SiLU across (n_tasks * inter) rows
+        run_parallel(3);
+        // Phase 4: Unweighted Down projection across (n_tasks * D) rows
+        run_parallel(4);
+    }
+
 private:
     void run_phase(int phase, int tid) noexcept {
         const float* fp8_lut = q4_cpu_detail::fp8_e4m3_lut();
@@ -282,7 +332,7 @@ private:
                 float u = q4_cpu_detail::q3_dot_row(wu, su, xp, num_groups, fp8_lut) * up_gs;
                 act_buf_[static_cast<size_t>(idx)] = q4_cpu_detail::round_to_bf16_f32(q4_cpu_detail::silu_f32(g) * u);
             }
-        } else {
+        } else if (phase == 2) {
             const int begin = (D * tid) / num_threads_;
             const int end   = (D * (tid + 1)) / num_threads_;
             const size_t w_stride  = static_cast<size_t>(inter / 8) * 3;
@@ -302,6 +352,66 @@ private:
                     total += val * cur_tasks_[e].weight;
                 }
                 cur_out_[d] = total;
+            }
+        } else if (phase == 3) {
+            const int total_rows = n_exp * inter;
+            const int begin = (total_rows * tid) / num_threads_;
+            const int end   = (total_rows * (tid + 1)) / num_threads_;
+            const size_t w_stride  = static_cast<size_t>(D / 8) * 3;
+            const size_t sc_stride = static_cast<size_t>(D / 32);
+            const int num_groups   = D / 32;
+
+            int last_c = -1;
+            const uint8_t* base = nullptr;
+            const float* xp = nullptr;
+            float gate_gs = 0.0f, up_gs = 0.0f;
+
+            for (int idx = begin; idx < end; ++idx) {
+                const int c = idx / inter;
+                const int row = idx - c * inter;
+                if (c != last_c) {
+                    last_c = c;
+                    base = cur_batch_tasks_[c].base;
+                    xp = x_f32_.data() + static_cast<size_t>(cur_batch_tasks_[c].token_idx) * static_cast<size_t>(D);
+                    std::memcpy(&gate_gs, base + layout.gate_gs_off, sizeof(float));
+                    std::memcpy(&up_gs,   base + layout.up_gs_off,   sizeof(float));
+                }
+                const uint8_t* wg = base + layout.gate_q3_off + static_cast<size_t>(row) * w_stride;
+                const uint8_t* sg = base + layout.gate_sc_off + static_cast<size_t>(row) * sc_stride;
+                const uint8_t* wu = base + layout.up_q3_off   + static_cast<size_t>(row) * w_stride;
+                const uint8_t* su = base + layout.up_sc_off   + static_cast<size_t>(row) * sc_stride;
+
+                float g = q4_cpu_detail::q3_dot_row(wg, sg, xp, num_groups, fp8_lut) * gate_gs;
+                float u = q4_cpu_detail::q3_dot_row(wu, su, xp, num_groups, fp8_lut) * up_gs;
+                act_buf_[static_cast<size_t>(idx)] = q4_cpu_detail::round_to_bf16_f32(q4_cpu_detail::silu_f32(g) * u);
+            }
+        } else {
+            // Phase 4: Unweighted Down projection across (n_exp * D) rows
+            const int total_d = n_exp * D;
+            const int begin = (total_d * tid) / num_threads_;
+            const int end   = (total_d * (tid + 1)) / num_threads_;
+            const size_t w_stride  = static_cast<size_t>(inter / 8) * 3;
+            const size_t sc_stride = static_cast<size_t>(inter / 32);
+            const int num_groups   = inter / 32;
+
+            int last_c = -1;
+            const uint8_t* base = nullptr;
+            const float* ap = nullptr;
+            float down_gs = 0.0f;
+
+            for (int idx = begin; idx < end; ++idx) {
+                const int c = idx / D;
+                const int d = idx - c * D;
+                if (c != last_c) {
+                    last_c = c;
+                    base = cur_batch_tasks_[c].base;
+                    ap = act_buf_.data() + static_cast<size_t>(c) * static_cast<size_t>(inter);
+                    std::memcpy(&down_gs, base + layout.down_gs_off, sizeof(float));
+                }
+                const uint8_t* wd = base + layout.down_q3_off + static_cast<size_t>(d) * w_stride;
+                const uint8_t* sd = base + layout.down_sc_off + static_cast<size_t>(d) * sc_stride;
+                cur_out_[static_cast<size_t>(idx)] =
+                    q4_cpu_detail::q3_dot_row(wd, sd, ap, num_groups, fp8_lut) * down_gs;
             }
         }
     }
@@ -366,6 +476,7 @@ private:
     bool stop_ = false;
 
     const ExpertTask* cur_tasks_ = nullptr;
+    const BatchM1Task* cur_batch_tasks_ = nullptr;
     int cur_n_experts_ = 0;
     Qwen4Q3ExpertSlotLayout cur_layout_{};
     int cur_D_ = 0;

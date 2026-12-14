@@ -7371,6 +7371,45 @@ void launch_qwen4_moe_reduce_tk_f32_to_bf16(
         d_down_tk_f32, topk_weights, out, T, D, K);
 }
 
+__global__ void qwen4_moe_scatter_cpu_down_f32_kernel(
+    const float* __restrict__ src_down,
+    const int32_t* __restrict__ d_tk_ids,
+    int n_tasks,
+    float* __restrict__ d_down_tk_f32,
+    int D) {
+    int c = blockIdx.y;
+    if (c >= n_tasks) return;
+    int32_t tk = d_tk_ids[c];
+    if (tk < 0) return;
+    if ((D & 3) == 0) {
+        int d4 = blockIdx.x * blockDim.x + threadIdx.x;
+        int D4 = D >> 2;
+        if (d4 >= D4) return;
+        const float4* s4 = reinterpret_cast<const float4*>(src_down + (size_t)c * D);
+        float4* dst4 = reinterpret_cast<float4*>(d_down_tk_f32 + (size_t)tk * D);
+        dst4[d4] = s4[d4];
+    } else {
+        int d = blockIdx.x * blockDim.x + threadIdx.x;
+        if (d >= D) return;
+        d_down_tk_f32[(size_t)tk * D + d] = src_down[(size_t)c * D + d];
+    }
+}
+
+void launch_qwen4_moe_scatter_cpu_down_f32(
+    const float* src_down,
+    const int32_t* d_tk_ids,
+    int n_tasks,
+    float* d_down_tk_f32,
+    int D,
+    cudaStream_t stream) {
+    if (n_tasks <= 0 || D <= 0) return;
+    int threads = 256;
+    int work_x = ((D & 3) == 0) ? (D >> 2) : D;
+    dim3 grid((work_x + threads - 1) / threads, n_tasks);
+    qwen4_moe_scatter_cpu_down_f32_kernel<<<grid, threads, 0, stream>>>(
+        src_down, d_tk_ids, n_tasks, d_down_tk_f32, D);
+}
+
 // ---------------------------------------------------------------------------
 // 7b. Grouped WMMA BF16 Tensor Core NVFP4 MoE for Prefill (T >= 16)
 // Reads each expert's NVFP4 weights ONCE per layer with zero DRAM dequant writes

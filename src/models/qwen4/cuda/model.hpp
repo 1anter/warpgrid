@@ -199,6 +199,7 @@ struct Qwen4SlotState {
     int64_t h_ple_hist_pre[2] = {0, 0};
     int32_t h_verify_tokens[8] = {};
     int last_verify_L = 0;
+    int verify_ssm_snap_cap = 0;
     bool verify_ssm_replay = false;
 };
 
