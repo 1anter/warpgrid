@@ -786,6 +786,7 @@ int main(int argc, char** argv) {
     ink::CacheRetentionConfig cache_retention;
     std::string prefill_mode = "exact";
     [[maybe_unused]] std::string tc_dtype_str = "bf16";
+    [[maybe_unused]] std::string kv_dtype_str = "bf16";
     [[maybe_unused]] std::string moe_tc_dtype_str = "fp16";
     [[maybe_unused]] int moe_tc_thresh = 8;
     if (const char* mt = std::getenv("WARPGRID_Q4_MOE_TC_THRESH")) {
@@ -947,6 +948,17 @@ int main(int argc, char** argv) {
         else if (a == "--ssd-cache-gb" && i + 1 < argc) { ssd_cache_gb = std::stod(argv[++i]); ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::SsdCacheGb); }
         else if (a == "--prefill-mode" && i + 1 < argc) prefill_mode = argv[++i];
         else if (a == "--tc-dtype" && i + 1 < argc) tc_dtype_str = argv[++i];
+        else if (a == "--kv-dtype") {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Error: --kv-dtype requires a value (bf16 or fp8)\n");
+                return 1;
+            }
+            kv_dtype_str = argv[++i];
+            if (kv_dtype_str != "bf16" && kv_dtype_str != "fp8") {
+                fprintf(stderr, "Error: invalid --kv-dtype '%s' (expected: bf16 or fp8)\n", kv_dtype_str.c_str());
+                return 1;
+            }
+        }
         else if (a == "--moe-tc-dtype" && i + 1 < argc) moe_tc_dtype_str = argv[++i];
         else if (a == "--moe-tc-thresh") {
             if (i + 1 >= argc) {
@@ -996,6 +1008,7 @@ int main(int argc, char** argv) {
                     "  --prefill-mode <M>     Prefill quality/speed preset: exact (default, 100%% lossless), fast (top-4 MoE prefill, exact tail+decode),\n"
                     "                         or turbo (fast + Prefill Scout: lossy chunk pruning; best for long prose/RAG, not dense code)\n"
                     "  --tc-dtype <D>         Qwen4 CUDA dense NVFP4 TC dtype: bf16 (default), fp16, tf32, or off (exact SIMT)\n"
+                    "  --kv-dtype <D>         Qwen4 CUDA KV cache dtype: bf16 (default) or fp8 (dynamic per-head-token FP8 E4M3, -49.2%% KV VRAM)\n"
                     "  --moe-tc-dtype <D>     Qwen4 CUDA 3-tier Q3 MoE L2-hot TC dtype: fp16 (default), bf16, or off (exact SIMT)\n"
                     "  --moe-tc-thresh <N>    Qwen4 CUDA 3-tier Q3 MoE min tokens/expert for TC path (default: 8)\n"
                     "  --bench [--bench-tokens N] [--bench-prefill N] [--profile]\n"
@@ -1475,6 +1488,11 @@ int main(int argc, char** argv) {
             } else {
                 fprintf(stderr, "Error: invalid --tc-dtype '%s' (expected: bf16, fp16, tf32, or off)\n", tc_dtype_str.c_str());
                 return 1;
+            }
+            if (kv_dtype_str == "fp8") {
+                qmodel.kv_dtype = ink::Qwen4Model::KvDtype::FP8;
+            } else {
+                qmodel.kv_dtype = ink::Qwen4Model::KvDtype::BF16;
             }
             if (moe_tc_dtype_str == "fp16") {
                 qmodel.moe_tc_dtype = ink::Qwen4MoeTierPool::MoeTcDtype::FP16;

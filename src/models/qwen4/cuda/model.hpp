@@ -4,6 +4,7 @@
 #include "models/qwen4/loop_sidecar.hpp"
 #include "models/qwen4/cuda/dflash2.hpp"
 #include "models/qwen4/cuda/kernels.cuh"
+#include "models/qwen4/cuda/kv_fp8_kernels.cuh"
 #include "models/qwen4/cuda/tier_manager.hpp"
 #include "models/qwen4/qwen4_tier_pool.hpp"
 #include "models/inkling/cuda/kernels.cuh"
@@ -173,9 +174,13 @@ struct Qwen4SlotState {
     std::vector<__nv_bfloat16*> lin_conv_state; // [3, 8192]
     std::vector<float*> lin_ssm_state;          // [32, 128, 128]
 
-    // 10 full layers
-    std::vector<__nv_bfloat16*> k_cache;        // [max_seq_len, 2, 256]
-    std::vector<__nv_bfloat16*> v_cache;        // [max_seq_len, 2, 256]
+    // 10 full layers (BF16 or SPEC-18B dynamic FP8 E4M3)
+    std::vector<__nv_bfloat16*> k_cache;        // [max_seq_len, 2, 256] (BF16 mode)
+    std::vector<__nv_bfloat16*> v_cache;        // [max_seq_len, 2, 256] (BF16 mode)
+    std::vector<uint8_t*>       k_cache_fp8;    // [max_seq_len, 2, 256] (FP8 mode)
+    std::vector<uint8_t*>       v_cache_fp8;    // [max_seq_len, 2, 256] (FP8 mode)
+    std::vector<float*>         k_scale;        // [max_seq_len, 2]      (FP8 mode)
+    std::vector<float*>         v_scale;        // [max_seq_len, 2]      (FP8 mode)
     std::vector<__nv_bfloat16*> idx_k_tail;     // [4, 128]
     std::vector<__nv_bfloat16*> idx_comp_k;     // [max_seq_len / 4 + 1, 128]
 
@@ -283,6 +288,8 @@ public:
     int cpu_threads = 0;
     enum class TcDtype : int { BF16 = 0, FP16 = 1, TF32 = 2, OFF = 3 };
     TcDtype tc_dtype = TcDtype::BF16;
+    enum class KvDtype : int { BF16 = 0, FP8 = 1 };
+    KvDtype kv_dtype = KvDtype::BF16;
     Qwen4MoeTierPool::MoeTcDtype moe_tc_dtype = Qwen4MoeTierPool::MoeTcDtype::FP16;
     int moe_tc_thresh = 8;
 
@@ -351,6 +358,10 @@ public:
     std::vector<Qwen4BoundarySnapshot> snapshots;
     std::vector<__nv_bfloat16*> kv_pool_k;          // [10] each [num_kv_blocks, kKvBlockSize, kv_heads_loc, head_dim]
     std::vector<__nv_bfloat16*> kv_pool_v;          // [10] each [num_kv_blocks, kKvBlockSize, kv_heads_loc, head_dim]
+    std::vector<uint8_t*>       kv_pool_k_fp8;      // [10] each [num_kv_blocks, kKvBlockSize, kv_heads_loc, head_dim]
+    std::vector<uint8_t*>       kv_pool_v_fp8;      // [10] each [num_kv_blocks, kKvBlockSize, kv_heads_loc, head_dim]
+    std::vector<float*>         kv_pool_k_scale;    // [10] each [num_kv_blocks, kKvBlockSize, kv_heads_loc]
+    std::vector<float*>         kv_pool_v_scale;    // [10] each [num_kv_blocks, kKvBlockSize, kv_heads_loc]
     std::vector<__nv_bfloat16*> kv_pool_idx_comp_k; // [10] each [num_kv_blocks, kKvBlockSize / 4, indexer_head_dim]
     std::vector<std::vector<int32_t>> slot_block_table;
     std::vector<int> slot_prefilled_pos;
@@ -516,6 +527,10 @@ public:
     float**         d_batch_ssm_snap_ptrs = nullptr;
     __nv_bfloat16** d_batch_k_ptrs = nullptr;
     __nv_bfloat16** d_batch_v_ptrs = nullptr;
+    uint8_t**       d_batch_k_fp8_ptrs = nullptr;
+    uint8_t**       d_batch_v_fp8_ptrs = nullptr;
+    float**         d_batch_k_scale_ptrs = nullptr;
+    float**         d_batch_v_scale_ptrs = nullptr;
     __nv_bfloat16** d_batch_qsa_tail_ptrs = nullptr;
     __nv_bfloat16** d_batch_qsa_comp_ptrs = nullptr;
     __nv_bfloat16** d_batch_qsa_snap_ptrs = nullptr;
@@ -530,6 +545,10 @@ public:
     std::vector<float*>         h_batch_ssm_snap_ptrs;
     std::vector<__nv_bfloat16*> h_batch_k_ptrs;
     std::vector<__nv_bfloat16*> h_batch_v_ptrs;
+    std::vector<uint8_t*>       h_batch_k_fp8_ptrs;
+    std::vector<uint8_t*>       h_batch_v_fp8_ptrs;
+    std::vector<float*>         h_batch_k_scale_ptrs;
+    std::vector<float*>         h_batch_v_scale_ptrs;
     std::vector<__nv_bfloat16*> h_batch_qsa_tail_ptrs;
     std::vector<__nv_bfloat16*> h_batch_qsa_comp_ptrs;
     std::vector<__nv_bfloat16*> h_batch_qsa_snap_ptrs;
