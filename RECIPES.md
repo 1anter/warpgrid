@@ -6,6 +6,39 @@ Every script in [`recipes/`](recipes/) is executable, defaults to **lossless che
 
 ---
 
+## Table of Contents
+
+- [Quick Matrix](#quick-matrix)
+- [Lossless Defaults vs Opt-In Speed & Sampling Flags](#lossless-defaults-vs-opt-in-speed--sampling-flags)
+- [Model Downloads](#model-downloads)
+- [1. CUDA — NVIDIA DGX Spark (`TP=1` & `2× TP=2`, `sm_121a`)](#1-cuda--nvidia-dgx-spark-tp1--2-tp2-sm_121a)
+  - [Single DGX Spark (`TP=1`, 128 GB Unified Memory)](#single-dgx-spark-tp1-128-gb-unified-memory)
+    - [`Qwen4-35B-A3B` (`1× DGX Spark`)](#qwen4-35b-a3b-1-dgx-spark)
+    - [`Inkling-2-Mini` (`1× DGX Spark`)](#inkling-2-mini-1-dgx-spark)
+  - [2× DGX Spark (`TP=2` over 200GbE RoCE RDMA)](#2-dgx-spark-tp2-over-200gbe-roce-rdma)
+    - [`DeepSeek-V4.1-Flash` (`2× DGX Spark`)](#deepseek-v41-flash-2-dgx-spark)
+    - [`Qwen4-35B-A3B` (`2× DGX Spark`)](#qwen4-35b-a3b-2-dgx-spark)
+    - [`Inkling-2-Mini` (`2× DGX Spark`)](#inkling-2-mini-2-dgx-spark)
+- [2. CUDA — NVIDIA RTX PRO 6000 Blackwell (`sm_120a`, AWS `g7e.4xlarge`)](#2-cuda--nvidia-rtx-pro-6000-blackwell-sm_120a-aws-g7e4xlarge)
+  - [`Qwen4-35B-A3B` (`RTX PRO 6000`)](#qwen4-35b-a3b-rtx-pro-6000)
+  - [`Inkling-2-Mini` (`RTX PRO 6000`)](#inkling-2-mini-rtx-pro-6000)
+- [3. ROCm — AMD Instinct MI350X (`ROCM=1`, 288 GiB HBM3E)](#3-rocm--amd-instinct-mi350x-rocm1-288-gib-hbm3e)
+  - [`Qwen4-35B-A3B` (`MI350X`)](#qwen4-35b-a3b-mi350x)
+  - [`Inkling-2-Mini` (`MI350X`)](#inkling-2-mini-mi350x)
+- [4. Metal — Apple M5 Max 128 GB (100% Resident)](#4-metal--apple-m5-max-128-gb-100-resident)
+  - [`Qwen4-35B-A3B` (`M5 Max 128 GB`)](#qwen4-35b-a3b-m5-max-128-gb)
+  - [`Inkling-2-Mini` (`M5 Max 128 GB`)](#inkling-2-mini-m5-max-128-gb)
+- [5. Metal — Apple M4 Mac mini 16 GB](#5-metal--apple-m4-mac-mini-16-gb)
+  - [Option A (Recommended): `Qwen4-35B-A3B-Q3` (`Q3_G32_SYM_FP8`, 3.25 bpw, 131K Context)](#option-a-recommended-qwen4-35b-a3b-q3-q3_g32_sym_fp8-325-bpw-131k-context)
+  - [Option B: `Qwen4-35B-A3B-Q2` (100% RAM-Resident, `30.3 tok/s`, chat/prose)](#option-b-qwen4-35b-a3b-q2-100-ram-resident-303-toks-chatprose)
+  - [Option C: `Qwen4-35B-A3B` — Native NVFP4 (Auto `nvme_ple=1` + `cold_moe=1`)](#option-c-qwen4-35b-a3b--native-nvfp4-auto-nvme_ple1--cold_moe1)
+  - [Option D: `Inkling-2-Mini-Q3` — 131K Context (`--kv-int4` + `--ssd-cache`)](#option-d-inkling-2-mini-q3--131k-context---kv-int4----ssd-cache)
+- [Coding Agent Client Configuration (`omp` & `pi.dev`)](#coding-agent-client-configuration-omp--pidev)
+  - [`omp` (`~/.omp/agent/models.yml`)](#omp-ompagentmodelsyml)
+  - [`pi.dev` (`~/.pi/agent/models.json`)](#pidev-piagentmodelsjson)
+
+---
+
 ## Quick Matrix
 
 | Platform | Backend / Build | `Qwen4-35B-A3B` | `Inkling-2-Mini` | `DeepSeek-V4.1-Flash` |
@@ -71,55 +104,42 @@ make -j ARCH=sm_121a
 
 ### Single DGX Spark (`TP=1`, 128 GB Unified Memory)
 
+#### `Qwen4-35B-A3B` (`1× DGX Spark`)
+
 ```bash
-# Qwen4-35B-A3B (lossless default, DFlash2 k=7, chunk=4096; or MODE=draft-nvfp4 / MODE=fast-fp8)
+# Lossless default (DFlash2 k=7, chunk=4096; or MODE=draft-nvfp4 / MODE=fast-fp8)
 ./recipes/qwen4/dgx-spark.sh
 MODE=fast-fp8 ./recipes/qwen4/dgx-spark.sh
 
-# Adaptive-Looped Qwen4-35B-A3B (Metal 4 or CUDA; lossless NVFP4 only — do not pair with --fast-fp8)
-./recipes/qwen4/m5max-128gb.sh --loop-sidecar ./Adaptive-Looped-Qwen4-35B-A3B --loop-mode auto
-# On 32 GB RTX 5090 (CUDA pinned host-mapped PLE):
-./recipes/qwen4/rtx-pro-6000.sh --low-mem --loop-sidecar ./Adaptive-Looped-Qwen4-35B-A3B --loop-mode auto
+# Adaptive-Looped Qwen4-35B-A3B (lossless NVFP4 only — do not pair with --fast-fp8)
+./recipes/qwen4/dgx-spark.sh --loop-sidecar ./Adaptive-Looped-Qwen4-35B-A3B --loop-mode auto
+```
 
-# Inkling-2-Mini (lossless default, DFlash2 k=7, chunk=4096; or MODE=fast-fp8)
+**Measured (`--fast-fp8`, DFlash2 `k=7`, `sm_121a`):** **`6,243 tok/s`** (`chunk=4096`) / **`6,300.1 tok/s`** (`chunk=8192`) 15.3K cold prefill; **`96.91 tok/s`** Rust (`temp=0`), **`123.82 tok/s`** JSON (`temp=0`); prose concurrency (`temp=0.7`, thinking ON, 256 tok): **`88.3 tok/s`** (`c=1`), **`121.1 tok/s`** (`c=2`), **`160.8 tok/s`** decode / **`156.1 tok/s`** wall (`c=4`), **`203.1 tok/s`** decode / **`196.6 tok/s`** wall (`c=8`).
+
+#### `Inkling-2-Mini` (`1× DGX Spark`)
+
+```bash
+# Lossless default (DFlash2 k=7, chunk=4096; or MODE=fast-fp8)
 ./recipes/inkling/dgx-spark.sh
 MODE=fast-fp8 ./recipes/inkling/dgx-spark.sh
 ```
 
 ### 2× DGX Spark (`TP=2` over 200GbE RoCE RDMA)
 
-Set your RoCE interface and HCA names (`ip -br a`, `ibv_devinfo`). If `libnccl.so.2` is not in the default dynamic linker path, set `WARPGRID_NCCL_LIB=/path/to/libnccl.so.2`.
+Set your RoCE interface and HCA names (`ip -br a`, `ibv_devinfo`). Always start **Rank 0 first** so it binds `TP_MASTER` before Rank 1 connects. If `libnccl.so.2` is not in the default dynamic linker path, set `WARPGRID_NCCL_LIB=/path/to/libnccl.so.2`.
+
+#### `DeepSeek-V4.1-Flash` (`2× DGX Spark`)
 
 ```bash
-# Qwen4-35B-A3B (lossless default, DFlash2 k=7 — start Rank 0 first)
-# 1. Master (Rank 0, serves HTTP/SSE on :8888):
-TP_RANK=0 TP_MASTER=192.168.100.59:29500 NCCL_SOCKET_IFNAME=enp1s0f0np0 \
-  ./recipes/qwen4/dgx-spark-tp2.sh
-# 2. Worker (Rank 1):
-TP_RANK=1 TP_MASTER=192.168.100.59:29500 NCCL_SOCKET_IFNAME=enp1s0f0np0 \
-  ./recipes/qwen4/dgx-spark-tp2.sh
-
-# Opt-in speed tiers (pass the same MODE on both ranks):
-#   MODE=draft-nvfp4  -> NVFP4 DFlash2 drafter, lossless target
-#   MODE=fast-fp8     -> NVFP4 dense/head/drafter + FP8 KV
-MODE=draft-nvfp4 TP_RANK=0 TP_MASTER=192.168.100.59:29500 ./recipes/qwen4/dgx-spark-tp2.sh
-```
-
-```bash
-# Inkling-2-Mini (lossless default, DFlash2 k=7; or MODE=fast-fp8 — start Rank 0 first)
-TP_RANK=0 TP_MASTER=192.168.100.59:29500 ./recipes/inkling/dgx-spark-tp2.sh
-TP_RANK=1 TP_MASTER=192.168.100.59:29500 ./recipes/inkling/dgx-spark-tp2.sh
-```
-
-```bash
-# DeepSeek-V4.1-Flash (EXL3 3.07 bpw, 8x 300K KV slots + 64 GiB SSD spill + 10% Profiled Cold-MoE + DSpark k=5)
-# Always start Rank 0 first so it binds TP_MASTER before Rank 1 connects.
+# EXL3 3.07 bpw, 8x 300K KV slots + 64 GiB SSD spill + 10% Profiled Cold-MoE + DSpark k=5
 # 1. Master (Rank 0, serves OpenAI API + /dashboard on :8000):
 TP_RANK=0 TP_MASTER=192.168.100.1:29500 NCCL_SOCKET_IFNAME=enp1s0f0np0 \
   MODEL_DIR=./DeepSeek-V4.1-Flash-1017-EXL3-3.07bpw \
   ENGRAM_DIR=/path/to/engram \
   RANK_CACHE_DIR=/path/to/nvme-cache \
   ./recipes/deepseek/dgx-spark-tp2.sh
+
 # 2. Worker (Rank 1):
 TP_RANK=1 TP_MASTER=192.168.100.1:29500 NCCL_SOCKET_IFNAME=enp1s0f0np0 \
   RANK_CACHE_DIR=/path/to/nvme-cache \
@@ -133,9 +153,32 @@ TP_RANK=1 TP_MASTER=192.168.100.1:29500 NCCL_SOCKET_IFNAME=enp1s0f0np0 \
 - **8-dev Pi-shaped stress + 9th-dev SSD spill (`1 / 2 / 4 / 6 / 8` devs, `48` requests, `0` errors, `0` OOMs):** **`60.17 tok/s`** aggregate at `c=8`, **`0.003%`** cold-expert miss share, minimum OS `MemAvailable` **`8.18 GiB`** (Rank 0) / **`7.94 GiB`** (Rank 1), max swap **`44 KiB`**.
 - **Quality (`gbench` on WarpGrid, `6` suites):** `IFEval avg@3` (`8192` tok) **`98.0%`**, `CRUXEval` **`98.0%`**, `HumanEval` **`94.5%`**, `HumanEval+` **`91.5%`**, `AMC/AIME avg@3` **`73.3%`**, `LiveCodeBench (N=20)` **`71.4%`** (Engram-ON exact `KL(BF16 ‖ Q)` = **`0.04115`**, Top-1 **`94.86%`**).
 
-**Measured `Qwen4-35B-A3B` (`--fast-fp8`, DFlash2 `k=7`) on DGX Spark (`sm_121a`):**
-- **1× DGX Spark (`TP=1`):** **`6,243 tok/s`** (`chunk=4096`) / **`6,300.1 tok/s`** (`chunk=8192`) 15.3K cold prefill; **`96.91 tok/s`** Rust (`temp=0`), **`123.82 tok/s`** JSON (`temp=0`); prose concurrency (`temp=0.7`, thinking ON, 256 tok): **`88.3 tok/s`** (`c=1`), **`121.1 tok/s`** (`c=2`), **`160.8 tok/s`** decode / **`156.1 tok/s`** wall (`c=4`), **`203.1 tok/s`** decode / **`196.6 tok/s`** wall (`c=8`).
-- **2× DGX Spark (`TP=2`):** **`7,781.5 tok/s`** ~30K–35K cold prefill; **`155.0–166.6 tok/s`** Rust decode (`step_ms=17.93 ms/step`), **`226.7–267.3 tok/s`** JSON decode.
+#### `Qwen4-35B-A3B` (`2× DGX Spark`)
+
+```bash
+# Lossless default, DFlash2 k=7
+# 1. Master (Rank 0, serves HTTP/SSE on :8888):
+TP_RANK=0 TP_MASTER=192.168.100.1:29500 NCCL_SOCKET_IFNAME=enp1s0f0np0 \
+  ./recipes/qwen4/dgx-spark-tp2.sh
+# 2. Worker (Rank 1):
+TP_RANK=1 TP_MASTER=192.168.100.1:29500 NCCL_SOCKET_IFNAME=enp1s0f0np0 \
+  ./recipes/qwen4/dgx-spark-tp2.sh
+
+# Opt-in speed tiers (pass the same MODE on both ranks):
+#   MODE=draft-nvfp4  -> NVFP4 DFlash2 drafter, lossless target
+#   MODE=fast-fp8     -> NVFP4 dense/head/drafter + FP8 KV
+MODE=draft-nvfp4 TP_RANK=0 TP_MASTER=192.168.100.1:29500 ./recipes/qwen4/dgx-spark-tp2.sh
+```
+
+**Measured (`--fast-fp8`, DFlash2 `k=7`, `sm_121a`):** **`7,781.5 tok/s`** ~30K–35K cold prefill; **`155.0–166.6 tok/s`** Rust decode (`step_ms=17.93 ms/step`), **`226.7–267.3 tok/s`** JSON decode.
+
+#### `Inkling-2-Mini` (`2× DGX Spark`)
+
+```bash
+# Lossless default, DFlash2 k=7; or MODE=fast-fp8
+TP_RANK=0 TP_MASTER=192.168.100.1:29500 ./recipes/inkling/dgx-spark-tp2.sh
+TP_RANK=1 TP_MASTER=192.168.100.1:29500 ./recipes/inkling/dgx-spark-tp2.sh
+```
 
 ---
 
@@ -143,14 +186,26 @@ TP_RANK=1 TP_MASTER=192.168.100.1:29500 NCCL_SOCKET_IFNAME=enp1s0f0np0 \
 
 Single-GPU 96 GiB GDDR7 workstation/cloud node for high-concurrency serving.
 
+Build:
 ```bash
 make -j ARCH=sm_120a
+```
 
-# Qwen4-35B-A3B (8 slots x 131K ctx; MODE=lossless | draft-nvfp4 | fast-fp8)
+### `Qwen4-35B-A3B` (`RTX PRO 6000`)
+
+```bash
+# 8 slots x 131K ctx; MODE=lossless | draft-nvfp4 | fast-fp8
 ./recipes/qwen4/rtx-pro-6000.sh
 MODE=fast-fp8 MAX_SLOTS=16 ./recipes/qwen4/rtx-pro-6000.sh
 
-# Inkling-2-Mini (16 slots x 139K ctx; MODE=lossless | fast-fp8)
+# Adaptive-Looped Qwen4 on 32 GB RTX 5090 (CUDA pinned host-mapped PLE):
+./recipes/qwen4/rtx-pro-6000.sh --low-mem --loop-sidecar ./Adaptive-Looped-Qwen4-35B-A3B --loop-mode auto
+```
+
+### `Inkling-2-Mini` (`RTX PRO 6000`)
+
+```bash
+# 16 slots x 139K ctx; MODE=lossless | fast-fp8
 ./recipes/inkling/rtx-pro-6000.sh
 MODE=fast-fp8 MAX_SLOTS=24 ./recipes/inkling/rtx-pro-6000.sh
 ```
@@ -159,6 +214,7 @@ MODE=fast-fp8 MAX_SLOTS=24 ./recipes/inkling/rtx-pro-6000.sh
 
 ## 3. ROCm — AMD Instinct MI350X (`ROCM=1`, 288 GiB HBM3E)
 
+Build:
 ```bash
 # ROCm 7.x (native CDNA 4 gfx950):
 make -j ROCM=1 ROCM_ARCH=gfx950
@@ -167,11 +223,19 @@ make -j ROCM=1 ROCM_ARCH=gfx950
 # ROCm 6.4.4 lacks native gfx950 ISA codegen; compile for gfx942 and override at runtime:
 #   make -j ROCM=1 ROCM_ARCH=gfx942
 #   HSA_OVERRIDE_GFX_VERSION=9.4.2 ./recipes/qwen4/mi350x-rocm.sh
+```
 
-# Qwen4-35B-A3B (lossless default + HIP-Graph DFlash2 k=7; or MODE=fast-fp8)
+### `Qwen4-35B-A3B` (`MI350X`)
+
+```bash
+# Lossless default + HIP-Graph DFlash2 k=7; or MODE=fast-fp8
 ./recipes/qwen4/mi350x-rocm.sh
+```
 
-# Inkling-2-Mini (16 slots default, scales up to MAX_SLOTS=64; or MODE=fast-fp8)
+### `Inkling-2-Mini` (`MI350X`)
+
+```bash
+# 16 slots default, scales up to MAX_SLOTS=64; or MODE=fast-fp8
 ./recipes/inkling/mi350x-rocm.sh
 ```
 
@@ -179,14 +243,26 @@ make -j ROCM=1 ROCM_ARCH=gfx950
 
 ## 4. Metal — Apple M5 Max 128 GB (100% Resident)
 
+Build:
 ```bash
 make -j
+```
 
-# Qwen4-35B-A3B (100% resident lossless default; or MODE=fast-fp8)
+### `Qwen4-35B-A3B` (`M5 Max 128 GB`)
+
+```bash
+# 100% resident lossless default; or MODE=fast-fp8
 ./recipes/qwen4/m5max-128gb.sh
 MODE=fast-fp8 ./recipes/qwen4/m5max-128gb.sh
 
-# Inkling-2-Mini (100% resident lossless default, DFlash2 k=6; or MODE=kv-int4 for 4-bit global KV)
+# Adaptive-Looped Qwen4-35B-A3B (lossless NVFP4 only — do not pair with --fast-fp8)
+./recipes/qwen4/m5max-128gb.sh --loop-sidecar ./Adaptive-Looped-Qwen4-35B-A3B --loop-mode auto
+```
+
+### `Inkling-2-Mini` (`M5 Max 128 GB`)
+
+```bash
+# 100% resident lossless default, DFlash2 k=6; or MODE=kv-int4 for 4-bit global KV
 ./recipes/inkling/m5max-128gb.sh
 MODE=kv-int4 ./recipes/inkling/m5max-128gb.sh
 ```
