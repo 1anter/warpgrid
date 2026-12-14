@@ -127,6 +127,7 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "../src/rank_cache.hpp"
 #include "../src/ds_tp_comm.hpp"
 #include "../src/storage_preflight.hpp"
+#include "../src/cold_moe_cache.hpp"
 #include "metal/metal_smallbox.hpp"
 #include "../src/tier_policy.hpp"
 #include "../src/telemetry.hpp"
@@ -3991,6 +3992,366 @@ static void test_tier_lfu_aged_lru_policy_learned_score() {
         [](int) { return 0u; },
         [](int) { return 0u; });
     EXPECT_EQ(victim, 1);
+}
+
+static void test_cold_moe_freq_profile_persistence_and_prewarm() {
+    namespace fs = std::filesystem;
+    fs::path dir = fs::temp_directory_path() / ("wg_cold_moe_prof_" + std::to_string((int)getpid()));
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+    fs::path prof_path = dir / "expert_freq.bin";
+
+    ink::ExpertFreqProfileData out_data;
+    out_data.model_fingerprint = 0x1122334455667788ULL;
+    out_data.num_layers = 8;
+    out_data.num_experts = 64;
+    out_data.entries = {
+        {0u, 5u, 10u},
+        {2u, 12u, 45u},
+        {2u, 3u, 30u},
+        {5u, 1u, 12u},
+        {7u, 9u, 25u},
+    };
+    EXPECT_TRUE(ink::save_expert_freq_profile(prof_path.string(), out_data));
+    EXPECT_TRUE(fs::exists(prof_path));
+    int tmp_files = 0;
+    for (const auto& entry : fs::directory_iterator(dir)) {
+        if (entry.path().filename().string().find(".tmp.") != std::string::npos) ++tmp_files;
+    }
+    EXPECT_EQ(tmp_files, 0);
+
+    ink::ExpertFreqProfileData loaded;
+    EXPECT_TRUE(ink::load_expert_freq_profile(prof_path.string(), 0x1122334455667788ULL, 8u, 64u, loaded));
+    EXPECT_EQ(loaded.model_fingerprint, 0x1122334455667788ULL);
+    EXPECT_EQ(loaded.num_layers, 8u);
+    EXPECT_EQ(loaded.num_experts, 64u);
+    EXPECT_EQ(loaded.entries.size(), out_data.entries.size());
+    EXPECT_EQ(loaded.entries[1].layer, 2u);
+    EXPECT_EQ(loaded.entries[1].expert, 12u);
+    EXPECT_EQ(loaded.entries[1].count, 45u);
+
+    ink::ExpertFreqProfileData bad_fp;
+    EXPECT_TRUE(!ink::load_expert_freq_profile(prof_path.string(), 0xDEADBEEFCAFEBABEULL, 8u, 64u, bad_fp));
+    EXPECT_TRUE(bad_fp.entries.empty());
+
+    ink::ExpertFreqProfileData bad_dims;
+    EXPECT_TRUE(!ink::load_expert_freq_profile(prof_path.string(), 0x1122334455667788ULL, 16u, 64u, bad_dims));
+
+    std::vector<uint32_t> weights(8, 1u);
+    weights[5] = 4u;
+    auto ranked = ink::select_prewarm_experts(loaded.entries, 3, weights);
+    EXPECT_EQ(ranked.size(), 3u);
+    EXPECT_EQ(ranked[0].layer, 5u);
+    EXPECT_EQ(ranked[0].expert, 1u);
+    EXPECT_EQ(ranked[1].layer, 2u);
+    EXPECT_EQ(ranked[1].expert, 12u);
+    EXPECT_EQ(ranked[2].layer, 2u);
+    EXPECT_EQ(ranked[2].expert, 3u);
+
+    ink::MetalColdExpertLru lru;
+    lru.init(4);
+    EXPECT_TRUE(lru.is_cold_start());
+    auto prewarmed = lru.prewarm_from_profile(loaded.entries, 3);
+    EXPECT_EQ(prewarmed.size(), 3u);
+    EXPECT_TRUE(!lru.is_cold_start());
+
+    std::vector<int> slots;
+    std::vector<std::pair<int, int>> misses;
+    int32_t hot_l2[2] = {12, 3};
+    lru.prepare_batch(2, hot_l2, 2, slots, misses);
+    EXPECT_EQ(misses.size(), 0u);
+    EXPECT_EQ(lru.hits(), 2u);
+
+    auto exported = lru.export_freq_profile();
+    EXPECT_TRUE(exported.size() >= 3u);
+
+    {
+        std::fstream corrupt(prof_path, std::ios::in | std::ios::out | std::ios::binary);
+        corrupt.seekp(-1, std::ios::end);
+        char byte = 0;
+        corrupt.read(&byte, 1);
+        corrupt.seekp(-1, std::ios::end);
+        byte ^= 0x5A;
+        corrupt.write(&byte, 1);
+    }
+    ink::ExpertFreqProfileData bad_crc;
+    EXPECT_TRUE(!ink::load_expert_freq_profile(prof_path.string(), 0x1122334455667788ULL, 8u, 64u, bad_crc));
+
+    fs::remove_all(dir, ec);
+}
+
+static void test_cold_moe_cold_start_prefill_warmup() {
+    ink::ColdStartPrefillWarmup wu(4);
+    EXPECT_TRUE(wu.is_cold());
+    EXPECT_TRUE(!wu.has_pending());
+
+    wu.record_prefill_hit(0u, 7u, 10u);
+    wu.record_prefill_hit(0u, 2u, 25u);
+    wu.record_prefill_hit(1u, 4u, 18u);
+    wu.record_prefill_hit(0u, 7u, 12u);
+    EXPECT_TRUE(wu.has_pending());
+
+    auto top2 = wu.consume_top_k(2);
+    EXPECT_EQ(top2.size(), 2u);
+    EXPECT_EQ(top2[0].layer, 0u);
+    EXPECT_EQ(top2[0].expert, 2u);
+    EXPECT_EQ(top2[0].count, 25u);
+    EXPECT_EQ(top2[1].layer, 0u);
+    EXPECT_EQ(top2[1].expert, 7u);
+    EXPECT_EQ(top2[1].count, 22u);
+    EXPECT_TRUE(!wu.is_cold());
+    EXPECT_TRUE(!wu.has_pending());
+
+    wu.record_prefill_hit(3u, 99u, 500u);
+    EXPECT_TRUE(!wu.has_pending());
+    EXPECT_TRUE(wu.consume_top_k(4).empty());
+
+    ink::ColdStartPrefillWarmup wu_decode(3);
+    wu_decode.on_decode_step();
+    wu_decode.on_decode_step();
+    EXPECT_TRUE(wu_decode.is_cold());
+    wu_decode.on_decode_step();
+    EXPECT_TRUE(!wu_decode.is_cold());
+    wu_decode.record_prefill_hit(0u, 1u, 100u);
+    EXPECT_TRUE(!wu_decode.has_pending());
+
+    ink::MetalColdExpertLru lru;
+    lru.init(4);
+    int32_t pf1[3] = {10, 11, 12};
+    int32_t pf2[2] = {10, 11};
+    int32_t pf3[1] = {10};
+    lru.record_cold_prefill_hits(0, pf1, 3);
+    lru.record_cold_prefill_hits(0, pf2, 2);
+    lru.record_cold_prefill_hits(0, pf3, 1);
+    EXPECT_EQ(lru.hits(), 0u);
+    EXPECT_EQ(lru.misses(), 0u);
+
+    auto seeded = lru.apply_cold_prefill_warmup(2);
+    EXPECT_EQ(seeded.size(), 2u);
+    EXPECT_EQ(seeded[0].first.expert, 10u);
+    EXPECT_EQ(seeded[1].first.expert, 11u);
+    EXPECT_TRUE(!lru.is_cold_start());
+
+    std::vector<int> slots;
+    std::vector<std::pair<int, int>> misses;
+    int32_t dec_check[2] = {10, 11};
+    lru.prepare_batch(0, dec_check, 2, slots, misses);
+    EXPECT_EQ(misses.size(), 0u);
+    EXPECT_EQ(lru.hits(), 2u);
+
+    int32_t later_pf[2] = {50, 51};
+    lru.record_cold_prefill_hits(0, later_pf, 2);
+    EXPECT_TRUE(lru.apply_cold_prefill_warmup(2).empty());
+    lru.prepare_batch(0, dec_check, 2, slots, misses);
+    EXPECT_EQ(misses.size(), 0u);
+}
+
+static void test_cold_moe_fast_victim_selector_and_ghost_admission() {
+    constexpr int kSlots = 64;
+    ink::IndexedMinHeapVictimSelector sel;
+    sel.init(kSlots);
+    EXPECT_EQ(sel.capacity(), kSlots);
+    EXPECT_EQ(sel.free_count(), kSlots);
+    EXPECT_EQ(sel.active_count(), 0);
+
+    std::vector<bool> active(kSlots, false);
+    std::vector<uint64_t> ranks(kSlots, 0);
+    std::vector<uint64_t> steps(kSlots, 0);
+
+    for (int i = 0; i < kSlots; ++i) {
+        int s = sel.acquire_free_slot();
+        EXPECT_TRUE(s >= 0 && s < kSlots);
+        EXPECT_TRUE(!active[s]);
+        active[s] = true;
+        ranks[s] = static_cast<uint64_t>((i * 37 + 13) % 97);
+        steps[s] = static_cast<uint64_t>(i + 1);
+        sel.upsert(s, ranks[s], steps[s]);
+    }
+    EXPECT_EQ(sel.free_count(), 0);
+    EXPECT_EQ(sel.active_count(), kSlots);
+    EXPECT_EQ(sel.acquire_free_slot(), -1);
+
+    auto check_min = [&]() {
+        int expected = -1;
+        for (int i = 0; i < kSlots; ++i) {
+            if (!active[i]) continue;
+            if (expected < 0 || ranks[i] < ranks[expected] ||
+                (ranks[i] == ranks[expected] && steps[i] < steps[expected])) {
+                expected = i;
+            }
+        }
+        uint64_t got_r = 0, got_s = 0;
+        int got = sel.peek_min(&got_r, &got_s);
+        EXPECT_EQ(got, expected);
+        if (expected >= 0) {
+            EXPECT_EQ(got_r, ranks[expected]);
+            EXPECT_EQ(got_s, steps[expected]);
+        }
+    };
+
+    check_min();
+    for (int step = 0; step < 120; ++step) {
+        int s = (step * 19 + 7) % kSlots;
+        if (step % 5 == 0) {
+            sel.remove(s);
+            active[s] = false;
+            check_min();
+            active[s] = true;
+            ranks[s] += 25u;
+            steps[s] += 100u;
+            sel.upsert(s, ranks[s], steps[s]);
+            check_min();
+        } else {
+            ranks[s] = (ranks[s] + static_cast<uint64_t>((step * 11) % 41)) % 150u;
+            steps[s] = static_cast<uint64_t>(1000 + step);
+            sel.upsert(s, ranks[s], steps[s]);
+            check_min();
+        }
+    }
+    sel.rebuild();
+    check_min();
+
+    for (int cyc = 0; cyc < 500; ++cyc) {
+        int s = cyc % kSlots;
+        sel.release_slot(s);
+        EXPECT_EQ(sel.free_count(), 1);
+        EXPECT_EQ(sel.peek_free_slot(), s);
+        sel.upsert(s, ranks[s], steps[s]);
+        EXPECT_EQ(sel.free_count(), 0);
+        EXPECT_EQ(sel.peek_free_slot(), -1);
+    }
+
+    ink::TinyLfuGhostFilter ghost;
+    ghost.init(16);
+    EXPECT_TRUE(!ghost.should_admit(1001u, 1u, 8u));
+    EXPECT_EQ(ghost.scan_rejections(), 1u);
+    EXPECT_TRUE(ghost.contains(1001u));
+    EXPECT_TRUE(ghost.should_admit(1001u, 10u, 8u));
+    EXPECT_EQ(ghost.ghost_hits(), 1u);
+    ghost.reset_counters();
+    EXPECT_EQ(ghost.ghost_hits(), 0u);
+    EXPECT_EQ(ghost.scan_rejections(), 0u);
+    EXPECT_TRUE(ghost.contains(1001u));
+
+    ink::MetalColdExpertLru pw_lru;
+    pw_lru.init(2);
+    std::vector<int> pw_slots;
+    std::vector<std::pair<int, int>> pw_misses;
+    int32_t pw_init[2] = {1, 2};
+    pw_lru.prepare_batch(0, pw_init, 2, pw_slots, pw_misses);
+    for (int r = 0; r < 3; ++r) pw_lru.prepare_batch(0, pw_init, 2, pw_slots, pw_misses);
+    std::vector<ink::ExpertFreqEntry> pw_entries = {{0u, 30u, 1u}, {0u, 31u, 1u}};
+    auto pw_placed = pw_lru.prewarm_from_profile(pw_entries, 2);
+    EXPECT_EQ(pw_placed.size(), 2u);
+    EXPECT_TRUE(pw_placed[0].second != pw_placed[1].second);
+    auto pw_again = pw_lru.prewarm_from_profile(pw_entries, 2);
+    EXPECT_EQ(pw_again.size(), 0u);
+
+    ink::MetalColdExpertLru lru;
+    lru.init(4);
+    std::vector<int> slots;
+    std::vector<std::pair<int, int>> misses;
+    int32_t hot3[3] = {1, 2, 3};
+    lru.prepare_batch(0, hot3, 3, slots, misses);
+    for (int r = 0; r < 6; ++r) {
+        lru.prepare_batch(0, hot3, 3, slots, misses);
+        EXPECT_EQ(misses.size(), 0u);
+    }
+    for (int scan_e = 100; scan_e < 120; ++scan_e) {
+        int32_t one[1] = {scan_e};
+        lru.prepare_batch(0, one, 1, slots, misses);
+    }
+    EXPECT_TRUE(lru.scan_rejections() > 0u);
+    lru.prepare_batch(0, hot3, 3, slots, misses);
+    EXPECT_EQ(misses.size(), 0u);
+
+    int32_t repeat_e[1] = {119};
+    lru.prepare_batch(0, repeat_e, 1, slots, misses);
+    int32_t evict_e[1] = {120};
+    lru.prepare_batch(0, evict_e, 1, slots, misses);
+    lru.prepare_batch(0, repeat_e, 1, slots, misses);
+    EXPECT_TRUE(lru.ghost_hits() > 0u);
+}
+
+static void test_cold_moe_telemetry_counters_export() {
+    ink::ServerMetrics m("Qwen4-35B-A3B", "metal", 2, 8192, false, false);
+    ink::ColdMoeMetrics cm;
+    cm.active = true;
+    cm.total_expert_calls = 1200;
+    cm.vram_hits = 950;
+    cm.cpu_executions = 150;
+    cm.pcie_streams = 100;
+    cm.vram_promotions = 42;
+    cm.ram_lru_misses = 37;
+    cm.lfu_decays = 5;
+    cm.ghost_hits = 19;
+    cm.scan_rejections = 84;
+    cm.metal_hits = 880;
+    cm.metal_misses = 120;
+    cm.metal_evictions = 64;
+    cm.nvme_bytes_read = 52428800ULL;
+    m.update_cold_moe_metrics(cm);
+
+    auto j = json::parse(m.format_status_json());
+    const auto& jc = j["cold_moe"];
+    EXPECT_TRUE(jc.is_object());
+    EXPECT_TRUE(jc["active"].as_bool());
+    EXPECT_EQ(jc["total_expert_calls"].as_int(), 1200);
+    EXPECT_EQ(jc["vram_hits"].as_int(), 950);
+    EXPECT_EQ(jc["vram_promotions"].as_int(), 42);
+    EXPECT_EQ(jc["ram_lru_misses"].as_int(), 37);
+    EXPECT_EQ(jc["lfu_decays"].as_int(), 5);
+    EXPECT_EQ(jc["ghost_hits"].as_int(), 19);
+    EXPECT_EQ(jc["scan_rejections"].as_int(), 84);
+    EXPECT_EQ(jc["metal_hits"].as_int(), 880);
+    EXPECT_EQ(jc["metal_misses"].as_int(), 120);
+    EXPECT_EQ(jc["metal_evictions"].as_int(), 64);
+    EXPECT_EQ(static_cast<uint64_t>(jc["nvme_bytes_read"].as_double()), 52428800ULL);
+
+    std::string prom = m.format_prometheus();
+    EXPECT_TRUE(prom.find("warpgrid_cold_moe_vram_hits_total 950\n") != std::string::npos);
+    EXPECT_TRUE(prom.find("warpgrid_cold_moe_ram_lru_misses_total 37\n") != std::string::npos);
+    EXPECT_TRUE(prom.find("warpgrid_cold_moe_vram_promotions_total 42\n") != std::string::npos);
+    EXPECT_TRUE(prom.find("warpgrid_cold_moe_lfu_decays_total 5\n") != std::string::npos);
+    EXPECT_TRUE(prom.find("warpgrid_cold_moe_ghost_hits_total 19\n") != std::string::npos);
+    EXPECT_TRUE(prom.find("warpgrid_cold_moe_scan_rejections_total 84\n") != std::string::npos);
+    EXPECT_TRUE(prom.find("warpgrid_cold_moe_metal_hits_total 880\n") != std::string::npos);
+    EXPECT_TRUE(prom.find("warpgrid_cold_moe_metal_misses_total 120\n") != std::string::npos);
+    EXPECT_TRUE(prom.find("warpgrid_cold_moe_metal_evictions_total 64\n") != std::string::npos);
+    EXPECT_TRUE(prom.find("warpgrid_cold_moe_nvme_bytes_read_total 52428800\n") != std::string::npos);
+
+    struct WithColdMoe {
+        void fill_cold_moe_metrics(ink::ColdMoeMetrics& out) const {
+            out.active = true;
+            out.metal_hits = 77;
+        }
+    };
+    struct WithoutColdMoe {};
+    auto c1 = ink::collect_cold_moe_metrics(WithColdMoe{});
+    auto c2 = ink::collect_cold_moe_metrics(WithoutColdMoe{});
+    EXPECT_TRUE(c1.available);
+    EXPECT_TRUE(c1.active);
+    EXPECT_EQ(c1.metal_hits, 77u);
+    EXPECT_TRUE(!c2.available);
+    EXPECT_TRUE(!c2.active);
+    EXPECT_EQ(c2.metal_hits, 0u);
+    EXPECT_TRUE(jc["available"].as_bool() == false);
+    m.update_cold_moe_metrics(c1);
+    auto j2 = json::parse(m.format_status_json());
+    EXPECT_TRUE(j2["cold_moe"]["available"].as_bool());
+    const char* prev_env = std::getenv("WARPGRID_EXPERT_FREQ_PROFILE");
+    std::string saved_env = prev_env ? std::string(prev_env) : std::string();
+#ifndef _WIN32
+    ::unsetenv("WARPGRID_EXPERT_FREQ_PROFILE");
+    std::string p_ssd = ink::default_expert_freq_profile_path("/tmp/wg_ssd_dir,other", 0xABCDEF0123456789ULL);
+    EXPECT_TRUE(p_ssd.find("warpgrid_expert_freq_abcdef0123456789.bin") != std::string::npos);
+    ::setenv("WARPGRID_EXPERT_FREQ_PROFILE", "off", 1);
+    EXPECT_TRUE(ink::expert_freq_profile_disabled());
+    EXPECT_TRUE(ink::default_expert_freq_profile_path("/tmp/wg_ssd_dir", 0xABCDEF0123456789ULL).empty());
+    if (prev_env) ::setenv("WARPGRID_EXPERT_FREQ_PROFILE", saved_env.c_str(), 1);
+    else ::unsetenv("WARPGRID_EXPERT_FREQ_PROFILE");
+#endif
 }
 
 static void test_metal_ssd_prefix_cache_bf16_roundtrip() {
@@ -17631,6 +17992,10 @@ int main() {
         idx = 1;
         EXPECT_EQ(ink::parse_ds_cold_moe_cli_flag(2, bad4, idx, cfg_def, err), -1);
     });
+    run_test("test_cold_moe_freq_profile_persistence_and_prewarm", test_cold_moe_freq_profile_persistence_and_prewarm);
+    run_test("test_cold_moe_cold_start_prefill_warmup", test_cold_moe_cold_start_prefill_warmup);
+    run_test("test_cold_moe_fast_victim_selector_and_ghost_admission", test_cold_moe_fast_victim_selector_and_ghost_admission);
+    run_test("test_cold_moe_telemetry_counters_export", test_cold_moe_telemetry_counters_export);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

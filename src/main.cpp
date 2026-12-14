@@ -1754,10 +1754,13 @@ int main(int argc, char** argv) {
             if (model.tier_mgr.active()) {
                 const auto& ts = model.tier_mgr.stats();
                 double hp = ts.total_expert_calls ? (100.0 * (double)ts.vram_hits / (double)ts.total_expert_calls) : 0.0;
-                printf("Hybrid : calls=%llu, vram_hits=%llu (%.1f%%), cpu=%llu, pcie=%llu, promo=%llu, ram_miss=%llu (slots=%d, cpu_max_m=%d)\n",
+                printf("Hybrid : calls=%llu, vram_hits=%llu (%.1f%%), cpu=%llu, pcie=%llu, promo=%llu, ram_miss=%llu, decays=%llu, ghost=%llu, scan_rej=%llu, nvme_mb=%.1f (slots=%d, cpu_max_m=%d)\n",
                        (unsigned long long)ts.total_expert_calls, (unsigned long long)ts.vram_hits, hp,
                        (unsigned long long)ts.cpu_executions, (unsigned long long)ts.pcie_streams,
                        (unsigned long long)ts.vram_promotions, (unsigned long long)ts.ram_lru_misses,
+                       (unsigned long long)ts.lfu_decays, (unsigned long long)ts.ghost_hits,
+                       (unsigned long long)ts.scan_rejections,
+                       (double)ts.nvme_bytes_read / (1024.0 * 1024.0),
                        model.tier_mgr.num_vram_slots(), model.tier_mgr.cpu_pcie_threshold());
             }
 #endif
@@ -1885,10 +1888,13 @@ int main(int argc, char** argv) {
             if (model.tier_mgr.active()) {
                 const auto& ts = model.tier_mgr.stats();
                 double hp = ts.total_expert_calls ? (100.0 * (double)ts.vram_hits / (double)ts.total_expert_calls) : 0.0;
-                printf("Hybrid : calls=%llu, vram_hits=%llu (%.1f%%), cpu=%llu, pcie=%llu, promo=%llu, ram_miss=%llu (slots=%d, cpu_max_m=%d)\n",
+                printf("Hybrid : calls=%llu, vram_hits=%llu (%.1f%%), cpu=%llu, pcie=%llu, promo=%llu, ram_miss=%llu, decays=%llu, ghost=%llu, scan_rej=%llu, nvme_mb=%.1f (slots=%d, cpu_max_m=%d)\n",
                        (unsigned long long)ts.total_expert_calls, (unsigned long long)ts.vram_hits, hp,
                        (unsigned long long)ts.cpu_executions, (unsigned long long)ts.pcie_streams,
                        (unsigned long long)ts.vram_promotions, (unsigned long long)ts.ram_lru_misses,
+                       (unsigned long long)ts.lfu_decays, (unsigned long long)ts.ghost_hits,
+                       (unsigned long long)ts.scan_rejections,
+                       (double)ts.nvme_bytes_read / (1024.0 * 1024.0),
                        model.tier_mgr.num_vram_slots(), model.tier_mgr.cpu_pcie_threshold());
             }
 #endif
