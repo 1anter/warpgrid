@@ -576,6 +576,34 @@ Latest suite result per box for the `prose` workload, `sse` method and each buil
 
 No suite results yet.
 
+## v0.8.5 Highlights
+
+### DeepSeek-V4.1-Flash (`cglab-org/DeepSeek-V4.1-Flash-1017-EXL3-3.07bpw`, 2× DGX Spark `TP=2`, `sm_121a`)
+
+Configuration: `2× NVIDIA DGX Spark (GB10)` (`TP=2`, Dual-Rail 400GbE RoCE RDMA, `R620 / CUDA 13.5`), `--max-slots 8 --max-seq-len 300000 --draft-k 5 --router-top-p 0.85 --router-min-k 3 --ssd-cache-gb 64 --cold-moe-pct 10` + self-tuning `--hot-experts` profile (`recipes/deepseek/dgx-spark-tp2.sh`).
+
+#### Throughput & Memory Stability (`8 × 300K` + `10%` Profiled Cold-MoE NVMe)
+
+| Metric | Measured Result | Notes |
+|---|---:|---|
+| Single-user decode (`c=1`) | **`79.3–104.4 tok/s`** | `TTFT 259–316 ms`, DSpark `mean_a 4.50–5.09` |
+| Live coding agent (`43K–52K` cached ctx) | **`25–34 tok/s`** | `TTFT 1.36s` @ `51.8K` cached context |
+| 8-dev Pi-shaped stress (`c=8`) + 9th-dev SSD spill | **`60.17 tok/s`** agg | `48/48` reqs, `0` errors, `0` OOMs |
+| Profiled Cold-MoE cold-expert miss share | **`0.003%`** | vs `10.58%` unprofiled (`~3,500×` fewer cold misses) |
+| Minimum OS `MemAvailable` under `c=8` stress | **`8.18 / 7.94 GiB`** | Rank 0 / Rank 1; max swap **`44 KiB`** |
+
+#### Quality (`google-deepmind/gbench` on WarpGrid + Exact Engram-ON KL)
+
+| Benchmark | `EXL3 3.07 bpw` (WarpGrid) | Notes |
+|---|---:|---|
+| Engram-ON exact `KL(BF16 ‖ Q)` (`65.5K` tok) | **`0.04115`** | Top-1 agreement **`94.86%`** |
+| `IFEval avg@3` (`8192` tok) | **`98.00%`** (`147/150`) | `8/9` categories at `100.0%` |
+| `CRUXEval` (`N=50`) | **`98.00%`** (`49/50`) | — |
+| `HumanEval` (`pass@1`) | **`94.50%`** (`155/164`) | — |
+| `HumanEval+` (`pass@1`) | **`91.50%`** (`150/164`) | — |
+| `AMC/AIME avg@3` (`30×3`, `4096` tok) | **`73.33%`** (`66/90`) | `AMC 88.89%`, `AIME 57.78%` |
+| `LiveCodeBench` (`N=20`) | **`71.43%`** (`5/7` gen) | `18/20` overall |
+
 ## v0.8.0 Highlights
 
 ### DeepSeek-V4.1-Flash (EXL3 `2.9 bpw`, 2× DGX Spark `TP=2`, `sm_121a`)
