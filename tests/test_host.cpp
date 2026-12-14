@@ -128,6 +128,7 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "../src/ds_tp_comm.hpp"
 #include "../src/storage_preflight.hpp"
 #include "metal/metal_smallbox.hpp"
+#include "../src/tier_policy.hpp"
 #include "../src/telemetry.hpp"
 #include "../src/tokenizer.hpp"
 #include "../src/tp_comm.hpp"
@@ -3852,6 +3853,68 @@ static void test_metal_smallbox_memory_planner_and_lru() {
     lfu.invalidate_slot_range(0, 2);
     lfu.prepare_batch(5, chk_l5, 2, slots, misses);
     EXPECT_EQ(misses.size(), 2u);
+}
+
+static void test_metal_cold_expert_lru_prefill_does_not_pollute() {
+    ink::MetalColdExpertLru lru;
+    lru.init(8);
+    std::vector<int> slots;
+    std::vector<std::pair<int, int>> misses;
+
+    int32_t hot[4] = {1, 2, 3, 4};
+    lru.prepare_batch(0, hot, 4, slots, misses, true);
+    EXPECT_EQ(misses.size(), 4u);
+    lru.prepare_batch(0, hot, 4, slots, misses, true);
+    EXPECT_EQ(misses.size(), 0u);
+
+    int32_t cold_a[4] = {5, 6, 7, 8};
+    lru.prepare_batch(0, cold_a, 4, slots, misses, false);
+    EXPECT_EQ(misses.size(), 4u);
+    lru.prepare_batch(0, cold_a, 4, slots, misses, false);
+    EXPECT_EQ(misses.size(), 0u);
+
+    int32_t cold_b[4] = {9, 10, 11, 12};
+    lru.prepare_batch(0, cold_b, 4, slots, misses, false);
+    EXPECT_EQ(misses.size(), 4u);
+
+    lru.prepare_batch(0, hot, 4, slots, misses, true);
+    EXPECT_EQ(misses.size(), 0u);
+}
+
+static void test_tier_lfu_aged_lru_policy_learned_score() {
+    EXPECT_EQ(ink::TierLfuAgedLruPolicy::expert_score(0), 0u);
+    EXPECT_EQ(ink::TierLfuAgedLruPolicy::expert_score(3), 3u);
+    EXPECT_EQ(ink::TierLfuAgedLruPolicy::expert_score(9), 9u);
+    EXPECT_EQ(ink::TierLfuAgedLruPolicy::expert_score(1), 1u);
+    EXPECT_EQ(ink::TierLfuAgedLruPolicy::decay_period(0), 256u);
+    EXPECT_EQ(ink::TierLfuAgedLruPolicy::decay_period(64), 256u);
+    EXPECT_EQ(ink::TierLfuAgedLruPolicy::decay_period(1000), 4000u);
+
+    std::vector<uint32_t> counts{1, 2, 3, 255};
+    ink::TierLfuAgedLruPolicy::decay(counts);
+    EXPECT_EQ(counts[0], 0u);
+    EXPECT_EQ(counts[1], 1u);
+    EXPECT_EQ(counts[2], 1u);
+    EXPECT_EQ(counts[3], 127u);
+
+    int victim = ink::TierLfuAgedLruPolicy::select_slot(
+        2, 10, 101,
+        [](int) { return true; },
+        [](int) { return 10u; },
+        [](int) { return 100u; });
+    EXPECT_EQ(victim, -1);
+    victim = ink::TierLfuAgedLruPolicy::select_slot(
+        2, 20, 101,
+        [](int) { return true; },
+        [](int) { return 10u; },
+        [](int) { return 100u; });
+    EXPECT_EQ(victim, 0);
+    victim = ink::TierLfuAgedLruPolicy::select_slot(
+        2, 0, 0,
+        [](int s) { return s != 1; },
+        [](int) { return 0u; },
+        [](int) { return 0u; });
+    EXPECT_EQ(victim, 1);
 }
 
 static void test_metal_ssd_prefix_cache_bf16_roundtrip() {
@@ -13157,6 +13220,8 @@ int main() {
     run_test("test_ssd_eviction_is_lru_not_fifo", test_ssd_eviction_is_lru_not_fifo);
     run_test("test_ssd_striped_failed_overwrite_leaves_no_stale_stripes", test_ssd_striped_failed_overwrite_leaves_no_stale_stripes);
     run_test("test_metal_smallbox_memory_planner_and_lru", test_metal_smallbox_memory_planner_and_lru);
+    run_test("test_metal_cold_expert_lru_prefill_does_not_pollute", test_metal_cold_expert_lru_prefill_does_not_pollute);
+    run_test("test_tier_lfu_aged_lru_policy_learned_score", test_tier_lfu_aged_lru_policy_learned_score);
     run_test("test_metal_ssd_prefix_cache_bf16_roundtrip", test_metal_ssd_prefix_cache_bf16_roundtrip);
     run_test("test_dashboard_telemetry_kv_history_and_recent_requests", test_dashboard_telemetry_kv_history_and_recent_requests);
     run_test("test_dashboard_html_shell_and_zero_cdn", test_dashboard_html_shell_and_zero_cdn);

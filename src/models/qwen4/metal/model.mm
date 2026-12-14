@@ -3457,7 +3457,7 @@ struct Qwen4Model::Impl {
                 const size_t wave_cap = static_cast<size_t>(std::max(1, cold_pool_slots));
 
                 if (unique_experts.size() <= wave_cap) {
-                    cold_lru.prepare_batch(l, unique_experts.data(), static_cast<int>(unique_experts.size()), wave_slots, misses);
+                    cold_lru.prepare_batch(l, unique_experts.data(), static_cast<int>(unique_experts.size()), wave_slots, misses, T <= 8);
                     if (prof) {
                         auto now = std::chrono::steady_clock::now();
                         prof_cold_lru_ms += std::chrono::duration<double, std::milli>(now - t_stage).count();
@@ -3533,7 +3533,7 @@ struct Qwen4Model::Impl {
                     for (size_t w_off = 0; w_off < unique_experts.size(); w_off += wave_cap) {
                         size_t w_cnt = std::min(wave_cap, unique_experts.size() - w_off);
                         bool last_wave = (w_off + w_cnt >= unique_experts.size());
-                        cold_lru.prepare_batch(l, unique_experts.data() + w_off, static_cast<int>(w_cnt), wave_slots, misses);
+                        cold_lru.prepare_batch(l, unique_experts.data() + w_off, static_cast<int>(w_cnt), wave_slots, misses, T <= 8);
                         if (prof) {
                             auto now = std::chrono::steady_clock::now();
                             prof_cold_lru_ms += std::chrono::duration<double, std::milli>(now - t_stage).count();

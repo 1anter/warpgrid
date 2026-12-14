@@ -302,7 +302,8 @@ public:
 
     void prepare_batch(int layer_id, const int32_t* unique_experts, int count,
                        std::vector<int>& out_slots,
-                       std::vector<std::pair<int, int>>& out_misses) {
+                       std::vector<std::pair<int, int>>& out_misses,
+                       bool is_decode_like = true) {
         out_slots.assign(static_cast<size_t>(count), -1);
         out_misses.clear();
         std::vector<int> pinned_slots;
@@ -314,13 +315,15 @@ public:
             if (it != key_to_slot_.end()) {
                 int s = it->second;
                 auto& entry = slots_[static_cast<size_t>(s)];
-                entry.last_used = ++tick_;
-                if (entry.freq < 32u) ++entry.freq;
+                if (is_decode_like) {
+                    entry.last_used = ++tick_;
+                    if (entry.freq < 32u) ++entry.freq;
+                    maybe_decay_freq();
+                }
                 entry.pinned = true;
                 pinned_slots.push_back(s);
                 out_slots[static_cast<size_t>(i)] = s;
                 ++hits_;
-                maybe_decay_freq();
             }
         }
 
@@ -350,15 +353,20 @@ public:
             }
             uint64_t key = make_key(layer_id, unique_experts[i]);
             entry.key = key;
-            entry.last_used = ++tick_;
-            entry.freq = 1u;
+            if (is_decode_like) {
+                entry.last_used = ++tick_;
+                entry.freq = 1u;
+                maybe_decay_freq();
+            } else {
+                entry.last_used = 0;
+                entry.freq = 0;
+            }
             entry.pinned = true;
             pinned_slots.push_back(victim);
             key_to_slot_[key] = victim;
             out_slots[static_cast<size_t>(i)] = victim;
             out_misses.emplace_back(unique_experts[i], victim);
             ++misses_;
-            maybe_decay_freq();
         }
 
         for (int s : pinned_slots) {

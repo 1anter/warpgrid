@@ -3,6 +3,7 @@
 #include "models/inkling/cuda/kernels.cuh"
 #include "models/inkling/cuda/quant_q3_q2.cuh"
 #include "safetensors.hpp"
+#include "tier_policy.hpp"
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -118,56 +119,6 @@ struct TierManagerStats {
     uint64_t lfu_decays = 0;
     uint64_t ram_pinned_dmas = 0;
     uint64_t ram_uva_zerocopy = 0;
-};
-
-// Shared, allocation-free LFU-aged LRU policy. The frequency term protects hot
-// experts while the recency term lets a new prompt domain displace stale ones.
-struct TierLfuAgedLruPolicy {
-    static uint64_t decay_period(int num_slots) {
-        return std::max<uint64_t>(256u, static_cast<uint64_t>(std::max(0, num_slots)) * 4u);
-    }
-
-    static void decay(std::vector<uint32_t>& hit_counts) {
-        for (auto& count : hit_counts) count >>= 1;
-    }
-
-    static uint64_t rank(uint64_t frequency_score, uint64_t last_step, int num_slots) {
-        const uint64_t weight = static_cast<uint64_t>(std::max(1, num_slots));
-        const uint64_t limit = std::numeric_limits<uint64_t>::max();
-        if (frequency_score > (limit - last_step) / weight) return limit;
-        return frequency_score * weight + last_step;
-    }
-
-    template <typename IsOccupied, typename ScoreAt, typename LastStepAt>
-    static int select_slot(int num_slots, uint64_t candidate_score, uint64_t now,
-                           IsOccupied is_occupied, ScoreAt score_at, LastStepAt last_step_at) {
-        if (num_slots <= 0) return -1;
-        int victim = -1;
-        uint64_t best_rank = std::numeric_limits<uint64_t>::max();
-        uint64_t best_step = std::numeric_limits<uint64_t>::max();
-        for (int s = 0; s < num_slots; ++s) {
-            if (!is_occupied(s)) return s;
-            const uint64_t last = last_step_at(s);
-            const uint64_t candidate_rank = rank(score_at(s), last, num_slots);
-            if (candidate_rank < best_rank ||
-                (candidate_rank == best_rank && last < best_step)) {
-                best_rank = candidate_rank;
-                best_step = last;
-                victim = s;
-            }
-        }
-
-        if (victim < 0) return -1;
-        const uint64_t victim_score = score_at(victim);
-        if (best_step == 0) return candidate_score >= victim_score ? victim : -1;
-
-        const uint64_t admission_rank = rank(candidate_score, now, num_slots);
-        const uint64_t hysteresis = 3u * static_cast<uint64_t>(std::max(1, num_slots));
-        const uint64_t threshold = (best_rank > std::numeric_limits<uint64_t>::max() - hysteresis)
-                                     ? std::numeric_limits<uint64_t>::max()
-                                     : best_rank + hysteresis;
-        return admission_rank > threshold ? victim : -1;
-    }
 };
 
 // 3-Tier Hybrid MoE Expert Manager (Tier 1: VRAM Fixed-Slot Pool, Tier 2: RAM/mmap + CPU AVX2, Tier 3: NVMe SSD).
@@ -375,7 +326,7 @@ class MoeTierManager {
         for (auto& slot : slots_) {
             if (slot.layer < 0) continue;
             const uint64_t count = std::max<uint64_t>(1u, hit_counts_[key_idx(slot.layer, slot.expert)]);
-            slot.score = count * static_cast<uint64_t>(layers_[slot.layer].visit_weight);
+            slot.score = TierLfuAgedLruPolicy::expert_score(static_cast<uint32_t>(count));
         }
         ++stats_.lfu_decays;
     }
@@ -1044,7 +995,6 @@ public:
         check_cuda(cudaMemcpyAsync(d_exp_tok_idx, h_ptok_ptr, tk * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "ptok_h2d");
         check_cuda(cudaMemcpyAsync(d_exp_gammas, h_pwt_ptr, tk * sizeof(float), cudaMemcpyHostToDevice, stream), "pwt_h2d");
 
-        const uint64_t vw_mult = (uint64_t)layers_[layer].visit_weight;
         const bool is_decode_like = (T <= 8);
         if (is_decode_like) maybe_decay_hit_counts();
 
@@ -1069,7 +1019,7 @@ public:
             if (s >= 0) {
                 ++stats_.vram_hits;
                 if (is_decode_like) {
-                    slots_[s].score = (uint64_t)hit_counts_[k] * vw_mult;
+                    slots_[s].score = TierLfuAgedLruPolicy::expert_score(hit_counts_[k]);
                     slots_[s].last_step = decode_step_clock_;
                 }
                 vram_hits.push_back({e, M, offsets[e], s});
@@ -1088,11 +1038,11 @@ public:
         int promo_victim = -1;
         if (is_decode_like && dynamic_promote_ && num_vram_slots_ > 0 && (!cpu_misses.empty() || !stream_misses.empty())) {
             for (const auto& a : cpu_misses) {
-                uint64_t sc = (uint64_t)hit_counts_[key_idx(layer, a.e)] * vw_mult;
+                uint64_t sc = TierLfuAgedLruPolicy::expert_score(hit_counts_[key_idx(layer, a.e)]);
                 if (sc > promo_score) { promo_score = sc; promo_expert = a.e; }
             }
             for (const auto& a : stream_misses) {
-                uint64_t sc = (uint64_t)hit_counts_[key_idx(layer, a.e)] * vw_mult;
+                uint64_t sc = TierLfuAgedLruPolicy::expert_score(hit_counts_[key_idx(layer, a.e)]);
                 if (sc > promo_score) { promo_score = sc; promo_expert = a.e; }
             }
             if (promo_expert >= 0) {

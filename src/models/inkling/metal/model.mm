@@ -1044,7 +1044,7 @@ struct Inkling2Model::Impl {
 
         for (size_t w_off = 0; w_off < unique_experts.size(); w_off += static_cast<size_t>(wave_cap)) {
             int w_cnt = static_cast<int>(std::min<size_t>(static_cast<size_t>(wave_cap), unique_experts.size() - w_off));
-            cold_lru.prepare_batch(layer_idx, unique_experts.data() + w_off, w_cnt, wave_slots, misses);
+            cold_lru.prepare_batch(layer_idx, unique_experts.data() + w_off, w_cnt, wave_slots, misses, T <= 8);
 
             if (misses.size() == 1) {
                 load_cold_expert_into_slot(lw, misses[0].first, misses[0].second);
