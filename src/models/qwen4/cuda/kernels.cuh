@@ -529,6 +529,13 @@ void launch_qwen4_moe_q3_down_slot_t1_val(
     int D, int inter,
     cudaStream_t stream);
 
+// SPEC-17A: Accumulate CPU-computed RAM-miss expert partial output (FP32) into GPU BF16 MoE output
+void launch_qwen4_add_f32_to_bf16(
+    __nv_bfloat16* dst,
+    const float* add_f32,
+    int n,
+    cudaStream_t stream);
+
 // SPEC-15A.2: L2-hot 4 MiB single-address Q3_G32 -> FP16/BF16 Tensor-Core MoE helpers
 void launch_qwen4_dequant_q3_gate_up_slot(
     const uint8_t* const* d_slot_ptrs,

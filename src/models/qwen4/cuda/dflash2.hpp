@@ -47,6 +47,10 @@ public:
 
     const __nv_bfloat16* target_embed_w = nullptr;
     const __nv_bfloat16* target_unembed_w = nullptr;
+    const uint16_t* host_embed_w = nullptr;      // SPEC-17B: Host mmap BF16 embed_tokens (low-mem 6 GiB mode)
+    __nv_bfloat16* d_anchor_embed = nullptr;     // [max_slots * hidden_size] per-slot 4 KiB
+    __nv_bfloat16* d_mask_embed = nullptr;       // [hidden_size] 4 KiB
+    uint16_t* h_anchor_embed_pin = nullptr;      // [max_slots * hidden_size] pinned per-slot 4 KiB
 
     int num_layers = 5;
     int hidden_size = 2048;
@@ -140,7 +144,9 @@ public:
               int max_ctx_chunk,
               int n_slots,
               const std::string& tokenizer_json_path,
-              bool fast_nvfp4);
+              bool fast_nvfp4,
+              const uint16_t* host_embed_bf16 = nullptr,
+              const uint16_t* host_unembed_bf16 = nullptr);
 
     void store_context_kv(const __nv_bfloat16* aux_taps, int aux_stride, int T, int start_pos, int slot_id = 0);
     void store_context_kv_batch(const __nv_bfloat16* aux_taps, int aux_stride,

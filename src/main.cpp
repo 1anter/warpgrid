@@ -709,6 +709,7 @@ int main(int argc, char** argv) {
     bool head_nvfp4 = false;
     [[maybe_unused]] bool head_screen = false;
     [[maybe_unused]] bool head_screen_offload = false;
+    [[maybe_unused]] bool hybrid_cpu_miss = false;
     bool draft_nvfp4 = false;
     bool dense_nvfp4 = false;
     bool moe_nvfp4 = false;
@@ -913,6 +914,7 @@ int main(int argc, char** argv) {
         else if (a == "--head-nvfp4") head_nvfp4 = true;
         else if (a == "--head-screen") head_screen = true;
         else if (a == "--head-screen-offload") { head_screen = true; head_screen_offload = true; }
+        else if (a == "--hybrid-cpu-miss") hybrid_cpu_miss = true;
         else if (a == "--draft-nvfp4") draft_nvfp4 = true;
         else if (a == "--dense-nvfp4") dense_nvfp4 = true;
         else if (a == "--moe-nvfp4") moe_nvfp4 = true;
@@ -1447,10 +1449,12 @@ int main(int argc, char** argv) {
             ink::Qwen4Model qmodel;
             qmodel.use_cuda_graph = !no_graph;
 #if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
+            qmodel.user_no_graph = no_graph;
             qmodel.fast_fp8 = dense_nvfp4;
             qmodel.head_nvfp4 = head_nvfp4;
             qmodel.head_screen = head_screen;
             qmodel.head_screen_offload = head_screen_offload;
+            qmodel.hybrid_cpu_miss = hybrid_cpu_miss;
             qmodel.draft_nvfp4 = draft_nvfp4;
             qmodel.low_mem = low_mem;
             qmodel.hybrid_moe = hybrid_moe;

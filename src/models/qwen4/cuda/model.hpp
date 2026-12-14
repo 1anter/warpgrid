@@ -268,7 +268,9 @@ public:
     bool head_nvfp4 = false;
     bool head_screen = false;
     bool head_screen_offload = false;
+    bool hybrid_cpu_miss = false;
     bool draft_nvfp4 = false;
+    bool user_no_graph = false;
     bool batch_spec_enabled = true;
     bool low_mem = false;
     bool hybrid_moe = false;

@@ -284,7 +284,8 @@ void Qwen4Model::linear_proj(int M, int N, int K, const __nv_bfloat16* A, const 
             (d_dense_act_scratch != nullptr && d_dense_out_f32 != nullptr &&
              (size_t)M * (size_t)K <= dense_act_max_elems &&
              (size_t)M * (size_t)N <= dense_out_max_elems);
-        if (tc_dtype != TcDtype::OFF && M >= 16 && d_dense_dequant_scratch != nullptr &&
+        const int tc_min_m = (tc_dtype == TcDtype::BF16) ? 2 : 16;
+        if (tc_dtype != TcDtype::OFF && M >= tc_min_m && d_dense_dequant_scratch != nullptr &&
             max_slice_elems <= dense_dequant_max_elems && act_out_ok) {
             if (tc_dtype == TcDtype::BF16) {
                 run_dense_nvfp4_tc_slice(M, n1, K, A, B_fp4.fp4, B_fp4.sc, B_fp4.global_scale, C, N);
@@ -1039,11 +1040,9 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
     if (tp_rank == 0) {
         const bool can_screen = head_screen && !lm_head_prequant && !head_nvfp4 &&
                                 !cfg.tie_word_embeddings && tp_size == 1 && (cfg.hidden_size % 16) == 0;
-        const bool want_offload = can_screen && head_screen_offload && dflash2_dir.empty();
+        const bool want_offload = can_screen && head_screen_offload;
         if (head_screen && !can_screen) {
             fprintf(stderr, "[warpgrid-qwen4] WARNING: --head-screen disabled (requires tp=1, BF16 untied lm_head, !head-nvfp4)\n");
-        } else if (head_screen_offload && can_screen && !dflash2_dir.empty()) {
-            fprintf(stderr, "[warpgrid-qwen4] WARNING: --head-screen-offload downgraded to VRAM --head-screen because DFlash2 requires resident BF16 lm_head_w\n");
         }
         if (lm_head_prequant) {
             lm_head_fp4 = load_prequant_nvfp4(hname, cfg.vocab_size, cfg.hidden_size);
@@ -1721,46 +1720,59 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
 
     if (!dflash2_dir.empty()) {
         if (tp_rank == 0) {
-            if (!embed_w || !lm_head_w) {
+            const uint16_t* h_emb = (!embed_w && nvme_embed_active && embed_mmap_ptr)
+                ? reinterpret_cast<const uint16_t*>(embed_mmap_ptr) : nullptr;
+            const uint16_t* h_unemb = (!lm_head_w && head_screen_state.host_offload && !head_screen_state.h_lm_head_bf16.empty())
+                ? head_screen_state.h_lm_head_bf16.data() : nullptr;
+            if ((!embed_w && !h_emb) || (!lm_head_w && !h_unemb)) {
                 throw std::runtime_error(
-                    "Qwen4Model CUDA: --dflash2 requires resident BF16 embed_tokens and lm_head weights in VRAM");
+                    "Qwen4Model CUDA: --dflash2 requires BF16 embed_tokens/lm_head in VRAM or Host (--low-mem mmap + --head-screen-offload)");
             }
+            const bool df2_nvfp4 = fast_fp8 || draft_nvfp4 || low_mem;
             std::string tok_path = model_dir + "/tokenizer-compat/tokenizer.json";
             if (!std::filesystem::exists(tok_path)) tok_path = model_dir + "/tokenizer.json";
             df2.load(dflash2_dir, embed_w, lm_head_w, cfg.vocab_size, cublas, stream,
-                     max_batch_tokens, max_slots, tok_path, fast_fp8 || draft_nvfp4);
+                     max_batch_tokens, max_slots, tok_path, df2_nvfp4, h_emb, h_unemb);
             int n_taps = (int)df2.target_layer_ids.size();
             d_aux_taps = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * (size_t)n_taps * T * D));
             int max_k = std::min(7, std::max(1, df2.block_size - 1));
-            if (draft_k <= 0) draft_k = std::min(5, max_k);
+            if (draft_k <= 0) draft_k = low_mem ? std::min(4, max_k) : std::min(5, max_k);
             if (draft_k > max_k) {
                 fprintf(stderr, "[warpgrid-qwen4] Clamping draft_k %d -> %d (block_size=%d)\n",
                         draft_k, max_k, df2.block_size);
                 draft_k = max_k;
             }
+            fprintf(stderr, "[warpgrid-qwen4] SPEC-17B DFlash2 ready (draft_k=%d, nvfp4=%d, host_embed=%d, host_unembed=%d)\n",
+                    draft_k, df2_nvfp4 ? 1 : 0, h_emb ? 1 : 0, h_unemb ? 1 : 0);
         }
         size_t ssm_one = sizeof(float) * lin_vh_loc * cfg.linear_key_head_dim * cfg.linear_value_head_dim;
         size_t conv_one = sizeof(__nv_bfloat16) * (cfg.linear_conv_kernel_dim - 1) * lin_conv_dim;
         size_t qsa_tail_one = sizeof(__nv_bfloat16) * cfg.indexer_compress_ratio * cfg.indexer_head_dim;
+        const int ssm_snaps = low_mem ? std::max(1, draft_k) : 7;
+        const int conv_snaps = low_mem ? std::max(2, draft_k + 1) : 8;
         int snap_slots = batch_spec_enabled ? max_slots : 1;
         for (int s = 0; s < snap_slots; ++s) {
             auto& sl = slots[s];
             sl.verify_ssm_snaps.resize(n_lin);
             sl.verify_conv_snaps.resize(n_lin);
-            sl.verify_dn_qkv.resize(n_lin);
-            sl.verify_dn_ab.resize(n_lin);
+            if (use_cuda_graph) {
+                sl.verify_dn_qkv.resize(n_lin);
+                sl.verify_dn_ab.resize(n_lin);
+            }
             for (int i = 0; i < n_lin; ++i) {
-                sl.verify_ssm_snaps[i] = reinterpret_cast<float*>(gpu_alloc(ssm_one * 7));
-                sl.verify_conv_snaps[i] = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(conv_one * 8));
-                sl.verify_dn_qkv[i] = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * 8 * lin_conv_dim));
-                sl.verify_dn_ab[i] = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * 8 * 2 * lin_vh_loc));
+                sl.verify_ssm_snaps[i] = reinterpret_cast<float*>(gpu_alloc(ssm_one * (size_t)ssm_snaps));
+                sl.verify_conv_snaps[i] = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(conv_one * (size_t)conv_snaps));
+                if (use_cuda_graph) {
+                    sl.verify_dn_qkv[i] = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * 8 * lin_conv_dim));
+                    sl.verify_dn_ab[i] = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * 8 * 2 * lin_vh_loc));
+                }
             }
             sl.verify_qsa_tail_snaps.resize(n_full);
             for (int i = 0; i < n_full; ++i) {
-                sl.verify_qsa_tail_snaps[i] = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(qsa_tail_one * 7));
+                sl.verify_qsa_tail_snaps[i] = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(qsa_tail_one * (size_t)ssm_snaps));
             }
             sl.verify_ple_conv_snaps = reinterpret_cast<__nv_bfloat16*>(
-                gpu_alloc(sizeof(__nv_bfloat16) * 8 * ple_conv_state_len * hc_D));
+                gpu_alloc(sizeof(__nv_bfloat16) * (size_t)conv_snaps * ple_conv_state_len * hc_D));
         }
     } else if (draft_k > 0) {
         fprintf(stderr, "[warpgrid-qwen4] Ignoring --draft-k %d because --dflash2 was not provided\n", draft_k);
@@ -1972,9 +1984,13 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             preload_all_ram = (std::atoi(pr) != 0) && (num_ram_slots >= total_experts);
         }
 
+        if (const char* cm = std::getenv("WARPGRID_Q4_HYBRID_CPU_MISS"); cm && cm[0] == '1') {
+            hybrid_cpu_miss = true;
+        }
         moe_tier_pool.init(st, cfg.num_hidden_layers, cfg.num_experts, D, inter,
                            num_vram_slots, num_ram_slots, max_batch_tokens, cfg.num_experts_per_tok,
-                           /*prefetch_depth=*/0, preload_all_ram, true, moe_tc_dtype, moe_tc_thresh);
+                           /*prefetch_depth=*/0, preload_all_ram, true, moe_tc_dtype, moe_tc_thresh,
+                           hybrid_cpu_miss, cpu_threads);
 
         const char* moe_tc_name = (moe_tc_dtype == Qwen4MoeTierPool::MoeTcDtype::FP16) ? "fp16" :
                                   (moe_tc_dtype == Qwen4MoeTierPool::MoeTcDtype::BF16 ? "bf16" : "off");
@@ -1985,12 +2001,13 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
                 "[warpgrid-qwen4] 3-Tier Q3 MoE pool ready (GPU-direct L2-hot TC + 2-bank async H2D): "
                 "VRAM=%d slots (%.2f GiB, soft_pin=%dL, bypass=%d), "
                 "RAM=%d slots (%.2f GiB, preload=%s, mem_avail=%.2f GiB), NVMe=%d experts (%.2f GiB), "
-                "max_chunk=%d, moe_tc=%s(thresh=%d)\n",
+                "max_chunk=%d, moe_tc=%s(thresh=%d), cpu_miss=%s\n",
                 num_vram_slots, vram_gib, moe_tier_pool.telemetry().soft_pin_layers,
                 moe_tier_pool.telemetry().decode_bypass_slots,
                 num_ram_slots, ram_gib, preload_all_ram ? "on" : "off",
                 (double)mem_avail / (1024.0 * 1024.0 * 1024.0),
-                total_experts, nvme_gib, max_batch_tokens, moe_tc_name, moe_tc_thresh);
+                total_experts, nvme_gib, max_batch_tokens, moe_tc_name, moe_tc_thresh,
+                hybrid_cpu_miss ? "on" : "off");
     } else if (use_hybrid_3tier) {
         size_t free_after = 0, tot_after = 0;
         Q4_CUDA_CHECK(cudaMemGetInfo(&free_after, &tot_after));
@@ -2277,10 +2294,11 @@ void Qwen4Model::print_profile() {
     if (tiered_moe_q3) {
         const auto& mt = moe_tier_pool.telemetry();
         fprintf(stderr,
-                "[profile-qwen4-moe] decode_steps=%lu prefill_waves=%lu vram_hits=%lu ram_hits=%lu nvme_reads=%lu "
+                "[profile-qwen4-moe] decode_steps=%lu prefill_waves=%lu vram_hits=%lu ram_hits=%lu cpu_miss=%lu nvme_reads=%lu "
                 "bypass=%lu soft_pin_layers=%d tc_exp=%lu simt_exp=%lu prefetch_useful_mb=%.2f prefetch_wasted_mb=%.2f throttles=%lu\n",
                 (unsigned long)mt.decode_steps, (unsigned long)mt.prefill_waves,
-                (unsigned long)mt.vram_hits, (unsigned long)mt.ram_hits, (unsigned long)mt.nvme_reads,
+                (unsigned long)mt.vram_hits, (unsigned long)mt.ram_hits, (unsigned long)mt.cpu_miss_experts,
+                (unsigned long)mt.nvme_reads,
                 (unsigned long)mt.bypass_inserts, mt.soft_pin_layers,
                 (unsigned long)mt.tc_experts_executed, (unsigned long)mt.simt_experts_executed,
                 (double)mt.prefetch_useful_bytes / (1024.0 * 1024.0),
@@ -3613,7 +3631,7 @@ void Qwen4Model::commit_dspark_context(int count, int start_pos, int slot_id, in
 void Qwen4Model::draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id,
                               const DFlash2SelectParams* sel_params, DraftTokenDist* h_out_q) {
     if (!df2.loaded) return;
-    df2.use_cuda_graph = use_cuda_graph;
+    df2.use_cuda_graph = !user_no_graph;
     df2.draft_tokens(anchor_tok, anchor_pos, num_draft, h_out_drafts, slot_id, sel_params, h_out_q);
 }
 
@@ -3981,9 +3999,15 @@ void Qwen4Model::forward_verify_greedy(const int32_t* h_tokens, int L, int start
 
     forward_hidden(h_tokens, L, start_pos, slot_id, true);
     if (tp_rank == 0) {
-        compute_lm_head_logits(L, d_mixed, d_logits);
-        launch_qwen4_argmax_batch(d_logits, L, cfg.vocab_size, d_verify_argmax, stream);
-        Q4_CUDA_CHECK(cudaMemcpyAsync(h_out_tokens, d_verify_argmax, sizeof(int32_t) * L, cudaMemcpyDeviceToHost, stream));
+        if (head_screen_state.active) {
+            for (int j = 0; j < L; ++j) {
+                h_out_tokens[j] = compute_lm_head_greedy_screened(d_mixed + (size_t)j * cfg.hidden_size);
+            }
+        } else {
+            compute_lm_head_logits(L, d_mixed, d_logits);
+            launch_qwen4_argmax_batch(d_logits, L, cfg.vocab_size, d_verify_argmax, stream);
+            Q4_CUDA_CHECK(cudaMemcpyAsync(h_out_tokens, d_verify_argmax, sizeof(int32_t) * L, cudaMemcpyDeviceToHost, stream));
+        }
     }
     Q4_CUDA_CHECK(cudaStreamSynchronize(stream));
 }
