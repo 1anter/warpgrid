@@ -26,6 +26,7 @@ tests/test_spec15a_l2_tc_moe
 tests/test_spec16_cuda
 tests/test_spec16_host
 tests/test_spec16_host_asan
+tests/test_spec17_cpu_miss
 
 # Local demo recordings
 assets/demo-x/

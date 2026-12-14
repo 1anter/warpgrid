@@ -1607,7 +1607,7 @@ public:
                             [&](int s) noexcept { return vram_slots_[s].pin_count > 0; },
                             &victim_was_demoted);
                         if (victim < 0) continue;
-                        // Admit only if slot is empty, victim was demoted, or candidate is strictly hotter
+                        // Admit only if slot is empty, victim was demoted, or candidate freq >= victim freq
                         bool admit = (vram_slots_[victim].owner < 0) || victim_was_demoted;
                         if (!admit) {
                             int vic_id = vram_slots_[victim].owner;
@@ -1776,7 +1776,7 @@ public:
                 launch_qwen4_moe_q3_gate_up_slot(d_x, d_work_tk_[wb], d_work_slot_[wb], K_, d_vram_slot_ptrs_, layout_, d_act_buf, D_, inter_, K_, stream);
                 launch_qwen4_moe_q3_down_slot_t1(d_act_buf, d_slot_for_k_, d_topk_weights, d_vram_slot_ptrs_, layout_, d_out, D_, inter_, K_, stream);
             }
-            } // end if (use_cpu_miss_t1) else
+            } // end if (dispatch_cpu_miss) else
 
             // Record compute_done event on each active VRAM slot and unpin exact pinned sets
             for (int vs : pinned_vram_slots) {

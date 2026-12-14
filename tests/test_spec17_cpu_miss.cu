@@ -11,14 +11,23 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <random>
+#include <string>
 #include <vector>
+
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
 #include "models/qwen4/cuda/kernels.cuh"
 #include "models/qwen4/qwen4_q3_cpu_avx2.hpp"
+#include "models/qwen4/qwen4_tier_pool.hpp"
+#include "safetensors.hpp"
 
 #define CHK(call) do { cudaError_t e = (call); if (e != cudaSuccess) { \
     fprintf(stderr, "CUDA err %s:%d: %s\n", __FILE__, __LINE__, cudaGetErrorString(e)); return 1; } } while (0)
@@ -467,10 +476,293 @@ static int test_spec17c_hc_t1() {
     return 0;
 }
 
+// SPEC-17A Integration Test (Trio M1/M2 regression guard):
+// Instantiates two small Qwen4MoeTierPool instances (hybrid_cpu_miss = true vs false)
+// over a synthetic Q3 Safetensors checkpoint, alternates hybrid background promotions
+// and normal evictions, checks strict vram_map_[owner] == slot bijection invariants
+// after every step, and verifies bit-exact BF16 output parity.
+static int test_spec17a_tier_pool_hybrid_invariants_and_parity() {
+    namespace fs = std::filesystem;
+    constexpr int num_layers = 2;
+    constexpr int num_experts = 16;
+    constexpr int D = 512;
+    constexpr int inter = 128;
+    constexpr int K = 8;
+    constexpr int num_vram_slots = 10;
+    constexpr int num_ram_slots = num_layers * num_experts; // 32
+
+    const fs::path st_path = fs::temp_directory_path() /
+        ("wg_spec17_tier_pool_" + std::to_string(
+#ifndef _WIN32
+            static_cast<long long>(::getpid())
+#else
+            0LL
+#endif
+        ) + ".safetensors");
+    struct FileCleanup {
+        fs::path path;
+        ~FileCleanup() { std::error_code ec; fs::remove(path, ec); }
+    } cleanup{st_path};
+
+    const size_t gu_q3_bytes = static_cast<size_t>(inter) * (static_cast<size_t>(D / 8) * 3ULL);
+    const size_t gu_sc_bytes = static_cast<size_t>(inter) * static_cast<size_t>(D / 32);
+    const size_t dn_q3_bytes = static_cast<size_t>(D) * (static_cast<size_t>(inter / 8) * 3ULL);
+    const size_t dn_sc_bytes = static_cast<size_t>(D) * static_cast<size_t>(inter / 32);
+
+    // Build deterministic synthetic safetensors file with all 9 Q3 subtensors per expert
+    {
+        struct TensorDesc {
+            std::string name;
+            std::string dtype;
+            std::string shape_json;
+            size_t offset;
+            size_t nbytes;
+        };
+        std::vector<TensorDesc> descs;
+        std::vector<uint8_t> payload;
+
+        std::mt19937 rng(20261214);
+        std::uniform_int_distribution<int> bdist(0, 255);
+        std::uniform_int_distribution<int> scdist(0x28, 0x3C); // clean finite positive FP8 E4M3
+
+        auto append_tensor = [&](const std::string& name, const char* dtype, const std::string& shape,
+                                 const uint8_t* data, size_t nbytes) {
+            // Align each tensor to 16 bytes
+            while ((payload.size() & 15u) != 0u) payload.push_back(0);
+            size_t off = payload.size();
+            payload.insert(payload.end(), data, data + nbytes);
+            descs.push_back(TensorDesc{name, dtype, shape, off, nbytes});
+        };
+
+        std::vector<uint8_t> gu_q3(gu_q3_bytes), gu_sc(gu_sc_bytes);
+        std::vector<uint8_t> dn_q3(dn_q3_bytes), dn_sc(dn_sc_bytes);
+        const std::string gu_q3_shape = "[" + std::to_string(inter) + "," + std::to_string((D / 8) * 3) + "]";
+        const std::string gu_sc_shape = "[" + std::to_string(inter) + "," + std::to_string(D / 32) + "]";
+        const std::string dn_q3_shape = "[" + std::to_string(D) + "," + std::to_string((inter / 8) * 3) + "]";
+        const std::string dn_sc_shape = "[" + std::to_string(D) + "," + std::to_string(inter / 32) + "]";
+
+        for (int l = 0; l < num_layers; ++l) {
+            for (int e = 0; e < num_experts; ++e) {
+                const std::string base = "model.layers." + std::to_string(l) +
+                                         ".mlp.experts." + std::to_string(e) + ".";
+                auto fill_gu = [&]() {
+                    for (auto& v : gu_q3) v = static_cast<uint8_t>(bdist(rng));
+                    for (auto& v : gu_sc) v = static_cast<uint8_t>(scdist(rng));
+                };
+                auto fill_dn = [&]() {
+                    for (auto& v : dn_q3) v = static_cast<uint8_t>(bdist(rng));
+                    for (auto& v : dn_sc) v = static_cast<uint8_t>(scdist(rng));
+                };
+                float g_gs = 0.015f + 0.001f * static_cast<float>((l * 16 + e) % 7);
+                float u_gs = 0.018f + 0.001f * static_cast<float>((l * 16 + e) % 5);
+                float d_gs = 0.012f + 0.001f * static_cast<float>((l * 16 + e) % 9);
+
+                fill_gu();
+                append_tensor(base + "gate_proj.weight_q3", "U8", gu_q3_shape, gu_q3.data(), gu_q3.size());
+                append_tensor(base + "gate_proj.weight_q3_scale", "U8", gu_sc_shape, gu_sc.data(), gu_sc.size());
+                append_tensor(base + "gate_proj.weight_q3_scale_2", "F32", "[1]",
+                              reinterpret_cast<const uint8_t*>(&g_gs), sizeof(float));
+
+                fill_gu();
+                append_tensor(base + "up_proj.weight_q3", "U8", gu_q3_shape, gu_q3.data(), gu_q3.size());
+                append_tensor(base + "up_proj.weight_q3_scale", "U8", gu_sc_shape, gu_sc.data(), gu_sc.size());
+                append_tensor(base + "up_proj.weight_q3_scale_2", "F32", "[1]",
+                              reinterpret_cast<const uint8_t*>(&u_gs), sizeof(float));
+
+                fill_dn();
+                append_tensor(base + "down_proj.weight_q3", "U8", dn_q3_shape, dn_q3.data(), dn_q3.size());
+                append_tensor(base + "down_proj.weight_q3_scale", "U8", dn_sc_shape, dn_sc.data(), dn_sc.size());
+                append_tensor(base + "down_proj.weight_q3_scale_2", "F32", "[1]",
+                              reinterpret_cast<const uint8_t*>(&d_gs), sizeof(float));
+            }
+        }
+
+        std::string hdr = "{";
+        for (size_t i = 0; i < descs.size(); ++i) {
+            if (i > 0) hdr += ",";
+            const auto& d = descs[i];
+            hdr += "\"" + d.name + "\":{\"dtype\":\"" + d.dtype + "\",\"shape\":" + d.shape_json +
+                   ",\"data_offsets\":[" + std::to_string(d.offset) + "," + std::to_string(d.offset + d.nbytes) + "]}";
+        }
+        hdr += "}";
+        uint64_t hdr_len = static_cast<uint64_t>(hdr.size());
+        std::ofstream ofs(st_path, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(&hdr_len), sizeof(hdr_len));
+        ofs.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+        ofs.write(reinterpret_cast<const char*>(payload.data()), static_cast<std::streamsize>(payload.size()));
+        if (!ofs) {
+            fprintf(stderr, "FAIL: could not write synthetic safetensors file\n");
+            return 1;
+        }
+    }
+
+    SafetensorsFile st;
+    st.open(st_path.string());
+
+    ink::Qwen4MoeTierPool pool_ref, pool_hyb;
+    pool_ref.init(st, num_layers, num_experts, D, inter,
+                  num_vram_slots, num_ram_slots, /*max_T=*/2, K,
+                  /*prefetch_depth=*/0, /*preload_all_ram=*/true, /*allow_io_uring=*/true,
+                  ink::Qwen4MoeTierPool::MoeTcDtype::OFF, 8, /*hybrid_cpu_miss=*/false, 4);
+    pool_hyb.init(st, num_layers, num_experts, D, inter,
+                  num_vram_slots, num_ram_slots, /*max_T=*/2, K,
+                  /*prefetch_depth=*/0, /*preload_all_ram=*/true, /*allow_io_uring=*/true,
+                  ink::Qwen4MoeTierPool::MoeTcDtype::OFF, 8, /*hybrid_cpu_miss=*/true, 4);
+
+    auto check_invariants = [&](const ink::Qwen4MoeTierPool& pool, const char* tag, int step) -> bool {
+        const int nslots = pool.num_vram_slots();
+        std::vector<int> seen(num_layers * num_experts, 0);
+        for (int s = 0; s < nslots; ++s) {
+            auto occ = pool.get_vram_slot_occupant(s);
+            if (occ.first >= 0 || occ.second >= 0) {
+                if (occ.first < 0 || occ.first >= num_layers || occ.second < 0 || occ.second >= num_experts) {
+                    fprintf(stderr, "FAIL [%s] step %d: slot %d invalid occupant (%d,%d)\n",
+                            tag, step, s, occ.first, occ.second);
+                    return false;
+                }
+                int mapped = pool.get_vram_slot_for_expert(occ.first, occ.second);
+                if (mapped != s) {
+                    fprintf(stderr, "FAIL [%s] step %d: vram_map_[%d,%d]=%d != slot %d\n",
+                            tag, step, occ.first, occ.second, mapped, s);
+                    return false;
+                }
+                int eid = occ.first * num_experts + occ.second;
+                if (++seen[eid] > 1) {
+                    fprintf(stderr, "FAIL [%s] step %d: duplicate owner (%d,%d) across VRAM slots\n",
+                            tag, step, occ.first, occ.second);
+                    return false;
+                }
+            }
+        }
+        for (int l = 0; l < num_layers; ++l) {
+            for (int e = 0; e < num_experts; ++e) {
+                int s = pool.get_vram_slot_for_expert(l, e);
+                if (s >= 0) {
+                    if (s >= nslots) {
+                        fprintf(stderr, "FAIL [%s] step %d: vram_map_[%d,%d]=%d out of range\n",
+                                tag, step, l, e, s);
+                        return false;
+                    }
+                    auto occ = pool.get_vram_slot_occupant(s);
+                    if (occ.first != l || occ.second != e) {
+                        fprintf(stderr, "FAIL [%s] step %d: vram_map_[%d,%d]=%d points to (%d,%d)\n",
+                                tag, step, l, e, s, occ.first, occ.second);
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    };
+
+    __nv_bfloat16 *d_x = nullptr, *d_act = nullptr, *d_out_ref = nullptr, *d_out_hyb = nullptr;
+    int32_t* d_topk_ids = nullptr;
+    float* d_topk_w = nullptr;
+    CHK(cudaMalloc(&d_x, D * sizeof(__nv_bfloat16)));
+    CHK(cudaMalloc(&d_act, K * inter * sizeof(__nv_bfloat16)));
+    CHK(cudaMalloc(&d_out_ref, D * sizeof(__nv_bfloat16)));
+    CHK(cudaMalloc(&d_out_hyb, D * sizeof(__nv_bfloat16)));
+    CHK(cudaMalloc(&d_topk_ids, K * sizeof(int32_t)));
+    CHK(cudaMalloc(&d_topk_w, K * sizeof(float)));
+
+    // Routing schedule designed to alternate:
+    //  - Normal 8-miss fill & eviction (dispatch_cpu_miss == false)
+    //  - 1-miss hybrid CPU-miss + background promotion into free slots
+    //  - 1-miss hybrid CPU-miss + background promotion EVICTING occupied VRAM slots (M1 guard!)
+    //  - 2-miss hybrid CPU-miss with cold miss (layer_ram_misses == 2 && layer_cold_misses >= 1)
+    //  - Normal 4-miss & 8-miss eviction immediately after pending_promo_h2d_
+    struct StepSpec {
+        int layer;
+        int ids[K];
+    };
+    const StepSpec schedule[] = {
+        {0, {0, 1, 2, 3, 4, 5, 6, 7}},     // 0: fill 8/10 slots (normal)
+        {0, {0, 1, 2, 3, 4, 5, 6, 8}},     // 1: 1 miss -> hybrid CPU-miss + bg promo into free slot 8
+        {0, {0, 1, 2, 3, 4, 5, 6, 9}},     // 2: 1 miss -> hybrid CPU-miss + bg promo into free slot 9 (VRAM full!)
+        {0, {0, 1, 2, 3, 4, 5, 6, 10}},    // 3: 1 miss -> hybrid bg promo EVICTS occupied slot!
+        {0, {0, 1, 2, 3, 4, 5, 6, 11}},    // 4: 1 miss -> hybrid bg promo EVICTS occupied slot!
+        {0, {0, 1, 2, 3, 4, 5, 12, 13}},   // 5: 2 misses (cold) -> hybrid 2-CPU-miss + conditional promo
+        {1, {0, 1, 2, 3, 4, 5, 6, 7}},     // 6: 8 misses on layer 1 -> normal eviction right after bg promo!
+        {1, {0, 1, 2, 3, 4, 5, 6, 8}},     // 7: 1 miss -> hybrid bg promo EVICTS layer-0 victim!
+        {1, {0, 1, 2, 3, 4, 5, 6, 9}},     // 8: 1 miss -> hybrid bg promo EVICTS occupied slot!
+        {0, {0, 1, 2, 3, 12, 13, 14, 15}}, // 9: >=4 misses -> normal eviction right after bg promo!
+        {0, {0, 1, 2, 3, 12, 13, 14, 4}},  // 10: 1 miss -> hybrid bg promo EVICTS occupied slot!
+        {0, {0, 1, 2, 3, 12, 13, 5, 6}},   // 11: 2 misses -> hybrid CPU-miss + bg promo!
+        {1, {0, 1, 2, 3, 10, 11, 12, 13}}, // 12: normal multi-miss eviction
+        {1, {0, 1, 2, 3, 10, 11, 12, 14}}, // 13: 1 miss -> hybrid bg promo EVICTS occupied slot!
+        {1, {0, 1, 2, 3, 10, 11, 12, 15}}, // 14: 1 miss -> hybrid bg promo EVICTS occupied slot!
+        {0, {0, 1, 2, 3, 4, 5, 6, 7}},     // 15: normal eviction back to layer 0
+    };
+
+    std::mt19937 xrng(9001);
+    std::uniform_real_distribution<float> xdist(-1.0f, 1.0f);
+    const float h_w[K] = {0.23f, 0.19f, 0.15f, 0.13f, 0.10f, 0.08f, 0.07f, 0.05f};
+    CHK(cudaMemcpy(d_topk_w, h_w, sizeof(h_w), cudaMemcpyHostToDevice));
+
+    std::vector<uint16_t> h_x(D), out_ref(D), out_hyb(D);
+    int total_elems = 0;
+    int total_exact = 0;
+    double worst_l2 = 0.0;
+    float worst_abs = 0.0f;
+    const int num_steps = static_cast<int>(sizeof(schedule) / sizeof(schedule[0]));
+
+    for (int step = 0; step < num_steps; ++step) {
+        for (int i = 0; i < D; ++i) h_x[i] = f32_to_bf16_ref(xdist(xrng));
+        CHK(cudaMemcpy(d_x, h_x.data(), D * sizeof(uint16_t), cudaMemcpyHostToDevice));
+        CHK(cudaMemcpy(d_topk_ids, schedule[step].ids, K * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+        pool_ref.execute_layer(schedule[step].layer, d_x, d_topk_ids, d_topk_w, d_act, d_out_ref, 1, 0);
+        pool_hyb.execute_layer(schedule[step].layer, d_x, d_topk_ids, d_topk_w, d_act, d_out_hyb, 1, 0);
+        CHK(cudaDeviceSynchronize());
+
+        if (!check_invariants(pool_ref, "ref", step) || !check_invariants(pool_hyb, "hyb", step)) {
+            cudaFree(d_x); cudaFree(d_act); cudaFree(d_out_ref); cudaFree(d_out_hyb);
+            cudaFree(d_topk_ids); cudaFree(d_topk_w);
+            return 1;
+        }
+
+        CHK(cudaMemcpy(out_ref.data(), d_out_ref, D * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+        CHK(cudaMemcpy(out_hyb.data(), d_out_hyb, D * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+
+        DiffStats ds = compare_bf16(out_ref, out_hyb);
+        total_elems += D;
+        total_exact += ds.exact_bf16;
+        if (ds.l2_rel > worst_l2) worst_l2 = ds.l2_rel;
+        if (ds.max_abs > worst_abs) worst_abs = ds.max_abs;
+        if (ds.exact_bf16 != D) {
+            fprintf(stderr, "FAIL [tier_pool] step %d: exact_bf16=%d/%d max_abs=%.6f l2_rel=%.6f\n",
+                    step, ds.exact_bf16, D, ds.max_abs, ds.l2_rel);
+            cudaFree(d_x); cudaFree(d_act); cudaFree(d_out_ref); cudaFree(d_out_hyb);
+            cudaFree(d_topk_ids); cudaFree(d_topk_w);
+            return 1;
+        }
+    }
+
+    const uint64_t hyb_cpu_misses = pool_hyb.telemetry().cpu_miss_experts;
+    const uint64_t ref_cpu_misses = pool_ref.telemetry().cpu_miss_experts;
+    printf("[test_spec17a_tier_pool] %d steps, vram_map_ invariants OK, cpu_miss_experts=%llu (ref=%llu), exact_bf16=%d/%d (100.00%%) max_abs=%.6f l2_rel=%.6f\n",
+           num_steps,
+           static_cast<unsigned long long>(hyb_cpu_misses),
+           static_cast<unsigned long long>(ref_cpu_misses),
+           total_exact, total_elems, worst_abs, worst_l2);
+
+    cudaFree(d_x); cudaFree(d_act); cudaFree(d_out_ref); cudaFree(d_out_hyb);
+    cudaFree(d_topk_ids); cudaFree(d_topk_w);
+
+    if (hyb_cpu_misses == 0 || ref_cpu_misses != 0) {
+        fprintf(stderr, "FAIL [tier_pool]: expected hybrid cpu_miss_experts > 0 (got %llu) and ref == 0 (got %llu)\n",
+                static_cast<unsigned long long>(hyb_cpu_misses),
+                static_cast<unsigned long long>(ref_cpu_misses));
+        return 1;
+    }
+    return 0;
+}
+
 } // namespace
 
 int main() {
     if (test_spec17a_moe_and_cpu_miss() != 0) return 1;
+    if (test_spec17a_tier_pool_hybrid_invariants_and_parity() != 0) return 1;
     if (test_spec17c_nvfp4_gemv_2row() != 0) return 1;
     if (test_spec17c_hc_t1() != 0) return 1;
     printf("ALL SPEC-17 CUDA TESTS PASSED\n");
