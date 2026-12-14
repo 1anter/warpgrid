@@ -94,6 +94,10 @@ Qwen4Model::~Qwen4Model() {
         if (lg.gcoda) cudaGraphExecDestroy(lg.gcoda);
     }
     decode_loop_graphs.clear();
+    for (auto& tg : tiered_decode_graphs) {
+        destroy_tiered_decode_graphs(tg);
+    }
+    tiered_decode_graphs.clear();
     for (void* p : owned_allocs) {
         if (p) cudaFree(p);
     }
@@ -1412,8 +1416,15 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             int idx_qk_dim_l = (cfg.indexer_n_heads + cfg.indexer_kv_heads) * cfg.indexer_head_dim;
             if (tp_size == 1 && is_prequant_nvfp4(ap + ".q_proj.weight")) {
                 lw.attn_q_fp4 = load_prequant_nvfp4(ap + ".q_proj.weight", q_dim_loc * 2, D);
-                lw.attn_k_fp4 = load_prequant_nvfp4(ap + ".k_proj.weight", kv_dim_loc, D);
-                lw.attn_v_fp4 = load_prequant_nvfp4(ap + ".v_proj.weight", kv_dim_loc, D);
+                if (is_prequant_nvfp4(ap + ".k_proj.weight") && is_prequant_nvfp4(ap + ".v_proj.weight")) {
+                    load_prequant_nvfp4_pair(
+                        ap + ".k_proj.weight", kv_dim_loc,
+                        ap + ".v_proj.weight", kv_dim_loc, D,
+                        lw.attn_k_fp4, lw.attn_v_fp4, lw.attn_kv_fp4);
+                } else {
+                    lw.attn_k_fp4 = load_prequant_nvfp4(ap + ".k_proj.weight", kv_dim_loc, D);
+                    lw.attn_v_fp4 = load_prequant_nvfp4(ap + ".v_proj.weight", kv_dim_loc, D);
+                }
                 lw.attn_o_fp4 = load_prequant_nvfp4(ap + ".o_proj.weight", D, q_dim_loc);
             } else {
                 lw.attn_q_proj = load_bf16_rows(ap + ".q_proj.weight", tp_rank * q_dim_loc * 2, q_dim_loc * 2, D);
@@ -1647,6 +1658,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
     d_attn_gate    = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * T * q_dim));
     d_attn_k       = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * T * kv_dim));
     d_attn_v       = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * T * kv_dim));
+    d_attn_kv      = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * 2 * kv_dim));
     d_attn_out     = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * T * q_dim));
     d_idx_qk       = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * T * idx_qk_dim));
     d_idx_q        = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * T * idx_q_dim));
@@ -1781,8 +1793,15 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
     }
 
     decode_loop_graphs.resize(max_slots);
+    tiered_decode_graphs.resize(max_slots);
     if (!loop_sidecar_path.empty()) {
         init_loop_sidecar();
+    }
+    if (user_no_graph || tp_size > 1 || loop_host.active()) {
+        use_tiered_graphs = false;
+    }
+    if (const char* tg_env = std::getenv("WARPGRID_Q4_TIERED_GRAPHS")) {
+        if (std::atoi(tg_env) == 0) use_tiered_graphs = false;
     }
 
     bool enable_prefix_cache = !(low_mem && vram_total_gib <= 16.5);
@@ -1869,7 +1888,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         if (lw.attn_hc.down_fp4.has_custom_gs || lw.attn_hc.up_fp4.has_custom_gs ||
             lw.mlp_hc.down_fp4.has_custom_gs || lw.mlp_hc.up_fp4.has_custom_gs ||
             lw.lin_qkv_fp4.has_custom_gs || lw.lin_z_fp4.has_custom_gs || lw.lin_qkvz_fp4.has_custom_gs || lw.lin_out_fp4.has_custom_gs ||
-            lw.attn_q_fp4.has_custom_gs || lw.attn_k_fp4.has_custom_gs || lw.attn_v_fp4.has_custom_gs ||
+            lw.attn_q_fp4.has_custom_gs || lw.attn_k_fp4.has_custom_gs || lw.attn_v_fp4.has_custom_gs || lw.attn_kv_fp4.has_custom_gs ||
             lw.attn_o_fp4.has_custom_gs || lw.idx_qk_fp4.has_custom_gs ||
             lw.shared_gate_fp4.has_custom_gs || lw.shared_up_fp4.has_custom_gs || lw.shared_gate_up_fp4.has_custom_gs || lw.shared_down_fp4.has_custom_gs ||
             lw.ple.key_proj_fp4.has_custom_gs || lw.ple.value_proj_fp4.has_custom_gs) {
@@ -2316,7 +2335,325 @@ void Qwen4Model::print_profile() {
     }
 }
 
+void Qwen4Model::destroy_tiered_decode_graphs(TieredDecodeGraphs& tg) {
+    for (auto& g : tg.pre_moe) {
+        if (g) {
+            cudaGraphExecDestroy(g);
+            g = nullptr;
+        }
+    }
+    tg.pre_moe.clear();
+    for (auto& g : tg.shared) {
+        if (g) {
+            cudaGraphExecDestroy(g);
+            g = nullptr;
+        }
+    }
+    tg.shared.clear();
+    if (tg.coda) {
+        cudaGraphExecDestroy(tg.coda);
+        tg.coda = nullptr;
+    }
+    tg.ready = false;
+}
+
+void Qwen4Model::capture_tiered_decode_graphs(int slot_id) {
+    const int D = cfg.hidden_size;
+    const int hc = cfg.hc_count;
+    const int hc_D = hc * D;
+    const int E = cfg.num_experts;
+    const int K = cfg.num_experts_per_tok;
+    const int sh_inter = sh_inter_loc;
+    const int lin_conv_dim = lin_conv_dim_loc;
+    const int val_dim = val_dim_loc;
+    const int q_dim = q_dim_loc;
+    const int kv_dim = kv_dim_loc;
+    const int idx_qk_dim = (cfg.indexer_n_heads + cfg.indexer_kv_heads) * cfg.indexer_head_dim;
+    auto& sl = slots[slot_id];
+    auto& tg = tiered_decode_graphs[slot_id];
+
+    destroy_tiered_decode_graphs(tg);
+    Q4_CUDA_CHECK(cudaStreamSynchronize(stream));
+    Q4_CUDA_CHECK(cudaStreamSynchronize(aux_stream));
+
+    tg.pre_moe.assign(cfg.num_hidden_layers, nullptr);
+    tg.shared.assign(cfg.num_hidden_layers, nullptr);
+    tg.coda = nullptr;
+
+    auto run_hc_pre_t1 = [&](const Qwen4HCWeights& w, bool compute_inject, bool norm_ready) {
+        if (!norm_ready) {
+            launch_qwen4_rmsnorm(d_hyper, w.hc_norm, d_hyper_norm, 1, hc_D, D, cfg.rms_norm_eps, stream);
+        }
+        const bool hc_unit_fp4 = (w.down_fp4.global_scale == 1.0f && w.up_fp4.global_scale == 1.0f &&
+                                  !w.down_fp4.has_custom_gs && !w.up_fp4.has_custom_gs);
+        if (w.down_fp4.fp4 && w.up_fp4.fp4 && (w.input_mix_weight_down == nullptr || w.down_fp4.has_custom_gs)) {
+            if (cfg.hc_lowrank == 256) {
+                launch_qwen4_hc_down_silu_inj_nvfp4(
+                    d_hyper_norm, w.down_fp4.fp4, w.down_fp4.sc,
+                    compute_inject ? w.block_inject_weight : nullptr,
+                    d_hc_down, d_hc_inj, 1, hc, cfg.hc_lowrank, hc_D, stream,
+                    w.down_fp4.global_scale);
+                launch_qwen4_hc_up_mix_nvfp4(
+                    d_hyper_norm, d_hc_down, w.up_fp4.fp4, w.up_fp4.sc,
+                    d_mixed, 1, hc, cfg.hc_lowrank, D, stream,
+                    w.up_fp4.global_scale);
+            } else {
+                linear_proj(1, cfg.hc_lowrank, hc_D, d_hyper_norm, w.input_mix_weight_down, w.down_fp4, d_hc_down);
+                launch_qwen4_hc_silu_scale(d_hc_down, cfg.hc_lowrank, 1.0f / (float)hc, stream);
+                linear_proj(1, hc_D, cfg.hc_lowrank, d_hc_down, w.input_mix_weight_up, w.up_fp4, d_hc_up);
+                launch_qwen4_hc_mix(d_hyper_norm, d_hc_up, d_mixed, 1, hc, D, stream);
+                if (compute_inject) {
+                    gemm_bf16(1, hc, hc_D, d_hyper_norm, w.block_inject_weight, d_hc_inj);
+                }
+            }
+        } else if (fast_fp8 && hc_unit_fp4 && w.down_fp4.fp4 && w.up_fp4.fp4 && cfg.hc_lowrank == 256) {
+            launch_qwen4_hc_down_silu_inj_nvfp4(
+                d_hyper_norm, w.down_fp4.fp4, w.down_fp4.sc,
+                compute_inject ? w.block_inject_weight : nullptr,
+                d_hc_down, d_hc_inj, 1, hc, cfg.hc_lowrank, hc_D, stream);
+            launch_qwen4_hc_up_mix_nvfp4(
+                d_hyper_norm, d_hc_down, w.up_fp4.fp4, w.up_fp4.sc,
+                d_mixed, 1, hc, cfg.hc_lowrank, D, stream);
+        } else if (!fast_fp8 && w.input_mix_weight_down != nullptr && w.input_mix_weight_up != nullptr &&
+                   cfg.hc_lowrank == 256 && (hc_D % 8) == 0) {
+            launch_qwen4_hc_down_silu_inj_bf16(
+                d_hyper_norm, w.input_mix_weight_down,
+                compute_inject ? w.block_inject_weight : nullptr,
+                d_hc_down, d_hc_inj, 1, hc, cfg.hc_lowrank, hc_D, stream);
+            launch_qwen4_hc_up_mix_bf16(
+                d_hyper_norm, d_hc_down, w.input_mix_weight_up,
+                d_mixed, 1, hc, cfg.hc_lowrank, D, stream);
+        } else {
+            linear_proj(1, cfg.hc_lowrank, hc_D, d_hyper_norm, w.input_mix_weight_down, w.down_fp4, d_hc_down);
+            launch_qwen4_hc_silu_scale(d_hc_down, cfg.hc_lowrank, 1.0f / (float)hc, stream);
+            linear_proj(1, hc_D, cfg.hc_lowrank, d_hc_down, w.input_mix_weight_up, w.up_fp4, d_hc_up);
+            launch_qwen4_hc_mix(d_hyper_norm, d_hc_up, d_mixed, 1, hc, D, stream);
+            if (compute_inject) {
+                gemm_bf16(1, hc, hc_D, d_hyper_norm, w.block_inject_weight, d_hc_inj);
+            }
+        }
+    };
+
+    auto cap_graph = [&](cudaStream_t cap_s, cudaGraphExec_t& dst, auto&& fn) {
+        cudaGraph_t graph = nullptr;
+        Q4_CUDA_CHECK(cudaStreamBeginCapture(cap_s, cudaStreamCaptureModeThreadLocal));
+        try {
+            fn();
+        } catch (...) {
+            cudaGraph_t discard = nullptr;
+            (void)cudaStreamEndCapture(cap_s, &discard);
+            if (discard) cudaGraphDestroy(discard);
+            throw;
+        }
+        Q4_CUDA_CHECK(cudaStreamEndCapture(cap_s, &graph));
+        cudaError_t inst_err = cudaGraphInstantiate(&dst, graph, nullptr, nullptr, 0);
+        cudaGraphDestroy(graph);
+        Q4_CUDA_CHECK(inst_err);
+    };
+
+    try {
+        const int max_groups_stride = max_seq_len / cfg.indexer_compress_ratio + 2;
+        const bool use_sig = (cfg.output_gate_type == "sigmoid");
+
+        for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+            const auto& lw = layers[l];
+
+            // Capture pre_moe[l] on stream (any aux_stream fork joins back onto stream before EndCapture)
+            cap_graph(stream, tg.pre_moe[l], [&]() {
+                bool hc_norm_ready = false;
+                if (l == 0) {
+                    if (!nvme_embed_active) {
+                        launch_qwen4_embed(embed_w, d_tokens, d_embed, 1, D, stream);
+                    }
+                    launch_qwen4_repeat_hc(d_embed, d_hyper, 1, hc, D, stream);
+                } else {
+                    const __nv_bfloat16* next_norm_w = lw.ple.present ? nullptr : lw.attn_hc.hc_norm;
+                    allreduce_hc_inject_rmsnorm(
+                        d_sub_out, next_norm_w, next_norm_w ? d_hyper_norm : nullptr, 1,
+                        nullptr, nullptr, d_shared_out, d_shared_glogit);
+                    hc_norm_ready = (next_norm_w != nullptr);
+                }
+
+                if (lw.ple.present) {
+                    if (!lw.ple.nvme_mode) {
+                        launch_qwen4_ple_ngram_lookup(
+                            d_tokens, 1, cfg.eos_token_id, sl.ple_tok_hist,
+                            lw.ple.d_layer_multipliers, lw.ple.d_head_vocab_sizes, lw.ple.d_head_offsets,
+                            lw.ple.d_shard_ptrs, lw.ple.rows_per_shard, lw.ple.ngram_weight_scale,
+                            d_ple_emb, stream);
+                    }
+                    linear_proj(1, hc_D, cfg.ple_embed_dim, d_ple_emb, lw.ple.key_proj, lw.ple.key_proj_fp4, d_ple_key);
+                    launch_qwen4_rmsnorm(d_ple_key, lw.ple.norm_key, d_ple_key, 1, hc_D, D, cfg.rms_norm_eps, stream);
+                    linear_proj(1, D, cfg.ple_embed_dim, d_ple_emb, lw.ple.value_proj, lw.ple.value_proj_fp4, d_ple_val);
+                    launch_qwen4_rmsnorm(d_hyper, lw.ple.norm_query, d_ple_qnorm, 1, hc_D, D, cfg.rms_norm_eps, stream);
+                    launch_qwen4_ple_gate(d_ple_key, d_ple_qnorm, d_ple_val, d_ple_gv, 1, hc, D, stream);
+                    launch_qwen4_rmsnorm(d_ple_gv, lw.ple.norm_conv, d_ple_gv_norm, 1, hc_D, D, cfg.rms_norm_eps, stream);
+                    qwen4_bf16_add_inplace_kernel<<<(hc_D + 255) / 256, 256, 0, stream>>>(d_hyper, d_ple_gv, hc_D);
+                    launch_qwen4_dilated_conv1d_silu_add(
+                        d_ple_gv_norm, d_hyper, lw.ple.conv1d_w, sl.ple_conv_state, d_hyper,
+                        1, hc_D, cfg.ple_conv_kernel_size, cfg.ngram_size, stream, nullptr);
+                    hc_norm_ready = false;
+                }
+
+                // Attention HC pre-mix
+                run_hc_pre_t1(lw.attn_hc, /*compute_inject=*/true, hc_norm_ready);
+
+                // Linear Attention (Gated DeltaNet) or Full Attention (QSA)
+                if (lw.is_linear) {
+                    Q4_CUDA_CHECK(cudaEventRecord(fork_ev, stream));
+                    Q4_CUDA_CHECK(cudaStreamWaitEvent(aux_stream, fork_ev, 0));
+                    if (lw.lin_in_proj_qkvz != nullptr || lw.lin_qkvz_fp4.fp4 != nullptr) {
+                        linear_proj(1, lin_conv_dim + val_dim, D, d_mixed, lw.lin_in_proj_qkvz, lw.lin_qkvz_fp4, d_lin_qkvz);
+                    } else {
+                        linear_proj(1, lin_conv_dim, D, d_mixed, lw.lin_in_proj_qkv, lw.lin_qkv_fp4, d_lin_qkvz);
+                        linear_proj(1, val_dim,      D, d_mixed, lw.lin_in_proj_z,   lw.lin_z_fp4,   d_lin_qkvz + lin_conv_dim);
+                    }
+                    launch_qwen4_bf16_gemv(d_mixed, lw.lin_in_proj_ab, d_lin_ab, 2 * lin_vh_loc, D, aux_stream);
+                    launch_qwen4_causal_conv1d_silu(
+                        d_lin_qkvz, lw.lin_conv1d_w, sl.lin_conv_state[lw.linear_idx], d_lin_qkv_conv,
+                        1, lin_conv_dim, cfg.linear_conv_kernel_dim, stream);
+                    Q4_CUDA_CHECK(cudaEventRecord(join_ev, aux_stream));
+                    Q4_CUDA_CHECK(cudaStreamWaitEvent(stream, join_ev, 0));
+                    launch_qwen4_gated_delta_rule(
+                        d_lin_qkv_conv, d_lin_ab, d_lin_ab + lin_vh_loc, lw.lin_A_log, lw.lin_dt_bias,
+                        sl.lin_ssm_state[lw.linear_idx], d_lin_out,
+                        1, lin_kh_loc, lin_vh_loc, cfg.linear_value_head_dim, stream);
+                    launch_qwen4_rmsnorm_gated(
+                        d_lin_out, d_lin_qkvz + lin_conv_dim, lw.lin_norm_w, d_lin_out,
+                        lin_vh_loc, cfg.linear_value_head_dim, cfg.rms_norm_eps, use_sig, stream);
+                    linear_proj(1, D, val_dim, d_lin_out, lw.lin_out_proj, lw.lin_out_fp4, d_sub_out);
+                } else {
+                    __nv_bfloat16* p_k = d_attn_k;
+                    __nv_bfloat16* p_v = d_attn_v;
+                    Q4_CUDA_CHECK(cudaEventRecord(fork_ev, stream));
+                    Q4_CUDA_CHECK(cudaStreamWaitEvent(aux_stream, fork_ev, 0));
+                    linear_proj(1, q_dim * 2, D, d_mixed, lw.attn_q_proj, lw.attn_q_fp4, d_attn_qproj);
+                    if (lw.attn_kv_fp4.fp4 != nullptr && d_attn_kv != nullptr) {
+                        linear_proj_on_stream(1, 2 * kv_dim, D, d_mixed, nullptr, lw.attn_kv_fp4, d_attn_kv, aux_stream);
+                        p_k = d_attn_kv;
+                        p_v = d_attn_kv + kv_dim;
+                    } else {
+                        linear_proj_on_stream(1, kv_dim, D, d_mixed, lw.attn_k_proj, lw.attn_k_fp4, d_attn_k, aux_stream);
+                        linear_proj_on_stream(1, kv_dim, D, d_mixed, lw.attn_v_proj, lw.attn_v_fp4, d_attn_v, aux_stream);
+                    }
+                    linear_proj_on_stream(1, idx_qk_dim, D, d_mixed, lw.idx_qk_proj, lw.idx_qk_fp4, d_idx_qk, aux_stream);
+                    Q4_CUDA_CHECK(cudaEventRecord(join_ev, aux_stream));
+                    Q4_CUDA_CHECK(cudaStreamWaitEvent(stream, join_ev, 0));
+
+                    Q4_CUDA_CHECK(cudaEventRecord(fork_ev, stream));
+                    Q4_CUDA_CHECK(cudaStreamWaitEvent(aux_stream, fork_ev, 0));
+                    launch_qwen4_attn_qk_prep_decode_dpos(
+                        d_attn_qproj, p_k, p_v, lw.attn_q_norm, lw.attn_k_norm,
+                        d_attn_q, d_attn_gate, sl.k_cache[lw.full_idx], sl.v_cache[lw.full_idx],
+                        d_pos, q_heads_loc, kv_heads_loc, cfg.head_dim,
+                        cfg.rotary_dim, cfg.rope_theta, cfg.rms_norm_eps, stream);
+                    launch_qwen4_qsa_prep_and_compress_dpos(
+                        d_idx_qk, lw.idx_q_norm, lw.idx_k_norm,
+                        d_idx_q, sl.idx_k_tail[lw.full_idx], sl.idx_comp_k[lw.full_idx],
+                        1, d_pos, cfg.indexer_n_heads, cfg.indexer_head_dim, cfg.rotary_dim,
+                        cfg.indexer_compress_ratio, cfg.indexer_budget, cfg.rope_theta, cfg.rms_norm_eps, aux_stream);
+                    Q4_CUDA_CHECK(cudaEventRecord(join_ev, aux_stream));
+                    Q4_CUDA_CHECK(cudaStreamWaitEvent(stream, join_ev, 0));
+
+                    launch_qwen4_sparse_attn_dpos(
+                        d_attn_q, d_attn_gate, sl.k_cache[lw.full_idx], sl.v_cache[lw.full_idx],
+                        d_idx_q, sl.idx_comp_k[lw.full_idx], d_qsa_scores, d_qsa_sel,
+                        d_attn_part_o, d_attn_part_ml, d_attn_out,
+                        1, d_pos, max_groups_stride, q_heads_loc, kv_heads_loc, cfg.head_dim,
+                        cfg.indexer_n_heads, cfg.indexer_head_dim, cfg.indexer_compress_ratio, cfg.indexer_budget,
+                        stream);
+                    linear_proj(1, D, q_dim, d_attn_out, lw.attn_o_proj, lw.attn_o_fp4, d_sub_out);
+                }
+
+                // MLP HC inject + RMSNorm + pre-mix
+                launch_qwen4_hc_inject_rmsnorm(
+                    d_hyper, d_sub_out, d_hc_inj, lw.mlp_hc.hc_norm,
+                    d_hyper_norm, 1, hc, D, cfg.rms_norm_eps, stream);
+                run_hc_pre_t1(lw.mlp_hc, /*compute_inject=*/true, /*norm_ready=*/true);
+
+                // MoE Router (graph-friendly BF16 GEMV + router top-K)
+                launch_qwen4_bf16_gemv(d_mixed, lw.moe_gate, d_router_logits, E, D, stream);
+                launch_qwen4_moe_router(d_router_logits, d_topk_ids, d_topk_weights, 1, E, K, cfg.norm_topk_prob, stream);
+            });
+
+            // Capture shared[l] on aux_stream (overlapped with dynamic 3-tier MoE on stream)
+            cap_graph(aux_stream, tg.shared[l], [&]() {
+                if (lw.shared_gate_up_proj != nullptr || lw.shared_gate_up_fp4.fp4 != nullptr) {
+                    linear_proj_on_stream(1, 2 * sh_inter, D, d_mixed, lw.shared_gate_up_proj, lw.shared_gate_up_fp4, d_shared_gate_up, aux_stream);
+                    launch_qwen4_swiglu_stacked(d_shared_gate_up, d_shared_gate, 1, sh_inter, aux_stream);
+                } else {
+                    linear_proj_on_stream(1, sh_inter, D, d_mixed, lw.shared_gate_proj, lw.shared_gate_fp4, d_shared_gate, aux_stream);
+                    linear_proj_on_stream(1, sh_inter, D, d_mixed, lw.shared_up_proj,   lw.shared_up_fp4,   d_shared_up,   aux_stream);
+                    launch_qwen4_swiglu(d_shared_gate, d_shared_up, d_shared_gate, sh_inter, aux_stream);
+                }
+                launch_qwen4_bf16_gemv(d_mixed, lw.shared_expert_gate, d_shared_glogit, 1, D, aux_stream);
+                linear_proj_on_stream(1, D, sh_inter, d_shared_gate, lw.shared_down_proj, lw.shared_down_fp4, d_shared_out, aux_stream);
+            });
+        }
+
+        // Capture coda on stream: final layer post-MoE + inject + final_hc -> d_mixed [1, D]
+        cap_graph(stream, tg.coda, [&]() {
+            allreduce_hc_inject_rmsnorm(
+                d_sub_out, final_hc.hc_norm, d_hyper_norm, 1,
+                nullptr, nullptr, d_shared_out, d_shared_glogit);
+            run_hc_pre_t1(final_hc, /*compute_inject=*/false, /*norm_ready=*/true);
+        });
+
+        tg.ready = true;
+        fprintf(stderr, "[warpgrid-qwen4] SPEC-18A tiered dense CUDA sub-graphs captured for slot %d (%d pre_moe + %d shared + coda)\n",
+                slot_id, cfg.num_hidden_layers, cfg.num_hidden_layers);
+    } catch (...) {
+        destroy_tiered_decode_graphs(tg);
+        throw;
+    }
+}
+
+void Qwen4Model::forward_hidden_tiered_t1_graphed(int32_t tok, int start_pos, int slot_id) {
+    auto& tg = tiered_decode_graphs[slot_id];
+    if (!tg.ready) {
+        capture_tiered_decode_graphs(slot_id);
+    }
+
+    // Step 0: Upload dynamic per-token inputs (d_pos, optional d_tokens, optional Host-mmap/NVMe embed)
+    Q4_CUDA_CHECK(cudaMemcpyAsync(d_pos, &start_pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    if (!nvme_embed_active || !nvme_ple_active) {
+        Q4_CUDA_CHECK(cudaMemcpyAsync(d_tokens, &tok, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    }
+    if (nvme_embed_active) {
+        run_embed_lookup(&tok, 1);
+    }
+
+    // Per-layer replay: pre_moe[l] -> fork shared[l] on aux_stream || 3-tier MoE on stream -> join
+    for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+        const auto& lw = layers[l];
+        if (lw.ple.present && lw.ple.nvme_mode) {
+            run_ple_ngram_lookup_single(lw.ple, &tok, 1, slot_id);
+        }
+        Q4_CUDA_CHECK(cudaGraphLaunch(tg.pre_moe[l], stream));
+        Q4_CUDA_CHECK(cudaEventRecord(fork_ev, stream));
+        Q4_CUDA_CHECK(cudaStreamWaitEvent(aux_stream, fork_ev, 0));
+        Q4_CUDA_CHECK(cudaGraphLaunch(tg.shared[l], aux_stream));
+        Q4_CUDA_CHECK(cudaEventRecord(join_ev, aux_stream));
+        run_moe_layer(l, 1, stream);
+        Q4_CUDA_CHECK(cudaStreamWaitEvent(stream, join_ev, 0));
+    }
+
+    // Final post-MoE + final_hc -> d_mixed [1, D]
+    Q4_CUDA_CHECK(cudaGraphLaunch(tg.coda, stream));
+    if (slot_id >= 0 && slot_id < (int)slot_prefilled_pos.size()) {
+        slot_prefilled_pos[slot_id] = start_pos + 1;
+    }
+}
+
 void Qwen4Model::forward_hidden(const int32_t* h_tokens, int T, int start_pos, int slot_id, bool save_verify_snaps) {
+    if (T == 1 && tiered_moe_q3 && use_tiered_graphs && !user_no_graph &&
+        !profile_stages && !save_verify_snaps && tp_size == 1 &&
+        !loop_host.active() && !df2.loaded && aux_stream != nullptr &&
+        cfg.num_hidden_layers > 0 && (cfg.hidden_size % 8) == 0 && (sh_inter_loc % 8) == 0 &&
+        slot_id >= 0 && slot_id < (int)tiered_decode_graphs.size()) {
+        forward_hidden_tiered_t1_graphed(h_tokens[0], start_pos, slot_id);
+        return;
+    }
     const int D = cfg.hidden_size;
     const int hc = cfg.hc_count;
     const int hc_D = hc * D;

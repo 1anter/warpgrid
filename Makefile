@@ -212,8 +212,14 @@ tests/test_spec17_cpu_miss: tests/test_spec17_cpu_miss.cu src/models/qwen4/cuda/
 test-spec17-cpu-miss: tests/test_spec17_cpu_miss
 	./tests/test_spec17_cpu_miss
 
+tests/test_spec18a_subgraphs: tests/test_spec18a_subgraphs.cu src/models/qwen4/cuda/kernels.cu src/models/qwen4/cuda/kernels.cuh
+	$(NVCC) $(CXXFLAGS) $(GENCODE) tests/test_spec18a_subgraphs.cu src/models/qwen4/cuda/kernels.cu -o tests/test_spec18a_subgraphs $(LDFLAGS)
+
+test-spec18a: tests/test_spec18a_subgraphs
+	./tests/test_spec18a_subgraphs
+
 clean:
-	rm -f $(TARGET) tests/test_host tests/test_host_asan tests/test_host_cov tests/test_host_cov.profraw tests/test_host_cov.profdata tests/test_dflash2_cuda tests/test_cuda_gguf_kernels tests/test_spec10b_qwen4_3tier tests/test_spec14_unlocked_tc_moe tests/test_spec15a_l2_tc_moe tests/test_spec16_cuda tests/test_spec16_host tests/test_spec16_host_asan tests/test_spec17_cpu_miss
+	rm -f $(TARGET) tests/test_host tests/test_host_asan tests/test_host_cov tests/test_host_cov.profraw tests/test_host_cov.profdata tests/test_dflash2_cuda tests/test_cuda_gguf_kernels tests/test_spec10b_qwen4_3tier tests/test_spec14_unlocked_tc_moe tests/test_spec15a_l2_tc_moe tests/test_spec16_cuda tests/test_spec16_host tests/test_spec16_host_asan tests/test_spec17_cpu_miss tests/test_spec18a_subgraphs
 endif
 endif
 
@@ -433,4 +439,4 @@ test-spec16-host-asan: tests/test_spec16_host.cpp src/certified_lm_head.hpp src/
 	g++ -O1 -g -std=c++20 -Isrc -pthread -Wall -Wextra -Wno-unused-function -DWARPGRID_NO_CUDA -fsanitize=address,undefined -fno-omit-frame-pointer tests/test_spec16_host.cpp -o tests/test_spec16_host_asan
 	ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./tests/test_spec16_host_asan
 
-.PHONY: bench-test bench-render bench-check bench-pr test-spec16-host test-spec16-host-asan test-spec16-cuda test-spec17-cpu-miss
+.PHONY: bench-test bench-render bench-check bench-pr test-spec16-host test-spec16-host-asan test-spec16-cuda test-spec17-cpu-miss test-spec18a
