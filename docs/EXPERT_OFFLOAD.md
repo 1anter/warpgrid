@@ -8,6 +8,7 @@ The model selects the experts. The shared code moves their bytes and protects st
 | --- | --- | --- |
 | Inkling CUDA | Up to eight strided components per expert, from a mapping or a tensor slice | Packed offsets, the CPU zero-copy view, frequency profiles, indexed eviction and CUDA completion events |
 | Qwen4 CUDA | Six Q3 or NVFP4 components, then three model-specific scales | CPU versus PCIe routing, LFU promotion, protected RAM groups and GPU kernels |
+| Qwen4 ROCm | Nine resolved NVFP4 slices per expert into a 32-slot pinned async DMA ring via `ExpertReadQueue` | Wave32 WMMA kernels, L2 host RAM tier, HIP completion events and VRAM pool layout |
 | DeepSeek CUDA | Validated EXL3 records from the per-rank cold store | Hot partition, parity groups, layer ordering, rank coordination and graph recovery |
 | Ergo CUDA | Packed slices or six EXL3 components | Quantization layout, peer placement, prefetch order and GPU transfer events |
 | Inkling and Qwen4 Metal | Shared slot sizing in the existing unified-memory planners | The existing mapped pools and MetalColdExpertLru remain in place |

@@ -107,6 +107,26 @@ void launch_qwen4_ple_ngram_lookup(
     __hip_bfloat16* d_out,
     hipStream_t stream);
 
+// PLE NVMe staging: dequant FP8 rows staged on the host into BF16 embeddings.
+// d_staged holds T*16*128 FP8 bytes gathered by the host (layout [t][h][128]);
+// d_out is T*2048 BF16. Replaces the shard-pointer read of launch_qwen4_ple_ngram_lookup
+// when the PLE table lives outside VRAM (WARPGRID_Q4_NVME_PLE=1).
+void launch_qwen4_ple_dequant_staged(
+    const uint8_t* d_staged, int n_rows, float weight_scale,
+    __hip_bfloat16* d_out, hipStream_t stream);
+
+// Standalone token-history update (same kernel launch_qwen4_ple_ngram_lookup runs
+// internally); exposed for the NVMe staged path which splits lookup into
+// host-stage -> dequant -> update.
+void launch_qwen4_ple_update_hist(
+    const int32_t* d_tokens, int T, int64_t* d_slot_tok_hist, hipStream_t stream);
+
+// Standalone batch token-history update (same kernel launch_qwen4_ple_ngram_lookup_batch
+// runs internally); exposed for the NVMe staged batch path.
+void launch_qwen4_ple_update_hist_batch(
+    const int32_t* d_tokens, int B, int L,
+    int64_t* const* d_slot_tok_hist_ptrs, hipStream_t stream);
+
 // PLE gate: gated_value[t, s, d] = sigmoid(sign(g)*sqrt(max(|g|,1e-6))) * value[t, d]
 // where g[t, s] = sum_d(key_norm[t, s, d] * query_norm[t, s, d]) / sqrt(D)
 void launch_qwen4_ple_gate(
@@ -279,11 +299,6 @@ void launch_qwen4_dense_attn_decode_dpos(
     __hip_bfloat16* out, const int32_t* d_pos, int Hq, int Hkv, int head_dim,
     hipStream_t stream);
 
-// Native NVFP4 Dequantization (E2M1 + E4M3 block-16 + global scale -> BF16)
-void launch_dequantize_nvfp4_to_bf16(
-    const uint8_t* W_fp4, const uint8_t* W_sc, float global_scale,
-    __hip_bfloat16* dst_bf16, int N, int K, hipStream_t stream);
-
 // MoE Router: softmax(logits) -> top-K (K=8, E=256), norm_topk_prob=true
 void launch_qwen4_moe_router(
     const __hip_bfloat16* logits, int32_t* topk_ids, float* topk_weights,
@@ -447,15 +462,13 @@ void launch_qwen4_hc_rmsnorm_down_silu_inj_nvfp4(
     __hip_bfloat16* out_inj,
     int M, int hc_count, int D, int lowrank, float eps, float inv_hc, hipStream_t stream,
     const __hip_bfloat16* prev_sub_out = nullptr,
-    const __hip_bfloat16* prev_inj_logits = nullptr,
-    float w_down_gs = 1.0f);
+    const __hip_bfloat16* prev_inj_logits = nullptr);
 
 void launch_qwen4_hc_up_mix_nvfp4(
     const __hip_bfloat16* hc_down,
     const uint8_t* w_up_fp4, const uint8_t* w_up_sc,
     const __hip_bfloat16* hyper_norm, __hip_bfloat16* mixed_out,
-    int M, int hc_count, int D, int lowrank, hipStream_t stream,
-    float w_up_gs = 1.0f);
+    int M, int hc_count, int D, int lowrank, hipStream_t stream);
 
 void launch_qwen4_nvfp4_gemv_4way(
     const __hip_bfloat16* x,
@@ -463,8 +476,7 @@ void launch_qwen4_nvfp4_gemv_4way(
     const uint8_t* w1_fp4, const uint8_t* w1_sc, int N1, __hip_bfloat16* y1,
     const uint8_t* w2_fp4, const uint8_t* w2_sc, const __hip_bfloat16* w2_bf16, int N2, __hip_bfloat16* y2,
     const uint8_t* w3_fp4, const uint8_t* w3_sc, const __hip_bfloat16* w3_bf16, int N3, __hip_bfloat16* y3,
-    int M, int K, hipStream_t stream,
-    float gs0 = 1.0f, float gs1 = 1.0f, float gs2 = 1.0f, float gs3 = 1.0f);
+    int M, int K, hipStream_t stream);
 
 void launch_qwen4_hc_rmsnorm_down_silu_inj(
     const __hip_bfloat16* hyper_in,

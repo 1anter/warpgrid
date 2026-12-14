@@ -1,4 +1,5 @@
 #include "models/qwen4/rocm/model.hpp"
+#include "telemetry.hpp"
 #include "json.hpp"
 #include <algorithm>
 #include <chrono>
@@ -83,8 +84,8 @@ void Qwen4DFlash2Rocm::linear_proj(
     const __hip_bfloat16* X, const __hip_bfloat16* W_bf16, const Qwen4Nvfp4Weight& W_fp4,
     __hip_bfloat16* Y, int M, int N, int K) {
     if (use_nvfp4 && W_fp4.fp4 && M <= 8) {
-        launch_nvfp4_gemv(X, W_fp4.fp4, W_fp4.sc, Y, M, N, K, stream, nullptr, nullptr, W_fp4.global_scale);
-    } else if (rocm_is_wave64() && M >= 1 && M <= 8 && (K % 8) == 0) {
+        launch_nvfp4_gemv(X, W_fp4.fp4, W_fp4.sc, Y, M, N, K, stream);
+    } else if (M >= 1 && M <= 8 && (K % 8) == 0) {
         launch_bf16_gemv(X, W_bf16, Y, M, N, K, stream);
     } else {
         float alpha = 1.0f, beta = 0.0f;
@@ -103,8 +104,8 @@ void Qwen4DFlash2Rocm::linear_proj_fp32(
     const __hip_bfloat16* X, const __hip_bfloat16* W_bf16, const Qwen4Nvfp4Weight& W_fp4,
     float* Y, int M, int N, int K) {
     if (use_nvfp4 && W_fp4.fp4 && M <= 8) {
-        launch_nvfp4_gemv_fp32(X, W_fp4.fp4, W_fp4.sc, Y, M, N, K, stream, W_fp4.global_scale);
-    } else if (rocm_is_wave64() && (M == 1 || (M <= 8 && N < 16384)) && (K % 8) == 0) {
+        launch_nvfp4_gemv_fp32(X, W_fp4.fp4, W_fp4.sc, Y, M, N, K, stream);
+    } else if ((M == 1 || (M <= 8 && N < 16384)) && (K % 8) == 0) {
         launch_bf16_gemv_fp32(X, W_bf16, Y, M, N, K, stream);
     } else {
         float alpha = 1.0f, beta = 0.0f;
@@ -172,77 +173,9 @@ void Qwen4DFlash2Rocm::load(
         return reinterpret_cast<__hip_bfloat16*>(st.load_to_gpu(name, scratch));
     };
 
-    auto load_global_scale = [&](const std::string& gs_name) -> float {
-        const auto& m_gs = st.info(gs_name);
-        int64_t nelem = 1;
-        for (int64_t d : m_gs.shape) nelem *= d;
-        if (nelem != 1) {
-            throw std::runtime_error("NVFP4 global_scale must be scalar (1 element) for " + gs_name);
-        }
-        if (m_gs.dtype == "F32" && m_gs.nbytes == 4) {
-            float val = 1.0f;
-            st.read_into(gs_name, &val, sizeof(float));
-            return val;
-        }
-        if (m_gs.dtype == "BF16" && m_gs.nbytes == 2) {
-            uint16_t u16 = 0;
-            st.read_into(gs_name, &u16, sizeof(uint16_t));
-            uint32_t u32 = (uint32_t)u16 << 16;
-            float f = 1.0f;
-            std::memcpy(&f, &u32, sizeof(float));
-            return f;
-        }
-        if (m_gs.dtype == "F16" && m_gs.nbytes == 2) {
-            uint16_t u16 = 0;
-            st.read_into(gs_name, &u16, sizeof(uint16_t));
-            __half h;
-            std::memcpy(&h, &u16, sizeof(h));
-            return __half2float(h);
-        }
-        throw std::runtime_error("Unsupported NVFP4 global_scale dtype/size (" + m_gs.dtype + ", " +
-                                 std::to_string(m_gs.nbytes) + "B) for " + gs_name);
-    };
-
-    auto validate_nvfp4_sidecars = [&](const std::string& name, int N, int K) {
-        if (!st.has(name + "_scale") || !st.has(name + "_scale_2")) {
-            throw std::runtime_error("Incomplete NVFP4 checkpoint: U8 weight " + name +
-                                     " is missing required _scale or _scale_2 sidecar");
-        }
-        const auto& m_fp4 = st.info(name);
-        const auto& m_sc  = st.info(name + "_scale");
-        if (m_sc.dtype != "F8_E4M3" && m_sc.dtype != "U8") {
-            throw std::runtime_error("Unsupported NVFP4 _scale dtype (" + m_sc.dtype + ") for " + name);
-        }
-        if ((K & 15) != 0 ||
-            m_fp4.shape.size() != 2 || m_fp4.shape[0] != N || m_fp4.shape[1] != (K / 2) ||
-            m_sc.shape.size()  != 2 || m_sc.shape[0]  != N || m_sc.shape[1]  != (K / 16) ||
-            m_fp4.nbytes != (size_t)N * (K / 2) ||
-            m_sc.nbytes  != (size_t)N * (K / 16)) {
-            throw std::runtime_error("Invalid NVFP4 tensor dimensions or byte size for " + name);
-        }
-    };
-
-    auto load_linear_weight = [&](const std::string& name, int N, int K, __hip_bfloat16*& out_bf16, Qwen4Nvfp4Weight& out_fp4) {
-        if (st.has(name) && st.info(name).dtype == "U8") {
-            validate_nvfp4_sidecars(name, N, K);
-            out_fp4.N = N;
-            out_fp4.K = K;
-            out_fp4.fp4 = reinterpret_cast<uint8_t*>(st.load_to_gpu(name, scratch));
-            out_fp4.sc  = reinterpret_cast<uint8_t*>(st.load_to_gpu(name + "_scale", scratch));
-            out_fp4.global_scale = load_global_scale(name + "_scale_2");
-            out_bf16 = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * (size_t)N * K));
-            launch_dequantize_nvfp4_to_bf16(out_fp4.fp4, out_fp4.sc, out_fp4.global_scale, out_bf16, N, K, stream);
-        } else {
-            if (st.has(name) && st.info(name).dtype != "BF16") {
-                throw std::runtime_error("Expected BF16 or U8 NVFP4 weight for " + name + ", got " + st.info(name).dtype);
-            }
-            out_bf16 = load_bf16(name);
-            out_fp4 = quant_nvfp4(out_bf16, N, K);
-        }
-    };
-
     int n_taps = (int)target_layer_ids.size();
-    load_linear_weight("fc.weight", hidden_size, n_taps * hidden_size, df2_fc, df2_fc_fp4);
+    df2_fc = load_bf16("fc.weight");
+    df2_fc_fp4 = quant_nvfp4(df2_fc, hidden_size, n_taps * hidden_size);
     df2_hidden_norm = load_bf16("hidden_norm.weight");
     df2_final_norm = load_bf16("norm.weight");
     df2_sel_hproj = load_bf16("candidate_selector.hidden_projection.weight");
@@ -263,14 +196,21 @@ void Qwen4DFlash2Rocm::load(
         lw.attn_conv_proj = load_bf16(p + "attention_conv.kernel_projection.weight");
         lw.mlp_conv_base = load_bf16(p + "mlp_conv.base_kernel");
         lw.mlp_conv_proj = load_bf16(p + "mlp_conv.kernel_projection.weight");
+        lw.q_proj = load_bf16(p + "self_attn.q_proj.weight");
+        lw.k_proj = load_bf16(p + "self_attn.k_proj.weight");
+        lw.v_proj = load_bf16(p + "self_attn.v_proj.weight");
+        lw.o_proj = load_bf16(p + "self_attn.o_proj.weight");
+        lw.gate_proj = load_bf16(p + "mlp.gate_proj.weight");
+        lw.up_proj = load_bf16(p + "mlp.up_proj.weight");
+        lw.down_proj = load_bf16(p + "mlp.down_proj.weight");
 
-        load_linear_weight(p + "self_attn.q_proj.weight", q_dim, hidden_size, lw.q_proj, lw.q_fp4);
-        load_linear_weight(p + "self_attn.k_proj.weight", kv_dim, hidden_size, lw.k_proj, lw.k_fp4);
-        load_linear_weight(p + "self_attn.v_proj.weight", kv_dim, hidden_size, lw.v_proj, lw.v_fp4);
-        load_linear_weight(p + "self_attn.o_proj.weight", hidden_size, q_dim, lw.o_proj, lw.o_fp4);
-        load_linear_weight(p + "mlp.gate_proj.weight", inter_size, hidden_size, lw.gate_proj, lw.gate_fp4);
-        load_linear_weight(p + "mlp.up_proj.weight", inter_size, hidden_size, lw.up_proj, lw.up_fp4);
-        load_linear_weight(p + "mlp.down_proj.weight", hidden_size, inter_size, lw.down_proj, lw.down_fp4);
+        lw.q_fp4 = quant_nvfp4(lw.q_proj, q_dim, hidden_size);
+        lw.k_fp4 = quant_nvfp4(lw.k_proj, kv_dim, hidden_size);
+        lw.v_fp4 = quant_nvfp4(lw.v_proj, kv_dim, hidden_size);
+        lw.o_fp4 = quant_nvfp4(lw.o_proj, hidden_size, q_dim);
+        lw.gate_fp4 = quant_nvfp4(lw.gate_proj, inter_size, hidden_size);
+        lw.up_fp4 = quant_nvfp4(lw.up_proj, inter_size, hidden_size);
+        lw.down_fp4 = quant_nvfp4(lw.down_proj, hidden_size, inter_size);
     }
 
     auto hot_map = q4_build_hot_draft_vocab_map(vocab_size, 65536, 248044);
@@ -386,8 +326,7 @@ void Qwen4DFlash2Rocm::draft_tokens(int32_t anchor_tok, int anchor_pos, int num_
                     lw.k_fp4.fp4, lw.k_fp4.sc, kv_dim, d_k,
                     lw.v_fp4.fp4, lw.v_fp4.sc, nullptr, kv_dim, d_v,
                     nullptr, nullptr, nullptr, 0, d_v,
-                    B, hidden_size, stream,
-                    lw.q_fp4.global_scale, lw.k_fp4.global_scale, lw.v_fp4.global_scale, 1.0f);
+                    B, hidden_size, stream);
             } else {
                 linear_proj(d_xc, lw.q_proj, lw.q_fp4, d_q, B, q_dim, hidden_size);
                 linear_proj(d_xc, lw.k_proj, lw.k_fp4, d_k, B, kv_dim, hidden_size);
@@ -473,6 +412,33 @@ void Qwen4DFlash2Rocm::draft_tokens(int32_t anchor_tok, int anchor_pos, int num_
 // Qwen4Model (ROCm / HIP)
 // ---------------------------------------------------------------------------
 Qwen4Model::~Qwen4Model() {
+    // Stop background expert-read workers first so no thread touches HIP events
+    // or pinned host memory during teardown.
+    cold_dma_ring.shutdown();
+    // Drain all streams before releasing pinned host buffers and events,
+    // including after a partially completed load or forward.
+    if (cold_h2d_stream) (void)hipStreamSynchronize(cold_h2d_stream);
+    if (stream) (void)hipStreamSynchronize(stream);
+    if (kv_copy_stream) {
+        (void)hipStreamSynchronize(kv_copy_stream);
+        (void)hipStreamDestroy(kv_copy_stream);
+    }
+    if (kv_stage_free) (void)hipEventDestroy(kv_stage_free);
+    if (kv_stage_ready) (void)hipEventDestroy(kv_stage_ready);
+    for (int i = 0; i < kColdPinRing; ++i) {
+        if (cold_pin_ev[i]) { (void)hipEventDestroy(cold_pin_ev[i]); cold_pin_ev[i] = nullptr; }
+    }
+    if (cold_h2d_done) { (void)hipEventDestroy(cold_h2d_done); cold_h2d_done = nullptr; }
+    if (cold_h2d_stream) { (void)hipStreamDestroy(cold_h2d_stream); cold_h2d_stream = nullptr; }
+    if (h_cold_pin_ring) { (void)hipHostFree(h_cold_pin_ring); h_cold_pin_ring = nullptr; }
+    for (auto& lw : layers) {
+        if (lw.ple.h_staged_pin) { (void)hipHostFree(lw.ple.h_staged_pin); lw.ple.h_staged_pin = nullptr; }
+    }
+    for (auto& slot : slots) {
+        for (auto* p : slot.k_mirror) if (p) (void)hipHostFree(p);
+        for (auto* p : slot.v_mirror) if (p) (void)hipHostFree(p);
+    }
+    if (d_h_pool_ids_pinned) (void)hipHostFree(d_h_pool_ids_pinned);
     for (auto& g : decode_graphs) {
         if (g) (void)hipGraphExecDestroy(g);
     }
@@ -618,7 +584,7 @@ void Qwen4Model::gemm_bf16(int M, int N, int K, const __hip_bfloat16* A, const _
         launch_qwen4_bf16_gemv(A, B, C, N, K, stream);
         return;
     }
-    if (rocm_is_wave64() && (M == 1 || (M <= 4 && N < 16384)) && (K % 8) == 0) {
+    if ((M == 1 || (M <= 4 && N < 16384)) && (K % 8) == 0) {
         launch_bf16_gemv(A, B, C, M, N, K, stream);
         return;
     }
@@ -700,7 +666,7 @@ void Qwen4Model::gemm_bf16(int M, int N, int K, const __hip_bfloat16* A, const _
 void Qwen4Model::linear_proj(int M, int N, int K, const __hip_bfloat16* A, const __hip_bfloat16* B_bf16,
                              const Qwen4Nvfp4Weight& B_fp4, __hip_bfloat16* C) {
     if (fast_fp8 && B_fp4.fp4 && M <= 4) {
-        launch_nvfp4_gemv(A, B_fp4.fp4, B_fp4.sc, C, M, N, K, stream, nullptr, nullptr, B_fp4.global_scale);
+        launch_nvfp4_gemv(A, B_fp4.fp4, B_fp4.sc, C, M, N, K, stream);
     } else {
         gemm_bf16(M, N, K, A, B_bf16, C);
     }
@@ -715,6 +681,42 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
     if (const char* qb = std::getenv("WARPGRID_Q4_QSA_BUDGET")) {
         int b = std::atoi(qb);
         if (b >= 256) cfg.indexer_budget = b;
+    }
+    // Cold-MoE expert streaming: default ON for qwen4-rocm (the resident path
+    // cannot fit a 35B MoE in 20 GB VRAM). Set WARPGRID_Q4_COLD_MOE=0 to
+    // restore the resident-experts path explicitly.
+    cold_moe_active = true;
+    if (const char* cm = std::getenv("WARPGRID_Q4_COLD_MOE")) {
+        cold_moe_active = (std::atoi(cm) != 0);
+    }
+    cold_pool_slots = Qwen4ColdExpertStageLayout::parse_pool_slots_env(
+        std::getenv("WARPGRID_Q4_COLD_POOL"));
+    const Qwen4RocmCacheOptions cache;
+    kv_stream = cache.stream;
+    // L2 host tier: routed experts cached in host RAM after first touch.
+    // Explicit WARPGRID_Q4_COLD_RAM_TIER=0/1 wins; otherwise `--ram-budget > 0`
+    // or `WARPGRID_Q4_COLD_RAM_GB > 0` enables the tier even on <25 GiB hosts,
+    // matching CUDA, and hosts with >=25 GiB available auto-enable full RAM tier.
+    {
+        unsigned long long mem_avail_kb = 0;
+        std::ifstream mi("/proc/meminfo");
+        std::string line;
+        while (std::getline(mi, line)) {
+            if (line.compare(0, 13, "MemAvailable:") == 0) {
+                std::sscanf(line.c_str(), "MemAvailable: %llu", &mem_avail_kb);
+                break;
+            }
+        }
+        const double avail_gib = (double)mem_avail_kb / 1048576.0;
+        const double env_ram_gb = Qwen4ColdExpertStageLayout::parse_positive_gb_env(
+            std::getenv("WARPGRID_Q4_COLD_RAM_GB"));
+        cold_ram_tier = Qwen4ColdExpertStageLayout::resolve_ram_tier_enabled(
+            std::getenv("WARPGRID_Q4_COLD_RAM_TIER"), ram_budget_gb, env_ram_gb, avail_gib);
+        if (cold_ram_tier) {
+            fprintf(stderr, "[warpgrid-qwen4-rocm] RAM tier enabled: MemAvailable=%.1f GiB "
+                    "(ram_budget=%.2f GiB; WARPGRID_Q4_COLD_RAM_TIER=0 to disable)\n",
+                    avail_gib, env_ram_gb > 0.0 ? env_ram_gb : ram_budget_gb);
+        }
     }
     max_seq_len = max_seq;
     max_slots = std::max(1, n_slots);
@@ -755,127 +757,20 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         return reinterpret_cast<__hip_bfloat16*>(st.load_to_gpu(name, scratch));
     };
 
-    auto load_global_scale = [&](const std::string& gs_name) -> float {
-        const auto& m_gs = st.info(gs_name);
-        int64_t nelem = 1;
-        for (int64_t d : m_gs.shape) nelem *= d;
-        if (nelem != 1) {
-            throw std::runtime_error("NVFP4 global_scale must be scalar (1 element) for " + gs_name);
-        }
-        if (m_gs.dtype == "F32" && m_gs.nbytes == 4) {
-            float val = 1.0f;
-            st.read_into(gs_name, &val, sizeof(float));
-            return val;
-        }
-        if (m_gs.dtype == "BF16" && m_gs.nbytes == 2) {
-            uint16_t u16 = 0;
-            st.read_into(gs_name, &u16, sizeof(uint16_t));
-            uint32_t u32 = (uint32_t)u16 << 16;
-            float f = 1.0f;
-            std::memcpy(&f, &u32, sizeof(float));
-            return f;
-        }
-        if (m_gs.dtype == "F16" && m_gs.nbytes == 2) {
-            uint16_t u16 = 0;
-            st.read_into(gs_name, &u16, sizeof(uint16_t));
-            __half h;
-            std::memcpy(&h, &u16, sizeof(h));
-            return __half2float(h);
-        }
-        throw std::runtime_error("Unsupported NVFP4 global_scale dtype/size (" + m_gs.dtype + ", " +
-                                 std::to_string(m_gs.nbytes) + "B) for " + gs_name);
-    };
-
-    auto validate_nvfp4_sidecars = [&](const std::string& name, int N, int K) {
-        if (!st.has(name + "_scale") || !st.has(name + "_scale_2")) {
-            throw std::runtime_error("Incomplete NVFP4 checkpoint: U8 weight " + name +
-                                     " is missing required _scale or _scale_2 sidecar");
-        }
-        const auto& m_fp4 = st.info(name);
-        const auto& m_sc  = st.info(name + "_scale");
-        if (m_sc.dtype != "F8_E4M3" && m_sc.dtype != "U8") {
-            throw std::runtime_error("Unsupported NVFP4 _scale dtype (" + m_sc.dtype + ") for " + name);
-        }
-        if ((K & 15) != 0 ||
-            m_fp4.shape.size() != 2 || m_fp4.shape[0] != N || m_fp4.shape[1] != (K / 2) ||
-            m_sc.shape.size()  != 2 || m_sc.shape[0]  != N || m_sc.shape[1]  != (K / 16) ||
-            m_fp4.nbytes != (size_t)N * (K / 2) ||
-            m_sc.nbytes  != (size_t)N * (K / 16)) {
-            throw std::runtime_error("Invalid NVFP4 tensor dimensions or byte size for " + name);
-        }
-    };
-
-    auto load_linear_weight = [&](const std::string& name, int N, int K, __hip_bfloat16*& out_bf16, Qwen4Nvfp4Weight& out_fp4) {
-        if (st.has(name) && st.info(name).dtype == "U8") {
-            validate_nvfp4_sidecars(name, N, K);
-            out_fp4.N = N;
-            out_fp4.K = K;
-            out_fp4.fp4 = reinterpret_cast<uint8_t*>(st.load_to_gpu(name, scratch));
-            out_fp4.sc  = reinterpret_cast<uint8_t*>(st.load_to_gpu(name + "_scale", scratch));
-            out_fp4.global_scale = load_global_scale(name + "_scale_2");
-            out_bf16 = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * (size_t)N * K));
-            launch_dequantize_nvfp4_to_bf16(out_fp4.fp4, out_fp4.sc, out_fp4.global_scale, out_bf16, N, K, stream);
-        } else {
-            if (st.has(name) && st.info(name).dtype != "BF16") {
-                throw std::runtime_error("Expected BF16 or U8 NVFP4 weight for " + name + ", got " + st.info(name).dtype);
-            }
-            out_bf16 = load_bf16(name);
-            out_fp4 = quantize_nvfp4(out_bf16, N, K);
-        }
-    };
-
-    auto load_or_dequant_bf16 = [&](const std::string& name, int N, int K) -> __hip_bfloat16* {
-        if (st.has(name) && st.info(name).dtype == "U8") {
-            validate_nvfp4_sidecars(name, N, K);
-            const auto& m_fp4 = st.info(name);
-            const auto& m_sc = st.info(name + "_scale");
-            struct GpuBufGuard {
-                void* p = nullptr;
-                ~GpuBufGuard() { if (p) hipFree(p); }
-            };
-            GpuBufGuard g_fp4, g_sc;
-            Q4_HIP_CHECK(hipMalloc(&g_fp4.p, m_fp4.nbytes));
-            Q4_HIP_CHECK(hipMalloc(&g_sc.p, m_sc.nbytes));
-
-            std::vector<uint8_t> h_fp4(m_fp4.nbytes);
-            std::vector<uint8_t> h_sc(m_sc.nbytes);
-            st.read_into(name, h_fp4.data(), h_fp4.size());
-            st.read_into(name + "_scale", h_sc.data(), h_sc.size());
-
-            Q4_HIP_CHECK(hipMemcpy(g_fp4.p, h_fp4.data(), m_fp4.nbytes, hipMemcpyHostToDevice));
-            Q4_HIP_CHECK(hipMemcpy(g_sc.p, h_sc.data(), m_sc.nbytes, hipMemcpyHostToDevice));
-
-            float gs = load_global_scale(name + "_scale_2");
-
-            __hip_bfloat16* bf16 = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * (size_t)N * K));
-            launch_dequantize_nvfp4_to_bf16(reinterpret_cast<const uint8_t*>(g_fp4.p),
-                                           reinterpret_cast<const uint8_t*>(g_sc.p),
-                                           gs, bf16, N, K, stream);
-            Q4_HIP_CHECK(hipStreamSynchronize(stream));
-            return bf16;
-        }
-        if (st.has(name) && st.info(name).dtype != "BF16") {
-            throw std::runtime_error("Expected BF16 or U8 NVFP4 weight for " + name + ", got " + st.info(name).dtype);
-        }
-        return load_bf16(name);
-    };
-
     embed_w = load_bf16("model.language_model.embed_tokens.weight");
-    if (cfg.tie_word_embeddings) {
-        lm_head_w = embed_w;
-        lm_head_fp4 = quantize_nvfp4(lm_head_w, cfg.vocab_size, cfg.hidden_size);
-    } else {
-        load_linear_weight("lm_head.weight", cfg.vocab_size, cfg.hidden_size, lm_head_w, lm_head_fp4);
-    }
+    lm_head_w = cfg.tie_word_embeddings ? embed_w : load_bf16("lm_head.weight");
+    lm_head_fp4 = quantize_nvfp4(lm_head_w, cfg.vocab_size, cfg.hidden_size);
     lm_head_fp8_w = quantize_fp8(lm_head_w, cfg.vocab_size, cfg.hidden_size);
 
     auto load_hc = [&](const std::string& prefix, bool with_inject) -> Qwen4HCWeights {
         Qwen4HCWeights hc;
-        int hc_D_l = cfg.hc_count * cfg.hidden_size;
         hc.hc_norm = load_bf16(prefix + ".hc_norm.weight");
-        load_linear_weight(prefix + ".input_mix_weight_down.weight", cfg.hc_lowrank, hc_D_l, hc.input_mix_weight_down, hc.down_fp4);
-        load_linear_weight(prefix + ".input_mix_weight_up.weight", hc_D_l, cfg.hc_lowrank, hc.input_mix_weight_up, hc.up_fp4);
+        hc.input_mix_weight_down = load_bf16(prefix + ".input_mix_weight_down.weight");
+        hc.input_mix_weight_up = load_bf16(prefix + ".input_mix_weight_up.weight");
+        hc.down_fp4 = quantize_nvfp4(hc.input_mix_weight_down, cfg.hc_lowrank, cfg.hc_count * cfg.hidden_size);
+        hc.up_fp4 = quantize_nvfp4(hc.input_mix_weight_up, cfg.hc_count * cfg.hidden_size, cfg.hc_lowrank);
         if (qwen4_rocm_supports_chunked_deltanet() && cfg.hc_count == 4 && (cfg.hidden_size % 16) == 0 && (cfg.hc_lowrank % 32) == 0) {
+            int hc_D_l = cfg.hc_count * cfg.hidden_size;
             hc.up_swz_weight = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * (size_t)hc_D_l * cfg.hc_lowrank));
             launch_qwen4_swizzle_bf16_mfma(hc.input_mix_weight_up, hc.up_swz_weight, hc_D_l, cfg.hc_lowrank, stream);
             if (fast_fp8 && (cfg.hc_lowrank % 128) == 0) {
@@ -886,7 +781,8 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             }
         }
         if (with_inject) {
-            hc.block_inject_weight = load_or_dequant_bf16(prefix + ".block_inject_weight.weight", cfg.hc_count, hc_D_l);
+            hc.block_inject_weight = load_bf16(prefix + ".block_inject_weight.weight");
+            int hc_D_l = cfg.hc_count * cfg.hidden_size;
             int n_pad = (cfg.hc_lowrank + cfg.hc_count + 15) & ~15;
             size_t down_elems = (size_t)cfg.hc_lowrank * hc_D_l;
             size_t inj_elems  = (size_t)cfg.hc_count * hc_D_l;
@@ -927,15 +823,20 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
     const size_t down_w_one = (size_t)D * (inter / 2);
     const size_t down_sc_one = (size_t)D * (inter / 16);
 
-    std::vector<uint8_t> h_wg((size_t)Eloc * gate_w_one);
-    std::vector<uint8_t> h_wg_sc((size_t)Eloc * gate_sc_one);
-    std::vector<float>   h_wg_gs(Eloc);
-    std::vector<uint8_t> h_wu((size_t)Eloc * gate_w_one);
-    std::vector<uint8_t> h_wu_sc((size_t)Eloc * gate_sc_one);
-    std::vector<float>   h_wu_gs(Eloc);
-    std::vector<uint8_t> h_wd((size_t)Eloc * down_w_one);
-    std::vector<uint8_t> h_wd_sc((size_t)Eloc * down_sc_one);
-    std::vector<float>   h_wd_gs(Eloc);
+    // Cold-MoE: skip the full host staging vectors (~128 MB/layer) entirely.
+    std::vector<uint8_t> h_wg, h_wg_sc, h_wu, h_wu_sc, h_wd, h_wd_sc;
+    std::vector<float>   h_wg_gs, h_wu_gs, h_wd_gs;
+    if (!cold_moe_active) {
+        h_wg.assign((size_t)Eloc * gate_w_one, 0);
+        h_wg_sc.assign((size_t)Eloc * gate_sc_one, 0);
+        h_wg_gs.assign(Eloc, 0.0f);
+        h_wu.assign((size_t)Eloc * gate_w_one, 0);
+        h_wu_sc.assign((size_t)Eloc * gate_sc_one, 0);
+        h_wu_gs.assign(Eloc, 0.0f);
+        h_wd.assign((size_t)Eloc * down_w_one, 0);
+        h_wd_sc.assign((size_t)Eloc * down_sc_one, 0);
+        h_wd_gs.assign(Eloc, 0.0f);
+    }
 
     for (int l = 0; l < cfg.num_hidden_layers; ++l) {
         auto& lw = layers[l];
@@ -953,8 +854,10 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             lw.ple.ple_index = ple_idx;
             std::string pp = lp + ".ple";
             lw.ple.conv1d_w = load_bf16(pp + ".conv1d.weight");
-            load_linear_weight(pp + ".key_proj.weight", cfg.hc_count * D, cfg.ple_embed_dim, lw.ple.key_proj, lw.ple.key_proj_fp4);
-            load_linear_weight(pp + ".value_proj.weight", D, cfg.ple_embed_dim, lw.ple.value_proj, lw.ple.value_proj_fp4);
+            lw.ple.key_proj = load_bf16(pp + ".key_proj.weight");
+            lw.ple.value_proj = load_bf16(pp + ".value_proj.weight");
+            lw.ple.key_proj_fp4 = quantize_nvfp4(lw.ple.key_proj, cfg.hc_count * D, cfg.ple_embed_dim);
+            lw.ple.value_proj_fp4 = quantize_nvfp4(lw.ple.value_proj, D, cfg.ple_embed_dim);
             lw.ple.norm_conv = load_bf16(pp + ".norm_conv.weight");
             lw.ple.norm_key = load_bf16(pp + ".norm_key.weight");
             lw.ple.norm_query = load_bf16(pp + ".norm_query.weight");
@@ -967,20 +870,79 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             if (st.has(ep + ".ngram_embedding.weight_scale")) {
                 st.read_into(ep + ".ngram_embedding.weight_scale", &lw.ple.ngram_weight_scale, sizeof(float));
             }
-            fprintf(stderr, "[warpgrid-qwen4-rocm] Loading %d FP8 PLE n-gram shards (scale=%.6f)...\n",
-                    cfg.split_ngram_parts, lw.ple.ngram_weight_scale);
-            lw.ple.h_shard_ptrs.resize(cfg.split_ngram_parts);
-            for (int s = 0; s < cfg.split_ngram_parts; ++s) {
-                std::string sname = ep + ".ngram_embedding.shard_" + std::to_string(s) + ".weight";
-                if (s == 0) {
+
+            // PLE NVMe staging: default ON for qwen4-rocm (19 GiB of shards
+            // cannot be resident alongside the rest). Explicit disable via env.
+            const char* nvme_ple_env = std::getenv("WARPGRID_Q4_NVME_PLE");
+            const bool want_nvme = nvme_ple_env ? (std::atoi(nvme_ple_env) != 0) : true;
+            if (want_nvme) {
+                // NVMe staging: shards stay on disk; host locates rows per token.
+                // Validate geometry before committing (advisor gate).
+                lw.ple.shard_names.resize(cfg.split_ngram_parts);
+                lw.ple.mapped_shards.resize(cfg.split_ngram_parts);
+                for (int s = 0; s < cfg.split_ngram_parts; ++s) {
+                    std::string sname = ep + ".ngram_embedding.shard_" + std::to_string(s) + ".weight";
                     const auto& m = st.info(sname);
-                    lw.ple.rows_per_shard = m.shape[0];
+                    if (m.dtype != "F8_E4M3") {
+                        throw std::runtime_error("PLE NVMe: unexpected shard dtype " + m.dtype);
+                    }
+                    if (m.shape.size() != 2 || m.shape[1] != 128) {
+                        throw std::runtime_error("PLE NVMe: unexpected shard shape");
+                    }
+                    if (s == 0) lw.ple.rows_per_shard = m.shape[0];
+                    lw.ple.shard_names[s] = sname;
+                    // A short last shard still uses read_slice's per-row bounds check.
+                    if (m.nbytes / 128u >= (size_t)lw.ple.rows_per_shard)
+                        lw.ple.mapped_shards[s] = st.tensor_ptr(sname);
                 }
-                lw.ple.h_shard_ptrs[s] = reinterpret_cast<uint8_t*>(st.load_to_gpu(sname, scratch));
+                if (lw.ple.rows_per_shard <= 0) {
+                    throw std::runtime_error("PLE NVMe: invalid rows_per_shard");
+                }
+                // Host copies of the locate inputs (i64 records are tiny).
+                lw.ple.h_mult.resize(3);
+                st.read_into(ep + ".layer_multipliers", lw.ple.h_mult.data(), sizeof(int64_t) * 3);
+                lw.ple.h_head_vs.resize(16);
+                st.read_into(ep + ".ngram_heads_vocab_sizes", lw.ple.h_head_vs.data(), sizeof(int64_t) * 16);
+                lw.ple.h_head_off.resize(16);
+                st.read_into(ep + ".ngram_heads_offsets", lw.ple.h_head_off.data(), sizeof(int64_t) * 16);
+                for (int h = 0; h < 16; ++h) {
+                    if (lw.ple.h_head_vs[h] <= 0) {
+                        throw std::runtime_error("PLE NVMe: non-positive head vocab size");
+                    }
+                }
+                // Staging buffers: device mirror owned by owned_allocs; pinned host buffer
+                // enables true async DMA on the 4 MiB per-chunk PLE upload.
+                const size_t ple_stage_bytes = (size_t)max_batch_tokens * 16u * 128u;
+                lw.ple.h_staged.assign(ple_stage_bytes, 0);
+                Q4_HIP_CHECK(hipHostAlloc(reinterpret_cast<void**>(&lw.ple.h_staged_pin),
+                                          ple_stage_bytes, hipHostMallocDefault));
+                lw.ple.d_staged = reinterpret_cast<uint8_t*>(gpu_alloc(ple_stage_bytes));
+                lw.ple.nvme_mode = true;
+                ple_nvme_enabled = true;
+                fprintf(stderr,
+                        "[warpgrid-qwen4-rocm] PLE NVMe staging ENABLED: %d FP8 shards kept on disk "
+                        "(saved ~%.2f GiB VRAM, scale=%.6f, staging=%.1f KiB). "
+                        "HIP graphs are DISABLED while staging is active (host staging is not replay-safe).\n",
+                        cfg.split_ngram_parts,
+                        (double)((size_t)cfg.split_ngram_parts * lw.ple.rows_per_shard * 128u) / (1024.0 * 1024.0 * 1024.0),
+                        lw.ple.ngram_weight_scale,
+                        (double)((size_t)max_batch_tokens * 16u * 128u) / 1024.0);
+            } else {
+                fprintf(stderr, "[warpgrid-qwen4-rocm] Loading %d FP8 PLE n-gram shards (scale=%.6f)...\n",
+                        cfg.split_ngram_parts, lw.ple.ngram_weight_scale);
+                lw.ple.h_shard_ptrs.resize(cfg.split_ngram_parts);
+                for (int s = 0; s < cfg.split_ngram_parts; ++s) {
+                    std::string sname = ep + ".ngram_embedding.shard_" + std::to_string(s) + ".weight";
+                    if (s == 0) {
+                        const auto& m = st.info(sname);
+                        lw.ple.rows_per_shard = m.shape[0];
+                    }
+                    lw.ple.h_shard_ptrs[s] = reinterpret_cast<uint8_t*>(st.load_to_gpu(sname, scratch));
+                }
+                lw.ple.d_shard_ptrs = reinterpret_cast<uint8_t**>(gpu_alloc(sizeof(uint8_t*) * cfg.split_ngram_parts));
+                Q4_HIP_CHECK(hipMemcpy(lw.ple.d_shard_ptrs, lw.ple.h_shard_ptrs.data(),
+                                       sizeof(uint8_t*) * cfg.split_ngram_parts, hipMemcpyHostToDevice));
             }
-            lw.ple.d_shard_ptrs = reinterpret_cast<uint8_t**>(gpu_alloc(sizeof(uint8_t*) * cfg.split_ngram_parts));
-            Q4_HIP_CHECK(hipMemcpy(lw.ple.d_shard_ptrs, lw.ple.h_shard_ptrs.data(),
-                                   sizeof(uint8_t*) * cfg.split_ngram_parts, hipMemcpyHostToDevice));
         }
 
         if (lw.is_linear) {
@@ -988,12 +950,15 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             lw.lin_A_log = load_bf16(ap + ".A_log");
             lw.lin_dt_bias = load_bf16(ap + ".dt_bias");
             lw.lin_conv1d_w = load_bf16(ap + ".conv1d.weight");
-            load_linear_weight(ap + ".in_proj_qkv.weight", lin_conv_dim_loc, D, lw.lin_in_proj_qkv, lw.lin_qkv_fp4);
-            load_linear_weight(ap + ".in_proj_z.weight", val_dim_loc, D, lw.lin_in_proj_z, lw.lin_z_fp4);
+            lw.lin_in_proj_qkv = load_bf16(ap + ".in_proj_qkv.weight");
+            lw.lin_in_proj_z = load_bf16(ap + ".in_proj_z.weight");
             lw.lin_in_proj_a = load_bf16(ap + ".in_proj_a.weight");
             lw.lin_in_proj_b = load_bf16(ap + ".in_proj_b.weight");
             lw.lin_norm_w = load_bf16(ap + ".norm.weight");
-            load_linear_weight(ap + ".out_proj.weight", D, val_dim_loc, lw.lin_out_proj, lw.lin_out_fp4);
+            lw.lin_out_proj = load_bf16(ap + ".out_proj.weight");
+            lw.lin_qkv_fp4 = quantize_nvfp4(lw.lin_in_proj_qkv, lin_conv_dim_loc, D);
+            lw.lin_z_fp4 = quantize_nvfp4(lw.lin_in_proj_z, val_dim_loc, D);
+            lw.lin_out_fp4 = quantize_nvfp4(lw.lin_out_proj, D, val_dim_loc);
             if ((lin_conv_dim_loc % 8) == 0 && (val_dim_loc % 8) == 0 && (lin_vh_loc % 8) == 0) {
                 size_t n_tot = (size_t)lin_conv_dim_loc + val_dim_loc + 2 * lin_vh_loc;
                 lw.lin_in_proj_qkvzab = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * n_tot * D));
@@ -1011,15 +976,20 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         } else {
             std::string ap = lp + ".self_attn";
             int idx_qk_dim_l = (cfg.indexer_n_heads + cfg.indexer_kv_heads) * cfg.indexer_head_dim;
-            load_linear_weight(ap + ".q_proj.weight", q_dim_loc * 2, D, lw.attn_q_proj, lw.attn_q_fp4);
-            load_linear_weight(ap + ".k_proj.weight", kv_dim_loc, D, lw.attn_k_proj, lw.attn_k_fp4);
-            load_linear_weight(ap + ".v_proj.weight", kv_dim_loc, D, lw.attn_v_proj, lw.attn_v_fp4);
-            load_linear_weight(ap + ".o_proj.weight", D, q_dim_loc, lw.attn_o_proj, lw.attn_o_fp4);
+            lw.attn_q_proj = load_bf16(ap + ".q_proj.weight");
+            lw.attn_k_proj = load_bf16(ap + ".k_proj.weight");
+            lw.attn_v_proj = load_bf16(ap + ".v_proj.weight");
+            lw.attn_o_proj = load_bf16(ap + ".o_proj.weight");
             lw.attn_q_norm = load_bf16(ap + ".q_norm.weight");
             lw.attn_k_norm = load_bf16(ap + ".k_norm.weight");
-            load_linear_weight(ap + ".indexer.index_qk_proj.weight", idx_qk_dim_l, D, lw.idx_qk_proj, lw.idx_qk_fp4);
+            lw.idx_qk_proj = load_bf16(ap + ".indexer.index_qk_proj.weight");
             lw.idx_q_norm = load_bf16(ap + ".indexer.q_layernorm.weight");
             lw.idx_k_norm = load_bf16(ap + ".indexer.k_layernorm.weight");
+            lw.attn_q_fp4 = quantize_nvfp4(lw.attn_q_proj, q_dim_loc * 2, D);
+            lw.attn_k_fp4 = quantize_nvfp4(lw.attn_k_proj, kv_dim_loc, D);
+            lw.attn_v_fp4 = quantize_nvfp4(lw.attn_v_proj, kv_dim_loc, D);
+            lw.attn_o_fp4 = quantize_nvfp4(lw.attn_o_proj, D, q_dim_loc);
+            lw.idx_qk_fp4 = quantize_nvfp4(lw.idx_qk_proj, idx_qk_dim_l, D);
             if (((q_dim_loc * 2) % 8) == 0 && (kv_dim_loc % 8) == 0 && (idx_qk_dim_l % 8) == 0) {
                 size_t n_tot = (size_t)q_dim_loc * 2 + 2 * kv_dim_loc + idx_qk_dim_l;
                 lw.attn_qkvi_proj = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * n_tot * D));
@@ -1038,10 +1008,13 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
 
         std::string mp = lp + ".mlp";
         lw.moe_gate = load_bf16(mp + ".gate.weight");
-        load_linear_weight(mp + ".shared_expert.gate_proj.weight", sh_inter_loc, D, lw.shared_gate_proj, lw.shared_gate_fp4);
-        load_linear_weight(mp + ".shared_expert.up_proj.weight", sh_inter_loc, D, lw.shared_up_proj, lw.shared_up_fp4);
-        load_linear_weight(mp + ".shared_expert.down_proj.weight", D, sh_inter_loc, lw.shared_down_proj, lw.shared_down_fp4);
+        lw.shared_gate_proj = load_bf16(mp + ".shared_expert.gate_proj.weight");
+        lw.shared_up_proj = load_bf16(mp + ".shared_expert.up_proj.weight");
+        lw.shared_down_proj = load_bf16(mp + ".shared_expert.down_proj.weight");
         lw.shared_expert_gate = load_bf16(mp + ".shared_expert_gate.weight");
+        lw.shared_gate_fp4 = quantize_nvfp4(lw.shared_gate_proj, sh_inter_loc, D);
+        lw.shared_up_fp4 = quantize_nvfp4(lw.shared_up_proj, sh_inter_loc, D);
+        lw.shared_down_fp4 = quantize_nvfp4(lw.shared_down_proj, D, sh_inter_loc);
         {
             int n_pad = (E + 2 * sh_inter_loc + 1 + 15) & ~15;
             lw.shared_gu_glogit = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * (size_t)n_pad * D));
@@ -1057,6 +1030,26 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             lw.shared_gu_glogit_fp8 = quantize_fp8(lw.shared_gu_glogit, n_pad, D);
         }
 
+        if (cold_moe_active) {
+            // Cold-MoE: resolve disk slices per expert; nothing enters VRAM here.
+            lw.moe_cold = true;
+            lw.cold_experts.resize(Eloc);
+            lw.cold_layer_base = l * cfg.num_experts;  // RAM-tier global index base
+            for (int el = 0; el < Eloc; ++el) {
+                int e = e_start_loc + el;
+                std::string ep = mp + ".experts." + std::to_string(e);
+                auto& es = lw.cold_experts[static_cast<size_t>(el)];
+                es.w_gate    = st.resolve(ep + ".gate_proj.weight");
+                es.w_gate_sc = st.resolve(ep + ".gate_proj.weight_scale");
+                es.w_gate_gs = st.resolve(ep + ".gate_proj.weight_scale_2");
+                es.w_up      = st.resolve(ep + ".up_proj.weight");
+                es.w_up_sc   = st.resolve(ep + ".up_proj.weight_scale");
+                es.w_up_gs   = st.resolve(ep + ".up_proj.weight_scale_2");
+                es.w_down    = st.resolve(ep + ".down_proj.weight");
+                es.w_down_sc = st.resolve(ep + ".down_proj.weight_scale");
+                es.w_down_gs = st.resolve(ep + ".down_proj.weight_scale_2");
+            }
+        } else {
         for (int el = 0; el < Eloc; ++el) {
             int e = e_start_loc + el;
             std::string ep = mp + ".experts." + std::to_string(e);
@@ -1092,6 +1085,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         Q4_HIP_CHECK(hipMemcpy(lw.w_down,    h_wd.data(),    h_wd.size(),    hipMemcpyHostToDevice));
         Q4_HIP_CHECK(hipMemcpy(lw.w_down_sc, h_wd_sc.data(), h_wd_sc.size(), hipMemcpyHostToDevice));
         Q4_HIP_CHECK(hipMemcpy(lw.w_down_gs, h_wd_gs.data(), sizeof(float) * Eloc, hipMemcpyHostToDevice));
+        }
 
         if (qwen4_rocm_supports_chunked_deltanet() && (D % 64) == 0 && (inter % 64) == 0) {
             size_t free_b = 0, total_b = 0;
@@ -1116,6 +1110,95 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
                 }
             }
         }
+    }
+
+    // Cold-MoE pool allocation: shared across all MoE layers, contiguous [S slots].
+    // Default 4096 slots (~6.75 GiB): measured 34.4 vs 25.6 tok/s decode at
+    // 2048 (evictions 0 vs frequent). Override with WARPGRID_Q4_COLD_POOL or
+    // WARPGRID_Q4_COLD_POOL_GB / --vram-budget (clamped against free VRAM minus
+    // KV/prefix/scratch reservations and sized via ink::expert_slot_count).
+    if (cold_moe_active) {
+        cold_stage_layout = Qwen4ColdExpertStageLayout::make(
+            gate_w_one, gate_sc_one, down_w_one, down_sc_one);
+        const int total_experts = cfg.num_hidden_layers * cfg.num_experts;
+        double pool_budget_gb = vram_budget_gb;
+        const double env_pool_gb = Qwen4ColdExpertStageLayout::parse_positive_gb_env(
+            std::getenv("WARPGRID_Q4_COLD_POOL_GB"));
+        if (env_pool_gb > 0.0) pool_budget_gb = env_pool_gb;
+        size_t max_pool_bytes = std::numeric_limits<size_t>::max();
+        size_t free_vram = 0, total_vram = 0;
+        if (hipMemGetInfo(&free_vram, &total_vram) == hipSuccess) {
+            const size_t reserve_bytes = Qwen4ColdExpertStageLayout::estimate_post_pool_vram_reserve(
+                cfg, max_seq_len, max_slots, max_batch_tokens, kv_stream, cache.prefix_gb);
+            max_pool_bytes = Qwen4ColdExpertStageLayout::clamp_vram_budget_bytes(
+                pool_budget_gb, free_vram, reserve_bytes);
+        }
+        cold_pool_slots = Qwen4ColdExpertStageLayout::plan_pool_slots(
+            cold_pool_slots, pool_budget_gb, cold_stage_layout.raw_bytes,
+            total_experts, 4096, cfg.num_experts, max_pool_bytes);
+        const size_t S = static_cast<size_t>(cold_pool_slots);
+        cold_lru.init(cold_pool_slots, cfg.num_experts);
+        pool_w_gate    = reinterpret_cast<uint8_t*>(gpu_alloc(S * gate_w_one));
+        pool_w_gate_sc = reinterpret_cast<uint8_t*>(gpu_alloc(S * gate_sc_one));
+        pool_w_gate_gs = reinterpret_cast<float*>(gpu_alloc(S * sizeof(float)));
+        pool_w_up      = reinterpret_cast<uint8_t*>(gpu_alloc(S * gate_w_one));
+        pool_w_up_sc   = reinterpret_cast<uint8_t*>(gpu_alloc(S * gate_sc_one));
+        pool_w_up_gs   = reinterpret_cast<float*>(gpu_alloc(S * sizeof(float)));
+        pool_w_down    = reinterpret_cast<uint8_t*>(gpu_alloc(S * down_w_one));
+        pool_w_down_sc = reinterpret_cast<uint8_t*>(gpu_alloc(S * down_sc_one));
+        pool_w_down_gs = reinterpret_cast<float*>(gpu_alloc(S * sizeof(float)));
+        // 32-slot pinned async DMA ring coordinated through ink::ExpertReadQueue<kColdPinRing>.
+        cold_expert_stage_bytes = cold_stage_layout.aligned_bytes;
+        Q4_HIP_CHECK(hipHostAlloc(reinterpret_cast<void**>(&h_cold_pin_ring),
+                                  (size_t)kColdPinRing * cold_expert_stage_bytes,
+                                  hipHostMallocDefault));
+        Q4_HIP_CHECK(hipStreamCreateWithFlags(&cold_h2d_stream, hipStreamNonBlocking));
+        Q4_HIP_CHECK(hipEventCreateWithFlags(&cold_h2d_done, hipEventDisableTiming));
+        for (int i = 0; i < kColdPinRing; ++i) {
+            Q4_HIP_CHECK(hipEventCreateWithFlags(&cold_pin_ev[i], hipEventDisableTiming));
+        }
+        cold_dma_ring.init(Qwen4ColdDmaRing<kColdPinRing>::kDefaultIoThreads);
+        cold_nvme_bytes_read = 0;
+        cold_ram_misses = 0;
+        // L2 host tier: full direct-mapped by default when enabled, or bounded
+        // RAM LRU when --ram-budget / WARPGRID_Q4_COLD_RAM_GB is specified.
+        if (cold_ram_tier) {
+            double eff_ram_gb = ram_budget_gb;
+            const double env_ram_gb = Qwen4ColdExpertStageLayout::parse_positive_gb_env(
+                std::getenv("WARPGRID_Q4_COLD_RAM_GB"));
+            if (env_ram_gb > 0.0) eff_ram_gb = env_ram_gb;
+            const int ram_slots = Qwen4ColdExpertStageLayout::plan_ram_tier_slots(
+                true, eff_ram_gb, cold_stage_layout.raw_bytes, total_experts);
+            cold_ram.init(cold_stage_layout, total_experts, ram_slots);
+            if (cold_ram.active()) {
+                const double ram_gib = static_cast<double>(cold_ram.total_bytes())
+                                     / (1024.0 * 1024.0 * 1024.0);
+                fprintf(stderr,
+                        "[warpgrid-qwen4-rocm] Cold-MoE RAM tier ENABLED: %d/%d experts in RAM "
+                        "(%.2f GiB, %s); VRAM misses stage from RAM instead of disk pread.\n",
+                        cold_ram.num_slots(), total_experts, ram_gib,
+                        cold_ram.direct_mapped() ? "direct" : "bounded-LRU");
+            }
+        } else {
+            cold_ram.reset();
+        }
+        h_topk.assign((size_t)max_batch_tokens * cfg.num_experts_per_tok, 0);
+        d_topk_pool_ids = reinterpret_cast<int32_t*>(
+            gpu_alloc(sizeof(int32_t) * (size_t)max_batch_tokens * cfg.num_experts_per_tok));
+        // Reusable staging buffers (sized once; stage_cold_moe reuses capacity).
+        cold_seen.assign(cfg.num_experts, 0);
+        cold_unique.reserve(cfg.num_experts);
+        cold_e_to_slot.assign(cfg.num_experts, -1);
+        cold_pool_ids.assign((size_t)max_batch_tokens * cfg.num_experts_per_tok, 0);
+        Q4_HIP_CHECK(hipHostAlloc(reinterpret_cast<void**>(&d_h_pool_ids_pinned),
+                                  sizeof(int32_t) * (size_t)max_batch_tokens * cfg.num_experts_per_tok,
+                                  hipHostMallocDefault));
+        fprintf(stderr,
+                "[warpgrid-qwen4-rocm] Cold-MoE ENABLED: %d pool slots (%.2f GiB), "
+                "routed experts stream via shared expert_offload.hpp + %d-slot pinned DMA ring.\n",
+                cold_pool_slots,
+                (double)(S * cold_stage_layout.raw_bytes) / (1024.0 * 1024.0 * 1024.0),
+                kColdPinRing);
     }
 
     int n_lin = cfg.num_linear_layers();
@@ -1152,10 +1235,23 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         sl.v_cache.resize(n_full);
         sl.idx_k_tail.resize(n_full);
         sl.idx_comp_k.resize(n_full);
+        if (kv_stream) { sl.k_mirror.assign(n_full, nullptr); sl.v_mirror.assign(n_full, nullptr); }
         for (int i = 0; i < n_full; ++i) {
             size_t kv_bytes = sizeof(__hip_bfloat16) * (size_t)max_seq_len * kv_heads_loc * cfg.head_dim;
-            sl.k_cache[i] = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(kv_bytes));
-            sl.v_cache[i] = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(kv_bytes));
+            if (kv_stream) {
+                // Authoritative KV lives in a pinned host mirror; VRAM holds only the
+                // shared per-layer stage (d_{k,v}_stage). Skip the full-seq per-layer
+                // VRAM cache entirely -> KV VRAM drops from n_full*2 to 1*2 full-layers.
+                // Streamed forwards share a single device stage. Resident-cache
+                // graphs and prefix snapshots cannot use these null pointers.
+                sl.k_cache[i] = nullptr;
+                sl.v_cache[i] = nullptr;
+                Q4_HIP_CHECK(hipHostMalloc((void**)&sl.k_mirror[i], kv_bytes, hipHostMallocDefault));
+                Q4_HIP_CHECK(hipHostMalloc((void**)&sl.v_mirror[i], kv_bytes, hipHostMallocDefault));
+            } else {
+                sl.k_cache[i] = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(kv_bytes));
+                sl.v_cache[i] = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(kv_bytes));
+            }
             sl.idx_k_tail[i] = reinterpret_cast<__hip_bfloat16*>(
                 gpu_alloc(sizeof(__hip_bfloat16) * cfg.indexer_compress_ratio * cfg.indexer_head_dim));
             sl.idx_comp_k[i] = reinterpret_cast<__hip_bfloat16*>(
@@ -1189,6 +1285,23 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
     d_hc_inj_alt   = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * T * cfg.hc_count));
     d_mixed        = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * T * D));
     d_sub_out      = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * T * D));
+    if (kv_stream) {
+        // Shared per-layer VRAM stage: holds one full-layer's [0..pos] KV at absolute
+        // positions (same layout as a k_cache[i]); reused across all full layers.
+        size_t stage_bytes = sizeof(__hip_bfloat16) * (size_t)max_seq_len * kv_heads_loc * cfg.head_dim;
+        d_k_stage = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(stage_bytes));
+        d_v_stage = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(stage_bytes));
+        const char* prefetch = std::getenv("WARPGRID_Q4_KV_PREFETCH");
+        if (!prefetch || std::atoi(prefetch) != 0) {
+            Q4_HIP_CHECK(hipStreamCreateWithFlags(&kv_copy_stream, hipStreamNonBlocking));
+            Q4_HIP_CHECK(hipEventCreateWithFlags(&kv_stage_free, hipEventDisableTiming));
+            Q4_HIP_CHECK(hipEventCreateWithFlags(&kv_stage_ready, hipEventDisableTiming));
+        }
+        fprintf(stderr, "[warpgrid-qwen4-rocm] KV stream: %.2f GiB host, %.2f GiB VRAM stage, "
+                "prefetch=%d, prefix snapshots disabled\n",
+                2.0 * stage_bytes * n_full * max_slots / 1073741824.0,
+                2.0 * stage_bytes / 1073741824.0, int(kv_copy_stream != nullptr));
+    }
 
     d_ple_emb      = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * T * cfg.ple_embed_dim));
     d_ple_key      = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * T * hc_D));
@@ -1248,12 +1361,15 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
     d_router_logits   = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * T * E));
     d_topk_ids        = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t) * T * cfg.num_experts_per_tok));
     d_topk_weights    = reinterpret_cast<float*>(gpu_alloc(sizeof(float) * T * cfg.num_experts_per_tok));
-    d_moe_exp_counts  = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t) * E));
-    d_moe_exp_offsets = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t) * (E + 1)));
-    d_moe_exp_cursors = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t) * E));
+    // Cold-MoE prefill routes through the grouped path keyed by POOL SLOT, so the
+    // per-group arrays must cover cold_pool_slots (>> E), not just E experts.
+    int moe_groups = cold_moe_active ? std::max(E, cold_pool_slots) : E;
+    d_moe_exp_counts  = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t) * moe_groups));
+    d_moe_exp_offsets = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t) * (moe_groups + 1)));
+    d_moe_exp_cursors = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t) * moe_groups));
     d_moe_sorted_tk   = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t) * T * cfg.num_experts_per_tok));
     d_moe_tk_to_sorted= reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t) * T * cfg.num_experts_per_tok));
-    size_t max_moe_tiles = ((size_t)T * cfg.num_experts_per_tok + 3) / 4 + E;
+    size_t max_moe_tiles = ((size_t)T * cfg.num_experts_per_tok + 3) / 4 + moe_groups;
     d_moe_tile_buf    = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t) * (1 + 3 * max_moe_tiles)));
     d_moe_x_sorted    = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * T * cfg.num_experts_per_tok * D));
     d_moe_down_sorted = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * T * cfg.num_experts_per_tok * D));
@@ -1347,21 +1463,13 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         draft_k = 0;
     }
 
-    bool enable_prefix_cache = true;
-    if (const char* pc = std::getenv("WARPGRID_Q4_PREFIX_CACHE")) {
-        enable_prefix_cache = (std::atoi(pc) != 0);
-    }
-    if (enable_prefix_cache) {
+    if (cache.prefix_gb > 0) {
         size_t blk_kv_elems = (size_t)kKvBlockSize * kv_heads_loc * cfg.head_dim;
         size_t blk_idx_elems = (size_t)(kKvBlockSize / cfg.indexer_compress_ratio) * cfg.indexer_head_dim;
         size_t bytes_per_block = (size_t)n_full * (2 * blk_kv_elems + blk_idx_elems) * sizeof(__hip_bfloat16);
         int blocks_per_seq = (max_seq_len + kKvBlockSize - 1) / kKvBlockSize;
         int desired_blocks = max_slots * blocks_per_seq;
-        double cap_gb = 8.0;
-        if (const char* pg = std::getenv("WARPGRID_Q4_PREFIX_GB")) {
-            cap_gb = std::max(1.0, std::atof(pg));
-        }
-        int cap_blocks = (int)((cap_gb * 1024.0 * 1024.0 * 1024.0) / (double)bytes_per_block);
+        int cap_blocks = (int)((cache.prefix_gb * 1073741824.0) / (double)bytes_per_block);
         num_kv_blocks = std::max(std::max(512, blocks_per_seq), std::min(desired_blocks, cap_blocks));
         num_snapshots = 16;
         kv_pool_k.resize(n_full);
@@ -1429,8 +1537,56 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT));
     }
     Q4_HIP_CHECK(hipStreamSynchronize(stream));
+    // On a single cold-MoE slot, keep several chunks' residuals in VRAM.
+    // Reuse the same routed experts and KV stage until this layer is done.
+    // Speculative taps and multiple PLE layers need separate per-chunk state.
+    const bool is_rdna_wave32 = (prop.warpSize == 32) &&
+        (std::strncmp(prop.gcnArchName, "gfx11", 5) == 0 ||
+         std::strncmp(prop.gcnArchName, "gfx12", 5) == 0);
+    if (cold_moe_active && max_slots == 1 && !df2.loaded && cfg.ple_layer_ids.size() <= 1 &&
+        is_rdna_wave32 && max_seq_len > max_batch_tokens) {
+        const char* setting = std::getenv("WARPGRID_Q4_PREFILL_CHUNKS");
+        const int chunks = setting ? std::max(1, std::atoi(setting)) : 32;
+        const size_t row_bytes = sizeof(__hip_bfloat16) * (size_t)hc_D;
+        size_t free_bytes = 0, total_bytes = 0;
+        Q4_HIP_CHECK(hipMemGetInfo(&free_bytes, &total_bytes));
+        constexpr size_t reserve = 1ULL << 30;
+        const size_t available = free_bytes > reserve ? free_bytes - reserve : 0;
+        const size_t by_memory = available / (row_bytes * max_batch_tokens);
+        const size_t extra = std::min<size_t>(max_seq_len - max_batch_tokens,
+            std::min<size_t>(chunks - 1, by_memory) * max_batch_tokens);
+        if (extra) {
+            d_prefill_hyper = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(extra * row_bytes));
+            prefill_window = max_batch_tokens + (int)extra;
+            fprintf(stderr, "[warpgrid-qwen4-rocm] Layer-major prefill: window=%d chunk=%d extra=%.1f MiB\n",
+                    prefill_window, max_batch_tokens, extra * row_bytes / 1048576.0);
+        }
+    }
     double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    if ((ple_nvme_enabled || cold_moe_active || kv_stream) && use_cuda_graph) {
+        // Host staging (PLE locate + read_slice, cold-expert LRU + pread) is not
+        // replay-safe inside a captured graph: sync during capture would fail and
+        // replays would consume stale data. Fall back to eager execution for the
+        // whole model while either staging mechanism is active.
+        use_cuda_graph = false;
+        fprintf(stderr,
+                "[warpgrid-qwen4-rocm] %s active: HIP graphs DISABLED "
+                "(eager decode/verify/batch paths).\n",
+                ple_nvme_enabled ? "PLE NVMe staging" : cold_moe_active ? "Cold-MoE expert streaming" : "KV streaming");
+    }
     fprintf(stderr, "[warpgrid-qwen4-rocm] Loaded in %.2f s\n", load_s);
+}
+
+void Qwen4Model::fill_cold_moe_metrics(ColdMoeMetrics& cm) const {
+    cm.active = cold_moe_active;
+    if (!cold_moe_active) return;
+    cm.total_expert_calls = cold_lru.hits() + cold_lru.misses();
+    cm.vram_hits = cold_lru.hits();
+    cm.pcie_streams = cold_lru.misses();
+    cm.vram_promotions = cold_lru.misses();
+    cm.ram_lru_misses = cold_ram_misses;
+    cm.lfu_decays = cold_lru.lfu_decays();
+    cm.nvme_bytes_read = cold_nvme_bytes_read;
 }
 
 void Qwen4Model::reset_cache(int slot_id) {
@@ -1609,7 +1765,409 @@ void Qwen4Model::print_profile() {
             prof.shared_ms * inv, prof.head_ms * inv);
 }
 
-void Qwen4Model::forward_hidden(const int32_t* h_tokens, int T, int start_pos, int slot_id, bool save_verify_snaps) {
+// ---------------------------------------------------------------------------
+// NVMe PLE staging helpers (WARPGRID_Q4_NVME_PLE=1)
+// ---------------------------------------------------------------------------
+
+// Bit-exact CPU mirror of qwen4_ple_ngram_lookup_kernel index math.
+// Copied from src/metal/metal_smallbox.hpp (qwen4_ple_ngram_locate) — keep the
+// uint64 multiplications EXACTLY as written: signed int64 multiplication would
+// introduce different overflow behavior for large token-hash products.
+struct Qwen4PleNvmeLocation {
+    int64_t shard = 0;
+    int64_t local_row = 0;
+};
+
+inline Qwen4PleNvmeLocation qwen4_ple_nvme_locate(
+    const int32_t* tokens,
+    const int64_t slot_tok_hist[2],
+    const int64_t mult[3],
+    const int64_t head_vs[16],
+    const int64_t head_off[16],
+    int32_t eos_token_id,
+    int64_t rows_per_shard,
+    uint32_t t,
+    uint32_t h)
+{
+    const int cur_idx = static_cast<int>(t) + 2;
+    const int64_t s0    = (cur_idx < 2)     ? slot_tok_hist[cur_idx]     : static_cast<int64_t>(tokens[cur_idx - 2]);
+    const int64_t prev1 = (cur_idx - 1 < 2) ? slot_tok_hist[cur_idx - 1] : static_cast<int64_t>(tokens[cur_idx - 3]);
+    const int64_t prev2 = (cur_idx - 2 < 2) ? slot_tok_hist[cur_idx - 2] : static_cast<int64_t>(tokens[cur_idx - 4]);
+
+    const int64_t eos = static_cast<int64_t>(eos_token_id);
+    const int64_t s1 = (prev1 == eos) ? eos : prev1;
+    const int64_t s2 = (prev1 == eos || prev2 == eos) ? eos : prev2;
+
+    int64_t mixed = static_cast<int64_t>(static_cast<uint64_t>(s0) * static_cast<uint64_t>(mult[0])) ^
+                    static_cast<int64_t>(static_cast<uint64_t>(s1) * static_cast<uint64_t>(mult[1]));
+    if (h >= 8u) {
+        mixed ^= static_cast<int64_t>(static_cast<uint64_t>(s2) * static_cast<uint64_t>(mult[2]));
+    }
+    const int64_t vs = head_vs[h];
+    int64_t r = mixed % vs;
+    if (r < 0) r += vs;
+    const int64_t global_row = r + head_off[h];
+    Qwen4PleNvmeLocation loc;
+    loc.shard = global_row / rows_per_shard;
+    loc.local_row = global_row % rows_per_shard;
+    return loc;
+}
+
+// Stage PLE rows on the host for one forward execution.
+//
+// n_seqs sequences (1 for single-slot paths, B for batch) each contribute L tokens;
+// h_slot_ids[b] is the slot whose device ple_tok_hist is authoritative for sequence b
+// (for single-slot paths h_slot_ids = &slot_id). The device history is copied back on
+// the current stream first — same-stream ordering observes any preceding reset/rollback
+// — then rows are located on the host and FP8 bytes gathered into ple.h_staged with
+// layout ((b*L + t)*16 + h)*128, uploaded to ple.d_staged.
+//
+// Host staging is only replay-safe OUTSIDE HIP graph capture: callers must run this
+// before graph launch (graphs are disabled while staging is active — see load()).
+void Qwen4Model::stage_ple_nvme(const Qwen4PLEWeights& ple, const int32_t* h_tokens, int T,
+                                const int32_t* h_slot_ids, int n_seqs, int L) {
+    if (!ple_nvme_enabled || T <= 0 || n_seqs <= 0 || L <= 0) return;
+    const int rows = T * 16;
+    if ((size_t)rows * 128u > ple.h_staged.size()) {
+        throw std::runtime_error("PLE NVMe staging buffer too small for T=" + std::to_string(T));
+    }
+
+    // 1. Authoritative device histories -> dedicated host buffer (never h_ple_hist_pre:
+    //    that field is the verify-rollback snapshot consumed at new_hist construction).
+    //    Enqueue all D2Hs, then a single sync (per-slot syncs would serialize correctly
+    //    but pointlessly).
+    std::vector<int64_t> hists((size_t)n_seqs * 2);
+    for (int b = 0; b < n_seqs; ++b) {
+        const int slot_id = h_slot_ids[b];
+        if (slot_id < 0 || slot_id >= (int)slots.size()) {
+            throw std::runtime_error("PLE NVMe staging: invalid slot id " + std::to_string(slot_id));
+        }
+        Q4_HIP_CHECK(hipMemcpyAsync(hists.data() + (size_t)b * 2, slots[slot_id].ple_tok_hist,
+                                    sizeof(int64_t) * 2, hipMemcpyDeviceToHost, stream));
+    }
+    Q4_HIP_CHECK(hipStreamSynchronize(stream));
+
+    // 2. Locate + gather. The loader validated the FP8 row layout once for
+    // all shards, so mapped lookups only need the row and shard bounds here.
+    //    Telemetry (WARPGRID_Q4_COLD_TRACE): locate vs read split, normalized per token.
+    static const bool ple_trace = (getenv("WARPGRID_Q4_COLD_TRACE") != nullptr);
+    auto tp0 = std::chrono::steady_clock::now();
+    const int64_t rows_per_shard = ple.rows_per_shard;
+    double acc_locate = 0.0, acc_read = 0.0;
+    for (int b = 0; b < n_seqs; ++b) {
+        const int32_t* toks = h_tokens + (size_t)b * L;
+        const int64_t* hist = hists.data() + (size_t)b * 2;
+        for (int t = 0; t < L; ++t) {
+            for (int h = 0; h < 16; ++h) {
+                auto tl0 = ple_trace ? std::chrono::steady_clock::now() : tp0;
+                Qwen4PleNvmeLocation loc = qwen4_ple_nvme_locate(
+                    toks, hist, ple.h_mult.data(), ple.h_head_vs.data(), ple.h_head_off.data(),
+                    cfg.eos_token_id, rows_per_shard, (uint32_t)t, (uint32_t)h);
+                if (loc.shard < 0 || loc.shard >= (int64_t)ple.shard_names.size() ||
+                    loc.local_row < 0 || loc.local_row >= rows_per_shard) {
+                    throw std::runtime_error("PLE NVMe staging: located row out of bounds"
+                                             " (shard=" + std::to_string(loc.shard) +
+                                             ", row=" + std::to_string(loc.local_row) + ")");
+                }
+                uint8_t* dst = (ple.h_staged_pin ? ple.h_staged_pin : const_cast<uint8_t*>(ple.h_staged.data())) +
+                    (((size_t)b * L + t) * 16u + h) * 128u;
+                auto tl1 = ple_trace ? std::chrono::steady_clock::now() : tp0;
+                const size_t offset = (size_t)loc.local_row * 128u;
+                if (const auto* base = ple.mapped_shards[loc.shard])
+                    std::memcpy(dst, base + offset, 128u);
+                else
+                    st.read_slice(ple.shard_names[loc.shard], offset, dst, 128u);
+                if (ple_trace) {
+                    acc_locate += std::chrono::duration<double, std::milli>(tl1 - tl0).count();
+                    acc_read   += std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - tl1).count();
+                }
+            }
+        }
+    }
+    if (ple_trace) {
+        auto tg1 = std::chrono::steady_clock::now();
+        static double acc_loc_acc = 0.0, acc_read_acc = 0.0, acc_gather = 0.0;
+        static double acc_T = 0.0;
+        static double acc_gather_last = 0.0, acc_locate_last = 0.0, acc_read_last = 0.0;
+        static int ple_n = 0;
+        acc_loc_acc += acc_locate;
+        acc_read_acc += acc_read;
+        const double gather_last = std::chrono::duration<double, std::milli>(tg1 - tp0).count();
+        acc_gather_last = gather_last;
+        acc_locate_last = acc_locate;
+        acc_read_last = acc_read;
+        acc_gather += gather_last;
+        acc_T += static_cast<double>(n_seqs * L);
+        ple_n++;
+        // Per-call print for multi-token (prefill/batch) calls; decode (L=1)
+        // stays sampled at 1-in-10 to avoid flooding.
+        if ((n_seqs * L) > 1 || ple_n % 10 == 0) {
+            fprintf(stderr,
+                    "[ple-trace] n=%d T_total=%.0f gather=%.3fms (%.3f us/tok) "
+                    "locate=%.3fms (%.3f us/tok) read=%.3fms (%.3f us/tok) | last: B=%d L=%d "
+                    "gather=%.3fms locate=%.3fms read=%.3fms\n",
+                    ple_n, acc_T, acc_gather / ple_n,
+                    acc_T ? acc_gather * 1000.0 / acc_T : 0.0,
+                    acc_loc_acc / ple_n, acc_T ? acc_loc_acc * 1000.0 / acc_T : 0.0,
+                    acc_read_acc / ple_n, acc_T ? acc_read_acc * 1000.0 / acc_T : 0.0,
+                    n_seqs, L, acc_gather_last, acc_locate_last, acc_read_last);
+        }
+    }
+
+    // 3. Upload. Ordered on the stream: the consuming dequant kernel launched after
+    //    this call sees the fresh bytes; h_staged is not reused until the next staging,
+    //    which synchronizes the stream first (step 1), so the async read cannot race.
+    const uint8_t* ple_src = ple.h_staged_pin ? ple.h_staged_pin : ple.h_staged.data();
+    Q4_HIP_CHECK(hipMemcpyAsync(ple.d_staged, ple_src,
+                                (size_t)rows * 128u, hipMemcpyHostToDevice, stream));
+}
+
+// ---------------------------------------------------------------------------
+// Cold-MoE staging (WARPGRID_Q4_COLD_MOE=1)
+// ---------------------------------------------------------------------------
+
+// Upload one staged expert blob into its contiguous VRAM pool slot on `h2d_s`.
+// Layout per slot mirrors the resident packed arrays exactly:
+//   gate/up: [inter, D/2] uint8 (NVFP4), scales [inter, D/16] uint8 (FP8), gs: 1 float
+//   down:    [D, inter/2] uint8,          scales [D, inter/16] uint8,      gs: 1 float
+void Qwen4Model::upload_cold_stage_to_pool(int slot, const uint8_t* stage, hipStream_t h2d_s) {
+    const size_t s = static_cast<size_t>(slot);
+    const auto& lo = cold_stage_layout;
+    const float* p_gs = reinterpret_cast<const float*>(stage + lo.off_gs);
+
+    Q4_HIP_CHECK(hipMemcpyAsync(pool_w_gate + s * lo.gate_w_bytes, stage + lo.off_gate_w,
+                                lo.gate_w_bytes, hipMemcpyHostToDevice, h2d_s));
+    Q4_HIP_CHECK(hipMemcpyAsync(pool_w_gate_sc + s * lo.gate_sc_bytes, stage + lo.off_gate_sc,
+                                lo.gate_sc_bytes, hipMemcpyHostToDevice, h2d_s));
+    Q4_HIP_CHECK(hipMemcpyAsync(pool_w_gate_gs + s, p_gs,
+                                sizeof(float), hipMemcpyHostToDevice, h2d_s));
+    Q4_HIP_CHECK(hipMemcpyAsync(pool_w_up + s * lo.gate_w_bytes, stage + lo.off_up_w,
+                                lo.gate_w_bytes, hipMemcpyHostToDevice, h2d_s));
+    Q4_HIP_CHECK(hipMemcpyAsync(pool_w_up_sc + s * lo.gate_sc_bytes, stage + lo.off_up_sc,
+                                lo.gate_sc_bytes, hipMemcpyHostToDevice, h2d_s));
+    Q4_HIP_CHECK(hipMemcpyAsync(pool_w_up_gs + s, p_gs + 1,
+                                sizeof(float), hipMemcpyHostToDevice, h2d_s));
+    Q4_HIP_CHECK(hipMemcpyAsync(pool_w_down + s * lo.down_w_bytes, stage + lo.off_down_w,
+                                lo.down_w_bytes, hipMemcpyHostToDevice, h2d_s));
+    Q4_HIP_CHECK(hipMemcpyAsync(pool_w_down_sc + s * lo.down_sc_bytes, stage + lo.off_down_sc,
+                                lo.down_sc_bytes, hipMemcpyHostToDevice, h2d_s));
+    Q4_HIP_CHECK(hipMemcpyAsync(pool_w_down_gs + s, p_gs + 2,
+                                sizeof(float), hipMemcpyHostToDevice, h2d_s));
+}
+
+// Stage routed experts for one MoE layer forward:
+//   1. D2H the router output (d_topk_ids_in, produced on this stream) and sync.
+//   2. Reserve pool slots via Qwen4ColdExpertLru (ink::expert_victim) and pin.
+//   3. Pipeline misses through Qwen4ColdDmaRing (ink::ExpertReadQueue +
+//      ink::ExpertReadBatch + ink::replace_expert_slot) into the 32-slot pinned
+//      DMA ring, publishing each VRAM slot only after its H2D copy is queued.
+//   4. Map expert -> slot for every token-expert pair into d_topk_pool_ids_out.
+// Returns the number of waves used. Must run OUTSIDE graph capture.
+int Qwen4Model::stage_cold_moe(const Qwen4LayerWeights& lw, int layer_id, int T,
+                               const int32_t* d_topk_ids_in, int32_t* d_topk_pool_ids_out) {
+    const int E = cfg.num_experts;
+    const int K = cfg.num_experts_per_tok;
+    const int tk_total = T * K;
+    if (tk_total <= 0) return 1;
+    if (!h_cold_pin_ring) {
+        throw std::logic_error("Cold-MoE pinned DMA ring not initialized");
+    }
+
+    // 1. Router output back to host. Same-stream ordering observes the router
+    //    kernel launched immediately before.
+    static const bool cold_trace = (getenv("WARPGRID_Q4_COLD_TRACE") != nullptr);
+    auto t_trace0 = std::chrono::steady_clock::now();
+    // Trace-only event: elapsed(e_before_sync, e_after_copy) isolates the D2H
+    // transfer itself; wall(sync) - transfer = producer wait (previous kernels).
+    hipEvent_t ev_copy0 = nullptr, ev_copy1 = nullptr;
+    if (cold_trace) {
+        Q4_HIP_CHECK(hipEventCreate(&ev_copy0));
+        Q4_HIP_CHECK(hipEventCreate(&ev_copy1));
+        Q4_HIP_CHECK(hipEventRecord(ev_copy0, stream));
+    }
+    Q4_HIP_CHECK(hipMemcpyAsync(h_topk.data(), d_topk_ids_in,
+                                sizeof(int32_t) * (size_t)tk_total, hipMemcpyDeviceToHost, stream));
+    if (cold_trace) Q4_HIP_CHECK(hipEventRecord(ev_copy1, stream));
+    Q4_HIP_CHECK(hipStreamSynchronize(stream));
+    auto t_trace1 = std::chrono::steady_clock::now();
+    double d2h_transfer_ms = 0.0, d2h_wait_ms = 0.0;
+    if (cold_trace) {
+        float ev_ms = 0.0f;
+        Q4_HIP_CHECK(hipEventElapsedTime(&ev_ms, ev_copy0, ev_copy1));
+        (void)hipEventDestroy(ev_copy0);
+        (void)hipEventDestroy(ev_copy1);
+        d2h_transfer_ms = ev_ms;
+        d2h_wait_ms = std::chrono::duration<double, std::milli>(t_trace1 - t_trace0).count() - ev_ms;
+    }
+
+    // 2. Deduplicate routed experts for this layer.
+    std::fill(cold_seen.begin(), cold_seen.end(), 0u);
+    cold_unique.clear();
+    for (int i = 0; i < tk_total; ++i) {
+        int32_t eid = h_topk[static_cast<size_t>(i)];
+        if (eid >= 0 && static_cast<uint32_t>(eid) < (uint32_t)E && !cold_seen[static_cast<size_t>(eid)]) {
+            cold_seen[static_cast<size_t>(eid)] = 1u;
+            cold_unique.push_back(eid);
+        }
+    }
+
+    const size_t wave_cap = static_cast<size_t>(std::max(1, cold_pool_slots));
+    if (cold_unique.size() > wave_cap) {
+        throw std::runtime_error("Cold-MoE: " + std::to_string(cold_unique.size()) +
+                                 " unique experts exceed pool capacity " +
+                                 std::to_string(cold_pool_slots) +
+                                 " (multi-wave not implemented; raise WARPGRID_Q4_COLD_POOL)");
+    }
+
+    cold_wave_slots.clear();
+    cold_misses.clear();
+    auto t_prep0 = std::chrono::steady_clock::now();
+    cold_lru.reserve_batch(layer_id, cold_unique.data(),
+                           static_cast<int>(cold_unique.size()), cold_wave_slots, cold_misses);
+    Qwen4ColdExpertLru::BatchPinGuard pin_guard{&cold_lru, &cold_wave_slots};
+    auto t_prep1 = std::chrono::steady_clock::now();
+
+    // 3. Stage misses via shared ExpertReadQueue + ExpertReadBatch +
+    //    replace_expert_slot onto the 32-slot pinned async DMA ring.
+    double batch_pread_ms = 0.0, batch_upload_ms = 0.0;
+    long batch_misses = 0;
+    if (!cold_misses.empty()) {
+        hipStream_t h2d_s = cold_h2d_stream ? cold_h2d_stream : stream;
+        try {
+            cold_dma_ring.pipeline_misses(
+                cold_misses.size(),
+                [&](size_t i) {
+                    return lw.cold_layer_base + cold_misses[i].first;
+                },
+                [&](int ring_idx) {
+                    Q4_HIP_CHECK(hipEventSynchronize(cold_pin_ev[ring_idx]));
+                },
+                [&](size_t i, int ring_idx) {
+                    const int eid = cold_misses[i].first;
+                    const int gid = lw.cold_layer_base + eid;
+                    const auto& es = lw.cold_experts[static_cast<size_t>(eid)];
+                    uint8_t* p = h_cold_pin_ring + static_cast<size_t>(ring_idx) * cold_expert_stage_bytes;
+                    auto t_pr0 = cold_trace ? std::chrono::steady_clock::now() : t_trace0;
+                    bool ram_hit = false;
+                    cold_ring_read_stats[ring_idx] =
+                        cold_ram.stage_expert(gid, es, p, cold_expert_stage_bytes, ram_hit);
+                    cold_ring_ram_hit[ring_idx] = ram_hit ? 1u : 0u;
+                    cold_ring_read_ms[ring_idx] = cold_trace
+                        ? std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - t_pr0).count()
+                        : 0.0;
+                },
+                [&](size_t i, int ring_idx) {
+                    const int eid = cold_misses[i].first;
+                    const int slot = cold_misses[i].second;
+                    const uint8_t* p = h_cold_pin_ring + static_cast<size_t>(ring_idx) * cold_expert_stage_bytes;
+                    auto t_h0 = cold_trace ? std::chrono::steady_clock::now() : t_trace0;
+                    cold_lru.install_miss(layer_id, eid, slot, [&]() {
+                        upload_cold_stage_to_pool(slot, p, h2d_s);
+                        Q4_HIP_CHECK(hipEventRecord(cold_pin_ev[ring_idx], h2d_s));
+                    });
+                    cold_nvme_bytes_read += cold_ring_read_stats[ring_idx].file_bytes;
+                    if (cold_ram.active() && !cold_ring_ram_hit[ring_idx]) {
+                        ++cold_ram_misses;
+                    }
+                    if (cold_trace) {
+                        batch_pread_ms += cold_ring_read_ms[ring_idx];
+                        batch_upload_ms += std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t_h0).count();
+                        ++batch_misses;
+                    }
+                });
+        } catch (...) {
+            // Drain any in-flight async H2D copies launched by earlier misses
+            // before releasing pins or unwinding so no copy races with future hits or teardown.
+            (void)hipStreamSynchronize(h2d_s);
+            throw;
+        }
+        if (cold_h2d_stream && cold_h2d_done) {
+            Q4_HIP_CHECK(hipEventRecord(cold_h2d_done, cold_h2d_stream));
+            Q4_HIP_CHECK(hipStreamWaitEvent(stream, cold_h2d_done, 0));
+        }
+    }
+
+    // 4. expert -> slot mapping for every token-expert pair. Only the entries
+    //    written this call need resetting (cold_unique is small).
+    for (int32_t eid : cold_unique) cold_e_to_slot[static_cast<size_t>(eid)] = -1;
+    for (size_t i = 0; i < cold_unique.size(); ++i) {
+        cold_e_to_slot[static_cast<size_t>(cold_unique[i])] = cold_wave_slots[i];
+    }
+    for (int i = 0; i < tk_total; ++i) {
+        int32_t eid = h_topk[static_cast<size_t>(i)];
+        cold_pool_ids[static_cast<size_t>(i)] =
+            (eid >= 0 && static_cast<uint32_t>(eid) < (uint32_t)E)
+                ? cold_e_to_slot[static_cast<size_t>(eid)] : -1;
+    }
+    auto t_h2d0 = std::chrono::steady_clock::now();
+    // Pinned staging: hipMemcpyAsync from pageable memory can silently
+    // synchronize; pinned host memory makes the copy truly asynchronous.
+    std::memcpy(d_h_pool_ids_pinned, cold_pool_ids.data(), sizeof(int32_t) * (size_t)tk_total);
+    Q4_HIP_CHECK(hipMemcpyAsync(d_topk_pool_ids_out, d_h_pool_ids_pinned,
+                                sizeof(int32_t) * (size_t)tk_total, hipMemcpyHostToDevice, stream));
+    auto t_h2d1 = std::chrono::steady_clock::now();
+    if (cold_trace) {
+        auto t_trace2 = std::chrono::steady_clock::now();
+        // Bucket by T: decode (T==1) vs prefill (T>1).
+        static double acc_d2h[2] = {0, 0}, acc_stage[2] = {0, 0}, acc_prep[2] = {0, 0}, acc_h2d[2] = {0, 0};
+        static double acc_T_bucket[2] = {0, 0};
+        static double acc_d2h_wait[2] = {0, 0}, acc_d2h_xfer[2] = {0, 0};
+        static double acc_pread[2] = {0, 0}, acc_upload[2] = {0, 0};
+        static long acc_misses[2] = {0, 0};
+        static int n[2] = {0, 0};
+        const int bucket = (T == 1) ? 0 : 1;
+        acc_d2h[bucket] += std::chrono::duration<double, std::milli>(t_trace1 - t_trace0).count();
+        acc_stage[bucket] += std::chrono::duration<double, std::milli>(t_trace2 - t_trace1).count();
+        acc_prep[bucket] += std::chrono::duration<double, std::milli>(t_prep1 - t_prep0).count();
+        acc_h2d[bucket] += std::chrono::duration<double, std::milli>(t_h2d1 - t_h2d0).count();
+        acc_T_bucket[bucket] += static_cast<double>(T);
+        acc_d2h_wait[bucket] += d2h_wait_ms;
+        acc_d2h_xfer[bucket] += d2h_transfer_ms;
+        acc_pread[bucket] += batch_pread_ms;
+        acc_upload[bucket] += batch_upload_ms;
+        acc_misses[bucket] += batch_misses;
+        n[bucket]++;
+        if ((n[0] + n[1]) % 40 == 0) {
+            fprintf(stderr,
+                    "[cold-trace] decode: n=%d Tavg=%.1f d2h=%.3f(wait %.3f+xfer %.3f) prep=%.3f "
+                    "pread=%.3f upload=%.3f m=%ld h2d=%.3f stage=%.3f | "
+                    "prefill: n=%d Tavg=%.1f d2h=%.3f(wait %.3f+xfer %.3f) prep=%.3f "
+                    "pread=%.3f upload=%.3f m=%ld h2d=%.3f stage=%.3f | "
+                    "lru hits=%llu misses=%llu evictions=%llu\n",
+                    n[0], n[0] ? acc_T_bucket[0] / n[0] : 0.0,
+                    n[0] ? acc_d2h[0] / n[0] : 0.0,
+                    n[0] ? acc_d2h_wait[0] / n[0] : 0.0, n[0] ? acc_d2h_xfer[0] / n[0] : 0.0,
+                    n[0] ? acc_prep[0] / n[0] : 0.0,
+                    n[0] ? acc_pread[0] / n[0] : 0.0, n[0] ? acc_upload[0] / n[0] : 0.0,
+                    n[0] ? acc_misses[0] / n[0] : 0,
+                    n[0] ? acc_h2d[0] / n[0] : 0.0,
+                    n[0] ? acc_stage[0] / n[0] : 0.0,
+                    n[1], n[1] ? acc_T_bucket[1] / n[1] : 0.0,
+                    n[1] ? acc_d2h[1] / n[1] : 0.0,
+                    n[1] ? acc_d2h_wait[1] / n[1] : 0.0, n[1] ? acc_d2h_xfer[1] / n[1] : 0.0,
+                    n[1] ? acc_prep[1] / n[1] : 0.0,
+                    n[1] ? acc_pread[1] / n[1] : 0.0, n[1] ? acc_upload[1] / n[1] : 0.0,
+                    n[1] ? acc_misses[1] / n[1] : 0,
+                    n[1] ? acc_h2d[1] / n[1] : 0.0,
+                    n[1] ? acc_stage[1] / n[1] : 0.0,
+                    (unsigned long long)cold_lru.hit_count(), (unsigned long long)cold_lru.miss_count(),
+                    (unsigned long long)cold_lru.eviction_count());
+        }
+    }
+    return 1;
+}
+
+int Qwen4Model::forward_hidden(const int32_t* tokens, int count, int first_pos, int slot_id, bool save_verify_snaps) {
+    if (count < 1 || count > prefill_mega_chunk_size() || first_pos < 0 || first_pos > max_seq_len - count ||
+        (save_verify_snaps && count > max_batch_tokens))
+        throw std::out_of_range("Qwen4 forward exceeds --max-chunk or --max-seq-len");
+    const bool grouped = count > max_batch_tokens;
+    const int32_t* h_tokens = tokens;
+    int T = std::min(count, max_batch_tokens);
+    int start_pos = first_pos;
     const int D = cfg.hidden_size;
     const int hc = cfg.hc_count;
     const int hc_D = hc * D;
@@ -1624,13 +2182,28 @@ void Qwen4Model::forward_hidden(const int32_t* h_tokens, int T, int start_pos, i
     const int idx_qk_dim = (cfg.indexer_n_heads + cfg.indexer_kv_heads) * cfg.indexer_head_dim;
     auto& sl = slots[slot_id];
 
+    // The same single-layer stage is reused throughout the forward. Start
+    // each history upload after the previous attention has finished reading
+    // it, overlapping the following MoE and linear layers. Join before QK prep.
+    const bool prefetch = kv_copy_stream && count > 1 && first_pos > 0;
+    auto load_history = [&](int fi, hipStream_t dst_stream) {
+        const size_t bytes = sizeof(__hip_bfloat16) * (size_t)first_pos * kv_dim;
+        Q4_HIP_CHECK(hipMemcpyAsync(d_k_stage, sl.k_mirror[fi], bytes, hipMemcpyHostToDevice, dst_stream));
+        Q4_HIP_CHECK(hipMemcpyAsync(d_v_stage, sl.v_mirror[fi], bytes, hipMemcpyHostToDevice, dst_stream));
+    };
+    auto prefetch_history = [&](int fi) {
+        if (!prefetch || fi >= (int)sl.k_mirror.size()) return;
+        Q4_HIP_CHECK(hipEventRecord(kv_stage_free, stream));
+        Q4_HIP_CHECK(hipStreamWaitEvent(kv_copy_stream, kv_stage_free, 0));
+        load_history(fi, kv_copy_stream);
+        Q4_HIP_CHECK(hipEventRecord(kv_stage_ready, kv_copy_stream));
+    };
+    prefetch_history(0);
+
     __hip_bfloat16* cur_hyper = d_hyper;
     __hip_bfloat16* alt_hyper = d_hyper_alt;
     __hip_bfloat16* cur_hc_inj = d_hc_inj;
     __hip_bfloat16* alt_hc_inj = d_hc_inj_alt;
-    Q4_HIP_CHECK(hipMemcpyAsync(d_tokens, h_tokens, sizeof(int32_t) * T, hipMemcpyHostToDevice, stream));
-    launch_qwen4_embed(embed_w, d_tokens, d_embed, T, D, stream);
-    launch_qwen4_repeat_hc(d_embed, cur_hyper, T, hc, D, stream);
 
     auto sync_mark = [&](double& accum, hipEvent_t ev0, hipEvent_t ev1) {
         if (!profile_stages) return;
@@ -1661,16 +2234,14 @@ void Qwen4Model::forward_hidden(const int32_t* h_tokens, int T, int start_pos, i
                 d_hyper_norm, d_hc_down, next_inj,
                 T, hc, D, cfg.hc_lowrank, cfg.rms_norm_eps, 1.0f / (float)hc, stream,
                 fuse_prev_inject ? d_sub_out : nullptr,
-                fuse_prev_inject ? cur_hc_inj : nullptr,
-                w.down_fp4.global_scale);
+                fuse_prev_inject ? cur_hc_inj : nullptr);
             if (fuse_prev_inject) {
                 std::swap(cur_hyper, alt_hyper);
                 if (compute_inject) std::swap(cur_hc_inj, alt_hc_inj);
             }
             launch_qwen4_hc_up_mix_nvfp4(
                 d_hc_down, w.up_fp4.fp4, w.up_fp4.sc, d_hyper_norm, d_mixed,
-                T, hc, D, cfg.hc_lowrank, stream,
-                w.up_fp4.global_scale);
+                T, hc, D, cfg.hc_lowrank, stream);
         } else if (T <= 4 && !fast_fp8 && (D % 8) == 0 && (cfg.hc_lowrank % 8) == 0) {
             __hip_bfloat16* next_inj = compute_inject ? (fuse_prev_inject ? alt_hc_inj : cur_hc_inj) : nullptr;
             launch_qwen4_hc_rmsnorm_down_silu_inj(
@@ -1719,16 +2290,30 @@ void Qwen4Model::forward_hidden(const int32_t* h_tokens, int T, int start_pos, i
         sync_mark(prof.hc_ms, ev0, ev1);
     };
 
-    for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+    auto run_layer = [&](int l) {
         const auto& lw = layers[l];
+
+        if (l == 0 || (grouped && lw.ple.present))
+            Q4_HIP_CHECK(hipMemcpyAsync(d_tokens, h_tokens, sizeof(int32_t) * T, hipMemcpyHostToDevice, stream));
+        if (l == 0) {
+            launch_qwen4_embed(embed_w, d_tokens, d_embed, T, D, stream);
+            launch_qwen4_repeat_hc(d_embed, cur_hyper, T, hc, D, stream);
+        }
 
         if (lw.ple.present) {
             mark_start();
-            launch_qwen4_ple_ngram_lookup(
-                d_tokens, T, cfg.eos_token_id, sl.ple_tok_hist,
-                lw.ple.d_layer_multipliers, lw.ple.d_head_vocab_sizes, lw.ple.d_head_offsets,
-                lw.ple.d_shard_ptrs, lw.ple.rows_per_shard, lw.ple.ngram_weight_scale,
-                d_ple_emb, stream);
+            if (ple_nvme_enabled) {
+                stage_ple_nvme(lw.ple, h_tokens, T, &slot_id, 1, T);
+                launch_qwen4_ple_dequant_staged(lw.ple.d_staged, T * 16,
+                                                lw.ple.ngram_weight_scale, d_ple_emb, stream);
+                launch_qwen4_ple_update_hist(d_tokens, T, sl.ple_tok_hist, stream);
+            } else {
+                launch_qwen4_ple_ngram_lookup(
+                    d_tokens, T, cfg.eos_token_id, sl.ple_tok_hist,
+                    lw.ple.d_layer_multipliers, lw.ple.d_head_vocab_sizes, lw.ple.d_head_offsets,
+                    lw.ple.d_shard_ptrs, lw.ple.rows_per_shard, lw.ple.ngram_weight_scale,
+                    d_ple_emb, stream);
+            }
             linear_proj(T, hc_D, cfg.ple_embed_dim, d_ple_emb, lw.ple.key_proj, lw.ple.key_proj_fp4, d_ple_key);
             launch_qwen4_rmsnorm(d_ple_key, lw.ple.norm_key, d_ple_key, T, hc_D, D, cfg.rms_norm_eps, stream);
             linear_proj(T, D, cfg.ple_embed_dim, d_ple_emb, lw.ple.value_proj, lw.ple.value_proj_fp4, d_ple_val);
@@ -1771,8 +2356,7 @@ void Qwen4Model::forward_hidden(const int32_t* h_tokens, int T, int start_pos, i
                     lw.lin_z_fp4.fp4, lw.lin_z_fp4.sc, val_dim, d_lin_z,
                     nullptr, nullptr, lw.lin_in_proj_a, lin_vh_loc, d_lin_a,
                     nullptr, nullptr, lw.lin_in_proj_b, lin_vh_loc, d_lin_b,
-                    T, D, stream,
-                    lw.lin_qkv_fp4.global_scale, lw.lin_z_fp4.global_scale, 1.0f, 1.0f);
+                    T, D, stream);
             } else if (lw.lin_in_proj_qkvzab) {
                 int n_tot = lin_conv_dim + val_dim + 2 * lin_vh_loc;
                 gemm_bf16(T, n_tot, D, d_mixed, lw.lin_in_proj_qkvzab, d_lin_qkvzab);
@@ -1907,8 +2491,7 @@ void Qwen4Model::forward_hidden(const int32_t* h_tokens, int T, int start_pos, i
                     lw.attn_k_fp4.fp4, lw.attn_k_fp4.sc, kv_dim, d_attn_k,
                     lw.attn_v_fp4.fp4, lw.attn_v_fp4.sc, nullptr, kv_dim, d_attn_v,
                     lw.idx_qk_fp4.fp4, lw.idx_qk_fp4.sc, nullptr, idx_qk_dim, d_idx_qk,
-                    T, D, stream,
-                    lw.attn_q_fp4.global_scale, lw.attn_k_fp4.global_scale, lw.attn_v_fp4.global_scale, lw.idx_qk_fp4.global_scale);
+                    T, D, stream);
             } else if (lw.attn_qkvi_proj) {
                 int n_tot = q_dim * 2 + 2 * kv_dim + idx_qk_dim;
                 gemm_bf16(T, n_tot, D, d_mixed, lw.attn_qkvi_proj, d_attn_qkvi);
@@ -1923,11 +2506,31 @@ void Qwen4Model::forward_hidden(const int32_t* h_tokens, int T, int start_pos, i
             sync_mark(prof.full_proj_ms, ev0, ev1);
 
             mark_start();
+            // KV_STREAM: authoritative KV in host mirror; stage a single full-layer's
+            // KV in VRAM. DMA this layer's history mirror->stage, let qk_prep write the
+            // new T tokens into the stage, persist the new tokens stage->mirror. The
+            // stage holds identical bf16 bytes -> sparse_attn result is bit-exact.
+            __hip_bfloat16* kc = sl.k_cache[lw.full_idx];
+            __hip_bfloat16* vc = sl.v_cache[lw.full_idx];
+            if (kv_stream) {
+                kc = d_k_stage; vc = d_v_stage;
+                if (start_pos == first_pos && first_pos > 0) {
+                    if (prefetch) Q4_HIP_CHECK(hipStreamWaitEvent(stream, kv_stage_ready, 0));
+                    else load_history(lw.full_idx, stream);
+                }
+            }
             launch_qwen4_attn_qk_prep_and_cache(
                 d_attn_qproj, d_attn_k, d_attn_v, lw.attn_q_norm, lw.attn_k_norm,
-                d_attn_q, d_attn_gate, sl.k_cache[lw.full_idx], sl.v_cache[lw.full_idx],
+                d_attn_q, d_attn_gate, kc, vc,
                 T, start_pos, q_heads_loc, kv_heads_loc, cfg.head_dim,
                 cfg.rotary_dim, cfg.rope_theta, cfg.rms_norm_eps, stream);
+            if (kv_stream) {
+                const size_t row = (size_t)kv_heads_loc * cfg.head_dim;
+                Q4_HIP_CHECK(hipMemcpyAsync(sl.k_mirror[lw.full_idx] + row * (size_t)start_pos,
+                    kc + row * (size_t)start_pos, sizeof(__hip_bfloat16) * row * (size_t)T, hipMemcpyDeviceToHost, stream));
+                Q4_HIP_CHECK(hipMemcpyAsync(sl.v_mirror[lw.full_idx] + row * (size_t)start_pos,
+                    vc + row * (size_t)start_pos, sizeof(__hip_bfloat16) * row * (size_t)T, hipMemcpyDeviceToHost, stream));
+            }
             launch_qwen4_qsa_prep_and_compress(
                 d_idx_qk, lw.idx_q_norm, lw.idx_k_norm,
                 d_idx_q, sl.idx_k_tail[lw.full_idx], sl.idx_comp_k[lw.full_idx],
@@ -1935,11 +2538,12 @@ void Qwen4Model::forward_hidden(const int32_t* h_tokens, int T, int start_pos, i
                 cfg.indexer_compress_ratio, cfg.rope_theta, cfg.rms_norm_eps, stream,
                 save_verify_snaps ? sl.verify_qsa_tail_snaps[lw.full_idx] : nullptr);
             launch_qwen4_sparse_attn(
-                d_attn_q, d_attn_gate, sl.k_cache[lw.full_idx], sl.v_cache[lw.full_idx],
+                d_attn_q, d_attn_gate, kc, vc,
                 d_idx_q, sl.idx_comp_k[lw.full_idx], d_qsa_scores, d_qsa_sel, d_attn_out,
                 T, start_pos, q_heads_loc, kv_heads_loc, cfg.head_dim,
                 cfg.indexer_n_heads, cfg.indexer_head_dim, cfg.indexer_compress_ratio, cfg.indexer_budget,
                 stream);
+            if (start_pos + T == first_pos + count) prefetch_history(lw.full_idx + 1);
             sync_mark(prof.full_attn_ms, ev0, ev1);
 
             mark_start();
@@ -1952,7 +2556,48 @@ void Qwen4Model::forward_hidden(const int32_t* h_tokens, int T, int start_pos, i
         mark_start();
         gemm_bf16(T, E, D, d_mixed, lw.moe_gate, d_router_logits);
         launch_qwen4_moe_router(d_router_logits, d_topk_ids, d_topk_weights, T, E, K, cfg.norm_topk_prob, stream);
-        if (T <= 8 && (D % 32) == 0 && (inter % 32) == 0 && (sh_inter % 8) == 0) {
+        if (lw.moe_cold) {
+            // Cold-MoE: stage routed experts through the shared pool. The fused
+            // shared-expert path still runs (shared weights stay resident); only
+            // the routed branch reads pool slots via d_topk_pool_ids.
+            stage_cold_moe(lw, l, T, d_topk_ids, d_topk_pool_ids);
+            if (T <= 8 && (D % 32) == 0 && (inter % 32) == 0 && (sh_inter % 8) == 0) {
+                launch_qwen4_moe_shared_nvfp4(
+                    d_mixed, d_topk_pool_ids, d_topk_weights,
+                    pool_w_gate, pool_w_gate_sc, pool_w_gate_gs,
+                    pool_w_up,   pool_w_up_sc,   pool_w_up_gs,
+                    pool_w_down, pool_w_down_sc, pool_w_down_gs,
+                    lw.shared_gate_proj, lw.shared_up_proj, lw.shared_down_proj, lw.shared_expert_gate,
+                    d_moe_act, d_shared_gate, d_shared_glogit, nullptr,
+                    cur_hyper, cur_hc_inj, hc, T, D, inter, sh_inter, K, stream, 0, cold_pool_slots);
+            } else if (T >= 32) {
+                // Pool-aware grouped prefill: the grouped path is generic over the
+                // "expert index" — feeding the pool-slot ids (d_topk_pool_ids) and
+                // the pool weight arrays, with e_count = cold_pool_slots, groups
+                // tokens by slot and reads pool_w_*[slot] (cold_*_w_one stride ==
+                // the grouped kernel's e*inter*(D/2) layout). Routes the routed
+                // experts through the WMMA/MFMA grouped GEMM instead of the
+                // per-token kernel.
+                launch_qwen4_moe_nvfp4_prefill(
+                    d_mixed, d_topk_pool_ids, d_topk_weights,
+                    pool_w_gate, pool_w_gate_sc, pool_w_gate_gs,
+                    pool_w_up,   pool_w_up_sc,   pool_w_up_gs,
+                    pool_w_down, pool_w_down_sc, pool_w_down_gs,
+                    d_moe_exp_counts, d_moe_exp_offsets, d_moe_exp_cursors,
+                    d_moe_sorted_tk, d_moe_tk_to_sorted,
+                    d_moe_x_sorted, d_moe_act, d_moe_down_sorted,
+                    d_sub_out, T, cold_pool_slots, D, inter, K, stream, 0, cold_pool_slots, d_moe_tile_buf);
+            } else {
+                // Small-batch fallback: plain per-token kernel against the pool.
+                launch_qwen4_moe_nvfp4(
+                    d_mixed, d_topk_pool_ids, d_topk_weights,
+                    pool_w_gate, pool_w_gate_sc, pool_w_gate_gs,
+                    pool_w_up,   pool_w_up_sc,   pool_w_up_gs,
+                    pool_w_down, pool_w_down_sc, pool_w_down_gs,
+                    d_moe_act, d_sub_out, T, D, inter, K, stream, 0, cold_pool_slots);
+            }
+            sync_mark(prof.moe_ms, ev0, ev1);
+        } else if (T <= 8 && (D % 32) == 0 && (inter % 32) == 0 && (sh_inter % 8) == 0) {
             launch_qwen4_moe_shared_nvfp4(
                 d_mixed, d_topk_ids, d_topk_weights,
                 lw.w_gate, lw.w_gate_sc, lw.w_gate_gs,
@@ -1982,7 +2627,12 @@ void Qwen4Model::forward_hidden(const int32_t* h_tokens, int T, int start_pos, i
                     d_moe_act, d_sub_out, T, D, inter, K, stream, e_start_loc, e_count_loc);
             }
             sync_mark(prof.moe_ms, ev0, ev1);
+        }
 
+        // Shared expert + HC inject: the fused kernel (T<=8 resident, or any cold
+        // T<=8) already folds both in; run them separately only when the routed
+        // MoE launch above did not (cold middle path and resident middle path).
+        if (!(T <= 8 && (D % 32) == 0 && (inter % 32) == 0 && (sh_inter % 8) == 0)) {
             mark_start();
             if (T <= 8 && !fast_fp8 && (D % 8) == 0 && (sh_inter % 8) == 0) {
                 launch_qwen4_shared_gate_up_swiglu(
@@ -2021,8 +2671,35 @@ void Qwen4Model::forward_hidden(const int32_t* h_tokens, int T, int start_pos, i
                 }
             }
         }
-    }
+    };
 
+    for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+        if (!grouped) {
+            run_layer(l);
+            continue;
+        }
+        // Advance each layer in causal order. Its linear recurrence, PLE
+        // history and KV prefix carry over to the next chunk in place.
+        for (int off = 0; off < count; off += max_batch_tokens) {
+            start_pos = first_pos + off;
+            T = std::min(max_batch_tokens, count - off);
+            h_tokens = tokens + off;
+            auto* state = off == 0 ? d_hyper : d_prefill_hyper + (size_t)(off - max_batch_tokens) * hc_D;
+            cur_hyper = state;
+            alt_hyper = d_hyper_alt;
+            cur_hc_inj = d_hc_inj;
+            alt_hc_inj = d_hc_inj_alt;
+            run_layer(l);
+            // A tail of 1..4 tokens can swap buffers in the fused HC path.
+            if (cur_hyper != state) {
+                Q4_HIP_CHECK(hipMemcpyAsync(state, cur_hyper, (size_t)T * hc_D * sizeof(__hip_bfloat16),
+                                             hipMemcpyDeviceToDevice, stream));
+                cur_hyper = state;
+            }
+        }
+    }
+    // Only the final chunk needs logits. All chunks have already committed
+    // their attention, convolution and recurrent state.
     run_hc_pre(final_hc, false);
     if (!save_verify_snaps && slot_id >= 0 && slot_id < (int)slot_prefilled_pos.size()) {
         slot_prefilled_pos[slot_id] = start_pos + T;
@@ -2031,6 +2708,7 @@ void Qwen4Model::forward_hidden(const int32_t* h_tokens, int T, int start_pos, i
         (void)hipEventDestroy(ev0);
         (void)hipEventDestroy(ev1);
     }
+    return T;
 }
 
 void Qwen4Model::forward_decode_step_gpu(int slot_id) {
@@ -2066,16 +2744,14 @@ void Qwen4Model::forward_decode_step_gpu(int slot_id) {
                 d_hyper_norm, d_hc_down, next_inj,
                 T, hc, D, cfg.hc_lowrank, cfg.rms_norm_eps, 1.0f / (float)hc, stream,
                 fuse_prev_inject ? d_sub_out : nullptr,
-                fuse_prev_inject ? cur_hc_inj : nullptr,
-                w.down_fp4.global_scale);
+                fuse_prev_inject ? cur_hc_inj : nullptr);
             if (fuse_prev_inject) {
                 std::swap(cur_hyper, alt_hyper);
                 if (compute_inject) std::swap(cur_hc_inj, alt_hc_inj);
             }
             launch_qwen4_hc_up_mix_nvfp4(
                 d_hc_down, w.up_fp4.fp4, w.up_fp4.sc, d_hyper_norm, d_mixed,
-                T, hc, D, cfg.hc_lowrank, stream,
-                w.up_fp4.global_scale);
+                T, hc, D, cfg.hc_lowrank, stream);
         } else if (!fast_fp8 && (D % 8) == 0 && (cfg.hc_lowrank % 8) == 0) {
             __hip_bfloat16* next_inj = compute_inject ? (fuse_prev_inject ? alt_hc_inj : cur_hc_inj) : nullptr;
             launch_qwen4_hc_rmsnorm_down_silu_inj(
@@ -2115,6 +2791,10 @@ void Qwen4Model::forward_decode_step_gpu(int slot_id) {
     for (int l = 0; l < cfg.num_hidden_layers; ++l) {
         const auto& lw = layers[l];
         if (lw.ple.present) {
+            if (ple_nvme_enabled) {
+                throw std::runtime_error("PLE NVMe staging: graph-captured decode step "
+                                         "reached with staging active (graphs must be off)");
+            }
             launch_qwen4_ple_ngram_lookup(
                 d_tokens, T, cfg.eos_token_id, sl.ple_tok_hist,
                 lw.ple.d_layer_multipliers, lw.ple.d_head_vocab_sizes, lw.ple.d_head_offsets,
@@ -2159,8 +2839,7 @@ void Qwen4Model::forward_decode_step_gpu(int slot_id) {
                     lw.lin_z_fp4.fp4, lw.lin_z_fp4.sc, val_dim, d_lin_z,
                     nullptr, nullptr, lw.lin_in_proj_a, lin_vh_loc, d_lin_a,
                     nullptr, nullptr, lw.lin_in_proj_b, lin_vh_loc, d_lin_b,
-                    T, D, stream,
-                    lw.lin_qkv_fp4.global_scale, lw.lin_z_fp4.global_scale, 1.0f, 1.0f);
+                    T, D, stream);
             } else {
                 linear_proj(T, lin_conv_dim, D, d_mixed, lw.lin_in_proj_qkv, lw.lin_qkv_fp4, d_lin_qkv);
                 linear_proj(T, val_dim, D, d_mixed, lw.lin_in_proj_z, lw.lin_z_fp4, d_lin_z);
@@ -2207,8 +2886,7 @@ void Qwen4Model::forward_decode_step_gpu(int slot_id) {
                     lw.attn_k_fp4.fp4, lw.attn_k_fp4.sc, kv_dim, d_attn_k,
                     lw.attn_v_fp4.fp4, lw.attn_v_fp4.sc, nullptr, kv_dim, d_attn_v,
                     lw.idx_qk_fp4.fp4, lw.idx_qk_fp4.sc, nullptr, idx_qk_dim, d_idx_qk,
-                    T, D, stream,
-                    lw.attn_q_fp4.global_scale, lw.attn_k_fp4.global_scale, lw.attn_v_fp4.global_scale, lw.idx_qk_fp4.global_scale);
+                    T, D, stream);
             } else {
                 linear_proj(T, q_dim * 2, D, d_mixed, lw.attn_q_proj, lw.attn_q_fp4, d_attn_qproj);
                 linear_proj(T, kv_dim, D, d_mixed, lw.attn_k_proj, lw.attn_k_fp4, d_attn_k);
@@ -2241,6 +2919,10 @@ void Qwen4Model::forward_decode_step_gpu(int slot_id) {
 
         run_hc_pre(lw.mlp_hc, true, true);
 
+        if (lw.moe_cold) {
+            throw std::runtime_error("Cold-MoE: graph-captured MoE path reached with "
+                                     "cold streaming active (graphs must be off)");
+        }
         gemm_bf16(T, E, D, d_mixed, lw.moe_gate, d_router_logits);
         launch_qwen4_moe_router(d_router_logits, d_topk_ids, d_topk_weights, T, E, K, cfg.norm_topk_prob, stream);
         if ((D % 32) == 0 && (inter % 32) == 0 && (sh_inter % 8) == 0) {
@@ -2318,8 +3000,8 @@ int32_t Qwen4Model::forward_and_greedy(const int32_t* h_tokens, int T, int start
         return tok;
     }
 
-    forward_hidden(h_tokens, T, start_pos, slot_id);
-    const __hip_bfloat16* last_h = d_mixed + (size_t)(T - 1) * cfg.hidden_size;
+    const int rows = forward_hidden(h_tokens, T, start_pos, slot_id);
+    const __hip_bfloat16* last_h = d_mixed + (size_t)(rows - 1) * cfg.hidden_size;
     hipEvent_t h0 = nullptr, h1 = nullptr;
     if (profile_stages) {
         Q4_HIP_CHECK(hipEventCreate(&h0));
@@ -2344,8 +3026,8 @@ int32_t Qwen4Model::forward_and_greedy(const int32_t* h_tokens, int T, int start
 }
 
 void Qwen4Model::forward_logits(const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits, int slot_id) {
-    forward_hidden(h_tokens, T, start_pos, slot_id);
-    const __hip_bfloat16* last_h = d_mixed + (size_t)(T - 1) * cfg.hidden_size;
+    const int rows = forward_hidden(h_tokens, T, start_pos, slot_id);
+    const __hip_bfloat16* last_h = d_mixed + (size_t)(rows - 1) * cfg.hidden_size;
     linear_proj(1, cfg.vocab_size, cfg.hidden_size, last_h, lm_head_w, lm_head_fp4, d_logits);
     launch_qwen4_bf16_to_f32(d_logits, d_logits_f32, cfg.vocab_size, stream);
     h_logits.resize(cfg.vocab_size);
@@ -2405,16 +3087,14 @@ void Qwen4Model::forward_verify_step_gpu(int slot_id, int L) {
                 d_hyper_norm, d_hc_down, next_inj,
                 T, hc, D, cfg.hc_lowrank, cfg.rms_norm_eps, 1.0f / (float)hc, stream,
                 fuse_prev_inject ? d_sub_out : nullptr,
-                fuse_prev_inject ? cur_hc_inj : nullptr,
-                w.down_fp4.global_scale);
+                fuse_prev_inject ? cur_hc_inj : nullptr);
             if (fuse_prev_inject) {
                 std::swap(cur_hyper, alt_hyper);
                 if (compute_inject) std::swap(cur_hc_inj, alt_hc_inj);
             }
             launch_qwen4_hc_up_mix_nvfp4(
                 d_hc_down, w.up_fp4.fp4, w.up_fp4.sc, d_hyper_norm, d_mixed,
-                T, hc, D, cfg.hc_lowrank, stream,
-                w.up_fp4.global_scale);
+                T, hc, D, cfg.hc_lowrank, stream);
         } else if (T <= 8 && !fast_fp8 && (D % 8) == 0 && (cfg.hc_lowrank % 8) == 0) {
             __hip_bfloat16* next_inj = compute_inject ? (fuse_prev_inject ? alt_hc_inj : cur_hc_inj) : nullptr;
             launch_qwen4_hc_rmsnorm_down_silu_inj(
@@ -2465,6 +3145,10 @@ void Qwen4Model::forward_verify_step_gpu(int slot_id, int L) {
     for (int l = 0; l < cfg.num_hidden_layers; ++l) {
         const auto& lw = layers[l];
         if (lw.ple.present) {
+            if (ple_nvme_enabled) {
+                throw std::runtime_error("PLE NVMe staging: graph-captured verify step "
+                                         "reached with staging active (graphs must be off)");
+            }
             launch_qwen4_ple_ngram_lookup(
                 d_tokens, T, cfg.eos_token_id, sl.ple_tok_hist,
                 lw.ple.d_layer_multipliers, lw.ple.d_head_vocab_sizes, lw.ple.d_head_offsets,
@@ -2512,8 +3196,7 @@ void Qwen4Model::forward_verify_step_gpu(int slot_id, int L) {
                     lw.lin_z_fp4.fp4, lw.lin_z_fp4.sc, val_dim, d_lin_z,
                     nullptr, nullptr, lw.lin_in_proj_a, lin_vh_loc, v_a,
                     nullptr, nullptr, lw.lin_in_proj_b, lin_vh_loc, v_b,
-                    T, D, stream,
-                    lw.lin_qkv_fp4.global_scale, lw.lin_z_fp4.global_scale, 1.0f, 1.0f);
+                    T, D, stream);
             } else {
                 linear_proj(T, lin_conv_dim, D, d_mixed, lw.lin_in_proj_qkv, lw.lin_qkv_fp4, d_lin_qkv);
                 linear_proj(T, val_dim, D, d_mixed, lw.lin_in_proj_z, lw.lin_z_fp4, d_lin_z);
@@ -2549,8 +3232,7 @@ void Qwen4Model::forward_verify_step_gpu(int slot_id, int L) {
                     lw.attn_k_fp4.fp4, lw.attn_k_fp4.sc, kv_dim, d_attn_k,
                     lw.attn_v_fp4.fp4, lw.attn_v_fp4.sc, nullptr, kv_dim, d_attn_v,
                     lw.idx_qk_fp4.fp4, lw.idx_qk_fp4.sc, nullptr, idx_qk_dim, d_idx_qk,
-                    T, D, stream,
-                    lw.attn_q_fp4.global_scale, lw.attn_k_fp4.global_scale, lw.attn_v_fp4.global_scale, lw.idx_qk_fp4.global_scale);
+                    T, D, stream);
             } else {
                 linear_proj(T, q_dim * 2, D, d_mixed, lw.attn_q_proj, lw.attn_q_fp4, d_attn_qproj);
                 linear_proj(T, kv_dim, D, d_mixed, lw.attn_k_proj, lw.attn_k_fp4, d_attn_k);
@@ -2584,6 +3266,10 @@ void Qwen4Model::forward_verify_step_gpu(int slot_id, int L) {
 
         run_hc_pre(lw.mlp_hc, true, true);
 
+        if (lw.moe_cold) {
+            throw std::runtime_error("Cold-MoE: graph-captured MoE path reached with "
+                                     "cold streaming active (graphs must be off)");
+        }
         gemm_bf16(T, E, D, d_mixed, lw.moe_gate, d_router_logits);
         launch_qwen4_moe_router(d_router_logits, d_topk_ids, d_topk_weights, T, E, K, cfg.norm_topk_prob, stream);
         if (T <= 8 && (D % 32) == 0 && (inter % 32) == 0 && (sh_inter % 8) == 0) {
@@ -2770,6 +3456,28 @@ void Qwen4Model::forward_batch_hidden(
     const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
     int B, int L, bool save_verify_snaps) {
     last_batch_decode_slots.clear();
+    if (kv_stream) {
+        // Each slot owns a host KV mirror, but there is just one device stage.
+        // Process slots in reverse so forward_hidden can reuse rows [0,L)
+        // without overwriting the completed rows for the batched LM head.
+        if (L <= 0 || B > max_slots || B > max_batch_tokens / L)
+            throw std::out_of_range("Qwen4 streamed batch exceeds slot or token capacity");
+        const size_t elems = (size_t)L * cfg.hidden_size;
+        for (int b = B - 1; b >= 0; --b) {
+            forward_hidden(h_tokens + b * L, L, h_positions[b], h_slots[b], save_verify_snaps);
+            if (b == 0) break;
+            auto save_rows = [&](auto* base) {
+                Q4_HIP_CHECK(hipMemcpyAsync(base + b * elems, base, elems * sizeof(*base),
+                                             hipMemcpyDeviceToDevice, stream));
+            };
+            save_rows(d_mixed);
+            if (df2.loaded && d_aux_taps) {
+                for (size_t ti = 0; ti < df2.target_layer_ids.size(); ++ti)
+                    save_rows(d_aux_taps + ti * (size_t)max_batch_tokens * cfg.hidden_size);
+            }
+        }
+        return;
+    }
     const int T = B * L;
     const int n_lin = cfg.num_linear_layers();
     const int n_full = cfg.num_full_layers();
@@ -2826,12 +3534,13 @@ void Qwen4Model::forward_batch_hidden(
         Q4_HIP_CHECK(hipMemcpyAsync(d_batch_ssm_snap_ptrs, h_ssm_snap_ptrs.data(), sizeof(float*) * h_ssm_snap_ptrs.size(), hipMemcpyHostToDevice, stream));
         Q4_HIP_CHECK(hipMemcpyAsync(d_batch_qsa_snap_ptrs, h_qsa_snap_ptrs.data(), sizeof(__hip_bfloat16*) * h_qsa_snap_ptrs.size(), hipMemcpyHostToDevice, stream));
     }
-    forward_batch_hidden_gpu(B, L, save_verify_snaps, all_dense_attn, h_slots, h_positions);
+    forward_batch_hidden_gpu(B, L, save_verify_snaps, all_dense_attn, h_slots, h_positions, h_tokens);
 }
 
 void Qwen4Model::forward_batch_hidden_gpu(
     int B, int L, bool save_verify_snaps, bool all_dense_attn,
-    const int32_t* h_slots, const int32_t* h_positions) {
+    const int32_t* h_slots, const int32_t* h_positions,
+    const int32_t* h_tokens) {
     const int T = B * L;
     const int D = cfg.hidden_size;
     const int hc = cfg.hc_count;
@@ -2884,16 +3593,14 @@ void Qwen4Model::forward_batch_hidden_gpu(
                 d_hyper_norm, d_hc_down, next_inj,
                 T, hc, D, cfg.hc_lowrank, cfg.rms_norm_eps, 1.0f / (float)hc, stream,
                 fuse_prev_inject ? d_sub_out : nullptr,
-                fuse_prev_inject ? cur_hc_inj : nullptr,
-                w.down_fp4.global_scale);
+                fuse_prev_inject ? cur_hc_inj : nullptr);
             if (fuse_prev_inject) {
                 std::swap(cur_hyper, alt_hyper);
                 if (compute_inject) std::swap(cur_hc_inj, alt_hc_inj);
             }
             launch_qwen4_hc_up_mix_nvfp4(
                 d_hc_down, w.up_fp4.fp4, w.up_fp4.sc, d_hyper_norm, d_mixed,
-                T, hc, D, cfg.hc_lowrank, stream,
-                w.up_fp4.global_scale);
+                T, hc, D, cfg.hc_lowrank, stream);
         } else if (T <= 4 && !fast_fp8 && (D % 8) == 0 && (cfg.hc_lowrank % 8) == 0) {
             __hip_bfloat16* next_inj = compute_inject ? (fuse_prev_inject ? alt_hc_inj : cur_hc_inj) : nullptr;
             launch_qwen4_hc_rmsnorm_down_silu_inj(
@@ -2963,11 +3670,22 @@ void Qwen4Model::forward_batch_hidden_gpu(
 
         if (lw.ple.present) {
             mark_start();
-            launch_qwen4_ple_ngram_lookup_batch(
-                d_tokens, B, L, cfg.eos_token_id, d_batch_ple_hist_ptrs,
-                lw.ple.d_layer_multipliers, lw.ple.d_head_vocab_sizes, lw.ple.d_head_offsets,
-                lw.ple.d_shard_ptrs, lw.ple.rows_per_shard, lw.ple.ngram_weight_scale,
-                d_ple_emb, stream);
+            if (ple_nvme_enabled) {
+                if (!h_tokens) {
+                    throw std::runtime_error("PLE NVMe staging requires host tokens; "
+                                             "graph-captured batch decode is not supported with staging");
+                }
+                stage_ple_nvme(lw.ple, h_tokens, B * L, h_slots, B, L);
+                launch_qwen4_ple_dequant_staged(lw.ple.d_staged, B * L * 16,
+                                                lw.ple.ngram_weight_scale, d_ple_emb, stream);
+                launch_qwen4_ple_update_hist_batch(d_tokens, B, L, d_batch_ple_hist_ptrs, stream);
+            } else {
+                launch_qwen4_ple_ngram_lookup_batch(
+                    d_tokens, B, L, cfg.eos_token_id, d_batch_ple_hist_ptrs,
+                    lw.ple.d_layer_multipliers, lw.ple.d_head_vocab_sizes, lw.ple.d_head_offsets,
+                    lw.ple.d_shard_ptrs, lw.ple.rows_per_shard, lw.ple.ngram_weight_scale,
+                    d_ple_emb, stream);
+            }
             linear_proj(T, hc_D, cfg.ple_embed_dim, d_ple_emb, lw.ple.key_proj, lw.ple.key_proj_fp4, d_ple_key);
             launch_qwen4_rmsnorm(d_ple_key, lw.ple.norm_key, d_ple_key, T, hc_D, D, cfg.rms_norm_eps, stream);
             linear_proj(T, D, cfg.ple_embed_dim, d_ple_emb, lw.ple.value_proj, lw.ple.value_proj_fp4, d_ple_val);
@@ -3022,8 +3740,7 @@ void Qwen4Model::forward_batch_hidden_gpu(
                     lw.lin_z_fp4.fp4, lw.lin_z_fp4.sc, val_dim, d_lin_z,
                     nullptr, nullptr, lw.lin_in_proj_a, lin_vh_loc, d_lin_a,
                     nullptr, nullptr, lw.lin_in_proj_b, lin_vh_loc, d_lin_b,
-                    T, D, stream,
-                    lw.lin_qkv_fp4.global_scale, lw.lin_z_fp4.global_scale, 1.0f, 1.0f);
+                    T, D, stream);
             } else if (lw.lin_in_proj_qkvzab) {
                 if (!batch_fp8 || !gemm_fp8(T, lin_n_tot, D, d_act_fp8, d_fp8_one, lw.lin_qkvzab_fp8, d_lin_qkvzab)) {
                     gemm_bf16(T, lin_n_tot, D, d_mixed, lw.lin_in_proj_qkvzab, d_lin_qkvzab);
@@ -3121,8 +3838,7 @@ void Qwen4Model::forward_batch_hidden_gpu(
                     lw.attn_k_fp4.fp4, lw.attn_k_fp4.sc, kv_dim, d_attn_k,
                     lw.attn_v_fp4.fp4, lw.attn_v_fp4.sc, nullptr, kv_dim, d_attn_v,
                     lw.idx_qk_fp4.fp4, lw.idx_qk_fp4.sc, nullptr, idx_qk_dim, d_idx_qk,
-                    T, D, stream,
-                    lw.attn_q_fp4.global_scale, lw.attn_k_fp4.global_scale, lw.attn_v_fp4.global_scale, lw.idx_qk_fp4.global_scale);
+                    T, D, stream);
             } else if (lw.attn_qkvi_proj) {
                 if (!batch_fp8 || !gemm_fp8(T, attn_n_tot, D, d_act_fp8, d_fp8_one, lw.attn_qkvi_fp8, d_attn_qkvi)) {
                     gemm_bf16(T, attn_n_tot, D, d_mixed, lw.attn_qkvi_proj, d_attn_qkvi);
@@ -3261,58 +3977,93 @@ void Qwen4Model::forward_batch_hidden_gpu(
         } else {
             gemm_bf16(T, E, D, d_mixed, lw.moe_gate, d_router_logits);
             launch_qwen4_moe_router(d_router_logits, d_topk_ids, d_topk_weights, T, E, K, cfg.norm_topk_prob, stream);
-            if (T <= 64 && (D % 32) == 0 && (inter % 32) == 0 && (sh_inter % 8) == 0) {
-            launch_qwen4_moe_shared_nvfp4(
-                d_mixed, d_topk_ids, d_topk_weights,
-                lw.w_gate, lw.w_gate_sc, lw.w_gate_gs,
-                lw.w_up,   lw.w_up_sc,   lw.w_up_gs,
-                lw.w_down, lw.w_down_sc, lw.w_down_gs,
-                lw.shared_gate_proj, lw.shared_up_proj, lw.shared_down_proj, lw.shared_expert_gate,
-                d_moe_act, d_shared_gate, d_shared_glogit, nullptr,
-                cur_hyper, cur_hc_inj, hc, T, D, inter, sh_inter, K, stream, e_start_loc, e_count_loc);
-            sync_mark(prof.moe_ms, ev0, ev1);
-        } else {
-            if (T >= 32) {
-                launch_qwen4_moe_nvfp4_prefill(
+            if (lw.moe_cold) {
+                // Cold-MoE batch path: stage routed experts through the shared pool.
+                stage_cold_moe(lw, l, T, d_topk_ids, d_topk_pool_ids);
+                if (T <= 64 && (D % 32) == 0 && (inter % 32) == 0 && (sh_inter % 8) == 0) {
+                    launch_qwen4_moe_shared_nvfp4(
+                        d_mixed, d_topk_pool_ids, d_topk_weights,
+                        pool_w_gate, pool_w_gate_sc, pool_w_gate_gs,
+                        pool_w_up,   pool_w_up_sc,   pool_w_up_gs,
+                        pool_w_down, pool_w_down_sc, pool_w_down_gs,
+                        lw.shared_gate_proj, lw.shared_up_proj, lw.shared_down_proj, lw.shared_expert_gate,
+                        d_moe_act, d_shared_gate, d_shared_glogit, nullptr,
+                        cur_hyper, cur_hc_inj, hc, T, D, inter, sh_inter, K, stream, 0, cold_pool_slots);
+                } else if (T >= 32) {
+                    launch_qwen4_moe_nvfp4_prefill(
+                        d_mixed, d_topk_pool_ids, d_topk_weights,
+                        pool_w_gate, pool_w_gate_sc, pool_w_gate_gs,
+                        pool_w_up,   pool_w_up_sc,   pool_w_up_gs,
+                        pool_w_down, pool_w_down_sc, pool_w_down_gs,
+                        d_moe_exp_counts, d_moe_exp_offsets, d_moe_exp_cursors,
+                        d_moe_sorted_tk, d_moe_tk_to_sorted,
+                        d_moe_x_sorted, d_moe_act, d_moe_down_sorted,
+                        d_sub_out, T, cold_pool_slots, D, inter, K, stream, 0, cold_pool_slots, d_moe_tile_buf);
+                } else {
+                    launch_qwen4_moe_nvfp4(
+                        d_mixed, d_topk_pool_ids, d_topk_weights,
+                        pool_w_gate, pool_w_gate_sc, pool_w_gate_gs,
+                        pool_w_up,   pool_w_up_sc,   pool_w_up_gs,
+                        pool_w_down, pool_w_down_sc, pool_w_down_gs,
+                        d_moe_act, d_sub_out, T, D, inter, K, stream, 0, cold_pool_slots);
+                }
+                sync_mark(prof.moe_ms, ev0, ev1);
+            } else if (T <= 64 && (D % 32) == 0 && (inter % 32) == 0 && (sh_inter % 8) == 0) {
+                launch_qwen4_moe_shared_nvfp4(
                     d_mixed, d_topk_ids, d_topk_weights,
                     lw.w_gate, lw.w_gate_sc, lw.w_gate_gs,
                     lw.w_up,   lw.w_up_sc,   lw.w_up_gs,
                     lw.w_down, lw.w_down_sc, lw.w_down_gs,
-                    d_moe_exp_counts, d_moe_exp_offsets, d_moe_exp_cursors,
-                    d_moe_sorted_tk, d_moe_tk_to_sorted,
-                    d_moe_x_sorted, d_moe_act, d_moe_down_sorted,
-                    d_sub_out, T, E, D, inter, K, stream, e_start_loc, e_count_loc, d_moe_tile_buf);
+                    lw.shared_gate_proj, lw.shared_up_proj, lw.shared_down_proj, lw.shared_expert_gate,
+                    d_moe_act, d_shared_gate, d_shared_glogit, nullptr,
+                    cur_hyper, cur_hc_inj, hc, T, D, inter, sh_inter, K, stream, e_start_loc, e_count_loc);
+                sync_mark(prof.moe_ms, ev0, ev1);
             } else {
-                launch_qwen4_moe_nvfp4(
-                    d_mixed, d_topk_ids, d_topk_weights,
-                    lw.w_gate, lw.w_gate_sc, lw.w_gate_gs,
-                    lw.w_up,   lw.w_up_sc,   lw.w_up_gs,
-                    lw.w_down, lw.w_down_sc, lw.w_down_gs,
-                    d_moe_act, d_sub_out, T, D, inter, K, stream, e_start_loc, e_count_loc);
+                if (T >= 32) {
+                    launch_qwen4_moe_nvfp4_prefill(
+                        d_mixed, d_topk_ids, d_topk_weights,
+                        lw.w_gate, lw.w_gate_sc, lw.w_gate_gs,
+                        lw.w_up,   lw.w_up_sc,   lw.w_up_gs,
+                        lw.w_down, lw.w_down_sc, lw.w_down_gs,
+                        d_moe_exp_counts, d_moe_exp_offsets, d_moe_exp_cursors,
+                        d_moe_sorted_tk, d_moe_tk_to_sorted,
+                        d_moe_x_sorted, d_moe_act, d_moe_down_sorted,
+                        d_sub_out, T, E, D, inter, K, stream, e_start_loc, e_count_loc, d_moe_tile_buf);
+                } else {
+                    launch_qwen4_moe_nvfp4(
+                        d_mixed, d_topk_ids, d_topk_weights,
+                        lw.w_gate, lw.w_gate_sc, lw.w_gate_gs,
+                        lw.w_up,   lw.w_up_sc,   lw.w_up_gs,
+                        lw.w_down, lw.w_down_sc, lw.w_down_gs,
+                        d_moe_act, d_sub_out, T, D, inter, K, stream, e_start_loc, e_count_loc);
+                }
+                sync_mark(prof.moe_ms, ev0, ev1);
             }
-            sync_mark(prof.moe_ms, ev0, ev1);
 
-            mark_start();
-            if (T <= 8 && !fast_fp8 && (D % 8) == 0 && (sh_inter % 8) == 0) {
-                launch_qwen4_shared_gate_up_swiglu(
-                    d_mixed, lw.shared_gate_proj, lw.shared_up_proj, lw.shared_expert_gate,
-                    d_shared_gate, d_shared_glogit, T, sh_inter, D, stream);
-                launch_qwen4_shared_down_add(
-                    d_shared_gate, lw.shared_down_proj, d_shared_glogit, d_sub_out,
-                    T, D, sh_inter, stream);
-            } else {
-                linear_proj(T, sh_inter, D, d_mixed, lw.shared_gate_proj, lw.shared_gate_fp4, d_shared_gate);
-                linear_proj(T, sh_inter, D, d_mixed, lw.shared_up_proj, lw.shared_up_fp4, d_shared_up);
-                launch_qwen4_swiglu(d_shared_gate, d_shared_up, d_shared_gate, T * sh_inter, stream);
-                linear_proj(T, D, sh_inter, d_shared_gate, lw.shared_down_proj, lw.shared_down_fp4, d_shared_out);
-                gemm_bf16(T, 1, D, d_mixed, lw.shared_expert_gate, d_shared_glogit);
-                launch_qwen4_add_gated_shared(d_sub_out, d_shared_out, d_shared_glogit, T, D, stream);
+            // Shared expert + HC inject: run whenever the fused T<=64 kernel did not run
+            // (covers both cold-MoE T>64 and resident T>64 / non-aligned dims).
+            if (!(T <= 64 && (D % 32) == 0 && (inter % 32) == 0 && (sh_inter % 8) == 0)) {
+                mark_start();
+                if (T <= 8 && !fast_fp8 && (D % 8) == 0 && (sh_inter % 8) == 0) {
+                    launch_qwen4_shared_gate_up_swiglu(
+                        d_mixed, lw.shared_gate_proj, lw.shared_up_proj, lw.shared_expert_gate,
+                        d_shared_gate, d_shared_glogit, T, sh_inter, D, stream);
+                    launch_qwen4_shared_down_add(
+                        d_shared_gate, lw.shared_down_proj, d_shared_glogit, d_sub_out,
+                        T, D, sh_inter, stream);
+                } else {
+                    linear_proj(T, sh_inter, D, d_mixed, lw.shared_gate_proj, lw.shared_gate_fp4, d_shared_gate);
+                    linear_proj(T, sh_inter, D, d_mixed, lw.shared_up_proj, lw.shared_up_fp4, d_shared_up);
+                    launch_qwen4_swiglu(d_shared_gate, d_shared_up, d_shared_gate, T * sh_inter, stream);
+                    linear_proj(T, D, sh_inter, d_shared_gate, lw.shared_down_proj, lw.shared_down_fp4, d_shared_out);
+                    gemm_bf16(T, 1, D, d_mixed, lw.shared_expert_gate, d_shared_glogit);
+                    launch_qwen4_add_gated_shared(d_sub_out, d_shared_out, d_shared_glogit, T, D, stream);
+                }
+                sync_mark(prof.shared_ms, ev0, ev1);
+                mark_start();
+                launch_qwen4_hc_inject(cur_hyper, d_sub_out, cur_hc_inj, cur_hyper, T, hc, D, stream);
+                sync_mark(prof.hc_ms, ev0, ev1);
             }
-            sync_mark(prof.shared_ms, ev0, ev1);
-            mark_start();
-            launch_qwen4_hc_inject(cur_hyper, d_sub_out, cur_hc_inj, cur_hyper, T, hc, D, stream);
-            sync_mark(prof.hc_ms, ev0, ev1);
-        }
         }
 
         if (df2.loaded && d_aux_taps && tap_mode != 1) {
@@ -3409,7 +4160,7 @@ void Qwen4Model::forward_batch_decode_step(
             Q4_HIP_CHECK(hipEventCreate(&ev1));
             Q4_HIP_CHECK(hipEventRecord(ev0, stream));
         }
-        if (!(fast_fp8 && d_act_fp8 && d_fp8_one && B >= 8 && B <= 128 &&
+        if (!(!kv_stream && fast_fp8 && d_act_fp8 && d_fp8_one && B >= 8 && B <= 128 &&
               cfg.hc_count == 4 && (cfg.hidden_size % 16) == 0 && (cfg.hc_lowrank % 32) == 0 && final_hc.up_swz_weight != nullptr &&
               gemm_fp8(B, cfg.vocab_size, cfg.hidden_size, d_act_fp8, d_fp8_one, lm_head_fp8_w, d_logits))) {
             linear_proj(B, cfg.vocab_size, cfg.hidden_size, d_mixed, lm_head_w, lm_head_fp4, d_logits);

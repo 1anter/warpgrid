@@ -1,0 +1,432 @@
+// RDNA3 (gfx11xx) and RDNA4 (gfx12xx) wave32 WMMA MoE expert GEMM kernels for Qwen4-35B-A3B.
+//
+// Included unconditionally by kernels.hip so the __global__ symbols are visible in
+// the host compilation pass (hipLaunchKernelGGL needs them); each kernel BODY is
+// self-guarded by the gfx11/gfx12 arch macros, exactly like the gfx950 MFMA kernels.
+// On non-matching archs the kernel compiles to an empty stub and is never dispatched
+// (host dispatch gates on q4_host_is_gfx11_wmma()).
+//
+// Primitives (f32 accumulate):
+//   RDNA3 (gfx11xx): __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32
+//     - A/B fragments: short x16 (duplicated halves across lanes 0..15 & 16..31)
+//     - C fragment map: acc[j] = C[2*j + (lane>>4)][lane & 15], j = 0..7
+//   RDNA4 (gfx12xx): __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12
+//     - A/B fragments: short x8 (lanes 0..15 hold K=0..7, lanes 16..31 hold K=8..15)
+//     - C fragment map: acc[j] = C[(lane>>4)*8 + j][lane & 15], j = 0..7
+//
+// Mirrors the gfx950 mfma16 math bit-for-bit at the dequant/accumulate level:
+//   bf16(dequant nvfp4 e2m1 * fp8 e4m3 group-scale), f32 WMMA accumulate,
+//   out = silu(acc_g * gs_g) * (acc_u * gs_u).
+
+// Arch gates: keep explicit #if (not function-like macro) to avoid -Wexpansion-to-defined UB.
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
+    defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || \
+    defined(__gfx1152__) || defined(__gfx1153__) || defined(__gfx11_generic__)
+#define Q4_IS_GFX11_RDNA3 1
+#else
+#define Q4_IS_GFX11_RDNA3 0
+#endif
+
+#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12_generic__)
+#define Q4_IS_GFX12_RDNA4 1
+#else
+#define Q4_IS_GFX12_RDNA4 0
+#endif
+
+#define Q4_IS_RDNA_WMMA (Q4_IS_GFX11_RDNA3 || Q4_IS_GFX12_RDNA4)
+
+// gate+up grouped: x_sorted[cnt,D] * W{gate,up}[E,inter,D]^T -> act_sorted[cnt,inter]
+// Tiled launch (compacted over actual work, like the gfx950 path): a build_tiles pass
+// emits one (expert, 16-row m-tile) entry per non-empty slot, so empty pool slots cost
+// no blocks. Grid: dim3((inter + 16*NW - 1)/(16*NW), max_tiles); blockIdx.y = tile.
+// Block: 32*NW threads (NW wave32 waves; each wave owns a 16-col N slice = 16 output rows)
+__global__ void qwen4_moe_nvfp4_gate_up_grouped_wmma_gfx11_kernel(
+    const __hip_bfloat16* __restrict__ x_sorted,
+    const int32_t* __restrict__ d_num_tiles,
+    const int32_t* __restrict__ tile_expert,
+    const int32_t* __restrict__ tile_m_off,
+    const int32_t* __restrict__ tile_m_len,
+    const uint8_t* __restrict__ w_gate, const uint8_t* __restrict__ w_gate_sc, const float* __restrict__ w_gate_gs,
+    const uint8_t* __restrict__ w_up,   const uint8_t* __restrict__ w_up_sc,   const float* __restrict__ w_up_gs,
+    __hip_bfloat16* __restrict__ act_sorted,
+    int D, int inter) {
+#if Q4_IS_RDNA_WMMA
+    const int lane = threadIdx.x & 31;
+    const int wave = threadIdx.x >> 5;
+    const int NW   = blockDim.x >> 5;
+    const int ml   = lane & 15;              // 16-wide fragment index (A: token row, B: N col)
+    const int half = lane >> 4;              // 0 for lanes 0..15, 1 for lanes 16..31
+
+    const int tile = blockIdx.y;
+    if (tile >= *d_num_tiles) return;
+    const int e         = tile_expert[tile];
+    const int row_start = tile_m_off[tile];  // absolute sorted-row start of this m-tile
+    const int m_len     = tile_m_len[tile];  // 1..16 rows in this tile
+
+    // This lane's output row (inter dim) = its WMMA B/C column.
+    const int row       = blockIdx.x * (16 * NW) + wave * 16 + ml;
+    const bool row_ok   = (row < inter);
+    const int  safe_row = row_ok ? row : 0;
+
+    // One 16-token x 16-K X tile per group, shared by all waves in the block.
+    __shared__ __align__(32) short s_x[16][16];
+
+    const size_t w_stride = (size_t)D >> 1;   // nvfp4: 2 weights / byte
+    const size_t s_stride = (size_t)D >> 4;   // fp8 scale / 16 weights
+    const uint2*   wg2 = reinterpret_cast<const uint2*>(w_gate + ((size_t)e * inter + safe_row) * w_stride);
+    const uint2*   wu2 = reinterpret_cast<const uint2*>(w_up   + ((size_t)e * inter + safe_row) * w_stride);
+    const uint8_t* wgs = w_gate_sc + ((size_t)e * inter + safe_row) * s_stride;
+    const uint8_t* wus = w_up_sc   + ((size_t)e * inter + safe_row) * s_stride;
+    const float gs_g = w_gate_gs[e];
+    const float gs_u = w_up_gs[e];
+
+    // Two interleaved accumulators per output (even/odd groups) break the 128-deep
+    // WMMA dependency chain into two independent chains -> 2x ILP to hide WMMA latency.
+    q4_f32x8_t acc_g0 = {0,0,0,0,0,0,0,0}, acc_g1 = {0,0,0,0,0,0,0,0};
+    q4_f32x8_t acc_u0 = {0,0,0,0,0,0,0,0}, acc_u1 = {0,0,0,0,0,0,0,0};
+
+    const int num_groups = D >> 4;            // 16-K groups along K=D
+    for (int g = 0; g < num_groups; ++g) {
+        // Stage X tile [16 tokens][16 K] for group g (256 jobs over blockDim.x threads).
+        __syncthreads();
+        for (int job = threadIdx.x; job < 256; job += blockDim.x) {
+            const int tok = job >> 4, kk = job & 15;
+            short v = 0;
+            if (tok < m_len) {
+                __hip_bfloat16 xb = x_sorted[(size_t)(row_start + tok) * D + g * 16 + kk];
+                v = *reinterpret_cast<short*>(&xb);
+            }
+            s_x[tok][kk] = v;
+        }
+        __syncthreads();
+
+#if Q4_IS_GFX12_RDNA4
+        // RDNA4 (gfx12xx): each half-wave owns 8 K-elements (K = half*8 .. half*8+7).
+        q4_bf16x8_t b_g, b_u;
+        short* bg = reinterpret_cast<short*>(&b_g);
+        short* bu = reinterpret_cast<short*>(&b_u);
+        if (row_ok) {
+            const uint2 pg = wg2[g], pu = wu2[g];
+            const float sg = q4_fp8_e4m3_to_f32(wgs[g]);
+            const float su = q4_fp8_e4m3_to_f32(wus[g]);
+            const uint32_t gw = half ? pg.y : pg.x;
+            const uint32_t uw = half ? pu.y : pu.x;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                bg[i] = q4_f32_to_bf16_bits(q4_e2m1_to_f32(gw >> (i * 4)) * sg);
+                bu[i] = q4_f32_to_bf16_bits(q4_e2m1_to_f32(uw >> (i * 4)) * su);
+            }
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) { bg[i] = 0; bu[i] = 0; }
+        }
+        q4_bf16x8_t a_x = *reinterpret_cast<const q4_bf16x8_t*>(&s_x[ml][half * 8]);
+        if (g & 1) {
+            acc_g1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a_x, b_g, acc_g1);
+            acc_u1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a_x, b_u, acc_u1);
+        } else {
+            acc_g0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a_x, b_g, acc_g0);
+            acc_u0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a_x, b_u, acc_u0);
+        }
+#else
+        // RDNA3 (gfx11xx): B fragment holds all 16 dequantized K of group g.
+        q4_s16x16_t b_g, b_u;
+        short* bg = reinterpret_cast<short*>(&b_g);
+        short* bu = reinterpret_cast<short*>(&b_u);
+        if (row_ok) {
+            const uint2 pg = wg2[g], pu = wu2[g];     // 16 nvfp4 each (8 bytes)
+            const float sg = q4_fp8_e4m3_to_f32(wgs[g]);
+            const float su = q4_fp8_e4m3_to_f32(wus[g]);
+            const uint32_t g0 = pg.x, g1 = pg.y, u0 = pu.x, u1 = pu.y;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                bg[i]     = q4_f32_to_bf16_bits(q4_e2m1_to_f32(g0 >> (i * 4)) * sg);
+                bg[8 + i] = q4_f32_to_bf16_bits(q4_e2m1_to_f32(g1 >> (i * 4)) * sg);
+                bu[i]     = q4_f32_to_bf16_bits(q4_e2m1_to_f32(u0 >> (i * 4)) * su);
+                bu[8 + i] = q4_f32_to_bf16_bits(q4_e2m1_to_f32(u1 >> (i * 4)) * su);
+            }
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) { bg[i] = 0; bu[i] = 0; }
+        }
+
+        // A fragment: X tile row ml (token m0+ml), same 16 K. Lanes 0-15 and 16-31 both
+        // read s_x[ml] -> the duplicated-half layout gfx11 wave32 WMMA expects.
+        q4_s16x16_t a_x = *reinterpret_cast<const q4_s16x16_t*>(&s_x[ml][0]);
+
+        if (g & 1) {
+            acc_g1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a_x, b_g, acc_g1);
+            acc_u1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a_x, b_u, acc_u1);
+        } else {
+            acc_g0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a_x, b_g, acc_g0);
+            acc_u0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a_x, b_u, acc_u0);
+        }
+#endif
+    }
+
+    if (row_ok) {
+        const q4_f32x8_t acc_g = acc_g0 + acc_g1;
+        const q4_f32x8_t acc_u = acc_u0 + acc_u1;
+        const float* ag = reinterpret_cast<const float*>(&acc_g);
+        const float* au = reinterpret_cast<const float*>(&acc_u);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+#if Q4_IS_GFX12_RDNA4
+            const int tok = half * 8 + j;          // gfx12 C-map output token row
+#else
+            const int tok = 2 * j + half;          // gfx11 C-map output token row
+#endif
+            if (tok < m_len) {
+                const float gv = ag[j] * gs_g;
+                const float uv = au[j] * gs_u;
+                act_sorted[(size_t)(row_start + tok) * inter + row] = __float2bfloat16(q4_silu(gv) * uv);
+            }
+        }
+    }
+#else
+    (void)x_sorted; (void)d_num_tiles; (void)tile_expert; (void)tile_m_off; (void)tile_m_len;
+    (void)w_gate; (void)w_gate_sc; (void)w_gate_gs;
+    (void)w_up; (void)w_up_sc; (void)w_up_gs; (void)act_sorted; (void)D; (void)inter;
+#endif
+}
+
+// down grouped: act_sorted[cnt,inter] * W_down[E,D,inter]^T -> down_sorted[cnt,D]
+// Tiled launch (compacted, like gate+up above). Grid: dim3((D + 16*NW - 1)/(16*NW),
+// max_tiles); blockIdx.y = tile. Block: 32*NW threads (each wave owns 16 D rows).
+__global__ void qwen4_moe_nvfp4_down_grouped_wmma_gfx11_kernel(
+    const __hip_bfloat16* __restrict__ act_sorted,
+    const int32_t* __restrict__ d_num_tiles,
+    const int32_t* __restrict__ tile_expert,
+    const int32_t* __restrict__ tile_m_off,
+    const int32_t* __restrict__ tile_m_len,
+    const uint8_t* __restrict__ w_down, const uint8_t* __restrict__ w_down_sc, const float* __restrict__ w_down_gs,
+    __hip_bfloat16* __restrict__ down_sorted,
+    int D, int inter) {
+#if Q4_IS_RDNA_WMMA
+    const int lane = threadIdx.x & 31;
+    const int wave = threadIdx.x >> 5;
+    const int NW   = blockDim.x >> 5;
+    const int ml   = lane & 15;
+    const int half = lane >> 4;
+
+    const int tile = blockIdx.y;
+    if (tile >= *d_num_tiles) return;
+    const int e         = tile_expert[tile];
+    const int row_start = tile_m_off[tile];
+    const int m_len     = tile_m_len[tile];
+
+    const int row       = blockIdx.x * (16 * NW) + wave * 16 + ml;   // output row (D dim)
+    const bool row_ok   = (row < D);
+    const int  safe_row = row_ok ? row : 0;
+
+    __shared__ __align__(32) short s_a[16][16];                      // act tile [16 tok][16 K]
+
+    const size_t w_stride = (size_t)inter >> 1;
+    const size_t s_stride = (size_t)inter >> 4;
+    const uint2*   wd2 = reinterpret_cast<const uint2*>(w_down + ((size_t)e * D + safe_row) * w_stride);
+    const uint8_t* wds = w_down_sc + ((size_t)e * D + safe_row) * s_stride;
+    const float gs_d = w_down_gs[e];
+
+    q4_f32x8_t acc0 = {0,0,0,0,0,0,0,0}, acc1 = {0,0,0,0,0,0,0,0};
+
+    const int num_groups = inter >> 4;
+    for (int g = 0; g < num_groups; ++g) {
+        __syncthreads();
+        for (int job = threadIdx.x; job < 256; job += blockDim.x) {
+            const int tok = job >> 4, kk = job & 15;
+            short v = 0;
+            if (tok < m_len) {
+                __hip_bfloat16 ab = act_sorted[(size_t)(row_start + tok) * inter + g * 16 + kk];
+                v = *reinterpret_cast<short*>(&ab);
+            }
+            s_a[tok][kk] = v;
+        }
+        __syncthreads();
+
+#if Q4_IS_GFX12_RDNA4
+        q4_bf16x8_t b_d;
+        short* bd = reinterpret_cast<short*>(&b_d);
+        if (row_ok) {
+            const uint2 pd = wd2[g];
+            const float sd = q4_fp8_e4m3_to_f32(wds[g]);
+            const uint32_t dw = half ? pd.y : pd.x;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                bd[i] = q4_f32_to_bf16_bits(q4_e2m1_to_f32(dw >> (i * 4)) * sd);
+            }
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) bd[i] = 0;
+        }
+        q4_bf16x8_t a_x = *reinterpret_cast<const q4_bf16x8_t*>(&s_a[ml][half * 8]);
+        if (g & 1) acc1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a_x, b_d, acc1);
+        else       acc0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a_x, b_d, acc0);
+#else
+        q4_s16x16_t b_d;
+        short* bd = reinterpret_cast<short*>(&b_d);
+        if (row_ok) {
+            const uint2 pd = wd2[g];
+            const float sd = q4_fp8_e4m3_to_f32(wds[g]);
+            const uint32_t d0 = pd.x, d1 = pd.y;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                bd[i]     = q4_f32_to_bf16_bits(q4_e2m1_to_f32(d0 >> (i * 4)) * sd);
+                bd[8 + i] = q4_f32_to_bf16_bits(q4_e2m1_to_f32(d1 >> (i * 4)) * sd);
+            }
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) bd[i] = 0;
+        }
+
+        q4_s16x16_t a_x = *reinterpret_cast<const q4_s16x16_t*>(&s_a[ml][0]);
+        if (g & 1) acc1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a_x, b_d, acc1);
+        else       acc0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a_x, b_d, acc0);
+#endif
+    }
+
+    if (row_ok) {
+        const q4_f32x8_t acc = acc0 + acc1;
+        const float* ad = reinterpret_cast<const float*>(&acc);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+#if Q4_IS_GFX12_RDNA4
+            const int tok = half * 8 + j;
+#else
+            const int tok = 2 * j + half;
+#endif
+            if (tok < m_len) {
+                down_sorted[(size_t)(row_start + tok) * D + row] = __float2bfloat16(ad[j] * gs_d);
+            }
+        }
+    }
+#else
+    (void)act_sorted; (void)d_num_tiles; (void)tile_expert; (void)tile_m_off; (void)tile_m_len;
+    (void)w_down; (void)w_down_sc; (void)w_down_gs;
+    (void)down_sorted; (void)D; (void)inter;
+#endif
+}
+
+struct Q4WmmaWeights {
+    const uint8_t* packed;
+    const uint8_t* scales;
+    const float* global_scale;
+
+    struct K64 {
+        uint2 groups[4];
+        uint32_t scale_codes;
+
+        __device__ __forceinline__ q4_s16x16_t fragment(int j) const {
+            return __builtin_bit_cast(q4_s16x16_t, gfx11::unpack(
+                groups[j].x, groups[j].y, uint8_t(scale_codes >> (8 * j))));
+        }
+
+        __device__ __forceinline__ q4_bf16x8_t fragment_gfx12(int j, int half) const {
+            return __builtin_bit_cast(q4_bf16x8_t, gfx11::unpack8(
+                half ? groups[j].y : groups[j].x, uint8_t(scale_codes >> (8 * j))));
+        }
+    };
+
+    __device__ __forceinline__ K64 load(size_t i) const {
+        const uint4* p = reinterpret_cast<const uint4*>(packed) + i / 2;
+        const uint4 a = p[0], b = p[1];
+        return {{{a.x, a.y}, {a.z, a.w}, {b.x, b.y}, {b.z, b.w}},
+                reinterpret_cast<const uint32_t*>(scales)[i / 4]};
+    }
+};
+
+// One block covers 32 sorted tokens by 128 columns, with no N or K tail.
+// Each wave reuses a dequantized column for two 16-row WMMA fragments.
+// Keep even/odd K groups in separate FP32 accumulators just as in BM16.
+// Runs on both RDNA3 (gfx11xx, v_perm_b32 unpack16) and RDNA4 (gfx12xx, unpack8).
+template<bool GateUp>
+__global__ __launch_bounds__(256) void qwen4_moe_packed_wmma_gfx1100_kernel(
+    const __hip_bfloat16* __restrict__ input, const int32_t* __restrict__ num_tiles,
+    const int32_t* __restrict__ experts, const int32_t* __restrict__ offsets,
+    const int32_t* __restrict__ lengths, Q4WmmaWeights w, Q4WmmaWeights up,
+    __hip_bfloat16* __restrict__ output, int K, int N) {
+#if Q4_IS_RDNA_WMMA
+    const int tile = blockIdx.y;
+    if (tile >= *num_tiles) return;
+    const int e = experts[tile], start = offsets[tile], len = lengths[tile];
+    const int tid = threadIdx.x, lane = tid & 31, ml = lane & 15, half = lane >> 4;
+    const int col = blockIdx.x * 128 + (tid >> 5) * 16 + ml;
+    const size_t base = ((size_t)e * N + col) * (K / 16);
+    const float gs = w.global_scale[e];
+    const float us = GateUp ? up.global_scale[e] : 0.f;
+    q4_f32x8_t acc[2][2] = {}, acc_up[2][2] = {};
+
+    // 256 lanes load one uint4 each, staging four consecutive K groups in
+    // two barriers. One padding vector avoids a 128-byte LDS row stride.
+    // Replicate the last valid input for padding. Its outputs are discarded.
+    __shared__ uint4 x[32][9];
+    const int src = start + q4_min(tid >> 3, len - 1);
+    const uint4* row = reinterpret_cast<const uint4*>(input + (size_t)src * K);
+    for (int g = 0; g < K / 16; g += 4) {
+        const uint4 data = row[g * 2 + (tid & 7)];
+        const auto weights = w.load(base + g);
+        Q4WmmaWeights::K64 weights_up;
+        if constexpr (GateUp) weights_up = up.load(base + g);
+        __syncthreads();
+        x[tid >> 3][tid & 7] = data;
+        __syncthreads();
+
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+#if Q4_IS_GFX12_RDNA4
+            const auto b = weights.fragment_gfx12(j, half);
+            q4_bf16x8_t u;
+            if constexpr (GateUp) u = weights_up.fragment_gfx12(j, half);
+            #pragma unroll
+            for (int m = 0; m < 2; ++m) {
+                const auto* r = x[ml + m * 16] + j * 2;
+                // Each uint4 holds 8 BF16 elements: r[0] = K[0..7], r[1] = K[8..15].
+                const auto a = __builtin_bit_cast(q4_bf16x8_t, r[half]);
+                acc[m][j & 1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, acc[m][j & 1]);
+                if constexpr (GateUp)
+                    acc_up[m][j & 1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, u, acc_up[m][j & 1]);
+            }
+#else
+            const auto b = weights.fragment(j);
+            q4_s16x16_t u;
+            if constexpr (GateUp) u = weights_up.fragment(j);
+            #pragma unroll
+            for (int m = 0; m < 2; ++m) {
+                struct Row16 { uint4 lo, hi; };
+                const auto* r = x[ml + m * 16] + j * 2;
+                const Row16 fragment{r[0], r[1]};
+                const auto a = __builtin_bit_cast(q4_s16x16_t, fragment);
+                acc[m][j & 1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, acc[m][j & 1]);
+                if constexpr (GateUp)
+                    acc_up[m][j & 1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, u, acc_up[m][j & 1]);
+            }
+#endif
+        }
+    }
+
+    #pragma unroll
+    for (int m = 0; m < 2; ++m) {
+        const auto sum = acc[m][0] + acc[m][1];
+        const auto sum_up = acc_up[m][0] + acc_up[m][1];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+#if Q4_IS_GFX12_RDNA4
+            const int t = m * 16 + half * 8 + j;
+#else
+            const int t = m * 16 + 2 * j + half;
+#endif
+            if (t < len) {
+                float v = sum[j] * gs;
+                if constexpr (GateUp) v = q4_silu(v) * (sum_up[j] * us);
+                output[(size_t)(start + t) * N + col] = __float2bfloat16(v);
+            }
+        }
+    }
+#else
+    (void)input; (void)num_tiles; (void)experts; (void)offsets; (void)lengths;
+    (void)w; (void)up; (void)output; (void)K; (void)N;
+#endif
+}
+
+#undef Q4_IS_RDNA_WMMA
+#undef Q4_IS_GFX12_RDNA4
+#undef Q4_IS_GFX11_RDNA3
