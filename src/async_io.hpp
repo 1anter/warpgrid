@@ -57,15 +57,6 @@
 
 namespace ink {
 
-struct ReadReq {
-    int fd = -1;
-    uint64_t offset = 0;
-    void* dst = nullptr;
-    size_t nbytes = 0;
-    int buf_index = -1;     // Optional registered fixed buffer index for IORING_OP_READ_FIXED
-    int fallback_fd = -1;   // Optional buffered fd fallback if `fd` is O_DIRECT and returns EINVAL
-};
-
 // Portable fixed-buffer descriptor (never exposes POSIX struct iovec outside Linux).
 struct FixedBufferSpan {
     void* data = nullptr;
@@ -432,26 +423,6 @@ public:
         return *this;
     }
 
-    static void pread_exact(int fd, uint64_t offset, void* dst, size_t nbytes) {
-        uint8_t* p = static_cast<uint8_t*>(dst);
-        size_t total = 0;
-        while (total < nbytes) {
-#ifdef _WIN32
-            ssize_t r = ink::win32::pread_fd(fd, p + total, nbytes - total, static_cast<int64_t>(offset + total));
-#else
-            ssize_t r = ::pread(fd, p + total, nbytes - total, static_cast<off_t>(offset + total));
-#endif
-            if (r < 0) {
-                if (errno == EINTR) continue;
-                throw std::runtime_error("pread failed: " + std::string(::strerror(errno)));
-            }
-            if (r == 0) {
-                throw std::runtime_error("pread unexpected EOF at offset " + std::to_string(offset + total));
-            }
-            total += static_cast<size_t>(r);
-        }
-    }
-
     // SPEC-16B: Register a small immutable staging arena (<= 4 MiB recommended under default 8 MiB RLIMIT_MEMLOCK)
     // for zero-repinning IORING_OP_READ_FIXED submissions. Decoupled from cudaHostRegister.
     bool register_fixed_buffers(const std::vector<FixedBufferSpan>& spans) {
@@ -507,11 +478,17 @@ public:
         registered_spans_.clear();
     }
 
-    // SPEC-16B: Non-blocking single-piece submission (for PieceIoCoordinator priority scheduling).
-    // Returns true if submitted (in-flight or queued for completion), false if ring is currently full.
-    bool submit_async(const ReadReq& req, uint64_t user_data) {
+    // SPEC-16B: Non-blocking single-piece submission over shared ink::ExpertFileRange
+    // (for PieceIoCoordinator priority scheduling). Returns true if submitted (in-flight or
+    // queued for completion), false if ring is currently full.
+    bool submit_expert_range_async(const ExpertFileRange& req, uint64_t user_data) {
+        if (req.fd < 0 || !req.dst || req.size == 0 ||
+            req.offset > uint64_t(INT64_MAX) || req.size - 1 > uint64_t(INT64_MAX) - req.offset) {
+            throw std::out_of_range("Invalid async expert file range");
+        }
 #ifdef __linux__
-        if (ring_fd_ >= 0) {
+        constexpr size_t kMaxSingleIoBytes = 0x7ffff000ULL; // Linux MAX_RW_COUNT
+        if (ring_fd_ >= 0 && req.size <= kMaxSingleIoBytes) {
             uint32_t head = __atomic_load_n(sq_khead_, __ATOMIC_ACQUIRE);
             uint32_t tail = __atomic_load_n(sq_ktail_, __ATOMIC_ACQUIRE);
             // Guard both SQ capacity and CQ capacity via async_inflight_ (fixes H1/M2)
@@ -522,7 +499,7 @@ public:
             uint32_t index = tail & mask;
             struct io_uring_sqe* sqe = &sqes_[index];
             std::memset(sqe, 0, sizeof(*sqe));
-            if (is_valid_fixed_slice(req.buf_index, req.dst, req.nbytes)) {
+            if (is_valid_fixed_slice(req.buf_index, req.dst, req.size)) {
                 sqe->opcode = IORING_OP_READ_FIXED;
                 sqe->buf_index = static_cast<uint16_t>(req.buf_index);
             } else {
@@ -530,8 +507,8 @@ public:
             }
             sqe->fd = req.fd;
             sqe->off = req.offset;
-            sqe->addr = reinterpret_cast<uint64_t>(req.dst);
-            sqe->len = static_cast<uint32_t>(req.nbytes);
+            sqe->addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(req.dst));
+            sqe->len = static_cast<uint32_t>(req.size);
             sqe->user_data = user_data;
             sq_karray_[index] = index;
 
@@ -555,13 +532,16 @@ public:
             fallback_reason_ = "submit_async_enter_failed";
         }
 #endif
-        // Portable synchronous fallback (stores completion for poll_completions)
+        // Portable synchronous fallback via shared ExpertReadBatch<1> (stores completion for poll_completions)
         AsyncCompletion c{};
         c.user_data = user_data;
         try {
-            int read_fd = (req.fallback_fd >= 0) ? req.fallback_fd : req.fd;
-            pread_exact(read_fd, req.offset, req.dst, req.nbytes);
-            c.res = static_cast<int32_t>(req.nbytes);
+            const int read_fd = (req.fallback_fd >= 0) ? req.fallback_fd : req.fd;
+            ExpertReadBatch<1> batch(req.dst, req.size);
+            batch.file(read_fd, req.offset, 0, req.size, req.priority, req.buf_index, req.fallback_fd);
+            const auto stats = batch.execute();
+            c.res = static_cast<int32_t>(
+                std::min<uint64_t>(stats.file_bytes, static_cast<uint64_t>(std::numeric_limits<int32_t>::max())));
         } catch (...) {
             c.res = -EIO;
         }
@@ -606,114 +586,6 @@ public:
         (void)min_wait;
 #endif
         return added;
-    }
-
-    void read_batch(const std::vector<ReadReq>& reqs) {
-        if (reqs.empty()) return;
-
-#ifdef __linux__
-        // Never mix synchronous read_batch CQEs with pending submit_async CQEs on the same ring (fixes H2)!
-        if (ring_fd_ >= 0 && async_inflight_ == 0) {
-            size_t total_reqs = reqs.size();
-            size_t req_idx = 0;
-            uint32_t max_chunk = (sq_entries_ > 0) ? sq_entries_ : queue_depth_;
-
-            while (req_idx < total_reqs) {
-                uint32_t chunk = static_cast<uint32_t>(std::min(static_cast<size_t>(max_chunk), total_reqs - req_idx));
-                uint32_t tail = __atomic_load_n(sq_ktail_, __ATOMIC_ACQUIRE);
-                uint32_t mask = *sq_kring_mask_;
-
-                for (uint32_t i = 0; i < chunk; ++i) {
-                    const auto& req = reqs[req_idx + i];
-                    uint32_t index = (tail + i) & mask;
-                    struct io_uring_sqe* sqe = &sqes_[index];
-                    std::memset(sqe, 0, sizeof(*sqe));
-                    if (is_valid_fixed_slice(req.buf_index, req.dst, req.nbytes)) {
-                        sqe->opcode = IORING_OP_READ_FIXED;
-                        sqe->buf_index = static_cast<uint16_t>(req.buf_index);
-                    } else {
-                        sqe->opcode = IORING_OP_READ;
-                    }
-                    sqe->fd = req.fd;
-                    sqe->off = req.offset;
-                    sqe->addr = reinterpret_cast<uint64_t>(req.dst);
-                    sqe->len = static_cast<uint32_t>(req.nbytes);
-                    sqe->user_data = static_cast<uint64_t>(req_idx + i);
-                    sq_karray_[index] = index;
-                }
-
-                __atomic_store_n(sq_ktail_, tail + chunk, __ATOMIC_RELEASE);
-
-                uint32_t to_submit = chunk;
-                uint32_t reaped = 0;
-                std::vector<uint8_t> done_mask(chunk, 0);
-
-                while (reaped < chunk) {
-                    uint32_t min_complete = chunk - reaped;
-                    int ret = static_cast<int>(::syscall(
-                        __NR_io_uring_enter, ring_fd_, to_submit, min_complete, IORING_ENTER_GETEVENTS, nullptr));
-                    if (ret < 0) {
-                        if (errno == EINTR || errno == EAGAIN) continue;
-                        cleanup_ring();
-                        effective_io_path_ = "pread_fallback";
-                        fallback_reason_ = "io_uring_enter_failed: " + std::string(::strerror(errno));
-                        for (uint32_t i = 0; i < chunk; ++i) {
-                            if (!done_mask[i]) {
-                                const auto& req = reqs[req_idx + i];
-                                int fb_fd = (req.fallback_fd >= 0) ? req.fallback_fd : req.fd;
-                                pread_exact(fb_fd, req.offset, req.dst, req.nbytes);
-                            }
-                        }
-                        for (size_t k = req_idx + chunk; k < total_reqs; ++k) {
-                            int fb_fd = (reqs[k].fallback_fd >= 0) ? reqs[k].fallback_fd : reqs[k].fd;
-                            pread_exact(fb_fd, reqs[k].offset, reqs[k].dst, reqs[k].nbytes);
-                        }
-                        return;
-                    }
-                    if (static_cast<uint32_t>(ret) >= to_submit) {
-                        to_submit = 0;
-                    } else {
-                        to_submit -= static_cast<uint32_t>(ret);
-                    }
-
-                    uint32_t head = __atomic_load_n(cq_khead_, __ATOMIC_ACQUIRE);
-                    uint32_t cq_tail = __atomic_load_n(cq_ktail_, __ATOMIC_ACQUIRE);
-                    while (head != cq_tail && reaped < chunk) {
-                        uint32_t c_idx = head & (*cq_kring_mask_);
-                        struct io_uring_cqe* cqe = &cq_cqes_[c_idx];
-                        uint64_t udata = cqe->user_data;
-                        int32_t res = cqe->res;
-                        if (udata >= req_idx && udata < req_idx + chunk) {
-                            size_t rel = static_cast<size_t>(udata - req_idx);
-                            if (!done_mask[rel]) {
-                                done_mask[rel] = 1;
-                                reaped++;
-                            }
-                            const auto& req = reqs[udata];
-                            if (res < 0) {
-                                int fb_fd = (req.fallback_fd >= 0) ? req.fallback_fd : req.fd;
-                                pread_exact(fb_fd, req.offset, req.dst, req.nbytes);
-                            } else if (static_cast<size_t>(res) < req.nbytes) {
-                                size_t done = static_cast<size_t>(res);
-                                int fb_fd = (req.fallback_fd >= 0) ? req.fallback_fd : req.fd;
-                                pread_exact(fb_fd, req.offset + done, static_cast<uint8_t*>(req.dst) + done, req.nbytes - done);
-                            }
-                        }
-                        head++;
-                    }
-                    __atomic_store_n(cq_khead_, head, __ATOMIC_RELEASE);
-                }
-                req_idx += chunk;
-            }
-            return;
-        }
-#endif
-
-        // Pread fallback path
-        for (const auto& req : reqs) {
-            int fb_fd = (req.fallback_fd >= 0) ? req.fallback_fd : req.fd;
-            pread_exact(fb_fd, req.offset, req.dst, req.nbytes);
-        }
     }
 
 private:
@@ -836,11 +708,17 @@ public:
                     uint32_t index = (tail + i) & mask;
                     struct io_uring_sqe* sqe = &sqes_[index];
                     std::memset(sqe, 0, sizeof(*sqe));
-                    sqe->opcode = IORING_OP_READ;
+                    const size_t io_len = std::min(req.size, kMaxSingleIoBytes);
+                    if (is_valid_fixed_slice(req.buf_index, req.dst, io_len)) {
+                        sqe->opcode = IORING_OP_READ_FIXED;
+                        sqe->buf_index = static_cast<uint16_t>(req.buf_index);
+                    } else {
+                        sqe->opcode = IORING_OP_READ;
+                    }
                     sqe->fd = req.fd;
                     sqe->off = req.offset;
                     sqe->addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(req.dst));
-                    sqe->len = static_cast<uint32_t>(std::min(req.size, kMaxSingleIoBytes));
+                    sqe->len = static_cast<uint32_t>(io_len);
                     sqe->user_data = static_cast<uint64_t>(req_idx + i);
                     sq_karray_[index] = index;
                 }

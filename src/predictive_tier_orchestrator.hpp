@@ -858,6 +858,77 @@ public:
         return rep;
     }
 
+    // Map PieceIoCoordinator::Priority directly onto ink::ExpertFileRange::priority
+    // (0 = Demand / highest, 1 = Predicted, 2 = Background).
+    static constexpr uint8_t to_range_priority(Priority p) noexcept {
+        return static_cast<uint8_t>(p);
+    }
+
+    // Build a shared ink::ExpertFileRange for non-blocking piece submission via AsyncBlockReader.
+    static ink::ExpertFileRange make_expert_range(const PieceTask& task, int fd, uint64_t file_offset,
+                                                  void* dst, int buf_index = -1, int fallback_fd = -1) noexcept {
+        return ink::ExpertFileRange{
+            fd,
+            file_offset,
+            static_cast<uint8_t*>(dst),
+            static_cast<size_t>(task.bytes),
+            to_range_priority(task.priority),
+            buf_index,
+            fallback_fd
+        };
+    }
+
+    // Add a dispatched PieceTask into a shared ink::ExpertReadBatch so bounds checks, overlap
+    // checks, deduplication, priority ordering, short-read retry, cancellation, and fallback
+    // remain strictly in src/expert_offload.hpp.
+    template <size_t Capacity>
+    static void add_piece_to_batch(ink::ExpertReadBatch<Capacity>& batch, const PieceTask& task,
+                                   int fd, uint64_t file_offset, size_t dest_offset,
+                                   int buf_index = -1, int fallback_fd = -1) {
+        batch.file(fd, file_offset, dest_offset, static_cast<size_t>(task.bytes),
+                   to_range_priority(task.priority), buf_index, fallback_fd);
+    }
+
+    // Dispatch up to Capacity eligible pieces in strict priority order, execute them through
+    // ink::ExpertReadBatch<Capacity>::execute_batched(batch_read), and settle piece completions
+    // (marking pieces failed on exception so staging slots and jobs are never leaked).
+    // `map_piece(const PieceTask&, int& fd, uint64_t& file_offset, size_t& dest_offset, int& buf_index, int& fallback_fd)`
+    template <size_t Capacity, class MapPiece, class BatchRead>
+    ink::ExpertReadStats dispatch_and_execute_batch(void* dst, size_t capacity,
+                                                    MapPiece&& map_piece,
+                                                    BatchRead&& batch_read,
+                                                    size_t* out_dispatched = nullptr) {
+        ink::ExpertReadBatch<Capacity> batch(dst, capacity);
+        std::vector<PieceTask> dispatched;
+        dispatched.reserve(Capacity);
+        try {
+            while (dispatched.size() < Capacity) {
+                PieceTask t{};
+                if (!dispatch_next(t)) break;
+                dispatched.push_back(t);
+                int fd = -1;
+                uint64_t file_offset = 0;
+                size_t dest_offset = 0;
+                int buf_index = -1;
+                int fallback_fd = -1;
+                map_piece(t, fd, file_offset, dest_offset, buf_index, fallback_fd);
+                add_piece_to_batch(batch, t, fd, file_offset, dest_offset, buf_index, fallback_fd);
+            }
+            if (out_dispatched) *out_dispatched = dispatched.size();
+            if (dispatched.empty()) return {};
+            const auto stats = batch.execute_batched(std::forward<BatchRead>(batch_read));
+            for (const auto& t : dispatched) {
+                (void)on_piece_completed(t.op_gen, true);
+            }
+            return stats;
+        } catch (...) {
+            for (const auto& t : dispatched) {
+                (void)on_piece_completed(t.op_gen, false);
+            }
+            throw;
+        }
+    }
+
     int total_inflight() const noexcept { return demand_inflight_ + predicted_inflight_ + background_inflight_; }
     int demand_inflight() const noexcept { return demand_inflight_; }
     int predicted_inflight() const noexcept { return predicted_inflight_; }

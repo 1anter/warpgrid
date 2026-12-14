@@ -69,6 +69,9 @@ struct ExpertFileRange {
     uint64_t offset = 0;
     uint8_t* dst = nullptr;
     size_t size = 0;
+    uint8_t priority = 0;   // 0 = highest (Demand), 1 = Predicted, 2 = Background
+    int buf_index = -1;     // Optional registered fixed buffer index (e.g., IORING_OP_READ_FIXED)
+    int fallback_fd = -1;   // Optional buffered fd fallback if `fd` is O_DIRECT and returns EINVAL
 };
 
 template<size_t Capacity>
@@ -80,6 +83,9 @@ class ExpertReadBatch {
         size_t dest;
         size_t size;
         size_t source;
+        uint8_t priority = 0;
+        int buf_index = -1;
+        int fallback_fd = -1;
     };
     std::array<Part, Capacity> parts_{};
     size_t count_ = 0;
@@ -94,7 +100,13 @@ class ExpertReadBatch {
             const auto& prev = parts_[i];
             if (part.offset == prev.offset && part.fd == prev.fd &&
                 part.ptr == prev.ptr && part.size == prev.size) {
-                if (prev.dest == part.dest) return;
+                auto& src = parts_[prev.source];
+                if (part.priority < src.priority) src.priority = part.priority;
+                if (src.fallback_fd < 0 && part.fallback_fd >= 0) src.fallback_fd = part.fallback_fd;
+                if (prev.dest == part.dest) {
+                    if (src.buf_index < 0 && part.buf_index >= 0) src.buf_index = part.buf_index;
+                    return;
+                }
                 part.source = prev.source;
             }
             if (part.dest < prev.dest + prev.size && prev.dest < part.dest + part.size)
@@ -132,11 +144,30 @@ public:
         add({ptr, -1, offset, dest, size, count_});
     }
 
-    void file(int fd, uint64_t offset, size_t dest, size_t size) {
+    void file(int fd, uint64_t offset, size_t dest, size_t size,
+              uint8_t priority = 0, int buf_index = -1, int fallback_fd = -1) {
         if (!size) return;
         if (fd < 0 || offset > INT64_MAX || size - 1 > uint64_t(INT64_MAX) - offset)
             throw std::out_of_range("Invalid expert file range");
-        add({nullptr, fd, offset, dest, size, count_});
+        add({nullptr, fd, offset, dest, size, count_, priority, buf_index, fallback_fd});
+    }
+
+    // Split a contiguous expert file range into fixed-size priority-tagged pieces so any MoE
+    // backend can schedule piece-level priority I/O through ExpertReadBatch::execute_batched().
+    void file_pieces(int fd, uint64_t offset, size_t dest, size_t size, size_t piece_bytes,
+                     uint8_t priority = 0, int buf_index = -1, int fallback_fd = -1) {
+        if (!size) return;
+        if (!piece_bytes) throw std::invalid_argument("Piece size must be non-zero");
+        if (fd < 0 || offset > INT64_MAX || size - 1 > uint64_t(INT64_MAX) - offset)
+            throw std::out_of_range("Invalid expert file range");
+        if (!dst_ || dest > capacity_ || size > capacity_ - dest)
+            throw std::out_of_range("Expert destination out of bounds");
+        size_t pos = 0;
+        while (pos < size) {
+            const size_t chunk = std::min(piece_bytes, size - pos);
+            file(fd, offset + pos, dest + pos, chunk, priority, buf_index, fallback_fd);
+            pos += chunk;
+        }
     }
 
     template<class Store, class Name>
@@ -162,9 +193,10 @@ public:
                 std::memcpy(out, p.ptr + p.offset, p.size);
                 stats.mapped_bytes += p.size;
             } else {
+                const int read_fd = (p.fallback_fd >= 0) ? p.fallback_fd : p.fd;
                 size_t done = 0;
                 while (done < p.size) {
-                    const size_t n = read(p.fd, p.offset + done, out + done, p.size - done);
+                    const size_t n = read(read_fd, p.offset + done, out + done, p.size - done);
                     if (!n || n > p.size - done) throw std::runtime_error("Incomplete expert read");
                     done += n;
                 }
@@ -190,10 +222,30 @@ public:
         std::array<ExpertFileRange, Capacity> file_ranges{};
         size_t file_count = 0;
 
+        bool needs_priority_sort = false;
+        uint8_t prev_prio = 0;
         for (size_t i = 0; i < count_; ++i) {
             const auto& p = parts_[i];
             if (p.source == i && !p.ptr) {
-                file_ranges[file_count++] = ExpertFileRange{p.fd, p.offset, dst_ + p.dest, p.size};
+                if (file_count > 0 && p.priority < prev_prio) needs_priority_sort = true;
+                prev_prio = p.priority;
+                file_ranges[file_count++] = ExpertFileRange{
+                    p.fd, p.offset, dst_ + p.dest, p.size, p.priority, p.buf_index, p.fallback_fd};
+            }
+        }
+        if constexpr (Capacity > 1) {
+            if (needs_priority_sort) {
+                // Stable insertion sort avoids heap allocations while ordering lower priority numbers
+                // (0 = Demand, 1 = Predicted, 2 = Background) first in FIFO order per priority class.
+                for (size_t i = 1; i < file_count; ++i) {
+                    const ExpertFileRange key = file_ranges[i];
+                    size_t j = i;
+                    while (j > 0 && file_ranges[j - 1].priority > key.priority) {
+                        file_ranges[j] = file_ranges[j - 1];
+                        --j;
+                    }
+                    file_ranges[j] = key;
+                }
             }
         }
 
@@ -211,6 +263,7 @@ public:
             }
             for (size_t k = 0; k < file_count; ++k) {
                 const auto& r = file_ranges[k];
+                const int fb_fd = (r.fallback_fd >= 0) ? r.fallback_fd : r.fd;
                 size_t done = 0;
                 if (ran_batch) {
                     const int64_t res = results[k];
@@ -227,7 +280,7 @@ public:
                     // -EAGAIN, -EINTR) falls through with done = 0 to fallback_read.
                 }
                 while (done < r.size) {
-                    const size_t n = fallback_read(r.fd, r.offset + done, r.dst + done, r.size - done);
+                    const size_t n = fallback_read(fb_fd, r.offset + done, r.dst + done, r.size - done);
                     if (!n || n > r.size - done) throw std::runtime_error("Incomplete expert read");
                     done += n;
                 }
@@ -264,6 +317,7 @@ class ExpertReadQueue {
     struct Job {
         int slot = 0;
         std::function<void()> fn;
+        uint8_t priority = 0; // 0 = highest (Demand), 1 = Predicted, 2 = Background
     };
     std::vector<std::thread> threads_;
     std::mutex mtx_;
@@ -289,8 +343,12 @@ public:
                         std::unique_lock<std::mutex> lk(mtx_);
                         cv_.wait(lk, [&]() { return stop_ || !queue_.empty(); });
                         if (stop_ && queue_.empty()) return;
-                        job = std::move(queue_.front());
-                        queue_.erase(queue_.begin());
+                        size_t best_idx = 0;
+                        for (size_t i = 1; i < queue_.size(); ++i) {
+                            if (queue_[i].priority < queue_[best_idx].priority) best_idx = i;
+                        }
+                        job = std::move(queue_[best_idx]);
+                        queue_.erase(queue_.begin() + static_cast<std::ptrdiff_t>(best_idx));
                     }
                     std::exception_ptr err;
                     try {
@@ -309,14 +367,14 @@ public:
         }
     }
 
-    void submit(int slot, std::function<void()> fn) {
+    void submit(int slot, std::function<void()> fn, uint8_t priority = 0) {
         if (slot < 0 || slot >= kSlots) throw std::out_of_range("Invalid expert slot");
         {
             std::unique_lock<std::mutex> lk(mtx_);
             if (threads_.empty() || stop_) throw std::logic_error("Expert queue is stopped");
             cv_.wait(lk, [&] { return !busy_[slot]; });
             if (errs_[slot]) std::rethrow_exception(std::exchange(errs_[slot], nullptr));
-            queue_.push_back(Job{slot, std::move(fn)});
+            queue_.push_back(Job{slot, std::move(fn), priority});
             busy_[slot] = true;
         }
         cv_.notify_all();

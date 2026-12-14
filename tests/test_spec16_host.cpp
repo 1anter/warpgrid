@@ -207,33 +207,33 @@ static int test_spec16b_async_io_fixed_buffers_and_nonblocking() {
         }
     }
 
-    // 1. Synchronous read_batch using buf_index=0 (IORING_OP_READ_FIXED when registered)
+    // 1. Synchronous priority-ordered ExpertReadBatch::execute_batched using buf_index=0 (IORING_OP_READ_FIXED when registered)
     std::memset(arena.data(), 0, kFileBytes);
-    std::vector<ink::ReadReq> batch;
-    for (int i = 0; i < 8; ++i) {
-        ink::ReadReq r{};
-        r.fd = fd;
-        r.fallback_fd = fd;
-        r.offset = static_cast<uint64_t>(i) * 32768ULL;
-        r.dst = static_cast<uint8_t*>(arena.data()) + i * 32768;
-        r.nbytes = 32768;
-        r.buf_index = 0;
-        batch.push_back(r);
+    {
+        ink::ExpertReadBatch<8> batch(arena.data(), kFileBytes);
+        // Enqueue mixed priorities (Background=2, Predicted=1, Demand=0) to verify priority ordering + fixed buffers
+        for (int i = 0; i < 8; ++i) {
+            const uint8_t prio = static_cast<uint8_t>((7 - i) % 3);
+            batch.file(fd, static_cast<uint64_t>(i) * 32768ULL, static_cast<size_t>(i) * 32768u,
+                       32768u, prio, 0 /* buf_index */, fd /* fallback_fd */);
+        }
+        const auto stats = batch.execute_batched(reader.batch_transport());
+        CHECK(stats.file_bytes == kFileBytes);
+        CHECK(std::memcmp(arena.data(), golden.data(), kFileBytes) == 0);
     }
-    reader.read_batch(batch);
-    CHECK(std::memcmp(arena.data(), golden.data(), kFileBytes) == 0);
 
-    // 2. Non-blocking submit_async + poll_completions with out-of-order op tags
+    // 2. Non-blocking submit_expert_range_async + poll_completions with out-of-order op tags
     std::memset(arena.data(), 0, kFileBytes);
     for (int i = 0; i < 4; ++i) {
-        ink::ReadReq r{};
+        ink::ExpertFileRange r{};
         r.fd = fd;
         r.fallback_fd = fd;
         r.offset = static_cast<uint64_t>(i) * 65536ULL;
         r.dst = static_cast<uint8_t*>(arena.data()) + i * 65536;
-        r.nbytes = 65536;
+        r.size = 65536;
+        r.priority = 0;
         r.buf_index = 0;
-        CHECK(reader.submit_async(r, 1000ULL + static_cast<uint64_t>(i)));
+        CHECK(reader.submit_expert_range_async(r, 1000ULL + static_cast<uint64_t>(i)));
     }
     std::vector<ink::AsyncCompletion> done;
     while (done.size() < 4) {
@@ -248,29 +248,64 @@ static int test_spec16b_async_io_fixed_buffers_and_nonblocking() {
 
     // 3. Out-of-span dst with buf_index=0 must gracefully fall back to IORING_OP_READ (never crash)
     std::vector<uint8_t> heap_buf(4096, 0);
-    ink::ReadReq oob{};
-    oob.fd = fd;
-    oob.offset = 4096;
-    oob.dst = heap_buf.data();
-    oob.nbytes = 4096;
-    oob.buf_index = 0;
-    reader.read_batch({oob});
-    CHECK(std::memcmp(heap_buf.data(), golden.data() + 4096, 4096) == 0);
+    {
+        ink::ExpertReadBatch<1> oob_batch(heap_buf.data(), heap_buf.size());
+        oob_batch.file(fd, 4096ULL, 0u, 4096u, 0 /* priority */, 0 /* buf_index */, fd /* fallback_fd */);
+        const auto oob_stats = oob_batch.execute_batched(reader.batch_transport());
+        CHECK(oob_stats.file_bytes == 4096u);
+        CHECK(std::memcmp(heap_buf.data(), golden.data() + 4096, 4096) == 0);
+    }
 
-    // 3b. Regression H2: read_batch while submit_async is pending MUST NOT steal async CQEs!
+    // 3b. Regression H2: ExpertReadBatch::execute_batched while submit_expert_range_async is pending MUST NOT steal async CQEs!
     {
         std::vector<uint8_t> async_dst(4096, 0), batch_dst(4096, 0);
-        ink::ReadReq ra{};
-        ra.fd = fd; ra.fallback_fd = fd; ra.offset = 0; ra.dst = async_dst.data(); ra.nbytes = 4096;
-        CHECK(reader.submit_async(ra, 7777ULL));
-        ink::ReadReq rb{};
-        rb.fd = fd; rb.fallback_fd = fd; rb.offset = 8192; rb.dst = batch_dst.data(); rb.nbytes = 4096;
-        reader.read_batch({rb});
+        ink::ExpertFileRange ra{};
+        ra.fd = fd; ra.fallback_fd = fd; ra.offset = 0; ra.dst = async_dst.data(); ra.size = 4096;
+        CHECK(reader.submit_expert_range_async(ra, 7777ULL));
+        ink::ExpertReadBatch<1> sync_batch(batch_dst.data(), batch_dst.size());
+        sync_batch.file(fd, 8192ULL, 0u, 4096u, 0, -1, fd);
+        const auto sb_stats = sync_batch.execute_batched(reader.batch_transport());
+        CHECK(sb_stats.file_bytes == 4096u);
         CHECK(std::memcmp(batch_dst.data(), golden.data() + 8192, 4096) == 0);
         std::vector<ink::AsyncCompletion> ac;
         while (ac.empty()) reader.poll_completions(ac, 1);
         CHECK(ac.size() == 1 && ac[0].user_data == 7777ULL && ac[0].res == 4096);
         CHECK(std::memcmp(async_dst.data(), golden.data(), 4096) == 0);
+    }
+
+    // 3c. PieceIoCoordinator::dispatch_and_execute_batch routes priority-ordered pieces through ExpertReadBatch::execute_batched
+    {
+        std::memset(arena.data(), 0, kFileBytes);
+        ink::tier::PieceIoCoordinator coord(8, 4, 2);
+        CHECK(coord.enqueue_expert(0, 1, 2, 32768, ink::tier::PieceIoCoordinator::Priority::Predicted));
+        CHECK(coord.enqueue_expert(0, 0, 2, 32768, ink::tier::PieceIoCoordinator::Priority::Demand));
+        std::vector<uint8_t> seen_prios;
+        size_t dispatched = 0;
+        const auto stats = coord.dispatch_and_execute_batch<8>(
+            arena.data(), kFileBytes,
+            [&](const ink::tier::PieceIoCoordinator::PieceTask& t,
+                int& out_fd, uint64_t& out_off, size_t& out_dest, int& out_buf, int& out_fb) {
+                out_fd = fd;
+                const size_t slot_idx = static_cast<size_t>(t.expert * 2 + t.piece_idx);
+                out_off = static_cast<uint64_t>(slot_idx) * 32768ULL;
+                out_dest = slot_idx * 32768u;
+                out_buf = 0;
+                out_fb = fd;
+            },
+            [&](const ink::ExpertFileRange* ranges, size_t count, int64_t* results) -> bool {
+                for (size_t i = 0; i < count; ++i) seen_prios.push_back(ranges[i].priority);
+                return reader.submit_expert_ranges(ranges, count, results);
+            },
+            &dispatched);
+        CHECK(dispatched == 4u);
+        CHECK(stats.file_bytes == 4u * 32768u);
+        CHECK(seen_prios.size() == 4u);
+        // Demand (0) pieces strictly precede Predicted (1) pieces
+        CHECK(seen_prios[0] == 0 && seen_prios[1] == 0 && seen_prios[2] == 1 && seen_prios[3] == 1);
+        CHECK(coord.is_published(0, 0));
+        CHECK(coord.is_published(0, 1));
+        CHECK(coord.free_stage_slots() == 8u);
+        CHECK(std::memcmp(arena.data(), golden.data(), 4u * 32768u) == 0);
     }
 
     // 4. Clean move + unregister lifecycle (verified under ASan/UBSan)

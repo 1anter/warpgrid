@@ -417,13 +417,13 @@ bench-pr:
 
 test: bench-test
 
-tests/test_spec16_host: tests/test_spec16_host.cpp src/certified_lm_head.hpp src/async_io.hpp src/predictive_tier_orchestrator.hpp
+tests/test_spec16_host: tests/test_spec16_host.cpp src/certified_lm_head.hpp src/expert_offload.hpp src/async_io.hpp src/predictive_tier_orchestrator.hpp
 	g++ -O3 -std=c++20 -Isrc -pthread -Wall -Wextra -Wno-unused-function -DWARPGRID_NO_CUDA tests/test_spec16_host.cpp -o tests/test_spec16_host
 
 test-spec16-host: tests/test_spec16_host
 	./tests/test_spec16_host
 
-test-spec16-host-asan: tests/test_spec16_host.cpp src/certified_lm_head.hpp src/async_io.hpp src/predictive_tier_orchestrator.hpp
+test-spec16-host-asan: tests/test_spec16_host.cpp src/certified_lm_head.hpp src/expert_offload.hpp src/async_io.hpp src/predictive_tier_orchestrator.hpp
 	g++ -O1 -g -std=c++20 -Isrc -pthread -Wall -Wextra -Wno-unused-function -DWARPGRID_NO_CUDA -fsanitize=address,undefined -fno-omit-frame-pointer tests/test_spec16_host.cpp -o tests/test_spec16_host_asan
 	ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./tests/test_spec16_host_asan
 

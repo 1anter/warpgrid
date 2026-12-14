@@ -512,3 +512,86 @@ static void test_expert_read_batched_short_unsupported_cancel_fallback() {
         EXPECT_TRUE(!pol.is_pinned(0, 11, 10)); // demand override unpinned evicted slot
     }
 }
+
+static void test_expert_read_priority_pieces_and_queue() {
+    // 1. ExpertReadBatch priority ordering, duplicate priority promotion, file_pieces, and fallback_fd
+    std::array<uint8_t, 20> src{};
+    for (size_t i = 0; i < src.size(); ++i) src[i] = static_cast<uint8_t>(10u + i);
+    std::array<uint8_t, 20> out{};
+
+    ink::ExpertReadBatch<8> batch(out.data(), out.size());
+    // Add Background (2) first, Predicted (1) second, Demand (0) third, plus duplicate promotion of Predicted -> Demand
+    batch.file(10, 0, 0, 4, 2 /* Background */, -1, 99 /* fallback_fd */);
+    batch.file(10, 4, 4, 4, 1 /* Predicted */, 0 /* buf_index */, 99);
+    batch.file_pieces(10, 8, 8, 8, 4 /* piece_bytes */, 0 /* Demand */, 0, 99);
+    // Duplicate of offset 4 at dest 16 with higher priority (Demand=0) must promote source priority to 0!
+    batch.file(10, 4, 16, 4, 0 /* Demand */, -1, 99);
+
+    std::vector<uint64_t> seen_offsets;
+    std::vector<uint8_t> seen_prios;
+    std::vector<int> seen_fallback_fds;
+    const auto stats = batch.execute_batched(
+        [&](const ink::ExpertFileRange* ranges, size_t count, int64_t* results) -> bool {
+            for (size_t i = 0; i < count; ++i) {
+                seen_offsets.push_back(ranges[i].offset);
+                seen_prios.push_back(ranges[i].priority);
+                // Force short read on offset 0 to test fallback_fd routing
+                if (ranges[i].offset == 0) {
+                    ranges[i].dst[0] = src[0];
+                    results[i] = 1;
+                } else {
+                    std::memcpy(ranges[i].dst, src.data() + ranges[i].offset, ranges[i].size);
+                    results[i] = static_cast<int64_t>(ranges[i].size);
+                }
+            }
+            return true;
+        },
+        [&](int fd, uint64_t offset, uint8_t* dst, size_t len) -> size_t {
+            seen_fallback_fds.push_back(fd);
+            std::memcpy(dst, src.data() + offset, len);
+            return len;
+        });
+
+    EXPECT_EQ(stats.file_bytes, 16u);
+    EXPECT_EQ(stats.reused_bytes, 4u);
+    // Expected stable priority order: offset 4 (promoted to 0), offset 8 (0), offset 12 (0), then offset 0 (2)
+    EXPECT_TRUE((seen_offsets == std::vector<uint64_t>{4u, 8u, 12u, 0u}));
+    EXPECT_TRUE((seen_prios == std::vector<uint8_t>{0u, 0u, 0u, 2u}));
+    EXPECT_TRUE((seen_fallback_fds == std::vector<int>{99}));
+    EXPECT_TRUE(std::equal(src.begin(), src.begin() + 16, out.begin()));
+    EXPECT_TRUE(std::equal(src.begin() + 4, src.begin() + 8, out.begin() + 16));
+    EXPECT_TRUE(offload_throws([&] { batch.file_pieces(10, 0, 0, 4, 0 /* zero piece_bytes */); }));
+
+    // 2. ExpertReadQueue priority scheduling: Demand (0) preempts queued Predicted (1) and Background (2)
+    ink::ExpertReadQueue<4> pq;
+    pq.start(1);
+    std::mutex mu;
+    std::condition_variable cv_gate;
+    bool gate_open = false;
+    bool slot0_started = false;
+    std::vector<int> run_order;
+
+    pq.submit(0, [&] {
+        std::unique_lock<std::mutex> lk(mu);
+        slot0_started = true;
+        cv_gate.notify_all();
+        cv_gate.wait(lk, [&] { return gate_open; });
+        run_order.push_back(0);
+    }, 0);
+    {
+        std::unique_lock<std::mutex> lk(mu);
+        cv_gate.wait(lk, [&] { return slot0_started; });
+    }
+    // Worker is now busy in slot 0; queue Background (2), Predicted (1), Demand (0)
+    pq.submit(1, [&] { std::lock_guard<std::mutex> lk(mu); run_order.push_back(102); }, 2);
+    pq.submit(2, [&] { std::lock_guard<std::mutex> lk(mu); run_order.push_back(101); }, 1);
+    pq.submit(3, [&] { std::lock_guard<std::mutex> lk(mu); run_order.push_back(100); }, 0);
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        gate_open = true;
+    }
+    cv_gate.notify_all();
+    for (int s = 0; s < 4; ++s) pq.wait(s);
+    pq.shutdown();
+    EXPECT_TRUE((run_order == std::vector<int>{0, 100, 101, 102}));
+}
