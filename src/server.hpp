@@ -679,6 +679,9 @@ class OpenAIServer : public HttpServerBase {
                 if constexpr (requires(ModelT& m, int rem) { m.set_prefill_tail_remaining(rem); }) {
                     model_.set_prefill_tail_remaining(plen - (p + n));
                 }
+                if constexpr (requires(ModelT& m, bool pf) { m.set_next_forward_is_prefill(pf); }) {
+                    model_.set_next_forward_is_prefill(true);
+                }
                 int32_t first_tok = 0;
                 if (last && r->temperature > 0.0f) {
                     model_.forward_logits(r->prompt_ids.data() + p, n, p, logits, r->slot_id);

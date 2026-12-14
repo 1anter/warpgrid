@@ -1369,6 +1369,7 @@ int main(int argc, char** argv) {
                     int n = std::min(step_chunk, eff_prefill - pos);
 #if defined(WARPGRID_METAL)
                     qmodel.set_prefill_tail_remaining(eff_prefill - (pos + n));
+                    qmodel.set_next_forward_is_prefill(true);
 #endif
                     qmodel.forward_and_greedy(ptoks.data() + pos, n, pos);
                     pos += n;
@@ -1733,6 +1734,7 @@ int main(int argc, char** argv) {
                 int n = std::min(step_chunk, eff_prefill - pos);
 #if defined(WARPGRID_METAL)
                 model.set_prefill_tail_remaining(eff_prefill - (pos + n));
+                model.set_next_forward_is_prefill(true);
 #endif
                 model.forward_and_greedy(ptoks.data() + pos, n, pos);
                 pos += n;
@@ -1781,6 +1783,9 @@ int main(int argc, char** argv) {
             int32_t next_tok = 0;
             for (int p = 0; p < (int)ids.size(); ) {
                 int n = std::min(step_chunk, (int)ids.size() - p);
+#if defined(WARPGRID_METAL)
+                model.set_next_forward_is_prefill(true);
+#endif
                 next_tok = model.forward_and_greedy(ids.data() + p, n, p);
                 if (model.draft_k > 0) model.commit_dspark_context(n, p);
                 p += n;

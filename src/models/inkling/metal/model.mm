@@ -363,6 +363,7 @@ struct Inkling2Model::Impl {
     id<MTLComputePipelineState> pso_moe_reduce_k_masked = nil;
     uint32_t cur_prune_k = 0u;
     uint32_t cur_prune_limit = 0u;
+    bool cold_prefill_context = false;
     id<MTLComputePipelineState> pso_moe_mxfp8_w13 = nil;
     id<MTLComputePipelineState> pso_moe_mxfp8_w2 = nil;
     id<MTLComputePipelineState> pso_moe_mxfp8_w13_grp = nil;
@@ -1009,7 +1010,7 @@ struct Inkling2Model::Impl {
     void dispatch_cold_moe(id<MTLCommandBuffer> __strong & cb, id<MTLComputeCommandEncoder> __strong & enc,
                            bool concurrent_t1, int layer_idx, const MetalLayerWeights& lw,
                            const InklingConfig& cfg, int T, uint32_t D, const MoeParams& mp,
-                           SyncFn& sync_b)
+                           SyncFn& sync_b, bool is_decode_like)
     {
         [enc endEncoding];
         commit_and_wait(cb);
@@ -1044,7 +1045,7 @@ struct Inkling2Model::Impl {
 
         for (size_t w_off = 0; w_off < unique_experts.size(); w_off += static_cast<size_t>(wave_cap)) {
             int w_cnt = static_cast<int>(std::min<size_t>(static_cast<size_t>(wave_cap), unique_experts.size() - w_off));
-            cold_lru.prepare_batch(layer_idx, unique_experts.data() + w_off, w_cnt, wave_slots, misses);
+            cold_lru.prepare_batch(layer_idx, unique_experts.data() + w_off, w_cnt, wave_slots, misses, is_decode_like);
 
             if (misses.size() == 1) {
                 load_cold_expert_into_slot(lw, misses[0].first, misses[0].second);
@@ -1701,7 +1702,9 @@ struct Inkling2Model::Impl {
             }
         } cold_stream;
 
-        if (T >= 64 && cold_pool_slots >= cfg.n_routed_experts &&
+        const bool cold_is_decode_like = (!cold_prefill_context && (batched_seq ? (batch_L <= 8) : (T <= 8))) || save_conv_snaps;
+
+        if (!cold_is_decode_like && T >= 64 && cold_pool_slots >= cfg.n_routed_experts &&
             !profile_stages && !capture_imatrix && cold_io_queue != nil) {
             for (const auto& vis : visits) {
                 if (layers[static_cast<size_t>(vis.first)].is_cold_moe) {
@@ -3195,7 +3198,7 @@ struct Inkling2Model::Impl {
                         cb = [queue commandBuffer];
                         enc = [cb computeCommandEncoder];
                     } else {
-                        dispatch_cold_moe(cb, enc, concurrent_t1, i, lw, cfg, T, D, mp, sync_b);
+                        dispatch_cold_moe(cb, enc, concurrent_t1, i, lw, cfg, T, D, mp, sync_b, cold_is_decode_like);
                     }
                     flush_stage(prof_moe_nvfp4_ms);
                 } else if (lw.is_q3 && T >= 2) {
@@ -4090,7 +4093,7 @@ struct Inkling2Model::Impl {
                     }
                 }
                 if (cold_stream.loaded_layer[b] >= 0) {
-                    cold_lru.populate_contiguous(cold_stream.loaded_layer[b], b * cold_stream.E, cold_stream.E);
+                    cold_lru.populate_contiguous(cold_stream.loaded_layer[b], b * cold_stream.E, cold_stream.E, false);
                 }
             }
             {
@@ -6399,13 +6402,16 @@ void Inkling2Model::set_slot_block_table(int slot_id, const int32_t* blocks, int
 int32_t Inkling2Model::forward_and_greedy(const int32_t* h_tokens, int T, int start_pos, int slot_id) {
     const int saved_tail_rem = prefill_tail_remaining;
     prefill_tail_remaining = 0;
+    const bool explicit_prefill = next_forward_is_prefill;
+    next_forward_is_prefill = false;
     const bool allow_prune = (prefill_topk > 0 && prefill_topk < cfg.num_experts_per_tok && (T + saved_tail_rem) >= 32);
     const int exact_tail = std::max(0, prefill_exact_tail);
     const int tail_in_chunk = std::max(0, exact_tail - saved_tail_rem);
     struct PruneGuard {
-        uint32_t& pk; uint32_t& pl;
-        ~PruneGuard() { pk = 0u; pl = 0u; }
-    } prune_guard{impl_->cur_prune_k, impl_->cur_prune_limit};
+        uint32_t& pk; uint32_t& pl; bool& pf; bool prev_pf;
+        ~PruneGuard() { pk = 0u; pl = 0u; pf = prev_pf; }
+    } prune_guard{impl_->cur_prune_k, impl_->cur_prune_limit, impl_->cold_prefill_context, impl_->cold_prefill_context};
+    impl_->cold_prefill_context = explicit_prefill || ((T + saved_tail_rem) > 8);
     if (allow_prune) {
         impl_->cur_prune_k = (uint32_t)prefill_topk;
         impl_->cur_prune_limit = (uint32_t)std::max(0, T - tail_in_chunk);
@@ -6786,13 +6792,16 @@ void Inkling2Model::draft_tokens_batch(
 void Inkling2Model::forward_logits(const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits, int slot_id) {
     const int saved_tail_rem = prefill_tail_remaining;
     prefill_tail_remaining = 0;
+    const bool explicit_prefill = next_forward_is_prefill;
+    next_forward_is_prefill = false;
     const bool allow_prune = (prefill_topk > 0 && prefill_topk < cfg.num_experts_per_tok && (T + saved_tail_rem) >= 32);
     const int exact_tail = std::max(0, prefill_exact_tail);
     const int tail_in_chunk = std::max(0, exact_tail - saved_tail_rem);
     struct PruneGuard {
-        uint32_t& pk; uint32_t& pl;
-        ~PruneGuard() { pk = 0u; pl = 0u; }
-    } prune_guard{impl_->cur_prune_k, impl_->cur_prune_limit};
+        uint32_t& pk; uint32_t& pl; bool& pf; bool prev_pf;
+        ~PruneGuard() { pk = 0u; pl = 0u; pf = prev_pf; }
+    } prune_guard{impl_->cur_prune_k, impl_->cur_prune_limit, impl_->cold_prefill_context, impl_->cold_prefill_context};
+    impl_->cold_prefill_context = explicit_prefill || ((T + saved_tail_rem) > 8);
     if (allow_prune) {
         impl_->cur_prune_k = (uint32_t)prefill_topk;
         impl_->cur_prune_limit = (uint32_t)std::max(0, T - tail_in_chunk);

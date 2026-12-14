@@ -92,6 +92,8 @@ public:
     bool cold_depth_first_enabled() const;
     int  prefill_mega_chunk_size() const;
     void set_prefill_tail_remaining(int rem) { prefill_tail_remaining = rem > 0 ? rem : 0; }
+    bool next_forward_is_prefill = false;
+    void set_next_forward_is_prefill(bool pf) { next_forward_is_prefill = pf; }
 
     template <typename... Args> void clear_slot_vision(Args&&...) {}
     template <typename... Args> void prepare_slot_vision(Args&&...) {}

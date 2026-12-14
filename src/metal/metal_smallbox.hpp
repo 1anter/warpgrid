@@ -217,20 +217,36 @@ class MetalColdExpertLru {
     struct SlotEntry {
         uint64_t key = UINT64_MAX;
         uint64_t last_used = 0;
+        uint64_t prefill_order = 0;
         uint32_t freq = 0;
         bool pinned = false;
     };
 
+    struct SavedDecodeMeta {
+        uint64_t last_used = 0;
+        uint32_t freq = 0;
+        uint64_t decay_epoch = 0;
+    };
+
     std::vector<SlotEntry> slots_;
     std::unordered_map<uint64_t, int> key_to_slot_;
+    std::unordered_map<uint64_t, SavedDecodeMeta> saved_decode_meta_;
     uint64_t tick_ = 1;
+    uint64_t prefill_tick_ = 1;
+    uint64_t decay_epoch_ = 0;
     uint64_t hits_ = 0;
     uint64_t misses_ = 0;
     uint64_t evictions_ = 0;
 
+    uint32_t aged_saved_freq(const SavedDecodeMeta& meta) const {
+        const uint64_t elapsed = (decay_epoch_ > meta.decay_epoch) ? (decay_epoch_ - meta.decay_epoch) : 0u;
+        return (elapsed >= 32u) ? 0u : (meta.freq >> static_cast<uint32_t>(elapsed));
+    }
+
     void maybe_decay_freq() {
         const uint64_t period = std::max<uint64_t>(256u, static_cast<uint64_t>(slots_.size()) * 4u);
         if ((tick_ % period) == 0u) {
+            ++decay_epoch_;
             for (auto& entry : slots_) {
                 entry.freq >>= 1;
             }
@@ -247,7 +263,10 @@ public:
         slots_.assign(static_cast<size_t>(std::max(1, num_slots)), SlotEntry{});
         key_to_slot_.clear();
         key_to_slot_.reserve(slots_.size() * 2);
+        saved_decode_meta_.clear();
         tick_ = 1;
+        prefill_tick_ = 1;
+        decay_epoch_ = 0;
         hits_ = 0;
         misses_ = 0;
         evictions_ = 0;
@@ -264,19 +283,41 @@ public:
         for (int s = s0; s < s1; ++s) {
             auto& entry = slots_[static_cast<size_t>(s)];
             if (entry.key != UINT64_MAX) {
+                if (entry.last_used > 0u || entry.freq > 0u) {
+                    saved_decode_meta_[entry.key] = {entry.last_used, entry.freq, decay_epoch_};
+                }
                 key_to_slot_.erase(entry.key);
                 entry.key = UINT64_MAX;
             }
             entry.last_used = 0;
+            entry.prefill_order = 0;
             entry.freq = 0;
             entry.pinned = false;
         }
     }
 
-    void populate_contiguous(int layer_id, int start_slot, int num_experts) {
+    void populate_contiguous(int layer_id, int start_slot, int num_experts, bool is_decode_like = true) {
         if (start_slot < 0 || num_experts <= 0 ||
             start_slot + num_experts > static_cast<int>(slots_.size())) {
             return;
+        }
+        std::vector<SavedDecodeMeta> saved(static_cast<size_t>(num_experts));
+        for (int e = 0; e < num_experts; ++e) {
+            uint64_t key = make_key(layer_id, e);
+            auto it = key_to_slot_.find(key);
+            if (it != key_to_slot_.end()) {
+                const auto& prev = slots_[static_cast<size_t>(it->second)];
+                if (prev.last_used > 0u || prev.freq > 0u) {
+                    saved[static_cast<size_t>(e)] = {prev.last_used, prev.freq, decay_epoch_};
+                }
+                saved_decode_meta_.erase(key);
+            } else {
+                auto sit = saved_decode_meta_.find(key);
+                if (sit != saved_decode_meta_.end()) {
+                    saved[static_cast<size_t>(e)] = {sit->second.last_used, aged_saved_freq(sit->second), decay_epoch_};
+                    saved_decode_meta_.erase(sit);
+                }
+            }
         }
         invalidate_slot_range(start_slot, num_experts);
         for (int e = 0; e < num_experts; ++e) {
@@ -286,15 +327,29 @@ public:
                 auto& old_entry = slots_[static_cast<size_t>(it->second)];
                 old_entry.key = UINT64_MAX;
                 old_entry.last_used = 0;
+                old_entry.prefill_order = 0;
                 old_entry.freq = 0;
                 old_entry.pinned = false;
                 key_to_slot_.erase(it);
             }
+            saved_decode_meta_.erase(key);
             int s = start_slot + e;
             auto& entry = slots_[static_cast<size_t>(s)];
             entry.key = key;
-            entry.last_used = ++tick_;
-            entry.freq = 1;
+            const auto& prev = saved[static_cast<size_t>(e)];
+            if (is_decode_like) {
+                entry.last_used = ++tick_;
+                entry.prefill_order = 0;
+                entry.freq = (prev.freq > 0u) ? std::min<uint32_t>(32u, prev.freq + 1u) : 1u;
+            } else if (prev.last_used > 0u || prev.freq > 0u) {
+                entry.last_used = prev.last_used;
+                entry.prefill_order = 0;
+                entry.freq = prev.freq;
+            } else {
+                entry.last_used = 0;
+                entry.prefill_order = ++prefill_tick_;
+                entry.freq = 0;
+            }
             entry.pinned = false;
             key_to_slot_[key] = s;
         }
@@ -302,7 +357,8 @@ public:
 
     void prepare_batch(int layer_id, const int32_t* unique_experts, int count,
                        std::vector<int>& out_slots,
-                       std::vector<std::pair<int, int>>& out_misses) {
+                       std::vector<std::pair<int, int>>& out_misses,
+                       bool is_decode_like = true) {
         out_slots.assign(static_cast<size_t>(count), -1);
         out_misses.clear();
         std::vector<int> pinned_slots;
@@ -314,13 +370,18 @@ public:
             if (it != key_to_slot_.end()) {
                 int s = it->second;
                 auto& entry = slots_[static_cast<size_t>(s)];
-                entry.last_used = ++tick_;
-                if (entry.freq < 32u) ++entry.freq;
+                if (is_decode_like) {
+                    entry.last_used = ++tick_;
+                    entry.prefill_order = 0;
+                    if (entry.freq < 32u) ++entry.freq;
+                    maybe_decay_freq();
+                } else if (entry.last_used == 0u && entry.freq == 0u) {
+                    entry.prefill_order = ++prefill_tick_;
+                }
                 entry.pinned = true;
                 pinned_slots.push_back(s);
                 out_slots[static_cast<size_t>(i)] = s;
                 ++hits_;
-                maybe_decay_freq();
             }
         }
 
@@ -328,6 +389,7 @@ public:
         for (int i = 0; i < count; ++i) {
             if (out_slots[static_cast<size_t>(i)] >= 0) continue;
             int victim = -1;
+            bool best_is_decode = true;
             uint64_t best_score = UINT64_MAX;
             for (int s = 0; s < static_cast<int>(slots_.size()); ++s) {
                 const auto& cand = slots_[static_cast<size_t>(s)];
@@ -336,29 +398,57 @@ public:
                     victim = s;
                     break;
                 }
-                uint64_t score = cand.last_used + static_cast<uint64_t>(cand.freq) * freq_weight;
-                if (score < best_score) {
-                    best_score = score;
+                const bool cand_is_decode = (cand.last_used > 0u || cand.freq > 0u);
+                const uint64_t cand_score = cand_is_decode
+                    ? (cand.last_used + static_cast<uint64_t>(cand.freq) * freq_weight)
+                    : cand.prefill_order;
+                if (victim < 0 ||
+                    (!cand_is_decode && best_is_decode) ||
+                    (cand_is_decode == best_is_decode && cand_score < best_score)) {
+                    best_is_decode = cand_is_decode;
+                    best_score = cand_score;
                     victim = s;
                 }
             }
             if (victim < 0) continue;
             auto& entry = slots_[static_cast<size_t>(victim)];
             if (entry.key != UINT64_MAX) {
+                if (!is_decode_like && (entry.last_used > 0u || entry.freq > 0u)) {
+                    saved_decode_meta_[entry.key] = {entry.last_used, entry.freq, decay_epoch_};
+                }
                 key_to_slot_.erase(entry.key);
                 ++evictions_;
             }
             uint64_t key = make_key(layer_id, unique_experts[i]);
             entry.key = key;
-            entry.last_used = ++tick_;
-            entry.freq = 1u;
+            SavedDecodeMeta prev{};
+            bool had_saved = false;
+            auto sit = saved_decode_meta_.find(key);
+            if (sit != saved_decode_meta_.end()) {
+                prev = {sit->second.last_used, aged_saved_freq(sit->second), decay_epoch_};
+                had_saved = (prev.last_used > 0u || prev.freq > 0u);
+                saved_decode_meta_.erase(sit);
+            }
+            if (is_decode_like) {
+                entry.last_used = ++tick_;
+                entry.prefill_order = 0;
+                entry.freq = had_saved ? std::min<uint32_t>(32u, prev.freq + 1u) : 1u;
+                maybe_decay_freq();
+            } else if (had_saved) {
+                entry.last_used = prev.last_used;
+                entry.prefill_order = 0;
+                entry.freq = prev.freq;
+            } else {
+                entry.last_used = 0;
+                entry.prefill_order = ++prefill_tick_;
+                entry.freq = 0;
+            }
             entry.pinned = true;
             pinned_slots.push_back(victim);
             key_to_slot_[key] = victim;
             out_slots[static_cast<size_t>(i)] = victim;
             out_misses.emplace_back(unique_experts[i], victim);
             ++misses_;
-            maybe_decay_freq();
         }
 
         for (int s : pinned_slots) {

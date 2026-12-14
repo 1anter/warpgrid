@@ -128,6 +128,7 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "../src/ds_tp_comm.hpp"
 #include "../src/storage_preflight.hpp"
 #include "metal/metal_smallbox.hpp"
+#include "../src/tier_policy.hpp"
 #include "../src/telemetry.hpp"
 #include "../src/tokenizer.hpp"
 #include "../src/tp_comm.hpp"
@@ -3852,6 +3853,144 @@ static void test_metal_smallbox_memory_planner_and_lru() {
     lfu.invalidate_slot_range(0, 2);
     lfu.prepare_batch(5, chk_l5, 2, slots, misses);
     EXPECT_EQ(misses.size(), 2u);
+}
+
+static void test_metal_cold_expert_lru_prefill_does_not_pollute() {
+    ink::MetalColdExpertLru lru;
+    lru.init(8);
+    std::vector<int> slots;
+    std::vector<std::pair<int, int>> misses;
+
+    int32_t hot[4] = {1, 2, 3, 4};
+    lru.prepare_batch(0, hot, 4, slots, misses, true);
+    EXPECT_EQ(misses.size(), 4u);
+    lru.prepare_batch(0, hot, 4, slots, misses, true);
+    EXPECT_EQ(misses.size(), 0u);
+
+    int32_t cold_a[4] = {5, 6, 7, 8};
+    lru.prepare_batch(0, cold_a, 4, slots, misses, false);
+    EXPECT_EQ(misses.size(), 4u);
+    lru.prepare_batch(0, cold_a, 4, slots, misses, false);
+    EXPECT_EQ(misses.size(), 0u);
+
+    int32_t cold_b[4] = {9, 10, 11, 12};
+    lru.prepare_batch(0, cold_b, 4, slots, misses, false);
+    EXPECT_EQ(misses.size(), 4u);
+
+    lru.prepare_batch(0, hot, 4, slots, misses, true);
+    EXPECT_EQ(misses.size(), 0u);
+
+    // Alternating disjoint 2-expert prefill batches rotate across all 4 prefill slots instead of thrashing 2 slots.
+    ink::MetalColdExpertLru rot;
+    rot.init(4);
+    int32_t p_init[4] = {10, 11, 12, 13};
+    rot.prepare_batch(0, p_init, 4, slots, misses, false);
+    EXPECT_EQ(misses.size(), 4u);
+    int32_t p_a[2] = {20, 21};
+    rot.prepare_batch(0, p_a, 2, slots, misses, false);
+    EXPECT_EQ(misses.size(), 2u);
+    int32_t p_b[2] = {22, 23};
+    rot.prepare_batch(0, p_b, 2, slots, misses, false);
+    EXPECT_EQ(misses.size(), 2u);
+    // Both p_a and p_b now fit in the 4-slot pool without evicting each other.
+    rot.prepare_batch(0, p_a, 2, slots, misses, false);
+    EXPECT_EQ(misses.size(), 0u);
+    rot.prepare_batch(0, p_b, 2, slots, misses, false);
+    EXPECT_EQ(misses.size(), 0u);
+
+    // Streamed prefill populate_contiguous(..., false) stays below decode-learned slots.
+    ink::MetalColdExpertLru stream_lru;
+    stream_lru.init(4);
+    stream_lru.populate_contiguous(0, 0, 4, false);
+    int32_t dec_hot[2] = {0, 1};
+    stream_lru.prepare_batch(0, dec_hot, 2, slots, misses, true);
+    EXPECT_EQ(misses.size(), 0u);
+    int32_t pf_new[2] = {8, 9};
+    stream_lru.prepare_batch(0, pf_new, 2, slots, misses, false);
+    EXPECT_EQ(misses.size(), 2u);
+    // Decode-learned experts {0, 1} survive; streamed-only {2, 3} were evicted.
+    stream_lru.prepare_batch(0, dec_hot, 2, slots, misses, true);
+    EXPECT_EQ(misses.size(), 0u);
+
+    // Relocating a hot decode expert via populate_contiguous(..., false) preserves its decode priority.
+    ink::MetalColdExpertLru reloc;
+    reloc.init(6);
+    int32_t seed_other[4] = {10, 11, 12, 13};
+    reloc.prepare_batch(1, seed_other, 4, slots, misses, true); // occupies slots 0..3
+    int32_t hot_l0[1] = {2};
+    reloc.prepare_batch(0, hot_l0, 1, slots, misses, true);     // occupies slot 4 (outside 0..3)
+    reloc.prepare_batch(0, hot_l0, 1, slots, misses, true);     // freq=2
+    reloc.populate_contiguous(0, 0, 4, false);                  // relocates (0,2) into slot 2
+    int32_t pf_fill[3] = {30, 31, 32};
+    reloc.prepare_batch(2, pf_fill, 3, slots, misses, false);   // should evict empty slot 4/5 and prefill-only {0,1,3}, keeping (0,2)
+    reloc.prepare_batch(0, hot_l0, 1, slots, misses, true);
+    EXPECT_EQ(misses.size(), 0u);
+
+    // Exact streaming sequence: invalidate_slot_range -> populate_contiguous(..., false) recovers decode history.
+    ink::MetalColdExpertLru ring;
+    ring.init(4);
+    int32_t ring_hot[2] = {1, 3};
+    ring.prepare_batch(0, ring_hot, 2, slots, misses, true);
+    ring.prepare_batch(0, ring_hot, 2, slots, misses, true);
+    ring.invalidate_slot_range(0, 4);
+    ring.populate_contiguous(0, 0, 4, false);
+    int32_t ring_pf[2] = {20, 21};
+    ring.prepare_batch(1, ring_pf, 2, slots, misses, false); // should evict prefill-only {0, 2}, keeping {1, 3}
+    ring.prepare_batch(0, ring_hot, 2, slots, misses, true);
+    EXPECT_EQ(misses.size(), 0u);
+
+    // Streamed-out decode expert reloaded later via prepare_batch recovers its saved decode history.
+    ink::MetalColdExpertLru reload_lru;
+    reload_lru.init(4);
+    int32_t l0_hot[1] = {1};
+    reload_lru.prepare_batch(0, l0_hot, 1, slots, misses, true);
+    reload_lru.prepare_batch(0, l0_hot, 1, slots, misses, true);
+    reload_lru.prepare_batch(0, l0_hot, 1, slots, misses, true); // freq=3
+    reload_lru.invalidate_slot_range(0, 4);
+    reload_lru.populate_contiguous(5, 0, 4, false); // ring ends holding layer 5, not layer 0
+    // Reloading (0, 1) during prefill still recovers its decode priority over prefill-only layer 5 entries.
+    reload_lru.prepare_batch(0, l0_hot, 1, slots, misses, false);
+    EXPECT_EQ(misses.size(), 1u);
+    int32_t l6_pf[3] = {10, 11, 12};
+    reload_lru.prepare_batch(6, l6_pf, 3, slots, misses, false); // evicts remaining 3 prefill-only slots
+    reload_lru.prepare_batch(0, l0_hot, 1, slots, misses, true);
+    EXPECT_EQ(misses.size(), 0u);
+}
+
+static void test_tier_lfu_aged_lru_policy_learned_score() {
+    EXPECT_EQ(ink::TierLfuAgedLruPolicy::expert_score(0), 0u);
+    EXPECT_EQ(ink::TierLfuAgedLruPolicy::expert_score(3), 3u);
+    EXPECT_EQ(ink::TierLfuAgedLruPolicy::expert_score(9), 9u);
+    EXPECT_EQ(ink::TierLfuAgedLruPolicy::expert_score(1), 1u);
+    EXPECT_EQ(ink::TierLfuAgedLruPolicy::decay_period(0), 256u);
+    EXPECT_EQ(ink::TierLfuAgedLruPolicy::decay_period(64), 256u);
+    EXPECT_EQ(ink::TierLfuAgedLruPolicy::decay_period(1000), 4000u);
+
+    std::vector<uint32_t> counts{1, 2, 3, 255};
+    ink::TierLfuAgedLruPolicy::decay(counts);
+    EXPECT_EQ(counts[0], 0u);
+    EXPECT_EQ(counts[1], 1u);
+    EXPECT_EQ(counts[2], 1u);
+    EXPECT_EQ(counts[3], 127u);
+
+    int victim = ink::TierLfuAgedLruPolicy::select_slot(
+        2, 10, 101,
+        [](int) { return true; },
+        [](int) { return 10u; },
+        [](int) { return 100u; });
+    EXPECT_EQ(victim, -1);
+    victim = ink::TierLfuAgedLruPolicy::select_slot(
+        2, 20, 101,
+        [](int) { return true; },
+        [](int) { return 10u; },
+        [](int) { return 100u; });
+    EXPECT_EQ(victim, 0);
+    victim = ink::TierLfuAgedLruPolicy::select_slot(
+        2, 0, 0,
+        [](int s) { return s != 1; },
+        [](int) { return 0u; },
+        [](int) { return 0u; });
+    EXPECT_EQ(victim, 1);
 }
 
 static void test_metal_ssd_prefix_cache_bf16_roundtrip() {
@@ -13157,6 +13296,8 @@ int main() {
     run_test("test_ssd_eviction_is_lru_not_fifo", test_ssd_eviction_is_lru_not_fifo);
     run_test("test_ssd_striped_failed_overwrite_leaves_no_stale_stripes", test_ssd_striped_failed_overwrite_leaves_no_stale_stripes);
     run_test("test_metal_smallbox_memory_planner_and_lru", test_metal_smallbox_memory_planner_and_lru);
+    run_test("test_metal_cold_expert_lru_prefill_does_not_pollute", test_metal_cold_expert_lru_prefill_does_not_pollute);
+    run_test("test_tier_lfu_aged_lru_policy_learned_score", test_tier_lfu_aged_lru_policy_learned_score);
     run_test("test_metal_ssd_prefix_cache_bf16_roundtrip", test_metal_ssd_prefix_cache_bf16_roundtrip);
     run_test("test_dashboard_telemetry_kv_history_and_recent_requests", test_dashboard_telemetry_kv_history_and_recent_requests);
     run_test("test_dashboard_html_shell_and_zero_cdn", test_dashboard_html_shell_and_zero_cdn);
