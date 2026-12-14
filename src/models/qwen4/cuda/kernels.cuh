@@ -527,14 +527,17 @@ void launch_qwen4_moe_q3_down_slot_t1_val(
     Qwen4Q3ExpertSlotLayout layout,
     __nv_bfloat16* out,
     int D, int inter,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    float* out_f32 = nullptr);
 
-// SPEC-17A: Accumulate CPU-computed RAM-miss expert partial output (FP32) into GPU BF16 MoE output
+// SPEC-17A: Merge CPU-computed RAM-miss expert partial output (FP32) with GPU partial output into BF16.
+// When gpu_f32 != nullptr, performs exact single BF16 rounding: dst[i] = bf16(gpu_f32[i] + add_f32[i]).
 void launch_qwen4_add_f32_to_bf16(
     __nv_bfloat16* dst,
     const float* add_f32,
     int n,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const float* gpu_f32 = nullptr);
 
 // SPEC-15A.2: L2-hot 4 MiB single-address Q3_G32 -> FP16/BF16 Tensor-Core MoE helpers
 void launch_qwen4_dequant_q3_gate_up_slot(

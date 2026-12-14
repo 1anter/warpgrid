@@ -619,8 +619,8 @@ __global__ void qwen4_hc_down_silu_inj_nvfp4_kernel(
     }
 }
 
-// SPEC-17C: Exact FP32-accumulated 16-element NVFP4 dot product (100% bit-exact parity with baseline,
-// zero 7-bit BF16 mantissa drift, zero FP16 overflow, still 100% memory-bandwidth bound on sm_89!).
+// SPEC-17C: FP32-accumulated 16-element NVFP4 dot product (zero 7-bit BF16 mantissa drift,
+// zero FP16 overflow, 100% memory-bandwidth bound on sm_89).
 __device__ __forceinline__ float q4_nvfp4_dot16_bf16_hc(
     uint32_t lo, uint32_t hi, const __nv_bfloat162* p0, const __nv_bfloat162* p1) {
     float acc = 0.0f;
@@ -812,7 +812,7 @@ __global__ void qwen4_hc_up_mix_nvfp4_kernel(
     }
 }
 
-// SPEC-17C: 1-wave T=1 fused NVFP4 HC up + sigmoid mix (native BF16x2 __hfma2, zero FP16 roundtrip)
+// SPEC-17C: 1-wave T=1 fused NVFP4 HC up + sigmoid mix (uint4 16B coalesced + FP32 accumulation)
 __global__ void qwen4_hc_up_mix_nvfp4_t1_kernel(
     const __nv_bfloat16* __restrict__ x_norm,
     const __nv_bfloat16* __restrict__ hc_down,
@@ -6467,7 +6467,8 @@ __global__ void qwen4_moe_q3_down_slot_t1_hw16_val_kernel(
     const uint8_t* const* __restrict__ d_slot_ptrs,
     Qwen4Q3ExpertSlotLayout layout,
     __nv_bfloat16* __restrict__ out,
-    int D, int inter) {
+    int D, int inter,
+    float* __restrict__ out_f32) {
     int hwid = threadIdx.x >> 4;
     int hlane = threadIdx.x & 15;
     int d0 = (blockIdx.x * 8 + hwid) * 2;
@@ -6521,8 +6522,13 @@ __global__ void qwen4_moe_q3_down_slot_t1_hw16_val_kernel(
         }
     }
     if (hlane == 0) {
-        out[d0] = __float2bfloat16(total0);
-        if (has_d1) out[d0 + 1] = __float2bfloat16(total1);
+        if (out_f32) {
+            out_f32[d0] = total0;
+            if (has_d1) out_f32[d0 + 1] = total1;
+        } else {
+            out[d0] = __float2bfloat16(total0);
+            if (has_d1) out[d0 + 1] = __float2bfloat16(total1);
+        }
     }
 }
 
@@ -6533,7 +6539,8 @@ __global__ void qwen4_moe_q3_down_slot_t1_w32_val_kernel(
     const uint8_t* const* __restrict__ d_slot_ptrs,
     Qwen4Q3ExpertSlotLayout layout,
     __nv_bfloat16* __restrict__ out,
-    int D, int inter) {
+    int D, int inter,
+    float* __restrict__ out_f32) {
     int wid = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
     int d = blockIdx.x * 4 + wid;
@@ -6582,7 +6589,11 @@ __global__ void qwen4_moe_q3_down_slot_t1_w32_val_kernel(
         total = fmaf(acc, topk_weights[k], total);
     }
     if (lane == 0) {
-        out[d] = __float2bfloat16(total);
+        if (out_f32) {
+            out_f32[d] = total;
+        } else {
+            out[d] = __float2bfloat16(total);
+        }
     }
 }
 
@@ -6607,25 +6618,28 @@ void launch_qwen4_moe_q3_down_slot_t1_val(
     Qwen4Q3ExpertSlotLayout layout,
     __nv_bfloat16* out,
     int D, int inter,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    float* out_f32) {
     if (inter / 32 <= 16) {
         int grid = (D + 15) / 16;
         qwen4_moe_q3_down_slot_t1_hw16_val_kernel<<<grid, 128, 0, stream>>>(
-            act_buf, slots, topk_weights, d_slot_ptrs, layout, out, D, inter);
+            act_buf, slots, topk_weights, d_slot_ptrs, layout, out, D, inter, out_f32);
     } else {
         int grid = (D + 3) / 4;
         qwen4_moe_q3_down_slot_t1_w32_val_kernel<<<grid, 128, 0, stream>>>(
-            act_buf, slots, topk_weights, d_slot_ptrs, layout, out, D, inter);
+            act_buf, slots, topk_weights, d_slot_ptrs, layout, out, D, inter, out_f32);
     }
 }
 
 __global__ void qwen4_add_f32_to_bf16_kernel(
     __nv_bfloat16* __restrict__ dst,
     const float* __restrict__ add_f32,
+    const float* __restrict__ gpu_f32,
     int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
-        dst[i] = __float2bfloat16(__bfloat162float(dst[i]) + add_f32[i]);
+        float base = gpu_f32 ? gpu_f32[i] : __bfloat162float(dst[i]);
+        dst[i] = __float2bfloat16(base + add_f32[i]);
     }
 }
 
@@ -6633,9 +6647,10 @@ void launch_qwen4_add_f32_to_bf16(
     __nv_bfloat16* dst,
     const float* add_f32,
     int n,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const float* gpu_f32) {
     if (n <= 0) return;
-    qwen4_add_f32_to_bf16_kernel<<<(n + 255) / 256, 256, 0, stream>>>(dst, add_f32, n);
+    qwen4_add_f32_to_bf16_kernel<<<(n + 255) / 256, 256, 0, stream>>>(dst, add_f32, gpu_f32, n);
 }
 
 // ---------------------------------------------------------------------------

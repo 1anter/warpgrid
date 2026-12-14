@@ -6,11 +6,12 @@
 // using AVX2+FMA (with portable scalar fallback) in parallel while the GPU computes
 // VRAM-resident experts, avoiding 1.22 MiB/expert PCIe stalls and VRAM cache pollution.
 //
-// Exact numeric contract:
+// Numeric contract (exact single-rounding BF16 merge; opt-in via --hybrid-cpu-miss):
 //   - Same 8-level symmetric Lloyd-Max LUT as CUDA q4_q3_lut_reg()
 //   - Exact IEEE/OCP FP8 E4M3FN -> float 256-entry LUT matching __nv_fp8_e4m3
 //   - Gate + Up in FP32, SiLU(gate)*up rounded to BF16 (matching CUDA act_buf)
-//   - Down projection in FP32, scaled by down_gs and route_weight, accumulated in FP32.
+//   - Down projection in FP32, scaled by down_gs and route_weight, accumulated in FP32,
+//     merged with GPU FP32 partial sum before a single final BF16 rounding.
 
 #include <algorithm>
 #include <atomic>
@@ -173,8 +174,22 @@ public:
         num_threads_ = std::max(1, std::min(num_threads, 16));
         if (num_threads_ > 1) {
             workers_.reserve(static_cast<size_t>(num_threads_ - 1));
-            for (int tid = 1; tid < num_threads_; ++tid) {
-                workers_.emplace_back([this, tid]() { worker_loop(tid); });
+            try {
+                for (int tid = 1; tid < num_threads_; ++tid) {
+                    workers_.emplace_back([this, tid]() { worker_loop(tid); });
+                }
+            } catch (...) {
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    stop_ = true;
+                    ++gen_;
+                }
+                cv_.notify_all();
+                for (auto& t : workers_) {
+                    if (t.joinable()) t.join();
+                }
+                workers_.clear();
+                throw;
             }
         }
     }

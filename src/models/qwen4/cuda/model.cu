@@ -284,7 +284,7 @@ void Qwen4Model::linear_proj(int M, int N, int K, const __nv_bfloat16* A, const 
             (d_dense_act_scratch != nullptr && d_dense_out_f32 != nullptr &&
              (size_t)M * (size_t)K <= dense_act_max_elems &&
              (size_t)M * (size_t)N <= dense_out_max_elems);
-        const int tc_min_m = (tc_dtype == TcDtype::BF16) ? 2 : 16;
+        const int tc_min_m = 16;
         if (tc_dtype != TcDtype::OFF && M >= tc_min_m && d_dense_dequant_scratch != nullptr &&
             max_slice_elems <= dense_dequant_max_elems && act_out_ok) {
             if (tc_dtype == TcDtype::BF16) {
@@ -1748,8 +1748,9 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         size_t ssm_one = sizeof(float) * lin_vh_loc * cfg.linear_key_head_dim * cfg.linear_value_head_dim;
         size_t conv_one = sizeof(__nv_bfloat16) * (cfg.linear_conv_kernel_dim - 1) * lin_conv_dim;
         size_t qsa_tail_one = sizeof(__nv_bfloat16) * cfg.indexer_compress_ratio * cfg.indexer_head_dim;
-        const int ssm_snaps = low_mem ? std::max(1, draft_k) : 7;
-        const int conv_snaps = low_mem ? std::max(2, draft_k + 1) : 8;
+        const bool compact_verify_snaps = low_mem && tp_size == 1;
+        const int ssm_snaps = compact_verify_snaps ? std::max(1, draft_k) : 7;
+        const int conv_snaps = compact_verify_snaps ? std::max(2, draft_k + 1) : 8;
         int snap_slots = batch_spec_enabled ? max_slots : 1;
         for (int s = 0; s < snap_slots; ++s) {
             auto& sl = slots[s];
@@ -4986,7 +4987,7 @@ void Qwen4Model::draft_tokens_batch(
     int B, int num_draft, int32_t* h_out_drafts_flat,
     const DFlash2SelectParams* h_sel_params, DraftTokenDist* h_out_q_flat) {
     if (!df2.loaded || B <= 0) return;
-    df2.use_cuda_graph = use_cuda_graph;
+    df2.use_cuda_graph = !user_no_graph;
     df2.draft_tokens_batch(h_anchors, h_pos, h_slots, B, num_draft, h_out_drafts_flat, h_sel_params, h_out_q_flat);
 }
 

@@ -609,6 +609,7 @@ private:
     ink::AlignedPinnedBuffer h_x_t1_pin_;
     ink::AlignedPinnedBuffer h_cpu_out_pin_[2];
     float* d_cpu_out_f32_ = nullptr;
+    float* d_gpu_out_f32_ = nullptr;
     cudaEvent_t cpu_out_h2d_done_[2] = {nullptr, nullptr};
     bool cpu_out_h2d_in_flight_[2] = {false, false};
     int next_cpu_out_buf_ = 0;
@@ -957,7 +958,11 @@ public:
         if (d_moe_tc_act_) { cudaFree(d_moe_tc_act_); d_moe_tc_act_ = nullptr; }
         if (d_moe_tc_down_f32_) { cudaFree(d_moe_tc_down_f32_); d_moe_tc_down_f32_ = nullptr; }
         if (d_cpu_out_f32_) { cudaFree(d_cpu_out_f32_); d_cpu_out_f32_ = nullptr; }
+        if (d_gpu_out_f32_) { cudaFree(d_gpu_out_f32_); d_gpu_out_f32_ = nullptr; }
         for (int b = 0; b < 2; ++b) {
+            if (cpu_out_h2d_in_flight_[b] && cpu_out_h2d_done_[b]) {
+                cudaEventSynchronize(cpu_out_h2d_done_[b]);
+            }
             if (cpu_out_h2d_done_[b]) { cudaEventDestroy(cpu_out_h2d_done_[b]); cpu_out_h2d_done_[b] = nullptr; }
             cpu_out_h2d_in_flight_[b] = false;
             h_cpu_out_pin_[b].release();
@@ -1241,6 +1246,7 @@ public:
             }
             next_cpu_out_buf_ = 0;
             Q4_TIER_CUDA_CHECK(cudaMalloc(&d_cpu_out_f32_, static_cast<size_t>(D_) * sizeof(float)));
+            Q4_TIER_CUDA_CHECK(cudaMalloc(&d_gpu_out_f32_, static_cast<size_t>(D_) * sizeof(float)));
             pending_promo_h2d_ = false;
             cpu_miss_exec_ = std::make_unique<Qwen4CpuMissExecutor>(cpu_threads);
         }
@@ -1493,21 +1499,18 @@ public:
             int layer_ram_misses = 0;
             int layer_cold_misses = 0;
             if (use_cpu_miss_t1) {
-                // Estimate coldest main-pool frequency threshold cheaply from a single Belady probe
+                // Estimate coldest main-pool frequency threshold via read-only scan (no Belady mutation)
                 uint32_t cold_thresh = 0u;
-                int probe_v = vram_belady_.select_victim(
-                    main_slots, true, step_,
-                    [&](int s) noexcept { return vram_slots_[s].layer >= 0; },
-                    [&](int s) noexcept { return std::make_pair(vram_slots_[s].layer, vram_slots_[s].expert); },
-                    [&](int s) noexcept {
-                        if (vram_slots_[s].layer < 0) return 0ULL;
-                        int sid = vram_slots_[s].layer * num_experts_ + vram_slots_[s].expert;
-                        return (static_cast<uint64_t>(expert_freq_[sid]) << 32) | (vram_slots_[s].last_use_step & 0xFFFFFFFFULL);
-                    },
-                    [&](int s) noexcept { return vram_slots_[s].pin_count > 0; });
-                if (probe_v >= 0 && vram_slots_[probe_v].layer >= 0) {
-                    int pid = vram_slots_[probe_v].layer * num_experts_ + vram_slots_[probe_v].expert;
-                    cold_thresh = expert_freq_[pid];
+                bool have_cold = false;
+                for (int s = 0; s < main_slots; ++s) {
+                    if (vram_slots_[s].layer < 0 || vram_slots_[s].pin_count > 0) continue;
+                    int sid = vram_slots_[s].layer * num_experts_ + vram_slots_[s].expert;
+                    uint32_t f = expert_freq_[sid];
+                    if (!have_cold || f < cold_thresh) {
+                        cold_thresh = f;
+                        have_cold = true;
+                        if (cold_thresh == 0u) break;
+                    }
                 }
                 for (int e : unique_experts) {
                     int e_id = layer * num_experts_ + e;
@@ -1553,9 +1556,14 @@ public:
                 }
 
                 // 1) Launch GPU VRAM-hit experts IMMEDIATELY (non-blocking, zero PCIe wait!)
+                //    When n_cpu > 0, write GPU partial sum in FP32 so GPU+CPU merge has a single BF16 rounding.
                 if (any_vram_hit) {
                     launch_qwen4_moe_q3_gate_up_slot_t1_val(d_x, slot_ids, d_vram_slot_ptrs_, layout_, d_act_buf, D_, inter_, stream);
-                    launch_qwen4_moe_q3_down_slot_t1_val(d_act_buf, slot_ids, d_topk_weights, d_vram_slot_ptrs_, layout_, d_out, D_, inter_, stream);
+                    launch_qwen4_moe_q3_down_slot_t1_val(d_act_buf, slot_ids, d_topk_weights, d_vram_slot_ptrs_, layout_,
+                                                         d_out, D_, inter_, stream,
+                                                         (n_cpu > 0) ? d_gpu_out_f32_ : nullptr);
+                } else if (n_cpu > 0) {
+                    Q4_TIER_CUDA_CHECK(cudaMemsetAsync(d_gpu_out_f32_, 0, sizeof(float) * static_cast<size_t>(D_), stream));
                 } else {
                     Q4_TIER_CUDA_CHECK(cudaMemsetAsync(d_out, 0, sizeof(__nv_bfloat16) * static_cast<size_t>(D_), stream));
                 }
@@ -1574,12 +1582,12 @@ public:
                     const uint16_t* h_x_u16 = reinterpret_cast<const uint16_t*>(h_x_t1_pin_.data());
                     cpu_miss_exec_->execute_t1(h_x_u16, cpu_tasks, n_cpu, layout_, D_, inter_, h_cpu_out);
 
-                    // Upload 8 KiB FP32 partial result & accumulate onto GPU d_out
+                    // Upload 8 KiB FP32 partial result & merge with GPU FP32 partial sum (single BF16 rounding)
                     Q4_TIER_CUDA_CHECK(cudaMemcpyAsync(d_cpu_out_f32_, h_cpu_out,
                                                        sizeof(float) * static_cast<size_t>(D_), cudaMemcpyHostToDevice, stream));
                     Q4_TIER_CUDA_CHECK(cudaEventRecord(cpu_out_h2d_done_[cb], stream));
                     cpu_out_h2d_in_flight_[cb] = true;
-                    launch_qwen4_add_f32_to_bf16(d_out, d_cpu_out_f32_, D_, stream);
+                    launch_qwen4_add_f32_to_bf16(d_out, d_cpu_out_f32_, D_, stream, d_gpu_out_f32_);
 
                     // 3) Background async promotion ONLY for genuinely hot experts (zero stall on current token,
                     //    zero cold-expert PCIe waste, zero bypass-ring thrashing!)
@@ -1900,12 +1908,14 @@ public:
         for (int e = 0; e < num_experts_; ++e) {
             if (!expert_to_tk[e].empty()) {
                 active_experts.push_back(e);
-                // SPEC-14C: Seed global frequency histogram from prefill expert_to_tk for decode TinyLFU.
-                // Only raise frequency upward up to 6 so subsequent prefills never demote hot decode experts.
-                int e_id = layer * num_experts_ + e;
-                uint32_t add = std::min<uint32_t>(3u, static_cast<uint32_t>(expert_to_tk[e].size()));
-                if (expert_freq_[e_id] < 6u) {
-                    expert_freq_[e_id] = std::min<uint32_t>(6u, expert_freq_[e_id] + add);
+                // SPEC-14C: Seed global frequency histogram from real prefill chunks (T >= 16) for decode TinyLFU.
+                // Skip when T < 16 so speculative verify does not double-increment TinyLFU below.
+                if (T >= 16) {
+                    int e_id = layer * num_experts_ + e;
+                    uint32_t add = std::min<uint32_t>(3u, static_cast<uint32_t>(expert_to_tk[e].size()));
+                    if (expert_freq_[e_id] < 6u) {
+                        expert_freq_[e_id] = std::min<uint32_t>(6u, expert_freq_[e_id] + add);
+                    }
                 }
             }
         }

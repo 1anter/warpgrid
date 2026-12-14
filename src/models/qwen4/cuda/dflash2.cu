@@ -408,19 +408,34 @@ void Qwen4DFlash2::load(
 
     st.open(df2_dir);
     std::vector<uint8_t> scratch;
+    // Note: st.load_to_gpu() owns the returned GPU allocation in st.gpu_allocs_ (freed by st.close_all()).
     auto load_bf16 = [&](const std::string& name) -> __nv_bfloat16* {
         void* p = st.load_to_gpu(name, scratch);
-        allocs.push_back(p);
         return reinterpret_cast<__nv_bfloat16*>(p);
     };
+    // RAII temporary GPU upload not registered in st.gpu_allocs_, for quantize-and-free weights.
+    struct TempGpuBuf {
+        void* ptr = nullptr;
+        ~TempGpuBuf() { if (ptr) cudaFree(ptr); }
+    };
+    auto load_bf16_tmp = [&](const std::string& name) -> TempGpuBuf {
+        const auto& m = st.info(name);
+        TempGpuBuf buf;
+        if (m.nbytes > 0) {
+            if (scratch.size() < m.nbytes) scratch.resize(m.nbytes);
+            st.read_slice(name, 0, scratch.data(), m.nbytes);
+            Q4DF_CUDA_CHECK(cudaMalloc(&buf.ptr, m.nbytes));
+            Q4DF_CUDA_CHECK(cudaMemcpy(buf.ptr, scratch.data(), m.nbytes, cudaMemcpyHostToDevice));
+        }
+        return buf;
+    };
     // SPEC-17B: When use_nvfp4 is true for M<=8-only projections, quantize BF16 -> NVFP4 and
-    // immediately free the BF16 weight copy (~750 MiB VRAM saved on 6 GiB GPUs).
+    // immediately free the temporary BF16 copy (~750 MiB VRAM saved on 6 GiB GPUs).
     auto load_m8_proj = [&](const std::string& name, int N, int K, __nv_bfloat16*& bf16_out, Qwen4Df2Nvfp4& fp4_out) {
         if (use_nvfp4 && (K % 16) == 0) {
-            __nv_bfloat16* tmp = reinterpret_cast<__nv_bfloat16*>(st.load_to_gpu(name, scratch));
-            fp4_out = quant_nvfp4(tmp, N, K);
+            TempGpuBuf tmp = load_bf16_tmp(name);
+            fp4_out = quant_nvfp4(reinterpret_cast<const __nv_bfloat16*>(tmp.ptr), N, K);
             Q4DF_CUDA_CHECK(cudaStreamSynchronize(stream));
-            cudaFree(tmp);
             bf16_out = nullptr;
         } else {
             bf16_out = load_bf16(name);
@@ -468,14 +483,19 @@ void Qwen4DFlash2::load(
             size_t sc_half  = (size_t)inter_size * (hidden_size / 16);
             lw.gate_up_fp4.fp4 = reinterpret_cast<uint8_t*>(gpu_alloc(fp4_half * 2));
             lw.gate_up_fp4.sc  = reinterpret_cast<uint8_t*>(gpu_alloc(sc_half * 2));
-            __nv_bfloat16* tmp_g = reinterpret_cast<__nv_bfloat16*>(st.load_to_gpu(p + "mlp.gate_proj.weight", scratch));
-            launch_quantize_bf16_to_nvfp4(tmp_g, lw.gate_up_fp4.fp4, lw.gate_up_fp4.sc, inter_size, hidden_size, stream);
-            Q4DF_CUDA_CHECK(cudaStreamSynchronize(stream));
-            cudaFree(tmp_g);
-            __nv_bfloat16* tmp_u = reinterpret_cast<__nv_bfloat16*>(st.load_to_gpu(p + "mlp.up_proj.weight", scratch));
-            launch_quantize_bf16_to_nvfp4(tmp_u, lw.gate_up_fp4.fp4 + fp4_half, lw.gate_up_fp4.sc + sc_half, inter_size, hidden_size, stream);
-            Q4DF_CUDA_CHECK(cudaStreamSynchronize(stream));
-            cudaFree(tmp_u);
+            {
+                TempGpuBuf tmp_g = load_bf16_tmp(p + "mlp.gate_proj.weight");
+                launch_quantize_bf16_to_nvfp4(reinterpret_cast<const __nv_bfloat16*>(tmp_g.ptr),
+                                              lw.gate_up_fp4.fp4, lw.gate_up_fp4.sc, inter_size, hidden_size, stream);
+                Q4DF_CUDA_CHECK(cudaStreamSynchronize(stream));
+            }
+            {
+                TempGpuBuf tmp_u = load_bf16_tmp(p + "mlp.up_proj.weight");
+                launch_quantize_bf16_to_nvfp4(reinterpret_cast<const __nv_bfloat16*>(tmp_u.ptr),
+                                              lw.gate_up_fp4.fp4 + fp4_half, lw.gate_up_fp4.sc + sc_half,
+                                              inter_size, hidden_size, stream);
+                Q4DF_CUDA_CHECK(cudaStreamSynchronize(stream));
+            }
             lw.gate_proj = nullptr;
             lw.up_proj = nullptr;
         } else {
