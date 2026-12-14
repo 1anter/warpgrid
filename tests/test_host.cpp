@@ -15229,6 +15229,7 @@ int main() {
             int slot_prompt_len[8] = {0, 0, 0, 0, 0, 0, 0, 0};
             std::vector<int> slot_dspark_positions[8];
 
+            std::atomic<int> first_prefill_gate{0};
             MockRaggedChainedBackend(bool chained) : enable_chained(chained) {
                 max_slots = 4;
                 max_seq_len = 2048;
@@ -15278,6 +15279,11 @@ int main() {
                 }
             }
             int32_t forward_and_greedy(const int32_t* toks, int T, int pos, int sid) override {
+                // Give sibling localhost client threads time to enqueue before decode begins
+                // so both unchained and chained runs deterministically coalesce all 4 slots.
+                if (first_prefill_gate.exchange(1, std::memory_order_relaxed) == 0) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                }
                 if (pos == 0 && sid >= 0 && sid < 8) {
                     detect_tag(toks, T, sid);
                     slot_prompt_len[sid] = T;
@@ -15287,6 +15293,9 @@ int main() {
             bool forward_batch_prefill_greedy(
                 const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
                 const int32_t* h_lens, int n_reqs, int32_t* h_out_tokens) override {
+                if (n_reqs < 4 && first_prefill_gate.exchange(1, std::memory_order_relaxed) == 0) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                }
                 int off = 0;
                 for (int r = 0; r < n_reqs; ++r) {
                     int sid = h_slots[r];
@@ -15438,8 +15447,13 @@ int main() {
             const int max_toks[4] = {18, 12, 16, 20};
             cov::HttpResp resps[4];
             std::thread ts[4];
+            std::atomic<int> ready{0};
             for (int i = 0; i < 4; ++i) {
                 ts[i] = std::thread([&, i]() {
+                    ready.fetch_add(1, std::memory_order_acq_rel);
+                    while (ready.load(std::memory_order_acquire) < 4) {
+                        std::this_thread::yield();
+                    }
                     std::string extra = "\"temperature\":0.0,\"max_tokens\":" + std::to_string(max_toks[i]);
                     resps[i] = cov::http_req(port, "POST", "/v1/chat/completions", cov::chat_body(prompts[i], extra));
                 });
@@ -15473,6 +15487,7 @@ int main() {
             EXPECT_TRUE(!ch.content[i].empty());
         }
         // Chained mode must reuse cached next-round batch drafts (strictly fewer unchained draft_batch calls).
+        EXPECT_TRUE(ch.draft_calls < ch.chained_calls);
         EXPECT_TRUE(ch.draft_calls < ref.draft_calls);
     });
 
