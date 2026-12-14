@@ -752,6 +752,7 @@ struct Qwen4Model::Impl {
     double vram_total_mib = 0.0;
     std::string weight_format_label;
     int cold_pool_slots = 0;
+    bool cold_prefill_context = false;
     size_t gate_w_one = 0;
     size_t gate_sc_one = 0;
     size_t down_w_one = 0;
@@ -3456,13 +3457,13 @@ struct Qwen4Model::Impl {
                 int32_t* h_pool_ids = static_cast<int32_t*>(b_topk_pool_ids.contents);
                 const size_t wave_cap = static_cast<size_t>(std::max(1, cold_pool_slots));
 
-                bool is_decode_like = (T <= 8u);
+                bool is_decode_like = !cold_prefill_context && (T <= 8u);
                 if (multi_seg) {
                     uint32_t max_slen = 0u;
                     for (uint32_t b = 0u; b < eff_segs; ++b) {
                         max_slen = std::max(max_slen, seg_len_fn(b));
                     }
-                    is_decode_like = (max_slen <= 8u);
+                    is_decode_like = !cold_prefill_context && (max_slen <= 8u);
                 }
 
                 if (unique_experts.size() <= wave_cap) {
@@ -6533,6 +6534,13 @@ int32_t Qwen4Model::forward_and_greedy(const int32_t* h_tokens, int T, int start
                 off += mega_n;
             }
         }
+        const bool prev_cold_prefill_ctx = impl_->cold_prefill_context;
+        impl_->cold_prefill_context = ((T + saved_tail_rem) > 8);
+        struct ColdPrefillCtxGuard {
+            bool& flag;
+            bool prev;
+            ~ColdPrefillCtxGuard() { flag = prev; }
+        } cold_prefill_guard{impl_->cold_prefill_context, prev_cold_prefill_ctx};
         while (off < T) {
                 int n = std::min(max_batch_tokens, T - off);
                 bool is_last = (off + n == T);
@@ -6626,6 +6634,13 @@ void Qwen4Model::forward_logits(const int32_t* h_tokens, int T, int start_pos, s
                 off += mega_n;
             }
         }
+        const bool prev_cold_prefill_ctx = impl_->cold_prefill_context;
+        impl_->cold_prefill_context = ((T + saved_tail_rem) > 8);
+        struct ColdPrefillCtxGuard {
+            bool& flag;
+            bool prev;
+            ~ColdPrefillCtxGuard() { flag = prev; }
+        } cold_prefill_guard{impl_->cold_prefill_context, prev_cold_prefill_ctx};
         while (off < T) {
                 int n = std::min(max_batch_tokens, T - off);
                 bool is_last = (off + n == T);

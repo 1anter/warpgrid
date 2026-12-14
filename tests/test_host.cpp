@@ -3925,6 +3925,19 @@ static void test_metal_cold_expert_lru_prefill_does_not_pollute() {
     reloc.prepare_batch(2, pf_fill, 3, slots, misses, false);   // should evict empty slot 4/5 and prefill-only {0,1,3}, keeping (0,2)
     reloc.prepare_batch(0, hot_l0, 1, slots, misses, true);
     EXPECT_EQ(misses.size(), 0u);
+
+    // Exact streaming sequence: invalidate_slot_range -> populate_contiguous(..., false) recovers decode history.
+    ink::MetalColdExpertLru ring;
+    ring.init(4);
+    int32_t ring_hot[2] = {1, 3};
+    ring.prepare_batch(0, ring_hot, 2, slots, misses, true);
+    ring.prepare_batch(0, ring_hot, 2, slots, misses, true);
+    ring.invalidate_slot_range(0, 4);
+    ring.populate_contiguous(0, 0, 4, false);
+    int32_t ring_pf[2] = {20, 21};
+    ring.prepare_batch(1, ring_pf, 2, slots, misses, false); // should evict prefill-only {0, 2}, keeping {1, 3}
+    ring.prepare_batch(0, ring_hot, 2, slots, misses, true);
+    EXPECT_EQ(misses.size(), 0u);
 }
 
 static void test_tier_lfu_aged_lru_policy_learned_score() {

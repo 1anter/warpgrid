@@ -222,8 +222,14 @@ class MetalColdExpertLru {
         bool pinned = false;
     };
 
+    struct SavedDecodeMeta {
+        uint64_t last_used = 0;
+        uint32_t freq = 0;
+    };
+
     std::vector<SlotEntry> slots_;
     std::unordered_map<uint64_t, int> key_to_slot_;
+    std::unordered_map<uint64_t, SavedDecodeMeta> saved_decode_meta_;
     uint64_t tick_ = 1;
     uint64_t prefill_tick_ = 1;
     uint64_t hits_ = 0;
@@ -249,6 +255,7 @@ public:
         slots_.assign(static_cast<size_t>(std::max(1, num_slots)), SlotEntry{});
         key_to_slot_.clear();
         key_to_slot_.reserve(slots_.size() * 2);
+        saved_decode_meta_.clear();
         tick_ = 1;
         prefill_tick_ = 1;
         hits_ = 0;
@@ -267,6 +274,9 @@ public:
         for (int s = s0; s < s1; ++s) {
             auto& entry = slots_[static_cast<size_t>(s)];
             if (entry.key != UINT64_MAX) {
+                if (entry.last_used > 0u || entry.freq > 0u) {
+                    saved_decode_meta_[entry.key] = {entry.last_used, entry.freq};
+                }
                 key_to_slot_.erase(entry.key);
                 entry.key = UINT64_MAX;
             }
@@ -282,10 +292,6 @@ public:
             start_slot + num_experts > static_cast<int>(slots_.size())) {
             return;
         }
-        struct SavedDecodeMeta {
-            uint64_t last_used = 0;
-            uint32_t freq = 0;
-        };
         std::vector<SavedDecodeMeta> saved(static_cast<size_t>(num_experts));
         for (int e = 0; e < num_experts; ++e) {
             uint64_t key = make_key(layer_id, e);
@@ -294,6 +300,13 @@ public:
                 const auto& prev = slots_[static_cast<size_t>(it->second)];
                 if (prev.last_used > 0u || prev.freq > 0u) {
                     saved[static_cast<size_t>(e)] = {prev.last_used, prev.freq};
+                }
+                saved_decode_meta_.erase(key);
+            } else {
+                auto sit = saved_decode_meta_.find(key);
+                if (sit != saved_decode_meta_.end()) {
+                    saved[static_cast<size_t>(e)] = sit->second;
+                    saved_decode_meta_.erase(sit);
                 }
             }
         }
@@ -310,6 +323,7 @@ public:
                 old_entry.pinned = false;
                 key_to_slot_.erase(it);
             }
+            saved_decode_meta_.erase(key);
             int s = start_slot + e;
             auto& entry = slots_[static_cast<size_t>(s)];
             entry.key = key;
