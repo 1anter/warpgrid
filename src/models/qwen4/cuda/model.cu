@@ -276,7 +276,8 @@ void Qwen4Model::linear_proj(int M, int N, int K, const __nv_bfloat16* A, const 
             (d_dense_act_scratch != nullptr && d_dense_out_f32 != nullptr &&
              (size_t)M * (size_t)K <= dense_act_max_elems &&
              (size_t)M * (size_t)N <= dense_out_max_elems);
-        if (M >= 16 && d_dense_dequant_scratch != nullptr && max_slice_elems <= dense_dequant_max_elems && act_out_ok) {
+        if (tc_dtype != TcDtype::OFF && M >= 16 && d_dense_dequant_scratch != nullptr &&
+            max_slice_elems <= dense_dequant_max_elems && act_out_ok) {
             if (tc_dtype == TcDtype::BF16) {
                 run_dense_nvfp4_tc_slice(M, n1, K, A, B_fp4.fp4, B_fp4.sc, B_fp4.global_scale, C, N);
                 if (is_dual) {
@@ -377,8 +378,10 @@ void Qwen4Model::run_ple_ngram_lookup_single(const Qwen4PLEWeights& ple, const i
     }
     auto& hist = h_ple_tok_hist[slot_id];
     if (ple.offload) {
-        ple.offload->lookup_and_dequant_to_bf16(
-            h_tokens, T, cfg.eos_token_id, hist.data(), slot_id, 0, d_ple_emb, stream);
+        if (!ple.offload->lookup_and_dequant_to_bf16(
+                h_tokens, T, cfg.eos_token_id, hist.data(), slot_id, 0, d_ple_emb, stream)) {
+            throw std::runtime_error("run_ple_ngram_lookup_single: PLE offload lookup failed");
+        }
         if (T >= 2) {
             hist[0] = (int64_t)h_tokens[T - 2];
             hist[1] = (int64_t)h_tokens[T - 1];
@@ -459,9 +462,11 @@ void Qwen4Model::run_ple_ngram_lookup_batch(const Qwen4PLEWeights& ple, const in
             }
             auto& hist = h_ple_tok_hist[sid];
             const int32_t* toks_b = h_tokens + (size_t)b * L;
-            ple.offload->lookup_and_dequant_to_bf16(
-                toks_b, L, cfg.eos_token_id, hist.data(), sid, 0,
-                d_ple_emb + (size_t)b * L * 2048, stream);
+            if (!ple.offload->lookup_and_dequant_to_bf16(
+                    toks_b, L, cfg.eos_token_id, hist.data(), sid, 0,
+                    d_ple_emb + (size_t)b * L * 2048, stream)) {
+                throw std::runtime_error("run_ple_ngram_lookup_batch: PLE offload lookup failed");
+            }
             if (L >= 2) {
                 hist[0] = (int64_t)toks_b[L - 2];
                 hist[1] = (int64_t)toks_b[L - 1];
@@ -1630,7 +1635,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             any_custom_gs_dense = true;
         }
     }
-    if (any_custom_gs_dense) {
+    if (any_custom_gs_dense && tc_dtype != TcDtype::OFF) {
         size_t max_dense_elems = std::max<size_t>({
             (size_t)(lin_conv_dim_loc + val_dim_loc) * (size_t)D,
             (size_t)q_dim_loc * 2ULL * (size_t)D,
@@ -1657,6 +1662,8 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
                 (double)(max_dense_elems * elem_bytes) / (1024.0 * 1024.0),
                 (tc_dtype == TcDtype::BF16) ? 0.0
                     : (double)(dense_act_max_elems * ((tc_dtype == TcDtype::TF32) ? 4ULL : 2ULL) + dense_out_max_elems * 4ULL) / (1024.0 * 1024.0));
+    } else if (any_custom_gs_dense && tc_dtype == TcDtype::OFF) {
+        fprintf(stderr, "[warpgrid-qwen4] SPEC-14A dense TC dequant scratch: off (exact SIMT GS GEMM)\n");
     }
 
     if (tiered_moe_q3) {
@@ -1679,13 +1686,12 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
 
         const int total_experts = cfg.num_hidden_layers * cfg.num_experts;
         int min_slots = std::max(1, std::min(cfg.num_experts_per_tok, cfg.num_experts));
-        int num_vram_slots = static_cast<int>(usable_vram / layout.slot_stride);
+        int num_vram_slots = ink::expert_slot_count(usable_vram, layout.slot_stride, total_experts);
         if (num_vram_slots < min_slots) {
             throw std::runtime_error("SPEC-10B: Insufficient VRAM for minimum " + std::to_string(min_slots) + " Q3 MoE slots: usable_vram=" +
                                      std::to_string(usable_vram / (1024 * 1024)) + " MiB, slot_stride=" +
                                      std::to_string(layout.slot_stride / 1024) + " KiB");
         }
-        num_vram_slots = std::min(num_vram_slots, total_experts);
 
         bool mem_known = false;
         size_t mem_avail = 24ULL * 1024 * 1024 * 1024;
@@ -1708,7 +1714,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         int num_ram_slots = 0;
         if (ram_budget_gb > 0.0) {
             size_t ram_bytes = static_cast<size_t>(ram_budget_gb * 1024.0 * 1024.0 * 1024.0);
-            num_ram_slots = static_cast<int>(ram_bytes / layout.slot_stride);
+            num_ram_slots = ink::expert_slot_count(ram_bytes, layout.slot_stride, total_experts);
             if (num_ram_slots < min_slots) {
                 throw std::runtime_error("SPEC-10B: Explicit --ram-budget yields " +
                                          std::to_string(num_ram_slots) + " slots, less than minimum required " +
@@ -1717,9 +1723,9 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         } else {
             size_t avail_usable = (mem_avail > 8ULL * 1024 * 1024 * 1024)
                 ? (mem_avail - 8ULL * 1024 * 1024 * 1024) : 0;
-            num_ram_slots = static_cast<int>(avail_usable / layout.slot_stride);
+            num_ram_slots = ink::expert_slot_count(avail_usable, layout.slot_stride, total_experts);
             if (num_ram_slots < min_slots) {
-                if (mem_avail / layout.slot_stride < static_cast<size_t>(min_slots)) {
+                if (ink::expert_slot_count(mem_avail, layout.slot_stride, min_slots) < min_slots) {
                     throw std::runtime_error("SPEC-10B: Available host RAM (" +
                                              std::to_string(mem_avail / (1024 * 1024)) +
                                              " MiB) cannot hold minimum " + std::to_string(min_slots) + " slots");

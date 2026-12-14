@@ -275,7 +275,7 @@ public:
     double vram_budget_gb = 0.0;
     double ram_budget_gb = 0.0;
     int cpu_threads = 0;
-    enum class TcDtype : int { BF16 = 0, FP16 = 1, TF32 = 2 };
+    enum class TcDtype : int { BF16 = 0, FP16 = 1, TF32 = 2, OFF = 3 };
     TcDtype tc_dtype = TcDtype::BF16;
     Qwen4MoeTierPool::MoeTcDtype moe_tc_dtype = Qwen4MoeTierPool::MoeTcDtype::FP16;
     int moe_tc_thresh = 8;

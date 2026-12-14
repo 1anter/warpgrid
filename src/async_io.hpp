@@ -1,19 +1,28 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <new>
 #include <stdexcept>
 #include <string>
 #include <vector>
+#ifdef _WIN32
+#include <malloc.h>
+#include "win32_compat.hpp"
+#else
 #include <fcntl.h>
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
+
+#include "expert_offload.hpp"
 
 #ifdef __linux__
 #include <sys/syscall.h>
@@ -33,13 +42,6 @@
 #endif
 
 namespace ink {
-
-struct ReadReq {
-    int fd = -1;
-    uint64_t offset = 0;
-    void* dst = nullptr;
-    size_t nbytes = 0;
-};
 
 // 4096-byte aligned RAII buffer with optional CUDA host pinned registration
 class AlignedPinnedBuffer {
@@ -92,10 +94,17 @@ public:
         // 4096-byte aligned allocation for O_DIRECT compatibility
         size_t aligned_bytes = ((bytes + 4095ULL) / 4096ULL) * 4096ULL;
         void* p = nullptr;
+#ifdef _WIN32
+        p = _aligned_malloc(aligned_bytes, 4096);
+        if (!p) {
+            throw std::bad_alloc();
+        }
+#else
         int ret = ::posix_memalign(&p, 4096, aligned_bytes);
         if (ret != 0 || !p) {
             throw std::bad_alloc();
         }
+#endif
         ptr_ = p;
         size_ = bytes;
         capacity_ = aligned_bytes;
@@ -123,7 +132,11 @@ public:
                 is_pinned_ = false;
             }
 #endif
+#ifdef _WIN32
+            _aligned_free(ptr_);
+#else
             std::free(ptr_);
+#endif
             ptr_ = nullptr;
         }
         size_ = 0;
@@ -340,46 +353,131 @@ public:
         return *this;
     }
 
-    static void pread_exact(int fd, uint64_t offset, void* dst, size_t nbytes) {
-        uint8_t* p = static_cast<uint8_t*>(dst);
-        size_t total = 0;
-        while (total < nbytes) {
-            ssize_t r = ::pread(fd, p + total, nbytes - total, static_cast<off_t>(offset + total));
-            if (r < 0) {
-                if (errno == EINTR) continue;
-                throw std::runtime_error("pread failed: " + std::string(::strerror(errno)));
+private:
+#ifdef __linux__
+    // Drain all submitted in-flight read CQEs before tearing down the ring so the kernel
+    // is guaranteed finished writing to every destination buffer before returning to caller.
+    void drain_inflight_reads(size_t req_idx, uint32_t chunk,
+                              uint32_t submitted_total, uint32_t& reaped,
+                              uint32_t to_submit, bool issue_async_cancel,
+                              std::vector<uint8_t>& done_mask,
+                              int64_t* out_results) noexcept {
+        constexpr uint64_t kCancelUserData = std::numeric_limits<uint64_t>::max();
+        auto reap_available = [&](bool& cancel_pending) noexcept {
+            uint32_t head = __atomic_load_n(cq_khead_, __ATOMIC_ACQUIRE);
+            uint32_t cq_tail = __atomic_load_n(cq_ktail_, __ATOMIC_ACQUIRE);
+            while (head != cq_tail) {
+                uint32_t c_idx = head & (*cq_kring_mask_);
+                struct io_uring_cqe* cqe = &cq_cqes_[c_idx];
+                uint64_t udata = cqe->user_data;
+                int32_t res = cqe->res;
+                if (udata == kCancelUserData) {
+                    cancel_pending = false;
+                } else if (udata >= req_idx && udata < req_idx + chunk) {
+                    size_t rel = static_cast<size_t>(udata - req_idx);
+                    if (!done_mask[rel]) {
+                        done_mask[rel] = 1;
+                        out_results[udata] = static_cast<int64_t>(res);
+                        reaped++;
+                    }
+                }
+                head++;
             }
-            if (r == 0) {
-                throw std::runtime_error("pread unexpected EOF");
+            __atomic_store_n(cq_khead_, head, __ATOMIC_RELEASE);
+        };
+
+        bool cancel_pending = false;
+        reap_available(cancel_pending);
+        if (reaped >= submitted_total) return;
+
+        uint32_t cancel_to_submit = 0;
+#if defined(IORING_ASYNC_CANCEL_ALL) && defined(IORING_ASYNC_CANCEL_ANY)
+        if (issue_async_cancel && to_submit == 0 && sq_entries_ > 0) {
+            uint32_t sq_head = __atomic_load_n(sq_khead_, __ATOMIC_ACQUIRE);
+            uint32_t sq_tail = __atomic_load_n(sq_ktail_, __ATOMIC_ACQUIRE);
+            if ((sq_tail - sq_head) < sq_entries_) {
+                uint32_t mask = *sq_kring_mask_;
+                uint32_t index = sq_tail & mask;
+                struct io_uring_sqe* sqe = &sqes_[index];
+                std::memset(sqe, 0, sizeof(*sqe));
+                sqe->opcode = IORING_OP_ASYNC_CANCEL;
+                sqe->cancel_flags = IORING_ASYNC_CANCEL_ALL | IORING_ASYNC_CANCEL_ANY;
+                sqe->user_data = kCancelUserData;
+                sq_karray_[index] = index;
+                __atomic_store_n(sq_ktail_, sq_tail + 1u, __ATOMIC_RELEASE);
+                cancel_to_submit = 1;
+                cancel_pending = true;
             }
-            total += static_cast<size_t>(r);
+        }
+#else
+        (void)issue_async_cancel;
+        (void)to_submit;
+#endif
+
+        uint32_t drain_eagain = 0;
+        while (reaped < submitted_total || cancel_pending) {
+            uint32_t min_complete = (submitted_total > reaped) ? (submitted_total - reaped) : 1u;
+            int ret = static_cast<int>(::syscall(
+                __NR_io_uring_enter, ring_fd_, cancel_to_submit, min_complete, IORING_ENTER_GETEVENTS, nullptr));
+            if (ret < 0) {
+                int err = errno;
+                if (err == EINTR) continue;
+                if (err == EAGAIN && ++drain_eagain <= 64u) continue;
+                break;
+            }
+            drain_eagain = 0;
+            if (cancel_to_submit > 0 && ret > 0) {
+                uint32_t sub = std::min(static_cast<uint32_t>(ret), cancel_to_submit);
+                cancel_to_submit -= sub;
+            }
+            reap_available(cancel_pending);
         }
     }
+#endif
 
-    void read_batch(const std::vector<ReadReq>& reqs) {
-        if (reqs.empty()) return;
-
+public:
+    // Batched transport hook for ink::ExpertReadBatch<N>::execute_batched(...).
+    // Returns true if io_uring (or cancellation) populated out_results[0..count), or false if
+    // io_uring is unavailable/disabled and the caller should fall back to pread.
+    bool submit_expert_ranges(const ExpertFileRange* ranges, size_t count,
+                              int64_t* out_results,
+                              const std::atomic<bool>* cancel = nullptr) {
+        if (count == 0) return true;
+        if (cancel && cancel->load(std::memory_order_acquire)) {
+            for (size_t i = 0; i < count; ++i) out_results[i] = -ECANCELED;
+            return true;
+        }
 #ifdef __linux__
         if (ring_fd_ >= 0) {
-            size_t total_reqs = reqs.size();
+            constexpr size_t kMaxSingleIoBytes = 0x7ffff000ULL; // Linux MAX_RW_COUNT
+            constexpr uint32_t kMaxEagainRetries = 16u;
             size_t req_idx = 0;
-
             uint32_t max_chunk = (sq_entries_ > 0) ? sq_entries_ : queue_depth_;
-            while (req_idx < total_reqs) {
-                uint32_t chunk = static_cast<uint32_t>(std::min(static_cast<size_t>(max_chunk), total_reqs - req_idx));
+            std::vector<uint8_t> done_mask;
+            done_mask.reserve(std::min<size_t>(max_chunk, count));
+
+            while (req_idx < count) {
+                if (cancel && cancel->load(std::memory_order_acquire)) {
+                    for (size_t k = req_idx; k < count; ++k) out_results[k] = -ECANCELED;
+                    return true;
+                }
+                uint32_t chunk = static_cast<uint32_t>(std::min(static_cast<size_t>(max_chunk), count - req_idx));
+                // Pre-allocate done_mask BEFORE advancing sq_ktail_ so allocation cannot leave dangling SQEs
+                done_mask.assign(chunk, 0);
+
                 uint32_t tail = __atomic_load_n(sq_ktail_, __ATOMIC_ACQUIRE);
                 uint32_t mask = *sq_kring_mask_;
 
                 for (uint32_t i = 0; i < chunk; ++i) {
-                    const auto& req = reqs[req_idx + i];
+                    const auto& req = ranges[req_idx + i];
                     uint32_t index = (tail + i) & mask;
                     struct io_uring_sqe* sqe = &sqes_[index];
                     std::memset(sqe, 0, sizeof(*sqe));
                     sqe->opcode = IORING_OP_READ;
                     sqe->fd = req.fd;
                     sqe->off = req.offset;
-                    sqe->addr = reinterpret_cast<uint64_t>(req.dst);
-                    sqe->len = static_cast<uint32_t>(req.nbytes);
+                    sqe->addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(req.dst));
+                    sqe->len = static_cast<uint32_t>(std::min(req.size, kMaxSingleIoBytes));
                     sqe->user_data = static_cast<uint64_t>(req_idx + i);
                     sq_karray_[index] = index;
                 }
@@ -387,112 +485,101 @@ public:
                 __atomic_store_n(sq_ktail_, tail + chunk, __ATOMIC_RELEASE);
 
                 uint32_t to_submit = chunk;
+                uint32_t submitted_total = 0;
                 uint32_t reaped = 0;
-                std::vector<uint8_t> done_mask(chunk, 0);
+                uint32_t eagain_retries = 0;
+
+                auto abort_and_teardown = [&](bool is_cancel, int64_t fill_errno) {
+                    drain_inflight_reads(req_idx, chunk, submitted_total, reaped, to_submit,
+                                         is_cancel, done_mask, out_results);
+                    cleanup_ring();
+                    effective_io_path_ = "pread_fallback";
+                    fallback_reason_ = is_cancel
+                        ? "io_uring_cancelled"
+                        : ("io_uring_enter_failed: " + std::string(::strerror(static_cast<int>(-fill_errno))));
+                    for (uint32_t i = 0; i < chunk; ++i) {
+                        if (!done_mask[i]) out_results[req_idx + i] = fill_errno;
+                    }
+                    for (size_t k = req_idx + chunk; k < count; ++k) {
+                        out_results[k] = fill_errno;
+                    }
+                    if (is_cancel) {
+                        // Ensure caller observes cancellation even if all submitted SQEs finished during drain
+                        bool any_canceled = false;
+                        for (size_t k = req_idx; k < count; ++k) {
+                            if (out_results[k] == -ECANCELED) { any_canceled = true; break; }
+                        }
+                        if (!any_canceled) out_results[req_idx + chunk - 1] = -ECANCELED;
+                    }
+                };
+
                 while (reaped < chunk) {
                     uint32_t min_complete = chunk - reaped;
                     int ret = static_cast<int>(::syscall(
                         __NR_io_uring_enter, ring_fd_, to_submit, min_complete, IORING_ENTER_GETEVENTS, nullptr));
                     if (ret < 0) {
                         int saved_errno = errno;
-                        if (saved_errno == EINTR || saved_errno == EAGAIN) continue;
-                        // Close ring so pending SQEs/CQEs cannot corrupt subsequent read_batch calls
-                        cleanup_ring();
-                        effective_io_path_ = "pread_fallback";
-                        fallback_reason_ = "io_uring_enter_failed: " + std::string(::strerror(saved_errno));
-                        for (uint32_t i = 0; i < chunk; ++i) {
-                            if (!done_mask[i]) {
-                                const auto& req = reqs[req_idx + i];
-                                pread_exact(req.fd, req.offset, req.dst, req.nbytes);
+                        if (saved_errno == EINTR) {
+                            if (cancel && cancel->load(std::memory_order_acquire)) {
+                                abort_and_teardown(true, -ECANCELED);
+                                return true;
                             }
+                            continue;
                         }
-                        for (size_t k = req_idx + chunk; k < total_reqs; ++k) {
-                            pread_exact(reqs[k].fd, reqs[k].offset, reqs[k].dst, reqs[k].nbytes);
+                        if (saved_errno == EAGAIN) {
+                            if (cancel && cancel->load(std::memory_order_acquire)) {
+                                abort_and_teardown(true, -ECANCELED);
+                                return true;
+                            }
+                            if (++eagain_retries <= kMaxEagainRetries) continue;
                         }
-                        return;
+                        abort_and_teardown(false, -static_cast<int64_t>(saved_errno));
+                        return true;
                     }
-                    uint32_t submitted = static_cast<uint32_t>(ret);
-                    to_submit = (submitted >= to_submit) ? 0u : (to_submit - submitted);
+                    eagain_retries = 0;
+                    uint32_t newly_submitted = std::min(static_cast<uint32_t>(ret), to_submit);
+                    submitted_total += newly_submitted;
+                    to_submit -= newly_submitted;
 
                     uint32_t head = __atomic_load_n(cq_khead_, __ATOMIC_ACQUIRE);
                     uint32_t cq_tail = __atomic_load_n(cq_ktail_, __ATOMIC_ACQUIRE);
-
-                    try {
-                        while (head != cq_tail && reaped < chunk) {
-                            uint32_t c_idx = head & (*cq_kring_mask_);
-                            struct io_uring_cqe* cqe = &cq_cqes_[c_idx];
-                            uint64_t udata = cqe->user_data;
-                            int32_t res = cqe->res;
-
-                            if (udata >= req_idx && udata < req_idx + chunk) {
-                                done_mask[udata - req_idx] = 1;
-                            }
-                            head++;
-                            reaped++;
-                            if (udata < total_reqs) {
-                                const auto& req = reqs[udata];
-                                if (res < 0) {
-                                    pread_exact(req.fd, req.offset, req.dst, req.nbytes);
-                                } else if (static_cast<size_t>(res) < req.nbytes) {
-                                    size_t done = static_cast<size_t>(res);
-                                    pread_exact(req.fd, req.offset + done, static_cast<uint8_t*>(req.dst) + done, req.nbytes - done);
-                                }
+                    while (head != cq_tail && reaped < chunk) {
+                        uint32_t c_idx = head & (*cq_kring_mask_);
+                        struct io_uring_cqe* cqe = &cq_cqes_[c_idx];
+                        uint64_t udata = cqe->user_data;
+                        int32_t res = cqe->res;
+                        if (udata >= req_idx && udata < req_idx + chunk) {
+                            size_t rel = static_cast<size_t>(udata - req_idx);
+                            if (!done_mask[rel]) {
+                                done_mask[rel] = 1;
+                                out_results[udata] = static_cast<int64_t>(res);
+                                reaped++;
                             }
                         }
-                        __atomic_store_n(cq_khead_, head, __ATOMIC_RELEASE);
-                    } catch (...) {
-                        __atomic_store_n(cq_khead_, head, __ATOMIC_RELEASE);
-                        cleanup_ring();
-                        effective_io_path_ = "pread_fallback";
-                        fallback_reason_ = "io_uring_cqe_fallback_failed";
-                        throw;
+                        head++;
+                    }
+                    __atomic_store_n(cq_khead_, head, __ATOMIC_RELEASE);
+
+                    if (reaped < chunk && cancel && cancel->load(std::memory_order_acquire)) {
+                        abort_and_teardown(true, -ECANCELED);
+                        return true;
                     }
                 }
                 req_idx += chunk;
             }
-            return;
+            return true;
         }
+#else
+        (void)ranges;
+        (void)out_results;
 #endif
-
-        // Pread fallback path
-        for (const auto& req : reqs) {
-            pread_exact(req.fd, req.offset, req.dst, req.nbytes);
-        }
+        return false;
     }
 
-    // Opt-in 4 KiB aligned O_DIRECT-safe reader handling arbitrary offset/length & non-4K EOF via bounce slice
-    void read_direct_aligned(int fd, uint64_t offset, void* dst, size_t nbytes, AlignedPinnedBuffer& bounce) {
-        if (nbytes == 0) return;
-        uint64_t aligned_start = (offset / 4096ULL) * 4096ULL;
-        uint64_t end = offset + nbytes;
-        uint64_t aligned_end = ((end + 4095ULL) / 4096ULL) * 4096ULL;
-        size_t aligned_bytes = static_cast<size_t>(aligned_end - aligned_start);
-        size_t head_skip = static_cast<size_t>(offset - aligned_start);
-        size_t min_needed = head_skip + nbytes;
-
-        if (bounce.capacity() < aligned_bytes) {
-            bounce.allocate(aligned_bytes, false);
-        }
-
-        uint8_t* bp = static_cast<uint8_t*>(bounce.data());
-        size_t total = 0;
-        while (total < min_needed) {
-            size_t rem_aligned = ((aligned_bytes - total + 4095ULL) / 4096ULL) * 4096ULL;
-            if (total + rem_aligned > bounce.capacity()) {
-                rem_aligned = bounce.capacity() - total;
-            }
-            ssize_t r = ::pread(fd, bp + total, rem_aligned, static_cast<off_t>(aligned_start + total));
-            if (r < 0) {
-                if (errno == EINTR) continue;
-                throw std::runtime_error("read_direct_aligned pread failed: " + std::string(::strerror(errno)));
-            }
-            if (r == 0) {
-                throw std::runtime_error("read_direct_aligned unexpected EOF");
-            }
-            total += static_cast<size_t>(r);
-        }
-
-        std::memcpy(dst, bp + head_skip, nbytes);
+    auto batch_transport(const std::atomic<bool>* cancel = nullptr) {
+        return [this, cancel](const ExpertFileRange* ranges, size_t count, int64_t* results) -> bool {
+            return this->submit_expert_ranges(ranges, count, results, cancel);
+        };
     }
 
     const std::string& effective_io_path() const { return effective_io_path_; }

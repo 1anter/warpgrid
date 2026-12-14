@@ -10,6 +10,8 @@
 #include <utility>
 #include <vector>
 
+#include "expert_offload.hpp"
+
 namespace ink {
 namespace tier {
 
@@ -144,8 +146,8 @@ public:
         generation_counter_ = 0;
     }
 
-    // Select victim slot using Belady optimal distance + LFU-aged LRU tie-breaking.
-    // Optional is_ineligible(slot) predicate protects hardware/CPU-pinned slots (e.g. ram_slot_cpu_pin_)
+    // Select victim slot using ink::expert_victim with Belady optimal distance + LFU-aged LRU tie-breaking.
+    // Optional is_ineligible(slot) predicate protects hardware/CPU-pinned slots (e.g. pin_count > 0)
     // which must NEVER be evicted even on demand loads.
     template <typename IsOccupied, typename KeyOfSlot, typename RankOfSlot, typename IsIneligible>
     int select_victim(int num_slots, bool is_demand, uint64_t current_step,
@@ -153,80 +155,59 @@ public:
                       IsIneligible&& is_ineligible) {
         if (num_slots <= 0) return -1;
 
-        // 1. Prefer empty eligible slot first
-        for (int i = 0; i < num_slots; ++i) {
-            if (is_ineligible(i)) continue;
-            if (!is_occupied(i)) {
-                return i;
-            }
-        }
-
-        // 2. Count occupied slots that are currently lookahead-pinned
-        int pinned_in_cache = 0;
-        for (int i = 0; i < num_slots; ++i) {
-            if (is_ineligible(i)) continue;
+        auto slot_is_pinned = [&](int i) noexcept -> bool {
             auto [l, e] = key_of_slot(i);
-            if (l >= 0 && e >= 0 && is_pinned(l, e, current_step)) {
-                ++pinned_in_cache;
-            }
-        }
+            return (l >= 0 && e >= 0) && is_pinned(l, e, current_step);
+        };
 
-        int max_allowed_pinned = max_pinned_slots(num_slots);
-
-        // Guardrail: if speculative prefetch and pinned slots in cache reach or exceed limit, reject prefetch
-        if (!is_demand && pinned_in_cache >= max_allowed_pinned) {
-            return -1;
-        }
-
-        // 3. Search for best unpinned victim and best pinned victim (skipping ineligible slots!)
-        int best_unpinned_victim = -1;
-        uint64_t max_unpinned_dist = 0;
-        uint64_t min_unpinned_rank = std::numeric_limits<uint64_t>::max();
-
-        int best_pinned_victim = -1;
-        uint64_t max_pinned_dist = 0;
-        uint64_t min_pinned_rank = std::numeric_limits<uint64_t>::max();
-
-        for (int i = 0; i < num_slots; ++i) {
-            if (is_ineligible(i)) continue;
+        auto belady_priority = [&](int i) noexcept -> uint64_t {
             auto [l, e] = key_of_slot(i);
-            bool pinned = (l >= 0 && e >= 0) && is_pinned(l, e, current_step);
             uint64_t pred = (l >= 0 && e >= 0) ? predicted_step(l, e, current_step) : std::numeric_limits<uint64_t>::max();
             uint64_t dist = (pred == std::numeric_limits<uint64_t>::max())
                                 ? std::numeric_limits<uint64_t>::max()
                                 : (pred >= current_step ? (pred - current_step) : 0ULL);
-            uint64_t r = rank_of_slot(i);
+            // ink::expert_victim evicts smaller primary key first -> invert Belady distance
+            return std::numeric_limits<uint64_t>::max() - dist;
+        };
 
-            if (!pinned) {
-                if (best_unpinned_victim < 0 ||
-                    dist > max_unpinned_dist ||
-                    (dist == max_unpinned_dist && r < min_unpinned_rank)) {
-                    best_unpinned_victim = i;
-                    max_unpinned_dist = dist;
-                    min_unpinned_rank = r;
-                }
-            } else {
-                if (best_pinned_victim < 0 ||
-                    dist > max_pinned_dist ||
-                    (dist == max_pinned_dist && r < min_pinned_rank)) {
-                    best_pinned_victim = i;
-                    max_pinned_dist = dist;
-                    min_pinned_rank = r;
-                }
+        // Count occupied eligible slots that are currently lookahead-pinned
+        int pinned_in_cache = 0;
+        for (int i = 0; i < num_slots; ++i) {
+            if (is_ineligible(i) || !is_occupied(i)) continue;
+            if (slot_is_pinned(i)) {
+                ++pinned_in_cache;
             }
         }
 
-        if (best_unpinned_victim >= 0) {
-            return best_unpinned_victim;
+        // Guardrail: if speculative prefetch and pinned slots in cache reach or exceed limit,
+        // still allow filling a free eligible slot, but reject evicting occupied slots.
+        const bool reject_eviction = (!is_demand && pinned_in_cache >= max_pinned_slots(num_slots));
+
+        const int victim = ink::expert_victim(
+            num_slots,
+            [&](int i) noexcept { return !is_ineligible(i) && !is_occupied(i); },
+            [&](int i) noexcept { return !reject_eviction && !is_ineligible(i) && !slot_is_pinned(i); },
+            belady_priority,
+            rank_of_slot);
+        if (victim >= 0) {
+            return victim;
         }
 
-        // Demand load override when 100% of eligible slots are lookahead-pinned
-        if (is_demand && best_pinned_victim >= 0) {
-            auto [vl, ve] = key_of_slot(best_pinned_victim);
-            if (vl >= 0 && ve >= 0) {
-                unpin(vl, ve);
+        // Demand load override when 100% of eligible occupied slots are lookahead-pinned
+        if (is_demand) {
+            const int best_pinned = ink::expert_victim(
+                num_slots,
+                [](int) noexcept { return false; },
+                [&](int i) noexcept { return !is_ineligible(i); },
+                belady_priority,
+                rank_of_slot);
+            if (best_pinned >= 0) {
+                auto [vl, ve] = key_of_slot(best_pinned);
+                if (vl >= 0 && ve >= 0) {
+                    unpin(vl, ve);
+                }
+                return best_pinned;
             }
-            return best_pinned_victim;
         }
 
         return -1;

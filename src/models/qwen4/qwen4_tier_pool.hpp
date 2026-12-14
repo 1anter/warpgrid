@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -25,6 +26,7 @@
 #include <cuda_runtime.h>
 
 #include "async_io.hpp"
+#include "expert_offload.hpp"
 #include "predictive_tier_orchestrator.hpp"
 #include "safetensors.hpp"
 #include "models/qwen4/cuda/kernels.cuh"
@@ -124,6 +126,7 @@ class Qwen4PleOffload {
 
     std::vector<int> shard_fds_;
     std::vector<uint64_t> shard_base_offs_;
+    std::vector<int64_t> shard_rows_;
     ink::tier::DeterministicNgramPrefetcher::TableSpec table_spec_;
 
     ink::AsyncBlockReader reader_{64, true};
@@ -162,6 +165,7 @@ public:
           weight_scale_(o.weight_scale_),
           shard_fds_(std::move(o.shard_fds_)),
           shard_base_offs_(std::move(o.shard_base_offs_)),
+          shard_rows_(std::move(o.shard_rows_)),
           table_spec_(o.table_spec_),
           reader_(std::move(o.reader_)),
           next_buf_(o.next_buf_),
@@ -195,6 +199,7 @@ public:
             weight_scale_ = o.weight_scale_;
             shard_fds_ = std::move(o.shard_fds_);
             shard_base_offs_ = std::move(o.shard_base_offs_);
+            shard_rows_ = std::move(o.shard_rows_);
             table_spec_ = o.table_spec_;
             reader_ = std::move(o.reader_);
             next_buf_ = o.next_buf_;
@@ -239,10 +244,14 @@ public:
         }
         shard_fds_.clear();
         shard_base_offs_.clear();
+        shard_rows_.clear();
     }
 
     void init(const SafetensorsFile& st, const std::string& ep, int split_ngram_parts, int max_T, bool allow_io_uring = true) {
         release();
+        if (split_ngram_parts <= 0 || max_T <= 0) {
+            throw std::invalid_argument("Qwen4PleOffload::init: split_ngram_parts and max_T must be positive");
+        }
         split_ngram_parts_ = split_ngram_parts;
         max_T_ = max_T;
 
@@ -251,6 +260,11 @@ public:
         st.read_into(ep + ".layer_multipliers", mult_, sizeof(mult_));
         st.read_into(ep + ".ngram_heads_vocab_sizes", head_vs_, sizeof(head_vs_));
         st.read_into(ep + ".ngram_heads_offsets", head_off_, sizeof(head_off_));
+        for (int h = 0; h < 16; ++h) {
+            if (head_vs_[h] <= 0) {
+                throw std::runtime_error("Qwen4PleOffload::init: non-positive PLE head vocab size at head " + std::to_string(h));
+            }
+        }
 
         weight_scale_ = 1.0f;
         if (st.has(ep + ".ngram_embedding.weight_scale")) {
@@ -259,12 +273,22 @@ public:
 
         shard_fds_.resize(split_ngram_parts_);
         shard_base_offs_.resize(split_ngram_parts_);
+        shard_rows_.resize(split_ngram_parts_);
 
         for (int s = 0; s < split_ngram_parts_; ++s) {
             std::string sname = ep + ".ngram_embedding.shard_" + std::to_string(s) + ".weight";
             const auto& m = st.info(sname);
+            if (m.shape.empty() || m.shape[0] <= 0) {
+                throw std::runtime_error("Qwen4PleOffload::init: invalid shard shape for " + sname);
+            }
+            const int64_t s_rows = m.shape[0];
+            if (static_cast<uint64_t>(s_rows) > m.nbytes / 128ULL) {
+                throw std::runtime_error("Qwen4PleOffload::init: shard byte size too small for " + sname);
+            }
             if (s == 0) {
-                rows_per_shard_ = m.shape[0];
+                rows_per_shard_ = s_rows;
+            } else if ((s < split_ngram_parts_ - 1 && s_rows != rows_per_shard_) || s_rows > rows_per_shard_) {
+                throw std::runtime_error("Qwen4PleOffload::init: inconsistent shard row count for " + sname);
             }
             int fd = -1;
             uint64_t file_off = 0;
@@ -273,6 +297,7 @@ public:
             }
             shard_fds_[s] = fd;
             shard_base_offs_[s] = file_off;
+            shard_rows_[s] = s_rows;
         }
 
         table_spec_.num_shards = split_ngram_parts_;
@@ -299,16 +324,38 @@ public:
         cudaStream_t stream, uint8_t** out_d_fp8) {
         if (!out_d_fp8) return false;
         if (T <= 0 || T > max_T_) return false;
+        if (rows_per_shard_ <= 0 || split_ngram_parts_ <= 0 ||
+            static_cast<int>(shard_rows_.size()) != split_ngram_parts_) {
+            throw std::runtime_error("Qwen4PleOffload::stage_and_upload: invalid PLE shard configuration");
+        }
+        for (int h = 0; h < 16; ++h) {
+            if (head_vs_[h] <= 0) {
+                throw std::runtime_error("Qwen4PleOffload::stage_and_upload: invalid PLE head vocab size");
+            }
+        }
 
         std::vector<int64_t> global_rows(static_cast<size_t>(T) * 16ULL);
         qwen4_ple_ngram_locate(h_tokens, T, eos_token_id, h_hist_in, mult_, head_vs_, head_off_, global_rows.data());
 
+        // Validate every mapped row against each shard's actual row count (final shard may be shorter)
+        for (int64_t row : global_rows) {
+            if (row < 0) {
+                throw std::out_of_range("Qwen4PleOffload::stage_and_upload: negative PLE row index");
+            }
+            int64_t shard = row / rows_per_shard_;
+            int64_t local_row = row % rows_per_shard_;
+            if (shard < 0 || shard >= static_cast<int64_t>(shard_rows_.size()) ||
+                local_row < 0 || local_row >= shard_rows_[static_cast<size_t>(shard)]) {
+                throw std::out_of_range("Qwen4PleOffload::stage_and_upload: PLE shard/row index out of range");
+            }
+        }
+
         auto slices = ink::tier::DeterministicNgramPrefetcher::plan_reads(global_rows.data(), T * 16, table_spec_);
-        if (slices.empty()) return false;
+        if (slices.empty()) {
+            throw std::out_of_range("Qwen4PleOffload::stage_and_upload: PLE read plan is empty");
+        }
 
         std::vector<uint8_t> unique_buf(slices.size() * 128ULL);
-        std::vector<ink::ReadReq> reqs;
-        reqs.reserve(slices.size());
 
         struct PageKey {
             int fd;
@@ -322,24 +369,28 @@ public:
         };
         std::unordered_set<PageKey, PageKeyHash> touched_pages;
 
-        for (size_t i = 0; i < slices.size(); ++i) {
-            const auto& s = slices[i];
-            uint64_t off = shard_base_offs_[s.shard_idx] + s.byte_offset;
-            ink::ReadReq r;
-            r.fd = shard_fds_[s.shard_idx];
-            r.offset = off;
-            r.dst = unique_buf.data() + i * 128ULL;
-            r.nbytes = 128ULL;
-            reqs.push_back(r);
+        auto transport = reader_.batch_transport();
+        for (size_t base = 0; base < slices.size(); base += 128) {
+            const size_t chunk = std::min<size_t>(128, slices.size() - base);
+            ink::ExpertReadBatch<128> batch(unique_buf.data() + base * 128ULL, chunk * 128ULL);
+            for (size_t i = 0; i < chunk; ++i) {
+                const auto& s = slices[base + i];
+                if (s.shard_idx < 0 || s.shard_idx >= split_ngram_parts_ ||
+                    s.byte_offset > static_cast<uint64_t>(shard_rows_[s.shard_idx]) * 128ULL - 128ULL) {
+                    throw std::out_of_range("Qwen4PleOffload::stage_and_upload: PLE slice out of shard bounds");
+                }
+                const int fd = shard_fds_[s.shard_idx];
+                const uint64_t off = shard_base_offs_[s.shard_idx] + s.byte_offset;
+                batch.file(fd, off, i * 128ULL, 128ULL);
 
-            uint64_t p_start = off / 4096ULL;
-            uint64_t p_end = (off + 127ULL) / 4096ULL;
-            for (uint64_t p = p_start; p <= p_end; ++p) {
-                touched_pages.insert({r.fd, p});
+                uint64_t p_start = off / 4096ULL;
+                uint64_t p_end = (off + 127ULL) / 4096ULL;
+                for (uint64_t p = p_start; p <= p_end; ++p) {
+                    touched_pages.insert({fd, p});
+                }
             }
+            (void)batch.execute_batched(transport);
         }
-
-        reader_.read_batch(reqs);
 
         // Telemetry accounting
         logical_bytes += static_cast<uint64_t>(T) * 16ULL * 128ULL;
@@ -363,12 +414,13 @@ public:
                                            [](const ink::tier::DeterministicNgramPrefetcher::ShardSlice& s, int64_t val) noexcept {
                                                return s.global_row < val;
                                            });
-                if (it != slices.end() && it->global_row == row) {
-                    size_t slice_idx = std::distance(slices.begin(), it);
-                    const uint8_t* src_ptr = unique_buf.data() + slice_idx * 128ULL;
-                    uint8_t* dst_ptr = h_dst + (static_cast<size_t>(t) * 2048ULL + static_cast<size_t>(h) * 128ULL);
-                    std::memcpy(dst_ptr, src_ptr, 128ULL);
+                if (it == slices.end() || it->global_row != row) {
+                    throw std::out_of_range("Qwen4PleOffload::stage_and_upload: missing PLE slice for row " + std::to_string(row));
                 }
+                size_t slice_idx = std::distance(slices.begin(), it);
+                const uint8_t* src_ptr = unique_buf.data() + slice_idx * 128ULL;
+                uint8_t* dst_ptr = h_dst + (static_cast<size_t>(t) * 2048ULL + static_cast<size_t>(h) * 128ULL);
+                std::memcpy(dst_ptr, src_ptr, 128ULL);
             }
         }
 
@@ -448,6 +500,7 @@ private:
     };
 
     struct VramSlotMeta {
+        int owner = -1;
         int layer = -1;
         int expert = -1;
         uint64_t generation = 0;
@@ -459,6 +512,7 @@ private:
     };
 
     struct RamSlotMeta {
+        int owner = -1;
         int layer = -1;
         int expert = -1;
         uint64_t generation = 0;
@@ -545,8 +599,20 @@ private:
     void* d_moe_tc_act_ = nullptr;      // [kMaxTcTileM, inter] x 2B = 0.25 MiB
     float* d_moe_tc_down_f32_ = nullptr;// [kMaxTcTileM, D] x 4B = 2 MiB
 
-    // Tier-3 NVMe reader & policy
+    // Tier-3 NVMe reader, async prefetch queue (ink::ExpertReadQueue), & policy
     ink::AsyncBlockReader nvme_reader_{128, true};
+    ink::ExpertReadQueue<1> prefetch_queue_;
+    ink::AsyncBlockReader prefetch_reader_{64, true};
+    std::vector<uint8_t> prefetch_raw_scratch_;
+    std::atomic<bool> prefetch_cancel_{false};
+    struct PendingPrefetchItem {
+        int layer = -1;
+        int expert = -1;
+        int ram_slot = -1;
+        bool ok = false;
+    };
+    std::vector<PendingPrefetchItem> pending_prefetch_;
+    bool prefetch_in_flight_ = false;
     ink::tier::BeladyPinPolicy vram_belady_{0.40};
     ink::tier::BeladyPinPolicy ram_belady_{0.40};
     ink::tier::AdaptiveRooflineGovernor governor_;
@@ -557,7 +623,7 @@ private:
     std::vector<ExpertDiskInfo> disk_info_;
     std::mutex exec_mu_;
 
-    void unpack_expert_to_slot(const uint8_t* raw_buf, uint8_t* dst_slot, const ExpertDiskInfo& info) noexcept {
+    void unpack_expert_to_slot(const uint8_t* raw_buf, uint8_t* dst_slot, const ExpertDiskInfo& info) const noexcept {
         // Map disk subtensors strictly to 256-byte aligned layout offsets
         std::memcpy(dst_slot + layout_.gate_q3_off, raw_buf + info.rel_off[0], info.nbytes[0]);
         std::memcpy(dst_slot + layout_.gate_sc_off, raw_buf + info.rel_off[1], info.nbytes[1]);
@@ -570,43 +636,104 @@ private:
         std::memcpy(dst_slot + layout_.down_gs_off, raw_buf + info.rel_off[8], info.nbytes[8]);
     }
 
+    void read_expert_into_slot(const ExpertDiskInfo& info, uint8_t* dst_slot,
+                               ink::AsyncBlockReader& reader,
+                               std::vector<uint8_t>& raw_scratch,
+                               const std::atomic<bool>* cancel = nullptr) const {
+        auto transport = reader.batch_transport(cancel);
+        if (info.contiguous_on_disk) {
+            if (raw_scratch.size() < info.total_bytes) {
+                raw_scratch.resize(info.total_bytes);
+            }
+            ink::ExpertReadBatch<1> batch(raw_scratch.data(), info.total_bytes);
+            batch.file(info.fd, info.file_off, 0, info.total_bytes);
+            (void)batch.execute_batched(transport);
+            unpack_expert_to_slot(raw_scratch.data(), dst_slot, info);
+        } else {
+            const size_t layout_offs[9] = {
+                layout_.gate_q3_off, layout_.gate_sc_off, layout_.gate_gs_off,
+                layout_.up_q3_off,   layout_.up_sc_off,   layout_.up_gs_off,
+                layout_.down_q3_off, layout_.down_sc_off, layout_.down_gs_off
+            };
+            ink::ExpertReadBatch<9> batch(dst_slot, layout_.slot_stride);
+            for (int i = 0; i < 9; ++i) {
+                batch.file(info.sub_fd[i], info.sub_off[i], layout_offs[i], info.nbytes[i]);
+            }
+            (void)batch.execute_batched(transport);
+        }
+    }
+
+    void clear_ram_slot_meta(int ram_slot) noexcept {
+        ram_slots_[ram_slot].owner = -1;
+        ram_slots_[ram_slot].layer = -1;
+        ram_slots_[ram_slot].expert = -1;
+        ram_slots_[ram_slot].was_prefetched = false;
+        ram_slots_[ram_slot].prefetch_used = false;
+    }
+
+    void clear_vram_slot_meta(int vram_slot) noexcept {
+        vram_slots_[vram_slot].owner = -1;
+        vram_slots_[vram_slot].layer = -1;
+        vram_slots_[vram_slot].expert = -1;
+        vram_slots_[vram_slot].soft_pinned = false;
+    }
+
+    void drain_pending_prefetch(bool cancel_first = false) noexcept {
+        if (!prefetch_in_flight_) return;
+        if (cancel_first) {
+            prefetch_cancel_.store(true, std::memory_order_release);
+        }
+        prefetch_queue_.wait(0, /*rethrow=*/false);
+        prefetch_in_flight_ = false;
+        for (const auto& item : pending_prefetch_) {
+            const int rs = item.ram_slot;
+            if (rs < 0 || rs >= num_ram_slots_) continue;
+            if (item.ok && !cancel_first) {
+                const int e_id = item.layer * num_experts_ + item.expert;
+                if (e_id >= 0 && e_id < total_experts_ && ram_map_[e_id] < 0) {
+                    ink::replace_expert_slot(
+                        ram_slots_[rs].owner, e_id,
+                        [] {},
+                        [&] { clear_ram_slot_meta(rs); });
+                    ram_slots_[rs].layer = item.layer;
+                    ram_slots_[rs].expert = item.expert;
+                    ram_slots_[rs].generation++;
+                    ram_slots_[rs].last_use_step = step_;
+                    ram_slots_[rs].was_prefetched = true;
+                    ram_slots_[rs].prefetch_used = false;
+                    ram_map_[e_id] = rs;
+                } else {
+                    clear_ram_slot_meta(rs);
+                }
+            } else {
+                clear_ram_slot_meta(rs);
+            }
+            if (ram_slots_[rs].pin_count > 0) {
+                ram_slots_[rs].pin_count--;
+            }
+        }
+        pending_prefetch_.clear();
+        if (cancel_first) {
+            prefetch_cancel_.store(false, std::memory_order_release);
+        }
+    }
+
     void fetch_expert_to_ram(int layer, int expert, int ram_slot, bool was_prefetched) {
         int e_id = layer * num_experts_ + expert;
         const auto& info = disk_info_[e_id];
         uint8_t* dst_slot = h_ram_pool_ + static_cast<size_t>(ram_slot) * layout_.slot_stride;
 
-        if (info.contiguous_on_disk) {
-            std::vector<uint8_t> raw_buf(info.total_bytes);
-            ink::ReadReq r;
-            r.fd = info.fd;
-            r.offset = info.file_off;
-            r.dst = raw_buf.data();
-            r.nbytes = info.total_bytes;
-            nvme_reader_.read_batch({r});
-            unpack_expert_to_slot(raw_buf.data(), dst_slot, info);
-        } else {
-            std::vector<ink::ReadReq> reqs;
-            std::vector<std::vector<uint8_t>> piece_bufs(9);
-            for (int i = 0; i < 9; ++i) {
-                piece_bufs[i].resize(info.nbytes[i]);
-                ink::ReadReq r;
-                r.fd = info.sub_fd[i];
-                r.offset = info.sub_off[i];
-                r.dst = piece_bufs[i].data();
-                r.nbytes = info.nbytes[i];
-                reqs.push_back(r);
-            }
-            nvme_reader_.read_batch(reqs);
-            std::memcpy(dst_slot + layout_.gate_q3_off, piece_bufs[0].data(), info.nbytes[0]);
-            std::memcpy(dst_slot + layout_.gate_sc_off, piece_bufs[1].data(), info.nbytes[1]);
-            std::memcpy(dst_slot + layout_.gate_gs_off, piece_bufs[2].data(), info.nbytes[2]);
-            std::memcpy(dst_slot + layout_.up_q3_off,   piece_bufs[3].data(), info.nbytes[3]);
-            std::memcpy(dst_slot + layout_.up_sc_off,   piece_bufs[4].data(), info.nbytes[4]);
-            std::memcpy(dst_slot + layout_.up_gs_off,   piece_bufs[5].data(), info.nbytes[5]);
-            std::memcpy(dst_slot + layout_.down_q3_off, piece_bufs[6].data(), info.nbytes[6]);
-            std::memcpy(dst_slot + layout_.down_sc_off, piece_bufs[7].data(), info.nbytes[7]);
-            std::memcpy(dst_slot + layout_.down_gs_off, piece_bufs[8].data(), info.nbytes[8]);
-        }
+        ink::replace_expert_slot(
+            ram_slots_[ram_slot].owner, e_id,
+            [&] {
+                read_expert_into_slot(info, dst_slot, nvme_reader_, nvme_raw_scratch_);
+            },
+            [&] {
+                clear_ram_slot_meta(ram_slot);
+                if (e_id >= 0 && e_id < static_cast<int>(ram_map_.size()) && ram_map_[e_id] == ram_slot) {
+                    ram_map_[e_id] = -1;
+                }
+            });
 
         ram_slots_[ram_slot].layer = layer;
         ram_slots_[ram_slot].expert = expert;
@@ -623,8 +750,15 @@ private:
         if (missing_experts.empty()) return;
         size_t count = missing_experts.size();
 
+        // Invalidate target slot owners before I/O so any failure leaves owner = -1
+        for (size_t i = 0; i < count; ++i) {
+            clear_ram_slot_meta(target_ram_slots[i]);
+        }
+
         size_t total_contig_bytes = 0;
         std::vector<size_t> scratch_offs(count, 0);
+        std::vector<size_t> contig_indices;
+        contig_indices.reserve(count);
         for (size_t i = 0; i < count; ++i) {
             int l = missing_experts[i].first;
             int e = missing_experts[i].second;
@@ -633,32 +767,29 @@ private:
             if (info.contiguous_on_disk) {
                 scratch_offs[i] = total_contig_bytes;
                 total_contig_bytes += info.total_bytes;
+                contig_indices.push_back(i);
             }
         }
         if (total_contig_bytes > nvme_raw_scratch_.size()) {
             nvme_raw_scratch_.resize(total_contig_bytes);
         }
 
-        std::vector<ink::ReadReq> reqs;
-        reqs.reserve(count);
-        for (size_t i = 0; i < count; ++i) {
-            int l = missing_experts[i].first;
-            int e = missing_experts[i].second;
-            int e_id = l * num_experts_ + e;
-            const auto& info = disk_info_[e_id];
-
-            if (info.contiguous_on_disk) {
-                ink::ReadReq r;
-                r.fd = info.fd;
-                r.offset = info.file_off;
-                r.dst = nvme_raw_scratch_.data() + scratch_offs[i];
-                r.nbytes = info.total_bytes;
-                reqs.push_back(r);
+        // Route all contiguous expert reads through ink::ExpertReadBatch<64>::execute_batched
+        auto transport = nvme_reader_.batch_transport();
+        for (size_t base = 0; base < contig_indices.size(); base += 64) {
+            const size_t n = std::min<size_t>(64, contig_indices.size() - base);
+            const size_t chunk_off = scratch_offs[contig_indices[base]];
+            const size_t last_idx = contig_indices[base + n - 1];
+            const int last_eid = missing_experts[last_idx].first * num_experts_ + missing_experts[last_idx].second;
+            const size_t chunk_cap = (scratch_offs[last_idx] - chunk_off) + disk_info_[last_eid].total_bytes;
+            ink::ExpertReadBatch<64> batch(nvme_raw_scratch_.data() + chunk_off, chunk_cap);
+            for (size_t j = 0; j < n; ++j) {
+                const size_t idx = contig_indices[base + j];
+                const int e_id = missing_experts[idx].first * num_experts_ + missing_experts[idx].second;
+                const auto& info = disk_info_[e_id];
+                batch.file(info.fd, info.file_off, scratch_offs[idx] - chunk_off, info.total_bytes);
             }
-        }
-
-        if (!reqs.empty()) {
-            nvme_reader_.read_batch(reqs);
+            (void)batch.execute_batched(transport);
         }
 
         for (size_t i = 0; i < count; ++i) {
@@ -670,7 +801,14 @@ private:
             uint8_t* dst_slot = h_ram_pool_ + static_cast<size_t>(ram_slot) * layout_.slot_stride;
 
             if (info.contiguous_on_disk) {
-                unpack_expert_to_slot(nvme_raw_scratch_.data() + scratch_offs[i], dst_slot, info);
+                ink::replace_expert_slot(
+                    ram_slots_[ram_slot].owner, e_id,
+                    [&] {
+                        unpack_expert_to_slot(nvme_raw_scratch_.data() + scratch_offs[i], dst_slot, info);
+                    },
+                    [&] {
+                        clear_ram_slot_meta(ram_slot);
+                    });
             } else {
                 fetch_expert_to_ram(l, e, ram_slot, was_prefetched);
                 continue;
@@ -719,6 +857,9 @@ public:
     Qwen4MoeTierPool& operator=(Qwen4MoeTierPool&&) = delete;
 
     void release() noexcept {
+        drain_pending_prefetch(/*cancel_first=*/true);
+        prefetch_queue_.shutdown();
+        prefetch_raw_scratch_.clear();
         if (h2d_stream_) {
             cudaStreamSynchronize(h2d_stream_);
         }
@@ -874,6 +1015,11 @@ public:
         governor_ = ink::tier::AdaptiveRooflineGovernor();
         governor_.configure(prefetch_depth_);
         nvme_reader_ = ink::AsyncBlockReader(128, allow_io_uring);
+        prefetch_reader_ = ink::AsyncBlockReader(64, allow_io_uring);
+        prefetch_cancel_.store(false, std::memory_order_release);
+        if (prefetch_depth_ > 0) {
+            prefetch_queue_.start(1);
+        }
 
         telemetry_ = Telemetry{};
         telemetry_.num_vram_slots = num_vram_slots_;
@@ -1080,7 +1226,7 @@ public:
         int init_wave_cap = std::max(1, std::min(num_vram_slots_ / 2, 64));
         int working_reserve = std::max(2 * init_wave_cap, 128);
         int avail_for_pin = (num_vram_slots_ > working_reserve) ? (num_vram_slots_ - working_reserve) : 0;
-        max_soft_pin_layers_ = std::min(6, std::min(num_layers_, avail_for_pin / std::max(1, num_experts_)));
+        max_soft_pin_layers_ = std::min(6, ink::expert_slot_count(avail_for_pin, std::max(1, num_experts_), num_layers_));
         has_active_soft_pins_ = false;
 
         int desired_bypass = std::max(2 * K_, 32);
@@ -1160,6 +1306,7 @@ public:
         const float* h_next_router_w = nullptr,
         cublasHandle_t cublas = nullptr) {
         std::lock_guard<std::mutex> lk(exec_mu_);
+        drain_pending_prefetch(false);
         if (T <= 0) return;
         if (T > max_T_) {
             throw std::invalid_argument("Qwen4MoeTierPool::execute_layer: T (" + std::to_string(T) +
@@ -1252,20 +1399,21 @@ public:
                 if (vram_map_[e_id] < 0 && ram_map_[e_id] < 0) {
                     int victim = ram_belady_.select_victim(
                         num_ram_slots_, true /* is_demand */, step_,
-                        [&](int s) noexcept { return ram_slots_[s].layer >= 0; },
+                        [&](int s) noexcept { return ram_slots_[s].owner >= 0; },
                         [&](int s) noexcept { return std::make_pair(ram_slots_[s].layer, ram_slots_[s].expert); },
                         [&](int s) noexcept { return ram_slots_[s].last_use_step; },
                         [&](int s) noexcept { return ram_slots_[s].pin_count > 0; });
                     if (victim < 0) {
                         throw std::runtime_error("Qwen4MoeTierPool: RAM pool exhausted / all pinned!");
                     }
-                    if (ram_slots_[victim].layer >= 0) {
-                        int old_id = ram_slots_[victim].layer * num_experts_ + ram_slots_[victim].expert;
+                    if (ram_slots_[victim].owner >= 0) {
+                        int old_id = ram_slots_[victim].owner;
                         if (ram_slots_[victim].was_prefetched && !ram_slots_[victim].prefetch_used) {
                             telemetry_.prefetch_wasted_bytes += layout_.slot_stride;
                             governor_.record_wasted(layout_.slot_stride);
                         }
                         ram_map_[old_id] = -1;
+                        clear_ram_slot_meta(victim);
                     }
                     ram_slots_[victim].pin_count++;
                     pinned_ram_slots.push_back(victim);
@@ -1295,31 +1443,33 @@ public:
                 if (vram_map_[e_id] < 0) {
                     int victim = vram_belady_.select_victim(
                         main_slots, true /* is_demand */, step_,
-                        [&](int s) noexcept { return vram_slots_[s].layer >= 0; },
+                        [&](int s) noexcept { return vram_slots_[s].owner >= 0; },
                         [&](int s) noexcept { return std::make_pair(vram_slots_[s].layer, vram_slots_[s].expert); },
                         [&](int s) noexcept {
-                            if (vram_slots_[s].layer < 0) return 0ULL;
-                            int sid = vram_slots_[s].layer * num_experts_ + vram_slots_[s].expert;
+                            if (vram_slots_[s].owner < 0) return 0ULL;
+                            int sid = vram_slots_[s].owner;
                             uint64_t f = static_cast<uint64_t>(expert_freq_[sid]);
                             return (f << 32) | (vram_slots_[s].last_use_step & 0xFFFFFFFFULL);
                         },
                         [&](int s) noexcept { return vram_slots_[s].pin_count > 0; });
 
                     // TinyLFU admission gate: if candidate is colder than coldest main slot, use bypass ring
-                    if (decode_bypass_count_ > 0 && victim >= 0 && vram_slots_[victim].layer >= 0) {
-                        int vic_id = vram_slots_[victim].layer * num_experts_ + vram_slots_[victim].expert;
+                    if (decode_bypass_count_ > 0 && victim >= 0 && vram_slots_[victim].owner >= 0) {
+                        int vic_id = vram_slots_[victim].owner;
                         if (expert_freq_[e_id] < expert_freq_[vic_id]) {
-                            int bypass_slot = -1;
-                            for (int tries = 0; tries < decode_bypass_count_; ++tries) {
-                                int cand = main_slots + ((decode_bypass_cursor_ + tries) % decode_bypass_count_);
-                                if (vram_slots_[cand].pin_count == 0) {
-                                    bypass_slot = cand;
-                                    decode_bypass_cursor_ = (decode_bypass_cursor_ + tries + 1) % decode_bypass_count_;
-                                    break;
-                                }
-                            }
-                            if (bypass_slot >= 0) {
-                                victim = bypass_slot;
+                            int bypass_off = ink::expert_victim(
+                                decode_bypass_count_,
+                                [&](int tries) noexcept {
+                                    int cand = main_slots + ((decode_bypass_cursor_ + tries) % decode_bypass_count_);
+                                    return vram_slots_[cand].pin_count == 0;
+                                },
+                                [](int) noexcept { return false; },
+                                [](int) noexcept { return 0; },
+                                [](int) noexcept { return 0; });
+                            if (bypass_off >= 0) {
+                                int cand = main_slots + ((decode_bypass_cursor_ + bypass_off) % decode_bypass_count_);
+                                decode_bypass_cursor_ = (decode_bypass_cursor_ + bypass_off + 1) % decode_bypass_count_;
+                                victim = cand;
                                 ++telemetry_.bypass_inserts;
                             }
                         }
@@ -1328,7 +1478,7 @@ public:
                     if (victim < 0) {
                         victim = vram_belady_.select_victim(
                             num_vram_slots_, true /* is_demand */, step_,
-                            [&](int s) noexcept { return vram_slots_[s].layer >= 0; },
+                            [&](int s) noexcept { return vram_slots_[s].owner >= 0; },
                             [&](int s) noexcept { return std::make_pair(vram_slots_[s].layer, vram_slots_[s].expert); },
                             [&](int s) noexcept { return vram_slots_[s].last_use_step; },
                             [&](int s) noexcept { return vram_slots_[s].pin_count > 0; });
@@ -1340,12 +1490,19 @@ public:
                         Q4_TIER_CUDA_CHECK(cudaStreamWaitEvent(h2d_stream_, vram_slots_[victim].compute_done, 0));
                         vram_slots_[victim].event_recorded = false;
                     }
-                    if (vram_slots_[victim].layer >= 0) {
-                        int old_id = vram_slots_[victim].layer * num_experts_ + vram_slots_[victim].expert;
-                        vram_map_[old_id] = -1;
+                    if (vram_slots_[victim].owner >= 0) {
+                        vram_map_[vram_slots_[victim].owner] = -1;
                     }
                     int rs = ram_map_[e_id];
-                    stage_ram_to_vram_async(rs, victim, h2d_stream_);
+                    ink::replace_expert_slot(
+                        vram_slots_[victim].owner, e_id,
+                        [&] {
+                            stage_ram_to_vram_async(rs, victim, h2d_stream_);
+                        },
+                        [&] {
+                            clear_vram_slot_meta(victim);
+                            vram_map_[e_id] = -1;
+                        });
                     any_decode_h2d = true;
                     vram_slots_[victim].layer = layer;
                     vram_slots_[victim].expert = e;
@@ -1412,7 +1569,7 @@ public:
             }
             dec_pins.release_all();
 
-            // Asynchronous prefetch lookahead for layer L+1
+            // Asynchronous prefetch lookahead for layer L+1 via ink::ExpertReadQueue<1>
             if (prefetch_depth_ > 0 && h_lookahead_hidden && h_next_router_w && layer + 1 < num_layers_ && num_ram_slots_ < total_experts_) {
                 governor_.on_step();
                 int depth = governor_.effective_depth();
@@ -1420,9 +1577,7 @@ public:
                     std::vector<int32_t> pred_ids(depth);
                     ink::tier::ResidualRouterLookahead::predict_topk(
                         h_lookahead_hidden, h_next_router_w, num_experts_, D_, depth, pred_ids.data());
-                    std::vector<std::pair<int, int>> missing_la;
-                    std::vector<int> targets_la;
-                    std::vector<int> temp_pinned_victims;
+                    pending_prefetch_.clear();
 
                     for (int p = 0; p < depth; ++p) {
                         int pe = pred_ids[p];
@@ -1432,32 +1587,76 @@ public:
                         } else {
                             int victim = ram_belady_.select_victim(
                                 num_ram_slots_, false /* is_demand = false */, step_,
-                                [&](int s) noexcept { return ram_slots_[s].layer >= 0; },
+                                [&](int s) noexcept { return ram_slots_[s].owner >= 0; },
                                 [&](int s) noexcept { return std::make_pair(ram_slots_[s].layer, ram_slots_[s].expert); },
                                 [&](int s) noexcept { return ram_slots_[s].last_use_step; },
                                 [&](int s) noexcept { return ram_slots_[s].pin_count > 0; });
                             if (victim >= 0) {
                                 ram_belady_.pin_lookahead(layer + 1, pe, step_ + 1, step_, 2);
-                                if (ram_slots_[victim].layer >= 0) {
-                                    int old_id = ram_slots_[victim].layer * num_experts_ + ram_slots_[victim].expert;
+                                if (ram_slots_[victim].owner >= 0) {
+                                    int old_id = ram_slots_[victim].owner;
                                     if (ram_slots_[victim].was_prefetched && !ram_slots_[victim].prefetch_used) {
                                         telemetry_.prefetch_wasted_bytes += layout_.slot_stride;
                                         governor_.record_wasted(layout_.slot_stride);
                                     }
                                     ram_map_[old_id] = -1;
                                 }
+                                clear_ram_slot_meta(victim);
                                 ram_slots_[victim].pin_count++;
-                                temp_pinned_victims.push_back(victim);
-                                missing_la.push_back({layer + 1, pe});
-                                targets_la.push_back(victim);
+                                pending_prefetch_.push_back(PendingPrefetchItem{layer + 1, pe, victim, false});
                             }
                         }
                     }
-                    for (int v : temp_pinned_victims) {
-                        ram_slots_[v].pin_count--;
-                    }
-                    if (!missing_la.empty()) {
-                        batch_fetch_experts_to_ram(missing_la, targets_la, true /* was_prefetched */);
+                    if (!pending_prefetch_.empty()) {
+                        prefetch_cancel_.store(false, std::memory_order_release);
+                        prefetch_queue_.submit(0, [this]() {
+                            size_t count = pending_prefetch_.size();
+                            size_t total_contig_bytes = 0;
+                            std::vector<size_t> scratch_offs(count, 0);
+                            std::vector<size_t> contig_indices;
+                            contig_indices.reserve(count);
+                            for (size_t i = 0; i < count; ++i) {
+                                int e_id = pending_prefetch_[i].layer * num_experts_ + pending_prefetch_[i].expert;
+                                const auto& info = disk_info_[e_id];
+                                if (info.contiguous_on_disk) {
+                                    scratch_offs[i] = total_contig_bytes;
+                                    total_contig_bytes += info.total_bytes;
+                                    contig_indices.push_back(i);
+                                }
+                            }
+                            if (total_contig_bytes > prefetch_raw_scratch_.size()) {
+                                prefetch_raw_scratch_.resize(total_contig_bytes);
+                            }
+                            auto transport = prefetch_reader_.batch_transport(&prefetch_cancel_);
+                            for (size_t base = 0; base < contig_indices.size(); base += 64) {
+                                const size_t n = std::min<size_t>(64, contig_indices.size() - base);
+                                const size_t chunk_off = scratch_offs[contig_indices[base]];
+                                const size_t last_idx = contig_indices[base + n - 1];
+                                const int last_eid = pending_prefetch_[last_idx].layer * num_experts_ + pending_prefetch_[last_idx].expert;
+                                const size_t chunk_cap = (scratch_offs[last_idx] - chunk_off) + disk_info_[last_eid].total_bytes;
+                                ink::ExpertReadBatch<64> batch(prefetch_raw_scratch_.data() + chunk_off, chunk_cap);
+                                for (size_t j = 0; j < n; ++j) {
+                                    const size_t idx = contig_indices[base + j];
+                                    const int e_id = pending_prefetch_[idx].layer * num_experts_ + pending_prefetch_[idx].expert;
+                                    const auto& info = disk_info_[e_id];
+                                    batch.file(info.fd, info.file_off, scratch_offs[idx] - chunk_off, info.total_bytes);
+                                }
+                                (void)batch.execute_batched(transport);
+                            }
+                            for (size_t i = 0; i < count; ++i) {
+                                auto& item = pending_prefetch_[i];
+                                const int e_id = item.layer * num_experts_ + item.expert;
+                                const auto& info = disk_info_[e_id];
+                                uint8_t* dst_slot = h_ram_pool_ + static_cast<size_t>(item.ram_slot) * layout_.slot_stride;
+                                if (info.contiguous_on_disk) {
+                                    unpack_expert_to_slot(prefetch_raw_scratch_.data() + scratch_offs[i], dst_slot, info);
+                                } else {
+                                    read_expert_into_slot(info, dst_slot, prefetch_reader_, prefetch_raw_scratch_, &prefetch_cancel_);
+                                }
+                                item.ok = true;
+                            }
+                        });
+                        prefetch_in_flight_ = true;
                     }
                 } else if (governor_.cooldown_remaining() > 0) {
                     ++telemetry_.governor_throttles;
@@ -1574,7 +1773,7 @@ public:
                 }
             }
 
-            // Pass B: Batch-fetch RAM misses with 1 nvme_reader_.read_batch
+            // Pass B: Batch-fetch RAM misses through ink::ExpertReadBatch<64>
             std::vector<std::pair<int, int>> missing_ram;
             std::vector<int> ram_targets;
             for (size_t i = wave_start; i < wave_end; ++i) {
@@ -1584,20 +1783,21 @@ public:
                     ++telemetry_.nvme_reads;
                     int victim = ram_belady_.select_victim(
                         num_ram_slots_, true /* is_demand */, step_,
-                        [&](int s) noexcept { return ram_slots_[s].layer >= 0; },
+                        [&](int s) noexcept { return ram_slots_[s].owner >= 0; },
                         [&](int s) noexcept { return std::make_pair(ram_slots_[s].layer, ram_slots_[s].expert); },
                         [&](int s) noexcept { return ram_slots_[s].last_use_step; },
                         [&](int s) noexcept { return ram_slots_[s].pin_count > 0; });
                     if (victim < 0) {
                         throw std::runtime_error("Qwen4MoeTierPool: RAM pool exhausted / all pinned in prefill wave!");
                     }
-                    if (ram_slots_[victim].layer >= 0) {
-                        int old_id = ram_slots_[victim].layer * num_experts_ + ram_slots_[victim].expert;
+                    if (ram_slots_[victim].owner >= 0) {
+                        int old_id = ram_slots_[victim].owner;
                         if (ram_slots_[victim].was_prefetched && !ram_slots_[victim].prefetch_used) {
                             telemetry_.prefetch_wasted_bytes += layout_.slot_stride;
                             governor_.record_wasted(layout_.slot_stride);
                         }
                         ram_map_[old_id] = -1;
+                        clear_ram_slot_meta(victim);
                     }
                     ram_slots_[victim].pin_count++;
                     pinned_ram_slots.push_back(victim);
@@ -1617,14 +1817,14 @@ public:
                 if (vram_map_[e_id] < 0) {
                     int victim = vram_belady_.select_victim(
                         num_vram_slots_, true /* is_demand */, step_,
-                        [&](int s) noexcept { return vram_slots_[s].layer >= 0; },
+                        [&](int s) noexcept { return vram_slots_[s].owner >= 0; },
                         [&](int s) noexcept { return std::make_pair(vram_slots_[s].layer, vram_slots_[s].expert); },
                         [&](int s) noexcept { return vram_slots_[s].last_use_step; },
                         [&](int s) noexcept { return vram_slots_[s].pin_count > 0 || vram_slots_[s].soft_pinned; });
                     if (victim < 0) {
                         victim = vram_belady_.select_victim(
                             num_vram_slots_, true /* is_demand */, step_,
-                            [&](int s) noexcept { return vram_slots_[s].layer >= 0; },
+                            [&](int s) noexcept { return vram_slots_[s].owner >= 0; },
                             [&](int s) noexcept { return std::make_pair(vram_slots_[s].layer, vram_slots_[s].expert); },
                             [&](int s) noexcept { return vram_slots_[s].last_use_step; },
                             [&](int s) noexcept { return vram_slots_[s].pin_count > 0; });
@@ -1636,12 +1836,19 @@ public:
                         Q4_TIER_CUDA_CHECK(cudaStreamWaitEvent(h2d_stream_, vram_slots_[victim].compute_done, 0));
                         vram_slots_[victim].event_recorded = false;
                     }
-                    if (vram_slots_[victim].layer >= 0) {
-                        int old_id = vram_slots_[victim].layer * num_experts_ + vram_slots_[victim].expert;
-                        vram_map_[old_id] = -1;
+                    if (vram_slots_[victim].owner >= 0) {
+                        vram_map_[vram_slots_[victim].owner] = -1;
                     }
                     int rs = ram_map_[e_id];
-                    stage_ram_to_vram_async(rs, victim, h2d_stream_);
+                    ink::replace_expert_slot(
+                        vram_slots_[victim].owner, e_id,
+                        [&] {
+                            stage_ram_to_vram_async(rs, victim, h2d_stream_);
+                        },
+                        [&] {
+                            clear_vram_slot_meta(victim);
+                            vram_map_[e_id] = -1;
+                        });
                     vram_slots_[victim].layer = layer;
                     vram_slots_[victim].expert = e;
                     vram_slots_[victim].generation++;
@@ -1812,43 +2019,14 @@ public:
         }
         int e_id = layer * num_experts_ + expert;
         if (e_id >= static_cast<int>(disk_info_.size())) return false;
-        const auto& info = disk_info_[e_id];
-        if (info.contiguous_on_disk) {
-            std::vector<uint8_t> raw_buf(info.total_bytes);
-            ink::ReadReq r;
-            r.fd = info.fd;
-            r.offset = info.file_off;
-            r.dst = raw_buf.data();
-            r.nbytes = info.total_bytes;
-            nvme_reader_.read_batch({r});
-            unpack_expert_to_slot(raw_buf.data(), dst_slot, info);
-            return true;
-        }
-        std::vector<ink::ReadReq> reqs;
-        std::vector<std::vector<uint8_t>> piece_bufs(9);
-        for (int i = 0; i < 9; ++i) {
-            piece_bufs[i].resize(info.nbytes[i]);
-            ink::ReadReq r;
-            r.fd = info.sub_fd[i];
-            r.offset = info.sub_off[i];
-            r.dst = piece_bufs[i].data();
-            r.nbytes = info.nbytes[i];
-            reqs.push_back(r);
-        }
-        nvme_reader_.read_batch(reqs);
-        std::memcpy(dst_slot + layout_.gate_q3_off, piece_bufs[0].data(), info.nbytes[0]);
-        std::memcpy(dst_slot + layout_.gate_sc_off, piece_bufs[1].data(), info.nbytes[1]);
-        std::memcpy(dst_slot + layout_.gate_gs_off, piece_bufs[2].data(), info.nbytes[2]);
-        std::memcpy(dst_slot + layout_.up_q3_off,   piece_bufs[3].data(), info.nbytes[3]);
-        std::memcpy(dst_slot + layout_.up_sc_off,   piece_bufs[4].data(), info.nbytes[4]);
-        std::memcpy(dst_slot + layout_.up_gs_off,   piece_bufs[5].data(), info.nbytes[5]);
-        std::memcpy(dst_slot + layout_.down_q3_off, piece_bufs[6].data(), info.nbytes[6]);
-        std::memcpy(dst_slot + layout_.down_sc_off, piece_bufs[7].data(), info.nbytes[7]);
-        std::memcpy(dst_slot + layout_.down_gs_off, piece_bufs[8].data(), info.nbytes[8]);
+        std::vector<uint8_t> raw_buf;
+        read_expert_into_slot(disk_info_[e_id], dst_slot, nvme_reader_, raw_buf);
         return true;
     }
 
     bool preload_expert_into_slot_for_test(int layer, int expert, int vram_slot, cudaStream_t stream = nullptr) {
+        std::lock_guard<std::mutex> lk(exec_mu_);
+        drain_pending_prefetch(false);
         if (vram_slot < 0 || vram_slot >= num_vram_slots_) return false;
         std::vector<uint8_t> h_slot(layout_.slot_stride);
         if (!fetch_expert_host(layer, expert, h_slot.data())) return false;
@@ -1860,9 +2038,8 @@ public:
             cudaEventSynchronize(vram_slots_[vram_slot].compute_done);
             vram_slots_[vram_slot].event_recorded = false;
         }
-        if (vram_slots_[vram_slot].layer >= 0) {
-            int old_id = vram_slots_[vram_slot].layer * num_experts_ + vram_slots_[vram_slot].expert;
-            vram_map_[old_id] = -1;
+        if (vram_slots_[vram_slot].owner >= 0) {
+            vram_map_[vram_slots_[vram_slot].owner] = -1;
         }
 
         int e_id = layer * num_experts_ + expert;
@@ -1872,17 +2049,26 @@ public:
                 cudaEventSynchronize(vram_slots_[prev_slot].compute_done);
                 vram_slots_[prev_slot].event_recorded = false;
             }
-            vram_slots_[prev_slot].layer = -1;
-            vram_slots_[prev_slot].expert = -1;
-            vram_slots_[prev_slot].soft_pinned = false;
+            clear_vram_slot_meta(prev_slot);
             vram_map_[e_id] = -1;
         }
 
         uint8_t* d_slot = d_vram_pool_ + static_cast<size_t>(vram_slot) * layout_.slot_stride;
-        cudaError_t err = cudaMemcpyAsync(d_slot, h_slot.data(), layout_.slot_stride, cudaMemcpyHostToDevice, stream);
-        if (err != cudaSuccess) return false;
-        if (stream) cudaStreamSynchronize(stream);
-        else cudaDeviceSynchronize();
+        try {
+            ink::replace_expert_slot(
+                vram_slots_[vram_slot].owner, e_id,
+                [&] {
+                    Q4_TIER_CUDA_CHECK(cudaMemcpyAsync(d_slot, h_slot.data(), layout_.slot_stride, cudaMemcpyHostToDevice, stream));
+                    if (stream) Q4_TIER_CUDA_CHECK(cudaStreamSynchronize(stream));
+                    else Q4_TIER_CUDA_CHECK(cudaDeviceSynchronize());
+                },
+                [&] {
+                    clear_vram_slot_meta(vram_slot);
+                    vram_map_[e_id] = -1;
+                });
+        } catch (...) {
+            return false;
+        }
 
         vram_slots_[vram_slot].layer = layer;
         vram_slots_[vram_slot].expert = expert;

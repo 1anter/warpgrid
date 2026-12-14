@@ -989,7 +989,7 @@ int main(int argc, char** argv) {
                     "  --export-expert-profile <file> Export online per-layer expert routing hit counters on shutdown\n"
                     "  --prefill-mode <M>     Prefill quality/speed preset: exact (default, 100%% lossless), fast (top-4 MoE prefill, exact tail+decode),\n"
                     "                         or turbo (fast + Prefill Scout: lossy chunk pruning; best for long prose/RAG, not dense code)\n"
-                    "  --tc-dtype <D>         Qwen4 CUDA dense NVFP4 TC dtype: bf16 (default), fp16, or tf32\n"
+                    "  --tc-dtype <D>         Qwen4 CUDA dense NVFP4 TC dtype: bf16 (default), fp16, tf32, or off (exact SIMT)\n"
                     "  --moe-tc-dtype <D>     Qwen4 CUDA 3-tier Q3 MoE L2-hot TC dtype: fp16 (default), bf16, or off (exact SIMT)\n"
                     "  --moe-tc-thresh <N>    Qwen4 CUDA 3-tier Q3 MoE min tokens/expert for TC path (default: 8)\n"
                     "  --bench [--bench-tokens N] [--bench-prefill N] [--profile]\n"
@@ -1460,8 +1460,10 @@ int main(int argc, char** argv) {
                 qmodel.tc_dtype = ink::Qwen4Model::TcDtype::FP16;
             } else if (tc_dtype_str == "tf32") {
                 qmodel.tc_dtype = ink::Qwen4Model::TcDtype::TF32;
+            } else if (tc_dtype_str == "off") {
+                qmodel.tc_dtype = ink::Qwen4Model::TcDtype::OFF;
             } else {
-                fprintf(stderr, "Error: invalid --tc-dtype '%s' (expected: bf16, fp16, or tf32)\n", tc_dtype_str.c_str());
+                fprintf(stderr, "Error: invalid --tc-dtype '%s' (expected: bf16, fp16, tf32, or off)\n", tc_dtype_str.c_str());
                 return 1;
             }
             if (moe_tc_dtype_str == "fp16") {

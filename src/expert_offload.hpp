@@ -64,6 +64,13 @@ struct ExpertReadStats {
     uint64_t reused_bytes = 0;
 };
 
+struct ExpertFileRange {
+    int fd = -1;
+    uint64_t offset = 0;
+    uint8_t* dst = nullptr;
+    size_t size = 0;
+};
+
 template<size_t Capacity>
 class ExpertReadBatch {
     struct Part {
@@ -74,7 +81,7 @@ class ExpertReadBatch {
         size_t size;
         size_t source;
     };
-    std::array<Part, Capacity> parts_;
+    std::array<Part, Capacity> parts_{};
     size_t count_ = 0;
     uint8_t* dst_;
     size_t capacity_;
@@ -148,7 +155,7 @@ public:
         for (size_t i = 0; i < count_; ++i) {
             const auto& p = parts_[i];
             auto* out = dst_ + p.dest;
-            if (p.source != i) {
+            if (p.source < i) {
                 std::memcpy(out, dst_ + parts_[p.source].dest, p.size);
                 stats.reused_bytes += p.size;
             } else if (p.ptr) {
@@ -168,6 +175,87 @@ public:
     }
 
     ExpertReadStats execute() const { return execute(read_at); }
+
+    // Execute distinct file ranges through a batched/vectored transport (e.g., Linux io_uring)
+    // while keeping bounds checks, overlap checks, and deduplication strictly above the transport.
+    // `batch_read(const ExpertFileRange* ranges, size_t count, int64_t* results)` returns true if
+    // it populated `results[0..count)` with per-range byte counts or negative errno codes, or false
+    // if the transport is unavailable/unsupported and every range should fall back to `fallback_read`.
+    // Short completions (0 < res < size) and non-cancellation negative errnos (e.g., -ENOSYS/-EPERM)
+    // are completed via `fallback_read`. Cancellation (-ECANCELED) throws std::system_error without
+    // running fallback.
+    template<class BatchRead, class ReadAt>
+    ExpertReadStats execute_batched(BatchRead&& batch_read, ReadAt&& fallback_read) const {
+        ExpertReadStats stats;
+        std::array<ExpertFileRange, Capacity> file_ranges{};
+        size_t file_count = 0;
+
+        for (size_t i = 0; i < count_; ++i) {
+            const auto& p = parts_[i];
+            if (p.source == i && !p.ptr) {
+                file_ranges[file_count++] = ExpertFileRange{p.fd, p.offset, dst_ + p.dest, p.size};
+            }
+        }
+
+        if (file_count > 0) {
+            std::array<int64_t, Capacity> results{};
+            results.fill(-ENOSYS);
+            const bool ran_batch = batch_read(file_ranges.data(), file_count, results.data());
+            if (ran_batch) {
+                for (size_t k = 0; k < file_count; ++k) {
+                    if (results[k] == -ECANCELED) {
+                        throw std::system_error(ECANCELED, std::generic_category(),
+                            "Expert batched read cancelled");
+                    }
+                }
+            }
+            for (size_t k = 0; k < file_count; ++k) {
+                const auto& r = file_ranges[k];
+                size_t done = 0;
+                if (ran_batch) {
+                    const int64_t res = results[k];
+                    if (res == 0) {
+                        throw std::runtime_error("Incomplete expert read");
+                    }
+                    if (res > 0) {
+                        if (static_cast<uint64_t>(res) > r.size) {
+                            throw std::runtime_error("Incomplete expert read");
+                        }
+                        done = static_cast<size_t>(res);
+                    }
+                    // Negative errno other than -ECANCELED (e.g., -ENOSYS, -EPERM, -EOPNOTSUPP,
+                    // -EAGAIN, -EINTR) falls through with done = 0 to fallback_read.
+                }
+                while (done < r.size) {
+                    const size_t n = fallback_read(r.fd, r.offset + done, r.dst + done, r.size - done);
+                    if (!n || n > r.size - done) throw std::runtime_error("Incomplete expert read");
+                    done += n;
+                }
+                stats.file_bytes += done;
+            }
+        }
+
+        for (size_t i = 0; i < count_; ++i) {
+            const auto& p = parts_[i];
+            if (p.source == i && p.ptr) {
+                std::memcpy(dst_ + p.dest, p.ptr + p.offset, p.size);
+                stats.mapped_bytes += p.size;
+            }
+        }
+        for (size_t i = 0; i < count_; ++i) {
+            const auto& p = parts_[i];
+            if (p.source < i) {
+                std::memcpy(dst_ + p.dest, dst_ + parts_[p.source].dest, p.size);
+                stats.reused_bytes += p.size;
+            }
+        }
+        return stats;
+    }
+
+    template<class BatchRead>
+    ExpertReadStats execute_batched(BatchRead&& batch_read) const {
+        return execute_batched(std::forward<BatchRead>(batch_read), read_at);
+    }
 };
 
 template <int kSlots>

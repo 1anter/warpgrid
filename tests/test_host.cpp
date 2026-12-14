@@ -13831,6 +13831,7 @@ int main() {
     run_test("test_expert_pool_limits_and_protection", test_expert_pool_limits_and_protection);
     run_test("test_expert_pipeline_completion_and_recovery", test_expert_pipeline_completion_and_recovery);
     run_test("test_expert_slot_failed_replacement", test_expert_slot_failed_replacement);
+    run_test("test_expert_read_batched_short_unsupported_cancel_fallback", test_expert_read_batched_short_unsupported_cancel_fallback);
 #ifdef _WIN32
     ink::win32::ensure_winsock();
 #endif
