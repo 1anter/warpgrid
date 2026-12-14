@@ -3,6 +3,7 @@
 #include <dispatch/dispatch.h>
 #include "models/qwen4/metal/model.hpp"
 #include "metal/metal_smallbox.hpp"
+#include "telemetry.hpp"
 #include "json.hpp"
 #ifdef WARPGRID_METAL_PRECOMPILED
 #include "metal/kernels_metallib_embed.hpp"
@@ -740,7 +741,52 @@ struct Qwen4Model::Impl {
         }
     }
 
+    void checkpoint_freq_profile() const {
+        if (!cold_moe_active || cold_freq_profile_path.empty()) return;
+        const uint64_t total_ops = cold_lru.hits() + cold_lru.misses();
+        if (total_ops == 0u) return;
+        ExpertFreqProfileData data;
+        data.model_fingerprint = cold_freq_fingerprint;
+        data.num_layers = static_cast<uint32_t>(layers.size());
+        data.num_experts = static_cast<uint32_t>(cold_num_experts);
+        data.entries = cold_lru.export_freq_profile();
+        if (!data.entries.empty()) {
+            try { save_expert_freq_profile(cold_freq_profile_path, data); } catch (...) {}
+        }
+    }
+
+    void maybe_checkpoint_freq_profile() {
+        if (!cold_moe_active || cold_freq_profile_path.empty()) return;
+        const uint64_t ops = cold_lru.hits() + cold_lru.misses();
+        if (ops < cold_freq_last_saved_ops + 4096u) return;
+        auto now = std::chrono::steady_clock::now();
+        if (std::chrono::duration_cast<std::chrono::seconds>(now - cold_freq_last_save_time).count() < 30) return;
+        if (cold_freq_save_inflight->exchange(true, std::memory_order_acq_rel)) return;
+        cold_freq_last_saved_ops = ops;
+        cold_freq_last_save_time = now;
+        ExpertFreqProfileData data;
+        data.model_fingerprint = cold_freq_fingerprint;
+        data.num_layers = static_cast<uint32_t>(layers.size());
+        data.num_experts = static_cast<uint32_t>(cold_num_experts);
+        data.entries = cold_lru.export_freq_profile();
+        if (data.entries.empty()) {
+            cold_freq_save_inflight->store(false, std::memory_order_release);
+            return;
+        }
+        std::string dst_path = cold_freq_profile_path;
+        auto inflight = cold_freq_save_inflight;
+        auto payload = std::make_shared<ExpertFreqProfileData>(std::move(data));
+        dispatch_async(cold_freq_save_queue, ^{
+            try { save_expert_freq_profile(dst_path, *payload); } catch (...) {}
+            inflight->store(false, std::memory_order_release);
+        });
+    }
+
     ~Impl() {
+        if (cold_freq_save_queue) {
+            dispatch_sync(cold_freq_save_queue, ^{});
+        }
+        checkpoint_freq_profile();
         for (auto& sl : slots) {
             for (int fd : sl.kv_nvme_fd_k) if (fd >= 0) ::close(fd);
             for (int fd : sl.kv_nvme_fd_v) if (fd >= 0) ::close(fd);
@@ -758,6 +804,14 @@ struct Qwen4Model::Impl {
     size_t down_w_one = 0;
     size_t down_sc_one = 0;
     MetalColdExpertLru cold_lru;
+    mutable std::atomic<uint64_t> cold_nvme_bytes_read{0};
+    std::string cold_freq_profile_path;
+    uint64_t cold_freq_fingerprint = 0;
+    int cold_num_experts = 0;
+    uint64_t cold_freq_last_saved_ops = 0;
+    std::chrono::steady_clock::time_point cold_freq_last_save_time = std::chrono::steady_clock::now();
+    std::shared_ptr<std::atomic<bool>> cold_freq_save_inflight = std::make_shared<std::atomic<bool>>(false);
+    dispatch_queue_t cold_freq_save_queue = dispatch_queue_create("com.warpgrid.qwen4.freq_save", DISPATCH_QUEUE_SERIAL);
     id<MTLBuffer> pool_w_gate = nil;
     id<MTLBuffer> pool_w_gate_sc = nil;
     id<MTLBuffer> pool_w_gate_gs = nil;
@@ -1515,6 +1569,10 @@ struct Qwen4Model::Impl {
         SafetensorsFile::pread_resolved(es.w_down,    0, p_wd    + s * down_w_one,  down_w_one,    nc);
         SafetensorsFile::pread_resolved(es.w_down_sc, 0, p_wd_sc + s * down_sc_one, down_sc_one,   nc);
         SafetensorsFile::pread_resolved(es.w_down_gs, 0, &p_wd_gs[s],               sizeof(float), nc);
+        const uint64_t bytes =
+            2ull * static_cast<uint64_t>(gate_w_one + gate_sc_one + sizeof(float)) +
+            static_cast<uint64_t>(down_w_one + down_sc_one + sizeof(float));
+        cold_nvme_bytes_read.fetch_add(bytes, std::memory_order_relaxed);
     }
 
     void check_cold_mtlio_status() {
@@ -1547,6 +1605,7 @@ struct Qwen4Model::Impl {
                     [iocb loadBuffer:dst offset:dst_off size:nbytes
                         sourceHandle:cold_mtlio_handles[rs.shard_idx]
                   sourceHandleOffset:static_cast<NSUInteger>(rs.file_offset)];
+                    cold_nvme_bytes_read.fetch_add(static_cast<uint64_t>(nbytes), std::memory_order_relaxed);
                 };
                 load_part(es.w_gate,    pool_w_gate,    s * gate_w_one,  gate_w_one);
                 load_part(es.w_gate_sc, pool_w_gate_sc, s * gate_sc_one, gate_sc_one);
@@ -3464,6 +3523,21 @@ struct Qwen4Model::Impl {
                         max_slen = std::max(max_slen, seg_len_fn(b));
                     }
                     is_decode_like = !cold_prefill_context && (max_slen <= 8u);
+                }
+                if (!is_decode_like && cold_lru.is_cold_start()) {
+                    cold_lru.record_cold_prefill_hits(l, h_topk, static_cast<int>(tk_total));
+                } else if (is_decode_like) {
+                    if (cold_lru.has_pending_prefill_warmup()) {
+                        auto seeded = cold_lru.apply_cold_prefill_warmup(std::min(cold_pool_slots, 32));
+                        for (const auto& sp : seeded) {
+                            if (sp.first.layer < layers.size() &&
+                                sp.first.expert < layers[sp.first.layer].cold_experts.size()) {
+                                load_cold_expert_into_slot(layers[sp.first.layer], static_cast<int>(sp.first.expert), sp.second);
+                            }
+                        }
+                    }
+                    cold_lru.on_decode_step();
+                    maybe_checkpoint_freq_profile();
                 }
 
                 if (unique_experts.size() <= wave_cap) {
@@ -5519,6 +5593,72 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             }
         }
 
+        if (impl_->cold_moe_active && impl_->cold_pool_slots > 0 && !expert_freq_profile_disabled()) {
+            Sha256Hasher fp_sha;
+            uint64_t dims[4] = {
+                static_cast<uint64_t>(cfg.num_hidden_layers),
+                static_cast<uint64_t>(cfg.num_experts),
+                static_cast<uint64_t>(cfg.hidden_size),
+                static_cast<uint64_t>(cfg.moe_intermediate_size)
+            };
+            fp_sha.update(dims, sizeof(dims));
+            for (const char* fname : {"config.json", "model.safetensors.index.json"}) {
+                std::ifstream cf(model_dir + "/" + fname, std::ios::binary);
+                if (cf) {
+                    std::string buf((std::istreambuf_iterator<char>(cf)), std::istreambuf_iterator<char>());
+                    fp_sha.update(buf.data(), buf.size());
+                }
+            }
+            {
+                std::vector<std::filesystem::path> shards;
+                std::error_code ec;
+                for (const auto& ent : std::filesystem::directory_iterator(model_dir, ec)) {
+                    if (ent.is_regular_file(ec) && ent.path().extension() == ".safetensors") {
+                        shards.push_back(ent.path());
+                    }
+                }
+                std::sort(shards.begin(), shards.end());
+                for (const auto& sp : shards) {
+                    uint64_t fsz = static_cast<uint64_t>(std::filesystem::file_size(sp, ec));
+                    uint64_t mtime = static_cast<uint64_t>(std::filesystem::last_write_time(sp, ec).time_since_epoch().count());
+                    fp_sha.update(&fsz, sizeof(fsz));
+                    fp_sha.update(&mtime, sizeof(mtime));
+                    std::ifstream sf(sp, std::ios::binary);
+                    if (sf) {
+                        char sbuf[4096];
+                        sf.read(sbuf, sizeof(sbuf));
+                        if (sf.gcount() > 0) fp_sha.update(sbuf, static_cast<size_t>(sf.gcount()));
+                    }
+                }
+            }
+            impl_->cold_num_experts = cfg.num_experts;
+            impl_->cold_freq_fingerprint = fp_sha.finalize_u64();
+            impl_->cold_freq_profile_path = default_expert_freq_profile_path(ssd_cache_dir, impl_->cold_freq_fingerprint);
+            if (!impl_->cold_freq_profile_path.empty()) {
+                ExpertFreqProfileData loaded;
+                if (load_expert_freq_profile(impl_->cold_freq_profile_path, impl_->cold_freq_fingerprint,
+                                             static_cast<uint32_t>(cfg.num_hidden_layers),
+                                             static_cast<uint32_t>(cfg.num_experts), loaded) &&
+                    !loaded.entries.empty()) {
+                    std::vector<ExpertFreqEntry> cold_entries;
+                    cold_entries.reserve(loaded.entries.size());
+                    for (const auto& e : loaded.entries) {
+                        if (e.layer < impl_->layers.size() &&
+                            e.expert < impl_->layers[e.layer].cold_experts.size()) {
+                            cold_entries.push_back(e);
+                        }
+                    }
+                    auto prewarmed = impl_->cold_lru.prewarm_from_profile(cold_entries, impl_->cold_pool_slots);
+                    for (const auto& pw : prewarmed) {
+                        impl_->load_cold_expert_into_slot(
+                            impl_->layers[pw.first.layer],
+                            static_cast<int>(pw.first.expert),
+                            pw.second);
+                    }
+                }
+            }
+        }
+
         fp8_stage_bf16 = nil;
         if (impl_->gpu_low_mem) {
             st.advise_dontneed();
@@ -6129,6 +6269,18 @@ void Qwen4Model::fill_runtime_profile(RuntimeProfile& p) const {
     p.prefix_snapshots = num_snapshots;
     p.ssd_cache_enabled = ssd_cache.enabled();
     p.ssd_cache_dirs = ssd_cache.enabled() ? (int)ssd_cache.dirs().size() : 0;
+}
+
+void Qwen4Model::fill_cold_moe_metrics(ColdMoeMetrics& cm) const {
+    cm.active = impl_->cold_moe_active;
+    if (!impl_->cold_moe_active) return;
+    cm.metal_hits = impl_->cold_lru.hits();
+    cm.metal_misses = impl_->cold_lru.misses();
+    cm.metal_evictions = impl_->cold_lru.evictions();
+    cm.lfu_decays = impl_->cold_lru.lfu_decays();
+    cm.ghost_hits = impl_->cold_lru.ghost_hits();
+    cm.scan_rejections = impl_->cold_lru.scan_rejections();
+    cm.nvme_bytes_read = impl_->cold_nvme_bytes_read.load(std::memory_order_relaxed);
 }
 
 void Qwen4Model::reset_cache(int slot_id) {

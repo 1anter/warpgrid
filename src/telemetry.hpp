@@ -313,6 +313,34 @@ RuntimeProfile collect_runtime_profile(const ModelT& model) {
     return p;
 }
 
+struct ColdMoeMetrics {
+    bool available = false;
+    bool active = false;
+    uint64_t total_expert_calls = 0;
+    uint64_t vram_hits = 0;
+    uint64_t cpu_executions = 0;
+    uint64_t pcie_streams = 0;
+    uint64_t vram_promotions = 0;
+    uint64_t ram_lru_misses = 0;
+    uint64_t lfu_decays = 0;
+    uint64_t ghost_hits = 0;
+    uint64_t scan_rejections = 0;
+    uint64_t metal_hits = 0;
+    uint64_t metal_misses = 0;
+    uint64_t metal_evictions = 0;
+    uint64_t nvme_bytes_read = 0;
+};
+
+template <typename ModelT>
+ColdMoeMetrics collect_cold_moe_metrics(const ModelT& model) {
+    ColdMoeMetrics cm;
+    if constexpr (requires { model.fill_cold_moe_metrics(cm); }) {
+        cm.available = true;
+        model.fill_cold_moe_metrics(cm);
+    }
+    return cm;
+}
+
 class ServerMetrics {
     std::string model_name_;
     std::string backend_;
@@ -356,6 +384,7 @@ class ServerMetrics {
     std::deque<uint64_t> req_observed_order_;
     RuntimeProfile profile_;
     bool profile_set_ = false;
+    ColdMoeMetrics cold_moe_;
 
     static constexpr size_t kMaxRecentRequests = 64;
     static constexpr size_t kMaxHistorySamples = 720;
@@ -413,6 +442,7 @@ class ServerMetrics {
         double live_tok_per_sec = 0.0;
         RuntimeProfile profile;
         bool profile_set = false;
+        ColdMoeMetrics cold_moe;
         std::vector<SlotTelemetry> slots;
         std::vector<ThroughputSample> history;
         std::vector<RequestLogEntry> recent_requests;
@@ -442,6 +472,7 @@ class ServerMetrics {
         s.live_tok_per_sec = live_tok_per_sec_;
         s.profile = profile_;
         s.profile_set = profile_set_;
+        s.cold_moe = cold_moe_;
         s.slots = slots_;
         s.recent_requests.assign(recent_requests_.begin(), recent_requests_.end());
         if (with_history) s.history.assign(history_.begin(), history_.end());
@@ -602,6 +633,11 @@ public:
         profile_set_ = true;
     }
 
+    void update_cold_moe_metrics(const ColdMoeMetrics& cm) {
+        std::lock_guard<std::mutex> lk(mu_);
+        cold_moe_ = cm;
+    }
+
     void update_kv_usage(int blocks_used, int blocks_total) {
         std::lock_guard<std::mutex> lk(mu_);
         kv_blocks_used_ = std::max(0, blocks_used);
@@ -739,6 +775,26 @@ public:
         root["kv_cache"]["blocks_used"] = json::Value{json::Value::Number, false, (double)s.kv_blocks_used};
         root["kv_cache"]["blocks_total"] = json::Value{json::Value::Number, false, (double)s.kv_blocks_total};
         root["kv_cache"]["utilization_pct"] = json::Value{json::Value::Number, false, kv_util_pct};
+
+        {
+            const ColdMoeMetrics& cm = s.cold_moe;
+            json::Value& jc = root["cold_moe"];
+            jc["available"] = json::Value{json::Value::Bool, cm.available, 0};
+            jc["active"] = json::Value{json::Value::Bool, cm.active, 0};
+            jc["total_expert_calls"] = json::Value{json::Value::Number, false, (double)cm.total_expert_calls};
+            jc["vram_hits"] = json::Value{json::Value::Number, false, (double)cm.vram_hits};
+            jc["cpu_executions"] = json::Value{json::Value::Number, false, (double)cm.cpu_executions};
+            jc["pcie_streams"] = json::Value{json::Value::Number, false, (double)cm.pcie_streams};
+            jc["vram_promotions"] = json::Value{json::Value::Number, false, (double)cm.vram_promotions};
+            jc["ram_lru_misses"] = json::Value{json::Value::Number, false, (double)cm.ram_lru_misses};
+            jc["lfu_decays"] = json::Value{json::Value::Number, false, (double)cm.lfu_decays};
+            jc["ghost_hits"] = json::Value{json::Value::Number, false, (double)cm.ghost_hits};
+            jc["scan_rejections"] = json::Value{json::Value::Number, false, (double)cm.scan_rejections};
+            jc["metal_hits"] = json::Value{json::Value::Number, false, (double)cm.metal_hits};
+            jc["metal_misses"] = json::Value{json::Value::Number, false, (double)cm.metal_misses};
+            jc["metal_evictions"] = json::Value{json::Value::Number, false, (double)cm.metal_evictions};
+            jc["nvme_bytes_read"] = json::Value{json::Value::Number, false, (double)cm.nvme_bytes_read};
+        }
 
         root["speculative"]["steps"] = json::Value{json::Value::Number, false, (double)s.spec_steps_total};
         root["speculative"]["drafted"] = json::Value{json::Value::Number, false, (double)s.spec_drafted_total};
@@ -897,6 +953,22 @@ public:
         gauge("warpgrid_vram_expert_slots", "Hybrid MoE VRAM hot-pool expert slots.", (double)p.vram_expert_slots);
         gauge("warpgrid_host_mem_available_bytes", "Host MemAvailable in bytes.", host_avail_mib * 1024.0 * 1024.0);
         gauge("warpgrid_host_mem_total_bytes", "Host MemTotal in bytes.", host_total_mib * 1024.0 * 1024.0);
+        auto counter = [&o](const char* name, const char* help, uint64_t v) {
+            o << "# HELP " << name << " " << help << "\n"
+              << "# TYPE " << name << " counter\n"
+              << name << " " << v << "\n";
+        };
+        const ColdMoeMetrics& cm = s.cold_moe;
+        counter("warpgrid_cold_moe_vram_hits_total", "Cold-MoE Tier-1 VRAM expert cache hits.", cm.vram_hits);
+        counter("warpgrid_cold_moe_ram_lru_misses_total", "Cold-MoE Tier-2 RAM LRU expert cache misses.", cm.ram_lru_misses);
+        counter("warpgrid_cold_moe_vram_promotions_total", "Cold-MoE Tier-1 VRAM expert promotions.", cm.vram_promotions);
+        counter("warpgrid_cold_moe_lfu_decays_total", "Cold-MoE LFU frequency decay epochs.", cm.lfu_decays);
+        counter("warpgrid_cold_moe_ghost_hits_total", "Cold-MoE W-TinyLFU ghost list hits.", cm.ghost_hits);
+        counter("warpgrid_cold_moe_scan_rejections_total", "Cold-MoE one-off scan admission rejections or probationary demotions.", cm.scan_rejections);
+        counter("warpgrid_cold_moe_metal_hits_total", "Cold-MoE Metal expert pool hits.", cm.metal_hits);
+        counter("warpgrid_cold_moe_metal_misses_total", "Cold-MoE Metal expert pool misses.", cm.metal_misses);
+        counter("warpgrid_cold_moe_metal_evictions_total", "Cold-MoE Metal expert pool evictions.", cm.metal_evictions);
+        counter("warpgrid_cold_moe_nvme_bytes_read_total", "Cold-MoE NVMe expert bytes read from storage.", cm.nvme_bytes_read);
         if (s.profile_set) {
             o << "# HELP warpgrid_runtime_info Static runtime profile (labels only).\n"
               << "# TYPE warpgrid_runtime_info gauge\n"

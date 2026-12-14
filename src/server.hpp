@@ -192,6 +192,7 @@ class OpenAIServer : public HttpServerBase {
             st.dflash2_active = r->dspark_ready && !model_.dflash2_dir.empty();
             st.temperature = r->temperature;
             metrics_.update_slot(st);
+            metrics_.update_cold_moe_metrics(collect_cold_moe_metrics(model_));
         };
         auto release_slot = [&](int sid, bool keep_inplace = true) {
             if (!(use_inplace_cache && keep_inplace && !slot_inplace_toks[sid].empty())) {
@@ -205,6 +206,7 @@ class OpenAIServer : public HttpServerBase {
             }
             slot_used[sid] = false;
             metrics_.clear_slot(sid);
+            metrics_.update_cold_moe_metrics(collect_cold_moe_metrics(model_));
             metrics_.update_kv_usage(prefix_cache.total_blocks() - prefix_cache.free_block_count(),
                                      prefix_cache.total_blocks());
         };
@@ -1894,6 +1896,7 @@ class OpenAIServer : public HttpServerBase {
 
     void on_before_start() override {
         metrics_.set_runtime_profile(collect_runtime_profile(model_)); // once, before serving
+        metrics_.update_cold_moe_metrics(collect_cold_moe_metrics(model_));
         worker_ = std::thread(&OpenAIServer::worker_loop, this);
     }
 

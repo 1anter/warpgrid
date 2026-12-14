@@ -28,6 +28,7 @@
 namespace ink {
 
 struct RuntimeProfile;
+struct ColdMoeMetrics;
 
 struct LayerWeights {
     bool is_local = true;
@@ -428,6 +429,7 @@ public:
     void set_slot_block_table(int slot_id, const int32_t* blocks, int num_blocks);
     bool ssd_cache_enabled() const { return ssd_cache.enabled(); }
     void fill_runtime_profile(RuntimeProfile& p) const; // startup only
+    void fill_cold_moe_metrics(ColdMoeMetrics& cm) const;
     uint64_t compute_model_fingerprint(const std::string& model_dir) const;
     bool export_prefix_to_ssd(int slot_id, const std::vector<int64_t>& tokens,
                               int num_blocks, const std::vector<int32_t>& phys_blocks, int snap_id);

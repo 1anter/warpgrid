@@ -3,6 +3,7 @@
 #include <dispatch/dispatch.h>
 #include "models/inkling/metal/model.hpp"
 #include "metal/metal_smallbox.hpp"
+#include "telemetry.hpp"
 #include "prefix_cache.hpp"
 #ifdef WARPGRID_METAL_PRECOMPILED
 #include "metal/kernels_metallib_embed.hpp"
@@ -657,6 +658,58 @@ struct Inkling2Model::Impl {
     bool gpu_low_mem = false;
     const SafetensorsFile* st_ptr = nullptr;
     MetalColdExpertLru cold_lru;
+    mutable std::atomic<uint64_t> cold_nvme_bytes_read{0};
+    std::string cold_freq_profile_path;
+    uint64_t cold_freq_fingerprint = 0;
+    int cold_num_experts = 0;
+    uint64_t cold_freq_last_saved_ops = 0;
+    std::chrono::steady_clock::time_point cold_freq_last_save_time = std::chrono::steady_clock::now();
+    std::shared_ptr<std::atomic<bool>> cold_freq_save_inflight = std::make_shared<std::atomic<bool>>(false);
+    dispatch_queue_t cold_freq_save_queue = dispatch_queue_create("com.warpgrid.inkling.freq_save", DISPATCH_QUEUE_SERIAL);
+    void checkpoint_freq_profile() const {
+        if (cold_pool_slots <= 0 || cold_freq_profile_path.empty()) return;
+        if ((cold_lru.hits() + cold_lru.misses()) == 0u) return;
+        ExpertFreqProfileData data;
+        data.model_fingerprint = cold_freq_fingerprint;
+        data.num_layers = static_cast<uint32_t>(layers.size());
+        data.num_experts = static_cast<uint32_t>(cold_num_experts);
+        data.entries = cold_lru.export_freq_profile();
+        if (!data.entries.empty()) {
+            try { save_expert_freq_profile(cold_freq_profile_path, data); } catch (...) {}
+        }
+    }
+    void maybe_checkpoint_freq_profile() {
+        if (cold_pool_slots <= 0 || cold_freq_profile_path.empty()) return;
+        const uint64_t ops = cold_lru.hits() + cold_lru.misses();
+        if (ops < cold_freq_last_saved_ops + 4096u) return;
+        auto now = std::chrono::steady_clock::now();
+        if (std::chrono::duration_cast<std::chrono::seconds>(now - cold_freq_last_save_time).count() < 30) return;
+        if (cold_freq_save_inflight->exchange(true, std::memory_order_acq_rel)) return;
+        cold_freq_last_saved_ops = ops;
+        cold_freq_last_save_time = now;
+        ExpertFreqProfileData data;
+        data.model_fingerprint = cold_freq_fingerprint;
+        data.num_layers = static_cast<uint32_t>(layers.size());
+        data.num_experts = static_cast<uint32_t>(cold_num_experts);
+        data.entries = cold_lru.export_freq_profile();
+        if (data.entries.empty()) {
+            cold_freq_save_inflight->store(false, std::memory_order_release);
+            return;
+        }
+        std::string dst_path = cold_freq_profile_path;
+        auto inflight = cold_freq_save_inflight;
+        auto payload = std::make_shared<ExpertFreqProfileData>(std::move(data));
+        dispatch_async(cold_freq_save_queue, ^{
+            try { save_expert_freq_profile(dst_path, *payload); } catch (...) {}
+            inflight->store(false, std::memory_order_release);
+        });
+    }
+    ~Impl() {
+        if (cold_freq_save_queue) {
+            dispatch_sync(cold_freq_save_queue, ^{});
+        }
+        checkpoint_freq_profile();
+    }
     int cold_pool_slots = 0;
     int cold_quant_kind = 0;
     size_t pe_w13_weight = 0;
@@ -761,6 +814,7 @@ struct Inkling2Model::Impl {
             if (!dst_buf || pe_bytes == 0) return;
             uint8_t* dst = static_cast<uint8_t*>(dst_buf.contents) + static_cast<size_t>(slot_id) * pe_bytes;
             st_ptr->pread_slice(lw.moe_prefix + suffix, static_cast<size_t>(expert_id) * pe_bytes, dst, pe_bytes);
+            cold_nvme_bytes_read.fetch_add(static_cast<uint64_t>(pe_bytes), std::memory_order_relaxed);
         };
         if (lw.is_q3) {
             read_exp("w13_q3_lo", cold_w13_weight, pe_w13_weight);
@@ -799,6 +853,7 @@ struct Inkling2Model::Impl {
             if (!dst_buf || pe_bytes == 0) return;
             uint8_t* dst = static_cast<uint8_t*>(dst_buf.contents) + static_cast<size_t>(slot_base) * pe_bytes;
             st_ptr->pread_nocache_slice(lw.moe_prefix + suffix, 0, dst, E_sz * pe_bytes);
+            cold_nvme_bytes_read.fetch_add(static_cast<uint64_t>(E_sz * pe_bytes), std::memory_order_relaxed);
         };
         if (lw.is_q3) {
             read_layer("w13_q3_lo", cold_w13_weight, pe_w13_weight);
@@ -1042,6 +1097,22 @@ struct Inkling2Model::Impl {
                 ? [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]
                 : [cb computeCommandEncoder];
         };
+
+        if (!is_decode_like && cold_lru.is_cold_start()) {
+            cold_lru.record_cold_prefill_hits(layer_idx, h_topk, total_tk);
+        } else if (is_decode_like) {
+            if (cold_lru.has_pending_prefill_warmup()) {
+                auto seeded = cold_lru.apply_cold_prefill_warmup(std::min(cold_pool_slots, 32));
+                for (const auto& sp : seeded) {
+                    if (sp.first.layer < layers.size() && layers[sp.first.layer].is_cold_moe &&
+                        static_cast<int>(sp.first.expert) < E) {
+                        load_cold_expert_into_slot(layers[sp.first.layer], static_cast<int>(sp.first.expert), sp.second);
+                    }
+                }
+            }
+            cold_lru.on_decode_step();
+            maybe_checkpoint_freq_profile();
+        }
 
         for (size_t w_off = 0; w_off < unique_experts.size(); w_off += static_cast<size_t>(wave_cap)) {
             int w_cnt = static_cast<int>(std::min<size_t>(static_cast<size_t>(wave_cap), unique_experts.size() - w_off));
@@ -5642,6 +5713,34 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
                 impl_->b_cold_offsets = impl_->alloc_shared((S_sz + 1u) * sizeof(uint32_t));
                 impl_->b_cold_sorted_tk = impl_->alloc_shared(static_cast<size_t>(max_batch_tokens) * cfg.num_experts_per_tok * sizeof(uint32_t));
                 impl_->cold_io_queue = dispatch_queue_create("com.warpgrid.cold_io", DISPATCH_QUEUE_SERIAL);
+                impl_->cold_num_experts = cfg.n_routed_experts;
+                if (!expert_freq_profile_disabled()) {
+                    impl_->cold_freq_fingerprint = compute_model_fingerprint(model_dir);
+                    impl_->cold_freq_profile_path = default_expert_freq_profile_path(ssd_cache_dir, impl_->cold_freq_fingerprint);
+                    if (!impl_->cold_freq_profile_path.empty()) {
+                        ExpertFreqProfileData loaded;
+                        if (load_expert_freq_profile(impl_->cold_freq_profile_path, impl_->cold_freq_fingerprint,
+                                                     static_cast<uint32_t>(cfg.num_hidden_layers),
+                                                     static_cast<uint32_t>(cfg.n_routed_experts), loaded) &&
+                            !loaded.entries.empty()) {
+                            std::vector<ExpertFreqEntry> cold_entries;
+                            cold_entries.reserve(loaded.entries.size());
+                            for (const auto& e : loaded.entries) {
+                                if (e.layer < impl_->layers.size() && impl_->layers[e.layer].is_cold_moe &&
+                                    static_cast<int>(e.expert) < cfg.n_routed_experts) {
+                                    cold_entries.push_back(e);
+                                }
+                            }
+                            auto prewarmed = impl_->cold_lru.prewarm_from_profile(cold_entries, impl_->cold_pool_slots);
+                            for (const auto& pw : prewarmed) {
+                                impl_->load_cold_expert_into_slot(
+                                    impl_->layers[pw.first.layer],
+                                    static_cast<int>(pw.first.expert),
+                                    pw.second);
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -5899,7 +5998,10 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         st.advise_dontneed();
 
         if (!ssd_cache_dir.empty()) {
-            ssd_cache.init(ssd_cache_dir, compute_model_fingerprint(model_dir), ssd_cache_gb);
+            const uint64_t ssd_fp = (impl_->cold_freq_fingerprint != 0u)
+                ? impl_->cold_freq_fingerprint
+                : compute_model_fingerprint(model_dir);
+            ssd_cache.init(ssd_cache_dir, ssd_fp, ssd_cache_gb);
             if (ssd_cache.enabled()) {
                 fprintf(stderr, "[warpgrid-ssd] Persistent NVMe prefix cache enabled: %s (quota=%.1f GiB, kv=%s, fp=%016llx)\n",
                         ssd_cache_dir.c_str(), ssd_cache_gb, kv_int4 ? "INT4+BMS" : "FP8",
@@ -5907,6 +6009,18 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
             }
         }
     }
+}
+
+void Inkling2Model::fill_cold_moe_metrics(ColdMoeMetrics& cm) const {
+    cm.active = (impl_->cold_pool_slots > 0);
+    if (!cm.active) return;
+    cm.metal_hits = impl_->cold_lru.hits();
+    cm.metal_misses = impl_->cold_lru.misses();
+    cm.metal_evictions = impl_->cold_lru.evictions();
+    cm.lfu_decays = impl_->cold_lru.lfu_decays();
+    cm.ghost_hits = impl_->cold_lru.ghost_hits();
+    cm.scan_rejections = impl_->cold_lru.scan_rejections();
+    cm.nvme_bytes_read = impl_->cold_nvme_bytes_read.load(std::memory_order_relaxed);
 }
 
 uint64_t Inkling2Model::compute_model_fingerprint(const std::string& model_dir) const {
