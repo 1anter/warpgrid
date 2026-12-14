@@ -225,6 +225,7 @@ class MetalColdExpertLru {
     struct SavedDecodeMeta {
         uint64_t last_used = 0;
         uint32_t freq = 0;
+        uint64_t decay_epoch = 0;
     };
 
     std::vector<SlotEntry> slots_;
@@ -232,13 +233,20 @@ class MetalColdExpertLru {
     std::unordered_map<uint64_t, SavedDecodeMeta> saved_decode_meta_;
     uint64_t tick_ = 1;
     uint64_t prefill_tick_ = 1;
+    uint64_t decay_epoch_ = 0;
     uint64_t hits_ = 0;
     uint64_t misses_ = 0;
     uint64_t evictions_ = 0;
 
+    uint32_t aged_saved_freq(const SavedDecodeMeta& meta) const {
+        const uint64_t elapsed = (decay_epoch_ > meta.decay_epoch) ? (decay_epoch_ - meta.decay_epoch) : 0u;
+        return (elapsed >= 32u) ? 0u : (meta.freq >> static_cast<uint32_t>(elapsed));
+    }
+
     void maybe_decay_freq() {
         const uint64_t period = std::max<uint64_t>(256u, static_cast<uint64_t>(slots_.size()) * 4u);
         if ((tick_ % period) == 0u) {
+            ++decay_epoch_;
             for (auto& entry : slots_) {
                 entry.freq >>= 1;
             }
@@ -258,6 +266,7 @@ public:
         saved_decode_meta_.clear();
         tick_ = 1;
         prefill_tick_ = 1;
+        decay_epoch_ = 0;
         hits_ = 0;
         misses_ = 0;
         evictions_ = 0;
@@ -275,7 +284,7 @@ public:
             auto& entry = slots_[static_cast<size_t>(s)];
             if (entry.key != UINT64_MAX) {
                 if (entry.last_used > 0u || entry.freq > 0u) {
-                    saved_decode_meta_[entry.key] = {entry.last_used, entry.freq};
+                    saved_decode_meta_[entry.key] = {entry.last_used, entry.freq, decay_epoch_};
                 }
                 key_to_slot_.erase(entry.key);
                 entry.key = UINT64_MAX;
@@ -299,13 +308,13 @@ public:
             if (it != key_to_slot_.end()) {
                 const auto& prev = slots_[static_cast<size_t>(it->second)];
                 if (prev.last_used > 0u || prev.freq > 0u) {
-                    saved[static_cast<size_t>(e)] = {prev.last_used, prev.freq};
+                    saved[static_cast<size_t>(e)] = {prev.last_used, prev.freq, decay_epoch_};
                 }
                 saved_decode_meta_.erase(key);
             } else {
                 auto sit = saved_decode_meta_.find(key);
                 if (sit != saved_decode_meta_.end()) {
-                    saved[static_cast<size_t>(e)] = sit->second;
+                    saved[static_cast<size_t>(e)] = {sit->second.last_used, aged_saved_freq(sit->second), decay_epoch_};
                     saved_decode_meta_.erase(sit);
                 }
             }
@@ -404,6 +413,9 @@ public:
             if (victim < 0) continue;
             auto& entry = slots_[static_cast<size_t>(victim)];
             if (entry.key != UINT64_MAX) {
+                if (!is_decode_like && (entry.last_used > 0u || entry.freq > 0u)) {
+                    saved_decode_meta_[entry.key] = {entry.last_used, entry.freq, decay_epoch_};
+                }
                 key_to_slot_.erase(entry.key);
                 ++evictions_;
             }
@@ -413,7 +425,7 @@ public:
             bool had_saved = false;
             auto sit = saved_decode_meta_.find(key);
             if (sit != saved_decode_meta_.end()) {
-                prev = sit->second;
+                prev = {sit->second.last_used, aged_saved_freq(sit->second), decay_epoch_};
                 had_saved = (prev.last_used > 0u || prev.freq > 0u);
                 saved_decode_meta_.erase(sit);
             }
