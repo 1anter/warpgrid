@@ -1,6 +1,6 @@
 # `warpgrid` Platform & Model Recipes
 
-Ready-to-run launch recipes for **`DeepSeek-V4.1-Flash`** (`EXL3 2.9 bpw`), **`Qwen4-35B-A3B`** (`RadixArk/Qwen4-35B-A3B-NVFP4` + `RadixArk/Qwen4-35B-A3B-Dflash2`), and **`Inkling-2-Mini`** (`thinkingmachines/Inkling-2-Mini` + `incoai/Inkling-2-Mini-DFlash2`) across all 5 supported platforms.
+Ready-to-run launch recipes for **`DeepSeek-V4.1-Flash`** (`cglab-org/DeepSeek-V4.1-Flash-1017-EXL3-3.07bpw`), **`Qwen4-35B-A3B`** (`RadixArk/Qwen4-35B-A3B-NVFP4` + `RadixArk/Qwen4-35B-A3B-Dflash2`), and **`Inkling-2-Mini`** (`thinkingmachines/Inkling-2-Mini` + `incoai/Inkling-2-Mini-DFlash2`) across all 5 supported platforms.
 
 Every script in [`recipes/`](recipes/) is executable, defaults to **lossless checkpoint weights** and **safe sampling defaults**, and accepts environment overrides (`MODEL_DIR`, `DFLASH2_DIR`, `PORT`, `MAX_SLOTS`, `MAX_SEQ_LEN`, `MAX_CHUNK`, `MODE`, plus extra CLI args via `"$@"`).
 
@@ -41,6 +41,9 @@ To benchmark a recipe with the standard suite (it launches these scripts with `M
 ## Model Downloads
 
 ```bash
+# DeepSeek-V4.1-Flash (EXL3 3.07 bpw, 207.7 GiB — recommended for 2x DGX Spark TP=2)
+hf download cglab-org/DeepSeek-V4.1-Flash-1017-EXL3-3.07bpw --local-dir ./DeepSeek-V4.1-Flash-1017-EXL3-3.07bpw
+
 # Qwen4-35B-A3B + DFlash2 drafter (+ optional Adaptive-Looped sidecar, v0.8.0+)
 hf download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir ./Qwen4-35B-A3B-NVFP4
 hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ./Qwen4-35B-A3B-Dflash2
@@ -109,20 +112,26 @@ TP_RANK=1 TP_MASTER=192.168.100.59:29500 ./recipes/inkling/dgx-spark-tp2.sh
 ```
 
 ```bash
-# DeepSeek-V4.1-Flash (EXL3 2.9 bpw, 8x 300K KV slots + 64 GiB SSD prefix spill + DSpark k=5 — start Rank 0 first)
+# DeepSeek-V4.1-Flash (EXL3 3.07 bpw, 8x 300K KV slots + 64 GiB SSD spill + 10% Profiled Cold-MoE + DSpark k=5)
+# Always start Rank 0 first so it binds TP_MASTER before Rank 1 connects.
 # 1. Master (Rank 0, serves OpenAI API + /dashboard on :8000):
-TP_RANK=0 TP_MASTER=192.168.100.59:29500 NCCL_SOCKET_IFNAME=enp1s0f0np0 \
-  MODEL_DIR=/path/to/DeepSeek-V4.1-Flash-1017-EXL3-EAQ-v1-2.9-bpw \
+TP_RANK=0 TP_MASTER=192.168.100.1:29500 NCCL_SOCKET_IFNAME=enp1s0f0np0 \
+  MODEL_DIR=./DeepSeek-V4.1-Flash-1017-EXL3-3.07bpw \
   ENGRAM_DIR=/path/to/engram \
+  RANK_CACHE_DIR=/path/to/nvme-cache \
   ./recipes/deepseek/dgx-spark-tp2.sh
 # 2. Worker (Rank 1):
-TP_RANK=1 TP_MASTER=192.168.100.59:29500 NCCL_SOCKET_IFNAME=enp1s0f0np0 \
+TP_RANK=1 TP_MASTER=192.168.100.1:29500 NCCL_SOCKET_IFNAME=enp1s0f0np0 \
+  RANK_CACHE_DIR=/path/to/nvme-cache \
   ./recipes/deepseek/dgx-spark-tp2.sh
 ```
 
-**Measured `DeepSeek-V4.1-Flash` (`EXL3 2.9 bpw`, `--max-slots 8 --max-seq-len 300000 --draft-k 5 --router-top-p 0.85 --router-min-k 3 --ssd-cache-gb 64`) on 2× DGX Spark (`R620 / CUDA 13.5`):**
-- **Controlled localhost medians:** `72.97 tok/s` (`c=1` prose), **`88.55 tok/s`** (`c=1` code), `106.21 tok/s` (`c=2`), `162.64 tok/s` (`c=4`), **`203.05 tok/s`** (`c=8`, peak `208.66 tok/s`), `2,190.5 tok/s` (`prefill_4k`).
-- **Multi-developer long-context dogfood (`1 / 2 / 4 / 6 / 8` devs, `~75K–90K` ctx, `Exp(20s)` think, 300s/rung, `0` errors across `251` turns, `99.6–99.7%` cache hit, `4.6–5.0 GiB` head RAM free):** Turn latency p50 **`2.13s / 2.59s / 3.21s / 4.21s / 6.01s`**, TTFT p50 **`0.80s / 0.88s / 0.88s / 1.45s / 1.71s`**, peak decode up to **`97.5 tok/s`**.
+> **Self-Tuning Cold-MoE (`COLD_MOE_PCT=10` default):** On first run, Rank 0 exports live expert routing hits to `EXPERT_PROFILE` (`${MOE_NVME_DIR}/expert-profile.txt`). Subsequent restarts automatically load that profile via `--hot-experts`, keeping the hottest 90% of routed experts in unified RAM and offloading the coldest 10% (`~9.5 GiB/rank`) to NVMe (`0.003%` cold-miss share). Set `RANK_CACHE_DIR` on an NVMe mount on both nodes for fast warm boots, `REFRESH_EXPERT_PROFILE=1` to re-collect, or `COLD_MOE_PCT=0` to keep 100% of routed experts in RAM.
+
+**Measured `DeepSeek-V4.1-Flash` (`cglab-org/DeepSeek-V4.1-Flash-1017-EXL3-3.07bpw`, `--max-slots 8 --max-seq-len 300000 --draft-k 5 --router-top-p 0.85 --router-min-k 3 --ssd-cache-gb 64 --cold-moe-pct 10` + `--hot-experts`) on 2× DGX Spark (`R620 / CUDA 13.5`):**
+- **Single-user decode (`c=1`):** **`79.3–104.4 tok/s`** (`TTFT 259–316 ms`, DSpark `mean_a 4.50–5.09`); live coding-agent sessions at `43K–52K` cached context sustain **`25–34 tok/s`** (`TTFT 1.36s` @ `51.8K` cached).
+- **8-dev Pi-shaped stress + 9th-dev SSD spill (`1 / 2 / 4 / 6 / 8` devs, `48` requests, `0` errors, `0` OOMs):** **`60.17 tok/s`** aggregate at `c=8`, **`0.003%`** cold-expert miss share, minimum OS `MemAvailable` **`8.18 GiB`** (Rank 0) / **`7.94 GiB`** (Rank 1), max swap **`44 KiB`**.
+- **Quality (`gbench` on WarpGrid, `6` suites):** `IFEval avg@3` (`8192` tok) **`98.0%`**, `CRUXEval` **`98.0%`**, `HumanEval` **`94.5%`**, `HumanEval+` **`91.5%`**, `AMC/AIME avg@3` **`73.3%`**, `LiveCodeBench (N=20)` **`71.4%`** (Engram-ON exact `KL(BF16 ‖ Q)` = **`0.04115`**, Top-1 **`94.86%`**).
 
 **Measured `Qwen4-35B-A3B` (`--fast-fp8`, DFlash2 `k=7`) on DGX Spark (`sm_121a`):**
 - **1× DGX Spark (`TP=1`):** **`6,243 tok/s`** (`chunk=4096`) / **`6,300.1 tok/s`** (`chunk=8192`) 15.3K cold prefill; **`96.91 tok/s`** Rust (`temp=0`), **`123.82 tok/s`** JSON (`temp=0`); prose concurrency (`temp=0.7`, thinking ON, 256 tok): **`88.3 tok/s`** (`c=1`), **`121.1 tok/s`** (`c=2`), **`160.8 tok/s`** decode / **`156.1 tok/s`** wall (`c=4`), **`203.1 tok/s`** decode / **`196.6 tok/s`** wall (`c=8`).
