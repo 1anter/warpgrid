@@ -1,5 +1,6 @@
 #pragma once
 #include "cold_moe_cache.hpp"
+#include "expert_offload.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -207,7 +208,7 @@ inline MetalMemoryPlan plan_metal_memory(const MetalMemoryPlanInput& in) {
 
     double pool_budget_gib = std::max(min_pool_gib, leftover_gib - (double)resident_outer * per_outer_layer_gib * weight_mult);
     int max_cold_experts = plan.num_cold_outer_layers * in.n_experts_per_layer;
-    int computed_slots = (per_expert_gib > 1e-9) ? (int)std::floor(pool_budget_gib / per_expert_gib) : min_pool_slots;
+    int computed_slots = (per_expert_gib > 1e-9) ? expert_slot_count(pool_budget_gib, per_expert_gib, max_cold_experts) : min_pool_slots;
     computed_slots = std::max(std::min(min_pool_slots, max_cold_experts), computed_slots);
     computed_slots = std::max(16, std::min(max_cold_experts, computed_slots));
     plan.cold_pool_slots = computed_slots;
@@ -831,7 +832,7 @@ inline Qwen4MetalMemoryPlan plan_qwen4_metal_memory(const Qwen4MetalMemoryPlanIn
     plan.num_resident_moe_layers = 0;
     plan.num_cold_moe_layers = in.num_layers;
     const int max_cold_experts = plan.num_cold_moe_layers * in.num_experts_per_layer;
-    int computed_slots = (per_expert_gib > 1e-9) ? (int)std::floor(pool_budget_gib / per_expert_gib) : min_pool_slots;
+    int computed_slots = (per_expert_gib > 1e-9) ? expert_slot_count(pool_budget_gib, per_expert_gib, max_cold_experts) : min_pool_slots;
     computed_slots = std::max(std::min(min_pool_slots, max_cold_experts), computed_slots);
     computed_slots = std::max(16, std::min(max_cold_experts, computed_slots));
     plan.cold_pool_slots = computed_slots;
