@@ -605,6 +605,44 @@ int main() {
         CUDA_CHECK(cudaMemcpy(h_out_bf16.data(), d_out_bf16, sizeof(__nv_bfloat16) * h_out_bf16.size(), cudaMemcpyDeviceToHost));
         CUDA_CHECK(cudaMemcpy(h_out_fp8.data(),  d_out_fp8,  sizeof(__nv_bfloat16) * h_out_fp8.size(),  cudaMemcpyDeviceToHost));
         assert_parity("T=1 seq=4096 sparse_attn_fp8_dpos vs BF16", compare_bf16(h_out_fp8, h_out_bf16));
+
+        // 3c & 3d. Sparse prefill T=128 crossing budget=2048 (start_pos=1984) and pure sparse (start_pos=3072)
+        for (int sp_test : {1984, 3072}) {
+            const int T_sp = 128;
+            auto h_qp_sp  = rand_bf16(rng, (size_t)T_sp * Hq * 2 * HD, 0.6f);
+            auto h_k_sp   = rand_bf16(rng, (size_t)T_sp * Hkv * HD, 0.6f);
+            auto h_v_sp   = rand_llm_v_bf16(rng, T_sp, Hkv, HD, 0.6f, v_bias);
+            auto h_iqk_sp = rand_bf16(rng, (size_t)T_sp * (idx_heads + 1) * idx_dim, 0.6f);
+            CUDA_CHECK(cudaMemcpy(d_qproj,  h_qp_sp.data(),  sizeof(__nv_bfloat16) * h_qp_sp.size(),  cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_kin,    h_k_sp.data(),   sizeof(__nv_bfloat16) * h_k_sp.size(),   cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_vin,    h_v_sp.data(),   sizeof(__nv_bfloat16) * h_v_sp.size(),   cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_idx_qk, h_iqk_sp.data(), sizeof(__nv_bfloat16) * h_iqk_sp.size(), cudaMemcpyHostToDevice));
+            ink::launch_qwen4_attn_qk_prep_and_cache(
+                d_qproj, d_kin, d_vin, d_qn, d_kn, d_q_bf16, d_gate_bf16,
+                d_k_bf16[0], d_v_bf16[0], T_sp, sp_test, Hq, Hkv, HD, rotary_dim, rope_theta, eps, stream);
+            ink::launch_qwen4_attn_qk_prep_and_cache_fp8(
+                d_qproj, d_kin, d_vin, d_qn, d_kn, d_q_fp8, d_gate_fp8,
+                d_k_fp8[0], d_v_fp8[0], d_k_sc[0], d_v_sc[0],
+                T_sp, sp_test, Hq, Hkv, HD, rotary_dim, rope_theta, eps, stream);
+            ink::launch_qwen4_qsa_prep_and_compress(
+                d_idx_qk, d_iqn, d_ikn, d_idx_q, d_idx_tail, d_idx_comp_slot[0],
+                T_sp, sp_test, idx_heads, idx_dim, rotary_dim, compress_ratio, rope_theta, eps, stream);
+            ink::launch_qwen4_sparse_attn(
+                d_q_bf16, d_gate_bf16, d_k_bf16[0], d_v_bf16[0], d_idx_q, d_idx_comp_slot[0],
+                d_qsa_scores, d_qsa_sel, d_out_bf16, T_sp, sp_test, Hq, Hkv, HD,
+                idx_heads, idx_dim, compress_ratio, budget, stream);
+            ink::launch_qwen4_sparse_attn_fp8(
+                d_q_fp8, d_gate_fp8, d_k_fp8[0], d_v_fp8[0], d_k_sc[0], d_v_sc[0], d_idx_q, d_idx_comp_slot[0],
+                d_qsa_scores, d_qsa_sel, d_out_fp8, T_sp, sp_test, Hq, Hkv, HD,
+                idx_heads, idx_dim, compress_ratio, budget, stream);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            std::vector<__nv_bfloat16> ho_b((size_t)T_sp * Hq * HD), ho_f((size_t)T_sp * Hq * HD);
+            CUDA_CHECK(cudaMemcpy(ho_b.data(), d_out_bf16, sizeof(__nv_bfloat16) * ho_b.size(), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(ho_f.data(), d_out_fp8,  sizeof(__nv_bfloat16) * ho_f.size(), cudaMemcpyDeviceToHost));
+            char label[96];
+            snprintf(label, sizeof(label), "T=128 start=%d sparse prefill FP8 vs BF16", sp_test);
+            assert_parity(label, compare_bf16(ho_f, ho_b));
+        }
     }
 
     // -------------------------------------------------------------------------

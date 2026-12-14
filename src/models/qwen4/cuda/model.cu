@@ -2763,8 +2763,18 @@ void Qwen4Model::forward_hidden(const int32_t* h_tokens, int T, int start_pos, i
         !loop_host.active() && !df2.loaded && aux_stream != nullptr &&
         cfg.num_hidden_layers > 0 && (cfg.hidden_size % 8) == 0 && (sh_inter_loc % 8) == 0 &&
         slot_id >= 0 && slot_id < (int)tiered_decode_graphs.size()) {
-        forward_hidden_tiered_t1_graphed(h_tokens[0], start_pos, slot_id);
-        return;
+        if (!tiered_decode_graphs[slot_id].ready) {
+            try {
+                capture_tiered_decode_graphs(slot_id);
+            } catch (const std::exception& e) {
+                fprintf(stderr, "[warpgrid-qwen4] warn: SPEC-18A tiered sub-graph capture failed (%s); falling back to eager decode\n", e.what());
+                use_tiered_graphs = false;
+            }
+        }
+        if (use_tiered_graphs && tiered_decode_graphs[slot_id].ready) {
+            forward_hidden_tiered_t1_graphed(h_tokens[0], start_pos, slot_id);
+            return;
+        }
     }
     const int D = cfg.hidden_size;
     const int hc = cfg.hc_count;
