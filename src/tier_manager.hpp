@@ -823,7 +823,7 @@ public:
                     check_cuda(cudaStreamSynchronize(compute_stream), "prewarm_sync");
                     slots_[s].layer = l;
                     slots_[s].expert = e;
-                    slots_[s].score = (uint64_t)layers_[l].visit_weight;
+                    slots_[s].score = 1ULL;
                     slots_[s].last_step = 0;
                     slot_of_[key_idx(l, e)] = s;
                 }

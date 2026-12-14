@@ -1009,7 +1009,7 @@ struct Inkling2Model::Impl {
     void dispatch_cold_moe(id<MTLCommandBuffer> __strong & cb, id<MTLComputeCommandEncoder> __strong & enc,
                            bool concurrent_t1, int layer_idx, const MetalLayerWeights& lw,
                            const InklingConfig& cfg, int T, uint32_t D, const MoeParams& mp,
-                           SyncFn& sync_b)
+                           SyncFn& sync_b, bool is_decode_like)
     {
         [enc endEncoding];
         commit_and_wait(cb);
@@ -1044,7 +1044,7 @@ struct Inkling2Model::Impl {
 
         for (size_t w_off = 0; w_off < unique_experts.size(); w_off += static_cast<size_t>(wave_cap)) {
             int w_cnt = static_cast<int>(std::min<size_t>(static_cast<size_t>(wave_cap), unique_experts.size() - w_off));
-            cold_lru.prepare_batch(layer_idx, unique_experts.data() + w_off, w_cnt, wave_slots, misses, T <= 8);
+            cold_lru.prepare_batch(layer_idx, unique_experts.data() + w_off, w_cnt, wave_slots, misses, is_decode_like);
 
             if (misses.size() == 1) {
                 load_cold_expert_into_slot(lw, misses[0].first, misses[0].second);
@@ -3195,7 +3195,8 @@ struct Inkling2Model::Impl {
                         cb = [queue commandBuffer];
                         enc = [cb computeCommandEncoder];
                     } else {
-                        dispatch_cold_moe(cb, enc, concurrent_t1, i, lw, cfg, T, D, mp, sync_b);
+                        const bool is_decode_like = (batched_seq ? (batch_L <= 8) : (T <= 8)) || save_conv_snaps;
+                        dispatch_cold_moe(cb, enc, concurrent_t1, i, lw, cfg, T, D, mp, sync_b, is_decode_like);
                     }
                     flush_stage(prof_moe_nvfp4_ms);
                 } else if (lw.is_q3 && T >= 2) {
@@ -4090,7 +4091,7 @@ struct Inkling2Model::Impl {
                     }
                 }
                 if (cold_stream.loaded_layer[b] >= 0) {
-                    cold_lru.populate_contiguous(cold_stream.loaded_layer[b], b * cold_stream.E, cold_stream.E);
+                    cold_lru.populate_contiguous(cold_stream.loaded_layer[b], b * cold_stream.E, cold_stream.E, false);
                 }
             }
             {

@@ -3879,6 +3879,38 @@ static void test_metal_cold_expert_lru_prefill_does_not_pollute() {
 
     lru.prepare_batch(0, hot, 4, slots, misses, true);
     EXPECT_EQ(misses.size(), 0u);
+
+    // Alternating disjoint 2-expert prefill batches rotate across all 4 prefill slots instead of thrashing 2 slots.
+    ink::MetalColdExpertLru rot;
+    rot.init(4);
+    int32_t p_init[4] = {10, 11, 12, 13};
+    rot.prepare_batch(0, p_init, 4, slots, misses, false);
+    EXPECT_EQ(misses.size(), 4u);
+    int32_t p_a[2] = {20, 21};
+    rot.prepare_batch(0, p_a, 2, slots, misses, false);
+    EXPECT_EQ(misses.size(), 2u);
+    int32_t p_b[2] = {22, 23};
+    rot.prepare_batch(0, p_b, 2, slots, misses, false);
+    EXPECT_EQ(misses.size(), 2u);
+    // Both p_a and p_b now fit in the 4-slot pool without evicting each other.
+    rot.prepare_batch(0, p_a, 2, slots, misses, false);
+    EXPECT_EQ(misses.size(), 0u);
+    rot.prepare_batch(0, p_b, 2, slots, misses, false);
+    EXPECT_EQ(misses.size(), 0u);
+
+    // Streamed prefill populate_contiguous(..., false) stays below decode-learned slots.
+    ink::MetalColdExpertLru stream_lru;
+    stream_lru.init(4);
+    stream_lru.populate_contiguous(0, 0, 4, false);
+    int32_t dec_hot[2] = {0, 1};
+    stream_lru.prepare_batch(0, dec_hot, 2, slots, misses, true);
+    EXPECT_EQ(misses.size(), 0u);
+    int32_t pf_new[2] = {8, 9};
+    stream_lru.prepare_batch(0, pf_new, 2, slots, misses, false);
+    EXPECT_EQ(misses.size(), 2u);
+    // Decode-learned experts {0, 1} survive; streamed-only {2, 3} were evicted.
+    stream_lru.prepare_batch(0, dec_hot, 2, slots, misses, true);
+    EXPECT_EQ(misses.size(), 0u);
 }
 
 static void test_tier_lfu_aged_lru_policy_learned_score() {

@@ -3456,8 +3456,17 @@ struct Qwen4Model::Impl {
                 int32_t* h_pool_ids = static_cast<int32_t*>(b_topk_pool_ids.contents);
                 const size_t wave_cap = static_cast<size_t>(std::max(1, cold_pool_slots));
 
+                bool is_decode_like = (T <= 8u);
+                if (multi_seg) {
+                    uint32_t max_slen = 0u;
+                    for (uint32_t b = 0u; b < eff_segs; ++b) {
+                        max_slen = std::max(max_slen, seg_len_fn(b));
+                    }
+                    is_decode_like = (max_slen <= 8u);
+                }
+
                 if (unique_experts.size() <= wave_cap) {
-                    cold_lru.prepare_batch(l, unique_experts.data(), static_cast<int>(unique_experts.size()), wave_slots, misses, T <= 8);
+                    cold_lru.prepare_batch(l, unique_experts.data(), static_cast<int>(unique_experts.size()), wave_slots, misses, is_decode_like);
                     if (prof) {
                         auto now = std::chrono::steady_clock::now();
                         prof_cold_lru_ms += std::chrono::duration<double, std::milli>(now - t_stage).count();
@@ -3533,7 +3542,7 @@ struct Qwen4Model::Impl {
                     for (size_t w_off = 0; w_off < unique_experts.size(); w_off += wave_cap) {
                         size_t w_cnt = std::min(wave_cap, unique_experts.size() - w_off);
                         bool last_wave = (w_off + w_cnt >= unique_experts.size());
-                        cold_lru.prepare_batch(l, unique_experts.data() + w_off, static_cast<int>(w_cnt), wave_slots, misses, T <= 8);
+                        cold_lru.prepare_batch(l, unique_experts.data() + w_off, static_cast<int>(w_cnt), wave_slots, misses, is_decode_like);
                         if (prof) {
                             auto now = std::chrono::steady_clock::now();
                             prof_cold_lru_ms += std::chrono::duration<double, std::milli>(now - t_stage).count();
@@ -4773,7 +4782,7 @@ struct Qwen4Model::Impl {
             for (size_t k = first_kept; k < n_cold; ++k) {
                 int layer_id = cold_stream.layer_seq[k];
                 int s_base = (int)(k % (size_t)cold_stream.n_ring) * cold_stream.E;
-                cold_lru.populate_contiguous(layer_id, s_base, cold_stream.E);
+                cold_lru.populate_contiguous(layer_id, s_base, cold_stream.E, false);
             }
         }
         if (prof) {

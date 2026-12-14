@@ -217,6 +217,7 @@ class MetalColdExpertLru {
     struct SlotEntry {
         uint64_t key = UINT64_MAX;
         uint64_t last_used = 0;
+        uint64_t prefill_order = 0;
         uint32_t freq = 0;
         bool pinned = false;
     };
@@ -224,6 +225,7 @@ class MetalColdExpertLru {
     std::vector<SlotEntry> slots_;
     std::unordered_map<uint64_t, int> key_to_slot_;
     uint64_t tick_ = 1;
+    uint64_t prefill_tick_ = 1;
     uint64_t hits_ = 0;
     uint64_t misses_ = 0;
     uint64_t evictions_ = 0;
@@ -248,6 +250,7 @@ public:
         key_to_slot_.clear();
         key_to_slot_.reserve(slots_.size() * 2);
         tick_ = 1;
+        prefill_tick_ = 1;
         hits_ = 0;
         misses_ = 0;
         evictions_ = 0;
@@ -268,12 +271,13 @@ public:
                 entry.key = UINT64_MAX;
             }
             entry.last_used = 0;
+            entry.prefill_order = 0;
             entry.freq = 0;
             entry.pinned = false;
         }
     }
 
-    void populate_contiguous(int layer_id, int start_slot, int num_experts) {
+    void populate_contiguous(int layer_id, int start_slot, int num_experts, bool is_decode_like = true) {
         if (start_slot < 0 || num_experts <= 0 ||
             start_slot + num_experts > static_cast<int>(slots_.size())) {
             return;
@@ -286,6 +290,7 @@ public:
                 auto& old_entry = slots_[static_cast<size_t>(it->second)];
                 old_entry.key = UINT64_MAX;
                 old_entry.last_used = 0;
+                old_entry.prefill_order = 0;
                 old_entry.freq = 0;
                 old_entry.pinned = false;
                 key_to_slot_.erase(it);
@@ -293,8 +298,15 @@ public:
             int s = start_slot + e;
             auto& entry = slots_[static_cast<size_t>(s)];
             entry.key = key;
-            entry.last_used = ++tick_;
-            entry.freq = 1;
+            if (is_decode_like) {
+                entry.last_used = ++tick_;
+                entry.prefill_order = 0;
+                entry.freq = 1;
+            } else {
+                entry.last_used = 0;
+                entry.prefill_order = ++prefill_tick_;
+                entry.freq = 0;
+            }
             entry.pinned = false;
             key_to_slot_[key] = s;
         }
@@ -317,8 +329,11 @@ public:
                 auto& entry = slots_[static_cast<size_t>(s)];
                 if (is_decode_like) {
                     entry.last_used = ++tick_;
+                    entry.prefill_order = 0;
                     if (entry.freq < 32u) ++entry.freq;
                     maybe_decay_freq();
+                } else if (entry.last_used == 0u && entry.freq == 0u) {
+                    entry.prefill_order = ++prefill_tick_;
                 }
                 entry.pinned = true;
                 pinned_slots.push_back(s);
@@ -331,6 +346,7 @@ public:
         for (int i = 0; i < count; ++i) {
             if (out_slots[static_cast<size_t>(i)] >= 0) continue;
             int victim = -1;
+            bool best_is_decode = true;
             uint64_t best_score = UINT64_MAX;
             for (int s = 0; s < static_cast<int>(slots_.size()); ++s) {
                 const auto& cand = slots_[static_cast<size_t>(s)];
@@ -339,9 +355,15 @@ public:
                     victim = s;
                     break;
                 }
-                uint64_t score = cand.last_used + static_cast<uint64_t>(cand.freq) * freq_weight;
-                if (score < best_score) {
-                    best_score = score;
+                const bool cand_is_decode = (cand.last_used > 0u || cand.freq > 0u);
+                const uint64_t cand_score = cand_is_decode
+                    ? (cand.last_used + static_cast<uint64_t>(cand.freq) * freq_weight)
+                    : cand.prefill_order;
+                if (victim < 0 ||
+                    (!cand_is_decode && best_is_decode) ||
+                    (cand_is_decode == best_is_decode && cand_score < best_score)) {
+                    best_is_decode = cand_is_decode;
+                    best_score = cand_score;
                     victim = s;
                 }
             }
@@ -355,10 +377,12 @@ public:
             entry.key = key;
             if (is_decode_like) {
                 entry.last_used = ++tick_;
+                entry.prefill_order = 0;
                 entry.freq = 1u;
                 maybe_decay_freq();
             } else {
                 entry.last_used = 0;
+                entry.prefill_order = ++prefill_tick_;
                 entry.freq = 0;
             }
             entry.pinned = true;
