@@ -19,6 +19,8 @@ namespace ink {
 
 struct ErgoExpertEntry {
     ErgoExpertQuant quant = ErgoExpertQuant::MXFP4;
+    uint16_t up_bpb = 0;
+    uint16_t down_bpb = 0;
     size_t blob_bytes = 0;
     uint8_t* h_pinned = nullptr;
     uint8_t* d_uva = nullptr;
@@ -35,6 +37,8 @@ struct ErgoAcquiredExpert {
     ErgoExpertQuant quant = ErgoExpertQuant::MXFP4;
     int stage_buf = -1;
     bool is_vram = false;
+    uint16_t up_bpb = 0;
+    uint16_t down_bpb = 0;
 };
 
 class ErgoTierPool {
@@ -57,6 +61,9 @@ class ErgoTierPool {
 
     struct NvmeJob {
         int buf = -1;
+        ErgoExpertQuant quant = ErgoExpertQuant::MXFP4;
+        uint16_t up_bpb = 0;
+        uint16_t down_bpb = 0;
         std::string tensor;
         size_t off = 0;
         size_t len = 0;
@@ -104,6 +111,7 @@ class ErgoTierPool {
     cudaStream_t promo_stream_ = nullptr;
     cudaStream_t dma_stream_ = nullptr;
     std::function<void(const std::string&, size_t, uint8_t*, size_t)> nvme_reader_;
+    std::function<void(const std::string&, uint16_t, uint16_t, uint8_t*, size_t)> exl3_nvme_reader_;
 
     ErgoAsyncSlotQueue<kNvmeSlots> nvme_queue_;
 
@@ -111,7 +119,7 @@ class ErgoTierPool {
     std::vector<ErgoExpertEntry> entries_;
     std::vector<uint32_t> hit_counts_;
     std::vector<VramSlot> dyn_slots_;
-    ErgoExpertLayout layouts_[9];
+    ErgoExpertLayout layouts_[10];
     TierManagerStats stats_{};
 
     int flat_idx(int moe_layer, int expert) const {
@@ -277,6 +285,7 @@ public:
         layouts_[(int)ErgoExpertQuant::Q3_G64] = ErgoExpertLayout::make(ErgoExpertQuant::Q3_G64, hidden_size, moe_inter);
         layouts_[(int)ErgoExpertQuant::Q2_K_H64] = ErgoExpertLayout::make(ErgoExpertQuant::Q2_K_H64, hidden_size, moe_inter);
         layouts_[(int)ErgoExpertQuant::Q1_58_H64] = ErgoExpertLayout::make(ErgoExpertQuant::Q1_58_H64, hidden_size, moe_inter);
+        layouts_[(int)ErgoExpertQuant::EXL3] = ErgoExpertLayout::make(ErgoExpertQuant::EXL3, hidden_size, moe_inter);
 
         slot_stride_ = (slot_stride_override > 0)
             ? ErgoExpertLayout::align64(slot_stride_override)
@@ -406,7 +415,8 @@ public:
     uint8_t* gpu1_stage_ptr(int buf) const { return peer_stage_ptr(1, buf); }
 
     bool register_vram_pinned_expert_peer(int dev, int moe_layer, int expert, ErgoExpertQuant q,
-                                          const uint8_t* h_src, size_t blob_bytes, cudaStream_t pstream) {
+                                          const uint8_t* h_src, size_t blob_bytes, cudaStream_t pstream,
+                                          uint16_t up_bpb = 0, uint16_t down_bpb = 0) {
         if (dev < 1 || dev > kMaxPeerGpus || !peers_[dev - 1].active) return false;
         auto& p = peers_[dev - 1];
         size_t aligned = ErgoExpertLayout::align64(blob_bytes);
@@ -421,6 +431,8 @@ public:
         int idx = flat_idx(moe_layer, expert);
         auto& e = entries_[idx];
         e.quant = q;
+        e.up_bpb = up_bpb;
+        e.down_bpb = down_bpb;
         e.blob_bytes = blob_bytes;
         e.h_pinned = nullptr;
         e.d_uva = nullptr;
@@ -464,7 +476,8 @@ public:
     }
 
     bool register_vram_pinned_expert(int moe_layer, int expert, ErgoExpertQuant q,
-                                     const uint8_t* h_src, size_t blob_bytes, cudaStream_t stream) {
+                                     const uint8_t* h_src, size_t blob_bytes, cudaStream_t stream,
+                                     uint16_t up_bpb = 0, uint16_t down_bpb = 0) {
         size_t aligned = ErgoExpertLayout::align64(blob_bytes);
         if (pinned_vram_bytes_used_ + aligned > pinned_vram_budget_bytes_ || blob_bytes > slot_stride_) return false;
         uint8_t* dst = d_vram_pool_ + pinned_vram_bytes_used_;
@@ -475,6 +488,8 @@ public:
         int idx = flat_idx(moe_layer, expert);
         auto& e = entries_[idx];
         e.quant = q;
+        e.up_bpb = up_bpb;
+        e.down_bpb = down_bpb;
         e.blob_bytes = blob_bytes;
         e.h_pinned = nullptr;
         e.d_uva = nullptr;
@@ -496,7 +511,8 @@ public:
         return ptr;
     }
 
-    void register_ram_expert(int moe_layer, int expert, ErgoExpertQuant q, uint8_t* h_pinned_ptr, size_t blob_bytes) {
+    void register_ram_expert(int moe_layer, int expert, ErgoExpertQuant q, uint8_t* h_pinned_ptr, size_t blob_bytes,
+                             uint16_t up_bpb = 0, uint16_t down_bpb = 0) {
         if (blob_bytes > slot_stride_) {
             throw std::runtime_error("ErgoTierPool RAM expert blob (" + std::to_string(blob_bytes) +
                                      " bytes) exceeds staging stride (" + std::to_string(slot_stride_) + " bytes)");
@@ -504,6 +520,8 @@ public:
         int idx = flat_idx(moe_layer, expert);
         auto& e = entries_[idx];
         e.quant = q;
+        e.up_bpb = up_bpb;
+        e.down_bpb = down_bpb;
         e.blob_bytes = blob_bytes;
         e.h_pinned = h_pinned_ptr;
         e.vram_ptr = nullptr;
@@ -521,8 +539,13 @@ public:
         nvme_reader_ = std::move(fn);
     }
 
+    void set_exl3_nvme_reader(std::function<void(const std::string&, uint16_t, uint16_t, uint8_t*, size_t)> fn) {
+        exl3_nvme_reader_ = std::move(fn);
+    }
+
     void register_nvme_expert(int moe_layer, int expert, ErgoExpertQuant q,
-                              const std::string& tensor, size_t off, size_t blob_bytes) {
+                              const std::string& tensor, size_t off, size_t blob_bytes,
+                              uint16_t up_bpb = 0, uint16_t down_bpb = 0) {
         if (blob_bytes > slot_stride_) {
             throw std::runtime_error("ErgoTierPool NVMe expert blob (" + std::to_string(blob_bytes) +
                                      " bytes) exceeds staging stride (" + std::to_string(slot_stride_) + " bytes)");
@@ -530,6 +553,8 @@ public:
         int idx = flat_idx(moe_layer, expert);
         auto& e = entries_[idx];
         e.quant = q;
+        e.up_bpb = up_bpb;
+        e.down_bpb = down_bpb;
         e.blob_bytes = blob_bytes;
         e.h_pinned = nullptr;
         e.d_uva = nullptr;
@@ -545,6 +570,18 @@ public:
 
     const ErgoExpertLayout& layout_for(ErgoExpertQuant q) const {
         return layouts_[(int)q];
+    }
+
+    ErgoExpertLayout layout_for_expert(ErgoExpertQuant q, uint16_t up_bpb, uint16_t down_bpb) const {
+        if (q == ErgoExpertQuant::EXL3 && up_bpb > 0 && down_bpb > 0) {
+            return ErgoExpertLayout::make_exl3(hidden_size_, moe_inter_, up_bpb, down_bpb);
+        }
+        return layouts_[(int)q];
+    }
+
+    ErgoExpertLayout layout_for(int moe_layer, int expert) const {
+        const auto& e = entries_[flat_idx(moe_layer, expert)];
+        return layout_for_expert(e.quant, e.up_bpb, e.down_bpb);
     }
 
     bool is_ram_only_expert(int moe_layer, int expert, const uint8_t*& h_ptr, ErgoExpertQuant& q) const {
@@ -577,18 +614,28 @@ public:
         start_nvme_threads();
         nvme_slot_layer_[nvme_slot] = moe_layer;
         nvme_slot_expert_[nvme_slot] = expert;
+        const ErgoExpertQuant quant = ent.quant;
+        const uint16_t up_bpb = ent.up_bpb;
+        const uint16_t down_bpb = ent.down_bpb;
         const std::string tensor = ent.nvme_tensor;
         const size_t off = ent.nvme_off;
         const size_t len = ent.blob_bytes;
-        nvme_queue_.submit(nvme_slot, [this, nvme_slot, tensor, off, len]() {
+        nvme_queue_.submit(nvme_slot, [this, nvme_slot, quant, up_bpb, down_bpb, tensor, off, len]() {
             cudaError_t serr = cudaEventSynchronize(nvme_stage_ev_[nvme_slot]);
             if (serr != cudaSuccess) {
                 throw std::runtime_error(std::string("ErgoTierPool NVMe stage sync failed: ") + cudaGetErrorString(serr));
             }
-            if (!nvme_reader_) {
-                throw std::runtime_error("ErgoTierPool NVMe reader is not configured");
+            if (quant == ErgoExpertQuant::EXL3) {
+                if (!exl3_nvme_reader_) {
+                    throw std::runtime_error("ErgoTierPool EXL3 NVMe reader is not configured");
+                }
+                exl3_nvme_reader_(tensor, up_bpb, down_bpb, h_nvme_stage_[nvme_slot], len);
+            } else {
+                if (!nvme_reader_) {
+                    throw std::runtime_error("ErgoTierPool NVMe reader is not configured");
+                }
+                nvme_reader_(tensor, off, h_nvme_stage_[nvme_slot], len);
             }
-            nvme_reader_(tensor, off, h_nvme_stage_[nvme_slot], len);
         });
     }
 
@@ -642,7 +689,7 @@ public:
 
         if (ent.vram_pinned) {
             ++stats_.vram_hits;
-            return ErgoAcquiredExpert{ent.vram_ptr, ent.quant, -1, true};
+            return ErgoAcquiredExpert{ent.vram_ptr, ent.quant, -1, true, ent.up_bpb, ent.down_bpb};
         }
         if (ent.vram_slot >= 0) {
             auto& vs = dyn_slots_[ent.vram_slot];
@@ -650,14 +697,14 @@ public:
                 vs.promo_inflight = false;
                 vs.last_step = step_counter_;
                 ++stats_.vram_hits;
-                return ErgoAcquiredExpert{ent.vram_ptr, ent.quant, -1, true};
+                return ErgoAcquiredExpert{ent.vram_ptr, ent.quant, -1, true, ent.up_bpb, ent.down_bpb};
             }
         }
 
         if (use_uva_zerocopy_ && ent.d_uva) {
             ++stats_.ram_uva_zerocopy;
             maybe_promote(moe_layer, expert, idx, score, ent, compute_stream);
-            return ErgoAcquiredExpert{ent.d_uva, ent.quant, -1, false};
+            return ErgoAcquiredExpert{ent.d_uva, ent.quant, -1, false, ent.up_bpb, ent.down_bpb};
         }
 
         auto& pf = prefetched_[buf];
@@ -667,7 +714,7 @@ public:
             ++stats_.ram_pinned_dmas;
             ++stats_.pcie_streams;
             maybe_promote(moe_layer, expert, idx, score, ent, compute_stream);
-            return ErgoAcquiredExpert{d_stage_[buf], ent.quant, buf, false};
+            return ErgoAcquiredExpert{d_stage_[buf], ent.quant, buf, false, ent.up_bpb, ent.down_bpb};
         }
 
         if ((pf.moe_layer == moe_layer && pf.expert == expert && pf.kind == PrefetchKind::NVME) ||
@@ -683,7 +730,7 @@ public:
             cudaStreamWaitEvent(compute_stream, stage_ready_ev_[buf], 0);
             ++stats_.ram_lru_misses;
             ++stats_.pcie_streams;
-            return ErgoAcquiredExpert{d_stage_[buf], ent.quant, buf, false};
+            return ErgoAcquiredExpert{d_stage_[buf], ent.quant, buf, false, ent.up_bpb, ent.down_bpb};
         }
 
         if (ent.h_pinned != nullptr) {
@@ -694,12 +741,25 @@ public:
             ++stats_.ram_pinned_dmas;
             ++stats_.pcie_streams;
             maybe_promote(moe_layer, expert, idx, score, ent, compute_stream);
-            return ErgoAcquiredExpert{d_stage_[buf], ent.quant, buf, false};
+            return ErgoAcquiredExpert{d_stage_[buf], ent.quant, buf, false, ent.up_bpb, ent.down_bpb};
         }
 
         wait_nvme_buf(nvme_slot, false);
-        cudaEventSynchronize(nvme_stage_ev_[nvme_slot]);
-        nvme_reader_(ent.nvme_tensor, ent.nvme_off, h_nvme_stage_[nvme_slot], ent.blob_bytes);
+        cudaError_t serr = cudaEventSynchronize(nvme_stage_ev_[nvme_slot]);
+        if (serr != cudaSuccess) {
+            throw std::runtime_error(std::string("ErgoTierPool NVMe stage sync failed: ") + cudaGetErrorString(serr));
+        }
+        if (ent.quant == ErgoExpertQuant::EXL3) {
+            if (!exl3_nvme_reader_) {
+                throw std::runtime_error("ErgoTierPool EXL3 NVMe reader is not configured");
+            }
+            exl3_nvme_reader_(ent.nvme_tensor, ent.up_bpb, ent.down_bpb, h_nvme_stage_[nvme_slot], ent.blob_bytes);
+        } else {
+            if (!nvme_reader_) {
+                throw std::runtime_error("ErgoTierPool NVMe reader is not configured");
+            }
+            nvme_reader_(ent.nvme_tensor, ent.nvme_off, h_nvme_stage_[nvme_slot], ent.blob_bytes);
+        }
         cudaStreamWaitEvent(dma_stream_, stage_done_ev_[buf], 0);
         cudaMemcpyAsync(d_stage_[buf], h_nvme_stage_[nvme_slot], ent.blob_bytes, cudaMemcpyHostToDevice, dma_stream_);
         cudaEventRecord(nvme_stage_ev_[nvme_slot], dma_stream_);
@@ -707,7 +767,7 @@ public:
         cudaStreamWaitEvent(compute_stream, stage_ready_ev_[buf], 0);
         ++stats_.ram_lru_misses;
         ++stats_.pcie_streams;
-        return ErgoAcquiredExpert{d_stage_[buf], ent.quant, buf, false};
+        return ErgoAcquiredExpert{d_stage_[buf], ent.quant, buf, false, ent.up_bpb, ent.down_bpb};
     }
 
     void release_stage(int buf, cudaStream_t compute_stream) {

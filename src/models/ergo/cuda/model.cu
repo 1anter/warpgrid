@@ -1,4 +1,5 @@
 #include "models/ergo/cuda/model.hpp"
+#include "cuda/kernels_exl3.cuh"
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -37,6 +38,7 @@ ErgoModel::~ErgoModel() {
         if (pg.d_norm_h64) { cudaFree(pg.d_norm_h64); pg.d_norm_h64 = nullptr; }
         if (pg.d_inter) { cudaFree(pg.d_inter); pg.d_inter = nullptr; }
         if (pg.d_out) { cudaFree(pg.d_out); pg.d_out = nullptr; }
+        if (pg.d_exl3_xh) { cudaFree(pg.d_exl3_xh); pg.d_exl3_xh = nullptr; }
         if (pg.d_expert_w_bf16) { cudaFree(pg.d_expert_w_bf16); pg.d_expert_w_bf16 = nullptr; }
         if (pg.d_prefill_exp_x) { cudaFree(pg.d_prefill_exp_x); pg.d_prefill_exp_x = nullptr; }
         if (pg.d_prefill_exp_inter) { cudaFree(pg.d_prefill_exp_inter); pg.d_prefill_exp_inter = nullptr; }
@@ -154,10 +156,129 @@ static bool is_transposed_bf16_shared_proj(const std::string& name, const Tensor
            static_cast<int>(meta.shape[1]) != logical_cols;
 }
 
+static bool has_exl3_triple(const SafetensorsFile& st, const std::string& prefix) {
+    return st.has(prefix + ".trellis") && st.has(prefix + ".suh") && st.has(prefix + ".svh");
+}
+
+std::string ErgoModel::resolve_exl3_prefix(const SafetensorsFile& st, const std::string& name) {
+    std::string base = name;
+    if (base.size() > 7 && base.compare(base.size() - 7, 7, ".weight") == 0) {
+        base.resize(base.size() - 7);
+    }
+    if (has_exl3_triple(st, base)) return base;
+    if (has_exl3_triple(st, "model." + base)) return "model." + base;
+    if (base == "output") {
+        if (has_exl3_triple(st, "lm_head")) return "lm_head";
+        if (has_exl3_triple(st, "model.lm_head")) return "model.lm_head";
+    }
+    return {};
+}
+
+std::string ErgoModel::resolve_exl3_expert_prefix(const SafetensorsFile& st, int layer_idx, int expert_idx) {
+    const std::string p1 = "model.layers." + std::to_string(layer_idx) +
+                           ".mlp.experts." + std::to_string(expert_idx) + ".";
+    if (has_exl3_triple(st, p1 + "up_proj") && has_exl3_triple(st, p1 + "down_proj")) {
+        return p1;
+    }
+    const std::string p2 = "layers." + std::to_string(layer_idx) +
+                           ".feed_forward.experts." + std::to_string(expert_idx) + ".";
+    if (has_exl3_triple(st, p2 + "up_proj") && has_exl3_triple(st, p2 + "down_proj")) {
+        return p2;
+    }
+    return {};
+}
+
+static uint16_t validate_exl3_triple(const SafetensorsFile& st, const std::string& prefix,
+                                     int expected_rows, int expected_cols) {
+    if (expected_rows <= 0 || expected_cols <= 0 ||
+        (expected_rows & 127) != 0 || (expected_cols & 127) != 0) {
+        throw std::runtime_error("EXL3 projection dimensions must be positive multiples of 128 for " + prefix +
+                                 " (got N=" + std::to_string(expected_rows) +
+                                 ", K=" + std::to_string(expected_cols) + ")");
+    }
+    if (st.has(prefix + ".mcg") || st.has(prefix + ".q4nx") ||
+        st.has(prefix + ".r4nx") || st.has(prefix + ".3inst")) {
+        throw std::runtime_error("Unsupported EXL3 codebook marker for " + prefix +
+                                 " (only 'mul1' is supported)");
+    }
+    const auto& mt = st.info(prefix + ".trellis");
+    if (mt.dtype != "I16") {
+        throw std::runtime_error("Expected I16 EXL3 trellis dtype for " + prefix + ", got " + mt.dtype);
+    }
+    if (mt.shape.size() != 3) {
+        throw std::runtime_error("Expected 3D EXL3 trellis for " + prefix);
+    }
+    const int k_in = (int)(mt.shape[0] * 16);
+    const int n_out = (int)(mt.shape[1] * 16);
+    const uint16_t bpb = (uint16_t)mt.shape[2];
+    if (k_in != expected_cols || n_out != expected_rows) {
+        throw std::runtime_error("EXL3 trellis shape mismatch for " + prefix +
+                                 ": got [K=" + std::to_string(k_in) + ", N=" + std::to_string(n_out) +
+                                 "], expected [K=" + std::to_string(expected_cols) +
+                                 ", N=" + std::to_string(expected_rows) + "]");
+    }
+    if (!ErgoExl3Spec::is_valid_bpb(bpb)) {
+        throw std::runtime_error("Unsupported EXL3 trellis bpb=" + std::to_string(bpb) + " for " + prefix);
+    }
+    const size_t want_t_bytes = ErgoExl3Spec::trellis_bytes(expected_rows, expected_cols, bpb);
+    if (mt.nbytes != want_t_bytes) {
+        throw std::runtime_error("EXL3 trellis byte size mismatch for " + prefix +
+                                 ": expected " + std::to_string(want_t_bytes) +
+                                 ", got " + std::to_string(mt.nbytes));
+    }
+    const auto& m_suh = st.info(prefix + ".suh");
+    if (m_suh.dtype != "F16" || m_suh.nbytes != (size_t)expected_cols * sizeof(uint16_t)) {
+        throw std::runtime_error("Invalid EXL3 suh tensor for " + prefix +
+                                 " (expected F16[" + std::to_string(expected_cols) + "], got " +
+                                 m_suh.dtype + " " + std::to_string(m_suh.nbytes) + " bytes)");
+    }
+    const auto& m_svh = st.info(prefix + ".svh");
+    if (m_svh.dtype != "F16" || m_svh.nbytes != (size_t)expected_rows * sizeof(uint16_t)) {
+        throw std::runtime_error("Invalid EXL3 svh tensor for " + prefix +
+                                 " (expected F16[" + std::to_string(expected_rows) + "], got " +
+                                 m_svh.dtype + " " + std::to_string(m_svh.nbytes) + " bytes)");
+    }
+    return bpb;
+}
+
+static void read_exl3_expert_blob(const SafetensorsFile& st, const std::string& ep,
+                                  const ErgoExpertLayout& layout, uint8_t* dst) {
+    st.pread_slice(ep + "up_proj.trellis", 0, dst + layout.off_up_a, layout.len_up_a);
+    st.pread_slice(ep + "up_proj.suh", 0, dst + layout.off_up_sc, layout.len_up_sc);
+    st.pread_slice(ep + "up_proj.svh", 0, dst + layout.off_up_b, layout.len_up_b);
+    st.pread_slice(ep + "down_proj.trellis", 0, dst + layout.off_down_a, layout.len_down_a);
+    st.pread_slice(ep + "down_proj.suh", 0, dst + layout.off_down_sc, layout.len_down_sc);
+    st.pread_slice(ep + "down_proj.svh", 0, dst + layout.off_down_b, layout.len_down_b);
+}
+
 ErgoLinearWeight ErgoModel::upload_linear(const SafetensorsFile& st, const std::string& name, int rows, int cols, bool need_gemm_scratch) {
     ErgoLinearWeight w{};
     w.rows = rows;
     w.cols = cols;
+    const std::string exl3_p = resolve_exl3_prefix(st, name);
+    if (!exl3_p.empty()) {
+        const uint16_t bpb = validate_exl3_triple(st, exl3_p, rows, cols);
+        const auto& mt = st.info(exl3_p + ".trellis");
+        std::vector<uint8_t> tbuf(mt.nbytes);
+        st.read_into(exl3_p + ".trellis", tbuf.data(), tbuf.size());
+        w.exl3_trellis = static_cast<uint8_t*>(gpu_alloc(tbuf.size()));
+        cudaMemcpy(w.exl3_trellis, tbuf.data(), tbuf.size(), cudaMemcpyHostToDevice);
+
+        std::vector<uint16_t> suh((size_t)cols), svh((size_t)rows);
+        st.read_into(exl3_p + ".suh", suh.data(), suh.size() * sizeof(uint16_t));
+        st.read_into(exl3_p + ".svh", svh.data(), svh.size() * sizeof(uint16_t));
+        w.exl3_suh = static_cast<uint16_t*>(gpu_alloc(suh.size() * sizeof(uint16_t)));
+        w.exl3_svh = static_cast<uint16_t*>(gpu_alloc(svh.size() * sizeof(uint16_t)));
+        cudaMemcpy(w.exl3_suh, suh.data(), suh.size() * sizeof(uint16_t), cudaMemcpyHostToDevice);
+        cudaMemcpy(w.exl3_svh, svh.data(), svh.size() * sizeof(uint16_t), cudaMemcpyHostToDevice);
+        w.exl3_bpb = bpb;
+        has_exl3_weights = true;
+        has_exl3_dense = true;
+        if (need_gemm_scratch && (!ErgoExl3Spec::is_integer_bpb(bpb) || bpb == 16u || bpb == 112u)) {
+            fp8_scratch_elems = std::max(fp8_scratch_elems, (size_t)w.rows * (size_t)w.cols);
+        }
+        return w;
+    }
     const std::string fp8_name = name + "_fp8";
     std::string sc_name = name + "_scale";
     if (!st.has(sc_name) && st.has(name + "_fp8_scale")) sc_name = name + "_fp8_scale";
@@ -202,13 +323,57 @@ ErgoLinearWeight ErgoModel::upload_linear(const SafetensorsFile& st, const std::
 }
 
 ErgoLinearWeight ErgoModel::upload_linear_rows(const SafetensorsFile& st, const std::string& name,
-                                               int row_start, int local_rows, int cols, bool need_gemm_scratch) {
+                                               int row_start, int local_rows, int cols, bool need_gemm_scratch,
+                                               int total_rows) {
     if (tp_size <= 1) {
         return upload_linear(st, name, local_rows, cols, need_gemm_scratch);
     }
     ErgoLinearWeight w{};
     w.rows = local_rows;
     w.cols = cols;
+    const std::string exl3_p = resolve_exl3_prefix(st, name);
+    if (!exl3_p.empty()) {
+        if ((row_start & 127) != 0 || (local_rows & 127) != 0) {
+            throw std::runtime_error("EXL3 row sharding requires 128-aligned rows for " + exl3_p);
+        }
+        const int full_rows = (total_rows > 0) ? total_rows : (local_rows * tp_size);
+        if (row_start < 0 || local_rows <= 0 || row_start + local_rows > full_rows) {
+            throw std::runtime_error("EXL3 row shard out of bounds for " + exl3_p);
+        }
+        const uint16_t bpb = validate_exl3_triple(st, exl3_p, full_rows, cols);
+        const size_t tk_cnt = (size_t)(cols / 16);
+        const size_t full_tn = (size_t)(full_rows / 16);
+        const size_t local_tn = (size_t)(local_rows / 16);
+        const size_t tile_bytes = (size_t)bpb * sizeof(uint16_t);
+        const size_t full_row_bytes = full_tn * tile_bytes;
+        const size_t local_row_bytes = local_tn * tile_bytes;
+        const size_t col_off_bytes = (size_t)(row_start / 16) * tile_bytes;
+        std::vector<uint8_t> local_t(tk_cnt * local_row_bytes);
+        const auto rs_t = st.resolve(exl3_p + ".trellis");
+        for (size_t tk = 0; tk < tk_cnt; ++tk) {
+            SafetensorsFile::pread_resolved(
+                rs_t, tk * full_row_bytes + col_off_bytes,
+                local_t.data() + tk * local_row_bytes, local_row_bytes);
+        }
+        w.exl3_trellis = static_cast<uint8_t*>(gpu_alloc(local_t.size()));
+        cudaMemcpy(w.exl3_trellis, local_t.data(), local_t.size(), cudaMemcpyHostToDevice);
+
+        std::vector<uint16_t> suh((size_t)cols), svh((size_t)local_rows);
+        st.read_into(exl3_p + ".suh", suh.data(), suh.size() * sizeof(uint16_t));
+        st.read_slice(exl3_p + ".svh", (size_t)row_start * sizeof(uint16_t),
+                      svh.data(), svh.size() * sizeof(uint16_t));
+        w.exl3_suh = static_cast<uint16_t*>(gpu_alloc(suh.size() * sizeof(uint16_t)));
+        w.exl3_svh = static_cast<uint16_t*>(gpu_alloc(svh.size() * sizeof(uint16_t)));
+        cudaMemcpy(w.exl3_suh, suh.data(), suh.size() * sizeof(uint16_t), cudaMemcpyHostToDevice);
+        cudaMemcpy(w.exl3_svh, svh.data(), svh.size() * sizeof(uint16_t), cudaMemcpyHostToDevice);
+        w.exl3_bpb = bpb;
+        has_exl3_weights = true;
+        has_exl3_dense = true;
+        if (need_gemm_scratch && (!ErgoExl3Spec::is_integer_bpb(bpb) || bpb == 16u || bpb == 112u)) {
+            fp8_scratch_elems = std::max(fp8_scratch_elems, (size_t)w.rows * (size_t)w.cols);
+        }
+        return w;
+    }
     const std::string fp8_name = name + "_fp8";
     std::string sc_name = name + "_scale";
     if (!st.has(sc_name) && st.has(name + "_fp8_scale")) sc_name = name + "_fp8_scale";
@@ -279,6 +444,37 @@ ErgoLinearWeight ErgoModel::upload_linear_cols(const SafetensorsFile& st, const 
     ErgoLinearWeight w{};
     w.rows = rows;
     w.cols = local_cols;
+    const std::string exl3_p = resolve_exl3_prefix(st, name);
+    if (!exl3_p.empty()) {
+        if ((col_start & 127) != 0 || (local_cols & 127) != 0) {
+            throw std::runtime_error("EXL3 col sharding requires 128-aligned cols for " + exl3_p);
+        }
+        const uint16_t bpb = validate_exl3_triple(st, exl3_p, rows, total_cols);
+        const size_t full_tn = (size_t)(rows / 16);
+        const size_t tile_bytes = (size_t)bpb * sizeof(uint16_t);
+        const size_t off_bytes = (size_t)(col_start / 16) * full_tn * tile_bytes;
+        const size_t local_bytes = (size_t)(local_cols / 16) * full_tn * tile_bytes;
+        std::vector<uint8_t> local_t(local_bytes);
+        st.read_slice(exl3_p + ".trellis", off_bytes, local_t.data(), local_t.size());
+        w.exl3_trellis = static_cast<uint8_t*>(gpu_alloc(local_t.size()));
+        cudaMemcpy(w.exl3_trellis, local_t.data(), local_t.size(), cudaMemcpyHostToDevice);
+
+        std::vector<uint16_t> suh((size_t)local_cols), svh((size_t)rows);
+        st.read_slice(exl3_p + ".suh", (size_t)col_start * sizeof(uint16_t),
+                      suh.data(), suh.size() * sizeof(uint16_t));
+        st.read_into(exl3_p + ".svh", svh.data(), svh.size() * sizeof(uint16_t));
+        w.exl3_suh = static_cast<uint16_t*>(gpu_alloc(suh.size() * sizeof(uint16_t)));
+        w.exl3_svh = static_cast<uint16_t*>(gpu_alloc(svh.size() * sizeof(uint16_t)));
+        cudaMemcpy(w.exl3_suh, suh.data(), suh.size() * sizeof(uint16_t), cudaMemcpyHostToDevice);
+        cudaMemcpy(w.exl3_svh, svh.data(), svh.size() * sizeof(uint16_t), cudaMemcpyHostToDevice);
+        w.exl3_bpb = bpb;
+        has_exl3_weights = true;
+        has_exl3_dense = true;
+        if (need_gemm_scratch && (!ErgoExl3Spec::is_integer_bpb(bpb) || bpb == 16u || bpb == 112u)) {
+            fp8_scratch_elems = std::max(fp8_scratch_elems, (size_t)w.rows * (size_t)w.cols);
+        }
+        return w;
+    }
     const std::string fp8_name = name + "_fp8";
     std::string sc_name = name + "_scale";
     if (!st.has(sc_name) && st.has(name + "_fp8_scale")) sc_name = name + "_fp8_scale";
@@ -357,6 +553,57 @@ ErgoLinearWeight ErgoModel::upload_linear_qkv(const SafetensorsFile& st, const s
     w.cols = cols;
     const int k_base = q_total_rows + kv_start_row;
     const int v_base = q_total_rows + kv_total_rows + kv_start_row;
+
+    const std::string exl3_p = resolve_exl3_prefix(st, name);
+    if (!exl3_p.empty()) {
+        if ((q_start_row & 127) != 0 || (q_local_rows & 127) != 0 ||
+            (kv_start_row & 127) != 0 || (kv_local_rows & 127) != 0 ||
+            (q_total_rows & 127) != 0 || (kv_total_rows & 127) != 0) {
+            throw std::runtime_error("EXL3 QKV sharding requires 128-aligned Q/K/V dims for " + exl3_p);
+        }
+        const int full_rows = q_total_rows + 2 * kv_total_rows;
+        const uint16_t bpb = validate_exl3_triple(st, exl3_p, full_rows, cols);
+        const size_t tk_cnt = (size_t)(cols / 16);
+        const size_t tile_bytes = (size_t)bpb * sizeof(uint16_t);
+        const size_t full_row_bytes = (size_t)(full_rows / 16) * tile_bytes;
+        const size_t q_row_bytes = (size_t)(q_local_rows / 16) * tile_bytes;
+        const size_t kv_row_bytes = (size_t)(kv_local_rows / 16) * tile_bytes;
+        const size_t local_row_bytes = q_row_bytes + 2u * kv_row_bytes;
+        const size_t q_off = (size_t)(q_start_row / 16) * tile_bytes;
+        const size_t k_off = (size_t)(k_base / 16) * tile_bytes;
+        const size_t v_off = (size_t)(v_base / 16) * tile_bytes;
+        std::vector<uint8_t> local_t(tk_cnt * local_row_bytes);
+        const auto rs_t = st.resolve(exl3_p + ".trellis");
+        for (size_t tk = 0; tk < tk_cnt; ++tk) {
+            uint8_t* dst = local_t.data() + tk * local_row_bytes;
+            const size_t src_row = tk * full_row_bytes;
+            SafetensorsFile::pread_resolved(rs_t, src_row + q_off, dst, q_row_bytes);
+            SafetensorsFile::pread_resolved(rs_t, src_row + k_off, dst + q_row_bytes, kv_row_bytes);
+            SafetensorsFile::pread_resolved(rs_t, src_row + v_off, dst + q_row_bytes + kv_row_bytes, kv_row_bytes);
+        }
+        w.exl3_trellis = static_cast<uint8_t*>(gpu_alloc(local_t.size()));
+        cudaMemcpy(w.exl3_trellis, local_t.data(), local_t.size(), cudaMemcpyHostToDevice);
+
+        std::vector<uint16_t> suh((size_t)cols), svh((size_t)local_rows);
+        st.read_into(exl3_p + ".suh", suh.data(), suh.size() * sizeof(uint16_t));
+        st.read_slice(exl3_p + ".svh", (size_t)q_start_row * sizeof(uint16_t),
+                      svh.data(), (size_t)q_local_rows * sizeof(uint16_t));
+        st.read_slice(exl3_p + ".svh", (size_t)k_base * sizeof(uint16_t),
+                      svh.data() + q_local_rows, (size_t)kv_local_rows * sizeof(uint16_t));
+        st.read_slice(exl3_p + ".svh", (size_t)v_base * sizeof(uint16_t),
+                      svh.data() + q_local_rows + kv_local_rows, (size_t)kv_local_rows * sizeof(uint16_t));
+        w.exl3_suh = static_cast<uint16_t*>(gpu_alloc(suh.size() * sizeof(uint16_t)));
+        w.exl3_svh = static_cast<uint16_t*>(gpu_alloc(svh.size() * sizeof(uint16_t)));
+        cudaMemcpy(w.exl3_suh, suh.data(), suh.size() * sizeof(uint16_t), cudaMemcpyHostToDevice);
+        cudaMemcpy(w.exl3_svh, svh.data(), svh.size() * sizeof(uint16_t), cudaMemcpyHostToDevice);
+        w.exl3_bpb = bpb;
+        has_exl3_weights = true;
+        has_exl3_dense = true;
+        if (need_gemm_scratch && (!ErgoExl3Spec::is_integer_bpb(bpb) || bpb == 16u || bpb == 112u)) {
+            fp8_scratch_elems = std::max(fp8_scratch_elems, (size_t)w.rows * (size_t)w.cols);
+        }
+        return w;
+    }
 
     const std::string fp8_name = name + "_fp8";
     std::string sc_name = name + "_scale";
@@ -446,6 +693,51 @@ void ErgoModel::gemm_bf16_to_f32_nt(int M, int N, int K, const __nv_bfloat16* A,
 }
 
 void ErgoModel::linear_proj(int M, const __nv_bfloat16* A, const ErgoLinearWeight& W, __nv_bfloat16* C) {
+    if (W.is_exl3()) {
+        if (ErgoExl3Spec::is_integer_bpb(W.exl3_bpb)) {
+            const uint32_t bits = (uint32_t)(W.exl3_bpb >> 4);
+            const bool cuda_exl3_ok = (bits == 2u || bits == 3u || bits == 4u || bits == 5u || bits == 6u || bits == 8u);
+            if (cuda_exl3_ok) {
+                if (M == 1) {
+                    ergo_bf16_to_f32(A, d_exl3_x_f32, W.cols, stream);
+                    cuda_exl3::launch_exl3_gemv(
+                        d_exl3_x_f32, W.exl3_trellis, W.exl3_suh, W.exl3_svh,
+                        d_exl3_xh, d_exl3_y_f32, 1u, (uint32_t)W.rows, (uint32_t)W.cols, bits, stream);
+                    ergo_f32_to_bf16(d_exl3_y_f32, C, W.rows, stream);
+                    return;
+                }
+                if (M < 32) {
+                    cuda_exl3::launch_hadamard128_pre_bf16_to_f16(
+                        reinterpret_cast<const uint16_t*>(A), W.exl3_suh,
+                        reinterpret_cast<uint16_t*>(d_exl3_xh), (uint32_t)M, (uint32_t)W.cols, stream);
+                    cuda_exl3::launch_exl3_gemv_from_xh_f16(
+                        reinterpret_cast<const uint16_t*>(d_exl3_xh), W.exl3_trellis, W.exl3_svh,
+                        d_exl3_y_f32, (uint32_t)M, (uint32_t)W.rows, (uint32_t)W.cols, bits, stream);
+                    ergo_f32_to_bf16(d_exl3_y_f32, C, (int64_t)M * W.rows, stream);
+                    return;
+                }
+                cuda_exl3::launch_hadamard128_pre_bf16_to_f16(
+                    reinterpret_cast<const uint16_t*>(A), W.exl3_suh,
+                    reinterpret_cast<uint16_t*>(d_exl3_xh), (uint32_t)M, (uint32_t)W.cols, stream);
+                cuda_exl3::launch_exl3_prefill_dense_f16_to_bf16(
+                    reinterpret_cast<const uint16_t*>(d_exl3_xh), W.exl3_trellis, W.exl3_svh,
+                    reinterpret_cast<uint16_t*>(C), (uint32_t)M, (uint32_t)W.rows, (uint32_t)W.cols, bits, stream);
+                return;
+            }
+        }
+        if (M >= 8 && (size_t)W.rows * (size_t)W.cols <= fp8_scratch_elems) {
+            __nv_bfloat16* xh_bf16 = reinterpret_cast<__nv_bfloat16*>(d_exl3_xh);
+            ergo_exl3_hadamard128_pre_bf16_to_bf16(A, W.exl3_suh, xh_bf16, M, W.cols, stream);
+            ergo_exl3_dequant_inner_bf16(W.exl3_trellis, W.exl3_bpb, W.rows, W.cols, d_fp8_dequant_scratch, stream);
+            gemm_bf16(M, W.rows, W.cols, xh_bf16, d_fp8_dequant_scratch, C);
+            ergo_exl3_hadamard128_post_svh_bf16(C, W.exl3_svh, M, W.rows, false, stream);
+            return;
+        }
+        ergo_exl3_gemv_bf16_in(
+            A, W.exl3_trellis, W.exl3_suh, W.exl3_svh,
+            d_exl3_xh, nullptr, C, M, W.rows, W.cols, W.exl3_bpb, false, stream);
+        return;
+    }
     if (W.is_fp8()) {
         if (M == 1) {
             ergo_fp8_rowwise_gemv(A, W.fp8, W.scale, C, W.rows, W.cols, stream);
@@ -460,6 +752,40 @@ void ErgoModel::linear_proj(int M, const __nv_bfloat16* A, const ErgoLinearWeigh
         return;
     }
     gemm_bf16(M, W.rows, W.cols, A, W.bf16, C);
+}
+
+void ErgoModel::run_exl3_expert_single(
+    const __nv_bfloat16* x_bf16, const uint8_t* blob, const ErgoExpertLayout& layout,
+    float* xh_buf, float* inter_out, float* out_f32, cudaStream_t st_exec)
+{
+    const uint8_t* up_trellis = blob + layout.off_up_a;
+    const uint16_t* up_suh = reinterpret_cast<const uint16_t*>(blob + layout.off_up_sc);
+    const uint16_t* up_svh = reinterpret_cast<const uint16_t*>(blob + layout.off_up_b);
+    const uint8_t* dn_trellis = blob + layout.off_down_a;
+    const uint16_t* dn_suh = reinterpret_cast<const uint16_t*>(blob + layout.off_down_sc);
+    const uint16_t* dn_svh = reinterpret_cast<const uint16_t*>(blob + layout.off_down_b);
+
+    ergo_exl3_gemv_bf16_in(
+        x_bf16, up_trellis, up_suh, up_svh,
+        xh_buf, inter_out, nullptr, 1, layout.moe_inter, layout.hidden_size,
+        layout.up_bpb, true, st_exec);
+    ergo_exl3_gemv_f32_in(
+        inter_out, dn_trellis, dn_suh, dn_svh,
+        xh_buf, out_f32, 1, layout.hidden_size, layout.moe_inter,
+        layout.down_bpb, false, st_exec);
+}
+
+void ErgoModel::run_exl3_expert_batch_small(
+    const __nv_bfloat16* x_table, ErgoBatchRows rows, int x_stride,
+    const uint8_t* blob, const ErgoExpertLayout& layout,
+    float* xh_buf, float* inter_out, float* out_f32, cudaStream_t st_exec)
+{
+    for (int m = 0; m < rows.m; ++m) {
+        run_exl3_expert_single(
+            x_table + (int64_t)rows.idx[m] * x_stride, blob, layout, xh_buf,
+            inter_out + (int64_t)m * layout.moe_inter,
+            out_f32 + (int64_t)m * layout.hidden_size, st_exec);
+    }
 }
 
 void ErgoModel::load(const std::string& model_dir, int max_seq, int chunk, int n_slots) {
@@ -510,7 +836,7 @@ void ErgoModel::load(const std::string& model_dir, int max_seq, int chunk, int n
 
     d_tok_embeddings = upload_bf16(st, "tok_embeddings.weight");
     d_final_norm = upload_f32(st, "norm.weight");
-    lm_head = upload_linear_rows(st, "output.weight", tp_plan.vocab_start, tp_plan.vocab_local, D, false);
+    lm_head = upload_linear_rows(st, "output.weight", tp_plan.vocab_start, tp_plan.vocab_local, D, false, V);
 
     layers.resize(cfg.num_hidden_layers);
     int moe_idx = 0;
@@ -529,18 +855,45 @@ void ErgoModel::load(const std::string& model_dir, int max_seq, int chunk, int n
 
         lw.q_norm = upload_f32(st, p + "attention.q_norm.weight");
         lw.k_norm = upload_f32(st, p + "attention.k_norm.weight");
-        lw.wqkv = upload_linear_qkv(
-            st, p + "attention.wqkv.weight",
-            tp_plan.q_head_start * cfg.head_dim, tp_plan.q_dim_local, Q_total,
-            tp_plan.kv_head_start * cfg.head_dim, tp_plan.kv_dim_local, KV_total, D);
-        lw.wo = upload_linear_cols(
-            st, p + "attention.wo.weight",
-            D, D, tp_plan.q_head_start * cfg.head_dim, tp_plan.q_dim_local);
+        const std::string wqkv_name = p + "attention.wqkv.weight";
+        const bool has_fused_wqkv =
+            !resolve_exl3_prefix(st, wqkv_name).empty() ||
+            st.has(wqkv_name + "_fp8") ||
+            st.has(wqkv_name);
+        if (has_fused_wqkv) {
+            lw.wqkv = upload_linear_qkv(
+                st, wqkv_name,
+                tp_plan.q_head_start * cfg.head_dim, tp_plan.q_dim_local, Q_total,
+                tp_plan.kv_head_start * cfg.head_dim, tp_plan.kv_dim_local, KV_total, D);
+            lw.wo = upload_linear_cols(
+                st, p + "attention.wo.weight",
+                D, Q_total, tp_plan.q_head_start * cfg.head_dim, tp_plan.q_dim_local);
+        } else {
+            const std::string ap = st.has("model." + p + "self_attn.q_proj.trellis")
+                ? ("model." + p + "self_attn.")
+                : (p + "attention.");
+            lw.wq = upload_linear_rows(
+                st, ap + "q_proj.weight",
+                tp_plan.q_head_start * cfg.head_dim, tp_plan.q_dim_local, D, true, Q_total);
+            lw.wk = upload_linear_rows(
+                st, ap + "k_proj.weight",
+                tp_plan.kv_head_start * cfg.head_dim, tp_plan.kv_dim_local, D, true, KV_total);
+            lw.wv = upload_linear_rows(
+                st, ap + "v_proj.weight",
+                tp_plan.kv_head_start * cfg.head_dim, tp_plan.kv_dim_local, D, true, KV_total);
+            const std::string wo_name = (!resolve_exl3_prefix(st, ap + "o_proj.weight").empty() ||
+                                         st.has(ap + "o_proj.weight") || st.has(ap + "o_proj.weight_fp8"))
+                ? (ap + "o_proj.weight")
+                : (p + "attention.wo.weight");
+            lw.wo = upload_linear_cols(
+                st, wo_name,
+                D, Q_total, tp_plan.q_head_start * cfg.head_dim, tp_plan.q_dim_local);
+        }
 
         if (lw.is_dense) {
             lw.dense_up = upload_linear_rows(
                 st, p + "feed_forward.up.weight",
-                tp_plan.dense_inter_start, tp_plan.dense_inter_local, D);
+                tp_plan.dense_inter_start, tp_plan.dense_inter_local, D, true, cfg.first_dense_intermediate_size);
             lw.dense_down = upload_linear_cols(
                 st, p + "feed_forward.down.weight",
                 D, cfg.first_dense_intermediate_size,
@@ -551,7 +904,7 @@ void ErgoModel::load(const std::string& model_dir, int max_seq, int chunk, int n
             lw.router_bias = upload_f32(st, p + "feed_forward.router_bias");
             lw.shared_up = upload_linear_rows(
                 st, p + "feed_forward.shared_up_proj",
-                tp_plan.shared_inter_start, tp_plan.shared_inter_local, D);
+                tp_plan.shared_inter_start, tp_plan.shared_inter_local, D, true, cfg.shared_intermediate_size);
             lw.shared_down = upload_linear_cols(
                 st, p + "feed_forward.shared_down_proj",
                 D, cfg.shared_intermediate_size,
@@ -603,9 +956,9 @@ void ErgoModel::load(const std::string& model_dir, int max_seq, int chunk, int n
     d_norm = static_cast<__nv_bfloat16*>(gpu_alloc((size_t)max_chunk * D * sizeof(__nv_bfloat16)));
     d_norm_h64 = static_cast<__nv_bfloat16*>(gpu_alloc((size_t)max_chunk * D * sizeof(__nv_bfloat16)));
     d_qkv = static_cast<__nv_bfloat16*>(gpu_alloc((size_t)max_chunk * QKV_loc * sizeof(__nv_bfloat16)));
-    d_attn_out = static_cast<__nv_bfloat16*>(gpu_alloc((size_t)max_chunk * D * sizeof(__nv_bfloat16)));
+    d_attn_out = static_cast<__nv_bfloat16*>(gpu_alloc((size_t)max_chunk * std::max(D, tp_plan.q_dim_local) * sizeof(__nv_bfloat16)));
     d_attn_split = static_cast<float*>(gpu_alloc((size_t)tp_plan.q_heads_local * 8 * (2 + cfg.head_dim) * sizeof(float)));
-    d_proj_out = static_cast<__nv_bfloat16*>(gpu_alloc((size_t)max_chunk * D * sizeof(__nv_bfloat16)));
+    d_proj_out = static_cast<__nv_bfloat16*>(gpu_alloc((size_t)max_chunk * std::max(D, tp_plan.kv_dim_local) * sizeof(__nv_bfloat16)));
     d_ffn_inter = static_cast<__nv_bfloat16*>(gpu_alloc((size_t)max_chunk * tp_plan.dense_inter_local * sizeof(__nv_bfloat16)));
     d_shared_inter = static_cast<__nv_bfloat16*>(gpu_alloc((size_t)max_chunk * tp_plan.shared_inter_local * sizeof(__nv_bfloat16)));
 
@@ -653,6 +1006,9 @@ void ErgoModel::load(const std::string& model_dir, int max_seq, int chunk, int n
         if (tp_size > 1) {
             std::fprintf(stderr, "[warpgrid-ergo-tp] Note: DSpark speculative decoding is disabled when --tp-size > 1 (sharded lm_head)\n");
             std::fflush(stderr);
+        } else if (lm_head.is_exl3()) {
+            std::fprintf(stderr, "[warpgrid-ergo] Note: DSpark speculative decoding is disabled for EXL3 lm_head\n");
+            std::fflush(stderr);
         } else {
             dspark.load(
                 dflash2_dir, d_tok_embeddings,
@@ -670,13 +1026,80 @@ void ErgoModel::load(const std::string& model_dir, int max_seq, int chunk, int n
         }
     }
 
-    int cpu_drain_en = (tp_size > 1) ? 0 : 1;
+    int first_moe_layer = -1;
+    for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+        if (!layers[l].is_dense) {
+            first_moe_layer = l;
+            break;
+        }
+    }
+    auto has_any_exl3_expert_tensor = [&](int layer_idx, int expert_idx) -> bool {
+        const std::string p1 = "model.layers." + std::to_string(layer_idx) +
+                               ".mlp.experts." + std::to_string(expert_idx) + ".";
+        const std::string p2 = "layers." + std::to_string(layer_idx) +
+                               ".feed_forward.experts." + std::to_string(expert_idx) + ".";
+        const char* suffixes[] = {
+            "up_proj.trellis", "up_proj.suh", "up_proj.svh",
+            "down_proj.trellis", "down_proj.suh", "down_proj.svh",
+        };
+        for (const char* suf : suffixes) {
+            if (st.has(p1 + suf) || st.has(p2 + suf)) return true;
+        }
+        return false;
+    };
+    auto has_any_non_exl3_expert_tensor = [&](int layer_idx) -> bool {
+        const std::string lstr = std::to_string(layer_idx);
+        if (st.has("layers." + lstr + ".feed_forward.experts_packed") ||
+            st.has("model.layers." + lstr + ".mlp.experts_packed")) {
+            return true;
+        }
+        const std::string estr = std::to_string(tp_plan.expert_start);
+        return st.has("layers." + lstr + ".feed_forward.experts." + estr + ".w1.blocks") ||
+               st.has("model.layers." + lstr + ".mlp.experts." + estr + ".up_proj.blocks") ||
+               st.has("layers." + lstr + ".feed_forward.experts." + estr + ".w1.weight") ||
+               st.has("model.layers." + lstr + ".mlp.experts." + estr + ".up_proj.weight");
+    };
+    if (first_moe_layer >= 0 &&
+        (has_any_exl3_expert_tensor(first_moe_layer, tp_plan.expert_start) ||
+         (cfg.is_exl3() && !has_any_non_exl3_expert_tensor(first_moe_layer)))) {
+        has_exl3_experts = true;
+        has_exl3_weights = true;
+    }
+
+    if (has_exl3_weights) {
+        if (cfg.exl3_codebook != "mul1") {
+            throw std::runtime_error("Unsupported EXL3 codebook '" + cfg.exl3_codebook +
+                                     "' (only 'mul1' is supported)");
+        }
+        if (has_exl3_dense) {
+            const size_t max_k = (size_t)std::max({
+                D,
+                tp_plan.q_dim_local,
+                tp_plan.dense_inter_local,
+                tp_plan.shared_inter_local,
+                cfg.moe_intermediate_size});
+            d_exl3_xh = static_cast<float*>(gpu_alloc((size_t)max_chunk * max_k * sizeof(float)));
+            d_exl3_x_f32 = static_cast<float*>(gpu_alloc(max_k * sizeof(float)));
+            const size_t max_y_elems = std::max<size_t>(
+                (size_t)max_verify_t * (size_t)tp_plan.vocab_local,
+                (size_t)32u * (size_t)std::max({tp_plan.qkv_dim_local, tp_plan.dense_inter_local, tp_plan.shared_inter_local, D}));
+            d_exl3_y_f32 = static_cast<float*>(gpu_alloc(max_y_elems * sizeof(float)));
+        } else {
+            // Expert-only EXL3: GEMV runs 1 row at a time; batched prefill transforms exp_x/exp_inter in place.
+            d_exl3_xh = static_cast<float*>(gpu_alloc((size_t)std::max(D, cfg.moe_intermediate_size) * sizeof(float)));
+        }
+    }
+
+    int cpu_drain_en = (tp_size > 1 || has_exl3_experts) ? 0 : 1;
     if (const char* ev = std::getenv("WARPGRID_ERGO_CPU_DRAIN"); ev && ev[0] == '0') {
         cpu_drain_en = 0;
     }
     cpu_drain_max_experts = cpu_drain_en ? 4 : 0;
     if (const char* ev = std::getenv("WARPGRID_ERGO_CPU_EXPERTS"); ev && ev[0] != '\0') {
         cpu_drain_max_experts = std::max(0, std::min(cfg.num_experts_per_tok, std::atoi(ev)));
+    }
+    if (has_exl3_experts) {
+        cpu_drain_max_experts = 0;
     }
     if (cpu_drain_max_experts > 0) {
         int hw = (int)std::thread::hardware_concurrency();
@@ -725,7 +1148,38 @@ void ErgoModel::load(const std::string& model_dir, int max_seq, int chunk, int n
     }
     size_t exact_local_expert_bytes = 0;
     std::vector<size_t> layer_local_expert_bytes((size_t)cfg.num_moe_layers(), 0u);
-    {
+    std::vector<uint16_t> exl3_up_bpb_map;
+    std::vector<uint16_t> exl3_dn_bpb_map;
+    if (has_exl3_experts) {
+        max_blob_bytes = 0;
+        const size_t total_exp_slots = (size_t)cfg.num_moe_layers() * (size_t)cfg.num_experts;
+        exl3_up_bpb_map.assign(total_exp_slots, 0u);
+        exl3_dn_bpb_map.assign(total_exp_slots, 0u);
+        for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+            if (layers[l].is_dense) continue;
+            const int ml = layers[l].moe_layer_idx;
+            size_t l_bytes = 0;
+            for (int e = tp_plan.expert_start; e < tp_plan.expert_end; ++e) {
+                const std::string ep = resolve_exl3_expert_prefix(st, l, e);
+                if (ep.empty()) {
+                    throw std::runtime_error("Missing EXL3 expert tensors for layer " + std::to_string(l) +
+                                             " expert " + std::to_string(e));
+                }
+                const uint16_t up_bpb = validate_exl3_triple(
+                    st, ep + "up_proj", cfg.moe_intermediate_size, D);
+                const uint16_t dn_bpb = validate_exl3_triple(
+                    st, ep + "down_proj", D, cfg.moe_intermediate_size);
+                const size_t flat = (size_t)ml * (size_t)cfg.num_experts + (size_t)e;
+                exl3_up_bpb_map[flat] = up_bpb;
+                exl3_dn_bpb_map[flat] = dn_bpb;
+                const size_t blob_b = ErgoExpertLayout::make_exl3(D, cfg.moe_intermediate_size, up_bpb, dn_bpb).total_bytes;
+                max_blob_bytes = std::max(max_blob_bytes, blob_b);
+                l_bytes += ErgoExpertLayout::align64(blob_b);
+            }
+            layer_local_expert_bytes[(size_t)ml] = l_bytes;
+            exact_local_expert_bytes += l_bytes;
+        }
+    } else {
         std::vector<uint8_t> scan_qmap((size_t)cfg.num_experts);
         std::vector<int64_t> scan_offsets((size_t)cfg.num_experts + 1u);
         for (int l = 0; l < cfg.num_hidden_layers; ++l) {
@@ -752,16 +1206,14 @@ void ErgoModel::load(const std::string& model_dir, int max_seq, int chunk, int n
                     cfg.num_experts, scan_qmap.data(), scan_qmap.size(),
                     scan_offsets.data(), scan_offsets.size(), packed_nbytes,
                     D, cfg.moe_intermediate_size, ErgoExpertLayout::align64(max_blob_bytes), p);
-                if (tp_size > 1) {
-                    for (int e = tp_plan.expert_start; e < tp_plan.expert_end; ++e) {
-                        l_bytes += ErgoExpertLayout::align64((size_t)(scan_offsets[e + 1] - scan_offsets[e]));
-                    }
+                for (int e = tp_plan.expert_start; e < tp_plan.expert_end; ++e) {
+                    l_bytes += ErgoExpertLayout::align64((size_t)(scan_offsets[e + 1] - scan_offsets[e]));
                 }
-            } else if (tp_size > 1) {
+            } else {
                 l_bytes = (size_t)tp_plan.experts_local * mxfp4_layout.total_bytes;
             }
+            layer_local_expert_bytes[(size_t)ml] = l_bytes;
             if (tp_size > 1) {
-                layer_local_expert_bytes[(size_t)ml] = l_bytes;
                 exact_local_expert_bytes += l_bytes;
             }
         }
@@ -771,7 +1223,7 @@ void ErgoModel::load(const std::string& model_dir, int max_seq, int chunk, int n
                    pool_budget, max_blob_bytes, use_uva_zerocopy, dyn_slots,
                    local_experts_total, exact_local_expert_bytes);
     const bool all_local_fit_vram =
-        (tp_size > 1 && exact_local_expert_bytes > 0 &&
+        (exact_local_expert_bytes > 0 &&
          tier_pool.remaining_pinned_vram_bytes() >= exact_local_expert_bytes);
 
     int req_gpus = 1;
@@ -784,7 +1236,7 @@ void ErgoModel::load(const std::string& model_dir, int max_seq, int chunk, int n
     if (req_gpus >= 2 && cudaGetDeviceCount(&dev_cnt) == cudaSuccess && dev_cnt >= 2) {
         int use_gpus = std::min(std::min(req_gpus, dev_cnt), kMaxPeerGpus + 1);
         cudaEventCreateWithFlags(&ev_norm_ready_g0, cudaEventDisableTiming);
-        size_t stage_bytes_peer = ErgoExpertLayout::make(ErgoExpertQuant::MXFP4, D, cfg.moe_intermediate_size).total_bytes;
+        size_t stage_bytes_peer = std::max(max_blob_bytes, ErgoExpertLayout::make(ErgoExpertQuant::MXFP4, D, cfg.moe_intermediate_size).total_bytes);
         for (int dev = 1; dev < use_gpus; ++dev) {
             int can0d = 0, cand0 = 0;
             cudaDeviceCanAccessPeer(&can0d, 0, dev);
@@ -801,6 +1253,9 @@ void ErgoModel::load(const std::string& model_dir, int max_seq, int chunk, int n
             cudaMalloc(&pg.d_norm_h64, (size_t)max_chunk * D * sizeof(__nv_bfloat16));
             cudaMalloc(&pg.d_inter, (size_t)max_verify_t * cfg.moe_intermediate_size * sizeof(float));
             cudaMalloc(&pg.d_out, (size_t)D * max_batch_g1_out * sizeof(float));
+            if (has_exl3_experts) {
+                cudaMalloc(&pg.d_exl3_xh, (size_t)std::max(D, cfg.moe_intermediate_size) * sizeof(float));
+            }
             cudaMalloc(&pg.d_expert_w_bf16, (size_t)cfg.moe_intermediate_size * D * sizeof(__nv_bfloat16));
             cudaMalloc(&pg.d_prefill_exp_x, (size_t)max_chunk * D * sizeof(__nv_bfloat16));
             cudaMalloc(&pg.d_prefill_exp_inter, (size_t)max_chunk * cfg.moe_intermediate_size * sizeof(__nv_bfloat16));
@@ -844,6 +1299,13 @@ void ErgoModel::load(const std::string& model_dir, int max_seq, int chunk, int n
     tier_pool.set_nvme_reader([this](const std::string& tname, size_t off, uint8_t* dst, size_t len) {
         st_backing.pread_slice(tname, off, dst, len);
     });
+    tier_pool.set_exl3_nvme_reader([this, D](const std::string& ep, uint16_t up_bpb, uint16_t dn_bpb, uint8_t* dst, size_t len) {
+        const auto layout = ErgoExpertLayout::make_exl3(D, cfg.moe_intermediate_size, up_bpb, dn_bpb);
+        if (len < layout.total_bytes) {
+            throw std::runtime_error("EXL3 NVMe staging buffer too small for " + ep);
+        }
+        read_exl3_expert_blob(st_backing, ep, layout, dst);
+    });
 
     ErgoHotExpertProfile loaded_hot;
     bool has_loaded_hot = false;
@@ -880,7 +1342,153 @@ void ErgoModel::load(const std::string& model_dir, int max_seq, int chunk, int n
         }
         auto vram_order = ErgoHotExpertProfile::select_vram_order(
             ml, cfg.num_experts, has_loaded_hot ? &loaded_hot : nullptr, rb_ptr);
-        if (st.has(p + "experts_packed") && st.has(p + "expert_quant_map") && st.has(p + "expert_offsets")) {
+        if (has_exl3_experts) {
+            std::vector<size_t> exp_lens((size_t)cfg.num_experts, 0u);
+            for (int e = tp_plan.expert_start; e < tp_plan.expert_end; ++e) {
+                const size_t flat = (size_t)ml * (size_t)cfg.num_experts + (size_t)e;
+                exp_lens[(size_t)e] = ErgoExpertLayout::make_exl3(
+                    D, cfg.moe_intermediate_size, exl3_up_bpb_map[flat], exl3_dn_bpb_map[flat]).total_bytes;
+            }
+
+            std::vector<bool> to_vram(cfg.num_experts, false);
+            std::vector<int> to_peer_dev(cfg.num_experts, 0);
+            size_t rem_vram_bytes = tier_pool.remaining_pinned_vram_bytes();
+            size_t rem_needed_bytes = 0;
+            for (int ml2 = ml; ml2 < cfg.num_moe_layers(); ++ml2) {
+                rem_needed_bytes += layer_local_expert_bytes[(size_t)ml2];
+            }
+            size_t per_layer_vram_bytes = all_local_fit_vram
+                ? layer_local_expert_bytes[(size_t)ml]
+                : ((rem_needed_bytes > 0)
+                    ? std::min(layer_local_expert_bytes[(size_t)ml],
+                               std::min(rem_vram_bytes,
+                                        (size_t)(((__uint128_t)rem_vram_bytes * (__uint128_t)layer_local_expert_bytes[(size_t)ml]) /
+                                                 (__uint128_t)rem_needed_bytes)))
+                    : (rem_vram_bytes / (size_t)std::max(1, cfg.num_moe_layers() - ml)));
+            size_t vram_bytes_chosen = 0;
+
+            if (num_peer_gpus == 0) {
+                for (int e : vram_order) {
+                    if (!tp_plan.owns_expert(e)) continue;
+                    size_t aligned = ErgoExpertLayout::align64(exp_lens[(size_t)e]);
+                    if (vram_bytes_chosen + aligned <= per_layer_vram_bytes) {
+                        to_vram[e] = true;
+                        vram_bytes_chosen += aligned;
+                    }
+                }
+            } else {
+                size_t peer_cap[kMaxPeerGpus] = {};
+                size_t peer_used[kMaxPeerGpus] = {};
+                for (int pi = 0; pi < num_peer_gpus; ++pi) {
+                    size_t rem_gd = tier_pool.remaining_peer_vram_bytes(peer_gpus[pi].dev);
+                    peer_cap[pi] = (rem_needed_bytes > 0)
+                        ? std::min(layer_local_expert_bytes[(size_t)ml],
+                                   std::min(rem_gd,
+                                            (size_t)(((__uint128_t)rem_gd * (__uint128_t)layer_local_expert_bytes[(size_t)ml]) /
+                                                     (__uint128_t)rem_needed_bytes)))
+                        : (rem_gd / (size_t)std::max(1, cfg.num_moe_layers() - ml));
+                }
+                std::vector<int> stripe;
+                stripe.reserve((size_t)num_peer_gpus * 3 + 2);
+                for (int r = 0; r < 3; ++r) {
+                    for (int pi = 0; pi < num_peer_gpus; ++pi) stripe.push_back(pi + 1);
+                    if (r < 2) stripe.push_back(0);
+                }
+                size_t rr = (size_t)ml % stripe.size();
+                for (int e : vram_order) {
+                    if (!tp_plan.owns_expert(e)) continue;
+                    size_t aligned = ErgoExpertLayout::align64(exp_lens[(size_t)e]);
+                    for (size_t attempt = 0; attempt < stripe.size(); ++attempt) {
+                        int target = stripe[(rr + attempt) % stripe.size()];
+                        if (target == 0) {
+                            if (vram_bytes_chosen + aligned <= per_layer_vram_bytes) {
+                                to_vram[e] = true;
+                                vram_bytes_chosen += aligned;
+                                rr = (rr + attempt + 1) % stripe.size();
+                                break;
+                            }
+                        } else {
+                            int pi = target - 1;
+                            if (peer_used[pi] + aligned <= peer_cap[pi]) {
+                                to_peer_dev[e] = peer_gpus[pi].dev;
+                                peer_used[pi] += aligned;
+                                rr = (rr + attempt + 1) % stripe.size();
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            std::vector<bool> to_ram(cfg.num_experts, false);
+            size_t ram_bytes = 0;
+            for (int e = tp_plan.expert_start; e < tp_plan.expert_end; ++e) {
+                if (to_vram[e] || to_peer_dev[e] != 0) continue;
+                size_t len = exp_lens[(size_t)e];
+                if (pinned_ram_used + ram_bytes + len <= pinned_ram_budget) {
+                    to_ram[e] = true;
+                    ram_bytes += len;
+                }
+            }
+            uint8_t* h_pin = tier_pool.alloc_layer_pinned_buffer(ram_bytes);
+            pinned_ram_used += ram_bytes;
+
+            struct Exl3RamReadTask {
+                std::string ep;
+                ErgoExpertLayout layout;
+                uint8_t* dst;
+            };
+            std::vector<Exl3RamReadTask> ram_tasks;
+            ram_tasks.reserve((size_t)tp_plan.experts_local);
+            size_t ram_cur = 0;
+            for (int e = tp_plan.expert_start; e < tp_plan.expert_end; ++e) {
+                const size_t flat = (size_t)ml * (size_t)cfg.num_experts + (size_t)e;
+                const uint16_t up_bpb = exl3_up_bpb_map[flat];
+                const uint16_t dn_bpb = exl3_dn_bpb_map[flat];
+                const auto layout = ErgoExpertLayout::make_exl3(D, cfg.moe_intermediate_size, up_bpb, dn_bpb);
+                const std::string ep = resolve_exl3_expert_prefix(st, l, e);
+                if (to_vram[e]) {
+                    if (tmp_expert.size() < layout.total_bytes) tmp_expert.resize(layout.total_bytes);
+                    read_exl3_expert_blob(st, ep, layout, tmp_expert.data());
+                    if (!tier_pool.register_vram_pinned_expert(ml, e, ErgoExpertQuant::EXL3, tmp_expert.data(),
+                                                               layout.total_bytes, stream, up_bpb, dn_bpb)) {
+                        throw std::runtime_error("ErgoModel: EXL3 VRAM expert registration failed at layer " +
+                                                 std::to_string(l) + " expert " + std::to_string(e) +
+                                                 " (blob=" + std::to_string(layout.total_bytes) + " bytes)");
+                    }
+                    cudaStreamSynchronize(stream);
+                } else if (to_peer_dev[e] > 0) {
+                    int dev = to_peer_dev[e];
+                    auto& pg = peer_gpus[dev - 1];
+                    if (tmp_expert.size() < layout.total_bytes) tmp_expert.resize(layout.total_bytes);
+                    read_exl3_expert_blob(st, ep, layout, tmp_expert.data());
+                    if (!tier_pool.register_vram_pinned_expert_peer(dev, ml, e, ErgoExpertQuant::EXL3, tmp_expert.data(),
+                                                                    layout.total_bytes, pg.stream, up_bpb, dn_bpb)) {
+                        throw std::runtime_error("ErgoModel: peer GPU " + std::to_string(dev) +
+                                                 " EXL3 VRAM expert registration failed at layer " +
+                                                 std::to_string(l) + " expert " + std::to_string(e));
+                    }
+                    cudaSetDevice(dev);
+                    cudaStreamSynchronize(pg.stream);
+                    cudaSetDevice(0);
+                } else if (to_ram[e]) {
+                    ram_tasks.push_back(Exl3RamReadTask{ep, layout, h_pin + ram_cur});
+                    tier_pool.register_ram_expert(ml, e, ErgoExpertQuant::EXL3, h_pin + ram_cur,
+                                                  layout.total_bytes, up_bpb, dn_bpb);
+                    ram_cur += layout.total_bytes;
+                    ++ram_experts_count;
+                } else {
+                    tier_pool.register_nvme_expert(ml, e, ErgoExpertQuant::EXL3, ep, 0u,
+                                                   layout.total_bytes, up_bpb, dn_bpb);
+                }
+            }
+            if (!ram_tasks.empty()) {
+                ErgoParallelTaskRunner::run(ram_tasks.size(), 8, [&](size_t idx) {
+                    const auto& rt = ram_tasks[idx];
+                    read_exl3_expert_blob(st, rt.ep, rt.layout, rt.dst);
+                });
+            }
+        } else if (st.has(p + "experts_packed") && st.has(p + "expert_quant_map") && st.has(p + "expert_offsets")) {
             std::vector<uint8_t> qmap(cfg.num_experts);
             std::vector<int64_t> offsets(cfg.num_experts + 1);
             st.read_into(p + "expert_quant_map", qmap.data(), qmap.size());
@@ -889,9 +1497,18 @@ void ErgoModel::load(const std::string& model_dir, int max_seq, int chunk, int n
             std::vector<bool> to_vram(cfg.num_experts, false);
             std::vector<int> to_peer_dev(cfg.num_experts, 0);
             size_t rem_vram_bytes = tier_pool.remaining_pinned_vram_bytes();
+            size_t rem_needed_bytes = 0;
+            for (int ml2 = ml; ml2 < cfg.num_moe_layers(); ++ml2) {
+                rem_needed_bytes += layer_local_expert_bytes[(size_t)ml2];
+            }
             size_t per_layer_vram_bytes = all_local_fit_vram
                 ? layer_local_expert_bytes[(size_t)ml]
-                : (rem_vram_bytes / (size_t)std::max(1, cfg.num_moe_layers() - ml));
+                : ((rem_needed_bytes > 0)
+                    ? std::min(layer_local_expert_bytes[(size_t)ml],
+                               std::min(rem_vram_bytes,
+                                        (size_t)(((__uint128_t)rem_vram_bytes * (__uint128_t)layer_local_expert_bytes[(size_t)ml]) /
+                                                 (__uint128_t)rem_needed_bytes)))
+                    : (rem_vram_bytes / (size_t)std::max(1, cfg.num_moe_layers() - ml)));
             size_t vram_bytes_chosen = 0;
 
             if (num_peer_gpus == 0) {
@@ -920,7 +1537,12 @@ void ErgoModel::load(const std::string& model_dir, int max_seq, int chunk, int n
                 size_t peer_used[kMaxPeerGpus] = {};
                 for (int pi = 0; pi < num_peer_gpus; ++pi) {
                     size_t rem_gd = tier_pool.remaining_peer_vram_bytes(peer_gpus[pi].dev);
-                    peer_cap[pi] = rem_gd / (size_t)std::max(1, cfg.num_moe_layers() - ml);
+                    peer_cap[pi] = (rem_needed_bytes > 0)
+                        ? std::min(layer_local_expert_bytes[(size_t)ml],
+                                   std::min(rem_gd,
+                                            (size_t)(((__uint128_t)rem_gd * (__uint128_t)layer_local_expert_bytes[(size_t)ml]) /
+                                                     (__uint128_t)rem_needed_bytes)))
+                        : (rem_gd / (size_t)std::max(1, cfg.num_moe_layers() - ml));
                 }
                 std::vector<int> stripe;
                 stripe.reserve((size_t)num_peer_gpus * 3 + 2);
@@ -1170,7 +1792,30 @@ void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, in
             double t_attn0 = do_prof ? now_ms() : 0.0;
 
             ergo_rmsnorm_f32w(d_hidden, lw.attn_norm, d_norm, cur_T, D, cfg.rms_norm_eps, stream);
-            linear_proj(cur_T, d_norm, lw.wqkv, d_qkv);
+            if (lw.wqkv.rows > 0) {
+                linear_proj(cur_T, d_norm, lw.wqkv, d_qkv);
+            } else {
+                const int q_dim = tp_plan.q_dim_local;
+                const int kv_dim = tp_plan.kv_dim_local;
+                if (cur_T == 1) {
+                    linear_proj(1, d_norm, lw.wq, d_qkv);
+                    linear_proj(1, d_norm, lw.wk, d_qkv + q_dim);
+                    linear_proj(1, d_norm, lw.wv, d_qkv + q_dim + kv_dim);
+                } else {
+                    linear_proj(cur_T, d_norm, lw.wq, d_attn_out);
+                    linear_proj(cur_T, d_norm, lw.wk, d_proj_out);
+                    const size_t dst_pitch = (size_t)QKV_loc * sizeof(__nv_bfloat16);
+                    const size_t q_wbytes = (size_t)q_dim * sizeof(__nv_bfloat16);
+                    const size_t kv_wbytes = (size_t)kv_dim * sizeof(__nv_bfloat16);
+                    cudaMemcpy2DAsync(d_qkv, dst_pitch, d_attn_out, q_wbytes, q_wbytes, (size_t)cur_T,
+                                      cudaMemcpyDeviceToDevice, stream);
+                    cudaMemcpy2DAsync(d_qkv + q_dim, dst_pitch, d_proj_out, kv_wbytes, kv_wbytes, (size_t)cur_T,
+                                      cudaMemcpyDeviceToDevice, stream);
+                    linear_proj(cur_T, d_norm, lw.wv, d_proj_out);
+                    cudaMemcpy2DAsync(d_qkv + q_dim + kv_dim, dst_pitch, d_proj_out, kv_wbytes, kv_wbytes, (size_t)cur_T,
+                                      cudaMemcpyDeviceToDevice, stream);
+                }
+            }
             double t_kv0 = 0.0;
             if (do_prof) { cudaStreamSynchronize(stream); t_kv0 = now_ms(); prof_wqkv_ms += t_kv0 - t_attn0; }
             int win = lw.is_global_attn ? 0 : cfg.local_attention_window;
@@ -1321,7 +1966,8 @@ void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, in
                             peer_jobs[pi][n_peer_jobs[pi]++] = ExpertJob{eid, wt, ptr, eq, true};
                             if (do_prof) ++prof_vram1;
                         } else if (n_cpu < dyn_cpu_cap &&
-                                   tier_pool.is_ram_only_expert(lw.moe_layer_idx, eid, ptr, eq)) {
+                                   tier_pool.is_ram_only_expert(lw.moe_layer_idx, eid, ptr, eq) &&
+                                   eq != ErgoExpertQuant::EXL3) {
                             cpu_jobs[n_cpu++] = ExpertJob{eid, wt, ptr, eq, false};
                             if (do_prof) ++prof_cpu;
                         } else if (num_peer_gpus > 0 && gpu1_ram_dma &&
@@ -1372,7 +2018,7 @@ void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, in
                         auto& pg = peer_gpus[pi];
                         cudaSetDevice(pg.dev);
                         if (first_pram < n_peer_jobs[pi]) {
-                            const auto& l0 = tier_pool.layout_for(peer_jobs[pi][first_pram].q);
+                            const auto l0 = tier_pool.layout_for(lw.moe_layer_idx, peer_jobs[pi][first_pram].eid);
                             cudaMemcpyAsync(pg.d_stage[0], peer_jobs[pi][first_pram].ptr, l0.total_bytes,
                                             cudaMemcpyHostToDevice, pg.dma_stream);
                             cudaEventRecord(pg.ev_dma[0], pg.dma_stream);
@@ -1385,7 +2031,7 @@ void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, in
                         }
                         const float* peer_enorm_base = pg.d_layer_expert_norm[lw.moe_layer_idx];
                         for (int g = 0; g < n_peer_jobs[pi]; ++g) {
-                            const auto& layout = tier_pool.layout_for(peer_jobs[pi][g].q);
+                            const auto layout = tier_pool.layout_for(lw.moe_layer_idx, peer_jobs[pi][g].eid);
                             const uint8_t* blob_ptr = peer_jobs[pi][g].ptr;
                             int cur_s = -1;
                             if (!peer_jobs[pi][g].is_vram) {
@@ -1394,7 +2040,7 @@ void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, in
                                 if (g + 1 < n_peer_jobs[pi]) {
                                     int nxt_s = cur_s ^ 1;
                                     if (ri >= 1) cudaStreamWaitEvent(pg.dma_stream, pg.ev_comp[nxt_s], 0);
-                                    const auto& ln = tier_pool.layout_for(peer_jobs[pi][g + 1].q);
+                                    const auto ln = tier_pool.layout_for(lw.moe_layer_idx, peer_jobs[pi][g + 1].eid);
                                     cudaMemcpyAsync(pg.d_stage[nxt_s], peer_jobs[pi][g + 1].ptr, ln.total_bytes,
                                                     cudaMemcpyHostToDevice, pg.dma_stream);
                                     cudaEventRecord(pg.ev_dma[nxt_s], pg.dma_stream);
@@ -1402,10 +2048,14 @@ void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, in
                                 cudaStreamWaitEvent(pg.stream, pg.ev_dma[cur_s], 0);
                                 blob_ptr = pg.d_stage[cur_s];
                             }
-                            const bool h64 = ergo_expert_is_hadamard(layout.quant);
-                            ergo_moe_expert_up_relu2(h64 ? pg.d_norm_h64 : pg.d_norm, blob_ptr, layout, pg.d_inter, pg.stream);
-                            if (h64) ergo_hadamard64_rows_f32(pg.d_inter, pg.d_inter, 1, cfg.moe_intermediate_size, pg.stream);
-                            ergo_moe_expert_down(pg.d_inter, blob_ptr, layout, pg.d_out, pg.stream);
+                            if (layout.quant == ErgoExpertQuant::EXL3) {
+                                run_exl3_expert_single(pg.d_norm, blob_ptr, layout, pg.d_exl3_xh, pg.d_inter, pg.d_out, pg.stream);
+                            } else {
+                                const bool h64 = ergo_expert_is_hadamard(layout.quant);
+                                ergo_moe_expert_up_relu2(h64 ? pg.d_norm_h64 : pg.d_norm, blob_ptr, layout, pg.d_inter, pg.stream);
+                                if (h64) ergo_hadamard64_rows_f32(pg.d_inter, pg.d_inter, 1, cfg.moe_intermediate_size, pg.stream);
+                                ergo_moe_expert_down(pg.d_inter, blob_ptr, layout, pg.d_out, pg.stream);
+                            }
                             if (cur_s >= 0) cudaEventRecord(pg.ev_comp[cur_s], pg.stream);
                             ergo_expert_output_rmsnorm_accum(
                                 pg.d_out, peer_enorm_base + (int64_t)peer_jobs[pi][g].eid * D,
@@ -1433,11 +2083,15 @@ void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, in
                             tier_pool.prefetch_expert(lw.moe_layer_idx, gpu0_jobs[i + 1].eid, i + 1);
                         }
                         auto acq = tier_pool.acquire_prefetched(lw.moe_layer_idx, gpu0_jobs[i].eid, i, stream);
-                        const auto& layout = tier_pool.layout_for(acq.quant);
-                        const bool h64 = ergo_expert_is_hadamard(layout.quant);
-                        ergo_moe_expert_up_relu2(h64 ? d_norm_h64 : d_norm, acq.ptr, layout, d_expert_inter, stream);
-                        if (h64) ergo_hadamard64_rows_f32(d_expert_inter, d_expert_inter, 1, cfg.moe_intermediate_size, stream);
-                        ergo_moe_expert_down(d_expert_inter, acq.ptr, layout, d_expert_out, stream);
+                        const auto layout = tier_pool.layout_for_expert(acq.quant, acq.up_bpb, acq.down_bpb);
+                        if (layout.quant == ErgoExpertQuant::EXL3) {
+                            run_exl3_expert_single(d_norm, acq.ptr, layout, d_exl3_xh, d_expert_inter, d_expert_out, stream);
+                        } else {
+                            const bool h64 = ergo_expert_is_hadamard(layout.quant);
+                            ergo_moe_expert_up_relu2(h64 ? d_norm_h64 : d_norm, acq.ptr, layout, d_expert_inter, stream);
+                            if (h64) ergo_hadamard64_rows_f32(d_expert_inter, d_expert_inter, 1, cfg.moe_intermediate_size, stream);
+                            ergo_moe_expert_down(d_expert_inter, acq.ptr, layout, d_expert_out, stream);
+                        }
                         tier_pool.release_stage(acq.stage_buf, stream);
                         const float* e_norm = lw.expert_out_norm + (int64_t)tp_plan.local_expert_index(gpu0_jobs[i].eid) * D;
                         ergo_expert_output_rmsnorm_accum(d_expert_out, e_norm, gpu0_jobs[i].wt, d_moe_accum, D, cfg.rms_norm_eps, stream);
@@ -1465,11 +2119,15 @@ void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, in
                     try {
                         for (int i = first_nvme; i < n_gpu0; ++i) {
                             auto acq = tier_pool.acquire_prefetched(lw.moe_layer_idx, gpu0_jobs[i].eid, i, stream);
-                            const auto& layout = tier_pool.layout_for(acq.quant);
-                            const bool h64 = ergo_expert_is_hadamard(layout.quant);
-                            ergo_moe_expert_up_relu2(h64 ? d_norm_h64 : d_norm, acq.ptr, layout, d_expert_inter, stream);
-                            if (h64) ergo_hadamard64_rows_f32(d_expert_inter, d_expert_inter, 1, cfg.moe_intermediate_size, stream);
-                            ergo_moe_expert_down(d_expert_inter, acq.ptr, layout, d_expert_out, stream);
+                            const auto layout = tier_pool.layout_for_expert(acq.quant, acq.up_bpb, acq.down_bpb);
+                            if (layout.quant == ErgoExpertQuant::EXL3) {
+                                run_exl3_expert_single(d_norm, acq.ptr, layout, d_exl3_xh, d_expert_inter, d_expert_out, stream);
+                            } else {
+                                const bool h64 = ergo_expert_is_hadamard(layout.quant);
+                                ergo_moe_expert_up_relu2(h64 ? d_norm_h64 : d_norm, acq.ptr, layout, d_expert_inter, stream);
+                                if (h64) ergo_hadamard64_rows_f32(d_expert_inter, d_expert_inter, 1, cfg.moe_intermediate_size, stream);
+                                ergo_moe_expert_down(d_expert_inter, acq.ptr, layout, d_expert_out, stream);
+                            }
                             tier_pool.release_stage(acq.stage_buf, stream);
                             const float* e_norm = lw.expert_out_norm + (int64_t)tp_plan.local_expert_index(gpu0_jobs[i].eid) * D;
                             ergo_expert_output_rmsnorm_accum(d_expert_out, e_norm, gpu0_jobs[i].wt, d_moe_accum, D, cfg.rms_norm_eps, stream);
@@ -1559,6 +2217,7 @@ void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, in
                                 if (do_prof) ++prof_vram1;
                             } else if (cpu_drain_max_experts > 0 &&
                                        tier_pool.is_ram_only_expert(lw.moe_layer_idx, eid, ptr, eq) &&
+                                       eq != ErgoExpertQuant::EXL3 &&
                                        ((ram_seen++ & 1) == 0) &&
                                        (int)(cpu_items.size() + groups[eid].size()) <= max_batch_cpu_out) {
                                 cpu_eids.push_back(eid);
@@ -1588,17 +2247,23 @@ void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, in
                             int out_idx = 0;
                             for (size_t gi = 0; gi < peer_eids[pi].size(); ++gi) {
                                 int eid = peer_eids[pi][gi];
-                                const auto& layout = tier_pool.layout_for(peer_qs[pi][gi]);
+                                const auto layout = tier_pool.layout_for(lw.moe_layer_idx, eid);
                                 const auto& grp = groups[eid];
                                 ErgoBatchRows br{};
                                 br.m = (int)grp.size();
                                 for (int m = 0; m < br.m; ++m) br.idx[m] = grp[m].first;
-                                const bool h64 = ergo_expert_is_hadamard(layout.quant);
-                                ergo_moe_expert_up_relu2_batch(
-                                    h64 ? pg.d_norm_h64 : pg.d_norm, br, D, peer_ptrs[pi][gi], layout, pg.d_inter, pg.stream);
-                                if (h64) ergo_hadamard64_rows_f32(pg.d_inter, pg.d_inter, br.m, cfg.moe_intermediate_size, pg.stream);
-                                ergo_moe_expert_down_batch(
-                                    pg.d_inter, br.m, peer_ptrs[pi][gi], layout, pg.d_out + (size_t)out_idx * D, pg.stream);
+                                if (layout.quant == ErgoExpertQuant::EXL3) {
+                                    run_exl3_expert_batch_small(
+                                        pg.d_norm, br, D, peer_ptrs[pi][gi], layout,
+                                        pg.d_exl3_xh, pg.d_inter, pg.d_out + (size_t)out_idx * D, pg.stream);
+                                } else {
+                                    const bool h64 = ergo_expert_is_hadamard(layout.quant);
+                                    ergo_moe_expert_up_relu2_batch(
+                                        h64 ? pg.d_norm_h64 : pg.d_norm, br, D, peer_ptrs[pi][gi], layout, pg.d_inter, pg.stream);
+                                    if (h64) ergo_hadamard64_rows_f32(pg.d_inter, pg.d_inter, br.m, cfg.moe_intermediate_size, pg.stream);
+                                    ergo_moe_expert_down_batch(
+                                        pg.d_inter, br.m, peer_ptrs[pi][gi], layout, pg.d_out + (size_t)out_idx * D, pg.stream);
+                                }
                                 out_idx += br.m;
                             }
                             cudaMemcpyPeerAsync(pg.d_out_on_0, 0, pg.d_out, pg.dev,
@@ -1614,17 +2279,23 @@ void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, in
                             int eid = g0_eids[i];
                             const float* e_norm = lw.expert_out_norm + (int64_t)tp_plan.local_expert_index(eid) * D;
                             auto acq = tier_pool.acquire_prefetched(lw.moe_layer_idx, eid, i, stream);
-                            const auto& layout = tier_pool.layout_for(acq.quant);
+                            const auto layout = tier_pool.layout_for_expert(acq.quant, acq.up_bpb, acq.down_bpb);
                             const auto& grp = groups[eid];
                             ErgoBatchRows br{};
                             br.m = (int)grp.size();
                             for (int m = 0; m < br.m; ++m) br.idx[m] = grp[m].first;
-                            const bool h64 = ergo_expert_is_hadamard(layout.quant);
-                            ergo_moe_expert_up_relu2_batch(
-                                h64 ? d_norm_h64 : d_norm, br, D, acq.ptr, layout, d_expert_inter, stream);
-                            if (h64) ergo_hadamard64_rows_f32(d_expert_inter, d_expert_inter, br.m, cfg.moe_intermediate_size, stream);
-                            ergo_moe_expert_down_batch(
-                                d_expert_inter, br.m, acq.ptr, layout, d_expert_out, stream);
+                            if (layout.quant == ErgoExpertQuant::EXL3) {
+                                run_exl3_expert_batch_small(
+                                    d_norm, br, D, acq.ptr, layout,
+                                    d_exl3_xh, d_expert_inter, d_expert_out, stream);
+                            } else {
+                                const bool h64 = ergo_expert_is_hadamard(layout.quant);
+                                ergo_moe_expert_up_relu2_batch(
+                                    h64 ? d_norm_h64 : d_norm, br, D, acq.ptr, layout, d_expert_inter, stream);
+                                if (h64) ergo_hadamard64_rows_f32(d_expert_inter, d_expert_inter, br.m, cfg.moe_intermediate_size, stream);
+                                ergo_moe_expert_down_batch(
+                                    d_expert_inter, br.m, acq.ptr, layout, d_expert_out, stream);
+                            }
                             for (int m = 0; m < br.m; ++m) {
                                 ergo_expert_output_rmsnorm_accum(
                                     d_expert_out + (size_t)m * D, e_norm, grp[m].second,
@@ -1759,10 +2430,62 @@ void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, in
                                                       const uint8_t* blob_ptr,
                                                       const ErgoExpertLayout& layout, __nv_bfloat16* w_scratch,
                                                       __nv_bfloat16* exp_x, __nv_bfloat16* exp_inter, float* exp_out,
-                                                      float* gemv_inter, float* gemv_out,
+                                                      float* gemv_inter, float* gemv_out, float* exl3_xh_buf,
                                                       const float* e_norm, const int32_t* d_rids, const float* d_rwts,
                                                       const std::vector<std::pair<int, float>>& grp, float* accum_buf) {
                             const int M = (int)grp.size();
+                            if (layout.quant == ErgoExpertQuant::EXL3) {
+                                if (M >= 4) {
+                                    const uint8_t* up_trellis = blob_ptr + layout.off_up_a;
+                                    const uint16_t* up_suh = reinterpret_cast<const uint16_t*>(blob_ptr + layout.off_up_sc);
+                                    const uint16_t* up_svh = reinterpret_cast<const uint16_t*>(blob_ptr + layout.off_up_b);
+                                    const uint8_t* dn_trellis = blob_ptr + layout.off_down_a;
+                                    const uint16_t* dn_suh = reinterpret_cast<const uint16_t*>(blob_ptr + layout.off_down_sc);
+                                    const uint16_t* dn_svh = reinterpret_cast<const uint16_t*>(blob_ptr + layout.off_down_b);
+
+                                    ergo_gather_rows_bf16(norm_buf, d_rids, exp_x, M, D, st_exec);
+                                    ergo_exl3_hadamard128_pre_bf16_to_bf16(exp_x, up_suh, exp_x, M, D, st_exec);
+                                    ergo_exl3_dequant_inner_bf16(up_trellis, layout.up_bpb, I_moe, D, w_scratch, st_exec);
+                                    cublasStatus_t st_up = cublasGemmEx(
+                                        handle, CUBLAS_OP_T, CUBLAS_OP_N,
+                                        I_moe, M, D, &gemm_alpha,
+                                        w_scratch, CUDA_R_16BF, D,
+                                        exp_x, CUDA_R_16BF, D, &gemm_beta,
+                                        exp_inter, CUDA_R_16BF, I_moe,
+                                        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                                    if (st_up != CUBLAS_STATUS_SUCCESS) {
+                                        throw std::runtime_error("EXL3 expert up cublasGemmEx failed (status=" +
+                                                                 std::to_string((int)st_up) + ")");
+                                    }
+                                    ergo_exl3_hadamard128_post_svh_bf16(exp_inter, up_svh, M, I_moe, true, st_exec);
+
+                                    ergo_exl3_hadamard128_pre_bf16_to_bf16(exp_inter, dn_suh, exp_inter, M, I_moe, st_exec);
+                                    ergo_exl3_dequant_inner_bf16(dn_trellis, layout.down_bpb, D, I_moe, w_scratch, st_exec);
+                                    cublasStatus_t st_dn = cublasGemmEx(
+                                        handle, CUBLAS_OP_T, CUBLAS_OP_N,
+                                        D, M, I_moe, &gemm_alpha,
+                                        w_scratch, CUDA_R_16BF, I_moe,
+                                        exp_inter, CUDA_R_16BF, I_moe, &gemm_beta,
+                                        exp_out, CUDA_R_32F, D,
+                                        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                                    if (st_dn != CUBLAS_STATUS_SUCCESS) {
+                                        throw std::runtime_error("EXL3 expert down cublasGemmEx failed (status=" +
+                                                                 std::to_string((int)st_dn) + ")");
+                                    }
+                                    ergo_exl3_hadamard128_post_svh_f32(exp_out, dn_svh, M, D, st_exec);
+                                    ergo_expert_batch_rmsnorm_accum(
+                                        exp_out, e_norm, d_rids, d_rwts, accum_buf, M, D, cfg.rms_norm_eps, st_exec);
+                                } else {
+                                    for (const auto& tw : grp) {
+                                        run_exl3_expert_single(
+                                            norm_buf + (int64_t)tw.first * D, blob_ptr, layout,
+                                            exl3_xh_buf, gemv_inter, gemv_out, st_exec);
+                                        ergo_expert_output_rmsnorm_accum(
+                                            gemv_out, e_norm, tw.second, accum_buf + (int64_t)tw.first * D, D, cfg.rms_norm_eps, st_exec);
+                                    }
+                                }
+                                return;
+                            }
                             const bool h64 = ergo_expert_is_hadamard(layout.quant);
                             if (M >= 4) {
                                 ergo_gather_rows_bf16(norm_buf, d_rids, exp_x, M, D, st_exec);
@@ -1827,19 +2550,19 @@ void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, in
                                 }
                                 cudaMemsetAsync(pg.d_moe_accum, 0, (size_t)cur_T * D * sizeof(float), pg.stream);
                                 if (!peer_ram_eids[pi].empty()) {
-                                    const auto& l0 = tier_pool.layout_for(peer_ram_qs[pi][0]);
+                                    const auto l0 = tier_pool.layout_for(lw.moe_layer_idx, peer_ram_eids[pi][0]);
                                     cudaMemcpyAsync(pg.d_stage[0], peer_ram_hptrs[pi][0], l0.total_bytes,
                                                     cudaMemcpyHostToDevice, pg.dma_stream);
                                     cudaEventRecord(pg.ev_dma[0], pg.dma_stream);
                                 }
                                 for (size_t gi = 0; gi < peer_eids[pi].size(); ++gi) {
                                     int eid = peer_eids[pi][gi];
-                                    const auto& layout = tier_pool.layout_for(peer_qs[pi][gi]);
+                                    const auto layout = tier_pool.layout_for(lw.moe_layer_idx, eid);
                                     int poff = exp_pack_off[eid];
                                     run_expert_batched(
                                         pg.cublas, pg.stream, pg.d_norm, pg.d_norm_h64, peer_ptrs[pi][gi], layout,
                                         pg.d_expert_w_bf16, pg.d_prefill_exp_x, pg.d_prefill_exp_inter, pg.d_prefill_exp_out,
-                                        pg.d_inter, pg.d_out, peer_enorm_pf + (int64_t)eid * D,
+                                        pg.d_inter, pg.d_out, pg.d_exl3_xh, peer_enorm_pf + (int64_t)eid * D,
                                         pg.d_prefill_row_ids + poff, pg.d_prefill_row_wts + poff,
                                         groups[eid], pg.d_moe_accum);
                                 }
@@ -1848,19 +2571,19 @@ void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, in
                                     if (ri + 1 < peer_ram_eids[pi].size()) {
                                         int nxt_s = (int)((ri + 1) & 1u);
                                         if (ri >= 1) cudaStreamWaitEvent(pg.dma_stream, pg.ev_comp[nxt_s], 0);
-                                        const auto& ln = tier_pool.layout_for(peer_ram_qs[pi][ri + 1]);
+                                        const auto ln = tier_pool.layout_for(lw.moe_layer_idx, peer_ram_eids[pi][ri + 1]);
                                         cudaMemcpyAsync(pg.d_stage[nxt_s], peer_ram_hptrs[pi][ri + 1], ln.total_bytes,
                                                         cudaMemcpyHostToDevice, pg.dma_stream);
                                         cudaEventRecord(pg.ev_dma[nxt_s], pg.dma_stream);
                                     }
                                     cudaStreamWaitEvent(pg.stream, pg.ev_dma[cur_s], 0);
                                     int eid = peer_ram_eids[pi][ri];
-                                    const auto& layout = tier_pool.layout_for(peer_ram_qs[pi][ri]);
+                                    const auto layout = tier_pool.layout_for(lw.moe_layer_idx, eid);
                                     int poff = exp_pack_off[eid];
                                     run_expert_batched(
                                         pg.cublas, pg.stream, pg.d_norm, pg.d_norm_h64, pg.d_stage[cur_s], layout,
                                         pg.d_expert_w_bf16, pg.d_prefill_exp_x, pg.d_prefill_exp_inter, pg.d_prefill_exp_out,
-                                        pg.d_inter, pg.d_out, peer_enorm_pf + (int64_t)eid * D,
+                                        pg.d_inter, pg.d_out, pg.d_exl3_xh, peer_enorm_pf + (int64_t)eid * D,
                                         pg.d_prefill_row_ids + poff, pg.d_prefill_row_wts + poff,
                                         groups[eid], pg.d_moe_accum);
                                     cudaEventRecord(pg.ev_comp[cur_s], pg.stream);
@@ -1889,12 +2612,12 @@ void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, in
                                 int eid = g0_eids[i];
                                 const float* e_norm = lw.expert_out_norm + (int64_t)tp_plan.local_expert_index(eid) * D;
                                 auto acq = tier_pool.acquire_prefetched(lw.moe_layer_idx, eid, i, stream);
-                                const auto& layout = tier_pool.layout_for(acq.quant);
+                                const auto layout = tier_pool.layout_for_expert(acq.quant, acq.up_bpb, acq.down_bpb);
                                 int poff = exp_pack_off[eid];
                                 run_expert_batched(
                                     cublas, stream, d_norm, d_norm_h64, acq.ptr, layout,
                                     d_fp8_dequant_scratch, d_prefill_exp_x, d_prefill_exp_inter, d_prefill_exp_out,
-                                    d_expert_inter, d_expert_out, e_norm,
+                                    d_expert_inter, d_expert_out, d_exl3_xh, e_norm,
                                     d_prefill_row_ids + poff, d_prefill_row_wts + poff,
                                     groups[eid], d_moe_accum);
                                 tier_pool.release_stage(acq.stage_buf, stream);
@@ -2284,9 +3007,11 @@ void ErgoModel::fill_runtime_profile(RuntimeProfile& p) const {
         }
     }
     p.kv_total_mib = (double)(kv_bytes_total * (size_t)std::max(1, tp_size)) / (1024.0 * 1024.0);
-    p.weight_format = cfg.warpgrid_smart_quant
-        ? (cfg.dense_quant + "+" + ergo_expert_quant_name(cfg.hot_expert_quant) + "/" + ergo_expert_quant_name(cfg.cold_expert_quant))
-        : cfg.quant_method;
+    p.weight_format = (has_exl3_weights || cfg.is_exl3())
+        ? ("exl3 (" + cfg.exl3_codebook + ")")
+        : (cfg.warpgrid_smart_quant
+            ? (cfg.dense_quant + "+" + ergo_expert_quant_name(cfg.hot_expert_quant) + "/" + ergo_expert_quant_name(cfg.cold_expert_quant))
+            : cfg.quant_method);
     p.model_load_s = model_load_s;
     p.hybrid_moe = true;
     p.vram_expert_slots = (tier_pool.num_vram_slots() + tier_pool.total_peer_vram_experts()) * std::max(1, tp_size);

@@ -21,6 +21,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -452,16 +453,53 @@ public:
             }
         }
 
-        // Single-file fallbacks (100% backward compatible with single-file checkpoints).
+        // Single-file fallback with highest priority (100% backward compatible).
         const fs::path single_01 = dir_path / "model-00001-of-00001.safetensors";
         if (fs::is_regular_file(single_01, ec)) {
             open(single_01.string());
             return;
         }
-        const fs::path single_plain = dir_path / "model.safetensors";
-        if (fs::is_regular_file(single_plain, ec)) {
-            open(single_plain.string());
+
+        // Index-free directory discovery: collect all *.safetensors files so companion expert shards
+        // alongside model.safetensors (e.g., model.safetensors + model-experts-*.safetensors) are
+        // loaded together, while standalone single-file checkpoints (including model.safetensors)
+        // open directly.
+        std::vector<fs::path> shard_files;
+        if (fs::is_directory(dir_path, ec)) {
+            for (const auto& entry : fs::directory_iterator(dir_path, ec)) {
+                if (ec) break;
+                std::error_code fec;
+                if (!entry.is_regular_file(fec)) continue;
+                const fs::path p = entry.path();
+                if (p.extension() == ".safetensors") {
+                    shard_files.push_back(p);
+                }
+            }
+        }
+        if (shard_files.size() == 1) {
+            open(shard_files[0].string());
             return;
+        }
+        if (shard_files.size() > 1) {
+            std::sort(shard_files.begin(), shard_files.end());
+            try {
+                for (const auto& sf : shard_files) {
+                    std::unordered_map<std::string, TensorMeta> shard_meta;
+                    open_shard(sf.string(), shard_meta);
+                    for (auto& kv : shard_meta) {
+                        auto [it, inserted] = meta_.emplace(kv.first, std::move(kv.second));
+                        if (!inserted) {
+                            throw std::runtime_error(
+                                "Duplicate tensor '" + kv.first + "' found across safetensors shards: " +
+                                shards_.at(it->second.shard_idx).path + " and " + sf.string());
+                        }
+                    }
+                }
+                return;
+            } catch (...) {
+                close_all();
+                throw;
+            }
         }
         throw std::runtime_error("No safetensors checkpoint found in directory: " + model_dir);
     }
