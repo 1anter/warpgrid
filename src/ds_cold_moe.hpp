@@ -874,20 +874,22 @@ public:
     }
 
     template<class Consume>
-    void stage_experts(uint32_t layer, const uint32_t* ids, size_t count, ExpertReadQueue<2>& queue,
-                       std::vector<uint8_t>& first, std::vector<uint8_t>& second, Consume consume) const {
-        std::array<DsColdMoeRecord, 2> records{};
-        std::vector<uint8_t>* buffers[] = {&first, &second};
-        queue.pipeline(count, [&](size_t i, size_t slot) {
-            auto& buffer = *buffers[slot];
-            std::string error;
-            if (!read_expert(layer, ids[i], buffer.data(), buffer.size(), records[slot], error)) {
+    void stage_experts(uint32_t layer, const uint32_t* ids, size_t count,
+                       std::vector<uint8_t>& stage_buf, Consume consume) const {
+        if (count == 0) return;
+        if (!ids) {
+            throw std::invalid_argument("Cold-MoE stage_experts called with null ids");
+        }
+        DsColdMoeRecord rec{};
+        std::string error;
+        for (size_t i = 0; i < count; ++i) {
+            error.clear();
+            if (!read_expert(layer, ids[i], stage_buf.data(), stage_buf.size(), rec, error)) {
                 throw std::runtime_error("Cold-MoE NVMe read failed (layer=" + std::to_string(layer) +
                                          " expert=" + std::to_string(ids[i]) + "): " + error);
             }
-        }, [&](size_t i, size_t slot) {
-            consume(i, records[slot], buffers[slot]->data());
-        });
+            consume(i, rec, stage_buf.data());
+        }
     }
 
     bool read_expert(uint32_t layer, uint32_t orig_expert_id,

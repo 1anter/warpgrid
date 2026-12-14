@@ -17959,10 +17959,10 @@ int main() {
             }
             const auto& cold = p_prof.layers.front().cold_orig;
             size_t seen = 0;
-            ink::ExpertReadQueue<2> queue;
-            queue.start(1);
-            std::vector<uint8_t> spare(stage.size());
-            r.stage_experts(0, cold.data(), cold.size(), queue, stage, spare,
+            r.stage_experts(0, nullptr, 0, stage,
+                [&](size_t, const ink::DsColdMoeRecord&, const uint8_t*) { ++seen; });
+            EXPECT_EQ(seen, 0u);
+            r.stage_experts(0, cold.data(), cold.size(), stage,
                 [&](size_t i, const ink::DsColdMoeRecord& rec, const uint8_t* bytes) {
                     EXPECT_EQ(i, seen);
                     EXPECT_EQ(rec.orig_expert_id, cold[i]);
@@ -17973,8 +17973,12 @@ int main() {
             EXPECT_TRUE(seen > 1);
             EXPECT_EQ(seen, cold.size());
             EXPECT_TRUE(offload_throws([&] {
+                r.stage_experts(0, nullptr, 1, stage,
+                    [](size_t, const ink::DsColdMoeRecord&, const uint8_t*) {});
+            }));
+            EXPECT_TRUE(offload_throws([&] {
                 uint32_t missing = 60;
-                r.stage_experts(0, &missing, 1, queue, stage, spare,
+                r.stage_experts(0, &missing, 1, stage,
                     [](size_t, const ink::DsColdMoeRecord&, const uint8_t*) {});
             }));
             // Reject wrong rank / wrong model_fp / wrong plan

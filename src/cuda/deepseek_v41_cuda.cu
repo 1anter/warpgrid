@@ -715,8 +715,6 @@ struct DeepSeekV41Model::Impl {
     size_t cold_stage_inter_cap = 0;
     size_t cold_stage_hidden_cap = 0;
     std::vector<uint8_t> h_cold_read_buf;
-    std::vector<uint8_t> h_cold_next_buf;
-    ExpertReadQueue<2> cold_reads;
     std::vector<int32_t> h_topk_ids_tmp;
     std::vector<int32_t> h_topk_ids_cold_tmp;
 
@@ -3172,18 +3170,8 @@ struct DeepSeekV41Model::Impl {
 
             for (size_t base = 0; base < cvec.size(); base += kColdMoeStageSlots) {
                 uint32_t chunk_n = (uint32_t)std::min<size_t>(kColdMoeStageSlots, cvec.size() - base);
-                if (chunk_n > 1 && h_cold_next_buf.empty()) {
-                    try {
-                        h_cold_next_buf.resize(h_cold_read_buf.size());
-                        cold_reads.start(1);
-                    } catch (const std::bad_alloc&) {
-                        h_cold_next_buf.clear();
-                    } catch (const std::system_error&) {
-                        h_cold_next_buf.clear();
-                    }
-                }
                 cold_moe_reader.stage_experts(static_cast<uint32_t>(layer_idx), cvec.data() + base,
-                    chunk_n, cold_reads, h_cold_read_buf, h_cold_next_buf,
+                    chunk_n, h_cold_read_buf,
                     [&](size_t s, const DsColdMoeRecord& rec, const uint8_t* bytes) {
                         ++cold_moe_expert_fetches;
                         cold_moe_read_bytes += rec.total_bytes;
@@ -5761,6 +5749,7 @@ void DeepSeekV41Model::fill_cold_moe_metrics(ColdMoeMetrics& cm) const {
     cm.available = true;
     cm.active = impl_ && impl_->cold_moe_plan.active();
     if (cm.active) {
+        cm.total_expert_calls = impl_->cold_moe_expert_fetches;
         cm.pcie_streams = impl_->cold_moe_expert_fetches;
         cm.nvme_bytes_read = impl_->cold_moe_read_bytes;
     }

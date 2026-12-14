@@ -561,6 +561,13 @@ public:
     }
 
     int num_nvme_experts() const { return nvme_experts_count_; }
+    bool has_offloaded_experts() const {
+        if (nvme_experts_count_ > 0) return true;
+        for (const auto& e : entries_) {
+            if (e.h_pinned != nullptr) return true;
+        }
+        return false;
+    }
 
     const ErgoExpertLayout& layout_for(ErgoExpertQuant q) const {
         return layouts_[(int)q];
@@ -780,6 +787,17 @@ public:
     int num_pinned_vram_slots() const { return pinned_vram_experts_used_; }
     int max_pinned_vram_slots() const { return pinned_vram_experts_used_; }
     int num_dynamic_vram_slots() const { return num_dynamic_slots_; }
+    void record_cpu_execution(uint64_t count = 1) {
+        stats_.total_expert_calls += count;
+        stats_.cpu_executions += count;
+    }
+
+    void record_peer_execution(uint64_t vram_hits, uint64_t pcie_streams = 0) {
+        stats_.total_expert_calls += vram_hits + pcie_streams;
+        stats_.vram_hits += vram_hits;
+        stats_.pcie_streams += pcie_streams;
+    }
+
     const TierManagerStats& stats() const { return stats_; }
 };
 

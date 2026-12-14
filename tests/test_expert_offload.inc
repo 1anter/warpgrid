@@ -129,7 +129,21 @@ static void test_expert_pipeline_completion_and_recovery() {
     slots.fill(-1);
     queue.pipeline(3,read,consume);
     EXPECT_EQ(order.size(), 9u);
+    queue.submit(0, []{ throw std::runtime_error("pending slot0 failure"); });
+    EXPECT_TRUE(offload_throws([&]{ queue.pipeline(1, read, consume); }));
+    slots.fill(-1);
+    queue.pipeline(1, read, consume);
+    EXPECT_EQ(order.size(), 10u);
     queue.shutdown();
+
+    ink::ExpertReadQueue<3> q3;
+    q3.start(1);
+    q3.submit(2, [] { throw std::runtime_error("unrelated slot2 failure"); });
+    EXPECT_TRUE(offload_throws([&] {
+        q3.pipeline(2, [](size_t, size_t) {}, [](size_t, size_t) { throw std::runtime_error("cancel"); });
+    }));
+    EXPECT_TRUE(offload_throws([&] { q3.wait(2); }));
+    q3.shutdown();
 }
 
 static void test_expert_slot_failed_replacement() {

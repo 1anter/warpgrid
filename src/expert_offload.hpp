@@ -105,7 +105,12 @@ class ExpertReadBatch {
             const auto n = ::pread(fd, dst, size, static_cast<off_t>(offset));
 #endif
             if (n >= 0) return static_cast<size_t>(n);
-            if (errno != EINTR) throw std::runtime_error("Expert pread failed");
+            const int err = errno;
+            if (err != EINTR) {
+                throw std::system_error(err, std::generic_category(),
+                    "Expert pread failed (offset=" + std::to_string(offset) +
+                    " size=" + std::to_string(size) + ")");
+            }
         }
     }
 
@@ -244,24 +249,29 @@ public:
     template<class Read, class Consume>
     void pipeline(size_t count, Read read, Consume consume) {
         if (count <= 1 || threads_.empty()) {
+            if (count > 0 && !threads_.empty()) wait(0);
             for (size_t i = 0; i < count; ++i) {
                 read(i, 0);
                 consume(i, 0);
             }
             return;
         }
+        size_t i = 0;
+        size_t next = 0;
         try {
-            size_t next = 0;
-            for (size_t i = 0; i < count; ++i) {
+            for (; i < count; ++i) {
                 while (next < count && next - i < kSlots) {
-                    const size_t index = next++;
+                    const size_t index = next;
                     submit(static_cast<int>(index % kSlots), [&, index] { read(index, index % kSlots); });
+                    ++next;
                 }
                 wait(static_cast<int>(i % kSlots));
                 consume(i, i % kSlots);
             }
         } catch (...) {
-            for (int s = 0; s < kSlots; ++s) wait(s, false);
+            for (size_t j = i; j < next; ++j) {
+                wait(static_cast<int>(j % kSlots), false);
+            }
             throw;
         }
     }

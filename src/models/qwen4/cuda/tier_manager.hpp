@@ -746,7 +746,7 @@ public:
                         install_vram_slot(target_slot, gid);
                         ++stats_.vram_promotions;
                     }
-                    ++stats_.pcie_streams;
+                    stats_.pcie_streams += (uint64_t)pcie_groups[gid].size();
                     for (const auto& tw : pcie_groups[gid]) {
                         batch_tok_jobs[tw.first].push_back({target_slot, tw.second});
                     }
