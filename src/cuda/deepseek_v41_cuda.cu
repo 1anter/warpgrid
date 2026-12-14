@@ -2,6 +2,7 @@
 #include "ds_slot_state_io.cuh"
 #include "kernels_exl3.cuh"
 #include "kernels_gguf.cuh"
+#include "../ds_cold_moe.hpp"
 #include "../ds_tp_comm.hpp"
 #include "../prefix_cache.hpp"
 #include "../models/inkling/cuda/kernels.cuh"
@@ -42,6 +43,26 @@ void drop_mmap_pages(const void* ptr, size_t len) {
     if (end > start) {
         ::madvise(reinterpret_cast<void*>(start), (size_t)(end - start), MADV_DONTNEED);
     }
+}
+
+uint64_t read_os_mem_available_bytes() noexcept {
+#ifdef __linux__
+    std::ifstream f("/proc/meminfo");
+    if (!f) return 0u;
+    std::string line;
+    while (std::getline(f, line)) {
+        if (line.rfind("MemAvailable:", 0) == 0) {
+            unsigned long long kb = 0;
+            char unit[16] = {};
+            if (std::sscanf(line.c_str(), "MemAvailable: %llu %15s", &kb, unit) == 2 &&
+                std::strcmp(unit, "kB") == 0) {
+                return static_cast<uint64_t>(kb) * 1024ull;
+            }
+            break;
+        }
+    }
+#endif
+    return 0u;
 }
 
 struct WireWeightMeta {
@@ -176,7 +197,7 @@ struct CudaLayerKv {
     uint8_t* comp_kv = nullptr;
     uint16_t* comp_kv_f16 = nullptr;
     float* comp_kv_scales = nullptr;
-    float* comp_ik = nullptr;
+    uint16_t* comp_ik = nullptr;
     int32_t* topk_sel = nullptr;
 };
 
@@ -249,7 +270,9 @@ struct DeepSeekV41Model::Impl {
     bool worker_h2d_pending = false;
     bool engram_tp = false;
     static constexpr uint32_t kMaxShexpOverlapT = 32u;
-    static constexpr uint32_t kIdxScoreTile = 256u;
+    static constexpr uint32_t kIdxScoreTile = 32u;
+    static constexpr size_t kDefaultMaxBatchGraphs = 4u;
+    static constexpr uint64_t kMinBatchGraphHeadroomBytes = 4ull * 1024ull * 1024ull * 1024ull;
     DsTpNcclComm comm;
     DsEpPlan ep_plan;
     bool has_engram = false;
@@ -656,7 +679,73 @@ struct DeepSeekV41Model::Impl {
     int32_t* h_markov_pin = nullptr;
     float* h_hidden_pin = nullptr;
 
+    // Cold-MoE NVMe offload state (DeepSeek EXL3)
+    static constexpr uint32_t kColdMoeStageSlots = 16u;
+    DsColdMoePlan cold_moe_plan;
+    DsColdMoeStoreReader cold_moe_reader;
+    std::string cold_moe_export_path;
+    int cold_moe_num_layers = 0;
+    int cold_moe_n_experts = 0;
+    uint64_t cold_moe_graph_replays = 0;
+    uint64_t cold_moe_expert_fetches = 0;
+    uint64_t cold_moe_profile_steps = 0;
+    static constexpr uint64_t kColdMoeProfileFlushInterval = 256ull;
+    int32_t* d_cold_expert_to_hot = nullptr;
+    int32_t* b_topk_ids_hot = nullptr;
+    int32_t* b_topk_ids_cold = nullptr;
+    uint32_t* d_cold_miss_flag = nullptr;
+    uint32_t* h_cold_miss_pin = nullptr;
+    float* b_cold_hidden_bak = nullptr;
+    uint64_t* d_expert_hit_counts = nullptr;
+    uint64_t* d_expert_hit_counts_bak = nullptr;
+    uint8_t* d_cold_gate_t = nullptr;
+    uint16_t* d_cold_gate_suh = nullptr;
+    uint16_t* d_cold_gate_svh = nullptr;
+    uint8_t* d_cold_up_t = nullptr;
+    uint16_t* d_cold_up_suh = nullptr;
+    uint16_t* d_cold_up_svh = nullptr;
+    uint8_t* d_cold_down_t = nullptr;
+    uint16_t* d_cold_down_suh = nullptr;
+    uint16_t* d_cold_down_svh = nullptr;
+    size_t cold_stage_gate_t_stride = 0;
+    size_t cold_stage_up_t_stride = 0;
+    size_t cold_stage_down_t_stride = 0;
+    size_t cold_stage_inter_cap = 0;
+    size_t cold_stage_hidden_cap = 0;
+    std::vector<uint8_t> h_cold_read_buf;
+    std::vector<int32_t> h_topk_ids_tmp;
+    std::vector<int32_t> h_topk_ids_cold_tmp;
+
+    void maybe_flush_expert_profile(bool force = false) {
+        if (!d_expert_hit_counts || cold_moe_export_path.empty() || comm.tp_rank != 0 ||
+            cold_moe_num_layers <= 0 || cold_moe_n_experts <= 0) {
+            return;
+        }
+        if (!force) {
+            ++cold_moe_profile_steps;
+            if ((cold_moe_profile_steps % kColdMoeProfileFlushInterval) != 0ull) return;
+        }
+        try {
+            if (stream) cudaStreamSynchronize(stream);
+            size_t total = (size_t)cold_moe_num_layers * (size_t)cold_moe_n_experts;
+            std::vector<uint64_t> h_counts(total, 0ull);
+            if (cudaMemcpy(h_counts.data(), d_expert_hit_counts, total * sizeof(uint64_t), cudaMemcpyDeviceToHost) == cudaSuccess) {
+                std::string err;
+                if (save_ds_expert_profile(cold_moe_export_path, cold_moe_num_layers, cold_moe_n_experts, h_counts, err)) {
+                    if (force) {
+                        fprintf(stderr, "[warpgrid-cold-moe] exported expert routing profile to %s\n", cold_moe_export_path.c_str());
+                    }
+                } else {
+                    fprintf(stderr, "[warpgrid-cold-moe] WARN: failed to export expert profile %s (%s)\n",
+                            cold_moe_export_path.c_str(), err.c_str());
+                }
+            }
+        } catch (...) {}
+    }
+
     ~Impl() {
+        maybe_flush_expert_profile(true);
+        cold_moe_reader.close();
         if (comm.tp_size > 1 && comm.tp_rank == 0) {
             try {
                 DsTpStepCmd cmd{};
@@ -688,6 +777,7 @@ struct DeepSeekV41Model::Impl {
         if (shexp_stream) cudaStreamSynchronize(shexp_stream);
         comm.shutdown();
         if (d_xfer_stage) cudaFree(d_xfer_stage);
+        if (h_cold_miss_pin) cudaFreeHost(h_cold_miss_pin);
         if (h_pos_slot_pin) cudaFreeHost(h_pos_slot_pin);
         if (h_batch_slots_pin) cudaFreeHost(h_batch_slots_pin);
         if (h_batch_pos_pin) cudaFreeHost(h_batch_pos_pin);
@@ -737,6 +827,63 @@ struct DeepSeekV41Model::Impl {
         if (!p) return 0u;
         auto it = alloc_nbytes.find(p);
         return it != alloc_nbytes.end() ? it->second : 0u;
+    }
+
+    void free_dev(void* p) {
+        if (!p) return;
+        alloc_nbytes.erase(p);
+        auto it = std::find(owned_allocs.begin(), owned_allocs.end(), p);
+        if (it != owned_allocs.end()) {
+            *it = owned_allocs.back();
+            owned_allocs.pop_back();
+        }
+        cudaFree(p);
+    }
+
+    size_t total_alloc_nbytes() const {
+        size_t sum = 0u;
+        for (const auto& kv : alloc_nbytes) sum += kv.second;
+        return sum;
+    }
+
+    void log_mem_stage(const char* stage, int tp_rank, int tp_size) const {
+        size_t cuda_free = 0u, cuda_total = 0u;
+        cudaMemGetInfo(&cuda_free, &cuda_total);
+        uint64_t os_avail = read_os_mem_available_bytes();
+        constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+        fprintf(stderr,
+                "[warpgrid-mem] rank %d/%d stage=%s alloc=%.2f GiB cuda_free=%.2f/%.2f GiB os_avail=%.2f GiB\n",
+                tp_rank, tp_size, stage,
+                (double)total_alloc_nbytes() / kGiB,
+                (double)cuda_free / kGiB,
+                (double)cuda_total / kGiB,
+                (double)os_avail / kGiB);
+    }
+
+    size_t max_dynamic_batch_graphs() const {
+        const char* env = std::getenv("WARPGRID_DS_MAX_BATCH_GRAPHS");
+        if (env && env[0] != '\0') {
+            long v = std::strtol(env, nullptr, 10);
+            if (v >= 0 && v <= 64) return (size_t)v;
+        }
+        return kDefaultMaxBatchGraphs;
+    }
+
+    bool can_capture_dynamic_batch_graph(size_t current_count, int tp_rank, int tp_size) {
+        size_t cap = max_dynamic_batch_graphs();
+        bool reject = (current_count >= cap);
+        if (!reject) {
+            size_t cuda_free = 0u, cuda_total = 0u;
+            cudaError_t err = cudaMemGetInfo(&cuda_free, &cuda_total);
+            uint64_t os_avail = read_os_mem_available_bytes();
+            reject = (err == cudaSuccess && cuda_free < kMinBatchGraphHeadroomBytes) ||
+                     (os_avail > 0u && os_avail < kMinBatchGraphHeadroomBytes);
+        }
+        if (tp_size > 1) {
+            uint8_t any_reject = comm.ctrl.allreduce_or_u8(reject ? 1u : 0u, tp_rank);
+            reject = (any_reject != 0u);
+        }
+        return !reject;
     }
 
     bool save_rank_cache(const std::string& cache_path,
@@ -2709,6 +2856,396 @@ struct DeepSeekV41Model::Impl {
         return true;
     }
 
+    // Partition one loaded EXL3 MoE layer into compact GPU-resident hot experts and NVMe-backed cold experts,
+    // freeing the full-size GPU MoE buffers immediately so load-time peak RAM stays low.
+    bool partition_layer_exl3_cold_moe(int layer_idx, CudaLayerWeights& lw,
+                                       DsColdMoeStoreWriter& writer, std::string& err) {
+        if (!cold_moe_plan.active() || layer_idx < 0 || layer_idx >= (int)cold_moe_plan.layers.size()) return true;
+        if (!lw.ffn_gate_exps.is_exl3() || !lw.ffn_up_exps.is_exl3() || !lw.ffn_down_exps.is_exl3()) return true;
+        const auto& lp = cold_moe_plan.layers[(size_t)layer_idx];
+        if (lp.n_cold == 0u || lp.n_hot == 0u) return true;
+
+        const bool parity = lp.parity_split &&
+                            lw.ffn_gate_exps_odd.ptr != nullptr &&
+                            lw.ffn_up_exps_odd.ptr != nullptr &&
+                            lw.ffn_down_exps_odd.ptr != nullptr;
+
+        // 1. Stream each cold expert's exact EXL3 bytes (trellis + suh + svh for w1, w3, w2) to NVMe.
+        std::vector<uint8_t> packed;
+        for (uint32_t orig_e : lp.cold_orig) {
+            const bool is_odd = parity && ((orig_e & 1u) != 0u);
+            const uint32_t pool_idx = parity ? (orig_e >> 1) : orig_e;
+
+            const CudaWeightBuf& wg = is_odd ? lw.ffn_gate_exps_odd : lw.ffn_gate_exps;
+            const CudaWeightBuf& wu = is_odd ? lw.ffn_up_exps_odd : lw.ffn_up_exps;
+            const CudaWeightBuf& wd = is_odd ? lw.ffn_down_exps_odd : lw.ffn_down_exps;
+
+            const uint16_t* g_suh_src = (parity ? lw.ffn_gate_exps.exl3_suh : wg.exl3_suh) + (size_t)orig_e * wg.cols;
+            const uint16_t* g_svh_src = wg.exl3_svh + (size_t)pool_idx * wg.rows;
+            const uint16_t* u_suh_src = (parity ? lw.ffn_up_exps.exl3_suh : wu.exl3_suh) + (size_t)orig_e * wu.cols;
+            const uint16_t* u_svh_src = wu.exl3_svh + (size_t)pool_idx * wu.rows;
+            const uint16_t* d_suh_src = wd.exl3_suh + (size_t)pool_idx * wd.cols;
+            const uint16_t* d_svh_src = (parity ? lw.ffn_down_exps.exl3_svh : wd.exl3_svh) + (size_t)orig_e * wd.rows;
+
+            DsColdMoeRecord rec{};
+            rec.layer = (uint32_t)layer_idx;
+            rec.orig_expert_id = orig_e;
+            rec.is_odd = is_odd ? 1u : 0u;
+            rec.gate_bits = wg.exl3_bits;
+            rec.up_bits = wu.exl3_bits;
+            rec.down_bits = wd.exl3_bits;
+            rec.gate_rows = wg.rows;
+            rec.gate_cols = wg.cols;
+            rec.down_rows = wd.rows;
+            rec.down_cols = wd.cols;
+            rec.gate_t_bytes = wg.group_stride_bytes;
+            rec.up_t_bytes = wu.group_stride_bytes;
+            rec.down_t_bytes = wd.group_stride_bytes;
+            rec.suh_gate_bytes = wg.cols * (uint32_t)sizeof(uint16_t);
+            rec.svh_gate_bytes = wg.rows * (uint32_t)sizeof(uint16_t);
+            rec.suh_up_bytes = wu.cols * (uint32_t)sizeof(uint16_t);
+            rec.svh_up_bytes = wu.rows * (uint32_t)sizeof(uint16_t);
+            rec.suh_down_bytes = wd.cols * (uint32_t)sizeof(uint16_t);
+            rec.svh_down_bytes = wd.rows * (uint32_t)sizeof(uint16_t);
+
+            packed.resize((size_t)rec.expected_total_bytes());
+            size_t off = 0u;
+            auto pull = [&](const void* d_src, size_t nb) {
+                cuda_check(cudaMemcpy(packed.data() + off, d_src, nb, cudaMemcpyDeviceToHost), "cold_moe_d2h");
+                off += nb;
+            };
+            pull(wg.ptr + (size_t)pool_idx * wg.group_stride_bytes, rec.gate_t_bytes);
+            pull(g_suh_src, rec.suh_gate_bytes);
+            pull(g_svh_src, rec.svh_gate_bytes);
+            pull(wu.ptr + (size_t)pool_idx * wu.group_stride_bytes, rec.up_t_bytes);
+            pull(u_suh_src, rec.suh_up_bytes);
+            pull(u_svh_src, rec.svh_up_bytes);
+            pull(wd.ptr + (size_t)pool_idx * wd.group_stride_bytes, rec.down_t_bytes);
+            pull(d_suh_src, rec.suh_down_bytes);
+            pull(d_svh_src, rec.svh_down_bytes);
+
+            if (!writer.append_expert(rec, packed.data(), err)) return false;
+        }
+
+        // 2. Compact hot experts into right-sized GPU buffers and free full-size buffers immediately.
+        auto compact_single = [&](CudaWeightBuf& wb, const std::vector<uint32_t>& keep_orig) {
+            uint32_t n_keep = (uint32_t)keep_orig.size();
+            uint8_t* new_t = alloc_dev<uint8_t>((size_t)n_keep * wb.group_stride_bytes);
+            uint16_t* new_suh = alloc_dev<uint16_t>((size_t)n_keep * wb.cols);
+            uint16_t* new_svh = alloc_dev<uint16_t>((size_t)n_keep * wb.rows);
+            for (uint32_t k = 0u; k < n_keep; ++k) {
+                uint32_t oe = keep_orig[k];
+                cuda_check(cudaMemcpy(new_t + (size_t)k * wb.group_stride_bytes,
+                                      wb.ptr + (size_t)oe * wb.group_stride_bytes,
+                                      wb.group_stride_bytes, cudaMemcpyDeviceToDevice), "cold_moe_compact_t");
+                cuda_check(cudaMemcpy(new_suh + (size_t)k * wb.cols,
+                                      wb.exl3_suh + (size_t)oe * wb.cols,
+                                      (size_t)wb.cols * sizeof(uint16_t), cudaMemcpyDeviceToDevice), "cold_moe_compact_suh");
+                cuda_check(cudaMemcpy(new_svh + (size_t)k * wb.rows,
+                                      wb.exl3_svh + (size_t)oe * wb.rows,
+                                      (size_t)wb.rows * sizeof(uint16_t), cudaMemcpyDeviceToDevice), "cold_moe_compact_svh");
+            }
+            const void* old_t = wb.ptr;
+            const void* old_su = wb.exl3_suh;
+            const void* old_sv = wb.exl3_svh;
+            wb.ptr = new_t;
+            wb.exl3_suh = new_suh;
+            wb.exl3_svh = new_svh;
+            wb.groups = n_keep;
+            wb.e_start = 0u;
+            wb.e_count = n_keep;
+            free_dev(const_cast<void*>(old_t));
+            free_dev(const_cast<void*>(old_su));
+            free_dev(const_cast<void*>(old_sv));
+        };
+
+        auto compact_parity = [&](CudaWeightBuf& wb_even, CudaWeightBuf& wb_odd, bool shard_col) {
+            uint32_t n_half = (uint32_t)lp.hot_even_orig.size();
+            uint32_t n_tot = n_half * 2u;
+            uint8_t* new_te = alloc_dev<uint8_t>((size_t)n_half * wb_even.group_stride_bytes);
+            uint8_t* new_to = alloc_dev<uint8_t>((size_t)n_half * wb_odd.group_stride_bytes);
+            uint16_t* new_sue = nullptr;
+            uint16_t* new_suo = nullptr;
+            uint16_t* new_sve = nullptr;
+            uint16_t* new_svo = nullptr;
+            if (shard_col) {
+                new_sue = alloc_dev<uint16_t>((size_t)n_half * wb_even.cols);
+                new_suo = alloc_dev<uint16_t>((size_t)n_half * wb_odd.cols);
+                new_sve = alloc_dev<uint16_t>((size_t)n_tot * wb_even.rows);
+            } else {
+                new_sue = alloc_dev<uint16_t>((size_t)n_tot * wb_even.cols);
+                new_sve = alloc_dev<uint16_t>((size_t)n_half * wb_even.rows);
+                new_svo = alloc_dev<uint16_t>((size_t)n_half * wb_odd.rows);
+            }
+            for (uint32_t k = 0u; k < n_half; ++k) {
+                uint32_t oe = lp.hot_even_orig[k];
+                uint32_t oo = lp.hot_odd_orig[k];
+                uint32_t pe = oe >> 1;
+                uint32_t po = oo >> 1;
+                cuda_check(cudaMemcpy(new_te + (size_t)k * wb_even.group_stride_bytes,
+                                      wb_even.ptr + (size_t)pe * wb_even.group_stride_bytes,
+                                      wb_even.group_stride_bytes, cudaMemcpyDeviceToDevice), "cold_moe_par_te");
+                cuda_check(cudaMemcpy(new_to + (size_t)k * wb_odd.group_stride_bytes,
+                                      wb_odd.ptr + (size_t)po * wb_odd.group_stride_bytes,
+                                      wb_odd.group_stride_bytes, cudaMemcpyDeviceToDevice), "cold_moe_par_to");
+                if (shard_col) {
+                    cuda_check(cudaMemcpy(new_sue + (size_t)k * wb_even.cols,
+                                          wb_even.exl3_suh + (size_t)pe * wb_even.cols,
+                                          (size_t)wb_even.cols * sizeof(uint16_t), cudaMemcpyDeviceToDevice), "cold_moe_par_sue");
+                    cuda_check(cudaMemcpy(new_suo + (size_t)k * wb_odd.cols,
+                                          wb_odd.exl3_suh + (size_t)po * wb_odd.cols,
+                                          (size_t)wb_odd.cols * sizeof(uint16_t), cudaMemcpyDeviceToDevice), "cold_moe_par_suo");
+                    cuda_check(cudaMemcpy(new_sve + (size_t)(2u * k) * wb_even.rows,
+                                          wb_even.exl3_svh + (size_t)oe * wb_even.rows,
+                                          (size_t)wb_even.rows * sizeof(uint16_t), cudaMemcpyDeviceToDevice), "cold_moe_par_sve0");
+                    cuda_check(cudaMemcpy(new_sve + (size_t)(2u * k + 1u) * wb_even.rows,
+                                          wb_even.exl3_svh + (size_t)oo * wb_even.rows,
+                                          (size_t)wb_even.rows * sizeof(uint16_t), cudaMemcpyDeviceToDevice), "cold_moe_par_sve1");
+                } else {
+                    cuda_check(cudaMemcpy(new_sue + (size_t)(2u * k) * wb_even.cols,
+                                          wb_even.exl3_suh + (size_t)oe * wb_even.cols,
+                                          (size_t)wb_even.cols * sizeof(uint16_t), cudaMemcpyDeviceToDevice), "cold_moe_par_sue0");
+                    cuda_check(cudaMemcpy(new_sue + (size_t)(2u * k + 1u) * wb_even.cols,
+                                          wb_even.exl3_suh + (size_t)oo * wb_even.cols,
+                                          (size_t)wb_even.cols * sizeof(uint16_t), cudaMemcpyDeviceToDevice), "cold_moe_par_sue1");
+                    cuda_check(cudaMemcpy(new_sve + (size_t)k * wb_even.rows,
+                                          wb_even.exl3_svh + (size_t)pe * wb_even.rows,
+                                          (size_t)wb_even.rows * sizeof(uint16_t), cudaMemcpyDeviceToDevice), "cold_moe_par_sve");
+                    cuda_check(cudaMemcpy(new_svo + (size_t)k * wb_odd.rows,
+                                          wb_odd.exl3_svh + (size_t)po * wb_odd.rows,
+                                          (size_t)wb_odd.rows * sizeof(uint16_t), cudaMemcpyDeviceToDevice), "cold_moe_par_svo");
+                }
+            }
+            const void* old_te = wb_even.ptr;
+            const void* old_to = wb_odd.ptr;
+            const void* old_sue = wb_even.exl3_suh;
+            const void* old_suo = wb_odd.exl3_suh;
+            const void* old_sve = wb_even.exl3_svh;
+            const void* old_svo = wb_odd.exl3_svh;
+            wb_even.ptr = new_te;
+            wb_odd.ptr = new_to;
+            wb_even.exl3_suh = new_sue;
+            wb_odd.exl3_suh = new_suo;
+            wb_even.exl3_svh = new_sve;
+            wb_odd.exl3_svh = new_svo;
+            wb_even.groups = n_half;
+            wb_odd.groups = n_half;
+            wb_even.e_start = 0u;
+            wb_odd.e_start = 0u;
+            wb_even.e_count = n_tot;
+            wb_odd.e_count = n_tot;
+            free_dev(const_cast<void*>(old_te));
+            free_dev(const_cast<void*>(old_to));
+            free_dev(const_cast<void*>(old_sue));
+            free_dev(const_cast<void*>(old_suo));
+            free_dev(const_cast<void*>(old_sve));
+            free_dev(const_cast<void*>(old_svo));
+        };
+
+        if (parity) {
+            compact_parity(lw.ffn_gate_exps, lw.ffn_gate_exps_odd, false);
+            compact_parity(lw.ffn_up_exps, lw.ffn_up_exps_odd, false);
+            compact_parity(lw.ffn_down_exps, lw.ffn_down_exps_odd, true);
+        } else {
+            compact_single(lw.ffn_gate_exps, lp.hot_orig);
+            compact_single(lw.ffn_up_exps, lp.hot_orig);
+            compact_single(lw.ffn_down_exps, lp.hot_orig);
+        }
+        return true;
+    }
+
+    void alloc_cold_moe_runtime(const DeepSeekConfig& cfg, size_t Tmax, size_t max_slots_u,
+                                const std::string& export_path) {
+        cold_moe_num_layers = cfg.num_hidden_layers;
+        cold_moe_n_experts = cfg.n_routed_experts;
+        cold_moe_export_path = export_path;
+        if (!export_path.empty() && cfg.num_hidden_layers > 0 && cfg.n_routed_experts > 0) {
+            size_t total_hits = (size_t)cfg.num_hidden_layers * (size_t)cfg.n_routed_experts;
+            d_expert_hit_counts = alloc_dev<uint64_t>(total_hits);
+            if (cold_moe_plan.active()) {
+                d_expert_hit_counts_bak = alloc_dev<uint64_t>(total_hits);
+            }
+        }
+        if (!cold_moe_plan.active()) return;
+
+        size_t E = (size_t)cfg.n_routed_experts;
+        size_t L = (size_t)cfg.num_hidden_layers;
+        size_t top_k_sz = (size_t)std::max(1, cfg.num_experts_per_tok);
+        std::vector<int32_t> h_remap(L * E, -1);
+        for (size_t l = 0; l < L; ++l) {
+            const auto& lp = cold_moe_plan.layers[l];
+            std::memcpy(h_remap.data() + l * E, lp.expert_to_hot.data(), E * sizeof(int32_t));
+        }
+        d_cold_expert_to_hot = alloc_dev<int32_t>(L * E);
+        cuda_check(cudaMemcpy(d_cold_expert_to_hot, h_remap.data(), L * E * sizeof(int32_t), cudaMemcpyHostToDevice), "cold_moe_h2d_remap");
+        b_topk_ids_hot = alloc_dev<int32_t>(Tmax * top_k_sz);
+        b_topk_ids_cold = alloc_dev<int32_t>(Tmax * top_k_sz);
+        // [0] = graph-wide sticky cold miss flag; [1] = per-layer eager cold miss flag.
+        d_cold_miss_flag = alloc_dev<uint32_t>(2u);
+        cuda_check(cudaHostAlloc(&h_cold_miss_pin, sizeof(uint32_t), cudaHostAllocDefault), "cudaHostAlloc(h_cold_miss_pin)");
+        *h_cold_miss_pin = 0u;
+        size_t bak_rows = std::max<size_t>(32u, max_slots_u);
+        b_cold_hidden_bak = alloc_dev<float>(bak_rows * (size_t)cfg.hidden_size);
+
+        size_t max_g_t = 0, max_u_t = 0, max_d_t = 0;
+        size_t max_inter = 0, max_hidden = (size_t)cfg.hidden_size;
+        for (const auto& lw : layers) {
+            auto consider = [&](const CudaWeightBuf& wg, const CudaWeightBuf& wu, const CudaWeightBuf& wd) {
+                if (!wg.is_exl3() || !wu.is_exl3() || !wd.is_exl3()) return;
+                max_g_t = std::max<size_t>(max_g_t, wg.group_stride_bytes);
+                max_u_t = std::max<size_t>(max_u_t, wu.group_stride_bytes);
+                max_d_t = std::max<size_t>(max_d_t, wd.group_stride_bytes);
+                max_inter = std::max<size_t>(max_inter, wg.rows);
+                max_hidden = std::max<size_t>(max_hidden, wg.cols);
+            };
+            consider(lw.ffn_gate_exps, lw.ffn_up_exps, lw.ffn_down_exps);
+            consider(lw.ffn_gate_exps_odd, lw.ffn_up_exps_odd, lw.ffn_down_exps_odd);
+        }
+        cold_stage_gate_t_stride = max_g_t;
+        cold_stage_up_t_stride = max_u_t;
+        cold_stage_down_t_stride = max_d_t;
+        cold_stage_inter_cap = max_inter;
+        cold_stage_hidden_cap = max_hidden;
+
+        const size_t S = kColdMoeStageSlots;
+        d_cold_gate_t = alloc_dev<uint8_t>(S * max_g_t);
+        d_cold_gate_suh = alloc_dev<uint16_t>(S * max_hidden);
+        d_cold_gate_svh = alloc_dev<uint16_t>(S * max_inter);
+        d_cold_up_t = alloc_dev<uint8_t>(S * max_u_t);
+        d_cold_up_suh = alloc_dev<uint16_t>(S * max_hidden);
+        d_cold_up_svh = alloc_dev<uint16_t>(S * max_inter);
+        d_cold_down_t = alloc_dev<uint8_t>(S * max_d_t);
+        d_cold_down_suh = alloc_dev<uint16_t>(S * max_inter);
+        d_cold_down_svh = alloc_dev<uint16_t>(S * max_hidden);
+
+        size_t max_one_rec = max_g_t + max_u_t + max_d_t +
+                             (3u * max_hidden + 3u * max_inter) * sizeof(uint16_t);
+        h_cold_read_buf.resize(max_one_rec);
+        h_topk_ids_tmp.resize(Tmax * top_k_sz);
+        h_topk_ids_cold_tmp.resize(Tmax * top_k_sz);
+    }
+
+    // Eagerly pread and accumulate any cold experts routed in layer_idx on top of b_sub_out (or out_bf16).
+    void run_exl3_moe_cold_staged(int layer_idx, const CudaLayerWeights& lw,
+                                  uint32_t T, uint32_t top_k_u, float swiglu_clamp,
+                                  bool norm_is_bf16, bool accum_bf16, uint16_t* out_bf16) {
+        if (!cold_moe_plan.active() || !cold_moe_reader.is_open()) return;
+        const size_t slots = (size_t)T * (size_t)top_k_u;
+        if (slots == 0u) return;
+
+        cuda_check(cudaMemcpyAsync(h_cold_miss_pin, d_cold_miss_flag + 1, sizeof(uint32_t),
+                                   cudaMemcpyDeviceToHost, stream), "cold_moe_d2h_flag");
+        cuda_check(cudaStreamSynchronize(stream), "cold_moe_flag_sync");
+        if (*h_cold_miss_pin == 0u) return;
+
+        if (h_topk_ids_tmp.size() < slots) h_topk_ids_tmp.resize(slots);
+        if (h_topk_ids_cold_tmp.size() < slots) h_topk_ids_cold_tmp.resize(slots);
+        cuda_check(cudaMemcpy(h_topk_ids_tmp.data(), b_topk_ids, slots * sizeof(int32_t),
+                              cudaMemcpyDeviceToHost), "cold_moe_d2h_topk");
+
+        const auto& lp = cold_moe_plan.layers[(size_t)layer_idx];
+        const bool parity = lp.parity_split && lw.ffn_gate_exps_odd.ptr != nullptr;
+
+        std::vector<uint32_t> cold_lists[2];
+        for (size_t i = 0; i < slots; ++i) {
+            int32_t e = h_topk_ids_tmp[i];
+            if (e < 0 || (uint32_t)e >= lp.n_experts) continue;
+            if (lp.expert_to_cold[(size_t)e] < 0) continue;
+            int grp = (parity && ((e & 1) != 0)) ? 1 : 0;
+            auto& vec = cold_lists[grp];
+            if (std::find(vec.begin(), vec.end(), (uint32_t)e) == vec.end()) {
+                vec.push_back((uint32_t)e);
+            }
+        }
+
+        int n_groups = parity ? 2 : 1;
+        for (int grp = 0; grp < n_groups; ++grp) {
+            const auto& cvec = cold_lists[grp];
+            if (cvec.empty()) continue;
+            const CudaWeightBuf& wg = (grp == 1) ? lw.ffn_gate_exps_odd : lw.ffn_gate_exps;
+            const CudaWeightBuf& wu = (grp == 1) ? lw.ffn_up_exps_odd : lw.ffn_up_exps;
+            const CudaWeightBuf& wd = (grp == 1) ? lw.ffn_down_exps_odd : lw.ffn_down_exps;
+
+            for (size_t base = 0; base < cvec.size(); base += kColdMoeStageSlots) {
+                uint32_t chunk_n = (uint32_t)std::min<size_t>(kColdMoeStageSlots, cvec.size() - base);
+                for (uint32_t s = 0u; s < chunk_n; ++s) {
+                    uint32_t orig_e = cvec[base + s];
+                    DsColdMoeRecord rec{};
+                    std::string err;
+                    if (!cold_moe_reader.read_expert((uint32_t)layer_idx, orig_e,
+                                                     h_cold_read_buf.data(), h_cold_read_buf.size(),
+                                                     rec, err)) {
+                        throw std::runtime_error("Cold-MoE NVMe read failed (layer=" + std::to_string(layer_idx) +
+                                                 " expert=" + std::to_string(orig_e) + "): " + err);
+                    }
+                    ++cold_moe_expert_fetches;
+                    size_t off = 0u;
+                    auto push = [&](void* d_dst, size_t nb) {
+                        cuda_check(cudaMemcpy(d_dst, h_cold_read_buf.data() + off, nb,
+                                              cudaMemcpyHostToDevice), "cold_moe_h2d_stage");
+                        off += nb;
+                    };
+                    push(d_cold_gate_t + (size_t)s * wg.group_stride_bytes, rec.gate_t_bytes);
+                    push(d_cold_gate_suh + (size_t)s * wg.cols, rec.suh_gate_bytes);
+                    push(d_cold_gate_svh + (size_t)s * wg.rows, rec.svh_gate_bytes);
+                    push(d_cold_up_t + (size_t)s * wu.group_stride_bytes, rec.up_t_bytes);
+                    push(d_cold_up_suh + (size_t)s * wu.cols, rec.suh_up_bytes);
+                    push(d_cold_up_svh + (size_t)s * wu.rows, rec.svh_up_bytes);
+                    push(d_cold_down_t + (size_t)s * wd.group_stride_bytes, rec.down_t_bytes);
+                    push(d_cold_down_suh + (size_t)s * wd.cols, rec.suh_down_bytes);
+                    push(d_cold_down_svh + (size_t)s * wd.rows, rec.svh_down_bytes);
+                }
+                for (size_t i = 0; i < slots; ++i) {
+                    int32_t e = h_topk_ids_tmp[i];
+                    int32_t mapped = -1;
+                    for (uint32_t s = 0u; s < chunk_n; ++s) {
+                        if (e == (int32_t)cvec[base + s]) {
+                            mapped = (int32_t)s;
+                            break;
+                        }
+                    }
+                    h_topk_ids_cold_tmp[i] = mapped;
+                }
+                cuda_check(cudaMemcpyAsync(b_topk_ids_cold, h_topk_ids_cold_tmp.data(),
+                                           slots * sizeof(int32_t), cudaMemcpyHostToDevice, stream),
+                           "cold_moe_h2d_ids");
+
+                const uint16_t* down_suh_fused = (wd.cols == wg.rows) ? d_cold_down_suh : nullptr;
+                bool act_is_f16_xh = false;
+                cuda_exl3::launch_exl3_moe_gate_up_swiglu(
+                    b_norm,
+                    d_cold_gate_t, d_cold_gate_suh, d_cold_gate_svh, wg.exl3_bits, wg.group_stride_bytes,
+                    d_cold_up_t, d_cold_up_suh, d_cold_up_svh, wu.exl3_bits, wu.group_stride_bytes,
+                    b_topk_ids_cold, b_exl3_xh, b_ffn_act,
+                    T, top_k_u, wg.rows, wg.cols,
+                    0u, chunk_n, swiglu_clamp, stream,
+                    b_ffn_gate, b_ffn_up, down_suh_fused, &act_is_f16_xh, false, norm_is_bf16,
+                    nullptr, nullptr);
+                if (accum_bf16 && out_bf16 != nullptr) {
+                    cuda_exl3::launch_exl3_moe_down_accum_bf16(
+                        b_ffn_act,
+                        d_cold_down_t, d_cold_down_suh, d_cold_down_svh, wd.exl3_bits, wd.group_stride_bytes,
+                        b_topk_ids_cold, b_topk_w, b_exl3_xh, out_bf16,
+                        T, top_k_u, wd.rows, wd.cols,
+                        0u, chunk_n, stream,
+                        wg.exl3_bits == wu.exl3_bits, act_is_f16_xh, nullptr);
+                } else {
+                    cuda_exl3::launch_exl3_moe_down_accum(
+                        b_ffn_act,
+                        d_cold_down_t, d_cold_down_suh, d_cold_down_svh, wd.exl3_bits, wd.group_stride_bytes,
+                        b_topk_ids_cold, b_topk_w, b_exl3_xh, b_sub_out,
+                        T, top_k_u, wd.rows, wd.cols,
+                        0u, chunk_n, stream,
+                        wg.exl3_bits == wu.exl3_bits, act_is_f16_xh, nullptr, nullptr);
+                }
+                // Sync before reusing host staging buffer for the next chunk.
+                if (base + kColdMoeStageSlots < cvec.size() || grp + 1 < n_groups) {
+                    cuda_check(cudaStreamSynchronize(stream), "cold_moe_chunk_sync");
+                }
+            }
+        }
+    }
+
     void run_linear(const CudaWeightBuf& w, const float* x, float* y, uint32_t T) {
         if (w.is_exl3()) {
             cuda_exl3::launch_exl3_gemv(x, w.ptr, w.exl3_suh, w.exl3_svh, b_exl3_xh, y, T, w.rows, w.cols, w.exl3_bits, stream, w.exl3_n_major);
@@ -3635,7 +4172,7 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
                 size_t max_comp = (size_t)(max_seq / ratio) + 16u;
                 kv_per_slot += comp_raw_est * (size_t)cfg.head_dim * sizeof(float) * (ratio > 1 ? 2u : 1u);
                 kv_per_slot += max_comp * kv_row_bytes;
-                kv_per_slot += max_comp * (size_t)cfg.index_head_dim * sizeof(float);
+                kv_per_slot += max_comp * (size_t)cfg.index_head_dim * sizeof(uint16_t);
             }
         }
         int eff_slots = std::max(1, n_slots);
@@ -3806,6 +4343,77 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
     if (skip_mapped_single_gguf && !rank_cache_dir.empty()) {
         fprintf(stderr, "[warpgrid-rank-cache] Skipping rank cache for single-rank host-mapped GGUF (zero-copy mmap active)\n");
     }
+
+    // Build Cold-MoE NVMe offload plan (DeepSeek EXL3 only; synchronized across all TP ranks).
+    if (tp_size > 1) {
+        int32_t cold_pct_wire = cold_moe.cold_pct;
+        if (tp_rank == 0) {
+            impl_->comm.ctrl.broadcast_bytes(&cold_pct_wire, sizeof(cold_pct_wire));
+        } else {
+            impl_->comm.ctrl.recv_bytes(&cold_pct_wire, sizeof(cold_pct_wire));
+            cold_moe.cold_pct = std::clamp((int)cold_pct_wire, 0, kDsColdMoeMaxPct);
+        }
+    }
+    std::string cold_moe_path;
+    uint64_t cold_moe_model_fp = 0ull;
+    if (cold_moe.enabled()) {
+        if (!impl_->is_exl3) {
+            if (tp_rank == 0) {
+                fprintf(stderr, "[warpgrid-cold-moe] WARN: --cold-moe-pct=%d is only supported for DeepSeek EXL3; ignoring\n",
+                        cold_moe.cold_pct);
+            }
+        } else {
+            // Note: on TP>1 without moe_tp (EP-sharded experts), disable cold-MoE for safety.
+            const bool can_cold_moe = (tp_size <= 1 || moe_tp);
+            if (!can_cold_moe) {
+                if (tp_rank == 0) {
+                    fprintf(stderr, "[warpgrid-cold-moe] WARN: --cold-moe-pct requires TP=1 or TP-sharded EXL3 MoE; ignoring\n");
+                }
+            } else {
+                std::vector<uint64_t> prof_counts;
+                uint8_t has_prof = 0u;
+                if (tp_size <= 1 || tp_rank == 0) {
+                    if (!cold_moe.hot_experts_path.empty()) {
+                        std::string perr;
+                        if (load_ds_expert_profile(cold_moe.hot_experts_path, cfg.num_hidden_layers,
+                                                   cfg.n_routed_experts, prof_counts, perr)) {
+                            has_prof = 1u;
+                            fprintf(stderr, "[warpgrid-cold-moe] loaded expert routing profile from %s\n",
+                                    cold_moe.hot_experts_path.c_str());
+                        } else {
+                            fprintf(stderr, "[warpgrid-cold-moe] WARN: failed to load --hot-experts %s (%s); using default partition\n",
+                                    cold_moe.hot_experts_path.c_str(), perr.c_str());
+                        }
+                    }
+                    if (tp_size > 1) {
+                        impl_->comm.ctrl.broadcast_bytes(&has_prof, 1);
+                        if (has_prof) {
+                            impl_->comm.ctrl.broadcast_bytes(prof_counts.data(), prof_counts.size() * sizeof(uint64_t));
+                        }
+                    }
+                } else {
+                    impl_->comm.ctrl.recv_bytes(&has_prof, 1);
+                    if (has_prof) {
+                        prof_counts.resize((size_t)cfg.num_hidden_layers * (size_t)cfg.n_routed_experts, 0ull);
+                        impl_->comm.ctrl.recv_bytes(prof_counts.data(), prof_counts.size() * sizeof(uint64_t));
+                    }
+                }
+                impl_->cold_moe_plan = DsColdMoePlan::build(
+                    cfg.num_hidden_layers, (uint32_t)cfg.n_routed_experts,
+                    cold_moe.cold_pct, moe_tp_parity,
+                    has_prof ? &prof_counts : nullptr);
+                if (impl_->cold_moe_plan.active() && tp_rank == 0) {
+                    const auto& lp0 = impl_->cold_moe_plan.layers[0];
+                    fprintf(stderr, "[warpgrid-cold-moe] enabled: pct=%d%% hot=%u cold=%u per layer (parity=%d, fp=%016llx, dir=%s)\n",
+                            impl_->cold_moe_plan.cold_pct, lp0.n_hot, lp0.n_cold,
+                            impl_->cold_moe_plan.parity_split ? 1 : 0,
+                            (unsigned long long)impl_->cold_moe_plan.fingerprint,
+                            ds_cold_moe_resolve_dir(cold_moe, rank_cache_dir).c_str());
+                }
+            }
+        }
+    }
+
     const bool rank_cache_eligible = (!rank_cache_dir.empty() && !skip_mapped_single_gguf);
     const bool any_rank_cache = (tp_size <= 1)
         ? rank_cache_eligible
@@ -3816,7 +4424,7 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
     bool rc_local_hit = false;
     bool loaded_from_rank_cache = false;
 
-    if (any_rank_cache) {
+    if (any_rank_cache || impl_->cold_moe_plan.active()) {
         if (tp_size <= 1 || tp_rank == 0) {
             RankCacheModelSpec spec;
             spec.model_path = model_path;
@@ -3838,6 +4446,9 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
             spec.ple_layers = cfg.ple_layers;
             spec.shards = collect_model_shard_metadata(model_path);
             spec.config_json_bytes = exl3_config_json_text;
+            if (impl_->cold_moe_plan.active()) {
+                spec.config_json_bytes += "|cold_moe_fp=" + std::to_string(impl_->cold_moe_plan.fingerprint);
+            }
             rc_model_fp = compute_model_fingerprint(spec);
             if (tp_size > 1) {
                 impl_->comm.ctrl.broadcast_bytes(rc_model_fp.data(), rc_model_fp.size());
@@ -3846,7 +4457,17 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
             impl_->comm.ctrl.recv_bytes(rc_model_fp.data(), rc_model_fp.size());
         }
         rc_rank_fp = derive_rank_fingerprint(rc_model_fp, static_cast<uint32_t>(tp_size), static_cast<uint32_t>(tp_rank));
+        std::memcpy(&cold_moe_model_fp, rc_model_fp.data(), sizeof(cold_moe_model_fp));
+        if (impl_->cold_moe_plan.active()) {
+            uint64_t rank_fp64 = 0ull;
+            std::memcpy(&rank_fp64, rc_rank_fp.data(), sizeof(rank_fp64));
+            cold_moe_path = ds_cold_moe_file_path(
+                ds_cold_moe_resolve_dir(cold_moe, rank_cache_dir),
+                static_cast<uint32_t>(tp_rank), rank_fp64);
+        }
+    }
 
+    if (any_rank_cache) {
         RankCacheReader rc_reader;
         if (!rank_cache_dir.empty()) {
             rc_path = rank_cache_file_path(rank_cache_dir, static_cast<uint32_t>(tp_rank), rc_rank_fp);
@@ -3858,7 +4479,20 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
                                                 static_cast<uint32_t>(tp_size),
                                                 static_cast<uint32_t>(tp_rank),
                                                 rc_flags, val_err)) {
-                    rc_local_hit = true;
+                    if (impl_->cold_moe_plan.active()) {
+                        std::string cm_err;
+                        if (impl_->cold_moe_reader.open_and_validate(
+                                cold_moe_path, static_cast<uint32_t>(tp_size),
+                                static_cast<uint32_t>(tp_rank), impl_->cold_moe_plan,
+                                cold_moe_model_fp, cm_err)) {
+                            rc_local_hit = true;
+                        } else {
+                            fprintf(stderr, "[warpgrid-cold-moe] WARN: rank %d/%d cold-MoE backing file %s invalid/missing (%s); rebuilding via cold load\n",
+                                    tp_rank, tp_size, cold_moe_path.c_str(), cm_err.c_str());
+                        }
+                    } else {
+                        rc_local_hit = true;
+                    }
                 } else {
                     fprintf(stderr, "[warpgrid-rank-cache] WARN: rank %d/%d rejected invalid cache %s (%s); falling back to normal load\n",
                             tp_rank, tp_size, rc_path.c_str(), val_err.c_str());
@@ -3901,6 +4535,7 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
                 impl_->lm_head = CudaWeightBuf{};
                 impl_->layers.clear();
                 impl_->workers_local_embed = false;
+                impl_->cold_moe_reader.close();
                 rc_local_hit = false;
             }
         }
@@ -3931,6 +4566,18 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
     uint32_t topk_cap = (uint32_t)std::max(1, cfg.index_topk);
 
     if (!loaded_from_rank_cache) {
+        DsColdMoeStoreWriter cold_writer;
+        if (impl_->cold_moe_plan.active()) {
+            impl_->cold_moe_reader.close();
+            uint64_t max_cold_recs = 0ull;
+            for (const auto& lp : impl_->cold_moe_plan.layers) max_cold_recs += lp.n_cold;
+            std::string werr;
+            if (!cold_writer.begin(cold_moe_path, static_cast<uint32_t>(tp_size),
+                                   static_cast<uint32_t>(tp_rank), impl_->cold_moe_plan,
+                                   cold_moe_model_fp, max_cold_recs, werr)) {
+                throw std::runtime_error("Cold-MoE NVMe writer begin failed for " + cold_moe_path + ": " + werr);
+            }
+        }
         if (impl_->is_exl3) {
             if (tp_size <= 1 || tp_rank == 0) {
                 st_exl3.open_dir(model_path);
@@ -3999,22 +4646,35 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
                 lw.hc_ffn_base = impl_->load_st_f32(st_exl3, p + "hc_ffn_base", true);
                 lw.hc_ffn_scale = impl_->load_st_f32(st_exl3, p + "hc_ffn_scale", true);
 
+                auto load_exl3_or_dense = [&](const std::string& prefix, bool replicate_tp) -> CudaWeightBuf {
+                    uint8_t is_exl3 = 1;
+                    if (impl_->comm.tp_size <= 1 || impl_->comm.tp_rank == 0) {
+                        is_exl3 = st_exl3.has(prefix + ".trellis") ? 1u : 0u;
+                        if (impl_->comm.tp_size > 1) impl_->comm.ctrl.broadcast_bytes(&is_exl3, 1);
+                    } else {
+                        impl_->comm.ctrl.recv_bytes(&is_exl3, 1);
+                    }
+                    return is_exl3
+                        ? impl_->load_st_exl3(st_exl3, prefix, replicate_tp)
+                        : impl_->load_st_dense(st_exl3, prefix + ".weight", replicate_tp);
+                };
                 if (ratio > 0 && cfg.kv_src[(size_t)l] == l) {
-                    lw.comp_wkv = impl_->load_st_exl3(st_exl3, p + "attn.compressor.wkv", true);
+                    lw.comp_wkv = load_exl3_or_dense(p + "attn.compressor.wkv", true);
                     lw.comp_norm = impl_->load_st_f32(st_exl3, p + "attn.compressor.norm.weight", true);
-                    if (ratio > 1) lw.comp_wgate = impl_->load_st_exl3(st_exl3, p + "attn.compressor.wgate", true);
-                    lw.idx_k = impl_->load_st_exl3(st_exl3, p + "attn.indexer.wk", true);
+                    if (ratio > 1) lw.comp_wgate = load_exl3_or_dense(p + "attn.compressor.wgate", true);
+                    lw.idx_k = load_exl3_or_dense(p + "attn.indexer.wk", true);
                     lw.idx_k_norm = impl_->load_st_f32(st_exl3, p + "attn.indexer.k_norm.weight", true);
                 }
                 if (ratio > 0 && cfg.topk_src[(size_t)l] == l) {
-                    lw.idx_q_b = impl_->load_st_exl3(st_exl3, p + "attn.indexer.wq_b", true);
+                    lw.idx_q_b = load_exl3_or_dense(p + "attn.indexer.wq_b", true);
                     lw.idx_proj = impl_->load_st_dense(st_exl3, p + "attn.indexer.weights_proj.weight", true);
                 }
                 if (cfg.engram_index(l) >= 0 && impl_->has_engram) {
-                    // Replicating the tiny EXL3 engram.wkv (~12 MB) avoids two 191 MB AllReduces in prefill_4k
+                    // Replicating engram.wkv avoids two 191 MB AllReduces in prefill_4k
                     // and two RDMA AllReduces per decode step across all concurrencies.
+                    // Support both EXL3-quantized (.trellis) and lossless dense FP16/BF16 (.weight, e.g. -eb 16).
                     impl_->engram_tp = false;
-                    lw.engram_kv = impl_->load_st_exl3(st_exl3, p + "engram.wkv", true);
+                    lw.engram_kv = load_exl3_or_dense(p + "engram.wkv", true);
                     lw.engram_gate = impl_->load_st_engram_gate(st_exl3, p + "engram.k_weight", p + "engram.q_weight");
                 }
 
@@ -4043,7 +4703,13 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
                     lw.ffn_up_shexp = impl_->load_st_exl3(st_exl3, p + "ffn.shared_experts.w3", false);
                     lw.ffn_down_shexp = impl_->load_st_exl3(st_exl3, p + "ffn.shared_experts.w2", false);
                 }
-                if ((tp_size <= 1 || tp_rank == 0) && (((l + 1) % 4 == 0) || l + 1 == cfg.num_hidden_layers)) {
+                if (impl_->cold_moe_plan.active()) {
+                    std::string perr;
+                    if (!impl_->partition_layer_exl3_cold_moe(l, lw, cold_writer, perr)) {
+                        throw std::runtime_error("Cold-MoE partition failed at layer " + std::to_string(l) + ": " + perr);
+                    }
+                }
+                if (tp_size <= 1 || tp_rank == 0) {
                     st_exl3.evict_all_pages();
                 }
             } else {
@@ -4116,6 +4782,22 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
             }
         }
 
+        if (impl_->cold_moe_plan.active()) {
+            std::string ferr;
+            uint64_t cold_bytes = 0ull;
+            if (!cold_writer.finalize(ferr, &cold_bytes)) {
+                throw std::runtime_error("Cold-MoE NVMe writer finalize failed: " + ferr);
+            }
+            if (!impl_->cold_moe_reader.open_and_validate(
+                    cold_moe_path, static_cast<uint32_t>(tp_size), static_cast<uint32_t>(tp_rank),
+                    impl_->cold_moe_plan, cold_moe_model_fp, ferr)) {
+                throw std::runtime_error("Cold-MoE NVMe reader validation failed: " + ferr);
+            }
+            fprintf(stderr, "[warpgrid-cold-moe] rank %d/%d wrote %.2f GiB cold experts to %s (%zu records)\n",
+                    tp_rank, tp_size, (double)cold_bytes / (1024.0 * 1024.0 * 1024.0),
+                    cold_moe_path.c_str(), impl_->cold_moe_reader.num_records());
+        }
+
         if (rank_cache_eligible && !rc_local_hit) {
             const auto t_w0 = std::chrono::steady_clock::now();
             std::string save_err;
@@ -4135,6 +4817,8 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
         }
     }
 
+    impl_->log_mem_stage("weights", tp_rank, tp_size);
+
     for (int l = 0; l < cfg.num_hidden_layers; ++l) {
         int ratio = cfg.compress_ratio_for(l);
         if (ratio > 0 && cfg.kv_src[(size_t)l] == l) {
@@ -4149,7 +4833,7 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
             } else {
                 impl_->kv_caches[(size_t)l].comp_kv_f16 = impl_->alloc_dev<uint16_t>((size_t)max_slots * max_comp * (size_t)cfg.head_dim);
             }
-            impl_->kv_caches[(size_t)l].comp_ik = impl_->alloc_dev<float>((size_t)max_slots * max_comp * (size_t)cfg.index_head_dim);
+            impl_->kv_caches[(size_t)l].comp_ik = impl_->alloc_dev<uint16_t>((size_t)max_slots * max_comp * (size_t)cfg.index_head_dim);
         }
         if (ratio > 0 && cfg.topk_src[(size_t)l] == l) {
             impl_->kv_caches[(size_t)l].topk_sel = impl_->alloc_dev<int32_t>((size_t)max_batch_tokens * topk_cap);
@@ -4166,6 +4850,7 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
         cudaFree(impl_->d_xfer_stage);
         impl_->d_xfer_stage = nullptr;
     }
+    impl_->log_mem_stage("kv_cache", tp_rank, tp_size);
 
     size_t Tmax = (size_t)max_batch_tokens;
     size_t D = (size_t)cfg.hidden_size;
@@ -4221,7 +4906,8 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
         impl_->b_idx_q = impl_->alloc_dev<float>(idx_q_elems);
     }
     impl_->b_idx_w = impl_->alloc_dev<float>(Tmax * (size_t)std::max(1, cfg.index_head_count));
-    size_t idx_score_rows = std::min<size_t>(std::max<size_t>(Tmax, 32u), (size_t)Impl::kIdxScoreTile);
+    size_t idx_score_cap = std::max<size_t>((size_t)Impl::kIdxScoreTile, (size_t)max_slots);
+    size_t idx_score_rows = std::min<size_t>(std::max<size_t>(Tmax, idx_score_cap), idx_score_cap);
     impl_->b_idx_scores = impl_->alloc_dev<float>(idx_score_rows * (size_t)(max_seq_len + 16));
 
     size_t ple_dim = (size_t)std::max(1, cfg.ple_n_heads * cfg.ple_head_dim);
@@ -4340,6 +5026,9 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
         impl_->registered_shards.push_back(impl_->h_engram_tmp_async.data());
     }
 
+    impl_->alloc_cold_moe_runtime(cfg, Tmax, (size_t)max_slots, cold_moe.export_profile_path);
+    impl_->log_mem_stage("scratch", tp_rank, tp_size);
+
     uint8_t load_exl3_dspark = 0u;
     if (impl_->is_exl3) {
         if (tp_size <= 1 || tp_rank == 0) {
@@ -4386,15 +5075,21 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
         ds.enc_output_norm = impl_->load_st_f32(st_exl3, "mtp.0.main_norm.weight", ds_tp);
         ds.output_norm = impl_->load_st_f32(st_exl3, "mtp.2.norm.weight", ds_tp);
         if (tp_size <= 1 || tp_rank == 0) {
-            ds.markov_w1 = impl_->load_st_bf16_raw(st_exl3, "mtp.2.markov_head.embed.weight");
+            const char* markov_w1_key = st_exl3.has("mtp.2.markov_head.embed.weight")
+                ? "mtp.2.markov_head.embed.weight"
+                : "mtp.2.markov_head.markov_w1.weight";
+            const char* markov_w2_key = st_exl3.has("mtp.2.markov_head.head.weight")
+                ? "mtp.2.markov_head.head.weight"
+                : "mtp.2.markov_head.markov_w2.weight";
+            ds.markov_w1 = impl_->load_st_bf16_raw(st_exl3, markov_w1_key);
             bool can_markov_tp = (impl_->lm_head_tp && tp_size == 2 &&
-                                  (size_t)st_exl3.info("mtp.2.markov_head.head.weight").shape[0] == (size_t)impl_->lm_head_local_v * (size_t)tp_size);
+                                  (size_t)st_exl3.info(markov_w2_key).shape[0] == (size_t)impl_->lm_head_local_v * (size_t)tp_size);
             if (can_markov_tp) {
-                ds.markov_w2 = impl_->load_st_bf16_row_sharded(st_exl3, "mtp.2.markov_head.head.weight",
+                ds.markov_w2 = impl_->load_st_bf16_row_sharded(st_exl3, markov_w2_key,
                                                                (uint32_t)tp_rank * impl_->lm_head_local_v, impl_->lm_head_local_v);
                 ds.markov_tp = true;
             } else {
-                ds.markov_w2 = impl_->load_st_bf16_raw(st_exl3, "mtp.2.markov_head.head.weight");
+                ds.markov_w2 = impl_->load_st_bf16_raw(st_exl3, markov_w2_key);
             }
             ds.markov_rank = (int)ds.markov_w1.cols;
             if (st_exl3.has("mtp.2.confidence_head.proj.weight")) {
@@ -4596,7 +5291,10 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
                 std::vector<uint16_t> h_w1(w1_elems);
                 cuda_check(cudaMemcpy(h_w1.data(), impl_->dspark.markov_w1.ptr, w1_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost), "d2h_markov_w1");
                 impl_->comm.ctrl.broadcast_bytes(h_w1.data(), w1_elems * sizeof(uint16_t));
-                std::vector<uint16_t> h_w2 = impl_->read_st_bf16_slice(st_exl3, "mtp.2.markov_head.head.weight", mhdr[1], mhdr[1]);
+                const char* markov_w2_key = st_exl3.has("mtp.2.markov_head.head.weight")
+                    ? "mtp.2.markov_head.head.weight"
+                    : "mtp.2.markov_head.markov_w2.weight";
+                std::vector<uint16_t> h_w2 = impl_->read_st_bf16_slice(st_exl3, markov_w2_key, mhdr[1], mhdr[1]);
                 impl_->comm.ctrl.broadcast_bytes(h_w2.data(), h_w2.size() * sizeof(uint16_t));
                 st_exl3.evict_all_pages();
             }
@@ -4647,6 +5345,12 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
     }
 
     if (!impl_->dspark.loaded) draft_k = 0;
+
+    if (impl_->d_xfer_stage) {
+        cudaFree(impl_->d_xfer_stage);
+        impl_->d_xfer_stage = nullptr;
+    }
+    impl_->log_mem_stage("post_load", tp_rank, tp_size);
 
     // Compute deterministic 64-bit model fingerprint for persistent SSD slot spill compatibility.
     {
@@ -5060,7 +5764,7 @@ RuntimeProfile DeepSeekV41Model::runtime_profile() const {
         int ratio = cfg.compress_ratio_for(l);
         if (ratio > 0 && l < (int)cfg.kv_src.size() && cfg.kv_src[(size_t)l] == l) {
             size_t max_comp = (size_t)(max_seq_len / ratio) + 16u;
-            size_t block_bytes = kv_row_bytes + (size_t)cfg.index_head_dim * sizeof(float);
+            size_t block_bytes = kv_row_bytes + (size_t)cfg.index_head_dim * sizeof(uint16_t);
             bytes_per_tok += (double)block_bytes / (double)ratio;
             kv_per_slot += impl_->comp_raw_cap * (size_t)cfg.head_dim * sizeof(float) * (ratio > 1 ? 2u : 1u);
             kv_per_slot += max_comp * block_bytes;
@@ -5421,12 +6125,26 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
         cudaMemcpyAsync(impl_->d_tree_pos, impl_->h_tree_pos_pin, (size_t)T * sizeof(int32_t), cudaMemcpyHostToDevice, impl_->stream);
         cudaMemcpyAsync(impl_->d_tree_mask, impl_->h_tree_mask_pin, (size_t)T * sizeof(uint8_t), cudaMemcpyHostToDevice, impl_->stream);
         cudaMemcpyAsync(impl_->d_tree_parent, impl_->h_tree_parent_pin, (size_t)T * sizeof(int32_t), cudaMemcpyHostToDevice, impl_->stream);
-        auto emit_fwd_range = [&](int l_begin, int l_end, bool do_expand, bool do_tail) {
+        if (impl_->cold_moe_plan.active() && impl_->b_cold_hidden_bak != nullptr) {
+            cuda_check(cudaMemcpyAsync(impl_->b_cold_hidden_bak, impl_->b_hidden,
+                                       (size_t)T * D * sizeof(float), cudaMemcpyDeviceToDevice, impl_->stream),
+                       "cold_moe_bak_hidden");
+            if (impl_->d_expert_hit_counts != nullptr && impl_->d_expert_hit_counts_bak != nullptr) {
+                cuda_check(cudaMemcpyAsync(impl_->d_expert_hit_counts_bak, impl_->d_expert_hit_counts,
+                                           (size_t)cfg.num_hidden_layers * (size_t)cfg.n_routed_experts * sizeof(uint64_t),
+                                           cudaMemcpyDeviceToDevice, impl_->stream),
+                           "cold_moe_bak_hits");
+            }
+        }
+        auto emit_fwd_range = [&](int l_begin, int l_end, bool do_expand, bool do_tail, bool allow_cold_stage = false) {
                 uint16_t* sa = impl_->b_streams_a;
                 uint16_t* sb = impl_->b_streams_b;
                 float* pre_attn = impl_->b_hc_pre_a;
                 float* pre_ffn = impl_->b_hc_pre_b;
                 if (do_expand) {
+                    if (impl_->cold_moe_plan.active() && !allow_cold_stage && impl_->d_cold_miss_flag != nullptr) {
+                        cudaMemsetAsync(impl_->d_cold_miss_flag, 0, sizeof(uint32_t), impl_->stream);
+                    }
                     cuda_gguf::launch_mhc_expand(impl_->b_hidden, sa, (uint32_t)T, (uint32_t)D, hc, impl_->stream);
                 }
                 bool have_inv_rms = false;
@@ -5623,7 +6341,8 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
                         }
                     }
                     impl_->run_linear(lw.router, impl_->b_norm, impl_->b_router_logits, (uint32_t)T);
-                    bool fused_router_grp = (T <= 32 && top_k_u > 0u && top_k_u <= 16u &&
+                    bool cold_active = impl_->cold_moe_plan.active();
+                    bool fused_router_grp = (!cold_active && T <= 32 && top_k_u > 0u && top_k_u <= 16u &&
                                              cfg.n_routed_experts <= 512 && lw.ffn_gate_exps.groups > 0u &&
                                              lw.ffn_gate_exps.is_exl3() && lw.ffn_up_exps.is_exl3() &&
                                              lw.ffn_gate_exps.exl3_bits == lw.ffn_up_exps.exl3_bits &&
@@ -5641,6 +6360,26 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
                             impl_->b_topk_ids, impl_->b_topk_w, (uint32_t)T, (uint32_t)cfg.n_routed_experts,
                             (uint32_t)cfg.num_experts_per_tok, lw.router_bias ? 1u : 0u, cfg.route_scale, impl_->stream,
                             router_top_p, (uint32_t)std::max(0, router_min_k));
+                    }
+                    uint64_t* layer_hits = impl_->d_expert_hit_counts
+                        ? (impl_->d_expert_hit_counts + (size_t)l * (size_t)cfg.n_routed_experts)
+                        : nullptr;
+                    const int32_t* moe_topk_ids = impl_->b_topk_ids;
+                    if (cold_active) {
+                        uint32_t* flag_ptr = allow_cold_stage ? (impl_->d_cold_miss_flag + 1) : impl_->d_cold_miss_flag;
+                        if (allow_cold_stage) {
+                            cudaMemsetAsync(flag_ptr, 0, sizeof(uint32_t), impl_->stream);
+                        }
+                        cuda_gguf::launch_cold_moe_remap_ids(
+                            impl_->b_topk_ids,
+                            impl_->d_cold_expert_to_hot + (size_t)l * (size_t)cfg.n_routed_experts,
+                            impl_->b_topk_ids_hot, flag_ptr, layer_hits,
+                            (uint32_t)T * top_k_u, (uint32_t)cfg.n_routed_experts, impl_->stream);
+                        moe_topk_ids = impl_->b_topk_ids_hot;
+                    } else if (layer_hits != nullptr) {
+                        cuda_gguf::launch_cold_moe_remap_ids(
+                            impl_->b_topk_ids, nullptr, nullptr, nullptr, layer_hits,
+                            (uint32_t)T * top_k_u, (uint32_t)cfg.n_routed_experts, impl_->stream);
                     }
                     if (top_k_u > 0u && lw.ffn_gate_exps.groups > 0u) {
                         if (lw.ffn_gate_exps.is_exl3()) {
@@ -5660,7 +6399,7 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
                                 lw.ffn_gate_exps.exl3_bits, lw.ffn_gate_exps.group_stride_bytes,
                                 lw.ffn_up_exps.ptr, lw.ffn_up_exps.exl3_suh, lw.ffn_up_exps.exl3_svh,
                                 lw.ffn_up_exps.exl3_bits, lw.ffn_up_exps.group_stride_bytes,
-                                impl_->b_topk_ids, impl_->b_exl3_xh, impl_->b_ffn_act,
+                                moe_topk_ids, impl_->b_exl3_xh, impl_->b_ffn_act,
                                 (uint32_t)T, top_k_u, lw.ffn_gate_exps.rows, lw.ffn_gate_exps.cols,
                                 lw.ffn_gate_exps.e_start, lw.ffn_gate_exps.e_count, cfg.swiglu_clamp_exp, impl_->stream,
                                 impl_->b_ffn_gate, impl_->b_ffn_up, down_suh_fused, &act_is_f16_xh, fused_router_grp,
@@ -5672,11 +6411,15 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
                                 impl_->b_ffn_act,
                                 lw.ffn_down_exps.ptr, lw.ffn_down_exps.exl3_suh, lw.ffn_down_exps.exl3_svh,
                                 lw.ffn_down_exps.exl3_bits, lw.ffn_down_exps.group_stride_bytes,
-                                impl_->b_topk_ids, impl_->b_topk_w, impl_->b_exl3_xh, impl_->b_sub_out,
+                                moe_topk_ids, impl_->b_topk_w, impl_->b_exl3_xh, impl_->b_sub_out,
                                 (uint32_t)T, top_k_u, lw.ffn_down_exps.rows, lw.ffn_down_exps.cols,
                                 lw.ffn_down_exps.e_start, lw.ffn_down_exps.e_count, impl_->stream,
                                 lw.ffn_gate_exps.exl3_bits == lw.ffn_up_exps.exl3_bits, act_is_f16_xh,
                                 fold_shexp ? &folded_shexp : nullptr, has_parity ? &parity_split : nullptr);
+                            if (cold_active && allow_cold_stage) {
+                                impl_->run_exl3_moe_cold_staged(l, lw, (uint32_t)T, top_k_u, cfg.swiglu_clamp_exp,
+                                                                false, false, nullptr);
+                            }
                         } else if (lw.ffn_gate_exps.type == lw.ffn_up_exps.type &&
                                    lw.ffn_gate_exps.group_stride_bytes == lw.ffn_up_exps.group_stride_bytes) {
                             cuda_gguf::launch_moe_gate_up_swiglu(
@@ -5889,6 +6632,7 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
                     impl_->chained_next_sib_drafts_out[2][2] = 0;
                 }
                 impl_->check_rdma_ok();
+                impl_->maybe_flush_expert_profile(false);
                 return impl_->verify_out_ptr ? impl_->verify_out_ptr[0] : 0;
             }
             if (tp_size > 1 && tp_rank > 0) {
@@ -5909,12 +6653,14 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
                 cuda_check(cudaStreamSynchronize(impl_->stream), "forward_verify_sync");
                 impl_->check_rdma_ok();
                 mark_precommit();
+                impl_->maybe_flush_expert_profile(false);
                 return impl_->verify_out_ptr ? impl_->verify_out_ptr[0] : 0;
             }
             int32_t best = 0;
             cuda_check(cudaMemcpyAsync(&best, impl_->b_argmax, sizeof(int32_t), cudaMemcpyDeviceToHost, impl_->stream), "copy_argmax");
             cuda_check(cudaStreamSynchronize(impl_->stream), "forward_sync");
             impl_->check_rdma_ok();
+            impl_->maybe_flush_expert_profile(false);
             return best;
         };
         auto git = impl_->fwd_graphs.find(gkey);
@@ -5935,7 +6681,7 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
             for (int s = 0; s < n_segs; ++s) {
                 if (n_segs == 3 && s > 0) deliver_engram_layer(s - 1);
                 if (!ok) {
-                    emit_fwd_range(seg_ranges[s][0], seg_ranges[s][1], s == 0, s == n_segs - 1);
+                    emit_fwd_range(seg_ranges[s][0], seg_ranges[s][1], s == 0, s == n_segs - 1, true);
                     continue;
                 }
                 cuda_check(cudaStreamSynchronize(impl_->stream), "graph_pre_sync");
@@ -5962,13 +6708,39 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
                     sg.destroy();
                     impl_->graphs_disabled = true;
                     ok = false;
-                    emit_fwd_range(seg_ranges[s][0], seg_ranges[s][1], s == 0, s == n_segs - 1);
+                    emit_fwd_range(seg_ranges[s][0], seg_ranges[s][1], s == 0, s == n_segs - 1, true);
                 }
             }
+            auto replay_if_cold_miss = [&]() {
+                if (!impl_->cold_moe_plan.active()) return;
+                cuda_check(cudaMemcpyAsync(impl_->h_cold_miss_pin, impl_->d_cold_miss_flag, sizeof(uint32_t),
+                                           cudaMemcpyDeviceToHost, impl_->stream), "cold_moe_graph_d2h");
+                cuda_check(cudaStreamSynchronize(impl_->stream), "cold_moe_graph_sync");
+                uint8_t local_miss = (*impl_->h_cold_miss_pin != 0u) ? 1u : 0u;
+                uint8_t any_miss = (tp_size > 1)
+                    ? impl_->comm.ctrl.allreduce_or_u8(local_miss, tp_rank)
+                    : local_miss;
+                if (any_miss == 0u) return;
+                impl_->cold_moe_graph_replays++;
+                cuda_check(cudaMemcpyAsync(impl_->b_hidden, impl_->b_cold_hidden_bak,
+                                           (size_t)T * D * sizeof(float), cudaMemcpyDeviceToDevice, impl_->stream),
+                           "cold_moe_restore_hidden");
+                if (impl_->d_expert_hit_counts != nullptr && impl_->d_expert_hit_counts_bak != nullptr) {
+                    cuda_check(cudaMemcpyAsync(impl_->d_expert_hit_counts, impl_->d_expert_hit_counts_bak,
+                                               (size_t)cfg.num_hidden_layers * (size_t)cfg.n_routed_experts * sizeof(uint64_t),
+                                               cudaMemcpyDeviceToDevice, impl_->stream),
+                               "cold_moe_restore_hits");
+                }
+                emit_fwd_range(0, cfg.num_hidden_layers, true, true, true);
+            };
             if (ok) {
                 impl_->fwd_graphs[gkey] = sg;
                 if (tp_rank == 0) fprintf(stderr, "[cuda-graph] captured forward T=%d lm_mode=%d segs=%d\n", T, impl_->lm_head_mode, n_segs);
+                if (impl_->fwd_graphs.size() == 1u) {
+                    impl_->log_mem_stage("warmup_graph", tp_rank, tp_size);
+                }
             }
+            replay_if_cold_miss();
             return finish_fwd_graph();
         } else {
             impl_->check_rdma_ok();
@@ -5978,6 +6750,28 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
                 cuda_check(cudaGraphLaunch(git->second.seg[1], impl_->stream), "fwd_graph_launch_s1");
                 deliver_engram_layer(1);
                 cuda_check(cudaGraphLaunch(git->second.seg[2], impl_->stream), "fwd_graph_launch_s2");
+            }
+            if (impl_->cold_moe_plan.active()) {
+                cuda_check(cudaMemcpyAsync(impl_->h_cold_miss_pin, impl_->d_cold_miss_flag, sizeof(uint32_t),
+                                           cudaMemcpyDeviceToHost, impl_->stream), "cold_moe_graph_d2h");
+                cuda_check(cudaStreamSynchronize(impl_->stream), "cold_moe_graph_sync");
+                uint8_t local_miss = (*impl_->h_cold_miss_pin != 0u) ? 1u : 0u;
+                uint8_t any_miss = (tp_size > 1)
+                    ? impl_->comm.ctrl.allreduce_or_u8(local_miss, tp_rank)
+                    : local_miss;
+                if (any_miss != 0u) {
+                    impl_->cold_moe_graph_replays++;
+                    cuda_check(cudaMemcpyAsync(impl_->b_hidden, impl_->b_cold_hidden_bak,
+                                               (size_t)T * D * sizeof(float), cudaMemcpyDeviceToDevice, impl_->stream),
+                               "cold_moe_restore_hidden");
+                    if (impl_->d_expert_hit_counts != nullptr && impl_->d_expert_hit_counts_bak != nullptr) {
+                        cuda_check(cudaMemcpyAsync(impl_->d_expert_hit_counts, impl_->d_expert_hit_counts_bak,
+                                                   (size_t)cfg.num_hidden_layers * (size_t)cfg.n_routed_experts * sizeof(uint64_t),
+                                                   cudaMemcpyDeviceToDevice, impl_->stream),
+                                   "cold_moe_restore_hits");
+                    }
+                    emit_fwd_range(0, cfg.num_hidden_layers, true, true, true);
+                }
             }
             return finish_fwd_graph();
         }
@@ -6215,7 +7009,6 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
                     if (r_total_comp <= first_blk) continue;
                     uint32_t n_new = r_total_comp - first_blk;
                     size_t r_cr_off = (size_t)bp.slots[r] * slot_cr_elems;
-                    size_t ik_off = ((size_t)bp.slots[r] * max_comp + (size_t)first_blk) * (size_t)cfg.index_head_dim;
 
                     cuda_gguf::launch_comp_group_reduce(kv.comp_raw_kv + r_cr_off,
                                                         kv.comp_raw_score ? (kv.comp_raw_score + r_cr_off) : nullptr,
@@ -6223,15 +7016,18 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
                                                         (uint32_t)cfg.head_dim, cfg.rms_norm_eps, impl_->stream,
                                                         first_blk * (uint32_t)ratio, (uint32_t)impl_->comp_raw_cap);
                     impl_->run_linear(lw.idx_k, impl_->b_comp_tmp_kv, impl_->b_idx_k_tmp, n_new);
-                    cuda_gguf::launch_rmsnorm(impl_->b_idx_k_tmp, lw.idx_k_norm, kv.comp_ik + ik_off,
+                    cuda_gguf::launch_rmsnorm(impl_->b_idx_k_tmp, lw.idx_k_norm, impl_->b_idx_k_tmp,
                                               n_new, (uint32_t)cfg.index_head_dim, cfg.rms_norm_eps, impl_->stream);
                     if (n_rot >= 2u) {
                         uint32_t ik_nope = (uint32_t)std::max(0, cfg.index_head_dim - cfg.n_rot);
-                        cuda_gguf::launch_rope_partial(kv.comp_ik + ik_off, n_new, first_blk * (uint32_t)ratio, (uint32_t)ratio,
+                        cuda_gguf::launch_rope_partial(impl_->b_idx_k_tmp, n_new, first_blk * (uint32_t)ratio, (uint32_t)ratio,
                                                        1u, (uint32_t)cfg.index_head_dim, ik_nope, n_rot, 0u, freq_base_l, impl_->stream);
                         cuda_gguf::launch_rope_partial(impl_->b_comp_tmp_kv, n_new, first_blk * (uint32_t)ratio, (uint32_t)ratio,
                                                        1u, (uint32_t)cfg.head_dim, n_nope, n_rot, 0u, freq_base_l, impl_->stream);
                     }
+                    cuda_gguf::launch_kv_write_f16(impl_->b_idx_k_tmp,
+                                                   kv.comp_ik + (size_t)bp.slots[r] * max_comp * (size_t)cfg.index_head_dim,
+                                                   n_new, first_blk, (uint32_t)cfg.index_head_dim, impl_->stream);
                     if (kv.comp_kv) {
                         cuda_gguf::launch_kv_write_fp8(impl_->b_comp_tmp_kv,
                                                        kv.comp_kv + (size_t)bp.slots[r] * max_comp * (size_t)cfg.head_dim,
@@ -6335,7 +7131,6 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
                 uint32_t n_new = total_comp_blocks - first_blk;
                 if (n_new > 0u) {
                     size_t max_comp = (size_t)(max_seq_len / ratio) + 16;
-                    size_t ik_off = ((size_t)slot_id * max_comp + (size_t)first_blk) * (size_t)cfg.index_head_dim;
 
                     cuda_gguf::launch_comp_group_reduce(kv.comp_raw_kv + slot_cr_off,
                                                         kv.comp_raw_score ? (kv.comp_raw_score + slot_cr_off) : nullptr,
@@ -6343,15 +7138,18 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
                                                         (uint32_t)cfg.head_dim, cfg.rms_norm_eps, impl_->stream,
                                                         first_blk * (uint32_t)ratio, (uint32_t)impl_->comp_raw_cap);
                     impl_->run_linear(lw.idx_k, impl_->b_comp_tmp_kv, impl_->b_idx_k_tmp, n_new);
-                    cuda_gguf::launch_rmsnorm(impl_->b_idx_k_tmp, lw.idx_k_norm, kv.comp_ik + ik_off,
+                    cuda_gguf::launch_rmsnorm(impl_->b_idx_k_tmp, lw.idx_k_norm, impl_->b_idx_k_tmp,
                                               n_new, (uint32_t)cfg.index_head_dim, cfg.rms_norm_eps, impl_->stream);
                     if (n_rot >= 2u) {
                         uint32_t ik_nope = (uint32_t)std::max(0, cfg.index_head_dim - cfg.n_rot);
-                        cuda_gguf::launch_rope_partial(kv.comp_ik + ik_off, n_new, first_blk * (uint32_t)ratio, (uint32_t)ratio,
+                        cuda_gguf::launch_rope_partial(impl_->b_idx_k_tmp, n_new, first_blk * (uint32_t)ratio, (uint32_t)ratio,
                                                        1u, (uint32_t)cfg.index_head_dim, ik_nope, n_rot, 0u, freq_base_l, impl_->stream);
                         cuda_gguf::launch_rope_partial(impl_->b_comp_tmp_kv, n_new, first_blk * (uint32_t)ratio, (uint32_t)ratio,
                                                        1u, (uint32_t)cfg.head_dim, n_nope, n_rot, 0u, freq_base_l, impl_->stream);
                     }
+                    cuda_gguf::launch_kv_write_f16(impl_->b_idx_k_tmp,
+                                                   kv.comp_ik + (size_t)slot_id * max_comp * (size_t)cfg.index_head_dim,
+                                                   n_new, first_blk, (uint32_t)cfg.index_head_dim, impl_->stream);
                     if (kv.comp_kv) {
                         cuda_gguf::launch_kv_write_fp8(impl_->b_comp_tmp_kv,
                                                        kv.comp_kv + (size_t)slot_id * max_comp * (size_t)cfg.head_dim,
@@ -6753,6 +7551,23 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
         bool moe_accum_in_ar_bf16 = false;
         if (top_k_u > 0u && lw.ffn_gate_exps.groups > 0u) {
             if (lw.ffn_gate_exps.is_exl3()) {
+                uint64_t* layer_hits = impl_->d_expert_hit_counts
+                    ? (impl_->d_expert_hit_counts + (size_t)l * (size_t)cfg.n_routed_experts)
+                    : nullptr;
+                const int32_t* moe_topk_ids = impl_->b_topk_ids;
+                if (impl_->cold_moe_plan.active()) {
+                    cudaMemsetAsync(impl_->d_cold_miss_flag + 1, 0, sizeof(uint32_t), impl_->stream);
+                    cuda_gguf::launch_cold_moe_remap_ids(
+                        impl_->b_topk_ids,
+                        impl_->d_cold_expert_to_hot + (size_t)l * (size_t)cfg.n_routed_experts,
+                        impl_->b_topk_ids_hot, impl_->d_cold_miss_flag + 1, layer_hits,
+                        (uint32_t)T * top_k_u, (uint32_t)cfg.n_routed_experts, impl_->stream);
+                    moe_topk_ids = impl_->b_topk_ids_hot;
+                } else if (layer_hits != nullptr) {
+                    cuda_gguf::launch_cold_moe_remap_ids(
+                        impl_->b_topk_ids, nullptr, nullptr, nullptr, layer_hits,
+                        (uint32_t)T * top_k_u, (uint32_t)cfg.n_routed_experts, impl_->stream);
+                }
                 const uint16_t* down_suh_fused =
                     (lw.ffn_down_exps.is_exl3() && lw.ffn_down_exps.exl3_suh != nullptr &&
                      lw.ffn_down_exps.e_start == lw.ffn_gate_exps.e_start &&
@@ -6769,7 +7584,7 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
                     lw.ffn_gate_exps.exl3_bits, lw.ffn_gate_exps.group_stride_bytes,
                     lw.ffn_up_exps.ptr, lw.ffn_up_exps.exl3_suh, lw.ffn_up_exps.exl3_svh,
                     lw.ffn_up_exps.exl3_bits, lw.ffn_up_exps.group_stride_bytes,
-                    impl_->b_topk_ids, impl_->b_exl3_xh, impl_->b_ffn_act,
+                    moe_topk_ids, impl_->b_exl3_xh, impl_->b_ffn_act,
                     (uint32_t)T, top_k_u, lw.ffn_gate_exps.rows, lw.ffn_gate_exps.cols,
                     lw.ffn_gate_exps.e_start, lw.ffn_gate_exps.e_count, cfg.swiglu_clamp_exp, impl_->stream,
                     impl_->b_ffn_gate, impl_->b_ffn_up, down_suh_fused, &act_is_f16_xh, false, norm_is_bf16,
@@ -6782,7 +7597,7 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
                         impl_->b_ffn_act,
                         lw.ffn_down_exps.ptr, lw.ffn_down_exps.exl3_suh, lw.ffn_down_exps.exl3_svh,
                         lw.ffn_down_exps.exl3_bits, lw.ffn_down_exps.group_stride_bytes,
-                        impl_->b_topk_ids, impl_->b_topk_w, impl_->b_exl3_xh, ffn_ar_bf16,
+                        moe_topk_ids, impl_->b_topk_w, impl_->b_exl3_xh, ffn_ar_bf16,
                         (uint32_t)T, top_k_u, lw.ffn_down_exps.rows, lw.ffn_down_exps.cols,
                         lw.ffn_down_exps.e_start, lw.ffn_down_exps.e_count, impl_->stream,
                         lw.ffn_gate_exps.exl3_bits == lw.ffn_up_exps.exl3_bits, act_is_f16_xh,
@@ -6793,11 +7608,15 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
                         impl_->b_ffn_act,
                         lw.ffn_down_exps.ptr, lw.ffn_down_exps.exl3_suh, lw.ffn_down_exps.exl3_svh,
                         lw.ffn_down_exps.exl3_bits, lw.ffn_down_exps.group_stride_bytes,
-                        impl_->b_topk_ids, impl_->b_topk_w, impl_->b_exl3_xh, impl_->b_sub_out,
+                        moe_topk_ids, impl_->b_topk_w, impl_->b_exl3_xh, impl_->b_sub_out,
                         (uint32_t)T, top_k_u, lw.ffn_down_exps.rows, lw.ffn_down_exps.cols,
                         lw.ffn_down_exps.e_start, lw.ffn_down_exps.e_count, impl_->stream,
                         lw.ffn_gate_exps.exl3_bits == lw.ffn_up_exps.exl3_bits, act_is_f16_xh,
                         nullptr, has_parity ? &parity_split : nullptr);
+                }
+                if (impl_->cold_moe_plan.active()) {
+                    impl_->run_exl3_moe_cold_staged(l, lw, (uint32_t)T, top_k_u, cfg.swiglu_clamp_exp,
+                                                    norm_is_bf16, moe_accum_in_ar_bf16, ffn_ar_bf16);
                 }
             } else {
                 if (lw.ffn_gate_exps.type == lw.ffn_up_exps.type &&
@@ -7292,6 +8111,7 @@ bool DeepSeekV41Model::forward_batch_verify_ragged_commit_draft(
     uint32_t dgkey = (uint32_t)S * 16u + (uint32_t)next_L;
     auto dgit = impl_->draft_batch_graphs.find(dgkey);
     if (tp_size <= 1 || tp_rank == 0) {
+        if (impl_->cold_moe_plan.active()) return false;
         if (impl_->batch_graphs.find(bkey) == impl_->batch_graphs.end()) return false;
         if (dgit == impl_->draft_batch_graphs.end()) return false;
         if (tp_size > 1) {
@@ -8264,7 +9084,8 @@ void DeepSeekV41Model::draft_tokens_batch_with_conf(const int32_t* anchor_toks, 
             impl_->draft_batch_graph_warmed[gkey] = true;
         } else {
             auto git = impl_->draft_batch_graphs.find(gkey);
-            if (git == impl_->draft_batch_graphs.end()) {
+            if (git == impl_->draft_batch_graphs.end() &&
+                impl_->can_capture_dynamic_batch_graph(impl_->draft_batch_graphs.size(), tp_rank, ds.tp_sharded ? tp_size : 1)) {
                 cuda_check(cudaStreamSynchronize(impl_->stream), "draft_batch_graph_pre_sync");
                 cudaGraph_t graph = nullptr;
                 cudaError_t ce = cudaStreamBeginCapture(impl_->stream, cudaStreamCaptureModeRelaxed);
@@ -9670,12 +10491,15 @@ void DeepSeekV41Model::forward_batch_decode_greedy(
     uint32_t batch_topk_cap = (uint32_t)std::max(1, cfg.index_topk);
     bool batch_skip_indexer = (max_b_pos + 1 <= (int)batch_topk_cap);
 
-    auto emit_batch_range = [&](int l_begin, int l_end, bool do_expand, bool do_tail, bool deliver_inline) {
+    auto emit_batch_range = [&](int l_begin, int l_end, bool do_expand, bool do_tail, bool deliver_inline, bool allow_cold_stage = false) {
         uint16_t* sa = impl_->b_streams_a;
         uint16_t* sb = impl_->b_streams_b;
         float* pre_attn = impl_->b_hc_pre_a;
         float* pre_ffn = impl_->b_hc_pre_b;
         if (do_expand) {
+            if (impl_->cold_moe_plan.active() && !allow_cold_stage && impl_->d_cold_miss_flag != nullptr) {
+                cudaMemsetAsync(impl_->d_cold_miss_flag, 0, sizeof(uint32_t), impl_->stream);
+            }
             cuda_gguf::launch_mhc_expand(impl_->b_hidden, sa, (uint32_t)B, (uint32_t)D, hc, impl_->stream);
         }
 
@@ -9889,7 +10713,8 @@ void DeepSeekV41Model::forward_batch_decode_greedy(
             }
 
             impl_->run_linear(lw.router, impl_->b_norm, impl_->b_router_logits, (uint32_t)B);
-            bool fused_batch_router = (B <= 32 && top_k_u > 0u && top_k_u <= 16u &&
+            bool cold_batch_active = impl_->cold_moe_plan.active();
+            bool fused_batch_router = (!cold_batch_active && B <= 32 && top_k_u > 0u && top_k_u <= 16u &&
                                        cfg.n_routed_experts <= 512 && lw.ffn_gate_exps.groups > 0u &&
                                        lw.ffn_gate_exps.is_exl3() && lw.ffn_up_exps.is_exl3() &&
                                        lw.ffn_gate_exps.exl3_bits == lw.ffn_up_exps.exl3_bits &&
@@ -9907,6 +10732,27 @@ void DeepSeekV41Model::forward_batch_decode_greedy(
                     impl_->b_topk_ids, impl_->b_topk_w, (uint32_t)B, (uint32_t)cfg.n_routed_experts,
                     (uint32_t)cfg.num_experts_per_tok, lw.router_bias ? 1u : 0u, cfg.route_scale, impl_->stream,
                     router_top_p, (uint32_t)std::max(0, router_min_k));
+            }
+
+            uint64_t* layer_hits = impl_->d_expert_hit_counts
+                ? (impl_->d_expert_hit_counts + (size_t)l * (size_t)cfg.n_routed_experts)
+                : nullptr;
+            const int32_t* moe_topk_ids = impl_->b_topk_ids;
+            if (cold_batch_active) {
+                uint32_t* flag_ptr = allow_cold_stage ? (impl_->d_cold_miss_flag + 1) : impl_->d_cold_miss_flag;
+                if (allow_cold_stage) {
+                    cudaMemsetAsync(flag_ptr, 0, sizeof(uint32_t), impl_->stream);
+                }
+                cuda_gguf::launch_cold_moe_remap_ids(
+                    impl_->b_topk_ids,
+                    impl_->d_cold_expert_to_hot + (size_t)l * (size_t)cfg.n_routed_experts,
+                    impl_->b_topk_ids_hot, flag_ptr, layer_hits,
+                    (uint32_t)B * top_k_u, (uint32_t)cfg.n_routed_experts, impl_->stream);
+                moe_topk_ids = impl_->b_topk_ids_hot;
+            } else if (layer_hits != nullptr) {
+                cuda_gguf::launch_cold_moe_remap_ids(
+                    impl_->b_topk_ids, nullptr, nullptr, nullptr, layer_hits,
+                    (uint32_t)B * top_k_u, (uint32_t)cfg.n_routed_experts, impl_->stream);
             }
 
             if (top_k_u > 0u && lw.ffn_gate_exps.groups > 0u) {
@@ -9927,7 +10773,7 @@ void DeepSeekV41Model::forward_batch_decode_greedy(
                         lw.ffn_gate_exps.exl3_bits, lw.ffn_gate_exps.group_stride_bytes,
                         lw.ffn_up_exps.ptr, lw.ffn_up_exps.exl3_suh, lw.ffn_up_exps.exl3_svh,
                         lw.ffn_up_exps.exl3_bits, lw.ffn_up_exps.group_stride_bytes,
-                        impl_->b_topk_ids, impl_->b_exl3_xh, impl_->b_ffn_act,
+                        moe_topk_ids, impl_->b_exl3_xh, impl_->b_ffn_act,
                         (uint32_t)B, top_k_u, lw.ffn_gate_exps.rows, lw.ffn_gate_exps.cols,
                         lw.ffn_gate_exps.e_start, lw.ffn_gate_exps.e_count, cfg.swiglu_clamp_exp, impl_->stream,
                         impl_->b_ffn_gate, impl_->b_ffn_up, down_suh_fused, &act_is_f16_xh, fused_batch_router,
@@ -9939,11 +10785,15 @@ void DeepSeekV41Model::forward_batch_decode_greedy(
                         impl_->b_ffn_act,
                         lw.ffn_down_exps.ptr, lw.ffn_down_exps.exl3_suh, lw.ffn_down_exps.exl3_svh,
                         lw.ffn_down_exps.exl3_bits, lw.ffn_down_exps.group_stride_bytes,
-                        impl_->b_topk_ids, impl_->b_topk_w, impl_->b_exl3_xh, impl_->b_sub_out,
+                        moe_topk_ids, impl_->b_topk_w, impl_->b_exl3_xh, impl_->b_sub_out,
                         (uint32_t)B, top_k_u, lw.ffn_down_exps.rows, lw.ffn_down_exps.cols,
                         lw.ffn_down_exps.e_start, lw.ffn_down_exps.e_count, impl_->stream,
                         lw.ffn_gate_exps.exl3_bits == lw.ffn_up_exps.exl3_bits, act_is_f16_xh,
                         fold_shexp ? &folded_shexp : nullptr, has_parity ? &parity_split : nullptr);
+                    if (cold_batch_active && allow_cold_stage) {
+                        impl_->run_exl3_moe_cold_staged(l, lw, (uint32_t)B, top_k_u, cfg.swiglu_clamp_exp,
+                                                        false, false, nullptr);
+                    }
                 } else {
                     if (lw.ffn_gate_exps.type == lw.ffn_up_exps.type &&
                         lw.ffn_gate_exps.group_stride_bytes == lw.ffn_up_exps.group_stride_bytes) {
@@ -10052,13 +10902,28 @@ void DeepSeekV41Model::forward_batch_decode_greedy(
     };
 
     bool ran_graph = false;
+    bool batch_engram_delivered = false;
     if (!impl_->graphs_disabled && !profile_stages && B >= 2 && B <= 24 && cfg.head_dim == 512) {
+        if (impl_->cold_moe_plan.active() && impl_->b_cold_hidden_bak != nullptr) {
+            cuda_check(cudaMemcpyAsync(impl_->b_cold_hidden_bak, impl_->b_hidden,
+                                       (size_t)B * D * sizeof(float), cudaMemcpyDeviceToDevice, impl_->stream),
+                       "cold_moe_batch_bak_hidden");
+            if (impl_->d_expert_hit_counts != nullptr && impl_->d_expert_hit_counts_bak != nullptr) {
+                cuda_check(cudaMemcpyAsync(impl_->d_expert_hit_counts_bak, impl_->d_expert_hit_counts,
+                                           (size_t)cfg.num_hidden_layers * (size_t)cfg.n_routed_experts * sizeof(uint64_t),
+                                           cudaMemcpyDeviceToDevice, impl_->stream),
+                           "cold_moe_batch_bak_hits");
+            }
+        }
         int bkey = B * 2 + (batch_skip_indexer ? 1 : 0);
         if (!impl_->batch_graph_warmed[bkey]) {
             impl_->batch_graph_warmed[bkey] = true;
         } else {
             auto git = impl_->batch_graphs.find(bkey);
             if (git == impl_->batch_graphs.end()) {
+                if (!impl_->can_capture_dynamic_batch_graph(impl_->batch_graphs.size(), tp_rank, tp_size)) {
+                    // TP-agreed eager fallback for rare/over-budget batch shapes (prevents OOM spikes).
+                } else {
                 int seg_ranges[3][2];
                 int n_segs = 1;
                 if (engram_overlap) {
@@ -10075,7 +10940,7 @@ void DeepSeekV41Model::forward_batch_decode_greedy(
                 for (int s = 0; s < n_segs; ++s) {
                     if (n_segs == 3 && s > 0) deliver_engram_layer(s - 1);
                     if (!ok) {
-                        emit_batch_range(seg_ranges[s][0], seg_ranges[s][1], s == 0, s == n_segs - 1, false);
+                        emit_batch_range(seg_ranges[s][0], seg_ranges[s][1], s == 0, s == n_segs - 1, false, true);
                         continue;
                     }
                     cuda_check(cudaStreamSynchronize(impl_->stream), "batch_graph_pre_sync");
@@ -10102,14 +10967,18 @@ void DeepSeekV41Model::forward_batch_decode_greedy(
                         sg.destroy();
                         impl_->graphs_disabled = true;
                         ok = false;
-                        emit_batch_range(seg_ranges[s][0], seg_ranges[s][1], s == 0, s == n_segs - 1, false);
+                        emit_batch_range(seg_ranges[s][0], seg_ranges[s][1], s == 0, s == n_segs - 1, false, true);
                     }
                 }
                 if (ok) {
                     impl_->batch_graphs[bkey] = sg;
-                    if (tp_rank == 0) fprintf(stderr, "[cuda-graph] captured batch B=%d skip_idx=%d segs=%d\n", B, batch_skip_indexer ? 1 : 0, n_segs);
+                    if (tp_rank == 0) fprintf(stderr, "[cuda-graph] captured batch B=%d skip_idx=%d segs=%d (total=%zu/%zu)\n",
+                                              B, batch_skip_indexer ? 1 : 0, n_segs,
+                                              impl_->batch_graphs.size(), impl_->max_dynamic_batch_graphs());
                 }
                 ran_graph = true;
+                batch_engram_delivered = (n_segs == 3);
+                }
             } else {
                 impl_->check_rdma_ok();
                 cuda_check(cudaGraphLaunch(git->second.seg[0], impl_->stream), "batch_graph_launch");
@@ -10120,12 +10989,36 @@ void DeepSeekV41Model::forward_batch_decode_greedy(
                     cuda_check(cudaGraphLaunch(git->second.seg[2], impl_->stream), "batch_graph_launch_s2");
                 }
                 ran_graph = true;
+                batch_engram_delivered = (git->second.n_segs == 3);
             }
         }
     }
-    if (!ran_graph) {
-        emit_batch_range(0, cfg.num_hidden_layers, true, true, true);
+    if (ran_graph && impl_->cold_moe_plan.active()) {
+        cuda_check(cudaMemcpyAsync(impl_->h_cold_miss_pin, impl_->d_cold_miss_flag, sizeof(uint32_t),
+                                   cudaMemcpyDeviceToHost, impl_->stream), "cold_moe_batch_d2h");
+        cuda_check(cudaStreamSynchronize(impl_->stream), "cold_moe_batch_sync");
+        uint8_t local_miss = (*impl_->h_cold_miss_pin != 0u) ? 1u : 0u;
+        uint8_t any_miss = (tp_size > 1)
+            ? impl_->comm.ctrl.allreduce_or_u8(local_miss, tp_rank)
+            : local_miss;
+        if (any_miss != 0u) {
+            impl_->cold_moe_graph_replays++;
+            cuda_check(cudaMemcpyAsync(impl_->b_hidden, impl_->b_cold_hidden_bak,
+                                       (size_t)B * D * sizeof(float), cudaMemcpyDeviceToDevice, impl_->stream),
+                       "cold_moe_batch_restore_hidden");
+            if (impl_->d_expert_hit_counts != nullptr && impl_->d_expert_hit_counts_bak != nullptr) {
+                cuda_check(cudaMemcpyAsync(impl_->d_expert_hit_counts, impl_->d_expert_hit_counts_bak,
+                                           (size_t)cfg.num_hidden_layers * (size_t)cfg.n_routed_experts * sizeof(uint64_t),
+                                           cudaMemcpyDeviceToDevice, impl_->stream),
+                           "cold_moe_batch_restore_hits");
+            }
+            ran_graph = false;
+        }
     }
+    if (!ran_graph) {
+        emit_batch_range(0, cfg.num_hidden_layers, true, true, !batch_engram_delivered, true);
+    }
+    impl_->maybe_flush_expert_profile(false);
     if (impl_->batch_chained_active) {
         impl_->dspark_batch_precommitted_B = 0;
         return;

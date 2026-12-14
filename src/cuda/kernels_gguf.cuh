@@ -105,7 +105,7 @@ void launch_comp_group_reduce(const float* raw_kv, const float* raw_score, const
                               uint32_t head_dim, float eps, cudaStream_t stream,
                               uint32_t start_raw_pos = 0u, uint32_t raw_cap = 0u);
 
-void launch_indexer_score_topk(const float* idx_q, const float* comp_ik, const float* idx_w,
+void launch_indexer_score_topk(const float* idx_q, const uint16_t* comp_ik, const float* idx_w,
                                float* scratch_scores, int32_t* out_topk,
                                uint32_t T, uint32_t start_pos, uint32_t n_comp, uint32_t max_comp,
                                uint32_t n_idx_head, uint32_t idx_dim, uint32_t ratio,
@@ -259,7 +259,7 @@ void launch_comp_group_reduce_dpos(const float* raw_kv_base, const float* raw_sc
                                    const int32_t* d_tree_pos = nullptr, const int32_t* d_tree_parent = nullptr);
 
 void launch_comp_scatter_rope_dpos(const float* new_kv, const float* new_ik,
-                                   uint16_t* dst_comp_kv_base, float* dst_comp_ik_base,
+                                   uint16_t* dst_comp_kv_base, uint16_t* dst_comp_ik_base,
                                    const int32_t* d_pos_slot, uint32_t T, uint32_t max_new,
                                    uint32_t max_comp, uint32_t ratio, uint32_t head_dim,
                                    uint32_t idx_dim, uint32_t n_rot, float freq_base, cudaStream_t stream);
@@ -270,12 +270,12 @@ void launch_comp_group_reduce_batched(const float* raw_kv_base, const float* raw
                                       uint32_t head_dim, float eps, cudaStream_t stream);
 
 void launch_comp_scatter_rope_batched(const float* new_kv, const float* new_ik,
-                                      uint16_t* dst_comp_kv_base, float* dst_comp_ik_base,
+                                      uint16_t* dst_comp_kv_base, uint16_t* dst_comp_ik_base,
                                       const int32_t* slots, const int32_t* positions,
                                       uint32_t B, uint32_t max_comp, uint32_t ratio, uint32_t head_dim,
                                       uint32_t idx_dim, uint32_t n_rot, float freq_base, cudaStream_t stream);
 
-void launch_indexer_score_topk_dpos(const float* idx_q, const float* comp_ik_base, const float* idx_w,
+void launch_indexer_score_topk_dpos(const float* idx_q, const uint16_t* comp_ik_base, const float* idx_w,
                                     float* scratch_scores, int32_t* out_topk, const int32_t* d_pos_slot,
                                     uint32_t T, uint32_t max_comp, uint32_t n_idx_head, uint32_t idx_dim,
                                     uint32_t ratio, uint32_t sliding_window, uint32_t top_k,
@@ -343,7 +343,7 @@ void launch_dspark_confidence_f16(const float* h_norm, const uint16_t* markov_w1
                                   const uint16_t* conf_w_f16, const int32_t* markov_toks,
                                   float* out_probs, uint32_t S, uint32_t L, uint32_t D,
                                   uint32_t rank, uint32_t vocab_size, cudaStream_t stream);
-void launch_indexer_score_topk_batched(const float* idx_q, const float* comp_ik_base, const float* idx_w,
+void launch_indexer_score_topk_batched(const float* idx_q, const uint16_t* comp_ik_base, const float* idx_w,
                                        float* scratch_scores, int32_t* out_topk,
                                        const int32_t* d_slots, const int32_t* d_pos, uint32_t B,
                                        uint32_t max_comp, uint32_t n_idx_head, uint32_t idx_dim,
@@ -404,14 +404,14 @@ void launch_kv_norm_rope_write_fp8_batched(const float* kv_in, const float* norm
                                            float eps, cudaStream_t stream);
 void launch_comp_scatter_rope_fp8_dpos(const float* new_kv, const float* new_ik,
                                        uint8_t* dst_comp_kv_base, float* dst_comp_scales_base,
-                                       float* dst_comp_ik_base,
+                                       uint16_t* dst_comp_ik_base,
                                        const int32_t* d_pos_slot, uint32_t T, uint32_t max_new,
                                        uint32_t max_comp, uint32_t ratio, uint32_t head_dim,
                                        uint32_t idx_dim, uint32_t n_rot, float freq_base, cudaStream_t stream,
                                        const int32_t* d_tree_pos = nullptr);
 void launch_comp_scatter_rope_fp8_batched(const float* new_kv, const float* new_ik,
                                           uint8_t* dst_comp_kv_base, float* dst_comp_scales_base,
-                                          float* dst_comp_ik_base,
+                                          uint16_t* dst_comp_ik_base,
                                           const int32_t* d_slots, const int32_t* d_pos, uint32_t B,
                                           uint32_t max_comp, uint32_t ratio, uint32_t head_dim,
                                           uint32_t idx_dim, uint32_t n_rot, float freq_base, cudaStream_t stream);
@@ -492,5 +492,13 @@ void launch_gemv_xbf16_hc_mixes(const uint16_t* streams, const uint8_t* fn_bf16,
 // Copy contiguous column slice [col_off .. col_off + local_K) of each row [T, full_K] into [T, local_K].
 void launch_slice_cols_f32(const float* src, float* dst, uint32_t T, uint32_t full_K,
                            uint32_t local_K, uint32_t col_off, cudaStream_t stream);
+
+// Remap routed expert IDs to packed hot expert IDs (setting cold IDs to -1 and flagging out_cold_flag)
+// and optionally increment per-layer online routing hit counters. CUDA-graph safe.
+void launch_cold_moe_remap_ids(const int32_t* topk_ids, const int32_t* expert_to_hot,
+                               int32_t* out_hot_ids, uint32_t* out_cold_flag,
+                               uint64_t* layer_hit_counts,
+                               uint32_t n_slots, uint32_t n_experts,
+                               cudaStream_t stream);
 
 }

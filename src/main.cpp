@@ -11,6 +11,7 @@
 #include "deepseek_server.hpp"
 #endif
 #endif
+#include "ds_cold_moe.hpp"
 #include "lifecycle.hpp"
 #include "generic_model.hpp"
 #include "model_family.hpp"
@@ -773,6 +774,7 @@ int main(int argc, char** argv) {
     int tp_rank = 0;
     std::string tp_master = "127.0.0.1:29500";
     std::string rank_cache_dir;
+    ink::DsColdMoeConfig ds_cold_moe;
     std::string prefill_mode = "exact";
     std::string bench_prompt = "What is 17 * 19? Reply with just the number.";
 
@@ -862,6 +864,13 @@ int main(int argc, char** argv) {
         else if (a == "--tp-rank" && i + 1 < argc) tp_rank = std::stoi(argv[++i]);
         else if (a == "--tp-master" && i + 1 < argc) tp_master = argv[++i];
         else if (a == "--rank-cache" && i + 1 < argc) rank_cache_dir = argv[++i];
+        else if (a == "--cold-moe-pct" || a == "--moe-nvme-dir" || a == "--hot-experts" || a == "--export-expert-profile") {
+            std::string cm_err;
+            if (ink::parse_ds_cold_moe_cli_flag(argc, argv, i, ds_cold_moe, cm_err) < 0) {
+                fprintf(stderr, "Error: %s\n", cm_err.c_str());
+                return 1;
+            }
+        }
         else if (a == "--prompt" && i + 1 < argc) bench_prompt = argv[++i];
         else if (a == "--no-gemv") no_gemv = true;
         else if (a == "--no-graph") no_graph = true;
@@ -919,6 +928,10 @@ int main(int argc, char** argv) {
                     "  --dry-allowed-length N Minimum repeated n-gram length before DRY triggers (default: 3; use 8 for prose)\n"
                     "  --tp-size <N> --tp-rank <R> --tp-master <host:port>  Tensor parallelism\n"
                     "  --rank-cache <dir>     Pre-sharded per-rank weight cache directory for fast TP cold starts\n"
+                    "  --cold-moe-pct <0..50> Offload N%% of DeepSeek EXL3 MoE experts per layer to local NVMe (default: 0 = off)\n"
+                    "  --moe-nvme-dir <dir>   Directory for DeepSeek cold-MoE NVMe backing files (default: --rank-cache or /tmp/wg-ds-moe-nvme)\n"
+                    "  --hot-experts <file>   Optional expert routing frequency profile for cold-MoE hot/cold partitioning\n"
+                    "  --export-expert-profile <file> Export online per-layer expert routing hit counters on shutdown\n"
                     "  --prefill-mode <M>     Prefill quality/speed preset: exact (default, 100%% lossless), fast (top-4 MoE prefill, exact tail+decode),\n"
                     "                         or turbo (fast + Prefill Scout: lossy chunk pruning; best for long prose/RAG, not dense code)\n"
                     "  --bench [--bench-tokens N] [--bench-prefill N] [--profile]\n"
@@ -1028,6 +1041,7 @@ int main(int argc, char** argv) {
     (void)router_top_p;
     (void)router_min_k;
     (void)rank_cache_dir;
+    (void)ds_cold_moe;
 #if !defined(WARPGRID_NO_CUDA) && !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
     if (!ds_tp_worker_no_model && model_dir.empty()) {
 #else
@@ -1118,6 +1132,7 @@ int main(int argc, char** argv) {
             ds->tp_rank = tp_rank;
             ds->tp_master = tp_master;
             ds->rank_cache_dir = rank_cache_dir;
+            ds->cold_moe = ds_cold_moe;
             ds->router_top_p = router_top_p;
             ds->router_min_k = router_min_k;
             ds->load(model_dir, max_seq, max_chunk, max_slots);

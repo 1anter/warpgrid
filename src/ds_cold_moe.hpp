@@ -1,0 +1,908 @@
+#pragma once
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cerrno>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <numeric>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#ifdef _WIN32
+#include "win32_compat.hpp"
+#include <fcntl.h>
+#include <io.h>
+#include <process.h>
+#include <sys/stat.h>
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+namespace ink {
+
+inline constexpr uint32_t kDsColdMoeFileVersion = 1u;
+inline constexpr uint64_t kDsColdMoeAlign = 4096ull;
+inline constexpr int kDsColdMoeMaxPct = 50;
+
+struct DsColdMoeConfig {
+    int cold_pct = 0;                 // 0..50 (0 = disabled)
+    std::string nvme_dir;             // backing dir (defaults to rank_cache_dir or /tmp/wg-ds-moe-nvme)
+    std::string hot_experts_path;     // optional frequency profile input
+    std::string export_profile_path;  // optional online hit-counter export path
+
+    bool enabled() const noexcept { return cold_pct > 0; }
+};
+
+// Parse a single Cold-MoE CLI flag at argv[i], advancing i if consumed.
+// Returns: 1 = matched & valid, 0 = not a Cold-MoE flag, -1 = matched but invalid (err populated).
+inline int parse_ds_cold_moe_cli_flag(int argc, const char* const* argv, int& i,
+                                      DsColdMoeConfig& cfg, std::string& err) {
+    if (i < 0 || i >= argc || !argv[i]) return 0;
+    std::string a(argv[i]);
+    if (a == "--cold-moe-pct") {
+        if (i + 1 >= argc) {
+            err = "--cold-moe-pct requires an integer in [0, 50]";
+            return -1;
+        }
+        const char* val = argv[++i];
+        char* endp = nullptr;
+        errno = 0;
+        long v = std::strtol(val, &endp, 10);
+        if (errno != 0 || !endp || *endp != '\0' || v < 0 || v > kDsColdMoeMaxPct) {
+            err = std::string("invalid --cold-moe-pct '") + val + "' (expected integer in [0, 50])";
+            return -1;
+        }
+        cfg.cold_pct = static_cast<int>(v);
+        return 1;
+    }
+    if (a == "--moe-nvme-dir") {
+        if (i + 1 >= argc || !argv[i + 1] || argv[i + 1][0] == '\0') {
+            err = "--moe-nvme-dir requires a non-empty directory path";
+            return -1;
+        }
+        cfg.nvme_dir = argv[++i];
+        return 1;
+    }
+    if (a == "--hot-experts") {
+        if (i + 1 >= argc || !argv[i + 1] || argv[i + 1][0] == '\0') {
+            err = "--hot-experts requires a file path";
+            return -1;
+        }
+        cfg.hot_experts_path = argv[++i];
+        return 1;
+    }
+    if (a == "--export-expert-profile") {
+        if (i + 1 >= argc || !argv[i + 1] || argv[i + 1][0] == '\0') {
+            err = "--export-expert-profile requires a file path";
+            return -1;
+        }
+        cfg.export_profile_path = argv[++i];
+        return 1;
+    }
+    return 0;
+}
+
+inline uint64_t ds_cold_moe_fnv1a(const void* data, size_t nbytes, uint64_t seed = 14695981039346656037ull) noexcept {
+    const auto* p = static_cast<const uint8_t*>(data);
+    uint64_t h = seed;
+    for (size_t i = 0; i < nbytes; ++i) {
+        h ^= static_cast<uint64_t>(p[i]);
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+inline uint64_t ds_cold_moe_align_up(uint64_t v, uint64_t align = kDsColdMoeAlign) noexcept {
+    return (v + align - 1ull) & ~(align - 1ull);
+}
+
+inline std::string ds_cold_moe_resolve_dir(const DsColdMoeConfig& cfg, const std::string& rank_cache_dir) {
+    if (!cfg.nvme_dir.empty()) return cfg.nvme_dir;
+    if (!rank_cache_dir.empty()) return rank_cache_dir;
+    return "/tmp/wg-ds-moe-nvme";
+}
+
+inline std::string ds_cold_moe_file_path(const std::string& dir, uint32_t tp_rank, uint64_t fp) {
+    char hex[32];
+    std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(fp));
+    std::string fname = "cold_moe_rank" + std::to_string(tp_rank) + "_" + std::string(hex) + ".wgcm";
+    return (std::filesystem::path(dir) / fname).string();
+}
+
+inline std::filesystem::path ds_cold_moe_fs_path(const std::string& p) {
+    return std::filesystem::path(p);
+}
+
+// Parse optional expert routing frequency profile:
+// Lines of "layer expert hits" (comments start with '#').
+inline bool load_ds_expert_profile(const std::string& path,
+                                   int num_layers, int n_experts,
+                                   std::vector<uint64_t>& out_counts,
+                                   std::string& err) {
+    out_counts.assign(static_cast<size_t>(std::max(0, num_layers)) * static_cast<size_t>(std::max(0, n_experts)), 0ull);
+    if (path.empty()) return true;
+    std::ifstream f(ds_cold_moe_fs_path(path));
+    if (!f) {
+        err = "failed to open expert profile: " + path;
+        return false;
+    }
+    std::string line;
+    size_t line_no = 0;
+    while (std::getline(f, line)) {
+        ++line_no;
+        auto hash = line.find('#');
+        if (hash != std::string::npos) line.resize(hash);
+        std::istringstream iss(line);
+        int l = -1, e = -1;
+        uint64_t cnt = 0;
+        if (!(iss >> l)) continue; // blank/comment line
+        if (!(iss >> e >> cnt)) {
+            err = "malformed expert profile line " + std::to_string(line_no);
+            return false;
+        }
+        if (l < 0 || l >= num_layers || e < 0 || e >= n_experts) {
+            err = "out-of-range layer/expert at line " + std::to_string(line_no);
+            return false;
+        }
+        out_counts[static_cast<size_t>(l) * static_cast<size_t>(n_experts) + static_cast<size_t>(e)] += cnt;
+    }
+    return true;
+}
+
+// Atomically create a unique temporary file with exclusive flags (never follows symlinks).
+inline bool ds_cold_moe_create_unique_temp(const std::string& base_path,
+                                           int& out_fd,
+                                           std::string& out_tmp_path,
+                                           std::string& err) {
+    out_fd = -1;
+    out_tmp_path.clear();
+#ifdef _WIN32
+    static std::atomic<uint64_t> s_seq{0};
+    const int pid = ::_getpid();
+    for (int attempt = 0; attempt < 64; ++attempt) {
+        uint64_t seq = s_seq.fetch_add(1ull, std::memory_order_relaxed);
+        std::string cand = base_path + ".tmp." + std::to_string(pid) + "." + std::to_string(seq);
+        std::filesystem::path pcand = ds_cold_moe_fs_path(cand);
+        HANDLE h = CreateFileW(pcand.c_str(), GENERIC_READ | GENERIC_WRITE,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h != INVALID_HANDLE_VALUE) {
+            int fd = ::_open_osfhandle(reinterpret_cast<intptr_t>(h), _O_RDWR | _O_BINARY);
+            if (fd < 0) {
+                CloseHandle(h);
+                DeleteFileW(pcand.c_str());
+                err = std::string("_open_osfhandle failed for ") + cand + ": " + std::strerror(errno);
+                return false;
+            }
+            out_fd = fd;
+            out_tmp_path = std::move(cand);
+            return true;
+        }
+        DWORD le = GetLastError();
+        if (le != ERROR_FILE_EXISTS && le != ERROR_ALREADY_EXISTS) {
+            err = "CreateFileW failed for " + cand + " (error " + std::to_string(le) + ")";
+            return false;
+        }
+    }
+    err = "failed to create unique temp file for " + base_path;
+    return false;
+#else
+    std::string tmpl = base_path + ".tmp.XXXXXX";
+    std::vector<char> tmpl_buf(tmpl.begin(), tmpl.end());
+    tmpl_buf.push_back('\0');
+    int fd = ::mkstemp(tmpl_buf.data());
+    if (fd < 0) {
+        err = std::string("mkstemp failed for ") + base_path + ": " + std::strerror(errno);
+        return false;
+    }
+    out_fd = fd;
+    out_tmp_path = std::string(tmpl_buf.data());
+    return true;
+#endif
+}
+
+inline void ds_cold_moe_close_fd(int& fd) noexcept {
+    if (fd >= 0) {
+#ifdef _WIN32
+        ::_close(fd);
+#else
+        ::close(fd);
+#endif
+        fd = -1;
+    }
+}
+
+// Atomically write per-layer expert routing hit counters.
+inline bool save_ds_expert_profile(const std::string& path,
+                                   int num_layers, int n_experts,
+                                   const std::vector<uint64_t>& counts,
+                                   std::string& err) {
+    if (path.empty() || num_layers <= 0 || n_experts <= 0) {
+        err = "invalid expert profile export arguments";
+        return false;
+    }
+    if (counts.size() < static_cast<size_t>(num_layers) * static_cast<size_t>(n_experts)) {
+        err = "expert hit counter buffer too small";
+        return false;
+    }
+    std::error_code ec;
+    std::filesystem::path dst = ds_cold_moe_fs_path(path);
+    if (dst.has_parent_path()) {
+        std::filesystem::create_directories(dst.parent_path(), ec);
+    }
+    int fd = -1;
+    std::string tmp_path;
+    if (!ds_cold_moe_create_unique_temp(path, fd, tmp_path, err)) {
+        return false;
+    }
+    std::ostringstream oss;
+    oss << "# warpgrid-ds-expert-profile v1\n";
+    oss << "# layer expert hits\n";
+    for (int l = 0; l < num_layers; ++l) {
+        for (int e = 0; e < n_experts; ++e) {
+            uint64_t c = counts[static_cast<size_t>(l) * static_cast<size_t>(n_experts) + static_cast<size_t>(e)];
+            if (c > 0ull) oss << l << ' ' << e << ' ' << c << '\n';
+        }
+    }
+    const std::string data = oss.str();
+    size_t written = 0;
+    while (written < data.size()) {
+#ifdef _WIN32
+        unsigned int chunk = static_cast<unsigned int>(std::min<size_t>(data.size() - written, 1u << 30));
+        int w = ::_write(fd, data.data() + written, chunk);
+#else
+        ssize_t w = ::write(fd, data.data() + written, data.size() - written);
+#endif
+        if (w <= 0) {
+#ifndef _WIN32
+            if (w < 0 && errno == EINTR) continue;
+#endif
+            err = std::string("write failed for ") + tmp_path + ": " + (w < 0 ? std::strerror(errno) : "wrote 0 bytes");
+            ds_cold_moe_close_fd(fd);
+            std::filesystem::remove(ds_cold_moe_fs_path(tmp_path), ec);
+            return false;
+        }
+        written += static_cast<size_t>(w);
+    }
+#ifdef _WIN32
+    if (::_commit(fd) != 0) {
+        err = std::string("_commit failed for ") + tmp_path + ": " + std::strerror(errno);
+        ds_cold_moe_close_fd(fd);
+        std::filesystem::remove(ds_cold_moe_fs_path(tmp_path), ec);
+        return false;
+    }
+#else
+    if (::fsync(fd) != 0) {
+        err = std::string("fsync failed for ") + tmp_path + ": " + std::strerror(errno);
+        ds_cold_moe_close_fd(fd);
+        std::filesystem::remove(ds_cold_moe_fs_path(tmp_path), ec);
+        return false;
+    }
+#endif
+    ds_cold_moe_close_fd(fd);
+    std::filesystem::rename(ds_cold_moe_fs_path(tmp_path), dst, ec);
+    if (ec) {
+        err = "failed renaming profile file: " + ec.message();
+        std::filesystem::remove(ds_cold_moe_fs_path(tmp_path), ec);
+        return false;
+    }
+    return true;
+}
+
+struct DsColdMoeLayerPlan {
+    int layer = 0;
+    uint32_t n_experts = 0;
+    uint32_t n_hot = 0;
+    uint32_t n_cold = 0;
+    bool parity_split = false;
+
+    // Indexed by original expert ID [0..n_experts-1]:
+    // - Non-parity: hot -> [0..n_hot-1], cold -> -1.
+    // - Parity: even hot k -> 2*k, odd hot k -> 2*k+1, cold -> -1.
+    std::vector<int32_t> expert_to_hot;
+    // Indexed by original expert ID [0..n_experts-1]: cold -> [0..n_cold-1], hot -> -1.
+    std::vector<int32_t> expert_to_cold;
+
+    // Non-parity: hot_orig[0..n_hot-1] = original expert IDs in hot pool order.
+    std::vector<uint32_t> hot_orig;
+    // Parity: hot_even_orig[0..n_hot/2-1], hot_odd_orig[0..n_hot/2-1] = original expert IDs.
+    std::vector<uint32_t> hot_even_orig;
+    std::vector<uint32_t> hot_odd_orig;
+    // Cold experts in backing-file order: cold_orig[0..n_cold-1].
+    std::vector<uint32_t> cold_orig;
+};
+
+struct DsColdMoePlan {
+    int num_layers = 0;
+    uint32_t n_experts = 0;
+    int cold_pct = 0;
+    bool parity_split = false;
+    uint64_t fingerprint = 0;
+    std::vector<DsColdMoeLayerPlan> layers;
+
+    bool active() const noexcept { return cold_pct > 0 && !layers.empty(); }
+
+    static DsColdMoePlan build(int num_layers, uint32_t n_experts, int cold_pct,
+                               bool parity_split,
+                               const std::vector<uint64_t>* profile_counts = nullptr) {
+        DsColdMoePlan plan;
+        plan.num_layers = num_layers;
+        plan.n_experts = n_experts;
+        plan.cold_pct = std::clamp(cold_pct, 0, kDsColdMoeMaxPct);
+        plan.parity_split = parity_split && ((n_experts & 1u) == 0u);
+        if (plan.cold_pct <= 0 || num_layers <= 0 || n_experts < 2u) {
+            plan.cold_pct = 0;
+            return plan;
+        }
+
+        plan.layers.resize(static_cast<size_t>(num_layers));
+        uint64_t fp = 14695981039346656037ull;
+        auto mix_u32 = [&](uint32_t v) { fp = ds_cold_moe_fnv1a(&v, sizeof(v), fp); };
+        mix_u32(static_cast<uint32_t>(num_layers));
+        mix_u32(n_experts);
+        mix_u32(static_cast<uint32_t>(plan.cold_pct));
+        mix_u32(plan.parity_split ? 1u : 0u);
+
+        auto get_hits = [&](int l, uint32_t e) -> uint64_t {
+            if (!profile_counts) return 0ull;
+            size_t idx = static_cast<size_t>(l) * static_cast<size_t>(n_experts) + static_cast<size_t>(e);
+            return (idx < profile_counts->size()) ? (*profile_counts)[idx] : 0ull;
+        };
+
+        for (int l = 0; l < num_layers; ++l) {
+            auto& lp = plan.layers[static_cast<size_t>(l)];
+            lp.layer = l;
+            lp.n_experts = n_experts;
+            lp.parity_split = plan.parity_split;
+            lp.expert_to_hot.assign(n_experts, -1);
+            lp.expert_to_cold.assign(n_experts, -1);
+
+            if (plan.parity_split) {
+                const uint32_t half_e = n_experts >> 1;
+                uint32_t n_cold_half = (half_e * static_cast<uint32_t>(plan.cold_pct)) / 100u;
+                if (n_cold_half >= half_e) n_cold_half = half_e - 1u;
+                const uint32_t n_hot_half = half_e - n_cold_half;
+                lp.n_hot = n_hot_half * 2u;
+                lp.n_cold = n_cold_half * 2u;
+
+                std::vector<uint32_t> evens(half_e), odds(half_e);
+                for (uint32_t i = 0; i < half_e; ++i) {
+                    evens[i] = 2u * i;
+                    odds[i] = 2u * i + 1u;
+                }
+                auto cmp = [&](uint32_t a, uint32_t b) {
+                    uint64_t ha = get_hits(l, a);
+                    uint64_t hb = get_hits(l, b);
+                    if (ha != hb) return ha > hb;
+                    return a < b;
+                };
+                std::stable_sort(evens.begin(), evens.end(), cmp);
+                std::stable_sort(odds.begin(), odds.end(), cmp);
+
+                lp.hot_even_orig.assign(evens.begin(), evens.begin() + n_hot_half);
+                lp.hot_odd_orig.assign(odds.begin(), odds.begin() + n_hot_half);
+                // Keep hot pools sorted by original expert ID for cache locality.
+                std::sort(lp.hot_even_orig.begin(), lp.hot_even_orig.end());
+                std::sort(lp.hot_odd_orig.begin(), lp.hot_odd_orig.end());
+
+                for (uint32_t k = 0; k < n_hot_half; ++k) {
+                    lp.expert_to_hot[lp.hot_even_orig[k]] = static_cast<int32_t>(2u * k);
+                    lp.expert_to_hot[lp.hot_odd_orig[k]] = static_cast<int32_t>(2u * k + 1u);
+                }
+
+                lp.cold_orig.reserve(lp.n_cold);
+                for (uint32_t i = n_hot_half; i < half_e; ++i) lp.cold_orig.push_back(evens[i]);
+                for (uint32_t i = n_hot_half; i < half_e; ++i) lp.cold_orig.push_back(odds[i]);
+                std::sort(lp.cold_orig.begin(), lp.cold_orig.end());
+                for (uint32_t c = 0; c < lp.n_cold; ++c) {
+                    lp.expert_to_cold[lp.cold_orig[c]] = static_cast<int32_t>(c);
+                }
+            } else {
+                uint32_t n_cold = (n_experts * static_cast<uint32_t>(plan.cold_pct)) / 100u;
+                if (n_cold >= n_experts) n_cold = n_experts - 1u;
+                const uint32_t n_hot = n_experts - n_cold;
+                lp.n_hot = n_hot;
+                lp.n_cold = n_cold;
+
+                std::vector<uint32_t> order(n_experts);
+                std::iota(order.begin(), order.end(), 0u);
+                std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+                    uint64_t ha = get_hits(l, a);
+                    uint64_t hb = get_hits(l, b);
+                    if (ha != hb) return ha > hb;
+                    return a < b;
+                });
+
+                lp.hot_orig.assign(order.begin(), order.begin() + n_hot);
+                std::sort(lp.hot_orig.begin(), lp.hot_orig.end());
+                for (uint32_t k = 0; k < n_hot; ++k) {
+                    lp.expert_to_hot[lp.hot_orig[k]] = static_cast<int32_t>(k);
+                }
+
+                lp.cold_orig.assign(order.begin() + n_hot, order.end());
+                std::sort(lp.cold_orig.begin(), lp.cold_orig.end());
+                for (uint32_t c = 0; c < n_cold; ++c) {
+                    lp.expert_to_cold[lp.cold_orig[c]] = static_cast<int32_t>(c);
+                }
+            }
+
+            fp = ds_cold_moe_fnv1a(lp.expert_to_hot.data(), lp.expert_to_hot.size() * sizeof(int32_t), fp);
+        }
+
+        plan.fingerprint = fp;
+        return plan;
+    }
+};
+
+struct DsColdMoeFileHeader {
+    char magic[8] = {'W', 'G', 'C', 'M', 'O', 'E', '0', '1'};
+    uint32_t version = kDsColdMoeFileVersion;
+    uint32_t tp_size = 1;
+    uint32_t tp_rank = 0;
+    uint32_t num_layers = 0;
+    uint32_t n_experts = 0;
+    uint32_t cold_pct = 0;
+    uint32_t parity_split = 0;
+    uint32_t reserved0 = 0;
+    uint64_t plan_fingerprint = 0;
+    uint64_t model_fingerprint = 0;
+    uint64_t num_records = 0;
+    uint64_t index_offset = 0;
+    uint64_t payload_offset = 0;
+    uint64_t file_size = 0;
+    uint64_t index_checksum = 0;
+    uint64_t header_checksum = 0;
+};
+
+struct DsColdMoeRecord {
+    uint32_t layer = 0;
+    uint32_t orig_expert_id = 0;
+    uint32_t is_odd = 0;
+    uint32_t gate_bits = 0;
+    uint32_t up_bits = 0;
+    uint32_t down_bits = 0;
+    uint32_t gate_rows = 0;
+    uint32_t gate_cols = 0;
+    uint32_t down_rows = 0;
+    uint32_t down_cols = 0;
+    uint32_t gate_t_bytes = 0;
+    uint32_t up_t_bytes = 0;
+    uint32_t down_t_bytes = 0;
+    uint32_t suh_gate_bytes = 0;
+    uint32_t svh_gate_bytes = 0;
+    uint32_t suh_up_bytes = 0;
+    uint32_t svh_up_bytes = 0;
+    uint32_t suh_down_bytes = 0;
+    uint32_t svh_down_bytes = 0;
+    uint32_t reserved0 = 0;
+    uint64_t file_offset = 0;
+    uint64_t total_bytes = 0;
+    uint64_t payload_checksum = 0;
+
+    uint64_t expected_total_bytes() const noexcept {
+        return static_cast<uint64_t>(gate_t_bytes) + suh_gate_bytes + svh_gate_bytes +
+               up_t_bytes + suh_up_bytes + svh_up_bytes +
+               down_t_bytes + suh_down_bytes + svh_down_bytes;
+    }
+};
+
+inline uint64_t ds_cold_moe_header_checksum(const DsColdMoeFileHeader& hdr) noexcept {
+    DsColdMoeFileHeader copy = hdr;
+    copy.header_checksum = 0ull;
+    return ds_cold_moe_fnv1a(&copy, sizeof(copy));
+}
+
+inline bool ds_cold_moe_pwrite_exact(int fd, const void* src, size_t nbytes, uint64_t off, std::string& err) {
+    const auto* p = static_cast<const uint8_t*>(src);
+    size_t done = 0;
+    while (done < nbytes) {
+#ifdef _WIN32
+        ssize_t w = ink::win32::pwrite_fd(fd, p + done, nbytes - done, static_cast<int64_t>(off + done));
+#else
+        ssize_t w = ::pwrite(fd, p + done, nbytes - done, static_cast<off_t>(off + done));
+#endif
+        if (w < 0) {
+#ifndef _WIN32
+            if (errno == EINTR) continue;
+#endif
+            err = std::string("pwrite failed: ") + std::strerror(errno);
+            return false;
+        }
+        if (w == 0) {
+            err = "pwrite returned 0";
+            return false;
+        }
+        done += static_cast<size_t>(w);
+    }
+    return true;
+}
+
+inline bool ds_cold_moe_pread_exact(int fd, void* dst, size_t nbytes, uint64_t off, std::string& err) {
+    auto* p = static_cast<uint8_t*>(dst);
+    size_t done = 0;
+    while (done < nbytes) {
+#ifdef _WIN32
+        ssize_t r = ink::win32::pread_fd(fd, p + done, nbytes - done, static_cast<int64_t>(off + done));
+#else
+        ssize_t r = ::pread(fd, p + done, nbytes - done, static_cast<off_t>(off + done));
+#endif
+        if (r < 0) {
+#ifndef _WIN32
+            if (errno == EINTR) continue;
+#endif
+            err = std::string("pread failed: ") + std::strerror(errno);
+            return false;
+        }
+        if (r == 0) {
+            err = "unexpected EOF in pread";
+            return false;
+        }
+        done += static_cast<size_t>(r);
+    }
+    return true;
+}
+
+class DsColdMoeStoreWriter {
+    int fd_ = -1;
+    std::string final_path_;
+    std::string tmp_path_;
+    DsColdMoeFileHeader hdr_{};
+    std::vector<DsColdMoeRecord> records_;
+    uint64_t cursor_ = 0;
+
+public:
+    DsColdMoeStoreWriter() = default;
+    ~DsColdMoeStoreWriter() { abort(); }
+    DsColdMoeStoreWriter(const DsColdMoeStoreWriter&) = delete;
+    DsColdMoeStoreWriter& operator=(const DsColdMoeStoreWriter&) = delete;
+
+    bool begin(const std::string& path,
+               uint32_t tp_size, uint32_t tp_rank,
+               const DsColdMoePlan& plan,
+               uint64_t model_fingerprint,
+               uint64_t max_records,
+               std::string& err) {
+        abort();
+        final_path_ = path;
+        std::error_code ec;
+        std::filesystem::path p = ds_cold_moe_fs_path(path);
+        if (p.has_parent_path()) {
+            std::filesystem::create_directories(p.parent_path(), ec);
+            if (ec) {
+                err = "failed to create cold-moe dir: " + ec.message();
+                return false;
+            }
+        }
+        if (!ds_cold_moe_create_unique_temp(path, fd_, tmp_path_, err)) {
+            return false;
+        }
+        hdr_ = DsColdMoeFileHeader{};
+        hdr_.tp_size = tp_size;
+        hdr_.tp_rank = tp_rank;
+        hdr_.num_layers = static_cast<uint32_t>(plan.num_layers);
+        hdr_.n_experts = plan.n_experts;
+        hdr_.cold_pct = static_cast<uint32_t>(plan.cold_pct);
+        hdr_.parity_split = plan.parity_split ? 1u : 0u;
+        hdr_.plan_fingerprint = plan.fingerprint;
+        hdr_.model_fingerprint = model_fingerprint;
+        hdr_.index_offset = ds_cold_moe_align_up(sizeof(DsColdMoeFileHeader));
+        hdr_.payload_offset = ds_cold_moe_align_up(hdr_.index_offset + max_records * sizeof(DsColdMoeRecord));
+        cursor_ = hdr_.payload_offset;
+        records_.clear();
+        records_.reserve(static_cast<size_t>(max_records));
+        return true;
+    }
+
+    bool append_expert(DsColdMoeRecord rec, const void* packed_payload, std::string& err) {
+        if (fd_ < 0) {
+            err = "writer not open";
+            return false;
+        }
+        uint64_t expected = rec.expected_total_bytes();
+        if (expected == 0ull || !packed_payload) {
+            err = "empty cold expert payload";
+            return false;
+        }
+        cursor_ = ds_cold_moe_align_up(cursor_);
+        rec.file_offset = cursor_;
+        rec.total_bytes = expected;
+        rec.payload_checksum = ds_cold_moe_fnv1a(packed_payload, static_cast<size_t>(expected));
+        if (!ds_cold_moe_pwrite_exact(fd_, packed_payload, static_cast<size_t>(expected), rec.file_offset, err)) {
+            return false;
+        }
+#ifdef __linux__
+        ::posix_fadvise(fd_, static_cast<off_t>(rec.file_offset), static_cast<off_t>(expected), POSIX_FADV_DONTNEED);
+#endif
+        cursor_ += expected;
+        records_.push_back(rec);
+        return true;
+    }
+
+    bool finalize(std::string& err, uint64_t* out_bytes = nullptr) {
+        if (fd_ < 0) {
+            err = "writer not open";
+            return false;
+        }
+        hdr_.num_records = static_cast<uint64_t>(records_.size());
+        hdr_.file_size = ds_cold_moe_align_up(cursor_);
+        hdr_.index_checksum = records_.empty()
+            ? 0ull
+            : ds_cold_moe_fnv1a(records_.data(), records_.size() * sizeof(DsColdMoeRecord));
+        hdr_.header_checksum = ds_cold_moe_header_checksum(hdr_);
+
+        if (!records_.empty()) {
+            size_t idx_bytes = records_.size() * sizeof(DsColdMoeRecord);
+            if (hdr_.index_offset + idx_bytes > hdr_.payload_offset) {
+                err = "record count exceeded reserved index space";
+                return false;
+            }
+            if (!ds_cold_moe_pwrite_exact(fd_, records_.data(), idx_bytes, hdr_.index_offset, err)) {
+                return false;
+            }
+        }
+        if (!ds_cold_moe_pwrite_exact(fd_, &hdr_, sizeof(hdr_), 0ull, err)) {
+            return false;
+        }
+#ifdef _WIN32
+        errno_t ch_rc = ::_chsize_s(fd_, static_cast<__int64>(hdr_.file_size));
+        if (ch_rc != 0) {
+            err = std::string("_chsize_s failed: ") + std::strerror(ch_rc);
+            abort();
+            return false;
+        }
+        if (::_commit(fd_) != 0) {
+            err = std::string("_commit failed: ") + std::strerror(errno);
+            abort();
+            return false;
+        }
+        ds_cold_moe_close_fd(fd_);
+#else
+        if (::ftruncate(fd_, static_cast<off_t>(hdr_.file_size)) != 0) {
+            err = std::string("ftruncate failed: ") + std::strerror(errno);
+            abort();
+            return false;
+        }
+        if (::fsync(fd_) != 0) {
+            err = std::string("fsync failed: ") + std::strerror(errno);
+            abort();
+            return false;
+        }
+#ifdef __linux__
+        ::posix_fadvise(fd_, 0, 0, POSIX_FADV_DONTNEED);
+#endif
+        ds_cold_moe_close_fd(fd_);
+#endif
+        std::error_code ec;
+#ifdef _WIN32
+        std::filesystem::path ptmp = ds_cold_moe_fs_path(tmp_path_);
+        std::filesystem::path pdst = ds_cold_moe_fs_path(final_path_);
+        if (!MoveFileExW(ptmp.c_str(), pdst.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            DWORD le = GetLastError();
+            DeleteFileW(ptmp.c_str());
+            tmp_path_.clear();
+            err = "MoveFileExW failed (error " + std::to_string(le) + ")";
+            return false;
+        }
+#else
+        std::filesystem::rename(ds_cold_moe_fs_path(tmp_path_), ds_cold_moe_fs_path(final_path_), ec);
+        if (ec) {
+            err = "rename failed: " + ec.message();
+            std::filesystem::remove(ds_cold_moe_fs_path(tmp_path_), ec);
+            tmp_path_.clear();
+            return false;
+        }
+#endif
+        tmp_path_.clear();
+        if (out_bytes) *out_bytes = hdr_.file_size;
+        return true;
+    }
+
+    void abort() noexcept {
+        ds_cold_moe_close_fd(fd_);
+        if (!tmp_path_.empty()) {
+            std::error_code ec;
+            std::filesystem::remove(ds_cold_moe_fs_path(tmp_path_), ec);
+            tmp_path_.clear();
+        }
+    }
+};
+
+class DsColdMoeStoreReader {
+    int fd_ = -1;
+    std::string path_;
+    DsColdMoeFileHeader hdr_{};
+    std::vector<DsColdMoeRecord> records_;
+    std::vector<int32_t> lookup_; // [layer * n_experts + orig_expert_id] -> index in records_, or -1
+
+public:
+    DsColdMoeStoreReader() = default;
+    ~DsColdMoeStoreReader() { close(); }
+    DsColdMoeStoreReader(const DsColdMoeStoreReader&) = delete;
+    DsColdMoeStoreReader& operator=(const DsColdMoeStoreReader&) = delete;
+
+    void close() noexcept {
+        ds_cold_moe_close_fd(fd_);
+        records_.clear();
+        lookup_.clear();
+    }
+
+    bool is_open() const noexcept { return fd_ >= 0; }
+    const DsColdMoeFileHeader& header() const noexcept { return hdr_; }
+    size_t num_records() const noexcept { return records_.size(); }
+
+    bool open_and_validate(const std::string& path,
+                           uint32_t expected_tp_size,
+                           uint32_t expected_tp_rank,
+                           const DsColdMoePlan& expected_plan,
+                           uint64_t expected_model_fp,
+                           std::string& err) {
+        close();
+        path_ = path;
+#ifdef _WIN32
+        std::filesystem::path p = ds_cold_moe_fs_path(path);
+        HANDLE h = CreateFileW(p.c_str(), GENERIC_READ,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            err = "CreateFileW failed (error " + std::to_string(GetLastError()) + ")";
+            return false;
+        }
+        fd_ = ::_open_osfhandle(reinterpret_cast<intptr_t>(h), _O_RDONLY | _O_BINARY);
+        if (fd_ < 0) {
+            CloseHandle(h);
+            err = std::string("_open_osfhandle failed: ") + std::strerror(errno);
+            return false;
+        }
+        struct _stat64 st{};
+        if (::_fstat64(fd_, &st) != 0 || st.st_size < static_cast<__int64>(sizeof(DsColdMoeFileHeader))) {
+            err = "file too small or fstat failed";
+            close();
+            return false;
+        }
+#else
+        fd_ = ::open(path.c_str(), O_RDONLY);
+        if (fd_ < 0) {
+            err = std::string("open failed: ") + std::strerror(errno);
+            return false;
+        }
+        struct stat st{};
+        if (::fstat(fd_, &st) != 0 || st.st_size < static_cast<off_t>(sizeof(DsColdMoeFileHeader))) {
+            err = "file too small or fstat failed";
+            close();
+            return false;
+        }
+#endif
+        const uint64_t actual_sz = static_cast<uint64_t>(st.st_size);
+        if (!ds_cold_moe_pread_exact(fd_, &hdr_, sizeof(hdr_), 0ull, err)) {
+            close();
+            return false;
+        }
+        if (std::memcmp(hdr_.magic, "WGCMOE01", 8) != 0) {
+            err = "bad magic";
+            close();
+            return false;
+        }
+        if (hdr_.version != kDsColdMoeFileVersion) {
+            err = "unsupported version";
+            close();
+            return false;
+        }
+        if (hdr_.header_checksum != ds_cold_moe_header_checksum(hdr_)) {
+            err = "header checksum mismatch";
+            close();
+            return false;
+        }
+        if (hdr_.tp_size != expected_tp_size || hdr_.tp_rank != expected_tp_rank ||
+            hdr_.num_layers != static_cast<uint32_t>(expected_plan.num_layers) ||
+            hdr_.n_experts != expected_plan.n_experts ||
+            hdr_.cold_pct != static_cast<uint32_t>(expected_plan.cold_pct) ||
+            hdr_.parity_split != (expected_plan.parity_split ? 1u : 0u) ||
+            hdr_.plan_fingerprint != expected_plan.fingerprint ||
+            hdr_.model_fingerprint != expected_model_fp) {
+            err = "metadata/fingerprint mismatch";
+            close();
+            return false;
+        }
+        if (hdr_.file_size != actual_sz) {
+            err = "file size mismatch";
+            close();
+            return false;
+        }
+        uint64_t max_possible_recs = static_cast<uint64_t>(hdr_.num_layers) * static_cast<uint64_t>(hdr_.n_experts);
+        if (hdr_.num_records > max_possible_recs) {
+            err = "num_records out of bounds";
+            close();
+            return false;
+        }
+        size_t idx_bytes = static_cast<size_t>(hdr_.num_records) * sizeof(DsColdMoeRecord);
+        if (hdr_.index_offset > actual_sz || idx_bytes > actual_sz - hdr_.index_offset ||
+            hdr_.index_offset + idx_bytes > hdr_.payload_offset) {
+            err = "index table out of bounds";
+            close();
+            return false;
+        }
+        records_.resize(static_cast<size_t>(hdr_.num_records));
+        if (idx_bytes > 0 && !ds_cold_moe_pread_exact(fd_, records_.data(), idx_bytes, hdr_.index_offset, err)) {
+            close();
+            return false;
+        }
+        uint64_t actual_idx_csum = records_.empty()
+            ? 0ull
+            : ds_cold_moe_fnv1a(records_.data(), idx_bytes);
+        if (actual_idx_csum != hdr_.index_checksum) {
+            err = "index checksum mismatch";
+            close();
+            return false;
+        }
+        lookup_.assign(static_cast<size_t>(max_possible_recs), -1);
+        for (size_t i = 0; i < records_.size(); ++i) {
+            const auto& r = records_[i];
+            if (r.layer >= hdr_.num_layers || r.orig_expert_id >= hdr_.n_experts) {
+                err = "record layer/expert out of range";
+                close();
+                return false;
+            }
+            if (r.total_bytes != r.expected_total_bytes() ||
+                r.file_offset < hdr_.payload_offset ||
+                r.file_offset > actual_sz ||
+                r.total_bytes > actual_sz - r.file_offset) {
+                err = "record payload out of bounds";
+                close();
+                return false;
+            }
+            lookup_[static_cast<size_t>(r.layer) * static_cast<size_t>(hdr_.n_experts) + static_cast<size_t>(r.orig_expert_id)] =
+                static_cast<int32_t>(i);
+        }
+#ifdef __linux__
+        ::posix_fadvise(fd_, 0, 0, POSIX_FADV_RANDOM);
+#endif
+        return true;
+    }
+
+    const DsColdMoeRecord* find_record(uint32_t layer, uint32_t orig_expert_id) const noexcept {
+        if (layer >= hdr_.num_layers || orig_expert_id >= hdr_.n_experts) return nullptr;
+        int32_t idx = lookup_[static_cast<size_t>(layer) * static_cast<size_t>(hdr_.n_experts) + static_cast<size_t>(orig_expert_id)];
+        return (idx >= 0) ? &records_[static_cast<size_t>(idx)] : nullptr;
+    }
+
+    bool read_expert(uint32_t layer, uint32_t orig_expert_id,
+                     void* dst, size_t dst_cap,
+                     DsColdMoeRecord& out_rec,
+                     std::string& err,
+                     bool verify_checksum = false) const {
+        if (fd_ < 0) {
+            err = "reader not open";
+            return false;
+        }
+        const DsColdMoeRecord* rec = find_record(layer, orig_expert_id);
+        if (!rec) {
+            err = "cold expert record not found";
+            return false;
+        }
+        if (dst_cap < static_cast<size_t>(rec->total_bytes)) {
+            err = "staging buffer too small for cold expert";
+            return false;
+        }
+        if (!ds_cold_moe_pread_exact(fd_, dst, static_cast<size_t>(rec->total_bytes), rec->file_offset, err)) {
+            return false;
+        }
+        if (verify_checksum) {
+            uint64_t actual = ds_cold_moe_fnv1a(dst, static_cast<size_t>(rec->total_bytes));
+            if (actual != rec->payload_checksum) {
+                err = "cold expert payload checksum mismatch";
+                return false;
+            }
+        }
+        out_rec = *rec;
+        return true;
+    }
+};
+
+} // namespace ink

@@ -717,9 +717,11 @@ public:
     }
 
     void evict_pages() const {
+        advise_dontneed();
 #ifdef __linux__
         for (const auto& sh : shards_) {
             if (sh.fd >= 0) ::posix_fadvise(sh.fd, 0, 0, POSIX_FADV_DONTNEED);
+            if (sh.fd_nocache >= 0) ::posix_fadvise(sh.fd_nocache, 0, 0, POSIX_FADV_DONTNEED);
         }
 #endif
     }

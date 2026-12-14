@@ -897,27 +897,30 @@ static void test_cuda_indexer_score_topk_prefill_mma() {
 
         std::vector<float> h_q((size_t)c.T * c.n_idx_head * idx_dim);
         std::vector<float> h_k((size_t)n_comp * idx_dim);
+        std::vector<uint16_t> h_k_f16((size_t)n_comp * idx_dim);
         std::vector<float> h_w((size_t)c.T * c.n_idx_head);
         for (size_t i = 0; i < h_q.size(); ++i) {
             h_q[i] = std::sin((float)(i + 1u) * 0.0173f) * 0.45f;
         }
         for (size_t i = 0; i < h_k.size(); ++i) {
             h_k[i] = std::cos((float)(i + 3u) * 0.0211f) * 0.45f;
+            h_k_f16[i] = ink::ds_fp32_to_fp16_rn(h_k[i]);
         }
         for (size_t i = 0; i < h_w.size(); ++i) {
             h_w[i] = 0.25f + 0.75f * std::sin((float)(i + 5u) * 0.137f);
         }
 
-        float *d_q = nullptr, *d_k = nullptr, *d_w = nullptr, *d_sc = nullptr;
+        float *d_q = nullptr, *d_w = nullptr, *d_sc = nullptr;
+        uint16_t* d_k = nullptr;
         int32_t* d_topk = nullptr;
         EXPECT_TRUE(cudaMalloc(&d_q, h_q.size() * sizeof(float)) == cudaSuccess);
-        EXPECT_TRUE(cudaMalloc(&d_k, h_k.size() * sizeof(float)) == cudaSuccess);
+        EXPECT_TRUE(cudaMalloc(&d_k, h_k_f16.size() * sizeof(uint16_t)) == cudaSuccess);
         EXPECT_TRUE(cudaMalloc(&d_w, h_w.size() * sizeof(float)) == cudaSuccess);
         EXPECT_TRUE(cudaMalloc(&d_sc, (size_t)c.T * max_comp * sizeof(float)) == cudaSuccess);
         EXPECT_TRUE(cudaMalloc(&d_topk, (size_t)c.T * c.top_k * sizeof(int32_t)) == cudaSuccess);
 
         EXPECT_TRUE(cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
-        EXPECT_TRUE(cudaMemcpy(d_k, h_k.data(), h_k.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+        EXPECT_TRUE(cudaMemcpy(d_k, h_k_f16.data(), h_k_f16.size() * sizeof(uint16_t), cudaMemcpyHostToDevice) == cudaSuccess);
         EXPECT_TRUE(cudaMemcpy(d_w, h_w.data(), h_w.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
 
         ink::cuda_gguf::launch_indexer_score_topk(
@@ -1685,7 +1688,8 @@ static void test_cuda_tree_comp_kv_and_indexer() {
 
                 // Allocate device buffers
                 float *d_raw_kv, *d_raw_sc, *d_norm_w, *d_sinks, *d_q, *d_kv_in;
-                float *d_comp_new_kv, *d_comp_new_ik, *d_comp_ik, *d_idx_q, *d_idx_w, *d_idx_sc;
+                float *d_comp_new_kv, *d_comp_new_ik, *d_idx_q, *d_idx_w, *d_idx_sc;
+                uint16_t *d_comp_ik;
                 float *d_kv_sc, *d_comp_sc, *d_out_tree, *d_out_ref, *d_split_o, *d_split_ml;
                 uint8_t *d_kv_fp8, *d_comp_fp8, *d_tmask;
                 int32_t *d_ps, *d_tpos, *d_tpar, *d_topk;
@@ -1697,7 +1701,7 @@ static void test_cuda_tree_comp_kv_and_indexer() {
                 EXPECT_TRUE(cudaMalloc(&d_kv_in, h_kv_in.size() * sizeof(float)) == cudaSuccess);
                 EXPECT_TRUE(cudaMalloc(&d_comp_new_kv, max_seq * D * sizeof(float)) == cudaSuccess);
                 EXPECT_TRUE(cudaMalloc(&d_comp_new_ik, max_seq * idx_dim * sizeof(float)) == cudaSuccess);
-                EXPECT_TRUE(cudaMalloc(&d_comp_ik, max_comp * idx_dim * sizeof(float)) == cudaSuccess);
+                EXPECT_TRUE(cudaMalloc(&d_comp_ik, max_comp * idx_dim * sizeof(uint16_t)) == cudaSuccess);
                 EXPECT_TRUE(cudaMalloc(&d_idx_q, h_idx_q.size() * sizeof(float)) == cudaSuccess);
                 EXPECT_TRUE(cudaMalloc(&d_idx_w, h_idx_w.size() * sizeof(float)) == cudaSuccess);
                 EXPECT_TRUE(cudaMalloc(&d_idx_sc, T * max_comp * sizeof(float)) == cudaSuccess);
@@ -1721,7 +1725,7 @@ static void test_cuda_tree_comp_kv_and_indexer() {
                 cudaMemset(d_kv_sc, 0, max_seq * 8u * sizeof(float));
                 cudaMemset(d_comp_fp8, 0, max_comp * D);
                 cudaMemset(d_comp_sc, 0, max_comp * 8u * sizeof(float));
-                cudaMemset(d_comp_ik, 0, max_comp * idx_dim * sizeof(float));
+                cudaMemset(d_comp_ik, 0, max_comp * idx_dim * sizeof(uint16_t));
 
                 // Pre-populate prefix [0..anchor_pos-1] compressed blocks
                 cudaMemcpy(d_raw_kv, h_raw_kv.data(), h_raw_kv.size() * sizeof(float), cudaMemcpyHostToDevice);
@@ -2128,7 +2132,7 @@ static void test_cuda_ds_slot_state_export_import_roundtrip() {
                 } else {
                     v.comp_kv_f16 = static_cast<uint16_t*>(alloc_d((size_t)layout.max_slots * max_comp * (size_t)layout.head_dim * sizeof(uint16_t)));
                 }
-                v.comp_ik = static_cast<float*>(alloc_d((size_t)layout.max_slots * max_comp * (size_t)layout.index_head_dim * sizeof(float)));
+                v.comp_ik = static_cast<uint16_t*>(alloc_d((size_t)layout.max_slots * max_comp * (size_t)layout.index_head_dim * sizeof(uint16_t)));
             }
         }
 
@@ -2176,10 +2180,10 @@ static void test_cuda_ds_slot_state_export_import_roundtrip() {
                     EXPECT_TRUE(cudaMemcpy(v.comp_kv_f16 + (size_t)src_slot * max_comp * (size_t)layout.head_dim, h_ckv.data(),
                                            h_ckv.size() * sizeof(uint16_t), cudaMemcpyHostToDevice) == cudaSuccess);
                 }
-                std::vector<float> h_ik(max_comp * (size_t)layout.index_head_dim);
-                for (size_t i = 0; i < h_ik.size(); ++i) h_ik[i] = (float)((l * 29 + (int)(i % 73)) * 0.0625f);
+                std::vector<uint16_t> h_ik(max_comp * (size_t)layout.index_head_dim);
+                for (size_t i = 0; i < h_ik.size(); ++i) h_ik[i] = ink::ds_fp32_to_fp16_rn((float)((l * 29 + (int)(i % 73)) * 0.0625f));
                 EXPECT_TRUE(cudaMemcpy(v.comp_ik + (size_t)src_slot * max_comp * (size_t)layout.index_head_dim, h_ik.data(),
-                                       h_ik.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+                                       h_ik.size() * sizeof(uint16_t), cudaMemcpyHostToDevice) == cudaSuccess);
             }
         }
 
@@ -2252,9 +2256,9 @@ static void test_cuda_ds_slot_state_export_import_roundtrip() {
                     cudaMemcpy(d_ckv.data(), v.comp_kv_f16 + (size_t)dst_slot * max_comp * (size_t)layout.head_dim, d_ckv.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost);
                     EXPECT_TRUE(s_ckv == d_ckv);
                 }
-                std::vector<float> s_ik(n_comp * (size_t)layout.index_head_dim), d_ik(n_comp * (size_t)layout.index_head_dim);
-                cudaMemcpy(s_ik.data(), v.comp_ik + (size_t)src_slot * max_comp * (size_t)layout.index_head_dim, s_ik.size() * sizeof(float), cudaMemcpyDeviceToHost);
-                cudaMemcpy(d_ik.data(), v.comp_ik + (size_t)dst_slot * max_comp * (size_t)layout.index_head_dim, d_ik.size() * sizeof(float), cudaMemcpyDeviceToHost);
+                std::vector<uint16_t> s_ik(n_comp * (size_t)layout.index_head_dim), d_ik(n_comp * (size_t)layout.index_head_dim);
+                cudaMemcpy(s_ik.data(), v.comp_ik + (size_t)src_slot * max_comp * (size_t)layout.index_head_dim, s_ik.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost);
+                cudaMemcpy(d_ik.data(), v.comp_ik + (size_t)dst_slot * max_comp * (size_t)layout.index_head_dim, d_ik.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost);
                 EXPECT_TRUE(s_ik == d_ik);
 
                 std::vector<float> s_cr(cr_slot_elems), d_cr(cr_slot_elems);
@@ -2321,18 +2325,21 @@ static void test_cuda_indexer_score_topk_multicta_parity() {
                     std::vector<float> h_k((size_t)max_comp * idx_dim);
                     std::vector<float> h_w((size_t)T * n_idx_head);
                     fill_inputs(h_q, h_k, h_w, n_comp);
+                    std::vector<uint16_t> h_k_f16(h_k.size());
+                    for (size_t i = 0; i < h_k.size(); ++i) h_k_f16[i] = ink::ds_fp32_to_fp16_rn(h_k[i]);
 
-                    float *d_q = nullptr, *d_k = nullptr, *d_w = nullptr, *d_sc_a = nullptr, *d_sc_b = nullptr;
+                    float *d_q = nullptr, *d_w = nullptr, *d_sc_a = nullptr, *d_sc_b = nullptr;
+                    uint16_t* d_k = nullptr;
                     int32_t *d_tk_a = nullptr, *d_tk_b = nullptr;
                     EXPECT_TRUE(cudaMalloc(&d_q, h_q.size() * sizeof(float)) == cudaSuccess);
-                    EXPECT_TRUE(cudaMalloc(&d_k, h_k.size() * sizeof(float)) == cudaSuccess);
+                    EXPECT_TRUE(cudaMalloc(&d_k, h_k_f16.size() * sizeof(uint16_t)) == cudaSuccess);
                     EXPECT_TRUE(cudaMalloc(&d_w, h_w.size() * sizeof(float)) == cudaSuccess);
                     EXPECT_TRUE(cudaMalloc(&d_sc_a, (size_t)T * max_comp * sizeof(float)) == cudaSuccess);
                     EXPECT_TRUE(cudaMalloc(&d_sc_b, (size_t)T * max_comp * sizeof(float)) == cudaSuccess);
                     EXPECT_TRUE(cudaMalloc(&d_tk_a, (size_t)T * top_k * sizeof(int32_t)) == cudaSuccess);
                     EXPECT_TRUE(cudaMalloc(&d_tk_b, (size_t)T * top_k * sizeof(int32_t)) == cudaSuccess);
                     EXPECT_TRUE(cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
-                    EXPECT_TRUE(cudaMemcpy(d_k, h_k.data(), h_k.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+                    EXPECT_TRUE(cudaMemcpy(d_k, h_k_f16.data(), h_k_f16.size() * sizeof(uint16_t), cudaMemcpyHostToDevice) == cudaSuccess);
                     EXPECT_TRUE(cudaMemcpy(d_w, h_w.data(), h_w.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
                     EXPECT_TRUE(cudaMemset(d_sc_a, 0, (size_t)T * max_comp * sizeof(float)) == cudaSuccess);
                     EXPECT_TRUE(cudaMemset(d_sc_b, 0, (size_t)T * max_comp * sizeof(float)) == cudaSuccess);
@@ -2369,12 +2376,15 @@ static void test_cuda_indexer_score_topk_multicta_parity() {
             std::vector<float> h_k((size_t)max_comp * idx_dim);
             std::vector<float> h_w((size_t)T * n_idx_head);
             fill_inputs(h_q, h_k, h_w, max_comp);
+            std::vector<uint16_t> h_k_f16(h_k.size());
+            for (size_t i = 0; i < h_k.size(); ++i) h_k_f16[i] = ink::ds_fp32_to_fp16_rn(h_k[i]);
 
-            float *d_q = nullptr, *d_k = nullptr, *d_w = nullptr, *d_sc_a = nullptr, *d_sc_b = nullptr;
+            float *d_q = nullptr, *d_w = nullptr, *d_sc_a = nullptr, *d_sc_b = nullptr;
+            uint16_t* d_k = nullptr;
             int32_t *d_tk_a = nullptr, *d_tk_b = nullptr, *d_ps = nullptr, *d_tpos = nullptr;
             uint8_t* d_tmask = nullptr;
             EXPECT_TRUE(cudaMalloc(&d_q, h_q.size() * sizeof(float)) == cudaSuccess);
-            EXPECT_TRUE(cudaMalloc(&d_k, h_k.size() * sizeof(float)) == cudaSuccess);
+            EXPECT_TRUE(cudaMalloc(&d_k, h_k_f16.size() * sizeof(uint16_t)) == cudaSuccess);
             EXPECT_TRUE(cudaMalloc(&d_w, h_w.size() * sizeof(float)) == cudaSuccess);
             EXPECT_TRUE(cudaMalloc(&d_sc_a, (size_t)T * max_comp * sizeof(float)) == cudaSuccess);
             EXPECT_TRUE(cudaMalloc(&d_sc_b, (size_t)T * max_comp * sizeof(float)) == cudaSuccess);
@@ -2385,7 +2395,7 @@ static void test_cuda_indexer_score_topk_multicta_parity() {
             EXPECT_TRUE(cudaMalloc(&d_tmask, T * sizeof(uint8_t)) == cudaSuccess);
 
             EXPECT_TRUE(cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
-            EXPECT_TRUE(cudaMemcpy(d_k, h_k.data(), h_k.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+            EXPECT_TRUE(cudaMemcpy(d_k, h_k_f16.data(), h_k_f16.size() * sizeof(uint16_t), cudaMemcpyHostToDevice) == cudaSuccess);
             EXPECT_TRUE(cudaMemcpy(d_w, h_w.data(), h_w.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
 
             int32_t ps_tree[3] = {(int32_t)anchor_pos, 0, k_main};
@@ -2464,11 +2474,14 @@ static void test_cuda_indexer_score_topk_multicta_parity() {
                 std::memcpy(h_k.data() + ((size_t)max_comp + idx) * idx_dim,
                             h_k.data() + ((size_t)max_comp + 17u) * idx_dim, idx_dim * sizeof(float));
             }
+            std::vector<uint16_t> h_k_f16(h_k.size());
+            for (size_t i = 0; i < h_k.size(); ++i) h_k_f16[i] = ink::ds_fp32_to_fp16_rn(h_k[i]);
 
-            float *d_q = nullptr, *d_k = nullptr, *d_w = nullptr, *d_sc_a = nullptr, *d_sc_b = nullptr;
+            float *d_q = nullptr, *d_w = nullptr, *d_sc_a = nullptr, *d_sc_b = nullptr;
+            uint16_t* d_k = nullptr;
             int32_t *d_tk_a = nullptr, *d_tk_b = nullptr, *d_slots = nullptr, *d_pos = nullptr;
             EXPECT_TRUE(cudaMalloc(&d_q, h_q.size() * sizeof(float)) == cudaSuccess);
-            EXPECT_TRUE(cudaMalloc(&d_k, h_k.size() * sizeof(float)) == cudaSuccess);
+            EXPECT_TRUE(cudaMalloc(&d_k, h_k_f16.size() * sizeof(uint16_t)) == cudaSuccess);
             EXPECT_TRUE(cudaMalloc(&d_w, h_w.size() * sizeof(float)) == cudaSuccess);
             EXPECT_TRUE(cudaMalloc(&d_sc_a, (size_t)B * max_comp * sizeof(float)) == cudaSuccess);
             EXPECT_TRUE(cudaMalloc(&d_sc_b, (size_t)B * max_comp * sizeof(float)) == cudaSuccess);
@@ -2478,7 +2491,7 @@ static void test_cuda_indexer_score_topk_multicta_parity() {
             EXPECT_TRUE(cudaMalloc(&d_pos, B * sizeof(int32_t)) == cudaSuccess);
 
             EXPECT_TRUE(cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
-            EXPECT_TRUE(cudaMemcpy(d_k, h_k.data(), h_k.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+            EXPECT_TRUE(cudaMemcpy(d_k, h_k_f16.data(), h_k_f16.size() * sizeof(uint16_t), cudaMemcpyHostToDevice) == cudaSuccess);
             EXPECT_TRUE(cudaMemcpy(d_w, h_w.data(), h_w.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
             EXPECT_TRUE(cudaMemcpy(d_slots, h_slots.data(), B * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess);
             EXPECT_TRUE(cudaMemcpy(d_pos, h_pos.data(), B * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess);
@@ -2566,7 +2579,8 @@ static void test_cuda_batch_prefill_comp_long_context_parity() {
     auto run_pipeline = [&](bool batched, std::vector<float>& out_all, std::vector<int32_t>& topk_all) {
         uint8_t *d_kv = nullptr, *d_comp_kv = nullptr;
         float *d_kv_sc = nullptr, *d_comp_sc = nullptr;
-        float *d_cr_kv = nullptr, *d_cr_sc = nullptr, *d_comp_ik = nullptr;
+        float *d_cr_kv = nullptr, *d_cr_sc = nullptr;
+        uint16_t *d_comp_ik = nullptr;
         float *d_q = nullptr, *d_kv_in = nullptr, *d_cr_in = nullptr, *d_sc_in = nullptr;
         float *d_comp_tmp = nullptr, *d_iq = nullptr, *d_iw = nullptr, *d_idx_scores = nullptr;
         float *d_norm_w = nullptr, *d_sinks = nullptr, *d_out = nullptr;
@@ -2585,7 +2599,7 @@ static void test_cuda_batch_prefill_comp_long_context_parity() {
         EXPECT_TRUE(cudaMalloc(&d_comp_sc, 2u * slot_comp_sc_elems * sizeof(float)) == cudaSuccess);
         EXPECT_TRUE(cudaMalloc(&d_cr_kv, 2u * slot_cr_elems * sizeof(float)) == cudaSuccess);
         EXPECT_TRUE(cudaMalloc(&d_cr_sc, 2u * slot_cr_elems * sizeof(float)) == cudaSuccess);
-        EXPECT_TRUE(cudaMalloc(&d_comp_ik, 2u * slot_ik_elems * sizeof(float)) == cudaSuccess);
+        EXPECT_TRUE(cudaMalloc(&d_comp_ik, 2u * slot_ik_elems * sizeof(uint16_t)) == cudaSuccess);
         EXPECT_TRUE(cudaMalloc(&d_q, total_T * H * D * sizeof(float)) == cudaSuccess);
         EXPECT_TRUE(cudaMalloc(&d_kv_in, std::max<size_t>(total_T, 256u) * D * sizeof(float)) == cudaSuccess);
         EXPECT_TRUE(cudaMalloc(&d_cr_in, std::max<size_t>(total_T, 256u) * D * sizeof(float)) == cudaSuccess);
@@ -2649,8 +2663,10 @@ static void test_cuda_batch_prefill_comp_long_context_parity() {
                                                         d_comp_sc + (size_t)r * slot_comp_sc_elems, nb, fb, D, 0);
                 }
             }
-            EXPECT_TRUE(cudaMemcpy(d_comp_ik + (size_t)r * slot_ik_elems, h_ik_pref[r].data(),
-                                   h_ik_pref[r].size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+            std::vector<uint16_t> h_ik_f16(h_ik_pref[r].size());
+            for (size_t i = 0; i < h_ik_pref[r].size(); ++i) h_ik_f16[i] = ink::ds_fp32_to_fp16_rn(h_ik_pref[r][i]);
+            EXPECT_TRUE(cudaMemcpy(d_comp_ik + (size_t)r * slot_ik_elems, h_ik_f16.data(),
+                                   h_ik_f16.size() * sizeof(uint16_t), cudaMemcpyHostToDevice) == cudaSuccess);
         }
 
         // Load suffix inputs
