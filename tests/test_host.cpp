@@ -5428,6 +5428,112 @@ static void test_qwen4_q3_16gb_cold_moe_plan() {
     EXPECT_TRUE(plan.est_total_gib <= plan.wired_budget_gib + 1e-6);
 }
 
+static void test_metal_smallbox_cold_pool_cap() {
+    // Direct helper coverage: max_cold_experts == 0, < 0, < 16, == 16, > 16.
+    EXPECT_EQ(ink::clamp_cold_pool_slots(0, 0, 0), 0);
+    EXPECT_EQ(ink::clamp_cold_pool_slots(32, 8, 0), 0);
+    EXPECT_EQ(ink::clamp_cold_pool_slots(32, 8, -4), 0);
+    EXPECT_EQ(ink::clamp_cold_pool_slots(4, 4, 8), 8);
+    EXPECT_EQ(ink::clamp_cold_pool_slots(8, 8, 8), 8);
+    EXPECT_EQ(ink::clamp_cold_pool_slots(32, 8, 8), 8);
+    EXPECT_EQ(ink::clamp_cold_pool_slots(4, 4, 16), 16);
+    EXPECT_EQ(ink::clamp_cold_pool_slots(4, 8, 128), 16);
+    EXPECT_EQ(ink::clamp_cold_pool_slots(64, 32, 128), 64);
+    EXPECT_EQ(ink::clamp_cold_pool_slots(256, 32, 128), 128);
+
+    // End-to-end plan_metal_memory with max_cold_experts < 16 (8) must not over-allocate to 16.
+    {
+        ink::MetalMemoryPlanInput in;
+        in.phys_ram_gib = 16.0;
+        in.gpu_ws_gib = 12.0;
+        in.file_gib = 8.0;
+        in.outer_moe_gib = 2.0;
+        in.expert_bytes = 256ull * 1024ull * 1024ull;
+        in.n_outer_layers = 1;
+        in.n_experts_per_layer = 8;
+        in.requested_slots = 1;
+        in.requested_seq = 4096;
+        in.hybrid_flag = true;
+        auto plan = ink::plan_metal_memory(in);
+        EXPECT_TRUE(!plan.budget_impossible);
+        EXPECT_TRUE(plan.enable_cold_moe);
+        const int max_cold = plan.num_cold_outer_layers * in.n_experts_per_layer;
+        EXPECT_EQ(max_cold, 8);
+        EXPECT_EQ(plan.cold_pool_slots, 8);
+        EXPECT_TRUE(plan.cold_pool_slots <= max_cold);
+    }
+
+    // End-to-end plan_metal_memory with max_cold_experts >= 16 (32) respects floor 16 and cap 32.
+    {
+        ink::MetalMemoryPlanInput in;
+        in.phys_ram_gib = 16.0;
+        in.gpu_ws_gib = 12.0;
+        in.file_gib = 8.0;
+        in.outer_moe_gib = 2.0;
+        in.expert_bytes = 64ull * 1024ull * 1024ull;
+        in.n_outer_layers = 2;
+        in.n_experts_per_layer = 16;
+        in.requested_slots = 1;
+        in.requested_seq = 4096;
+        in.hybrid_flag = true;
+        auto plan = ink::plan_metal_memory(in);
+        EXPECT_TRUE(!plan.budget_impossible);
+        EXPECT_TRUE(plan.enable_cold_moe);
+        const int max_cold = plan.num_cold_outer_layers * in.n_experts_per_layer;
+        EXPECT_TRUE(max_cold >= 16);
+        EXPECT_TRUE(plan.cold_pool_slots >= 16 && plan.cold_pool_slots <= max_cold);
+    }
+
+    // End-to-end plan_qwen4_metal_memory with max_cold_experts < 16 (8) must not over-allocate to 16.
+    {
+        ink::Qwen4MetalMemoryPlanInput in;
+        in.phys_ram_gib = 16.0;
+        in.gpu_ws_gib = 12.0;
+        in.dense_gib = 2.0;
+        in.ple_table_gib = 0.0;
+        in.moe_gib = 2.0;
+        in.expert_bytes = 256ull * 1024ull * 1024ull;
+        in.num_layers = 2;
+        in.num_linear_layers = 1;
+        in.num_full_layers = 1;
+        in.num_experts_per_layer = 4;
+        in.requested_slots = 1;
+        in.requested_seq = 4096;
+        in.hybrid_flag = true;
+        auto plan = ink::plan_qwen4_metal_memory(in);
+        EXPECT_TRUE(!plan.budget_impossible);
+        EXPECT_TRUE(plan.enable_cold_moe);
+        const int max_cold = plan.num_cold_moe_layers * in.num_experts_per_layer;
+        EXPECT_EQ(max_cold, 8);
+        EXPECT_EQ(plan.cold_pool_slots, 8);
+        EXPECT_TRUE(plan.cold_pool_slots <= max_cold);
+    }
+
+    // End-to-end plan_qwen4_metal_memory with max_cold_experts >= 16 (32) respects floor 16 and cap 32.
+    {
+        ink::Qwen4MetalMemoryPlanInput in;
+        in.phys_ram_gib = 16.0;
+        in.gpu_ws_gib = 12.0;
+        in.dense_gib = 2.0;
+        in.ple_table_gib = 0.0;
+        in.moe_gib = 2.0;
+        in.expert_bytes = 64ull * 1024ull * 1024ull;
+        in.num_layers = 4;
+        in.num_linear_layers = 3;
+        in.num_full_layers = 1;
+        in.num_experts_per_layer = 8;
+        in.requested_slots = 1;
+        in.requested_seq = 4096;
+        in.hybrid_flag = true;
+        auto plan = ink::plan_qwen4_metal_memory(in);
+        EXPECT_TRUE(!plan.budget_impossible);
+        EXPECT_TRUE(plan.enable_cold_moe);
+        const int max_cold = plan.num_cold_moe_layers * in.num_experts_per_layer;
+        EXPECT_EQ(max_cold, 32);
+        EXPECT_TRUE(plan.cold_pool_slots >= 16 && plan.cold_pool_slots <= max_cold);
+    }
+}
+
 static void test_cpu_moe_i16_q3_q2_parity() {
     auto run_case = [&](int K, bool with_outliers) {
         const int n_grp = K / 64;
@@ -13690,6 +13796,7 @@ int main() {
     run_test("test_qwen4_metal_memory_planner_and_ple_locate", test_qwen4_metal_memory_planner_and_ple_locate);
     run_test("test_qwen4_q2_16gb_resident_plan", test_qwen4_q2_16gb_resident_plan);
     run_test("test_qwen4_q3_16gb_cold_moe_plan", test_qwen4_q3_16gb_cold_moe_plan);
+    run_test("test_metal_smallbox_cold_pool_cap", test_metal_smallbox_cold_pool_cap);
     run_test("test_cpu_moe_i16_q3_q2_parity", test_cpu_moe_i16_q3_q2_parity);
     run_test("test_cpu_moe_i16_extreme_outlier_exact", test_cpu_moe_i16_extreme_outlier_exact);
     run_test("test_cpu_moe_p_core_topology_fallbacks", test_cpu_moe_p_core_topology_fallbacks);
