@@ -31,6 +31,8 @@ Complete, source-verified reference for every command-line flag, daemon lifecycl
 | `--dashboard` | *(bool)* | `false` | Serve the built-in live telemetry UI at `GET /dashboard` (and `GET /`). |
 | `--dashboard-cors-origin` | `<string>` | *(empty)* | Allowed `Access-Control-Allow-Origin` header value for dashboard/telemetry endpoints. |
 | `--no-vision` | *(bool)* | `false` | Skip loading the multimodal vision tower (Inkling-2 CUDA & Metal). |
+| `--auto`, `--auto-optimize` | *(bool)* | `false` | Probe local hardware (GPUs/unified RAM, OS memory, NVMe free space, CPU ISA, RDMA NICs) and target model (architecture, weight size, drafters, Engram sidecar, `expert-profile.txt`) at startup and automatically select optimal safe serving switches. Explicit CLI flags always override auto-selected values. |
+| `--auto-dry-run` | *(bool)* | `false` | Run the `--auto` hardware/model probe, print the `[warpgrid-auto]` summary and equivalent CLI command, and exit `0` without loading the model. |
 | `--verbose`, `-v` | *(bool)* | `false` | Enable verbose per-request server logging. |
 
 ### Sampling, DRY Penalty & Reasoning Defaults
