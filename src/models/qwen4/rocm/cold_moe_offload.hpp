@@ -224,6 +224,41 @@ struct Qwen4ColdExpertStageLayout {
         return std::max(floor_slots, fit);
     }
 
+    // Resolve whether Cold-MoE expert streaming should be enabled:
+    // explicit WARPGRID_Q4_COLD_MOE=0/1 wins; otherwise default OFF on >40 GiB
+    // gfx950 GPUs (e.g. MI350X) where the full 35B model fits resident in VRAM
+    // with MFMA pre-swizzled kernels, and ON elsewhere (e.g. 20-24 GiB RDNA3/4).
+    static bool resolve_cold_moe_enabled(const char* env_cold_moe,
+                                         bool is_gfx950,
+                                         size_t free_vram_bytes) {
+        if (env_cold_moe && *env_cold_moe) {
+            return std::atoi(env_cold_moe) != 0;
+        }
+        if (is_gfx950 && free_vram_bytes > (40ULL << 30)) {
+            return false;
+        }
+        return true;
+    }
+
+    // Estimate pinned host RAM consumed by kv_stream host K/V mirrors across all
+    // slots and full-attention layers (0 when kv_stream is disabled).
+    static size_t estimate_kv_stream_host_bytes(const Qwen4Config& cfg,
+                                                int max_seq,
+                                                int max_slots,
+                                                bool kv_stream) {
+        if (!kv_stream) return 0u;
+        const int eff_slots = std::max(1, max_slots);
+        const int eff_seq = std::max(1, max_seq);
+        const int n_lin = !cfg.is_linear_layer.empty()
+            ? static_cast<int>(std::count(cfg.is_linear_layer.begin(), cfg.is_linear_layer.end(), true))
+            : 30;
+        const int n_full = std::max(0, cfg.num_hidden_layers - n_lin);
+        const size_t kv_per_seq =
+            4u * static_cast<size_t>(cfg.num_key_value_heads) * static_cast<size_t>(cfg.head_dim);
+        return static_cast<size_t>(eff_slots) * static_cast<size_t>(n_full) *
+               static_cast<size_t>(eff_seq) * kv_per_seq;
+    }
+
     // Resolve whether the L2 host RAM tier should be enabled:
     // explicit WARPGRID_Q4_COLD_RAM_TIER=0/1 wins; otherwise `--ram-budget > 0`
     // or `WARPGRID_Q4_COLD_RAM_GB > 0` enables the tier even on <25 GiB hosts,

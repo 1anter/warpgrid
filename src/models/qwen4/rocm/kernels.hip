@@ -5498,11 +5498,11 @@ __global__ void qwen4_moe_nvfp4_gate_up_grouped_kernel(
             // Token-level pipeline: next token's x chunk preloaded before the
             // current token's FMAs (x_sorted is L2-hot; the preload hides the
             // L2 latency behind the FMA chain).
-            uint4 xn0 = {0,0,0,0}, xn1 = {0,0,0,0};
+            const uint4* x4_0 = reinterpret_cast<const uint4*>(x_sorted + (size_t)(start + m0) * D);
+            uint4 xv0 = x4_0[g * 2];
+            uint4 xv1 = x4_0[g * 2 + 1];
             for (int m = 0; m < m_valid; ++m) {
-                const uint4* x4 = reinterpret_cast<const uint4*>(x_sorted + (size_t)(start + m0 + m) * D);
-                uint4 xv0 = x4[g * 2];
-                uint4 xv1 = x4[g * 2 + 1];
+                uint4 xn0 = {0, 0, 0, 0}, xn1 = {0, 0, 0, 0};
                 if (m + 1 < m_valid) {
                     const uint4* x4n = reinterpret_cast<const uint4*>(x_sorted + (size_t)(start + m0 + m + 1) * D);
                     xn0 = x4n[g * 2];
@@ -8164,7 +8164,8 @@ __global__ void qwen4_hc_rmsnorm_down_silu_inj_nvfp4_kernel(
     __hip_bfloat16* __restrict__ out_inj,
     const __hip_bfloat16* __restrict__ prev_sub_out,
     const __hip_bfloat16* __restrict__ prev_inj_logits,
-    int M, int N, int eff_hc, int D, float eps, float inv_hc) {
+    int M, int N, int eff_hc, int D, float eps, float inv_hc,
+    float w_down_gs) {
     int brow = blockIdx.x;
     if (brow >= N + eff_hc) return;
     bool is_inj = (brow >= N);
@@ -8286,7 +8287,7 @@ __global__ void qwen4_hc_rmsnorm_down_silu_inj_nvfp4_kernel(
         if (is_inj) {
             out_inj[(size_t)tid * eff_hc + row] = __float2bfloat16(sum);
         } else {
-            out_down[(size_t)tid * N + row] = __float2bfloat16(q4_silu(sum * inv_hc));
+            out_down[(size_t)tid * N + row] = __float2bfloat16(q4_silu(sum * w_down_gs * inv_hc));
         }
     }
 }
@@ -8298,7 +8299,8 @@ void launch_qwen4_hc_rmsnorm_down_silu_inj_nvfp4(
     const __hip_bfloat16* w_inj,
     __hip_bfloat16* hyper_norm_out, __hip_bfloat16* out_down, __hip_bfloat16* out_inj,
     int M, int hc_count, int D, int lowrank, float eps, float inv_hc, hipStream_t stream,
-    const __hip_bfloat16* prev_sub_out, const __hip_bfloat16* prev_inj_logits) {
+    const __hip_bfloat16* prev_sub_out, const __hip_bfloat16* prev_inj_logits,
+    float w_down_gs) {
     if (M <= 0 || lowrank <= 0 || D <= 0) return;
     int eff_hc = (w_inj && out_inj && hc_count > 0) ? hc_count : 0;
     dim3 grid(lowrank + eff_hc);
@@ -8306,15 +8308,15 @@ void launch_qwen4_hc_rmsnorm_down_silu_inj_nvfp4(
     if (M == 1) {
         hipLaunchKernelGGL((qwen4_hc_rmsnorm_down_silu_inj_nvfp4_kernel<1>), grid, block, 0, stream,
                            hyper_in, hyper_out, hc_norm_w, w_down_fp4, w_down_sc, w_inj, hyper_norm_out, out_down, out_inj,
-                           prev_sub_out, prev_inj_logits, 1, lowrank, eff_hc, D, eps, inv_hc);
+                           prev_sub_out, prev_inj_logits, 1, lowrank, eff_hc, D, eps, inv_hc, w_down_gs);
     } else if (M <= 4) {
         hipLaunchKernelGGL((qwen4_hc_rmsnorm_down_silu_inj_nvfp4_kernel<4>), grid, block, 0, stream,
                            hyper_in, hyper_out, hc_norm_w, w_down_fp4, w_down_sc, w_inj, hyper_norm_out, out_down, out_inj,
-                           prev_sub_out, prev_inj_logits, M, lowrank, eff_hc, D, eps, inv_hc);
+                           prev_sub_out, prev_inj_logits, M, lowrank, eff_hc, D, eps, inv_hc, w_down_gs);
     } else {
         hipLaunchKernelGGL((qwen4_hc_rmsnorm_down_silu_inj_nvfp4_kernel<8>), grid, block, 0, stream,
                            hyper_in, hyper_out, hc_norm_w, w_down_fp4, w_down_sc, w_inj, hyper_norm_out, out_down, out_inj,
-                           prev_sub_out, prev_inj_logits, M, lowrank, eff_hc, D, eps, inv_hc);
+                           prev_sub_out, prev_inj_logits, M, lowrank, eff_hc, D, eps, inv_hc, w_down_gs);
     }
 }
 
@@ -8326,7 +8328,8 @@ __global__ void qwen4_hc_up_mix_nvfp4_kernel(
     const uint8_t* __restrict__ w_up_sc,
     const __hip_bfloat16* __restrict__ hyper_norm,
     __hip_bfloat16* __restrict__ mixed_out,
-    int M, int hc_count, int D, int lowrank) {
+    int M, int hc_count, int D, int lowrank,
+    float w_up_gs) {
     int sub_id = threadIdx.x / SUBW;
     int lane_s = threadIdx.x & (SUBW - 1);
     int nsub = blockDim.x / SUBW;
@@ -8373,10 +8376,10 @@ __global__ void qwen4_hc_up_mix_nvfp4_kernel(
         #pragma unroll
         for (int m = 0; m < BM; ++m) {
             if (m < M) {
-                float d0 = sub_sum(q4_dot16_e2m1_scaled(lut, w0.x, w0.y, s0, xv0[m], xv1[m]));
-                float d1 = sub_sum(q4_dot16_e2m1_scaled(lut, w1.x, w1.y, s1, xv0[m], xv1[m]));
-                float d2 = sub_sum(q4_dot16_e2m1_scaled(lut, w2.x, w2.y, s2, xv0[m], xv1[m]));
-                float d3 = sub_sum(q4_dot16_e2m1_scaled(lut, w3.x, w3.y, s3, xv0[m], xv1[m]));
+                float d0 = sub_sum(q4_dot16_e2m1_scaled(lut, w0.x, w0.y, s0, xv0[m], xv1[m])) * w_up_gs;
+                float d1 = sub_sum(q4_dot16_e2m1_scaled(lut, w1.x, w1.y, s1, xv0[m], xv1[m])) * w_up_gs;
+                float d2 = sub_sum(q4_dot16_e2m1_scaled(lut, w2.x, w2.y, s2, xv0[m], xv1[m])) * w_up_gs;
+                float d3 = sub_sum(q4_dot16_e2m1_scaled(lut, w3.x, w3.y, s3, xv0[m], xv1[m])) * w_up_gs;
                 if (lane_s == 0) {
                     size_t base = (size_t)(m * 4) * D + d;
                     mix[m] = q4_sigmoid(d0) * __bfloat162float(hyper_norm[base + 0 * D])
@@ -8400,18 +8403,19 @@ void launch_qwen4_hc_up_mix_nvfp4(
     const __hip_bfloat16* hc_down,
     const uint8_t* w_up_fp4, const uint8_t* w_up_sc,
     const __hip_bfloat16* hyper_norm, __hip_bfloat16* mixed_out,
-    int M, int hc_count, int D, int lowrank, hipStream_t stream) {
+    int M, int hc_count, int D, int lowrank, hipStream_t stream,
+    float w_up_gs) {
     if (M <= 0 || D <= 0 || lowrank <= 0) return;
     if ((lowrank >> 4) <= 16) {
         int nsub = 16;
         dim3 grid((D + nsub - 1) / nsub);
         dim3 block(256);
         if (M == 1) {
-            hipLaunchKernelGGL((qwen4_hc_up_mix_nvfp4_kernel<1, 16>), grid, block, 0, stream, hc_down, w_up_fp4, w_up_sc, hyper_norm, mixed_out, 1, hc_count, D, lowrank);
+            hipLaunchKernelGGL((qwen4_hc_up_mix_nvfp4_kernel<1, 16>), grid, block, 0, stream, hc_down, w_up_fp4, w_up_sc, hyper_norm, mixed_out, 1, hc_count, D, lowrank, w_up_gs);
         } else if (M <= 4) {
-            hipLaunchKernelGGL((qwen4_hc_up_mix_nvfp4_kernel<4, 16>), grid, block, 0, stream, hc_down, w_up_fp4, w_up_sc, hyper_norm, mixed_out, M, hc_count, D, lowrank);
+            hipLaunchKernelGGL((qwen4_hc_up_mix_nvfp4_kernel<4, 16>), grid, block, 0, stream, hc_down, w_up_fp4, w_up_sc, hyper_norm, mixed_out, M, hc_count, D, lowrank, w_up_gs);
         } else {
-            hipLaunchKernelGGL((qwen4_hc_up_mix_nvfp4_kernel<8, 16>), grid, block, 0, stream, hc_down, w_up_fp4, w_up_sc, hyper_norm, mixed_out, M, hc_count, D, lowrank);
+            hipLaunchKernelGGL((qwen4_hc_up_mix_nvfp4_kernel<8, 16>), grid, block, 0, stream, hc_down, w_up_fp4, w_up_sc, hyper_norm, mixed_out, M, hc_count, D, lowrank, w_up_gs);
         }
         return;
     }
@@ -8419,11 +8423,11 @@ void launch_qwen4_hc_up_mix_nvfp4(
     dim3 grid((D + nsub - 1) / nsub);
     dim3 block(256);
     if (M == 1) {
-        hipLaunchKernelGGL((qwen4_hc_up_mix_nvfp4_kernel<1, 32>), grid, block, 0, stream, hc_down, w_up_fp4, w_up_sc, hyper_norm, mixed_out, 1, hc_count, D, lowrank);
+        hipLaunchKernelGGL((qwen4_hc_up_mix_nvfp4_kernel<1, 32>), grid, block, 0, stream, hc_down, w_up_fp4, w_up_sc, hyper_norm, mixed_out, 1, hc_count, D, lowrank, w_up_gs);
     } else if (M <= 4) {
-        hipLaunchKernelGGL((qwen4_hc_up_mix_nvfp4_kernel<4, 32>), grid, block, 0, stream, hc_down, w_up_fp4, w_up_sc, hyper_norm, mixed_out, M, hc_count, D, lowrank);
+        hipLaunchKernelGGL((qwen4_hc_up_mix_nvfp4_kernel<4, 32>), grid, block, 0, stream, hc_down, w_up_fp4, w_up_sc, hyper_norm, mixed_out, M, hc_count, D, lowrank, w_up_gs);
     } else {
-        hipLaunchKernelGGL((qwen4_hc_up_mix_nvfp4_kernel<8, 32>), grid, block, 0, stream, hc_down, w_up_fp4, w_up_sc, hyper_norm, mixed_out, M, hc_count, D, lowrank);
+        hipLaunchKernelGGL((qwen4_hc_up_mix_nvfp4_kernel<8, 32>), grid, block, 0, stream, hc_down, w_up_fp4, w_up_sc, hyper_norm, mixed_out, M, hc_count, D, lowrank, w_up_gs);
     }
 }
 
@@ -8435,7 +8439,8 @@ __global__ void qwen4_nvfp4_gemv_4way_kernel(
     const uint8_t* __restrict__ w1_fp4, const uint8_t* __restrict__ w1_sc, int N1, __hip_bfloat16* __restrict__ y1,
     const uint8_t* __restrict__ w2_fp4, const uint8_t* __restrict__ w2_sc, const __hip_bfloat16* __restrict__ w2_bf16, int N2, __hip_bfloat16* __restrict__ y2,
     const uint8_t* __restrict__ w3_fp4, const uint8_t* __restrict__ w3_sc, const __hip_bfloat16* __restrict__ w3_bf16, int N3, __hip_bfloat16* __restrict__ y3,
-    int M, int K) {
+    int M, int K,
+    float gs0, float gs1, float gs2, float gs3) {
     int wid = threadIdx.x / warpSize;
     int lane = threadIdx.x & (warpSize - 1);
     int nwarps = blockDim.x / warpSize;
@@ -8448,14 +8453,15 @@ __global__ void qwen4_nvfp4_gemv_4way_kernel(
     const __hip_bfloat16* wb = nullptr;
     __hip_bfloat16* y_ptr = nullptr;
     int lrow = 0, lN = 0;
+    float lgs = 1.0f;
     if (row < N0) {
-        wf = w0_fp4; ws = w0_sc; y_ptr = y0; lrow = row; lN = N0;
+        wf = w0_fp4; ws = w0_sc; y_ptr = y0; lrow = row; lN = N0; lgs = gs0;
     } else if (row < N0 + N1) {
-        wf = w1_fp4; ws = w1_sc; y_ptr = y1; lrow = row - N0; lN = N1;
+        wf = w1_fp4; ws = w1_sc; y_ptr = y1; lrow = row - N0; lN = N1; lgs = gs1;
     } else if (row < N0 + N1 + N2) {
-        wf = w2_fp4; ws = w2_sc; wb = w2_bf16; y_ptr = y2; lrow = row - N0 - N1; lN = N2;
+        wf = w2_fp4; ws = w2_sc; wb = w2_bf16; y_ptr = y2; lrow = row - N0 - N1; lN = N2; lgs = gs2;
     } else {
-        wf = w3_fp4; ws = w3_sc; wb = w3_bf16; y_ptr = y3; lrow = row - N0 - N1 - N2; lN = N3;
+        wf = w3_fp4; ws = w3_sc; wb = w3_bf16; y_ptr = y3; lrow = row - N0 - N1 - N2; lN = N3; lgs = gs3;
     }
 
     float acc[BM];
@@ -8499,7 +8505,7 @@ __global__ void qwen4_nvfp4_gemv_4way_kernel(
     #pragma unroll
     for (int m = 0; m < BM; ++m) {
         if (m < M) {
-            float v = q4_warp_sum(acc[m]);
+            float v = q4_warp_sum(acc[m]) * lgs;
             if (lane == 0) y_ptr[(size_t)m * lN + lrow] = __float2bfloat16(v);
         }
     }
@@ -8511,7 +8517,8 @@ void launch_qwen4_nvfp4_gemv_4way(
     const uint8_t* w1_fp4, const uint8_t* w1_sc, int N1, __hip_bfloat16* y1,
     const uint8_t* w2_fp4, const uint8_t* w2_sc, const __hip_bfloat16* w2_bf16, int N2, __hip_bfloat16* y2,
     const uint8_t* w3_fp4, const uint8_t* w3_sc, const __hip_bfloat16* w3_bf16, int N3, __hip_bfloat16* y3,
-    int M, int K, hipStream_t stream) {
+    int M, int K, hipStream_t stream,
+    float gs0, float gs1, float gs2, float gs3) {
     int N_tot = N0 + N1 + N2 + N3;
     if (M <= 0 || N_tot <= 0 || K <= 0) return;
     int ws = q4_host_warp_size();
@@ -8520,13 +8527,16 @@ void launch_qwen4_nvfp4_gemv_4way(
     dim3 block(nwarps * ws);
     if (M == 1) {
         hipLaunchKernelGGL((qwen4_nvfp4_gemv_4way_kernel<1>), grid, block, 0, stream,
-                           x, w0_fp4, w0_sc, N0, y0, w1_fp4, w1_sc, N1, y1, w2_fp4, w2_sc, w2_bf16, N2, y2, w3_fp4, w3_sc, w3_bf16, N3, y3, 1, K);
+                           x, w0_fp4, w0_sc, N0, y0, w1_fp4, w1_sc, N1, y1, w2_fp4, w2_sc, w2_bf16, N2, y2, w3_fp4, w3_sc, w3_bf16, N3, y3, 1, K,
+                           gs0, gs1, gs2, gs3);
     } else if (M <= 4) {
         hipLaunchKernelGGL((qwen4_nvfp4_gemv_4way_kernel<4>), grid, block, 0, stream,
-                           x, w0_fp4, w0_sc, N0, y0, w1_fp4, w1_sc, N1, y1, w2_fp4, w2_sc, w2_bf16, N2, y2, w3_fp4, w3_sc, w3_bf16, N3, y3, M, K);
+                           x, w0_fp4, w0_sc, N0, y0, w1_fp4, w1_sc, N1, y1, w2_fp4, w2_sc, w2_bf16, N2, y2, w3_fp4, w3_sc, w3_bf16, N3, y3, M, K,
+                           gs0, gs1, gs2, gs3);
     } else {
         hipLaunchKernelGGL((qwen4_nvfp4_gemv_4way_kernel<8>), grid, block, 0, stream,
-                           x, w0_fp4, w0_sc, N0, y0, w1_fp4, w1_sc, N1, y1, w2_fp4, w2_sc, w2_bf16, N2, y2, w3_fp4, w3_sc, w3_bf16, N3, y3, M, K);
+                           x, w0_fp4, w0_sc, N0, y0, w1_fp4, w1_sc, N1, y1, w2_fp4, w2_sc, w2_bf16, N2, y2, w3_fp4, w3_sc, w3_bf16, N3, y3, M, K,
+                           gs0, gs1, gs2, gs3);
     }
 }
 
@@ -11055,6 +11065,46 @@ void launch_qwen4_df2_store_ring_kv(
     if (n <= 0) return;
     hipLaunchKernelGGL(qwen4_df2_store_ring_kv_kernel, dim3((n + 255) / 256), dim3(256), 0, stream,
                        k_in, v_in, k_cache, v_cache, T, start_pos, cap, kv_dim);
+}
+
+__global__ void dequantize_nvfp4_to_bf16_kernel(
+    const uint8_t* __restrict__ W_fp4,
+    const uint8_t* __restrict__ W_sc,
+    float global_scale,
+    __hip_bfloat16* __restrict__ dst_bf16,
+    int N, int K)
+{
+    int64_t scale_K = K >> 4;
+    int64_t blk_idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t total_blks = (int64_t)N * scale_K;
+    if (blk_idx >= total_blks) return;
+
+    int64_t row = blk_idx / scale_K;
+    int64_t blk = blk_idx - row * scale_K;
+
+    float sc = q4_fp8_e4m3_to_f32(W_sc[blk_idx]) * global_scale;
+    const uint2* p2 = reinterpret_cast<const uint2*>(W_fp4 + (row * (K >> 1) + blk * 8));
+    uint2 wv = *p2;
+
+    uint4 o0 = q4_nvfp4_8_to_bf16x8_u4(wv.x, sc);
+    uint4 o1 = q4_nvfp4_8_to_bf16x8_u4(wv.y, sc);
+
+    uint4* dst_u4 = reinterpret_cast<uint4*>(dst_bf16 + (row * K + blk * 16));
+    dst_u4[0] = o0;
+    dst_u4[1] = o1;
+}
+
+void launch_dequantize_nvfp4_to_bf16(
+    const uint8_t* W_fp4, const uint8_t* W_sc, float global_scale,
+    __hip_bfloat16* dst_bf16, int N, int K, hipStream_t stream)
+{
+    if (!W_fp4 || !W_sc || !dst_bf16 || N <= 0 || K <= 0 || (K & 15) != 0) return;
+    int64_t total_blks = (int64_t)N * (K >> 4);
+    if (total_blks <= 0) return;
+    dim3 block(256);
+    dim3 grid((unsigned)((total_blks + 255) / 256));
+    hipLaunchKernelGGL(dequantize_nvfp4_to_bf16_kernel, grid, block, 0, stream,
+                       W_fp4, W_sc, global_scale, dst_bf16, N, K);
 }
 
 } // namespace ink

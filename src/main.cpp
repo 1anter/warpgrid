@@ -733,7 +733,16 @@ static int q4_vram_fit_max_seq(const std::string& model_dir, int requested, int 
                         uint64_t nbytes = b1 > b0 ? b1 - b0 : 0;
                         if (key.find("ngram_embedding") != std::string::npos) ple_disk += nbytes;
                         else if (key.find(".experts.") != std::string::npos) expert_disk += nbytes;
-                        else other_disk += nbytes;
+                        else {
+                            other_disk += nbytes;
+                            // Native NVFP4 dense .weight (dtype U8) is expanded into a resident
+                            // BF16 copy (2*N*K = 4 * packed N*K/2 bytes) by load_linear_weight.
+                            size_t dt_u8 = hbuf.find("\"dtype\":\"U8\"", colon);
+                            if (dt_u8 != std::string::npos && dt_u8 < obj_end &&
+                                key.size() >= 7 && key.compare(key.size() - 7, 7, ".weight") == 0) {
+                                other_disk += 4u * nbytes;
+                            }
+                        }
                     }
                 }
                 pos = obj_end + 1;
@@ -750,7 +759,8 @@ static int q4_vram_fit_max_seq(const std::string& model_dir, int requested, int 
     size_t resident_non_pool = other_disk;
     const char* cm_env = std::getenv("WARPGRID_Q4_COLD_MOE");
     const char* ple_env = std::getenv("WARPGRID_Q4_NVME_PLE");
-    const bool cold_on = cm_env ? (std::atoi(cm_env) != 0) : true;
+    const bool cold_on = ink::Qwen4ColdExpertStageLayout::resolve_cold_moe_enabled(
+        cm_env, ink::qwen4_rocm_supports_chunked_deltanet(), free_b);
     const bool ple_on = ple_env ? (std::atoi(ple_env) != 0) : true;
     if (!cold_on) resident_non_pool += expert_disk;
     if (!ple_on) resident_non_pool += ple_disk;

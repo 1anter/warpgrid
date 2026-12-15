@@ -289,6 +289,24 @@ static void test_qwen4_rocm_cold_moe_pool_and_lru() {
     EXPECT_EQ(ink::Qwen4ColdExpertStageLayout::plan_ram_tier_slots(false, 2.0, kOneMiB, 10240), 0);
     EXPECT_EQ(ink::Qwen4ColdExpertStageLayout::plan_ram_tier_slots(true, 0.0, kOneMiB, 10240), 10240);
     EXPECT_EQ(ink::Qwen4ColdExpertStageLayout::plan_ram_tier_slots(true, 0.5, kOneMiB, 10240), 512);
+    // Cold-MoE default policy: OFF on >40 GiB gfx950 GPUs (MI350X), ON elsewhere, explicit env wins.
+    EXPECT_TRUE(!ink::Qwen4ColdExpertStageLayout::resolve_cold_moe_enabled(nullptr, true, 64u * kOneGiB));
+    EXPECT_TRUE(ink::Qwen4ColdExpertStageLayout::resolve_cold_moe_enabled(nullptr, true, 40u * kOneGiB));
+    EXPECT_TRUE(ink::Qwen4ColdExpertStageLayout::resolve_cold_moe_enabled(nullptr, false, 64u * kOneGiB));
+    EXPECT_TRUE(ink::Qwen4ColdExpertStageLayout::resolve_cold_moe_enabled("1", true, 256u * kOneGiB));
+    EXPECT_TRUE(!ink::Qwen4ColdExpertStageLayout::resolve_cold_moe_enabled("0", false, 20u * kOneGiB));
+    // Pinned kv_stream host mirror reservation prevents auto-enabling full RAM tier on 32 GiB hosts.
+    EXPECT_EQ(ink::Qwen4ColdExpertStageLayout::estimate_kv_stream_host_bytes(q4cfg, 393216, 1, false), 0u);
+    const size_t kv_host_393k = ink::Qwen4ColdExpertStageLayout::estimate_kv_stream_host_bytes(
+        q4cfg, 393216, 1, true);
+    const size_t expected_kv_393k =
+        10u * 393216u * 4u * static_cast<size_t>(q4cfg.num_key_value_heads) * static_cast<size_t>(q4cfg.head_dim);
+    EXPECT_EQ(kv_host_393k, expected_kv_393k);
+    EXPECT_EQ(ink::Qwen4ColdExpertStageLayout::estimate_kv_stream_host_bytes(q4cfg, 393216, 2, true),
+              2u * expected_kv_393k);
+    const double kv_host_393k_gib = static_cast<double>(kv_host_393k) / static_cast<double>(kOneGiB);
+    EXPECT_TRUE(!ink::Qwen4ColdExpertStageLayout::resolve_ram_tier_enabled(
+        nullptr, 0.0, 0.0, std::max(0.0, 27.0 - kv_host_393k_gib)));
 
     // Pool-aware LRU with expert_victim + transactional replace_expert_slot.
     ink::Qwen4ColdExpertLru lru;
