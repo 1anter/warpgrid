@@ -10372,6 +10372,31 @@ __device__ __forceinline__ void q4_load_bf16x16_to_f32(const __nv_bfloat16* __re
     }
 }
 
+__device__ __forceinline__ float q4_q3_dot16_bf16x2_lut_dev(
+    uint32_t lo, uint32_t hi,
+    const __nv_bfloat162 b0[4], const __nv_bfloat162 b1[4],
+    const uint32_t* __restrict__ s_q3_pair) {
+    uint32_t w0 = s_q3_pair[(lo >>  0) & 63u];
+    uint32_t w1 = s_q3_pair[(lo >>  6) & 63u];
+    uint32_t w2 = s_q3_pair[(lo >> 12) & 63u];
+    uint32_t w3 = s_q3_pair[(lo >> 18) & 63u];
+    uint32_t w4 = s_q3_pair[(lo >> 24) & 63u];
+    uint32_t w5 = s_q3_pair[((lo >> 30) & 3u) | ((hi & 15u) << 2)];
+    uint32_t w6 = s_q3_pair[(hi >>  4) & 63u];
+    uint32_t w7 = s_q3_pair[(hi >> 10) & 63u];
+    __nv_bfloat162 s0 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&w0), b0[0]);
+    __nv_bfloat162 s1 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&w4), b1[0]);
+    s0 = __hfma2(*reinterpret_cast<const __nv_bfloat162*>(&w1), b0[1], s0);
+    s1 = __hfma2(*reinterpret_cast<const __nv_bfloat162*>(&w5), b1[1], s1);
+    s0 = __hfma2(*reinterpret_cast<const __nv_bfloat162*>(&w2), b0[2], s0);
+    s1 = __hfma2(*reinterpret_cast<const __nv_bfloat162*>(&w6), b1[2], s1);
+    s0 = __hfma2(*reinterpret_cast<const __nv_bfloat162*>(&w3), b0[3], s0);
+    s1 = __hfma2(*reinterpret_cast<const __nv_bfloat162*>(&w7), b1[3], s1);
+    float2 f0 = __bfloat1622float2(s0);
+    float2 f1 = __bfloat1622float2(s1);
+    return (f0.x + f0.y) + (f1.x + f1.y);
+}
+
 __global__ void qwen4_moe_q3_resident_gate_up_kernel(
     const __nv_bfloat16* __restrict__ x,
     const int32_t* __restrict__ topk_ids,
@@ -10384,6 +10409,15 @@ __global__ void qwen4_moe_q3_resident_gate_up_kernel(
     int e_global = topk_ids[tk];
     int e = e_global - e_start;
     if (e < 0 || e >= e_count) return;
+
+    __shared__ uint32_t s_q3_pair[64];
+    if (threadIdx.x < 64) {
+        __nv_bfloat162 v = __floats2bfloat162_rn(
+            kQ4Q3LmLutDev[threadIdx.x & 7u],
+            kQ4Q3LmLutDev[(threadIdx.x >> 3) & 7u]);
+        s_q3_pair[threadIdx.x] = *reinterpret_cast<const uint32_t*>(&v);
+    }
+    __syncthreads();
 
     int wid = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
@@ -10409,13 +10443,19 @@ __global__ void qwen4_moe_q3_resident_gate_up_kernel(
         int g3 = g * 3;
         uint32_t gw0 = __ldg(&wg3[g3 + 0]), gw1 = __ldg(&wg3[g3 + 1]), gw2 = __ldg(&wg3[g3 + 2]);
         uint32_t uw0 = __ldg(&wu3[g3 + 0]), uw1 = __ldg(&wu3[g3 + 1]), uw2 = __ldg(&wu3[g3 + 2]);
-        float xlo[16], xhi[16];
-        q4_load_bf16x16_to_f32(xt + g * 32, xlo);
-        q4_load_bf16x16_to_f32(xt + g * 32 + 16, xhi);
-        float lg = q4_q3_dot16_f32_dev(gw0, gw1 & 0xFFFFu, xlo)
-                 + q4_q3_dot16_f32_dev((gw1 >> 16) | (gw2 << 16), gw2 >> 16, xhi);
-        float lu = q4_q3_dot16_f32_dev(uw0, uw1 & 0xFFFFu, xlo)
-                 + q4_q3_dot16_f32_dev((uw1 >> 16) | (uw2 << 16), uw2 >> 16, xhi);
+        const uint4* xp = reinterpret_cast<const uint4*>(xt + g * 32);
+        uint4 x0 = __ldg(&xp[0]);
+        uint4 x1 = __ldg(&xp[1]);
+        uint4 x2 = __ldg(&xp[2]);
+        uint4 x3 = __ldg(&xp[3]);
+        const __nv_bfloat162* b0 = reinterpret_cast<const __nv_bfloat162*>(&x0);
+        const __nv_bfloat162* b1 = reinterpret_cast<const __nv_bfloat162*>(&x1);
+        const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&x2);
+        const __nv_bfloat162* b3 = reinterpret_cast<const __nv_bfloat162*>(&x3);
+        float lg = q4_q3_dot16_bf16x2_lut_dev(gw0, gw1 & 0xFFFFu, b0, b1, s_q3_pair)
+                 + q4_q3_dot16_bf16x2_lut_dev((gw1 >> 16) | (gw2 << 16), gw2 >> 16, b2, b3, s_q3_pair);
+        float lu = q4_q3_dot16_bf16x2_lut_dev(uw0, uw1 & 0xFFFFu, b0, b1, s_q3_pair)
+                 + q4_q3_dot16_bf16x2_lut_dev((uw1 >> 16) | (uw2 << 16), uw2 >> 16, b2, b3, s_q3_pair);
         acc_g = fmaf(lg, sg, acc_g);
         acc_u = fmaf(lu, su, acc_u);
     }
@@ -10433,6 +10473,15 @@ __global__ void qwen4_moe_q3_resident_down_kernel(
     const uint8_t* __restrict__ w_down, const uint8_t* __restrict__ w_down_sc, const float* __restrict__ w_down_gs,
     __nv_bfloat16* __restrict__ out,
     int T, int D, int inter, int K, int e_start, int e_count, bool accumulate, float* __restrict__ fp32_accum) {
+    __shared__ uint32_t s_q3_pair[64];
+    if (threadIdx.x < 64) {
+        __nv_bfloat162 v = __floats2bfloat162_rn(
+            kQ4Q3LmLutDev[threadIdx.x & 7u],
+            kQ4Q3LmLutDev[(threadIdx.x >> 3) & 7u]);
+        s_q3_pair[threadIdx.x] = *reinterpret_cast<const uint32_t*>(&v);
+    }
+    __syncthreads();
+
     int t = blockIdx.x;
     int wid = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
@@ -10460,11 +10509,17 @@ __global__ void qwen4_moe_q3_resident_down_kernel(
             float sd = q4_fp8_e4m3_to_f32(__ldg(&wd_sc[g]));
             int g3 = g * 3;
             uint32_t dw0 = __ldg(&wd3[g3 + 0]), dw1 = __ldg(&wd3[g3 + 1]), dw2 = __ldg(&wd3[g3 + 2]);
-            float alo[16], ahi[16];
-            q4_load_bf16x16_to_f32(at + g * 32, alo);
-            q4_load_bf16x16_to_f32(at + g * 32 + 16, ahi);
-            float ld = q4_q3_dot16_f32_dev(dw0, dw1 & 0xFFFFu, alo)
-                     + q4_q3_dot16_f32_dev((dw1 >> 16) | (dw2 << 16), dw2 >> 16, ahi);
+            const uint4* ap = reinterpret_cast<const uint4*>(at + g * 32);
+            uint4 a0 = __ldg(&ap[0]);
+            uint4 a1 = __ldg(&ap[1]);
+            uint4 a2 = __ldg(&ap[2]);
+            uint4 a3 = __ldg(&ap[3]);
+            const __nv_bfloat162* b0 = reinterpret_cast<const __nv_bfloat162*>(&a0);
+            const __nv_bfloat162* b1 = reinterpret_cast<const __nv_bfloat162*>(&a1);
+            const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&a2);
+            const __nv_bfloat162* b3 = reinterpret_cast<const __nv_bfloat162*>(&a3);
+            float ld = q4_q3_dot16_bf16x2_lut_dev(dw0, dw1 & 0xFFFFu, b0, b1, s_q3_pair)
+                     + q4_q3_dot16_bf16x2_lut_dev((dw1 >> 16) | (dw2 << 16), dw2 >> 16, b2, b3, s_q3_pair);
             acc = fmaf(ld, sd, acc);
         }
         acc = q4_warp_sum(acc) * w_down_gs[e];
@@ -10965,6 +11020,26 @@ __device__ __forceinline__ float q4_q2_dot16_f32_dev(uint32_t w32, const float* 
     return acc;
 }
 
+__device__ __forceinline__ float q4_q2_dot16_bf16x2_lut_dev(
+    uint32_t w32,
+    const __nv_bfloat162 b0[4], const __nv_bfloat162 b1[4],
+    const uint32_t* __restrict__ s_q2_pair) {
+    uint32_t w00 = s_q2_pair[w32 & 15u];
+    uint32_t w10 = s_q2_pair[(w32 >> 16) & 15u];
+    __nv_bfloat162 s0 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&w00), b0[0]);
+    __nv_bfloat162 s1 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&w10), b1[0]);
+    #pragma unroll
+    for (int i = 1; i < 4; ++i) {
+        uint32_t wa = s_q2_pair[(w32 >> (4 * i)) & 15u];
+        uint32_t wb = s_q2_pair[(w32 >> (16 + 4 * i)) & 15u];
+        s0 = __hfma2(*reinterpret_cast<const __nv_bfloat162*>(&wa), b0[i], s0);
+        s1 = __hfma2(*reinterpret_cast<const __nv_bfloat162*>(&wb), b1[i], s1);
+    }
+    float2 f0 = __bfloat1622float2(s0);
+    float2 f1 = __bfloat1622float2(s1);
+    return (f0.x + f0.y) + (f1.x + f1.y);
+}
+
 __global__ void qwen4_moe_q2_resident_gate_up_kernel(
     const __nv_bfloat16* __restrict__ x,
     const int32_t* __restrict__ topk_ids,
@@ -10976,6 +11051,15 @@ __global__ void qwen4_moe_q2_resident_gate_up_kernel(
     int t = tk / K;
     int e = topk_ids[tk] - e_start;
     if (e < 0 || e >= e_count) return;
+
+    __shared__ uint32_t s_q2_pair[16];
+    if (threadIdx.x < 16) {
+        __nv_bfloat162 v = __floats2bfloat162_rn(
+            kQ4Q2LmLutDev[threadIdx.x & 3u],
+            kQ4Q2LmLutDev[(threadIdx.x >> 2) & 3u]);
+        s_q2_pair[threadIdx.x] = *reinterpret_cast<const uint32_t*>(&v);
+    }
+    __syncthreads();
 
     int wid = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
@@ -10998,11 +11082,19 @@ __global__ void qwen4_moe_q2_resident_gate_up_kernel(
     for (int g = lane; g < num_groups; g += 32) {
         float sg = q4_fp8_e4m3_to_f32(__ldg(&wg_sc[g]));
         float su = q4_fp8_e4m3_to_f32(__ldg(&wu_sc[g]));
-        float xlo[16], xhi[16];
-        q4_load_bf16x16_to_f32(xt + g * 32, xlo);
-        q4_load_bf16x16_to_f32(xt + g * 32 + 16, xhi);
-        float lg = q4_q2_dot16_f32_dev(__ldg(&wg2[g * 2]), xlo) + q4_q2_dot16_f32_dev(__ldg(&wg2[g * 2 + 1]), xhi);
-        float lu = q4_q2_dot16_f32_dev(__ldg(&wu2[g * 2]), xlo) + q4_q2_dot16_f32_dev(__ldg(&wu2[g * 2 + 1]), xhi);
+        const uint4* xp = reinterpret_cast<const uint4*>(xt + g * 32);
+        uint4 x0 = __ldg(&xp[0]);
+        uint4 x1 = __ldg(&xp[1]);
+        uint4 x2 = __ldg(&xp[2]);
+        uint4 x3 = __ldg(&xp[3]);
+        const __nv_bfloat162* b0 = reinterpret_cast<const __nv_bfloat162*>(&x0);
+        const __nv_bfloat162* b1 = reinterpret_cast<const __nv_bfloat162*>(&x1);
+        const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&x2);
+        const __nv_bfloat162* b3 = reinterpret_cast<const __nv_bfloat162*>(&x3);
+        float lg = q4_q2_dot16_bf16x2_lut_dev(__ldg(&wg2[g * 2]), b0, b1, s_q2_pair)
+                 + q4_q2_dot16_bf16x2_lut_dev(__ldg(&wg2[g * 2 + 1]), b2, b3, s_q2_pair);
+        float lu = q4_q2_dot16_bf16x2_lut_dev(__ldg(&wu2[g * 2]), b0, b1, s_q2_pair)
+                 + q4_q2_dot16_bf16x2_lut_dev(__ldg(&wu2[g * 2 + 1]), b2, b3, s_q2_pair);
         acc_g = fmaf(lg, sg, acc_g);
         acc_u = fmaf(lu, su, acc_u);
     }
@@ -11020,6 +11112,15 @@ __global__ void qwen4_moe_q2_resident_down_kernel(
     const uint8_t* __restrict__ w_down, const uint8_t* __restrict__ w_down_sc, const float* __restrict__ w_down_gs,
     __nv_bfloat16* __restrict__ out,
     int T, int D, int inter, int K, int e_start, int e_count, bool accumulate, float* __restrict__ fp32_accum) {
+    __shared__ uint32_t s_q2_pair[16];
+    if (threadIdx.x < 16) {
+        __nv_bfloat162 v = __floats2bfloat162_rn(
+            kQ4Q2LmLutDev[threadIdx.x & 3u],
+            kQ4Q2LmLutDev[(threadIdx.x >> 2) & 3u]);
+        s_q2_pair[threadIdx.x] = *reinterpret_cast<const uint32_t*>(&v);
+    }
+    __syncthreads();
+
     int t = blockIdx.x;
     int wid = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
@@ -11045,10 +11146,17 @@ __global__ void qwen4_moe_q2_resident_down_kernel(
         float acc = 0.0f;
         for (int g = lane; g < num_groups; g += 32) {
             float sd = q4_fp8_e4m3_to_f32(__ldg(&wd_sc[g]));
-            float alo[16], ahi[16];
-            q4_load_bf16x16_to_f32(at + g * 32, alo);
-            q4_load_bf16x16_to_f32(at + g * 32 + 16, ahi);
-            float ld = q4_q2_dot16_f32_dev(__ldg(&wd2[g * 2]), alo) + q4_q2_dot16_f32_dev(__ldg(&wd2[g * 2 + 1]), ahi);
+            const uint4* ap = reinterpret_cast<const uint4*>(at + g * 32);
+            uint4 a0 = __ldg(&ap[0]);
+            uint4 a1 = __ldg(&ap[1]);
+            uint4 a2 = __ldg(&ap[2]);
+            uint4 a3 = __ldg(&ap[3]);
+            const __nv_bfloat162* b0 = reinterpret_cast<const __nv_bfloat162*>(&a0);
+            const __nv_bfloat162* b1 = reinterpret_cast<const __nv_bfloat162*>(&a1);
+            const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&a2);
+            const __nv_bfloat162* b3 = reinterpret_cast<const __nv_bfloat162*>(&a3);
+            float ld = q4_q2_dot16_bf16x2_lut_dev(__ldg(&wd2[g * 2]), b0, b1, s_q2_pair)
+                     + q4_q2_dot16_bf16x2_lut_dev(__ldg(&wd2[g * 2 + 1]), b2, b3, s_q2_pair);
             acc = fmaf(ld, sd, acc);
         }
         acc = q4_warp_sum(acc) * w_down_gs[e];
