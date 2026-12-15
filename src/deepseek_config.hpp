@@ -1,8 +1,13 @@
 #pragma once
+#ifndef _WIN32
 #include "gguf.hpp"
+#endif
 #include "json.hpp"
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
+#include <fstream>
+#include <iterator>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -128,6 +133,7 @@ struct DeepSeekConfig {
         return (size_t)num_hidden_layers * (size_t)head_dim * sizeof(float);
     }
 
+#ifndef _WIN32
     static DeepSeekConfig from_gguf(const GgufFile& gf) {
         DeepSeekConfig c;
         c.arch = gf.get_str("general.architecture", "deepseek41");
@@ -238,6 +244,7 @@ struct DeepSeekConfig {
         }
         return c;
     }
+#endif
 
     static DeepSeekConfig from_hf_json(const json::Value& root) {
         DeepSeekConfig c;
@@ -344,6 +351,7 @@ struct DeepSeekConfig {
         return c;
     }
 
+#ifndef _WIN32
     bool load_engram_meta_from_gguf(const GgufFile& ef) {
         std::string p = ef.get_str("general.architecture", "deepseek41") + ".";
         ple_layer_multipliers.clear();
@@ -377,6 +385,7 @@ struct DeepSeekConfig {
                ple_head_offsets.size() >= need_heads &&
                ple_head_vocab_sizes.size() >= need_heads;
     }
+#endif
 
     bool load_engram_meta_from_dir(const std::string& dir) {
         auto read_all = [](const std::string& path) -> std::string {
