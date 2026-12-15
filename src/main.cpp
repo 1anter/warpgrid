@@ -21,6 +21,7 @@
 #include "server.hpp"
 #include "storage_preflight.hpp"
 #include "tokenizer.hpp"
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -684,6 +685,140 @@ static int run_lifecycle(const std::string& cmd, int argc, char** argv) {
 
 } // namespace
 
+#if defined(WARPGRID_ROCM)
+// Estimate the largest max_seq (multiple of 512) whose per-slot KV/state cost
+// still fits the model's fixed VRAM appetite with a safety margin. Mirrors the
+// slot allocation arithmetic in models/qwen4/rocm/model.hip load() (KV caches,
+// linear conv/SSM state, PLE hist/conv) plus a fixed-weights estimate from the
+// on-disk safetensors sizes. This is a default-only heuristic: an explicit
+// --max-seq-len is never silently reduced (caller enforces that).
+static int q4_vram_fit_max_seq(const std::string& model_dir, int requested, int max_slots,
+                               int chunk, double vram_budget_gb) {
+    using ink::Qwen4Config;
+    Qwen4Config cfg;
+    try {
+        cfg = Qwen4Config::load(model_dir + "/config.json");
+    } catch (...) {
+        return requested;  // let the real loader produce the error
+    }
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess) return requested;
+    size_t free_b = 0, total_b = 0;
+    if (hipMemGetInfo(&free_b, &total_b) != hipSuccess) return requested;
+
+    // Resident-vs-streamed split from actual safetensors headers (data_offsets):
+    // routed-expert tensors stream under WARPGRID_Q4_COLD_MOE, PLE n-gram shards
+    // stream under WARPGRID_Q4_NVME_PLE; everything else counts as resident.
+    size_t expert_disk = 0, ple_disk = 0, other_disk = 0;
+    try {
+        for (const auto& entry : std::filesystem::directory_iterator(model_dir)) {
+            if (entry.path().extension() != ".safetensors") continue;
+            std::ifstream sf(entry.path(), std::ios::binary);
+            uint64_t hlen = 0;
+            sf.read(reinterpret_cast<char*>(&hlen), 8);
+            if (!sf || hlen == 0 || hlen > (64u << 20)) continue;
+            std::string hbuf(hlen, '\0');
+            sf.read(hbuf.data(), static_cast<std::streamsize>(hlen));
+            size_t pos = 0;
+            while ((pos = hbuf.find('"', pos)) != std::string::npos) {
+                size_t end_k = hbuf.find('"', pos + 1);
+                if (end_k == std::string::npos) break;
+                std::string key = hbuf.substr(pos + 1, end_k - pos - 1);
+                size_t colon = hbuf.find(':', end_k);
+                size_t obj_end = hbuf.find('}', colon);
+                if (colon == std::string::npos || obj_end == std::string::npos) { pos = end_k + 1; continue; }
+                size_t bo = hbuf.find("\"data_offsets\":[", colon);
+                if (bo != std::string::npos && bo < obj_end) {
+                    size_t comma = hbuf.find(',', bo);
+                    size_t br = hbuf.find(']', comma);
+                    if (comma != std::string::npos && br != std::string::npos && br < obj_end) {
+                        uint64_t b0 = std::strtoull(hbuf.substr(bo + 16, comma - bo - 16).c_str(), nullptr, 10);
+                        uint64_t b1 = std::strtoull(hbuf.substr(comma + 1, br - comma - 1).c_str(), nullptr, 10);
+                        uint64_t nbytes = b1 > b0 ? b1 - b0 : 0;
+                        if (key.find("ngram_embedding") != std::string::npos) ple_disk += nbytes;
+                        else if (key.find(".experts.") != std::string::npos) expert_disk += nbytes;
+                        else {
+                            other_disk += nbytes;
+                            // Native NVFP4 dense .weight (dtype U8) is expanded into a resident
+                            // BF16 copy (2*N*K = 4 * packed N*K/2 bytes) by load_linear_weight.
+                            size_t dt_u8 = hbuf.find("\"dtype\":\"U8\"", colon);
+                            if (dt_u8 != std::string::npos && dt_u8 < obj_end &&
+                                key.size() >= 7 && key.compare(key.size() - 7, 7, ".weight") == 0) {
+                                other_disk += 4u * nbytes;
+                            }
+                        }
+                    }
+                }
+                pos = obj_end + 1;
+            }
+        }
+    } catch (...) {
+        return requested;
+    }
+    if (expert_disk + ple_disk + other_disk == 0) return requested;  // scan failed; loader will error
+    // Without an opt-in env, the corresponding tensors load resident: PLE shards
+    // go through load_to_gpu, routed experts through the per-layer gpu_alloc path.
+    // qwen4-rocm auto-enables cold_moe and PLE staging unless explicitly
+    // disabled, so the streamed pools are not resident by default.
+    size_t resident_non_pool = other_disk;
+    const char* cm_env = std::getenv("WARPGRID_Q4_COLD_MOE");
+    const char* ple_env = std::getenv("WARPGRID_Q4_NVME_PLE");
+    const bool cold_on = ink::Qwen4ColdExpertStageLayout::resolve_cold_moe_enabled(
+        cm_env, ink::qwen4_rocm_supports_chunked_deltanet(), free_b);
+    const bool ple_on = ple_env ? (std::atoi(ple_env) != 0) : true;
+    if (!cold_on) resident_non_pool += expert_disk;
+    if (!ple_on) resident_non_pool += ple_disk;
+
+    const ink::Qwen4RocmCacheOptions cache;
+    const int req_pool_slots = ink::Qwen4ColdExpertStageLayout::parse_pool_slots_env(
+        std::getenv("WARPGRID_Q4_COLD_POOL"));
+    double pool_budget_gb = vram_budget_gb;
+    const double env_pool_gb = ink::Qwen4ColdExpertStageLayout::parse_positive_gb_env(
+        std::getenv("WARPGRID_Q4_COLD_POOL_GB"));
+    if (env_pool_gb > 0.0) pool_budget_gb = env_pool_gb;
+    const int total_experts = cfg.num_experts * cfg.num_hidden_layers;
+    const size_t one_expert = (total_experts > 0) ? (expert_disk / static_cast<size_t>(total_experts)) : 0;
+
+    // Margin: scratch/buffers/workspace/concurrency headroom.
+    const size_t margin = 2ULL << 30;  // 2 GiB
+    auto pool_bytes_for = [&](int seq, size_t post_pool_reserve) -> size_t {
+        (void)seq;
+        if (!cold_on || one_expert == 0) return 0;
+        const size_t total_reserve = resident_non_pool + post_pool_reserve;
+        const size_t max_pool_bytes = ink::Qwen4ColdExpertStageLayout::clamp_vram_budget_bytes(
+            pool_budget_gb, free_b, total_reserve);
+        const int pool_slots = ink::Qwen4ColdExpertStageLayout::plan_pool_slots(
+            req_pool_slots, pool_budget_gb, one_expert, total_experts,
+            4096, cfg.num_experts, max_pool_bytes);
+        return static_cast<size_t>(pool_slots) * one_expert;
+    };
+
+    const size_t req_post_pool = ink::Qwen4ColdExpertStageLayout::estimate_post_pool_vram_reserve(
+        cfg, requested, max_slots, chunk, cache.stream, cache.prefix_gb, margin);
+    const size_t req_pool_bytes = pool_bytes_for(requested, req_post_pool);
+    fprintf(stderr,
+            "[warpgrid] VRAM fit: free=%.2f GiB resident=%.2f GiB margin=%.1f GiB slots=%d (of %d)\n",
+            free_b / 1073741824.0, (resident_non_pool + req_pool_bytes) / 1073741824.0,
+            margin / 1073741824.0, max_slots, requested);
+    int best = 512;
+    bool found = false;
+    for (int seq = requested; seq >= 512; seq -= 512) {
+        const size_t post_pool = ink::Qwen4ColdExpertStageLayout::estimate_post_pool_vram_reserve(
+            cfg, seq, max_slots, chunk, cache.stream, cache.prefix_gb, margin);
+        const size_t need = resident_non_pool + pool_bytes_for(seq, post_pool) + post_pool;
+        if (need <= free_b) { best = seq; found = true; break; }
+    }
+    if (!found) {
+        fprintf(stderr,
+                "[warpgrid] VRAM fit: free=%.2f GiB <= resident %.2f GiB + prefix + margin; "
+                "context cannot fit even at 512 (enable WARPGRID_Q4_COLD_MOE / "
+                "WARPGRID_Q4_NVME_PLE to stream weights)\n",
+                free_b / 1073741824.0, (resident_non_pool + req_pool_bytes) / 1073741824.0);
+    }
+    return best;
+}
+#endif
+
 int main(int argc, char** argv) {
     if (argc >= 2) {
         std::string cmd = argv[1];
@@ -706,11 +841,18 @@ int main(int argc, char** argv) {
     bool auto_optimize = false;
     bool auto_dry_run = false;
     uint64_t auto_explicit_flags = 0;
+    [[maybe_unused]] bool max_seq_explicit = false;
     bool bench_mode = false;
+    [[maybe_unused]] bool canary_mode = false;
+    [[maybe_unused]] bool session_mode = false;
     bool profile_mode = false;
     bool no_gemv = false;
     bool no_graph = false;
     bool head_nvfp4 = false;
+    [[maybe_unused]] bool head_screen = false;
+    [[maybe_unused]] bool head_screen_offload = false;
+    [[maybe_unused]] int head_screen_bits = 0;
+    [[maybe_unused]] bool hybrid_cpu_miss = false;
     bool draft_nvfp4 = false;
     bool dense_nvfp4 = false;
     bool moe_nvfp4 = false;
@@ -788,6 +930,19 @@ int main(int argc, char** argv) {
     ink::DsColdMoeConfig ds_cold_moe;
     ink::CacheRetentionConfig cache_retention;
     std::string prefill_mode = "exact";
+    [[maybe_unused]] std::string tc_dtype_str = "bf16";
+    [[maybe_unused]] std::string kv_dtype_str = "bf16";
+    [[maybe_unused]] std::string moe_tc_dtype_str = "fp16";
+    [[maybe_unused]] int moe_tc_thresh = 8;
+    if (const char* mt = std::getenv("WARPGRID_Q4_MOE_TC_THRESH")) {
+        char* endp = nullptr;
+        long v = std::strtol(mt, &endp, 10);
+        if (mt[0] && endp && *endp == '\0' && v >= 1 && v <= 65536) {
+            moe_tc_thresh = static_cast<int>(v);
+        } else {
+            fprintf(stderr, "[warpgrid] Warning: ignoring invalid WARPGRID_Q4_MOE_TC_THRESH='%s'\n", mt);
+        }
+    }
     std::string bench_prompt = "What is 17 * 19? Reply with just the number.";
 
     for (int i = 1; i < argc; ++i) {
@@ -795,12 +950,14 @@ int main(int argc, char** argv) {
         if (a == "--model" && i + 1 < argc) model_dir = argv[++i];
         else if (a == "--served-model-name" && i + 1 < argc) { served_name = argv[++i]; served_name_explicit = true; }
         else if (a == "--port" && i + 1 < argc) port = std::stoi(argv[++i]);
-        else if ((a == "--max-seq-len" || a == "--max-seq") && i + 1 < argc) { max_seq = std::stoi(argv[++i]); ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::MaxSeqLen); }
+        else if ((a == "--max-seq-len" || a == "--max-seq") && i + 1 < argc) { max_seq = std::stoi(argv[++i]); max_seq_explicit = true; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::MaxSeqLen); }
         else if (a == "--max-chunk" && i + 1 < argc) { max_chunk = std::stoi(argv[++i]); max_chunk_explicit = true; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::MaxChunk); }
         else if (a == "--max-slots" && i + 1 < argc) { max_slots = std::stoi(argv[++i]); max_slots_explicit = true; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::MaxSlots); }
         else if (a == "--auto" || a == "--auto-optimize") auto_optimize = true;
         else if (a == "--auto-dry-run") { auto_dry_run = true; auto_optimize = true; }
         else if (a == "--bench") bench_mode = true;
+        else if (a == "--canary") canary_mode = true;
+        else if (a == "--session") session_mode = true;
         else if (a == "--profile") profile_mode = true;
         else if (a == "--bench-tokens" && i + 1 < argc) bench_tokens = std::stoi(argv[++i]);
         else if (a == "--bench-prefill" && i + 1 < argc) bench_prefill = std::stoi(argv[++i]);
@@ -903,6 +1060,24 @@ int main(int argc, char** argv) {
         else if (a == "--no-graph") no_graph = true;
         else if (a == "--kv-budget-gb" && i + 1 < argc) kv_budget_gb = std::stod(argv[++i]);
         else if (a == "--head-nvfp4") head_nvfp4 = true;
+        else if (a == "--head-screen") head_screen = true;
+        else if (a == "--head-screen-offload") { head_screen = true; head_screen_offload = true; }
+        else if (a == "--head-screen-bits") {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Error: --head-screen-bits requires a value (6 or 8)\n");
+                return 1;
+            }
+            const char* raw = argv[++i];
+            if (std::strcmp(raw, "6") == 0) {
+                head_screen_bits = 6;
+            } else if (std::strcmp(raw, "8") == 0) {
+                head_screen_bits = 8;
+            } else {
+                fprintf(stderr, "Error: invalid --head-screen-bits '%s' (expected: 6 or 8)\n", raw);
+                return 1;
+            }
+        }
+        else if (a == "--hybrid-cpu-miss") hybrid_cpu_miss = true;
         else if (a == "--draft-nvfp4") draft_nvfp4 = true;
         else if (a == "--dense-nvfp4") dense_nvfp4 = true;
         else if (a == "--moe-nvfp4") moe_nvfp4 = true;
@@ -936,6 +1111,33 @@ int main(int argc, char** argv) {
         else if (a == "--ssd-cache" && i + 1 < argc) { ssd_cache_dir = argv[++i]; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::SsdCacheDir); }
         else if (a == "--ssd-cache-gb" && i + 1 < argc) { ssd_cache_gb = std::stod(argv[++i]); ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::SsdCacheGb); }
         else if (a == "--prefill-mode" && i + 1 < argc) prefill_mode = argv[++i];
+        else if (a == "--tc-dtype" && i + 1 < argc) tc_dtype_str = argv[++i];
+        else if (a == "--kv-dtype") {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Error: --kv-dtype requires a value (bf16 or fp8)\n");
+                return 1;
+            }
+            kv_dtype_str = argv[++i];
+            if (kv_dtype_str != "bf16" && kv_dtype_str != "fp8") {
+                fprintf(stderr, "Error: invalid --kv-dtype '%s' (expected: bf16 or fp8)\n", kv_dtype_str.c_str());
+                return 1;
+            }
+        }
+        else if (a == "--moe-tc-dtype" && i + 1 < argc) moe_tc_dtype_str = argv[++i];
+        else if (a == "--moe-tc-thresh") {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Error: --moe-tc-thresh requires a positive integer\n");
+                return 1;
+            }
+            const char* raw = argv[++i];
+            char* endp = nullptr;
+            long v = std::strtol(raw, &endp, 10);
+            if (!raw[0] || !endp || *endp != '\0' || v < 1 || v > 65536) {
+                fprintf(stderr, "Error: invalid --moe-tc-thresh '%s' (expected positive integer in [1, 65536])\n", raw);
+                return 1;
+            }
+            moe_tc_thresh = static_cast<int>(v);
+        }
         else if (a == "--help" || a == "-h") {
             fprintf(stderr,
                     "Usage: %s --model <snapshot_dir> [options]\n"
@@ -969,6 +1171,13 @@ int main(int argc, char** argv) {
                     "  --export-expert-profile <file> Export online per-layer expert routing hit counters on shutdown\n"
                     "  --prefill-mode <M>     Prefill quality/speed preset: exact (default, 100%% lossless), fast (top-4 MoE prefill, exact tail+decode),\n"
                     "                         or turbo (fast + Prefill Scout: lossy chunk pruning; best for long prose/RAG, not dense code)\n"
+                    "  --head-screen          Qwen4 CUDA certified lossless LM-head screen (keeps exact BF16 argmax parity)\n"
+                    "  --head-screen-offload  Qwen4 CUDA certified LM-head screen with exact BF16 offloaded to Host RAM\n"
+                    "  --head-screen-bits <B> Certified LM-head screen bitwidth: 6 (Q6_G64) or 8 (Q8); default auto (6 under --low-mem offload)\n"
+                    "  --tc-dtype <D>         Qwen4 CUDA dense NVFP4 TC dtype: bf16 (default), fp16, tf32, or off (exact SIMT)\n"
+                    "  --kv-dtype <D>         Qwen4 CUDA KV cache dtype: bf16 (default) or fp8 (dynamic per-head-token FP8 E4M3, -49.2%% KV VRAM)\n"
+                    "  --moe-tc-dtype <D>     Qwen4 CUDA 3-tier Q3 MoE L2-hot TC dtype: fp16 (default), bf16, or off (exact SIMT)\n"
+                    "  --moe-tc-thresh <N>    Qwen4 CUDA 3-tier Q3 MoE min tokens/expert for TC path (default: 8)\n"
                     "  --bench [--bench-tokens N] [--bench-prefill N] [--profile]\n"
                     "  --vulkan               GGUF engine: offload projections to a Vulkan GPU (make NO_CUDA=1 VULKAN=1)\n"
                     "  --vulkan-device <D>    Vulkan device index or name/vendor substring (intel, rtx, amd, llvmpipe);\n"
@@ -980,7 +1189,9 @@ int main(int argc, char** argv) {
                     "  --vk-prefill-min-t <N> Prefill minimum token threshold for Vulkan offload (0 = auto: 16 dGPU, 64 UMA iGPU)\n"
                     "  --ssd-cache <dir>      Persistent NVMe prefix cache directory (--ssd-cache-gb N sets quota)\n"
                     "  --reserve-answer-tokens <N> Reserve N tokens inside the completion window for final content after reasoning\n"
-                    "  --spec-ngram           GGUF engine: zero-RAM lossless prompt-lookup N-gram speculative decoding\n"
+                    "  --spec-ngram           Zero-VRAM prompt-lookup N-gram/suffix speculative decoding (GGUF, Qwen4 CUDA, and\n"
+                    "                         Qwen4 Apple Metal, where --dflash2 wins if it loads). --draft-k sets the width\n"
+                    "                         (default 5, max 7; 3 with concurrent requests). Not token-identical to a run without it\n"
                     "  --draft-model <gguf>   GGUF engine: lossless speculative decoding using a smaller GGUF draft model\n"
                     "  --cpu-isa <isa>        GGUF CPU ISA override: auto|scalar|avx2|vnni|avx512|sdot|i8mm|sve2|sme2|rvv\n"
                     "  --cpu-threads <N>      CPU worker threads for prefill (0 = topology-aware auto)\n"
@@ -1417,13 +1628,21 @@ int main(int argc, char** argv) {
                 tok_path = model_dir + "/tokenizer-compat/tokenizer.json";
             }
             tok.load(tok_path);
-            tok.set_chat_template(ink::Tokenizer::ChatTemplate::Qwen4);
+            tok.select_qwen4_chat_template();
+            if (tok.chat_template == ink::Tokenizer::ChatTemplate::ChatML) {
+                fprintf(stderr, "[warpgrid] tokenizer lacks Qwen4 control tokens; using ChatML template\n");
+            }
 
             ink::Qwen4Model qmodel;
             qmodel.use_cuda_graph = !no_graph;
 #if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
+            qmodel.user_no_graph = no_graph;
             qmodel.fast_fp8 = dense_nvfp4;
             qmodel.head_nvfp4 = head_nvfp4;
+            qmodel.head_screen = head_screen;
+            qmodel.head_screen_offload = head_screen_offload;
+            qmodel.head_screen_bits = head_screen_bits;
+            qmodel.hybrid_cpu_miss = hybrid_cpu_miss;
             qmodel.draft_nvfp4 = draft_nvfp4;
             qmodel.low_mem = low_mem;
             qmodel.hybrid_moe = hybrid_moe;
@@ -1433,8 +1652,44 @@ int main(int argc, char** argv) {
             qmodel.vram_budget_gb = vram_budget_gb;
             qmodel.ram_budget_gb = ram_budget_gb;
             qmodel.cpu_threads = cpu_threads;
+            if (tc_dtype_str == "bf16") {
+                qmodel.tc_dtype = ink::Qwen4Model::TcDtype::BF16;
+            } else if (tc_dtype_str == "fp16") {
+                qmodel.tc_dtype = ink::Qwen4Model::TcDtype::FP16;
+            } else if (tc_dtype_str == "tf32") {
+                qmodel.tc_dtype = ink::Qwen4Model::TcDtype::TF32;
+            } else if (tc_dtype_str == "off") {
+                qmodel.tc_dtype = ink::Qwen4Model::TcDtype::OFF;
+            } else {
+                fprintf(stderr, "Error: invalid --tc-dtype '%s' (expected: bf16, fp16, tf32, or off)\n", tc_dtype_str.c_str());
+                return 1;
+            }
+            if (kv_dtype_str == "fp8") {
+                qmodel.kv_dtype = ink::Qwen4Model::KvDtype::FP8;
+            } else {
+                qmodel.kv_dtype = ink::Qwen4Model::KvDtype::BF16;
+            }
+            if (moe_tc_dtype_str == "fp16") {
+                qmodel.moe_tc_dtype = ink::Qwen4MoeTierPool::MoeTcDtype::FP16;
+            } else if (moe_tc_dtype_str == "bf16") {
+                qmodel.moe_tc_dtype = ink::Qwen4MoeTierPool::MoeTcDtype::BF16;
+            } else if (moe_tc_dtype_str == "off") {
+                qmodel.moe_tc_dtype = ink::Qwen4MoeTierPool::MoeTcDtype::OFF;
+            } else {
+                fprintf(stderr, "Error: invalid --moe-tc-dtype '%s' (expected: fp16, bf16, or off)\n", moe_tc_dtype_str.c_str());
+                return 1;
+            }
+            qmodel.moe_tc_thresh = moe_tc_thresh;
+            qmodel.spec_ngram = spec_ngram;
             int q4_chunk = max_chunk_explicit ? max_chunk : 4096;
+            if (spec_ngram) fprintf(stderr, "[warpgrid] --spec-ngram is only wired for Qwen4 on Apple Metal and GGUF models; ignoring it\n");
 #elif defined(WARPGRID_METAL)
+            if (spec_ngram) {
+                fprintf(stderr, "[warpgrid] warn: --spec-ngram is currently supported on GGUF and Qwen4 CUDA only\n");
+            }
+            if (kv_dtype_str == "fp8") {
+                fprintf(stderr, "[warpgrid] warn: --kv-dtype fp8 is currently supported on Qwen4 CUDA only; using bf16\n");
+            }
             qmodel.fast_fp8 = head_nvfp4 || dense_nvfp4;
             int q4_chunk = max_chunk_explicit ? max_chunk : 2048;
             qmodel.prefill_topk = std::max(0, prefill_topk);
@@ -1445,9 +1700,20 @@ int main(int argc, char** argv) {
             qmodel.vram_budget_gb = vram_budget_gb;
             qmodel.ssd_cache_dir = ssd_cache_dir;
             qmodel.ssd_cache_gb = ssd_cache_gb;
+            qmodel.spec_ngram = spec_ngram;
+            qmodel.set_think_tokens(tok.thinking_id, tok.thinking_end_id);
 #else
+            if (spec_ngram) {
+                fprintf(stderr, "[warpgrid] warn: --spec-ngram is currently supported on GGUF and Qwen4 CUDA only\n");
+            }
+            if (kv_dtype_str == "fp8") {
+                fprintf(stderr, "[warpgrid] warn: --kv-dtype fp8 is currently supported on Qwen4 CUDA only; using bf16\n");
+            }
             qmodel.fast_fp8 = head_nvfp4 || dense_nvfp4;
-            int q4_chunk = max_chunk;
+            qmodel.vram_budget_gb = vram_budget_gb;
+            qmodel.ram_budget_gb = ram_budget_gb;
+            int q4_chunk = max_chunk_explicit ? max_chunk : 2048;
+            if (spec_ngram) fprintf(stderr, "[warpgrid] --spec-ngram is only wired for Qwen4 on Apple Metal and GGUF models; ignoring it\n");
 #endif
             qmodel.dflash2_dir = dflash2_dir;
             qmodel.loop_sidecar_path = loop_sidecar_path;
@@ -1456,11 +1722,64 @@ int main(int argc, char** argv) {
             qmodel.tp_size = tp_size;
             qmodel.tp_rank = tp_rank;
             qmodel.tp_master = tp_master;
+#if defined(WARPGRID_ROCM)
+            // VRAM-fit clamp for the default context size only: an explicit
+            // --max-seq-len is never silently reduced (actionable error instead).
+            if (!max_seq_explicit) {
+                int fit = q4_vram_fit_max_seq(model_dir, max_seq, max_slots, q4_chunk, vram_budget_gb);
+                if (fit > 0 && fit < max_seq) {
+                    fprintf(stderr,
+                            "[warpgrid] default --max-seq-len %d does not fit available VRAM; "
+                            "clamped to %d (pass --max-seq-len explicitly to override)\n",
+                            max_seq, fit);
+                    max_seq = fit;
+                }
+            }
+            if (bench_prefill > max_seq && !prefill_scout.enabled()) {
+                fprintf(stderr, "Error: --bench-prefill %d exceeds --max-seq-len %d\n", bench_prefill, max_seq);
+                return 1;
+            }
+#endif
             qmodel.load(model_dir, max_seq, q4_chunk, max_slots);
 
             if (tp_size > 1 && tp_rank > 0) {
                 qmodel.run_tp_worker_loop();
                 return 0;
+            }
+
+            if (!dump_imatrix_path.empty()) {
+#if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
+                std::string ctext = bench_prompt;
+                if (!calib_file.empty()) {
+                    std::ifstream cf(calib_file);
+                    if (!cf) throw std::runtime_error("Cannot open --calib-file: " + calib_file);
+                    ctext.assign((std::istreambuf_iterator<char>(cf)), std::istreambuf_iterator<char>());
+                }
+                auto cids = tok.encode(ctext);
+                int max_t = std::min((int)cids.size(), qmodel.max_seq_len);
+                if (max_t <= 0) {
+                    throw std::runtime_error("--dump-imatrix calibration text encoded to 0 tokens");
+                }
+                fprintf(stderr, "[warpgrid-qwen4] SPEC-22 GPU imatrix calibration on %d tokens...\n", max_t);
+                qmodel.reset_cache();
+                qmodel.enable_imatrix_capture(true);
+                auto t_im0 = std::chrono::steady_clock::now();
+                int pos = 0;
+                while (pos < max_t) {
+                    int n = std::min(qmodel.max_batch_tokens, max_t - pos);
+                    (void)qmodel.forward_and_greedy(cids.data() + pos, n, pos);
+                    pos += n;
+                }
+                qmodel.enable_imatrix_capture(false);
+                qmodel.save_imatrix(dump_imatrix_path);
+                double im_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_im0).count();
+                fprintf(stderr, "[warpgrid-qwen4] SPEC-22 imatrix capture completed in %.2f s (%.1f tok/s)\n",
+                        im_s, max_t / std::max(1e-6, im_s));
+                qmodel.shutdown_tp_workers();
+                return 0;
+#else
+                throw std::runtime_error("--dump-imatrix for Qwen4 is currently supported on CUDA only");
+#endif
             }
 
             if (bench_prefill > 0) {
@@ -1477,20 +1796,26 @@ int main(int argc, char** argv) {
                 qmodel.reset_cache();
                 if (profile_mode) { qmodel.reset_profile(); qmodel.profile_stages = true; }
                 auto t0 = std::chrono::steady_clock::now();
-                int step_chunk = qmodel.max_batch_tokens;
-#if defined(WARPGRID_METAL)
-                step_chunk = std::max(step_chunk, qmodel.prefill_mega_chunk_size());
-#endif
+                const int step_chunk = effective_prefill_chunk(qmodel);
                 int pos = 0;
+                int32_t prefill_argmax = -1;
                 while (pos < eff_prefill) {
                     int n = std::min(step_chunk, eff_prefill - pos);
 #if defined(WARPGRID_METAL)
                     qmodel.set_prefill_tail_remaining(eff_prefill - (pos + n));
                     qmodel.set_next_forward_is_prefill(true);
 #endif
-                    qmodel.forward_and_greedy(ptoks.data() + pos, n, pos);
+                    prefill_argmax = qmodel.forward_and_greedy(ptoks.data() + pos, n, pos);
                     pos += n;
+#if defined(WARPGRID_ROCM)
+                    if (eff_prefill >= 32768 && (pos == eff_prefill || pos % 16384 == 0)) {
+                        const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                        fprintf(stderr, "[prefill] %d/%d  %.2f s  %.1f tok/s  argmax=%d\n",
+                                pos, eff_prefill, elapsed, pos / elapsed, prefill_argmax);
+                    }
+#endif
                 }
+                printf("[prefill-argmax] %d\n", prefill_argmax); // deterministic bit-exact signature
                 auto t1 = std::chrono::steady_clock::now();
                 if (profile_mode) { qmodel.print_profile(); qmodel.profile_stages = false; }
                 double s = std::chrono::duration<double>(t1 - t0).count();
@@ -1502,7 +1827,191 @@ int main(int argc, char** argv) {
                     printf("Prefill %d tokens (chunk=%d): %.3f s -> %.1f tok/s\n",
                            bench_prefill, step_chunk, s, bench_prefill / s);
                 }
+                if (bench_mode && bench_tokens > 0 && pos < qmodel.max_seq_len) {
+                    if (profile_mode) { qmodel.reset_profile(); qmodel.profile_stages = true; }
+                    auto td0 = std::chrono::steady_clock::now();
+                    int dec_done = 0;
+                    int max_dec = std::min(bench_tokens, qmodel.max_seq_len - pos);
+                    int32_t next_tok = prefill_argmax >= 0 ? prefill_argmax : 0;
+                    for (int step = 0; step < max_dec; ++step) {
+                        next_tok = qmodel.forward_and_greedy(&next_tok, 1, pos++);
+                        ++dec_done;
+                    }
+                    auto td1 = std::chrono::steady_clock::now();
+                    if (profile_mode) { qmodel.print_profile(); qmodel.profile_stages = false; }
+                    double ds = std::chrono::duration<double>(td1 - td0).count();
+                    printf("Decode %d tokens: %.3f s -> %.2f tok/s (%.2f ms/tok)\n",
+                           dec_done, ds, dec_done / ds, (ds * 1000.0) / dec_done);
+                }
                 qmodel.print_loop_stats();
+                qmodel.shutdown_tp_workers();
+                return 0;
+            }
+
+            if (canary_mode) {
+                // Deterministic reference runs on fixed IDs: compares greedy
+                // continuation, whole vs chunked prefill, cold vs warm expert
+                // cache, and first-token logits stability across repeated runs.
+                json::Value req;
+                req["reasoning_effort"] = json::Value{json::Value::String, false, 0, "low"};
+                req["messages"].type = json::Value::Array;
+                json::Value m;
+                m["role"] = json::Value{json::Value::String, false, 0, "user"};
+                m["content"] = json::Value{json::Value::String, false, 0, bench_prompt};
+                req["messages"].arr.push_back(std::move(m));
+                auto ids = tok.encode_chat(req);
+                const int L = (int)ids.size();
+                if (L <= 0) { fprintf(stderr, "[canary] FAIL: empty prompt ids\n"); return 1; }
+                int fails = 0;
+                auto check_eq = [&](const char* name, const std::vector<int32_t>& got,
+                                    const std::vector<int32_t>& ref) {
+                    if (got == ref) { printf("PASS canary %s\n", name); }
+                    else {
+                        fprintf(stderr, "FAIL canary %s: got size=%zu ref size=%zu\n", name, got.size(), ref.size());
+                        for (size_t i = 0; i < std::min(got.size(), ref.size()); ++i) {
+                            if (got[i] != ref[i]) { fprintf(stderr, "  first diff at %zu: got=%d ref=%d\n", i, got[i], ref[i]); break; }
+                        }
+                        ++fails;
+                    }
+                };
+                auto gen_greedy = [&](const std::vector<int32_t>& in, int chunk, int ntok,
+                                      std::vector<int32_t>& out) {
+                    qmodel.reset_cache();
+                    out.clear();
+                    int pos = 0;
+                    int32_t next_tok = 0;
+                    while (pos < (int)in.size()) {
+                        int n = std::min(chunk, (int)in.size() - pos);
+                        next_tok = qmodel.forward_and_greedy(in.data() + pos, n, pos, 0);
+                        pos += n;
+                    }
+                    out.push_back(next_tok);
+                    int guard = 0;
+                    while ((int)out.size() < ntok + 1 && guard++ < ntok) {
+                        next_tok = qmodel.forward_and_greedy(&next_tok, 1, pos++, 0);
+                        if (tok.is_stop_token(next_tok)) break;
+                        out.push_back(next_tok);
+                    }
+                };
+
+                std::vector<int32_t> ref_ids, chunked_ids, warm_ids;
+                gen_greedy(ids, qmodel.max_batch_tokens, 32, ref_ids);
+                gen_greedy(ids, 8, 32, chunked_ids);
+                check_eq("prefill_whole_vs_chunked8", chunked_ids, ref_ids);
+
+                gen_greedy(ids, qmodel.max_batch_tokens, 32, warm_ids);
+                check_eq("greedy_determinism", warm_ids, ref_ids);
+
+                {
+                    qmodel.reset_cache();
+                    std::vector<int32_t> out;
+                    int pos = 0;
+                    int32_t next_tok = qmodel.forward_and_greedy(ids.data(), (int)ids.size(), pos, 0);
+                    pos += (int)ids.size();
+                    out.push_back(next_tok);
+                    int guard = 0;
+                    while ((int)out.size() < 33 && guard++ < 32) {
+                        next_tok = qmodel.forward_and_greedy(&next_tok, 1, pos++, 0);
+                        if (tok.is_stop_token(next_tok)) break;
+                        out.push_back(next_tok);
+                    }
+                    check_eq("cold_vs_warm_expert_cache", out, ref_ids);
+                }
+
+                {
+                    std::vector<float> a_logits, b_logits;
+                    qmodel.reset_cache();
+                    qmodel.forward_logits(ids.data(), L, 0, a_logits, 0);
+                    qmodel.reset_cache();
+                    qmodel.forward_logits(ids.data(), L, 0, b_logits, 0);
+                    int amax_a = 0, amax_b = 0;
+                    float best_a = -1e30f, best_b = -1e30f;
+                    for (size_t i = 0; i < a_logits.size(); ++i) {
+                        if (a_logits[i] > best_a) { best_a = a_logits[i]; amax_a = (int)i; }
+                        if (b_logits[i] > best_b) { best_b = b_logits[i]; amax_b = (int)i; }
+                    }
+                    double max_abs = 0.0, sum_abs = 0.0;
+                    for (size_t i = 0; i < a_logits.size(); ++i) {
+                        double d = std::fabs((double)a_logits[i] - b_logits[i]);
+                        if (d > max_abs) max_abs = d;
+                        sum_abs += d;
+                    }
+                    double mean_abs = sum_abs / (double)a_logits.size();
+                    bool ok = (amax_a == amax_b) && mean_abs < 1e-3 && max_abs < 0.5;
+                    if (ok) printf("PASS canary logits_stability (argmax=%d, mean=%.2e, max=%.2e)\n", amax_a, mean_abs, max_abs);
+                    else {
+                        fprintf(stderr, "FAIL canary logits_stability: argmax %d vs %d, mean=%.3e max=%.3e\n",
+                                amax_a, amax_b, mean_abs, max_abs);
+                        ++fails;
+                    }
+                }
+
+                printf("=== CANARY %s (%d fails) ===\n", fails ? "FAIL" : "PASS", fails);
+                qmodel.shutdown_tp_workers();
+                return fails ? 1 : 0;
+            }
+
+            if (session_mode) {
+                const char* sp = std::getenv("WARPGRID_Q4_SESSION_PROMPTS");
+                const int nsess = sp ? std::atoi(sp) : 4;
+                const char* st = std::getenv("WARPGRID_Q4_SESSION_TOKS");
+                const int target_toks = st ? std::atoi(st) : 0;
+                for (int s = 0; s < nsess; ++s) {
+                    std::string prompt = (s % 2 == 0)
+                        ? bench_prompt
+                        : std::string("Explain in two sentences why the sky appears blue during the day, and what causes sunsets to be red.");
+                    if (target_toks > 0) {
+                        static const char* filler =
+                            "The quarterly report describes revenue growth across regions, operational costs, "
+                            "and the engineering roadmap for the next fiscal year. Market conditions remained "
+                            "volatile but demand for the product exceeded expectations in all segments. "
+                            "The team completed the migration to the new storage layer and reduced latency "
+                            "by a significant margin. Customer satisfaction scores improved after the update. "
+                            "Security audits passed without critical findings. The infrastructure scaled "
+                            "horizontally to handle the increased load during peak traffic hours. "
+                            "Documentation was refreshed and the on-call rotation was simplified. ";
+                        std::string doc;
+                        doc.reserve((size_t)target_toks * 5);
+                        while ((int)doc.size() / 4 < target_toks) doc += filler;
+                        prompt = doc;
+                    }
+                    json::Value req;
+                    req["reasoning_effort"] = json::Value{json::Value::String, false, 0, "low"};
+                    req["messages"].type = json::Value::Array;
+                    json::Value m;
+                    m["role"] = json::Value{json::Value::String, false, 0, "user"};
+                    m["content"] = json::Value{json::Value::String, false, 0, prompt};
+                    req["messages"].arr.push_back(std::move(m));
+                    auto ids = tok.encode_chat(req);
+                    qmodel.reset_cache();
+                    auto t0 = std::chrono::steady_clock::now();
+                    int32_t next_tok = 0;
+                    {
+                        int pos = 0;
+                        const int chunk = std::max(1, effective_prefill_chunk(qmodel));
+                        while (pos < (int)ids.size()) {
+                            int n = std::min(chunk, (int)ids.size() - pos);
+                            next_tok = qmodel.forward_and_greedy(ids.data() + pos, n, pos, 0);
+                            pos += n;
+                        }
+                    }
+                    auto t1 = std::chrono::steady_clock::now();
+                    double prefill_s = std::chrono::duration<double>(t1 - t0).count();
+                    std::vector<int32_t> gen{next_tok};
+                    int pos = (int)ids.size();
+                    auto td0 = std::chrono::steady_clock::now();
+                    int guard = 0;
+                    while ((int)gen.size() < 64 && guard++ < 64) {
+                        if (tok.is_stop_token(next_tok)) break;
+                        next_tok = qmodel.forward_and_greedy(&next_tok, 1, pos++, 0);
+                        gen.push_back(next_tok);
+                    }
+                    auto td1 = std::chrono::steady_clock::now();
+                    double dec_s = std::chrono::duration<double>(td1 - td0).count();
+                    printf("SESSION req=%d prompt_toks=%zu prefill=%.3fs (%.1f tok/s) decode=%d/%.3fs (%.1f tok/s)\n",
+                           s, ids.size(), prefill_s, ids.size() / std::max(1e-9, prefill_s),
+                           (int)gen.size() - 1, dec_s, ((int)gen.size() - 1) / std::max(1e-9, dec_s));
+                }
                 qmodel.shutdown_tp_workers();
                 return 0;
             }
@@ -1531,10 +2040,20 @@ int main(int argc, char** argv) {
                 int pos = (int)ids.size();
 
                 int spec_steps = 0, spec_drafted = 0, spec_accepted = 0;
+#if defined(WARPGRID_METAL)
+                int ngram_plain_steps = 0;
+#endif
                 double total_draft_ms = 0.0, total_verify_ms = 0.0;
                 auto td0 = std::chrono::steady_clock::now();
                 if (profile_mode) { qmodel.reset_profile(); qmodel.profile_stages = true; }
+#if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
+                if ((qmodel.df2.loaded || qmodel.spec_ngram) && qmodel.draft_k > 0) {
+                    const bool is_ngram_only = !qmodel.df2.loaded;
+#else
                 if (qmodel.df2.loaded && qmodel.draft_k > 0) {
+                    const bool is_ngram_only = false;
+                    (void)is_ngram_only;
+#endif
                     int k = std::min(qmodel.draft_k, 7);
                     int32_t drafts[8], verify_in[8], verify_out[8];
                     while ((int)gen.size() < bench_tokens) {
@@ -1542,23 +2061,38 @@ int main(int argc, char** argv) {
                         int cur_k = std::min(k, bench_tokens - (int)gen.size());
                         if (cur_k <= 0) break;
                         auto s0 = std::chrono::steady_clock::now();
-                        qmodel.draft_tokens(next_tok, pos, cur_k, drafts, 0);
+                        int n_draft = cur_k;
+#if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
+                        if (is_ngram_only) {
+                            n_draft = qmodel.try_draft_tokens(next_tok, pos, cur_k, drafts, 0);
+                        } else
+#endif
+                        {
+                            qmodel.draft_tokens(next_tok, pos, cur_k, drafts, 0);
+                        }
                         auto s1 = std::chrono::steady_clock::now();
-                        verify_in[0] = next_tok;
-                        for (int j = 0; j < cur_k; ++j) verify_in[j + 1] = drafts[j];
-                        qmodel.forward_verify_greedy(verify_in, cur_k + 1, pos, verify_out, 0);
-                        auto s2 = std::chrono::steady_clock::now();
                         total_draft_ms += std::chrono::duration<double, std::milli>(s1 - s0).count();
+                        if (n_draft <= 0) {
+                            next_tok = qmodel.forward_and_greedy(&next_tok, 1, pos++, 0);
+                            qmodel.commit_dspark_context(1, pos - 1, 0);
+                            gen.push_back(next_tok);
+                            if (tok.is_stop_token(next_tok)) break;
+                            continue;
+                        }
+                        verify_in[0] = next_tok;
+                        for (int j = 0; j < n_draft; ++j) verify_in[j + 1] = drafts[j];
+                        qmodel.forward_verify_greedy(verify_in, n_draft + 1, pos, verify_out, 0);
+                        auto s2 = std::chrono::steady_clock::now();
                         total_verify_ms += std::chrono::duration<double, std::milli>(s2 - s1).count();
                         int acc = 0;
-                        for (int j = 0; j < cur_k; ++j) {
+                        for (int j = 0; j < n_draft; ++j) {
                             if (verify_out[j] == drafts[j]) ++acc;
                             else break;
                         }
                         int emitted = acc + 1;
-                        if (emitted < cur_k + 1) qmodel.rollback_conv_states(emitted, 0);
+                        if (emitted < n_draft + 1) qmodel.rollback_conv_states(emitted, 0);
                         qmodel.commit_dspark_context(emitted, pos, 0);
-                        spec_steps += 1; spec_drafted += cur_k; spec_accepted += acc;
+                        spec_steps += 1; spec_drafted += n_draft; spec_accepted += acc;
                         bool hit_eos = false;
                         for (int j = 0; j < acc; ++j) {
                             gen.push_back(drafts[j]);
@@ -1572,6 +2106,45 @@ int main(int argc, char** argv) {
                         pos += emitted;
                         if (hit_eos) break;
                     }
+#if defined(WARPGRID_METAL)
+                } else if (qmodel.ngram_drafter_active() && qmodel.draft_k > 0) {
+                    int32_t drafts[8], verify_in[8], verify_out[8];
+                    while ((int)gen.size() < bench_tokens && pos < qmodel.max_seq_len) {
+                        if (tok.is_stop_token(next_tok)) break;
+                        int cur_k = std::min({qmodel.draft_k, bench_tokens - (int)gen.size(), qmodel.max_seq_len - pos - 1});
+                        int n_draft = cur_k > 0 ? qmodel.try_draft_tokens(next_tok, pos, cur_k, drafts, 0) : 0;
+                        if (n_draft <= 0) {
+                            next_tok = qmodel.forward_and_greedy(&next_tok, 1, pos++);
+                            gen.push_back(next_tok);
+                            ngram_plain_steps += 1;
+                            continue;
+                        }
+                        verify_in[0] = next_tok;
+                        for (int j = 0; j < n_draft; ++j) verify_in[j + 1] = drafts[j];
+                        qmodel.forward_verify_greedy(verify_in, n_draft + 1, pos, verify_out, 0);
+                        int acc = 0;
+                        for (int j = 0; j < n_draft; ++j) {
+                            if (verify_out[j] == drafts[j]) ++acc;
+                            else break;
+                        }
+                        int emitted = acc + 1;
+                        if (emitted < n_draft + 1) qmodel.rollback_conv_states(emitted, 0);
+                        qmodel.commit_dspark_context(emitted, pos, 0);
+                        spec_steps += 1; spec_drafted += n_draft; spec_accepted += acc;
+                        bool hit_eos = false;
+                        for (int j = 0; j < acc; ++j) {
+                            gen.push_back(drafts[j]);
+                            if (tok.is_stop_token(drafts[j])) { hit_eos = true; break; }
+                        }
+                        if (!hit_eos && (int)gen.size() < bench_tokens) {
+                            next_tok = verify_out[acc];
+                            gen.push_back(next_tok);
+                            if (tok.is_stop_token(next_tok)) hit_eos = true;
+                        }
+                        pos += emitted;
+                        if (hit_eos) break;
+                    }
+#endif
                 } else {
                     for (int step = 1; step < bench_tokens; ++step) {
                         if (tok.is_stop_token(next_tok)) break;
@@ -1591,14 +2164,27 @@ int main(int argc, char** argv) {
                     printf("Decode : %d tokens in %.3f s (%.2f tok/s, %.2f ms/tok)\n",
                            dec_n, dec_s, dec_n / dec_s, (dec_s * 1000.0) / dec_n);
                 }
+#if defined(WARPGRID_METAL)
+                if (qmodel.ngram_drafter_active() && (spec_steps > 0 || ngram_plain_steps > 0)) {
+                    const int steps = spec_steps + ngram_plain_steps;
+                    printf("Spec   : ngram-pld k=%d, steps=%d (verify=%d, plain=%d), accept=%d/%d (%.1f%%), mean_a=%.2f tok/step\n",
+                           qmodel.draft_k, steps, spec_steps, ngram_plain_steps, spec_accepted, spec_drafted,
+                           100.0 * spec_accepted / std::max(1, spec_drafted),
+                           (double)(spec_accepted + steps) / std::max(1, steps));
+                } else
+#endif
                 if (spec_steps > 0) {
-                    printf("DFlash2: k=%d, steps=%d, accept=%d/%d (%.1f%%), mean_a=%.2f tok/step, step_ms=%.2f (draft=%.2f + verify=%.2f)\n",
+                    printf("%s: k=%d, steps=%d, accept=%d/%d (%.1f%%), mean_a=%.2f tok/step, step_ms=%.2f (draft=%.2f + verify=%.2f)\n",
+                           qmodel.df2.loaded ? "DFlash2" : "NgramSpec",
                            qmodel.draft_k, spec_steps, spec_accepted, spec_drafted,
                            100.0 * spec_accepted / std::max(1, spec_drafted),
                            (double)(spec_accepted + spec_steps) / spec_steps,
                            (dec_s * 1000.0) / spec_steps,
                            total_draft_ms / spec_steps, total_verify_ms / spec_steps);
                 }
+#if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
+                qmodel.print_ngram_stats();
+#endif
                 qmodel.print_loop_stats();
                 qmodel.shutdown_tp_workers();
                 return 0;

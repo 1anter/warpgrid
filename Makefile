@@ -5,8 +5,8 @@ WARPGRID_VERSION := $(shell git describe --tags --always --dirty 2>/dev/null || 
 _HASH := \#
 _UPDATE_VERSION_STAMP := $(shell printf '$(_HASH)pragma once\n$(_HASH)define WARPGRID_VERSION "%s"\n' "$(WARPGRID_VERSION)" > src/version_stamp.hpp.tmp && (cmp -s src/version_stamp.hpp.tmp src/version_stamp.hpp 2>/dev/null && rm -f src/version_stamp.hpp.tmp || mv src/version_stamp.hpp.tmp src/version_stamp.hpp))
 NOCUDA_IS_WIN := $(if $(findstring MINGW,$(UNAME_S))$(findstring MSYS,$(UNAME_S))$(findstring CYGWIN,$(UNAME_S)),1,0)
-COMMON_HDRS := src/auth.hpp src/cold_moe_cache.hpp src/models/inkling/config.hpp src/models/qwen4/config.hpp src/models/ergo/config.hpp src/dashboard_html.hpp src/http_server_common.hpp src/hw_affinity.hpp src/json.hpp src/loop_guard.hpp src/plugin_abi.h src/plugin_loader.hpp src/prefill_scout.hpp src/prefix_cache.hpp src/ssd_prefix_cache.hpp src/storage_preflight.hpp src/safetensors.hpp src/sampling.hpp src/telemetry.hpp src/memory_budget.hpp src/expert_eviction.hpp src/qwen4_expert_stream.hpp src/runtime_profile.hpp src/models/inkling/cuda/model.hpp src/tokenizer.hpp src/unicode_tables.hpp src/server.hpp src/tp_comm.hpp src/vision_preprocess.hpp src/win32_compat.hpp src/gguf_loader.hpp src/model_family.hpp src/generic_model.hpp src/lifecycle.hpp src/version_stamp.hpp
-COMMON_HDRS += src/expert_offload.hpp src/ds_cold_moe.hpp src/models/qwen4/loop_sidecar.hpp src/deepseek_unicode_tables.hpp src/rank_cache.hpp src/cache_reclaim.hpp src/ds_tp_comm.hpp src/tier_policy.hpp src/auto_optimize.hpp
+COMMON_HDRS := src/auth.hpp src/cold_moe_cache.hpp src/models/inkling/config.hpp src/models/qwen4/config.hpp src/models/ergo/config.hpp src/dashboard_html.hpp src/http_server_common.hpp src/hw_affinity.hpp src/json.hpp src/loop_guard.hpp src/plugin_abi.h src/plugin_loader.hpp src/prefill_scout.hpp src/prefix_cache.hpp src/ssd_prefix_cache.hpp src/storage_preflight.hpp src/safetensors.hpp src/sampling.hpp src/telemetry.hpp src/memory_budget.hpp src/expert_eviction.hpp src/qwen4_expert_stream.hpp src/runtime_profile.hpp src/models/inkling/cuda/model.hpp src/tokenizer.hpp src/unicode_tables.hpp src/server.hpp src/tp_comm.hpp src/vision_preprocess.hpp src/win32_compat.hpp src/gguf_loader.hpp src/model_family.hpp src/generic_model.hpp src/ngram_drafter.hpp src/lifecycle.hpp src/version_stamp.hpp
+COMMON_HDRS += src/expert_offload.hpp src/async_io.hpp src/predictive_tier_orchestrator.hpp src/ds_cold_moe.hpp src/models/qwen4/loop_sidecar.hpp src/deepseek_unicode_tables.hpp src/rank_cache.hpp src/cache_reclaim.hpp src/ds_tp_comm.hpp src/tier_policy.hpp src/auto_optimize.hpp
 
 ifeq ($(UNAME_S),Darwin)
 CXX := clang++
@@ -55,7 +55,7 @@ src/models/qwen4/metal/model.o: src/models/qwen4/metal/model.mm src/models/qwen4
 $(TARGET): src/main.o src/models/inkling/metal/model.o src/models/qwen4/metal/model.o
 	$(CXX) src/main.o src/models/inkling/metal/model.o src/models/qwen4/metal/model.o -o $(TARGET) $(LDFLAGS)
 
-tests/test_host: tests/test_host.cpp tests/test_host_coverage.inc tests/test_expert_offload.inc $(COMMON_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp src/deepseek_server.hpp src/models/ergo/hot_experts.hpp src/models/ergo/cuda/cpu_expert.hpp
+tests/test_host: tests/test_host.cpp tests/test_host_coverage.inc tests/test_expert_offload.inc $(COMMON_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp src/deepseek_server.hpp src/models/ergo/hot_experts.hpp src/models/ergo/cuda/cpu_expert.hpp src/models/qwen4/rocm/nvfp4_gfx11.hpp src/models/qwen4/rocm/cold_moe_offload.hpp
 	$(CXX) $(CXXFLAGS) tests/test_host.cpp -o tests/test_host
 
 tests/test_metal_kernels: tests/test_metal_kernels.mm src/metal/metal_smallbox.hpp src/safetensors.hpp $(METAL_EMBED_HDR)
@@ -91,7 +91,7 @@ CXXFLAGS := -O3 -std=c++20 -Isrc -I$(ROCM_PATH)/include -DWARPGRID_ROCM -DHIPBLA
 HIPFLAGS := $(CXXFLAGS) $(ROCM_OFFLOAD_FLAGS)
 LDFLAGS := -L$(ROCM_PATH)/lib -Wl,-rpath,$(ROCM_PATH)/lib -lhipblas -lhipblaslt -lamdhip64 -lpthread -ldl
 
-ROCM_HDRS := src/models/inkling/rocm/model.hpp src/models/inkling/rocm/kernels.hpp src/models/inkling/rocm/dspark.hpp src/models/qwen4/rocm/model.hpp src/models/qwen4/rocm/kernels.hpp
+ROCM_HDRS := src/models/inkling/rocm/model.hpp src/models/inkling/rocm/kernels.hpp src/models/inkling/rocm/dspark.hpp src/models/qwen4/rocm/model.hpp src/models/qwen4/rocm/kernels.hpp src/models/qwen4/rocm/cold_moe_offload.hpp
 ROCM_OBJS := src/main_rocm.o src/models/inkling/rocm/model.o src/models/inkling/rocm/kernels.o src/models/inkling/rocm/dspark.o src/models/qwen4/rocm/model.o src/models/qwen4/rocm/kernels.o
 
 all: $(TARGET)
@@ -111,24 +111,28 @@ src/models/inkling/rocm/dspark.o: src/models/inkling/rocm/dspark.hip $(COMMON_HD
 src/models/qwen4/rocm/model.o: src/models/qwen4/rocm/model.hip $(COMMON_HDRS) $(ROCM_HDRS)
 	$(HIPCC) $(HIPFLAGS) -x hip -c src/models/qwen4/rocm/model.hip -o src/models/qwen4/rocm/model.o
 
-src/models/qwen4/rocm/kernels.o: src/models/qwen4/rocm/kernels.hip src/models/qwen4/rocm/kernels.hpp
+src/models/qwen4/rocm/kernels.o: src/models/qwen4/rocm/kernels.hip src/models/qwen4/rocm/kernels.hpp src/models/qwen4/rocm/moe_wmma_gfx11.hiph src/models/qwen4/rocm/nvfp4_gfx11.hpp
 	$(HIPCC) $(HIPFLAGS) -x hip -c src/models/qwen4/rocm/kernels.hip -o src/models/qwen4/rocm/kernels.o
 
 $(TARGET): $(ROCM_OBJS)
 	$(HIPCC) $(HIPFLAGS) $(ROCM_OBJS) -o $(TARGET) $(LDFLAGS)
 
-tests/test_host: tests/test_host.cpp tests/test_host_coverage.inc tests/test_expert_offload.inc $(COMMON_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp src/deepseek_server.hpp src/models/ergo/hot_experts.hpp src/models/ergo/cuda/cpu_expert.hpp
+tests/test_host: tests/test_host.cpp tests/test_host_coverage.inc tests/test_expert_offload.inc $(COMMON_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp src/deepseek_server.hpp src/models/ergo/hot_experts.hpp src/models/ergo/cuda/cpu_expert.hpp src/models/qwen4/rocm/nvfp4_gfx11.hpp src/models/qwen4/rocm/cold_moe_offload.hpp
 	g++ -O3 -std=c++20 -Isrc -pthread -Wall -DWARPGRID_METAL tests/test_host.cpp -o tests/test_host -ldl
 
 tests/test_rocm_kernels: tests/test_rocm_kernels.hip src/models/inkling/rocm/kernels.o src/models/qwen4/rocm/kernels.o src/models/inkling/rocm/kernels.hpp src/models/qwen4/rocm/kernels.hpp src/sampling.hpp
 	$(HIPCC) $(HIPFLAGS) -x hip tests/test_rocm_kernels.hip -x none src/models/inkling/rocm/kernels.o src/models/qwen4/rocm/kernels.o -o tests/test_rocm_kernels $(LDFLAGS)
+
+# Optional integration test. Pass the Qwen4 NVFP4 checkpoint directory at runtime.
+tests/test_qwen4_rocm_prefill: tests/test_qwen4_rocm_prefill.hip $(filter-out src/main_rocm.o,$(ROCM_OBJS)) $(ROCM_HDRS)
+	$(HIPCC) $(HIPFLAGS) -x hip $< -x none $(filter %.o,$^) -o $@ $(LDFLAGS)
 
 test: tests/test_host tests/test_rocm_kernels
 	./tests/test_host
 	./tests/test_rocm_kernels
 
 clean:
-	rm -f $(TARGET) $(ROCM_OBJS) tests/test_host tests/test_host_asan tests/test_host_cov tests/test_host_cov.profraw tests/test_host_cov.profdata tests/test_rocm_kernels
+	rm -f $(TARGET) $(ROCM_OBJS) tests/test_host tests/test_host_asan tests/test_host_cov tests/test_host_cov.profraw tests/test_host_cov.profdata tests/test_rocm_kernels tests/test_qwen4_rocm_prefill
 else
 UNAME_M := $(shell uname -m)
 NVCC ?= /usr/local/cuda/bin/nvcc
@@ -154,13 +158,13 @@ CUDA_LIB_FLAGS := $(if $(CUDA_LIB_DIR),-L$(CUDA_LIB_DIR) -Xlinker -rpath -Xlinke
 LDFLAGS := $(CUDA_LIB_FLAGS) -lcublas -lcublasLt -lpthread -ldl $(URING_LDFLAGS) $(IBVERBS_LDFLAGS)
 
 INKLING_CUDA_SRCS := src/models/inkling/cuda/model.cu src/models/inkling/cuda/kernels.cu src/models/inkling/cuda/quant_q3_q2.cu src/models/inkling/cuda/dspark.cu src/models/inkling/cuda/vision.cu src/sealkv.cu
-QWEN4_CUDA_SRCS := src/models/qwen4/cuda/model.cu src/models/qwen4/cuda/kernels.cu src/models/qwen4/cuda/dflash2.cu
+QWEN4_CUDA_SRCS := src/models/qwen4/cuda/model.cu src/models/qwen4/cuda/kernels.cu src/models/qwen4/cuda/kv_fp8_kernels.cu src/models/qwen4/cuda/dflash2.cu
 ERGO_CUDA_SRCS := src/models/ergo/cuda/model.cu src/models/ergo/cuda/kernels.cu src/models/ergo/cuda/dspark.cu
 SRCS := src/main.cpp $(INKLING_CUDA_SRCS) $(QWEN4_CUDA_SRCS) $(ERGO_CUDA_SRCS)
 DEEPSEEK_CUDA_SRCS := src/cuda/kernels_gguf.cu src/cuda/kernels_exl3.cu src/cuda/deepseek_v41_cuda.cu
 SRCS += $(DEEPSEEK_CUDA_SRCS)
 
-CUDA_HDRS := src/metal/metal_smallbox.hpp src/models/inkling/cuda/kernels.cuh src/models/inkling/cuda/quant_q3_q2.cuh src/sealkv.cuh src/cpu_moe.hpp src/tier_manager.hpp src/models/inkling/cuda/dspark.hpp src/models/inkling/cuda/vision.hpp src/models/qwen4/cuda/model.hpp src/models/qwen4/cuda/kernels.cuh src/models/qwen4/cuda/dflash2.hpp src/models/qwen4/cuda/tier_manager.hpp src/models/ergo/hot_experts.hpp src/models/ergo/cuda/model.hpp src/models/ergo/cuda/kernels.cuh src/models/ergo/cuda/tier_pool.hpp src/models/ergo/cuda/cpu_expert.hpp src/models/ergo/cuda/dspark.hpp
+CUDA_HDRS := src/metal/metal_smallbox.hpp src/models/inkling/cuda/kernels.cuh src/models/inkling/cuda/quant_q3_q2.cuh src/sealkv.cuh src/cpu_moe.hpp src/tier_manager.hpp src/async_io.hpp src/certified_lm_head.hpp src/ngram_suffix_drafter.hpp src/predictive_tier_orchestrator.hpp src/models/inkling/cuda/dspark.hpp src/models/inkling/cuda/vision.hpp src/models/qwen4/cuda/model.hpp src/models/qwen4/cuda/kernels.cuh src/models/qwen4/cuda/kv_fp8_kernels.cuh src/models/qwen4/cuda/dflash2.hpp src/models/qwen4/cuda/tier_manager.hpp src/models/qwen4/qwen4_tier_pool.hpp src/models/ergo/hot_experts.hpp src/models/ergo/cuda/model.hpp src/models/ergo/cuda/kernels.cuh src/models/ergo/cuda/tier_pool.hpp src/models/ergo/cuda/cpu_expert.hpp src/models/ergo/cuda/dspark.hpp
 DEEPSEEK_CUDA_HDRS := src/cuda/kernels_gguf.cuh src/cuda/kernels_exl3.cuh src/cuda/deepseek_v41_cuda.hpp src/cuda/ds_slot_state_io.cuh src/deepseek_config.hpp src/deepseek_profile.hpp src/deepseek_server.hpp src/ds_tp_comm.hpp src/engram.hpp src/gguf.hpp src/gguf_iq_tables.hpp src/model_backend.hpp
 CUDA_HDRS += $(DEEPSEEK_CUDA_HDRS)
 
@@ -169,7 +173,7 @@ all: $(TARGET)
 $(TARGET): $(SRCS) $(COMMON_HDRS) $(CUDA_HDRS)
 	$(NVCC) $(CXXFLAGS) $(GENCODE) $(SRCS) -o $(TARGET) $(LDFLAGS)
 
-tests/test_host: tests/test_host.cpp tests/test_host_coverage.inc tests/test_expert_offload.inc $(COMMON_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp src/deepseek_server.hpp src/models/ergo/hot_experts.hpp src/models/ergo/cuda/cpu_expert.hpp
+tests/test_host: tests/test_host.cpp tests/test_host_coverage.inc tests/test_expert_offload.inc $(COMMON_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp src/deepseek_server.hpp src/models/ergo/hot_experts.hpp src/models/ergo/cuda/cpu_expert.hpp src/models/qwen4/rocm/nvfp4_gfx11.hpp src/models/qwen4/rocm/cold_moe_offload.hpp
 	g++ -O3 -std=c++20 -Isrc -pthread -Wall $(HOST_SIMD_FLAGS) -DWARPGRID_METAL $(if $(filter 1,$(NOCUDA_IS_WIN)),-DWARPGRID_WIN32_DLOPEN_VULKAN,) tests/test_host.cpp -o tests/test_host $(if $(filter 1,$(NOCUDA_IS_WIN)),-lws2_32,-ldl)
 
 tests/test_dflash2_cuda: tests/test_dflash2_cuda.cu src/models/inkling/cuda/dspark.cu src/models/inkling/cuda/kernels.cu src/models/inkling/cuda/quant_q3_q2.cu src/models/inkling/cuda/vision.cu src/sealkv.cu src/models/qwen4/cuda/kernels.cu $(CUDA_HDRS) $(COMMON_HDRS)
@@ -183,8 +187,62 @@ test: tests/test_host tests/test_dflash2_cuda tests/test_cuda_gguf_kernels
 	./tests/test_dflash2_cuda
 	./tests/test_cuda_gguf_kernels
 
+tests/test_spec10b_qwen4_3tier: tests/test_spec10b_qwen4_3tier.cpp src/models/qwen4/cuda/kernels.cu src/models/qwen4/cuda/kernels.cuh src/models/qwen4/qwen4_tier_pool.hpp src/expert_offload.hpp src/async_io.hpp src/predictive_tier_orchestrator.hpp src/safetensors.hpp src/json.hpp
+	$(NVCC) $(CXXFLAGS) $(GENCODE) -x cu tests/test_spec10b_qwen4_3tier.cpp src/models/qwen4/cuda/kernels.cu -o tests/test_spec10b_qwen4_3tier $(LDFLAGS)
+
+test-spec10b: tests/test_spec10b_qwen4_3tier
+	./tests/test_spec10b_qwen4_3tier
+
+tests/test_spec14_unlocked_tc_moe: tests/test_spec14_unlocked_tc_moe.cpp src/models/qwen4/cuda/kernels.cu src/models/qwen4/cuda/kernels.cuh src/models/qwen4/qwen4_tier_pool.hpp src/expert_offload.hpp src/async_io.hpp src/predictive_tier_orchestrator.hpp src/safetensors.hpp src/json.hpp
+	$(NVCC) $(CXXFLAGS) $(GENCODE) -x cu tests/test_spec14_unlocked_tc_moe.cpp src/models/qwen4/cuda/kernels.cu -o tests/test_spec14_unlocked_tc_moe $(LDFLAGS)
+
+test-spec14: tests/test_spec14_unlocked_tc_moe
+	./tests/test_spec14_unlocked_tc_moe
+
+tests/test_spec15a_l2_tc_moe: tests/test_spec15a_l2_tc_moe.cpp src/models/qwen4/cuda/kernels.cu src/models/qwen4/cuda/kernels.cuh src/models/qwen4/qwen4_tier_pool.hpp src/expert_offload.hpp src/async_io.hpp src/predictive_tier_orchestrator.hpp src/safetensors.hpp src/json.hpp
+	$(NVCC) $(CXXFLAGS) $(GENCODE) -x cu tests/test_spec15a_l2_tc_moe.cpp src/models/qwen4/cuda/kernels.cu -o tests/test_spec15a_l2_tc_moe $(LDFLAGS)
+
+test-spec15a: tests/test_spec15a_l2_tc_moe
+	./tests/test_spec15a_l2_tc_moe
+
+tests/test_spec16_cuda: tests/test_spec16_cuda.cu src/models/qwen4/cuda/kernels.cu src/models/qwen4/cuda/kernels.cuh src/certified_lm_head.hpp src/ngram_suffix_drafter.hpp src/sampling.hpp
+	$(NVCC) $(CXXFLAGS) $(GENCODE) tests/test_spec16_cuda.cu src/models/qwen4/cuda/kernels.cu -o tests/test_spec16_cuda $(LDFLAGS)
+
+test-spec16-cuda: tests/test_spec16_cuda
+	./tests/test_spec16_cuda
+
+tests/test_spec17_cpu_miss: tests/test_spec17_cpu_miss.cu src/models/qwen4/cuda/kernels.cu src/models/qwen4/cuda/kernels.cuh src/models/qwen4/qwen4_q3_cpu_avx2.hpp src/models/qwen4/qwen4_tier_pool.hpp src/expert_offload.hpp src/async_io.hpp src/predictive_tier_orchestrator.hpp src/safetensors.hpp src/json.hpp
+	$(NVCC) $(CXXFLAGS) $(GENCODE) tests/test_spec17_cpu_miss.cu src/models/qwen4/cuda/kernels.cu -o tests/test_spec17_cpu_miss $(LDFLAGS)
+
+test-spec17-cpu-miss: tests/test_spec17_cpu_miss
+	./tests/test_spec17_cpu_miss
+
+tests/test_spec18a_subgraphs: tests/test_spec18a_subgraphs.cu src/models/qwen4/cuda/kernels.cu src/models/qwen4/cuda/kernels.cuh
+	$(NVCC) $(CXXFLAGS) $(GENCODE) tests/test_spec18a_subgraphs.cu src/models/qwen4/cuda/kernels.cu -o tests/test_spec18a_subgraphs $(LDFLAGS)
+
+test-spec18a: tests/test_spec18a_subgraphs
+	./tests/test_spec18a_subgraphs
+
+tests/test_spec18b_kv_fp8: tests/test_spec18b_kv_fp8.cu src/models/qwen4/cuda/kernels.cu src/models/qwen4/cuda/kernels.cuh src/models/qwen4/cuda/kv_fp8_kernels.cu src/models/qwen4/cuda/kv_fp8_kernels.cuh
+	$(NVCC) $(CXXFLAGS) $(GENCODE) tests/test_spec18b_kv_fp8.cu src/models/qwen4/cuda/kernels.cu src/models/qwen4/cuda/kv_fp8_kernels.cu -o tests/test_spec18b_kv_fp8 $(LDFLAGS)
+
+test-spec18b-kv-fp8: tests/test_spec18b_kv_fp8
+	./tests/test_spec18b_kv_fp8
+
+tests/test_spec19_verify_hybrid: tests/test_spec19_verify_hybrid.cu src/models/qwen4/cuda/kernels.cu src/models/qwen4/cuda/kernels.cuh src/models/qwen4/qwen4_q3_cpu_avx2.hpp src/models/qwen4/qwen4_tier_pool.hpp src/expert_offload.hpp src/async_io.hpp src/predictive_tier_orchestrator.hpp src/safetensors.hpp src/json.hpp
+	$(NVCC) $(CXXFLAGS) $(GENCODE) tests/test_spec19_verify_hybrid.cu src/models/qwen4/cuda/kernels.cu -o tests/test_spec19_verify_hybrid $(LDFLAGS)
+
+test-spec19: tests/test_spec19_verify_hybrid
+	./tests/test_spec19_verify_hybrid
+
+tests/test_spec20b_zerosync_avx2: tests/test_spec20b_zerosync_avx2.cu src/models/qwen4/cuda/kernels.cu src/models/qwen4/cuda/kernels.cuh src/models/qwen4/qwen4_q3_cpu_avx2.hpp
+	$(NVCC) $(CXXFLAGS) $(GENCODE) tests/test_spec20b_zerosync_avx2.cu src/models/qwen4/cuda/kernels.cu -o tests/test_spec20b_zerosync_avx2 $(LDFLAGS)
+
+test-spec20b: tests/test_spec20b_zerosync_avx2
+	./tests/test_spec20b_zerosync_avx2
+
 clean:
-	rm -f $(TARGET) tests/test_host tests/test_host_asan tests/test_host_cov tests/test_host_cov.profraw tests/test_host_cov.profdata tests/test_dflash2_cuda tests/test_cuda_gguf_kernels
+	rm -f $(TARGET) tests/test_host tests/test_host_asan tests/test_host_cov tests/test_host_cov.profraw tests/test_host_cov.profdata tests/test_dflash2_cuda tests/test_cuda_gguf_kernels tests/test_spec10b_qwen4_3tier tests/test_spec14_unlocked_tc_moe tests/test_spec15a_l2_tc_moe tests/test_spec16_cuda tests/test_spec16_host tests/test_spec16_host_asan tests/test_spec17_cpu_miss tests/test_spec18a_subgraphs tests/test_spec18b_kv_fp8 tests/test_spec19_verify_hybrid tests/test_spec20b_zerosync_avx2
 endif
 endif
 
@@ -197,7 +255,7 @@ VULKAN_HDRS := src/vulkan/spv_builder.hpp src/vulkan/vulkan_win32_loader.hpp src
 VULKAN_CXXFLAGS := -O3 -std=c++20 -pthread -Wall -Wno-unused-function -DWARPGRID_VULKAN $(if $(filter 1,$(NOCUDA_IS_WIN)),-DWARPGRID_WIN32_DLOPEN_VULKAN,)
 VULKAN_LDFLAGS := $(if $(filter 1,$(NOCUDA_IS_WIN)),-lws2_32,-lvulkan -ldl) -lpthread
 
-tests/test_vulkan_kernels: tests/test_vulkan_kernels.cpp $(VULKAN_HDRS) src/gguf_loader.hpp src/hw_affinity.hpp src/plugin_abi.h src/plugin_loader.hpp src/win32_compat.hpp src/generic_model.hpp src/model_family.hpp
+tests/test_vulkan_kernels: tests/test_vulkan_kernels.cpp $(VULKAN_HDRS) src/gguf_loader.hpp src/hw_affinity.hpp src/plugin_abi.h src/plugin_loader.hpp src/win32_compat.hpp src/generic_model.hpp src/ngram_drafter.hpp src/model_family.hpp
 	g++ $(VULKAN_CXXFLAGS) tests/test_vulkan_kernels.cpp -o tests/test_vulkan_kernels $(VULKAN_LDFLAGS)
 
 test-vulkan: tests/test_vulkan_kernels
@@ -251,7 +309,7 @@ ifneq ($(findstring -mavx2,$(VULKAN_CXXFLAGS)),)
 VULKAN_CXXFLAGS += -Wa,-muse-unaligned-vector-move
 endif
 endif
-NOCUDA_HDRS := src/auth.hpp src/auto_optimize.hpp src/cold_moe_cache.hpp src/dashboard_html.hpp src/http_server_common.hpp src/hw_affinity.hpp src/json.hpp src/loop_guard.hpp src/plugin_abi.h src/plugin_loader.hpp src/prefill_scout.hpp src/prefix_cache.hpp src/sampling.hpp src/ssd_prefix_cache.hpp src/storage_preflight.hpp src/telemetry.hpp src/memory_budget.hpp src/expert_eviction.hpp src/qwen4_expert_stream.hpp src/runtime_profile.hpp src/tokenizer.hpp src/unicode_tables.hpp src/deepseek_unicode_tables.hpp src/server.hpp src/vision_preprocess.hpp src/win32_compat.hpp src/gguf_loader.hpp src/model_family.hpp src/generic_model.hpp src/lifecycle.hpp src/version_stamp.hpp
+NOCUDA_HDRS := src/auth.hpp src/auto_optimize.hpp src/cold_moe_cache.hpp src/dashboard_html.hpp src/http_server_common.hpp src/hw_affinity.hpp src/json.hpp src/loop_guard.hpp src/plugin_abi.h src/plugin_loader.hpp src/prefill_scout.hpp src/prefix_cache.hpp src/sampling.hpp src/ssd_prefix_cache.hpp src/storage_preflight.hpp src/telemetry.hpp src/memory_budget.hpp src/expert_eviction.hpp src/qwen4_expert_stream.hpp src/runtime_profile.hpp src/tokenizer.hpp src/unicode_tables.hpp src/deepseek_unicode_tables.hpp src/server.hpp src/vision_preprocess.hpp src/win32_compat.hpp src/gguf_loader.hpp src/model_family.hpp src/generic_model.hpp src/ngram_drafter.hpp src/lifecycle.hpp src/version_stamp.hpp
 NOCUDA_LDLIBS := $(if $(filter 1,$(NOCUDA_IS_WIN)),-lws2_32,$(if $(filter Darwin,$(UNAME_S)),,-ldl))
 # make NO_CUDA=1 VULKAN=1: same binary + `--vulkan` GGUF projection offload (pure C++20 SPIR-V, links only
 # the Vulkan loader; still no CUDA / cuBLAS). Without VULKAN=1 the build has zero Vulkan dependency.
@@ -265,7 +323,7 @@ endif
 $(NOCUDA_TARGET): src/main.cpp $(NOCUDA_HDRS)
 	$(NOCUDA_CXX) $(NOCUDA_CXXFLAGS) src/main.cpp -o $(NOCUDA_TARGET) $(NOCUDA_STRIP) $(NOCUDA_LDLIBS)
 
-test-nocuda: tests/test_host.cpp tests/test_host_coverage.inc tests/test_expert_offload.inc $(COMMON_HDRS) $(NOCUDA_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp src/deepseek_server.hpp src/android/warpgrid_mobile_api.h src/models/ergo/hot_experts.hpp src/models/ergo/cuda/cpu_expert.hpp
+test-nocuda: tests/test_host.cpp tests/test_host_coverage.inc tests/test_expert_offload.inc $(COMMON_HDRS) $(NOCUDA_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp src/deepseek_server.hpp src/android/warpgrid_mobile_api.h src/models/ergo/hot_experts.hpp src/models/ergo/cuda/cpu_expert.hpp src/models/qwen4/rocm/nvfp4_gfx11.hpp src/models/qwen4/rocm/cold_moe_offload.hpp
 	$(NOCUDA_CXX) $(NOCUDA_CXXFLAGS) -DWARPGRID_METAL tests/test_host.cpp -o tests/test_host $(NOCUDA_LDLIBS)
 	./tests/test_host
 
@@ -308,7 +366,7 @@ ANDROID_CXX := $(ANDROID_TOOLCHAIN_BIN)/$(ANDROID_TRIPLE)$(ANDROID_API)-clang++
 ANDROID_JNI_TARGET := libwarpgrid_android.so
 ANDROID_CXXFLAGS := -O3 -std=c++20 -Isrc -pthread -Wall -Wno-unused-function -DWARPGRID_NO_CUDA -DWARPGRID_ANDROID $(ANDROID_SIMD_FLAGS)
 ANDROID_LDFLAGS := -static-libstdc++ -llog -ldl -s
-ANDROID_HDRS := src/auth.hpp src/auto_optimize.hpp src/dashboard_html.hpp src/http_server_common.hpp src/hw_affinity.hpp src/json.hpp src/loop_guard.hpp src/prefill_scout.hpp src/prefix_cache.hpp src/sampling.hpp src/ssd_prefix_cache.hpp src/telemetry.hpp src/runtime_profile.hpp src/tokenizer.hpp src/unicode_tables.hpp src/server.hpp src/vision_preprocess.hpp src/gguf_loader.hpp src/model_family.hpp src/generic_model.hpp src/lifecycle.hpp src/version_stamp.hpp
+ANDROID_HDRS := src/auth.hpp src/auto_optimize.hpp src/dashboard_html.hpp src/http_server_common.hpp src/hw_affinity.hpp src/json.hpp src/loop_guard.hpp src/prefill_scout.hpp src/prefix_cache.hpp src/sampling.hpp src/ssd_prefix_cache.hpp src/telemetry.hpp src/runtime_profile.hpp src/tokenizer.hpp src/unicode_tables.hpp src/server.hpp src/vision_preprocess.hpp src/gguf_loader.hpp src/model_family.hpp src/generic_model.hpp src/ngram_drafter.hpp src/lifecycle.hpp src/version_stamp.hpp
 
 ifeq ($(VULKAN),1)
 ANDROID_CXXFLAGS += -DWARPGRID_VULKAN
@@ -346,7 +404,7 @@ ASAN_SIMD_FLAGS ?= $(if $(filter x86_64,$(shell uname -m)),-mavx2 -mfma -mf16c,)
 ASAN_CXXFLAGS := -O1 -g -std=c++20 -Isrc -pthread -Wall -Wno-unused-function $(ASAN_SIMD_FLAGS) -DWARPGRID_METAL -fsanitize=address,undefined -fno-omit-frame-pointer
 ASAN_LDLIBS := $(if $(filter 1,$(NOCUDA_IS_WIN)),-lws2_32,$(if $(filter Darwin,$(UNAME_S)),,-ldl))
 
-tests/test_host_asan: tests/test_host.cpp tests/test_host_coverage.inc tests/test_expert_offload.inc $(COMMON_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp src/deepseek_server.hpp src/models/ergo/hot_experts.hpp src/models/ergo/cuda/cpu_expert.hpp
+tests/test_host_asan: tests/test_host.cpp tests/test_host_coverage.inc tests/test_expert_offload.inc $(COMMON_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp src/deepseek_server.hpp src/models/ergo/hot_experts.hpp src/models/ergo/cuda/cpu_expert.hpp src/models/qwen4/rocm/nvfp4_gfx11.hpp src/models/qwen4/rocm/cold_moe_offload.hpp
 	$(ASAN_CXX) $(ASAN_CXXFLAGS) tests/test_host.cpp -o tests/test_host_asan $(ASAN_LDLIBS)
 
 asan: tests/test_host_asan
@@ -360,7 +418,7 @@ COV_SIMD_FLAGS ?= $(if $(filter x86_64,$(shell uname -m)),-mavx2 -mfma -mf16c,)
 COV_CXXFLAGS := -O1 -g -std=c++20 -Isrc -pthread -Wall -Wno-unused-function $(COV_SIMD_FLAGS) $(if $(filter 1,$(NO_CUDA)),-DWARPGRID_NO_CUDA,) -DWARPGRID_METAL -fprofile-instr-generate -fcoverage-mapping
 COV_LDLIBS := $(if $(filter 1,$(NOCUDA_IS_WIN)),-lws2_32,$(if $(filter Darwin,$(UNAME_S)),,-ldl))
 
-tests/test_host_cov: tests/test_host.cpp tests/test_host_coverage.inc tests/test_expert_offload.inc $(COMMON_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp src/deepseek_server.hpp src/models/ergo/hot_experts.hpp src/models/ergo/cuda/cpu_expert.hpp
+tests/test_host_cov: tests/test_host.cpp tests/test_host_coverage.inc tests/test_expert_offload.inc $(COMMON_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp src/deepseek_server.hpp src/models/ergo/hot_experts.hpp src/models/ergo/cuda/cpu_expert.hpp src/models/qwen4/rocm/nvfp4_gfx11.hpp src/models/qwen4/rocm/cold_moe_offload.hpp
 	$(COV_CXX) $(COV_CXXFLAGS) tests/test_host.cpp -o tests/test_host_cov $(COV_LDLIBS)
 
 coverage: tests/test_host_cov
@@ -396,4 +454,50 @@ bench-pr:
 
 test: bench-test
 
-.PHONY: bench-test bench-render bench-check bench-pr
+tests/test_spec16_host: tests/test_spec16_host.cpp src/certified_lm_head.hpp src/ngram_suffix_drafter.hpp src/sampling.hpp src/expert_offload.hpp src/async_io.hpp src/predictive_tier_orchestrator.hpp
+	g++ -O3 -std=c++20 -Isrc -pthread -Wall -Wextra -Wno-unused-function -DWARPGRID_NO_CUDA tests/test_spec16_host.cpp -o tests/test_spec16_host
+
+test-spec16-host: tests/test_spec16_host
+	./tests/test_spec16_host
+
+test-spec16-host-asan: tests/test_spec16_host.cpp src/certified_lm_head.hpp src/ngram_suffix_drafter.hpp src/sampling.hpp src/expert_offload.hpp src/async_io.hpp src/predictive_tier_orchestrator.hpp
+	g++ -O1 -g -std=c++20 -Isrc -pthread -Wall -Wextra -Wno-unused-function -DWARPGRID_NO_CUDA -fsanitize=address,undefined -fno-omit-frame-pointer tests/test_spec16_host.cpp -o tests/test_spec16_host_asan
+	ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./tests/test_spec16_host_asan
+
+tests/test_spec21_ngram: tests/test_spec21_ngram.cpp src/ngram_suffix_drafter.hpp src/sampling.hpp
+	g++ -O3 -std=c++20 -Isrc -pthread -Wall -Wextra -Wno-unused-function -DWARPGRID_NO_CUDA tests/test_spec21_ngram.cpp -o tests/test_spec21_ngram
+
+test-spec21-host: tests/test_spec21_ngram
+	./tests/test_spec21_ngram
+
+test-spec21-host-asan: tests/test_spec21_ngram.cpp src/ngram_suffix_drafter.hpp src/sampling.hpp
+	g++ -O1 -g -std=c++20 -Isrc -pthread -Wall -Wextra -Wno-unused-function -DWARPGRID_NO_CUDA -fsanitize=address,undefined -fno-omit-frame-pointer tests/test_spec21_ngram.cpp -o tests/test_spec21_ngram_asan
+	ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./tests/test_spec21_ngram_asan
+
+# Opt-in Ultralight Native Dashboards (browser src/dashboard_html.hpp remains untouched):
+#   make warpgrid-tui          -> zero-dep C++20 terminal dashboard (~100 KiB, SSH/Collie/headless)
+#   make warpgrid-dash         -> optional native GTK4 window (auto-falls back to warpgrid-tui when headless)
+#   make test-ultralight-dash  -> unit + loopback HTTP auth/render test
+DASH_CXX ?= $(if $(filter Darwin,$(UNAME_S)),clang++,g++)
+DASH_CXXFLAGS := -O2 -std=c++20 -Isrc -Wall -Wextra -Wno-unused-function -pthread
+
+warpgrid-tui: tools/warpgrid_tui.cpp src/ultralight_dash.hpp src/json.hpp
+	$(DASH_CXX) $(DASH_CXXFLAGS) tools/warpgrid_tui.cpp -o warpgrid-tui $(if $(filter Darwin,$(UNAME_S)),,-s)
+
+warpgrid-dash: warpgrid-tui tools/warpgrid_dash_gtk.cpp src/ultralight_dash.hpp src/json.hpp
+	$(DASH_CXX) $(DASH_CXXFLAGS) tools/warpgrid_dash_gtk.cpp -o warpgrid-dash $$(pkg-config --cflags --libs gtk4) $(if $(filter Darwin,$(UNAME_S)),,-s)
+
+tests/test_ultralight_dash: tests/test_ultralight_dash.cpp src/ultralight_dash.hpp src/json.hpp
+	$(DASH_CXX) $(DASH_CXXFLAGS) tests/test_ultralight_dash.cpp -o tests/test_ultralight_dash
+
+test-ultralight-dash: tests/test_ultralight_dash
+	./tests/test_ultralight_dash
+
+test-ultralight-dash-asan: tests/test_ultralight_dash.cpp src/ultralight_dash.hpp src/json.hpp
+	$(DASH_CXX) -O1 -g -std=c++20 -Isrc -Wall -Wextra -Wno-unused-function -pthread -fsanitize=address,undefined -fno-omit-frame-pointer tests/test_ultralight_dash.cpp -o tests/test_ultralight_dash_asan
+	ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./tests/test_ultralight_dash_asan
+
+clean-ultralight-dash:
+	rm -f warpgrid-tui warpgrid-dash tests/test_ultralight_dash tests/test_ultralight_dash_asan
+
+.PHONY: bench-test bench-render bench-check bench-pr test-spec16-host test-spec16-host-asan test-spec21-host test-spec21-host-asan test-spec16-cuda test-spec17-cpu-miss test-spec18a test-spec18b-kv-fp8 test-spec19 test-spec20b test-ultralight-dash test-ultralight-dash-asan clean-ultralight-dash

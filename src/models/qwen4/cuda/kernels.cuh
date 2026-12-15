@@ -1,5 +1,6 @@
 #pragma once
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <cstdint>
@@ -70,7 +71,7 @@ void launch_qwen4_hc_down_silu_inj_nvfp4(
     const __nv_bfloat16* w_inj_bf16,
     __nv_bfloat16* hc_down_out, __nv_bfloat16* hc_inj_out,
     int T, int hc_count, int hc_lowrank, int hc_D, cudaStream_t stream,
-    float inv_scale = 1.0f / 128.0f);
+    float gscale = 1.0f / 128.0f);
 
 // 3d. Fused NVFP4 HC up (K=256) + sigmoid-weighted stream mix (zero d_hc_up DRAM traffic)
 void launch_qwen4_hc_up_mix_nvfp4(
@@ -78,7 +79,7 @@ void launch_qwen4_hc_up_mix_nvfp4(
     const uint8_t* w_up_fp4, const uint8_t* w_up_sc,
     __nv_bfloat16* mixed_out,
     int T, int hc_count, int hc_lowrank, int D, cudaStream_t stream,
-    float inv_scale = 1.0f / 128.0f);
+    float gscale = 1.0f / 128.0f);
 
 // 3d-bf16. Fused lossless BF16 HC down + SiLU(x / hc) + optional block_inject (T <= 8, 1-wave on 188 SMs)
 void launch_qwen4_hc_down_silu_inj_bf16(
@@ -120,6 +121,19 @@ void launch_qwen4_hc_fused_t1_coop(
     __nv_bfloat16* hc_down_buf, __nv_bfloat16* hc_inj_buf, __nv_bfloat16* mixed_out,
     int num_sms, float eps, bool use_nvfp4, cudaStream_t stream);
 
+// 3g. SPEC-20B: Fused T=1 cooperative NVFP4 HC with custom gscale + exact FP32 accumulation (works on sm_80+, 0 B spills)
+// Returns >0 cooperative block count supported on the current device (0 if cooperative launch unavailable).
+int qwen4_hc_fused_t1_nvfp4_gs_coop_blocks(int num_sms);
+void launch_qwen4_hc_fused_t1_nvfp4_gs_coop(
+    __nv_bfloat16* hyper, __nv_bfloat16* hyper_norm,
+    const __nv_bfloat16* sub_out, const __nv_bfloat16* shared_out, const __nv_bfloat16* shared_glogit,
+    const __nv_bfloat16* hc_norm_w,
+    const uint8_t* w_down_fp4, const uint8_t* w_down_sc, float down_gscale,
+    const __nv_bfloat16* w_inj_bf16,
+    const uint8_t* w_up_fp4, const uint8_t* w_up_sc, float up_gscale,
+    __nv_bfloat16* hc_down_buf, __nv_bfloat16* hc_inj_buf, __nv_bfloat16* mixed_out,
+    int coop_blocks, float eps, cudaStream_t stream);
+
 // Split stacked [T, dimA + dimB] -> A [T, dimA] and B [T, dimB] (for T > 1 stacked projections)
 void launch_qwen4_split_2d_bf16(
     const __nv_bfloat16* src, __nv_bfloat16* dst_a, __nv_bfloat16* dst_b,
@@ -134,6 +148,11 @@ void launch_qwen4_swiglu_stacked(
 void launch_qwen4_repeat_hc(
     const __nv_bfloat16* embed, __nv_bfloat16* hyper_out,
     int T, int hc_count, int D, cudaStream_t stream);
+
+// Convert staged FP8 E4M3 elements to BF16 with weight scale (deterministic PLE offload)
+void launch_qwen4_ple_staged_fp8_to_bf16(
+    const uint8_t* d_staged_fp8, int n_elems, float weight_scale,
+    __nv_bfloat16* d_out, cudaStream_t stream);
 
 // PLE N-gram FP8 lookup (supports 128 shards of 1,250,028 rows x 128 cols)
 // Updates token_hist [context_len=2] in-place for the slot.
@@ -377,6 +396,56 @@ void launch_qwen4_moe_router_fused_t1_coop(
     __nv_bfloat16* logits_scratch, int32_t* topk_ids, float* topk_weights,
     int E, int D, int K, bool norm_topk_prob, cudaStream_t stream);
 
+struct Qwen4Q3ExpertSlotLayout {
+    static constexpr uint32_t kAbiVersion = 1;
+    uint32_t abi_version = kAbiVersion;
+    int D = 2048;
+    int inter = 512;
+
+    uint32_t gate_q3_off = 0;
+    uint32_t gate_sc_off = 0;
+    uint32_t gate_gs_off = 0;
+    uint32_t up_q3_off   = 0;
+    uint32_t up_sc_off   = 0;
+    uint32_t up_gs_off   = 0;
+    uint32_t down_q3_off = 0;
+    uint32_t down_sc_off = 0;
+    uint32_t down_gs_off = 0;
+
+    uint32_t gate_q3_bytes = 0;
+    uint32_t gate_sc_bytes = 0;
+    uint32_t down_q3_bytes = 0;
+    uint32_t down_sc_bytes = 0;
+    uint32_t slot_stride   = 0; // rounded up to multiple of 4096
+
+    static inline uint32_t align_up_u32(uint32_t v, uint32_t align) noexcept {
+        return (v + (align - 1u)) & ~(align - 1u);
+    }
+
+    static inline Qwen4Q3ExpertSlotLayout compute(int d, int inter_sz) noexcept {
+        Qwen4Q3ExpertSlotLayout L;
+        L.abi_version = kAbiVersion;
+        L.D = d;
+        L.inter = inter_sz;
+        L.gate_q3_bytes = static_cast<uint32_t>((size_t)inter_sz * ((size_t)(d / 8) * 3));
+        L.gate_sc_bytes = static_cast<uint32_t>((size_t)inter_sz * (size_t)(d / 32));
+        L.down_q3_bytes = static_cast<uint32_t>((size_t)d * ((size_t)(inter_sz / 8) * 3));
+        L.down_sc_bytes = static_cast<uint32_t>((size_t)d * (size_t)(inter_sz / 32));
+        uint32_t off = 0;
+        L.gate_q3_off = off; off = align_up_u32(off + L.gate_q3_bytes, 256u);
+        L.gate_sc_off = off; off = align_up_u32(off + L.gate_sc_bytes, 256u);
+        L.gate_gs_off = off; off = align_up_u32(off + 4u, 256u);
+        L.up_q3_off   = off; off = align_up_u32(off + L.gate_q3_bytes, 256u);
+        L.up_sc_off   = off; off = align_up_u32(off + L.gate_sc_bytes, 256u);
+        L.up_gs_off   = off; off = align_up_u32(off + 4u, 256u);
+        L.down_q3_off = off; off = align_up_u32(off + L.down_q3_bytes, 256u);
+        L.down_sc_off = off; off = align_up_u32(off + L.down_sc_bytes, 256u);
+        L.down_gs_off = off; off = align_up_u32(off + 4u, 256u);
+        L.slot_stride = align_up_u32(off, 4096u);
+        return L;
+    }
+};
+
 // MoE NVFP4 (ModelOpt format: separate packed w_gate, w_up, w_down with per-expert weight_scale_2)
 // Adds weighted routed expert output + sigmoid(shared_gate) * shared_out into out[T, D]
 void launch_qwen4_moe_nvfp4(
@@ -389,6 +458,221 @@ void launch_qwen4_moe_nvfp4(
     __nv_bfloat16* out,     // [T, D]
     int T, int D, int inter, int K, cudaStream_t stream,
     int e_start = 0, int e_count = 256);
+
+// Pass 1 (Gate + Up + SiLU) over a worklist of (tk_idx, slot_idx) items.
+// d_work_tk[w] is tk = t * K + k; d_work_slot[w] indexes d_slot_ptrs[slot_idx].
+// Writes act_buf[tk * inter + row] (BF16).
+void launch_qwen4_moe_q3_gate_up_slot(
+    const __nv_bfloat16* x,
+    const int32_t* d_work_tk,
+    const int32_t* d_work_slot,
+    int num_work,
+    const uint8_t* const* d_slot_ptrs,
+    Qwen4Q3ExpertSlotLayout layout,
+    __nv_bfloat16* act_buf,
+    int D, int inter, int K,
+    cudaStream_t stream);
+
+// Pass 2A (Decode T==1 fast path): fused weighted sum across k=0..K-1 in exact k order -> out[D] BF16.
+// d_slot_for_k[k] indexes d_slot_ptrs; if < 0, expert k is skipped.
+void launch_qwen4_moe_q3_down_slot_t1(
+    const __nv_bfloat16* act_buf,
+    const int32_t* d_slot_for_k,
+    const float* topk_weights,
+    const uint8_t* const* d_slot_ptrs,
+    Qwen4Q3ExpertSlotLayout layout,
+    __nv_bfloat16* out,
+    int D, int inter, int K,
+    cudaStream_t stream);
+
+// Pass 2B (Prefill T>1 wave-safe path): computes per-(t,k) FP32 down output for each work item
+// into d_down_tk_f32[tk * D + d], followed by deterministic exact-k reduction -> out[T, D] BF16.
+void launch_qwen4_moe_q3_down_slot_work(
+    const __nv_bfloat16* act_buf,
+    const int32_t* d_work_tk,
+    const int32_t* d_work_slot,
+    int num_work,
+    const uint8_t* const* d_slot_ptrs,
+    Qwen4Q3ExpertSlotLayout layout,
+    float* d_down_tk_f32,
+    int D, int inter,
+    cudaStream_t stream);
+
+// SPEC-14B1: Grouped multi-token exact Q3 MoE (up to 8 tokens per group sharing 1 expert slot)
+// d_grp_meta[g] = int4{slot, start_idx_in_work_tk, count (1..8), 0}
+void launch_qwen4_moe_q3_gate_up_grouped(
+    const __nv_bfloat16* x,
+    const int32_t* d_work_tk,
+    const int4* d_grp_meta,
+    int num_groups,
+    const uint8_t* const* d_slot_ptrs,
+    Qwen4Q3ExpertSlotLayout layout,
+    __nv_bfloat16* act_buf,
+    int D, int inter, int K,
+    cudaStream_t stream);
+
+void launch_qwen4_moe_q3_down_grouped(
+    const __nv_bfloat16* act_buf,
+    const int32_t* d_work_tk,
+    const int4* d_grp_meta,
+    int num_groups,
+    const uint8_t* const* d_slot_ptrs,
+    Qwen4Q3ExpertSlotLayout layout,
+    float* d_down_tk_f32,
+    int D, int inter,
+    cudaStream_t stream);
+
+// SPEC-14C: Pass K=8 VRAM slot IDs by value in T=1 decode (eliminates 3 H2D metadata copies/layer)
+struct Qwen4SlotIdsK8 {
+    int32_t s[8];
+};
+
+// SPEC-20B: Zero-sync mapped pinned host handoff header for T=1 MoE routing.
+// Layout: [0..63] cache-line isolated ready_seq, [64..95] topk_ids[8], [96..127] topk_weights[8],
+// followed immediately (at byte offset 128) by uint16_t x_bf16[D] when hybrid_cpu_miss is active.
+struct alignas(64) Qwen4T1HandoffHeader {
+    uint32_t ready_seq;
+    uint32_t pad0[15];
+    int32_t  topk_ids[8];
+    float    topk_weights[8];
+};
+static_assert(sizeof(Qwen4T1HandoffHeader) == 128, "Qwen4T1HandoffHeader must be 128 bytes");
+
+// SPEC-20B: Export T=1 router top-K (+ optional topk_weights & x_bf16[D]) to mapped pinned host memory
+// and publish monotonic ready_seq via system-scope release store (zero cudaMemcpyAsync / cudaEventSynchronize).
+void launch_qwen4_export_t1_handoff(
+    const int32_t* d_topk_ids,
+    const float* d_topk_weights,
+    const __nv_bfloat16* d_x,
+    Qwen4T1HandoffHeader* d_handoff_hdr,
+    uint16_t* d_handoff_x,
+    uint32_t* d_gpu_seq,
+    int K, int D,
+    cudaStream_t stream);
+
+// SPEC-20B: Fused T=1 MoE router (softmax + top-K) + mapped pinned host handoff (1 block x 256 threads).
+void launch_qwen4_moe_router_t1_handoff(
+    const __nv_bfloat16* logits,
+    int32_t* topk_ids,
+    float* topk_weights,
+    const __nv_bfloat16* d_x,
+    Qwen4T1HandoffHeader* d_handoff_hdr,
+    uint16_t* d_handoff_x,
+    uint32_t* d_gpu_seq,
+    int E, int K, int D,
+    bool norm_topk_prob,
+    bool export_weights,
+    cudaStream_t stream);
+
+void launch_qwen4_moe_q3_gate_up_slot_t1_val(
+    const __nv_bfloat16* x,
+    Qwen4SlotIdsK8 slots,
+    const uint8_t* const* d_slot_ptrs,
+    Qwen4Q3ExpertSlotLayout layout,
+    __nv_bfloat16* act_buf,
+    int D, int inter,
+    cudaStream_t stream);
+
+void launch_qwen4_moe_q3_down_slot_t1_val(
+    const __nv_bfloat16* act_buf,
+    Qwen4SlotIdsK8 slots,
+    const float* topk_weights,
+    const uint8_t* const* d_slot_ptrs,
+    Qwen4Q3ExpertSlotLayout layout,
+    __nv_bfloat16* out,
+    int D, int inter,
+    cudaStream_t stream,
+    float* out_f32 = nullptr);
+
+// SPEC-17A: Merge CPU-computed RAM-miss expert partial output (FP32) with GPU partial output into BF16.
+// When gpu_f32 != nullptr, performs exact single BF16 rounding: dst[i] = bf16(gpu_f32[i] + add_f32[i]).
+void launch_qwen4_add_f32_to_bf16(
+    __nv_bfloat16* dst,
+    const float* add_f32,
+    int n,
+    cudaStream_t stream,
+    const float* gpu_f32 = nullptr);
+
+// SPEC-15A.2: L2-hot 4 MiB single-address Q3_G32 -> FP16/BF16 Tensor-Core MoE helpers
+void launch_qwen4_dequant_q3_gate_up_slot(
+    const uint8_t* const* d_slot_ptrs,
+    int slot,
+    Qwen4Q3ExpertSlotLayout layout,
+    void* d_out_16, // [2 * inter, D] (__half if to_fp16 else __nv_bfloat16)
+    int D, int inter, bool to_fp16,
+    cudaStream_t stream);
+
+void launch_qwen4_dequant_q3_down_slot(
+    const uint8_t* const* d_slot_ptrs,
+    int slot,
+    Qwen4Q3ExpertSlotLayout layout,
+    void* d_out_16, // [D, inter] (__half if to_fp16 else __nv_bfloat16)
+    int D, int inter, bool to_fp16,
+    cudaStream_t stream);
+
+void launch_qwen4_moe_tc_gather_x(
+    const __nv_bfloat16* d_x,
+    const int32_t* d_work_tk,
+    int start, int cnt, int M_pad,
+    void* d_out_x16, // [M_pad, D] (__half if to_fp16 else __nv_bfloat16)
+    int D, int K, bool to_fp16,
+    cudaStream_t stream);
+
+void launch_qwen4_moe_tc_swiglu_f32(
+    const float* d_gu_f32, // [M_pad, 2 * inter]
+    const uint8_t* const* d_slot_ptrs,
+    int slot,
+    Qwen4Q3ExpertSlotLayout layout,
+    int cnt, int M_pad, int inter, bool to_fp16,
+    void* d_act_16, // [M_pad, inter] (__half if to_fp16 else __nv_bfloat16)
+    cudaStream_t stream);
+
+void launch_qwen4_moe_tc_scatter_down_f32(
+    const float* d_down_f32, // [M_pad, D]
+    const int32_t* d_work_tk,
+    int start, int cnt,
+    const uint8_t* const* d_slot_ptrs,
+    int slot,
+    Qwen4Q3ExpertSlotLayout layout,
+    float* d_down_tk_f32,
+    int D,
+    cudaStream_t stream);
+
+// SPEC-14A: NVFP4 dequantization (without gscale; gscale passed as cuBLAS FP32 alpha) + dtype converters
+void launch_qwen4_dequant_nvfp4_to_bf16(
+    const uint8_t* w_fp4, const uint8_t* w_sc, __nv_bfloat16* out,
+    int N, int K, cudaStream_t stream);
+
+void launch_qwen4_dequant_nvfp4_to_fp16(
+    const uint8_t* w_fp4, const uint8_t* w_sc, __half* out,
+    int N, int K, cudaStream_t stream);
+
+void launch_qwen4_dequant_nvfp4_to_f32(
+    const uint8_t* w_fp4, const uint8_t* w_sc, float* out,
+    int N, int K, cudaStream_t stream);
+
+void launch_qwen4_bf16_to_fp16(
+    const __nv_bfloat16* in, __half* out, int n, cudaStream_t stream);
+
+void launch_qwen4_f32_to_bf16(
+    const float* in, __nv_bfloat16* out, int n, cudaStream_t stream);
+
+void launch_qwen4_moe_reduce_tk_f32_to_bf16(
+    const float* d_down_tk_f32,
+    const float* topk_weights,
+    __nv_bfloat16* out,
+    int T, int D, int K,
+    cudaStream_t stream);
+
+// SPEC-19B: Scatter unweighted FP32 CPU-computed M==1 expert outputs [n_tasks, D]
+// into d_down_tk_f32[d_tk_ids[c] * D + d] prior to single-rounding exact-k reduction.
+void launch_qwen4_moe_scatter_cpu_down_f32(
+    const float* src_down,
+    const int32_t* d_tk_ids,
+    int n_tasks,
+    float* d_down_tk_f32,
+    int D,
+    cudaStream_t stream);
 
 // Shared expert SiLU(gate) * up and final sigmoid(shared_gate) * down + routed_out
 void launch_qwen4_swiglu(
@@ -414,13 +698,58 @@ void launch_qwen4_bf16_gemm_small_mn(
     const __nv_bfloat16* x, const __nv_bfloat16* w, __nv_bfloat16* out,
     int M, int N, int K, cudaStream_t stream);
 
+// Clean, zero-spill general-purpose NVFP4 W4A16 GEMM with explicit gscale for all M >= 1
+// SPEC-15A.3: optional split_row/gscale2 supports zero-copy U8 dual-gscale stacked projections.
+void launch_qwen4_nvfp4_gs_gemm(
+    const __nv_bfloat16* x,
+    const uint8_t* w_fp4,
+    const uint8_t* w_sc,
+    float gscale,
+    __nv_bfloat16* out,
+    int M, int N, int K,
+    cudaStream_t stream,
+    int split_row = 0,
+    float gscale2 = 0.0f);
+
+// SPEC-20B: Quad-segment gscale descriptor for T=1 stacked NVFP4 GEMV (attn_q + k + v + idx_qk).
+struct Qwen4Nvfp4QuadScale {
+    int split1;
+    int split2;
+    int split3;
+    float gs0;
+    float gs1;
+    float gs2;
+    float gs3;
+};
+
+void launch_qwen4_nvfp4_gs_gemv_quad_t1(
+    const __nv_bfloat16* x,
+    const uint8_t* w_fp4,
+    const uint8_t* w_sc,
+    Qwen4Nvfp4QuadScale qs,
+    __nv_bfloat16* out,
+    int N, int K,
+    cudaStream_t stream);
+
+// SPEC-20B: Fused T=1 NVFP4 stacked gate+up GEMV + SwiGLU (reads x once per row pair, bit-exact BF16).
+void launch_qwen4_nvfp4_gate_up_swiglu_t1(
+    const __nv_bfloat16* x,
+    const uint8_t* w_fp4,
+    const uint8_t* w_sc,
+    float gate_gs,
+    float up_gs,
+    __nv_bfloat16* out,
+    int inter, int K,
+    cudaStream_t stream);
+
 // Fused shared_down (NVFP4) * sigmoid(glogit) + moe_out -> moe_out (M<=8, eliminates d_shared_out & add_gated_shared)
 void launch_qwen4_shared_down_add_gated_nvfp4(
     const __nv_bfloat16* shared_gate,
     const uint8_t* w_down_fp4, const uint8_t* w_down_sc,
     const __nv_bfloat16* shared_glogit,
     __nv_bfloat16* moe_out,
-    int M, int D, int sh_inter, cudaStream_t stream);
+    int M, int D, int sh_inter, cudaStream_t stream,
+    float gscale = 1.0f / 128.0f);
 
 // Grouped WMMA BF16 Tensor Core NVFP4 MoE for prefill (T >= 16): reads each expert ONCE per layer
 void launch_qwen4_moe_nvfp4_prefill(
@@ -584,7 +913,6 @@ void launch_qwen4_dequant_nvfp4_to_bf16(
     __nv_bfloat16* out_bf16,
     int N, int K,
     cudaStream_t stream);
-
 // Resident Q3_G32_SYM_FP8 MoE forward (3.25 bpw Lloyd-Max 8-level LUT, group_size=32)
 void launch_qwen4_moe_q3_resident(
     const __nv_bfloat16* x,
@@ -712,5 +1040,93 @@ void launch_qwen4_loop_kv_snap_dpos(
     __nv_bfloat16* snap_k,  __nv_bfloat16* snap_v,  __nv_bfloat16* snap_idx_comp_k,
     const int32_t* d_pos, int kv_dim, int idx_dim, int compress_ratio,
     bool is_restore, cudaStream_t stream);
+
+// SPEC-16A: Certified LM-Head Screening (Clean-Room Apache-2.0)
+// Quantizes BF16 weight rows to symmetric int8 + FP32 scale + FP64-computed Cauchy-Schwarz + Higham L2 bound.
+void launch_qwen4_quantize_bf16_to_q8_certified(
+    const __nv_bfloat16* w_bf16, int8_t* out_q, float* out_scale, float* out_err_l2,
+    int N, int K, cudaStream_t stream);
+
+// SPEC-20A: Certified Q6_G64 LM-Head Screening (Clean-Room Apache-2.0)
+// Quantizes BF16 weight rows (K multiple of 64) to row-planar 4+2 packed 6-bit codes
+// (48 bytes = 3 x uint4 per 64-weight group) + IEEE FP16 group scales + FP64 Cauchy-Schwarz + Higham L2 bound.
+void launch_qwen4_quantize_bf16_to_q6_g64_certified(
+    const __nv_bfloat16* w_bf16,
+    uint8_t* out_q6, uint16_t* out_scales_f16, float* out_err_l2,
+    int N, int K, cudaStream_t stream);
+
+// Runs Pass 0 (||x||_2 + init), Pass 1 (Q8 screen + monotonic atomicMax L_max), Pass 2 (collect certified survivors).
+// Returns survivor list in d_survivors[0..min(*d_surv_count, max_survivors)-1].
+void launch_qwen4_lm_head_q8_screen(
+    const __nv_bfloat16* x,
+    const int8_t* q_w, const float* scale_w, const float* err_l2,
+    float* d_yhat, float* d_x_norm, int32_t* d_lmax_ord,
+    int32_t* d_survivors, int32_t* d_surv_count, int32_t* d_nonfinite,
+    int V, int K, int max_survivors, cudaStream_t stream);
+
+// SPEC-20A: Runs Pass 0 (||x||_2 + init), Pass 1 (Q6_G64 screen + monotonic atomicMax L_max), Pass 2 (collect certified survivors).
+// Returns survivor list in d_survivors[0..min(*d_surv_count, max_survivors)-1].
+void launch_qwen4_head_screen_q6_g64(
+    const __nv_bfloat16* x,
+    const uint8_t* q6_w, const uint16_t* scales_f16, const float* err_l2,
+    float* d_yhat, float* d_x_norm, int32_t* d_lmax_ord,
+    int32_t* d_survivors, int32_t* d_surv_count, int32_t* d_nonfinite,
+    int V, int K, int max_survivors, cudaStream_t stream);
+
+// Pass 3 (VRAM BF16 mode): exact BF16-rounded refinement over certified survivors (or early-exit if |S|==1) + pick argmax.
+// Sets *d_need_fallback = 1 if nonfinite || surv_count == 0 || surv_count > max_survivors.
+void launch_qwen4_lm_head_screen_refine_vram(
+    const __nv_bfloat16* x, const __nv_bfloat16* w_bf16,
+    const int32_t* d_survivors, const int32_t* d_surv_count, const int32_t* d_nonfinite,
+    float* d_surv_logits, int32_t* d_argmax, int32_t* d_need_fallback,
+    int K, int max_survivors, cudaStream_t stream);
+
+// Pass 3 (Host-offloaded packed BF16 mode): exact BF16-rounded refinement over sc contiguous rows in d_packed_rows[sc, K].
+void launch_qwen4_lm_head_screen_refine_packed(
+    const __nv_bfloat16* x, const __nv_bfloat16* d_packed_rows,
+    const int32_t* d_survivors, int sc,
+    float* d_surv_logits, int32_t* d_argmax,
+    int K, cudaStream_t stream);
+
+// SPEC-20C: Certified Sampling LM-Head Screen (temp > 0, top_k / min_p / top_p tail-mass).
+// Runs Pass 0+1 (Q8 or Q6_G64), resolves tight certified threshold (via 256-bin histogram for top_k),
+// and collects certified survivors into d_survivors[0..min(*d_surv_count, max_survivors)-1],
+// plus worst-case pruned softmax weight upper bound in *d_pruned_mass_ub when tail-mass mode is active.
+void launch_qwen4_lm_head_q8_screen_sampled(
+    const __nv_bfloat16* x,
+    const int8_t* q_w, const float* scale_w, const float* err_l2,
+    float* d_yhat, float* d_x_norm, int32_t* d_lmax_ord,
+    uint32_t* d_hist, float* d_thresh_f32, float* d_lmax_safe_f32, float* d_pruned_mass_ub,
+    int32_t* d_tail_tightened,
+    int32_t* d_survivors, int32_t* d_surv_count, int32_t* d_nonfinite,
+    int V, int K, int max_survivors,
+    float temp, float top_p, int top_k_eff, float min_p, float dry_lmax_shift, int32_t force_include_tok,
+    cudaStream_t stream);
+
+void launch_qwen4_head_screen_q6_g64_sampled(
+    const __nv_bfloat16* x,
+    const uint8_t* q6_w, const uint16_t* scales_f16, const float* err_l2,
+    float* d_yhat, float* d_x_norm, int32_t* d_lmax_ord,
+    uint32_t* d_hist, float* d_thresh_f32, float* d_lmax_safe_f32, float* d_pruned_mass_ub,
+    int32_t* d_tail_tightened,
+    int32_t* d_survivors, int32_t* d_surv_count, int32_t* d_nonfinite,
+    int V, int K, int max_survivors,
+    float temp, float top_p, int top_k_eff, float min_p, float dry_lmax_shift, int32_t force_include_tok,
+    cudaStream_t stream);
+
+// Pass 3 (Sampled logits): exact BF16-rounded logits for all sc survivors (without argmax).
+void launch_qwen4_lm_head_screen_refine_vram_logits(
+    const __nv_bfloat16* x, const __nv_bfloat16* w_bf16,
+    const int32_t* d_survivors, int sc,
+    float* d_surv_logits, int K, cudaStream_t stream);
+
+void launch_qwen4_lm_head_screen_refine_packed_logits(
+    const __nv_bfloat16* x, const __nv_bfloat16* d_packed_rows,
+    int sc, float* d_surv_logits, int K, cudaStream_t stream);
+
+// SPEC-22: Deterministic FP64 activation importance accumulation (E[x_j^2] for --dump-imatrix).
+// 1 thread per column j < D -> zero atomics, 0 B spills, 100% deterministic.
+void launch_qwen4_imatrix_accum_bf16(
+    const __nv_bfloat16* x, double* d_accum, int T, int D, cudaStream_t stream);
 
 } // namespace ink

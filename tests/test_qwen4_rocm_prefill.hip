@@ -1,0 +1,68 @@
+// Model-level regression for the single-slot gfx1100 streaming prefill path.
+#include "models/qwen4/rocm/model.hpp"
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+int main(int argc, char** argv) {
+    if (argc != 2) {
+        std::fprintf(stderr, "Usage: %s /path/to/qwen4-nvfp4\n", argv[0]);
+        return 2;
+    }
+    constexpr int chunk = 2048;
+    constexpr int end = 8 * chunk + 3;
+    setenv("WARPGRID_Q4_COLD_POOL", "512", 1);
+    setenv("WARPGRID_Q4_KV_STREAM", "1", 1);
+    setenv("WARPGRID_Q4_KV_PREFETCH", "1", 1);
+    setenv("WARPGRID_Q4_PREFILL_CHUNKS", "3", 1);
+    ink::Qwen4Model model;
+    model.load(argv[1], end + 1, chunk, 1);
+    if (model.prefill_mega_chunk_size() < 3 * chunk || !model.kv_copy_stream ||
+        model.num_snapshots || !model.kv_pool_k.empty() || !model.kv_pool_v.empty()) {
+        std::fprintf(stderr, "FAIL expected layer-major prefill with streamed KV on gfx1100\n");
+        return 1;
+    }
+    std::vector<int32_t> tokens(end + 1);
+    for (int i = 0; i <= end; ++i) tokens[i] = 1000 + (i % 5000);
+
+    // Check the first window, cross the 4096-group radix dispatch point
+    // with a three-token tail, then consume all saved state in one more step.
+    auto run = [&](int step) {
+        model.reset_cache();
+        std::vector<float> result, logits;
+        int pos = 0;
+        for (int stop : {3 * chunk, end, end + 1}) {
+            while (pos < stop) {
+                const int n = std::min(step, stop - pos);
+                model.forward_logits(tokens.data() + pos, n, pos, logits);
+                pos += n;
+            }
+            result.insert(result.end(), logits.begin(), logits.end());
+        }
+        return result;
+    };
+    // Both runs share the same weights. forward_logits synchronizes the
+    // compute stream, including the last history upload, before returning.
+    const auto copy_stream = model.kv_copy_stream;
+    model.kv_copy_stream = nullptr;
+    setenv("WARPGRID_Q4_WMMA_FAST", "0", 1);
+    setenv("WARPGRID_Q4_QSA_TILED", "0", 1);
+    const auto ref = run(chunk);
+    model.kv_copy_stream = copy_stream;
+    setenv("WARPGRID_Q4_WMMA_FAST", "1", 1);
+    setenv("WARPGRID_Q4_QSA_TILED", "1", 1);
+    const auto got = run(model.prefill_mega_chunk_size());
+    if (got.size() != 3u * model.cfg.vocab_size || got.size() != ref.size()) return 1;
+    for (size_t i = 0; i < got.size(); ++i) {
+        if (!std::isfinite(got[i]) || std::memcmp(&got[i], &ref[i], sizeof(float))) {
+            std::fprintf(stderr, "FAIL checkpoint %zu logit %zu expected %g got %g\n",
+                         i / model.cfg.vocab_size, i % model.cfg.vocab_size, ref[i], got[i]);
+            return 1;
+        }
+    }
+    std::printf("PASS gfx1100 streamed prefill, %zu finite bit-exact logits\n", got.size());
+    return 0;
+}
