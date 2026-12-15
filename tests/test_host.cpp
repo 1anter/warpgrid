@@ -125,6 +125,7 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "../src/sampling.hpp"
 #include "../src/ssd_prefix_cache.hpp"
 #include "../src/rank_cache.hpp"
+#include "../src/cache_reclaim.hpp"
 #include "../src/ds_tp_comm.hpp"
 #include "../src/storage_preflight.hpp"
 #include "../src/cold_moe_cache.hpp"
@@ -18052,6 +18053,418 @@ int main() {
     run_test("test_cold_moe_cold_start_prefill_warmup", test_cold_moe_cold_start_prefill_warmup);
     run_test("test_cold_moe_fast_victim_selector_and_ghost_admission", test_cold_moe_fast_victim_selector_and_ghost_admission);
     run_test("test_cold_moe_telemetry_counters_export", test_cold_moe_telemetry_counters_export);
+    run_test("cache_reclaim_manifest_tracking_and_preserve_non_cache", [] {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        std::string base = (fs::temp_directory_path() / ("wg_cache_reclaim_manifest_" + std::to_string((long)::getpid()))).string();
+        fs::remove_all(base, ec);
+        fs::create_directories(base, ec);
+
+        auto write_bytes = [&](const std::string& name, size_t n) {
+            std::ofstream f(fs::path(base) / name, std::ios::binary);
+            std::string data(n, 'x');
+            f.write(data.data(), (std::streamsize)data.size());
+        };
+        write_bytes("rank0_0123456789abcdef.wgrc", 4096);
+        write_bytes("cold_moe_rank0_fedcba9876543210.wgcm", 8192);
+        write_bytes("expert-profile.txt", 128);
+        write_bytes("notes.txt", 64);
+
+        ink::CacheReclaimer reclaimer;
+        auto entries = reclaimer.scan_directory(base);
+        EXPECT_EQ(entries.size(), (size_t)2);
+
+        EXPECT_TRUE(reclaimer.touch_active(base, ink::CacheArtifactKind::Wgrc, 0u, "0123456789abcdef", "/models/ds-v41", 1700000100));
+        EXPECT_TRUE(reclaimer.touch_active(base, ink::CacheArtifactKind::Wgcm, 0u, "fedcba9876543210", "/models/ds-v41", 1700000200));
+
+        std::vector<ink::CacheArtifactEntry> loaded;
+        EXPECT_TRUE(reclaimer.load_manifest(base, loaded));
+        EXPECT_EQ(loaded.size(), (size_t)2);
+
+        bool saw_wgrc = false, saw_wgcm = false;
+        for (const auto& e : loaded) {
+            if (e.kind == ink::CacheArtifactKind::Wgrc) {
+                saw_wgrc = true;
+                EXPECT_EQ(e.tp_rank, 0u);
+                EXPECT_EQ(e.fingerprint, std::string("0123456789abcdef"));
+                EXPECT_EQ(e.model, std::string("/models/ds-v41"));
+                EXPECT_EQ(e.size_bytes, (uint64_t)4096);
+                EXPECT_EQ(e.last_used_sec, (int64_t)1700000100);
+                EXPECT_TRUE(e.active);
+            } else if (e.kind == ink::CacheArtifactKind::Wgcm) {
+                saw_wgcm = true;
+                EXPECT_EQ(e.tp_rank, 0u);
+                EXPECT_EQ(e.fingerprint, std::string("fedcba9876543210"));
+                EXPECT_EQ(e.size_bytes, (uint64_t)8192);
+                EXPECT_EQ(e.last_used_sec, (int64_t)1700000200);
+                EXPECT_TRUE(e.active);
+            }
+        }
+        EXPECT_TRUE(saw_wgrc && saw_wgcm);
+        EXPECT_TRUE(fs::exists(fs::path(base) / "expert-profile.txt", ec));
+        EXPECT_TRUE(fs::exists(fs::path(base) / "notes.txt", ec));
+        fs::remove_all(base, ec);
+    });
+
+    run_test("cache_reclaim_fingerprint_replacement_and_keep_latest", [] {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        std::string base = (fs::temp_directory_path() / ("wg_cache_reclaim_replace_" + std::to_string((long)::getpid()))).string();
+        fs::remove_all(base, ec);
+        fs::create_directories(base, ec);
+
+        auto write_bytes = [&](const std::string& name, size_t n) {
+            std::ofstream f(fs::path(base) / name, std::ios::binary);
+            std::string data(n, 'a');
+            f.write(data.data(), (std::streamsize)data.size());
+        };
+        write_bytes("rank0_1111111111111111.wgrc", 4096);
+        write_bytes("rank1_9999999999999999.wgrc", 4096);
+        write_bytes("expert-profile.txt", 256);
+
+        ink::CacheRetentionConfig cfg;
+        cfg.keep_latest = 1;
+        cfg.safety_margin_bytes = 1024;
+        ink::CacheReclaimer reclaimer(cfg, [](const std::string&, uint64_t& out) {
+            out = 100ull * 1024ull * 1024ull;
+            return true;
+        });
+
+        EXPECT_TRUE(reclaimer.touch_active(base, ink::CacheArtifactKind::Wgrc, 0u, "1111111111111111", "m1", 1000));
+        EXPECT_TRUE(reclaimer.touch_active(base, ink::CacheArtifactKind::Wgrc, 1u, "9999999999999999", "m1", 1000));
+
+        std::string err;
+        auto pre = reclaimer.prepare_write(base, ink::CacheArtifactKind::Wgrc, 0u, "2222222222222222", 4096, err);
+        EXPECT_TRUE(pre.space_satisfied);
+        EXPECT_EQ(pre.files_removed, (uint64_t)0);
+        EXPECT_TRUE(fs::exists(fs::path(base) / "rank0_1111111111111111.wgrc", ec));
+
+        write_bytes("rank0_2222222222222222.wgrc", 4096);
+        auto post = reclaimer.commit_artifact(base, ink::CacheArtifactKind::Wgrc, 0u, "2222222222222222", "m1", 2000);
+        EXPECT_EQ(post.files_removed, (uint64_t)1);
+        EXPECT_EQ(post.bytes_reclaimed, (uint64_t)4096);
+        EXPECT_TRUE(!fs::exists(fs::path(base) / "rank0_1111111111111111.wgrc", ec));
+        EXPECT_TRUE(fs::exists(fs::path(base) / "rank0_2222222222222222.wgrc", ec));
+        EXPECT_TRUE(fs::exists(fs::path(base) / "rank1_9999999999999999.wgrc", ec));
+        EXPECT_TRUE(fs::exists(fs::path(base) / "expert-profile.txt", ec));
+
+        ink::CacheRetentionConfig cfg2;
+        cfg2.keep_latest = 2;
+        cfg2.safety_margin_bytes = 1024;
+        ink::CacheReclaimer reclaimer2(cfg2, [](const std::string&, uint64_t& out) {
+            out = 100ull * 1024ull * 1024ull;
+            return true;
+        });
+        write_bytes("rank0_3333333333333333.wgrc", 4096);
+        auto p2 = reclaimer2.commit_artifact(base, ink::CacheArtifactKind::Wgrc, 0u, "3333333333333333", "m1", 3000);
+        EXPECT_EQ(p2.files_removed, (uint64_t)0);
+        write_bytes("rank0_4444444444444444.wgrc", 4096);
+        auto p3 = reclaimer2.commit_artifact(base, ink::CacheArtifactKind::Wgrc, 0u, "4444444444444444", "m1", 4000);
+        EXPECT_EQ(p3.files_removed, (uint64_t)1);
+        EXPECT_TRUE(!fs::exists(fs::path(base) / "rank0_2222222222222222.wgrc", ec));
+        EXPECT_TRUE(fs::exists(fs::path(base) / "rank0_3333333333333333.wgrc", ec));
+        EXPECT_TRUE(fs::exists(fs::path(base) / "rank0_4444444444444444.wgrc", ec));
+        EXPECT_TRUE(fs::exists(fs::path(base) / "expert-profile.txt", ec));
+
+        fs::remove_all(base, ec);
+    });
+
+    run_test("cache_reclaim_prewrite_statvfs_space_and_active_eviction", [] {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        std::string base = (fs::temp_directory_path() / ("wg_cache_reclaim_space_" + std::to_string((long)::getpid()))).string();
+        fs::remove_all(base, ec);
+        fs::create_directories(base, ec);
+
+        auto write_bytes = [&](const std::string& name, size_t n) {
+            std::ofstream f(fs::path(base) / name, std::ios::binary);
+            std::string data(n, 's');
+            f.write(data.data(), (std::streamsize)data.size());
+        };
+        write_bytes("cold_moe_rank0_0000000000000001.wgcm", 10000);
+        write_bytes("cold_moe_rank0_0000000000000002.wgcm", 10000);
+        write_bytes("cold_moe_rank0_0000000000000003.wgcm", 10000);
+        write_bytes("expert-profile.txt", 512);
+
+        uint64_t sim_free = 12000;
+        ink::CacheRetentionConfig cfg;
+        cfg.keep_latest = 5;
+        cfg.safety_margin_bytes = 5000;
+        ink::CacheReclaimer reclaimer(cfg, [&](const std::string&, uint64_t& out) {
+            out = sim_free;
+            return true;
+        });
+
+        EXPECT_TRUE(reclaimer.touch_active(base, ink::CacheArtifactKind::Wgcm, 0u, "0000000000000001", "m", 100));
+        EXPECT_TRUE(reclaimer.touch_active(base, ink::CacheArtifactKind::Wgcm, 0u, "0000000000000002", "m", 200));
+        EXPECT_TRUE(reclaimer.touch_active(base, ink::CacheArtifactKind::Wgcm, 0u, "0000000000000003", "m", 300));
+
+        std::string err;
+        auto r1 = reclaimer.prepare_write(base, ink::CacheArtifactKind::Wgcm, 0u, "0000000000000004", 15000, err);
+        EXPECT_TRUE(r1.space_satisfied);
+        EXPECT_EQ(r1.files_removed, (uint64_t)1);
+        EXPECT_EQ(r1.active_evicted, (uint64_t)0);
+        EXPECT_TRUE(!fs::exists(fs::path(base) / "cold_moe_rank0_0000000000000001.wgcm", ec));
+        EXPECT_TRUE(fs::exists(fs::path(base) / "cold_moe_rank0_0000000000000002.wgcm", ec));
+        EXPECT_TRUE(fs::exists(fs::path(base) / "cold_moe_rank0_0000000000000003.wgcm", ec));
+
+        sim_free = 5000;
+        auto r2 = reclaimer.prepare_write(base, ink::CacheArtifactKind::Wgcm, 0u, "0000000000000004", 18000, err);
+        EXPECT_TRUE(r2.space_satisfied);
+        EXPECT_EQ(r2.files_removed, (uint64_t)2);
+        EXPECT_EQ(r2.active_evicted, (uint64_t)1);
+        EXPECT_TRUE(!fs::exists(fs::path(base) / "cold_moe_rank0_0000000000000002.wgcm", ec));
+        EXPECT_TRUE(!fs::exists(fs::path(base) / "cold_moe_rank0_0000000000000003.wgcm", ec));
+        EXPECT_TRUE(fs::exists(fs::path(base) / "expert-profile.txt", ec));
+
+        sim_free = 1000;
+        err.clear();
+        auto r3 = reclaimer.prepare_write(base, ink::CacheArtifactKind::Wgcm, 0u, "0000000000000005", 50000, err);
+        EXPECT_TRUE(!r3.space_satisfied);
+        EXPECT_TRUE(!err.empty());
+
+        fs::remove_all(base, ec);
+    });
+
+    run_test("cache_reclaim_quota_lru_eviction", [] {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        std::string base = (fs::temp_directory_path() / ("wg_cache_reclaim_quota_" + std::to_string((long)::getpid()))).string();
+        fs::remove_all(base, ec);
+        fs::create_directories(base, ec);
+
+        auto write_bytes = [&](const std::string& name, size_t n) {
+            std::ofstream f(fs::path(base) / name, std::ios::binary);
+            std::string data(n, 'q');
+            f.write(data.data(), (std::streamsize)data.size());
+        };
+        const size_t chunk = 1024 * 1024;
+        write_bytes("rank0_aaaaaaaaaaaaaaaa.wgrc", chunk);
+        write_bytes("rank0_bbbbbbbbbbbbbbbb.wgrc", chunk);
+        write_bytes("rank0_cccccccccccccccc.wgrc", chunk);
+        write_bytes("cold_moe_rank0_1111111111111111.wgcm", chunk);
+        write_bytes("cold_moe_rank0_2222222222222222.wgcm", chunk);
+        write_bytes("expert-profile.txt", 128);
+
+        ink::CacheRetentionConfig cfg;
+        cfg.keep_latest = 5;
+        cfg.rank_cache_max_gb = 2.0 / 1024.0;
+        cfg.moe_nvme_max_gb = 1.5 / 1024.0;
+        ink::CacheReclaimer reclaimer(cfg);
+
+        EXPECT_TRUE(reclaimer.touch_active(base, ink::CacheArtifactKind::Wgrc, 0u, "aaaaaaaaaaaaaaaa", "m", 100));
+        EXPECT_TRUE(reclaimer.touch_active(base, ink::CacheArtifactKind::Wgrc, 0u, "bbbbbbbbbbbbbbbb", "m", 200));
+        EXPECT_TRUE(reclaimer.touch_active(base, ink::CacheArtifactKind::Wgrc, 0u, "cccccccccccccccc", "m", 300));
+        EXPECT_TRUE(reclaimer.touch_active(base, ink::CacheArtifactKind::Wgcm, 0u, "1111111111111111", "m", 150));
+        EXPECT_TRUE(reclaimer.touch_active(base, ink::CacheArtifactKind::Wgcm, 0u, "2222222222222222", "m", 250));
+
+        auto res = reclaimer.startup_gc(base, -1);
+        EXPECT_EQ(res.files_removed, (uint64_t)2);
+        EXPECT_EQ(res.bytes_reclaimed, (uint64_t)(2 * chunk));
+        EXPECT_TRUE(!fs::exists(fs::path(base) / "rank0_aaaaaaaaaaaaaaaa.wgrc", ec));
+        EXPECT_TRUE(fs::exists(fs::path(base) / "rank0_bbbbbbbbbbbbbbbb.wgrc", ec));
+        EXPECT_TRUE(fs::exists(fs::path(base) / "rank0_cccccccccccccccc.wgrc", ec));
+        EXPECT_TRUE(!fs::exists(fs::path(base) / "cold_moe_rank0_1111111111111111.wgcm", ec));
+        EXPECT_TRUE(fs::exists(fs::path(base) / "cold_moe_rank0_2222222222222222.wgcm", ec));
+        EXPECT_TRUE(fs::exists(fs::path(base) / "expert-profile.txt", ec));
+
+        fs::remove_all(base, ec);
+    });
+
+    run_test("cache_reclaim_orphan_tmp_cleanup_and_symlink_safety", [] {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        std::string base = (fs::temp_directory_path() / ("wg_cache_reclaim_tmp_" + std::to_string((long)::getpid()))).string();
+        fs::remove_all(base, ec);
+        fs::create_directories(base, ec);
+
+        auto write_str = [&](const std::string& name, const std::string& content) {
+            std::ofstream f(fs::path(base) / name, std::ios::binary);
+            f.write(content.data(), (std::streamsize)content.size());
+        };
+        write_str("rank0_0123456789abcdef.wgrc.tmp.999999.0", std::string(2048, 't'));
+        write_str("cold_moe_rank0_fedcba9876543210.wgcm.tmp.AbCdEf", std::string(1024, 't'));
+        write_str("rank1_0123456789abcdef.wgrc.tmp.999999.1", std::string(2048, 't'));
+        write_str(".wg_cache_manifest.json.tmp.999999.0", "{}");
+        write_str("expert-profile.txt", "0 1 42\n");
+        write_str("victim.txt", "KEEP_ME");
+#ifndef _WIN32
+        fs::create_symlink(fs::path(base) / "victim.txt",
+                           fs::path(base) / "rank0_0123456789abcdef.wgrc.tmp.symlink", ec);
+#endif
+
+        ink::CacheReclaimer reclaimer;
+        auto r0 = reclaimer.cleanup_orphan_tmps(base, 0);
+        EXPECT_EQ(r0.tmps_removed, (uint64_t)3);
+        EXPECT_TRUE(!fs::exists(fs::path(base) / "rank0_0123456789abcdef.wgrc.tmp.999999.0", ec));
+        EXPECT_TRUE(!fs::exists(fs::path(base) / "cold_moe_rank0_fedcba9876543210.wgcm.tmp.AbCdEf", ec));
+        EXPECT_TRUE(!fs::exists(fs::path(base) / ".wg_cache_manifest.json.tmp.999999.0", ec));
+        EXPECT_TRUE(fs::exists(fs::path(base) / "rank1_0123456789abcdef.wgrc.tmp.999999.1", ec));
+        EXPECT_TRUE(fs::exists(fs::path(base) / "expert-profile.txt", ec));
+        {
+            std::ifstream vf(fs::path(base) / "victim.txt", std::ios::binary);
+            std::string body((std::istreambuf_iterator<char>(vf)), std::istreambuf_iterator<char>());
+            EXPECT_EQ(body, std::string("KEEP_ME"));
+        }
+
+        auto rall = reclaimer.cleanup_orphan_tmps(base, -1);
+        EXPECT_EQ(rall.tmps_removed, (uint64_t)1);
+        EXPECT_TRUE(!fs::exists(fs::path(base) / "rank1_0123456789abcdef.wgrc.tmp.999999.1", ec));
+        EXPECT_TRUE(fs::exists(fs::path(base) / "expert-profile.txt", ec));
+
+        fs::remove_all(base, ec);
+    });
+
+    run_test("cache_reclaim_cli_flag_parsing", [] {
+        ink::CacheRetentionConfig cfg;
+        std::string err;
+        const char* argv_ok[] = {
+            "warpgrid",
+            "--rank-cache-max-gb", "120.5",
+            "--moe-nvme-max-gb", "32",
+            "--cache-keep-latest", "2",
+            "--prune-caches"
+        };
+        int argc_ok = (int)(sizeof(argv_ok) / sizeof(argv_ok[0]));
+        for (int i = 1; i < argc_ok; ++i) {
+            int rc = ink::parse_cache_retention_cli_flag(argc_ok, argv_ok, i, cfg, err);
+            EXPECT_EQ(rc, 1);
+        }
+        EXPECT_TRUE(std::abs(cfg.rank_cache_max_gb - 120.5) < 1e-6);
+        EXPECT_TRUE(std::abs(cfg.moe_nvme_max_gb - 32.0) < 1e-6);
+        EXPECT_EQ(cfg.keep_latest, 2);
+        EXPECT_TRUE(cfg.prune_caches);
+
+        ink::CacheRetentionConfig bad_cfg;
+        const char* b1[] = {"warpgrid", "--rank-cache-max-gb", "-1"};
+        int idx = 1;
+        EXPECT_EQ(ink::parse_cache_retention_cli_flag(3, b1, idx, bad_cfg, err), -1);
+        const char* b2[] = {"warpgrid", "--moe-nvme-max-gb", "nan"};
+        idx = 1;
+        EXPECT_EQ(ink::parse_cache_retention_cli_flag(3, b2, idx, bad_cfg, err), -1);
+        const char* b3[] = {"warpgrid", "--cache-keep-latest", "0"};
+        idx = 1;
+        EXPECT_EQ(ink::parse_cache_retention_cli_flag(3, b3, idx, bad_cfg, err), -1);
+        const char* b4[] = {"warpgrid", "--cache-keep-latest"};
+        idx = 1;
+        EXPECT_EQ(ink::parse_cache_retention_cli_flag(2, b4, idx, bad_cfg, err), -1);
+        const char* other[] = {"warpgrid", "--port", "8888"};
+        idx = 1;
+        EXPECT_EQ(ink::parse_cache_retention_cli_flag(3, other, idx, bad_cfg, err), 0);
+    });
+
+    run_test("cache_reclaim_status_json_observability", [] {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        std::string base = (fs::temp_directory_path() / ("wg_cache_reclaim_status_" + std::to_string((long)::getpid()))).string();
+        fs::remove_all(base, ec);
+        fs::create_directories(base, ec);
+
+        auto write_bytes = [&](const std::string& name, size_t n) {
+            std::ofstream f(fs::path(base) / name, std::ios::binary);
+            std::string data(n, 'z');
+            f.write(data.data(), (std::streamsize)data.size());
+        };
+        write_bytes("rank0_1111111111111111.wgrc", 4096);
+        write_bytes("rank0_2222222222222222.wgrc", 8192);
+        write_bytes("cold_moe_rank0_aaaaaaaaaaaaaaaa.wgcm", 16384);
+        write_bytes("rank0_1111111111111111.wgrc.tmp.999999.0", 512);
+
+        ink::CacheRetentionConfig cfg;
+        cfg.keep_latest = 1;
+        ink::CacheReclaimer reclaimer(cfg, [](const std::string&, uint64_t& out) {
+            out = 50ull * 1024ull * 1024ull * 1024ull;
+            return true;
+        });
+        reclaimer.cleanup_orphan_tmps(base, -1);
+        reclaimer.touch_active(base, ink::CacheArtifactKind::Wgrc, 0u, "1111111111111111", "m", 100);
+        reclaimer.commit_artifact(base, ink::CacheArtifactKind::Wgrc, 0u, "2222222222222222", "m", 200);
+
+        auto cm = reclaimer.collect_metrics(base, base);
+        EXPECT_TRUE(cm.available);
+        EXPECT_EQ(cm.wgrc_files, (uint64_t)1);
+        EXPECT_EQ(cm.wgrc_bytes, (uint64_t)8192);
+        EXPECT_EQ(cm.wgcm_files, (uint64_t)1);
+        EXPECT_EQ(cm.wgcm_bytes, (uint64_t)16384);
+        EXPECT_EQ(cm.total_bytes, (uint64_t)(8192 + 16384));
+        EXPECT_EQ(cm.disk_free_bytes, 50ull * 1024ull * 1024ull * 1024ull);
+        EXPECT_EQ(cm.last_reclaim_files, (uint64_t)1);
+        EXPECT_EQ(cm.last_reclaim_bytes, (uint64_t)4096);
+        EXPECT_EQ(cm.total_reclaimed_files, (uint64_t)1);
+        EXPECT_EQ(cm.total_reclaimed_bytes, (uint64_t)(4096 + 512));
+
+        ink::ServerMetrics sm("DeepSeek-V4.1", "cuda", 4, 32768, false, false, "0.8.5");
+        sm.update_cache_storage_metrics(cm);
+        auto j = json::parse(sm.format_status_json());
+        EXPECT_TRUE(j.contains("cache_storage"));
+        const auto& cs = j["cache_storage"];
+        EXPECT_TRUE(cs["available"].b);
+        EXPECT_EQ((uint64_t)cs["wgrc_files"].num, (uint64_t)1);
+        EXPECT_EQ((uint64_t)cs["wgrc_bytes"].num, (uint64_t)8192);
+        EXPECT_EQ((uint64_t)cs["wgcm_files"].num, (uint64_t)1);
+        EXPECT_EQ((uint64_t)cs["wgcm_bytes"].num, (uint64_t)16384);
+        EXPECT_EQ((uint64_t)cs["total_bytes"].num, (uint64_t)(8192 + 16384));
+        EXPECT_EQ((uint64_t)cs["last_reclaim_files"].num, (uint64_t)1);
+        EXPECT_EQ((uint64_t)cs["last_reclaim_bytes"].num, (uint64_t)4096);
+        EXPECT_EQ((uint64_t)cs["total_reclaimed_files"].num, (uint64_t)1);
+        EXPECT_EQ((uint64_t)cs["total_reclaimed_bytes"].num, (uint64_t)(4096 + 512));
+
+        fs::remove_all(base, ec);
+    });
+
+    run_test("cache_reclaim_preserves_live_cold_moe_writer_and_serializes_manifest", [] {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        std::string base = (fs::temp_directory_path() / ("wg_cache_reclaim_live_" + std::to_string((long)::getpid()))).string();
+        fs::remove_all(base, ec);
+        fs::create_directories(base, ec);
+
+        auto plan = ink::DsColdMoePlan::build(1, 8u, 25, false, nullptr);
+        std::string wgcm_path = ink::ds_cold_moe_file_path(base, 0u, plan.fingerprint);
+        ink::DsColdMoeStoreWriter writer;
+        std::string err;
+        EXPECT_TRUE(writer.begin(wgcm_path, 2u, 0u, plan, 0x1234ull, 4u, err));
+
+        ink::CacheReclaimer reclaimer;
+        auto tmp_res = reclaimer.cleanup_orphan_tmps(base, -1);
+        EXPECT_EQ(tmp_res.tmps_removed, (uint64_t)0);
+
+        uint64_t out_bytes = 0;
+        EXPECT_TRUE(writer.finalize(err, &out_bytes));
+        EXPECT_TRUE(fs::exists(wgcm_path, ec));
+
+        auto write_bytes = [&](const std::string& name, size_t n) {
+            std::ofstream f(fs::path(base) / name, std::ios::binary);
+            std::string data(n, 'c');
+            f.write(data.data(), (std::streamsize)data.size());
+        };
+        write_bytes("rank0_1111111111111111.wgrc", 4096);
+        write_bytes("rank1_2222222222222222.wgrc", 4096);
+
+        for (int iter = 0; iter < 16; ++iter) {
+            std::thread t0([&]() {
+                ink::CacheReclaimer r0;
+                r0.touch_active(base, ink::CacheArtifactKind::Wgrc, 0u, "1111111111111111", "m", 1000 + iter);
+            });
+            std::thread t1([&]() {
+                ink::CacheReclaimer r1;
+                r1.touch_active(base, ink::CacheArtifactKind::Wgrc, 1u, "2222222222222222", "m", 2000 + iter);
+            });
+            t0.join();
+            t1.join();
+
+            std::vector<ink::CacheArtifactEntry> loaded;
+            EXPECT_TRUE(reclaimer.load_manifest(base, loaded));
+            bool r0_active = false, r1_active = false;
+            for (const auto& e : loaded) {
+                if (e.filename == "rank0_1111111111111111.wgrc" && e.active) r0_active = true;
+                if (e.filename == "rank1_2222222222222222.wgrc" && e.active) r1_active = true;
+            }
+            EXPECT_TRUE(r0_active && r1_active);
+        }
+
+        fs::remove_all(base, ec);
+    });
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

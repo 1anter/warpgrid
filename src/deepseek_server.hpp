@@ -230,6 +230,11 @@ class DeepSeekOpenAIServer : public HttpServerBase {
             }
         };
         publish_runtime_profile();
+        {
+            CacheStorageMetrics cache_storage;
+            model_.fill_cache_storage_metrics(cache_storage);
+            if (cache_storage.available) metrics_.update_cache_storage_metrics(cache_storage);
+        }
         publish_kv_usage();
 
         auto publish_slot = [&](const std::shared_ptr<RequestState>& r) {

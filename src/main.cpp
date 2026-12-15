@@ -11,6 +11,7 @@
 #include "deepseek_server.hpp"
 #endif
 #endif
+#include "cache_reclaim.hpp"
 #include "ds_cold_moe.hpp"
 #include "lifecycle.hpp"
 #include "generic_model.hpp"
@@ -775,6 +776,7 @@ int main(int argc, char** argv) {
     std::string tp_master = "127.0.0.1:29500";
     std::string rank_cache_dir;
     ink::DsColdMoeConfig ds_cold_moe;
+    ink::CacheRetentionConfig cache_retention;
     std::string prefill_mode = "exact";
     std::string bench_prompt = "What is 17 * 19? Reply with just the number.";
 
@@ -871,6 +873,13 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
+        else if (a == "--rank-cache-max-gb" || a == "--moe-nvme-max-gb" || a == "--cache-keep-latest" || a == "--prune-caches") {
+            std::string cr_err;
+            if (ink::parse_cache_retention_cli_flag(argc, argv, i, cache_retention, cr_err) < 0) {
+                fprintf(stderr, "Error: %s\n", cr_err.c_str());
+                return 1;
+            }
+        }
         else if (a == "--prompt" && i + 1 < argc) bench_prompt = argv[++i];
         else if (a == "--no-gemv") no_gemv = true;
         else if (a == "--no-graph") no_graph = true;
@@ -928,8 +937,12 @@ int main(int argc, char** argv) {
                     "  --dry-allowed-length N Minimum repeated n-gram length before DRY triggers (default: 3; use 8 for prose)\n"
                     "  --tp-size <N> --tp-rank <R> --tp-master <host:port>  Tensor parallelism\n"
                     "  --rank-cache <dir>     Pre-sharded per-rank weight cache directory for fast TP cold starts\n"
+                    "  --rank-cache-max-gb N  Optional disk quota in GiB for .wgrc rank caches (0 = unlimited)\n"
                     "  --cold-moe-pct <0..50> Offload N%% of DeepSeek EXL3 MoE experts per layer to local NVMe (default: 0 = off)\n"
                     "  --moe-nvme-dir <dir>   Directory for DeepSeek cold-MoE NVMe backing files (default: --rank-cache or /tmp/wg-ds-moe-nvme)\n"
+                    "  --moe-nvme-max-gb N    Optional disk quota in GiB for .wgcm cold-MoE partitions (0 = unlimited)\n"
+                    "  --cache-keep-latest N  Retain at most N fingerprints per rank on replacement (default: 1)\n"
+                    "  --prune-caches         Run eager startup cache GC across configured cache directories and log reclaimed GiB\n"
                     "  --hot-experts <file>   Optional expert routing frequency profile for cold-MoE hot/cold partitioning\n"
                     "  --export-expert-profile <file> Export online per-layer expert routing hit counters on shutdown\n"
                     "  --prefill-mode <M>     Prefill quality/speed preset: exact (default, 100%% lossless), fast (top-4 MoE prefill, exact tail+decode),\n"
@@ -1042,6 +1055,22 @@ int main(int argc, char** argv) {
     (void)router_min_k;
     (void)rank_cache_dir;
     (void)ds_cold_moe;
+    (void)cache_retention;
+    if (cache_retention.prune_caches && model_dir.empty() &&
+        (!rank_cache_dir.empty() || !ds_cold_moe.nvme_dir.empty())) {
+        ink::CacheReclaimer reclaimer(cache_retention);
+        std::string rc_key = ink::cache_reclaim_detail::canonical_dir_key(rank_cache_dir);
+        std::string cm_key = ink::cache_reclaim_detail::canonical_dir_key(ds_cold_moe.nvme_dir);
+        if (!rank_cache_dir.empty()) {
+            auto r = reclaimer.startup_gc(rank_cache_dir, -1);
+            ink::log_cache_reclaim_result("prune", rank_cache_dir, r);
+        }
+        if (!ds_cold_moe.nvme_dir.empty() && cm_key != rc_key) {
+            auto r = reclaimer.startup_gc(ds_cold_moe.nvme_dir, -1);
+            ink::log_cache_reclaim_result("prune", ds_cold_moe.nvme_dir, r);
+        }
+        return 0;
+    }
 #if !defined(WARPGRID_NO_CUDA) && !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
     if (!ds_tp_worker_no_model && model_dir.empty()) {
 #else
@@ -1133,6 +1162,7 @@ int main(int argc, char** argv) {
             ds->tp_master = tp_master;
             ds->rank_cache_dir = rank_cache_dir;
             ds->cold_moe = ds_cold_moe;
+            ds->cache_retention = cache_retention;
             ds->router_top_p = router_top_p;
             ds->router_min_k = router_min_k;
             ds->load(model_dir, max_seq, max_chunk, max_slots);

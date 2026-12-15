@@ -22,6 +22,7 @@
 #include <sys/stat.h>
 #else
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -195,7 +196,7 @@ inline bool ds_cold_moe_create_unique_temp(const std::string& base_path,
     err = "failed to create unique temp file for " + base_path;
     return false;
 #else
-    std::string tmpl = base_path + ".tmp.XXXXXX";
+    std::string tmpl = base_path + ".tmp." + std::to_string(static_cast<long>(::getpid())) + ".XXXXXX";
     std::vector<char> tmpl_buf(tmpl.begin(), tmpl.end());
     tmpl_buf.push_back('\0');
     int fd = ::mkstemp(tmpl_buf.data());
@@ -203,6 +204,7 @@ inline bool ds_cold_moe_create_unique_temp(const std::string& base_path,
         err = std::string("mkstemp failed for ") + base_path + ": " + std::strerror(errno);
         return false;
     }
+    (void)::flock(fd, LOCK_EX | LOCK_NB);
     out_fd = fd;
     out_tmp_path = std::string(tmpl_buf.data());
     return true;
