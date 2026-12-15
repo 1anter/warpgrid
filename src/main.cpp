@@ -12,6 +12,7 @@
 #endif
 #endif
 #include "cache_reclaim.hpp"
+#include "auto_optimize.hpp"
 #include "ds_cold_moe.hpp"
 #include "lifecycle.hpp"
 #include "generic_model.hpp"
@@ -698,6 +699,9 @@ int main(int argc, char** argv) {
     int max_slots = 8;
     bool max_chunk_explicit = false;
     bool max_slots_explicit = false;
+    bool auto_optimize = false;
+    bool auto_dry_run = false;
+    uint64_t auto_explicit_flags = 0;
     bool bench_mode = false;
     bool profile_mode = false;
     bool no_gemv = false;
@@ -785,20 +789,22 @@ int main(int argc, char** argv) {
         if (a == "--model" && i + 1 < argc) model_dir = argv[++i];
         else if (a == "--served-model-name" && i + 1 < argc) { served_name = argv[++i]; served_name_explicit = true; }
         else if (a == "--port" && i + 1 < argc) port = std::stoi(argv[++i]);
-        else if ((a == "--max-seq-len" || a == "--max-seq") && i + 1 < argc) max_seq = std::stoi(argv[++i]);
-        else if (a == "--max-chunk" && i + 1 < argc) { max_chunk = std::stoi(argv[++i]); max_chunk_explicit = true; }
-        else if (a == "--max-slots" && i + 1 < argc) { max_slots = std::stoi(argv[++i]); max_slots_explicit = true; }
+        else if ((a == "--max-seq-len" || a == "--max-seq") && i + 1 < argc) { max_seq = std::stoi(argv[++i]); ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::MaxSeqLen); }
+        else if (a == "--max-chunk" && i + 1 < argc) { max_chunk = std::stoi(argv[++i]); max_chunk_explicit = true; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::MaxChunk); }
+        else if (a == "--max-slots" && i + 1 < argc) { max_slots = std::stoi(argv[++i]); max_slots_explicit = true; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::MaxSlots); }
+        else if (a == "--auto" || a == "--auto-optimize") auto_optimize = true;
+        else if (a == "--auto-dry-run") { auto_dry_run = true; auto_optimize = true; }
         else if (a == "--bench") bench_mode = true;
         else if (a == "--profile") profile_mode = true;
         else if (a == "--bench-tokens" && i + 1 < argc) bench_tokens = std::stoi(argv[++i]);
         else if (a == "--bench-prefill" && i + 1 < argc) bench_prefill = std::stoi(argv[++i]);
-        else if (a == "--draft-k" && i + 1 < argc) draft_k = std::stoi(argv[++i]);
+        else if (a == "--draft-k" && i + 1 < argc) { draft_k = std::stoi(argv[++i]); ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::DraftK); }
         else if (a == "--draft-model" && i + 1 < argc) draft_model_path = argv[++i];
         else if (a == "--spec-ngram") spec_ngram = true;
         else if (a == "--draft-vocab-file" && i + 1 < argc) draft_vocab_file = argv[++i];
-        else if (a == "--dflash2" && i + 1 < argc) dflash2_dir = argv[++i];
-        else if (a == "--dspark" && i + 1 < argc) dspark_path = argv[++i];
-        else if ((a == "--engram" || a == "--ple") && i + 1 < argc) engram_path = argv[++i];
+        else if (a == "--dflash2" && i + 1 < argc) { dflash2_dir = argv[++i]; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::DFlash2); }
+        else if (a == "--dspark" && i + 1 < argc) { dspark_path = argv[++i]; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::DSpark); }
+        else if ((a == "--engram" || a == "--ple") && i + 1 < argc) { engram_path = argv[++i]; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::EngramPath); }
         else if (a == "--router-top-p") {
             if (i + 1 >= argc) {
                 fprintf(stderr, "Error: --router-top-p requires a float in (0.0, 1.0]\n");
@@ -812,6 +818,7 @@ int main(int argc, char** argv) {
                 fprintf(stderr, "Error: --router-top-p must be in (0.0, 1.0]\n");
                 return 1;
             }
+            ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::RouterTopP);
         }
         else if (a == "--router-min-k") {
             if (i + 1 >= argc) {
@@ -826,6 +833,7 @@ int main(int argc, char** argv) {
                 fprintf(stderr, "Error: --router-min-k must be >= 0\n");
                 return 1;
             }
+            ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::RouterMinK);
         }
         else if (a == "--loop-sidecar" && i + 1 < argc) loop_sidecar_path = argv[++i];
         else if (a == "--loop-mode" && i + 1 < argc) loop_mode = argv[++i];
@@ -865,13 +873,17 @@ int main(int argc, char** argv) {
         else if (a == "--tp-size" && i + 1 < argc) tp_size = std::stoi(argv[++i]);
         else if (a == "--tp-rank" && i + 1 < argc) tp_rank = std::stoi(argv[++i]);
         else if (a == "--tp-master" && i + 1 < argc) tp_master = argv[++i];
-        else if (a == "--rank-cache" && i + 1 < argc) rank_cache_dir = argv[++i];
+        else if (a == "--rank-cache" && i + 1 < argc) { rank_cache_dir = argv[++i]; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::RankCacheDir); }
         else if (a == "--cold-moe-pct" || a == "--moe-nvme-dir" || a == "--hot-experts" || a == "--export-expert-profile") {
             std::string cm_err;
             if (ink::parse_ds_cold_moe_cli_flag(argc, argv, i, ds_cold_moe, cm_err) < 0) {
                 fprintf(stderr, "Error: %s\n", cm_err.c_str());
                 return 1;
             }
+            if (a == "--cold-moe-pct") ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::ColdMoePct);
+            else if (a == "--moe-nvme-dir") ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::MoeNvmeDir);
+            else if (a == "--hot-experts") ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::HotExperts);
+            else if (a == "--export-expert-profile") ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::ExportExpertProfile);
         }
         else if (a == "--rank-cache-max-gb" || a == "--moe-nvme-max-gb" || a == "--cache-keep-latest" || a == "--prune-caches") {
             std::string cr_err;
@@ -890,10 +902,10 @@ int main(int argc, char** argv) {
         else if (a == "--moe-nvfp4") moe_nvfp4 = true;
         else if (a == "--local-kv-fp8") local_kv_fp8 = true;
         else if (a == "--no-local-kv-fp8") local_kv_fp8 = false;
-        else if (a == "--kv-int4") kv_int4 = true;
-        else if (a == "--kv-q8") kv_q8 = true;
-        else if (a == "--low-mem") low_mem = true;
-        else if (a == "--no-vision") disable_vision = true;
+        else if (a == "--kv-int4") { kv_int4 = true; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::KvInt4); }
+        else if (a == "--kv-q8") { kv_q8 = true; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::KvQ8); }
+        else if (a == "--low-mem") { low_mem = true; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::LowMem); }
+        else if (a == "--no-vision") { disable_vision = true; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::DisableVision); }
         else if (a == "--hybrid") hybrid_moe = true;
         else if (a == "--no-hybrid") no_hybrid_moe = true;
         else if (a == "--vram-budget" && i + 1 < argc) vram_budget_gb = std::stod(argv[++i]);
@@ -913,12 +925,14 @@ int main(int argc, char** argv) {
         else if (a == "--plugin-config" && i + 1 < argc) plugin_config = argv[++i];
         else if (a == "--cpu-isa" && i + 1 < argc) cpu_isa = argv[++i];
         else if (a == "--cpu-moe-max-m" && i + 1 < argc) cpu_moe_max_m = std::stoi(argv[++i]);
-        else if (a == "--ssd-cache" && i + 1 < argc) ssd_cache_dir = argv[++i];
-        else if (a == "--ssd-cache-gb" && i + 1 < argc) ssd_cache_gb = std::stod(argv[++i]);
+        else if (a == "--ssd-cache" && i + 1 < argc) { ssd_cache_dir = argv[++i]; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::SsdCacheDir); }
+        else if (a == "--ssd-cache-gb" && i + 1 < argc) { ssd_cache_gb = std::stod(argv[++i]); ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::SsdCacheGb); }
         else if (a == "--prefill-mode" && i + 1 < argc) prefill_mode = argv[++i];
         else if (a == "--help" || a == "-h") {
             fprintf(stderr,
                     "Usage: %s --model <snapshot_dir> [options]\n"
+                    "  --auto, --auto-optimize Auto-detect hardware/model and select optimal safe serving switches\n"
+                    "  --auto-dry-run         Print auto-resolved switches and equivalent CLI command, then exit 0\n"
                     "  --port <N>             HTTP server port (default: 8888)\n"
                     "  --max-seq-len <N>      Max context length (default: 32768)\n"
                     "  --max-chunk <N>        Prefill chunk size (default: 2048 for Qwen4, 512 otherwise)\n"
@@ -1086,6 +1100,69 @@ int main(int argc, char** argv) {
     }
 
     ink::storage::log_storage_preflight({model_dir, ssd_cache_dir});
+
+    if (auto_optimize) {
+        std::string probe_disk = !ds_cold_moe.nvme_dir.empty() ? ds_cold_moe.nvme_dir
+                                 : (!rank_cache_dir.empty() ? rank_cache_dir : "/tmp");
+        auto hw = ink::auto_opt::probe_hardware(probe_disk);
+        auto mp = ink::auto_opt::probe_model(model_dir, ds_cold_moe.nvme_dir);
+
+        ink::auto_opt::AutoConfig cur;
+        cur.tp_size = tp_size;
+        cur.tp_rank = tp_rank;
+        cur.max_slots = max_slots;
+        cur.max_seq_len = max_seq;
+        cur.max_chunk = max_chunk;
+        cur.cold_moe_pct = ds_cold_moe.cold_pct;
+        cur.moe_nvme_dir = ds_cold_moe.nvme_dir;
+        cur.hot_experts_path = ds_cold_moe.hot_experts_path;
+        cur.export_expert_profile_path = ds_cold_moe.export_profile_path;
+        cur.draft_k = draft_k;
+        cur.dflash2_dir = dflash2_dir;
+        cur.dspark_path = dspark_path;
+        cur.router_top_p = router_top_p;
+        cur.router_min_k = router_min_k;
+        cur.ssd_cache_dir = ssd_cache_dir;
+        cur.ssd_cache_gb = ssd_cache_gb;
+        cur.rank_cache_dir = rank_cache_dir;
+        cur.engram_path = engram_path;
+        cur.low_mem = low_mem;
+        cur.disable_vision = disable_vision;
+        cur.kv_int4 = kv_int4;
+        cur.kv_q8 = kv_q8;
+
+        auto res = ink::auto_opt::resolve_policy(hw, mp, auto_explicit_flags, cur);
+        if (res.config.max_slots != max_slots) max_slots_explicit = true;
+        if (res.config.max_chunk != max_chunk) max_chunk_explicit = true;
+        max_slots = res.config.max_slots;
+        max_seq = res.config.max_seq_len;
+        max_chunk = res.config.max_chunk;
+        ds_cold_moe.cold_pct = res.config.cold_moe_pct;
+        ds_cold_moe.nvme_dir = res.config.moe_nvme_dir;
+        ds_cold_moe.hot_experts_path = res.config.hot_experts_path;
+        ds_cold_moe.export_profile_path = res.config.export_expert_profile_path;
+        draft_k = res.config.draft_k;
+        dflash2_dir = res.config.dflash2_dir;
+        dspark_path = res.config.dspark_path;
+        router_top_p = res.config.router_top_p;
+        router_min_k = res.config.router_min_k;
+        ssd_cache_dir = res.config.ssd_cache_dir;
+        ssd_cache_gb = res.config.ssd_cache_gb;
+        rank_cache_dir = res.config.rank_cache_dir;
+        engram_path = res.config.engram_path;
+        low_mem = res.config.low_mem;
+        disable_vision = res.config.disable_vision;
+        kv_int4 = res.config.kv_int4;
+        kv_q8 = res.config.kv_q8;
+
+        std::string summary = ink::auto_opt::format_summary(hw, mp, res);
+        if (auto_dry_run) {
+            std::string eq_cli = ink::auto_opt::format_equivalent_cli(argv[0], model_dir, res.config);
+            std::fprintf(stdout, "%s\nEquivalent CLI:\n  %s\n", summary.c_str(), eq_cli.c_str());
+            return 0;
+        }
+        std::fprintf(stderr, "%s", summary.c_str());
+    }
 
     try {
 #if !defined(WARPGRID_NO_CUDA)

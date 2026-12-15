@@ -107,6 +107,7 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 }
 #endif
 #include "../src/auth.hpp"
+#include "../src/auto_optimize.hpp"
 #include "../src/bf16x.hpp"
 #include "../src/ds_cold_moe.hpp"
 #include "../src/ds_slot_state_format.hpp"
@@ -18688,6 +18689,389 @@ int main() {
         }
 
         fs::remove_all(base, ec);
+    });
+
+    run_test("auto_opt_2x_dgx_spark_deepseek_208gib", [] {
+        ink::auto_opt::HardwareProfile hw;
+        hw.backend = "cuda";
+        hw.gpu_count = 1;
+        hw.gpu_name = "NVIDIA GB10";
+        hw.gpu_vram_bytes = 128ull * ink::auto_opt::kGiB;
+        hw.unified_memory = true;
+        hw.os_total_ram_bytes = 128ull * ink::auto_opt::kGiB;
+        hw.os_avail_ram_bytes = 118ull * ink::auto_opt::kGiB;
+        hw.nvme_free_bytes = 500ull * ink::auto_opt::kGiB;
+        hw.nvme_probe_path = "/tmp";
+        hw.cpu_threads = 20;
+        hw.cpu_isa = "arm64+dotprod";
+        hw.rdma_interfaces = {"rocep1s0f0"};
+
+        ink::auto_opt::ModelProfile model;
+        model.model_path = "/models/DeepSeek-V4.1-Flash-1017-EXL3-3.07bpw";
+        model.arch = ink::auto_opt::ModelArch::DeepSeekV41Exl3;
+        model.arch_name = "deepseek_v41";
+        model.quant_method = "exl3";
+        model.weight_bytes = 208ull * ink::auto_opt::kGiB;
+        model.native_context_len = 300000;
+        model.num_layers = 61;
+        model.num_routed_experts = 256;
+        model.is_moe = true;
+        model.drafter_kind = ink::auto_opt::DrafterKind::EmbeddedDSpark;
+        model.detected_engram_path = "/models/engram";
+        model.detected_expert_profile_path = "/tmp/wg-ds-cold-moe/expert-profile.txt";
+
+        ink::auto_opt::AutoConfig cur;
+        cur.tp_size = 2;
+        cur.tp_rank = 0;
+
+        auto res = ink::auto_opt::resolve_policy(hw, model, 0ull, cur);
+        EXPECT_EQ(res.config.max_slots, 8);
+        EXPECT_EQ(res.config.max_seq_len, 300000);
+        EXPECT_TRUE(res.config.cold_moe_pct >= 5 && res.config.cold_moe_pct <= 10);
+        EXPECT_EQ(res.config.draft_k, 5);
+        EXPECT_TRUE(res.config.router_top_p > 0.80f && res.config.router_top_p < 0.90f);
+        EXPECT_EQ(res.config.router_min_k, 3);
+        EXPECT_TRUE(!res.config.ssd_cache_dir.empty());
+        EXPECT_TRUE(res.config.ssd_cache_gb >= 32.0);
+        EXPECT_TRUE(!res.config.rank_cache_dir.empty());
+        EXPECT_EQ(res.config.engram_path, std::string("/models/engram"));
+        EXPECT_EQ(res.config.hot_experts_path, std::string("/tmp/wg-ds-cold-moe/expert-profile.txt"));
+        EXPECT_TRUE(!res.decisions.empty());
+    });
+
+    run_test("auto_opt_1x_dgx_spark_qwen4_35b", [] {
+        ink::auto_opt::HardwareProfile hw;
+        hw.backend = "cuda";
+        hw.gpu_count = 1;
+        hw.gpu_name = "NVIDIA GB10";
+        hw.gpu_vram_bytes = 128ull * ink::auto_opt::kGiB;
+        hw.unified_memory = true;
+        hw.os_total_ram_bytes = 128ull * ink::auto_opt::kGiB;
+        hw.os_avail_ram_bytes = 120ull * ink::auto_opt::kGiB;
+        hw.nvme_free_bytes = 400ull * ink::auto_opt::kGiB;
+        hw.cpu_threads = 20;
+
+        ink::auto_opt::ModelProfile model;
+        model.model_path = "/models/Qwen4-35B-A3B-NVFP4";
+        model.arch = ink::auto_opt::ModelArch::Qwen4;
+        model.arch_name = "qwen4_moe";
+        model.quant_method = "nvfp4";
+        model.weight_bytes = 22ull * ink::auto_opt::kGiB;
+        model.native_context_len = 262144;
+        model.is_moe = true;
+        model.drafter_kind = ink::auto_opt::DrafterKind::SiblingDFlash2;
+        model.detected_dflash2_dir = "/models/Qwen4-35B-A3B-Dflash2";
+
+        ink::auto_opt::AutoConfig cur;
+        auto res = ink::auto_opt::resolve_policy(hw, model, 0ull, cur);
+        EXPECT_EQ(res.config.max_slots, 4);
+        EXPECT_EQ(res.config.max_seq_len, 131072);
+        EXPECT_EQ(res.config.max_chunk, 4096);
+        EXPECT_EQ(res.config.cold_moe_pct, 0);
+        EXPECT_EQ(res.config.draft_k, 7);
+        EXPECT_EQ(res.config.dflash2_dir, std::string("/models/Qwen4-35B-A3B-Dflash2"));
+        EXPECT_TRUE(!res.config.low_mem);
+    });
+
+    run_test("auto_opt_apple_m5_max_128gb_qwen4", [] {
+        ink::auto_opt::HardwareProfile hw;
+        hw.backend = "metal";
+        hw.gpu_count = 1;
+        hw.gpu_name = "Apple M5 Max";
+        hw.gpu_vram_bytes = 128ull * ink::auto_opt::kGiB;
+        hw.unified_memory = true;
+        hw.os_total_ram_bytes = 128ull * ink::auto_opt::kGiB;
+        hw.os_avail_ram_bytes = 110ull * ink::auto_opt::kGiB;
+        hw.nvme_free_bytes = 300ull * ink::auto_opt::kGiB;
+        hw.cpu_threads = 16;
+        hw.cpu_isa = "arm64+dotprod+i8mm";
+
+        ink::auto_opt::ModelProfile model;
+        model.model_path = "/models/Qwen4-35B-A3B-NVFP4";
+        model.arch = ink::auto_opt::ModelArch::Qwen4;
+        model.weight_bytes = 22ull * ink::auto_opt::kGiB;
+        model.native_context_len = 262144;
+        model.is_moe = true;
+        model.drafter_kind = ink::auto_opt::DrafterKind::SiblingDFlash2;
+        model.detected_dflash2_dir = "/models/Qwen4-35B-A3B-Dflash2";
+
+        ink::auto_opt::AutoConfig cur;
+        auto res = ink::auto_opt::resolve_policy(hw, model, 0ull, cur);
+        EXPECT_EQ(res.config.max_slots, 4);
+        EXPECT_EQ(res.config.max_seq_len, 262144);
+        EXPECT_EQ(res.config.max_chunk, 2048);
+        EXPECT_EQ(res.config.draft_k, 5);
+        EXPECT_EQ(res.config.dflash2_dir, std::string("/models/Qwen4-35B-A3B-Dflash2"));
+        EXPECT_TRUE(!res.config.low_mem);
+    });
+
+    run_test("auto_opt_mac_mini_16gb_qwen4", [] {
+        ink::auto_opt::HardwareProfile hw;
+        hw.backend = "metal";
+        hw.gpu_count = 1;
+        hw.gpu_name = "Apple M4";
+        hw.gpu_vram_bytes = 16ull * ink::auto_opt::kGiB;
+        hw.unified_memory = true;
+        hw.os_total_ram_bytes = 16ull * ink::auto_opt::kGiB;
+        hw.os_avail_ram_bytes = 11ull * ink::auto_opt::kGiB;
+        hw.nvme_free_bytes = 120ull * ink::auto_opt::kGiB;
+        hw.cpu_threads = 10;
+
+        ink::auto_opt::ModelProfile model;
+        model.model_path = "/models/Qwen4-35B-A3B-NVFP4";
+        model.arch = ink::auto_opt::ModelArch::Qwen4;
+        model.weight_bytes = 22ull * ink::auto_opt::kGiB;
+        model.native_context_len = 262144;
+        model.is_moe = true;
+        model.drafter_kind = ink::auto_opt::DrafterKind::SiblingDFlash2;
+        model.detected_dflash2_dir = "/models/Qwen4-35B-A3B-Dflash2";
+
+        ink::auto_opt::AutoConfig cur;
+        auto res = ink::auto_opt::resolve_policy(hw, model, 0ull, cur);
+        EXPECT_EQ(res.config.max_slots, 1);
+        EXPECT_EQ(res.config.max_seq_len, 16384);
+        EXPECT_EQ(res.config.max_chunk, 512);
+        EXPECT_TRUE(res.config.low_mem);
+        EXPECT_TRUE(res.config.disable_vision);
+        EXPECT_EQ(res.config.draft_k, 0);
+        EXPECT_TRUE(res.config.dflash2_dir.empty());
+    });
+
+    run_test("auto_opt_rtx_pro_6000_96gb_qwen4", [] {
+        ink::auto_opt::HardwareProfile hw;
+        hw.backend = "cuda";
+        hw.gpu_count = 1;
+        hw.gpu_name = "NVIDIA RTX PRO 6000 Blackwell";
+        hw.gpu_vram_bytes = 96ull * ink::auto_opt::kGiB;
+        hw.unified_memory = false;
+        hw.os_total_ram_bytes = 256ull * ink::auto_opt::kGiB;
+        hw.os_avail_ram_bytes = 240ull * ink::auto_opt::kGiB;
+        hw.nvme_free_bytes = 500ull * ink::auto_opt::kGiB;
+        hw.cpu_threads = 32;
+
+        ink::auto_opt::ModelProfile model;
+        model.model_path = "/models/Qwen4-35B-A3B-NVFP4";
+        model.arch = ink::auto_opt::ModelArch::Qwen4;
+        model.weight_bytes = 22ull * ink::auto_opt::kGiB;
+        model.native_context_len = 262144;
+        model.is_moe = true;
+        model.drafter_kind = ink::auto_opt::DrafterKind::SiblingDFlash2;
+        model.detected_dflash2_dir = "/models/Qwen4-35B-A3B-Dflash2";
+
+        ink::auto_opt::AutoConfig cur;
+        auto res = ink::auto_opt::resolve_policy(hw, model, 0ull, cur);
+        EXPECT_EQ(res.config.max_slots, 8);
+        EXPECT_EQ(res.config.max_seq_len, 131072);
+        EXPECT_EQ(res.config.max_chunk, 2048);
+        EXPECT_EQ(res.config.cold_moe_pct, 0);
+        EXPECT_EQ(res.config.draft_k, 7);
+        EXPECT_TRUE(!res.config.low_mem);
+    });
+
+    run_test("auto_opt_explicit_user_override_precedence", [] {
+        ink::auto_opt::HardwareProfile hw;
+        hw.backend = "cuda";
+        hw.gpu_count = 1;
+        hw.gpu_name = "NVIDIA GB10";
+        hw.gpu_vram_bytes = 128ull * ink::auto_opt::kGiB;
+        hw.unified_memory = true;
+        hw.nvme_free_bytes = 500ull * ink::auto_opt::kGiB;
+
+        ink::auto_opt::ModelProfile model;
+        model.arch = ink::auto_opt::ModelArch::DeepSeekV41Exl3;
+        model.weight_bytes = 208ull * ink::auto_opt::kGiB;
+        model.native_context_len = 300000;
+        model.is_moe = true;
+        model.drafter_kind = ink::auto_opt::DrafterKind::EmbeddedDSpark;
+        model.detected_engram_path = "/models/engram";
+
+        ink::auto_opt::AutoConfig cur;
+        cur.tp_size = 2;
+        cur.tp_rank = 0;
+        cur.max_slots = 3;
+        cur.max_seq_len = 65536;
+        cur.cold_moe_pct = 0;
+        cur.draft_k = 0;
+        cur.router_top_p = 1.0f;
+        cur.router_min_k = 0;
+        cur.ssd_cache_dir = "/custom/ssd";
+        cur.ssd_cache_gb = 12.0;
+        cur.rank_cache_dir = "/custom/rc";
+        cur.engram_path = "/custom/engram";
+
+        uint64_t mask = 0;
+        ink::auto_opt::set_flag(mask, ink::auto_opt::ExplicitFlag::MaxSlots);
+        ink::auto_opt::set_flag(mask, ink::auto_opt::ExplicitFlag::MaxSeqLen);
+        ink::auto_opt::set_flag(mask, ink::auto_opt::ExplicitFlag::ColdMoePct);
+        ink::auto_opt::set_flag(mask, ink::auto_opt::ExplicitFlag::DraftK);
+        ink::auto_opt::set_flag(mask, ink::auto_opt::ExplicitFlag::RouterTopP);
+        ink::auto_opt::set_flag(mask, ink::auto_opt::ExplicitFlag::RouterMinK);
+        ink::auto_opt::set_flag(mask, ink::auto_opt::ExplicitFlag::SsdCacheDir);
+        ink::auto_opt::set_flag(mask, ink::auto_opt::ExplicitFlag::SsdCacheGb);
+        ink::auto_opt::set_flag(mask, ink::auto_opt::ExplicitFlag::RankCacheDir);
+        ink::auto_opt::set_flag(mask, ink::auto_opt::ExplicitFlag::EngramPath);
+
+        auto res = ink::auto_opt::resolve_policy(hw, model, mask, cur);
+        EXPECT_EQ(res.config.max_slots, 3);
+        EXPECT_EQ(res.config.max_seq_len, 65536);
+        EXPECT_EQ(res.config.cold_moe_pct, 0);
+        EXPECT_EQ(res.config.draft_k, 0);
+        EXPECT_TRUE(res.config.router_top_p == 1.0f);
+        EXPECT_EQ(res.config.router_min_k, 0);
+        EXPECT_EQ(res.config.ssd_cache_dir, std::string("/custom/ssd"));
+        EXPECT_TRUE(res.config.ssd_cache_gb == 12.0);
+        EXPECT_EQ(res.config.rank_cache_dir, std::string("/custom/rc"));
+        EXPECT_EQ(res.config.engram_path, std::string("/custom/engram"));
+    });
+
+    run_test("auto_opt_low_disk_space_and_tmpfs_safety_guards", [] {
+        ink::auto_opt::HardwareProfile hw;
+        hw.backend = "cuda";
+        hw.gpu_count = 1;
+        hw.gpu_name = "NVIDIA GB10";
+        hw.gpu_vram_bytes = 128ull * ink::auto_opt::kGiB;
+        hw.unified_memory = true;
+        hw.nvme_free_bytes = 10ull * ink::auto_opt::kGiB;
+
+        ink::auto_opt::ModelProfile model;
+        model.arch = ink::auto_opt::ModelArch::DeepSeekV41Exl3;
+        model.weight_bytes = 208ull * ink::auto_opt::kGiB;
+        model.native_context_len = 300000;
+        model.is_moe = true;
+
+        ink::auto_opt::AutoConfig cur;
+        cur.tp_size = 2;
+        cur.tp_rank = 0;
+
+        auto res_low = ink::auto_opt::resolve_policy(hw, model, 0ull, cur);
+        EXPECT_EQ(res_low.config.cold_moe_pct, 0);
+        EXPECT_TRUE(res_low.config.rank_cache_dir.empty());
+        EXPECT_TRUE(res_low.config.ssd_cache_dir.empty());
+        EXPECT_TRUE(!res_low.warnings.empty());
+
+        hw.nvme_free_bytes = 500ull * ink::auto_opt::kGiB;
+        hw.nvme_is_tmpfs = true;
+        auto res_tmpfs = ink::auto_opt::resolve_policy(hw, model, 0ull, cur);
+        EXPECT_EQ(res_tmpfs.config.cold_moe_pct, 0);
+        EXPECT_TRUE(res_tmpfs.config.rank_cache_dir.empty());
+        EXPECT_TRUE(res_tmpfs.config.ssd_cache_dir.empty());
+        EXPECT_TRUE(!res_tmpfs.warnings.empty());
+    });
+
+    run_test("auto_opt_model_prober_and_summary_formatting", [] {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        std::string root = "/tmp/wg_auto_opt_test_" + std::to_string((long)::getpid());
+        fs::remove_all(root, ec);
+        std::string model_dir = root + "/Qwen4-35B-A3B-NVFP4";
+        std::string dflash_dir = root + "/Qwen4-35B-A3B-Dflash2";
+        std::string engram_dir = root + "/engram";
+        fs::create_directories(model_dir, ec);
+        fs::create_directories(dflash_dir, ec);
+        fs::create_directories(engram_dir, ec);
+        {
+            std::ofstream f(model_dir + "/config.json");
+            f << R"({"model_type":"qwen4_moe","architectures":["Qwen4MoeForCausalLM"],"max_position_embeddings":262144,"num_hidden_layers":40,"num_experts":128})";
+        }
+        {
+            std::ofstream f(model_dir + "/model-00001-of-00001.safetensors", std::ios::binary);
+            std::string dummy(4096, 'x');
+            f.write(dummy.data(), (std::streamsize)dummy.size());
+        }
+        {
+            std::ofstream f(dflash_dir + "/config.json");
+            f << R"({"architectures":["DFlash2DraftModel"]})";
+        }
+        {
+            std::ofstream f(engram_dir + "/engram.gguf", std::ios::binary);
+            f << "GGUF";
+        }
+        {
+            std::ofstream f(model_dir + "/expert-profile.txt");
+            f << "0 1 42\n";
+        }
+
+        auto mp = ink::auto_opt::probe_model(model_dir);
+        EXPECT_EQ((int)mp.arch, (int)ink::auto_opt::ModelArch::Qwen4);
+        EXPECT_EQ(mp.weight_bytes, 4096ull);
+        EXPECT_EQ(mp.native_context_len, 262144ll);
+        EXPECT_EQ(mp.num_layers, 40);
+        EXPECT_TRUE(mp.is_moe);
+        EXPECT_EQ((int)mp.drafter_kind, (int)ink::auto_opt::DrafterKind::SiblingDFlash2);
+        EXPECT_EQ(mp.detected_dflash2_dir, dflash_dir);
+        EXPECT_EQ(mp.detected_engram_path, engram_dir + "/engram.gguf");
+        EXPECT_EQ(mp.detected_expert_profile_path, model_dir + "/expert-profile.txt");
+
+        auto hw = ink::auto_opt::probe_hardware(model_dir);
+        EXPECT_TRUE(hw.cpu_threads > 0);
+        EXPECT_TRUE(hw.nvme_free_bytes > 0);
+
+        ink::auto_opt::AutoConfig cur;
+        auto res = ink::auto_opt::resolve_policy(hw, mp, 0ull, cur);
+        std::string summary = ink::auto_opt::format_summary(hw, mp, res);
+        EXPECT_TRUE(summary.find("[warpgrid-auto]") != std::string::npos);
+        EXPECT_TRUE(summary.find("Qwen4") != std::string::npos);
+        std::string cli = ink::auto_opt::format_equivalent_cli("./warpgrid", model_dir, res.config);
+        EXPECT_TRUE(cli.find("./warpgrid") != std::string::npos);
+        EXPECT_TRUE(cli.find("--model") != std::string::npos);
+        EXPECT_TRUE(cli.find("--max-slots") != std::string::npos);
+
+        fs::remove_all(root, ec);
+    });
+
+    run_test("auto_opt_review_edge_cases_drafter_quoting_and_precision", [] {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        std::string root = "/tmp/wg_auto_opt_edge_" + std::to_string((long)::getpid());
+        fs::remove_all(root, ec);
+        std::string qwen_dir = root + "/Qwen4-35B-A3B-NVFP4";
+        std::string unrelated_draft = root + "/Inkling-2-Mini-Dflash2";
+        fs::create_directories(qwen_dir, ec);
+        fs::create_directories(unrelated_draft, ec);
+        {
+            std::ofstream f(qwen_dir + "/config.json");
+            f << R"({"model_type":"qwen4_moe","architectures":["Qwen4MoeForCausalLM"],"max_position_embeddings":262144})";
+        }
+        {
+            std::ofstream f(unrelated_draft + "/config.json");
+            f << R"({"architectures":["DFlash2DraftModel"]})";
+        }
+        auto mp = ink::auto_opt::probe_model(qwen_dir);
+        EXPECT_TRUE(mp.detected_dflash2_dir.empty());
+        EXPECT_EQ((int)mp.drafter_kind, (int)ink::auto_opt::DrafterKind::None);
+
+        ink::auto_opt::HardwareProfile hw;
+        hw.backend = "cuda";
+        hw.gpu_count = 1;
+        hw.gpu_vram_bytes = 96ull * ink::auto_opt::kGiB;
+        hw.unified_memory = false;
+        hw.nvme_free_bytes = 400ull * ink::auto_opt::kGiB;
+
+        ink::auto_opt::ModelProfile qmp;
+        qmp.arch = ink::auto_opt::ModelArch::Qwen4;
+        qmp.weight_bytes = 22ull * ink::auto_opt::kGiB;
+        qmp.drafter_kind = ink::auto_opt::DrafterKind::SiblingDFlash2;
+        qmp.detected_dflash2_dir = "/models/Qwen4-35B-A3B-Dflash2";
+
+        ink::auto_opt::AutoConfig cur;
+        cur.draft_k = 0;
+        uint64_t mask = 0;
+        ink::auto_opt::set_flag(mask, ink::auto_opt::ExplicitFlag::DraftK);
+        auto res = ink::auto_opt::resolve_policy(hw, qmp, mask, cur);
+        EXPECT_EQ(res.config.draft_k, 0);
+        EXPECT_TRUE(res.config.dflash2_dir.empty());
+
+        ink::auto_opt::AutoConfig cli_cfg;
+        cli_cfg.max_slots = 4;
+        cli_cfg.max_seq_len = 32768;
+        cli_cfg.max_chunk = 2048;
+        cli_cfg.router_top_p = 0.001f;
+        cli_cfg.router_min_k = 2;
+        std::string cli = ink::auto_opt::format_equivalent_cli("./warpgrid", "/models/foo(bar);baz", cli_cfg);
+        EXPECT_TRUE(cli.find("--router-top-p 0.001") != std::string::npos);
+        EXPECT_TRUE(cli.find("'/models/foo(bar);baz'") != std::string::npos);
+
+        fs::remove_all(root, ec);
     });
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
