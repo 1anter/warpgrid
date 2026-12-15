@@ -684,6 +684,9 @@ struct DeepSeekV41Model::Impl {
     static constexpr uint32_t kColdMoeStageSlots = 16u;
     DsColdMoePlan cold_moe_plan;
     DsColdMoeStoreReader cold_moe_reader;
+    CacheReclaimer cache_reclaimer;
+    std::string resolved_moe_nvme_dir;
+    CacheStorageMetrics cached_cache_storage_metrics;
     std::string cold_moe_export_path;
     int cold_moe_num_layers = 0;
     int cold_moe_n_experts = 0;
@@ -4411,11 +4414,33 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
     }
 
     const bool rank_cache_eligible = (!rank_cache_dir.empty() && !skip_mapped_single_gguf);
+    impl_->cache_reclaimer = CacheReclaimer(cache_retention);
+    impl_->resolved_moe_nvme_dir = impl_->cold_moe_plan.active()
+        ? ds_cold_moe_resolve_dir(cold_moe, rank_cache_dir)
+        : cold_moe.nvme_dir;
+    {
+        std::string rc_key = cache_reclaim_detail::canonical_dir_key(rank_cache_dir);
+        std::string cm_key = cache_reclaim_detail::canonical_dir_key(impl_->resolved_moe_nvme_dir);
+        if (!rank_cache_dir.empty()) {
+            auto gc_res = impl_->cache_reclaimer.startup_gc(rank_cache_dir, tp_rank);
+            if (cache_retention.prune_caches || gc_res.files_removed > 0 || gc_res.tmps_removed > 0) {
+                log_cache_reclaim_result("startup", rank_cache_dir, gc_res);
+            }
+        }
+        if (!impl_->resolved_moe_nvme_dir.empty() && cm_key != rc_key) {
+            auto gc_res = impl_->cache_reclaimer.startup_gc(impl_->resolved_moe_nvme_dir, tp_rank);
+            if (cache_retention.prune_caches || gc_res.files_removed > 0 || gc_res.tmps_removed > 0) {
+                log_cache_reclaim_result("startup", impl_->resolved_moe_nvme_dir, gc_res);
+            }
+        }
+    }
     const bool any_rank_cache = (tp_size <= 1)
         ? rank_cache_eligible
         : (impl_->comm.ctrl.allreduce_or_u8(rank_cache_eligible ? 1u : 0u, tp_rank) != 0u);
     std::array<uint8_t, 32> rc_model_fp{};
     std::array<uint8_t, 32> rc_rank_fp{};
+    std::string rc_rank_fp_hex;
+    std::string cold_moe_fp_hex;
     std::string rc_path;
     bool rc_local_hit = false;
     bool loaded_from_rank_cache = false;
@@ -4453,12 +4478,16 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
             impl_->comm.ctrl.recv_bytes(rc_model_fp.data(), rc_model_fp.size());
         }
         rc_rank_fp = derive_rank_fingerprint(rc_model_fp, static_cast<uint32_t>(tp_size), static_cast<uint32_t>(tp_rank));
+        rc_rank_fp_hex = rank_cache_hex(rc_rank_fp, 8u);
         std::memcpy(&cold_moe_model_fp, rc_model_fp.data(), sizeof(cold_moe_model_fp));
         if (impl_->cold_moe_plan.active()) {
             uint64_t rank_fp64 = 0ull;
             std::memcpy(&rank_fp64, rc_rank_fp.data(), sizeof(rank_fp64));
+            char hex_buf[32];
+            std::snprintf(hex_buf, sizeof(hex_buf), "%016llx", static_cast<unsigned long long>(rank_fp64));
+            cold_moe_fp_hex = hex_buf;
             cold_moe_path = ds_cold_moe_file_path(
-                ds_cold_moe_resolve_dir(cold_moe, rank_cache_dir),
+                impl_->resolved_moe_nvme_dir,
                 static_cast<uint32_t>(tp_rank), rank_fp64);
         }
     }
@@ -4520,6 +4549,16 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
                 : (impl_->comm.ctrl.allreduce_and_u8(load_ok ? 1u : 0u, tp_rank) != 0u);
             if (all_loaded) {
                 loaded_from_rank_cache = true;
+                if (!rank_cache_dir.empty() && !rc_rank_fp_hex.empty()) {
+                    impl_->cache_reclaimer.touch_active(
+                        rank_cache_dir, CacheArtifactKind::Wgrc,
+                        static_cast<uint32_t>(tp_rank), rc_rank_fp_hex, model_path);
+                }
+                if (impl_->cold_moe_plan.active() && !impl_->resolved_moe_nvme_dir.empty() && !cold_moe_fp_hex.empty()) {
+                    impl_->cache_reclaimer.touch_active(
+                        impl_->resolved_moe_nvme_dir, CacheArtifactKind::Wgcm,
+                        static_cast<uint32_t>(tp_rank), cold_moe_fp_hex, model_path);
+                }
                 double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_rc0).count();
                 double gib = static_cast<double>(loaded_bytes) / (1024.0 * 1024.0 * 1024.0);
                 fprintf(stderr, "[warpgrid-rank-cache] rank %d/%d loaded %.2f GiB from %s in %.2fs (%.2f GiB/s, cache HIT)\n",
@@ -4567,6 +4606,20 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
             impl_->cold_moe_reader.close();
             uint64_t max_cold_recs = 0ull;
             for (const auto& lp : impl_->cold_moe_plan.layers) max_cold_recs += lp.n_cold;
+            uint64_t local_inter = static_cast<uint64_t>(std::max(1, cfg.expert_intermediate_size));
+            if (tp_size > 1) local_inter = (local_inter + static_cast<uint64_t>(tp_size) - 1ull) / static_cast<uint64_t>(tp_size);
+            uint64_t est_expert_bytes = (3ull * static_cast<uint64_t>(std::max(1, cfg.hidden_size)) * local_inter * 5ull) / 8ull + 65536ull;
+            uint64_t est_cold_bytes = max_cold_recs * est_expert_bytes + 4ull * 1024ull * 1024ull;
+            std::string pre_err;
+            auto pre_res = impl_->cache_reclaimer.prepare_write(
+                impl_->resolved_moe_nvme_dir, CacheArtifactKind::Wgcm,
+                static_cast<uint32_t>(tp_rank), cold_moe_fp_hex, est_cold_bytes, pre_err);
+            if (pre_res.files_removed > 0) {
+                log_cache_reclaim_result("pre-write-wgcm", impl_->resolved_moe_nvme_dir, pre_res);
+            }
+            if (!pre_res.space_satisfied) {
+                throw std::runtime_error("Cold-MoE NVMe pre-write space check failed: " + pre_err);
+            }
             std::string werr;
             if (!cold_writer.begin(cold_moe_path, static_cast<uint32_t>(tp_size),
                                    static_cast<uint32_t>(tp_rank), impl_->cold_moe_plan,
@@ -4792,27 +4845,54 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
             fprintf(stderr, "[warpgrid-cold-moe] rank %d/%d wrote %.2f GiB cold experts to %s (%zu records)\n",
                     tp_rank, tp_size, (double)cold_bytes / (1024.0 * 1024.0 * 1024.0),
                     cold_moe_path.c_str(), impl_->cold_moe_reader.num_records());
+            auto post_cm = impl_->cache_reclaimer.commit_artifact(
+                impl_->resolved_moe_nvme_dir, CacheArtifactKind::Wgcm,
+                static_cast<uint32_t>(tp_rank), cold_moe_fp_hex, model_path);
+            if (post_cm.files_removed > 0) {
+                log_cache_reclaim_result("post-commit-wgcm", impl_->resolved_moe_nvme_dir, post_cm);
+            }
         }
 
         if (rank_cache_eligible && !rc_local_hit) {
-            const auto t_w0 = std::chrono::steady_clock::now();
-            std::string save_err;
-            uint64_t saved_bytes = 0;
-            if (impl_->save_rank_cache(rc_path, rc_model_fp, rc_rank_fp,
-                                       static_cast<uint32_t>(tp_size),
-                                       static_cast<uint32_t>(tp_rank),
-                                       rc_flags, cfg, save_err, saved_bytes)) {
-                double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_w0).count();
-                double gib = static_cast<double>(saved_bytes) / (1024.0 * 1024.0 * 1024.0);
-                fprintf(stderr, "[warpgrid-rank-cache] rank %d/%d wrote %.2f GiB to %s in %.2fs (%.2f GiB/s)\n",
-                        tp_rank, tp_size, gib, rc_path.c_str(), dt, dt > 0.0 ? gib / dt : 0.0);
+            uint64_t est_rc_bytes = static_cast<uint64_t>(impl_->total_alloc_nbytes()) + 4ull * 1024ull * 1024ull;
+            std::string pre_err;
+            auto pre_rc = impl_->cache_reclaimer.prepare_write(
+                rank_cache_dir, CacheArtifactKind::Wgrc,
+                static_cast<uint32_t>(tp_rank), rc_rank_fp_hex, est_rc_bytes, pre_err);
+            if (pre_rc.files_removed > 0) {
+                log_cache_reclaim_result("pre-write-wgrc", rank_cache_dir, pre_rc);
+            }
+            if (!pre_rc.space_satisfied) {
+                fprintf(stderr, "[warpgrid-rank-cache] WARN: rank %d/%d skipping cache write for %s (%s)\n",
+                        tp_rank, tp_size, rc_path.c_str(), pre_err.c_str());
             } else {
-                fprintf(stderr, "[warpgrid-rank-cache] WARN: rank %d/%d failed to write cache %s (%s)\n",
-                        tp_rank, tp_size, rc_path.c_str(), save_err.c_str());
+                const auto t_w0 = std::chrono::steady_clock::now();
+                std::string save_err;
+                uint64_t saved_bytes = 0;
+                if (impl_->save_rank_cache(rc_path, rc_model_fp, rc_rank_fp,
+                                           static_cast<uint32_t>(tp_size),
+                                           static_cast<uint32_t>(tp_rank),
+                                           rc_flags, cfg, save_err, saved_bytes)) {
+                    double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_w0).count();
+                    double gib = static_cast<double>(saved_bytes) / (1024.0 * 1024.0 * 1024.0);
+                    fprintf(stderr, "[warpgrid-rank-cache] rank %d/%d wrote %.2f GiB to %s in %.2fs (%.2f GiB/s)\n",
+                            tp_rank, tp_size, gib, rc_path.c_str(), dt, dt > 0.0 ? gib / dt : 0.0);
+                    auto post_rc = impl_->cache_reclaimer.commit_artifact(
+                        rank_cache_dir, CacheArtifactKind::Wgrc,
+                        static_cast<uint32_t>(tp_rank), rc_rank_fp_hex, model_path);
+                    if (post_rc.files_removed > 0) {
+                        log_cache_reclaim_result("post-commit-wgrc", rank_cache_dir, post_rc);
+                    }
+                } else {
+                    fprintf(stderr, "[warpgrid-rank-cache] WARN: rank %d/%d failed to write cache %s (%s)\n",
+                            tp_rank, tp_size, rc_path.c_str(), save_err.c_str());
+                }
             }
         }
     }
 
+    impl_->cached_cache_storage_metrics =
+        impl_->cache_reclaimer.collect_metrics(rank_cache_dir, impl_->resolved_moe_nvme_dir);
     impl_->log_mem_stage("weights", tp_rank, tp_size);
 
     for (int l = 0; l < cfg.num_hidden_layers; ++l) {
@@ -5753,6 +5833,11 @@ void DeepSeekV41Model::fill_cold_moe_metrics(ColdMoeMetrics& cm) const {
         cm.pcie_streams = impl_->cold_moe_expert_fetches;
         cm.nvme_bytes_read = impl_->cold_moe_read_bytes;
     }
+}
+
+void DeepSeekV41Model::fill_cache_storage_metrics(CacheStorageMetrics& cs) const {
+    if (!impl_) return;
+    cs = impl_->cached_cache_storage_metrics;
 }
 
 RuntimeProfile DeepSeekV41Model::runtime_profile() const {

@@ -9,6 +9,7 @@
 namespace ink {
 
 struct ColdMoeMetrics;
+struct CacheStorageMetrics;
 
 class ModelBackend {
 public:
@@ -31,6 +32,7 @@ public:
 
     virtual ~ModelBackend() = default;
     virtual void fill_cold_moe_metrics(ColdMoeMetrics&) const {}
+    virtual void fill_cache_storage_metrics(CacheStorageMetrics&) const {}
 
     virtual std::string arch_name() const = 0;
 

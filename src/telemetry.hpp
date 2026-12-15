@@ -1,4 +1,5 @@
 #pragma once
+#include "cache_reclaim.hpp"
 #include "json.hpp"
 #include "runtime_profile.hpp"
 #include "win32_compat.hpp"
@@ -398,6 +399,7 @@ class ServerMetrics {
     RuntimeProfile profile_;
     bool profile_set_ = false;
     ColdMoeMetrics cold_moe_;
+    CacheStorageMetrics cache_storage_;
 
     static constexpr size_t kMaxRecentRequests = 64;
     static constexpr size_t kMaxHistorySamples = 720;
@@ -456,6 +458,7 @@ class ServerMetrics {
         RuntimeProfile profile;
         bool profile_set = false;
         ColdMoeMetrics cold_moe;
+        CacheStorageMetrics cache_storage;
         std::vector<SlotTelemetry> slots;
         std::vector<ThroughputSample> history;
         std::vector<RequestLogEntry> recent_requests;
@@ -486,6 +489,7 @@ class ServerMetrics {
         s.profile = profile_;
         s.profile_set = profile_set_;
         s.cold_moe = cold_moe_;
+        s.cache_storage = cache_storage_;
         s.slots = slots_;
         s.recent_requests.assign(recent_requests_.begin(), recent_requests_.end());
         if (with_history) s.history.assign(history_.begin(), history_.end());
@@ -651,6 +655,11 @@ public:
         cold_moe_ = cm;
     }
 
+    void update_cache_storage_metrics(const CacheStorageMetrics& cs) {
+        std::lock_guard<std::mutex> lk(mu_);
+        cache_storage_ = cs;
+    }
+
     void update_kv_usage(int blocks_used, int blocks_total) {
         std::lock_guard<std::mutex> lk(mu_);
         kv_blocks_used_ = std::max(0, blocks_used);
@@ -807,6 +816,27 @@ public:
             jc["metal_misses"] = json::Value{json::Value::Number, false, (double)cm.metal_misses};
             jc["metal_evictions"] = json::Value{json::Value::Number, false, (double)cm.metal_evictions};
             jc["nvme_bytes_read"] = json::Value{json::Value::Number, false, (double)cm.nvme_bytes_read};
+        }
+
+        {
+            const CacheStorageMetrics& cs = s.cache_storage;
+            json::Value& jcs = root["cache_storage"];
+            jcs["available"] = json::Value{json::Value::Bool, cs.available, 0};
+            jcs["rank_cache_dir"] = json::Value{json::Value::String, false, 0, cs.rank_cache_dir};
+            jcs["moe_nvme_dir"] = json::Value{json::Value::String, false, 0, cs.moe_nvme_dir};
+            jcs["wgrc_files"] = json::Value{json::Value::Number, false, (double)cs.wgrc_files};
+            jcs["wgrc_bytes"] = json::Value{json::Value::Number, false, (double)cs.wgrc_bytes};
+            jcs["wgcm_files"] = json::Value{json::Value::Number, false, (double)cs.wgcm_files};
+            jcs["wgcm_bytes"] = json::Value{json::Value::Number, false, (double)cs.wgcm_bytes};
+            jcs["total_bytes"] = json::Value{json::Value::Number, false, (double)cs.total_bytes};
+            jcs["disk_free_bytes"] = json::Value{json::Value::Number, false, (double)cs.disk_free_bytes};
+            jcs["last_reclaim_files"] = json::Value{json::Value::Number, false, (double)cs.last_reclaim_files};
+            jcs["last_reclaim_bytes"] = json::Value{json::Value::Number, false, (double)cs.last_reclaim_bytes};
+            jcs["last_reclaim_tmps"] = json::Value{json::Value::Number, false, (double)cs.last_reclaim_tmps};
+            jcs["last_reclaim_reason"] = json::Value{json::Value::String, false, 0, cs.last_reclaim_reason};
+            jcs["last_reclaim_ts_sec"] = json::Value{json::Value::Number, false, (double)cs.last_reclaim_ts_sec};
+            jcs["total_reclaimed_files"] = json::Value{json::Value::Number, false, (double)cs.total_reclaimed_files};
+            jcs["total_reclaimed_bytes"] = json::Value{json::Value::Number, false, (double)cs.total_reclaimed_bytes};
         }
 
         root["speculative"]["steps"] = json::Value{json::Value::Number, false, (double)s.spec_steps_total};
