@@ -21,6 +21,7 @@
 #include "server.hpp"
 #include "storage_preflight.hpp"
 #include "tokenizer.hpp"
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -680,6 +681,140 @@ static int run_lifecycle(const std::string& cmd, int argc, char** argv) {
 
 } // namespace
 
+#if defined(WARPGRID_ROCM)
+// Estimate the largest max_seq (multiple of 512) whose per-slot KV/state cost
+// still fits the model's fixed VRAM appetite with a safety margin. Mirrors the
+// slot allocation arithmetic in models/qwen4/rocm/model.hip load() (KV caches,
+// linear conv/SSM state, PLE hist/conv) plus a fixed-weights estimate from the
+// on-disk safetensors sizes. This is a default-only heuristic: an explicit
+// --max-seq-len is never silently reduced (caller enforces that).
+static int q4_vram_fit_max_seq(const std::string& model_dir, int requested, int max_slots,
+                               int chunk, double vram_budget_gb) {
+    using ink::Qwen4Config;
+    Qwen4Config cfg;
+    try {
+        cfg = Qwen4Config::load(model_dir + "/config.json");
+    } catch (...) {
+        return requested;  // let the real loader produce the error
+    }
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess) return requested;
+    size_t free_b = 0, total_b = 0;
+    if (hipMemGetInfo(&free_b, &total_b) != hipSuccess) return requested;
+
+    // Resident-vs-streamed split from actual safetensors headers (data_offsets):
+    // routed-expert tensors stream under WARPGRID_Q4_COLD_MOE, PLE n-gram shards
+    // stream under WARPGRID_Q4_NVME_PLE; everything else counts as resident.
+    size_t expert_disk = 0, ple_disk = 0, other_disk = 0;
+    try {
+        for (const auto& entry : std::filesystem::directory_iterator(model_dir)) {
+            if (entry.path().extension() != ".safetensors") continue;
+            std::ifstream sf(entry.path(), std::ios::binary);
+            uint64_t hlen = 0;
+            sf.read(reinterpret_cast<char*>(&hlen), 8);
+            if (!sf || hlen == 0 || hlen > (64u << 20)) continue;
+            std::string hbuf(hlen, '\0');
+            sf.read(hbuf.data(), static_cast<std::streamsize>(hlen));
+            size_t pos = 0;
+            while ((pos = hbuf.find('"', pos)) != std::string::npos) {
+                size_t end_k = hbuf.find('"', pos + 1);
+                if (end_k == std::string::npos) break;
+                std::string key = hbuf.substr(pos + 1, end_k - pos - 1);
+                size_t colon = hbuf.find(':', end_k);
+                size_t obj_end = hbuf.find('}', colon);
+                if (colon == std::string::npos || obj_end == std::string::npos) { pos = end_k + 1; continue; }
+                size_t bo = hbuf.find("\"data_offsets\":[", colon);
+                if (bo != std::string::npos && bo < obj_end) {
+                    size_t comma = hbuf.find(',', bo);
+                    size_t br = hbuf.find(']', comma);
+                    if (comma != std::string::npos && br != std::string::npos && br < obj_end) {
+                        uint64_t b0 = std::strtoull(hbuf.substr(bo + 16, comma - bo - 16).c_str(), nullptr, 10);
+                        uint64_t b1 = std::strtoull(hbuf.substr(comma + 1, br - comma - 1).c_str(), nullptr, 10);
+                        uint64_t nbytes = b1 > b0 ? b1 - b0 : 0;
+                        if (key.find("ngram_embedding") != std::string::npos) ple_disk += nbytes;
+                        else if (key.find(".experts.") != std::string::npos) expert_disk += nbytes;
+                        else {
+                            other_disk += nbytes;
+                            // Native NVFP4 dense .weight (dtype U8) is expanded into a resident
+                            // BF16 copy (2*N*K = 4 * packed N*K/2 bytes) by load_linear_weight.
+                            size_t dt_u8 = hbuf.find("\"dtype\":\"U8\"", colon);
+                            if (dt_u8 != std::string::npos && dt_u8 < obj_end &&
+                                key.size() >= 7 && key.compare(key.size() - 7, 7, ".weight") == 0) {
+                                other_disk += 4u * nbytes;
+                            }
+                        }
+                    }
+                }
+                pos = obj_end + 1;
+            }
+        }
+    } catch (...) {
+        return requested;
+    }
+    if (expert_disk + ple_disk + other_disk == 0) return requested;  // scan failed; loader will error
+    // Without an opt-in env, the corresponding tensors load resident: PLE shards
+    // go through load_to_gpu, routed experts through the per-layer gpu_alloc path.
+    // qwen4-rocm auto-enables cold_moe and PLE staging unless explicitly
+    // disabled, so the streamed pools are not resident by default.
+    size_t resident_non_pool = other_disk;
+    const char* cm_env = std::getenv("WARPGRID_Q4_COLD_MOE");
+    const char* ple_env = std::getenv("WARPGRID_Q4_NVME_PLE");
+    const bool cold_on = ink::Qwen4ColdExpertStageLayout::resolve_cold_moe_enabled(
+        cm_env, ink::qwen4_rocm_supports_chunked_deltanet(), free_b);
+    const bool ple_on = ple_env ? (std::atoi(ple_env) != 0) : true;
+    if (!cold_on) resident_non_pool += expert_disk;
+    if (!ple_on) resident_non_pool += ple_disk;
+
+    const ink::Qwen4RocmCacheOptions cache;
+    const int req_pool_slots = ink::Qwen4ColdExpertStageLayout::parse_pool_slots_env(
+        std::getenv("WARPGRID_Q4_COLD_POOL"));
+    double pool_budget_gb = vram_budget_gb;
+    const double env_pool_gb = ink::Qwen4ColdExpertStageLayout::parse_positive_gb_env(
+        std::getenv("WARPGRID_Q4_COLD_POOL_GB"));
+    if (env_pool_gb > 0.0) pool_budget_gb = env_pool_gb;
+    const int total_experts = cfg.num_experts * cfg.num_hidden_layers;
+    const size_t one_expert = (total_experts > 0) ? (expert_disk / static_cast<size_t>(total_experts)) : 0;
+
+    // Margin: scratch/buffers/workspace/concurrency headroom.
+    const size_t margin = 2ULL << 30;  // 2 GiB
+    auto pool_bytes_for = [&](int seq, size_t post_pool_reserve) -> size_t {
+        (void)seq;
+        if (!cold_on || one_expert == 0) return 0;
+        const size_t total_reserve = resident_non_pool + post_pool_reserve;
+        const size_t max_pool_bytes = ink::Qwen4ColdExpertStageLayout::clamp_vram_budget_bytes(
+            pool_budget_gb, free_b, total_reserve);
+        const int pool_slots = ink::Qwen4ColdExpertStageLayout::plan_pool_slots(
+            req_pool_slots, pool_budget_gb, one_expert, total_experts,
+            4096, cfg.num_experts, max_pool_bytes);
+        return static_cast<size_t>(pool_slots) * one_expert;
+    };
+
+    const size_t req_post_pool = ink::Qwen4ColdExpertStageLayout::estimate_post_pool_vram_reserve(
+        cfg, requested, max_slots, chunk, cache.stream, cache.prefix_gb, margin);
+    const size_t req_pool_bytes = pool_bytes_for(requested, req_post_pool);
+    fprintf(stderr,
+            "[warpgrid] VRAM fit: free=%.2f GiB resident=%.2f GiB margin=%.1f GiB slots=%d (of %d)\n",
+            free_b / 1073741824.0, (resident_non_pool + req_pool_bytes) / 1073741824.0,
+            margin / 1073741824.0, max_slots, requested);
+    int best = 512;
+    bool found = false;
+    for (int seq = requested; seq >= 512; seq -= 512) {
+        const size_t post_pool = ink::Qwen4ColdExpertStageLayout::estimate_post_pool_vram_reserve(
+            cfg, seq, max_slots, chunk, cache.stream, cache.prefix_gb, margin);
+        const size_t need = resident_non_pool + pool_bytes_for(seq, post_pool) + post_pool;
+        if (need <= free_b) { best = seq; found = true; break; }
+    }
+    if (!found) {
+        fprintf(stderr,
+                "[warpgrid] VRAM fit: free=%.2f GiB <= resident %.2f GiB + prefix + margin; "
+                "context cannot fit even at 512 (enable WARPGRID_Q4_COLD_MOE / "
+                "WARPGRID_Q4_NVME_PLE to stream weights)\n",
+                free_b / 1073741824.0, (resident_non_pool + req_pool_bytes) / 1073741824.0);
+    }
+    return best;
+}
+#endif
+
 int main(int argc, char** argv) {
     if (argc >= 2) {
         std::string cmd = argv[1];
@@ -702,7 +837,10 @@ int main(int argc, char** argv) {
     bool auto_optimize = false;
     bool auto_dry_run = false;
     uint64_t auto_explicit_flags = 0;
+    [[maybe_unused]] bool max_seq_explicit = false;
     bool bench_mode = false;
+    [[maybe_unused]] bool canary_mode = false;
+    [[maybe_unused]] bool session_mode = false;
     bool profile_mode = false;
     bool no_gemv = false;
     bool no_graph = false;
@@ -806,12 +944,14 @@ int main(int argc, char** argv) {
         if (a == "--model" && i + 1 < argc) model_dir = argv[++i];
         else if (a == "--served-model-name" && i + 1 < argc) { served_name = argv[++i]; served_name_explicit = true; }
         else if (a == "--port" && i + 1 < argc) port = std::stoi(argv[++i]);
-        else if ((a == "--max-seq-len" || a == "--max-seq") && i + 1 < argc) { max_seq = std::stoi(argv[++i]); ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::MaxSeqLen); }
+        else if ((a == "--max-seq-len" || a == "--max-seq") && i + 1 < argc) { max_seq = std::stoi(argv[++i]); max_seq_explicit = true; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::MaxSeqLen); }
         else if (a == "--max-chunk" && i + 1 < argc) { max_chunk = std::stoi(argv[++i]); max_chunk_explicit = true; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::MaxChunk); }
         else if (a == "--max-slots" && i + 1 < argc) { max_slots = std::stoi(argv[++i]); max_slots_explicit = true; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::MaxSlots); }
         else if (a == "--auto" || a == "--auto-optimize") auto_optimize = true;
         else if (a == "--auto-dry-run") { auto_dry_run = true; auto_optimize = true; }
         else if (a == "--bench") bench_mode = true;
+        else if (a == "--canary") canary_mode = true;
+        else if (a == "--session") session_mode = true;
         else if (a == "--profile") profile_mode = true;
         else if (a == "--bench-tokens" && i + 1 < argc) bench_tokens = std::stoi(argv[++i]);
         else if (a == "--bench-prefill" && i + 1 < argc) bench_prefill = std::stoi(argv[++i]);
@@ -1478,7 +1618,10 @@ int main(int argc, char** argv) {
                 tok_path = model_dir + "/tokenizer-compat/tokenizer.json";
             }
             tok.load(tok_path);
-            tok.set_chat_template(ink::Tokenizer::ChatTemplate::Qwen4);
+            tok.select_qwen4_chat_template();
+            if (tok.chat_template == ink::Tokenizer::ChatTemplate::ChatML) {
+                fprintf(stderr, "[warpgrid] tokenizer lacks Qwen4 control tokens; using ChatML template\n");
+            }
 
             ink::Qwen4Model qmodel;
             qmodel.use_cuda_graph = !no_graph;
@@ -1557,7 +1700,9 @@ int main(int argc, char** argv) {
                 fprintf(stderr, "[warpgrid] warn: --kv-dtype fp8 is currently supported on Qwen4 CUDA only; using bf16\n");
             }
             qmodel.fast_fp8 = head_nvfp4 || dense_nvfp4;
-            int q4_chunk = max_chunk;
+            qmodel.vram_budget_gb = vram_budget_gb;
+            qmodel.ram_budget_gb = ram_budget_gb;
+            int q4_chunk = max_chunk_explicit ? max_chunk : 2048;
             if (spec_ngram) fprintf(stderr, "[warpgrid] --spec-ngram is only wired for Qwen4 on Apple Metal and GGUF models; ignoring it\n");
 #endif
             qmodel.dflash2_dir = dflash2_dir;
@@ -1567,6 +1712,24 @@ int main(int argc, char** argv) {
             qmodel.tp_size = tp_size;
             qmodel.tp_rank = tp_rank;
             qmodel.tp_master = tp_master;
+#if defined(WARPGRID_ROCM)
+            // VRAM-fit clamp for the default context size only: an explicit
+            // --max-seq-len is never silently reduced (actionable error instead).
+            if (!max_seq_explicit) {
+                int fit = q4_vram_fit_max_seq(model_dir, max_seq, max_slots, q4_chunk, vram_budget_gb);
+                if (fit > 0 && fit < max_seq) {
+                    fprintf(stderr,
+                            "[warpgrid] default --max-seq-len %d does not fit available VRAM; "
+                            "clamped to %d (pass --max-seq-len explicitly to override)\n",
+                            max_seq, fit);
+                    max_seq = fit;
+                }
+            }
+            if (bench_prefill > max_seq && !prefill_scout.enabled()) {
+                fprintf(stderr, "Error: --bench-prefill %d exceeds --max-seq-len %d\n", bench_prefill, max_seq);
+                return 1;
+            }
+#endif
             qmodel.load(model_dir, max_seq, q4_chunk, max_slots);
 
             if (tp_size > 1 && tp_rank > 0) {
@@ -1623,21 +1786,26 @@ int main(int argc, char** argv) {
                 qmodel.reset_cache();
                 if (profile_mode) { qmodel.reset_profile(); qmodel.profile_stages = true; }
                 auto t0 = std::chrono::steady_clock::now();
-                int step_chunk = qmodel.max_batch_tokens;
-#if defined(WARPGRID_METAL)
-                step_chunk = std::max(step_chunk, qmodel.prefill_mega_chunk_size());
-#endif
+                const int step_chunk = effective_prefill_chunk(qmodel);
                 int pos = 0;
-                int32_t next_tok = 0;
+                int32_t prefill_argmax = -1;
                 while (pos < eff_prefill) {
                     int n = std::min(step_chunk, eff_prefill - pos);
 #if defined(WARPGRID_METAL)
                     qmodel.set_prefill_tail_remaining(eff_prefill - (pos + n));
                     qmodel.set_next_forward_is_prefill(true);
 #endif
-                    next_tok = qmodel.forward_and_greedy(ptoks.data() + pos, n, pos);
+                    prefill_argmax = qmodel.forward_and_greedy(ptoks.data() + pos, n, pos);
                     pos += n;
+#if defined(WARPGRID_ROCM)
+                    if (eff_prefill >= 32768 && (pos == eff_prefill || pos % 16384 == 0)) {
+                        const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                        fprintf(stderr, "[prefill] %d/%d  %.2f s  %.1f tok/s  argmax=%d\n",
+                                pos, eff_prefill, elapsed, pos / elapsed, prefill_argmax);
+                    }
+#endif
                 }
+                printf("[prefill-argmax] %d\n", prefill_argmax); // deterministic bit-exact signature
                 auto t1 = std::chrono::steady_clock::now();
                 if (profile_mode) { qmodel.print_profile(); qmodel.profile_stages = false; }
                 double s = std::chrono::duration<double>(t1 - t0).count();
@@ -1654,6 +1822,7 @@ int main(int argc, char** argv) {
                     auto td0 = std::chrono::steady_clock::now();
                     int dec_done = 0;
                     int max_dec = std::min(bench_tokens, qmodel.max_seq_len - pos);
+                    int32_t next_tok = prefill_argmax >= 0 ? prefill_argmax : 0;
                     for (int step = 0; step < max_dec; ++step) {
                         next_tok = qmodel.forward_and_greedy(&next_tok, 1, pos++);
                         ++dec_done;
@@ -1665,6 +1834,174 @@ int main(int argc, char** argv) {
                            dec_done, ds, dec_done / ds, (ds * 1000.0) / dec_done);
                 }
                 qmodel.print_loop_stats();
+                qmodel.shutdown_tp_workers();
+                return 0;
+            }
+
+            if (canary_mode) {
+                // Deterministic reference runs on fixed IDs: compares greedy
+                // continuation, whole vs chunked prefill, cold vs warm expert
+                // cache, and first-token logits stability across repeated runs.
+                json::Value req;
+                req["reasoning_effort"] = json::Value{json::Value::String, false, 0, "low"};
+                req["messages"].type = json::Value::Array;
+                json::Value m;
+                m["role"] = json::Value{json::Value::String, false, 0, "user"};
+                m["content"] = json::Value{json::Value::String, false, 0, bench_prompt};
+                req["messages"].arr.push_back(std::move(m));
+                auto ids = tok.encode_chat(req);
+                const int L = (int)ids.size();
+                if (L <= 0) { fprintf(stderr, "[canary] FAIL: empty prompt ids\n"); return 1; }
+                int fails = 0;
+                auto check_eq = [&](const char* name, const std::vector<int32_t>& got,
+                                    const std::vector<int32_t>& ref) {
+                    if (got == ref) { printf("PASS canary %s\n", name); }
+                    else {
+                        fprintf(stderr, "FAIL canary %s: got size=%zu ref size=%zu\n", name, got.size(), ref.size());
+                        for (size_t i = 0; i < std::min(got.size(), ref.size()); ++i) {
+                            if (got[i] != ref[i]) { fprintf(stderr, "  first diff at %zu: got=%d ref=%d\n", i, got[i], ref[i]); break; }
+                        }
+                        ++fails;
+                    }
+                };
+                auto gen_greedy = [&](const std::vector<int32_t>& in, int chunk, int ntok,
+                                      std::vector<int32_t>& out) {
+                    qmodel.reset_cache();
+                    out.clear();
+                    int pos = 0;
+                    int32_t next_tok = 0;
+                    while (pos < (int)in.size()) {
+                        int n = std::min(chunk, (int)in.size() - pos);
+                        next_tok = qmodel.forward_and_greedy(in.data() + pos, n, pos, 0);
+                        pos += n;
+                    }
+                    out.push_back(next_tok);
+                    int guard = 0;
+                    while ((int)out.size() < ntok + 1 && guard++ < ntok) {
+                        next_tok = qmodel.forward_and_greedy(&next_tok, 1, pos++, 0);
+                        if (tok.is_stop_token(next_tok)) break;
+                        out.push_back(next_tok);
+                    }
+                };
+
+                std::vector<int32_t> ref_ids, chunked_ids, warm_ids;
+                gen_greedy(ids, qmodel.max_batch_tokens, 32, ref_ids);
+                gen_greedy(ids, 8, 32, chunked_ids);
+                check_eq("prefill_whole_vs_chunked8", chunked_ids, ref_ids);
+
+                gen_greedy(ids, qmodel.max_batch_tokens, 32, warm_ids);
+                check_eq("greedy_determinism", warm_ids, ref_ids);
+
+                {
+                    qmodel.reset_cache();
+                    std::vector<int32_t> out;
+                    int pos = 0;
+                    int32_t next_tok = qmodel.forward_and_greedy(ids.data(), (int)ids.size(), pos, 0);
+                    pos += (int)ids.size();
+                    out.push_back(next_tok);
+                    int guard = 0;
+                    while ((int)out.size() < 33 && guard++ < 32) {
+                        next_tok = qmodel.forward_and_greedy(&next_tok, 1, pos++, 0);
+                        if (tok.is_stop_token(next_tok)) break;
+                        out.push_back(next_tok);
+                    }
+                    check_eq("cold_vs_warm_expert_cache", out, ref_ids);
+                }
+
+                {
+                    std::vector<float> a_logits, b_logits;
+                    qmodel.reset_cache();
+                    qmodel.forward_logits(ids.data(), L, 0, a_logits, 0);
+                    qmodel.reset_cache();
+                    qmodel.forward_logits(ids.data(), L, 0, b_logits, 0);
+                    int amax_a = 0, amax_b = 0;
+                    float best_a = -1e30f, best_b = -1e30f;
+                    for (size_t i = 0; i < a_logits.size(); ++i) {
+                        if (a_logits[i] > best_a) { best_a = a_logits[i]; amax_a = (int)i; }
+                        if (b_logits[i] > best_b) { best_b = b_logits[i]; amax_b = (int)i; }
+                    }
+                    double max_abs = 0.0, sum_abs = 0.0;
+                    for (size_t i = 0; i < a_logits.size(); ++i) {
+                        double d = std::fabs((double)a_logits[i] - b_logits[i]);
+                        if (d > max_abs) max_abs = d;
+                        sum_abs += d;
+                    }
+                    double mean_abs = sum_abs / (double)a_logits.size();
+                    bool ok = (amax_a == amax_b) && mean_abs < 1e-3 && max_abs < 0.5;
+                    if (ok) printf("PASS canary logits_stability (argmax=%d, mean=%.2e, max=%.2e)\n", amax_a, mean_abs, max_abs);
+                    else {
+                        fprintf(stderr, "FAIL canary logits_stability: argmax %d vs %d, mean=%.3e max=%.3e\n",
+                                amax_a, amax_b, mean_abs, max_abs);
+                        ++fails;
+                    }
+                }
+
+                printf("=== CANARY %s (%d fails) ===\n", fails ? "FAIL" : "PASS", fails);
+                qmodel.shutdown_tp_workers();
+                return fails ? 1 : 0;
+            }
+
+            if (session_mode) {
+                const char* sp = std::getenv("WARPGRID_Q4_SESSION_PROMPTS");
+                const int nsess = sp ? std::atoi(sp) : 4;
+                const char* st = std::getenv("WARPGRID_Q4_SESSION_TOKS");
+                const int target_toks = st ? std::atoi(st) : 0;
+                for (int s = 0; s < nsess; ++s) {
+                    std::string prompt = (s % 2 == 0)
+                        ? bench_prompt
+                        : std::string("Explain in two sentences why the sky appears blue during the day, and what causes sunsets to be red.");
+                    if (target_toks > 0) {
+                        static const char* filler =
+                            "The quarterly report describes revenue growth across regions, operational costs, "
+                            "and the engineering roadmap for the next fiscal year. Market conditions remained "
+                            "volatile but demand for the product exceeded expectations in all segments. "
+                            "The team completed the migration to the new storage layer and reduced latency "
+                            "by a significant margin. Customer satisfaction scores improved after the update. "
+                            "Security audits passed without critical findings. The infrastructure scaled "
+                            "horizontally to handle the increased load during peak traffic hours. "
+                            "Documentation was refreshed and the on-call rotation was simplified. ";
+                        std::string doc;
+                        doc.reserve((size_t)target_toks * 5);
+                        while ((int)doc.size() / 4 < target_toks) doc += filler;
+                        prompt = doc;
+                    }
+                    json::Value req;
+                    req["reasoning_effort"] = json::Value{json::Value::String, false, 0, "low"};
+                    req["messages"].type = json::Value::Array;
+                    json::Value m;
+                    m["role"] = json::Value{json::Value::String, false, 0, "user"};
+                    m["content"] = json::Value{json::Value::String, false, 0, prompt};
+                    req["messages"].arr.push_back(std::move(m));
+                    auto ids = tok.encode_chat(req);
+                    qmodel.reset_cache();
+                    auto t0 = std::chrono::steady_clock::now();
+                    int32_t next_tok = 0;
+                    {
+                        int pos = 0;
+                        const int chunk = std::max(1, effective_prefill_chunk(qmodel));
+                        while (pos < (int)ids.size()) {
+                            int n = std::min(chunk, (int)ids.size() - pos);
+                            next_tok = qmodel.forward_and_greedy(ids.data() + pos, n, pos, 0);
+                            pos += n;
+                        }
+                    }
+                    auto t1 = std::chrono::steady_clock::now();
+                    double prefill_s = std::chrono::duration<double>(t1 - t0).count();
+                    std::vector<int32_t> gen{next_tok};
+                    int pos = (int)ids.size();
+                    auto td0 = std::chrono::steady_clock::now();
+                    int guard = 0;
+                    while ((int)gen.size() < 64 && guard++ < 64) {
+                        if (tok.is_stop_token(next_tok)) break;
+                        next_tok = qmodel.forward_and_greedy(&next_tok, 1, pos++, 0);
+                        gen.push_back(next_tok);
+                    }
+                    auto td1 = std::chrono::steady_clock::now();
+                    double dec_s = std::chrono::duration<double>(td1 - td0).count();
+                    printf("SESSION req=%d prompt_toks=%zu prefill=%.3fs (%.1f tok/s) decode=%d/%.3fs (%.1f tok/s)\n",
+                           s, ids.size(), prefill_s, ids.size() / std::max(1e-9, prefill_s),
+                           (int)gen.size() - 1, dec_s, ((int)gen.size() - 1) / std::max(1e-9, dec_s));
+                }
                 qmodel.shutdown_tp_workers();
                 return 0;
             }

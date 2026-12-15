@@ -107,6 +107,26 @@ void launch_qwen4_ple_ngram_lookup(
     __hip_bfloat16* d_out,
     hipStream_t stream);
 
+// PLE NVMe staging: dequant FP8 rows staged on the host into BF16 embeddings.
+// d_staged holds T*16*128 FP8 bytes gathered by the host (layout [t][h][128]);
+// d_out is T*2048 BF16. Replaces the shard-pointer read of launch_qwen4_ple_ngram_lookup
+// when the PLE table lives outside VRAM (WARPGRID_Q4_NVME_PLE=1).
+void launch_qwen4_ple_dequant_staged(
+    const uint8_t* d_staged, int n_rows, float weight_scale,
+    __hip_bfloat16* d_out, hipStream_t stream);
+
+// Standalone token-history update (same kernel launch_qwen4_ple_ngram_lookup runs
+// internally); exposed for the NVMe staged path which splits lookup into
+// host-stage -> dequant -> update.
+void launch_qwen4_ple_update_hist(
+    const int32_t* d_tokens, int T, int64_t* d_slot_tok_hist, hipStream_t stream);
+
+// Standalone batch token-history update (same kernel launch_qwen4_ple_ngram_lookup_batch
+// runs internally); exposed for the NVMe staged batch path.
+void launch_qwen4_ple_update_hist_batch(
+    const int32_t* d_tokens, int B, int L,
+    int64_t* const* d_slot_tok_hist_ptrs, hipStream_t stream);
+
 // PLE gate: gated_value[t, s, d] = sigmoid(sign(g)*sqrt(max(|g|,1e-6))) * value[t, d]
 // where g[t, s] = sum_d(key_norm[t, s, d] * query_norm[t, s, d]) / sqrt(D)
 void launch_qwen4_ple_gate(

@@ -197,6 +197,8 @@ This builds a single standalone binary: `./warpgrid` (and runs the portable C++2
 
 ### 2. Serve (OpenAI-Compatible API)
 
+For Qwen4 NVFP4 on a Radeon RX 7900 XT, see [ROCm prefill and streamed KV on gfx1100](docs/QWEN4_RDNA3_PREFILL.md).
+
 > **Looking for per-platform & per-model launch scripts?** See **[RECIPES.md](RECIPES.md)** and [`recipes/`](recipes/) for ready-to-run `DeepSeek-V4.1-Flash`, `Qwen4-35B-A3B`, and `Inkling-2-Mini` launchers across **2× DGX Spark (`TP=2`)**, **RTX PRO 6000 Blackwell**, **AMD MI350X (ROCm)**, **Apple M5 Max 128 GB**, and **Apple M4 Mac mini 16 GB** (including the 100%-RAM-resident `Qwen4-35B-A3B-Q2` recipe and `omp` / `pi.dev` client configs).
 
 ```bash
