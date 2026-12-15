@@ -471,10 +471,12 @@ int32_t Qwen4Model::compute_lm_head_greedy_screened(const __nv_bfloat16* last_h)
     return tok;
 }
 
-bool Qwen4Model::compute_lm_head_sampled_screened(
-    const __nv_bfloat16* last_h, float temp, float top_p, std::mt19937& rng,
+bool Qwen4Model::compute_lm_head_sampled_screened_dist(
+    const __nv_bfloat16* last_h, float temp, float top_p,
     int32_t bias_tok, float bias_val, int top_k, float min_p,
-    const std::vector<std::pair<int32_t, float>>* dry_penalties, int32_t& out_tok) {
+    const std::vector<std::pair<int32_t, float>>* dry_penalties,
+    std::vector<std::pair<double, int32_t>>& out_dist) {
+    out_dist.clear();
     auto& hs = head_screen_state;
     if (!hs.active || !(temp > 0.0f) || !std::isfinite(temp)) return false;
     const bool tail_mass_mode = (top_k <= 0 && min_p <= 0.0f);
@@ -570,23 +572,70 @@ bool Qwen4Model::compute_lm_head_sampled_screened(
         Q4_CUDA_CHECK(cudaStreamSynchronize(stream));
 
         bool certified_ok = false;
-        auto dist = screen::build_filtered_distribution_from_survivors(
+        out_dist = screen::build_filtered_distribution_from_survivors(
             hs.h_meta_pinned + 4, hs.h_surv_logits_pinned, sc,
             V, temp, top_p, top_k, min_p, bias_tok, bias_val, dry_penalties,
             pruned_mass_ub, certified_ok, tail_tightened, tail_tau);
-        if (certified_ok && !dist.empty()) {
+        if (certified_ok && !out_dist.empty()) {
             hs.stats.survivors_sum += static_cast<uint64_t>(sc);
             if (sc == 1) ++hs.stats.early_exit_1;
             else ++hs.stats.refined_multi;
-            out_tok = sample_from_distribution(dist, rng);
             return true;
         }
     }
 
-    // Fail-closed: caller executes exact full-vocab BF16 logits + sample_token with untouched RNG.
+    // Fail-closed: caller executes exact full-vocab BF16 logits without advancing RNG.
+    out_dist.clear();
     ++hs.stats.fallbacks;
     hs.stats.survivors_sum += static_cast<uint64_t>(V);
     return false;
+}
+
+bool Qwen4Model::compute_lm_head_sampled_screened(
+    const __nv_bfloat16* last_h, float temp, float top_p, std::mt19937& rng,
+    int32_t bias_tok, float bias_val, int top_k, float min_p,
+    const std::vector<std::pair<int32_t, float>>* dry_penalties, int32_t& out_tok) {
+    std::vector<std::pair<double, int32_t>> dist;
+    if (!compute_lm_head_sampled_screened_dist(
+            last_h, temp, top_p, bias_tok, bias_val, top_k, min_p, dry_penalties, dist)) {
+        return false;
+    }
+    out_tok = sample_from_distribution(dist, rng);
+    return true;
+}
+
+void Qwen4Model::ngram_observe(int slot_id, int start_pos, const int32_t* h_tokens, int count) {
+    if (!spec_ngram || df2.loaded || !h_tokens || count <= 0) return;
+    if (slot_id < 0 || slot_id >= static_cast<int>(ngram_drafters.size())) return;
+    ngram_drafters[static_cast<size_t>(slot_id)].observe(start_pos, h_tokens, count);
+}
+
+void Qwen4Model::print_ngram_stats() const {
+    if (!spec_ngram || df2.loaded || ngram_drafters.empty()) return;
+    uint64_t lookups = 0, hits = 0, misses = 0, gated = 0, drafted = 0, accepted = 0, steps = 0;
+    uint64_t ord[7] = {};
+    for (const auto& d : ngram_drafters) {
+        const auto& s = d.stats();
+        lookups += s.lookups;
+        hits += s.hits;
+        misses += s.misses;
+        gated += s.gated_skips;
+        drafted += s.drafted_tokens;
+        accepted += s.accepted_tokens;
+        steps += s.verify_steps;
+        for (int o = 2; o <= 6; ++o) ord[o] += s.order_hits[o];
+    }
+    if (lookups == 0) return;
+    fprintf(stderr,
+            "[warpgrid-qwen4] SPEC-21 N-gram stats: lookups=%llu hits=%llu (%.1f%%) misses=%llu gated=%llu | "
+            "verify_steps=%llu accept=%llu/%llu (%.1f%%) | orders[2..6]=%llu/%llu/%llu/%llu/%llu\n",
+            (unsigned long long)lookups, (unsigned long long)hits,
+            100.0 * (double)hits / (double)lookups,
+            (unsigned long long)misses, (unsigned long long)gated,
+            (unsigned long long)steps, (unsigned long long)accepted, (unsigned long long)drafted,
+            drafted > 0 ? (100.0 * (double)accepted / (double)drafted) : 0.0,
+            (unsigned long long)ord[2], (unsigned long long)ord[3], (unsigned long long)ord[4],
+            (unsigned long long)ord[5], (unsigned long long)ord[6]);
 }
 
 void Qwen4Model::linear_proj_on_stream(int M, int N, int K, const __nv_bfloat16* A, const __nv_bfloat16* B_bf16,
@@ -2073,7 +2122,8 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         batch_spec_enabled = (std::atoi(bs) != 0);
     }
 
-    if (!dflash2_dir.empty()) {
+    if (!dflash2_dir.empty() || spec_ngram) {
+        if (!dflash2_dir.empty()) {
         if (tp_rank == 0) {
             const uint16_t* h_emb = (!embed_w && nvme_embed_active && embed_mmap_ptr)
                 ? reinterpret_cast<const uint16_t*>(embed_mmap_ptr) : nullptr;
@@ -2100,6 +2150,28 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             }
             fprintf(stderr, "[warpgrid-qwen4] SPEC-17B DFlash2 ready (draft_k=%d, nvfp4=%d, host_embed=%d, host_unembed=%d)\n",
                     draft_k, df2_nvfp4 ? 1 : 0, h_emb ? 1 : 0, h_unemb ? 1 : 0);
+        }
+        } else {
+            // SPEC-21: Zero-VRAM CPU N-gram / Suffix speculative decoding (0 MiB draft weights).
+            // On 3-tier CPU-offload GPUs, MoE verify cost scales with unique active experts, so require
+            // high-confidence >=4-gram matches (or WARPGRID_NGRAM_MIN_ORDER) with horizon draft_k=7.
+            const int default_min_ord = (tiered_moe_q3 && low_mem) ? 4 : 2;
+            int min_ord = default_min_ord;
+            if (const char* env_ord = std::getenv("WARPGRID_NGRAM_MIN_ORDER")) {
+                min_ord = std::atoi(env_ord);
+            }
+            if (draft_k <= 0) draft_k = (tiered_moe_q3 && low_mem) ? 7 : 5;
+            if (draft_k > 7) {
+                fprintf(stderr, "[warpgrid-qwen4] Clamping draft_k %d -> 7 for --spec-ngram\n", draft_k);
+                draft_k = 7;
+            }
+            ngram_drafters.resize(static_cast<size_t>(max_slots));
+            for (auto& nd : ngram_drafters) {
+                nd.set_vocab_size(cfg.vocab_size);
+                nd.set_min_order(min_ord);
+            }
+            fprintf(stderr, "[warpgrid-qwen4] SPEC-21 zero-VRAM N-gram/suffix speculative decoding ready (draft_k=%d, min_order=%d, slots=%d)\n",
+                    draft_k, min_ord, batch_spec_enabled ? max_slots : 1);
         }
         size_t ssm_one = sizeof(float) * lin_vh_loc * cfg.linear_key_head_dim * cfg.linear_value_head_dim;
         size_t conv_one = sizeof(__nv_bfloat16) * (cfg.linear_conv_kernel_dim - 1) * lin_conv_dim;
@@ -2142,7 +2214,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
                     diet_mib, full_mib, std::max(0.0, full_mib - diet_mib));
         }
     } else if (draft_k > 0) {
-        fprintf(stderr, "[warpgrid-qwen4] Ignoring --draft-k %d because --dflash2 was not provided\n", draft_k);
+        fprintf(stderr, "[warpgrid-qwen4] Ignoring --draft-k %d because neither --dflash2 nor --spec-ngram was provided\n", draft_k);
         draft_k = 0;
     }
 
@@ -2229,6 +2301,9 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
 
         snapshots.resize(num_snapshots);
         h_snap_ple_tok_hist.assign(num_snapshots, {cfg.eos_token_id, cfg.eos_token_id});
+        if (spec_ngram && !df2.loaded) {
+            h_snap_ngram_toks.assign(static_cast<size_t>(num_snapshots), {});
+        }
         for (int s = 0; s < num_snapshots; ++s) {
             auto& sn = snapshots[s];
             sn.lin_conv_state.resize(n_lin);
@@ -2503,6 +2578,9 @@ void Qwen4Model::reset_cache(int slot_id) {
         slot_prefilled_pos[slot_id] = 0;
         slot_saved_blocks[slot_id] = 0;
     }
+    if (slot_id >= 0 && slot_id < (int)ngram_drafters.size()) {
+        ngram_drafters[static_cast<size_t>(slot_id)].reset();
+    }
 }
 
 void Qwen4Model::set_slot_block_table(int slot_id, const int32_t* blocks, int num_blocks) {
@@ -2602,6 +2680,13 @@ void Qwen4Model::save_boundary_snapshot(int slot_id, int snap_id) {
     if (snap_id >= 0 && snap_id < (int)h_snap_ple_tok_hist.size() && slot_id >= 0 && slot_id < (int)h_ple_tok_hist.size()) {
         h_snap_ple_tok_hist[snap_id] = h_ple_tok_hist[slot_id];
     }
+    if (spec_ngram && !df2.loaded &&
+        snap_id >= 0 && snap_id < (int)h_snap_ngram_toks.size() &&
+        slot_id >= 0 && slot_id < (int)ngram_drafters.size()) {
+        const auto& src_toks = ngram_drafters[static_cast<size_t>(slot_id)].tokens();
+        const size_t n_keep = std::min(src_toks.size(), static_cast<size_t>(sn.pos));
+        h_snap_ngram_toks[static_cast<size_t>(snap_id)].assign(src_toks.begin(), src_toks.begin() + n_keep);
+    }
     Q4_CUDA_CHECK(cudaMemcpyAsync(sn.ple_conv_state, sl.ple_conv_state,
                                   sizeof(__nv_bfloat16) * ple_conv_state_len * cfg.hc_count * cfg.hidden_size,
                                   cudaMemcpyDeviceToDevice, stream));
@@ -2700,6 +2785,11 @@ void Qwen4Model::restore_boundary_snapshot(int slot_id, int snap_id) {
     Q4_CUDA_CHECK(cudaMemcpyAsync(sl.ple_tok_hist, sn.ple_tok_hist, sizeof(int64_t) * (cfg.ngram_size - 1), cudaMemcpyDeviceToDevice, stream));
     if (snap_id >= 0 && snap_id < (int)h_snap_ple_tok_hist.size() && slot_id >= 0 && slot_id < (int)h_ple_tok_hist.size()) {
         h_ple_tok_hist[slot_id] = h_snap_ple_tok_hist[snap_id];
+    }
+    if (spec_ngram && !df2.loaded &&
+        snap_id >= 0 && snap_id < (int)h_snap_ngram_toks.size() &&
+        slot_id >= 0 && slot_id < (int)ngram_drafters.size()) {
+        ngram_drafters[static_cast<size_t>(slot_id)].restore_history(h_snap_ngram_toks[static_cast<size_t>(snap_id)]);
     }
     Q4_CUDA_CHECK(cudaMemcpyAsync(sl.ple_conv_state, sn.ple_conv_state,
                                   sizeof(__nv_bfloat16) * ple_conv_state_len * cfg.hc_count * cfg.hidden_size,
@@ -3205,6 +3295,7 @@ void Qwen4Model::forward_hidden_tiered_t1_graphed(int32_t tok, int start_pos, in
 }
 
 void Qwen4Model::forward_hidden(const int32_t* h_tokens, int T, int start_pos, int slot_id, bool save_verify_snaps) {
+    ngram_observe(slot_id, start_pos, h_tokens, T);
     if (T == 1 && tiered_moe_q3 && use_tiered_graphs && !user_no_graph &&
         !profile_stages && !save_verify_snaps && tp_size == 1 &&
         !loop_host.active() && !df2.loaded && aux_stream != nullptr &&
@@ -4479,6 +4570,7 @@ int32_t Qwen4Model::forward_and_greedy(const int32_t* h_tokens, int T, int start
     bool graph_ok = (T == 1 && use_cuda_graph && !profile_stages &&
                      tp_comm.can_capture_graph(1, cfg.hidden_size));
     if (graph_ok) {
+        ngram_observe(slot_id, start_pos, h_tokens, 1);
         Q4_CUDA_CHECK(cudaMemcpyAsync(d_tokens, h_tokens, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
         Q4_CUDA_CHECK(cudaMemcpyAsync(d_pos, &start_pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
         if (slot_id >= 0 && slot_id < (int)slot_prefilled_pos.size()) {
@@ -4606,15 +4698,52 @@ void Qwen4Model::forward_logits(const int32_t* h_tokens, int T, int start_pos, s
 }
 
 void Qwen4Model::commit_dspark_context(int count, int start_pos, int slot_id, int aux_tok_offset) {
-    if (!df2.loaded || !d_aux_taps || count <= 0) return;
+    if (!df2.loaded) {
+        if (spec_ngram && slot_id >= 0 && slot_id < static_cast<int>(ngram_drafters.size())) {
+            ngram_drafters[static_cast<size_t>(slot_id)].on_commit(start_pos, count);
+        }
+        return;
+    }
+    if (!d_aux_taps || count <= 0) return;
     df2.store_context_kv(d_aux_taps + (size_t)aux_tok_offset * cfg.hidden_size, max_batch_tokens, count, start_pos, slot_id);
+}
+
+int Qwen4Model::try_draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id) {
+    if (num_draft <= 0 || !h_out_drafts) return 0;
+    if (df2.loaded) {
+        df2.use_cuda_graph = !user_no_graph;
+        df2.draft_tokens(anchor_tok, anchor_pos, num_draft, h_out_drafts, slot_id, nullptr, nullptr);
+        return num_draft;
+    }
+    if (spec_ngram && slot_id >= 0 && slot_id < static_cast<int>(ngram_drafters.size())) {
+        return ngram_drafters[static_cast<size_t>(slot_id)].try_draft(
+            anchor_tok, anchor_pos, num_draft, h_out_drafts, /*allow_gate=*/true);
+    }
+    return 0;
 }
 
 void Qwen4Model::draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id,
                               const DFlash2SelectParams* sel_params, DraftTokenDist* h_out_q) {
-    if (!df2.loaded) return;
-    df2.use_cuda_graph = !user_no_graph;
-    df2.draft_tokens(anchor_tok, anchor_pos, num_draft, h_out_drafts, slot_id, sel_params, h_out_q);
+    if (df2.loaded) {
+        df2.use_cuda_graph = !user_no_graph;
+        df2.draft_tokens(anchor_tok, anchor_pos, num_draft, h_out_drafts, slot_id, sel_params, h_out_q);
+        return;
+    }
+    if (spec_ngram && h_out_drafts && num_draft > 0 && slot_id >= 0 && slot_id < static_cast<int>(ngram_drafters.size())) {
+        int got = ngram_drafters[static_cast<size_t>(slot_id)].try_draft(
+            anchor_tok, anchor_pos, num_draft, h_out_drafts, /*allow_gate=*/false);
+        const int32_t pad = (anchor_tok >= 0 && anchor_tok < cfg.vocab_size) ? anchor_tok : 0;
+        for (int j = got; j < num_draft; ++j) h_out_drafts[j] = pad;
+        if (h_out_q) {
+            for (int j = 0; j < num_draft; ++j) {
+                h_out_q[j] = DraftTokenDist{};
+                h_out_q[j].ids[0] = h_out_drafts[j];
+                h_out_q[j].probs[0] = 1.0f;
+                h_out_q[j].count = 1;
+                h_out_q[j].pre_conf = (j < got) ? 1.0f : 0.0f;
+            }
+        }
+    }
 }
 
 void Qwen4Model::forward_verify_step_gpu(int slot_id, int L) {
@@ -4939,6 +5068,11 @@ void Qwen4Model::forward_verify_step_gpu(int slot_id, int L) {
 }
 
 void Qwen4Model::forward_verify_greedy(const int32_t* h_tokens, int L, int start_pos, int32_t* h_out_tokens, int slot_id) {
+    if (L <= 0) return;
+    if (L == 1) {
+        h_out_tokens[0] = forward_and_greedy(h_tokens, 1, start_pos, slot_id);
+        return;
+    }
     if (tp_size > 1 && tp_rank == 0) {
         TpStepCmd cmd{};
         cmd.op = TpOp::ForwardVerifyGreedy;
@@ -4960,6 +5094,7 @@ void Qwen4Model::forward_verify_greedy(const int32_t* h_tokens, int L, int start
     bool graph_ok = (use_cuda_graph && !profile_stages && !loop_host.active() && L >= 2 && L <= 8 &&
                      tp_comm.can_capture_graph(L, cfg.hidden_size));
     if (graph_ok) {
+        ngram_observe(slot_id, start_pos, h_tokens, L);
         sl.verify_ssm_replay = !sl.verify_dn_qkv.empty();
         Q4_CUDA_CHECK(cudaMemcpyAsync(d_tokens, h_tokens, sizeof(int32_t) * L, cudaMemcpyHostToDevice, stream));
         Q4_CUDA_CHECK(cudaMemcpyAsync(d_pos, &start_pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
@@ -5046,6 +5181,7 @@ SpecVerifyResult Qwen4Model::forward_verify_sampled(
     bool graph_ok = (use_cuda_graph && !profile_stages && !loop_host.active() && L >= 2 && L <= 8 &&
                      tp_comm.can_capture_graph(L, cfg.hidden_size));
     if (graph_ok) {
+        ngram_observe(slot_id, start_pos, h_tokens, L);
         sl.verify_ssm_replay = !sl.verify_dn_qkv.empty();
         Q4_CUDA_CHECK(cudaMemcpyAsync(d_tokens, h_tokens, sizeof(int32_t) * L, cudaMemcpyHostToDevice, stream));
         Q4_CUDA_CHECK(cudaMemcpyAsync(d_pos, &start_pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
@@ -5062,6 +5198,109 @@ SpecVerifyResult Qwen4Model::forward_verify_sampled(
             // Graph computed sharded [L, vocab_count_loc] logits; materialize full [L, vocab_size] for sampled verify
             linear_proj(L, cfg.vocab_size, cfg.hidden_size, d_mixed, lm_head_w, lm_head_fp4, d_logits);
         }
+    } else if (head_screen_state.active && tp_size == 1 && cfg.final_logit_softcapping == 0.0f) {
+        // SPEC-21 + SPEC-20C: 100% lossless certified screened verification for temp > 0 (and think/DRY),
+        // avoiding L * 970 MiB PCIe BF16 streaming and early-stopping on first rejection for deterministic drafts.
+        sl.verify_ssm_replay = (!sl.verify_dn_qkv.empty() && L <= 8);
+        forward_hidden(h_tokens, L, start_pos, slot_id, /*save_verify_snaps=*/L > 1);
+
+        SpecVerifyResult res{};
+        const int num_draft = L - 1;
+        ThinkingBudgetTracker local_think = think_tracker ? *think_tracker : ThinkingBudgetTracker{};
+        const bool use_think_bias = (local_think.budget > 0 && local_think.end_message_id >= 0);
+        const int dry_arm_at = (dry_tracker != nullptr && num_draft > 0)
+            ? dry_tracker->first_armed_prefix(h_tokens + 1, num_draft)
+            : ((dry_tracker != nullptr && dry_tracker->is_armed()) ? 0 : -1);
+        const bool use_dry = (dry_arm_at >= 0);
+
+        if (temp <= 0.0f && !use_think_bias && !use_dry) {
+            for (int i = 0; i < num_draft; ++i) {
+                int32_t t = compute_lm_head_greedy_screened(d_mixed + (size_t)i * cfg.hidden_size);
+                if (t == h_tokens[i + 1]) {
+                    ++res.accepted;
+                } else {
+                    res.next_token = t;
+                    return res;
+                }
+            }
+            res.next_token = compute_lm_head_greedy_screened(d_mixed + (size_t)num_draft * cfg.hidden_size);
+            return res;
+        }
+
+        auto get_row_dist = [&](int row_idx, int32_t btok, float bval,
+                                const std::vector<std::pair<int32_t, float>>* dp,
+                                std::vector<std::pair<double, int32_t>>& out_dist) {
+            const __nv_bfloat16* row_h = d_mixed + (size_t)row_idx * cfg.hidden_size;
+            if (temp <= 0.0f) {
+                if (btok < 0 && dp == nullptr) {
+                    int32_t t = compute_lm_head_greedy_screened(row_h);
+                    out_dist.assign(1, {1.0, t});
+                    return;
+                }
+            } else {
+                if (compute_lm_head_sampled_screened_dist(
+                        row_h, temp, top_p, btok, bval, top_k, min_p, dp, out_dist)) {
+                    return;
+                }
+            }
+            // Fail-closed exact single-row BF16 fallback (untouched RNG)
+            compute_lm_head_logits(1, row_h, d_logits);
+            launch_qwen4_bf16_to_f32(d_logits, d_logits_f32, cfg.vocab_size, stream);
+            h_verify_logits_f32.resize((size_t)cfg.vocab_size);
+            Q4_CUDA_CHECK(cudaMemcpyAsync(h_verify_logits_f32.data(), d_logits_f32,
+                                          sizeof(float) * (size_t)cfg.vocab_size, cudaMemcpyDeviceToHost, stream));
+            Q4_CUDA_CHECK(cudaStreamSynchronize(stream));
+            out_dist = build_filtered_distribution(
+                h_verify_logits_f32.data(), cfg.vocab_size, temp, top_p, 0.0f,
+                btok, bval, top_k, min_p, dp);
+        };
+
+        std::vector<std::pair<int32_t, float>> dry_pens;
+        if (draft_dists && (int)draft_dists->size() >= num_draft) {
+            std::vector<std::vector<std::pair<double, int32_t>>> target_dists((size_t)num_draft + 1);
+            for (int i = 0; i <= num_draft; ++i) {
+                float bval = use_think_bias ? local_think.end_message_bias() : 0.0f;
+                int32_t btok = (bval > 0.0f) ? local_think.end_message_id : -1;
+                const std::vector<std::pair<int32_t, float>>* dp = nullptr;
+                if (use_dry && i >= dry_arm_at) {
+                    dry_tracker->compute_penalties(h_tokens + 1, i, dry_pens, true);
+                    if (!dry_pens.empty()) dp = &dry_pens;
+                }
+                get_row_dist(i, btok, bval, dp, target_dists[(size_t)i]);
+                if (use_think_bias && i < num_draft) local_think.on_token(h_tokens[i + 1]);
+            }
+            return speculative_block_verify_distributions(target_dists, *draft_dists, h_tokens + 1, num_draft, rng);
+        }
+
+        std::vector<std::pair<double, int32_t>> p_i;
+        for (int i = 0; i < num_draft; ++i) {
+            float bval = use_think_bias ? local_think.end_message_bias() : 0.0f;
+            int32_t btok = (bval > 0.0f) ? local_think.end_message_id : -1;
+            const std::vector<std::pair<int32_t, float>>* dp = nullptr;
+            if (use_dry && i >= dry_arm_at) {
+                dry_tracker->compute_penalties(h_tokens + 1, i, dry_pens, true);
+                if (!dry_pens.empty()) dp = &dry_pens;
+            }
+            get_row_dist(i, btok, bval, dp, p_i);
+            int32_t tok = 0;
+            if (speculative_accept_or_resample(p_i, h_tokens[i + 1], nullptr, rng, tok)) {
+                ++res.accepted;
+                if (use_think_bias) local_think.on_token(h_tokens[i + 1]);
+            } else {
+                res.next_token = tok;
+                return res;
+            }
+        }
+        float bval_k = use_think_bias ? local_think.end_message_bias() : 0.0f;
+        int32_t btok_k = (bval_k > 0.0f) ? local_think.end_message_id : -1;
+        const std::vector<std::pair<int32_t, float>>* dp_k = nullptr;
+        if (use_dry && num_draft >= dry_arm_at) {
+            dry_tracker->compute_penalties(h_tokens + 1, num_draft, dry_pens, true);
+            if (!dry_pens.empty()) dp_k = &dry_pens;
+        }
+        get_row_dist(num_draft, btok_k, bval_k, dp_k, p_i);
+        res.next_token = sample_from_distribution(p_i, rng);
+        return res;
     } else {
         sl.verify_ssm_replay = (!sl.verify_dn_qkv.empty() && L <= 8);
         forward_hidden(h_tokens, L, start_pos, slot_id, true);
@@ -5212,6 +5451,11 @@ void Qwen4Model::forward_batch_hidden(
     const int n_full = cfg.num_full_layers();
 
     // Upload tokens, positions, and per-slot pointer tables in one shot (using pre-allocated host buffers)
+    if (spec_ngram && !df2.loaded) {
+        for (int b = 0; b < B; ++b) {
+            ngram_observe(h_slots[b], h_positions[b], h_tokens + (size_t)b * L, L);
+        }
+    }
     h_active_tokens.assign(h_tokens, h_tokens + T);
     Q4_CUDA_CHECK(cudaMemcpyAsync(d_tokens, h_tokens, sizeof(int32_t) * T, cudaMemcpyHostToDevice, stream));
     Q4_CUDA_CHECK(cudaMemcpyAsync(d_batch_pos, h_positions, sizeof(int32_t) * B, cudaMemcpyHostToDevice, stream));
@@ -6065,7 +6309,16 @@ void Qwen4Model::forward_batch_decode_sampled(
 void Qwen4Model::commit_dspark_context_batch(
     const int32_t* counts, const int32_t* start_pos,
     const int32_t* slot_ids, const int32_t* aux_tok_offsets, int B) {
-    if (!df2.loaded || !d_aux_taps || B <= 0) return;
+    if (B <= 0) return;
+    if (!df2.loaded) {
+        if (spec_ngram) {
+            for (int b = 0; b < B; ++b) {
+                commit_dspark_context(counts[b], start_pos[b], slot_ids[b], 0);
+            }
+        }
+        return;
+    }
+    if (!d_aux_taps) return;
     df2.store_context_kv_batch(d_aux_taps, max_batch_tokens, counts, start_pos, slot_ids, aux_tok_offsets, B);
 }
 
@@ -6073,7 +6326,17 @@ void Qwen4Model::draft_tokens_batch(
     const int32_t* h_anchors, const int32_t* h_pos, const int32_t* h_slots,
     int B, int num_draft, int32_t* h_out_drafts_flat,
     const DFlash2SelectParams* h_sel_params, DraftTokenDist* h_out_q_flat) {
-    if (!df2.loaded || B <= 0) return;
+    if (B <= 0) return;
+    if (!df2.loaded) {
+        if (spec_ngram && h_out_drafts_flat && num_draft > 0) {
+            for (int b = 0; b < B; ++b) {
+                draft_tokens(h_anchors[b], h_pos[b], num_draft,
+                             h_out_drafts_flat + (size_t)b * num_draft, h_slots[b],
+                             nullptr, h_out_q_flat ? (h_out_q_flat + (size_t)b * num_draft) : nullptr);
+            }
+        }
+        return;
+    }
     df2.use_cuda_graph = !user_no_graph;
     df2.draft_tokens_batch(h_anchors, h_pos, h_slots, B, num_draft, h_out_drafts_flat, h_sel_params, h_out_q_flat);
 }

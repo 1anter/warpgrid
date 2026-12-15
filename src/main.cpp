@@ -1039,7 +1039,7 @@ int main(int argc, char** argv) {
                     "  --vk-prefill-min-t <N> Prefill minimum token threshold for Vulkan offload (0 = auto: 16 dGPU, 64 UMA iGPU)\n"
                     "  --ssd-cache <dir>      Persistent NVMe prefix cache directory (--ssd-cache-gb N sets quota)\n"
                     "  --reserve-answer-tokens <N> Reserve N tokens inside the completion window for final content after reasoning\n"
-                    "  --spec-ngram           GGUF engine: zero-RAM lossless prompt-lookup N-gram speculative decoding\n"
+                    "  --spec-ngram           Zero-VRAM lossless prompt-lookup N-gram/suffix speculative decoding (GGUF & Qwen4 CUDA)\n"
                     "  --draft-model <gguf>   GGUF engine: lossless speculative decoding using a smaller GGUF draft model\n"
                     "  --cpu-isa <isa>        GGUF CPU ISA override: auto|scalar|avx2|vnni|avx512|sdot|i8mm|sve2|sme2|rvv\n"
                     "  --cpu-threads <N>      CPU worker threads for prefill (0 = topology-aware auto)\n"
@@ -1525,8 +1525,12 @@ int main(int argc, char** argv) {
                 return 1;
             }
             qmodel.moe_tc_thresh = moe_tc_thresh;
+            qmodel.spec_ngram = spec_ngram;
             int q4_chunk = max_chunk_explicit ? max_chunk : 4096;
 #elif defined(WARPGRID_METAL)
+            if (spec_ngram) {
+                fprintf(stderr, "[warpgrid] warn: --spec-ngram is currently supported on GGUF and Qwen4 CUDA only\n");
+            }
             if (kv_dtype_str == "fp8") {
                 fprintf(stderr, "[warpgrid] warn: --kv-dtype fp8 is currently supported on Qwen4 CUDA only; using bf16\n");
             }
@@ -1541,6 +1545,9 @@ int main(int argc, char** argv) {
             qmodel.ssd_cache_dir = ssd_cache_dir;
             qmodel.ssd_cache_gb = ssd_cache_gb;
 #else
+            if (spec_ngram) {
+                fprintf(stderr, "[warpgrid] warn: --spec-ngram is currently supported on GGUF and Qwen4 CUDA only\n");
+            }
             if (kv_dtype_str == "fp8") {
                 fprintf(stderr, "[warpgrid] warn: --kv-dtype fp8 is currently supported on Qwen4 CUDA only; using bf16\n");
             }
@@ -1648,7 +1655,14 @@ int main(int argc, char** argv) {
                 double total_draft_ms = 0.0, total_verify_ms = 0.0;
                 auto td0 = std::chrono::steady_clock::now();
                 if (profile_mode) { qmodel.reset_profile(); qmodel.profile_stages = true; }
+#if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
+                if ((qmodel.df2.loaded || qmodel.spec_ngram) && qmodel.draft_k > 0) {
+                    const bool is_ngram_only = !qmodel.df2.loaded;
+#else
                 if (qmodel.df2.loaded && qmodel.draft_k > 0) {
+                    const bool is_ngram_only = false;
+                    (void)is_ngram_only;
+#endif
                     int k = std::min(qmodel.draft_k, 7);
                     int32_t drafts[8], verify_in[8], verify_out[8];
                     while ((int)gen.size() < bench_tokens) {
@@ -1656,23 +1670,38 @@ int main(int argc, char** argv) {
                         int cur_k = std::min(k, bench_tokens - (int)gen.size());
                         if (cur_k <= 0) break;
                         auto s0 = std::chrono::steady_clock::now();
-                        qmodel.draft_tokens(next_tok, pos, cur_k, drafts, 0);
+                        int n_draft = cur_k;
+#if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
+                        if (is_ngram_only) {
+                            n_draft = qmodel.try_draft_tokens(next_tok, pos, cur_k, drafts, 0);
+                        } else
+#endif
+                        {
+                            qmodel.draft_tokens(next_tok, pos, cur_k, drafts, 0);
+                        }
                         auto s1 = std::chrono::steady_clock::now();
-                        verify_in[0] = next_tok;
-                        for (int j = 0; j < cur_k; ++j) verify_in[j + 1] = drafts[j];
-                        qmodel.forward_verify_greedy(verify_in, cur_k + 1, pos, verify_out, 0);
-                        auto s2 = std::chrono::steady_clock::now();
                         total_draft_ms += std::chrono::duration<double, std::milli>(s1 - s0).count();
+                        if (n_draft <= 0) {
+                            next_tok = qmodel.forward_and_greedy(&next_tok, 1, pos++, 0);
+                            qmodel.commit_dspark_context(1, pos - 1, 0);
+                            gen.push_back(next_tok);
+                            if (tok.is_stop_token(next_tok)) break;
+                            continue;
+                        }
+                        verify_in[0] = next_tok;
+                        for (int j = 0; j < n_draft; ++j) verify_in[j + 1] = drafts[j];
+                        qmodel.forward_verify_greedy(verify_in, n_draft + 1, pos, verify_out, 0);
+                        auto s2 = std::chrono::steady_clock::now();
                         total_verify_ms += std::chrono::duration<double, std::milli>(s2 - s1).count();
                         int acc = 0;
-                        for (int j = 0; j < cur_k; ++j) {
+                        for (int j = 0; j < n_draft; ++j) {
                             if (verify_out[j] == drafts[j]) ++acc;
                             else break;
                         }
                         int emitted = acc + 1;
-                        if (emitted < cur_k + 1) qmodel.rollback_conv_states(emitted, 0);
+                        if (emitted < n_draft + 1) qmodel.rollback_conv_states(emitted, 0);
                         qmodel.commit_dspark_context(emitted, pos, 0);
-                        spec_steps += 1; spec_drafted += cur_k; spec_accepted += acc;
+                        spec_steps += 1; spec_drafted += n_draft; spec_accepted += acc;
                         bool hit_eos = false;
                         for (int j = 0; j < acc; ++j) {
                             gen.push_back(drafts[j]);
@@ -1706,13 +1735,17 @@ int main(int argc, char** argv) {
                            dec_n, dec_s, dec_n / dec_s, (dec_s * 1000.0) / dec_n);
                 }
                 if (spec_steps > 0) {
-                    printf("DFlash2: k=%d, steps=%d, accept=%d/%d (%.1f%%), mean_a=%.2f tok/step, step_ms=%.2f (draft=%.2f + verify=%.2f)\n",
+                    printf("%s: k=%d, steps=%d, accept=%d/%d (%.1f%%), mean_a=%.2f tok/step, step_ms=%.2f (draft=%.2f + verify=%.2f)\n",
+                           qmodel.df2.loaded ? "DFlash2" : "NgramSpec",
                            qmodel.draft_k, spec_steps, spec_accepted, spec_drafted,
                            100.0 * spec_accepted / std::max(1, spec_drafted),
                            (double)(spec_accepted + spec_steps) / spec_steps,
                            (dec_s * 1000.0) / spec_steps,
                            total_draft_ms / spec_steps, total_verify_ms / spec_steps);
                 }
+#if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
+                qmodel.print_ngram_stats();
+#endif
                 qmodel.print_loop_stats();
                 qmodel.shutdown_tp_workers();
                 return 0;

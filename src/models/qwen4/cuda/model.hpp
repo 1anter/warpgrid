@@ -1,5 +1,6 @@
 #pragma once
 #include "certified_lm_head.hpp"
+#include "ngram_suffix_drafter.hpp"
 #include "models/qwen4/config.hpp"
 #include "models/qwen4/loop_sidecar.hpp"
 #include "models/qwen4/cuda/dflash2.hpp"
@@ -279,6 +280,9 @@ public:
     bool head_screen_offload = false;
     int head_screen_bits = 0; // 0 = auto (6 when low_mem && head_screen_offload && K%64==0, else 8), or explicit 6|8
     bool hybrid_cpu_miss = false;
+    bool spec_ngram = false; // SPEC-21: Zero-VRAM CPU N-gram / Suffix speculative decoding
+    std::vector<NgramSuffixDrafter> ngram_drafters;
+    std::vector<std::vector<int32_t>> h_snap_ngram_toks;
     bool draft_nvfp4 = false;
     bool user_no_graph = false;
     bool batch_spec_enabled = true;
@@ -603,7 +607,7 @@ public:
     void fill_cold_moe_metrics(ColdMoeMetrics& cm) const;
     void fill_runtime_profile(RuntimeProfile& p) const; // startup only
     bool supports_ragged_prefill() const { return false; }
-    int  max_dspark_slots() const { return df2.loaded ? (batch_spec_enabled ? max_slots : 1) : 0; }
+    int  max_dspark_slots() const { return (df2.loaded || spec_ngram) ? (batch_spec_enabled ? max_slots : 1) : 0; }
     int  effective_batch_draft_k(int batch_size, int requested_k, bool any_stochastic = false) const {
         if (batch_size <= 1 || requested_k <= 1) return requested_k;
         // At B>=2, CUDA-graphed L=1 batched decode with float4 GDR + batched QSA + batched DFlash2 ctx
@@ -629,6 +633,7 @@ public:
     void commit_dspark_context(int count, int start_pos, int slot_id = 0, int aux_tok_offset = 0);
     void commit_dspark_context_batch(const int32_t* counts, const int32_t* start_pos,
                                      const int32_t* slot_ids, const int32_t* aux_tok_offsets, int B);
+    int try_draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id = 0);
     void draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id = 0,
                       const DFlash2SelectParams* sel_params = nullptr, DraftTokenDist* h_out_q = nullptr);
     void draft_tokens_batch(const int32_t* h_anchors, const int32_t* h_pos, const int32_t* h_slots,
@@ -665,6 +670,7 @@ public:
     void print_profile();
     void reset_loop_stats() { loop_stats.reset(); }
     void print_loop_stats() const { loop_stats.print_summary("warpgrid-qwen4-cuda"); }
+    void print_ngram_stats() const;
     Qwen4LoopStats get_loop_stats() const { return loop_stats; }
     void run_tp_worker_loop();
     void shutdown_tp_workers();
@@ -693,10 +699,16 @@ private:
                      const Qwen4Mxfp8Weight* B_mxfp8 = nullptr, bool reuse_quant_x = false);
     void compute_lm_head_logits(int M, const __nv_bfloat16* A, __nv_bfloat16* C);
     int32_t compute_lm_head_greedy_screened(const __nv_bfloat16* last_h);
+    bool compute_lm_head_sampled_screened_dist(
+        const __nv_bfloat16* last_h, float temp, float top_p,
+        int32_t bias_tok, float bias_val, int top_k, float min_p,
+        const std::vector<std::pair<int32_t, float>>* dry_penalties,
+        std::vector<std::pair<double, int32_t>>& out_dist);
     bool compute_lm_head_sampled_screened(
         const __nv_bfloat16* last_h, float temp, float top_p, std::mt19937& rng,
         int32_t bias_tok, float bias_val, int top_k, float min_p,
         const std::vector<std::pair<int32_t, float>>* dry_penalties, int32_t& out_tok);
+    void ngram_observe(int slot_id, int start_pos, const int32_t* h_tokens, int count);
     void linear_proj_on_stream(int M, int N, int K, const __nv_bfloat16* A, const __nv_bfloat16* B_bf16,
                                const Qwen4Nvfp4Weight& B_fp4, __nv_bfloat16* C, cudaStream_t s);
     void run_dense_nvfp4_tc_slice(int M, int N, int K, const __nv_bfloat16* A,

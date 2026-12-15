@@ -435,15 +435,21 @@ class OpenAIServer : public HttpServerBase {
                 } else if (r->cached_tokens > 0) {
                     int32_t hsid = r->hit_snap_id;
                     model_.restore_boundary_snapshot(r->slot_id, hsid);
-                    restored_df2 = can_resume_dflash2_from_snapshot(
-                        !model_.dflash2_dir.empty(),
-                        r->slot_id,
-                        model_.max_dspark_slots(),
-                        model_.draft_k,
-                        hsid,
-                        r->cached_tokens,
-                        snap_dspark_valid,
-                        snap_dspark_pos);
+                    bool is_ngram_spec = false;
+                    if constexpr (requires { model_.spec_ngram; }) {
+                        is_ngram_spec = model_.spec_ngram && model_.dflash2_dir.empty();
+                    }
+                    restored_df2 = is_ngram_spec
+                        ? (r->slot_id < model_.max_dspark_slots() && model_.draft_k > 0)
+                        : can_resume_dflash2_from_snapshot(
+                              !model_.dflash2_dir.empty(),
+                              r->slot_id,
+                              model_.max_dspark_slots(),
+                              model_.draft_k,
+                              hsid,
+                              r->cached_tokens,
+                              snap_dspark_valid,
+                              snap_dspark_pos);
                     prefix_cache.release_snapshot_pin(hsid);
                     r->hit_snap_id = -1;
                     slot_dspark_valid[r->slot_id] = restored_df2;
@@ -790,7 +796,8 @@ class OpenAIServer : public HttpServerBase {
                 continue;
             }
 
-            // 3. Single active request on slot 0 with DSpark enabled -> speculative decode!
+            // 3. Single active request on slot 0 with DSpark / N-gram enabled -> speculative decode!
+            bool skip_batched_spec = false;
             if (!any_prefilling && active.size() == 1 && (!has_pending || (int)active.size() >= max_slots) && active[0]->slot_id == 0 &&
                 can_use_speculative_slot(active[0]->dspark_ready, model_.draft_k, active[0]->slot_id,
                                          model_.max_dspark_slots(), false, active[0]->temperature))
@@ -862,6 +869,10 @@ class OpenAIServer : public HttpServerBase {
                 } else {
                     verify_k = try_draft_tokens_compat(model_, r->last_tok, r->pos, cur_k, drafts, 0);
                 }
+                if (verify_k <= 0) {
+                    // SPEC-21: Zero-overhead fallthrough on N-gram miss -> normal T=1 sub-graphed decode
+                    skip_batched_spec = true;
+                } else {
                 verify_in[0] = r->last_tok;
                 for (int j = 0; j < verify_k; ++j) verify_in[j + 1] = drafts[j];
                 if (!need_logits_verify && r->dry_tracker.may_penalize_block(drafts, verify_k)) {
@@ -932,11 +943,12 @@ class OpenAIServer : public HttpServerBase {
                     active.clear();
                 }
                 continue;
+                } // else (verify_k > 0)
                 }
             }
 
             // 3b. Batched DSpark speculative decode for B = 1..2 active sequences on DSpark slots (0..1)!
-            if (can_run_batched_speculative((int)dec_indices.size(), model_.max_dspark_slots(), model_.draft_k)) {
+            if (!skip_batched_spec && can_run_batched_speculative((int)dec_indices.size(), model_.max_dspark_slots(), model_.draft_k)) {
                 int B = (int)dec_indices.size();
                 bool all_ds = true;
                 bool any_stochastic = false;
@@ -1082,6 +1094,7 @@ class OpenAIServer : public HttpServerBase {
                             }
                         }
                     }
+                    if (batch_k > 0) {
                     SpecVerifyResult batch_sr[kMaxDFlash2Slots];
                     if (!any_stochastic) {
                         for (int b = 0; b < B; ++b) {
@@ -1198,6 +1211,7 @@ class OpenAIServer : public HttpServerBase {
                         vcap_cost_tracker.observe(B, L, max_seq_pos, round_ms, model_.tp_size);
                     }
                     continue;
+                    } // if (batch_k > 0)
                     }
                 }
             }

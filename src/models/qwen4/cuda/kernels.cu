@@ -10647,6 +10647,103 @@ __global__ void qwen4_nvfp4_gs_gemv_t1_2row_kernel(
     }
 }
 
+// SPEC-21: Weight-reusing small-M (M = 2..8) NVFP4 W4A16 GEMM (1 row/warp, uint4 16B weight loads,
+// 1x E2M1 dequant reused across all M tokens in registers, exact FP32 accumulation, 0 B spills).
+// Eliminates M-times VRAM weight re-reading during speculative verify (L=2..8) and small-batch decode.
+template <int M_TOK>
+__global__ void qwen4_nvfp4_gs_gemm_small_m_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const uint8_t* __restrict__ w_fp4,
+    const uint8_t* __restrict__ w_sc,
+    float gscale,
+    __nv_bfloat16* __restrict__ out,
+    int N, int K,
+    int split_row,
+    float gscale2) {
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int n = blockIdx.x * 4 + wid;
+    if (n >= N) return;
+
+    const int K_32 = K >> 5;
+    const int K_8 = K >> 3;  // uint4 elements per activation row (8 BF16 = 16 B)
+    const uint4* w_row = reinterpret_cast<const uint4*>(w_fp4 + (size_t)n * (K >> 1));
+    const uint16_t* sc_row = reinterpret_cast<const uint16_t*>(w_sc + (size_t)n * (K >> 4));
+    const uint4* x4_base = reinterpret_cast<const uint4*>(x);
+
+    float acc[M_TOK];
+    #pragma unroll
+    for (int m = 0; m < M_TOK; ++m) acc[m] = 0.0f;
+
+    for (int g = lane; g < K_32; g += 32) {
+        uint4 w = __ldcs(&w_row[g]);
+        uint16_t s = __ldcs(&sc_row[g]);
+        float sc_lo = q4_fp8_e4m3_to_f32(s & 0xFFu);
+        float sc_hi = q4_fp8_e4m3_to_f32(s >> 8);
+
+        // Unpack first 16 E2M1 weights once and reuse across all M_TOK activations.
+        // Interleaved p0[p], p1[p] FMA order is 0-ULP bit-exact to qwen4_nvfp4_gs_gemv_t1_2row_kernel (T=1 decode)!
+        float2 wf[8];
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            wf[p]     = __half22float2(q4_e2m1x2_to_half2((w.x >> (p * 8)) & 0xFFu));
+            wf[p + 4] = __half22float2(q4_e2m1x2_to_half2((w.y >> (p * 8)) & 0xFFu));
+        }
+        #pragma unroll
+        for (int m = 0; m < M_TOK; ++m) {
+            const uint4* xm = x4_base + (size_t)m * K_8 + g * 4;
+            uint4 x0 = __ldg(&xm[0]);
+            uint4 x1 = __ldg(&xm[1]);
+            const __nv_bfloat162* p0 = reinterpret_cast<const __nv_bfloat162*>(&x0);
+            const __nv_bfloat162* p1 = reinterpret_cast<const __nv_bfloat162*>(&x1);
+            float bsum = 0.0f;
+            #pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                float2 xf0 = __bfloat1622float2(p0[p]);
+                bsum = fmaf(wf[p].x, xf0.x, bsum);
+                bsum = fmaf(wf[p].y, xf0.y, bsum);
+                float2 xf1 = __bfloat1622float2(p1[p]);
+                bsum = fmaf(wf[p + 4].x, xf1.x, bsum);
+                bsum = fmaf(wf[p + 4].y, xf1.y, bsum);
+            }
+            acc[m] = fmaf(bsum, sc_lo, acc[m]);
+        }
+
+        // Unpack second 16 E2M1 weights once (reusing wf[8] registers) and reuse across M_TOK activations
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            wf[p]     = __half22float2(q4_e2m1x2_to_half2((w.z >> (p * 8)) & 0xFFu));
+            wf[p + 4] = __half22float2(q4_e2m1x2_to_half2((w.w >> (p * 8)) & 0xFFu));
+        }
+        #pragma unroll
+        for (int m = 0; m < M_TOK; ++m) {
+            const uint4* xm = x4_base + (size_t)m * K_8 + g * 4;
+            uint4 x2 = __ldg(&xm[2]);
+            uint4 x3 = __ldg(&xm[3]);
+            const __nv_bfloat162* p2 = reinterpret_cast<const __nv_bfloat162*>(&x2);
+            const __nv_bfloat162* p3 = reinterpret_cast<const __nv_bfloat162*>(&x3);
+            float bsum = 0.0f;
+            #pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                float2 xf2 = __bfloat1622float2(p2[p]);
+                bsum = fmaf(wf[p].x, xf2.x, bsum);
+                bsum = fmaf(wf[p].y, xf2.y, bsum);
+                float2 xf3 = __bfloat1622float2(p3[p]);
+                bsum = fmaf(wf[p + 4].x, xf3.x, bsum);
+                bsum = fmaf(wf[p + 4].y, xf3.y, bsum);
+            }
+            acc[m] = fmaf(bsum, sc_hi, acc[m]);
+        }
+    }
+
+    const float eff_gs = (split_row > 0 && n >= split_row) ? gscale2 : gscale;
+    #pragma unroll
+    for (int m = 0; m < M_TOK; ++m) {
+        float v = q4_warp_sum(acc[m]) * eff_gs;
+        if (lane == 0) out[(size_t)m * N + n] = __float2bfloat16(v);
+    }
+}
+
 void launch_qwen4_nvfp4_gs_gemm(
     const __nv_bfloat16* x,
     const uint8_t* w_fp4,
@@ -10662,6 +10759,18 @@ void launch_qwen4_nvfp4_gs_gemm(
         qwen4_nvfp4_gs_gemv_t1_2row_kernel<<<(N + 7) / 8, 128, 0, stream>>>(
             x, w_fp4, w_sc, gscale, out, N, K, split_row, gscale2);
         return;
+    }
+    if (M >= 2 && M <= 8 && (K & 31) == 0) {
+        const int blocks = (N + 3) / 4;
+        switch (M) {
+            case 2: qwen4_nvfp4_gs_gemm_small_m_kernel<2><<<blocks, 128, 0, stream>>>(x, w_fp4, w_sc, gscale, out, N, K, split_row, gscale2); return;
+            case 3: qwen4_nvfp4_gs_gemm_small_m_kernel<3><<<blocks, 128, 0, stream>>>(x, w_fp4, w_sc, gscale, out, N, K, split_row, gscale2); return;
+            case 4: qwen4_nvfp4_gs_gemm_small_m_kernel<4><<<blocks, 128, 0, stream>>>(x, w_fp4, w_sc, gscale, out, N, K, split_row, gscale2); return;
+            case 5: qwen4_nvfp4_gs_gemm_small_m_kernel<5><<<blocks, 128, 0, stream>>>(x, w_fp4, w_sc, gscale, out, N, K, split_row, gscale2); return;
+            case 6: qwen4_nvfp4_gs_gemm_small_m_kernel<6><<<blocks, 128, 0, stream>>>(x, w_fp4, w_sc, gscale, out, N, K, split_row, gscale2); return;
+            case 7: qwen4_nvfp4_gs_gemm_small_m_kernel<7><<<blocks, 128, 0, stream>>>(x, w_fp4, w_sc, gscale, out, N, K, split_row, gscale2); return;
+            case 8: qwen4_nvfp4_gs_gemm_small_m_kernel<8><<<blocks, 128, 0, stream>>>(x, w_fp4, w_sc, gscale, out, N, K, split_row, gscale2); return;
+        }
     }
     dim3 grid((N + 3) / 4, M);
     qwen4_nvfp4_gs_gemm_kernel<<<grid, 128, 0, stream>>>(
