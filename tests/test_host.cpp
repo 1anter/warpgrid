@@ -140,6 +140,7 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "../src/vision_preprocess.hpp"
 #include "../src/gguf_loader.hpp"
 #include "../src/model_family.hpp"
+#include "../src/ngram_drafter.hpp"
 #include "../src/lifecycle.hpp"
 #include "../src/generic_model.hpp"
 #include "../src/server.hpp"
@@ -5835,6 +5836,394 @@ static void test_qwen4_q3_16gb_cold_moe_plan() {
     EXPECT_TRUE(plan.enable_cold_moe);
     EXPECT_TRUE(plan.cold_pool_slots >= 6800);
     EXPECT_TRUE(plan.est_total_gib <= plan.wired_budget_gib + 1e-6);
+}
+
+static ink::Qwen4VerifySnapshotPlanInput qwen4_verify_snapshot_plan_input() {
+    ink::Qwen4VerifySnapshotPlanInput in;
+    in.num_linear_layers = 30;
+    in.num_full_layers = 10;
+    in.slots = 4;
+    in.lin_conv_state_bytes = sizeof(uint16_t) * 3u * 8192u;
+    in.lin_ssm_state_bytes = sizeof(float) * 32u * 128u * 128u;
+    in.idx_k_tail_bytes = sizeof(uint16_t) * 4u * 128u;
+    in.ple_conv_state_bytes = sizeof(uint16_t) * 9u * 8192u;
+    in.dflash2_pipelines_ready = true;
+    return in;
+}
+
+static const size_t kQwen4VerifySnapPerSlotBytes =
+    30u * 8u * (49152u + 2097152u) + 10u * 8u * 1024u + 8u * 147456u;
+
+static void test_qwen4_verify_snapshot_plan_dflash2_only() {
+    auto in = qwen4_verify_snapshot_plan_input();
+    in.dflash2_requested = true;
+    auto plan = ink::plan_qwen4_verify_snapshots(in);
+    EXPECT_TRUE(plan.dflash2_enabled);
+    EXPECT_TRUE(plan.allocate);
+    EXPECT_TRUE(plan.conv_snap_bytes == 8u * 49152u);
+    EXPECT_TRUE(plan.ssm_snap_bytes == 8u * 2097152u);
+    EXPECT_TRUE(plan.qsa_tail_snap_bytes == 8u * 1024u);
+    EXPECT_TRUE(plan.ple_conv_snap_bytes == 8u * 147456u);
+    EXPECT_TRUE(plan.per_slot_bytes == kQwen4VerifySnapPerSlotBytes);
+    EXPECT_TRUE(plan.per_slot_bytes == 516374528u);
+    EXPECT_TRUE(plan.total_bytes == 4u * kQwen4VerifySnapPerSlotBytes);
+
+    in.dflash2_pipelines_ready = false;
+    plan = ink::plan_qwen4_verify_snapshots(in);
+    EXPECT_TRUE(!plan.dflash2_enabled);
+    EXPECT_TRUE(!plan.allocate);
+    EXPECT_TRUE(plan.total_bytes == 0u);
+}
+
+static void test_qwen4_verify_snapshot_plan_spec_ngram_only() {
+    auto in = qwen4_verify_snapshot_plan_input();
+    in.spec_ngram = true;
+    auto plan = ink::plan_qwen4_verify_snapshots(in);
+    EXPECT_TRUE(!plan.dflash2_enabled);
+    EXPECT_TRUE(plan.allocate);
+    EXPECT_TRUE(plan.per_slot_bytes == kQwen4VerifySnapPerSlotBytes);
+    EXPECT_TRUE(plan.total_bytes == 4u * kQwen4VerifySnapPerSlotBytes);
+
+    auto df = qwen4_verify_snapshot_plan_input();
+    df.dflash2_requested = true;
+    auto df_plan = ink::plan_qwen4_verify_snapshots(df);
+    EXPECT_TRUE(plan.conv_snap_bytes == df_plan.conv_snap_bytes);
+    EXPECT_TRUE(plan.ssm_snap_bytes == df_plan.ssm_snap_bytes);
+    EXPECT_TRUE(plan.qsa_tail_snap_bytes == df_plan.qsa_tail_snap_bytes);
+    EXPECT_TRUE(plan.ple_conv_snap_bytes == df_plan.ple_conv_snap_bytes);
+
+    df.spec_ngram = true;
+    auto both = ink::plan_qwen4_verify_snapshots(df);
+    EXPECT_TRUE(both.dflash2_enabled);
+    EXPECT_TRUE(both.allocate);
+    EXPECT_TRUE(both.total_bytes == df_plan.total_bytes);
+
+    in.slots = 1;
+    plan = ink::plan_qwen4_verify_snapshots(in);
+    EXPECT_TRUE(plan.total_bytes == kQwen4VerifySnapPerSlotBytes);
+}
+
+static void test_qwen4_verify_snapshot_plan_spec_ngram_cold_moe() {
+    auto in = qwen4_verify_snapshot_plan_input();
+    in.cold_moe_active = true;
+    in.dflash2_requested = true;
+    auto plan = ink::plan_qwen4_verify_snapshots(in);
+    EXPECT_TRUE(!plan.dflash2_enabled);
+    EXPECT_TRUE(!plan.allocate);
+    EXPECT_TRUE(plan.total_bytes == 0u);
+
+    in.spec_ngram = true;
+    plan = ink::plan_qwen4_verify_snapshots(in);
+    EXPECT_TRUE(!plan.dflash2_enabled);
+    EXPECT_TRUE(plan.allocate);
+    EXPECT_TRUE(plan.per_slot_bytes == kQwen4VerifySnapPerSlotBytes);
+    EXPECT_TRUE(plan.total_bytes == 4u * kQwen4VerifySnapPerSlotBytes);
+}
+
+static void test_qwen4_verify_snapshot_plan_zero_slots() {
+    auto in = qwen4_verify_snapshot_plan_input();
+    in.slots = 0;
+    in.spec_ngram = true;
+    in.dflash2_requested = true;
+    auto plan = ink::plan_qwen4_verify_snapshots(in);
+    EXPECT_TRUE(plan.dflash2_enabled);
+    EXPECT_TRUE(!plan.allocate);
+    EXPECT_TRUE(plan.conv_snap_bytes == 0u);
+    EXPECT_TRUE(plan.per_slot_bytes == 0u);
+    EXPECT_TRUE(plan.total_bytes == 0u);
+}
+
+static bool qwen4_memory_plans_equal(const ink::Qwen4MetalMemoryPlan& a, const ink::Qwen4MetalMemoryPlan& b) {
+    return a.gpu_low_mem == b.gpu_low_mem && a.fp8_dense == b.fp8_dense && a.nvme_embed == b.nvme_embed &&
+           a.nvme_ple == b.nvme_ple && a.kv_nvme == b.kv_nvme && a.enable_cold_moe == b.enable_cold_moe &&
+           a.budget_impossible == b.budget_impossible &&
+           a.num_resident_moe_layers == b.num_resident_moe_layers &&
+           a.num_cold_moe_layers == b.num_cold_moe_layers && a.cold_pool_slots == b.cold_pool_slots &&
+           a.final_slots == b.final_slots && a.final_seq == b.final_seq && a.final_chunk == b.final_chunk &&
+           a.wired_budget_gib == b.wired_budget_gib && a.avail_kv_gib == b.avail_kv_gib &&
+           a.est_kv_gib == b.est_kv_gib && a.min_required_gib == b.min_required_gib &&
+           a.est_total_gib == b.est_total_gib && a.est_verify_snap_gib == b.est_verify_snap_gib;
+}
+
+static void test_qwen4_memory_plan_spec_ngram_off_unchanged() {
+    constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+    ink::Qwen4MetalMemoryPlanInput lo;
+    auto p = ink::plan_qwen4_metal_memory(lo);
+    EXPECT_TRUE(p.enable_cold_moe);
+    EXPECT_TRUE(p.cold_pool_slots == 2745);
+    EXPECT_TRUE(p.final_slots == 1);
+    EXPECT_TRUE(p.final_seq == 16384);
+    EXPECT_TRUE(p.est_verify_snap_gib == 0.0);
+    EXPECT_TRUE(p.min_required_gib ==
+                (lo.dense_gib + 0.25) + 256.0 * ((double)lo.expert_bytes / kGiB) +
+                ink::estimate_qwen4_metal_kv_gib(lo, 1, 2048));
+    EXPECT_TRUE(p.est_total_gib ==
+                (lo.dense_gib + 0.25) + p.est_kv_gib + 2745.0 * ((double)lo.expert_bytes / kGiB));
+
+    ink::Qwen4MetalMemoryPlanInput hi;
+    hi.phys_ram_gib = 128.0;
+    hi.gpu_ws_gib = 96.0;
+    auto q = ink::plan_qwen4_metal_memory(hi);
+    EXPECT_TRUE(!q.enable_cold_moe);
+    EXPECT_TRUE(q.final_slots == 4);
+    EXPECT_TRUE(q.final_seq == 32768);
+    EXPECT_TRUE(q.est_verify_snap_gib == 0.0);
+    const double full_weight = hi.dense_gib + hi.ple_table_gib + 0.45 + hi.moe_gib;
+    EXPECT_TRUE(q.min_required_gib == full_weight + ink::estimate_qwen4_metal_kv_gib(hi, 1, 2048));
+    EXPECT_TRUE(q.est_total_gib == full_weight + q.est_kv_gib);
+
+    // ple_conv_state_bytes only matters once spec_ngram is set.
+    auto lo2 = lo;
+    lo2.ple_conv_state_bytes = 999999999u;
+    EXPECT_TRUE(qwen4_memory_plans_equal(ink::plan_qwen4_metal_memory(lo2), p));
+    auto hi2 = hi;
+    hi2.ple_conv_state_bytes = 999999999u;
+    EXPECT_TRUE(qwen4_memory_plans_equal(ink::plan_qwen4_metal_memory(hi2), q));
+}
+
+static void test_qwen4_memory_plan_spec_ngram_cold_moe_16gb() {
+    constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+    ink::Qwen4MetalMemoryPlanInput in;
+    in.phys_ram_gib = 16.0;
+    in.gpu_ws_gib = 10.67;
+    auto base = ink::plan_qwen4_metal_memory(in);
+    in.spec_ngram = true;
+    auto plan = ink::plan_qwen4_metal_memory(in);
+
+    const double snap_gib = ink::estimate_qwen4_metal_verify_snap_gib(in, 1);
+    EXPECT_TRUE(snap_gib * kGiB == (double)kQwen4VerifySnapPerSlotBytes);
+    EXPECT_TRUE(!plan.budget_impossible);
+    EXPECT_TRUE(plan.enable_cold_moe);
+    EXPECT_TRUE(plan.final_slots == 1);
+    EXPECT_TRUE(plan.final_slots == base.final_slots);
+    EXPECT_TRUE(plan.final_seq == base.final_seq);
+    EXPECT_TRUE(plan.est_kv_gib == base.est_kv_gib);
+    EXPECT_TRUE(plan.est_verify_snap_gib == snap_gib);
+    EXPECT_TRUE(plan.min_required_gib == base.min_required_gib + snap_gib);
+
+    const double per_expert_gib = (double)in.expert_bytes / kGiB;
+    const int freed_experts = base.cold_pool_slots - plan.cold_pool_slots;
+    EXPECT_TRUE(base.cold_pool_slots == 2745);
+    EXPECT_TRUE(plan.cold_pool_slots == 2453);
+    EXPECT_TRUE((double)freed_experts * per_expert_gib >= snap_gib);
+    EXPECT_TRUE((double)(freed_experts - 1) * per_expert_gib < snap_gib);
+    EXPECT_TRUE(plan.est_total_gib <= plan.wired_budget_gib);
+    EXPECT_TRUE(base.est_total_gib + snap_gib > plan.wired_budget_gib);
+    const double expected_delta_gib = snap_gib - (double)freed_experts * per_expert_gib;
+    EXPECT_TRUE(std::fabs((plan.est_total_gib - base.est_total_gib) - expected_delta_gib) < 1e-9);
+}
+
+static void test_qwen4_memory_plan_spec_ngram_resident_128gb() {
+    ink::Qwen4MetalMemoryPlanInput in;
+    in.phys_ram_gib = 128.0;
+    in.gpu_ws_gib = 96.0;
+    auto base = ink::plan_qwen4_metal_memory(in);
+    in.spec_ngram = true;
+    auto plan = ink::plan_qwen4_metal_memory(in);
+    EXPECT_TRUE(!plan.enable_cold_moe);
+    EXPECT_TRUE(!plan.nvme_ple);
+    EXPECT_TRUE(plan.final_slots == 4);
+    EXPECT_TRUE(plan.final_seq == base.final_seq);
+    EXPECT_TRUE(plan.est_verify_snap_gib == ink::estimate_qwen4_metal_verify_snap_gib(in, 4));
+    EXPECT_TRUE(plan.est_total_gib == base.est_total_gib + plan.est_verify_snap_gib);
+    EXPECT_TRUE(plan.min_required_gib == base.min_required_gib + ink::estimate_qwen4_metal_verify_snap_gib(in, 1));
+    EXPECT_TRUE(plan.est_total_gib <= plan.wired_budget_gib);
+
+    in.requested_slots = 64;
+    in.spec_ngram = false;
+    base = ink::plan_qwen4_metal_memory(in);
+    in.spec_ngram = true;
+    plan = ink::plan_qwen4_metal_memory(in);
+    EXPECT_TRUE(base.final_slots == 63);
+    EXPECT_TRUE(plan.final_slots == 37);
+    EXPECT_TRUE(plan.final_seq == 32768);
+    EXPECT_TRUE(plan.est_verify_snap_gib == ink::estimate_qwen4_metal_verify_snap_gib(in, 37));
+    EXPECT_TRUE(plan.est_total_gib <= plan.wired_budget_gib);
+    EXPECT_TRUE(base.est_total_gib + ink::estimate_qwen4_metal_verify_snap_gib(in, 63) > plan.wired_budget_gib);
+
+    in.requested_slots = 4;
+    in.vram_budget_gb = 42.0;
+    in.no_hybrid_flag = true;
+    in.nvme_ple_env_set = true;
+    in.nvme_ple_env_val = false;
+    in.spec_ngram = false;
+    EXPECT_TRUE(!ink::plan_qwen4_metal_memory(in).budget_impossible);
+    in.spec_ngram = true;
+    EXPECT_TRUE(ink::plan_qwen4_metal_memory(in).budget_impossible);
+}
+
+static void test_qwen4_verify_snapshot_plan_neither() {
+    auto in = qwen4_verify_snapshot_plan_input();
+    auto plan = ink::plan_qwen4_verify_snapshots(in);
+    EXPECT_TRUE(!plan.dflash2_enabled);
+    EXPECT_TRUE(!plan.allocate);
+    EXPECT_TRUE(plan.conv_snap_bytes == 0u);
+    EXPECT_TRUE(plan.ssm_snap_bytes == 0u);
+    EXPECT_TRUE(plan.qsa_tail_snap_bytes == 0u);
+    EXPECT_TRUE(plan.ple_conv_snap_bytes == 0u);
+    EXPECT_TRUE(plan.per_slot_bytes == 0u);
+    EXPECT_TRUE(plan.total_bytes == 0u);
+
+    in.cold_moe_active = true;
+    plan = ink::plan_qwen4_verify_snapshots(in);
+    EXPECT_TRUE(!plan.allocate);
+    EXPECT_TRUE(plan.total_bytes == 0u);
+}
+
+static void test_qwen4_memory_plan_spec_ngram_auto_kv_nvme_uses_snapshot_room() {
+    ink::Qwen4MetalMemoryPlanInput in;
+    in.phys_ram_gib = 128.0;
+    in.gpu_ws_gib = 96.0;
+    in.requested_slots = 1;
+    in.requested_seq = 262144;
+    const double full_weight = ink::plan_qwen4_metal_memory(in).min_required_gib -
+                               ink::estimate_qwen4_metal_kv_gib(in, 1, 2048);
+    const double kv = ink::estimate_qwen4_metal_kv_gib(in, 1, 262144);
+    const double snap = ink::estimate_qwen4_metal_verify_snap_gib(in, 1);
+    EXPECT_TRUE(snap > 0.4);
+    // KV fits the budget alone, but not next to the verify snapshots.
+    in.vram_budget_gb = full_weight + kv + 0.25;
+
+    auto base = ink::plan_qwen4_metal_memory(in);
+    EXPECT_TRUE(!base.budget_impossible);
+    EXPECT_TRUE(!base.enable_cold_moe);
+    EXPECT_TRUE(!base.kv_nvme);
+    EXPECT_EQ(base.final_seq, 262144);
+    EXPECT_TRUE(base.est_kv_gib == kv);
+    EXPECT_TRUE(base.est_verify_snap_gib == 0.0);
+
+    in.spec_ngram = true;
+    auto plan = ink::plan_qwen4_metal_memory(in);
+    EXPECT_TRUE(!plan.budget_impossible);
+    EXPECT_TRUE(!plan.enable_cold_moe);
+    EXPECT_TRUE(plan.kv_nvme);
+    EXPECT_EQ(plan.final_slots, 1);
+    EXPECT_EQ(plan.final_seq, 262144);
+    EXPECT_TRUE(plan.est_kv_gib == ink::estimate_qwen4_metal_kv_nvme_gib(in, 1, 262144));
+    EXPECT_TRUE(plan.est_verify_snap_gib == snap);
+    EXPECT_TRUE(plan.est_total_gib <= plan.wired_budget_gib);
+
+    // An explicit WARPGRID_Q4_KV_NVME=0 still wins: the context shrinks instead.
+    in.kv_nvme_env_set = true;
+    in.kv_nvme_env_val = false;
+    plan = ink::plan_qwen4_metal_memory(in);
+    EXPECT_TRUE(!plan.kv_nvme);
+    EXPECT_EQ(plan.final_seq, 131072);
+
+    // Enough room for KV and snapshots together: no NVMe KV, with or without --spec-ngram.
+    in.kv_nvme_env_set = false;
+    in.vram_budget_gb = full_weight + kv + snap + 0.25;
+    plan = ink::plan_qwen4_metal_memory(in);
+    EXPECT_TRUE(!plan.kv_nvme);
+    EXPECT_EQ(plan.final_seq, 262144);
+    in.spec_ngram = false;
+    EXPECT_TRUE(!ink::plan_qwen4_metal_memory(in).kv_nvme);
+
+    // At or below 131072 tokens the automatic switch never applies.
+    in.spec_ngram = true;
+    in.requested_seq = 131072;
+    in.vram_budget_gb = full_weight + ink::estimate_qwen4_metal_kv_gib(in, 1, 131072) + 0.25;
+    plan = ink::plan_qwen4_metal_memory(in);
+    EXPECT_TRUE(!plan.kv_nvme);
+    EXPECT_EQ(plan.final_seq, 65536);
+}
+
+static void test_qwen4_memory_plan_for_drafter_dflash2_wins_uncharged() {
+    ink::Qwen4MetalMemoryPlanInput in;
+    in.phys_ram_gib = 128.0;
+    in.gpu_ws_gib = 96.0;
+    in.requested_slots = 64;
+    const auto dflash2_only = ink::plan_qwen4_metal_memory(in);
+    in.spec_ngram = true;
+    const auto ngram = ink::plan_qwen4_metal_memory(in);
+    EXPECT_EQ(dflash2_only.final_slots, 63);
+    EXPECT_EQ(ngram.final_slots, 37);
+
+    // Resident MoE and DFlash2 usable: DFlash2 will draft, so the plan is the plain --dflash2 one.
+    EXPECT_TRUE(qwen4_memory_plans_equal(ink::plan_qwen4_metal_memory_for_drafter(in, true), dflash2_only));
+    // DFlash2 not requested or its pipelines missing: the N-gram drafter runs and its snapshots are charged.
+    EXPECT_TRUE(qwen4_memory_plans_equal(ink::plan_qwen4_metal_memory_for_drafter(in, false), ngram));
+    // Without --spec-ngram the wrapper changes nothing.
+    in.spec_ngram = false;
+    EXPECT_TRUE(qwen4_memory_plans_equal(ink::plan_qwen4_metal_memory_for_drafter(in, true), dflash2_only));
+    EXPECT_TRUE(qwen4_memory_plans_equal(ink::plan_qwen4_metal_memory_for_drafter(in, false), dflash2_only));
+
+    // Cold-MoE skips DFlash2, so the N-gram drafter takes over and stays charged.
+    ink::Qwen4MetalMemoryPlanInput lo;
+    lo.phys_ram_gib = 16.0;
+    lo.gpu_ws_gib = 10.67;
+    lo.spec_ngram = true;
+    const auto cold = ink::plan_qwen4_metal_memory(lo);
+    EXPECT_TRUE(cold.enable_cold_moe);
+    EXPECT_TRUE(cold.est_verify_snap_gib > 0.4);
+    EXPECT_TRUE(qwen4_memory_plans_equal(ink::plan_qwen4_metal_memory_for_drafter(lo, true), cold));
+
+    // The snapshot charge alone would push the plan over a tight budget; with DFlash2 usable it is not applied.
+    ink::Qwen4MetalMemoryPlanInput tight;
+    tight.phys_ram_gib = 128.0;
+    tight.gpu_ws_gib = 96.0;
+    tight.vram_budget_gb = 42.0;
+    tight.no_hybrid_flag = true;
+    tight.nvme_ple_env_set = true;
+    tight.nvme_ple_env_val = false;
+    const auto tight_df2 = ink::plan_qwen4_metal_memory(tight);
+    EXPECT_TRUE(!tight_df2.budget_impossible);
+    tight.spec_ngram = true;
+    EXPECT_TRUE(ink::plan_qwen4_metal_memory(tight).budget_impossible);
+    EXPECT_TRUE(qwen4_memory_plans_equal(ink::plan_qwen4_metal_memory_for_drafter(tight, true), tight_df2));
+    EXPECT_TRUE(ink::plan_qwen4_metal_memory_for_drafter(tight, false).budget_impossible);
+
+    ink::Qwen4MetalMemoryPlanInput boundary = tight;
+    boundary.no_hybrid_flag = false;
+    boundary.spec_ngram = false;
+    const auto boundary_df2 = ink::plan_qwen4_metal_memory(boundary);
+    EXPECT_TRUE(!boundary_df2.enable_cold_moe);
+    EXPECT_TRUE(!boundary_df2.budget_impossible);
+    boundary.spec_ngram = true;
+    const auto boundary_ngram = ink::plan_qwen4_metal_memory(boundary);
+    EXPECT_TRUE(boundary_ngram.enable_cold_moe);
+    EXPECT_TRUE(qwen4_memory_plans_equal(ink::plan_qwen4_metal_memory_for_drafter(boundary, true), boundary_df2));
+    EXPECT_TRUE(qwen4_memory_plans_equal(ink::plan_qwen4_metal_memory_for_drafter(boundary, false), boundary_ngram));
+}
+
+static void test_qwen4_spec_drafter_selection() {
+    using D = ink::Qwen4SpecDrafter;
+    auto p = ink::select_qwen4_spec_drafter(false, 8, false, false, 0);
+    EXPECT_TRUE(p.drafter == D::None);
+    EXPECT_EQ(p.draft_k, 0);
+    // --dflash2 requested but skipped (Cold-MoE), no --spec-ngram: nothing drafts, draft_k is left alone.
+    p = ink::select_qwen4_spec_drafter(false, 8, false, true, 5);
+    EXPECT_TRUE(p.drafter == D::None);
+    EXPECT_EQ(p.draft_k, 5);
+
+    p = ink::select_qwen4_spec_drafter(false, 8, true, true, 0);
+    EXPECT_TRUE(p.drafter == D::Ngram);
+    EXPECT_EQ(p.draft_k, ink::kQwen4NgramDefaultDraftK);
+    EXPECT_EQ(p.draft_k, 5);
+    p = ink::select_qwen4_spec_drafter(false, 8, true, true, 3);
+    EXPECT_TRUE(p.drafter == D::Ngram);
+    EXPECT_EQ(p.draft_k, 3);
+    p = ink::select_qwen4_spec_drafter(false, 8, true, true, 64);
+    EXPECT_TRUE(p.drafter == D::Ngram);
+    EXPECT_EQ(p.draft_k, (int)ink::kQwen4VerifyMaxTokens - 1);
+    EXPECT_EQ(p.draft_k, 7);
+    p = ink::select_qwen4_spec_drafter(false, 8, true, true, -4);
+    EXPECT_EQ(p.draft_k, 5);
+
+    // Both flags: DFlash2 wins when it loaded, capped by its block size.
+    p = ink::select_qwen4_spec_drafter(true, 8, true, true, 5);
+    EXPECT_TRUE(p.drafter == D::DFlash2);
+    EXPECT_EQ(p.draft_k, 5);
+    p = ink::select_qwen4_spec_drafter(true, 4, true, true, 7);
+    EXPECT_TRUE(p.drafter == D::DFlash2);
+    EXPECT_EQ(p.draft_k, 3);
+    p = ink::select_qwen4_spec_drafter(true, 8, false, true, 7);
+    EXPECT_TRUE(p.drafter == D::DFlash2);
+    EXPECT_EQ(p.draft_k, 7);
+
+    // No rollback state, no speculation.
+    p = ink::select_qwen4_spec_drafter(false, 8, true, false, 5);
+    EXPECT_TRUE(p.drafter == D::None);
 }
 
 static void test_metal_smallbox_cold_pool_cap() {
@@ -13553,6 +13942,655 @@ static void test_android_mobile_c_api_hw_metrics_and_tiny_gguf_smoke() {
     printf("  [android-mobile-api] hw_json + load(kv=q8) + stream(%d tok) + reentry/deferred-unload + strict-utf8 PASS\n", n_gen);
 }
 
+static void test_ngram_drafter_lookup_hit_miss_and_match_preference() {
+    int32_t d[8];
+    auto reset = [&]() { for (auto& x : d) x = -7; };
+
+    // Hit: repeated 4-gram [10,11,12,13] -> continuation copied in order.
+    const std::vector<int32_t> rep = {10, 11, 12, 13, 14, 15, 16, 17, 10, 11, 12};
+    reset();
+    EXPECT_EQ(ink::ngram_lookup(rep, 13, 5, 5, d), 5);
+    EXPECT_TRUE(d[0] == 14 && d[1] == 15 && d[2] == 16 && d[3] == 17 && d[4] == 10);
+    EXPECT_EQ(d[5], -7);
+
+    // Miss: anchor never seen, and anchor seen but with a different preceding token. out_drafts untouched.
+    reset();
+    EXPECT_EQ(ink::ngram_lookup(rep, 99, 5, 5, d), 0);
+    for (int32_t x : d) EXPECT_EQ(x, -7);
+    const std::vector<int32_t> uniq = {1, 2, 3, 4, 5};
+    EXPECT_EQ(ink::ngram_lookup(uniq, 3, 5, 5, d), 0);
+    for (int32_t x : d) EXPECT_EQ(x, -7);
+
+    // Longest match wins: the older 4-gram [1,2,3,9] beats the more recent 2-gram [3,9].
+    const std::vector<int32_t> four = {1, 2, 3, 9, 50, 51, 7, 3, 9, 60, 61, 1, 2, 3};
+    reset();
+    EXPECT_EQ(ink::ngram_lookup(four, 9, 4, 4, d), 4);
+    EXPECT_TRUE(d[0] == 50 && d[1] == 51 && d[2] == 7 && d[3] == 3);
+
+    // The older 4-gram [1,2,3,9] beats the more recent 3-gram [2,3,9] (preceded by 7, so not a 4-gram).
+    const std::vector<int32_t> four_vs_three = {1, 2, 3, 9, 50, 7, 2, 3, 9, 60, 1, 2, 3};
+    reset();
+    EXPECT_EQ(ink::ngram_lookup(four_vs_three, 9, 1, 1, d), 1);
+    EXPECT_EQ(d[0], 50);
+
+    // Order stops at 4: the older 5-token match [1,2,3,4,9] is not preferred over the more recent 4-gram [2,3,4,9].
+    const std::vector<int32_t> no_five = {1, 2, 3, 4, 9, 50, 7, 2, 3, 4, 9, 60, 1, 2, 3, 4};
+    reset();
+    EXPECT_EQ(ink::ngram_lookup(no_five, 9, 1, 1, d), 1);
+    EXPECT_EQ(d[0], 60);
+
+    // No 4-gram: the older 3-gram [2,3,9] beats the more recent 2-gram [3,9].
+    const std::vector<int32_t> three = {5, 2, 3, 9, 50, 7, 3, 9, 60, 8, 2, 3};
+    reset();
+    EXPECT_EQ(ink::ngram_lookup(three, 9, 2, 2, d), 2);
+    EXPECT_TRUE(d[0] == 50 && d[1] == 7);
+    EXPECT_EQ(d[2], -7);
+
+    // Only a 2-gram [3,9] exists.
+    const std::vector<int32_t> two = {7, 3, 9, 60, 61, 4, 3};
+    reset();
+    EXPECT_EQ(ink::ngram_lookup(two, 9, 3, 3, d), 3);
+    EXPECT_TRUE(d[0] == 60 && d[1] == 61 && d[2] == 4);
+
+    // Same n matched twice: the most recent occurrence wins; avail (3) < k (5) pads with hist.back().
+    const std::vector<int32_t> recent = {1, 2, 9, 50, 1, 2, 9, 60, 1, 2};
+    reset();
+    EXPECT_EQ(ink::ngram_lookup(recent, 9, 5, 5, d), 3);
+    EXPECT_TRUE(d[0] == 60 && d[1] == 1 && d[2] == 2);
+    EXPECT_TRUE(d[3] == 2 && d[4] == 2);
+    EXPECT_EQ(d[5], -7);
+
+    // max_drafts < k (probe): only max_drafts continuation tokens, the rest of [0, k) padded.
+    reset();
+    EXPECT_EQ(ink::ngram_lookup(rep, 13, 2, 5, d), 2);
+    EXPECT_TRUE(d[0] == 14 && d[1] == 15);
+    EXPECT_TRUE(d[2] == 12 && d[3] == 12 && d[4] == 12);
+    EXPECT_EQ(d[5], -7);
+}
+
+static void test_ngram_drafter_lookup_bounds_safety() {
+    const std::vector<int32_t> h = {1, 2, 1};
+    const std::vector<int32_t> rep = {10, 11, 12, 13, 14, 15, 16, 17, 10, 11, 12};
+    int32_t buf[10];
+    int32_t* out = buf + 4;
+    auto reset = [&]() { for (auto& x : buf) x = -7; };
+    auto untouched = [&]() { for (int32_t x : buf) { if (x != -7) return false; } return true; };
+
+    // Sanity: these inputs hit with a positive budget.
+    reset();
+    EXPECT_EQ(ink::ngram_lookup(h, 2, 2, 2, out), 1);
+    EXPECT_TRUE(out[0] == 1 && out[1] == 1);
+    EXPECT_TRUE(buf[3] == -7 && out[2] == -7);
+
+    // Negative / zero max_drafts: no drafts, nothing written before or inside the buffer.
+    reset();
+    EXPECT_EQ(ink::ngram_lookup(h, 2, -2, 2, out), 0);
+    EXPECT_TRUE(untouched());
+    EXPECT_EQ(ink::ngram_lookup(h, 2, -100, 4, out), 0);
+    EXPECT_TRUE(untouched());
+    EXPECT_EQ(ink::ngram_lookup(h, 2, 0, 2, out), 0);
+    EXPECT_TRUE(untouched());
+
+    // k <= 0 with a positive max_drafts: nothing written.
+    EXPECT_EQ(ink::ngram_lookup(rep, 13, 3, 0, out), 0);
+    EXPECT_TRUE(untouched());
+    EXPECT_EQ(ink::ngram_lookup(rep, 13, 3, -4, out), 0);
+    EXPECT_TRUE(untouched());
+
+    // Null out_drafts.
+    EXPECT_EQ(ink::ngram_lookup(rep, 13, 3, 3, nullptr), 0);
+    EXPECT_EQ(ink::ngram_draft(rep, 13, 3, nullptr), 0);
+
+    // max_drafts > k is clamped to k: a k-sized buffer is never overrun.
+    reset();
+    EXPECT_EQ(ink::ngram_lookup(rep, 13, 5, 2, out), 2);
+    EXPECT_TRUE(out[0] == 14 && out[1] == 15);
+    for (int i = 0; i < 10; ++i) { if (i != 4 && i != 5) EXPECT_EQ(buf[i], -7); }
+}
+
+static void test_ngram_drafter_short_history_and_ungated_draft() {
+    int32_t d[8];
+    auto reset = [&]() { for (auto& x : d) x = -7; };
+    reset();
+
+    const std::vector<int32_t> h0;
+    const std::vector<int32_t> h1 = {9};
+    const std::vector<int32_t> h2 = {3, 9};
+    EXPECT_EQ(ink::ngram_lookup(h0, 9, 4, 4, d), 0);
+    EXPECT_EQ(ink::ngram_lookup(h1, 9, 4, 4, d), 0);
+    EXPECT_EQ(ink::ngram_lookup(h2, 9, 4, 4, d), 0);
+    EXPECT_EQ(ink::ngram_draft(h2, 9, 4, d), 0);
+    for (int32_t x : d) EXPECT_EQ(x, -7);
+
+    // Shortest history that can hit: 2-gram [3,9] with exactly one continuation token.
+    const std::vector<int32_t> h3 = {3, 9, 3};
+    EXPECT_EQ(ink::ngram_lookup(h3, 9, 4, 4, d), 1);
+    EXPECT_TRUE(d[0] == 3 && d[1] == 3 && d[2] == 3 && d[3] == 3);
+    EXPECT_EQ(d[4], -7);
+
+    // A match needs at least one token after it: the suffix cannot match itself.
+    const std::vector<int32_t> tail = {1, 2, 3, 4, 9};
+    reset();
+    EXPECT_EQ(ink::ngram_lookup(tail, 9, 4, 4, d), 0);
+    for (int32_t x : d) EXPECT_EQ(x, -7);
+    const std::vector<int32_t> same = {4, 4, 4};
+    EXPECT_EQ(ink::ngram_lookup(same, 4, 4, 4, d), 1);
+    EXPECT_EQ(d[0], 4);
+    reset();
+
+    // k <= 0 proposes nothing; without a gate state ngram_draft is the plain lookup.
+    const std::vector<int32_t> rep = {10, 11, 12, 13, 14, 15, 16, 17, 10, 11, 12};
+    EXPECT_EQ(ink::ngram_draft(rep, 13, 0, d), 0);
+    EXPECT_EQ(ink::ngram_draft(rep, 13, -1, d), 0);
+    for (int32_t x : d) EXPECT_EQ(x, -7);
+    EXPECT_EQ(ink::ngram_draft(rep, 13, 3, d), 3);
+    EXPECT_TRUE(d[0] == 14 && d[1] == 15 && d[2] == 16);
+    EXPECT_EQ(d[3], -7);
+}
+
+static void test_ngram_drafter_think_gate() {
+    const std::vector<int32_t> rep = {10, 11, 12, 13, 14, 15, 16, 17, 10, 11, 12};
+    int32_t d[8];
+    for (auto& x : d) x = -7;
+
+    ink::NgramGateState ng;
+    EXPECT_TRUE(!ng.in_thinking);
+    EXPECT_EQ(ink::ngram_draft(rep, 13, 5, d, &ng, 100, 101), 5);
+    EXPECT_EQ(ng.last_drafted, 5);
+
+    // <think> as anchor suspends drafting and clears the pending draft count.
+    for (auto& x : d) x = -7;
+    EXPECT_EQ(ink::ngram_draft(rep, 100, 5, d, &ng, 100, 101), 0);
+    EXPECT_TRUE(ng.in_thinking);
+    EXPECT_EQ(ng.last_drafted, 0);
+    EXPECT_EQ(ink::ngram_draft(rep, 13, 5, d, &ng, 100, 101), 0);
+    EXPECT_EQ(ng.last_drafted, 0);
+    for (int32_t x : d) EXPECT_EQ(x, -7);
+    // The think gate does not consume cooldown steps.
+    ng.cooldown = 4;
+    EXPECT_EQ(ink::ngram_draft(rep, 13, 5, d, &ng, 100, 101), 0);
+    EXPECT_EQ(ng.cooldown, 4);
+    ng.cooldown = 0;
+
+    // </think> re-opens the gate on the same step: a history where the </think> anchor itself hits.
+    const std::vector<int32_t> close_hit = {5, 101, 70, 71, 5};
+    EXPECT_EQ(ink::ngram_draft(close_hit, 101, 2, d, &ng, 100, 101), 2);
+    EXPECT_TRUE(!ng.in_thinking);
+    EXPECT_TRUE(d[0] == 70 && d[1] == 71);
+    EXPECT_EQ(ng.last_drafted, 2);
+    EXPECT_EQ(ink::ngram_draft(rep, 13, 5, d, &ng, 100, 101), 5);
+    EXPECT_EQ(d[0], 14);
+
+    // Untracked markers (-1) never gate, even for a token equal to -1.
+    ink::NgramGateState off;
+    ink::ngram_gate_track_think(off, -1, -1, -1);
+    EXPECT_TRUE(!off.in_thinking);
+    EXPECT_EQ(ink::ngram_gate_budget(off, -1, 5, -1, -1), 5);
+    EXPECT_TRUE(!off.in_thinking);
+    const std::vector<int32_t> neg = {5, -1, 70, 71, 5};
+    EXPECT_EQ(ink::ngram_draft(neg, -1, 2, d, &off), 2);
+    EXPECT_TRUE(d[0] == 70 && d[1] == 71);
+    ink::NgramGateState stuck;
+    stuck.in_thinking = true;
+    ink::ngram_gate_track_think(stuck, -1, -1, -1);
+    EXPECT_TRUE(stuck.in_thinking);
+    EXPECT_EQ(ink::ngram_gate_budget(stuck, -1, 5, -1, -1), 0);
+    EXPECT_TRUE(stuck.in_thinking);
+    EXPECT_EQ(ink::ngram_draft(rep, 13, 5, d, &off), 5);
+
+    // think_id == think_end_id: the end marker wins.
+    ink::NgramGateState same_id;
+    ink::ngram_gate_track_think(same_id, 100, 100, 100);
+    EXPECT_TRUE(!same_id.in_thinking);
+    same_id.in_thinking = true;
+    ink::ngram_gate_track_think(same_id, 100, 100, 100);
+    EXPECT_TRUE(!same_id.in_thinking);
+    EXPECT_EQ(ink::ngram_gate_budget(same_id, 100, 5, 100, 100), 5);
+
+    // k <= 0 returns before the gate: cooldown, think state and pending draft count are untouched.
+    ink::NgramGateState idle;
+    idle.cooldown = 1;
+    idle.last_drafted = 3;
+    for (auto& x : d) x = -7;
+    EXPECT_EQ(ink::ngram_draft(rep, 100, 0, d, &idle, 100, 101), 0);
+    EXPECT_EQ(ink::ngram_draft(rep, 100, -1, d, &idle, 100, 101), 0);
+    EXPECT_EQ(ink::ngram_draft(rep, 13, 0, d, &idle, 100, 101), 0);
+    EXPECT_TRUE(!idle.in_thinking && !idle.probe_next);
+    EXPECT_EQ(idle.cooldown, 1);
+    EXPECT_EQ(idle.last_drafted, 3);
+    for (int32_t x : d) EXPECT_EQ(x, -7);
+    ink::NgramGateState only_open;
+    ink::ngram_gate_track_think(only_open, 100, 100, -1);
+    EXPECT_TRUE(only_open.in_thinking);
+    ink::ngram_gate_track_think(only_open, 101, 100, -1);
+    EXPECT_TRUE(only_open.in_thinking);
+    ink::ngram_gate_track_think(only_open, 101, 100, 101);
+    EXPECT_TRUE(!only_open.in_thinking);
+    EXPECT_EQ(ink::ngram_gate_budget(only_open, 100, 5, 100, 101), 0);
+    EXPECT_EQ(ink::ngram_gate_budget(only_open, 101, 5, 100, 101), 5);
+}
+
+static void test_ngram_drafter_cooldown_then_probe() {
+    const std::vector<int32_t> rep = {10, 11, 12, 13, 14, 15, 16, 17, 10, 11, 12};
+    int32_t d[8];
+    ink::NgramGateState ng;
+
+    // Three fully rejected steps (1 token committed = 0 accepted) open the cooldown, not two.
+    for (int s = 0; s < 3; ++s) {
+        EXPECT_EQ(ng.cooldown, 0);
+        EXPECT_EQ(ink::ngram_draft(rep, 13, 5, d, &ng), 5);
+        ink::ngram_gate_record_commit(ng, 1);
+    }
+    EXPECT_EQ(ng.cooldown, 16);
+    EXPECT_EQ(ink::kNgramCooldownTokens, 16);
+
+    for (auto& x : d) x = -7;
+    for (int c = 0; c < 16; ++c) {
+        EXPECT_TRUE(!ng.probe_next);
+        EXPECT_EQ(ng.cooldown, 16 - c);
+        EXPECT_EQ(ink::ngram_draft(rep, 13, 5, d, &ng), 0);
+        EXPECT_EQ(ng.last_drafted, 0);
+    }
+    for (int32_t x : d) EXPECT_EQ(x, -7);
+    EXPECT_EQ(ng.cooldown, 0);
+    EXPECT_TRUE(ng.probe_next);
+
+    // Probe: k capped at 2, remaining slots of [0, k) padded with hist.back().
+    EXPECT_EQ(ink::ngram_draft(rep, 13, 5, d, &ng), 2);
+    EXPECT_EQ(ng.last_drafted, 2);
+    EXPECT_TRUE(d[0] == 14 && d[1] == 15 && d[2] == 12 && d[3] == 12 && d[4] == 12);
+    EXPECT_EQ(d[5], -7);
+    // A probe with k = 1 stays at 1.
+    ink::NgramGateState p1;
+    p1.probe_next = true;
+    EXPECT_EQ(ink::ngram_draft(rep, 13, 1, d, &p1), 1);
+
+    // Failed probe: straight back to a full cooldown.
+    ink::ngram_gate_record_commit(ng, 1);
+    EXPECT_EQ(ng.cooldown, 16);
+    EXPECT_TRUE(!ng.probe_next);
+    for (int c = 0; c < 16; ++c) EXPECT_EQ(ink::ngram_draft(rep, 13, 5, d, &ng), 0);
+    EXPECT_EQ(ink::ngram_draft(rep, 13, 5, d, &ng), 2);
+
+    // Successful probe (2/2 accepted): full k restored at once.
+    ink::ngram_gate_record_commit(ng, 3);
+    EXPECT_EQ(ng.cooldown, 0);
+    EXPECT_TRUE(!ng.probe_next);
+    EXPECT_EQ(ink::ngram_draft(rep, 13, 5, d, &ng), 5);
+    EXPECT_EQ(ng.last_drafted, 5);
+}
+
+static void test_ngram_drafter_commit_accounting() {
+    auto approx = [](float a, float b) { return std::fabs(a - b) < 1e-5f; };
+
+    // Nothing drafted: a commit is not an observation.
+    ink::NgramGateState ng;
+    ink::ngram_gate_record_commit(ng, 1);
+    EXPECT_EQ(ng.steps, 0);
+    EXPECT_TRUE(approx(ng.accept_ema, 1.0f));
+
+    // First observation replaces the EMA; later ones blend 0.65 / 0.35.
+    ng.last_drafted = 5;
+    ink::ngram_gate_record_commit(ng, 3); // 2 of 5 accepted
+    EXPECT_EQ(ng.steps, 1);
+    EXPECT_EQ(ng.last_drafted, 0);
+    EXPECT_TRUE(approx(ng.accept_ema, 0.4f));
+    ink::ngram_gate_record_commit(ng, 6); // last_drafted already consumed
+    EXPECT_EQ(ng.steps, 1);
+    ng.last_drafted = 4;
+    ink::ngram_gate_record_commit(ng, 100); // accepted clamps to last_drafted
+    EXPECT_EQ(ng.steps, 2);
+    EXPECT_TRUE(approx(ng.accept_ema, 0.65f * 0.4f + 0.35f * 1.0f));
+    ng.last_drafted = 4;
+    ink::ngram_gate_record_commit(ng, 0); // accepted clamps to 0
+    EXPECT_EQ(ng.steps, 3);
+    EXPECT_TRUE(approx(ng.accept_ema, 0.65f * 0.61f));
+    EXPECT_EQ(ng.cooldown, 0);
+
+    // Rates 1, 0, 0 -> EMA 0.4225 at step 3 (no cooldown); a fourth 0 -> 0.2746 < 0.35 -> cooldown.
+    ink::NgramGateState g;
+    g.last_drafted = 5; ink::ngram_gate_record_commit(g, 6);
+    g.last_drafted = 5; ink::ngram_gate_record_commit(g, 1);
+    g.last_drafted = 5; ink::ngram_gate_record_commit(g, 1);
+    EXPECT_EQ(g.steps, 3);
+    EXPECT_TRUE(approx(g.accept_ema, 0.4225f));
+    EXPECT_EQ(g.cooldown, 0);
+    g.last_drafted = 5; ink::ngram_gate_record_commit(g, 1);
+    EXPECT_TRUE(approx(g.accept_ema, 0.274625f));
+    EXPECT_EQ(g.cooldown, 16);
+
+    // A low EMA before step 3 does not trigger the cooldown.
+    ink::NgramGateState early;
+    early.last_drafted = 5; ink::ngram_gate_record_commit(early, 1);
+    early.last_drafted = 5; ink::ngram_gate_record_commit(early, 1);
+    EXPECT_EQ(early.steps, 2);
+    EXPECT_TRUE(approx(early.accept_ema, 0.0f));
+    EXPECT_EQ(early.cooldown, 0);
+
+    // Probe verdicts: 2/5 accepted (>= 35%) re-opens with EMA floored at 0.5; 0/2 cools down again.
+    ink::NgramGateState ok;
+    ok.steps = 7; ok.accept_ema = 0.1f; ok.probe_next = true; ok.last_drafted = 5;
+    ink::ngram_gate_record_commit(ok, 3);
+    EXPECT_TRUE(!ok.probe_next);
+    EXPECT_EQ(ok.cooldown, 0);
+    EXPECT_TRUE(approx(ok.accept_ema, 0.5f));
+    EXPECT_EQ(ok.steps, 8);
+    ink::NgramGateState full;
+    full.probe_next = true; full.last_drafted = 2;
+    ink::ngram_gate_record_commit(full, 3);
+    EXPECT_TRUE(approx(full.accept_ema, 1.0f));
+    EXPECT_EQ(full.cooldown, 0);
+    ink::NgramGateState bad;
+    bad.probe_next = true; bad.last_drafted = 2;
+    ink::ngram_gate_record_commit(bad, 1);
+    EXPECT_TRUE(!bad.probe_next);
+    EXPECT_EQ(bad.cooldown, 16);
+    EXPECT_TRUE(approx(bad.accept_ema, 0.0f));
+
+    // Probe boundary: 1/3 accepted (< 35%) cools down; exactly 35% (7/20) does not.
+    ink::NgramGateState third;
+    third.probe_next = true; third.last_drafted = 3;
+    ink::ngram_gate_record_commit(third, 2);
+    EXPECT_EQ(third.cooldown, 16);
+    EXPECT_TRUE(approx(third.accept_ema, 1.0f / 3.0f));
+    EXPECT_TRUE(7.0f / 20.0f == 0.35f);
+    ink::NgramGateState edge;
+    edge.probe_next = true; edge.last_drafted = 20;
+    ink::ngram_gate_record_commit(edge, 8);
+    EXPECT_EQ(edge.cooldown, 0);
+    EXPECT_TRUE(!edge.probe_next);
+    EXPECT_TRUE(approx(edge.accept_ema, 0.5f));
+
+    // EMA boundary at step 3: exactly 0.35 (0.65 * 0 + 0.35 * 1) does not cool down; 0.315 does.
+    ink::NgramGateState ema_edge;
+    ema_edge.steps = 2; ema_edge.accept_ema = 0.0f; ema_edge.last_drafted = 5;
+    ink::ngram_gate_record_commit(ema_edge, 6);
+    EXPECT_EQ(ema_edge.steps, 3);
+    EXPECT_TRUE(ema_edge.accept_ema == 0.35f);
+    EXPECT_EQ(ema_edge.cooldown, 0);
+    ink::NgramGateState ema_below;
+    ema_below.steps = 2; ema_below.accept_ema = 0.0f; ema_below.last_drafted = 10;
+    ink::ngram_gate_record_commit(ema_below, 10);
+    EXPECT_TRUE(approx(ema_below.accept_ema, 0.315f));
+    EXPECT_EQ(ema_below.cooldown, 16);
+}
+
+static void test_ngram_slot_history_prefill_draft_verify_commit() {
+    ink::NgramSlotHistory h;
+    const int32_t prompt[7] = {10, 11, 12, 13, 14, 10, 11};
+    h.record(prompt, 7, 0);
+    h.commit(7, 0, -1, -1);
+    EXPECT_EQ(h.base, 0);
+    EXPECT_EQ(h.end(), 7);
+    EXPECT_EQ(h.gate.steps, 0); // a prefill commit is not a verify step
+
+    int32_t out[5] = {-7, -7, -7, -7, -7};
+    EXPECT_EQ(h.draft(12, 7, 3, out, -1, -1), 3);
+    EXPECT_EQ(out[0], 13);
+    EXPECT_EQ(out[1], 14);
+    EXPECT_EQ(out[2], 10);
+    EXPECT_EQ(out[3], -7);
+    EXPECT_EQ(h.gate.last_drafted, 3);
+
+    // Verify forward sees anchor + drafts; one draft is accepted, the rest are rolled back.
+    const int32_t verify_in[4] = {12, 13, 14, 10};
+    h.record(verify_in, 4, 7);
+    EXPECT_EQ(h.end(), 11);
+    h.commit(2, 7, -1, -1);
+    EXPECT_EQ(h.end(), 9);
+    EXPECT_EQ(h.toks[7], 12);
+    EXPECT_EQ(h.toks[8], 13);
+    EXPECT_EQ(h.gate.steps, 1);
+    EXPECT_EQ(h.gate.last_drafted, 0);
+    EXPECT_TRUE(std::fabs(h.gate.accept_ema - 1.0f / 3.0f) < 1e-6f);
+
+    // Miss: nothing proposed, out untouched, and the plain decode step extends the window.
+    int32_t miss[2] = {-7, -7};
+    EXPECT_EQ(h.draft(99, 9, 2, miss, -1, -1), 0);
+    EXPECT_EQ(miss[0], -7);
+    EXPECT_EQ(h.gate.last_drafted, 0);
+    const int32_t plain = 99;
+    h.record(&plain, 1, 9);
+    EXPECT_EQ(h.end(), 10);
+    EXPECT_EQ(h.toks[9], 99);
+    EXPECT_EQ(h.gate.steps, 1);
+
+    // The repeated bigram (12, 13) now has two occurrences; the most recent one wins.
+    const int32_t more[3] = {50, 12, 13};
+    h.record(more, 3, 10);
+    h.commit(3, 10, -1, -1);
+    EXPECT_EQ(h.draft(14, 13, 1, out, -1, -1), 1);
+    EXPECT_EQ(out[0], 10);
+
+    // A draft call below the window end drops what is beyond it (rollback without a commit).
+    EXPECT_EQ(h.draft(12, 7, 3, out, -1, -1), 3);
+    EXPECT_EQ(h.end(), 7);
+    EXPECT_EQ(out[0], 13);
+
+    EXPECT_EQ(h.draft(12, 7, 0, out, -1, -1), 0);
+    EXPECT_EQ(h.draft(12, 7, 3, nullptr, -1, -1), 0);
+    EXPECT_EQ(h.draft(12, -1, 3, out, -1, -1), 0);
+
+    h.reset();
+    EXPECT_EQ(h.end(), 0);
+    EXPECT_EQ(h.gate.steps, 0);
+    EXPECT_EQ(h.draft(12, 0, 3, out, -1, -1), 0);
+}
+
+static void test_ngram_slot_history_cache_restore_and_rewind() {
+    ink::NgramSlotHistory h;
+    const int32_t first[6] = {1, 2, 3, 4, 5, 6};
+    h.record(first, 6, 0);
+    h.commit(6, 0, -1, -1);
+
+    // The window does not reach the anchor position: no draft, although (5, 6) + 4 matches the
+    // window's own (5, 6, 4) and would copy 5, 6 if the position were not checked.
+    ink::NgramSlotHistory gap;
+    const int32_t rep6[6] = {5, 6, 4, 5, 6, 4};
+    const int32_t rep2[2] = {5, 6};
+    gap.record(rep6, 6, 0);
+    gap.record(rep2, 2, 6);
+    int32_t out[4] = {-7, -7, -7, -7};
+    EXPECT_EQ(ink::ngram_lookup(gap.toks, 4, 2, 2, out), 2);
+    EXPECT_EQ(out[0], 5);
+    out[0] = -7; out[1] = -7;
+    gap.gate.last_drafted = 3;
+    EXPECT_EQ(gap.draft(4, 10, 2, out, -1, -1), 0);
+    EXPECT_EQ(out[0], -7);
+    EXPECT_EQ(gap.end(), 8);
+    EXPECT_EQ(gap.gate.last_drafted, 0);
+    EXPECT_EQ(gap.draft(4, 8, 2, out, -1, -1), 2);
+    EXPECT_EQ(out[0], 5);
+    EXPECT_EQ(out[1], 6);
+
+    // In-place prefix hit: the next request resumes at position 4 of the same slot.
+    const int32_t resumed[3] = {40, 41, 42};
+    h.record(resumed, 3, 4);
+    EXPECT_EQ(h.base, 0);
+    EXPECT_EQ(h.end(), 7);
+    EXPECT_EQ(h.toks[3], 4);
+    EXPECT_EQ(h.toks[4], 40);
+    EXPECT_EQ(h.toks[6], 42);
+
+    // Snapshot / SSD restore: the slot holds a prefix the model never saw as tokens. The window
+    // restarts at the first forwarded position and drafts only from what follows it.
+    h.reset();
+    const int32_t tail[5] = {1, 2, 3, 1, 2};
+    h.record(tail, 5, 100);
+    EXPECT_EQ(h.base, 100);
+    EXPECT_EQ(h.end(), 105);
+    h.commit(5, 100, -1, -1);
+    EXPECT_EQ(h.draft(3, 105, 2, out, -1, -1), 2);
+    EXPECT_EQ(out[0], 1);
+    EXPECT_EQ(out[1], 2);
+    EXPECT_EQ(h.draft(3, 104, 2, out, -1, -1), 0); // (2, 1) + 3 never occurred
+    EXPECT_EQ(h.end(), 104);
+
+    // A gap after the window end, or a write below its base, restarts it too.
+    const int32_t one = 9;
+    h.record(&one, 1, 110);
+    EXPECT_EQ(h.base, 110);
+    EXPECT_EQ(h.end(), 111);
+    h.record(&one, 1, 50);
+    EXPECT_EQ(h.base, 50);
+    EXPECT_EQ(h.end(), 51);
+    EXPECT_EQ(h.draft(9, 51, 2, out, -1, -1), 0);
+
+    // A commit below the base empties the window instead of indexing out of range.
+    h.commit(1, 10, -1, -1);
+    EXPECT_EQ(h.base, 11);
+    EXPECT_EQ(h.end(), 11);
+
+    h.record(nullptr, 3, 11);
+    h.record(&one, 0, 11);
+    h.record(&one, 1, -1);
+    EXPECT_EQ(h.end(), 11);
+
+    // Cache hit (in-place, snapshot or SSD import): the server hands over the prompt prefix the slot
+    // already holds. The window restarts at 0 with a fresh gate, whatever the slot did before.
+    constexpr int32_t kThink = 1000, kThinkEnd = 1001;
+    ink::NgramSlotHistory dst;
+    const int32_t prev[4] = {8, 8, kThink, 8};
+    dst.record(prev, 4, 300);
+    dst.commit(4, 300, kThink, kThinkEnd);
+    EXPECT_TRUE(dst.gate.in_thinking);
+    dst.gate.cooldown = 5;
+    dst.gate.probe_next = true;
+    dst.gate.steps = 9;
+    dst.gate.accept_ema = 0.1f;
+    dst.gate.last_drafted = 4;
+    const int32_t turn[7] = {1, 2, 3, 4, 1, 2, 3};
+    dst.seed(turn, 7);
+    EXPECT_EQ(dst.base, 0);
+    EXPECT_EQ(dst.end(), 7);
+    EXPECT_EQ(dst.gate.cooldown, 0);
+    EXPECT_EQ(dst.gate.steps, 0);
+    EXPECT_EQ(dst.gate.last_drafted, 0);
+    EXPECT_TRUE(!dst.gate.probe_next);
+    EXPECT_TRUE(!dst.gate.in_thinking);
+    EXPECT_TRUE(dst.gate.accept_ema == 1.0f);
+    const int32_t next_turn[2] = {7, 1};
+    dst.record(next_turn, 2, 7);
+    dst.commit(2, 7, kThink, kThinkEnd);
+    EXPECT_EQ(dst.draft(2, 9, 2, out, kThink, kThinkEnd), 2); // (1, 2) -> 3, 7: lookup reaches into the seeded prefix
+    EXPECT_EQ(out[0], 3);
+    EXPECT_EQ(out[1], 7);
+
+    // The think state is derived from the seeded tokens, not carried over.
+    const int32_t open_think[5] = {1, 2, kThink, 1, 2};
+    dst.seed(open_think, 5);
+    EXPECT_EQ(dst.draft(1, 5, 2, out, kThink, kThinkEnd), 0);
+    EXPECT_TRUE(dst.gate.in_thinking);
+    const int32_t closed_think[7] = {1, 2, 3, kThink, kThinkEnd, 1, 2};
+    dst.seed(closed_think, 7);
+    EXPECT_EQ(dst.draft(3, 7, 1, out, kThink, kThinkEnd), 1);
+    EXPECT_TRUE(!dst.gate.in_thinking);
+
+    dst.seed(nullptr, 4);
+    EXPECT_EQ(dst.end(), 0);
+    dst.seed(turn, 0);
+    EXPECT_EQ(dst.end(), 0);
+}
+
+static void test_ngram_slot_history_think_gate_follows_committed_tokens() {
+    constexpr int32_t kThink = 1000, kThinkEnd = 1001;
+    ink::NgramSlotHistory h;
+    const int32_t prompt[8] = {5, 6, 7, 5, 6, 7, kThink, 5};
+    h.record(prompt, 8, 0);
+    h.commit(8, 0, kThink, kThinkEnd);
+    EXPECT_TRUE(h.gate.in_thinking);
+    int32_t out[3] = {-7, -7, -7};
+    EXPECT_EQ(h.draft(6, 8, 3, out, kThink, kThinkEnd), 0);
+    EXPECT_EQ(out[0], -7);
+
+    // A rejected draft carrying </think> must not end the gate.
+    const int32_t rejected[3] = {6, kThinkEnd, 7};
+    h.record(rejected, 3, 8);
+    h.commit(1, 8, kThink, kThinkEnd);
+    EXPECT_EQ(h.end(), 9);
+    EXPECT_TRUE(h.gate.in_thinking);
+
+    // The model closes the block itself: the anchor is tracked, drafting resumes.
+    const int32_t closing[2] = {kThinkEnd, 5};
+    h.record(closing, 2, 9);
+    h.commit(2, 9, kThink, kThinkEnd);
+    EXPECT_TRUE(!h.gate.in_thinking);
+    EXPECT_EQ(h.draft(6, 11, 2, out, kThink, kThinkEnd), 2);
+    EXPECT_EQ(out[0], kThinkEnd);
+    EXPECT_EQ(out[1], 5);
+
+    // Rewinding into the reasoning block re-derives the state from the tokens that remain...
+    const int32_t again = 6;
+    h.record(&again, 1, 8);
+    h.commit(1, 8, kThink, kThinkEnd);
+    EXPECT_EQ(h.end(), 9);
+    EXPECT_TRUE(h.gate.in_thinking);
+    // ...and rewinding before <think> clears it.
+    h.record(&again, 1, 4);
+    h.commit(1, 4, kThink, kThinkEnd);
+    EXPECT_EQ(h.end(), 5);
+    EXPECT_TRUE(!h.gate.in_thinking);
+
+    // A restarted window knows nothing about earlier markers.
+    h.record(prompt, 8, 0);
+    h.commit(8, 0, kThink, kThinkEnd);
+    EXPECT_TRUE(h.gate.in_thinking);
+    h.record(&again, 1, 500);
+    h.commit(1, 500, kThink, kThinkEnd);
+    EXPECT_TRUE(!h.gate.in_thinking);
+
+    // An anchor that opens a block gates its own step even before any commit.
+    ink::NgramSlotHistory g;
+    const int32_t rep[6] = {5, 6, 7, 5, 6, 7};
+    g.record(rep, 6, 0);
+    EXPECT_EQ(g.draft(kThink, 6, 2, out, kThink, kThinkEnd), 0);
+    EXPECT_TRUE(g.gate.in_thinking);
+}
+
+static void test_ngram_slot_history_cooldown_via_commit() {
+    ink::NgramSlotHistory h;
+    std::vector<int32_t> pat;
+    for (int i = 0; i < 12; ++i) pat.push_back(1 + (i % 3));
+    h.record(pat.data(), 12, 0);
+    h.commit(12, 0, -1, -1);
+    int pos = 12;
+    int32_t out[5];
+    // Three verify steps whose drafts are all rejected: EMA 0 at step 3 -> 16-token cooldown.
+    for (int step = 0; step < 3; ++step) {
+        const int32_t anchor = 1 + (pos % 3);
+        const int n = h.draft(anchor, pos, 5, out, -1, -1);
+        EXPECT_TRUE(n > 0);
+        EXPECT_EQ(h.gate.cooldown, 0);
+        int32_t vin[6] = {anchor};
+        for (int j = 0; j < n; ++j) vin[j + 1] = out[j];
+        h.record(vin, n + 1, pos);
+        h.commit(1, pos, -1, -1);
+        pos += 1;
+        EXPECT_EQ(h.end(), pos);
+    }
+    EXPECT_EQ(h.gate.steps, 3);
+    EXPECT_EQ(h.gate.cooldown, ink::kNgramCooldownTokens);
+    for (int i = 0; i < ink::kNgramCooldownTokens; ++i) {
+        const int32_t anchor = 1 + (pos % 3);
+        EXPECT_EQ(h.draft(anchor, pos, 5, out, -1, -1), 0);
+        h.record(&anchor, 1, pos);
+        h.commit(1, pos, -1, -1); // plain decode commit: not a verify step
+        pos += 1;
+    }
+    EXPECT_EQ(h.gate.steps, 3);
+    EXPECT_TRUE(h.gate.probe_next);
+    const int32_t anchor = 1 + (pos % 3);
+    EXPECT_EQ(h.draft(anchor, pos, 5, out, -1, -1), ink::kNgramProbeK);
+    int32_t vin[3] = {anchor, out[0], out[1]};
+    h.record(vin, 3, pos);
+    h.commit(3, pos, -1, -1); // probe fully accepted
+    EXPECT_TRUE(!h.gate.probe_next);
+    EXPECT_EQ(h.gate.cooldown, 0);
+    EXPECT_TRUE(h.gate.accept_ema >= 0.5f);
+    EXPECT_EQ(h.gate.steps, 4);
+    EXPECT_TRUE(h.draft(1 + ((pos + 3) % 3), pos + 3, 5, out, -1, -1) > 0);
+}
+
 static void test_dell_r2_decode_pool_ngram_gate_prewarm_and_c99_plugin() {
     const std::string gguf_path = e7::tmp_path("tiny_dell_r2.gguf");
     e7::TinySpec spec;
@@ -14322,6 +15360,17 @@ int main() {
     run_test("test_qwen4_metal_memory_planner_and_ple_locate", test_qwen4_metal_memory_planner_and_ple_locate);
     run_test("test_qwen4_q2_16gb_resident_plan", test_qwen4_q2_16gb_resident_plan);
     run_test("test_qwen4_q3_16gb_cold_moe_plan", test_qwen4_q3_16gb_cold_moe_plan);
+    run_test("test_qwen4_verify_snapshot_plan_dflash2_only", test_qwen4_verify_snapshot_plan_dflash2_only);
+    run_test("test_qwen4_verify_snapshot_plan_spec_ngram_only", test_qwen4_verify_snapshot_plan_spec_ngram_only);
+    run_test("test_qwen4_verify_snapshot_plan_spec_ngram_cold_moe", test_qwen4_verify_snapshot_plan_spec_ngram_cold_moe);
+    run_test("test_qwen4_verify_snapshot_plan_neither", test_qwen4_verify_snapshot_plan_neither);
+    run_test("test_qwen4_verify_snapshot_plan_zero_slots", test_qwen4_verify_snapshot_plan_zero_slots);
+    run_test("test_qwen4_memory_plan_spec_ngram_off_unchanged", test_qwen4_memory_plan_spec_ngram_off_unchanged);
+    run_test("test_qwen4_memory_plan_spec_ngram_cold_moe_16gb", test_qwen4_memory_plan_spec_ngram_cold_moe_16gb);
+    run_test("test_qwen4_memory_plan_spec_ngram_resident_128gb", test_qwen4_memory_plan_spec_ngram_resident_128gb);
+    run_test("test_qwen4_memory_plan_spec_ngram_auto_kv_nvme_uses_snapshot_room", test_qwen4_memory_plan_spec_ngram_auto_kv_nvme_uses_snapshot_room);
+    run_test("test_qwen4_memory_plan_for_drafter_dflash2_wins_uncharged", test_qwen4_memory_plan_for_drafter_dflash2_wins_uncharged);
+    run_test("test_qwen4_spec_drafter_selection", test_qwen4_spec_drafter_selection);
     run_test("test_metal_smallbox_cold_pool_cap", test_metal_smallbox_cold_pool_cap);
     run_test("test_cpu_moe_i16_q3_q2_parity", test_cpu_moe_i16_q3_q2_parity);
     run_test("test_cpu_moe_i16_extreme_outlier_exact", test_cpu_moe_i16_extreme_outlier_exact);
@@ -14450,6 +15499,16 @@ int main() {
     run_test("test_portable_snapdragon_arm_riscv_rvv_and_topology", test_portable_snapdragon_arm_riscv_rvv_and_topology);
     run_test("test_android_mobile_c_api_hw_metrics_and_tiny_gguf_smoke", test_android_mobile_c_api_hw_metrics_and_tiny_gguf_smoke);
     run_test("test_dell_r2_decode_pool_ngram_gate_prewarm_and_c99_plugin", test_dell_r2_decode_pool_ngram_gate_prewarm_and_c99_plugin);
+    run_test("test_ngram_drafter_lookup_hit_miss_and_match_preference", test_ngram_drafter_lookup_hit_miss_and_match_preference);
+    run_test("test_ngram_drafter_lookup_bounds_safety", test_ngram_drafter_lookup_bounds_safety);
+    run_test("test_ngram_drafter_short_history_and_ungated_draft", test_ngram_drafter_short_history_and_ungated_draft);
+    run_test("test_ngram_drafter_think_gate", test_ngram_drafter_think_gate);
+    run_test("test_ngram_drafter_cooldown_then_probe", test_ngram_drafter_cooldown_then_probe);
+    run_test("test_ngram_drafter_commit_accounting", test_ngram_drafter_commit_accounting);
+    run_test("test_ngram_slot_history_prefill_draft_verify_commit", test_ngram_slot_history_prefill_draft_verify_commit);
+    run_test("test_ngram_slot_history_cache_restore_and_rewind", test_ngram_slot_history_cache_restore_and_rewind);
+    run_test("test_ngram_slot_history_think_gate_follows_committed_tokens", test_ngram_slot_history_think_gate_follows_committed_tokens);
+    run_test("test_ngram_slot_history_cooldown_via_commit", test_ngram_slot_history_cooldown_via_commit);
     run_test("test_rocm_wave32_wave64_kv_sconv_prep_fused_parity", test_rocm_wave32_wave64_kv_sconv_prep_fused_parity);
     run_test("test_qwen4_rocm_nvfp4_prequantized_dequant_and_roundtrip", test_qwen4_rocm_nvfp4_prequantized_dequant_and_roundtrip);
     run_test("test_qwen4_loop_sidecar_config_and_math", []() {
@@ -18254,6 +19313,105 @@ int main() {
         EXPECT_EQ(sm->first_prefill_starts[0], 0);
         EXPECT_EQ(sm->first_prefill_starts[1], 0);
         EXPECT_EQ(sm->first_prefill_starts[2], lcp23);
+    });
+
+    run_test("test_server_snapshot_restore_resumes_model_side_drafter", []() {
+        // A drafter that keeps its own context (N-gram history) is handed the cached prompt prefix through
+        // spec_seed_history() on a prefix-cache hit; the request speculates only if the model takes it.
+        struct SnapRestoreSpecModel : cov::ScriptedModel {
+            std::atomic<bool> history_ok{false};
+            std::atomic<int> restores{0}, try_calls{0}, verify_calls{0}, asked{0};
+            std::atomic<int> last_asked_cached{-1};
+            std::vector<int32_t> seeded;
+            int32_t eos_tok = 0;
+
+            int max_dspark_slots() const { return 1; }
+            void set_slot_block_table(int, const int32_t*, int) {}
+            void save_boundary_snapshot(int, int) {}
+            void restore_boundary_snapshot(int, int) { ++restores; }
+            bool spec_seed_history(int, const int32_t* tokens, int n) {
+                ++asked;
+                last_asked_cached = n;
+                seeded.assign(tokens, tokens + n);
+                return history_ok.load();
+            }
+            void commit_dspark_context(int, int, int = 0, int = 0) {}
+            int32_t forward_and_greedy(const int32_t*, int, int, int = 0) { return 5; }
+            int try_draft_tokens(int32_t, int, int k, int32_t* out, int = 0) {
+                ++try_calls;
+                for (int i = 0; i < k; ++i) out[i] = 10 + i;
+                return k;
+            }
+            void draft_tokens(int32_t a, int p, int k, int32_t* out, int s = 0,
+                              const ink::DFlash2SelectParams* = nullptr, ink::DraftTokenDist* = nullptr) {
+                try_draft_tokens(a, p, k, out, s);
+            }
+            void forward_verify_greedy(const int32_t*, int T, int, int32_t* out, int = 0) {
+                ++verify_calls;
+                for (int i = 0; i < T; ++i) out[i] = eos_tok;
+            }
+        };
+        auto& fx = cov::server_fixture();
+        auto* sm = new SnapRestoreSpecModel();
+        sm->cfg = fx.model->cfg;
+        sm->eos_tok = fx.tok->eos_id;
+        sm->max_slots = 1;
+        sm->num_snapshots = 4;
+        sm->num_kv_blocks = 32;
+        sm->max_seq_len = 512;
+        sm->max_batch_tokens = 64;
+        sm->draft_k = 4;
+        sm->set_script({fx.tok->eos_id});
+
+        const int port = cov::start_server<SnapRestoreSpecModel>([&](int p) {
+            return new ink::OpenAIServer<SnapRestoreSpecModel>(*sm, *fx.tok, "snap-spec", p);
+        });
+        EXPECT_TRUE(port > 0);
+        const std::string shared(180, 'q');
+        auto body = [&](const std::string& tail) {
+            return R"({"model":"snap-spec","max_tokens":4,"temperature":0,"messages":[{"role":"user","content":")" +
+                   shared + tail + R"("}]})";
+        };
+        auto cached_of = [](const cov::HttpResp& r) {
+            return json::parse(r.body)["usage"]["prompt_tokens_details"]["cached_tokens"].as_int(-1);
+        };
+
+        // Cold request: prefilled from position 0, speculates.
+        auto r1 = cov::http_req(port, "POST", "/v1/chat/completions", body("one"));
+        EXPECT_EQ(r1.status, 200);
+        EXPECT_EQ(cached_of(r1), 0);
+        EXPECT_EQ(sm->restores.load(), 0);
+        EXPECT_EQ(sm->asked.load(), 0);
+        EXPECT_TRUE(sm->try_calls.load() >= 1);
+        EXPECT_EQ(sm->verify_calls.load(), sm->try_calls.load());
+
+        // Snapshot hit, the model declines the prefix: plain decode, no draft or verify call.
+        const int tries1 = sm->try_calls.load();
+        const int verifies1 = sm->verify_calls.load();
+        auto r2 = cov::http_req(port, "POST", "/v1/chat/completions", body("two"));
+        EXPECT_EQ(r2.status, 200);
+        const int cached2 = cached_of(r2);
+        EXPECT_TRUE(cached2 >= ink::kKvBlockSize);
+        EXPECT_EQ(sm->restores.load(), 1);
+        EXPECT_EQ(sm->asked.load(), 1);
+        EXPECT_EQ(sm->last_asked_cached.load(), cached2);
+        {
+            const auto ids2 = fx.tok->encode_chat(json::parse(body("two")));
+            EXPECT_TRUE((int)ids2.size() > cached2);
+            for (int i = 0; i < cached2; ++i) EXPECT_EQ(sm->seeded[(size_t)i], (int32_t)ids2[(size_t)i]);
+        }
+        EXPECT_EQ(sm->try_calls.load(), tries1);
+        EXPECT_EQ(sm->verify_calls.load(), verifies1);
+
+        // Snapshot hit, the model takes the prefix: the request speculates again.
+        sm->history_ok = true;
+        auto r3 = cov::http_req(port, "POST", "/v1/chat/completions", body("three"));
+        EXPECT_EQ(r3.status, 200);
+        EXPECT_TRUE(cached_of(r3) >= ink::kKvBlockSize);
+        EXPECT_EQ(sm->restores.load(), 2);
+        EXPECT_EQ(sm->asked.load(), 2);
+        EXPECT_TRUE(sm->try_calls.load() > tries1);
+        EXPECT_TRUE(sm->verify_calls.load() > verifies1);
     });
 
     run_test("deepseek_comp_ik_fp16_rn_rounding_and_topk_parity", [] {

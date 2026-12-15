@@ -1110,7 +1110,9 @@ int main(int argc, char** argv) {
                     "  --vk-prefill-min-t <N> Prefill minimum token threshold for Vulkan offload (0 = auto: 16 dGPU, 64 UMA iGPU)\n"
                     "  --ssd-cache <dir>      Persistent NVMe prefix cache directory (--ssd-cache-gb N sets quota)\n"
                     "  --reserve-answer-tokens <N> Reserve N tokens inside the completion window for final content after reasoning\n"
-                    "  --spec-ngram           GGUF engine: zero-RAM lossless prompt-lookup N-gram speculative decoding\n"
+                    "  --spec-ngram           Zero-RAM prompt-lookup N-gram speculative decoding (GGUF engine; Qwen4 on Apple Metal,\n"
+                    "                         where --dflash2 wins if it loads). --draft-k sets the width (default 5, max 7;\n"
+                    "                         3 with concurrent requests). Not token-identical to a run without it\n"
                     "  --draft-model <gguf>   GGUF engine: lossless speculative decoding using a smaller GGUF draft model\n"
                     "  --cpu-isa <isa>        GGUF CPU ISA override: auto|scalar|avx2|vnni|avx512|sdot|i8mm|sve2|sme2|rvv\n"
                     "  --cpu-threads <N>      CPU worker threads for prefill (0 = topology-aware auto)\n"
@@ -1567,6 +1569,7 @@ int main(int argc, char** argv) {
             qmodel.ram_budget_gb = ram_budget_gb;
             qmodel.cpu_threads = cpu_threads;
             int q4_chunk = max_chunk_explicit ? max_chunk : 4096;
+            if (spec_ngram) fprintf(stderr, "[warpgrid] --spec-ngram is only wired for Qwen4 on Apple Metal and GGUF models; ignoring it\n");
 #elif defined(WARPGRID_METAL)
             qmodel.fast_fp8 = head_nvfp4 || dense_nvfp4;
             int q4_chunk = max_chunk_explicit ? max_chunk : 2048;
@@ -1578,11 +1581,14 @@ int main(int argc, char** argv) {
             qmodel.vram_budget_gb = vram_budget_gb;
             qmodel.ssd_cache_dir = ssd_cache_dir;
             qmodel.ssd_cache_gb = ssd_cache_gb;
+            qmodel.spec_ngram = spec_ngram;
+            qmodel.set_think_tokens(tok.thinking_id, tok.thinking_end_id);
 #else
             qmodel.fast_fp8 = head_nvfp4 || dense_nvfp4;
             qmodel.vram_budget_gb = vram_budget_gb;
             qmodel.ram_budget_gb = ram_budget_gb;
             int q4_chunk = max_chunk_explicit ? max_chunk : 2048;
+            if (spec_ngram) fprintf(stderr, "[warpgrid] --spec-ngram is only wired for Qwen4 on Apple Metal and GGUF models; ignoring it\n");
 #endif
             qmodel.dflash2_dir = dflash2_dir;
             qmodel.loop_sidecar_path = loop_sidecar_path;
@@ -1858,6 +1864,9 @@ int main(int argc, char** argv) {
                 int pos = (int)ids.size();
 
                 int spec_steps = 0, spec_drafted = 0, spec_accepted = 0;
+#if defined(WARPGRID_METAL)
+                int ngram_plain_steps = 0;
+#endif
                 double total_draft_ms = 0.0, total_verify_ms = 0.0;
                 auto td0 = std::chrono::steady_clock::now();
                 if (profile_mode) { qmodel.reset_profile(); qmodel.profile_stages = true; }
@@ -1899,6 +1908,45 @@ int main(int argc, char** argv) {
                         pos += emitted;
                         if (hit_eos) break;
                     }
+#if defined(WARPGRID_METAL)
+                } else if (qmodel.ngram_drafter_active() && qmodel.draft_k > 0) {
+                    int32_t drafts[8], verify_in[8], verify_out[8];
+                    while ((int)gen.size() < bench_tokens && pos < qmodel.max_seq_len) {
+                        if (tok.is_stop_token(next_tok)) break;
+                        int cur_k = std::min({qmodel.draft_k, bench_tokens - (int)gen.size(), qmodel.max_seq_len - pos - 1});
+                        int n_draft = cur_k > 0 ? qmodel.try_draft_tokens(next_tok, pos, cur_k, drafts, 0) : 0;
+                        if (n_draft <= 0) {
+                            next_tok = qmodel.forward_and_greedy(&next_tok, 1, pos++);
+                            gen.push_back(next_tok);
+                            ngram_plain_steps += 1;
+                            continue;
+                        }
+                        verify_in[0] = next_tok;
+                        for (int j = 0; j < n_draft; ++j) verify_in[j + 1] = drafts[j];
+                        qmodel.forward_verify_greedy(verify_in, n_draft + 1, pos, verify_out, 0);
+                        int acc = 0;
+                        for (int j = 0; j < n_draft; ++j) {
+                            if (verify_out[j] == drafts[j]) ++acc;
+                            else break;
+                        }
+                        int emitted = acc + 1;
+                        if (emitted < n_draft + 1) qmodel.rollback_conv_states(emitted, 0);
+                        qmodel.commit_dspark_context(emitted, pos, 0);
+                        spec_steps += 1; spec_drafted += n_draft; spec_accepted += acc;
+                        bool hit_eos = false;
+                        for (int j = 0; j < acc; ++j) {
+                            gen.push_back(drafts[j]);
+                            if (tok.is_stop_token(drafts[j])) { hit_eos = true; break; }
+                        }
+                        if (!hit_eos && (int)gen.size() < bench_tokens) {
+                            next_tok = verify_out[acc];
+                            gen.push_back(next_tok);
+                            if (tok.is_stop_token(next_tok)) hit_eos = true;
+                        }
+                        pos += emitted;
+                        if (hit_eos) break;
+                    }
+#endif
                 } else {
                     for (int step = 1; step < bench_tokens; ++step) {
                         if (tok.is_stop_token(next_tok)) break;
@@ -1918,6 +1966,15 @@ int main(int argc, char** argv) {
                     printf("Decode : %d tokens in %.3f s (%.2f tok/s, %.2f ms/tok)\n",
                            dec_n, dec_s, dec_n / dec_s, (dec_s * 1000.0) / dec_n);
                 }
+#if defined(WARPGRID_METAL)
+                if (qmodel.ngram_drafter_active() && (spec_steps > 0 || ngram_plain_steps > 0)) {
+                    const int steps = spec_steps + ngram_plain_steps;
+                    printf("Spec   : ngram-pld k=%d, steps=%d (verify=%d, plain=%d), accept=%d/%d (%.1f%%), mean_a=%.2f tok/step\n",
+                           qmodel.draft_k, steps, spec_steps, ngram_plain_steps, spec_accepted, spec_drafted,
+                           100.0 * spec_accepted / std::max(1, spec_drafted),
+                           (double)(spec_accepted + steps) / std::max(1, steps));
+                } else
+#endif
                 if (spec_steps > 0) {
                     printf("DFlash2: k=%d, steps=%d, accept=%d/%d (%.1f%%), mean_a=%.2f tok/step, step_ms=%.2f (draft=%.2f + verify=%.2f)\n",
                            qmodel.draft_k, spec_steps, spec_accepted, spec_drafted,
