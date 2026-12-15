@@ -273,6 +273,8 @@ Optional authentication: pass `--api-key <key>` or set `WARPGRID_API_KEY=<key>` 
 
 ### 3. CLI Options
 
+> **Full CLI & Environment Variable Reference:** See **[docs/CLI_REFERENCE.md](docs/CLI_REFERENCE.md)** for every CLI switch, daemon lifecycle subcommand, and environment variable supported by `warpgrid`.
+
 | Flag | Default | Description |
 |---|---:|---|
 | `--model <dir>` | *(required)* | Hugging Face model snapshot directory (NVFP4/MXFP8 or `Q2_G64`) |
