@@ -70,7 +70,11 @@ public:
     __nv_bfloat16* ds_final_norm = nullptr;
     __nv_bfloat16* ds_markov_w1 = nullptr;
     __nv_bfloat16* ds_markov_w2 = nullptr;
+    __nv_bfloat16* d_markov_w2_pruned = nullptr;
+    __nv_bfloat16* d_markov_bias = nullptr;
+    __nv_bfloat16* d_markov_prev = nullptr;
     __nv_bfloat16* d_h_sel_ones = nullptr;
+    bool markov_enabled = true;
 
     std::vector<ErgoDsLayer> layers;
 
