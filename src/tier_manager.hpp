@@ -407,7 +407,19 @@ class MoeTierManager {
 
     void load_expert_into_slot(int slot, int layer, int expert) {
         uint8_t* dst = ram_pool_data() + static_cast<size_t>(slot) * slot_stride_;
-        st_->pread_batch(expert_slice_requests(layer, expert, dst), kExpertReadThreads, expert_reads_direct());
+        try {
+            st_->pread_batch(expert_slice_requests(layer, expert, dst), kExpertReadThreads, expert_reads_direct());
+        } catch (...) {
+            if (ram_slot_layer_[slot] >= 0) {
+                const size_t k = key_idx(ram_slot_layer_[slot], ram_slot_expert_[slot]);
+                if (ram_slot_of_[k] == slot) ram_slot_of_[k] = -1;
+            }
+            ram_slot_layer_[slot] = -1;
+            ram_slot_expert_[slot] = -1;
+            ram_slot_prefetched_[slot] = 0;
+            if (ram_slot_state_) ram_slot_state_[slot].store(kSlotFailed, std::memory_order_release);
+            throw;
+        }
         ram_slot_prefetched_[slot] = 0;
         if (ram_slot_state_) ram_slot_state_[slot].store(kSlotReady, std::memory_order_release);
     }

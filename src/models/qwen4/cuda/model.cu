@@ -3000,13 +3000,16 @@ void Qwen4Model::setup_expert_stream() {
 
     // Persisted Cold-MoE frequency profile & startup prewarm (cold_moe_cache.hpp)
     if (xs.mapped) {
-        struct FpSpec {
-            int32_t L, E, D, inter, vocab;
-            uint64_t p_bytes, q2_bytes;
-        } spec{L, E, cfg.hidden_size, cfg.moe_intermediate_size, cfg.vocab_size,
-               static_cast<uint64_t>(xs.primary.expert_bytes),
-               static_cast<uint64_t>(xs.q2.expert_bytes)};
-        uint64_t fp = cold_moe_fnv1a_64(&spec, sizeof(spec));
+        const uint64_t spec[7] = {
+            static_cast<uint64_t>(L),
+            static_cast<uint64_t>(E),
+            static_cast<uint64_t>(cfg.hidden_size),
+            static_cast<uint64_t>(cfg.moe_intermediate_size),
+            static_cast<uint64_t>(cfg.vocab_size),
+            static_cast<uint64_t>(xs.primary.expert_bytes),
+            static_cast<uint64_t>(xs.q2.expert_bytes),
+        };
+        uint64_t fp = cold_moe_fnv1a_64(spec, sizeof(spec));
         if (!layer_moe_fmt.empty()) {
             fp ^= cold_moe_fnv1a_64(layer_moe_fmt.data(), layer_moe_fmt.size()) * 1099511628211ULL;
         }
@@ -4647,7 +4650,7 @@ void Qwen4Model::forward_hidden(const int32_t* h_tokens, int T, int start_pos, i
         }
 
         // Optional per-layer CUDA Graph for dense linear-attention pre-MoE block (R27, stream_experts T=1 slot 0)
-        const bool use_stream_lin_graph = (stream_experts && T == 1 && tp_size == 1 && slot_id == 0 &&
+        const bool use_stream_lin_graph = (stream_experts && !user_no_graph && T == 1 && tp_size == 1 && slot_id == 0 &&
                                            !profile_stages && !save_verify_snaps && !df2.loaded &&
                                            l > 0 && lw.is_linear && !lw.ple.present && hc_norm_ready);
         bool capturing_lin_graph = false;
