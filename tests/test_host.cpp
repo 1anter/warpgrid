@@ -113,6 +113,8 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "../src/ds_slot_state_format.hpp"
 #include "models/inkling/config.hpp"
 #include "models/qwen4/config.hpp"
+#include "models/qwen4/rocm/cold_moe_offload.hpp"
+#include "models/qwen4/rocm/nvfp4_gfx11.hpp"
 #include "models/qwen4/loop_sidecar.hpp"
 #include "models/ergo/config.hpp"
 #include "models/ergo/hot_experts.hpp"
@@ -152,6 +154,7 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include <sys/wait.h>
 #endif
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -197,6 +200,374 @@ static void run_test(const char* name, void (*fn)()) {
     } else {
         printf("[FAIL] %s\n", name);
     }
+}
+
+static void test_gfx11_nvfp4_unpack() {
+    constexpr float mag[] = {0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
+    // All 256 scale codes, both signs of zero, all 16 nibbles at each
+    // position and all 256 possible adjacent nibble pairs in each byte.
+    for (int code = 0; code < 256; ++code) {
+        const int exp = (code >> 3) & 15, mant = code & 7;
+        float scale = exp ? std::ldexp(1.f + mant / 8.f, exp - 7) : mant / 512.f;
+        if (code & 128) scale = -scale;
+        if ((code & 127) == 127) scale = 0.f;
+        for (int b = 0; b < 256; ++b) {
+            const uint64_t w = uint64_t(b) * 0x0101010101010101ull ^ 0xfedcba9876543210ull;
+            const auto result = ink::gfx11::unpack(uint32_t(w), uint32_t(w >> 32), code);
+            const auto lo8 = ink::gfx11::unpack8(uint32_t(w), code);
+            const auto hi8 = ink::gfx11::unpack8(uint32_t(w >> 32), code);
+            for (int p = 0; p < 4; ++p) {
+                EXPECT_EQ(lo8.pairs[p], result.pairs[p]);
+                EXPECT_EQ(hi8.pairs[p], result.pairs[4 + p]);
+            }
+            for (int i = 0; i < 16; ++i) {
+                const int nibble = (w >> (4 * i)) & 15;
+                const float value = (nibble & 8 ? -mag[nibble & 7] : mag[nibble]) * scale;
+                const uint32_t bits = std::bit_cast<uint32_t>(value);
+                const uint16_t ref = (bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16;
+                EXPECT_EQ(uint16_t(result.pairs[i / 2] >> (16 * (i & 1))), ref);
+            }
+        }
+    }
+}
+
+static void test_qwen4_rocm_cold_moe_pool_and_lru() {
+    const auto lo = ink::Qwen4ColdExpertStageLayout::make(64, 16, 64, 16);
+    EXPECT_EQ(lo.off_gate_w, 0u);
+    EXPECT_EQ(lo.off_gate_sc, 64u);
+    EXPECT_EQ(lo.off_up_w, 80u);
+    EXPECT_EQ(lo.off_up_sc, 144u);
+    EXPECT_EQ(lo.off_down_w, 160u);
+    EXPECT_EQ(lo.off_down_sc, 224u);
+    EXPECT_EQ(lo.off_gs, 240u);
+    EXPECT_EQ(lo.raw_bytes, 252u);
+    EXPECT_EQ(lo.aligned_bytes, 256u);
+
+    // Slot planning via shared ink::expert_slot_count (H1, M1, M2, L2).
+    constexpr size_t kOneMiB = 1024u * 1024u;
+    constexpr size_t kOneGiB = 1024u * kOneMiB;
+    EXPECT_EQ(ink::Qwen4ColdExpertStageLayout::plan_pool_slots(0, 0.0, kOneMiB, 10240, 4096, 256), 4096);
+    EXPECT_EQ(ink::Qwen4ColdExpertStageLayout::plan_pool_slots(512, 0.0, kOneMiB, 10240, 4096, 256), 512);
+    // M1: floor is num_experts (256), preventing prefill pool-capacity throws.
+    EXPECT_EQ(ink::Qwen4ColdExpertStageLayout::plan_pool_slots(64, 0.0, kOneMiB, 10240, 4096, 256), 256);
+    EXPECT_EQ(ink::Qwen4ColdExpertStageLayout::plan_pool_slots(0, 0.05, kOneMiB, 10240, 4096, 256), 256);
+    EXPECT_EQ(ink::Qwen4ColdExpertStageLayout::plan_pool_slots(0, 0.0, kOneMiB, 128, 4096, 256), 128);
+    // H1: --vram-budget (e.g. 18 GiB) is clamped by free VRAM minus backend reserve.
+    const size_t clamped_6g = ink::Qwen4ColdExpertStageLayout::clamp_vram_budget_bytes(
+        18.0, 11u * kOneGiB, 5u * kOneGiB);
+    EXPECT_EQ(clamped_6g, 6u * kOneGiB);
+    EXPECT_EQ(ink::Qwen4ColdExpertStageLayout::plan_pool_slots(
+                  0, 18.0, kOneMiB, 10240, 4096, 256, clamped_6g),
+              6144);
+    EXPECT_EQ(ink::Qwen4ColdExpertStageLayout::plan_pool_slots(
+                  0, 0.0, kOneMiB, 10240, 4096, 256, 2u * kOneGiB),
+              2048);
+    // Shared post-pool reserve scales monotonically with KV/prefix settings.
+    ink::Qwen4Config q4cfg;
+    const size_t res_stream = ink::Qwen4ColdExpertStageLayout::estimate_post_pool_vram_reserve(
+        q4cfg, 32768, 1, 2048, true, 0.0);
+    const size_t res_full = ink::Qwen4ColdExpertStageLayout::estimate_post_pool_vram_reserve(
+        q4cfg, 32768, 1, 2048, false, 8.0);
+    EXPECT_TRUE(res_stream >= (2ULL << 30));
+    EXPECT_TRUE(res_full > res_stream);
+    // L2: consistent WARPGRID_Q4_COLD_POOL / GB env parsing.
+    EXPECT_EQ(ink::Qwen4ColdExpertStageLayout::parse_pool_slots_env(nullptr), 0);
+    EXPECT_EQ(ink::Qwen4ColdExpertStageLayout::parse_pool_slots_env(""), 0);
+    EXPECT_EQ(ink::Qwen4ColdExpertStageLayout::parse_pool_slots_env("0"), 0);
+    EXPECT_EQ(ink::Qwen4ColdExpertStageLayout::parse_pool_slots_env("-16"), 0);
+    EXPECT_EQ(ink::Qwen4ColdExpertStageLayout::parse_pool_slots_env("512x"), 0);
+    EXPECT_EQ(ink::Qwen4ColdExpertStageLayout::parse_pool_slots_env("512"), 512);
+    EXPECT_EQ(ink::Qwen4ColdExpertStageLayout::parse_positive_gb_env("0"), 0.0);
+    EXPECT_EQ(ink::Qwen4ColdExpertStageLayout::parse_positive_gb_env("-2.0"), 0.0);
+    EXPECT_EQ(ink::Qwen4ColdExpertStageLayout::parse_positive_gb_env("2.5"), 2.5);
+    // M2: --ram-budget / WARPGRID_Q4_COLD_RAM_GB enables RAM tier on <25 GiB hosts unless explicitly disabled.
+    EXPECT_TRUE(!ink::Qwen4ColdExpertStageLayout::resolve_ram_tier_enabled(nullptr, 0.0, 0.0, 16.0));
+    EXPECT_TRUE(ink::Qwen4ColdExpertStageLayout::resolve_ram_tier_enabled(nullptr, 0.0, 0.0, 32.0));
+    EXPECT_TRUE(ink::Qwen4ColdExpertStageLayout::resolve_ram_tier_enabled(nullptr, 4.0, 0.0, 12.0));
+    EXPECT_TRUE(ink::Qwen4ColdExpertStageLayout::resolve_ram_tier_enabled(nullptr, 0.0, 4.0, 12.0));
+    EXPECT_TRUE(!ink::Qwen4ColdExpertStageLayout::resolve_ram_tier_enabled("0", 4.0, 4.0, 64.0));
+    EXPECT_TRUE(ink::Qwen4ColdExpertStageLayout::resolve_ram_tier_enabled("1", 0.0, 0.0, 8.0));
+    EXPECT_EQ(ink::Qwen4ColdExpertStageLayout::plan_ram_tier_slots(false, 2.0, kOneMiB, 10240), 0);
+    EXPECT_EQ(ink::Qwen4ColdExpertStageLayout::plan_ram_tier_slots(true, 0.0, kOneMiB, 10240), 10240);
+    EXPECT_EQ(ink::Qwen4ColdExpertStageLayout::plan_ram_tier_slots(true, 0.5, kOneMiB, 10240), 512);
+    // Cold-MoE default policy: OFF on >40 GiB gfx950 GPUs (MI350X), ON elsewhere, explicit env wins.
+    EXPECT_TRUE(!ink::Qwen4ColdExpertStageLayout::resolve_cold_moe_enabled(nullptr, true, 64u * kOneGiB));
+    EXPECT_TRUE(ink::Qwen4ColdExpertStageLayout::resolve_cold_moe_enabled(nullptr, true, 40u * kOneGiB));
+    EXPECT_TRUE(ink::Qwen4ColdExpertStageLayout::resolve_cold_moe_enabled(nullptr, false, 64u * kOneGiB));
+    EXPECT_TRUE(ink::Qwen4ColdExpertStageLayout::resolve_cold_moe_enabled("1", true, 256u * kOneGiB));
+    EXPECT_TRUE(!ink::Qwen4ColdExpertStageLayout::resolve_cold_moe_enabled("0", false, 20u * kOneGiB));
+    // Pinned kv_stream host mirror reservation prevents auto-enabling full RAM tier on 32 GiB hosts.
+    EXPECT_EQ(ink::Qwen4ColdExpertStageLayout::estimate_kv_stream_host_bytes(q4cfg, 393216, 1, false), 0u);
+    const size_t kv_host_393k = ink::Qwen4ColdExpertStageLayout::estimate_kv_stream_host_bytes(
+        q4cfg, 393216, 1, true);
+    const size_t expected_kv_393k =
+        10u * 393216u * 4u * static_cast<size_t>(q4cfg.num_key_value_heads) * static_cast<size_t>(q4cfg.head_dim);
+    EXPECT_EQ(kv_host_393k, expected_kv_393k);
+    EXPECT_EQ(ink::Qwen4ColdExpertStageLayout::estimate_kv_stream_host_bytes(q4cfg, 393216, 2, true),
+              2u * expected_kv_393k);
+    const double kv_host_393k_gib = static_cast<double>(kv_host_393k) / static_cast<double>(kOneGiB);
+    EXPECT_TRUE(!ink::Qwen4ColdExpertStageLayout::resolve_ram_tier_enabled(
+        nullptr, 0.0, 0.0, std::max(0.0, 27.0 - kv_host_393k_gib)));
+
+    // Pool-aware LRU with expert_victim + transactional replace_expert_slot.
+    ink::Qwen4ColdExpertLru lru;
+    lru.init(3, 16);
+    std::vector<int> slots;
+    std::vector<std::pair<int, int>> misses;
+
+    // Initial miss batch of 2 experts.
+    const int32_t batch1[] = {1, 2};
+    {
+        lru.reserve_batch(0, batch1, 2, slots, misses);
+        ink::Qwen4ColdExpertLru::BatchPinGuard guard{&lru, &slots};
+        EXPECT_EQ(misses.size(), 2u);
+        EXPECT_TRUE(lru.is_pinned(slots[0]));
+        EXPECT_TRUE(lru.is_pinned(slots[1]));
+        // Slots stay unowned until install_miss commits.
+        EXPECT_EQ(lru.slot_owner(slots[0]), -1);
+        EXPECT_EQ(lru.slot_owner(slots[1]), -1);
+        for (const auto& [eid, slot] : misses) {
+            lru.install_miss(0, eid, slot, [] {});
+        }
+    }
+    EXPECT_TRUE(!lru.is_pinned(slots[0]));
+    EXPECT_TRUE(!lru.is_pinned(slots[1]));
+    EXPECT_EQ(lru.slot_owner(slots[0]), 1);
+    EXPECT_EQ(lru.slot_owner(slots[1]), 2);
+    EXPECT_EQ(lru.misses(), 2u);
+
+    // Bump expert 1's frequency so expert 2 is the victim when the pool fills.
+    const int32_t hit1[] = {1};
+    lru.prepare_batch(0, hit1, 1, slots, misses);
+    EXPECT_EQ(misses.size(), 0u);
+    EXPECT_EQ(lru.hits(), 1u);
+
+    // Fill slot 2 with expert 3, then test failed install_miss rollback on expert 4:
+    // expert 2 is evicted, fill throws -> victim slot must remain unowned (-1) and unpinned.
+    const int32_t batch2[] = {3, 4};
+    bool threw = false;
+    int failed_slot = -1;
+    try {
+        lru.reserve_batch(0, batch2, 2, slots, misses);
+        ink::Qwen4ColdExpertLru::BatchPinGuard guard{&lru, &slots};
+        EXPECT_EQ(misses.size(), 2u);
+        // First miss (expert 3) succeeds; second miss (expert 4) throws during fill.
+        lru.install_miss(0, misses[0].first, misses[0].second, [] {});
+        failed_slot = misses[1].second;
+        lru.install_miss(0, misses[1].first, failed_slot, [] {
+            throw std::runtime_error("simulated DMA upload error");
+        });
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    EXPECT_TRUE(threw);
+    EXPECT_TRUE(failed_slot >= 0);
+    EXPECT_EQ(lru.slot_owner(failed_slot), -1);
+    EXPECT_TRUE(!lru.is_pinned(failed_slot));
+    // Expert 3 stayed published, expert 1 stayed cached, expert 4 is NOT cached.
+    const int32_t check[] = {1, 3, 4};
+    lru.prepare_batch(0, check, 3, slots, misses);
+    EXPECT_EQ(misses.size(), 1u);
+    EXPECT_EQ(misses[0].first, 4);
+    EXPECT_EQ(misses[0].second, failed_slot);
+}
+
+static void test_qwen4_rocm_cold_moe_read_batch_and_ram_tier() {
+    namespace fs = std::filesystem;
+    const auto path = fs::temp_directory_path() /
+        ("wg_rocm_offload_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".safetensors");
+    struct Cleanup {
+        fs::path p;
+        ~Cleanup() { std::error_code ec; fs::remove(p, ec); }
+    } cleanup{path};
+
+    // Build a synthetic safetensors file containing 3 NVFP4 experts (9 tensors each).
+    constexpr size_t kGW = 32, kGSC = 8, kDW = 24, kDSC = 4;
+    const auto lo = ink::Qwen4ColdExpertStageLayout::make(kGW, kGSC, kDW, kDSC);
+    std::vector<uint8_t> payload;
+    std::string header = "{";
+    auto append_tensor = [&](const std::string& name, const char* dtype,
+                             const std::vector<size_t>& shape, const void* data, size_t nbytes) {
+        const size_t start = payload.size();
+        const auto* bytes = static_cast<const uint8_t*>(data);
+        payload.insert(payload.end(), bytes, bytes + nbytes);
+        if (header.size() > 1) header += ",";
+        header += "\"" + name + "\":{\"dtype\":\"" + dtype + "\",\"shape\":[";
+        for (size_t i = 0; i < shape.size(); ++i) {
+            if (i) header += ",";
+            header += std::to_string(shape[i]);
+        }
+        header += "],\"data_offsets\":[" + std::to_string(start) + "," + std::to_string(start + nbytes) + "]}";
+    };
+
+    for (int e = 0; e < 3; ++e) {
+        std::vector<uint8_t> wg(kGW, static_cast<uint8_t>(0x10 + e));
+        std::vector<uint8_t> wg_sc(kGSC, static_cast<uint8_t>(0x20 + e));
+        std::vector<uint8_t> wu(kGW, static_cast<uint8_t>(0x30 + e));
+        std::vector<uint8_t> wu_sc(kGSC, static_cast<uint8_t>(0x40 + e));
+        std::vector<uint8_t> wd(kDW, static_cast<uint8_t>(0x50 + e));
+        std::vector<uint8_t> wd_sc(kDSC, static_cast<uint8_t>(0x60 + e));
+        float g0 = 1.5f + e, g1 = 2.5f + e, g2 = 3.5f + e;
+        const std::string ep = "e" + std::to_string(e);
+        append_tensor(ep + ".gw",  "U8",  {kGW},  wg.data(), kGW);
+        append_tensor(ep + ".gsc", "U8",  {kGSC}, wg_sc.data(), kGSC);
+        append_tensor(ep + ".ggs", "F32", {1},    &g0, sizeof(float));
+        append_tensor(ep + ".uw",  "U8",  {kGW},  wu.data(), kGW);
+        append_tensor(ep + ".usc", "U8",  {kGSC}, wu_sc.data(), kGSC);
+        append_tensor(ep + ".ugs", "F32", {1},    &g1, sizeof(float));
+        append_tensor(ep + ".dw",  "U8",  {kDW},  wd.data(), kDW);
+        append_tensor(ep + ".dsc", "U8",  {kDSC}, wd_sc.data(), kDSC);
+        append_tensor(ep + ".dgs", "F32", {1},    &g2, sizeof(float));
+    }
+    header += "}";
+    {
+        std::ofstream f(path, std::ios::binary);
+        uint64_t hlen = header.size();
+        f.write(reinterpret_cast<const char*>(&hlen), sizeof(hlen));
+        f.write(header.data(), static_cast<std::streamsize>(header.size()));
+        f.write(reinterpret_cast<const char*>(payload.data()), static_cast<std::streamsize>(payload.size()));
+    }
+
+    SafetensorsFile st;
+    st.open(path.string());
+    std::array<ink::Qwen4ColdExpertSlices, 3> slices{};
+    for (int e = 0; e < 3; ++e) {
+        const std::string ep = "e" + std::to_string(e);
+        slices[e].w_gate    = st.resolve(ep + ".gw");
+        slices[e].w_gate_sc = st.resolve(ep + ".gsc");
+        slices[e].w_gate_gs = st.resolve(ep + ".ggs");
+        slices[e].w_up      = st.resolve(ep + ".uw");
+        slices[e].w_up_sc   = st.resolve(ep + ".usc");
+        slices[e].w_up_gs   = st.resolve(ep + ".ugs");
+        slices[e].w_down    = st.resolve(ep + ".dw");
+        slices[e].w_down_sc = st.resolve(ep + ".dsc");
+        slices[e].w_down_gs = st.resolve(ep + ".dgs");
+    }
+
+    // 1. Direct ExpertReadBatch<9> read + bounds validation.
+    std::vector<uint8_t> stage(lo.aligned_bytes, 0);
+    const auto st0 = ink::read_cold_expert_to_stage(slices[1], lo, stage.data(), stage.size());
+    EXPECT_EQ(st0.file_bytes, lo.raw_bytes);
+    EXPECT_EQ(stage[lo.off_gate_w], uint8_t(0x11));
+    EXPECT_EQ(stage[lo.off_up_w], uint8_t(0x31));
+    EXPECT_EQ(stage[lo.off_down_sc], uint8_t(0x61));
+    float gs[3] = {};
+    std::memcpy(gs, stage.data() + lo.off_gs, sizeof(gs));
+    EXPECT_EQ(gs[0], 2.5f);
+    EXPECT_EQ(gs[1], 3.5f);
+    EXPECT_EQ(gs[2], 4.5f);
+
+    bool oob_threw = false;
+    try { (void)ink::read_cold_expert_to_stage(slices[0], lo, stage.data(), lo.raw_bytes - 1); }
+    catch (const std::out_of_range&) { oob_threw = true; }
+    EXPECT_TRUE(oob_threw);
+
+    // 2. Bounded RAM tier (2 slots for 3 experts): miss -> hit -> evict -> rollback on bad slice.
+    ink::Qwen4ColdRamTier ram;
+    ram.init(lo, 3, 2);
+    EXPECT_TRUE(ram.active());
+    EXPECT_TRUE(!ram.direct_mapped());
+    bool ram_hit = true;
+    auto r0 = ram.stage_expert(0, slices[0], stage.data(), stage.size(), ram_hit);
+    EXPECT_TRUE(!ram_hit);
+    EXPECT_EQ(r0.file_bytes, lo.raw_bytes);
+    auto r0_hit = ram.stage_expert(0, slices[0], stage.data(), stage.size(), ram_hit);
+    EXPECT_TRUE(ram_hit);
+    EXPECT_EQ(r0_hit.file_bytes, 0u);
+    EXPECT_EQ(r0_hit.mapped_bytes, lo.raw_bytes);
+    EXPECT_EQ(stage[lo.off_down_w], uint8_t(0x50));
+    (void)ram.stage_expert(1, slices[1], stage.data(), stage.size(), ram_hit);
+    EXPECT_TRUE(!ram_hit);
+    // Touch 0 again so 1 is LRU victim when 2 arrives.
+    (void)ram.stage_expert(0, slices[0], stage.data(), stage.size(), ram_hit);
+    EXPECT_TRUE(ram_hit);
+    (void)ram.stage_expert(2, slices[2], stage.data(), stage.size(), ram_hit);
+    EXPECT_TRUE(!ram_hit);
+    EXPECT_EQ(stage[lo.off_gate_w], uint8_t(0x12));
+    // 0 should still hit; 1 was evicted.
+    (void)ram.stage_expert(0, slices[0], stage.data(), stage.size(), ram_hit);
+    EXPECT_TRUE(ram_hit);
+
+    // 3. Direct-mapped RAM tier rollback on bad slice.
+    ram.init(lo, 3, 3);
+    EXPECT_TRUE(ram.direct_mapped());
+    auto bad = slices[0];
+    bad.w_down.fd = -1;
+    bool bad_threw = false;
+    try { (void)ram.stage_expert(0, bad, stage.data(), stage.size(), ram_hit); }
+    catch (const std::exception&) { bad_threw = true; }
+    EXPECT_TRUE(bad_threw);
+    EXPECT_EQ(ram.slot_owner(0), -1);
+}
+
+static void test_qwen4_rocm_cold_dma_ring_pipeline_and_recovery() {
+    ink::Qwen4ColdDmaRing<4> ring;
+    ring.init(2);
+
+    std::array<int, 4> staged_vals{-1, -1, -1, -1};
+    std::atomic<int> wait_calls{0};
+    std::vector<int> launched_order;
+
+    // 4 single-miss calls rotate cursor 0->1->2->3->0 with zero event waits.
+    for (int step = 0; step < 4; ++step) {
+        const int key = 100 + step;
+        ring.pipeline_misses(
+            1,
+            [&](size_t) { return key; },
+            [&](int) { wait_calls.fetch_add(1, std::memory_order_relaxed); },
+            [&](size_t, int r) { staged_vals[static_cast<size_t>(r)] = key; },
+            [&](size_t, int r) { launched_order.push_back(staged_vals[static_cast<size_t>(r)]); });
+        EXPECT_EQ(ring.cursor(), (step + 1) % 4);
+    }
+    EXPECT_EQ(wait_calls.load(), 0);
+    EXPECT_TRUE((launched_order == std::vector<int>{100, 101, 102, 103}));
+
+    // Multi-miss batch of 10 items wraps ring twice -> waits on all 10 reuses
+    // and preserves exact launch order across ExpertReadQueue workers.
+    launched_order.clear();
+    ring.pipeline_misses(
+        10,
+        [](size_t i) { return 200 + static_cast<int>(i); },
+        [&](int) { wait_calls.fetch_add(1, std::memory_order_relaxed); },
+        [&](size_t i, int r) { staged_vals[static_cast<size_t>(r)] = 200 + static_cast<int>(i); },
+        [&](size_t, int r) { launched_order.push_back(staged_vals[static_cast<size_t>(r)]); });
+    EXPECT_EQ(wait_calls.load(), 10);
+    EXPECT_EQ(launched_order.size(), 10u);
+    for (int i = 0; i < 10; ++i) {
+        EXPECT_EQ(launched_order[static_cast<size_t>(i)], 200 + i);
+    }
+    EXPECT_EQ(ring.cursor(), 2);
+
+    // Error during stage_host: failed ring slot has owner == -1, queue drains,
+    // and subsequent pipeline calls succeed cleanly.
+    const int base_before_err = ring.cursor();
+    bool stage_err = false;
+    try {
+        ring.pipeline_misses(
+            4,
+            [](size_t i) { return 300 + static_cast<int>(i); },
+            [](int) {},
+            [&](size_t i, int r) {
+                if (i == 2) throw std::runtime_error("nvme read error");
+                staged_vals[static_cast<size_t>(r)] = 300 + static_cast<int>(i);
+            },
+            [&](size_t, int r) { (void)r; });
+    } catch (const std::runtime_error&) {
+        stage_err = true;
+    }
+    EXPECT_TRUE(stage_err);
+    EXPECT_EQ(ring.slot_owner((base_before_err + 2) % 4), -1);
+
+    // Recovery after error.
+    launched_order.clear();
+    ring.pipeline_misses(
+        3,
+        [](size_t i) { return 400 + static_cast<int>(i); },
+        [](int) {},
+        [&](size_t i, int r) { staged_vals[static_cast<size_t>(r)] = 400 + static_cast<int>(i); },
+        [&](size_t, int r) { launched_order.push_back(staged_vals[static_cast<size_t>(r)]); });
+    EXPECT_TRUE((launched_order == std::vector<int>{400, 401, 402}));
+    ring.shutdown();
 }
 
 static void test_json_roundtrip_and_escaping() {
@@ -4862,6 +5233,42 @@ static void test_qwen4_config_and_chatml() {
     EXPECT_TRUE(eff_pos != std::string::npos);
     EXPECT_TRUE(eff_pos > s_hi.find("</tools>"));
     EXPECT_EQ(s_hi.substr(0, eff_pos), s_lo.substr(0, eff_pos));
+}
+
+static void test_qwen4_added_controls_and_thinking_switch() {
+    // Check the same load + selection path used by the Qwen4 server.
+    namespace fs = std::filesystem;
+    auto file = fs::temp_directory_path() / ("wg_q4_tokens_" + std::to_string(getpid()) + ".json");
+    {
+        std::ofstream out(file);
+        out << R"({"model":{"vocab":{"x":0},"merges":[]},"added_tokens":[
+            {"id":1,"content":"<|im_start|>"},{"id":2,"content":"<|im_end|>"},
+            {"id":3,"content":"<think>"},{"id":4,"content":"</think>"},
+            {"id":5,"content":"<|endoftext|>"}]})";
+    }
+    ink::Tokenizer tok;
+    tok.load(file.string());
+    fs::remove(file);
+    tok.select_qwen4_chat_template();
+    EXPECT_TRUE(tok.chat_template == ink::Tokenizer::ChatTemplate::Qwen4);
+    EXPECT_TRUE(tok.has_token("x") && tok.has_token("<think>") && !tok.has_token("<|message_system|>"));
+    EXPECT_TRUE(tok.is_stop_token(2) && tok.is_stop_token(5));
+    auto req = json::parse(R"({"messages":[{"role":"user","content":"x"}]})");
+    auto open = tok.encode_chat(req);
+    EXPECT_TRUE(tok.prompt_opens_thinking(open));
+    EXPECT_TRUE(!open.empty() && open.back() == 3);
+    for (const char* option : {R"({"reasoning_effort":"none"})",
+                               R"({"chat_template_kwargs":{"enable_thinking":false}})"}) {
+        auto off = json::parse(option);
+        off["messages"] = req["messages"];
+        auto ids = tok.encode_chat(off);
+        EXPECT_TRUE(!tok.prompt_opens_thinking(ids));
+        EXPECT_TRUE(ids.size() >= 2 && ids[ids.size() - 2] == 3 && ids.back() == 4);
+    }
+    ink::Tokenizer fallback;
+    fallback.load_from_vocab({"<|im_start|>", "<|im_end|>"}, nullptr, {}, true);
+    fallback.select_qwen4_chat_template();
+    EXPECT_TRUE(fallback.chat_template == ink::Tokenizer::ChatTemplate::ChatML);
 }
 
 static void test_qwen4_xml_tool_call_and_multiturn() {
@@ -14945,6 +15352,7 @@ int main() {
     run_test("test_max_heavy_prefill_chunks_per_iter", test_max_heavy_prefill_chunks_per_iter);
     run_test("test_compute_common_prefix_pages", test_compute_common_prefix_pages);
     run_test("test_qwen4_config_and_chatml", test_qwen4_config_and_chatml);
+    run_test("test_qwen4_added_controls_and_thinking_switch", test_qwen4_added_controls_and_thinking_switch);
     run_test("test_qwen4_xml_tool_call_and_multiturn", test_qwen4_xml_tool_call_and_multiturn);
     run_test("test_qwen4_pretokenizer_parity", test_qwen4_pretokenizer_parity);
     run_test("test_o200k_pretokenizer_parity", test_o200k_pretokenizer_parity);
@@ -15017,6 +15425,10 @@ int main() {
     run_test("test_prefill_mode_cli_resolution", test_prefill_mode_cli_resolution);
     run_test("test_tokenizer_template_dispatch_decoupling", test_tokenizer_template_dispatch_decoupling);
     run_test("test_qwen4_config_load_defaults_and_overrides", test_qwen4_config_load_defaults_and_overrides);
+    run_test("test_gfx11_nvfp4_unpack", test_gfx11_nvfp4_unpack);
+    run_test("test_qwen4_rocm_cold_moe_pool_and_lru", test_qwen4_rocm_cold_moe_pool_and_lru);
+    run_test("test_qwen4_rocm_cold_moe_read_batch_and_ram_tier", test_qwen4_rocm_cold_moe_read_batch_and_ram_tier);
+    run_test("test_qwen4_rocm_cold_dma_ring_pipeline_and_recovery", test_qwen4_rocm_cold_dma_ring_pipeline_and_recovery);
     run_test("test_safetensors_header_validation_errors", test_safetensors_header_validation_errors);
     run_test("test_safetensors_sharded_directory_index", test_safetensors_sharded_directory_index);
     run_test("test_sampling_sharded_distribution_matches_full_vocab", test_sampling_sharded_distribution_matches_full_vocab);

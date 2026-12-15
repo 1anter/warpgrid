@@ -1110,6 +1110,18 @@ public:
     // Llama3: <|start_header_id|>...<|eot_id|>.
     enum class ChatTemplate { Inkling, Qwen4, Ergo, ChatML, DeepSeekR1, Llama3 };
     ChatTemplate chat_template = ChatTemplate::Inkling;
+
+    // True when the loaded vocabulary defines this exact token (special or BPE).
+    // Used to pick a chat template that matches the checkpoint's protocol.
+    bool has_token(const std::string& t) const { return find_special_or_vocab(t, -1) >= 0; }
+
+    void select_qwen4_chat_template() {
+        // Qwen4 wraps ChatML turns and prefills the reasoning delimiters.
+        // HF tokenizers normally store these controls in added_tokens.
+        const bool supported = has_token("<|im_start|>") && has_token("<|im_end|>") &&
+                               has_token("<think>") && has_token("</think>");
+        set_chat_template(supported ? ChatTemplate::Qwen4 : ChatTemplate::ChatML);
+    }
     // ChatML thinking style: 0 = none (Qwen2/2.5), 1 = Qwen3 (model opens <think>), 2 = Qwen3.5 (prompt opens <think>)
     int chatml_think_mode = 0;
     int32_t bos_id = -1;      // prepended by DeepSeekR1 / Llama3 templates when >= 0
