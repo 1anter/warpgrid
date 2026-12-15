@@ -648,6 +648,8 @@ struct Qwen4MetalMemoryPlanInput {
     bool hybrid_flag = false;
     bool no_hybrid_flag = false;
     double vram_budget_gb = 0.0;
+    bool spec_ngram = false;
+    size_t ple_conv_state_bytes = 147456; // [9, 8192] BF16
 };
 
 struct Qwen4MetalMemoryPlan {
@@ -669,7 +671,22 @@ struct Qwen4MetalMemoryPlan {
     double est_kv_gib = 0.0;
     double min_required_gib = 0.0;
     double est_total_gib = 0.0;
+    double est_verify_snap_gib = 0.0;
 };
+
+constexpr size_t kQwen4VerifyMaxTokens = 8;
+
+// Speculative verify rollback snapshots: kQwen4VerifyMaxTokens copies of every recurrent per-slot state.
+inline double estimate_qwen4_metal_verify_snap_gib(const Qwen4MetalMemoryPlanInput& in, int slots) {
+    constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+    const double lin_per_slot = (double)in.num_linear_layers * (
+        (double)in.linear_num_value_heads * (double)in.linear_key_head_dim * (double)in.linear_value_head_dim * 4.0 +
+        3.0 * 8192.0 * 2.0);
+    const double tail_per_slot = (double)in.num_full_layers *
+        (double)std::max(1, in.indexer_compress_ratio) * (double)in.indexer_head_dim * 2.0;
+    const double per_slot = lin_per_slot + tail_per_slot + (double)in.ple_conv_state_bytes;
+    return ((double)slots * (double)kQwen4VerifyMaxTokens * per_slot) / kGiB;
+}
 
 inline double estimate_qwen4_metal_kv_gib(const Qwen4MetalMemoryPlanInput& in, int slots, int seq) {
     constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
@@ -716,6 +733,10 @@ inline Qwen4MetalMemoryPlan plan_qwen4_metal_memory(const Qwen4MetalMemoryPlanIn
 
     const double scratch_gib = (plan.final_chunk <= 256) ? 0.25 : 0.45;
     const double min_kv_gib = estimate_qwen4_metal_kv_gib(in, 1, 2048);
+    auto est_spec = [&](int s) -> double {
+        return in.spec_ngram ? estimate_qwen4_metal_verify_snap_gib(in, s) : 0.0;
+    };
+    const double min_spec_gib = est_spec(1);
 
     // 1. Decide FP8 dense weights, NVMe PLE, and NVMe embed modes
     if (in.fp8_dense_env_set) {
@@ -729,7 +750,7 @@ inline Qwen4MetalMemoryPlan plan_qwen4_metal_memory(const Qwen4MetalMemoryPlanIn
     if (in.nvme_ple_env_set) {
         plan.nvme_ple = in.nvme_ple_env_val;
     } else {
-        double all_resident_min = eff_dense_after_fp8 + in.ple_table_gib + in.moe_gib + scratch_gib + min_kv_gib;
+        double all_resident_min = eff_dense_after_fp8 + in.ple_table_gib + in.moe_gib + scratch_gib + min_kv_gib + min_spec_gib;
         plan.nvme_ple = plan.gpu_low_mem || (all_resident_min > budget_gib);
     }
 
@@ -743,12 +764,12 @@ inline Qwen4MetalMemoryPlan plan_qwen4_metal_memory(const Qwen4MetalMemoryPlanIn
     const double active_ple_gib = plan.nvme_ple ? 0.0 : in.ple_table_gib;
     const double resident_no_moe_gib = eff_dense_gib + active_ple_gib + scratch_gib;
     const double full_weight_gib = resident_no_moe_gib + in.moe_gib;
-    const bool full_moe_fits = (full_weight_gib + min_kv_gib <= budget_gib);
+    const bool full_moe_fits = (full_weight_gib + min_kv_gib + min_spec_gib <= budget_gib);
 
     const bool can_offload_moe = !in.no_hybrid_flag && in.num_layers > 0 &&
                                  in.moe_gib > 0.05 && in.expert_bytes > 0 && in.num_experts_per_layer > 0;
     const bool force_cold_sim = in.low_mem_flag && in.vram_budget_gb <= 0.0 && in.phys_ram_gib > 32.0 &&
-                                (full_weight_gib + min_kv_gib > 10.56);
+                                (full_weight_gib + min_kv_gib + min_spec_gib > 10.56);
     const bool want_cold_moe = can_offload_moe && (in.hybrid_flag || force_cold_sim || !full_moe_fits);
 
     if (!want_cold_moe) {
@@ -756,7 +777,7 @@ inline Qwen4MetalMemoryPlan plan_qwen4_metal_memory(const Qwen4MetalMemoryPlanIn
         plan.num_resident_moe_layers = in.num_layers;
         plan.num_cold_moe_layers = 0;
         plan.cold_pool_slots = 0;
-        plan.min_required_gib = full_weight_gib + min_kv_gib;
+        plan.min_required_gib = full_weight_gib + min_kv_gib + min_spec_gib;
         if (in.vram_budget_gb > 0.0 && plan.min_required_gib > in.vram_budget_gb) {
             plan.budget_impossible = true;
             return plan;
@@ -769,14 +790,19 @@ inline Qwen4MetalMemoryPlan plan_qwen4_metal_memory(const Qwen4MetalMemoryPlanIn
             return plan.kv_nvme ? estimate_qwen4_metal_kv_nvme_gib(in, s, l)
                                 : estimate_qwen4_metal_kv_gib(in, s, l);
         };
-        while (plan.final_slots > 1 && est_kv(plan.final_slots, plan.final_seq) > plan.avail_kv_gib) {
+        auto kv_room = [&](int s) -> double {
+            return in.spec_ngram ? std::max(min_kv_gib, budget_gib - full_weight_gib - est_spec(s))
+                                 : plan.avail_kv_gib;
+        };
+        while (plan.final_slots > 1 && est_kv(plan.final_slots, plan.final_seq) > kv_room(plan.final_slots)) {
             plan.final_slots -= 1;
         }
-        while (plan.final_seq > 2048 && est_kv(plan.final_slots, plan.final_seq) > plan.avail_kv_gib) {
+        while (plan.final_seq > 2048 && est_kv(plan.final_slots, plan.final_seq) > kv_room(plan.final_slots)) {
             plan.final_seq = std::max(2048, plan.final_seq / 2);
         }
         plan.est_kv_gib = est_kv(plan.final_slots, plan.final_seq);
-        plan.est_total_gib = full_weight_gib + plan.est_kv_gib;
+        plan.est_verify_snap_gib = est_spec(plan.final_slots);
+        plan.est_total_gib = full_weight_gib + plan.est_kv_gib + plan.est_verify_snap_gib;
         return plan;
     }
 
@@ -784,12 +810,12 @@ inline Qwen4MetalMemoryPlan plan_qwen4_metal_memory(const Qwen4MetalMemoryPlanIn
     const double per_expert_gib = (double)in.expert_bytes / kGiB;
     int min_pool_slots = in.num_experts_per_layer;
     double min_pool_gib = (double)min_pool_slots * per_expert_gib;
-    if (resident_no_moe_gib + min_pool_gib + min_kv_gib > budget_gib) {
+    if (resident_no_moe_gib + min_pool_gib + min_kv_gib + min_spec_gib > budget_gib) {
         min_pool_slots = std::min(in.num_experts_per_layer, 64);
         min_pool_gib = (double)min_pool_slots * per_expert_gib;
     }
 
-    plan.min_required_gib = resident_no_moe_gib + min_pool_gib + min_kv_gib;
+    plan.min_required_gib = resident_no_moe_gib + min_pool_gib + min_kv_gib + min_spec_gib;
     if (in.vram_budget_gb > 0.0 && plan.min_required_gib > in.vram_budget_gb) {
         plan.budget_impossible = true;
         plan.enable_cold_moe = false;
@@ -797,7 +823,7 @@ inline Qwen4MetalMemoryPlan plan_qwen4_metal_memory(const Qwen4MetalMemoryPlanIn
     }
 
     plan.enable_cold_moe = true;
-    const double leftover_total_gib = std::max(min_pool_gib + min_kv_gib, budget_gib - resident_no_moe_gib);
+    const double leftover_total_gib = std::max(min_pool_gib + min_kv_gib + min_spec_gib, budget_gib - resident_no_moe_gib);
 
     // Reserve KV cap so the Cold-MoE LRU pool stays generous (~6-8 GiB on 16 GB Mac mini).
     // When the user explicitly requests single-slot long context (--max-slots 1 --max-seq-len > 16384),
@@ -818,15 +844,22 @@ inline Qwen4MetalMemoryPlan plan_qwen4_metal_memory(const Qwen4MetalMemoryPlanIn
                             : estimate_qwen4_metal_kv_gib(in, s, l);
     };
 
-    while (plan.final_slots > 1 && est_kv(plan.final_slots, plan.final_seq) > plan.avail_kv_gib) {
+    auto kv_room = [&](int s) -> double {
+        return in.spec_ngram
+            ? std::min(plan.avail_kv_gib, std::max(min_kv_gib, leftover_total_gib - min_pool_gib - est_spec(s)))
+            : plan.avail_kv_gib;
+    };
+
+    while (plan.final_slots > 1 && est_kv(plan.final_slots, plan.final_seq) > kv_room(plan.final_slots)) {
         plan.final_slots -= 1;
     }
-    while (plan.final_seq > 2048 && est_kv(plan.final_slots, plan.final_seq) > plan.avail_kv_gib) {
+    while (plan.final_seq > 2048 && est_kv(plan.final_slots, plan.final_seq) > kv_room(plan.final_slots)) {
         plan.final_seq = std::max(2048, plan.final_seq / 2);
     }
     plan.est_kv_gib = est_kv(plan.final_slots, plan.final_seq);
+    plan.est_verify_snap_gib = est_spec(plan.final_slots);
 
-    double pool_budget_gib = std::max(min_pool_gib, budget_gib - resident_no_moe_gib - plan.est_kv_gib);
+    double pool_budget_gib = std::max(min_pool_gib, budget_gib - resident_no_moe_gib - plan.est_kv_gib - plan.est_verify_snap_gib);
     // When --low-mem is explicitly used on a large-RAM machine without --vram-budget, cap pool to ~6.5 GiB
     // so LRU streaming behavior matches a 16 GB box instead of allocating all 10,240 experts.
     if (in.low_mem_flag && in.phys_ram_gib > 32.0 && in.vram_budget_gb <= 0.0) {
@@ -838,7 +871,50 @@ inline Qwen4MetalMemoryPlan plan_qwen4_metal_memory(const Qwen4MetalMemoryPlanIn
     const int max_cold_experts = plan.num_cold_moe_layers * in.num_experts_per_layer;
     int computed_slots = (per_expert_gib > 1e-9) ? expert_slot_count(pool_budget_gib, per_expert_gib, max_cold_experts) : min_pool_slots;
     plan.cold_pool_slots = clamp_cold_pool_slots(computed_slots, min_pool_slots, max_cold_experts);
-    plan.est_total_gib = resident_no_moe_gib + plan.est_kv_gib + (double)plan.cold_pool_slots * per_expert_gib;
+    plan.est_total_gib = resident_no_moe_gib + plan.est_kv_gib + (double)plan.cold_pool_slots * per_expert_gib +
+                         plan.est_verify_snap_gib;
+    return plan;
+}
+
+struct Qwen4VerifySnapshotPlanInput {
+    int num_linear_layers = 0;
+    int num_full_layers = 0;
+    int slots = 0;
+    size_t lin_conv_state_bytes = 0; // per linear layer
+    size_t lin_ssm_state_bytes = 0;  // per linear layer
+    size_t idx_k_tail_bytes = 0;     // per full layer
+    size_t ple_conv_state_bytes = 0;
+    bool dflash2_requested = false;
+    bool dflash2_pipelines_ready = false;
+    bool spec_ngram = false;
+    bool cold_moe_active = false;
+};
+
+struct Qwen4VerifySnapshotPlan {
+    bool dflash2_enabled = false;
+    bool allocate = false;
+    size_t conv_snap_bytes = 0;     // per linear layer
+    size_t ssm_snap_bytes = 0;      // per linear layer
+    size_t qsa_tail_snap_bytes = 0; // per full layer
+    size_t ple_conv_snap_bytes = 0;
+    size_t per_slot_bytes = 0;
+    size_t total_bytes = 0;
+};
+
+inline Qwen4VerifySnapshotPlan plan_qwen4_verify_snapshots(const Qwen4VerifySnapshotPlanInput& in) {
+    Qwen4VerifySnapshotPlan plan;
+    plan.dflash2_enabled = in.dflash2_requested && in.dflash2_pipelines_ready && !in.cold_moe_active;
+    plan.allocate = (plan.dflash2_enabled || in.spec_ngram) && in.slots > 0;
+    if (!plan.allocate) return plan;
+    const size_t n_lin = (size_t)std::max(0, in.num_linear_layers);
+    const size_t n_full = (size_t)std::max(0, in.num_full_layers);
+    plan.conv_snap_bytes = kQwen4VerifyMaxTokens * in.lin_conv_state_bytes;
+    plan.ssm_snap_bytes = kQwen4VerifyMaxTokens * in.lin_ssm_state_bytes;
+    plan.qsa_tail_snap_bytes = kQwen4VerifyMaxTokens * in.idx_k_tail_bytes;
+    plan.ple_conv_snap_bytes = kQwen4VerifyMaxTokens * in.ple_conv_state_bytes;
+    plan.per_slot_bytes = n_lin * (plan.conv_snap_bytes + plan.ssm_snap_bytes) +
+                          n_full * plan.qsa_tail_snap_bytes + plan.ple_conv_snap_bytes;
+    plan.total_bytes = (size_t)in.slots * plan.per_slot_bytes;
     return plan;
 }
 

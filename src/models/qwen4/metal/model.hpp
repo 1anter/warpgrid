@@ -37,6 +37,7 @@ public:
     int tp_rank = 0;
     std::string tp_master = "127.0.0.1:29500";
     std::string dflash2_dir;
+    bool spec_ngram = false;      // allocate verify rollback snapshots + verify buffers at load without DFlash2
     std::string loop_sidecar_path;
     std::string loop_mode = "auto";
     bool use_cuda_graph = false;
@@ -89,6 +90,7 @@ public:
     void fill_cold_moe_metrics(ColdMoeMetrics& cm) const;
     bool supports_ragged_prefill() const;
     int  max_dspark_slots() const;
+    bool spec_verify_ready() const;
     bool nvme_ple_enabled() const;
     bool cold_moe_enabled() const;
     int  cold_moe_pool_slots() const;
