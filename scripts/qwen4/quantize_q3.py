@@ -88,15 +88,66 @@ def dequant_nvfp4(w_u8: np.ndarray, sc_u8: np.ndarray, gscale: float) -> np.ndar
     return w
 
 
-def quantize_nvfp4(w_f32: np.ndarray):
-    """Quantize FP32 [R, K] (K % 16 == 0) to ModelOpt NVFP4 (U8, F8_E4M3, F32)."""
+def quantize_nvfp4(w_f32: np.ndarray, imp_f32: np.ndarray = None, clip_search: bool = True):
+    """Quantize FP32 [R, K] (K % 16 == 0) to ModelOpt NVFP4 (U8, F8_E4M3, F32).
+
+    SPEC-22: Optional diagonal imatrix weighting (imp_f32: [K] = E[x_j^2]) + clip-shrink grid
+    + exact discrete F8_E4M3 neighbor scale polish. Zero runtime/VRAM overhead; identical NVFP4 layout.
+    """
     R, K = w_f32.shape
     assert K % 16 == 0, f"NVFP4 requires K % 16 == 0, got {K}"
+    G = K // 16
     amax = float(np.max(np.abs(w_f32)))
     gscale = np.float32(max(amax / (6.0 * 448.0), 1e-12))
-    wb = w_f32.reshape(R, K // 16, 16)
-    blk_max = np.max(np.abs(wb), axis=2)
-    sc_u8 = encode_e4m3_pos(blk_max / (6.0 * gscale))
+    wb = w_f32.reshape(R, G, 16)
+    blk_max = np.maximum(np.max(np.abs(wb), axis=2), 1e-12)
+
+    if imp_f32 is not None:
+        imp_arr = np.asarray(imp_f32, dtype=np.float32)
+        if not np.all(np.isfinite(imp_arr)) or np.any(imp_arr < 0.0):
+            raise ValueError("quantize_nvfp4: imatrix contains non-finite or negative entries")
+        iw = np.maximum(imp_arr.reshape(1, G, 16), 1e-8)
+    else:
+        iw = None
+
+    if not clip_search and iw is None:
+        sc_u8 = encode_e4m3_pos(blk_max / (6.0 * gscale))
+    else:
+        best_err = np.full((R, G), np.inf, dtype=np.float32)
+        best_sc_u8 = encode_e4m3_pos(blk_max / (6.0 * gscale))
+        shrinks = (1.00, 0.92, 0.84, 0.76) if clip_search else (1.00,)
+        cand_set = [encode_e4m3_pos((s * blk_max) / (6.0 * gscale)) for s in shrinks]
+        # Add +/-1 discrete E4M3 neighbor polish around the initial max-based code
+        base_u8 = cand_set[0]
+        cand_set.append(np.maximum(base_u8.astype(np.int32) - 1, 0).astype(np.uint8))
+        cand_set.append(np.minimum(base_u8.astype(np.int32) + 1, 126).astype(np.uint8))
+        for cand_u8 in cand_set:
+            eff_sc = np.maximum(E4M3_LUT[cand_u8] * gscale, 1e-12)
+            scaled = wb / eff_sc[:, :, None]
+            sign = (scaled < 0).astype(np.uint8) << 3
+            code = np.searchsorted(E2M1_MID, np.abs(scaled)).astype(np.uint8)
+            rec = E2M1_LUT[sign | code] * eff_sc[:, :, None]
+            diff2 = (wb - rec) ** 2
+            err = np.sum(iw * diff2, axis=2) if iw is not None else np.sum(diff2, axis=2)
+            m = err < best_err
+            best_err = np.where(m, err, best_err)
+            best_sc_u8 = np.where(m, cand_u8, best_sc_u8)
+        # Final +/-1 discrete E4M3 neighbor polish around frozen best center
+        center_u8 = best_sc_u8
+        for delta in (-1, 1):
+            cand_u8 = np.clip(center_u8.astype(np.int32) + delta, 0, 126).astype(np.uint8)
+            eff_sc = np.maximum(E4M3_LUT[cand_u8] * gscale, 1e-12)
+            scaled = wb / eff_sc[:, :, None]
+            sign = (scaled < 0).astype(np.uint8) << 3
+            code = np.searchsorted(E2M1_MID, np.abs(scaled)).astype(np.uint8)
+            rec = E2M1_LUT[sign | code] * eff_sc[:, :, None]
+            diff2 = (wb - rec) ** 2
+            err = np.sum(iw * diff2, axis=2) if iw is not None else np.sum(diff2, axis=2)
+            m = err < best_err
+            best_err = np.where(m, err, best_err)
+            best_sc_u8 = np.where(m, cand_u8, best_sc_u8)
+        sc_u8 = best_sc_u8
+
     eff_sc = np.maximum(E4M3_LUT[sc_u8] * gscale, 1e-12)
     scaled = wb / eff_sc[:, :, None]
     sign = (scaled < 0).astype(np.uint8) << 3
@@ -150,8 +201,12 @@ def dequant_q3_g32_sym_fp8(packed: np.ndarray, sc_u8: np.ndarray, gscale: float)
     return w
 
 
-def quantize_q3_g32_sym_fp8(w_f32: np.ndarray):
+def quantize_q3_g32_sym_fp8(w_f32: np.ndarray, imp_f32: np.ndarray = None, polish_e4m3: bool = True):
     """Quantize FP32 [R, K] (K % 32 == 0) to 3.25-bpw Q3_G32_SYM_FP8.
+
+    SPEC-22: Supports diagonal imatrix weighting (imp_f32: [K] = E[x_j^2]) inside clip-shrink
+    + weighted Alternating Least Squares (ALS) + exact discrete F8_E4M3 neighbor scale polish.
+    Zero format/VRAM/runtime overhead; drop-in compatible with all Q3_G32 CUDA/AVX2/Metal kernels.
 
     Layout matches qwen4_moe_q3_gate_up_kernel / qwen4_moe_q3_down_kernel:
       - weight_q3:         U8      [R, 3*K/8] (8 x 3-bit codes per 3 bytes, little-endian)
@@ -163,29 +218,43 @@ def quantize_q3_g32_sym_fp8(w_f32: np.ndarray):
     G = K // 32
     wg = w_f32.reshape(R, G, 32)
 
+    if imp_f32 is not None:
+        imp_arr = np.asarray(imp_f32, dtype=np.float32)
+        if not np.all(np.isfinite(imp_arr)) or np.any(imp_arr < 0.0):
+            raise ValueError("quantize_q3_g32_sym_fp8: imatrix contains non-finite or negative entries")
+        iw = np.maximum(imp_arr.reshape(1, G, 32), 1e-8)
+    else:
+        iw = None
+
     wmax = np.maximum(np.max(np.abs(wg), axis=2, keepdims=True), 1e-8)
     best_err = np.full((R, G), np.inf, dtype=np.float32)
     best_sc = np.zeros((R, G), dtype=np.float32)
     best_q = np.zeros((R, G, 32), dtype=np.uint8)
 
-    for shrink in (1.00, 0.88, 0.76, 0.64):
+    for shrink in (1.00, 0.90, 0.80, 0.70, 0.60):
         sc = (shrink * wmax) / Q3_LM_MAX
         xn = wg / sc
         q = np.searchsorted(Q3_LM_BNDS, xn).astype(np.uint8)
-        err = np.sum((wg - Q3_LM_LUT[q] * sc) ** 2, axis=2)
+        diff2 = (wg - Q3_LM_LUT[q] * sc) ** 2
+        err = np.sum(iw * diff2, axis=2) if iw is not None else np.sum(diff2, axis=2)
         m = err < best_err
         best_err = np.where(m, err, best_err)
         best_sc = np.where(m, sc[:, :, 0], best_sc)
         best_q = np.where(m[:, :, None], q, best_q)
 
-    # 2 alternating least-squares refinement steps
-    for _ in range(2):
+    # 3 weighted alternating least-squares refinement steps
+    for _ in range(3):
         lv = Q3_LM_LUT[best_q]
-        denom = np.maximum(np.sum(lv * lv, axis=2), 1e-10)
-        nsc = np.maximum(np.sum(lv * wg, axis=2) / denom, 1e-8)
+        if iw is not None:
+            denom = np.maximum(np.sum(iw * lv * lv, axis=2), 1e-10)
+            nsc = np.maximum(np.sum(iw * lv * wg, axis=2) / denom, 1e-8)
+        else:
+            denom = np.maximum(np.sum(lv * lv, axis=2), 1e-10)
+            nsc = np.maximum(np.sum(lv * wg, axis=2) / denom, 1e-8)
         xn = wg / nsc[:, :, None]
         nq = np.searchsorted(Q3_LM_BNDS, xn).astype(np.uint8)
-        err = np.sum((wg - Q3_LM_LUT[nq] * nsc[:, :, None]) ** 2, axis=2)
+        diff2 = (wg - Q3_LM_LUT[nq] * nsc[:, :, None]) ** 2
+        err = np.sum(iw * diff2, axis=2) if iw is not None else np.sum(diff2, axis=2)
         m = err < best_err
         best_err = np.where(m, err, best_err)
         best_sc = np.where(m, nsc, best_sc)
@@ -194,15 +263,41 @@ def quantize_q3_g32_sym_fp8(w_f32: np.ndarray):
     gscale = np.float32(max(float(np.max(best_sc)) / 448.0, 1e-12))
     sc_u8 = encode_e4m3_pos(best_sc / gscale)
 
-    # Final code snap against actual quantized E4M3 scale
-    eff_sc = np.maximum(E4M3_LUT[sc_u8] * gscale, 1e-12)
-    best_q = np.searchsorted(Q3_LM_BNDS, wg / eff_sc[:, :, None]).astype(np.uint8)
+    # Exact discrete F8_E4M3 neighbor scale polish: evaluate sc_u8 + {-1, 0, +1} against true quantized scale
+    if polish_e4m3:
+        eff0 = np.maximum(E4M3_LUT[sc_u8] * gscale, 1e-12)
+        q0 = np.searchsorted(Q3_LM_BNDS, wg / eff0[:, :, None]).astype(np.uint8)
+        d0 = (wg - Q3_LM_LUT[q0] * eff0[:, :, None]) ** 2
+        e_best = np.sum(iw * d0, axis=2) if iw is not None else np.sum(d0, axis=2)
+        best_u8 = sc_u8
+        best_q = q0
+        for delta in (-1, 1):
+            cu8 = np.clip(sc_u8.astype(np.int32) + delta, 0, 126).astype(np.uint8)
+            eff = np.maximum(E4M3_LUT[cu8] * gscale, 1e-12)
+            nq = np.searchsorted(Q3_LM_BNDS, wg / eff[:, :, None]).astype(np.uint8)
+            d2 = (wg - Q3_LM_LUT[nq] * eff[:, :, None]) ** 2
+            err = np.sum(iw * d2, axis=2) if iw is not None else np.sum(d2, axis=2)
+            m = err < e_best
+            e_best = np.where(m, err, e_best)
+            best_u8 = np.where(m, cu8, best_u8)
+            best_q = np.where(m[:, :, None], nq, best_q)
+        sc_u8 = best_u8
+    else:
+        eff_sc = np.maximum(E4M3_LUT[sc_u8] * gscale, 1e-12)
+        best_q = np.searchsorted(Q3_LM_BNDS, wg / eff_sc[:, :, None]).astype(np.uint8)
 
     packed = pack_q3_codes(best_q.reshape(R, K))
     return packed, sc_u8, gscale
 
 
-def metrics(ref: np.ndarray, rec: np.ndarray):
+def metrics(ref: np.ndarray, rec: np.ndarray, imp: np.ndarray = None):
+    if imp is not None:
+        w = np.sqrt(np.maximum(np.asarray(imp, dtype=np.float32), 1e-8))[None, :]
+        ref_w = ref * w
+        rec_w = rec * w
+        cos = float(np.sum(ref_w * rec_w) / (np.linalg.norm(ref_w) * np.linalg.norm(rec_w) + 1e-12))
+        rel = float(np.linalg.norm(ref_w - rec_w) / (np.linalg.norm(ref_w) + 1e-12))
+        return cos, rel
     cos = float(np.sum(ref * rec) / (np.linalg.norm(ref) * np.linalg.norm(rec) + 1e-12))
     rel = float(np.linalg.norm(ref - rec) / (np.linalg.norm(ref) + 1e-12))
     return cos, rel
@@ -295,7 +390,24 @@ def write_safetensors_shard(path: str, entries: list):
     return cur
 
 
-def should_quantize_dense_nvfp4(name: str, meta: dict) -> bool:
+def is_sensitive_dense_tensor(name: str, protect_set: set) -> bool:
+    """Surgical sensitivity protection inspired by KLD analysis (SPEC-22).
+
+    Default `qsa,ple` protects QSA sparse-attention indexers (+18 MiB) and PLE key/val (+29 MiB)
+    in exact BF16 (+47 MiB total vs >1.2 GiB for full Q8_0 dense).
+    """
+    if "qsa" in protect_set and ".indexer." in name:
+        return True
+    if "ple" in protect_set and (".ple." in name or ".ple_embedding." in name):
+        return True
+    if "hc" in protect_set and ("input_mix_weight" in name or "block_inject" in name or "hyper_conn" in name):
+        return True
+    if "shared" in protect_set and ".shared_expert." in name:
+        return True
+    return False
+
+
+def should_quantize_dense_nvfp4(name: str, meta: dict, protect_set: set = None) -> bool:
     if meta["dtype"] != "BF16":
         return False
     shape = meta["shape"]
@@ -307,16 +419,56 @@ def should_quantize_dense_nvfp4(name: str, meta: dict) -> bool:
     # Keep router gate weights in BF16 for exact routing fidelity (~40 MiB total)
     if name.endswith(".mlp.gate.weight"):
         return False
+    if protect_set and is_sensitive_dense_tensor(name, protect_set):
+        return False
     if name in ("model.language_model.embed_tokens.weight", "lm_head.weight"):
         return True
     return R >= 256 and K >= 256
 
 
+def _validate_imatrix(arr: np.ndarray, label: str) -> np.ndarray:
+    if arr is None:
+        return None
+    out = np.asarray(arr, dtype=np.float32)
+    if out.size == 0 or not np.all(np.isfinite(out)) or np.any(out < 0.0):
+        raise ValueError(f"Invalid imatrix '{label}': must be non-empty, finite, and non-negative")
+    return out
+
+
+def load_qwen4_imatrix(path: str):
+    """Load Qwen4 imatrix file produced by `warpgrid --dump-imatrix` (.bin or .npz).
+
+    Binary format v1 (little-endian: magic b'WGIM' + uint32 version=1 + uint32 L + uint32 D +
+    <f4 moe[L,D] + <f4 attn[L,D]), or legacy raw <f4 [L, D] array, or .npz with keys 'moe_in' / 'attn_in'.
+    """
+    if not path:
+        return None, None
+    if path.endswith(".npz"):
+        z = np.load(path)
+        moe = _validate_imatrix(z["moe_in"], "moe_in") if "moe_in" in z else None
+        attn = _validate_imatrix(z["attn_in"], "attn_in") if "attn_in" in z else None
+        return moe, attn
+    raw = open(path, "rb").read()
+    if len(raw) >= 16 and raw[:4] == b"WGIM":
+        ver, L, D = struct.unpack("<III", raw[4:16])
+        if ver != 1:
+            raise ValueError(f"Unsupported WGIM imatrix version {ver}")
+        need = 16 + 2 * L * D * 4
+        if len(raw) < need:
+            raise ValueError(f"Truncated WGIM imatrix: {len(raw)} < {need}")
+        arr = np.frombuffer(raw[16:need], dtype="<f4").reshape(2, L, D)
+        return _validate_imatrix(arr[0].copy(), "moe_in"), _validate_imatrix(arr[1].copy(), "attn_in")
+    arr = np.frombuffer(raw, dtype="<f4")
+    if arr.size > 0 and arr.size % 2048 == 0:
+        return _validate_imatrix(arr.reshape(-1, 2048).copy(), "moe_in"), None
+    raise ValueError(f"Unrecognized imatrix file format/size: {path} ({len(raw)} bytes)")
+
+
 def main():
     ap = argparse.ArgumentParser(
-        description="Quantize Qwen4-35B-A3B-NVFP4 to Q3_G32_SYM_FP8 MoE + NVFP4 dense"
+        description="Quantize Qwen4-35B-A3B (BF16/NVFP4) to Q3_G32_SYM_FP8 MoE + NVFP4 dense (SPEC-22 imatrix-ALS)"
     )
-    ap.add_argument("--src", required=True, help="Source Qwen4-35B-A3B-NVFP4 directory")
+    ap.add_argument("--src", required=True, help="Source Qwen4-35B-A3B (BF16 or NVFP4) directory")
     ap.add_argument("--dst", required=True, help="Output Q3 model directory")
     ap.add_argument("--keep-dense-bf16", action="store_true",
                     help="Keep all dense projections in BF16 (~5.3 GiB dense instead of ~1.47 GiB)")
@@ -325,7 +477,13 @@ def main():
     ap.add_argument("--quantize-embed-nvfp4", action="store_true",
                     help="Quantize embed_tokens.weight to NVFP4 instead of keeping BF16 (default keeps BF16 -> auto-NVMe)")
     ap.add_argument("--nvfp4-layers", default="",
-                    help="Comma-separated layer indices or ranges to keep in native NVFP4 (e.g. '0,39')")
+                    help="Comma-separated layer indices or ranges to keep in native NVFP4 (e.g. '0,39' or '24-39')")
+    ap.add_argument("--imatrix", default="",
+                    help="Optional imatrix file from `warpgrid --dump-imatrix` (.bin WGIM v1 or .npz)")
+    ap.add_argument("--protect-sensitive-dense", default="qsa,ple",
+                    help="Comma-separated dense groups kept in exact BF16: none|qsa|ple|hc|shared (default: qsa,ple = +47 MiB)")
+    ap.add_argument("--no-nvfp4-clip-search", action="store_true",
+                    help="Disable SPEC-22 clip-shrink + E4M3 polish on NVFP4 dense matrices")
     ap.add_argument("--keep-vision", action="store_true",
                     help="Copy model.visual.* and mtp.* tensors instead of dropping them")
     ap.add_argument("--copy-ple", action="store_true",
@@ -335,6 +493,13 @@ def main():
     ap.add_argument("--layers-per-shard", type=int, default=8,
                     help="Number of MoE layers per output Q3 safetensors shard")
     args = ap.parse_args()
+
+    protect_set = set()
+    if args.protect_sensitive_dense.strip().lower() not in ("", "none", "off"):
+        protect_set = {x.strip().lower() for x in args.protect_sensitive_dense.split(",") if x.strip()}
+    imatrix_moe, imatrix_attn = load_qwen4_imatrix(args.imatrix)
+    if imatrix_moe is not None:
+        print(f"[quantize_qwen4_q3] Loaded SPEC-22 imatrix {args.imatrix}: moe={imatrix_moe.shape}, attn={None if imatrix_attn is None else imatrix_attn.shape}")
 
     keep_bf16_lm_head = not args.quantize_lm_head_nvfp4
     keep_bf16_embed = not args.quantize_embed_nvfp4
@@ -421,6 +586,8 @@ def main():
     dense_bytes = 0
     dense_sample_metrics = []
 
+    layer_re = re.compile(r"^model\.language_model\.layers\.(\d+)\.")
+
     def process_dense(name: str):
         meta = reader.info(name)
         skip_nvfp4 = (
@@ -428,9 +595,20 @@ def main():
             or (keep_bf16_lm_head and name == "lm_head.weight")
             or (keep_bf16_embed and name == "model.language_model.embed_tokens.weight")
         )
-        if not skip_nvfp4 and should_quantize_dense_nvfp4(name, meta):
+        if not skip_nvfp4 and should_quantize_dense_nvfp4(name, meta, protect_set):
             w_f32 = reader.read_array(name)
-            packed, sc_u8, gscale = quantize_nvfp4(w_f32)
+            imp = None
+            lm = layer_re.match(name)
+            if lm:
+                li = int(lm.group(1))
+                K = w_f32.shape[1]
+                if imatrix_attn is not None and li < imatrix_attn.shape[0] and K == imatrix_attn.shape[1]:
+                    if any(tag in name for tag in (".linear_attn.in_proj", ".self_attn.q_proj", ".self_attn.k_proj", ".self_attn.v_proj")):
+                        imp = imatrix_attn[li]
+                if imp is None and imatrix_moe is not None and li < imatrix_moe.shape[0] and K == imatrix_moe.shape[1]:
+                    if ".shared_expert.gate_proj" in name or ".shared_expert.up_proj" in name:
+                        imp = imatrix_moe[li]
+            packed, sc_u8, gscale = quantize_nvfp4(w_f32, imp_f32=imp, clip_search=not args.no_nvfp4_clip_search)
             sample = None
             if name in (
                 "lm_head.weight",
@@ -439,7 +617,7 @@ def main():
                 "model.language_model.layers.3.self_attn.q_proj.weight",
             ):
                 rec = dequant_nvfp4(packed, sc_u8, float(gscale))
-                sample = (name, *metrics(w_f32, rec))
+                sample = (name, *metrics(w_f32, rec, imp=imp))
             return True, [
                 (name, "U8", packed.shape, packed.tobytes()),
                 (name + "_scale", "F8_E4M3", sc_u8.shape, sc_u8.tobytes()),
@@ -480,21 +658,39 @@ def main():
 
     def process_expert_matrix(item):
         layer_idx, exp_id, proj, prefix = item
+        w_meta = reader.info(prefix + ".weight")
+        is_src_nvfp4 = (w_meta["dtype"] == "U8" and (prefix + ".weight_scale") in reader.weight_map)
         if layer_idx in nvfp4_layers:
+            if is_src_nvfp4:
+                return [
+                    (prefix + ".weight", "U8", w_meta["shape"], reader.read_raw(prefix + ".weight")),
+                    (prefix + ".weight_scale", "F8_E4M3", reader.info(prefix + ".weight_scale")["shape"], reader.read_raw(prefix + ".weight_scale")),
+                    (prefix + ".weight_scale_2", "F32", reader.info(prefix + ".weight_scale_2")["shape"], reader.read_raw(prefix + ".weight_scale_2")),
+                ], None
+            w_f32 = reader.read_array(prefix + ".weight")
+            imp = imatrix_moe[layer_idx] if (imatrix_moe is not None and proj in ("gate_proj", "up_proj") and layer_idx < imatrix_moe.shape[0] and w_f32.shape[1] == imatrix_moe.shape[1]) else None
+            packed, sc_u8, gscale = quantize_nvfp4(w_f32, imp_f32=imp, clip_search=not args.no_nvfp4_clip_search)
             return [
-                (prefix + ".weight", "U8", reader.info(prefix + ".weight")["shape"], reader.read_raw(prefix + ".weight")),
-                (prefix + ".weight_scale", "F8_E4M3", reader.info(prefix + ".weight_scale")["shape"], reader.read_raw(prefix + ".weight_scale")),
-                (prefix + ".weight_scale_2", "F32", reader.info(prefix + ".weight_scale_2")["shape"], reader.read_raw(prefix + ".weight_scale_2")),
+                (prefix + ".weight", "U8", packed.shape, packed.tobytes()),
+                (prefix + ".weight_scale", "F8_E4M3", sc_u8.shape, sc_u8.tobytes()),
+                (prefix + ".weight_scale_2", "F32", [], struct.pack("<f", float(gscale))),
             ], None
-        w_u8 = reader.read_array(prefix + ".weight")
-        sc_u8 = reader.read_array(prefix + ".weight_scale")
-        gs = float(reader.read_array(prefix + ".weight_scale_2"))
-        w_f32 = dequant_nvfp4(w_u8, sc_u8, gs)
-        q3_w, q3_sc, q3_gs = quantize_q3_g32_sym_fp8(w_f32)
+        if is_src_nvfp4:
+            w_u8 = reader.read_array(prefix + ".weight")
+            sc_u8 = reader.read_array(prefix + ".weight_scale")
+            gs = float(reader.read_array(prefix + ".weight_scale_2"))
+            w_f32 = dequant_nvfp4(w_u8, sc_u8, gs)
+        else:
+            # Direct BF16/F32 source (eliminates double-quantization error!)
+            w_f32 = reader.read_array(prefix + ".weight")
+        imp = None
+        if imatrix_moe is not None and proj in ("gate_proj", "up_proj") and layer_idx < imatrix_moe.shape[0] and w_f32.shape[1] == imatrix_moe.shape[1]:
+            imp = imatrix_moe[layer_idx]
+        q3_w, q3_sc, q3_gs = quantize_q3_g32_sym_fp8(w_f32, imp_f32=imp, polish_e4m3=True)
         sample = None
         if exp_id == 0 and layer_idx in (0, 19, 39):
             rec = dequant_q3_g32_sym_fp8(q3_w, q3_sc, float(q3_gs))
-            sample = (f"L{layer_idx}.E{exp_id}.{proj}", *metrics(w_f32, rec))
+            sample = (f"L{layer_idx}.E{exp_id}.{proj}", *metrics(w_f32, rec, imp=imp))
         return [
             (prefix + ".weight_q3", "U8", q3_w.shape, q3_w.tobytes()),
             (prefix + ".weight_q3_scale", "F8_E4M3", q3_sc.shape, q3_sc.tobytes()),
@@ -559,6 +755,8 @@ def main():
             "levels": Q3_LM_LUT.tolist(),
             "scale_dtype": "F8_E4M3",
             "global_scale_dtype": "F32",
+            "imatrix_weighted_als": imatrix_moe is not None,
+            "e4m3_neighbor_polish": True,
             "total_experts": total_experts_done,
             "total_gib": round(total_moe_bytes / 1024**3, 4),
         },
@@ -566,6 +764,8 @@ def main():
             "scheme": "BF16" if args.keep_dense_bf16 else "NVFP4_MIXED",
             "keep_bf16_lm_head": keep_bf16_lm_head,
             "keep_bf16_embed": keep_bf16_embed,
+            "protect_sensitive_dense": sorted(protect_set),
+            "nvfp4_clip_search": not args.no_nvfp4_clip_search,
             "quantized_matrices": dense_quant_count,
             "total_gib": round(dense_bytes / 1024**3, 4),
         },

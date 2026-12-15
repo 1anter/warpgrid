@@ -1,9 +1,13 @@
 #pragma once
+#include "certified_lm_head.hpp"
+#include "ngram_suffix_drafter.hpp"
 #include "models/qwen4/config.hpp"
 #include "models/qwen4/loop_sidecar.hpp"
 #include "models/qwen4/cuda/dflash2.hpp"
 #include "models/qwen4/cuda/kernels.cuh"
+#include "models/qwen4/cuda/kv_fp8_kernels.cuh"
 #include "models/qwen4/cuda/tier_manager.hpp"
+#include "models/qwen4/qwen4_tier_pool.hpp"
 #include "models/inkling/cuda/kernels.cuh"
 #include "prefix_cache.hpp"
 #include "safetensors.hpp"
@@ -16,6 +20,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -30,6 +35,9 @@ struct Qwen4Nvfp4Weight {
     uint8_t* fp4 = nullptr;
     uint8_t* sc = nullptr;
     float global_scale = 1.0f;
+    bool has_custom_gs = false;
+    int split_row = 0;         // SPEC-15A.3: >0 for dual-gscale stacked U8 pairs
+    float global_scale_2 = 0.0f;
     int N = 0;
     int K = 0;
 };
@@ -82,6 +90,7 @@ struct Qwen4PLEWeights {
     std::vector<const uint8_t*> shard_mmaps;
     std::vector<int64_t> shard_rows;
     std::array<uint16_t, 256> fp8_to_bf16_lut{};
+    std::unique_ptr<ink::Qwen4PleOffload> offload;
 };
 
 struct Qwen4LayerWeights {
@@ -126,6 +135,9 @@ struct Qwen4LayerWeights {
     Qwen4Nvfp4Weight attn_q_fp4;
     Qwen4Nvfp4Weight attn_k_fp4;
     Qwen4Nvfp4Weight attn_v_fp4;
+    Qwen4Nvfp4Weight attn_kv_fp4;
+    Qwen4Nvfp4Weight attn_qkvi_fp4;
+    Qwen4Nvfp4QuadScale attn_qkvi_qs{};
     Qwen4Nvfp4Weight attn_o_fp4;
     Qwen4Nvfp4Weight idx_qk_fp4;
     Qwen4Mxfp8Weight attn_q_mxfp8;
@@ -165,9 +177,13 @@ struct Qwen4SlotState {
     std::vector<__nv_bfloat16*> lin_conv_state; // [3, 8192]
     std::vector<float*> lin_ssm_state;          // [32, 128, 128]
 
-    // 10 full layers
-    std::vector<__nv_bfloat16*> k_cache;        // [max_seq_len, 2, 256]
-    std::vector<__nv_bfloat16*> v_cache;        // [max_seq_len, 2, 256]
+    // 10 full layers (BF16 or SPEC-18B dynamic FP8 E4M3)
+    std::vector<__nv_bfloat16*> k_cache;        // [max_seq_len, 2, 256] (BF16 mode)
+    std::vector<__nv_bfloat16*> v_cache;        // [max_seq_len, 2, 256] (BF16 mode)
+    std::vector<uint8_t*>       k_cache_fp8;    // [max_seq_len, 2, 256] (FP8 mode)
+    std::vector<uint8_t*>       v_cache_fp8;    // [max_seq_len, 2, 256] (FP8 mode)
+    std::vector<float*>         k_scale;        // [max_seq_len, 2]      (FP8 mode)
+    std::vector<float*>         v_scale;        // [max_seq_len, 2]      (FP8 mode)
     std::vector<__nv_bfloat16*> idx_k_tail;     // [4, 128]
     std::vector<__nv_bfloat16*> idx_comp_k;     // [max_seq_len / 4 + 1, 128]
 
@@ -186,6 +202,7 @@ struct Qwen4SlotState {
     int64_t h_ple_hist_pre[2] = {0, 0};
     int32_t h_verify_tokens[8] = {};
     int last_verify_L = 0;
+    int verify_ssm_snap_cap = 0;
     bool verify_ssm_replay = false;
 };
 
@@ -256,10 +273,22 @@ public:
     Qwen4LoopStats loop_stats;
     bool use_cuda_graph = true;
     bool profile_stages = false;
+    bool capture_imatrix = false; // SPEC-22: GPU-native FP64 imatrix capture (--dump-imatrix)
+    double* d_imatrix_moe = nullptr;  // [num_layers, D] FP64
+    double* d_imatrix_attn = nullptr; // [num_layers, D] FP64
+    int64_t imatrix_tokens = 0;
     double load_time_s = 0.0; // recorded once by load() for the dashboard runtime profile
     bool fast_fp8 = false;
     bool head_nvfp4 = false;
+    bool head_screen = false;
+    bool head_screen_offload = false;
+    int head_screen_bits = 0; // 0 = auto (6 when low_mem && head_screen_offload && K%64==0, else 8), or explicit 6|8
+    bool hybrid_cpu_miss = false;
+    bool spec_ngram = false; // SPEC-21: Zero-VRAM CPU N-gram / Suffix speculative decoding
+    std::vector<NgramSuffixDrafter> ngram_drafters;
+    std::vector<std::vector<int32_t>> h_snap_ngram_toks;
     bool draft_nvfp4 = false;
+    bool user_no_graph = false;
     bool batch_spec_enabled = true;
     bool low_mem = false;
     bool hybrid_moe = false;
@@ -269,22 +298,70 @@ public:
     double vram_budget_gb = 0.0;
     double ram_budget_gb = 0.0;
     int cpu_threads = 0;
+    enum class TcDtype : int { BF16 = 0, FP16 = 1, TF32 = 2, OFF = 3 };
+    TcDtype tc_dtype = TcDtype::BF16;
+    enum class KvDtype : int { BF16 = 0, FP8 = 1 };
+    KvDtype kv_dtype = KvDtype::BF16;
+    Qwen4MoeTierPool::MoeTcDtype moe_tc_dtype = Qwen4MoeTierPool::MoeTcDtype::FP16;
+    int moe_tc_thresh = 8;
 
     // Low-mem / 3-Tier Hybrid MoE & Q3_G32 runtime state
     bool checkpoint_moe_q3 = false;
     bool dense_nvfp4_prequant = false;
+    bool any_custom_gs_dense = false;
+    bool tiered_moe_q3 = false;
     bool nvme_embed_active = false;
     bool nvme_ple_active = false;
     const uint8_t* embed_mmap_ptr = nullptr;
     uint16_t* h_embed_pinned = nullptr;
     uint16_t* h_ple_pinned = nullptr;
-    __nv_bfloat16* d_nvfp4_dequant_scratch = nullptr;
-    static constexpr size_t kNvfp4DeqScratchElems = 8192ULL * 4096ULL; // 64 MiB max (covers [8192, 4096] & [256, 8192])
+    void* d_dense_dequant_scratch = nullptr;
+    size_t dense_dequant_max_elems = 0;
+    void* d_dense_act_scratch = nullptr;
+    size_t dense_act_max_elems = 0;
+    float* d_dense_out_f32 = nullptr;
+    size_t dense_out_max_elems = 0;
     std::vector<std::array<int64_t, 2>> h_ple_tok_hist;
     std::vector<std::array<int64_t, 2>> h_ple_tok_hist_pre;
     std::vector<std::array<int64_t, 2>> h_snap_ple_tok_hist;
     std::vector<int32_t> h_active_tokens;
     Qwen4TierManager tier_mgr;
+    Qwen4MoeTierPool moe_tier_pool;
+
+    // SPEC-16A / SPEC-20A: Certified LM-Head Screen runtime state (opt-in via --head-screen / --head-screen-offload)
+    struct Qwen4HeadScreenState {
+        static constexpr int kMaxSurvivors = screen::kDefaultMaxSurvivors;
+        static constexpr int kChunkRows = 8192;
+        static constexpr int kLowMemChunkRows = 1024;
+        bool active = false;
+        bool host_offload = false;
+        int bits = 8;                        // 6 (Q6_G64) or 8 (Q8_sym_row)
+        int chunk_rows = kChunkRows;
+        int8_t* d_q = nullptr;               // [V, K] (Q8 mode)
+        float* d_scale = nullptr;            // [V] (Q8 mode)
+        uint8_t* d_q6 = nullptr;             // [V, K * 3 / 4] row-planar 4+2 packed (Q6_G64 mode)
+        uint16_t* d_scale_f16 = nullptr;     // [V, K / 64] IEEE FP16 group scales (Q6_G64 mode)
+        float* d_err_l2 = nullptr;           // [V]
+        float* d_yhat = nullptr;             // [V]
+        float* d_x_norm = nullptr;           // [1]
+        int32_t* d_lmax_ord = nullptr;       // [1]
+        int32_t* d_survivors = nullptr;      // [kMaxSurvivors]
+        int32_t* d_surv_count = nullptr;     // [1]
+        int32_t* d_nonfinite = nullptr;      // [1]
+        float* d_surv_logits = nullptr;      // [kMaxSurvivors]
+        int32_t* d_need_fallback = nullptr;  // [1]
+        uint32_t* d_hist = nullptr;          // [256] SPEC-20C top-k lower-bound histogram (1 KiB)
+        float* d_thresh_f32 = nullptr;       // [1] SPEC-20C resolved certified threshold
+        float* d_lmax_safe_f32 = nullptr;    // [1] SPEC-20C BF16-safe max lower bound
+        float* d_pruned_mass_ub = nullptr;   // [1] SPEC-20C tail-mass upper bound
+        __nv_bfloat16* d_packed_surv_bf16 = nullptr; // alias of d_chunk_bf16 [0..kMaxSurvivors) (host_offload mode)
+        __nv_bfloat16* d_chunk_bf16 = nullptr;       // [chunk_rows, K] (host_offload chunked fallback & quant staging)
+        std::vector<uint16_t> h_lm_head_bf16;        // [V, K] exact BF16 in Host RAM (host_offload mode)
+        uint16_t* h_packed_surv_pinned = nullptr;    // [kMaxSurvivors, K] pinned H2D staging
+        int32_t* h_meta_pinned = nullptr;            // [4 + kMaxSurvivors] pinned D2H staging
+        float* h_surv_logits_pinned = nullptr;       // [kMaxSurvivors + 1] pinned D2H logits + pruned_mass_ub
+        HeadScreenStats stats{};
+    } head_screen_state;
 
     // Weights
     __nv_bfloat16* embed_w = nullptr;       // [vocab, D]
@@ -303,6 +380,10 @@ public:
     std::vector<Qwen4BoundarySnapshot> snapshots;
     std::vector<__nv_bfloat16*> kv_pool_k;          // [10] each [num_kv_blocks, kKvBlockSize, kv_heads_loc, head_dim]
     std::vector<__nv_bfloat16*> kv_pool_v;          // [10] each [num_kv_blocks, kKvBlockSize, kv_heads_loc, head_dim]
+    std::vector<uint8_t*>       kv_pool_k_fp8;      // [10] each [num_kv_blocks, kKvBlockSize, kv_heads_loc, head_dim]
+    std::vector<uint8_t*>       kv_pool_v_fp8;      // [10] each [num_kv_blocks, kKvBlockSize, kv_heads_loc, head_dim]
+    std::vector<float*>         kv_pool_k_scale;    // [10] each [num_kv_blocks, kKvBlockSize, kv_heads_loc]
+    std::vector<float*>         kv_pool_v_scale;    // [10] each [num_kv_blocks, kKvBlockSize, kv_heads_loc]
     std::vector<__nv_bfloat16*> kv_pool_idx_comp_k; // [10] each [num_kv_blocks, kKvBlockSize / 4, indexer_head_dim]
     std::vector<std::vector<int32_t>> slot_block_table;
     std::vector<int> slot_prefilled_pos;
@@ -318,6 +399,15 @@ public:
         bool ready = false;
     };
     std::vector<LoopDecodeGraphs> decode_loop_graphs;
+    struct TieredDecodeGraphs {
+        std::vector<cudaGraphExec_t> pre_moe; // [num_layers] dense segment before layer l MoE
+        std::vector<cudaGraphExec_t> shared;  // [num_layers] shared expert on aux_stream
+        cudaGraphExec_t coda = nullptr;       // final post-MoE + final_hc -> d_mixed
+        bool handoff_captured = false;        // SPEC-20B: pre_moe[l] exports zero-sync handoff
+        bool ready = false;
+    };
+    std::vector<TieredDecodeGraphs> tiered_decode_graphs;
+    bool use_tiered_graphs = true; // disabled if user_no_graph || tp_size > 1 || loop_host.active()
 
     struct LoopCoreSnap {
         std::vector<__nv_bfloat16*> lin_conv;
@@ -410,6 +500,8 @@ public:
     __nv_bfloat16* d_attn_gate = nullptr;  // [max_T, 4096]
     __nv_bfloat16* d_attn_k = nullptr;     // [max_T, 512]
     __nv_bfloat16* d_attn_v = nullptr;     // [max_T, 512]
+    __nv_bfloat16* d_attn_kv = nullptr;    // [2 * 512] T=1 stacked K+V scratch
+    __nv_bfloat16* d_attn_qkvi = nullptr;  // [q_dim*2 + 2*kv_dim + idx_qk_dim] T=1 stacked Q+K+V+IdxQK scratch
     __nv_bfloat16* d_attn_out = nullptr;   // [max_T, 4096]
     __nv_bfloat16* d_idx_qk = nullptr;     // [max_T, 640]
     __nv_bfloat16* d_idx_q = nullptr;      // [max_T, 512]
@@ -459,6 +551,10 @@ public:
     float**         d_batch_ssm_snap_ptrs = nullptr;
     __nv_bfloat16** d_batch_k_ptrs = nullptr;
     __nv_bfloat16** d_batch_v_ptrs = nullptr;
+    uint8_t**       d_batch_k_fp8_ptrs = nullptr;
+    uint8_t**       d_batch_v_fp8_ptrs = nullptr;
+    float**         d_batch_k_scale_ptrs = nullptr;
+    float**         d_batch_v_scale_ptrs = nullptr;
     __nv_bfloat16** d_batch_qsa_tail_ptrs = nullptr;
     __nv_bfloat16** d_batch_qsa_comp_ptrs = nullptr;
     __nv_bfloat16** d_batch_qsa_snap_ptrs = nullptr;
@@ -473,6 +569,10 @@ public:
     std::vector<float*>         h_batch_ssm_snap_ptrs;
     std::vector<__nv_bfloat16*> h_batch_k_ptrs;
     std::vector<__nv_bfloat16*> h_batch_v_ptrs;
+    std::vector<uint8_t*>       h_batch_k_fp8_ptrs;
+    std::vector<uint8_t*>       h_batch_v_fp8_ptrs;
+    std::vector<float*>         h_batch_k_scale_ptrs;
+    std::vector<float*>         h_batch_v_scale_ptrs;
     std::vector<__nv_bfloat16*> h_batch_qsa_tail_ptrs;
     std::vector<__nv_bfloat16*> h_batch_qsa_comp_ptrs;
     std::vector<__nv_bfloat16*> h_batch_qsa_snap_ptrs;
@@ -511,7 +611,7 @@ public:
     void fill_cold_moe_metrics(ColdMoeMetrics& cm) const;
     void fill_runtime_profile(RuntimeProfile& p) const; // startup only
     bool supports_ragged_prefill() const { return false; }
-    int  max_dspark_slots() const { return df2.loaded ? (batch_spec_enabled ? max_slots : 1) : 0; }
+    int  max_dspark_slots() const { return (df2.loaded || spec_ngram) ? (batch_spec_enabled ? max_slots : 1) : 0; }
     int  effective_batch_draft_k(int batch_size, int requested_k, bool any_stochastic = false) const {
         if (batch_size <= 1 || requested_k <= 1) return requested_k;
         // At B>=2, CUDA-graphed L=1 batched decode with float4 GDR + batched QSA + batched DFlash2 ctx
@@ -537,6 +637,7 @@ public:
     void commit_dspark_context(int count, int start_pos, int slot_id = 0, int aux_tok_offset = 0);
     void commit_dspark_context_batch(const int32_t* counts, const int32_t* start_pos,
                                      const int32_t* slot_ids, const int32_t* aux_tok_offsets, int B);
+    int try_draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id = 0);
     void draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id = 0,
                       const DFlash2SelectParams* sel_params = nullptr, DraftTokenDist* h_out_q = nullptr);
     void draft_tokens_batch(const int32_t* h_anchors, const int32_t* h_pos, const int32_t* h_slots,
@@ -571,8 +672,11 @@ public:
     template <typename... Args> void forward_ragged_prefill_greedy(Args&&...) {}
     void reset_profile();
     void print_profile();
+    void enable_imatrix_capture(bool enable);
+    void save_imatrix(const std::string& path) const;
     void reset_loop_stats() { loop_stats.reset(); }
     void print_loop_stats() const { loop_stats.print_summary("warpgrid-qwen4-cuda"); }
+    void print_ngram_stats() const;
     Qwen4LoopStats get_loop_stats() const { return loop_stats; }
     void run_tp_worker_loop();
     void shutdown_tp_workers();
@@ -599,13 +703,31 @@ private:
     void linear_proj(int M, int N, int K, const __nv_bfloat16* A, const __nv_bfloat16* B_bf16,
                      const Qwen4Nvfp4Weight& B_fp4, __nv_bfloat16* C,
                      const Qwen4Mxfp8Weight* B_mxfp8 = nullptr, bool reuse_quant_x = false);
+    void compute_lm_head_logits(int M, const __nv_bfloat16* A, __nv_bfloat16* C);
+    int32_t compute_lm_head_greedy_screened(const __nv_bfloat16* last_h);
+    bool compute_lm_head_sampled_screened_dist(
+        const __nv_bfloat16* last_h, float temp, float top_p,
+        int32_t bias_tok, float bias_val, int top_k, float min_p,
+        const std::vector<std::pair<int32_t, float>>* dry_penalties,
+        std::vector<std::pair<double, int32_t>>& out_dist);
+    bool compute_lm_head_sampled_screened(
+        const __nv_bfloat16* last_h, float temp, float top_p, std::mt19937& rng,
+        int32_t bias_tok, float bias_val, int top_k, float min_p,
+        const std::vector<std::pair<int32_t, float>>* dry_penalties, int32_t& out_tok);
+    void ngram_observe(int slot_id, int start_pos, const int32_t* h_tokens, int count);
     void linear_proj_on_stream(int M, int N, int K, const __nv_bfloat16* A, const __nv_bfloat16* B_bf16,
                                const Qwen4Nvfp4Weight& B_fp4, __nv_bfloat16* C, cudaStream_t s);
+    void run_dense_nvfp4_tc_slice(int M, int N, int K, const __nv_bfloat16* A,
+                                  const uint8_t* w_fp4, const uint8_t* w_sc, float gs,
+                                  __nv_bfloat16* C, int ldc);
     void run_embed_lookup(const int32_t* h_tokens, int T);
     void run_ple_ngram_lookup_single(const Qwen4PLEWeights& ple, const int32_t* h_tokens, int T, int slot_id);
     void run_ple_ngram_lookup_batch(const Qwen4PLEWeights& ple, const int32_t* h_tokens, const int32_t* h_slots, int B, int L);
-    void run_moe_layer(int l, int T, cudaStream_t s);
+    void run_moe_layer(int l, int T, cudaStream_t s, bool handoff_pre_exported = false);
     void forward_hidden(const int32_t* h_tokens, int T, int start_pos, int slot_id, bool save_verify_snaps = false);
+    void destroy_tiered_decode_graphs(TieredDecodeGraphs& tg);
+    void capture_tiered_decode_graphs(int slot_id);
+    void forward_hidden_tiered_t1_graphed(int32_t tok, int start_pos, int slot_id);
     void forward_batch_hidden(const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
                               int B, int L, bool save_verify_snaps = false);
     void forward_batch_hidden_gpu(int B, int L, bool save_verify_snaps, bool all_dense_attn,

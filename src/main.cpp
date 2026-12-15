@@ -845,6 +845,10 @@ int main(int argc, char** argv) {
     bool no_gemv = false;
     bool no_graph = false;
     bool head_nvfp4 = false;
+    [[maybe_unused]] bool head_screen = false;
+    [[maybe_unused]] bool head_screen_offload = false;
+    [[maybe_unused]] int head_screen_bits = 0;
+    [[maybe_unused]] bool hybrid_cpu_miss = false;
     bool draft_nvfp4 = false;
     bool dense_nvfp4 = false;
     bool moe_nvfp4 = false;
@@ -920,6 +924,19 @@ int main(int argc, char** argv) {
     ink::DsColdMoeConfig ds_cold_moe;
     ink::CacheRetentionConfig cache_retention;
     std::string prefill_mode = "exact";
+    [[maybe_unused]] std::string tc_dtype_str = "bf16";
+    [[maybe_unused]] std::string kv_dtype_str = "bf16";
+    [[maybe_unused]] std::string moe_tc_dtype_str = "fp16";
+    [[maybe_unused]] int moe_tc_thresh = 8;
+    if (const char* mt = std::getenv("WARPGRID_Q4_MOE_TC_THRESH")) {
+        char* endp = nullptr;
+        long v = std::strtol(mt, &endp, 10);
+        if (mt[0] && endp && *endp == '\0' && v >= 1 && v <= 65536) {
+            moe_tc_thresh = static_cast<int>(v);
+        } else {
+            fprintf(stderr, "[warpgrid] Warning: ignoring invalid WARPGRID_Q4_MOE_TC_THRESH='%s'\n", mt);
+        }
+    }
     std::string bench_prompt = "What is 17 * 19? Reply with just the number.";
 
     for (int i = 1; i < argc; ++i) {
@@ -1037,6 +1054,24 @@ int main(int argc, char** argv) {
         else if (a == "--no-graph") no_graph = true;
         else if (a == "--kv-budget-gb" && i + 1 < argc) kv_budget_gb = std::stod(argv[++i]);
         else if (a == "--head-nvfp4") head_nvfp4 = true;
+        else if (a == "--head-screen") head_screen = true;
+        else if (a == "--head-screen-offload") { head_screen = true; head_screen_offload = true; }
+        else if (a == "--head-screen-bits") {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Error: --head-screen-bits requires a value (6 or 8)\n");
+                return 1;
+            }
+            const char* raw = argv[++i];
+            if (std::strcmp(raw, "6") == 0) {
+                head_screen_bits = 6;
+            } else if (std::strcmp(raw, "8") == 0) {
+                head_screen_bits = 8;
+            } else {
+                fprintf(stderr, "Error: invalid --head-screen-bits '%s' (expected: 6 or 8)\n", raw);
+                return 1;
+            }
+        }
+        else if (a == "--hybrid-cpu-miss") hybrid_cpu_miss = true;
         else if (a == "--draft-nvfp4") draft_nvfp4 = true;
         else if (a == "--dense-nvfp4") dense_nvfp4 = true;
         else if (a == "--moe-nvfp4") moe_nvfp4 = true;
@@ -1068,6 +1103,33 @@ int main(int argc, char** argv) {
         else if (a == "--ssd-cache" && i + 1 < argc) { ssd_cache_dir = argv[++i]; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::SsdCacheDir); }
         else if (a == "--ssd-cache-gb" && i + 1 < argc) { ssd_cache_gb = std::stod(argv[++i]); ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::SsdCacheGb); }
         else if (a == "--prefill-mode" && i + 1 < argc) prefill_mode = argv[++i];
+        else if (a == "--tc-dtype" && i + 1 < argc) tc_dtype_str = argv[++i];
+        else if (a == "--kv-dtype") {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Error: --kv-dtype requires a value (bf16 or fp8)\n");
+                return 1;
+            }
+            kv_dtype_str = argv[++i];
+            if (kv_dtype_str != "bf16" && kv_dtype_str != "fp8") {
+                fprintf(stderr, "Error: invalid --kv-dtype '%s' (expected: bf16 or fp8)\n", kv_dtype_str.c_str());
+                return 1;
+            }
+        }
+        else if (a == "--moe-tc-dtype" && i + 1 < argc) moe_tc_dtype_str = argv[++i];
+        else if (a == "--moe-tc-thresh") {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Error: --moe-tc-thresh requires a positive integer\n");
+                return 1;
+            }
+            const char* raw = argv[++i];
+            char* endp = nullptr;
+            long v = std::strtol(raw, &endp, 10);
+            if (!raw[0] || !endp || *endp != '\0' || v < 1 || v > 65536) {
+                fprintf(stderr, "Error: invalid --moe-tc-thresh '%s' (expected positive integer in [1, 65536])\n", raw);
+                return 1;
+            }
+            moe_tc_thresh = static_cast<int>(v);
+        }
         else if (a == "--help" || a == "-h") {
             fprintf(stderr,
                     "Usage: %s --model <snapshot_dir> [options]\n"
@@ -1101,6 +1163,13 @@ int main(int argc, char** argv) {
                     "  --export-expert-profile <file> Export online per-layer expert routing hit counters on shutdown\n"
                     "  --prefill-mode <M>     Prefill quality/speed preset: exact (default, 100%% lossless), fast (top-4 MoE prefill, exact tail+decode),\n"
                     "                         or turbo (fast + Prefill Scout: lossy chunk pruning; best for long prose/RAG, not dense code)\n"
+                    "  --head-screen          Qwen4 CUDA certified lossless LM-head screen (keeps exact BF16 argmax parity)\n"
+                    "  --head-screen-offload  Qwen4 CUDA certified LM-head screen with exact BF16 offloaded to Host RAM\n"
+                    "  --head-screen-bits <B> Certified LM-head screen bitwidth: 6 (Q6_G64) or 8 (Q8); default auto (6 under --low-mem offload)\n"
+                    "  --tc-dtype <D>         Qwen4 CUDA dense NVFP4 TC dtype: bf16 (default), fp16, tf32, or off (exact SIMT)\n"
+                    "  --kv-dtype <D>         Qwen4 CUDA KV cache dtype: bf16 (default) or fp8 (dynamic per-head-token FP8 E4M3, -49.2%% KV VRAM)\n"
+                    "  --moe-tc-dtype <D>     Qwen4 CUDA 3-tier Q3 MoE L2-hot TC dtype: fp16 (default), bf16, or off (exact SIMT)\n"
+                    "  --moe-tc-thresh <N>    Qwen4 CUDA 3-tier Q3 MoE min tokens/expert for TC path (default: 8)\n"
                     "  --bench [--bench-tokens N] [--bench-prefill N] [--profile]\n"
                     "  --vulkan               GGUF engine: offload projections to a Vulkan GPU (make NO_CUDA=1 VULKAN=1)\n"
                     "  --vulkan-device <D>    Vulkan device index or name/vendor substring (intel, rtx, amd, llvmpipe);\n"
@@ -1110,9 +1179,9 @@ int main(int argc, char** argv) {
                     "  --vk-prefill-min-t <N> Prefill minimum token threshold for Vulkan offload (0 = auto: 16 dGPU, 64 UMA iGPU)\n"
                     "  --ssd-cache <dir>      Persistent NVMe prefix cache directory (--ssd-cache-gb N sets quota)\n"
                     "  --reserve-answer-tokens <N> Reserve N tokens inside the completion window for final content after reasoning\n"
-                    "  --spec-ngram           Zero-RAM prompt-lookup N-gram speculative decoding (GGUF engine; Qwen4 on Apple Metal,\n"
-                    "                         where --dflash2 wins if it loads). --draft-k sets the width (default 5, max 7;\n"
-                    "                         3 with concurrent requests). Not token-identical to a run without it\n"
+                    "  --spec-ngram           Zero-VRAM prompt-lookup N-gram/suffix speculative decoding (GGUF, Qwen4 CUDA, and\n"
+                    "                         Qwen4 Apple Metal, where --dflash2 wins if it loads). --draft-k sets the width\n"
+                    "                         (default 5, max 7; 3 with concurrent requests). Not token-identical to a run without it\n"
                     "  --draft-model <gguf>   GGUF engine: lossless speculative decoding using a smaller GGUF draft model\n"
                     "  --cpu-isa <isa>        GGUF CPU ISA override: auto|scalar|avx2|vnni|avx512|sdot|i8mm|sve2|sme2|rvv\n"
                     "  --cpu-threads <N>      CPU worker threads for prefill (0 = topology-aware auto)\n"
@@ -1557,8 +1626,13 @@ int main(int argc, char** argv) {
             ink::Qwen4Model qmodel;
             qmodel.use_cuda_graph = !no_graph;
 #if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
+            qmodel.user_no_graph = no_graph;
             qmodel.fast_fp8 = dense_nvfp4;
             qmodel.head_nvfp4 = head_nvfp4;
+            qmodel.head_screen = head_screen;
+            qmodel.head_screen_offload = head_screen_offload;
+            qmodel.head_screen_bits = head_screen_bits;
+            qmodel.hybrid_cpu_miss = hybrid_cpu_miss;
             qmodel.draft_nvfp4 = draft_nvfp4;
             qmodel.low_mem = low_mem;
             qmodel.hybrid_moe = hybrid_moe;
@@ -1568,9 +1642,44 @@ int main(int argc, char** argv) {
             qmodel.vram_budget_gb = vram_budget_gb;
             qmodel.ram_budget_gb = ram_budget_gb;
             qmodel.cpu_threads = cpu_threads;
+            if (tc_dtype_str == "bf16") {
+                qmodel.tc_dtype = ink::Qwen4Model::TcDtype::BF16;
+            } else if (tc_dtype_str == "fp16") {
+                qmodel.tc_dtype = ink::Qwen4Model::TcDtype::FP16;
+            } else if (tc_dtype_str == "tf32") {
+                qmodel.tc_dtype = ink::Qwen4Model::TcDtype::TF32;
+            } else if (tc_dtype_str == "off") {
+                qmodel.tc_dtype = ink::Qwen4Model::TcDtype::OFF;
+            } else {
+                fprintf(stderr, "Error: invalid --tc-dtype '%s' (expected: bf16, fp16, tf32, or off)\n", tc_dtype_str.c_str());
+                return 1;
+            }
+            if (kv_dtype_str == "fp8") {
+                qmodel.kv_dtype = ink::Qwen4Model::KvDtype::FP8;
+            } else {
+                qmodel.kv_dtype = ink::Qwen4Model::KvDtype::BF16;
+            }
+            if (moe_tc_dtype_str == "fp16") {
+                qmodel.moe_tc_dtype = ink::Qwen4MoeTierPool::MoeTcDtype::FP16;
+            } else if (moe_tc_dtype_str == "bf16") {
+                qmodel.moe_tc_dtype = ink::Qwen4MoeTierPool::MoeTcDtype::BF16;
+            } else if (moe_tc_dtype_str == "off") {
+                qmodel.moe_tc_dtype = ink::Qwen4MoeTierPool::MoeTcDtype::OFF;
+            } else {
+                fprintf(stderr, "Error: invalid --moe-tc-dtype '%s' (expected: fp16, bf16, or off)\n", moe_tc_dtype_str.c_str());
+                return 1;
+            }
+            qmodel.moe_tc_thresh = moe_tc_thresh;
+            qmodel.spec_ngram = spec_ngram;
             int q4_chunk = max_chunk_explicit ? max_chunk : 4096;
             if (spec_ngram) fprintf(stderr, "[warpgrid] --spec-ngram is only wired for Qwen4 on Apple Metal and GGUF models; ignoring it\n");
 #elif defined(WARPGRID_METAL)
+            if (spec_ngram) {
+                fprintf(stderr, "[warpgrid] warn: --spec-ngram is currently supported on GGUF and Qwen4 CUDA only\n");
+            }
+            if (kv_dtype_str == "fp8") {
+                fprintf(stderr, "[warpgrid] warn: --kv-dtype fp8 is currently supported on Qwen4 CUDA only; using bf16\n");
+            }
             qmodel.fast_fp8 = head_nvfp4 || dense_nvfp4;
             int q4_chunk = max_chunk_explicit ? max_chunk : 2048;
             qmodel.prefill_topk = std::max(0, prefill_topk);
@@ -1584,6 +1693,12 @@ int main(int argc, char** argv) {
             qmodel.spec_ngram = spec_ngram;
             qmodel.set_think_tokens(tok.thinking_id, tok.thinking_end_id);
 #else
+            if (spec_ngram) {
+                fprintf(stderr, "[warpgrid] warn: --spec-ngram is currently supported on GGUF and Qwen4 CUDA only\n");
+            }
+            if (kv_dtype_str == "fp8") {
+                fprintf(stderr, "[warpgrid] warn: --kv-dtype fp8 is currently supported on Qwen4 CUDA only; using bf16\n");
+            }
             qmodel.fast_fp8 = head_nvfp4 || dense_nvfp4;
             qmodel.vram_budget_gb = vram_budget_gb;
             qmodel.ram_budget_gb = ram_budget_gb;
@@ -1620,6 +1735,41 @@ int main(int argc, char** argv) {
             if (tp_size > 1 && tp_rank > 0) {
                 qmodel.run_tp_worker_loop();
                 return 0;
+            }
+
+            if (!dump_imatrix_path.empty()) {
+#if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
+                std::string ctext = bench_prompt;
+                if (!calib_file.empty()) {
+                    std::ifstream cf(calib_file);
+                    if (!cf) throw std::runtime_error("Cannot open --calib-file: " + calib_file);
+                    ctext.assign((std::istreambuf_iterator<char>(cf)), std::istreambuf_iterator<char>());
+                }
+                auto cids = tok.encode(ctext);
+                int max_t = std::min((int)cids.size(), qmodel.max_seq_len);
+                if (max_t <= 0) {
+                    throw std::runtime_error("--dump-imatrix calibration text encoded to 0 tokens");
+                }
+                fprintf(stderr, "[warpgrid-qwen4] SPEC-22 GPU imatrix calibration on %d tokens...\n", max_t);
+                qmodel.reset_cache();
+                qmodel.enable_imatrix_capture(true);
+                auto t_im0 = std::chrono::steady_clock::now();
+                int pos = 0;
+                while (pos < max_t) {
+                    int n = std::min(qmodel.max_batch_tokens, max_t - pos);
+                    (void)qmodel.forward_and_greedy(cids.data() + pos, n, pos);
+                    pos += n;
+                }
+                qmodel.enable_imatrix_capture(false);
+                qmodel.save_imatrix(dump_imatrix_path);
+                double im_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_im0).count();
+                fprintf(stderr, "[warpgrid-qwen4] SPEC-22 imatrix capture completed in %.2f s (%.1f tok/s)\n",
+                        im_s, max_t / std::max(1e-6, im_s));
+                qmodel.shutdown_tp_workers();
+                return 0;
+#else
+                throw std::runtime_error("--dump-imatrix for Qwen4 is currently supported on CUDA only");
+#endif
             }
 
             if (bench_prefill > 0) {
@@ -1666,6 +1816,22 @@ int main(int argc, char** argv) {
                 } else {
                     printf("Prefill %d tokens (chunk=%d): %.3f s -> %.1f tok/s\n",
                            bench_prefill, step_chunk, s, bench_prefill / s);
+                }
+                if (bench_mode && bench_tokens > 0 && pos < qmodel.max_seq_len) {
+                    if (profile_mode) { qmodel.reset_profile(); qmodel.profile_stages = true; }
+                    auto td0 = std::chrono::steady_clock::now();
+                    int dec_done = 0;
+                    int max_dec = std::min(bench_tokens, qmodel.max_seq_len - pos);
+                    int32_t next_tok = prefill_argmax >= 0 ? prefill_argmax : 0;
+                    for (int step = 0; step < max_dec; ++step) {
+                        next_tok = qmodel.forward_and_greedy(&next_tok, 1, pos++);
+                        ++dec_done;
+                    }
+                    auto td1 = std::chrono::steady_clock::now();
+                    if (profile_mode) { qmodel.print_profile(); qmodel.profile_stages = false; }
+                    double ds = std::chrono::duration<double>(td1 - td0).count();
+                    printf("Decode %d tokens: %.3f s -> %.2f tok/s (%.2f ms/tok)\n",
+                           dec_done, ds, dec_done / ds, (ds * 1000.0) / dec_done);
                 }
                 qmodel.print_loop_stats();
                 qmodel.shutdown_tp_workers();
@@ -1870,7 +2036,14 @@ int main(int argc, char** argv) {
                 double total_draft_ms = 0.0, total_verify_ms = 0.0;
                 auto td0 = std::chrono::steady_clock::now();
                 if (profile_mode) { qmodel.reset_profile(); qmodel.profile_stages = true; }
+#if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
+                if ((qmodel.df2.loaded || qmodel.spec_ngram) && qmodel.draft_k > 0) {
+                    const bool is_ngram_only = !qmodel.df2.loaded;
+#else
                 if (qmodel.df2.loaded && qmodel.draft_k > 0) {
+                    const bool is_ngram_only = false;
+                    (void)is_ngram_only;
+#endif
                     int k = std::min(qmodel.draft_k, 7);
                     int32_t drafts[8], verify_in[8], verify_out[8];
                     while ((int)gen.size() < bench_tokens) {
@@ -1878,23 +2051,38 @@ int main(int argc, char** argv) {
                         int cur_k = std::min(k, bench_tokens - (int)gen.size());
                         if (cur_k <= 0) break;
                         auto s0 = std::chrono::steady_clock::now();
-                        qmodel.draft_tokens(next_tok, pos, cur_k, drafts, 0);
+                        int n_draft = cur_k;
+#if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
+                        if (is_ngram_only) {
+                            n_draft = qmodel.try_draft_tokens(next_tok, pos, cur_k, drafts, 0);
+                        } else
+#endif
+                        {
+                            qmodel.draft_tokens(next_tok, pos, cur_k, drafts, 0);
+                        }
                         auto s1 = std::chrono::steady_clock::now();
-                        verify_in[0] = next_tok;
-                        for (int j = 0; j < cur_k; ++j) verify_in[j + 1] = drafts[j];
-                        qmodel.forward_verify_greedy(verify_in, cur_k + 1, pos, verify_out, 0);
-                        auto s2 = std::chrono::steady_clock::now();
                         total_draft_ms += std::chrono::duration<double, std::milli>(s1 - s0).count();
+                        if (n_draft <= 0) {
+                            next_tok = qmodel.forward_and_greedy(&next_tok, 1, pos++, 0);
+                            qmodel.commit_dspark_context(1, pos - 1, 0);
+                            gen.push_back(next_tok);
+                            if (tok.is_stop_token(next_tok)) break;
+                            continue;
+                        }
+                        verify_in[0] = next_tok;
+                        for (int j = 0; j < n_draft; ++j) verify_in[j + 1] = drafts[j];
+                        qmodel.forward_verify_greedy(verify_in, n_draft + 1, pos, verify_out, 0);
+                        auto s2 = std::chrono::steady_clock::now();
                         total_verify_ms += std::chrono::duration<double, std::milli>(s2 - s1).count();
                         int acc = 0;
-                        for (int j = 0; j < cur_k; ++j) {
+                        for (int j = 0; j < n_draft; ++j) {
                             if (verify_out[j] == drafts[j]) ++acc;
                             else break;
                         }
                         int emitted = acc + 1;
-                        if (emitted < cur_k + 1) qmodel.rollback_conv_states(emitted, 0);
+                        if (emitted < n_draft + 1) qmodel.rollback_conv_states(emitted, 0);
                         qmodel.commit_dspark_context(emitted, pos, 0);
-                        spec_steps += 1; spec_drafted += cur_k; spec_accepted += acc;
+                        spec_steps += 1; spec_drafted += n_draft; spec_accepted += acc;
                         bool hit_eos = false;
                         for (int j = 0; j < acc; ++j) {
                             gen.push_back(drafts[j]);
@@ -1976,13 +2164,17 @@ int main(int argc, char** argv) {
                 } else
 #endif
                 if (spec_steps > 0) {
-                    printf("DFlash2: k=%d, steps=%d, accept=%d/%d (%.1f%%), mean_a=%.2f tok/step, step_ms=%.2f (draft=%.2f + verify=%.2f)\n",
+                    printf("%s: k=%d, steps=%d, accept=%d/%d (%.1f%%), mean_a=%.2f tok/step, step_ms=%.2f (draft=%.2f + verify=%.2f)\n",
+                           qmodel.df2.loaded ? "DFlash2" : "NgramSpec",
                            qmodel.draft_k, spec_steps, spec_accepted, spec_drafted,
                            100.0 * spec_accepted / std::max(1, spec_drafted),
                            (double)(spec_accepted + spec_steps) / spec_steps,
                            (dec_s * 1000.0) / spec_steps,
                            total_draft_ms / spec_steps, total_verify_ms / spec_steps);
                 }
+#if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
+                qmodel.print_ngram_stats();
+#endif
                 qmodel.print_loop_stats();
                 qmodel.shutdown_tp_workers();
                 return 0;
