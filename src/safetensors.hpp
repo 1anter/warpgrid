@@ -20,16 +20,25 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <cerrno>
 #endif
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <algorithm>
+#include <atomic>
+#include <exception>
 #include <filesystem>
 #include <fstream>
+#include <cstdlib>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <system_error>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -61,6 +70,18 @@ class SafetensorsFile {
     std::vector<void*> gpu_allocs_;
     std::unordered_map<std::string, void*> gpu_ptrs_;
 #endif
+
+    struct DirectIoState {
+        std::atomic<uint64_t> bytes{0};
+        std::mutex mu;
+        std::vector<void*> free_bounce;
+        ~DirectIoState() {
+            for (void* p : free_bounce) std::free(p);
+        }
+    };
+    static constexpr size_t kDirectAlign = 4096;
+    static constexpr size_t kDirectBounceBytes = 4u << 20;
+    std::shared_ptr<DirectIoState> direct_ = std::make_shared<DirectIoState>();
 
     static size_t dtype_itemsize(const std::string& dtype) {
         if (dtype == "F64" || dtype == "I64" || dtype == "U64") return 8;
@@ -121,6 +142,68 @@ class SafetensorsFile {
             if (r <= 0) throw std::runtime_error("pread failed for " + ctx);
             got += static_cast<size_t>(r);
         }
+    }
+
+    uint8_t* acquire_bounce() const {
+        {
+            std::lock_guard<std::mutex> lk(direct_->mu);
+            if (!direct_->free_bounce.empty()) {
+                void* p = direct_->free_bounce.back();
+                direct_->free_bounce.pop_back();
+                return static_cast<uint8_t*>(p);
+            }
+        }
+        void* p = nullptr;
+#ifdef _WIN32
+        return nullptr;
+#else
+        if (::posix_memalign(&p, kDirectAlign, kDirectBounceBytes) != 0) return nullptr;
+        return static_cast<uint8_t*>(p);
+#endif
+    }
+
+    void release_bounce(uint8_t* p) const noexcept {
+        if (p == nullptr) return;
+        try {
+            std::lock_guard<std::mutex> lk(direct_->mu);
+            direct_->free_bounce.push_back(p);
+        } catch (...) {
+            std::free(p);
+        }
+    }
+
+    /**
+     * Copies the n bytes at off of an O_DIRECT descriptor into dst, one bounce-sized aligned window at
+     * a time, and returns how many leading bytes were delivered: fewer than n only when the kernel
+     * refuses the direct read (EINVAL), so the caller can finish the slice buffered.
+     */
+    size_t pread_direct_prefix(int fd_direct, uint8_t* bounce, void* dst, size_t n, off_t off,
+                               const std::string& ctx) const {
+#ifdef _WIN32
+        (void)fd_direct; (void)bounce; (void)dst; (void)n; (void)off; (void)ctx;
+        return 0;
+#else
+        uint8_t* out = static_cast<uint8_t*>(dst);
+        size_t done = 0;
+        while (done < n) {
+            const uint64_t cur = static_cast<uint64_t>(off) + done;
+            const size_t head = static_cast<size_t>(cur % kDirectAlign);
+            const size_t take = std::min(n - done, kDirectBounceBytes - head);
+            const DirectSpan sp = direct_read_span(cur, take, kDirectAlign);
+            size_t got = 0;
+            while (got < sp.head + take) {
+                ssize_t r = ::pread(fd_direct, bounce + got, sp.len - got, static_cast<off_t>(sp.start + got));
+                if (r < 0 && errno == EINTR) continue;
+                if (r < 0 && errno == EINVAL && got == 0) return done;
+                if (r <= 0) throw std::runtime_error("direct pread failed for " + ctx);
+                got += static_cast<size_t>(r);
+            }
+            std::memcpy(out + done, bounce + sp.head, take);
+            done += take;
+            direct_->bytes.fetch_add(take, std::memory_order_relaxed);
+        }
+        return done;
+#endif
     }
 
     size_t open_shard(const std::string& path, std::unordered_map<std::string, TensorMeta>& shard_meta) {
@@ -259,6 +342,9 @@ class SafetensorsFile {
                 }
             }
 #endif
+#if defined(__linux__) && defined(O_DIRECT)
+            sh.fd_direct = ::open(path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
+#endif
             sh.mapped = mapped;
             sh.file_size = file_size;
             sh.data_base = data_base;
@@ -298,6 +384,7 @@ public:
         other.gpu_allocs_.clear();
         other.gpu_ptrs_.clear();
 #endif
+        std::swap(direct_, other.direct_);
     }
 
     SafetensorsFile& operator=(SafetensorsFile&& other) noexcept {
@@ -313,6 +400,7 @@ public:
 #endif
             other.shards_.clear();
             other.meta_.clear();
+            std::swap(direct_, other.direct_);
         }
         return *this;
     }
@@ -575,6 +663,20 @@ public:
         }
         return d_ptr;
     }
+
+    /** Frees a buffer load_to_gpu returned and forgets its tensor; false when ptr is not one of them. */
+    bool release_gpu(const void* ptr) {
+        if (ptr == nullptr) return false;
+        auto it = std::find(gpu_allocs_.begin(), gpu_allocs_.end(), ptr);
+        if (it == gpu_allocs_.end()) return false;
+        cudaFree(*it);
+        gpu_allocs_.erase(it);
+        for (auto m = gpu_ptrs_.begin(); m != gpu_ptrs_.end();) {
+            if (m->second == ptr) m = gpu_ptrs_.erase(m);
+            else ++m;
+        }
+        return true;
+    }
 #endif
 
     void read_slice(const std::string& name, size_t byte_offset, void* dst, size_t nbytes) const {
@@ -624,6 +726,7 @@ public:
     struct ResolvedSlice {
         int fd = -1;
         int fd_nocache = -1;
+        int fd_direct = -1;
         size_t shard_idx = 0;
         int64_t file_offset = 0;
         size_t nbytes = 0;
@@ -638,6 +741,7 @@ public:
         ResolvedSlice rs;
         rs.fd = sh.fd;
         rs.fd_nocache = (sh.fd_nocache >= 0) ? sh.fd_nocache : sh.fd;
+        rs.fd_direct = sh.fd_direct;
         rs.shard_idx = m.shard_idx;
         rs.file_offset = static_cast<int64_t>(sh.data_base + m.offset);
         rs.nbytes = m.nbytes;
@@ -662,6 +766,105 @@ public:
         const auto& sh = shards_.at(m.shard_idx);
         int use_fd = (sh.fd_nocache >= 0) ? sh.fd_nocache : sh.fd;
         pread_exact(use_fd, dst, nbytes, static_cast<int64_t>(sh.data_base + m.offset + byte_offset), name);
+    }
+
+    /** One slice to read: nbytes of tensor `name` starting at byte_offset, written to dst. */
+    struct SliceRequest {
+        std::string name;
+        size_t byte_offset = 0;
+        void* dst = nullptr;
+        size_t nbytes = 0;
+    };
+
+    /** Block-aligned file window [start, start + len) holding the n bytes at off, which begin head bytes into it. */
+    struct DirectSpan {
+        uint64_t start = 0;
+        size_t len = 0;
+        size_t head = 0;
+    };
+
+    static DirectSpan direct_read_span(uint64_t off, size_t n, size_t align) {
+        DirectSpan sp;
+        sp.start = off - off % align;
+        sp.head = static_cast<size_t>(off - sp.start);
+        sp.len = (sp.head + n + align - 1) / align * align;
+        return sp;
+    }
+
+    /** True when at least one shard could be opened for O_DIRECT reads. */
+    bool direct_io_available() const {
+        for (const auto& sh : shards_) {
+            if (sh.fd_direct >= 0) return true;
+        }
+        return false;
+    }
+
+    /** Payload bytes delivered through O_DIRECT reads since open (buffered fallbacks are not counted). */
+    uint64_t direct_bytes_read() const { return direct_->bytes.load(std::memory_order_relaxed); }
+
+    /**
+     * Reads every slice with pread on up to max_threads threads (the caller is one of them),
+     * bypassing the mapping so a cold read is one large I/O instead of a chain of page faults.
+     * With direct set, slices of shards opened with O_DIRECT are read around the page cache through
+     * reusable block-aligned bounce buffers, so a slice lands in RAM once; a shard or filesystem that
+     * refuses O_DIRECT is read buffered instead. Zero-length requests are skipped without looking up
+     * their tensor, so unused subtensors may carry an empty name. All other requests are bounds
+     * checked before any read; if a helper thread cannot be started the remaining threads do its
+     * share; the first read error is rethrown after all threads finish.
+     */
+    void pread_batch(const std::vector<SliceRequest>& reqs, int max_threads, bool direct = false) const {
+        struct Job { int fd; int fd_direct; off_t off; void* dst; size_t n; const std::string* name; };
+        std::vector<Job> jobs;
+        jobs.reserve(reqs.size());
+        for (const auto& r : reqs) {
+            if (r.nbytes == 0) continue;
+            const auto& m = info(r.name);
+            if (r.byte_offset > m.nbytes || r.nbytes > m.nbytes - r.byte_offset) {
+                throw std::runtime_error("Slice out of bounds for " + r.name);
+            }
+            const auto& sh = shards_.at(m.shard_idx);
+            jobs.push_back({sh.fd, direct ? sh.fd_direct : -1,
+                            static_cast<off_t>(sh.data_base + m.offset + r.byte_offset), r.dst, r.nbytes, &r.name});
+        }
+        if (jobs.empty()) return;
+        const int nthreads = std::max(1, std::min(max_threads, static_cast<int>(jobs.size())));
+        std::atomic<size_t> next{0};
+        std::vector<std::exception_ptr> errors(static_cast<size_t>(nthreads));
+        auto drain = [&](size_t worker) {
+            uint8_t* bounce = nullptr;
+            try {
+                for (size_t i = next.fetch_add(1); i < jobs.size(); i = next.fetch_add(1)) {
+                    const Job& j = jobs[i];
+                    size_t done = 0;
+                    if (j.fd_direct >= 0) {
+                        if (bounce == nullptr) bounce = acquire_bounce();
+                        if (bounce != nullptr) done = pread_direct_prefix(j.fd_direct, bounce, j.dst, j.n, j.off, *j.name);
+                    }
+                    if (done < j.n) {
+                        pread_exact(j.fd, static_cast<uint8_t*>(j.dst) + done, j.n - done,
+                                    j.off + static_cast<off_t>(done), *j.name);
+                    }
+                }
+            } catch (...) {
+                errors[worker] = std::current_exception();
+                next.store(jobs.size());
+            }
+            release_bounce(bounce);
+        };
+        std::vector<std::thread> pool;
+        pool.reserve(static_cast<size_t>(nthreads - 1));
+        for (int t = 1; t < nthreads; ++t) {
+            try {
+                pool.emplace_back(drain, static_cast<size_t>(t));
+            } catch (const std::system_error&) {
+                break;
+            }
+        }
+        drain(0);
+        for (auto& th : pool) th.join();
+        for (const auto& e : errors) {
+            if (e) std::rethrow_exception(e);
+        }
     }
 
     void advise_dontneed() const noexcept {

@@ -167,6 +167,10 @@ void launch_qwen4_ple_ngram_lookup(
     __nv_bfloat16* d_out, // [T, 2048]
     cudaStream_t stream);
 
+/** Converts PLE rows already gathered on the host, [T][16][128] FP8 E4M3, to the [T, 2048] BF16 the lookup writes. */
+void launch_qwen4_ple_staged_rows(const uint8_t* d_rows, int T, float weight_scale, __nv_bfloat16* d_out,
+                                  cudaStream_t stream);
+
 // PLE gate: gated_value[t, s, d] = sigmoid(sign(g)*sqrt(max(|g|,1e-6))) * value[t, d]
 // where g[t, s] = sum_d(key_norm[t, s, d] * query_norm[t, s, d]) / sqrt(D)
 void launch_qwen4_ple_gate(
@@ -879,6 +883,28 @@ void launch_qwen4_nvfp4_w4a16_scaled(
     int M, int N, int K,
     cudaStream_t stream);
 
+struct Qwen4Nvfp4MatDesc {
+    const uint8_t* fp4;
+    const uint8_t* sc;
+    float global_scale;
+    __nv_bfloat16* out;
+    int N;
+};
+
+// Multi-output fused T=1 scaled NVFP4 GEMV (shares input X across up to 4 matrices with independent global_scale)
+void launch_qwen4_nvfp4_w4a16_scaled_multi_t1(
+    const __nv_bfloat16* x,
+    const Qwen4Nvfp4MatDesc* mats,
+    int num_mats,
+    int K,
+    cudaStream_t stream);
+
+// Fused T=1 BF16 GEMV pair (shares input X across 2 small matrices, e.g. lin_in_proj_a & lin_in_proj_b)
+void launch_qwen4_bf16_gemv_pair(
+    const __nv_bfloat16* x,
+    const __nv_bfloat16* w0, __nv_bfloat16* y0, int N0,
+    const __nv_bfloat16* w1, __nv_bfloat16* y1, int N1,
+    int K, cudaStream_t stream);
 // Resident Q3_G32_SYM_FP8 MoE forward (3.25 bpw Lloyd-Max 8-level LUT, group_size=32)
 void launch_qwen4_moe_q3_resident(
     const __nv_bfloat16* x,
@@ -890,6 +916,48 @@ void launch_qwen4_moe_q3_resident(
     __nv_bfloat16* act_buf,
     __nv_bfloat16* out,
     int T, int D, int inter, int K,
+    cudaStream_t stream,
+    int e_start = 0, int e_count = -1, bool accumulate = false, float* fp32_accum = nullptr);
+
+void launch_qwen4_moe_q3_prefill(
+    const __nv_bfloat16* x,
+    const int32_t* topk_ids,
+    const float* topk_weights,
+    const uint8_t* w_gate, const uint8_t* w_gate_sc, const float* w_gate_gs,
+    const uint8_t* w_up,   const uint8_t* w_up_sc,   const float* w_up_gs,
+    const uint8_t* w_down, const uint8_t* w_down_sc, const float* w_down_gs,
+    int32_t* d_exp_counts, int32_t* d_exp_offsets, int32_t* d_exp_cursors,
+    int32_t* d_sorted_tk, int32_t* d_tk_to_sorted,
+    __nv_bfloat16* d_x_sorted, __nv_bfloat16* act_buf, __nv_bfloat16* d_down_sorted,
+    __nv_bfloat16* out, int T, int E, int D, int inter, int K,
+    cudaStream_t stream,
+    int e_start = 0, int e_count = -1);
+
+// Resident Q2_G32_SYM_FP8 MoE forward (2.25 bpw Lloyd-Max 4-level LUT, group_size=32)
+void launch_qwen4_moe_q2_resident(
+    const __nv_bfloat16* x,
+    const int32_t* topk_ids,
+    const float* topk_weights,
+    const uint8_t* w_gate, const uint8_t* w_gate_sc, const float* w_gate_gs,
+    const uint8_t* w_up,   const uint8_t* w_up_sc,   const float* w_up_gs,
+    const uint8_t* w_down, const uint8_t* w_down_sc, const float* w_down_gs,
+    __nv_bfloat16* act_buf,
+    __nv_bfloat16* out,
+    int T, int D, int inter, int K,
+    cudaStream_t stream,
+    int e_start = 0, int e_count = -1, bool accumulate = false, float* fp32_accum = nullptr);
+
+void launch_qwen4_moe_q2_prefill(
+    const __nv_bfloat16* x,
+    const int32_t* topk_ids,
+    const float* topk_weights,
+    const uint8_t* w_gate, const uint8_t* w_gate_sc, const float* w_gate_gs,
+    const uint8_t* w_up,   const uint8_t* w_up_sc,   const float* w_up_gs,
+    const uint8_t* w_down, const uint8_t* w_down_sc, const float* w_down_gs,
+    int32_t* d_exp_counts, int32_t* d_exp_offsets, int32_t* d_exp_cursors,
+    int32_t* d_sorted_tk, int32_t* d_tk_to_sorted,
+    __nv_bfloat16* d_x_sorted, __nv_bfloat16* act_buf, __nv_bfloat16* d_down_sorted,
+    __nv_bfloat16* out, int T, int E, int D, int inter, int K,
     cudaStream_t stream,
     int e_start = 0, int e_count = -1);
 

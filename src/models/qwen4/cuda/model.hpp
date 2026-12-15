@@ -10,6 +10,7 @@
 #include "models/qwen4/qwen4_tier_pool.hpp"
 #include "models/inkling/cuda/kernels.cuh"
 #include "prefix_cache.hpp"
+#include "qwen4_expert_stream.hpp"
 #include "safetensors.hpp"
 #include "sampling.hpp"
 #include "tp_comm.hpp"
@@ -19,9 +20,16 @@
 #include <cublasLt.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include <array>
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <exception>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -40,6 +48,7 @@ struct Qwen4Nvfp4Weight {
     float global_scale_2 = 0.0f;
     int N = 0;
     int K = 0;
+    bool prequant = false;
 };
 
 struct Qwen4Mxfp8Weight {
@@ -80,6 +89,7 @@ struct Qwen4PLEWeights {
     std::vector<uint8_t*> h_shard_ptrs;
     int64_t rows_per_shard = 1250028;
     float ngram_weight_scale = 1.0f;
+    std::vector<SafetensorsFile::ResolvedSlice> shard_slices;
 
     // NVMe / Host-RAM PLE mode (0 VRAM for 19.3 GiB FP8 n-gram shards)
     bool nvme_mode = false;
@@ -91,6 +101,202 @@ struct Qwen4PLEWeights {
     std::vector<int64_t> shard_rows;
     std::array<uint16_t, 256> fp8_to_bf16_lut{};
     std::unique_ptr<ink::Qwen4PleOffload> offload;
+};
+
+/** Persistent worker pool for expert/PLE/embed NVMe pread batches (avoids per-layer pthread spawn/join). */
+class Qwen4StreamIoPool {
+public:
+    explicit Qwen4StreamIoPool(int num_threads) {
+        const int n = std::max(1, num_threads);
+        workers_.reserve(static_cast<size_t>(n - 1));
+        for (int i = 1; i < n; ++i) {
+            workers_.emplace_back([this]() { worker_loop(); });
+        }
+    }
+    ~Qwen4StreamIoPool() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+            ++gen_;
+        }
+        cv_start_.notify_all();
+        for (auto& w : workers_) {
+            if (w.joinable()) w.join();
+        }
+    }
+    Qwen4StreamIoPool(const Qwen4StreamIoPool&) = delete;
+    Qwen4StreamIoPool& operator=(const Qwen4StreamIoPool&) = delete;
+
+    void parallel_for(size_t count, const std::function<void(size_t)>& fn) {
+        if (count == 0) return;
+        if (workers_.empty() || count == 1) {
+            for (size_t i = 0; i < count; ++i) fn(i);
+            return;
+        }
+        next_.store(0, std::memory_order_relaxed);
+        err_ = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            fn_ = &fn;
+            count_ = count;
+            remaining_ = workers_.size();
+            ++gen_;
+        }
+        cv_start_.notify_all();
+        run_items();
+        {
+            std::unique_lock<std::mutex> lk(mu_);
+            cv_done_.wait(lk, [this]() { return remaining_ == 0; });
+            fn_ = nullptr;
+        }
+        if (err_) std::rethrow_exception(err_);
+    }
+
+private:
+    void run_items() {
+        try {
+            for (size_t i = next_.fetch_add(1, std::memory_order_relaxed); i < count_;
+                 i = next_.fetch_add(1, std::memory_order_relaxed)) {
+                (*fn_)(i);
+            }
+        } catch (...) {
+            std::lock_guard<std::mutex> lk(err_mu_);
+            if (!err_) err_ = std::current_exception();
+            next_.store(count_, std::memory_order_relaxed);
+        }
+    }
+
+    void worker_loop() {
+        uint64_t seen = 0;
+        for (;;) {
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_start_.wait(lk, [this, seen]() { return gen_ != seen; });
+                seen = gen_;
+                if (stop_) return;
+                if (remaining_ == 0) continue;
+            }
+            run_items();
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (remaining_ > 0 && --remaining_ == 0) {
+                    cv_done_.notify_one();
+                }
+            }
+        }
+    }
+
+    std::vector<std::thread> workers_;
+    std::mutex mu_;
+    std::mutex err_mu_;
+    std::condition_variable cv_start_;
+    std::condition_variable cv_done_;
+    uint64_t gen_ = 0;
+    size_t remaining_ = 0;
+    size_t count_ = 0;
+    bool stop_ = false;
+    const std::function<void(size_t)>* fn_ = nullptr;
+    std::atomic<size_t> next_{0};
+    std::exception_ptr err_;
+};
+
+/**
+ * State of the mode in which experts, PLE rows and embedding rows are read from storage on demand:
+ * a fixed pool of expert slots (host-mapped on integrated GPUs, device memory plus a pinned staging
+ * buffer otherwise), the routed ids and their slot remap, and the pre-gating buffers that predict the
+ * next layer's experts.
+ */
+struct Qwen4ContiguousExpert {
+    int fd = -1;
+    int fd_direct = -1;
+    int reg_file_idx = -1;
+    int reg_direct_idx = -1;
+    size_t shard_idx = 0;
+    uint64_t base_offset = 0;
+    size_t total_span = 0;
+    uint8_t order[6] = {0, 1, 2, 3, 4, 5};
+    uint8_t gap_before[6] = {0, 0, 0, 0, 0, 0};
+    bool valid = false;
+};
+
+struct Qwen4ExpertPoolBufs {
+    std::unique_ptr<Qwen4ExpertSlotPool> pool;
+    int slots = 0;
+    size_t gate_w_one = 0;
+    size_t gate_sc_one = 0;
+    size_t down_w_one = 0;
+    size_t down_sc_one = 0;
+    size_t expert_bytes = 0;
+    uint8_t* h_wg = nullptr;
+    uint8_t* h_wg_sc = nullptr;
+    uint8_t* h_wu = nullptr;
+    uint8_t* h_wu_sc = nullptr;
+    uint8_t* h_wd = nullptr;
+    uint8_t* h_wd_sc = nullptr;
+    float* h_gg = nullptr;
+    float* h_gu = nullptr;
+    float* h_gd = nullptr;
+    uint8_t* d_wg = nullptr;
+    uint8_t* d_wg_sc = nullptr;
+    uint8_t* d_wu = nullptr;
+    uint8_t* d_wu_sc = nullptr;
+    uint8_t* d_wd = nullptr;
+    uint8_t* d_wd_sc = nullptr;
+    float* d_gg = nullptr;
+    float* d_gu = nullptr;
+    float* d_gd = nullptr;
+    uint8_t* h_stage = nullptr;
+};
+
+struct Qwen4ExpertStream {
+    Qwen4ExpertPoolBufs primary; // Q3_G32 or NVFP4 pool
+    Qwen4ExpertPoolBufs q2;      // Q2_G32 pool (active for pure Q2 or mixed Q3+Q2)
+    std::unique_ptr<Qwen4StreamIoPool> io_pool;
+#ifdef __linux__
+    std::unique_ptr<Qwen4IoUringReader> io_ring;
+#endif
+    std::vector<std::array<SafetensorsFile::ResolvedSlice, 6>> expert_slices;
+    std::vector<Qwen4ContiguousExpert> expert_contig;
+    std::vector<std::array<float, 3>> expert_gs;
+    int num_experts = 0;
+    bool mapped = false;
+    bool prefetch = false;
+    bool single_dma = true;
+    bool use_io_uring = false;
+    bool io_uring_reg_files = true;
+    bool io_uring_fixed_buf = false;
+    bool io_uring_iopoll = false;
+    bool io_uring_defer_taskrun = true;
+    int io_threads = 16;
+    int stage_experts = 0;
+    int32_t* h_ids = nullptr;
+    float* h_weights = nullptr;
+    int32_t* h_slots = nullptr;
+    int32_t* h_spec = nullptr;
+    int32_t* d_slots = nullptr;
+    int32_t* d_spec = nullptr;
+    float* d_spec_w = nullptr;
+    __nv_bfloat16* d_spec_logits = nullptr;
+    cudaEvent_t spec_ev = nullptr;
+    float skip_miss_weight = 0.0f;
+    int skip_min_k = 4;
+    __nv_bfloat16* h_embed_rows = nullptr;
+    uint8_t* h_ple_rows = nullptr;
+    uint8_t* d_ple_rows = nullptr;
+    SafetensorsFile::ResolvedSlice embed_slice;
+    std::vector<std::array<int64_t, 2>> ple_hist;
+    std::vector<void*> pinned;
+    uint64_t expert_loads = 0;
+    uint64_t prefetch_loads = 0;
+    uint64_t skipped_misses = 0;
+    uint64_t bytes_read = 0;
+    double expert_io_ms = 0.0;
+    double prefetch_io_ms = 0.0;
+    double ple_io_ms = 0.0;
+    double embed_io_ms = 0.0;
+    uint64_t freq_fingerprint = 0;
+    std::string freq_profile_path;
+    uint64_t freq_last_saved_ops = 0;
 };
 
 struct Qwen4LayerWeights {
@@ -298,6 +504,12 @@ public:
     double vram_budget_gb = 0.0;
     double ram_budget_gb = 0.0;
     int cpu_threads = 0;
+    bool stream_experts = false;
+    /** Pre-gating prefetch of the next layer's experts while streaming; off by default, WARPGRID_Q4_STREAM_PREFETCH=1 turns it on. */
+    bool stream_prefetch = false;
+    /** Expert reads around the page cache (O_DIRECT) while streaming; WARPGRID_Q4_STREAM_DIRECT_IO=0 reads them buffered. */
+    bool stream_direct_io = true;
+    Qwen4ExpertStream xstream;
     enum class TcDtype : int { BF16 = 0, FP16 = 1, TF32 = 2, OFF = 3 };
     TcDtype tc_dtype = TcDtype::BF16;
     enum class KvDtype : int { BF16 = 0, FP8 = 1 };
@@ -305,8 +517,13 @@ public:
     Qwen4MoeTierPool::MoeTcDtype moe_tc_dtype = Qwen4MoeTierPool::MoeTcDtype::FP16;
     int moe_tc_thresh = 8;
 
-    // Low-mem / 3-Tier Hybrid MoE & Q3_G32 runtime state
+    // Low-mem / 3-Tier Hybrid MoE & Q3_G32 / Q2_G32 runtime state
     bool checkpoint_moe_q3 = false;
+    bool checkpoint_moe_q2 = false;
+    bool checkpoint_moe_mixed_q3_q2 = false;
+    int num_q3_layers = 0;
+    int num_q2_layers = 0;
+    std::vector<uint8_t> layer_moe_fmt; // per-layer format: 0=NVFP4, 1=Q3_G32, 2=Q2_G32
     bool dense_nvfp4_prequant = false;
     bool any_custom_gs_dense = false;
     bool tiered_moe_q3 = false;
@@ -389,6 +606,7 @@ public:
     std::vector<int> slot_prefilled_pos;
     std::vector<int> slot_saved_blocks;
     std::vector<cudaGraphExec_t> decode_graphs;
+    std::vector<cudaGraphExec_t> stream_lin_pre_graphs;
     std::vector<bool> decode_graph_ready;
     struct LoopDecodeGraphs {
         cudaGraphExec_t g0 = nullptr;       // Embed + Prelude + anchor + pre_snap + Pass 0 + syn1
@@ -745,6 +963,14 @@ private:
     void forward_batch_decode_step_gpu(int B, bool all_dense_attn = true);
     void forward_batch_decode_step(const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions, int B);
     void forward_batch_verify_step_gpu(int B, int L, bool all_dense_attn = true);
+    void* pinned_alloc(size_t bytes, bool mapped);
+    void release_weight(const void* p);
+    void setup_expert_stream();
+    void save_xstream_freq_profile();
+    void read_experts(Qwen4ExpertPoolBufs& pb, uint8_t fmt, const std::vector<Qwen4ExpertLoad>& loads, bool prefetch);
+    void stream_embed(const int32_t* h_tokens, int T);
+    void stream_ple(const Qwen4PLEWeights& ple, int slot_id, const int32_t* h_tokens, int T);
+    void stream_moe(int layer, int T);
 };
 
 } // namespace ink

@@ -32,9 +32,14 @@ from bench.spec import SpecError, Suite, load_suite
 from bench.store import DEFAULT_SUITE
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-PROFILES = ("quick", "full")
+PROFILES = ("quick", "full", "edge")
 WARMUP_TOKENS = 8
 DECODE_TOKENS = 128
+EDGE_DECODE_TOKENS = 48
+EDGE_PROSE_TOKENS = 64
+EDGE_CODE_MAX_TOKENS = 768
+EDGE_DEFAULT_REPEATS = 1
+EDGE_DEFAULT_TIMEOUT = 600.0
 
 _PROMPT_SEED_SENTENCES = (
     "WarpGrid serves quantized transformer models directly from C++20 and native GPU kernels.",
@@ -799,10 +804,11 @@ def check_coherence_and_code(base_url: str, model: str, suite: Suite, *, profile
 
     # 1. Prose coherence check
     prose_item = prose_items[0]
+    prose_max_tokens = EDGE_PROSE_TOKENS if profile == "edge" else 128
     try:
         prose_res = stream_chat_detailed(
             base_url,
-            make_payload(model, prose_item.text(), salt=f"{salt}-prose-{prose_item.id}", max_tokens=128, stream=True),
+            make_payload(model, prose_item.text(), salt=f"{salt}-prose-{prose_item.id}", max_tokens=prose_max_tokens, stream=True),
             timeout=timeout,
         )
     except PrCheckError as exc:
@@ -813,7 +819,12 @@ def check_coherence_and_code(base_url: str, model: str, suite: Suite, *, profile
         return {"id": "coherence_code", "status": "fail", "details": f"prose {prose_item.id}: {prose_note}"}
 
     # 2. Code corpus checks
-    if profile == "quick":
+    if profile == "edge":
+        preferred = ("code-py-async-backoff",)
+        selected = [suite.corpus[pid] for pid in preferred if pid in suite.corpus]
+        if not selected:
+            selected = code_items[:1]
+    elif profile == "quick":
         preferred = ("code-cpp-lru-cache", "code-py-async-backoff")
         selected = [suite.corpus[pid] for pid in preferred if pid in suite.corpus]
         if not selected:
@@ -826,7 +837,10 @@ def check_coherence_and_code(base_url: str, model: str, suite: Suite, *, profile
     skipped_langs: list[str] = []
     failed_prompts: list[str] = []
 
-    code_max_tokens = max(2048, suite.workloads["code"].max_tokens if "code" in suite.workloads else 1024)
+    if profile == "edge":
+        code_max_tokens = EDGE_CODE_MAX_TOKENS
+    else:
+        code_max_tokens = max(2048, suite.workloads["code"].max_tokens if "code" in suite.workloads else 1024)
     for item in selected:
         try:
             code_res = stream_chat_detailed(
@@ -903,21 +917,23 @@ def run_pr_check(
     label: str | None = None,
     model: str | None = None,
     skip_quality: bool = False,
-    repeats: int = 3,
-    timeout: float = 300.0,
+    repeats: int | None = None,
+    timeout: float | None = None,
     compile_timeout: float = 120.0,
     suite_path: str | Path = DEFAULT_SUITE,
 ) -> dict:
     """Run the standardized PR quality + throughput harness and return a structured report dict."""
     if profile not in PROFILES:
         raise PrCheckError(f"unknown profile {profile!r}; expected one of {', '.join(PROFILES)}")
-    if repeats < 1:
-        raise PrCheckError(f"repeats must be >= 1, got {repeats}")
+    resolved_repeats = (EDGE_DEFAULT_REPEATS if profile == "edge" else 3) if repeats is None else repeats
+    resolved_timeout = (EDGE_DEFAULT_TIMEOUT if profile == "edge" else 300.0) if timeout is None else timeout
+    if resolved_repeats < 1:
+        raise PrCheckError(f"repeats must be >= 1, got {resolved_repeats}")
 
     salt = os.urandom(6).hex()
     quality_checks: list[dict] = []
 
-    health_check, server_version, detected_model = check_health_and_models(base_url, timeout=timeout)
+    health_check, server_version, detected_model = check_health_and_models(base_url, timeout=resolved_timeout)
     if not skip_quality:
         quality_checks.append(health_check)
 
@@ -930,47 +946,48 @@ def run_pr_check(
         stream_chat_detailed(
             base_url,
             make_payload(resolved_model, "Hello.", salt=f"{salt}-warmup", max_tokens=WARMUP_TOKENS, stream=True),
-            timeout=timeout,
+            timeout=resolved_timeout,
         )
     except PrCheckError:
         # Let subsequent checks record explicit failures rather than aborting silently.
         pass
 
     # Throughput checks
+    decode_tokens = EDGE_DECODE_TOKENS if profile == "edge" else DECODE_TOKENS
     throughput: list[dict] = [
         measure_c1_case(
-            base_url, resolved_model, case_id="p512_d128", target_prompt_tokens=512,
-            max_tokens=DECODE_TOKENS, repeats=repeats, salt=salt, timeout=timeout,
+            base_url, resolved_model, case_id=f"p512_d{decode_tokens}", target_prompt_tokens=512,
+            max_tokens=decode_tokens, repeats=resolved_repeats, salt=salt, timeout=resolved_timeout,
         ),
         measure_c1_case(
-            base_url, resolved_model, case_id="p2048_d128", target_prompt_tokens=2048,
-            max_tokens=DECODE_TOKENS, repeats=repeats, salt=salt, timeout=timeout,
+            base_url, resolved_model, case_id=f"p2048_d{decode_tokens}", target_prompt_tokens=2048,
+            max_tokens=decode_tokens, repeats=resolved_repeats, salt=salt, timeout=resolved_timeout,
         ),
     ]
     if profile == "full":
         throughput.append(
             measure_c1_case(
-                base_url, resolved_model, case_id="p4096_d128", target_prompt_tokens=4096,
-                max_tokens=DECODE_TOKENS, repeats=repeats, salt=salt, timeout=timeout,
+                base_url, resolved_model, case_id=f"p4096_d{decode_tokens}", target_prompt_tokens=4096,
+                max_tokens=decode_tokens, repeats=resolved_repeats, salt=salt, timeout=resolved_timeout,
             )
         )
         throughput.append(
             measure_batch_case(
                 base_url, resolved_model, case_id="c4_batch", concurrency=4,
-                target_prompt_tokens=512, max_tokens=DECODE_TOKENS, repeats=repeats, salt=salt, timeout=timeout,
+                target_prompt_tokens=512, max_tokens=decode_tokens, repeats=resolved_repeats, salt=salt, timeout=resolved_timeout,
             )
         )
 
     # Quality checks
     if not skip_quality:
-        quality_checks.append(check_streaming_parity(base_url, resolved_model, salt=salt, timeout=timeout))
-        quality_checks.append(check_stop_sequences(base_url, resolved_model, salt=salt, timeout=timeout))
+        quality_checks.append(check_streaming_parity(base_url, resolved_model, salt=salt, timeout=resolved_timeout))
+        quality_checks.append(check_stop_sequences(base_url, resolved_model, salt=salt, timeout=resolved_timeout))
         try:
             suite = load_suite(suite_path)
             quality_checks.append(
                 check_coherence_and_code(
                     base_url, resolved_model, suite, profile=profile, salt=salt,
-                    timeout=timeout, compile_timeout=compile_timeout,
+                    timeout=resolved_timeout, compile_timeout=compile_timeout,
                 )
             )
         except (SpecError, OSError) as exc:
@@ -990,7 +1007,7 @@ def run_pr_check(
         "profile": profile,
         "model": resolved_model,
         "server_version": server_version,
-        "repeats": repeats,
+        "repeats": resolved_repeats,
         "skip_quality": skip_quality,
         "throughput": throughput,
         "quality": quality_checks,
@@ -1212,8 +1229,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--baseline", default=None, help="Optional baseline JSON report for A/B regression comparison")
     parser.add_argument("--regression-pct", type=float, default=5.0, help="Max allowed regression percentage (default: 5.0)")
     parser.add_argument("--skip-quality", action="store_true", help="Skip quality checks (ON by default)")
-    parser.add_argument("--repeats", type=int, default=3, help="Number of repeats per throughput case (default: 3)")
-    parser.add_argument("--timeout", type=float, default=300.0, help="Per-request timeout in seconds (default: 300)")
+    parser.add_argument("--repeats", type=int, default=None, help="Number of repeats per throughput case (default: 1 for edge, 3 for quick/full)")
+    parser.add_argument("--timeout", type=float, default=None, help="Per-request timeout in seconds (default: 600 for edge, 300 for quick/full)")
     parser.add_argument("--compile-timeout", type=float, default=120.0, help="Per-compile timeout in seconds (default: 120)")
     parser.add_argument("--suite", default=str(DEFAULT_SUITE), help="Path to bench/suite.toml (default: bench/suite.toml)")
     args = parser.parse_args(argv)
@@ -1221,7 +1238,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.regression_pct < 0:
         print("error: --regression-pct must be non-negative", file=sys.stderr)
         return 2
-    if args.repeats < 1:
+    if args.repeats is not None and args.repeats < 1:
         print("error: --repeats must be at least 1", file=sys.stderr)
         return 2
 

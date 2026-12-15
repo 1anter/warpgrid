@@ -1,6 +1,7 @@
 #pragma once
 #include "cache_reclaim.hpp"
 #include "json.hpp"
+#include "memory_budget.hpp"
 #include "runtime_profile.hpp"
 #include "win32_compat.hpp"
 #ifndef _WIN32
@@ -201,47 +202,6 @@ inline std::string detect_cpu_isa() {
 #else
     return "Scalar";
 #endif
-}
-
-// Parses "<key> <value> kB" from one meminfo line. False if the key matches but value/unit are invalid.
-inline bool parse_meminfo_kb_line(const char* line, const char* key, bool& matched, double& out_mib) {
-    matched = false;
-    const size_t klen = std::strlen(key);
-    if (std::strncmp(line, key, klen) != 0) return true;
-    matched = true;
-    unsigned long long kb = 0;
-    char unit[8] = {0};
-    if (std::sscanf(line + klen, " %llu %7s", &kb, unit) != 2 || std::strcmp(unit, "kB") != 0) return false;
-    out_mib = (double)kb / 1024.0;
-    return true;
-}
-
-// Parses MemTotal / MemAvailable (kB) from a /proc/meminfo-formatted file. Returns false (and zeroes both
-// outputs) if either is missing or has an invalid value/unit.
-inline bool parse_meminfo_file(const char* path, double& total_mib, double& avail_mib) {
-    total_mib = 0.0;
-    avail_mib = 0.0;
-    FILE* f = std::fopen(path, "r");
-    if (!f) return false;
-    char line[256];
-    double tot = 0.0, avail = 0.0;
-    bool have_total = false, have_avail = false, bad = false;
-    while (!bad && (!have_total || !have_avail) && std::fgets(line, sizeof(line), f)) {
-        bool matched = false;
-        if (!parse_meminfo_kb_line(line, "MemTotal:", matched, tot)) bad = true;
-        else if (matched) have_total = true;
-        else if (!parse_meminfo_kb_line(line, "MemAvailable:", matched, avail)) bad = true;
-        else if (matched) have_avail = true;
-    }
-    std::fclose(f);
-    if (bad || !have_total || !have_avail) {
-        total_mib = 0.0;
-        avail_mib = 0.0;
-        return false;
-    }
-    total_mib = tot;
-    avail_mib = avail;
-    return true;
 }
 
 // Poll-only (called from /status and /metrics, never during inference). 0 on non-Linux hosts.
@@ -782,6 +742,7 @@ public:
             rp["vram_total_mib"] = n(p.vram_total_mib);
             rp["low_mem"] = b(p.low_mem);
             rp["hybrid_moe"] = b(p.hybrid_moe);
+            rp["unified_memory"] = b(p.unified_memory);
             rp["vram_expert_slots"] = n(p.vram_expert_slots);
             rp["total_experts"] = n(p.total_experts);
             rp["cal_h2d_ms"] = n(p.cal_h2d_ms);
@@ -998,6 +959,7 @@ public:
         gauge("warpgrid_calibration_cpu_m1_ms", "Startup CPU MoE expert time at M=1 (ms).", p.cal_cpu_m1_ms);
         gauge("warpgrid_calibration_cpu_m4_ms", "Startup CPU MoE expert time at M=4 (ms).", p.cal_cpu_m4_ms);
         gauge("warpgrid_vram_expert_slots", "Hybrid MoE VRAM hot-pool expert slots.", (double)p.vram_expert_slots);
+        gauge("warpgrid_unified_memory", "1 when the CUDA GPU is integrated and shares system memory with the CPU.", p.unified_memory ? 1.0 : 0.0);
         gauge("warpgrid_host_mem_available_bytes", "Host MemAvailable in bytes.", host_avail_mib * 1024.0 * 1024.0);
         gauge("warpgrid_host_mem_total_bytes", "Host MemTotal in bytes.", host_total_mib * 1024.0 * 1024.0);
         auto counter = [&o](const char* name, const char* help, uint64_t v) {

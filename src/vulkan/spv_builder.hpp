@@ -116,7 +116,7 @@ enum : uint32_t {
 namespace glsl {  // GLSL.std.450 extended instruction numbers
 enum : uint32_t {
     FAbs = 4, Floor = 8, Sin = 13, Cos = 14, Exp = 27, InverseSqrt = 32, FMin = 37, UMin = 38, FMax = 40, UMax = 41,
-    Fma = 50, UnpackHalf2x16 = 62,
+    Fma = 50, PackHalf2x16 = 58, UnpackHalf2x16 = 62,
 };
 }
 inline constexpr uint32_t kExecModelGLCompute = 5;
@@ -2238,13 +2238,48 @@ inline std::vector<uint32_t> k_kv_write_f32(uint32_t* nb = nullptr, uint32_t* pb
     return m.finish();
 }
 
+/**
+ * kv_write_f32 into an fp16 cache: each invocation packs one pair of K and one pair of V values
+ * (PackHalf2x16) into word ((start_pos + t) * kv_dim + c) / 2; kv_dim is even.
+ */
+inline std::vector<uint32_t> k_kv_write_f16(uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
+    Module m("kv_write_f16");
+    const Buffer k_in = m.buffer(0, Ty::F32, "k_in", true);
+    const Buffer v_in = m.buffer(1, Ty::F32, "v_in", true);
+    const Buffer k_dst = m.buffer(2, Ty::U32, "k_dst");
+    const Buffer v_dst = m.buffer(3, Ty::U32, "v_dst");
+    const auto pc = m.push_constants({{"start_pos", Ty::U32}, {"kv_dim", Ty::U32}, {"T", Ty::U32}});
+    const Val idx = linear_invocation(m);
+    const Val half_dim = pc[1] >> 1;
+    const Val total = pc[2] * half_dim;
+    m.if_(idx < total, [&] {
+        const Val t = m.udiv(idx, half_dim);
+        const Val c2 = idx % half_dim;
+        const Val src = (t * pc[1]) + (c2 << 1);
+        const Val dst_i = ((pc[0] + t) * half_dim) + c2;
+        const Val k0 = m.load(k_in[src]);
+        const Val k1 = m.load(k_in[src + 1u]);
+        const Val v0 = m.load(v_in[src]);
+        const Val v1 = m.load(v_in[src + 1u]);
+        const Val kp = m.ext(glsl::PackHalf2x16, Ty::U32, {m.vec(Ty::V2F, {k0, k1})});
+        const Val vp = m.ext(glsl::PackHalf2x16, Ty::U32, {m.vec(Ty::V2F, {v0, v1})});
+        const Ptr kd = k_dst[dst_i];
+        const Ptr vd = v_dst[dst_i];
+        m.store(kd, kp);
+        m.store(vd, vp);
+    });
+    if (nb) *nb = m.num_bindings(), *pb = m.push_bytes();
+    return m.finish();
+}
+
 // Batched causal GQA flash-decoding attention (T >= 1 tokens on WorkgroupId.y, head h on WorkgroupId.x).
 // Query token t attends to keys [lo .. start_pos + t] with optional sliding window (window == 0 -> full causal).
-inline std::vector<uint32_t> k_attn_causal_f32(uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
-    Module m("attn_causal_f32");
+/** With f16kv, K and V are fp16 caches read as u32 words (two halves each, UnpackHalf2x16). */
+inline std::vector<uint32_t> k_attn_causal(bool f16kv, uint32_t* nb, uint32_t* pb) {
+    Module m(f16kv ? "attn_causal_f16kv" : "attn_causal_f32");
     const Buffer Q = m.buffer(0, Ty::V4F, "Q", true);
-    const Buffer K = m.buffer(1, Ty::V4F, "K", true);
-    const Buffer V = m.buffer(2, Ty::F32, "V", true);
+    const Buffer K = m.buffer(1, f16kv ? Ty::U32 : Ty::V4F, "K", true);
+    const Buffer V = m.buffer(2, f16kv ? Ty::U32 : Ty::F32, "V", true);
     const Buffer O = m.buffer(3, Ty::F32, "O");
     const auto pc = m.push_constants({{"start_pos", Ty::U32}, {"n_heads", Ty::U32}, {"n_kv_heads", Ty::U32},
                                       {"head_dim", Ty::U32}, {"window", Ty::U32}, {"scale", Ty::F32}});
@@ -2291,7 +2326,15 @@ inline std::vector<uint32_t> k_attn_causal_f32(uint32_t* nb = nullptr, uint32_t*
             const Var dsum = m.var(Ty::F32, 0.0);
             m.for_range(0u, d4, 1u, [&](Val j) {
                 const Val a = dsum.get();
-                const Val kv = m.load(K[kb + j]);
+                Val kv;
+                if (f16kv) {
+                    const Val w = (kb + j) << 1;
+                    const Val lo2 = m.ext(glsl::UnpackHalf2x16, Ty::V2F, {m.load(K[w])});
+                    const Val hi2 = m.ext(glsl::UnpackHalf2x16, Ty::V2F, {m.load(K[w + 1u])});
+                    kv = m.vec(Ty::V4F, {lo2[0], lo2[1], hi2[0], hi2[1]});
+                } else {
+                    kv = m.load(K[kb + j]);
+                }
                 const Val qv = m.load(qsh[j]);
                 const Val d = m.dot(kv, qv);
                 dsum.set(a + d);
@@ -2319,13 +2362,19 @@ inline std::vector<uint32_t> k_attn_causal_f32(uint32_t* nb = nullptr, uint32_t*
             const Val tj = lo + (t0 + jj);
             const Val tk = tj * nkv;
             const Val vb = (tk + kvh) * D;
+            auto load_v = [&](Val d) {
+                if (!f16kv) return m.load(V[vb + d]);
+                const Val e = vb + d;
+                const Val pair = m.ext(glsl::UnpackHalf2x16, Ty::V2F, {m.load(V[e >> 1])});
+                return m.select(m.eq(e & 1.0, 0), pair[0], pair[1]);
+            };
             m.if_(d0 < D, [&] {
-                const Val v = m.load(V[vb + d0]);
+                const Val v = load_v(d0);
                 const Val a = acc0.get();
                 acc0.set(m.ext(glsl::Fma, Ty::F32, {pj, v, a}));
             });
             m.if_(d1 < D, [&] {
-                const Val v = m.load(V[vb + d1]);
+                const Val v = load_v(d1);
                 const Val a = acc1.get();
                 acc1.set(m.ext(glsl::Fma, Ty::F32, {pj, v, a}));
             });
@@ -2345,6 +2394,14 @@ inline std::vector<uint32_t> k_attn_causal_f32(uint32_t* nb = nullptr, uint32_t*
     });
     if (nb) *nb = m.num_bindings(), *pb = m.push_bytes();
     return m.finish();
+}
+
+inline std::vector<uint32_t> k_attn_causal_f32(uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
+    return k_attn_causal(false, nb, pb);
+}
+
+inline std::vector<uint32_t> k_attn_causal_f16kv(uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
+    return k_attn_causal(true, nb, pb);
 }
 
 // Quantize & scatter K[T, kv_dim] and V[T, kv_dim] (kv_dim % 32 == 0) into compressed Q8 GPU KV cache
@@ -2722,7 +2779,9 @@ enum class Kernel : uint32_t {
     kv_write_q4 = 25,
     attn_causal_q8 = 26,
     attn_causal_q4 = 27,
-    count = 28,
+    kv_write_f16 = 28,
+    attn_causal_f16kv = 29,
+    count = 30,
 };
 
 struct Shader {
@@ -2742,7 +2801,8 @@ inline const char* kernel_name(Kernel k) {
                                             "gemm_q4_0_gguf",  "gemm_q4_1_gguf",  "gemm_q8_0_gguf",
                                             "gemm_q4_k_gguf",  "gemm_q5_k_gguf",  "gemm_q6_k_gguf",
                                             "kv_write_q8",     "kv_write_q4",     "attn_causal_q8",
-                                            "attn_causal_q4"};
+                                            "attn_causal_q4", "kv_write_f16",
+                                            "attn_causal_f16kv"};
     return names[static_cast<uint32_t>(k)];
 }
 
@@ -2789,6 +2849,8 @@ inline std::vector<Shader> build_all(bool use_subgroups = false) {
             case Kernel::kv_write_q4: s.code = k_kv_write_q4(nb, pb); break;
             case Kernel::attn_causal_q8: s.code = k_attn_causal_q8(nb, pb); break;
             case Kernel::attn_causal_q4: s.code = k_attn_causal_q4(nb, pb); break;
+            case Kernel::kv_write_f16: s.code = k_kv_write_f16(nb, pb); break;
+            case Kernel::attn_causal_f16kv: s.code = k_attn_causal_f16kv(nb, pb); break;
             case Kernel::count: break;
         }
     }
