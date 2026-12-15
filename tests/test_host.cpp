@@ -10548,6 +10548,122 @@ static void test_status_json_and_dashboard_version() {
     EXPECT_TRUE(html.find("d.version") != std::string::npos);
 }
 
+static void test_dashboard_metrics_parity_and_version_prominence() {
+    std::string html(ink::kDashboardHtml);
+
+    // 1. Version pill is placed prominently in the topbar before model and cluster pills.
+    size_t pos_h1 = html.find("<h1>Inference Observability</h1>");
+    size_t pos_ver = html.find("id=\"version-pill\"");
+    size_t pos_model = html.find("id=\"model-pill\"");
+    size_t pos_cluster = html.find("id=\"cluster-pill\"");
+    EXPECT_TRUE(pos_h1 != std::string::npos && pos_ver != std::string::npos);
+    EXPECT_TRUE(pos_model != std::string::npos && pos_cluster != std::string::npos);
+    EXPECT_TRUE(pos_h1 < pos_ver && pos_ver < pos_model && pos_model < pos_cluster);
+    EXPECT_TRUE(html.find("<th>Version</th>") != std::string::npos);
+
+    // 2. All /status sections and newly surfaced metric bindings are present in /dashboard HTML.
+    for (const char* token : {
+             "id=\"overview-spec-card\"", "id=\"dflash2-badge\"", "id=\"overview-spec-stats\"",
+             "id=\"overview-tokens-card\"", "id=\"cache-hit-badge\"", "id=\"overview-tokens-stats\"",
+             "id=\"tiering-storage-grid\"",
+             "id=\"cold-moe-card\"", "id=\"cold-moe-badge\"", "id=\"cold-moe-stats\"",
+             "id=\"cache-storage-card\"", "id=\"cache-storage-badge\"", "id=\"cache-storage-stats\"",
+             "dflash2_enabled", "otlp_enabled", "max_seq_len",
+             "cache_hit_ratio", "prompt_total", "cached_total", "generated_total",
+             "accept_ratio", "mean_tokens_per_step",
+             "cold_moe", "total_expert_calls", "vram_hits", "cpu_executions", "pcie_streams",
+             "vram_promotions", "ram_lru_misses", "lfu_decays", "ghost_hits", "scan_rejections",
+             "metal_hits", "metal_misses", "metal_evictions", "nvme_bytes_read",
+             "cache_storage", "rank_cache_dir", "moe_nvme_dir",
+             "wgrc_files", "wgrc_bytes", "wgcm_files", "wgcm_bytes",
+             "total_bytes", "disk_free_bytes",
+             "last_reclaim_files", "last_reclaim_bytes", "last_reclaim_tmps",
+             "last_reclaim_reason", "last_reclaim_ts_sec",
+             "total_reclaimed_files", "total_reclaimed_bytes",
+             "tool_buf_bytes", "r.total_ms"
+         }) {
+        EXPECT_TRUE(html.find(token) != std::string::npos);
+    }
+
+    // 3. All new renderers live in the safe-DOM region (textContent only, no innerHTML).
+    size_t a = html.find("function renderStatList(");
+    size_t b = html.find("function renderAll(");
+    EXPECT_TRUE(a != std::string::npos && b != std::string::npos && a < b);
+    std::string renderers = html.substr(a, b - a);
+    EXPECT_TRUE(renderers.find("function renderSpecAndTokens(") != std::string::npos);
+    EXPECT_TRUE(renderers.find("function renderColdMoe(") != std::string::npos);
+    EXPECT_TRUE(renderers.find("function renderCacheStorage(") != std::string::npos);
+    EXPECT_TRUE(renderers.find("innerHTML") == std::string::npos);
+    EXPECT_TRUE(renderers.find("insertAdjacentHTML") == std::string::npos);
+
+    // 4. /status JSON payload structure stays valid with all expected fields.
+    ink::ServerMetrics m("Qwen4-35B-A3B", "cuda", 4, 32768, true, true, "v0.8.5");
+    m.set_runtime_profile(make_test_runtime_profile());
+    ink::ColdMoeMetrics cm;
+    cm.available = true;
+    cm.active = true;
+    cm.total_expert_calls = 1000;
+    cm.vram_hits = 850;
+    cm.cpu_executions = 100;
+    cm.pcie_streams = 50;
+    cm.vram_promotions = 25;
+    cm.ram_lru_misses = 10;
+    cm.lfu_decays = 3;
+    cm.ghost_hits = 12;
+    cm.scan_rejections = 4;
+    cm.nvme_bytes_read = 64ULL * 1024 * 1024;
+    m.update_cold_moe_metrics(cm);
+
+    ink::SlotTelemetry st;
+    st.slot_id = 0;
+    st.req_id = 7;
+    st.active = true;
+    st.pos = 128;
+    st.cached_tokens = 64;
+    st.generated = 32;
+    st.dflash2_active = true;
+    st.temperature = 0.7f;
+    m.update_slot(st);
+    m.update_slot_stream(0, 7, "tool_call", 256, "hello");
+
+    ink::RequestSpan sp;
+    sp.req_id = 8;
+    sp.request_id = "req-dash-1";
+    sp.prompt_tokens = 200;
+    sp.cached_tokens = 150;
+    sp.completion_tokens = 50;
+    sp.ttft_ms = 42.0;
+    sp.total_ms = 542.0;
+    sp.finish_reason = "stop";
+    m.on_enqueue();
+    m.on_dequeue();
+    m.on_request_complete(sp, 10, 40, 30);
+
+    auto j = json::parse(m.format_status_json());
+    EXPECT_EQ(j["version"].as_str(), std::string("v0.8.5"));
+    EXPECT_TRUE(j["dflash2_enabled"].as_bool());
+    EXPECT_TRUE(j["otlp_enabled"].as_bool());
+    EXPECT_EQ(j["max_seq_len"].as_int(), 32768);
+    EXPECT_EQ(j["tokens"]["prompt_total"].as_int(), 200);
+    EXPECT_EQ(j["tokens"]["cached_total"].as_int(), 150);
+    EXPECT_EQ(j["tokens"]["generated_total"].as_int(), 50);
+    EXPECT_TRUE(std::fabs(j["tokens"]["cache_hit_ratio"].as_double() - 0.75) < 1e-6);
+    EXPECT_EQ(j["speculative"]["steps"].as_int(), 10);
+    EXPECT_EQ(j["speculative"]["drafted"].as_int(), 40);
+    EXPECT_EQ(j["speculative"]["accepted"].as_int(), 30);
+    EXPECT_TRUE(std::fabs(j["speculative"]["accept_ratio"].as_double() - 0.75) < 1e-6);
+    EXPECT_TRUE(std::fabs(j["speculative"]["mean_tokens_per_step"].as_double() - 4.0) < 1e-6);
+    EXPECT_TRUE(j["runtime_profile"]["available"].as_bool());
+    EXPECT_TRUE(j["cold_moe"]["available"].as_bool());
+    EXPECT_TRUE(j["cold_moe"]["active"].as_bool());
+    EXPECT_EQ(j["cold_moe"]["total_expert_calls"].as_i64(), 1000LL);
+    EXPECT_EQ(j["cold_moe"]["nvme_bytes_read"].as_i64(), 64LL * 1024 * 1024);
+    EXPECT_TRUE(j["slots"].is_array() && !j["slots"].arr.empty());
+    EXPECT_EQ(j["slots"].arr[0]["tool_buf_bytes"].as_int(), 256);
+    EXPECT_TRUE(j["recent_requests"].is_array() && !j["recent_requests"].arr.empty());
+    EXPECT_TRUE(std::fabs(j["recent_requests"].arr[0]["total_ms"].as_double() - 542.0) < 1e-6);
+}
+
 static void test_thinking_budget_qwen4_prompt_open_and_close_tag() {
     ink::ThinkingBudgetTracker qwen;
     qwen.budget = 3;
@@ -13779,6 +13895,7 @@ int main() {
 #endif
     run_test("test_version_and_health_json", test_version_and_health_json);
     run_test("test_status_json_and_dashboard_version", test_status_json_and_dashboard_version);
+    run_test("test_dashboard_metrics_parity_and_version_prominence", test_dashboard_metrics_parity_and_version_prominence);
     run_test("test_thinking_budget_qwen4_prompt_open_and_close_tag", test_thinking_budget_qwen4_prompt_open_and_close_tag);
     run_test("test_lifecycle_list_and_inspect_instances", test_lifecycle_list_and_inspect_instances);
     run_test("test_hw_affinity_topology_hugepages_and_dual_drain", test_hw_affinity_topology_hugepages_and_dual_drain);
