@@ -1,5 +1,7 @@
 warpgrid
 warpgrid-nocuda
+warpgrid-tui
+warpgrid-dash
 warpgrid-android-*
 libwarpgrid_android.so
 *.o
@@ -27,6 +29,8 @@ tests/test_spec16_cuda
 tests/test_spec16_host
 tests/test_spec16_host_asan
 tests/test_spec17_cpu_miss
+tests/test_ultralight_dash
+tests/test_ultralight_dash_asan
 
 # Local demo recordings
 assets/demo-x/

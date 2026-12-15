@@ -467,4 +467,30 @@ test-spec21-host-asan: tests/test_spec21_ngram.cpp src/ngram_suffix_drafter.hpp 
 	g++ -O1 -g -std=c++20 -Isrc -pthread -Wall -Wextra -Wno-unused-function -DWARPGRID_NO_CUDA -fsanitize=address,undefined -fno-omit-frame-pointer tests/test_spec21_ngram.cpp -o tests/test_spec21_ngram_asan
 	ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./tests/test_spec21_ngram_asan
 
-.PHONY: bench-test bench-render bench-check bench-pr test-spec16-host test-spec16-host-asan test-spec21-host test-spec21-host-asan test-spec16-cuda test-spec17-cpu-miss test-spec18a test-spec18b-kv-fp8 test-spec19 test-spec20b
+# Opt-in Ultralight Native Dashboards (browser src/dashboard_html.hpp remains untouched):
+#   make warpgrid-tui          -> zero-dep C++20 terminal dashboard (~100 KiB, SSH/Collie/headless)
+#   make warpgrid-dash         -> optional native GTK4 window (auto-falls back to warpgrid-tui when headless)
+#   make test-ultralight-dash  -> unit + loopback HTTP auth/render test
+DASH_CXX ?= $(if $(filter Darwin,$(UNAME_S)),clang++,g++)
+DASH_CXXFLAGS := -O2 -std=c++20 -Isrc -Wall -Wextra -Wno-unused-function -pthread
+
+warpgrid-tui: tools/warpgrid_tui.cpp src/ultralight_dash.hpp src/json.hpp
+	$(DASH_CXX) $(DASH_CXXFLAGS) tools/warpgrid_tui.cpp -o warpgrid-tui $(if $(filter Darwin,$(UNAME_S)),,-s)
+
+warpgrid-dash: warpgrid-tui tools/warpgrid_dash_gtk.cpp src/ultralight_dash.hpp src/json.hpp
+	$(DASH_CXX) $(DASH_CXXFLAGS) tools/warpgrid_dash_gtk.cpp -o warpgrid-dash $$(pkg-config --cflags --libs gtk4) $(if $(filter Darwin,$(UNAME_S)),,-s)
+
+tests/test_ultralight_dash: tests/test_ultralight_dash.cpp src/ultralight_dash.hpp src/json.hpp
+	$(DASH_CXX) $(DASH_CXXFLAGS) tests/test_ultralight_dash.cpp -o tests/test_ultralight_dash
+
+test-ultralight-dash: tests/test_ultralight_dash
+	./tests/test_ultralight_dash
+
+test-ultralight-dash-asan: tests/test_ultralight_dash.cpp src/ultralight_dash.hpp src/json.hpp
+	$(DASH_CXX) -O1 -g -std=c++20 -Isrc -Wall -Wextra -Wno-unused-function -pthread -fsanitize=address,undefined -fno-omit-frame-pointer tests/test_ultralight_dash.cpp -o tests/test_ultralight_dash_asan
+	ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./tests/test_ultralight_dash_asan
+
+clean-ultralight-dash:
+	rm -f warpgrid-tui warpgrid-dash tests/test_ultralight_dash tests/test_ultralight_dash_asan
+
+.PHONY: bench-test bench-render bench-check bench-pr test-spec16-host test-spec16-host-asan test-spec21-host test-spec21-host-asan test-spec16-cuda test-spec17-cpu-miss test-spec18a test-spec18b-kv-fp8 test-spec19 test-spec20b test-ultralight-dash test-ultralight-dash-asan clean-ultralight-dash

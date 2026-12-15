@@ -25,6 +25,8 @@ jobs:
         run: make NO_CUDA=1 test-nocuda
       - name: Run benchmark harness unit tests
         run: make bench-test
+      - name: Build and run ultralight dashboard TUI tests
+        run: make warpgrid-tui test-ultralight-dash
 
   macos-host:
     name: macOS Apple Silicon host tests
@@ -33,6 +35,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build and run host tests
         run: make test-host
+      - name: Build and run ultralight dashboard TUI tests
+        run: make warpgrid-tui test-ultralight-dash
 
   linux-asan:
     name: Linux ASan + UBSan host tests
@@ -41,6 +45,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build and run host tests under ASan/UBSan
         run: make asan
+      - name: Run ultralight dashboard tests under ASan/UBSan
+        run: make test-ultralight-dash-asan
 
   linux-coverage:
     name: Linux host line coverage (>= 80%)
