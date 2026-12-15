@@ -55,6 +55,7 @@ struct RecentRequestInfo {
     double ttft_ms = 0.0;
     double total_ms = 0.0;
     double decode_tps = 0.0;
+    double prefill_tps = 0.0;
     double mean_a = 0.0;
     std::string finish_reason;
     bool cancelled = false;
@@ -90,6 +91,9 @@ struct StatusSnapshot {
     double ttft_p95_ms = 0.0;
     double decode_tok_per_sec = 0.0;
     double live_tok_per_sec = 0.0;
+    double prefill_last_tok_per_sec = 0.0;
+    double prefill_avg_tok_per_sec = 0.0;
+    double prefill_peak_tok_per_sec = 0.0;
 
     double host_mem_total_mib = 0.0;
     double host_mem_avail_mib = 0.0;
@@ -115,6 +119,7 @@ struct StatusSnapshot {
     std::string cpu_isa;
 
     std::vector<HistoryPoint> history;
+    std::vector<double> prefill_series;
     std::vector<SlotInfo> slots;
     std::vector<RecentRequestInfo> recent_requests;
 };
@@ -203,6 +208,12 @@ inline std::string decode_chunked_body(const std::string& raw) {
         if (pos + 2 <= raw.size() && raw[pos] == '\r' && raw[pos + 1] == '\n') pos += 2;
     }
     return out;
+}
+
+inline int64_t uncached_prompt_tokens(const RecentRequestInfo& r) noexcept {
+    const int64_t p = std::max<int64_t>(0, r.prompt_tokens);
+    const int64_t c = std::clamp<int64_t>(r.cached_tokens, 0, p);
+    return p - c;
 }
 
 inline StatusSnapshot parse_status_json(const std::string& body) {
@@ -314,11 +325,53 @@ inline StatusSnapshot parse_status_json(const std::string& body) {
                 ri.ttft_ms = rv["ttft_ms"].as_double(0.0);
                 ri.total_ms = rv["total_ms"].as_double(0.0);
                 ri.decode_tps = rv["decode_tps"].as_double(0.0);
+                if (!std::isfinite(ri.decode_tps) || ri.decode_tps < 0.0) ri.decode_tps = 0.0;
+                ri.prefill_tps = rv["prefill_tps"].as_double(0.0);
+                if (!std::isfinite(ri.prefill_tps) || ri.prefill_tps < 0.0) ri.prefill_tps = 0.0;
+                if (ri.prefill_tps <= 0.0) {
+                    const int64_t uncached = uncached_prompt_tokens(ri);
+                    if (std::isfinite(ri.ttft_ms) && ri.ttft_ms > 0.0 && uncached > 0) {
+                        const double pf = (static_cast<double>(uncached) * 1000.0) / ri.ttft_ms;
+                        ri.prefill_tps = std::isfinite(pf) ? pf : 0.0;
+                    }
+                }
                 ri.mean_a = rv["mean_a"].as_double(0.0);
                 ri.finish_reason = rv["finish_reason"].as_str();
                 ri.cancelled = rv["cancelled"].as_bool(false);
                 ri.error = rv["error"].as_str();
                 snap.recent_requests.push_back(std::move(ri));
+            }
+            // Normalize recent_requests to newest-first once (matching server push_front contract)
+            if (snap.recent_requests.size() >= 2 &&
+                snap.recent_requests.front().ts_ms < snap.recent_requests.back().ts_ms) {
+                std::reverse(snap.recent_requests.begin(), snap.recent_requests.end());
+            }
+            // Build chronological prefill throughput series (oldest -> newest)
+            double sum_uncached = 0.0;
+            double sum_ttft_ms = 0.0;
+            size_t weighted_n = 0;
+            snap.prefill_series.reserve(snap.recent_requests.size());
+            for (size_t i = snap.recent_requests.size(); i > 0; --i) {
+                const auto& r = snap.recent_requests[i - 1];
+                if (r.prefill_tps > 0.0 && std::isfinite(r.prefill_tps)) {
+                    snap.prefill_series.push_back(r.prefill_tps);
+                    snap.prefill_last_tok_per_sec = r.prefill_tps;
+                    snap.prefill_peak_tok_per_sec = std::max(snap.prefill_peak_tok_per_sec, r.prefill_tps);
+                    const int64_t uncached = uncached_prompt_tokens(r);
+                    if (std::isfinite(r.ttft_ms) && r.ttft_ms > 0.0 && uncached > 0) {
+                        sum_uncached += static_cast<double>(uncached);
+                        sum_ttft_ms += r.ttft_ms;
+                        ++weighted_n;
+                    }
+                }
+            }
+            if (weighted_n == snap.prefill_series.size() && sum_ttft_ms > 0.0 && sum_uncached > 0.0) {
+                const double avg = (sum_uncached * 1000.0) / sum_ttft_ms;
+                snap.prefill_avg_tok_per_sec = std::isfinite(avg) ? avg : 0.0;
+            } else if (!snap.prefill_series.empty()) {
+                double ssum = 0.0;
+                for (double v : snap.prefill_series) ssum += v;
+                snap.prefill_avg_tok_per_sec = ssum / static_cast<double>(snap.prefill_series.size());
             }
         }
 
@@ -577,9 +630,14 @@ inline std::string render_tui_frame(const StatusSnapshot& s,
     o << dim << rule << reset << "\n";
     o << bold << green << "Live:    " << std::setprecision(2) << s.live_tok_per_sec << " tok/s" << reset
       << "   Decode avg: " << std::setprecision(2) << s.decode_tok_per_sec << " tok/s"
-      << "   TTFT P50/P95: " << std::setprecision(1) << s.ttft_p50_ms << "/" << s.ttft_p95_ms << " ms\n";
+      << "   Prefill avg: " << std::setprecision(1) << s.prefill_avg_tok_per_sec << " tok/s\n";
+    o << bold << "TTFT:    " << reset << "P50/P95: " << std::setprecision(1)
+      << s.ttft_p50_ms << "/" << s.ttft_p95_ms << " ms"
+      << "   Last prefill: " << std::setprecision(1) << s.prefill_last_tok_per_sec << " tok/s"
+      << " (peak " << std::setprecision(1) << s.prefill_peak_tok_per_sec << ")\n";
 
-    o << bold << "Spark:   " << reset << cyan << render_sparkline(tps_ring, 48, opt.unicode) << reset << "\n";
+    o << bold << "Decode:  " << reset << cyan << render_sparkline(tps_ring, 48, opt.unicode) << reset << "\n";
+    o << bold << "Prefill: " << reset << yellow << render_sparkline(s.prefill_series, 48, opt.unicode) << reset << "\n";
 
     const char* kv_col = s.kv_util_pct >= 85.0 ? red : (s.kv_util_pct >= 65.0 ? yellow : green);
     o << bold << "KV Pool: " << reset << kv_col << render_bar(s.kv_util_pct, 24, opt.unicode) << reset
@@ -624,16 +682,17 @@ inline std::string render_tui_frame(const StatusSnapshot& s,
         if (++active_shown >= 4) break;
     }
 
-    // Recent requests (most recent 4)
+    // Recent requests (normalized newest-first in parse_status_json; show most recent 4)
     if (!s.recent_requests.empty()) {
         o << dim << rule << reset << "\n" << bold << "Recent Requests:" << reset << "\n";
-        size_t start = s.recent_requests.size() > 4 ? s.recent_requests.size() - 4 : 0;
-        for (size_t i = s.recent_requests.size(); i > start; --i) {
-            const auto& r = s.recent_requests[i - 1];
+        const size_t show_n = std::min<size_t>(4, s.recent_requests.size());
+        for (size_t k = 0; k < show_n; ++k) {
+            const auto& r = s.recent_requests[k];
             o << "  " << (r.req_id.empty() ? "-" : r.req_id)
               << "  p=" << r.prompt_tokens << "(c=" << r.cached_tokens << ")"
               << "  g=" << r.completion_tokens
               << "  ttft=" << std::setprecision(1) << r.ttft_ms << "ms"
+              << "  pf=" << std::setprecision(1) << r.prefill_tps << "t/s"
               << "  dec=" << std::setprecision(1) << r.decode_tps << "t/s"
               << "  [" << (r.finish_reason.empty() ? "ok" : r.finish_reason) << "]\n";
         }

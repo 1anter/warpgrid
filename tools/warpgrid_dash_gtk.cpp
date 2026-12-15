@@ -43,17 +43,15 @@ struct AppState {
     GtkWidget* bar_kv = nullptr;
     GtkWidget* bar_ram = nullptr;
     GtkWidget* draw_spark = nullptr;
+    GtkWidget* draw_prefill = nullptr;
     GtkWidget* lbl_recent = nullptr;
 };
 
-void draw_sparkline_cb(GtkDrawingArea*, cairo_t* cr, int width, int height, gpointer user_data) {
-    auto* st = static_cast<AppState*>(user_data);
-    std::vector<double> samples;
-    {
-        std::lock_guard<std::mutex> lk(st->mu);
-        samples = st->tps_ring;
-    }
-
+void draw_series_chart(cairo_t* cr, int width, int height,
+                       const std::vector<double>& samples,
+                       const char* title,
+                       double r, double g, double b,
+                       bool bar_mode) {
     // Dark subtle background
     cairo_set_source_rgb(cr, 0.08, 0.10, 0.14);
     cairo_rectangle(cr, 0, 0, width, height);
@@ -66,23 +64,94 @@ void draw_sparkline_cb(GtkDrawingArea*, cairo_t* cr, int width, int height, gpoi
     cairo_line_to(cr, width, height * 0.5);
     cairo_stroke(cr);
 
-    if (samples.size() < 2 || width <= 8 || height <= 8) return;
-
     double max_v = 1.0;
     for (double v : samples) max_v = std::max(max_v, v);
-    const double pad = 6.0;
-    const double usable_w = std::max(1.0, width - 2.0 * pad);
-    const double usable_h = std::max(1.0, height - 2.0 * pad);
 
-    cairo_set_source_rgb(cr, 0.22, 0.82, 0.96);
+    // Corner label
+    if (title && title[0] != '\0') {
+        cairo_set_source_rgba(cr, 0.78, 0.85, 0.94, 0.85);
+        cairo_select_font_face(cr, "monospace", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+        cairo_set_font_size(cr, 11.0);
+        cairo_move_to(cr, 8.0, 14.0);
+        cairo_show_text(cr, title);
+    }
+
+    if (samples.empty() || width <= 8 || height <= 22) return;
+
+    const double pad_x = 8.0;
+    const double top_pad = 18.0;
+    const double bot_pad = 6.0;
+    const double usable_w = std::max(1.0, width - 2.0 * pad_x);
+    const double usable_h = std::max(1.0, height - top_pad - bot_pad);
+
+    if (bar_mode || samples.size() == 1) {
+        const double slot_w = usable_w / static_cast<double>(std::max<size_t>(samples.size(), 1));
+        const double bar_w = std::max(3.0, std::min(22.0, slot_w * 0.65));
+        cairo_set_source_rgba(cr, r, g, b, 0.35);
+        for (size_t i = 0; i < samples.size(); ++i) {
+            double cx = pad_x + (static_cast<double>(i) + 0.5) * slot_w;
+            double bh = std::clamp(samples[i] / max_v, 0.0, 1.0) * usable_h;
+            cairo_rectangle(cr, cx - bar_w * 0.5, height - bot_pad - bh, bar_w, bh);
+            cairo_fill(cr);
+        }
+        if (samples.size() >= 2) {
+            cairo_set_source_rgb(cr, r, g, b);
+            cairo_set_line_width(cr, 2.0);
+            for (size_t i = 0; i < samples.size(); ++i) {
+                double cx = pad_x + (static_cast<double>(i) + 0.5) * slot_w;
+                double y = height - bot_pad - (std::clamp(samples[i] / max_v, 0.0, 1.0) * usable_h);
+                if (i == 0) cairo_move_to(cr, cx, y);
+                else cairo_line_to(cr, cx, y);
+            }
+            cairo_stroke(cr);
+        }
+        return;
+    }
+
+    cairo_set_source_rgb(cr, r, g, b);
     cairo_set_line_width(cr, 2.0);
     for (size_t i = 0; i < samples.size(); ++i) {
-        double x = pad + (usable_w * static_cast<double>(i)) / static_cast<double>(samples.size() - 1);
-        double y = height - pad - (std::clamp(samples[i] / max_v, 0.0, 1.0) * usable_h);
+        double x = pad_x + (usable_w * static_cast<double>(i)) / static_cast<double>(samples.size() - 1);
+        double y = height - bot_pad - (std::clamp(samples[i] / max_v, 0.0, 1.0) * usable_h);
         if (i == 0) cairo_move_to(cr, x, y);
         else cairo_line_to(cr, x, y);
     }
     cairo_stroke(cr);
+}
+
+void draw_sparkline_cb(GtkDrawingArea*, cairo_t* cr, int width, int height, gpointer user_data) {
+    auto* st = static_cast<AppState*>(user_data);
+    std::vector<double> samples;
+    double live = 0.0, dec_avg = 0.0;
+    {
+        std::lock_guard<std::mutex> lk(st->mu);
+        samples = st->tps_ring;
+        live = st->latest.live_tok_per_sec;
+        dec_avg = st->latest.decode_tok_per_sec;
+    }
+    char title[256];
+    auto clamp_disp = [](double v) { return (std::isfinite(v) && v > 0.0) ? std::min(v, 1e9) : 0.0; };
+    std::snprintf(title, sizeof(title), "Decode tok/s  (live %.1f | avg %.1f)",
+                  clamp_disp(live), clamp_disp(dec_avg));
+    draw_series_chart(cr, width, height, samples, title, 0.22, 0.82, 0.96, false);
+}
+
+void draw_prefill_cb(GtkDrawingArea*, cairo_t* cr, int width, int height, gpointer user_data) {
+    auto* st = static_cast<AppState*>(user_data);
+    std::vector<double> samples;
+    double pf_last = 0.0, pf_avg = 0.0, pf_peak = 0.0;
+    {
+        std::lock_guard<std::mutex> lk(st->mu);
+        samples = st->latest.prefill_series;
+        pf_last = st->latest.prefill_last_tok_per_sec;
+        pf_avg = st->latest.prefill_avg_tok_per_sec;
+        pf_peak = st->latest.prefill_peak_tok_per_sec;
+    }
+    char title[256];
+    auto clamp_disp = [](double v) { return (std::isfinite(v) && v > 0.0) ? std::min(v, 1e9) : 0.0; };
+    std::snprintf(title, sizeof(title), "Prefill tok/s  (last %.1f | avg %.1f | peak %.1f)",
+                  clamp_disp(pf_last), clamp_disp(pf_avg), clamp_disp(pf_peak));
+    draw_series_chart(cr, width, height, samples, title, 0.98, 0.72, 0.20, true);
 }
 
 gboolean ui_tick(gpointer user_data) {
@@ -103,6 +172,7 @@ gboolean ui_tick(gpointer user_data) {
         gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(st->bar_ram), 0.0);
         gtk_progress_bar_set_text(GTK_PROGRESS_BAR(st->bar_ram), "Host RAM: --");
         gtk_widget_queue_draw(st->draw_spark);
+        gtk_widget_queue_draw(st->draw_prefill);
         return G_SOURCE_CONTINUE;
     }
 
@@ -125,7 +195,8 @@ gboolean ui_tick(gpointer user_data) {
     std::ostringstream perf;
     perf << std::fixed << std::setprecision(2)
          << "Live: " << s.live_tok_per_sec << " tok/s  |  Decode avg: " << s.decode_tok_per_sec
-         << " tok/s  |  TTFT P50/P95: " << std::setprecision(1) << s.ttft_p50_ms << "/" << s.ttft_p95_ms << " ms";
+         << " tok/s  |  Prefill avg: " << std::setprecision(1) << s.prefill_avg_tok_per_sec
+         << " tok/s  |  TTFT P50/P95: " << s.ttft_p50_ms << "/" << s.ttft_p95_ms << " ms";
     gtk_label_set_text(GTK_LABEL(st->lbl_perf), perf.str().c_str());
 
     std::ostringstream cache;
@@ -157,18 +228,19 @@ gboolean ui_tick(gpointer user_data) {
     if (s.recent_requests.empty()) {
         rec << "No requests recorded yet.";
     } else {
-        size_t start = s.recent_requests.size() > 4 ? s.recent_requests.size() - 4 : 0;
-        for (size_t i = s.recent_requests.size(); i > start; --i) {
-            const auto& r = s.recent_requests[i - 1];
+        const size_t show_n = std::min<size_t>(4, s.recent_requests.size());
+        for (size_t k = 0; k < show_n; ++k) {
+            const auto& r = s.recent_requests[k];
             rec << (r.req_id.empty() ? "-" : r.req_id)
                 << "  p=" << r.prompt_tokens << "(c=" << r.cached_tokens << ")"
                 << "  g=" << r.completion_tokens
-                << "  ttft=" << r.ttft_ms << "ms  dec=" << r.decode_tps << "t/s  ["
+                << "  ttft=" << r.ttft_ms << "ms  pf=" << r.prefill_tps << "t/s  dec=" << r.decode_tps << "t/s  ["
                 << (r.finish_reason.empty() ? "ok" : r.finish_reason) << "]\n";
         }
     }
     gtk_label_set_text(GTK_LABEL(st->lbl_recent), rec.str().c_str());
     gtk_widget_queue_draw(st->draw_spark);
+    gtk_widget_queue_draw(st->draw_prefill);
     return G_SOURCE_CONTINUE;
 }
 
@@ -176,7 +248,7 @@ void on_activate(GtkApplication* app, gpointer user_data) {
     auto* st = static_cast<AppState*>(user_data);
     GtkWidget* win = gtk_application_window_new(app);
     gtk_window_set_title(GTK_WINDOW(win), "WarpGrid Ultralight Dashboard");
-    gtk_window_set_default_size(GTK_WINDOW(win), 620, 390);
+    gtk_window_set_default_size(GTK_WINDOW(win), 660, 480);
 
     GtkWidget* box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
     gtk_widget_set_margin_top(box, 12);
@@ -201,6 +273,11 @@ void on_activate(GtkApplication* app, gpointer user_data) {
     gtk_widget_set_size_request(st->draw_spark, -1, 78);
     gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(st->draw_spark), draw_sparkline_cb, st, nullptr);
     gtk_box_append(GTK_BOX(box), st->draw_spark);
+
+    st->draw_prefill = gtk_drawing_area_new();
+    gtk_widget_set_size_request(st->draw_prefill, -1, 78);
+    gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(st->draw_prefill), draw_prefill_cb, st, nullptr);
+    gtk_box_append(GTK_BOX(box), st->draw_prefill);
 
     st->bar_kv = gtk_progress_bar_new();
     gtk_progress_bar_set_show_text(GTK_PROGRESS_BAR(st->bar_kv), TRUE);

@@ -59,7 +59,8 @@ static const char* kSampleStatusJson = R"({
     {"slot_id": 0, "active": true, "pos": 1024, "cached_tokens": 512, "generated": 48, "dflash2_active": true, "temperature": 0.6, "parse_mode": "thinking"}
   ],
   "recent_requests": [
-    {"ts_ms": 3000, "req_id": "req-007", "prompt_tokens": 512, "cached_tokens": 384, "completion_tokens": 64, "ttft_ms": 14.5, "total_ms": 1820.0, "decode_tps": 35.8, "mean_a": 3.25, "finish_reason": "stop", "cancelled": false, "error": ""}
+    {"ts_ms": 3000, "req_id": "req-007", "prompt_tokens": 512, "cached_tokens": 384, "completion_tokens": 64, "ttft_ms": 200.0, "total_ms": 1820.0, "decode_tps": 35.8, "mean_a": 3.25, "finish_reason": "stop", "cancelled": false, "error": ""},
+    {"ts_ms": 2000, "req_id": "req-006", "prompt_tokens": 1000, "cached_tokens": 0, "completion_tokens": 32, "ttft_ms": 2500.0, "total_ms": 3500.0, "decode_tps": 32.0, "mean_a": 0.0, "finish_reason": "stop", "cancelled": false, "error": ""}
   ]
 })";
 
@@ -90,7 +91,14 @@ static int test_parse_and_render() {
     CHECK(s.profile_available && s.gpu_name == "RTX 4050 Laptop GPU");
     CHECK(s.history.size() == 3);
     CHECK(s.slots.size() == 1 && s.slots[0].active && s.slots[0].parse_mode == "thinking");
-    CHECK(s.recent_requests.size() == 1 && s.recent_requests[0].req_id == "req-007");
+    CHECK(s.recent_requests.size() == 2 && s.recent_requests[0].req_id == "req-007");
+    CHECK(s.prefill_series.size() == 2);
+    // Chronological order: req-006 (1000/2.5s = 400 t/s) then req-007 (128/0.2s = 640 t/s)
+    CHECK(std::fabs(s.prefill_series[0] - 400.0) < 1e-6);
+    CHECK(std::fabs(s.prefill_series[1] - 640.0) < 1e-6);
+    CHECK(std::fabs(s.prefill_last_tok_per_sec - 640.0) < 1e-6);
+    CHECK(std::fabs(s.prefill_peak_tok_per_sec - 640.0) < 1e-6);
+    CHECK(s.prefill_avg_tok_per_sec > 410.0 && s.prefill_avg_tok_per_sec < 425.0);
 
     auto bad = warpgrid::dash::parse_status_json("{not valid json");
     CHECK(!bad.ok && !bad.error.empty());
@@ -104,9 +112,63 @@ static int test_parse_and_render() {
     CHECK(frame.find("Qwen4-35B-A3B") != std::string::npos);
     CHECK(frame.find("RTX 4050 Laptop GPU") != std::string::npos);
     CHECK(frame.find("35.80 tok/s") != std::string::npos);
+    CHECK(frame.find("Decode:") != std::string::npos);
+    CHECK(frame.find("Prefill:") != std::string::npos);
+    CHECK(frame.find("pf=640.0t/s") != std::string::npos);
     CHECK(frame.find("req-007") != std::string::npos);
     CHECK(frame.find("slot#0") != std::string::npos);
     CHECK(frame.find("1h02m05s") != std::string::npos);
+
+    // Ordering (6 entries newest-first vs oldest-first) + overflow-safe adversarial inputs
+    {
+        const char* kSixNewestFirst = R"({
+          "recent_requests": [
+            {"ts_ms": 6000, "req_id": "req-6", "prompt_tokens": 600, "cached_tokens": 0, "completion_tokens": 10, "ttft_ms": 1000.0, "decode_tps": 30.0},
+            {"ts_ms": 5000, "req_id": "req-5", "prompt_tokens": 500, "cached_tokens": 0, "completion_tokens": 10, "ttft_ms": 1000.0, "decode_tps": 30.0},
+            {"ts_ms": 4000, "req_id": "req-4", "prompt_tokens": 400, "cached_tokens": 0, "completion_tokens": 10, "ttft_ms": 1000.0, "decode_tps": 30.0},
+            {"ts_ms": 3000, "req_id": "req-3", "prompt_tokens": 300, "cached_tokens": 0, "completion_tokens": 10, "ttft_ms": 1000.0, "decode_tps": 30.0},
+            {"ts_ms": 2000, "req_id": "req-2", "prompt_tokens": 200, "cached_tokens": 0, "completion_tokens": 10, "ttft_ms": 1000.0, "decode_tps": 30.0},
+            {"ts_ms": 1000, "req_id": "req-1", "prompt_tokens": 100, "cached_tokens": 0, "completion_tokens": 10, "ttft_ms": 1000.0, "decode_tps": 30.0}
+          ]
+        })";
+        const char* kSixOldestFirst = R"({
+          "recent_requests": [
+            {"ts_ms": 1000, "req_id": "req-1", "prompt_tokens": 100, "cached_tokens": 0, "completion_tokens": 10, "ttft_ms": 1000.0, "decode_tps": 30.0},
+            {"ts_ms": 2000, "req_id": "req-2", "prompt_tokens": 200, "cached_tokens": 0, "completion_tokens": 10, "ttft_ms": 1000.0, "decode_tps": 30.0},
+            {"ts_ms": 3000, "req_id": "req-3", "prompt_tokens": 300, "cached_tokens": 0, "completion_tokens": 10, "ttft_ms": 1000.0, "decode_tps": 30.0},
+            {"ts_ms": 4000, "req_id": "req-4", "prompt_tokens": 400, "cached_tokens": 0, "completion_tokens": 10, "ttft_ms": 1000.0, "decode_tps": 30.0},
+            {"ts_ms": 5000, "req_id": "req-5", "prompt_tokens": 500, "cached_tokens": 0, "completion_tokens": 10, "ttft_ms": 1000.0, "decode_tps": 30.0},
+            {"ts_ms": 6000, "req_id": "req-6", "prompt_tokens": 600, "cached_tokens": 0, "completion_tokens": 10, "ttft_ms": 1000.0, "decode_tps": 30.0}
+          ]
+        })";
+        auto sn = warpgrid::dash::parse_status_json(kSixNewestFirst);
+        auto so = warpgrid::dash::parse_status_json(kSixOldestFirst);
+        CHECK(sn.ok && so.ok);
+        CHECK(sn.prefill_series.size() == 6 && so.prefill_series.size() == 6);
+        for (size_t i = 0; i < 6; ++i) {
+            CHECK(std::fabs(sn.prefill_series[i] - static_cast<double>((i + 1) * 100)) < 1e-6);
+            CHECK(std::fabs(so.prefill_series[i] - static_cast<double>((i + 1) * 100)) < 1e-6);
+        }
+        std::string fn = warpgrid::dash::render_tui_frame(sn, ring, opt);
+        std::string fo = warpgrid::dash::render_tui_frame(so, ring, opt);
+        CHECK(fn == fo);
+        size_t p6 = fn.find("req-6");
+        size_t p3 = fn.find("req-3");
+        CHECK(p6 != std::string::npos && p3 != std::string::npos && p6 < p3);
+        CHECK(fn.find("req-2") == std::string::npos && fn.find("req-1") == std::string::npos);
+
+        // Adversarial signed-overflow & cached > prompt & tiny ttft checks (zero UB under UBSan)
+        const char* kAdv = R"({
+          "recent_requests": [
+            {"ts_ms": 2000, "req_id": "adv-1", "prompt_tokens": 9000000000000000000, "cached_tokens": -9000000000000000000, "completion_tokens": 1, "ttft_ms": 1e-308, "decode_tps": 10.0},
+            {"ts_ms": 1000, "req_id": "adv-2", "prompt_tokens": 50, "cached_tokens": 500, "completion_tokens": 1, "ttft_ms": 10.0, "decode_tps": 10.0}
+          ]
+        })";
+        auto sa = warpgrid::dash::parse_status_json(kAdv);
+        CHECK(sa.ok);
+        CHECK(std::isfinite(sa.recent_requests[0].prefill_tps));
+        CHECK(sa.recent_requests[1].prefill_tps == 0.0);
+    }
 
     ++g_pass;
     std::printf("[PASS] test_parse_and_render\n");
