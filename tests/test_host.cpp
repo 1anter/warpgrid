@@ -18998,9 +18998,9 @@ int main() {
         EXPECT_EQ(mp.num_layers, 40);
         EXPECT_TRUE(mp.is_moe);
         EXPECT_EQ((int)mp.drafter_kind, (int)ink::auto_opt::DrafterKind::SiblingDFlash2);
-        EXPECT_EQ(mp.detected_dflash2_dir, dflash_dir);
-        EXPECT_EQ(mp.detected_engram_path, engram_dir + "/engram.gguf");
-        EXPECT_EQ(mp.detected_expert_profile_path, model_dir + "/expert-profile.txt");
+        EXPECT_EQ(fs::weakly_canonical(mp.detected_dflash2_dir, ec).string(), fs::weakly_canonical(dflash_dir, ec).string());
+        EXPECT_EQ(fs::weakly_canonical(mp.detected_engram_path, ec).string(), fs::weakly_canonical(fs::path(engram_dir) / "engram.gguf", ec).string());
+        EXPECT_EQ(fs::weakly_canonical(mp.detected_expert_profile_path, ec).string(), fs::weakly_canonical(fs::path(model_dir) / "expert-profile.txt", ec).string());
 
         auto hw = ink::auto_opt::probe_hardware(model_dir);
         EXPECT_TRUE(hw.cpu_threads > 0);

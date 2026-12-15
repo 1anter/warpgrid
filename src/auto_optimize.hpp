@@ -357,10 +357,30 @@ inline std::string probe_cpu_isa() {
 #endif
 }
 
-inline bool is_valid_expert_profile_file(const std::filesystem::path& p) {
+inline bool validate_no_traversal(const std::filesystem::path& p, std::filesystem::path& out) noexcept {
+    namespace fs = std::filesystem;
+    if (p.empty()) return false;
+    const std::string raw = p.string();
+    if (raw.find('\0') != std::string::npos) return false;
     std::error_code ec;
-    if (!std::filesystem::is_regular_file(p, ec)) return false;
-    std::ifstream ifs(p);
+    fs::path norm = fs::weakly_canonical(p, ec);
+    if (ec || norm.empty()) {
+        norm = fs::absolute(p, ec).lexically_normal();
+        if (ec || norm.empty()) return false;
+    }
+    for (const auto& part : norm) {
+        if (part == "..") return false;
+    }
+    out = norm;
+    return true;
+}
+
+inline bool is_valid_expert_profile_file(const std::filesystem::path& p) {
+    std::filesystem::path safe_p;
+    if (!validate_no_traversal(p, safe_p)) return false;
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(safe_p, ec)) return false;
+    std::ifstream ifs(safe_p);
     if (!ifs) return false;
     std::string line;
     while (std::getline(ifs, line)) {
@@ -381,9 +401,12 @@ inline bool is_weight_file(const std::filesystem::path& p) {
 }
 
 inline bool is_dflash2_dir(const std::filesystem::path& dir) {
+    std::filesystem::path safe_dir;
+    if (!validate_no_traversal(dir, safe_dir)) return false;
     std::error_code ec;
-    if (!std::filesystem::is_directory(dir, ec)) return false;
-    auto cfg = dir / "config.json";
+    if (!std::filesystem::is_directory(safe_dir, ec)) return false;
+    auto cfg = safe_dir / "config.json";
+    if (cfg.parent_path() != safe_dir) return false;
     if (!std::filesystem::is_regular_file(cfg, ec)) return false;
     std::ifstream ifs(cfg);
     if (!ifs) return false;
@@ -562,7 +585,8 @@ inline ModelProfile probe_model(const std::string& model_path, const std::string
     if (model_path.empty()) return mp;
 
     std::error_code ec;
-    fs::path p(model_path);
+    fs::path p;
+    if (!detail::validate_no_traversal(fs::path(model_path), p)) return mp;
     if (!fs::exists(p, ec)) return mp;
 
     if (fs::is_regular_file(p, ec)) {
@@ -616,9 +640,10 @@ inline ModelProfile probe_model(const std::string& model_path, const std::string
         }
     }
 
+    fs::path safe_cfg;
     fs::path cfg_path = p / "config.json";
-    if (fs::is_regular_file(cfg_path, ec)) {
-        std::ifstream cf(cfg_path);
+    if (detail::validate_no_traversal(cfg_path, safe_cfg) && fs::is_regular_file(safe_cfg, ec)) {
+        std::ifstream cf(safe_cfg);
         if (cf) {
             std::string text((std::istreambuf_iterator<char>(cf)), std::istreambuf_iterator<char>());
             try {
