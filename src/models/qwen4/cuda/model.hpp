@@ -135,6 +135,8 @@ struct Qwen4LayerWeights {
     Qwen4Nvfp4Weight attn_k_fp4;
     Qwen4Nvfp4Weight attn_v_fp4;
     Qwen4Nvfp4Weight attn_kv_fp4;
+    Qwen4Nvfp4Weight attn_qkvi_fp4;
+    Qwen4Nvfp4QuadScale attn_qkvi_qs{};
     Qwen4Nvfp4Weight attn_o_fp4;
     Qwen4Nvfp4Weight idx_qk_fp4;
     Qwen4Mxfp8Weight attn_q_mxfp8;
@@ -388,6 +390,7 @@ public:
         std::vector<cudaGraphExec_t> pre_moe; // [num_layers] dense segment before layer l MoE
         std::vector<cudaGraphExec_t> shared;  // [num_layers] shared expert on aux_stream
         cudaGraphExec_t coda = nullptr;       // final post-MoE + final_hc -> d_mixed
+        bool handoff_captured = false;        // SPEC-20B: pre_moe[l] exports zero-sync handoff
         bool ready = false;
     };
     std::vector<TieredDecodeGraphs> tiered_decode_graphs;
@@ -485,6 +488,7 @@ public:
     __nv_bfloat16* d_attn_k = nullptr;     // [max_T, 512]
     __nv_bfloat16* d_attn_v = nullptr;     // [max_T, 512]
     __nv_bfloat16* d_attn_kv = nullptr;    // [2 * 512] T=1 stacked K+V scratch
+    __nv_bfloat16* d_attn_qkvi = nullptr;  // [q_dim*2 + 2*kv_dim + idx_qk_dim] T=1 stacked Q+K+V+IdxQK scratch
     __nv_bfloat16* d_attn_out = nullptr;   // [max_T, 4096]
     __nv_bfloat16* d_idx_qk = nullptr;     // [max_T, 640]
     __nv_bfloat16* d_idx_q = nullptr;      // [max_T, 512]
@@ -692,7 +696,7 @@ private:
     void run_embed_lookup(const int32_t* h_tokens, int T);
     void run_ple_ngram_lookup_single(const Qwen4PLEWeights& ple, const int32_t* h_tokens, int T, int slot_id);
     void run_ple_ngram_lookup_batch(const Qwen4PLEWeights& ple, const int32_t* h_tokens, const int32_t* h_slots, int B, int L);
-    void run_moe_layer(int l, int T, cudaStream_t s);
+    void run_moe_layer(int l, int T, cudaStream_t s, bool handoff_pre_exported = false);
     void forward_hidden(const int32_t* h_tokens, int T, int start_pos, int slot_id, bool save_verify_snaps = false);
     void destroy_tiered_decode_graphs(TieredDecodeGraphs& tg);
     void capture_tiered_decode_graphs(int slot_id);

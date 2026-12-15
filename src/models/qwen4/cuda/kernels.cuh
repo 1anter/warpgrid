@@ -121,6 +121,19 @@ void launch_qwen4_hc_fused_t1_coop(
     __nv_bfloat16* hc_down_buf, __nv_bfloat16* hc_inj_buf, __nv_bfloat16* mixed_out,
     int num_sms, float eps, bool use_nvfp4, cudaStream_t stream);
 
+// 3g. SPEC-20B: Fused T=1 cooperative NVFP4 HC with custom gscale + exact FP32 accumulation (works on sm_80+, 0 B spills)
+// Returns >0 cooperative block count supported on the current device (0 if cooperative launch unavailable).
+int qwen4_hc_fused_t1_nvfp4_gs_coop_blocks(int num_sms);
+void launch_qwen4_hc_fused_t1_nvfp4_gs_coop(
+    __nv_bfloat16* hyper, __nv_bfloat16* hyper_norm,
+    const __nv_bfloat16* sub_out, const __nv_bfloat16* shared_out, const __nv_bfloat16* shared_glogit,
+    const __nv_bfloat16* hc_norm_w,
+    const uint8_t* w_down_fp4, const uint8_t* w_down_sc, float down_gscale,
+    const __nv_bfloat16* w_inj_bf16,
+    const uint8_t* w_up_fp4, const uint8_t* w_up_sc, float up_gscale,
+    __nv_bfloat16* hc_down_buf, __nv_bfloat16* hc_inj_buf, __nv_bfloat16* mixed_out,
+    int coop_blocks, float eps, cudaStream_t stream);
+
 // Split stacked [T, dimA + dimB] -> A [T, dimA] and B [T, dimB] (for T > 1 stacked projections)
 void launch_qwen4_split_2d_bf16(
     const __nv_bfloat16* src, __nv_bfloat16* dst_a, __nv_bfloat16* dst_b,
@@ -510,6 +523,43 @@ struct Qwen4SlotIdsK8 {
     int32_t s[8];
 };
 
+// SPEC-20B: Zero-sync mapped pinned host handoff header for T=1 MoE routing.
+// Layout: [0..63] cache-line isolated ready_seq, [64..95] topk_ids[8], [96..127] topk_weights[8],
+// followed immediately (at byte offset 128) by uint16_t x_bf16[D] when hybrid_cpu_miss is active.
+struct alignas(64) Qwen4T1HandoffHeader {
+    uint32_t ready_seq;
+    uint32_t pad0[15];
+    int32_t  topk_ids[8];
+    float    topk_weights[8];
+};
+static_assert(sizeof(Qwen4T1HandoffHeader) == 128, "Qwen4T1HandoffHeader must be 128 bytes");
+
+// SPEC-20B: Export T=1 router top-K (+ optional topk_weights & x_bf16[D]) to mapped pinned host memory
+// and publish monotonic ready_seq via system-scope release store (zero cudaMemcpyAsync / cudaEventSynchronize).
+void launch_qwen4_export_t1_handoff(
+    const int32_t* d_topk_ids,
+    const float* d_topk_weights,
+    const __nv_bfloat16* d_x,
+    Qwen4T1HandoffHeader* d_handoff_hdr,
+    uint16_t* d_handoff_x,
+    uint32_t* d_gpu_seq,
+    int K, int D,
+    cudaStream_t stream);
+
+// SPEC-20B: Fused T=1 MoE router (softmax + top-K) + mapped pinned host handoff (1 block x 256 threads).
+void launch_qwen4_moe_router_t1_handoff(
+    const __nv_bfloat16* logits,
+    int32_t* topk_ids,
+    float* topk_weights,
+    const __nv_bfloat16* d_x,
+    Qwen4T1HandoffHeader* d_handoff_hdr,
+    uint16_t* d_handoff_x,
+    uint32_t* d_gpu_seq,
+    int E, int K, int D,
+    bool norm_topk_prob,
+    bool export_weights,
+    cudaStream_t stream);
+
 void launch_qwen4_moe_q3_gate_up_slot_t1_val(
     const __nv_bfloat16* x,
     Qwen4SlotIdsK8 slots,
@@ -656,6 +706,37 @@ void launch_qwen4_nvfp4_gs_gemm(
     cudaStream_t stream,
     int split_row = 0,
     float gscale2 = 0.0f);
+
+// SPEC-20B: Quad-segment gscale descriptor for T=1 stacked NVFP4 GEMV (attn_q + k + v + idx_qk).
+struct Qwen4Nvfp4QuadScale {
+    int split1;
+    int split2;
+    int split3;
+    float gs0;
+    float gs1;
+    float gs2;
+    float gs3;
+};
+
+void launch_qwen4_nvfp4_gs_gemv_quad_t1(
+    const __nv_bfloat16* x,
+    const uint8_t* w_fp4,
+    const uint8_t* w_sc,
+    Qwen4Nvfp4QuadScale qs,
+    __nv_bfloat16* out,
+    int N, int K,
+    cudaStream_t stream);
+
+// SPEC-20B: Fused T=1 NVFP4 stacked gate+up GEMV + SwiGLU (reads x once per row pair, bit-exact BF16).
+void launch_qwen4_nvfp4_gate_up_swiglu_t1(
+    const __nv_bfloat16* x,
+    const uint8_t* w_fp4,
+    const uint8_t* w_sc,
+    float gate_gs,
+    float up_gs,
+    __nv_bfloat16* out,
+    int inter, int K,
+    cudaStream_t stream);
 
 // Fused shared_down (NVFP4) * sigmoid(glogit) + moe_out -> moe_out (M<=8, eliminates d_shared_out & add_gated_shared)
 void launch_qwen4_shared_down_add_gated_nvfp4(

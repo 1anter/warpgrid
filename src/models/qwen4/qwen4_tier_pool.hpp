@@ -484,6 +484,7 @@ public:
         uint64_t simt_experts_executed = 0;
         uint64_t cpu_miss_experts = 0;
         uint64_t verify_cpu_miss_experts = 0;
+        uint64_t zero_sync_handoffs = 0;
         int num_vram_slots = 0;
         int num_ram_slots = 0;
         int total_experts = 0;
@@ -608,9 +609,11 @@ private:
     static constexpr int kMaxHybridVerifyT = 8;
     static constexpr int kDefaultVerifyCpuCap = 12;
     static constexpr int kMaxVerifyCpuCap = 64;
+    static constexpr int kDefaultT1CpuMissMax = 4;
     bool hybrid_cpu_miss_ = false;
     bool pending_promo_h2d_ = false;
     int verify_cpu_miss_cap_ = kDefaultVerifyCpuCap;
+    int t1_cpu_miss_max_ = kDefaultT1CpuMissMax;
     std::unique_ptr<Qwen4CpuMissExecutor> cpu_miss_exec_;
     ink::AlignedPinnedBuffer h_x_t1_pin_;
     ink::AlignedPinnedBuffer h_cpu_out_pin_[2];
@@ -626,6 +629,17 @@ private:
     cudaEvent_t cpu_verify_h2d_done_[2] = {nullptr, nullptr};
     bool cpu_verify_h2d_in_flight_[2] = {false, false};
     int next_cpu_verify_buf_ = 0;
+
+    // SPEC-20B: Zero-sync mapped pinned host handoff for T==1 decode routing
+    bool zero_sync_handoff_ = false;
+    void* h_handoff_raw_ = nullptr;
+    void* d_handoff_raw_ = nullptr;
+    Qwen4T1HandoffHeader* h_handoff_hdr_ = nullptr;
+    Qwen4T1HandoffHeader* d_handoff_hdr_ = nullptr;
+    uint16_t* h_handoff_x_ = nullptr;
+    uint16_t* d_handoff_x_ = nullptr;
+    uint32_t* d_handoff_gpu_seq_ = nullptr;
+    uint32_t expected_handoff_seq_ = 0;
 
     // Tier-3 NVMe reader, async prefetch queue (ink::ExpertReadQueue), & policy
     ink::AsyncBlockReader nvme_reader_{128, true};
@@ -995,6 +1009,15 @@ public:
         pending_promo_h2d_ = false;
         h_x_t1_pin_.release();
         cpu_miss_exec_.reset();
+        if (d_handoff_gpu_seq_) { cudaFree(d_handoff_gpu_seq_); d_handoff_gpu_seq_ = nullptr; }
+        if (h_handoff_raw_) { cudaFreeHost(h_handoff_raw_); h_handoff_raw_ = nullptr; }
+        d_handoff_raw_ = nullptr;
+        h_handoff_hdr_ = nullptr;
+        d_handoff_hdr_ = nullptr;
+        h_handoff_x_ = nullptr;
+        d_handoff_x_ = nullptr;
+        expected_handoff_seq_ = 0;
+        zero_sync_handoff_ = false;
         if (topk_ready_ev_) { cudaEventDestroy(topk_ready_ev_); topk_ready_ev_ = nullptr; }
 
         if (h_ram_pool_) {
@@ -1265,6 +1288,10 @@ public:
         if (const char* vc = std::getenv("WARPGRID_Q4_VERIFY_CPU_CAP")) {
             verify_cpu_miss_cap_ = std::max(0, std::min(kMaxVerifyCpuCap, std::atoi(vc)));
         }
+        t1_cpu_miss_max_ = kDefaultT1CpuMissMax;
+        if (const char* cm = std::getenv("WARPGRID_Q4_CPU_MISS_MAX")) {
+            t1_cpu_miss_max_ = std::max(0, std::min(8, std::atoi(cm)));
+        }
         if (hybrid_cpu_miss_) {
             const size_t x_pin_tokens = static_cast<size_t>(std::max(1, std::min(max_T_, kMaxHybridVerifyT)));
             h_x_t1_pin_.allocate(x_pin_tokens * static_cast<size_t>(D_) * sizeof(uint16_t), true);
@@ -1305,6 +1332,48 @@ public:
             work_in_flight_[b] = false;
         }
         next_work_buf_ = 0;
+
+        // SPEC-20B: Zero-sync mapped pinned host handoff for T==1 decode routing
+        bool allow_zero_sync = (K_ <= 8);
+        if (const char* nzs = std::getenv("WARPGRID_Q4_NO_ZEROSYNC")) {
+            if (std::atoi(nzs) != 0) allow_zero_sync = false;
+        }
+        if (allow_zero_sync) {
+            int cur_dev = 0;
+            int can_map = 0;
+            if (cudaGetDevice(&cur_dev) == cudaSuccess &&
+                cudaDeviceGetAttribute(&can_map, cudaDevAttrCanMapHostMemory, cur_dev) == cudaSuccess &&
+                can_map != 0) {
+                const size_t handoff_bytes = sizeof(Qwen4T1HandoffHeader) + static_cast<size_t>(D_) * sizeof(uint16_t);
+                void* h_raw = nullptr;
+                void* d_raw = nullptr;
+                if (cudaHostAlloc(&h_raw, handoff_bytes, cudaHostAllocMapped) == cudaSuccess) {
+                    std::memset(h_raw, 0, handoff_bytes);
+                    if (cudaHostGetDevicePointer(&d_raw, h_raw, 0) == cudaSuccess) {
+                        uint32_t* d_seq = nullptr;
+                        if (cudaMalloc(&d_seq, sizeof(uint32_t)) == cudaSuccess &&
+                            cudaMemset(d_seq, 0, sizeof(uint32_t)) == cudaSuccess) {
+                            h_handoff_raw_ = h_raw;
+                            d_handoff_raw_ = d_raw;
+                            h_handoff_hdr_ = reinterpret_cast<Qwen4T1HandoffHeader*>(h_raw);
+                            d_handoff_hdr_ = reinterpret_cast<Qwen4T1HandoffHeader*>(d_raw);
+                            h_handoff_x_ = reinterpret_cast<uint16_t*>(
+                                static_cast<uint8_t*>(h_raw) + sizeof(Qwen4T1HandoffHeader));
+                            d_handoff_x_ = reinterpret_cast<uint16_t*>(
+                                static_cast<uint8_t*>(d_raw) + sizeof(Qwen4T1HandoffHeader));
+                            d_handoff_gpu_seq_ = d_seq;
+                            expected_handoff_seq_ = 0;
+                            zero_sync_handoff_ = true;
+                        } else {
+                            if (d_seq) cudaFree(d_seq);
+                            cudaFreeHost(h_raw);
+                        }
+                    } else {
+                        cudaFreeHost(h_raw);
+                    }
+                }
+            }
+        }
 
         // SPEC-14C: Dynamic prefill soft-pin budget (<= 6 layers, leaving >= 2*wave_cap working slots)
         // and decode TinyLFU/LFU bypass ring (>= 2*K slots when pool >= 64 slots)
@@ -1389,7 +1458,8 @@ public:
         cudaStream_t stream,
         const float* h_lookahead_hidden = nullptr,
         const float* h_next_router_w = nullptr,
-        cublasHandle_t cublas = nullptr) {
+        cublasHandle_t cublas = nullptr,
+        bool handoff_pre_exported = false) {
         std::lock_guard<std::mutex> lk(exec_mu_);
         drain_pending_prefetch(false);
         if (T <= 0) return;
@@ -1399,29 +1469,87 @@ public:
         }
         ++step_;
 
-        // Step 1: Copy topk_ids to pinned host memory and synchronize ONLY lightweight event
-        size_t topk_count = static_cast<size_t>(T) * static_cast<size_t>(K_);
-        Q4_TIER_CUDA_CHECK(cudaMemcpyAsync(h_topk_ids_pin_.data(), d_topk_ids,
-                                           topk_count * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+        const size_t topk_count = static_cast<size_t>(T) * static_cast<size_t>(K_);
         const bool use_cpu_miss_t1 = (T == 1 && K_ == 8 && hybrid_cpu_miss_ && cpu_miss_exec_ != nullptr);
         const bool use_cpu_miss_verify = (T >= 2 && T <= kMaxHybridVerifyT && K_ == 8 &&
                                           hybrid_cpu_miss_ && cpu_miss_exec_ != nullptr &&
                                           verify_cpu_miss_cap_ > 0);
-        if (use_cpu_miss_t1) {
-            // Piggyback 4 KiB x + 32 B topk_weights onto the exact same topk_ready_ev_ (zero extra sync)
-            Q4_TIER_CUDA_CHECK(cudaMemcpyAsync(h_x_t1_pin_.data(), d_x,
-                                               static_cast<size_t>(D_) * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream));
-            Q4_TIER_CUDA_CHECK(cudaMemcpyAsync(h_topk_weights_pin_.data(), d_topk_weights,
-                                               static_cast<size_t>(K_) * sizeof(float), cudaMemcpyDeviceToHost, stream));
-        } else if (use_cpu_miss_verify) {
-            // SPEC-19B: Piggyback [T, D] BF16 (<= 32 KiB) onto the exact same topk_ready_ev_ (zero extra sync)
-            Q4_TIER_CUDA_CHECK(cudaMemcpyAsync(h_x_t1_pin_.data(), d_x,
-                                               static_cast<size_t>(T) * static_cast<size_t>(D_) * sizeof(uint16_t),
-                                               cudaMemcpyDeviceToHost, stream));
+        const int32_t* topk_ids = nullptr;
+        const float* topk_w_t1 = nullptr;
+        const uint16_t* h_x_u16_t1 = nullptr;
+
+        // Step 1: Retrieve topk_ids (+ optional weights & x) on host.
+        // SPEC-20B: Zero-sync mapped pinned handoff for T==1 (zero cudaMemcpyAsync, zero cudaEventRecord/Sync).
+        if (T == 1 && zero_sync_handoff_) {
+            if (!handoff_pre_exported) {
+                launch_qwen4_export_t1_handoff(
+                    d_topk_ids,
+                    use_cpu_miss_t1 ? d_topk_weights : nullptr,
+                    use_cpu_miss_t1 ? d_x : nullptr,
+                    d_handoff_hdr_,
+                    use_cpu_miss_t1 ? d_handoff_x_ : nullptr,
+                    d_handoff_gpu_seq_,
+                    K_, D_, stream);
+            }
+            const uint32_t target_seq = ++expected_handoff_seq_;
+            bool flushed_stream = false;
+            uint32_t spins = 0;
+            while (__atomic_load_n(&h_handoff_hdr_->ready_seq, __ATOMIC_ACQUIRE) != target_seq) {
+                ++spins;
+                if (spins == 16 && !flushed_stream) {
+                    cudaError_t qerr = cudaStreamQuery(stream);
+                    if (qerr != cudaSuccess && qerr != cudaErrorNotReady) {
+                        throw std::runtime_error(std::string("Qwen4MoeTierPool zero-sync CUDA error: ") +
+                                                 cudaGetErrorString(qerr));
+                    }
+                    flushed_stream = true;
+                } else if (spins < 4000u) {
+#if defined(__x86_64__) || defined(_M_X64)
+                    __builtin_ia32_pause();
+#endif
+                } else {
+                    std::this_thread::yield();
+                    if ((spins & 0x3FFFu) == 0u) {
+                        cudaError_t qerr = cudaStreamQuery(stream);
+                        if (qerr == cudaSuccess) {
+                            if (__atomic_load_n(&h_handoff_hdr_->ready_seq, __ATOMIC_ACQUIRE) == target_seq) {
+                                break;
+                            }
+                            throw std::runtime_error(
+                                "Qwen4MoeTierPool zero-sync handoff watchdog: stream completed without matching ready_seq");
+                        } else if (qerr != cudaErrorNotReady) {
+                            throw std::runtime_error(std::string("Qwen4MoeTierPool zero-sync CUDA error: ") +
+                                                     cudaGetErrorString(qerr));
+                        }
+                    }
+                }
+            }
+            ++telemetry_.zero_sync_handoffs;
+            topk_ids = h_handoff_hdr_->topk_ids;
+            topk_w_t1 = h_handoff_hdr_->topk_weights;
+            h_x_u16_t1 = h_handoff_x_;
+        } else {
+            // Legacy pinned D2H memcpy + lightweight event sync (T > 1 or fallback when zero-sync disabled)
+            Q4_TIER_CUDA_CHECK(cudaMemcpyAsync(h_topk_ids_pin_.data(), d_topk_ids,
+                                               topk_count * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+            if (use_cpu_miss_t1) {
+                // Piggyback 4 KiB x + 32 B topk_weights onto the exact same topk_ready_ev_ (zero extra sync)
+                Q4_TIER_CUDA_CHECK(cudaMemcpyAsync(h_x_t1_pin_.data(), d_x,
+                                                   static_cast<size_t>(D_) * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream));
+                Q4_TIER_CUDA_CHECK(cudaMemcpyAsync(h_topk_weights_pin_.data(), d_topk_weights,
+                                                   static_cast<size_t>(K_) * sizeof(float), cudaMemcpyDeviceToHost, stream));
+            } else if (use_cpu_miss_verify) {
+                // SPEC-19B: Piggyback [T, D] BF16 (<= 32 KiB) onto the exact same topk_ready_ev_ (zero extra sync)
+                Q4_TIER_CUDA_CHECK(cudaMemcpyAsync(h_x_t1_pin_.data(), d_x,
+                                                   static_cast<size_t>(T) * static_cast<size_t>(D_) * sizeof(uint16_t),
+                                                   cudaMemcpyDeviceToHost, stream));
+            }
+            Q4_TIER_CUDA_CHECK(cudaEventRecord(topk_ready_ev_, stream));
+            Q4_TIER_CUDA_CHECK(cudaEventSynchronize(topk_ready_ev_));
+            topk_ids = reinterpret_cast<const int32_t*>(h_topk_ids_pin_.data());
+            topk_w_t1 = reinterpret_cast<const float*>(h_topk_weights_pin_.data());
+            h_x_u16_t1 = reinterpret_cast<const uint16_t*>(h_x_t1_pin_.data());
         }
-        Q4_TIER_CUDA_CHECK(cudaEventRecord(topk_ready_ev_, stream));
-        Q4_TIER_CUDA_CHECK(cudaEventSynchronize(topk_ready_ev_));
-        const int32_t* topk_ids = reinterpret_cast<const int32_t*>(h_topk_ids_pin_.data());
 
         // -------------------------------------------------------------------
         // Fast path: Decode (T == 1)
@@ -1539,31 +1667,21 @@ public:
 
             // Promote VRAM misses into Tier-1 VRAM via async h2d_stream_ (zero host sync on compute_done)
             const int main_slots = num_vram_slots_ - decode_bypass_count_;
-            // SPEC-17C: Route to Hybrid CPU-miss ONLY for 1-expert RAM misses (0.12 ms on CPU, always
-            // strictly hidden behind the 7 GPU experts) OR 2-expert misses when at least one is cold
-            // (avoiding paying CPU + 2x PCIe promotion on hot code-domain layers).
+            // SPEC-20B: With the ~0.098 ms/expert fused AVX2 Q3 kernel, routing 1..t1_cpu_miss_max_
+            // (default 3) RAM-resident misses to CPU in parallel with GPU VRAM hits avoids 0.15-0.45 ms
+            // serial PCIe H2D stalls while still promoting hot experts asynchronously on h2d_stream_.
+            // Also eliminates the O(num_vram_slots) coldest-slot scan previously run on every layer!
             int layer_ram_misses = 0;
-            int layer_cold_misses = 0;
-            if (use_cpu_miss_t1) {
-                // Estimate coldest main-pool frequency threshold via shared ink::expert_victim (read-only, no Belady mutation)
-                const int coldest_slot = ink::expert_victim(
-                    main_slots,
-                    [](int) noexcept { return false; },
-                    [&](int s) noexcept { return vram_slots_[s].owner >= 0 && vram_slots_[s].pin_count == 0; },
-                    [&](int s) noexcept { return expert_freq_[vram_slots_[s].owner]; },
-                    [&](int s) noexcept { return vram_slots_[s].last_use_step; });
-                const uint32_t cold_thresh =
-                    (coldest_slot >= 0) ? expert_freq_[vram_slots_[coldest_slot].owner] : 0u;
+            if (use_cpu_miss_t1 && t1_cpu_miss_max_ > 0) {
                 for (int e : unique_experts) {
                     int e_id = layer * num_experts_ + e;
                     if (vram_map_[e_id] < 0 && ram_map_[e_id] >= 0) {
                         ++layer_ram_misses;
-                        if (cold_thresh > 0u && expert_freq_[e_id] < cold_thresh) ++layer_cold_misses;
                     }
                 }
             }
             const bool dispatch_cpu_miss = use_cpu_miss_t1 &&
-                (layer_ram_misses == 1 || (layer_ram_misses == 2 && layer_cold_misses >= 1));
+                layer_ram_misses >= 1 && layer_ram_misses <= t1_cpu_miss_max_;
             if (dispatch_cpu_miss) {
                 // Ensure any previous layer's async promotion on h2d_stream_ is visible to GPU stream
                 if (pending_promo_h2d_) {
@@ -1572,7 +1690,7 @@ public:
                 }
 
                 // Partition K=8 routed experts: VRAM hits run on GPU, RAM misses run in parallel on CPU!
-                const float* topk_w = reinterpret_cast<const float*>(h_topk_weights_pin_.data());
+                const float* topk_w = topk_w_t1;
                 Qwen4SlotIdsK8 slot_ids{};
                 Qwen4CpuMissExecutor::ExpertTask cpu_tasks[8];
                 int n_cpu = 0;
@@ -1621,7 +1739,7 @@ public:
                         cpu_out_h2d_in_flight_[cb] = false;
                     }
                     float* h_cpu_out = reinterpret_cast<float*>(h_cpu_out_pin_[cb].data());
-                    const uint16_t* h_x_u16 = reinterpret_cast<const uint16_t*>(h_x_t1_pin_.data());
+                    const uint16_t* h_x_u16 = h_x_u16_t1;
                     cpu_miss_exec_->execute_t1(h_x_u16, cpu_tasks, n_cpu, layout_, D_, inter_, h_cpu_out);
 
                     // Upload 8 KiB FP32 partial result & merge with GPU FP32 partial sum (single BF16 rounding)
@@ -2584,7 +2702,14 @@ public:
         telemetry_.simt_experts_executed = 0;
         telemetry_.cpu_miss_experts = 0;
         telemetry_.verify_cpu_miss_experts = 0;
+        telemetry_.zero_sync_handoffs = 0;
     }
+
+    bool zero_sync_handoff_active() const noexcept { return zero_sync_handoff_; }
+    bool hybrid_cpu_miss_active() const noexcept { return hybrid_cpu_miss_ && cpu_miss_exec_ != nullptr && K_ == 8; }
+    Qwen4T1HandoffHeader* d_handoff_hdr() const noexcept { return d_handoff_hdr_; }
+    uint16_t* d_handoff_x() const noexcept { return d_handoff_x_; }
+    uint32_t* d_handoff_gpu_seq() const noexcept { return d_handoff_gpu_seq_; }
 
     const Qwen4Q3ExpertSlotLayout& layout() const noexcept { return layout_; }
     int num_vram_slots() const noexcept { return num_vram_slots_; }
