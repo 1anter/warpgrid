@@ -2253,6 +2253,8 @@ int main(int argc, char** argv) {
             emodel.tp_master = tp_master;
             if (!dflash2_dir.empty()) {
                 emodel.dflash2_dir = dflash2_dir;
+            } else if (!dspark_path.empty()) {
+                emodel.dflash2_dir = dspark_path;
             } else if (const char* ev = std::getenv("WARPGRID_ERGO_DSPARK_DIR"); ev && ev[0] != '\0') {
                 emodel.dflash2_dir = ev;
             }

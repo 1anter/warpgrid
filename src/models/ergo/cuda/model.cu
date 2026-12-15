@@ -2,6 +2,7 @@
 #include "async_io.hpp"
 #include "models/ergo/cuda/model.hpp"
 #include "cuda/kernels_exl3.cuh"
+#include <cuda_fp8.h>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -1166,18 +1167,144 @@ void ErgoModel::load(const std::string& model_dir, int max_seq, int chunk, int n
     checked_host_alloc(&h_cpu_out_pinned, (size_t)D * max_batch_cpu_out * sizeof(float), "cpu_out");
 
     if (!dflash2_dir.empty()) {
-        if (tp_size > 1) {
-            std::fprintf(stderr, "[warpgrid-ergo-tp] Note: DSpark speculative decoding is disabled when --tp-size > 1 (sharded lm_head)\n");
-            std::fflush(stderr);
-        } else if (lm_head.is_exl3()) {
-            std::fprintf(stderr, "[warpgrid-ergo] Note: DSpark speculative decoding is disabled for EXL3 lm_head\n");
+        if (tp_size > 1 && tp_rank != 0) {
+            std::fprintf(stderr, "[warpgrid-ergo-tp] Rank %d: skipping DSpark load (Rank 0 owns speculative drafting)\n", tp_rank);
             std::fflush(stderr);
         } else {
+            std::function<void(const std::vector<int32_t>&, const int32_t*, __nv_bfloat16*)> gather_unembed_fn;
+            if (lm_head.is_exl3()) {
+                gather_unembed_fn = [this, &st, V, D](const std::vector<int32_t>& hot_map,
+                                                      const int32_t* d_hot_map,
+                                                      __nv_bfloat16* d_out) {
+                    const std::string exl3_p = resolve_exl3_prefix(st, "output.weight");
+                    if (exl3_p.empty()) {
+                        throw std::runtime_error("EXL3 output.weight prefix missing while building DSpark unembed");
+                    }
+                    const uint16_t bpb = validate_exl3_triple(st, exl3_p, V, D);
+                    const int draft_vocab = static_cast<int>(hot_map.size());
+                    const size_t tk_cnt = static_cast<size_t>(D / 16);
+                    const size_t full_tn = static_cast<size_t>(V / 16);
+                    const size_t tile_bytes = static_cast<size_t>(bpb) * sizeof(uint16_t);
+                    const size_t full_row_bytes = full_tn * tile_bytes;
+
+                    std::vector<uint16_t> h_suh((size_t)D), h_svh((size_t)V);
+                    st.read_into(exl3_p + ".suh", h_suh.data(), h_suh.size() * sizeof(uint16_t));
+                    st.read_into(exl3_p + ".svh", h_svh.data(), h_svh.size() * sizeof(uint16_t));
+                    uint16_t* d_suh = nullptr;
+                    uint16_t* d_svh = nullptr;
+                    if (cudaMalloc(&d_suh, h_suh.size() * sizeof(uint16_t)) != cudaSuccess ||
+                        cudaMalloc(&d_svh, h_svh.size() * sizeof(uint16_t)) != cudaSuccess) {
+                        if (d_suh) cudaFree(d_suh);
+                        if (d_svh) cudaFree(d_svh);
+                        throw std::runtime_error("cudaMalloc failed for EXL3 DSpark suh/svh");
+                    }
+                    cudaMemcpyAsync(d_suh, h_suh.data(), h_suh.size() * sizeof(uint16_t), cudaMemcpyHostToDevice, stream);
+                    cudaMemcpyAsync(d_svh, h_svh.data(), h_svh.size() * sizeof(uint16_t), cudaMemcpyHostToDevice, stream);
+
+                    constexpr int kChunkRows = 4096;
+                    const size_t max_chunk_tn = static_cast<size_t>(kChunkRows / 16);
+                    const size_t max_chunk_trellis_bytes = tk_cnt * max_chunk_tn * tile_bytes;
+                    uint8_t* d_trellis_chunk = nullptr;
+                    __nv_bfloat16* d_w_chunk = nullptr;
+                    __nv_bfloat16* d_w_chunk_t = nullptr;
+                    auto cleanup = [&]() {
+                        if (d_trellis_chunk) cudaFree(d_trellis_chunk);
+                        if (d_w_chunk) cudaFree(d_w_chunk);
+                        if (d_w_chunk_t) cudaFree(d_w_chunk_t);
+                        if (d_suh) cudaFree(d_suh);
+                        if (d_svh) cudaFree(d_svh);
+                    };
+                    if (cudaMalloc(&d_trellis_chunk, max_chunk_trellis_bytes) != cudaSuccess ||
+                        cudaMalloc(&d_w_chunk, (size_t)kChunkRows * (size_t)D * sizeof(__nv_bfloat16)) != cudaSuccess ||
+                        cudaMalloc(&d_w_chunk_t, (size_t)kChunkRows * (size_t)D * sizeof(__nv_bfloat16)) != cudaSuccess) {
+                        cleanup();
+                        throw std::runtime_error("cudaMalloc failed for EXL3 DSpark unembed dequant scratch");
+                    }
+                    try {
+                        std::vector<uint8_t> h_trellis_chunk(max_chunk_trellis_bytes);
+                        const auto rs_t = st.resolve(exl3_p + ".trellis");
+                        for (int r0 = 0; r0 < V; r0 += kChunkRows) {
+                            const int cur_c = std::min(kChunkRows, V - r0);
+                            const size_t local_tn = static_cast<size_t>(cur_c / 16);
+                            const size_t local_row_bytes = local_tn * tile_bytes;
+                            const size_t col_off_bytes = static_cast<size_t>(r0 / 16) * tile_bytes;
+                            const size_t cur_bytes = tk_cnt * local_row_bytes;
+                            for (size_t tk = 0; tk < tk_cnt; ++tk) {
+                                SafetensorsFile::pread_resolved(
+                                    rs_t, tk * full_row_bytes + col_off_bytes,
+                                    h_trellis_chunk.data() + tk * local_row_bytes, local_row_bytes);
+                            }
+                            cudaMemcpyAsync(d_trellis_chunk, h_trellis_chunk.data(), cur_bytes, cudaMemcpyHostToDevice, stream);
+                            ergo_exl3_dequant_inner_bf16(d_trellis_chunk, bpb, cur_c, D, d_w_chunk, stream);
+                            ergo_exl3_hadamard128_post_svh_bf16(d_w_chunk, d_suh, cur_c, D, false, stream);
+                            ergo_transpose_bf16(d_w_chunk, d_w_chunk_t, cur_c, D, stream);
+                            ergo_exl3_hadamard128_post_svh_bf16(d_w_chunk_t, d_svh + r0, D, cur_c, false, stream);
+                            ergo_transpose_bf16(d_w_chunk_t, d_w_chunk, D, cur_c, stream);
+                            ergo_gather_chunk_rows_bf16(d_w_chunk, d_hot_map, draft_vocab, r0, cur_c, d_out, D, stream);
+                            cudaStreamSynchronize(stream);
+                        }
+                    } catch (...) {
+                        cleanup();
+                        throw;
+                    }
+                    cleanup();
+                };
+            } else if (tp_size > 1) {
+                gather_unembed_fn = [this, &st, V, D](const std::vector<int32_t>& hot_map,
+                                                      const int32_t* /*d_hot_map*/,
+                                                      __nv_bfloat16* d_out) {
+                    const std::string fp8_name = "output.weight_fp8";
+                    std::string sc_name = "output.weight_scale";
+                    if (!st.has(sc_name) && st.has("output.weight_fp8_scale")) sc_name = "output.weight_fp8_scale";
+                    std::vector<__nv_bfloat16> h_unembed(hot_map.size() * (size_t)D);
+                    if (st.has(fp8_name) && st.has(sc_name)) {
+                        std::vector<float> scales((size_t)V);
+                        st.read_into(sc_name, scales.data(), scales.size() * sizeof(float));
+                        const auto rs = st.resolve(fp8_name);
+                        std::vector<uint8_t> row_fp8((size_t)D);
+                        for (size_t i = 0; i < hot_map.size(); ++i) {
+                            const int32_t r = hot_map[i];
+                            SafetensorsFile::pread_resolved(rs, (size_t)r * (size_t)D, row_fp8.data(), (size_t)D);
+                            const float sc = scales[(size_t)r];
+                            __nv_bfloat16* dst_row = h_unembed.data() + i * (size_t)D;
+                            for (int d = 0; d < D; ++d) {
+                                __nv_fp8_e4m3 q;
+                                q.__x = row_fp8[(size_t)d];
+                                dst_row[d] = __float2bfloat16(static_cast<float>(q) * sc);
+                            }
+                        }
+                    } else {
+                        const auto& meta = st.info("output.weight");
+                        const auto rs = st.resolve("output.weight");
+                        if (meta.dtype == "F32") {
+                            std::vector<float> row_f32((size_t)D);
+                            const size_t row_bytes = (size_t)D * sizeof(float);
+                            for (size_t i = 0; i < hot_map.size(); ++i) {
+                                SafetensorsFile::pread_resolved(rs, (size_t)hot_map[i] * row_bytes, row_f32.data(), row_bytes);
+                                __nv_bfloat16* dst_row = h_unembed.data() + i * (size_t)D;
+                                for (int d = 0; d < D; ++d) dst_row[d] = __float2bfloat16(row_f32[(size_t)d]);
+                            }
+                        } else if (meta.dtype == "BF16") {
+                            const size_t row_bytes = (size_t)D * sizeof(__nv_bfloat16);
+                            for (size_t i = 0; i < hot_map.size(); ++i) {
+                                SafetensorsFile::pread_resolved(
+                                    rs, (size_t)hot_map[i] * row_bytes, h_unembed.data() + i * (size_t)D, row_bytes);
+                            }
+                        } else {
+                            throw std::runtime_error("Unsupported output.weight dtype for TP DSpark unembed: " + meta.dtype);
+                        }
+                    }
+                    cudaMemcpyAsync(d_out, h_unembed.data(), h_unembed.size() * sizeof(__nv_bfloat16),
+                                    cudaMemcpyHostToDevice, stream);
+                    cudaStreamSynchronize(stream);
+                };
+            }
+
             dspark.load(
                 dflash2_dir, d_tok_embeddings,
                 lm_head.fp8, lm_head.scale, lm_head.bf16,
-                V, cublas, stream, max_seq_len, max_chunk, 1,
-                model_dir + "/tokenizer.json", true);
+                V, cublas, stream, max_seq_len, std::min(max_chunk, 1024), 1,
+                model_dir + "/tokenizer.json", true, gather_unembed_fn);
             int max_dk = std::max(1, std::min(max_verify_t - 1, dspark.block_size - 1));
             draft_k = max_dk;
             if (const char* ev = std::getenv("WARPGRID_ERGO_DRAFT_K"); ev && ev[0] != '\0') {

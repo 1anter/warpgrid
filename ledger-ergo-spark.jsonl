@@ -12,3 +12,9 @@
 {"run":"W2.2","commit":"811dc61","lever":"direct_rdma_fp32_allreduce","decode_tps":6.45,"ttft_s":1.30,"vram_hit_pct":95.0,"avail_59_gib":6.1,"avail_53_gib":6.3,"verdict":"kept"}
 {"run":"W2.3","commit":"reverted","lever":"fused_moe_bridge_and_m1_dense_4w_mma","decode_tps":5.46,"ttft_s":1.33,"vram_hit_pct":95.0,"avail_59_gib":6.4,"avail_53_gib":6.3,"verdict":"rejected"}
 {"run":"W2.4","commit":"b31099a","lever":"skip_tcp_sync_step_status_on_gpu_rdma","decode_tps":6.45,"ood_tps":5.07,"ttft_s":1.32,"vram_hit_pct":95.0,"avail_59_gib":5.9,"avail_53_gib":5.8,"verdict":"kept"}
+{"run":"W3.0","commit":"62df1e0","lever":"rebase_origin_main_canonical_async_block_reader","decode_tps":6.38,"ttft_s":1.33,"vram_hit_pct":94.8,"pf_4k_tps":151.1,"pf_8k_tps":173.5,"pf_16k_tps":181.7,"avail_59_gib":7.0,"avail_53_gib":6.7,"verdict":"kept"}
+{"run":"W3.1","commit":"27c6374","lever":"prefill_decoupled_8slot_nvme_l1_overlap_and_promote_guard","pf_4k_tps":149.3,"pf_8k_tps":172.7,"pf_16k_tps":180.5,"post_pf_dec_tps":8.46,"verdict":"kept"}
+{"run":"W3.2","commit":"27c6374","lever":"prefill_max_chunk_8192_vram_budget_86","pf_4k_tps":217.4,"pf_8k_tps":216.3,"pf_16k_tps":230.7,"pf_4k_ttft_s":20.72,"pf_8k_ttft_s":42.35,"pf_16k_ttft_s":80.09,"avail_59_gib":6.5,"avail_53_gib":6.4,"verdict":"kept"}
+{"run":"W3.3","commit":"pending","lever":"ergo_dspark_tp2_exl3_nvfp4_k7","decode_tps":4.13,"mean_a":1.35,"vram_hit_pct":92.4,"nvme_mib_tok":746.9,"avail_59_gib":5.5,"avail_53_gib":6.3,"verdict":"code_kept_runtime_off"}
+{"run":"W3.4","commit":"pending","lever":"ergo_dspark_tp2_exl3_bf16_k7","decode_tps":4.17,"mean_a":1.43,"vram_hit_pct":91.4,"nvme_mib_tok":765.7,"avail_59_gib":6.1,"avail_53_gib":6.4,"verdict":"code_kept_runtime_off"}
+{"run":"W3.5","commit":"pending","lever":"ergo_dspark_tp2_exl3_nvfp4_k3_vocab262k","decode_tps":4.80,"mean_a":1.42,"vram_hit_pct":92.7,"nvme_mib_tok":596.9,"avail_59_gib":4.5,"avail_53_gib":6.3,"verdict":"code_kept_runtime_off"}

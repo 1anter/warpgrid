@@ -3374,4 +3374,55 @@ void ergo_exl3_gemv_f32_in(
     dispatch_ergo_exl3_gemv(xh_scratch, trellis, svh_f16, y_f32, nullptr, M, N, K, bpb, apply_relu2, stream);
 }
 
+__global__ static void ergo_transpose_bf16_kernel(
+    const __nv_bfloat16* __restrict__ src, __nv_bfloat16* __restrict__ dst, int rows, int cols) {
+    __shared__ __nv_bfloat16 tile[32][33];
+    int x = blockIdx.x * 32 + threadIdx.x;
+    int y = blockIdx.y * 32 + threadIdx.y;
+    if (x < cols && y < rows) {
+        tile[threadIdx.y][threadIdx.x] = src[(size_t)y * cols + x];
+    }
+    __syncthreads();
+    int ox = blockIdx.y * 32 + threadIdx.x;
+    int oy = blockIdx.x * 32 + threadIdx.y;
+    if (ox < rows && oy < cols) {
+        dst[(size_t)oy * rows + ox] = tile[threadIdx.x][threadIdx.y];
+    }
+}
+
+void ergo_transpose_bf16(
+    const __nv_bfloat16* src, __nv_bfloat16* dst, int rows, int cols, cudaStream_t stream) {
+    if (rows <= 0 || cols <= 0) return;
+    dim3 block(32, 32);
+    dim3 grid((cols + 31) / 32, (rows + 31) / 32);
+    ergo_transpose_bf16_kernel<<<grid, block, 0, stream>>>(src, dst, rows, cols);
+}
+
+__global__ static void ergo_gather_chunk_rows_bf16_kernel(
+    const __nv_bfloat16* __restrict__ chunk,
+    const int32_t* __restrict__ hot_map,
+    int draft_vocab, int row_start, int chunk_rows,
+    __nv_bfloat16* __restrict__ out, int D) {
+    int i = blockIdx.x;
+    if (i >= draft_vocab) return;
+    int target_row = hot_map[i];
+    int rel = target_row - row_start;
+    if (rel < 0 || rel >= chunk_rows) return;
+    const uint4* src4 = reinterpret_cast<const uint4*>(chunk + (size_t)rel * D);
+    uint4* dst4 = reinterpret_cast<uint4*>(out + (size_t)i * D);
+    int D8 = D >> 3;
+    for (int j = threadIdx.x; j < D8; j += blockDim.x) {
+        dst4[j] = src4[j];
+    }
+}
+
+void ergo_gather_chunk_rows_bf16(
+    const __nv_bfloat16* chunk, const int32_t* d_hot_map,
+    int draft_vocab, int row_start, int chunk_rows,
+    __nv_bfloat16* d_out, int D, cudaStream_t stream) {
+    if (draft_vocab <= 0 || chunk_rows <= 0 || D <= 0) return;
+    ergo_gather_chunk_rows_bf16_kernel<<<draft_vocab, 256, 0, stream>>>(
+        chunk, d_hot_map, draft_vocab, row_start, chunk_rows, d_out, D);
+}
+
 }

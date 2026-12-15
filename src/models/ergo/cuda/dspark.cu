@@ -286,7 +286,8 @@ void ErgoDSpark::load(
     int max_ctx_chunk,
     int n_slots,
     const std::string& tokenizer_json_path,
-    bool fast_nvfp4) {
+    bool fast_nvfp4,
+    std::function<void(const std::vector<int32_t>&, const int32_t*, __nv_bfloat16*)> gather_unembed_fn) {
     target_embed_w = embed_w;
     vocab_size = target_vocab_size;
     cublas = shared_cublas;
@@ -414,7 +415,9 @@ void ErgoDSpark::load(
     {
         int64_t n = (int64_t)draft_vocab_size * hidden_size;
         int blocks = (int)((n + 255) / 256);
-        if (lm_head_fp8 && lm_head_scale) {
+        if (gather_unembed_fn) {
+            gather_unembed_fn(hot_map, d_draft_to_target, tmp_unembed);
+        } else if (lm_head_fp8 && lm_head_scale) {
             ergods_gather_fp8_rows_kernel<<<blocks, 256, 0, stream>>>(
                 lm_head_fp8, lm_head_scale, d_draft_to_target, tmp_unembed, draft_vocab_size, hidden_size);
         } else {

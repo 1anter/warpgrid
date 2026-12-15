@@ -244,4 +244,15 @@ void ergo_argmax_bf16(
     int32_t* d_out_tok,
     int V, cudaStream_t stream);
 
+void ergo_transpose_bf16(
+    const __nv_bfloat16* src,
+    __nv_bfloat16* dst,
+    int rows, int cols, cudaStream_t stream);
+
+void ergo_gather_chunk_rows_bf16(
+    const __nv_bfloat16* chunk,
+    const int32_t* d_hot_map,
+    int draft_vocab, int row_start, int chunk_rows,
+    __nv_bfloat16* d_out, int D, cudaStream_t stream);
+
 }
