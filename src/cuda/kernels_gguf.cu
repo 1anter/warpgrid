@@ -10325,11 +10325,15 @@ void launch_slice_cols_f32(const float* src, float* dst, uint32_t T, uint32_t fu
 }
 
 __global__ void k_cold_moe_remap_ids(const int32_t* __restrict__ topk_ids,
-                                     const int32_t* __restrict__ expert_to_hot,
+                                     const int32_t* __restrict__ expert_to_slot,
                                      int32_t* __restrict__ out_hot_ids,
                                      uint32_t* __restrict__ out_cold_flag,
                                      uint64_t* __restrict__ layer_hit_counts,
-                                     uint32_t n_slots, uint32_t n_experts) {
+                                     uint32_t n_slots, uint32_t n_experts,
+                                     int32_t* __restrict__ out_dyn_ids,
+                                     uint32_t n_hot,
+                                     uint32_t* __restrict__ out_dyn_hit_count,
+                                     uint32_t* __restrict__ out_dyn_slot_hits) {
     uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n_slots) return;
     int32_t e = topk_ids[i];
@@ -10337,28 +10341,51 @@ __global__ void k_cold_moe_remap_ids(const int32_t* __restrict__ topk_ids,
         if (layer_hit_counts != nullptr) {
             atomicAdd(reinterpret_cast<unsigned long long*>(&layer_hit_counts[(uint32_t)e]), 1ULL);
         }
-        if (expert_to_hot != nullptr) {
-            int32_t h = expert_to_hot[(uint32_t)e];
-            if (out_hot_ids != nullptr) out_hot_ids[i] = h;
-            if (h < 0 && out_cold_flag != nullptr) {
-                atomicOr(out_cold_flag, 1u);
+        if (expert_to_slot != nullptr) {
+            int32_t s = expert_to_slot[(uint32_t)e];
+            if (s < 0) {
+                if (out_hot_ids != nullptr) out_hot_ids[i] = -1;
+                if (out_dyn_ids != nullptr) out_dyn_ids[i] = -1;
+                if (out_cold_flag != nullptr) {
+                    atomicOr(out_cold_flag, 1u);
+                }
+            } else if (out_dyn_ids != nullptr && (uint32_t)s >= n_hot) {
+                int32_t dyn = s - (int32_t)n_hot;
+                if (out_hot_ids != nullptr) out_hot_ids[i] = -1;
+                out_dyn_ids[i] = dyn;
+                if (out_dyn_hit_count != nullptr) {
+                    atomicAdd(out_dyn_hit_count, 1u);
+                }
+                if (out_dyn_slot_hits != nullptr) {
+                    atomicAdd(&out_dyn_slot_hits[(uint32_t)dyn], 1u);
+                }
+            } else {
+                if (out_hot_ids != nullptr) out_hot_ids[i] = s;
+                if (out_dyn_ids != nullptr) out_dyn_ids[i] = -1;
             }
-        } else if (out_hot_ids != nullptr) {
-            out_hot_ids[i] = e;
+        } else {
+            if (out_hot_ids != nullptr) out_hot_ids[i] = e;
+            if (out_dyn_ids != nullptr) out_dyn_ids[i] = -1;
         }
-    } else if (out_hot_ids != nullptr) {
-        out_hot_ids[i] = -1;
+    } else {
+        if (out_hot_ids != nullptr) out_hot_ids[i] = -1;
+        if (out_dyn_ids != nullptr) out_dyn_ids[i] = -1;
     }
 }
 
-void launch_cold_moe_remap_ids(const int32_t* topk_ids, const int32_t* expert_to_hot,
+void launch_cold_moe_remap_ids(const int32_t* topk_ids, const int32_t* expert_to_slot,
                                int32_t* out_hot_ids, uint32_t* out_cold_flag,
                                uint64_t* layer_hit_counts,
                                uint32_t n_slots, uint32_t n_experts,
-                               cudaStream_t stream) {
+                               cudaStream_t stream,
+                               int32_t* out_dyn_ids,
+                               uint32_t n_hot,
+                               uint32_t* out_dyn_hit_count,
+                               uint32_t* out_dyn_slot_hits) {
     if (n_slots == 0u || n_experts == 0u) return;
     k_cold_moe_remap_ids<<<(n_slots + 255u) / 256u, 256, 0, stream>>>(
-        topk_ids, expert_to_hot, out_hot_ids, out_cold_flag, layer_hit_counts, n_slots, n_experts);
+        topk_ids, expert_to_slot, out_hot_ids, out_cold_flag, layer_hit_counts,
+        n_slots, n_experts, out_dyn_ids, n_hot, out_dyn_hit_count, out_dyn_slot_hits);
 }
 
 }
