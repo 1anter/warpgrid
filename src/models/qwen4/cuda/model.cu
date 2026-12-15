@@ -2871,7 +2871,7 @@ void Qwen4Model::save_imatrix(const std::string& path) const {
               (std::fwrite(hdr, sizeof(uint32_t), 3, f) == 3) &&
               (std::fwrite(f_moe.data(), sizeof(float), elems, f) == elems) &&
               (std::fwrite(f_attn.data(), sizeof(float), elems, f) == elems);
-    std::fclose(f);
+    ok = (std::fclose(f) == 0) && ok;
     if (!ok) throw std::runtime_error("Failed writing WGIM imatrix file: " + path);
     const double moe_mean = moe_sum / static_cast<double>(std::max<size_t>(1, elems));
     fprintf(stderr, "[warpgrid-qwen4] SPEC-22 saved WGIM v1 imatrix to %s (L=%u, D=%u, tokens=%lld, moe_mean=%.4f, moe_max=%.2f, outlier_ratio=%.1fx)\n",
@@ -6442,9 +6442,23 @@ void Qwen4Model::forward_batch_verify_greedy(
             }
         }
         if (need_serial_replay) {
-            for (int b = 0; b < B; ++b) {
+            const size_t n_taps = (df2.loaded && d_aux_taps &&
+                                   (size_t)B * (size_t)L <= (size_t)max_batch_tokens)
+                                      ? df2.target_layer_ids.size()
+                                      : 0;
+            const size_t tap_stride = (size_t)max_batch_tokens * cfg.hidden_size;
+            const size_t copy_bytes = sizeof(__nv_bfloat16) * (size_t)L * cfg.hidden_size;
+            for (int b = B - 1; b >= 0; --b) {
                 forward_verify_greedy(h_tokens + (size_t)b * L, L, h_positions[b],
                                       h_out_tokens + (size_t)b * L, h_slots[b]);
+                if (b > 0 && n_taps > 0) {
+                    for (size_t ti = 0; ti < n_taps; ++ti) {
+                        __nv_bfloat16* tap_base = d_aux_taps + ti * tap_stride;
+                        Q4_CUDA_CHECK(cudaMemcpyAsync(
+                            tap_base + (size_t)b * L * cfg.hidden_size,
+                            tap_base, copy_bytes, cudaMemcpyDeviceToDevice, stream));
+                    }
+                }
             }
             return;
         }
@@ -6587,7 +6601,13 @@ void Qwen4Model::forward_batch_verify_sampled(
             }
         }
         if (need_serial_replay) {
-            for (int b = 0; b < B; ++b) {
+            const size_t n_taps = (df2.loaded && d_aux_taps &&
+                                   (size_t)B * (size_t)L <= (size_t)max_batch_tokens)
+                                      ? df2.target_layer_ids.size()
+                                      : 0;
+            const size_t tap_stride = (size_t)max_batch_tokens * cfg.hidden_size;
+            const size_t copy_bytes = sizeof(__nv_bfloat16) * (size_t)L * cfg.hidden_size;
+            for (int b = B - 1; b >= 0; --b) {
                 h_out_results[b] = forward_verify_sampled(
                     h_tokens + (size_t)b * L, L, h_positions[b], temps[b], top_ps[b], *rngs[b],
                     think_trackers ? think_trackers[b] : nullptr,
@@ -6596,6 +6616,14 @@ void Qwen4Model::forward_batch_verify_sampled(
                     min_ps ? min_ps[b] : 0.0f,
                     dry_trackers ? dry_trackers[b] : nullptr,
                     h_slots[b]);
+                if (b > 0 && n_taps > 0) {
+                    for (size_t ti = 0; ti < n_taps; ++ti) {
+                        __nv_bfloat16* tap_base = d_aux_taps + ti * tap_stride;
+                        Q4_CUDA_CHECK(cudaMemcpyAsync(
+                            tap_base + (size_t)b * L * cfg.hidden_size,
+                            tap_base, copy_bytes, cudaMemcpyDeviceToDevice, stream));
+                    }
+                }
             }
             return;
         }

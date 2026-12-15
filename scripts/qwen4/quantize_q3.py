@@ -398,7 +398,7 @@ def is_sensitive_dense_tensor(name: str, protect_set: set) -> bool:
     """
     if "qsa" in protect_set and ".indexer." in name:
         return True
-    if "ple" in protect_set and ".ple_embedding." in name:
+    if "ple" in protect_set and (".ple." in name or ".ple_embedding." in name):
         return True
     if "hc" in protect_set and ("input_mix_weight" in name or "block_inject" in name or "hyper_conn" in name):
         return True

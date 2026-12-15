@@ -140,7 +140,10 @@ def test_wgim_roundtrip_and_sensitive_protection():
 
     meta = {"dtype": "BF16", "shape": [2048, 2048]}
     assert not q3.should_quantize_dense_nvfp4("model.language_model.layers.3.self_attn.indexer.q_proj.weight", meta, {"qsa", "ple"})
+    assert not q3.should_quantize_dense_nvfp4("model.language_model.layers.1.ple.key_proj.weight", meta, {"qsa", "ple"})
+    assert not q3.should_quantize_dense_nvfp4("model.language_model.layers.1.ple.value_proj.weight", meta, {"qsa", "ple"})
     assert not q3.should_quantize_dense_nvfp4("model.language_model.layers.1.ple_embedding.key_proj.weight", meta, {"qsa", "ple"})
+    assert q3.should_quantize_dense_nvfp4("model.language_model.layers.1.ple.key_proj.weight", meta, set())
     assert q3.should_quantize_dense_nvfp4("model.language_model.layers.3.self_attn.q_proj.weight", meta, {"qsa", "ple"})
     assert q3.should_quantize_dense_nvfp4("model.language_model.layers.3.self_attn.indexer.q_proj.weight", meta, set())
 
