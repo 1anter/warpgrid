@@ -21746,6 +21746,32 @@ int main() {
 
         fs::remove_all(root, ec);
     });
+    run_test("dflash2_topk_pre_conf_and_vcap_truncation", [] {
+        float peaked[16];
+        for (int i = 0; i < 16; ++i) peaked[i] = (i == 0) ? 10.0f : -10.0f;
+        float p_high = ink::compute_topk_pre_conf(peaked, 16, 10.0f);
+        EXPECT_TRUE(p_high > 0.999f && p_high <= 1.0f);
+
+        float unif[16];
+        for (int i = 0; i < 16; ++i) unif[i] = 2.5f;
+        float p_unif = ink::compute_topk_pre_conf(unif, 16, 2.5f);
+        EXPECT_TRUE(std::fabs(p_unif - (1.0f / 16.0f)) < 1e-4f);
+
+        float confs[7] = {0.95f, 0.92f, 0.08f, 0.05f, 0.05f, 0.05f, 0.05f};
+        int vk = ink::select_vcap_verify_k(1, 7, 128, 2048, confs, 7, 0, 1, nullptr);
+        EXPECT_TRUE(vk >= 1 && vk <= 3);
+
+        // Edge cases: nullptr, non-positive count, and NaN scores/best_score
+        EXPECT_TRUE(ink::compute_topk_pre_conf(nullptr, 16, 1.0f) == 1.0f);
+        EXPECT_TRUE(ink::compute_topk_pre_conf(peaked, 0, 10.0f) == 1.0f);
+        EXPECT_TRUE(ink::compute_topk_pre_conf(peaked, -1, 10.0f) == 1.0f);
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        float p_nan_best = ink::compute_topk_pre_conf(peaked, 16, qnan);
+        EXPECT_TRUE(std::isfinite(p_nan_best) && p_nan_best == 1.0f);
+        float mixed_nan[4] = {2.0f, qnan, 2.0f, -100.0f};
+        float p_mixed_nan = ink::compute_topk_pre_conf(mixed_nan, 4, 2.0f);
+        EXPECT_TRUE(std::isfinite(p_mixed_nan) && std::fabs(p_mixed_nan - 0.5f) < 1e-4f);
+    });
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }
