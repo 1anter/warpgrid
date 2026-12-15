@@ -18,6 +18,7 @@ struct RuntimeProfile {
     double vram_total_mib = 0.0;
     bool low_mem = false;
     bool hybrid_moe = false;
+    bool unified_memory = false;
     int vram_expert_slots = 0;
     int total_experts = 0;
     double cal_h2d_ms = 0.0;

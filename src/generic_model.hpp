@@ -34,6 +34,7 @@
 // other matrix, attention, norms, RoPE and the KV cache stay on this CPU engine.
 #include "gguf_loader.hpp"
 #include "hw_affinity.hpp"
+#include "memory_budget.hpp"
 #include "model_family.hpp"
 #include "plugin_loader.hpp"
 #include "prefix_cache.hpp"
@@ -623,12 +624,15 @@ public:
     bool q8_activations = true;   // INT8 activation GEMM for integer-quantized weights (false: fp32 vec_dot)
     size_t kv_pool_max_bytes = 0; // shared KV block pool cap; 0 = half of physical RAM
     bool quiet = false;
+    int prewarm_threads = 2;
     // Vulkan projection offload (needs a -DWARPGRID_VULKAN build; load() throws otherwise).
     bool use_vulkan = false;
     std::string vulkan_device;    // --vulkan-device: index or case-insensitive name/vendor substring; "" = auto
     std::string vulkan_devices;   // --vulkan-devices: multi-GPU spec ("auto", "all", "0,1", "nvidia,intel")
     bool tp_force = false;        // --tp-force: override anti-straggler guard (e.g. mix discrete GPU + UMA iGPU)
     double vulkan_budget_gb = 0;  // > 0: weight budget on the device (or per GPU in multi-GPU); 0 = automatic
+    /** Resident Vulkan KV in FP16 even when FP32 would fit. */
+    bool vulkan_kv_fp16 = false;
     double ram_budget_gb = 0;     // > 0: host RAM envelope (--ram-budget); 0 = 70% of MemAvailable
     double kv_budget_gb = 0;      // > 0: explicit KV pool cap (--kv-budget-gb)
     // Persistent NVMe prefix cache (--ssd-cache <dir> [--ssd-cache-gb N])
@@ -690,6 +694,14 @@ public:
                         (double)gguf.file_size() / (1024.0 * 1024.0 * 1024.0));
             }
             gguf.prewarm();
+        } else if (prewarm_threads > 0 && should_prewarm_file(gguf.file_size(), read_mem_available_bytes(), read_mem_total_bytes())) {
+            const auto pw0 = std::chrono::steady_clock::now();
+            const size_t pw_bytes = gguf.prewarm_page_cache(prewarm_threads);
+            const double pw_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - pw0).count();
+            if (!quiet) {
+                fprintf(stderr, "[generic] page cache prewarmed: %.2f GB in %.2f s (%.0f MB/s, %d threads)\n",
+                        (double)pw_bytes / 1e9, pw_s, pw_s > 0.0 ? (double)pw_bytes / 1e6 / pw_s : 0.0, prewarm_threads);
+            }
         }
         rope_freq_factors_.clear(); // a reload must not inherit the previous checkpoint's rope_freqs.weight
         family_info = detect_from_gguf(gguf);
@@ -1233,6 +1245,13 @@ public:
     bool vulkan_resident_has_head() const {
 #ifdef WARPGRID_VULKAN
         return vk_ && vk_->resident_has_head();
+#else
+        return false;
+#endif
+    }
+    bool vulkan_resident_kv_fp16() const {
+#ifdef WARPGRID_VULKAN
+        return vk_ && vk_->resident_layers() > 0 && vk_->resident_kv_fp16();
 #else
         return false;
 #endif
@@ -2431,6 +2450,7 @@ private:
 
         auto vk = std::make_unique<VkGgufBackend>();
         vk->init(single_dev_spec, vulkan_budget_gb, host_env);
+        vk->set_weight_source(gguf.path(), gguf.raw_data(), gguf.file_size());
         if (vk_prefill_min_t > 0) vk->set_prefill_min_t(vk_prefill_min_t);
 
         bool has_qkv_bias = false;
@@ -2458,40 +2478,25 @@ private:
         int gpu_kv_seq = 0;
         uint64_t kv_per_layer = 0;
         warpgrid::vulkan::VkKvFmt gpu_kv_fmt = warpgrid::vulkan::VkKvFmt::F32;
+        auto layer_weight_bytes = [](const GenericLayer& L) {
+            uint64_t b = 0;
+            for (const GgufMatrix* w : {&L.wq, &L.wk, &L.wv, &L.wo, &L.w_gate, &L.w_up, &L.w_down})
+                if (w->data) b += (uint64_t)w->N * w->row_bytes;
+            return b;
+        };
         size_t chosen_kl = 0;
         if (!cfg.is_mla && cfg.expert_count == 0 && !layers.empty() && kvd > 0 && req_max_seq > 0 &&
             cfg.head_dim % 4 == 0 && cfg.head_dim <= (int)warpgrid::vulkan::spirv::kAttnMaxHeadDim) {
-            // Keep resident KV within <= 25% (F32), <= 33% (Q8), or <= 40% (Q4) of Vulkan budget and
-            // maxStorageBufferRange. Honor --kv-int4 (Q4, 5.33x vs FP32) and --kv-q8 (Q8, 3.56x vs FP32),
-            // and automatically compress FP32 -> Q8 -> Q4 when long context would otherwise fall back to 0/32!
             const bool can_quant = (cfg.head_dim % (int)warpgrid::vulkan::spirv::kKvQuantBlockElems) == 0;
-            std::vector<warpgrid::vulkan::VkKvFmt> candidates;
-            if (can_quant && kv_type == KvCacheType::Q4) {
-                candidates = has_qkv_bias ? std::vector<warpgrid::vulkan::VkKvFmt>{warpgrid::vulkan::VkKvFmt::Q8}
-                                          : std::vector<warpgrid::vulkan::VkKvFmt>{warpgrid::vulkan::VkKvFmt::Q4};
-            } else if (can_quant && kv_type == KvCacheType::Q8) {
-                candidates = has_qkv_bias ? std::vector<warpgrid::vulkan::VkKvFmt>{warpgrid::vulkan::VkKvFmt::Q8}
-                                          : std::vector<warpgrid::vulkan::VkKvFmt>{warpgrid::vulkan::VkKvFmt::Q8, warpgrid::vulkan::VkKvFmt::Q4};
-            } else if (can_quant) {
-                candidates = has_qkv_bias ? std::vector<warpgrid::vulkan::VkKvFmt>{warpgrid::vulkan::VkKvFmt::F32, warpgrid::vulkan::VkKvFmt::Q8}
-                                          : std::vector<warpgrid::vulkan::VkKvFmt>{warpgrid::vulkan::VkKvFmt::F32, warpgrid::vulkan::VkKvFmt::Q8,
-                                                                                  warpgrid::vulkan::VkKvFmt::Q4};
-            } else {
-                candidates = {warpgrid::vulkan::VkKvFmt::F32};
-            }
+            const std::vector<warpgrid::vulkan::VkKvFmt> candidates = vkb::resident_kv_candidates(
+                can_quant, kv_type == KvCacheType::Q4, kv_type == KvCacheType::Q8, vulkan_kv_fp16, kvd % 2 == 0, has_qkv_bias);
             // Measure how many dense layers (+ LM head) fit purely as weights so KV residency prefers keeping
             // all max_w_layers (+ head) resident first, and never cannibalizes > 4 GPU layers into CPU fallback.
             std::vector<uint64_t> prefix_w(layers.size() + 1, 0);
             size_t max_w_layers = 0;
             for (size_t l = 0; l < layers.size(); ++l) {
                 const GenericLayer& L = layers[l];
-                const uint64_t lw = (L.wq.data ? (uint64_t)L.wq.N * L.wq.row_bytes : 0) +
-                                    (L.wk.data ? (uint64_t)L.wk.N * L.wk.row_bytes : 0) +
-                                    (L.wv.data ? (uint64_t)L.wv.N * L.wv.row_bytes : 0) +
-                                    (L.wo.data ? (uint64_t)L.wo.N * L.wo.row_bytes : 0) +
-                                    (L.w_gate.data ? (uint64_t)L.w_gate.N * L.w_gate.row_bytes : 0) +
-                                    (L.w_up.data ? (uint64_t)L.w_up.N * L.w_up.row_bytes : 0) +
-                                    (L.w_down.data ? (uint64_t)L.w_down.N * L.w_down.row_bytes : 0);
+                const uint64_t lw = layer_weight_bytes(L);
                 prefix_w[l + 1] = prefix_w[l] + lw;
                 if (prefix_w[l + 1] <= vk->remaining_bytes()) max_w_layers = l + 1;
             }
@@ -2503,13 +2508,8 @@ private:
                 const uint64_t headroom = vk->remaining_bytes() - need_w - (4ull << 20);
                 for (auto cand : candidates) {
                     const uint64_t one_tok_one_buf = warpgrid::vulkan::kv_token_bytes(cand, kvd);
-                    const uint64_t kv_cap_budget = std::min<uint64_t>(
-                        headroom,
-                        (cand == warpgrid::vulkan::VkKvFmt::Q4)
-                            ? ((vk->budget_bytes() * 2ull) / 5ull)
-                            : (cand == warpgrid::vulkan::VkKvFmt::Q8)
-                                  ? (vk->budget_bytes() / 3ull)
-                                  : (vk->budget_bytes() / 4ull));
+                    const uint64_t kv_cap_budget =
+                        vkb::resident_kv_budget(cand, vk->shares_host_ram(), vk->budget_bytes(), headroom, need_w);
                     const uint64_t kv_one_bytes = (uint64_t)req_max_seq * one_tok_one_buf;
                     const uint64_t total_kv_bytes = (uint64_t)keep_layers * 2ull * kv_one_bytes;
                     if (kv_one_bytes <= vk->device_info().max_storage_buffer_range && total_kv_bytes <= kv_cap_budget) {
@@ -2550,13 +2550,7 @@ private:
             VkLayerIds& id = vk_ids_[l];
             // Check if keeping KV headroom for already-resident layers + this layer fits.
             const bool want_res = (kv_per_layer > 0 && !L.is_moe && (l == 0 || kv_reserved == l * kv_per_layer));
-            const uint64_t layer_w_est = (L.wq.data ? (uint64_t)L.wq.N * L.wq.row_bytes : 0) +
-                                         (L.wk.data ? (uint64_t)L.wk.N * L.wk.row_bytes : 0) +
-                                         (L.wv.data ? (uint64_t)L.wv.N * L.wv.row_bytes : 0) +
-                                         (L.wo.data ? (uint64_t)L.wo.N * L.wo.row_bytes : 0) +
-                                         (L.w_gate.data ? (uint64_t)L.w_gate.N * L.w_gate.row_bytes : 0) +
-                                         (L.w_up.data ? (uint64_t)L.w_up.N * L.w_up.row_bytes : 0) +
-                                         (L.w_down.data ? (uint64_t)L.w_down.N * L.w_down.row_bytes : 0);
+            const uint64_t layer_w_est = layer_weight_bytes(L);
             if (want_res && vk->remaining_bytes() >= layer_w_est + kv_reserved + kv_per_layer + (1ull << 20)) {
                 id.q = up(L.wq); id.k = up(L.wk); id.v = up(L.wv); id.o = up(L.wo);
                 id.gate = up(L.w_gate); id.up = up(L.w_up); id.down = up(L.w_down);

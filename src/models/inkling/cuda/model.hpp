@@ -369,6 +369,7 @@ public:
     bool low_mem = false;
     bool disable_vision = false;
     bool hybrid_moe = false;
+    bool integrated_gpu = false;
     bool no_hybrid_moe = false;
     bool max_slots_explicit = false;
     bool max_chunk_explicit = false;

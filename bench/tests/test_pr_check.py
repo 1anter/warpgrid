@@ -156,6 +156,32 @@ class PrCheckProfilesTest(unittest.TestCase):
         self.assertGreater(batch["ttft_ms"]["p50"], 0.0)
         self.assertGreaterEqual(max_in_flight, 4)
 
+    def test_edge_profile_throughput_and_quality(self):
+        with FakeServer(token_delay=0.0005, first_token_delay=0.002) as server:
+            report = run_pr_check(
+                server.url,
+                profile="edge",
+                label="Jetson Orin Nano 8GB / Q3",
+                timeout=30.0,
+            )
+
+        self.assertTrue(report["passed"])
+        self.assertEqual(report["profile"], "edge")
+        self.assertEqual(report["repeats"], 1)
+        case_ids = [c["id"] for c in report["throughput"]]
+        self.assertEqual(case_ids, ["p512_d48", "p2048_d48"])
+        for case in report["throughput"]:
+            self.assertEqual(case["concurrency"], 1)
+            self.assertEqual(case["max_tokens"], 48)
+            self.assertEqual(case["repeats"], 1)
+            self.assertTrue(case["passed"])
+
+        q_map = {q["id"]: q for q in report["quality"]}
+        self.assertEqual(set(q_map.keys()), {"health_models", "streaming_parity", "stop_sequences", "coherence_code"})
+        for q in q_map.values():
+            self.assertEqual(q["status"], "pass", msg=f"quality check {q['id']} failed: {q['details']}")
+        self.assertEqual(q_map["coherence_code"]["compile_total"], 1)
+
     def test_c4_batch_tracks_error_rate_and_fails(self):
         with FakeServer(token_delay=0.0005, first_token_delay=0.002, fail_every_n=4) as server:
             report = run_pr_check(

@@ -16,6 +16,9 @@
 #include <unistd.h>
 #endif
 #include <algorithm>
+#include <atomic>
+#include <system_error>
+#include <thread>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -3014,6 +3017,51 @@ public:
     GgufFile(const GgufFile&) = delete;
     GgufFile& operator=(const GgufFile&) = delete;
     ~GgufFile() { close(); }
+
+    /**
+     * Reads the whole file sequentially in large blocks on up to `threads` threads (the caller is one
+     * of them) so the mapping is served from the page cache instead of random page faults. Returns
+     * the bytes read; 0 when no file is open. A helper thread that cannot start leaves its range to
+     * the threads that did.
+     */
+    size_t prewarm_page_cache(int threads) const {
+        if (!base_ || size_ == 0) return 0;
+        int fd = ::open(path_.c_str(), O_RDONLY);
+        if (fd < 0) return 0;
+#if defined(POSIX_FADV_SEQUENTIAL)
+        ::posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+#endif
+        constexpr size_t kBlock = 8ULL << 20;
+        const size_t nblocks = (size_ + kBlock - 1) / kBlock;
+        const int n = std::max(1, std::min<int>(threads, (int)std::min<size_t>(nblocks, 64)));
+        std::atomic<size_t> next{0}, total{0};
+        auto drain = [&]() {
+            std::vector<uint8_t> buf(kBlock);
+            for (size_t b = next.fetch_add(1); b < nblocks; b = next.fetch_add(1)) {
+                const size_t off = b * kBlock;
+                const size_t want = std::min(kBlock, size_ - off);
+                size_t got = 0;
+                while (got < want) {
+                    const ssize_t r = ::pread(fd, buf.data(), want - got, (off_t)(off + got));
+                    if (r <= 0) break;
+                    got += (size_t)r;
+                }
+                total.fetch_add(got);
+            }
+        };
+        std::vector<std::thread> pool;
+        for (int t = 1; t < n; ++t) {
+            try {
+                pool.emplace_back(drain);
+            } catch (const std::system_error&) {
+                break;
+            }
+        }
+        drain();
+        for (auto& th : pool) th.join();
+        ::close(fd);
+        return total.load();
+    }
 
     static bool has_gguf_magic(const std::string& path) {
 #ifdef _WIN32

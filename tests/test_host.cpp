@@ -133,6 +133,9 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "metal/metal_smallbox.hpp"
 #include "../src/tier_policy.hpp"
 #include "../src/telemetry.hpp"
+#include "../src/memory_budget.hpp"
+#include "../src/expert_eviction.hpp"
+#include "../src/qwen4_expert_stream.hpp"
 #include "../src/tokenizer.hpp"
 #include "../src/tp_comm.hpp"
 #include "../src/vision_preprocess.hpp"
@@ -2788,6 +2791,150 @@ static void write_synthetic_safetensors(const std::string& path, const std::stri
     }
 }
 
+static void test_safetensors_pread_batch_matches_read_slice() {
+    std::string path = "/tmp/warpgrid_pread_batch_" + std::to_string((int)getpid()) + ".safetensors";
+    std::mt19937 rng(4242);
+    const size_t n0 = 4096 + 13, n1 = 65536 + 7, n2 = 333;
+    std::vector<uint8_t> payload(n0 + n1 + n2);
+    for (auto& b : payload) b = (uint8_t)(rng() & 0xFF);
+    std::string hdr = "{\"a\":{\"dtype\":\"U8\",\"shape\":[" + std::to_string(n0) + "],\"data_offsets\":[0," + std::to_string(n0) + "]},"
+                      "\"b\":{\"dtype\":\"U8\",\"shape\":[" + std::to_string(n1) + "],\"data_offsets\":[" + std::to_string(n0) + "," + std::to_string(n0 + n1) + "]},"
+                      "\"c\":{\"dtype\":\"U8\",\"shape\":[" + std::to_string(n2) + "],\"data_offsets\":[" + std::to_string(n0 + n1) + "," + std::to_string(n0 + n1 + n2) + "]}}";
+    write_synthetic_safetensors(path, hdr, payload);
+
+    SafetensorsFile st;
+    st.open(path);
+
+    struct Want { std::string name; size_t off, n; };
+    std::vector<Want> wants = {{"a", 0, n0}, {"b", 1000, 50000}, {"c", 17, 300}, {"b", n1 - 1, 1}, {"a", 5, 0}};
+    for (int threads : {1, 4}) {
+        std::vector<std::vector<uint8_t>> got(wants.size()), ref(wants.size());
+        std::vector<SafetensorsFile::SliceRequest> reqs;
+        for (size_t i = 0; i < wants.size(); ++i) {
+            got[i].assign(wants[i].n + 1, 0xAB);
+            ref[i].assign(wants[i].n + 1, 0xAB);
+            st.read_slice(wants[i].name, wants[i].off, ref[i].data(), wants[i].n);
+            reqs.push_back({wants[i].name, wants[i].off, got[i].data(), wants[i].n});
+        }
+        st.pread_batch(reqs, threads);
+        for (size_t i = 0; i < wants.size(); ++i) EXPECT_TRUE(got[i] == ref[i]);
+    }
+
+    st.pread_batch({}, 4);
+
+    for (int threads : {1, 4}) {
+        std::vector<uint8_t> head(32, 0), tail(16, 0), untouched(8, 0xCD);
+        st.pread_batch({{"a", 0, head.data(), head.size()}, {"", 0, untouched.data(), 0},
+                        {"c", n2 - tail.size(), tail.data(), tail.size()}}, threads);
+        EXPECT_TRUE(std::equal(head.begin(), head.end(), payload.begin()));
+        EXPECT_TRUE(std::equal(tail.begin(), tail.end(), payload.end() - (std::ptrdiff_t)tail.size()));
+        EXPECT_TRUE(std::all_of(untouched.begin(), untouched.end(), [](uint8_t b) { return b == 0xCD; }));
+    }
+
+    bool threw = false;
+    std::vector<uint8_t> sink(16);
+    try {
+        st.pread_batch({{"c", n2 - 4, sink.data(), 8}}, 2);
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    EXPECT_TRUE(threw);
+
+    threw = false;
+    try {
+        st.pread_batch({{"missing", 0, sink.data(), 1}}, 2);
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    EXPECT_TRUE(threw);
+
+    for (const char* bad : {"c", "missing"}) {
+        std::vector<uint8_t> valid(64, 0xAB);
+        threw = false;
+        try {
+            st.pread_batch({{"a", 0, valid.data(), valid.size()}, {bad, std::string(bad) == "c" ? n2 - 4 : 0, sink.data(), 8}}, 4);
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        EXPECT_TRUE(threw);
+        EXPECT_TRUE(std::all_of(valid.begin(), valid.end(), [](uint8_t b) { return b == 0xAB; }));
+    }
+    ::unlink(path.c_str());
+}
+
+static void test_direct_read_span_covers_slice_with_aligned_bounds() {
+    struct Case { uint64_t off; size_t n; size_t align; };
+    for (const Case& c : {Case{0, 4096, 4096}, Case{1, 1, 4096}, Case{4095, 2, 4096}, Case{8192, 1, 4096},
+                          Case{12345, 999999, 4096}, Case{700, 100, 512}, Case{1024, 512, 512}}) {
+        const auto sp = SafetensorsFile::direct_read_span(c.off, c.n, c.align);
+        EXPECT_EQ(sp.start % c.align, (uint64_t)0);
+        EXPECT_EQ(sp.len % c.align, (size_t)0);
+        EXPECT_EQ(sp.start + sp.head, c.off);
+        EXPECT_TRUE(sp.head < c.align);
+        EXPECT_TRUE(sp.start + sp.len >= c.off + c.n);
+        EXPECT_TRUE(sp.start + sp.len < c.off + c.n + c.align);
+    }
+    const auto exact = SafetensorsFile::direct_read_span(8192, 4096, 4096);
+    EXPECT_EQ(exact.start, (uint64_t)8192);
+    EXPECT_EQ(exact.len, (size_t)4096);
+    EXPECT_EQ(exact.head, (size_t)0);
+}
+
+static void test_safetensors_pread_batch_direct_matches_buffered() {
+    std::string path = "/var/tmp/warpgrid_pread_direct_" + std::to_string((int)getpid()) + ".safetensors";
+    std::mt19937 rng(777);
+    const size_t n0 = 4096 * 3 + 5, n1 = (size_t)9 * 1024 * 1024 + 4099, n2 = 77;
+    std::vector<uint8_t> payload(n0 + n1 + n2);
+    for (auto& b : payload) b = (uint8_t)(rng() & 0xFF);
+    std::string hdr = "{\"a\":{\"dtype\":\"U8\",\"shape\":[" + std::to_string(n0) + "],\"data_offsets\":[0," + std::to_string(n0) + "]},"
+                      "\"b\":{\"dtype\":\"U8\",\"shape\":[" + std::to_string(n1) + "],\"data_offsets\":[" + std::to_string(n0) + "," + std::to_string(n0 + n1) + "]},"
+                      "\"c\":{\"dtype\":\"U8\",\"shape\":[" + std::to_string(n2) + "],\"data_offsets\":[" + std::to_string(n0 + n1) + "," + std::to_string(n0 + n1 + n2) + "]}}";
+    write_synthetic_safetensors(path, hdr, payload);
+
+    SafetensorsFile st;
+    st.open(path);
+
+    struct Want { std::string name; size_t off, n; };
+    std::vector<Want> wants = {{"a", 0, n0}, {"b", 3, n1 - 3}, {"b", 4096, 8192}, {"c", 1, 70},
+                               {"a", n0 - 1, 1}, {"", 0, 0}, {"b", n1 - 4097, 4097}};
+    size_t want_bytes = 0;
+    for (const auto& w : wants) want_bytes += w.n;
+    for (int threads : {1, 4}) {
+        const uint64_t before = st.direct_bytes_read();
+        std::vector<std::vector<uint8_t>> got(wants.size()), ref(wants.size());
+        std::vector<SafetensorsFile::SliceRequest> reqs;
+        for (size_t i = 0; i < wants.size(); ++i) {
+            got[i].assign(wants[i].n + 3, 0xAB);
+            ref[i].assign(wants[i].n + 3, 0xAB);
+            if (wants[i].n > 0) st.read_slice(wants[i].name, wants[i].off, ref[i].data() + 1, wants[i].n);
+            reqs.push_back({wants[i].name, wants[i].off, got[i].data() + 1, wants[i].n});
+        }
+        st.pread_batch(reqs, threads, true);
+        for (size_t i = 0; i < wants.size(); ++i) EXPECT_TRUE(got[i] == ref[i]);
+        if (st.direct_io_available()) {
+            EXPECT_EQ(st.direct_bytes_read() - before, (uint64_t)want_bytes);
+        } else {
+            EXPECT_EQ(st.direct_bytes_read(), before);
+        }
+    }
+
+    const uint64_t before_buffered = st.direct_bytes_read();
+    std::vector<uint8_t> plain(64, 0);
+    st.pread_batch({{"a", 0, plain.data(), plain.size()}}, 2);
+    EXPECT_EQ(st.direct_bytes_read(), before_buffered);
+    EXPECT_TRUE(std::equal(plain.begin(), plain.end(), payload.begin()));
+
+    bool threw = false;
+    std::vector<uint8_t> sink(16);
+    try {
+        st.pread_batch({{"c", n2 - 4, sink.data(), 8}}, 2, true);
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    EXPECT_TRUE(threw);
+    ::unlink(path.c_str());
+}
+
 static void test_safetensors_multishard_and_hardening() {
     namespace fs = std::filesystem;
     std::string base = (fs::temp_directory_path() / ("warpgrid_multishard_test_" + std::to_string((int)getpid()))).string();
@@ -4501,6 +4648,7 @@ static ink::RuntimeProfile make_test_runtime_profile() {
     p.vram_total_mib = 98304.0;
     p.low_mem = true;
     p.hybrid_moe = true;
+    p.unified_memory = true;
     p.vram_expert_slots = 96;
     p.total_experts = 3072;
     p.cal_h2d_ms = 0.412;
@@ -4545,6 +4693,7 @@ static void test_runtime_profile_json_and_escaping() {
     EXPECT_TRUE(rp["low_mem"].as_bool());
     EXPECT_TRUE(rp["hybrid_moe"].as_bool());
     EXPECT_EQ(rp["vram_expert_slots"].as_int(), 96);
+    EXPECT_TRUE(rp["unified_memory"].as_bool());
     EXPECT_EQ(rp["total_experts"].as_int(), 3072);
     EXPECT_TRUE(std::abs(rp["cal_h2d_ms"].as_double() - 0.412) < 1e-9);
     EXPECT_TRUE(std::abs(rp["cal_cpu_m1_ms"].as_double() - 0.75) < 1e-9);
@@ -4584,6 +4733,7 @@ static void test_runtime_profile_prometheus_metrics() {
     EXPECT_TRUE(prom.find("\nwarpgrid_calibration_cpu_m1_ms 0.7500\n") != std::string::npos);
     EXPECT_TRUE(prom.find("\nwarpgrid_calibration_cpu_m4_ms 1.9000\n") != std::string::npos);
     EXPECT_TRUE(prom.find("\nwarpgrid_vram_expert_slots 96.0000\n") != std::string::npos);
+    EXPECT_TRUE(prom.find("\nwarpgrid_unified_memory 1.0000\n") != std::string::npos);
     EXPECT_TRUE(prom.find("# TYPE warpgrid_host_mem_available_bytes gauge\n") != std::string::npos);
     EXPECT_TRUE(prom.find("# TYPE warpgrid_ttft_ms_p95 gauge\n") != std::string::npos);
     const std::string info = "warpgrid_runtime_info{kv_format=\"K=Q8_0/V=Q4_1+Sink16 \\\"x\\\"\\\\\","
@@ -4654,6 +4804,500 @@ static void test_ttft_percentiles_poll_only() {
     std::string prom2 = m.format_prometheus();
     EXPECT_TRUE(prom2.find("\nwarpgrid_ttft_ms_p95 100.0000\n") != std::string::npos);
     EXPECT_TRUE(prom2.find(" inf\n") == std::string::npos && prom2.find("nan\n") == std::string::npos);
+}
+
+static std::vector<int> inkling_like_schedule() {
+    std::vector<int> s;
+    for (int l = 0; l < 6; ++l) s.push_back(l);
+    for (int pass = 0; pass < 4; ++pass)
+        for (int l = 6; l < 18; ++l) s.push_back(l);
+    for (int l = 18; l < 24; ++l) s.push_back(l);
+    return s;
+}
+
+static void test_layer_schedule_tracker_learns_period_and_next_use() {
+    ink::LayerScheduleTracker t;
+    EXPECT_TRUE(!t.learned());
+    EXPECT_EQ(t.distance_to_next_use(7), ink::LayerScheduleTracker::kUnknown);
+    const auto sched = inkling_like_schedule();
+    for (int l : sched) t.on_layer(l);
+    EXPECT_TRUE(!t.learned());
+    t.on_layer(0);
+    EXPECT_TRUE(t.learned());
+    EXPECT_EQ(t.period_length(), sched.size());
+    EXPECT_EQ(t.distance_to_next_use(0), (uint64_t)sched.size());
+    EXPECT_EQ(t.distance_to_next_use(1), (uint64_t)1);
+    EXPECT_EQ(t.distance_to_next_use(6), (uint64_t)6);
+    for (int l = 1; l <= 17; ++l) t.on_layer(l);
+    EXPECT_EQ(t.distance_to_next_use(6), (uint64_t)1);
+    EXPECT_EQ(t.distance_to_next_use(17), (uint64_t)12);
+    EXPECT_EQ(t.distance_to_next_use(18), (uint64_t)37);
+    EXPECT_EQ(t.distance_to_next_use(3), (uint64_t)(sched.size() - 17 + 3));
+    EXPECT_EQ(t.distance_to_next_use(99), ink::LayerScheduleTracker::kUnknown);
+    EXPECT_EQ(t.distance_to_next_use(-1), ink::LayerScheduleTracker::kUnknown);
+    t.reset();
+    EXPECT_TRUE(!t.learned());
+}
+
+static void test_rehit_protection_halves_once_per_pool_turn() {
+    std::vector<uint32_t> rehits = {4, 1, 0, 7};
+    uint64_t loads = 0;
+    EXPECT_TRUE(!ink::age_rehits_after_load(rehits, loads));
+    EXPECT_TRUE(!ink::age_rehits_after_load(rehits, loads));
+    EXPECT_TRUE(!ink::age_rehits_after_load(rehits, loads));
+    EXPECT_EQ(rehits[0], 4u);
+    EXPECT_TRUE(ink::age_rehits_after_load(rehits, loads));
+    EXPECT_EQ(rehits[0], 2u);
+    EXPECT_EQ(rehits[1], 0u);
+    EXPECT_EQ(rehits[2], 0u);
+    EXPECT_EQ(rehits[3], 3u);
+    EXPECT_EQ(loads, (uint64_t)0);
+    for (int i = 0; i < 8; ++i) ink::age_rehits_after_load(rehits, loads);
+    EXPECT_EQ(rehits[0], 0u);
+    EXPECT_EQ(rehits[3], 0u);
+    std::vector<uint32_t> none;
+    EXPECT_TRUE(!ink::age_rehits_after_load(none, loads));
+}
+
+static void test_select_expert_victim_prefers_empty_then_furthest_layer_then_lru() {
+    ink::LayerScheduleTracker cold;
+    std::vector<int> layer = {3, 5, -1, 4};
+    std::vector<uint64_t> touch = {9, 2, 0, 5};
+    std::vector<uint32_t> rehits = {0, 0, 0, 0};
+    auto allow_all = [](int) { return true; };
+    auto L = [&](int i) { return layer[(size_t)i]; };
+    auto U = [&](int i) { return touch[(size_t)i]; };
+    auto R = [&](int i) { return rehits[(size_t)i]; };
+    EXPECT_EQ(ink::select_expert_victim(4, cold, L, U, R, allow_all), 2);
+    layer[2] = 6;
+    touch[2] = 7;
+    EXPECT_EQ(ink::select_expert_victim(4, cold, L, U, R, allow_all), 1);
+    EXPECT_EQ(ink::select_expert_victim(4, cold, L, U, R, [](int i) { return i != 1; }), 3);
+    EXPECT_EQ(ink::select_expert_victim(4, cold, L, U, R, [](int) { return false; }), -1);
+    EXPECT_EQ(ink::select_expert_victim(0, cold, L, U, R, allow_all), -1);
+
+    ink::LayerScheduleTracker t;
+    for (int l : inkling_like_schedule()) t.on_layer(l);
+    t.on_layer(0);
+    for (int l = 1; l <= 17; ++l) t.on_layer(l);
+    layer = {6, 18, 2, 17};
+    touch = {1, 2, 3, 4};
+    EXPECT_EQ(ink::select_expert_victim(4, t, L, U, R, allow_all), 2);
+    layer[2] = 7;
+    EXPECT_EQ(ink::select_expert_victim(4, t, L, U, R, allow_all), 1);
+    layer = {9, 9, 9, 9};
+    touch = {8, 3, 6, 4};
+    EXPECT_EQ(ink::select_expert_victim(4, t, L, U, R, allow_all), 1);
+
+    layer = {2, 6, 18, 7};
+    touch = {1, 2, 3, 4};
+    rehits = {3, 0, 1, 2};
+    EXPECT_EQ(ink::select_expert_victim(4, t, L, U, R, allow_all), 1);
+    rehits[1] = 1;
+    EXPECT_EQ(ink::select_expert_victim(4, t, L, U, R, allow_all), 0);
+    EXPECT_EQ(ink::select_expert_victim(4, t, L, U, R, [](int i) { return i != 0; }), 1);
+}
+
+static void test_layer_schedule_next_layer_and_expert_usage_history() {
+    ink::LayerScheduleTracker t;
+    EXPECT_EQ(t.next_layer(), -1);
+    const auto sched = inkling_like_schedule();
+    for (int l : sched) t.on_layer(l);
+    EXPECT_EQ(t.next_layer(), -1);
+    t.on_layer(0);
+    EXPECT_EQ(t.next_layer(), 1);
+    for (int l = 1; l <= 17; ++l) t.on_layer(l);
+    EXPECT_EQ(t.next_layer(), 6);
+    for (size_t i = 18; i < sched.size(); ++i) t.on_layer(sched[i]);
+    EXPECT_EQ(t.next_layer(), 0);
+    t.on_layer(5);
+    EXPECT_EQ(t.next_layer(), -1);
+
+    ink::ExpertUsageHistory h;
+    EXPECT_TRUE(h.last_visit(3).empty());
+    h.begin_visit(3);
+    h.record(3, 7);
+    h.record(3, 2);
+    h.record(3, 7);
+    EXPECT_TRUE((h.last_visit(3) == std::vector<int>{7, 2}));
+    h.begin_visit(4);
+    h.record(4, 1);
+    EXPECT_TRUE((h.last_visit(3) == std::vector<int>{7, 2}));
+    h.begin_visit(3);
+    EXPECT_TRUE(h.last_visit(3).empty());
+    h.record(3, 5);
+    EXPECT_TRUE((h.last_visit(3) == std::vector<int>{5}));
+    EXPECT_TRUE((h.last_visit(4) == std::vector<int>{1}));
+    h.record(-1, 2);
+    h.begin_visit(-2);
+    EXPECT_TRUE(h.last_visit(-1).empty());
+    h.reset();
+    EXPECT_TRUE(h.last_visit(4).empty());
+}
+
+static void test_qwen4_expert_pool_maps_routed_ids_to_slots_and_reports_loads() {
+    ink::Qwen4ExpertSlotPool pool(8, 2, 16);
+    EXPECT_EQ(pool.num_slots(), 8);
+    const int32_t ids[4] = {3, 5, 3, 7};
+    int32_t slots[4] = {-9, -9, -9, -9};
+    auto loads = pool.acquire(0, ids, 4, slots);
+    EXPECT_EQ(loads.size(), (size_t)3);
+    EXPECT_EQ(slots[0], slots[2]);
+    EXPECT_TRUE(slots[0] != slots[1] && slots[0] != slots[3] && slots[1] != slots[3]);
+    for (int i = 0; i < 4; ++i) EXPECT_TRUE(slots[i] >= 0 && slots[i] < 8);
+    for (const auto& ld : loads) {
+        EXPECT_EQ(ld.layer, 0);
+        EXPECT_EQ(pool.slot_of(0, ld.expert), ld.slot);
+    }
+    EXPECT_EQ(pool.slot_of(0, 5), slots[1]);
+    EXPECT_EQ(pool.slot_of(1, 5), -1);
+    EXPECT_EQ(pool.stats().misses, (uint64_t)3);
+
+    const int32_t again[2] = {7, 3};
+    int32_t slots2[2] = {-9, -9};
+    EXPECT_TRUE(pool.acquire(0, again, 2, slots2).empty());
+    EXPECT_EQ(slots2[0], slots[3]);
+    EXPECT_EQ(slots2[1], slots[0]);
+    EXPECT_EQ(pool.stats().hits, (uint64_t)2);
+
+    const int32_t bad[3] = {-1, 16, 4};
+    int32_t slots3[3] = {0, 0, 0};
+    auto loads3 = pool.acquire(1, bad, 3, slots3);
+    EXPECT_EQ(slots3[0], -1);
+    EXPECT_EQ(slots3[1], -1);
+    EXPECT_TRUE(slots3[2] >= 0);
+    EXPECT_EQ(loads3.size(), (size_t)1);
+    EXPECT_EQ(loads3[0].expert, 4);
+    EXPECT_EQ(loads3[0].layer, 1);
+}
+
+static void test_qwen4_expert_pool_prefetch_skips_pinned_and_counts_hits() {
+    ink::Qwen4ExpertSlotPool pool(6, 2, 16);
+    const int32_t cur[4] = {1, 2, 3, 4};
+    int32_t pinned[4];
+    EXPECT_EQ(pool.acquire(0, cur, 4, pinned).size(), (size_t)4);
+    const int32_t pred[4] = {5, 6, 7, 8};
+    auto pf = pool.prefetch(1, pred, 4, 8);
+    EXPECT_EQ(pf.size(), (size_t)2);
+    for (const auto& ld : pf) {
+        EXPECT_EQ(ld.layer, 1);
+        for (int p : pinned) EXPECT_TRUE(ld.slot != p);
+    }
+    EXPECT_EQ(pool.stats().prefetch_issued, (uint64_t)2);
+    for (int i = 0; i < 4; ++i) EXPECT_EQ(pool.slot_of(0, cur[i]), pinned[i]);
+
+    const int32_t used[2] = {pf[0].expert, pf[1].expert};
+    int32_t s[2];
+    EXPECT_TRUE(pool.acquire(1, used, 2, s).empty());
+    EXPECT_EQ(pool.stats().prefetch_hits, (uint64_t)2);
+    EXPECT_EQ(s[0], pf[0].slot);
+
+    const int32_t resident[1] = {used[0]};
+    EXPECT_TRUE(pool.prefetch(1, resident, 1, 8).empty());
+    const int32_t many[3] = {9, 10, 11};
+    EXPECT_EQ(pool.prefetch(0, many, 3, 1).size(), (size_t)1);
+}
+
+static void test_qwen4_expert_pool_evicts_one_off_loads_before_rehit_experts() {
+    ink::Qwen4ExpertSlotPool pool(4, 3, 16);
+    int32_t s[2];
+    const int32_t a[2] = {1, 2};
+    const int32_t b[2] = {3, 4};
+    const int32_t c[2] = {5, 6};
+    pool.acquire(0, a, 2, s);
+    pool.acquire(1, b, 2, s);
+    pool.acquire(0, a, 2, s);
+    EXPECT_EQ(pool.acquire(2, c, 2, s).size(), (size_t)2);
+    EXPECT_TRUE(pool.slot_of(0, 1) >= 0);
+    EXPECT_TRUE(pool.slot_of(0, 2) >= 0);
+    EXPECT_EQ(pool.slot_of(1, 3), -1);
+    EXPECT_EQ(pool.slot_of(1, 4), -1);
+
+    ink::Qwen4ExpertSlotPool small(4, 1, 16);
+    const int32_t five[5] = {0, 1, 2, 3, 4};
+    int32_t s5[5];
+    bool threw = false;
+    try {
+        small.acquire(0, five, 5, s5);
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    EXPECT_TRUE(threw);
+
+    int32_t one;
+    const int32_t e1[1] = {1};
+    auto ld = small.acquire(0, e1, 1, &one);
+    EXPECT_EQ(ld.size(), (size_t)1);
+    small.invalidate(one);
+    EXPECT_EQ(small.slot_of(0, 1), -1);
+    EXPECT_EQ(small.acquire(0, e1, 1, &one).size(), (size_t)1);
+}
+
+static void test_qwen4_expert_stream_plan_and_ple_history() {
+    const uint64_t GiB = 1ull << 30;
+    const uint64_t one = 1856ull << 10;
+    auto fits = ink::qwen4_plan_expert_stream(64 * GiB, 4 * GiB, one, 40, 256, 0, 0.0);
+    EXPECT_TRUE(!fits.stream);
+    auto tight = ink::qwen4_plan_expert_stream(6 * GiB, 2 * GiB, one, 40, 256, 0, 0.0);
+    EXPECT_TRUE(tight.stream);
+    EXPECT_EQ(tight.slots, (int)((6 * GiB - 2 * GiB - ink::kQwen4StreamReserveBytes) / one));
+    auto budget = ink::qwen4_plan_expert_stream(6 * GiB, 2 * GiB, one, 40, 256, 0, 1.0);
+    EXPECT_EQ(budget.slots, (int)(GiB / one));
+    auto forced = ink::qwen4_plan_expert_stream(64 * GiB, 4 * GiB, one, 2, 256, 1, 0.0);
+    EXPECT_TRUE(forced.stream);
+    EXPECT_EQ(forced.slots, 512);
+    EXPECT_TRUE(!ink::qwen4_plan_expert_stream(1 * GiB, 4 * GiB, one, 40, 256, -1, 0.0).stream);
+    auto capped = ink::qwen4_plan_expert_stream(6 * GiB, 2 * GiB, one, 40, 256, 1, 10.0);
+    EXPECT_EQ(capped.slots, tight.slots);
+
+    const uint64_t ckpt = 47 * GiB;
+    EXPECT_TRUE(ink::qwen4_should_stream_experts(true, 1, false, false, ckpt, 6 * GiB));
+    EXPECT_TRUE(!ink::qwen4_should_stream_experts(true, 1, false, false, 4 * GiB, 6 * GiB));
+    EXPECT_TRUE(!ink::qwen4_should_stream_experts(false, 1, false, false, ckpt, 30 * GiB));
+    EXPECT_TRUE(!ink::qwen4_should_stream_experts(true, 2, false, false, ckpt, 6 * GiB));
+    EXPECT_TRUE(ink::qwen4_should_stream_experts(false, 1, true, false, 4 * GiB, 30 * GiB));
+    EXPECT_TRUE(!ink::qwen4_should_stream_experts(true, 1, true, true, ckpt, 6 * GiB));
+    bool threw = false;
+    try {
+        ink::qwen4_plan_expert_stream(6 * GiB, 2 * GiB, one, 40, 256, 0, 0.25);
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    EXPECT_TRUE(threw);
+
+    int64_t hist[2] = {248044, 248044};
+    const int32_t three[3] = {10, 11, 12};
+    ink::qwen4_ple_advance_hist(hist, three, 3);
+    EXPECT_EQ(hist[0], (int64_t)11);
+    EXPECT_EQ(hist[1], (int64_t)12);
+    const int32_t single[1] = {5};
+    ink::qwen4_ple_advance_hist(hist, single, 1);
+    EXPECT_EQ(hist[0], (int64_t)12);
+    EXPECT_EQ(hist[1], (int64_t)5);
+    ink::qwen4_ple_advance_hist(hist, single, 0);
+    EXPECT_EQ(hist[1], (int64_t)5);
+
+    // Mixed Q3 + Q2 dual-pool planner
+    const uint64_t q3_one = 1277964ull;
+    const uint64_t q2_one = 884748ull;
+    auto pure_q3 = ink::qwen4_plan_mixed_expert_stream(4500ull << 20, 0, q3_one, 40, q2_one, 0, 256, 1, 0.0);
+    EXPECT_TRUE(pure_q3.stream);
+    EXPECT_EQ(pure_q3.secondary_slots, 0);
+    EXPECT_TRUE(pure_q3.primary_slots > 3000);
+    auto pure_q2 = ink::qwen4_plan_mixed_expert_stream(4500ull << 20, 0, q3_one, 0, q2_one, 40, 256, 1, 0.0);
+    EXPECT_TRUE(pure_q2.stream);
+    EXPECT_EQ(pure_q2.primary_slots, 0);
+    EXPECT_TRUE(pure_q2.secondary_slots > pure_q3.primary_slots);
+    // 12 Q3 layers + 28 Q2 layers in ~4.0 GiB: both pools >= 256, total slots > pure Q3, fits budget
+    const uint64_t avail_45 = 4500ull << 20;
+    const uint64_t pool_budget = avail_45 - ink::kQwen4StreamReserveBytes;
+    auto mix = ink::qwen4_plan_mixed_expert_stream(avail_45, 0, q3_one, 12, q2_one, 28, 256, 1, 0.0);
+    EXPECT_TRUE(mix.stream);
+    EXPECT_TRUE(mix.primary_slots >= 256);
+    EXPECT_TRUE(mix.secondary_slots >= 256);
+    EXPECT_TRUE(mix.primary_slots + mix.secondary_slots > pure_q3.primary_slots);
+    EXPECT_TRUE((uint64_t)mix.primary_slots * q3_one + (uint64_t)mix.secondary_slots * q2_one <= pool_budget);
+    // Edge case: 1 Q3 layer + 39 Q2 layers clamps primary to 256 (full layer)
+    auto mix_1 = ink::qwen4_plan_mixed_expert_stream(avail_45, 0, q3_one, 1, q2_one, 39, 256, 1, 0.0);
+    EXPECT_EQ(mix_1.primary_slots, 256);
+    EXPECT_TRUE(mix_1.secondary_slots >= 256);
+    // Under-budget throws
+    bool mix_threw = false;
+    try {
+        ink::qwen4_plan_mixed_expert_stream(1 * GiB, 0, q3_one, 12, q2_one, 28, 256, 1, 0.4);
+    } catch (const std::runtime_error&) {
+        mix_threw = true;
+    }
+    EXPECT_TRUE(mix_threw);
+}
+
+static void test_qwen4_io_uring_registered_files_and_buffers() {
+#ifdef __linux__
+    ink::Qwen4IoUringReader ring(16, true, false);
+    if (!ring.available()) return; // Kernel/sandbox without io_uring: skip gracefully.
+
+    char tmpl[] = "/tmp/wg_iouring_test_XXXXXX";
+    int fd = ::mkstemp(tmpl);
+    EXPECT_TRUE(fd >= 0);
+    ::unlink(tmpl);
+
+    std::vector<uint8_t> file_data(16384);
+    for (size_t i = 0; i < file_data.size(); ++i) file_data[i] = static_cast<uint8_t>((i * 131 + 17) & 0xFF);
+    ssize_t wr = ::pwrite(fd, file_data.data(), file_data.size(), 0);
+    EXPECT_EQ(wr, static_cast<ssize_t>(file_data.size()));
+
+    EXPECT_TRUE(ring.register_files({fd}));
+    EXPECT_EQ(ring.registered_files_count(), (size_t)1);
+    EXPECT_EQ(ring.lookup_fixed_fd(fd), 0);
+
+    // 1. Test readv_batch with registered fixed file
+    std::vector<uint8_t> part_a(1024, 0), part_b(2048, 0);
+    struct iovec iov[2] = {{part_a.data(), part_a.size()}, {part_b.data(), part_b.size()}};
+    ink::Qwen4IoUringReader::ReadvReq rv{fd, 0, 512, iov, 2, 3072};
+    ring.readv_batch(&rv, 1);
+    EXPECT_TRUE(std::memcmp(part_a.data(), file_data.data() + 512, 1024) == 0);
+    EXPECT_TRUE(std::memcmp(part_b.data(), file_data.data() + 1536, 2048) == 0);
+
+    // 2. Test register_bounce_buffers + read_fixed_batch (including near-EOF min_expected)
+    ring.register_bounce_buffers(2, 8192);
+    EXPECT_EQ(ring.bounce_slots(), (size_t)2);
+    EXPECT_TRUE(ring.bounce_slot_bytes() >= 8192);
+
+    ink::Qwen4IoUringReader::ReadFixedReq rf[2] = {
+        {fd, 0, 1024, ring.bounce_ptr(0), 4096, 0, 4096},
+        {fd, 0, 14336, ring.bounce_ptr(1), 4096, 1, 2048}, // crosses EOF at 16384, min_expected=2048
+    };
+    ring.read_fixed_batch(rf, 2);
+    EXPECT_TRUE(std::memcmp(ring.bounce_ptr(0), file_data.data() + 1024, 4096) == 0);
+    EXPECT_TRUE(std::memcmp(ring.bounce_ptr(1), file_data.data() + 14336, 2048) == 0);
+
+    ::close(fd);
+#endif
+}
+
+static void test_schedule_aware_eviction_rereads_less_than_lru_on_inkling_loop() {
+    const auto sched = inkling_like_schedule();
+    const int E = 64, K = 8, slots = 200, tokens = 24;
+    auto run = [&](bool aware) {
+        std::mt19937 rng(2024);
+        std::vector<int> slot_layer(slots, -1), slot_expert(slots, -1);
+        std::vector<uint64_t> slot_touch(slots, 0);
+        std::vector<uint32_t> slot_rehits(slots, 0);
+        ink::LayerScheduleTracker tracker;
+        uint64_t clock = 0, misses = 0;
+        for (int tok = 0; tok < tokens; ++tok) {
+            for (size_t step = 0; step < sched.size(); ++step) {
+                const int layer = sched[step];
+                if (aware) tracker.on_layer(layer);
+                std::vector<int> chosen;
+                while ((int)chosen.size() < K) {
+                    const int e = (rng() % 4 == 0) ? (int)(rng() % E) : (int)((layer * 7 + (int)(rng() % 8)) % E);
+                    if (std::find(chosen.begin(), chosen.end(), e) == chosen.end()) chosen.push_back(e);
+                }
+                for (int e : chosen) {
+                    int hit = -1;
+                    for (int i = 0; i < slots; ++i)
+                        if (slot_layer[(size_t)i] == layer && slot_expert[(size_t)i] == e) hit = i;
+                    if (hit < 0) {
+                        ++misses;
+                        hit = ink::select_expert_victim(
+                            slots, tracker, [&](int i) { return slot_layer[(size_t)i]; },
+                            [&](int i) { return slot_touch[(size_t)i]; },
+                            [&](int i) { return aware ? slot_rehits[(size_t)i] : 0u; },
+                            [&](int i) {
+                                return !(slot_layer[(size_t)i] == layer &&
+                                         std::find(chosen.begin(), chosen.end(), slot_expert[(size_t)i]) != chosen.end());
+                            });
+                        slot_layer[(size_t)hit] = layer;
+                        slot_expert[(size_t)hit] = e;
+                        slot_rehits[(size_t)hit] = 0;
+                    } else {
+                        ++slot_rehits[(size_t)hit];
+                    }
+                    slot_touch[(size_t)hit] = ++clock;
+                }
+            }
+        }
+        return misses;
+    };
+    const uint64_t lru = run(false), aware = run(true);
+    printf("  [expert-eviction] inkling-like loop: LRU misses=%llu, schedule-aware misses=%llu\n",
+           (unsigned long long)lru, (unsigned long long)aware);
+    EXPECT_TRUE(aware * 10 <= lru * 8);
+}
+
+static void test_should_prewarm_file_only_when_it_fits_with_reserve() {
+    constexpr size_t GiB = 1ULL << 30, MiB = 1ULL << 20;
+    const size_t total = 7485 * MiB;
+    EXPECT_TRUE(ink::should_prewarm_file(4920 * MiB, 6800 * MiB, total));
+    EXPECT_TRUE(!ink::should_prewarm_file(6 * GiB, 6800 * MiB, total));
+    EXPECT_TRUE(ink::should_prewarm_file(5 * GiB, 6 * GiB, total));
+    EXPECT_TRUE(!ink::should_prewarm_file(5 * GiB + 1, 6 * GiB, total));
+    EXPECT_TRUE(!ink::should_prewarm_file(1 * GiB, 0, total));
+    EXPECT_TRUE(!ink::should_prewarm_file(0, 6 * GiB, total));
+}
+
+static void test_expert_pool_budget_discrete_keeps_free_minus_reserve() {
+    constexpr size_t GiB = 1ULL << 30, MiB = 1ULL << 20;
+    ink::ExpertPoolInputs in;
+    in.integrated = false;
+    in.total_bytes = 8 * GiB;
+    in.free_bytes = 6 * GiB;
+    in.mem_available_bytes = 30 * GiB;
+    EXPECT_EQ(ink::plan_expert_pool_bytes(in), 6 * GiB - 420 * MiB);
+    in.requested_gb = 5.0;
+    EXPECT_EQ(ink::plan_expert_pool_bytes(in), 3 * GiB);
+    in.requested_gb = 1.0;
+    EXPECT_EQ(ink::plan_expert_pool_bytes(in), (size_t)0);
+    in.requested_gb = 0.0;
+    in.free_bytes = 100 * MiB;
+    EXPECT_EQ(ink::plan_expert_pool_bytes(in), (size_t)0);
+}
+
+static void test_device_headroom_integrated_uses_mem_available_and_host_reserve() {
+    constexpr size_t GiB = 1ULL << 30, MiB = 1ULL << 20;
+    ink::ExpertPoolInputs in;
+    in.integrated = true;
+    in.total_bytes = 7485 * MiB;
+    in.free_bytes = 6 * GiB;
+    in.mem_available_bytes = 5 * GiB;
+    EXPECT_EQ(ink::integrated_host_reserve_bytes(in.total_bytes), 1 * GiB);
+    EXPECT_EQ(ink::integrated_host_reserve_bytes(64 * GiB), 8 * GiB);
+    EXPECT_EQ(ink::device_headroom_bytes(in), 4 * GiB);
+    in.mem_available_bytes = 0;
+    EXPECT_EQ(ink::device_headroom_bytes(in), 5 * GiB);
+    in.mem_available_bytes = 768 * MiB;
+    EXPECT_EQ(ink::device_headroom_bytes(in), (size_t)0);
+}
+
+static void test_expert_pool_auto_on_integrated_keeps_small_reserve() {
+    constexpr size_t GiB = 1ULL << 30, MiB = 1ULL << 20;
+    EXPECT_EQ(ink::integrated_pool_reserve_bytes(7485 * MiB), 512 * MiB);
+    EXPECT_EQ(ink::integrated_pool_reserve_bytes(64 * GiB), 4 * GiB);
+    ink::ExpertPoolInputs in;
+    in.integrated = true;
+    in.total_bytes = 7485 * MiB;
+    in.free_bytes = 6 * GiB;
+    in.mem_available_bytes = 5 * GiB;
+    EXPECT_EQ(ink::plan_expert_pool_bytes(in), 5 * GiB - 512 * MiB);
+    in.mem_available_bytes = 0;
+    EXPECT_EQ(ink::plan_expert_pool_bytes(in), 6 * GiB - 512 * MiB);
+    in.mem_available_bytes = 400 * MiB;
+    EXPECT_EQ(ink::plan_expert_pool_bytes(in), (size_t)0);
+    in.total_bytes = 64 * GiB;
+    in.mem_available_bytes = 40 * GiB;
+    EXPECT_EQ(ink::plan_expert_pool_bytes(in), 36 * GiB);
+}
+
+static void test_expert_pool_budget_integrated_request_is_pool_size() {
+    constexpr size_t GiB = 1ULL << 30, MiB = 1ULL << 20;
+    ink::ExpertPoolInputs in;
+    in.integrated = true;
+    in.total_bytes = 7485 * MiB;
+    in.free_bytes = 2 * GiB;
+    in.mem_available_bytes = 4 * GiB;
+    in.requested_gb = 1.5;
+    EXPECT_EQ(ink::plan_expert_pool_bytes(in), 3 * GiB / 2);
+    in.requested_gb = 10.0;
+    EXPECT_EQ(ink::plan_expert_pool_bytes(in), 4 * GiB - 512 * MiB);
+}
+
+static void test_hybrid_decision_integrated_counts_host_reserve() {
+    constexpr size_t GiB = 1ULL << 30;
+    ink::ExpertPoolInputs dgpu;
+    dgpu.integrated = false;
+    dgpu.total_bytes = 8 * GiB;
+    dgpu.free_bytes = 6 * GiB;
+    EXPECT_EQ(ink::device_headroom_bytes(dgpu), 6 * GiB);
+    EXPECT_TRUE(!ink::should_enable_hybrid(7 * GiB / 2, dgpu));
+    EXPECT_TRUE(ink::should_enable_hybrid(5 * GiB, dgpu));
+
+    ink::ExpertPoolInputs igpu = dgpu;
+    igpu.integrated = true;
+    igpu.mem_available_bytes = 4 * GiB;
+    EXPECT_EQ(ink::device_headroom_bytes(igpu), 3 * GiB);
+    EXPECT_TRUE(ink::should_enable_hybrid(7 * GiB / 2, igpu));
+    EXPECT_TRUE(!ink::should_enable_hybrid(2 * GiB, igpu));
 }
 
 static void test_host_meminfo_reader() {
@@ -7383,6 +8027,29 @@ static void test_generic_kv_block_pool_serves_openai_requests() {
 }
 
 // ---- Codex E7.1 review, H2: tokenizer.ggml.pre pre-tokenizers (contractions, digits, whitespace) ----
+static void test_gguf_prewarm_reads_whole_file_and_keeps_tensors() {
+    e7::TinySpec s;
+    s.arch = "llama";
+    s.seed = 9611;
+    const std::string path = e7::tmp_path("prewarm.gguf");
+    e7::build_tiny_gguf(s, path);
+    ink::gguf::GgufFile g;
+    g.open(path);
+    std::vector<std::vector<uint8_t>> before;
+    for (const auto& t : g.tensors()) before.emplace_back(t.data, t.data + t.nbytes);
+    for (int threads : {1, 3}) {
+        EXPECT_EQ(g.prewarm_page_cache(threads), g.file_size());
+        size_t i = 0;
+        for (const auto& t : g.tensors()) {
+            EXPECT_TRUE(std::equal(before[i].begin(), before[i].end(), t.data));
+            ++i;
+        }
+    }
+    ink::gguf::GgufFile closed;
+    EXPECT_EQ(closed.prewarm_page_cache(2), (size_t)0);
+    std::remove(path.c_str());
+}
+
 static void test_gguf_pretokenizers_contractions_digits_whitespace() {
     using ink::Tokenizer;
     using PT = Tokenizer::PreTokenizer;
@@ -9457,7 +10124,9 @@ static void test_arm64_i8mm_and_4x8_neon_gemm_bit_exact() {
 #ifdef WARPGRID_VULKAN
 // ---- Frente A (Marco A1): Vulkan Full-Layer Resident + Q5_K end-to-end parity & 1-submit/token ----
 static void test_generic_vulkan_resident_parity_and_single_submit() {
-    for (int variant = 0; variant < 2; ++variant) {
+    for (int run = 0; run < 4; ++run) {
+        const int variant = run % 2;
+        const bool kv16 = run >= 2;
         e7::TinySpec s;
         s.arch = (variant == 0) ? "llama" : "qwen3_7";
         s.bias = (variant == 1);
@@ -9474,6 +10143,7 @@ static void test_generic_vulkan_resident_parity_and_single_submit() {
         cpu.q8_activations = false; // compare FP32 CPU reference vs FP32 Vulkan activations
         vk.use_vulkan = true;
         vk.vulkan_device = "auto";
+        vk.vulkan_kv_fp16 = kv16;
         cpu.load(path, 64, 64, 2);
         try {
             vk.load(path, 64, 64, 2);
@@ -9485,6 +10155,7 @@ static void test_generic_vulkan_resident_parity_and_single_submit() {
 
         EXPECT_EQ(vk.vulkan_resident_layers(), vk.cfg.num_layers);
         EXPECT_TRUE(vk.vulkan_resident_has_head());
+        EXPECT_EQ(vk.vulkan_resident_kv_fp16(), kv16);
         EXPECT_EQ(vk.vulkan_resident_submits(), (uint64_t)0);
 
         auto toks = e7::test_tokens(11, R.nV, 9520 + variant);
@@ -9537,6 +10208,7 @@ static void test_generic_vulkan_resident_parity_and_single_submit() {
             cpu_srv.q8_activations = false;
             vk_srv.use_vulkan = true;
             vk_srv.vulkan_device = "auto";
+            vk_srv.vulkan_kv_fp16 = kv16;
             cpu_srv.load(path, 128, 64, 2);
             vk_srv.load(path, 128, 64, 2);
             const int32_t bt[2] = {0, 1};
@@ -9603,10 +10275,92 @@ static void test_generic_vulkan_resident_parity_and_single_submit() {
             }
         }
 
-        printf("  [vk-resident] %s (backend=%s, resident=%d/%d+head): prefill+4 decode+reset+server-ext PASS, 1 submit/token\n",
-               s.arch.c_str(), vk.backend_name(), vk.vulkan_resident_layers(), vk.cfg.num_layers);
+        printf("  [vk-resident] %s kv=%s (backend=%s, resident=%d/%d+head): prefill+4 decode+reset+server-ext PASS, 1 submit/token\n",
+               s.arch.c_str(), kv16 ? "fp16" : "fp32", vk.backend_name(), vk.vulkan_resident_layers(), vk.cfg.num_layers);
         std::remove(path.c_str());
     }
+}
+
+static void test_generic_vulkan_nonresident_batch_syncs_unmirrored_slot0_kv() {
+    e7::TinySpec s;
+    s.arch = "llama";
+    s.vk_all_quants = true;
+    s.seed = 9540;
+    const std::string path = e7::tmp_path("vk_nonres_sync.gguf");
+    const e7::RefModel R = e7::build_tiny_gguf(s, path);
+
+    ink::GenericTransformerModel cpu, vk;
+    cpu.quiet = vk.quiet = true;
+    cpu.n_threads = vk.n_threads = 2;
+    cpu.q8_activations = false;
+    vk.use_vulkan = true;
+    vk.vulkan_device = "auto";
+    cpu.load(path, 64, 64, 2);
+    try {
+        vk.load(path, 64, 64, 2);
+    } catch (const std::exception& e) {
+        printf("  [vk-nonres] skipping (%s)\n", e.what());
+        std::remove(path.c_str());
+        return;
+    }
+
+    auto parity = [&](const float* a, const float* b, const char* tag) {
+        double maxd = 0.0, scale = 0.0;
+        int ac = 0, av = 0;
+        for (int v = 0; v < R.nV; ++v) {
+            maxd = std::max(maxd, (double)std::fabs(a[v] - b[v]));
+            scale = std::max(scale, (double)std::fabs(a[v]));
+            if (a[v] > a[ac]) ac = v;
+            if (b[v] > b[av]) av = v;
+        }
+        const double cos = e7::cosine(b, a, R.nV);
+        if (!(maxd <= 5e-3 * scale + 1e-4 && cos > 0.9999 && ac == av)) {
+            fprintf(stderr, "  [vk-nonres] %s mismatch: maxd=%.3e scale=%.3f cos=%.6f argmax=%d vs %d\n",
+                    tag, maxd, scale, cos, av, ac);
+            EXPECT_TRUE(false);
+        }
+    };
+
+    auto t0 = e7::test_tokens(12, R.nV, 9541);
+    auto t1 = e7::test_tokens(4, R.nV, 9542);
+    std::vector<float> lc, lv;
+
+    cpu.forward_logits(t0.data(), 7, 0, lc, 0);
+    vk.forward_logits(t0.data(), 7, 0, lv, 0);
+    parity(lc.data(), lv.data(), "slot0-prefill");
+    for (int p = 7; p < 9; ++p) {
+        cpu.forward_logits(&t0[(size_t)p], 1, p, lc, 0);
+        vk.forward_logits(&t0[(size_t)p], 1, p, lv, 0);
+        parity(lc.data(), lv.data(), "slot0-resident-decode");
+    }
+    EXPECT_TRUE(vk.vulkan_resident_submits() >= (uint64_t)3);
+
+    cpu.forward_logits(t1.data(), 2, 0, lc, 1);
+    vk.forward_logits(t1.data(), 2, 0, lv, 1);
+    parity(lc.data(), lv.data(), "slot1-prefill");
+
+    const uint64_t before_batch = vk.vulkan_resident_submits();
+    const int32_t bt[2] = {t0[9], t1[2]};
+    const int32_t bs[2] = {0, 1};
+    const int32_t bp[2] = {9, 2};
+    std::vector<float> bc, bv;
+    cpu.forward_batch_decode_logits(bt, bs, bp, 2, bc);
+    vk.forward_batch_decode_logits(bt, bs, bp, 2, bv);
+    EXPECT_EQ(vk.vulkan_resident_submits(), before_batch);
+    EXPECT_EQ(bv.size(), (size_t)2 * (size_t)R.V);
+    if (bv.size() == (size_t)2 * (size_t)R.V && bc.size() == bv.size()) {
+        parity(bc.data(), bv.data(), "batch-slot0-after-sync");
+        parity(bc.data() + R.V, bv.data() + R.V, "batch-slot1");
+    }
+
+    for (int p = 10; p < 12; ++p) {
+        cpu.forward_logits(&t0[(size_t)p], 1, p, lc, 0);
+        vk.forward_logits(&t0[(size_t)p], 1, p, lv, 0);
+        parity(lc.data(), lv.data(), "slot0-resident-after-batch");
+    }
+
+    printf("  [vk-nonres] resident slot-0 KV (9 tokens, unmirrored) synced before non-resident batch PASS\n");
+    std::remove(path.c_str());
 }
 
 static void test_generic_vulkan_zero_copy_uma_parity() {
@@ -10287,6 +11041,16 @@ static void test_generic_mla_deepseek_v2_forward_and_latent_kv_vs_fp64() {
 }
 
 // ---- Frente A (Marco A5b): ARM64 FP16/BF16 native dot kernels + SVE2/SME2 runtime dispatch + parse_cpu_isa ----
+static void test_arm64_build_uses_neon_dot_when_host_supports_it() {
+    using namespace ink::gguf;
+#if (defined(__aarch64__) || defined(__arm64__)) && defined(__linux__)
+    constexpr unsigned long kHwcapAsimddp = 1UL << 20;
+    if ((::getauxval(AT_HWCAP) & kHwcapAsimddp) == 0 || std::getenv("WARPGRID_NO_NEON_DOT")) return;
+    EXPECT_TRUE(WG_GGUF_NEON_DOT == 1);
+    EXPECT_TRUE(q8_active_isa() == Q8Isa::NeonDot || q8_active_isa() == Q8Isa::NeonI8mm);
+#endif
+}
+
 static void test_arm64_fp16_bf16_sve2_sme2_dispatch_and_kernels() {
     using namespace ink::gguf;
 
@@ -13888,6 +14652,9 @@ int main() {
     run_test("test_adaptive_batch_verify_k_full_width_and_stochastic_policy", test_adaptive_batch_verify_k_full_width_and_stochastic_policy);
     run_test("test_pack_sparse_dry_block_and_overflow", test_pack_sparse_dry_block_and_overflow);
     run_test("test_safetensors_multishard_and_hardening", test_safetensors_multishard_and_hardening);
+    run_test("test_safetensors_pread_batch_matches_read_slice", test_safetensors_pread_batch_matches_read_slice);
+    run_test("test_direct_read_span_covers_slice_with_aligned_bounds", test_direct_read_span_covers_slice_with_aligned_bounds);
+    run_test("test_safetensors_pread_batch_direct_matches_buffered", test_safetensors_pread_batch_direct_matches_buffered);
     run_test("test_ssd_prefix_cache_store_roundtrip_and_integrity", test_ssd_prefix_cache_store_roundtrip_and_integrity);
     run_test("test_ssd_cache_dir_list_parsing_and_single_dir_compat", test_ssd_cache_dir_list_parsing_and_single_dir_compat);
     run_test("test_ssd_striped_4dir_roundtrip_and_distribution", test_ssd_striped_4dir_roundtrip_and_distribution);
@@ -13922,6 +14689,22 @@ int main() {
     run_test("test_runtime_profile_prometheus_metrics", test_runtime_profile_prometheus_metrics);
     run_test("test_ttft_percentiles_poll_only", test_ttft_percentiles_poll_only);
     run_test("test_host_meminfo_reader", test_host_meminfo_reader);
+    run_test("test_expert_pool_budget_discrete_keeps_free_minus_reserve", test_expert_pool_budget_discrete_keeps_free_minus_reserve);
+    run_test("test_device_headroom_integrated_uses_mem_available_and_host_reserve", test_device_headroom_integrated_uses_mem_available_and_host_reserve);
+    run_test("test_expert_pool_auto_on_integrated_keeps_small_reserve", test_expert_pool_auto_on_integrated_keeps_small_reserve);
+    run_test("test_expert_pool_budget_integrated_request_is_pool_size", test_expert_pool_budget_integrated_request_is_pool_size);
+    run_test("test_hybrid_decision_integrated_counts_host_reserve", test_hybrid_decision_integrated_counts_host_reserve);
+    run_test("test_should_prewarm_file_only_when_it_fits_with_reserve", test_should_prewarm_file_only_when_it_fits_with_reserve);
+    run_test("test_layer_schedule_tracker_learns_period_and_next_use", test_layer_schedule_tracker_learns_period_and_next_use);
+    run_test("test_rehit_protection_halves_once_per_pool_turn", test_rehit_protection_halves_once_per_pool_turn);
+    run_test("test_select_expert_victim_prefers_empty_then_furthest_layer_then_lru", test_select_expert_victim_prefers_empty_then_furthest_layer_then_lru);
+    run_test("test_schedule_aware_eviction_rereads_less_than_lru_on_inkling_loop", test_schedule_aware_eviction_rereads_less_than_lru_on_inkling_loop);
+    run_test("test_layer_schedule_next_layer_and_expert_usage_history", test_layer_schedule_next_layer_and_expert_usage_history);
+    run_test("test_qwen4_expert_pool_maps_routed_ids_to_slots_and_reports_loads", test_qwen4_expert_pool_maps_routed_ids_to_slots_and_reports_loads);
+    run_test("test_qwen4_expert_pool_prefetch_skips_pinned_and_counts_hits", test_qwen4_expert_pool_prefetch_skips_pinned_and_counts_hits);
+    run_test("test_qwen4_expert_pool_evicts_one_off_loads_before_rehit_experts", test_qwen4_expert_pool_evicts_one_off_loads_before_rehit_experts);
+    run_test("test_qwen4_expert_stream_plan_and_ple_history", test_qwen4_expert_stream_plan_and_ple_history);
+    run_test("test_qwen4_io_uring_registered_files_and_buffers", test_qwen4_io_uring_registered_files_and_buffers);
     run_test("test_collect_runtime_profile_requires_fallback", test_collect_runtime_profile_requires_fallback);
     run_test("test_dashboard_runtime_profile_cards_safe_dom", test_dashboard_runtime_profile_cards_safe_dom);
     run_test("test_lifecycle_paths_and_state_roundtrip", test_lifecycle_paths_and_state_roundtrip);
@@ -13949,6 +14732,7 @@ int main() {
     run_test("test_generic_tokenizer_templates_and_unsupported_archs", test_generic_tokenizer_templates_and_unsupported_archs);
     run_test("test_generic_kv_block_pool_serves_openai_requests", test_generic_kv_block_pool_serves_openai_requests);
     run_test("test_gguf_pretokenizers_contractions_digits_whitespace", test_gguf_pretokenizers_contractions_digits_whitespace);
+    run_test("test_gguf_prewarm_reads_whole_file_and_keeps_tensors", test_gguf_prewarm_reads_whole_file_and_keeps_tensors);
     run_test("test_generic_llama3_rope_scaling", test_generic_llama3_rope_scaling);
     run_test("test_gguf_legacy_quants_bit_layout", test_gguf_legacy_quants_bit_layout);
     run_test("test_generic_smollm3_nope_parity", test_generic_smollm3_nope_parity);
@@ -13991,12 +14775,14 @@ int main() {
     run_test("test_arm64_i8mm_and_4x8_neon_gemm_bit_exact", test_arm64_i8mm_and_4x8_neon_gemm_bit_exact);
 #ifdef WARPGRID_VULKAN
     run_test("test_generic_vulkan_resident_parity_and_single_submit", test_generic_vulkan_resident_parity_and_single_submit);
+    run_test("test_generic_vulkan_nonresident_batch_syncs_unmirrored_slot0_kv", test_generic_vulkan_nonresident_batch_syncs_unmirrored_slot0_kv);
     run_test("test_generic_vulkan_zero_copy_uma_parity", test_generic_vulkan_zero_copy_uma_parity);
     run_test("test_generic_vulkan_heterogeneous_tp_parity", test_generic_vulkan_heterogeneous_tp_parity);
 #endif
     run_test("test_generic_deepseek_v3_group_limited_routing", test_generic_deepseek_v3_group_limited_routing);
     run_test("test_generic_mla_deepseek_v2_forward_and_latent_kv_vs_fp64", test_generic_mla_deepseek_v2_forward_and_latent_kv_vs_fp64);
     run_test("test_arm64_fp16_bf16_sve2_sme2_dispatch_and_kernels", test_arm64_fp16_bf16_sve2_sme2_dispatch_and_kernels);
+    run_test("test_arm64_build_uses_neon_dot_when_host_supports_it", test_arm64_build_uses_neon_dot_when_host_supports_it);
     run_test("test_loop_guard_intra_gen_ngram_and_session_analyzer", test_loop_guard_intra_gen_ngram_and_session_analyzer);
     run_test("test_default_top_k_propagation_and_overrides", test_default_top_k_propagation_and_overrides);
 #ifndef _WIN32

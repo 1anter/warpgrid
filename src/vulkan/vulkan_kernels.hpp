@@ -253,14 +253,15 @@ inline uint64_t bound_bytes(const BufView& v) {
 //   F32: 128 B / 32 elems (1.00x)
 //   Q8:   36 B / 32 elems (3.56x vs FP32) — f32 d + 32 biased uint8, cos > 0.99995
 //   Q4:   24 B / 32 elems (5.33x vs FP32) — f32 mn + f32 d + 32 asymmetric 4-bit nibbles
-enum class VkKvFmt : uint8_t { F32 = 0, Q8 = 1, Q4 = 2 };
+enum class VkKvFmt : uint8_t { F32 = 0, Q8 = 1, Q4 = 2, F16 = 3 };
 
 constexpr const char* kv_fmt_name(VkKvFmt f) {
-    return f == VkKvFmt::Q4 ? "Q4" : (f == VkKvFmt::Q8 ? "Q8" : "F32");
+    return f == VkKvFmt::Q4 ? "Q4" : (f == VkKvFmt::Q8 ? "Q8" : (f == VkKvFmt::F16 ? "F16" : "F32"));
 }
 constexpr uint64_t kv_token_bytes(VkKvFmt f, uint64_t kv_dim) {
     if (f == VkKvFmt::Q8) return (kv_dim / spirv::kKvQuantBlockElems) * spirv::kKvQ8BlockWords * 4ull;
     if (f == VkKvFmt::Q4) return (kv_dim / spirv::kKvQuantBlockElems) * spirv::kKvQ4BlockWords * 4ull;
+    if (f == VkKvFmt::F16) return kv_dim * 2ull;
     return kv_dim * 4ull;
 }
 
@@ -358,6 +359,7 @@ public:
             case Kernel::softmax_f32:
             case Kernel::attn_decode_f32:
             case Kernel::attn_causal_f32:
+            case Kernel::attn_causal_f16kv:
             case Kernel::attn_causal_q8:
             case Kernel::attn_causal_q4:
                 return true;
@@ -368,7 +370,7 @@ public:
 
     explicit VkKernels(VkContext& ctx, bool force_no_subgroups = false, uint32_t force_subgroup_size = 0)
         : ctx_(&ctx) {
-        static_assert(static_cast<uint32_t>(Kernel::count) == 28);
+        static_assert(static_cast<uint32_t>(Kernel::count) == 30);
         const DeviceInfo& di = ctx.info();
         const bool sg_min_ok = (di.min_subgroup_size == 0 || di.min_subgroup_size >= 8 || force_subgroup_size >= 8);
         use_subgroups_ = !force_no_subgroups && di.subgroup_arith_compute && di.subgroup_size >= 8 && sg_min_ok;
@@ -400,7 +402,8 @@ public:
                                  {Kernel::gemm_q4_k_gguf, sizeof(PcGemm)},   {Kernel::gemm_q5_k_gguf, sizeof(PcGemm)},
                                  {Kernel::gemm_q6_k_gguf, sizeof(PcGemm)},   {Kernel::kv_write_q8, sizeof(PcKvWrite)},
                                  {Kernel::kv_write_q4, sizeof(PcKvWrite)},   {Kernel::attn_causal_q8, sizeof(PcAttnCausal)},
-                                 {Kernel::attn_causal_q4, sizeof(PcAttnCausal)}};
+                                 {Kernel::attn_causal_q4, sizeof(PcAttnCausal)},
+                                 {Kernel::kv_write_f16, sizeof(PcKvWrite)},  {Kernel::attn_causal_f16kv, sizeof(PcAttnCausal)}};
         for (const auto& p : push) {
             const auto& s = shaders[static_cast<uint32_t>(p.k)];
             if (s.push_constant_bytes != p.bytes)
@@ -584,17 +587,25 @@ public:
         auto g = grid_2d((n + spirv::kLocalSize - 1) / spirv::kLocalSize, ctx_->info().max_wg_count[0]);
         b.dispatch(pipeline(Kernel::add_bias_f32), {y, bias}, &pc, g.first, g.second, T);
     }
+    /** Writes T rows of K/V (fp32 in) at start_pos of the cache; f16 selects an fp16 cache (kv_dim even). */
     void kv_write(VkBatch& b, BufView k_in, BufView v_in, BufView k_dst, BufView v_dst,
                   uint32_t start_pos, uint32_t kv_dim, uint32_t T = 1, VkKvFmt fmt = VkKvFmt::F32) const {
         if (T == 0 || kv_dim == 0) throw std::invalid_argument("kv_write: empty dispatch");
         if (fmt != VkKvFmt::F32 && (kv_dim % spirv::kKvQuantBlockElems) != 0)
             throw std::invalid_argument("kv_write: compressed KV requires kv_dim % 32 == 0");
+        if (fmt == VkKvFmt::F16 && kv_dim % 2) throw std::invalid_argument("kv_write: fp16 cache needs an even kv_dim");
         const uint64_t in_bytes = static_cast<uint64_t>(T) * kv_dim * 4ull;
         const uint64_t end_bytes = (static_cast<uint64_t>(start_pos) + T) * kv_token_bytes(fmt, kv_dim);
         if (bound_bytes(k_in) < in_bytes || bound_bytes(v_in) < in_bytes ||
             bound_bytes(k_dst) < end_bytes || bound_bytes(v_dst) < end_bytes)
             throw std::invalid_argument("kv_write: binding too small");
         PcKvWrite pc{start_pos, kv_dim, T};
+        if (fmt == VkKvFmt::F16) {
+            const uint64_t total = static_cast<uint64_t>(T) * kv_dim / 2u;
+            auto g = grid_2d((total + spirv::kLocalSize - 1) / spirv::kLocalSize, ctx_->info().max_wg_count[0]);
+            b.dispatch(pipeline(Kernel::kv_write_f16), {k_in, v_in, k_dst, v_dst}, &pc, g.first, g.second);
+            return;
+        }
         if (fmt == VkKvFmt::F32) {
             const uint64_t total = static_cast<uint64_t>(T) * kv_dim;
             auto g = grid_2d((total + spirv::kLocalSize - 1) / spirv::kLocalSize, ctx_->info().max_wg_count[0]);
@@ -622,7 +633,8 @@ public:
             throw std::invalid_argument("attn_causal: binding too small");
         PcAttnCausal pc{start_pos, n_heads, n_kv_heads, head_dim, window, scale};
         const Kernel kk = fmt == VkKvFmt::Q4 ? Kernel::attn_causal_q4
-                        : (fmt == VkKvFmt::Q8 ? Kernel::attn_causal_q8 : Kernel::attn_causal_f32);
+                        : fmt == VkKvFmt::Q8 ? Kernel::attn_causal_q8
+                        : (fmt == VkKvFmt::F16 ? Kernel::attn_causal_f16kv : Kernel::attn_causal_f32);
         b.dispatch(pipeline(kk), {q, K, V, O}, &pc, n_heads, T);
     }
     // y[r, :] = softmax(x[r, :])
