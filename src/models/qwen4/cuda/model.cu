@@ -2225,13 +2225,15 @@ void Qwen4Model::stream_moe(int layer, int T) {
     gemm_bf16(T, E, D, d_mixed, lw.moe_gate, d_router_logits);
     launch_qwen4_moe_router(d_router_logits, d_topk_ids, d_topk_weights, T, E, K, cfg.norm_topk_prob, stream);
     Q4_CUDA_CHECK(cudaMemcpyAsync(xs.h_ids, d_topk_ids, sizeof(int32_t) * n, cudaMemcpyDeviceToHost, stream));
-    const bool do_skip = (xs.skip_miss_weight > 0.0f) && (T <= 7);
+    // In mixed Q3+Q2 checkpoints, protect critical Q3 edge layers from miss skipping to preserve tool/code quality.
+    const float layer_skip_w = (xs.q2.pool && fmt == 1) ? 0.0f : xs.skip_miss_weight;
+    const bool do_skip = (layer_skip_w > 0.0f) && (T <= 7);
     if (do_skip) {
         Q4_CUDA_CHECK(cudaMemcpyAsync(xs.h_weights, d_topk_weights, sizeof(float) * n, cudaMemcpyDeviceToHost, stream));
     }
     Q4_CUDA_CHECK(cudaStreamSynchronize(stream));
     if (do_skip) {
-        int skipped = pb.pool->skip_cold_misses(layer, T, K, xs.h_ids, xs.h_weights, xs.skip_miss_weight, xs.skip_min_k);
+        int skipped = pb.pool->skip_cold_misses(layer, T, K, xs.h_ids, xs.h_weights, layer_skip_w, xs.skip_min_k);
         if (skipped > 0) {
             xs.skipped_misses += (uint64_t)skipped;
             Q4_CUDA_CHECK(cudaMemcpyAsync(d_topk_weights, xs.h_weights, sizeof(float) * n, cudaMemcpyHostToDevice, stream));

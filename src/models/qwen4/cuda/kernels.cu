@@ -10114,27 +10114,26 @@ __device__ __forceinline__ float q4_nvfp4_dot16_f32_dev(
     return acc;
 }
 
-__device__ __forceinline__ float q4_nvfp4_dot16_f2_dev(uint2 packed, const float2 xf[8]) {
-    float acc0 = 0.0f;
-    float acc1 = 0.0f;
+__device__ __forceinline__ float q4_nvfp4_dot16_bf16x2_dev(
+    uint2 packed, const __nv_bfloat162 b0[4], const __nv_bfloat162 b1[4]) {
     uint32_t p0 = packed.x;
     uint32_t p1 = packed.y;
+    __nv_bfloat162 s0 = __hmul2(q4_e2m1x2_to_bf16x2(p0 & 0xFFu), b0[0]);
+    __nv_bfloat162 s1 = __hmul2(q4_e2m1x2_to_bf16x2(p1 & 0xFFu), b1[0]);
     #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        uint8_t b0 = (p0 >> (i * 8)) & 0xFFu;
-        acc0 = fmaf(q4_e2m1_to_f32(b0 & 0xFu), xf[i].x, acc0);
-        acc1 = fmaf(q4_e2m1_to_f32(b0 >> 4),   xf[i].y, acc1);
-        uint8_t b1 = (p1 >> (i * 8)) & 0xFFu;
-        acc0 = fmaf(q4_e2m1_to_f32(b1 & 0xFu), xf[4 + i].x, acc0);
-        acc1 = fmaf(q4_e2m1_to_f32(b1 >> 4),   xf[4 + i].y, acc1);
+    for (int i = 1; i < 4; ++i) {
+        s0 = __hfma2(q4_e2m1x2_to_bf16x2((p0 >> (i * 8)) & 0xFFu), b0[i], s0);
+        s1 = __hfma2(q4_e2m1x2_to_bf16x2((p1 >> (i * 8)) & 0xFFu), b1[i], s1);
     }
-    return acc0 + acc1;
+    float2 f0 = __bfloat1622float2(s0);
+    float2 f1 = __bfloat1622float2(s1);
+    return (f0.x + f0.y) + (f1.x + f1.y);
 }
 
 // Fast decode (M == 1) scaled NVFP4 W4A16 GEMV:
 // - 1 KiB shared E4M3 LUT eliminates software FP8 decode on sm_87 (Ampere)
-// - Vectorized 128-bit uint4 loads for X reused across ROWS_PER_WARP output rows
-// - Pure bit-math E2M1 decode (zero constant-memory LUT stalls) + MLP across rows
+// - Vectorized 128-bit uint4 loads for X kept as BF16x2 (half register pressure) reused across ROWS_PER_WARP rows
+// - Native Ampere BF16x2 __hfma2 intra-group dot + FP32 inter-group accumulation
 template <int ROWS_PER_WARP>
 __global__ void qwen4_nvfp4_w4a16_scaled_t1_kernel(
     const __nv_bfloat16* __restrict__ X,
@@ -10169,12 +10168,6 @@ __global__ void qwen4_nvfp4_w4a16_scaled_t1_kernel(
         uint4 x1 = __ldg(&xp[1]);
         const __nv_bfloat162* b0 = reinterpret_cast<const __nv_bfloat162*>(&x0);
         const __nv_bfloat162* b1 = reinterpret_cast<const __nv_bfloat162*>(&x1);
-        float2 xf[8];
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            xf[i]     = __bfloat1622float2(b0[i]);
-            xf[4 + i] = __bfloat1622float2(b1[i]);
-        }
 
         uint2 w8[ROWS_PER_WARP];
         uint8_t sc_u8[ROWS_PER_WARP];
@@ -10187,7 +10180,7 @@ __global__ void qwen4_nvfp4_w4a16_scaled_t1_kernel(
             }
             #pragma unroll
             for (int r = 0; r < ROWS_PER_WARP; ++r) {
-                acc[r] = fmaf(q4_nvfp4_dot16_f2_dev(w8[r], xf), s_e4m3[sc_u8[r]], acc[r]);
+                acc[r] = fmaf(q4_nvfp4_dot16_bf16x2_dev(w8[r], b0, b1), s_e4m3[sc_u8[r]], acc[r]);
             }
         } else {
             #pragma unroll
@@ -10196,7 +10189,7 @@ __global__ void qwen4_nvfp4_w4a16_scaled_t1_kernel(
                     size_t row = (size_t)(n_base + r);
                     uint2 wr = __ldg(reinterpret_cast<const uint2*>(W_fp4 + row * w_stride + (size_t)g * 8));
                     uint8_t sr = __ldg(W_sc + row * s_stride + g);
-                    acc[r] = fmaf(q4_nvfp4_dot16_f2_dev(wr, xf), s_e4m3[sr], acc[r]);
+                    acc[r] = fmaf(q4_nvfp4_dot16_bf16x2_dev(wr, b0, b1), s_e4m3[sr], acc[r]);
                 }
             }
         }
@@ -10243,15 +10236,9 @@ __global__ void qwen4_nvfp4_w4a16_scaled_kernel(
         uint4 x1 = __ldg(&xp[1]);
         const __nv_bfloat162* b0 = reinterpret_cast<const __nv_bfloat162*>(&x0);
         const __nv_bfloat162* b1 = reinterpret_cast<const __nv_bfloat162*>(&x1);
-        float2 xf[8];
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            xf[i]     = __bfloat1622float2(b0[i]);
-            xf[4 + i] = __bfloat1622float2(b1[i]);
-        }
         uint2 w8 = __ldg(reinterpret_cast<const uint2*>(wn + (size_t)g * 8));
         float sc = s_e4m3[__ldg(&sn[g])];
-        acc = fmaf(q4_nvfp4_dot16_f2_dev(w8, xf), sc, acc);
+        acc = fmaf(q4_nvfp4_dot16_bf16x2_dev(w8, b0, b1), sc, acc);
     }
     acc = q4_warp_sum(acc) * global_scale;
     if (lane == 0) {
