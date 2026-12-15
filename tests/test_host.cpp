@@ -827,7 +827,8 @@ static void test_vision_preprocess_and_multimodal_render() {
 }
 
 static void test_qwen4_vision_config_preprocess_and_chat() {
-    std::string cfg_path = "/tmp/warpgrid_test_qwen4_vis_" + std::to_string((int)getpid()) + ".json";
+    std::string cfg_path = (std::filesystem::temp_directory_path() /
+                            ("warpgrid_test_qwen4_vis_" + std::to_string((int)getpid()) + ".json")).string();
     {
         std::ofstream f(cfg_path);
         f << R"({
@@ -859,7 +860,8 @@ static void test_qwen4_vision_config_preprocess_and_chat() {
         })";
     }
     ink::Qwen4Config cfg = ink::Qwen4Config::load(cfg_path);
-    ::unlink(cfg_path.c_str());
+    std::error_code rm_ec;
+    std::filesystem::remove(cfg_path, rm_ec);
     EXPECT_TRUE(cfg.has_vision);
     EXPECT_EQ(cfg.vision_depth, 27);
     EXPECT_EQ(cfg.vision_hidden_size, 1152);
@@ -874,7 +876,8 @@ static void test_qwen4_vision_config_preprocess_and_chat() {
     EXPECT_EQ(cfg.vision_start_token_id, 248053);
     EXPECT_EQ(cfg.vision_end_token_id, 248054);
 
-    std::string lm_only_path = "/tmp/warpgrid_test_qwen4_lm_" + std::to_string((int)getpid()) + ".json";
+    std::string lm_only_path = (std::filesystem::temp_directory_path() /
+                                ("warpgrid_test_qwen4_lm_" + std::to_string((int)getpid()) + ".json")).string();
     {
         std::ofstream f(lm_only_path);
         f << R"({
@@ -885,7 +888,7 @@ static void test_qwen4_vision_config_preprocess_and_chat() {
         })";
     }
     ink::Qwen4Config lm_cfg = ink::Qwen4Config::load(lm_only_path);
-    ::unlink(lm_only_path.c_str());
+    std::filesystem::remove(lm_only_path, rm_ec);
     EXPECT_TRUE(!lm_cfg.has_vision);
 
     const char* png_1x1_b64 =
