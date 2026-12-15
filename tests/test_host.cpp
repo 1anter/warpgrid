@@ -986,6 +986,12 @@ static void test_qwen4_vision_config_preprocess_and_chat() {
     EXPECT_EQ(mr.pos_thw[7 * 3 + 2], 4);
     EXPECT_EQ(mr.pos_thw[8 * 3 + 0], 5);
     EXPECT_EQ(mr.pos_thw[9 * 3 + 0], 6);
+
+    ink::ServerMetrics sm("Qwen4-35B-A3B", "metal", 4, 32768, false, false, "v0.8.0");
+    sm.set_vision_enabled(true);
+    auto sj = json::parse(sm.format_status_json());
+    EXPECT_TRUE(sj["vision_enabled"].as_bool(false));
+    EXPECT_TRUE(std::string(ink::kDashboardHtml).find("vision-pill") != std::string::npos);
 }
 
 static void test_tokenizer_bpe_roundtrip_synthetic() {

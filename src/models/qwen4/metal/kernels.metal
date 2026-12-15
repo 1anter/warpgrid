@@ -8353,6 +8353,9 @@ kernel void qwen4_loop_masked_copy_kernel(
     uint tok = gid / p.SD;
     if (mask[tok] != 0u) {
         dst[gid] = src[gid];
+    }
+}
+
 struct Q4VisEmbedPosParams {
     uint gh;
     uint gw;

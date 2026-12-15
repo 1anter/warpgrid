@@ -5906,6 +5906,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
                     }
                 }
             }
+        }
         if (want_vision && impl_->pso_vis_layernorm != nil && impl_->pso_vis_bidir_attn != nil &&
             impl_->pso_vis_scatter_embeds != nil) {
             impl_->vis_hidden = cfg.vision_hidden_size;
@@ -6588,6 +6589,7 @@ void Qwen4Model::fill_runtime_profile(RuntimeProfile& p) const {
         p.gpu_name = [impl_->dev.name UTF8String];
     }
     p.vram_total_mib = impl_->vram_total_mib;
+    p.unified_memory = true;
     p.low_mem = impl_->gpu_low_mem;
     p.hybrid_moe = impl_->cold_moe_active;
     if (impl_->cold_moe_active) {

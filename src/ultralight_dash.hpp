@@ -81,6 +81,7 @@ struct StatusSnapshot {
     int max_slots = 0;
     int max_seq_len = 0;
     bool dflash2_enabled = false;
+    bool vision_enabled = false;
 
     int64_t req_total = 0;
     int64_t req_active = 0;
@@ -390,6 +391,7 @@ inline StatusSnapshot parse_status_json(const std::string& body) {
         snap.max_slots = root["max_slots"].as_int(0);
         snap.max_seq_len = root["max_seq_len"].as_int(0);
         snap.dflash2_enabled = root["dflash2_enabled"].as_bool(false);
+        snap.vision_enabled = root["vision_enabled"].as_bool(false);
 
         const auto& req = root["requests"];
         snap.req_total = req["total"].as_i64(0);
@@ -981,6 +983,7 @@ inline std::string render_tui_frame(const StatusSnapshot& s,
     }
 
     o << bold << "Model:   " << reset << clean(s.model, "unknown")
+      << (s.vision_enabled ? (std::string("  ") + bold + green + "[VISION]" + reset) : std::string())
       << "  " << dim << "(" << clean(s.backend, "?")
       << " | " << clean(s.version, "dev")
       << " | up " << format_uptime(s.uptime_s) << ")" << reset << "\n";
