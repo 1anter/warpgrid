@@ -79,6 +79,7 @@ class ErgoTierPool {
     size_t pinned_vram_bytes_used_ = 0;
     int pinned_vram_experts_used_ = 0;
     int num_dynamic_slots_ = 0;
+    int dyn_slots_filled_ = 0;
     uint64_t step_counter_ = 0;
     uint64_t decay_period_ = 256;
     bool initialized_ = false;
@@ -118,6 +119,7 @@ class ErgoTierPool {
     std::vector<uint8_t*> pinned_blocks_;
     std::vector<ErgoExpertEntry> entries_;
     std::vector<uint32_t> hit_counts_;
+    std::vector<uint64_t> last_seen_step_;
     std::vector<VramSlot> dyn_slots_;
     ErgoExpertLayout layouts_[10];
     TierManagerStats stats_{};
@@ -138,10 +140,17 @@ class ErgoTierPool {
         nvme_queue_.wait(buf, rethrow);
     }
 
-    void maybe_promote(int moe_layer, int expert, int idx, uint32_t score,
+    void maybe_promote(int moe_layer, int expert, int idx, uint32_t score, uint64_t prev_seen_step,
                        ErgoExpertEntry& ent, cudaStream_t compute_stream,
                        const uint8_t* d_stage_src = nullptr, int stage_buf = -1) {
         if (num_dynamic_slots_ <= 0 || ent.vram_slot >= 0 || ent.vram_pinned) return;
+        if (dyn_slots_filled_ >= num_dynamic_slots_) {
+            const uint64_t reuse_window = std::max<uint64_t>(
+                static_cast<uint64_t>(std::max(1, num_moe_layers_)) * 64u,
+                static_cast<uint64_t>(num_dynamic_slots_) * 4u);
+            const bool recent_repeat = (prev_seen_step > 0 && (step_counter_ - prev_seen_step) <= reuse_window);
+            if (score < 2u && !recent_repeat) return;
+        }
         const bool from_device = (d_stage_src != nullptr && stage_buf >= 0);
         if (!from_device && ent.h_pinned == nullptr) return;
         int victim = TierLfuAgedLruPolicy::select_slot(
@@ -166,6 +175,8 @@ class ErgoTierPool {
             old.vram_ptr = nullptr;
             cudaEventRecord(vs.use_done_ev, compute_stream);
             cudaStreamWaitEvent(promo_stream_, vs.use_done_ev, 0);
+        } else {
+            ++dyn_slots_filled_;
         }
         vs.moe_layer = moe_layer;
         vs.expert = expert;
@@ -271,12 +282,14 @@ public:
         pinned_blocks_.clear();
         entries_.clear();
         hit_counts_.clear();
+        last_seen_step_.clear();
         dyn_slots_.clear();
         pool_total_bytes_ = 0;
         pinned_vram_budget_bytes_ = 0;
         pinned_vram_bytes_used_ = 0;
         pinned_vram_experts_used_ = 0;
         num_dynamic_slots_ = 0;
+        dyn_slots_filled_ = 0;
         initialized_ = false;
     }
 
@@ -309,6 +322,7 @@ public:
         const int effective_experts = (local_experts_override > 0) ? local_experts_override : total_experts;
         entries_.assign(total_experts, ErgoExpertEntry{});
         hit_counts_.assign(total_experts, 0u);
+        last_seen_step_.assign(total_experts, 0u);
 
         size_t stage_bytes = slot_stride_ * 2u;
         size_t pool_budget = (vram_budget_bytes > stage_bytes) ? (vram_budget_bytes - stage_bytes) : 0u;
@@ -328,6 +342,7 @@ public:
         pinned_vram_budget_bytes_ = (pool_total_bytes_ > dyn_bytes) ? (pool_total_bytes_ - dyn_bytes) : 0u;
         pinned_vram_bytes_used_ = 0;
         pinned_vram_experts_used_ = 0;
+        dyn_slots_filled_ = 0;
 
         if (pool_total_bytes_ > 0) {
             cudaError_t err = cudaMalloc(&d_vram_pool_, pool_total_bytes_);
@@ -697,6 +712,8 @@ public:
         const int idx = flat_idx(moe_layer, expert);
         auto& ent = entries_[idx];
         uint32_t score = ++hit_counts_[idx];
+        const uint64_t prev_seen_step = last_seen_step_[idx];
+        last_seen_step_[idx] = step_counter_;
 
         if (ent.vram_pinned) {
             ++stats_.vram_hits;
@@ -718,7 +735,7 @@ public:
 
         if (use_uva_zerocopy_ && ent.d_uva) {
             ++stats_.ram_uva_zerocopy;
-            maybe_promote(moe_layer, expert, idx, score, ent, compute_stream);
+            maybe_promote(moe_layer, expert, idx, score, prev_seen_step, ent, compute_stream);
             return ErgoAcquiredExpert{ent.d_uva, ent.quant, -1, false, ent.up_bpb, ent.down_bpb};
         }
 
@@ -728,7 +745,7 @@ public:
             cudaStreamWaitEvent(compute_stream, stage_ready_ev_[buf], 0);
             ++stats_.ram_pinned_dmas;
             ++stats_.pcie_streams;
-            maybe_promote(moe_layer, expert, idx, score, ent, compute_stream);
+            maybe_promote(moe_layer, expert, idx, score, prev_seen_step, ent, compute_stream);
             return ErgoAcquiredExpert{d_stage_[buf], ent.quant, buf, false, ent.up_bpb, ent.down_bpb};
         }
 
@@ -745,7 +762,7 @@ public:
             stats_.nvme_bytes_read += ent.blob_bytes;
             ++stats_.ram_lru_misses;
             ++stats_.pcie_streams;
-            maybe_promote(moe_layer, expert, idx, score, ent, compute_stream, d_stage_[buf], buf);
+            maybe_promote(moe_layer, expert, idx, score, prev_seen_step, ent, compute_stream, d_stage_[buf], buf);
             return ErgoAcquiredExpert{d_stage_[buf], ent.quant, buf, false, ent.up_bpb, ent.down_bpb};
         }
 
@@ -757,7 +774,7 @@ public:
             cudaStreamWaitEvent(compute_stream, stage_ready_ev_[buf], 0);
             ++stats_.ram_pinned_dmas;
             ++stats_.pcie_streams;
-            maybe_promote(moe_layer, expert, idx, score, ent, compute_stream);
+            maybe_promote(moe_layer, expert, idx, score, prev_seen_step, ent, compute_stream);
             return ErgoAcquiredExpert{d_stage_[buf], ent.quant, buf, false, ent.up_bpb, ent.down_bpb};
         }
 
@@ -787,7 +804,7 @@ public:
         stats_.nvme_bytes_read += ent.blob_bytes;
         ++stats_.ram_lru_misses;
         ++stats_.pcie_streams;
-        maybe_promote(moe_layer, expert, idx, score, ent, compute_stream, d_stage_[buf], buf);
+        maybe_promote(moe_layer, expert, idx, score, prev_seen_step, ent, compute_stream, d_stage_[buf], buf);
         return ErgoAcquiredExpert{d_stage_[buf], ent.quant, buf, false, ent.up_bpb, ent.down_bpb};
     }
 
