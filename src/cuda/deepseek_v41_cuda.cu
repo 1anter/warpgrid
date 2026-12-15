@@ -3272,54 +3272,20 @@ struct DeepSeekV41Model::Impl {
             bk.down_svh = alloc_dev<uint16_t>(S * max_hidden);
             bk.topk_ids = alloc_dev<int32_t>(Tmax * top_k_sz);
         };
-        auto try_alloc_bank = [&](ColdStageBank& bk) -> bool {
-            const size_t mark = owned_allocs.size();
-            bk.gate_t = try_alloc_dev<uint8_t>(S * max_g_t);
-            bk.gate_suh = try_alloc_dev<uint16_t>(S * max_hidden);
-            bk.gate_svh = try_alloc_dev<uint16_t>(S * max_inter);
-            bk.up_t = try_alloc_dev<uint8_t>(S * max_u_t);
-            bk.up_suh = try_alloc_dev<uint16_t>(S * max_hidden);
-            bk.up_svh = try_alloc_dev<uint16_t>(S * max_inter);
-            bk.down_t = try_alloc_dev<uint8_t>(S * max_d_t);
-            bk.down_suh = try_alloc_dev<uint16_t>(S * max_inter);
-            bk.down_svh = try_alloc_dev<uint16_t>(S * max_hidden);
-            bk.topk_ids = try_alloc_dev<int32_t>(Tmax * top_k_sz);
-            if (!bk.gate_t || !bk.gate_suh || !bk.gate_svh ||
-                !bk.up_t || !bk.up_suh || !bk.up_svh ||
-                !bk.down_t || !bk.down_suh || !bk.down_svh || !bk.topk_ids) {
-                free_allocs_since(mark);
-                bk = ColdStageBank{};
-                return false;
-            }
-            return true;
-        };
-
         alloc_bank_required(cold_banks[0]);
         cold_num_banks = 1;
 
         const size_t max_one_rec = max_g_t + max_u_t + max_d_t +
                                    (3u * max_hidden + 3u * max_inter) * sizeof(uint16_t);
-        const size_t bank_vram_bytes = S * max_one_rec + Tmax * top_k_sz * sizeof(int32_t);
-        {
-            size_t free_b = 0u, total_b = 0u;
-            bool try_bank1 = (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
-                              free_b > bank_vram_bytes + (512ull << 20));
-            if (try_bank1 && try_alloc_bank(cold_banks[1])) {
-                cold_num_banks = 2;
-            }
-        }
-
         cold_stage_rec_stride = static_cast<size_t>(ds_cold_moe_align_up(static_cast<uint64_t>(max_one_rec), 64ull));
         cold_topk_pin_cap = Tmax * top_k_sz;
-        for (int b = 0; b < cold_num_banks; ++b) {
-            if (cold_stage_rec_stride > 0u) {
-                h_cold_stage_pin[b].allocate(S * cold_stage_rec_stride, true);
-            }
-            cuda_check(cudaHostAlloc(&h_cold_topk_pin[b],
-                                     std::max<size_t>(16u, cold_topk_pin_cap) * sizeof(int32_t),
-                                     cudaHostAllocDefault),
-                       "cudaHostAlloc(h_cold_topk_pin)");
+        if (cold_stage_rec_stride > 0u) {
+            h_cold_stage_pin[0].allocate(S * cold_stage_rec_stride, true);
         }
+        cuda_check(cudaHostAlloc(&h_cold_topk_pin[0],
+                                 std::max<size_t>(16u, cold_topk_pin_cap) * sizeof(int32_t),
+                                 cudaHostAllocDefault),
+                   "cudaHostAlloc(h_cold_topk_pin)");
         h_topk_ids_tmp.resize(Tmax * top_k_sz);
 
         // Record uniform layer dimensions for post-DSpark dynamic VRAM cache sizing.
@@ -3343,6 +3309,73 @@ struct DeepSeekV41Model::Impl {
         cold_cache_slot_stride = plan_parity
             ? ((even_slot_bytes + odd_slot_bytes + 1u) / 2u)
             : even_slot_bytes;
+    }
+
+    // Allocate optional 2nd double-buffering staging bank AFTER DSpark & temporary staging
+    // buffers settle so tight-VRAM setups never OOM during DSpark load.
+    void alloc_cold_moe_optional_bank(const DeepSeekConfig& cfg, size_t Tmax, int tp_rank) {
+        if (!cold_moe_plan.active() || cold_num_banks != 1) return;
+
+        const size_t S = kColdMoeStageSlots;
+        const size_t top_k_sz = (size_t)std::max(1, cfg.num_experts_per_tok);
+        const size_t max_g_t = cold_stage_gate_t_stride;
+        const size_t max_u_t = cold_stage_up_t_stride;
+        const size_t max_d_t = cold_stage_down_t_stride;
+        const size_t max_inter = cold_stage_inter_cap;
+        const size_t max_hidden = cold_stage_hidden_cap;
+        const size_t max_one_rec = max_g_t + max_u_t + max_d_t +
+                                   (3u * max_hidden + 3u * max_inter) * sizeof(uint16_t);
+        const size_t bank_vram_bytes = S * max_one_rec + Tmax * top_k_sz * sizeof(int32_t);
+
+        size_t free_b = 0u, total_b = 0u;
+        bool try_bank1 = (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
+                          free_b > bank_vram_bytes + (512ull << 20));
+        if (try_bank1) {
+            const size_t mark = owned_allocs.size();
+            ColdStageBank& bk = cold_banks[1];
+            bk.gate_t = try_alloc_dev<uint8_t>(S * max_g_t);
+            bk.gate_suh = try_alloc_dev<uint16_t>(S * max_hidden);
+            bk.gate_svh = try_alloc_dev<uint16_t>(S * max_inter);
+            bk.up_t = try_alloc_dev<uint8_t>(S * max_u_t);
+            bk.up_suh = try_alloc_dev<uint16_t>(S * max_hidden);
+            bk.up_svh = try_alloc_dev<uint16_t>(S * max_inter);
+            bk.down_t = try_alloc_dev<uint8_t>(S * max_d_t);
+            bk.down_suh = try_alloc_dev<uint16_t>(S * max_inter);
+            bk.down_svh = try_alloc_dev<uint16_t>(S * max_hidden);
+            bk.topk_ids = try_alloc_dev<int32_t>(Tmax * top_k_sz);
+
+            bool ok = (bk.gate_t && bk.gate_suh && bk.gate_svh &&
+                       bk.up_t && bk.up_suh && bk.up_svh &&
+                       bk.down_t && bk.down_suh && bk.down_svh && bk.topk_ids);
+            if (ok && cold_stage_rec_stride > 0u) {
+                try {
+                    h_cold_stage_pin[1].allocate(S * cold_stage_rec_stride, true);
+                    if (!h_cold_stage_pin[1].data()) ok = false;
+                } catch (...) {
+                    ok = false;
+                }
+            }
+            if (ok) {
+                if (cudaHostAlloc(&h_cold_topk_pin[1],
+                                  std::max<size_t>(16u, cold_topk_pin_cap) * sizeof(int32_t),
+                                  cudaHostAllocDefault) != cudaSuccess || !h_cold_topk_pin[1]) {
+                    cudaGetLastError();
+                    h_cold_topk_pin[1] = nullptr;
+                    ok = false;
+                }
+            }
+            if (ok) {
+                cold_num_banks = 2;
+            } else {
+                if (h_cold_topk_pin[1]) {
+                    cudaFreeHost(h_cold_topk_pin[1]);
+                    h_cold_topk_pin[1] = nullptr;
+                }
+                h_cold_stage_pin[1].release();
+                free_allocs_since(mark);
+                bk = ColdStageBank{};
+            }
+        }
 
         if (tp_rank == 0) {
             fprintf(stderr,
@@ -3712,10 +3745,7 @@ struct DeepSeekV41Model::Impl {
             int32_t e = h_topk_ids_tmp[i];
             if (e < 0 || (uint32_t)e >= lp.n_experts) continue;
             if (use_dyn_cache) {
-                if (cold_vram_cache.lookup_dyn_slot(layer_idx, (uint32_t)e) >= 0) {
-                    cold_vram_cache.record_hit(layer_idx, (uint32_t)e);
-                    continue;
-                }
+                if (cold_vram_cache.lookup_dyn_slot(layer_idx, (uint32_t)e) >= 0) continue;
                 if (cold_vram_cache.is_resident(layer_idx, (uint32_t)e)) continue;
             }
             if (lp.expert_to_cold[(size_t)e] < 0) continue;
@@ -6100,7 +6130,9 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
         impl_->d_xfer_stage = nullptr;
     }
 
-    // Allocate opt-in dynamic VRAM cold-expert cache AFTER DSpark & temporary staging buffers settle.
+    // Allocate optional 2nd cold-MoE staging bank and opt-in dynamic VRAM cold-expert cache
+    // AFTER DSpark & temporary staging buffers settle.
+    impl_->alloc_cold_moe_optional_bank(cfg, Tmax, tp_rank);
     impl_->alloc_cold_moe_dyn_cache(cfg, Tmax, cold_moe, tp_rank, tp_size);
     impl_->log_mem_stage("post_load", tp_rank, tp_size);
 
