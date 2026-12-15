@@ -1,4 +1,5 @@
 #include "deepseek_v41_cuda.hpp"
+#include "deepseek_v41_vision.cuh"
 #include "ds_slot_state_io.cuh"
 #include "kernels_exl3.cuh"
 #include "kernels_gguf.cuh"
@@ -324,6 +325,236 @@ struct DeepSeekV41Model::Impl {
     std::vector<const uint8_t*> shard_dev_ptrs;
     uint8_t* d_xfer_stage = nullptr;
     size_t xfer_stage_bytes = 64ull * 1024ull * 1024ull;
+
+    struct CudaVisionBlock {
+        float* norm1_w = nullptr;
+        bool split_qkv = false;
+        CudaWeightBuf q_proj;
+        CudaWeightBuf k_proj;
+        CudaWeightBuf v_proj;
+        float* q_bias = nullptr;
+        float* k_bias = nullptr;
+        float* v_bias = nullptr;
+        CudaWeightBuf wqkv;
+        float* wqkv_bias = nullptr;
+        CudaWeightBuf wo;
+        float* wo_bias = nullptr;
+        float* norm2_w = nullptr;
+        bool split_mlp = false;
+        CudaWeightBuf gate_proj;
+        CudaWeightBuf up_proj;
+        CudaWeightBuf w1;
+        CudaWeightBuf w2;
+    };
+    struct CudaVisionWeights {
+        bool loaded = false;
+        int num_layers = 0;
+        int hidden_size = 1024;
+        int num_heads = 16;
+        int head_dim = 64;
+        int inter_size = 2816;
+        int patch_size = 14;
+        int downsample_ratio = 3;
+        float rope_theta = 10000.0f;
+        int text_hidden = 5120;
+        CudaWeightBuf patch_embed_w;
+        float* patch_embed_b = nullptr;
+        std::vector<CudaVisionBlock> blocks;
+        float* norm_w = nullptr;
+        CudaWeightBuf aligner_w1;
+        float* aligner_b1 = nullptr;
+        CudaWeightBuf aligner_w2;
+        float* aligner_b2 = nullptr;
+        float* image_start = nullptr;
+        float* image_newline = nullptr;
+        float* image_end = nullptr;
+    } vision;
+    struct SlotVisionState {
+        uint16_t* d_embeds_bf16 = nullptr;
+        int32_t* d_positions = nullptr;
+        int n_tokens = 0;
+        int cap_tokens = 0;
+        void release() {
+            if (d_embeds_bf16) { cudaFree(d_embeds_bf16); d_embeds_bf16 = nullptr; }
+            if (d_positions) { cudaFree(d_positions); d_positions = nullptr; }
+            n_tokens = 0;
+            cap_tokens = 0;
+        }
+    };
+    std::vector<SlotVisionState> slot_vision;
+
+    void clear_slot_vision_local(int slot_id) {
+        if (slot_id >= 0 && (size_t)slot_id < slot_vision.size()) {
+            slot_vision[(size_t)slot_id].n_tokens = 0;
+        }
+    }
+
+    void set_slot_vision_local(int slot_id, const int32_t* h_positions, const uint16_t* h_or_d_embeds_bf16,
+                               int n_toks, int text_D, bool embeds_on_device) {
+        if (slot_id < 0 || (size_t)slot_id >= slot_vision.size()) {
+            throw std::runtime_error("prepare_slot_vision: invalid slot_id");
+        }
+        auto& sv = slot_vision[(size_t)slot_id];
+        if (n_toks <= 0) {
+            sv.n_tokens = 0;
+            return;
+        }
+        if (n_toks > sv.cap_tokens) {
+            sv.release();
+            cuda_check(cudaMalloc(&sv.d_embeds_bf16, (size_t)n_toks * (size_t)text_D * sizeof(uint16_t)), "slot_vision_embeds");
+            cuda_check(cudaMalloc(&sv.d_positions, (size_t)n_toks * sizeof(int32_t)), "slot_vision_pos");
+            sv.cap_tokens = n_toks;
+        }
+        cuda_check(cudaMemcpyAsync(sv.d_positions, h_positions, (size_t)n_toks * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, stream), "slot_vision_pos_h2d");
+        cuda_check(cudaMemcpyAsync(sv.d_embeds_bf16, h_or_d_embeds_bf16,
+                                   (size_t)n_toks * (size_t)text_D * sizeof(uint16_t),
+                                   embeds_on_device ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice, stream),
+                   "slot_vision_embeds_copy");
+        sv.n_tokens = n_toks;
+    }
+
+    void scatter_slot_vision(int slot_id, int start_pos, int T, int text_D) {
+        if (slot_id < 0 || (size_t)slot_id >= slot_vision.size()) return;
+        const auto& sv = slot_vision[(size_t)slot_id];
+        if (sv.n_tokens <= 0 || !sv.d_embeds_bf16 || !sv.d_positions) return;
+        cuda_ds_vision::ds_vision_scatter_bf16_to_f32_kernel<<<sv.n_tokens, 256, 0, stream>>>(
+            b_hidden, sv.d_embeds_bf16, sv.d_positions, sv.n_tokens, start_pos, T, text_D);
+    }
+
+    void encode_vision_image(const PreprocessedImage& img, uint16_t* d_out_bf16) {
+        if (!vision.loaded) throw std::runtime_error("DeepSeek vision encoder not loaded");
+        const int n_vit_h = img.vit_grid_h > 0 ? img.vit_grid_h : (img.grid_h * vision.downsample_ratio);
+        const int n_vit_w = img.vit_grid_w > 0 ? img.vit_grid_w : (img.grid_w * vision.downsample_ratio);
+        const int n_llm_h = img.grid_h;
+        const int n_llm_w = img.grid_w;
+        const int S = n_vit_h * n_vit_w;
+        const int M_llm = n_llm_h * n_llm_w;
+        const int D = vision.hidden_size;
+        const int inter = vision.inter_size;
+        const int text_D = vision.text_hidden;
+        const int r = vision.downsample_ratio;
+        const int feat = 3 * vision.patch_size * vision.patch_size;
+        const int unfold_dim = D * r * r;
+        const size_t xh_elems = std::max<size_t>({
+            (size_t)S * (size_t)D,
+            (size_t)S * (size_t)inter,
+            (size_t)M_llm * (size_t)unfold_dim,
+            (size_t)M_llm * (size_t)text_D
+        });
+
+        struct TempBuf {
+            float* ptr = nullptr;
+            void alloc(size_t n) { cuda_check(cudaMalloc(&ptr, n * sizeof(float)), "ds_vision_tmp"); }
+            ~TempBuf() { if (ptr) cudaFree(ptr); }
+        };
+        TempBuf d_patches, d_x, d_norm, d_q, d_k, d_v, d_qkv, d_attn, d_proj;
+        TempBuf d_gate, d_up, d_w1, d_act, d_unfold, d_al1, d_al2, d_xh;
+        d_patches.alloc((size_t)S * (size_t)feat);
+        d_x.alloc((size_t)S * (size_t)D);
+        d_norm.alloc((size_t)S * (size_t)D);
+        d_q.alloc((size_t)S * (size_t)D);
+        d_k.alloc((size_t)S * (size_t)D);
+        d_v.alloc((size_t)S * (size_t)D);
+        d_attn.alloc((size_t)S * (size_t)D);
+        d_proj.alloc((size_t)S * (size_t)D);
+        d_gate.alloc((size_t)S * (size_t)inter);
+        d_up.alloc((size_t)S * (size_t)inter);
+        d_act.alloc((size_t)S * (size_t)inter);
+        d_unfold.alloc((size_t)M_llm * (size_t)unfold_dim);
+        d_al1.alloc((size_t)M_llm * (size_t)text_D);
+        d_al2.alloc((size_t)M_llm * (size_t)text_D);
+        d_xh.alloc(xh_elems);
+
+        bool need_qkv = false, need_w1 = false;
+        for (const auto& blk : vision.blocks) {
+            if (!blk.split_qkv) need_qkv = true;
+            if (!blk.split_mlp) need_w1 = true;
+        }
+        if (need_qkv) d_qkv.alloc((size_t)S * (size_t)(3 * D));
+        if (need_w1) d_w1.alloc((size_t)S * (size_t)(2 * inter));
+
+        auto vis_linear = [&](const CudaWeightBuf& w, const float* x, float* y, uint32_t M) {
+            if (w.is_exl3()) {
+                cuda_exl3::launch_exl3_gemv(x, w.ptr, w.exl3_suh, w.exl3_svh, d_xh.ptr, y,
+                                            M, w.rows, w.cols, w.exl3_bits, stream, w.exl3_n_major);
+            } else {
+                run_linear(w, x, y, M);
+            }
+        };
+        auto add_bias = [&](float* x, const float* b, int M, int N) {
+            if (!b) return;
+            int64_t total = (int64_t)M * N;
+            int blocks = (int)((total + 255) / 256);
+            cuda_ds_vision::ds_vision_add_bias_kernel<<<blocks, 256, 0, stream>>>(x, b, M, N);
+        };
+
+        cuda_check(cudaMemcpyAsync(d_patches.ptr, img.patches_f32.data(),
+                                   (size_t)S * (size_t)feat * sizeof(float),
+                                   cudaMemcpyHostToDevice, stream), "ds_vision_patches_h2d");
+        vis_linear(vision.patch_embed_w, d_patches.ptr, d_x.ptr, (uint32_t)S);
+        add_bias(d_x.ptr, vision.patch_embed_b, S, D);
+
+        const int sd_blocks = (int)(((int64_t)S * D + 255) / 256);
+        const int si_blocks = (int)(((int64_t)S * inter + 255) / 256);
+        for (int i = 0; i < vision.num_layers; ++i) {
+            const auto& blk = vision.blocks[(size_t)i];
+            cuda_ds_vision::ds_vision_rmsnorm_kernel<<<S, 256, 0, stream>>>(
+                d_x.ptr, blk.norm1_w, d_norm.ptr, S, D, 1e-6f);
+            if (blk.split_qkv) {
+                vis_linear(blk.q_proj, d_norm.ptr, d_q.ptr, (uint32_t)S);
+                vis_linear(blk.k_proj, d_norm.ptr, d_k.ptr, (uint32_t)S);
+                vis_linear(blk.v_proj, d_norm.ptr, d_v.ptr, (uint32_t)S);
+                add_bias(d_q.ptr, blk.q_bias, S, D);
+                add_bias(d_k.ptr, blk.k_bias, S, D);
+                add_bias(d_v.ptr, blk.v_bias, S, D);
+            } else {
+                vis_linear(blk.wqkv, d_norm.ptr, d_qkv.ptr, (uint32_t)S);
+                cuda_ds_vision::ds_vision_split_qkv_add_bias_kernel<<<sd_blocks, 256, 0, stream>>>(
+                    d_qkv.ptr, blk.wqkv_bias, d_q.ptr, d_k.ptr, d_v.ptr, S, D);
+            }
+            cuda_ds_vision::ds_vision_2d_rope_kernel<<<dim3(vision.num_heads, S), vision.head_dim >> 1, 0, stream>>>(
+                d_q.ptr, d_k.ptr, n_vit_h, n_vit_w, vision.num_heads, vision.head_dim, vision.rope_theta);
+            cuda_ds_vision::ds_vision_bidir_attn_kernel<<<dim3(vision.num_heads, S), vision.head_dim, 0, stream>>>(
+                d_q.ptr, d_k.ptr, d_v.ptr, d_attn.ptr, S, vision.num_heads, vision.head_dim);
+            vis_linear(blk.wo, d_attn.ptr, d_proj.ptr, (uint32_t)S);
+            cuda_ds_vision::ds_vision_add_bias_residual_kernel<<<sd_blocks, 256, 0, stream>>>(
+                d_x.ptr, d_proj.ptr, blk.wo_bias, S, D);
+
+            cuda_ds_vision::ds_vision_rmsnorm_kernel<<<S, 256, 0, stream>>>(
+                d_x.ptr, blk.norm2_w, d_norm.ptr, S, D, 1e-6f);
+            if (blk.split_mlp) {
+                vis_linear(blk.gate_proj, d_norm.ptr, d_gate.ptr, (uint32_t)S);
+                vis_linear(blk.up_proj, d_norm.ptr, d_up.ptr, (uint32_t)S);
+                cuda_ds_vision::ds_vision_swiglu_kernel<<<si_blocks, 256, 0, stream>>>(
+                    d_gate.ptr, d_up.ptr, d_act.ptr, (int64_t)S * inter);
+            } else {
+                vis_linear(blk.w1, d_norm.ptr, d_w1.ptr, (uint32_t)S);
+                cuda_ds_vision::ds_vision_fused_swiglu_kernel<<<si_blocks, 256, 0, stream>>>(
+                    d_w1.ptr, d_act.ptr, S, inter);
+            }
+            vis_linear(blk.w2, d_act.ptr, d_proj.ptr, (uint32_t)S);
+            cuda_ds_vision::ds_vision_add_bias_residual_kernel<<<sd_blocks, 256, 0, stream>>>(
+                d_x.ptr, d_proj.ptr, nullptr, S, D);
+        }
+
+        cuda_ds_vision::ds_vision_rmsnorm_kernel<<<S, 256, 0, stream>>>(
+            d_x.ptr, vision.norm_w, d_norm.ptr, S, D, 1e-6f);
+        cuda_ds_vision::ds_vision_aligner_unfold_kernel<<<M_llm, 256, 0, stream>>>(
+            d_norm.ptr, d_unfold.ptr, n_vit_h, n_vit_w, n_llm_h, n_llm_w, r, D);
+        vis_linear(vision.aligner_w1, d_unfold.ptr, d_al1.ptr, (uint32_t)M_llm);
+        int al_blocks = (int)(((int64_t)M_llm * text_D + 255) / 256);
+        cuda_ds_vision::ds_vision_bias_gelu_kernel<<<al_blocks, 256, 0, stream>>>(
+            d_al1.ptr, vision.aligner_b1, M_llm, text_D);
+        vis_linear(vision.aligner_w2, d_al1.ptr, d_al2.ptr, (uint32_t)M_llm);
+        add_bias(d_al2.ptr, vision.aligner_b2, M_llm, text_D);
+
+        int span_rows = deepseek_num_image_tokens(n_llm_h, n_llm_w);
+        cuda_ds_vision::ds_vision_assemble_span_bf16_kernel<<<span_rows, 256, 0, stream>>>(
+            d_al2.ptr, vision.image_start, vision.image_newline, vision.image_end,
+            d_out_bf16, n_llm_h, n_llm_w, text_D);
+        cuda_check(cudaStreamSynchronize(stream), "ds_vision_encode_sync");
+    }
 
     CudaWeightBuf lm_head;
     float* output_norm = nullptr;
@@ -816,6 +1047,10 @@ struct DeepSeekV41Model::Impl {
                 comm.ctrl.broadcast_cmd(cmd);
             } catch (...) {}
         }
+        for (auto& sv : slot_vision) {
+            sv.release();
+        }
+        slot_vision.clear();
         for (auto& kv : fwd_graphs) {
             kv.second.destroy();
         }
@@ -6294,6 +6529,79 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
         impl_->model_fingerprint = sha.finalize_u64();
     }
 
+    impl_->slot_vision.resize((size_t)max_slots);
+    if (impl_->is_exl3 && cfg.has_vision && !disable_vision && (tp_size <= 1 || tp_rank == 0)) {
+        if (!st_exl3.has("embed.weight")) st_exl3.open_dir(model_path);
+        if (st_exl3.has("vision.patch_embed.proj.weight") && st_exl3.has("vision.norm.weight")) {
+            auto& vis = impl_->vision;
+            vis.num_layers = cfg.vision_num_hidden_layers;
+            vis.hidden_size = cfg.vision_hidden_size;
+            vis.num_heads = cfg.vision_num_attention_heads;
+            vis.head_dim = vis.hidden_size / std::max(1, vis.num_heads);
+            vis.inter_size = cfg.vision_intermediate_size;
+            vis.patch_size = cfg.vision_patch_size;
+            vis.downsample_ratio = cfg.vision_downsample_ratio;
+            vis.rope_theta = cfg.vision_rope_theta;
+            vis.text_hidden = cfg.hidden_size;
+
+            auto ld_opt_f32 = [&](const std::string& name) -> float* {
+                return st_exl3.has(name) ? impl_->load_st_f32(st_exl3, name, false) : nullptr;
+            };
+            auto ld_lin = [&](const std::string& prefix) -> CudaWeightBuf {
+                if (st_exl3.has(prefix + ".trellis")) return impl_->load_st_exl3(st_exl3, prefix, false);
+                return impl_->load_st_dense(st_exl3, prefix + ".weight", false);
+            };
+
+            vis.patch_embed_w = impl_->load_st_dense(st_exl3, "vision.patch_embed.proj.weight", false);
+            vis.patch_embed_b = ld_opt_f32("vision.patch_embed.proj.bias");
+            vis.blocks.resize((size_t)vis.num_layers);
+            for (int i = 0; i < vis.num_layers; ++i) {
+                std::string p = "vision.blocks." + std::to_string(i) + ".";
+                auto& b = vis.blocks[(size_t)i];
+                b.norm1_w = impl_->load_st_f32(st_exl3, p + "norm1.weight", false);
+                if (st_exl3.has(p + "attn.q_proj.trellis") &&
+                    st_exl3.has(p + "attn.k_proj.trellis") &&
+                    st_exl3.has(p + "attn.v_proj.trellis")) {
+                    b.split_qkv = true;
+                    b.q_proj = impl_->load_st_exl3(st_exl3, p + "attn.q_proj", false);
+                    b.k_proj = impl_->load_st_exl3(st_exl3, p + "attn.k_proj", false);
+                    b.v_proj = impl_->load_st_exl3(st_exl3, p + "attn.v_proj", false);
+                    b.q_bias = ld_opt_f32(p + "attn.q_proj.bias");
+                    b.k_bias = ld_opt_f32(p + "attn.k_proj.bias");
+                    b.v_bias = ld_opt_f32(p + "attn.v_proj.bias");
+                } else {
+                    b.split_qkv = false;
+                    b.wqkv = ld_lin(p + "attn.wqkv");
+                    b.wqkv_bias = ld_opt_f32(p + "attn.wqkv.bias");
+                }
+                b.wo = ld_lin(p + "attn.wo");
+                b.wo_bias = ld_opt_f32(p + "attn.wo.bias");
+                b.norm2_w = impl_->load_st_f32(st_exl3, p + "norm2.weight", false);
+                if (st_exl3.has(p + "mlp.gate_proj.trellis") && st_exl3.has(p + "mlp.up_proj.trellis")) {
+                    b.split_mlp = true;
+                    b.gate_proj = impl_->load_st_exl3(st_exl3, p + "mlp.gate_proj", false);
+                    b.up_proj = impl_->load_st_exl3(st_exl3, p + "mlp.up_proj", false);
+                } else {
+                    b.split_mlp = false;
+                    b.w1 = ld_lin(p + "mlp.w1");
+                }
+                b.w2 = ld_lin(p + "mlp.w2");
+            }
+            vis.norm_w = impl_->load_st_f32(st_exl3, "vision.norm.weight", false);
+            vis.aligner_w1 = ld_lin("aligner.w1");
+            vis.aligner_b1 = ld_opt_f32("aligner.w1.bias");
+            vis.aligner_w2 = ld_lin("aligner.w2");
+            vis.aligner_b2 = ld_opt_f32("aligner.w2.bias");
+            vis.image_start = impl_->load_st_f32(st_exl3, "image_start", false);
+            vis.image_newline = impl_->load_st_f32(st_exl3, "image_newline", false);
+            vis.image_end = impl_->load_st_f32(st_exl3, "image_end", false);
+            vis.loaded = true;
+            fprintf(stderr, "[warpgrid] Loaded DeepSeek-V4.1 Vision CUDA (%d layers, d=%d, %d heads, patch=%d, ds=%d, %s)\n",
+                    vis.num_layers, vis.hidden_size, vis.num_heads, vis.patch_size, vis.downsample_ratio,
+                    (!vis.blocks.empty() && vis.blocks[0].wo.is_exl3()) ? "EXL3" : "dense");
+        }
+    }
+
     size_t free_after = 0, total_after = 0;
     cudaMemGetInfo(&free_after, &total_after);
     {
@@ -6334,6 +6642,19 @@ void DeepSeekV41Model::run_tp_worker() {
         }
         if (cmd.op == DsTpOp::ResetCache) {
             impl_->reset_cache_local(cmd.slot_id, max_slots, max_seq_len, cfg.head_dim);
+            impl_->clear_slot_vision_local(cmd.slot_id);
+        } else if (cmd.op == DsTpOp::ClearSlotVision) {
+            impl_->clear_slot_vision_local(cmd.slot_id);
+        } else if (cmd.op == DsTpOp::PrepareSlotVision) {
+            int n_toks = cmd.T;
+            std::vector<uint16_t> h_embeds((size_t)n_toks * (size_t)cfg.hidden_size);
+            if (n_toks > 0) {
+                impl_->comm.ctrl.recv_bytes(h_embeds.data(), h_embeds.size() * sizeof(uint16_t));
+                impl_->set_slot_vision_local(cmd.slot_id, toks.data(), h_embeds.data(), n_toks, cfg.hidden_size, false);
+                cuda_check(cudaStreamSynchronize(impl_->stream), "tp_worker_vision_sync");
+            } else {
+                impl_->clear_slot_vision_local(cmd.slot_id);
+            }
         } else if (cmd.op == DsTpOp::ResetDsparkCache) {
             impl_->reset_dspark_cache_local(cmd.slot_id, max_slots);
         } else if (cmd.op == DsTpOp::ImportSlotState) {
@@ -6494,6 +6815,7 @@ void DeepSeekV41Model::reset_cache(int slot_id) {
         impl_->comm.ctrl.broadcast_cmd(cmd);
     }
     impl_->reset_cache_local(slot_id, max_slots, max_seq_len, cfg.head_dim);
+    impl_->clear_slot_vision_local(slot_id);
 }
 
 void DeepSeekV41Model::reset_dspark_cache(int slot_id) {
@@ -6504,6 +6826,92 @@ void DeepSeekV41Model::reset_dspark_cache(int slot_id) {
         impl_->comm.ctrl.broadcast_cmd(cmd);
     }
     impl_->reset_dspark_cache_local(slot_id, max_slots);
+}
+
+bool DeepSeekV41Model::has_vision() const {
+    return impl_ && impl_->vision.loaded;
+}
+
+DeepSeekVisionPreprocessSpec DeepSeekV41Model::vision_preprocess_spec() const {
+    DeepSeekVisionPreprocessSpec spec{};
+    spec.patch_size = cfg.vision_patch_size;
+    spec.downsample_ratio = cfg.vision_downsample_ratio;
+    spec.max_image_tokens = cfg.vision_max_image_tokens;
+    spec.min_pixels = cfg.vision_min_pixels;
+    spec.max_wh_ratio = cfg.vision_max_wh_ratio;
+    return spec;
+}
+
+void DeepSeekV41Model::clear_slot_vision(int slot_id) {
+    if (!impl_) return;
+    if (tp_size > 1 && tp_rank == 0) {
+        DsTpStepCmd cmd{};
+        cmd.op = DsTpOp::ClearSlotVision;
+        cmd.slot_id = slot_id;
+        impl_->comm.ctrl.broadcast_cmd(cmd);
+    }
+    impl_->clear_slot_vision_local(slot_id);
+}
+
+void DeepSeekV41Model::prepare_slot_vision(
+    int slot_id,
+    const std::vector<PreprocessedImage>& images,
+    const std::vector<int32_t>& prompt_ids,
+    int32_t image_token_id)
+{
+    if (!impl_ || !impl_->vision.loaded) {
+        throw std::runtime_error("prepare_slot_vision: vision encoder not loaded");
+    }
+    if (slot_id < 0 || slot_id >= max_slots) {
+        throw std::runtime_error("prepare_slot_vision: invalid slot_id");
+    }
+    if (images.empty()) {
+        clear_slot_vision(slot_id);
+        return;
+    }
+
+    int total_tokens = 0;
+    for (const auto& img : images) total_tokens += img.num_tokens();
+    std::vector<int32_t> positions;
+    positions.reserve((size_t)total_tokens);
+    for (size_t p = 0; p < prompt_ids.size(); ++p) {
+        if (prompt_ids[p] == image_token_id) {
+            positions.push_back((int32_t)p);
+        }
+    }
+    if ((int)positions.size() != total_tokens) {
+        throw std::runtime_error("prepare_slot_vision: image token count mismatch");
+    }
+
+    const int text_D = cfg.hidden_size;
+    auto& sv = impl_->slot_vision[(size_t)slot_id];
+    if (total_tokens > sv.cap_tokens) {
+        sv.release();
+        cuda_check(cudaMalloc(&sv.d_embeds_bf16, (size_t)total_tokens * (size_t)text_D * sizeof(uint16_t)), "slot_vision_embeds");
+        cuda_check(cudaMalloc(&sv.d_positions, (size_t)total_tokens * sizeof(int32_t)), "slot_vision_pos");
+        sv.cap_tokens = total_tokens;
+    }
+    cuda_check(cudaMemcpyAsync(sv.d_positions, positions.data(), (size_t)total_tokens * sizeof(int32_t),
+                               cudaMemcpyHostToDevice, impl_->stream), "slot_vision_pos_h2d");
+
+    int tok_off = 0;
+    for (const auto& img : images) {
+        impl_->encode_vision_image(img, sv.d_embeds_bf16 + (size_t)tok_off * (size_t)text_D);
+        tok_off += img.num_tokens();
+    }
+    sv.n_tokens = total_tokens;
+
+    if (tp_size > 1 && tp_rank == 0) {
+        std::vector<uint16_t> h_embeds((size_t)total_tokens * (size_t)text_D);
+        cuda_check(cudaMemcpy(h_embeds.data(), sv.d_embeds_bf16,
+                              h_embeds.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost), "slot_vision_d2h");
+        DsTpStepCmd cmd{};
+        cmd.op = DsTpOp::PrepareSlotVision;
+        cmd.slot_id = slot_id;
+        cmd.T = total_tokens;
+        impl_->comm.ctrl.broadcast_cmd(cmd, positions.data(), total_tokens);
+        impl_->comm.ctrl.broadcast_bytes(h_embeds.data(), h_embeds.size() * sizeof(uint16_t));
+    }
 }
 
 ModelBackend::SlotPrefixCacheInfo DeepSeekV41Model::slot_prefix_cache_info() const {
@@ -6766,6 +7174,9 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
         }
 
         impl_->embed_tokens_to_gpu(gguf, cfg.vocab_size, D, h_tokens, T);
+        if (!impl_->batch_prefill.active) {
+            impl_->scatter_slot_vision(slot_id, start_pos, T, cfg.hidden_size);
+        }
 
         if (!engram_overlap && impl_->has_engram && cfg.ple_n_heads > 0 && cfg.ple_head_dim > 0) {
             std::vector<int32_t> row_ids((size_t)cfg.ple_n_heads, 0);
@@ -6842,6 +7253,9 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
     bool local_embed = (tp_size <= 1) || (impl_->workers_local_embed && h_tokens != nullptr);
     if (local_embed && tp_size > 1 && tp_rank > 0) {
         impl_->embed_tokens_to_gpu(gguf, cfg.vocab_size, D, h_tokens, T);
+        if (!impl_->batch_prefill.active) {
+            impl_->scatter_slot_vision(slot_id, start_pos, T, cfg.hidden_size);
+        }
     }
 
     if (tp_size > 1) {

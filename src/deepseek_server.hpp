@@ -3,6 +3,7 @@
 #include "model_backend.hpp"
 #include "prefix_cache.hpp"
 #include "ssd_prefix_cache.hpp"
+#include "vision_preprocess.hpp"
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -72,6 +73,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
     struct RequestState : public RequestChannel {
         uint64_t req_id = 0;
         std::vector<int32_t> prompt_ids;
+        std::vector<PreprocessedImage> images;
         int max_tokens = 512;
         float temperature = 0.0f;
         float top_p = 1.0f;
@@ -574,12 +576,16 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     admitting_req = req;
                     pending_.erase(pending_.begin() + (ptrdiff_t)best_idx);
                     if (slot_pc_info.enabled) {
-                        SlotPrefixSelection sel = slot_pc.select_slot(
-                            req->prompt_ids, slot_used, model_.max_dspark_slots(),
-                            model_.draft_k > 0 && (req->temperature <= 0.0f || model_.supports_sampled_verify()),
-                            &slot_dspark_valid, &slot_dspark_written);
-                        int ssd_hit = ssd_spill_enabled
-                            ? ssd_cache_->peek_best_match(req->prompt_ids, kSsdMinSpillTokens) : 0;
+                        SlotPrefixSelection sel{};
+                        int ssd_hit = 0;
+                        if (req->images.empty()) {
+                            sel = slot_pc.select_slot(
+                                req->prompt_ids, slot_used, model_.max_dspark_slots(),
+                                model_.draft_k > 0 && (req->temperature <= 0.0f || model_.supports_sampled_verify()),
+                                &slot_dspark_valid, &slot_dspark_written);
+                            ssd_hit = ssd_spill_enabled
+                                ? ssd_cache_->peek_best_match(req->prompt_ids, kSsdMinSpillTokens) : 0;
+                        }
                         bool restored_ssd = false;
                         int sid = (sel.slot_id >= 0) ? sel.slot_id : first_free;
                         int hit_tokens = sel.hit_tokens;
@@ -636,7 +642,10 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                         req->hit_snap_id = -1;
                         req->shared_checkpoint_pos = 0;
                     } else {
-                        PrefixMatch match = prefix_cache.acquire_prefix(req->prompt_ids);
+                        PrefixMatch match{};
+                        if (req->images.empty()) {
+                            match = prefix_cache.acquire_prefix(req->prompt_ids);
+                        }
                         slot_used[first_free] = true;
                         slot_blocks[first_free] = std::move(match.phys_blocks);
                         req->slot_id = first_free;
@@ -751,14 +760,24 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                         r->can_commit_ds = true;
                     }
                 }
-                bool need_cp_split = (model_.num_snapshots > 0);
+                if (!r->images.empty() && has_image_tokens_at_or_after(r->prompt_ids, tok_.image_token_id, r->pos)) {
+                    try {
+                        model_.prepare_slot_vision(r->slot_id, r->images, r->prompt_ids, tok_.image_token_id);
+                    } catch (const std::exception& e) {
+                        finish_active_at(idx, e.what(), 400, "invalid_request_error", "vision_error");
+                        continue;
+                    }
+                } else {
+                    model_.clear_slot_vision(r->slot_id);
+                }
+                bool need_cp_split = (model_.num_snapshots > 0) && r->images.empty();
                 r->cp_shared = (need_cp_split && r->shared_checkpoint_pos > r->pos && r->shared_checkpoint_pos < plen)
                     ? r->shared_checkpoint_pos : 0;
                 r->cp_end = (need_cp_split && plen > kKvBlockSize)
                     ? (((plen - 1) / kKvBlockSize) * kKvBlockSize) : 0;
                 if (r->cp_end <= r->pos) r->cp_end = 0;
                 r->cp_ssd = 0;
-                if (ssd_spill_enabled && plen >= kSsdMinSpillTokens && (plen - r->pos) >= kSsdMinGainTokens) {
+                if (ssd_spill_enabled && r->images.empty() && plen >= kSsdMinSpillTokens && (plen - r->pos) >= kSsdMinGainTokens) {
                     int cand = compute_deepseek_ssd_prefill_checkpoint(r->prompt_ids, tok_, slot_pc_info.comp_ratio_align);
                     if (cand >= kSsdMinSpillTokens && cand > r->pos && cand < plen) {
                         r->cp_ssd = cand;
@@ -773,7 +792,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                 int bp_total_T = 0;
                 for (size_t idx = 0; idx < active.size() && bp_idx.size() < kMaxBatchPrefillReqs; ++idx) {
                     const auto& r = active[idx];
-                    if (r->prefill_done || r->cancelled || !r->prefill_initialized) continue;
+                    if (r->prefill_done || r->cancelled || !r->prefill_initialized || !r->images.empty()) continue;
                     if (r->temperature > 0.0f || r->cp_shared > 0 || r->cp_end > 0 || r->cp_ssd > 0) continue;
                     int plen = (int)r->prompt_ids.size();
                     int rem = plen - r->pos;
@@ -895,7 +914,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                 } else if (r->can_commit_ds && finished_on_first) {
                     slot_dspark_valid[r->slot_id] = false;
                 }
-                if (slot_pc_info.enabled) {
+                if (slot_pc_info.enabled && r->images.empty()) {
                     slot_pc.record_tokens(r->slot_id, p, r->prompt_ids.data() + p, n);
                 }
                 p += n;
@@ -1024,7 +1043,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                         r->generated++;
                         if (r->last_tok == tok_.eos_id) done = true;
                     }
-                    if (slot_pc_info.enabled) {
+                    if (slot_pc_info.enabled && r->images.empty()) {
                         int32_t committed_toks[8];
                         committed_toks[0] = verify_in[0];
                         for (int j = 0; j < acc; ++j) committed_toks[j + 1] = drafts[j];
@@ -1253,7 +1272,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     r->generated++;
                     if (r->last_tok == tok_.eos_id) done = true;
                 }
-                if (slot_pc_info.enabled) {
+                if (slot_pc_info.enabled && r->images.empty()) {
                     int32_t committed_toks[8];
                     committed_toks[0] = verify_in[0];
                     for (int j = 0; j < acc; ++j) committed_toks[j + 1] = accepted_toks[j];
@@ -1558,7 +1577,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                             r->generated++;
                             if (r->last_tok == tok_.eos_id) done = true;
                         }
-                        if (slot_pc_info.enabled) {
+                        if (slot_pc_info.enabled && r->images.empty()) {
                             int32_t committed_toks[kMaxVerifyTokensPerSlot];
                             committed_toks[0] = h_anchors[b];
                             for (int j = 0; j < acc; ++j) committed_toks[j + 1] = drafts[b][j];
@@ -1716,7 +1735,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                 for (int b = total_B - 1; b >= 0; --b) {
                     size_t ai = batch_idx[b];
                     auto& r = active[ai];
-                    if (slot_pc_info.enabled) {
+                    if (slot_pc_info.enabled && r->images.empty()) {
                         slot_pc.record_tokens(r->slot_id, all_pos[b], &all_toks[b], 1, all_pos[b] + 1);
                     }
                     if (r->cancelled) {
@@ -1789,8 +1808,34 @@ class DeepSeekOpenAIServer : public HttpServerBase {
         st->t_start = std::chrono::steady_clock::now();
         st->start_unix_ns = now_unix_ns();
 
-        std::string prompt = tok_.render_chat_for_format(req);
+        if (!extract_and_preprocess_deepseek_images(req, st->images, model_.vision_preprocess_spec())) {
+            metrics_.on_request_error();
+            send_json(fd, 400, "{\"error\":\"invalid or unsupported image_url (base64 data:image/... URLs only)\"}");
+            return;
+        }
+        if (!st->images.empty() && !model_.has_vision()) {
+            metrics_.on_request_error();
+            send_json(fd, 400, "{\"error\":\"loaded model checkpoint has no vision encoder\"}");
+            return;
+        }
+        std::vector<int> img_counts;
+        img_counts.reserve(st->images.size());
+        for (const auto& img : st->images) img_counts.push_back(img.num_tokens());
+        std::string prompt = tok_.render_chat_for_format(req, img_counts.empty() ? nullptr : &img_counts);
         st->prompt_ids = tok_.encode(prompt);
+        if (!st->images.empty()) {
+            int expected_img_toks = 0;
+            for (int c : img_counts) expected_img_toks += c;
+            int actual_img_toks = 0;
+            for (int32_t id : st->prompt_ids) {
+                if (id == tok_.image_token_id) ++actual_img_toks;
+            }
+            if (actual_img_toks != expected_img_toks) {
+                metrics_.on_request_error();
+                send_json(fd, 400, "{\"error\":\"image placeholder token count mismatch\"}");
+                return;
+            }
+        }
         int prompt_len = (int)st->prompt_ids.size();
 
         int clamped_max_tokens = clamp_max_tokens(prompt_len, st->max_tokens, model_.max_seq_len);

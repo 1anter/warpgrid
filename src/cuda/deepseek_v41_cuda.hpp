@@ -25,6 +25,7 @@ struct DeepSeekV41Model : public ModelBackend {
     CacheRetentionConfig cache_retention;
     float router_top_p = 1.0f;
     int router_min_k = 0;
+    bool disable_vision = false;
 
     DeepSeekV41Model();
     ~DeepSeekV41Model() override;
@@ -37,6 +38,11 @@ struct DeepSeekV41Model : public ModelBackend {
     void run_tp_worker();
     void load_tokenizer(Tokenizer& tok) const;
     void reset_cache(int slot_id = 0) override;
+    bool has_vision() const override;
+    DeepSeekVisionPreprocessSpec vision_preprocess_spec() const override;
+    void prepare_slot_vision(int slot_id, const std::vector<PreprocessedImage>& images,
+                             const std::vector<int32_t>& prompt_ids, int32_t image_token_id) override;
+    void clear_slot_vision(int slot_id) override;
     void reset_dspark_cache(int slot_id = 0) override;
     SlotPrefixCacheInfo slot_prefix_cache_info() const override;
     bool supports_slot_state_spill() const override;

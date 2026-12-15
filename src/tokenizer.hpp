@@ -1277,7 +1277,7 @@ public:
             else if (content == "<|content_text|>") content_text_id = id;
             else if (content == "<|content_invoke_tool_json|>") invoke_tool_id = id;
             else if (content == "<|message_model|>") message_model_id = id;
-            else if (content == "<|unused_200054|>") image_token_id = id;
+            else if (content == "<|unused_200054|>" || content == "<｜deepseek_image｜>") image_token_id = id;
         }
         // Sort special tokens longest-first for greedy matching
         std::sort(special_tokens_.begin(), special_tokens_.end(),
@@ -1366,6 +1366,7 @@ public:
         message_model_id = -1;
         think_start_id = -1;
         think_end_id = -1;
+        image_token_id = -1;
 
         vocab_.reserve(tokens.size() * 2);
         for (size_t i = 0; i < tokens.size(); ++i) {
@@ -1384,6 +1385,7 @@ public:
             else if (t == "</think>") think_end_id = id;
             else if (t == "<｜begin▁of▁sentence｜>" && bos_id < 0) bos_id = id;
             else if (t == "<｜end▁of▁sentence｜>" && eos_id < 0) eos_id = id;
+            else if (t == "<｜deepseek_image｜>") image_token_id = id;
         }
         std::sort(special_tokens_.begin(), special_tokens_.end(),
                   [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
@@ -1409,6 +1411,7 @@ public:
         message_model_id = -1;
         think_start_id = -1;
         think_end_id = -1;
+        image_token_id = -1;
         auto resolve = [&](const std::string& tok) -> int32_t {
             for (const auto& sp : special_tokens_) {
                 if (sp.first == tok) return sp.second;
@@ -1422,6 +1425,7 @@ public:
         if (e >= 0) eos_id = e;
         think_start_id = resolve("<think>");
         think_end_id = resolve("</think>");
+        image_token_id = resolve("<｜deepseek_image｜>");
     }
 
     void encode_into(const std::string& text, std::vector<int32_t>& ids, bool allow_special = true) const {
@@ -2144,7 +2148,7 @@ public:
         return ids;
     }
 
-    static std::string render_deepseek_chat(const json::Value& req) {
+    static std::string render_deepseek_chat(const json::Value& req, const std::vector<int>* image_token_counts = nullptr) {
         std::string out = "<｜begin▁of▁sentence｜>";
         bool enable_thinking = true;
         int budget = 75;
@@ -2245,6 +2249,7 @@ public:
         }
         bool tools_injected = false;
         bool in_user_turn = false;
+        size_t img_cursor = 0;
         for (size_t idx = 0; idx < msgs.arr.size(); ++idx) {
             const auto& m = msgs.arr[idx];
             std::string role = m["role"].as_str();
@@ -2259,11 +2264,31 @@ public:
             if (m.contains("content") && m["content"].is_string()) {
                 content = m["content"].as_str();
             } else if (m.contains("content") && m["content"].is_array()) {
+                std::vector<std::string> parts;
+                bool has_image_part = false;
                 for (const auto& part : m["content"].arr) {
-                    if (part.is_string()) content += part.as_str();
-                    else if (part.contains("text") && part["text"].is_string()) {
-                        content += part["text"].as_str();
+                    if (part.is_string()) {
+                        parts.push_back(part.as_str());
+                    } else if (part.is_object() && part.contains("type") && part["type"].is_string() &&
+                               (part["type"].as_str() == "image_url" || part["type"].as_str() == "input_image" || part["type"].as_str() == "image")) {
+                        has_image_part = true;
+                        int n_tok = 1;
+                        if (image_token_counts && img_cursor < image_token_counts->size()) {
+                            n_tok = std::max(1, (*image_token_counts)[img_cursor]);
+                        }
+                        ++img_cursor;
+                        std::string span;
+                        span.reserve(static_cast<size_t>(n_tok) * 22u);
+                        for (int k = 0; k < n_tok; ++k) span += "<｜deepseek_image｜>";
+                        parts.push_back(std::move(span));
+                    } else if (part.is_object() && part.contains("text") && part["text"].is_string()) {
+                        parts.push_back(part["text"].as_str());
                     }
+                }
+                const char* sep = has_image_part ? "\n\n" : "";
+                for (size_t pi = 0; pi < parts.size(); ++pi) {
+                    if (pi > 0 && sep[0] != '\0') content += sep;
+                    content += parts[pi];
                 }
             }
             if (role == "system") {
@@ -2394,9 +2419,9 @@ public:
         return out;
     }
 
-    std::string render_chat_for_format(const json::Value& req) const {
+    std::string render_chat_for_format(const json::Value& req, const std::vector<int>* image_token_counts = nullptr) const {
         if (chat_format == ChatFormat::DeepSeek) {
-            return render_deepseek_chat(req);
+            return render_deepseek_chat(req, image_token_counts);
         }
         return render_chat(req);
     }

@@ -58,6 +58,19 @@ struct DeepSeekConfig {
     uint32_t engram_pad_id = 0;
     std::vector<uint32_t> engram_token_map;
 
+    bool has_vision = false;
+    int vision_num_hidden_layers = 0;
+    int vision_hidden_size = 1024;
+    int vision_num_attention_heads = 16;
+    int vision_intermediate_size = 2816;
+    int vision_patch_size = 14;
+    float vision_rope_theta = 10000.0f;
+    int vision_downsample_ratio = 3;
+    int vision_max_image_tokens = 1024;
+    int vision_min_pixels = 295936;
+    int vision_max_wh_ratio = 0;
+    int32_t image_token_id = 129264;
+
     bool is_encoder_layer(int layer_id) const {
         return layer_id >= 0 && layer_id < encoder_layers;
     }
@@ -304,6 +317,29 @@ struct DeepSeekConfig {
             c.ple_head_dim = get_i("engram_head_dim", 0);
             c.ple_n_heads = (c.ple_ngram_size >= 2) ? (c.ple_ngram_size - 1) * c.ple_heads_per_ngram : 0;
             c.engram_pad_id = (uint32_t)get_i("engram_pad_token_id", 0);
+        }
+        if (root.contains("image_token_id") && root["image_token_id"].is_number()) {
+            c.image_token_id = (int32_t)root["image_token_id"].as_i64();
+        }
+        if (root.contains("vision_config") && root["vision_config"].is_object()) {
+            const auto& vc = root["vision_config"];
+            auto v_i = [&](const char* k, int def) -> int {
+                return (vc.contains(k) && vc[k].is_number()) ? (int)vc[k].as_i64() : def;
+            };
+            auto v_f = [&](const char* k, float def) -> float {
+                return (vc.contains(k) && vc[k].is_number()) ? (float)vc[k].as_double() : def;
+            };
+            c.vision_num_hidden_layers = v_i("num_hidden_layers", 0);
+            c.vision_hidden_size = v_i("hidden_size", c.vision_hidden_size);
+            c.vision_num_attention_heads = v_i("num_attention_heads", c.vision_num_attention_heads);
+            c.vision_intermediate_size = v_i("intermediate_size", c.vision_intermediate_size);
+            c.vision_patch_size = v_i("patch_size", c.vision_patch_size);
+            c.vision_rope_theta = v_f("rope_theta", c.vision_rope_theta);
+            c.vision_downsample_ratio = v_i("downsample_ratio", c.vision_downsample_ratio);
+            c.vision_max_image_tokens = v_i("max_image_tokens", c.vision_max_image_tokens);
+            c.vision_min_pixels = v_i("min_pixels", c.vision_min_pixels);
+            c.vision_max_wh_ratio = v_i("max_wh_ratio", 0);
+            c.has_vision = (c.vision_num_hidden_layers > 0);
         }
         return c;
     }

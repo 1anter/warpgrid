@@ -1,6 +1,7 @@
 #pragma once
 #include "runtime_profile.hpp"
 #include "sampling.hpp"
+#include "vision_preprocess.hpp"
 #include <cstdint>
 #include <random>
 #include <string>
@@ -38,6 +39,13 @@ public:
 
     virtual void load(const std::string& model_path, int max_seq = 32768, int max_chunk = 512, int n_slots = 8) = 0;
     virtual void reset_cache(int slot_id = 0) = 0;
+    virtual bool has_vision() const { return false; }
+    virtual DeepSeekVisionPreprocessSpec vision_preprocess_spec() const { return {}; }
+    virtual void prepare_slot_vision(int slot_id, const std::vector<PreprocessedImage>& images,
+                                     const std::vector<int32_t>& prompt_ids, int32_t image_token_id) {
+        (void)slot_id; (void)images; (void)prompt_ids; (void)image_token_id;
+    }
+    virtual void clear_slot_vision(int slot_id) { (void)slot_id; }
     virtual void reset_dspark_cache(int slot_id = 0) { (void)slot_id; }
     virtual void save_prefill_snapshot(int slot_id) { (void)slot_id; }
     virtual void restore_prefill_snapshot(int slot_id) { (void)slot_id; }
