@@ -640,7 +640,9 @@ public:
 
     void prefetch_nvme_slot(int moe_layer, int expert, int nvme_slot) {
         nvme_slot &= (kNvmeSlots - 1);
-        const auto& ent = entries_[flat_idx(moe_layer, expert)];
+        const int idx = flat_idx(moe_layer, expert);
+        if (nvme_owner_[nvme_slot] == idx) return;
+        const auto& ent = entries_[idx];
         if (ent.vram_pinned || ent.vram_slot >= 0 || ent.h_pinned != nullptr) return;
         start_nvme_threads();
         const ErgoExpertQuant quant = ent.quant;
@@ -649,7 +651,7 @@ public:
         const std::string tensor = ent.nvme_tensor;
         const size_t off = ent.nvme_off;
         const size_t len = ent.blob_bytes;
-        replace_expert_slot(nvme_owner_[nvme_slot], flat_idx(moe_layer, expert), [&] {
+        replace_expert_slot(nvme_owner_[nvme_slot], idx, [&] {
             nvme_queue_.submit(nvme_slot, [this, nvme_slot, quant, up_bpb, down_bpb, tensor, off, len]() {
                 cudaError_t serr = cudaEventSynchronize(nvme_stage_ev_[nvme_slot]);
                 if (serr != cudaSuccess) {
@@ -699,8 +701,11 @@ public:
             prefetch_nvme_slot(moe_layer, expert, nvme_slot);
     }
 
-    ErgoAcquiredExpert acquire_prefetched(int moe_layer, int expert, int seq_idx, cudaStream_t compute_stream) {
-        int nvme_slot = seq_idx & (kNvmeSlots - 1);
+    static constexpr int nvme_slot_count() { return kNvmeSlots; }
+
+    ErgoAcquiredExpert acquire_prefetched(int moe_layer, int expert, int seq_idx, cudaStream_t compute_stream,
+                                          bool allow_promote = true, int nvme_slot_override = -1) {
+        int nvme_slot = (nvme_slot_override >= 0 ? nvme_slot_override : seq_idx) & (kNvmeSlots - 1);
         int buf = seq_idx & 1;
         ++step_counter_;
         ++stats_.total_expert_calls;
@@ -735,7 +740,7 @@ public:
 
         if (use_uva_zerocopy_ && ent.d_uva) {
             ++stats_.ram_uva_zerocopy;
-            maybe_promote(moe_layer, expert, idx, score, prev_seen_step, ent, compute_stream);
+            if (allow_promote) maybe_promote(moe_layer, expert, idx, score, prev_seen_step, ent, compute_stream);
             return ErgoAcquiredExpert{ent.d_uva, ent.quant, -1, false, ent.up_bpb, ent.down_bpb};
         }
 
@@ -745,7 +750,7 @@ public:
             cudaStreamWaitEvent(compute_stream, stage_ready_ev_[buf], 0);
             ++stats_.ram_pinned_dmas;
             ++stats_.pcie_streams;
-            maybe_promote(moe_layer, expert, idx, score, prev_seen_step, ent, compute_stream);
+            if (allow_promote) maybe_promote(moe_layer, expert, idx, score, prev_seen_step, ent, compute_stream);
             return ErgoAcquiredExpert{d_stage_[buf], ent.quant, buf, false, ent.up_bpb, ent.down_bpb};
         }
 
@@ -762,7 +767,7 @@ public:
             stats_.nvme_bytes_read += ent.blob_bytes;
             ++stats_.ram_lru_misses;
             ++stats_.pcie_streams;
-            maybe_promote(moe_layer, expert, idx, score, prev_seen_step, ent, compute_stream, d_stage_[buf], buf);
+            if (allow_promote) maybe_promote(moe_layer, expert, idx, score, prev_seen_step, ent, compute_stream, d_stage_[buf], buf);
             return ErgoAcquiredExpert{d_stage_[buf], ent.quant, buf, false, ent.up_bpb, ent.down_bpb};
         }
 
@@ -774,7 +779,7 @@ public:
             cudaStreamWaitEvent(compute_stream, stage_ready_ev_[buf], 0);
             ++stats_.ram_pinned_dmas;
             ++stats_.pcie_streams;
-            maybe_promote(moe_layer, expert, idx, score, prev_seen_step, ent, compute_stream);
+            if (allow_promote) maybe_promote(moe_layer, expert, idx, score, prev_seen_step, ent, compute_stream);
             return ErgoAcquiredExpert{d_stage_[buf], ent.quant, buf, false, ent.up_bpb, ent.down_bpb};
         }
 
@@ -804,7 +809,7 @@ public:
         stats_.nvme_bytes_read += ent.blob_bytes;
         ++stats_.ram_lru_misses;
         ++stats_.pcie_streams;
-        maybe_promote(moe_layer, expert, idx, score, prev_seen_step, ent, compute_stream, d_stage_[buf], buf);
+        if (allow_promote) maybe_promote(moe_layer, expert, idx, score, prev_seen_step, ent, compute_stream, d_stage_[buf], buf);
         return ErgoAcquiredExpert{d_stage_[buf], ent.quant, buf, false, ent.up_bpb, ent.down_bpb};
     }
 

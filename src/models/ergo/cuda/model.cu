@@ -2802,22 +2802,58 @@ void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, in
                         }
 
                         const int n_g0 = (int)g0_eids.size();
-                        const int kNvmeAhead = 4;
-                        for (int p = 0; p < std::min(n_g0, kNvmeAhead); ++p) {
-                            tier_pool.prefetch_nvme_slot(lw.moe_layer_idx, g0_eids[p], p);
+                        const int kNvmeSlots = ErgoTierPool::nvme_slot_count();
+                        const bool allow_promote = (cur_T <= 16);
+                        std::vector<int> nvme_eids;
+                        nvme_eids.reserve(g0_eids.size());
+                        for (int eid : g0_eids) {
+                            if (tier_pool.is_nvme_expert(lw.moe_layer_idx, eid)) {
+                                nvme_eids.push_back(eid);
+                            }
                         }
-                        if (n_g0 > 0) tier_pool.prefetch_expert(lw.moe_layer_idx, g0_eids[0], 0);
-                        try {
-                            for (int i = 0; i < n_g0; ++i) {
-                                if (i + kNvmeAhead < n_g0) {
-                                    tier_pool.prefetch_nvme_slot(lw.moe_layer_idx, g0_eids[i + kNvmeAhead], i + kNvmeAhead);
+                        const int n_nvme = (int)nvme_eids.size();
+                        std::vector<int> next_nvme_eids;
+                        if (cur_T >= 512 && lw.moe_layer_idx + 1 < cfg.num_moe_layers() && n_nvme > 0) {
+                            next_nvme_eids.reserve((size_t)kNvmeSlots);
+                            for (int e = 0; e < cfg.num_experts && (int)next_nvme_eids.size() < kNvmeSlots; ++e) {
+                                if (tp_size > 1 && !tp_plan.owns_expert(e)) continue;
+                                if (tier_pool.is_nvme_expert(lw.moe_layer_idx + 1, e)) {
+                                    next_nvme_eids.push_back(e);
                                 }
-                                if (i + 1 < n_g0) {
+                            }
+                        }
+                        // Kick off up to kNvmeSlots cold NVMe reads IMMEDIATELY before running VRAM experts
+                        // so cold NVMe I/O overlaps with all VRAM-resident expert compute in this layer.
+                        for (int p = 0; p < std::min(n_nvme, kNvmeSlots); ++p) {
+                            tier_pool.prefetch_nvme_slot(lw.moe_layer_idx, nvme_eids[p], p);
+                        }
+                        if (n_g0 > 0 && !tier_pool.is_nvme_expert(lw.moe_layer_idx, g0_eids[0])) {
+                            tier_pool.prefetch_expert(lw.moe_layer_idx, g0_eids[0], 0);
+                        }
+                        try {
+                            int nvme_cursor = 0;
+                            for (int i = 0; i < n_g0; ++i) {
+                                if (i + 1 < n_g0 && !tier_pool.is_nvme_expert(lw.moe_layer_idx, g0_eids[i + 1])) {
                                     tier_pool.prefetch_expert(lw.moe_layer_idx, g0_eids[i + 1], i + 1);
                                 }
                                 int eid = g0_eids[i];
+                                const bool is_nvme = tier_pool.is_nvme_expert(lw.moe_layer_idx, eid);
+                                const int my_nvme_idx = is_nvme ? nvme_cursor++ : -1;
+                                const int my_nvme_slot = (my_nvme_idx >= 0) ? (my_nvme_idx & (kNvmeSlots - 1)) : -1;
                                 const float* e_norm = lw.expert_out_norm + (int64_t)tp_plan.local_expert_index(eid) * D;
-                                auto acq = tier_pool.acquire_prefetched(lw.moe_layer_idx, eid, i, stream);
+                                auto acq = tier_pool.acquire_prefetched(
+                                    lw.moe_layer_idx, eid, i, stream, allow_promote, my_nvme_slot);
+                                if (my_nvme_idx >= 0) {
+                                    // Slot my_nvme_slot now has nvme_stage_ev_ recorded on dma_stream_;
+                                    // immediately refill it with the next cold expert in this layer or Layer L+1.
+                                    if (my_nvme_idx + kNvmeSlots < n_nvme) {
+                                        tier_pool.prefetch_nvme_slot(
+                                            lw.moe_layer_idx, nvme_eids[my_nvme_idx + kNvmeSlots], my_nvme_slot);
+                                    } else if (my_nvme_slot < (int)next_nvme_eids.size()) {
+                                        tier_pool.prefetch_nvme_slot(
+                                            lw.moe_layer_idx + 1, next_nvme_eids[my_nvme_slot], my_nvme_slot);
+                                    }
+                                }
                                 const auto layout = tier_pool.layout_for_expert(acq.quant, acq.up_bpb, acq.down_bpb);
                                 int poff = exp_pack_off[eid];
                                 run_expert_batched(
