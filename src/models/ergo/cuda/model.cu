@@ -1,4 +1,5 @@
 #include "telemetry.hpp"
+#include "async_io.hpp"
 #include "models/ergo/cuda/model.hpp"
 #include "cuda/kernels_exl3.cuh"
 #include <atomic>
@@ -242,16 +243,175 @@ static uint16_t validate_exl3_triple(const SafetensorsFile& st, const std::strin
     return bpb;
 }
 
+static void pread_exact_slice(int fd, uint64_t offset, uint8_t* dst, size_t len) {
+    size_t done = 0;
+    while (done < len) {
+#ifdef _WIN32
+        const auto n = win32::pread_fd(fd, dst + done, len - done, static_cast<int64_t>(offset + done));
+#else
+        const ssize_t n = ::pread(fd, dst + done, len - done, static_cast<off_t>(offset + done));
+#endif
+        if (n > 0) {
+            done += static_cast<size_t>(n);
+            continue;
+        }
+        if (n == 0) {
+            throw std::runtime_error("Incomplete EXL3 expert read");
+        }
+        const int err = errno;
+        if (err == EINTR) continue;
+        throw std::system_error(err, std::generic_category(), "EXL3 expert pread failed");
+    }
+}
+
 static void read_exl3_expert_blob(const SafetensorsFile& st, const std::string& ep,
                                   const ErgoExpertLayout& layout, uint8_t* dst) {
-    ExpertReadBatch<6> batch(dst, layout.total_bytes);
-    batch.tensor(st, ep + "up_proj.trellis", 0, layout.off_up_a, layout.len_up_a);
-    batch.tensor(st, ep + "up_proj.suh", 0, layout.off_up_sc, layout.len_up_sc);
-    batch.tensor(st, ep + "up_proj.svh", 0, layout.off_up_b, layout.len_up_b);
-    batch.tensor(st, ep + "down_proj.trellis", 0, layout.off_down_a, layout.len_down_a);
-    batch.tensor(st, ep + "down_proj.suh", 0, layout.off_down_sc, layout.len_down_sc);
-    batch.tensor(st, ep + "down_proj.svh", 0, layout.off_down_b, layout.len_down_b);
-    batch.execute();
+    struct SliceSpec {
+        const char* suffix;
+        size_t dest_off;
+        size_t len;
+    };
+    const SliceSpec specs[6] = {
+        {"up_proj.trellis",   layout.off_up_a,    layout.len_up_a},
+        {"up_proj.suh",       layout.off_up_sc,   layout.len_up_sc},
+        {"up_proj.svh",       layout.off_up_b,    layout.len_up_b},
+        {"down_proj.trellis", layout.off_down_a,  layout.len_down_a},
+        {"down_proj.suh",     layout.off_down_sc, layout.len_down_sc},
+        {"down_proj.svh",     layout.off_down_b,  layout.len_down_b},
+    };
+
+    struct ResolvedPart {
+        SafetensorsFile::ResolvedSlice rs;
+        size_t dest_off = 0;
+        size_t len = 0;
+        bool use_direct = false;
+        uint64_t io_off = 0;
+        size_t io_len = 0;
+        size_t bounce_off = 0;
+        size_t rel = 0;
+        bool direct_into_dst = false;
+        size_t chunk_begin = 0;
+        size_t chunk_end = 0;
+    };
+
+    std::array<ResolvedPart, 6> parts{};
+    size_t total_bounce = 0;
+    bool any_large = false;
+    for (size_t i = 0; i < 6; ++i) {
+        auto& p = parts[i];
+        p.dest_off = specs[i].dest_off;
+        p.len = specs[i].len;
+        if (p.len == 0) continue;
+        if (!dst || p.dest_off > layout.total_bytes || p.len > layout.total_bytes - p.dest_off) {
+            throw std::out_of_range("EXL3 expert destination out of bounds");
+        }
+        p.rs = st.resolve(ep + specs[i].suffix);
+        if (p.rs.file_offset < 0 || p.len > p.rs.nbytes) {
+            throw std::out_of_range("EXL3 expert tensor slice out of bounds");
+        }
+        if (p.len >= 512u * 1024u) any_large = true;
+#ifdef __linux__
+        if (p.rs.fd_direct >= 0) {
+            constexpr uint64_t kAlign = 4096ULL;
+            const uint64_t foff = static_cast<uint64_t>(p.rs.file_offset);
+            const uint64_t aoff = foff & ~(kAlign - 1ULL);
+            const size_t rel = static_cast<size_t>(foff - aoff);
+            const size_t alen = static_cast<size_t>((rel + p.len + kAlign - 1ULL) & ~(kAlign - 1ULL));
+            p.use_direct = true;
+            p.io_off = aoff;
+            p.io_len = alen;
+            p.rel = rel;
+            const uintptr_t dst_addr = reinterpret_cast<uintptr_t>(dst + p.dest_off);
+            if (rel == 0 && alen == p.len && (dst_addr & (kAlign - 1ULL)) == 0) {
+                p.direct_into_dst = true;
+            } else {
+                p.direct_into_dst = false;
+                p.bounce_off = total_bounce;
+                total_bounce += alen;
+            }
+            continue;
+        }
+#endif
+        p.use_direct = false;
+        p.io_off = static_cast<uint64_t>(p.rs.file_offset);
+        p.io_len = p.len;
+        p.direct_into_dst = true;
+    }
+
+#ifdef __linux__
+    if (any_large) {
+        struct ErgoIoCtx {
+            AsyncBlockReader reader{64u, true};
+            AlignedPinnedBuffer bounce;
+            std::vector<ExpertFileRange> ranges;
+            std::vector<int64_t> results;
+        };
+        thread_local ErgoIoCtx ctx;
+        if (ctx.reader.has_io_uring()) {
+            if (total_bounce > ctx.bounce.capacity()) {
+                ctx.bounce.allocate(total_bounce, /*pin_if_cuda=*/false);
+            }
+            uint8_t* bounce_base = static_cast<uint8_t*>(ctx.bounce.data());
+            ctx.ranges.clear();
+            constexpr size_t kChunkBytes = 512u * 1024u;
+            for (size_t i = 0; i < 6; ++i) {
+                auto& p = parts[i];
+                if (p.len == 0) continue;
+                p.chunk_begin = ctx.ranges.size();
+                uint8_t* io_dst = p.direct_into_dst ? (dst + p.dest_off) : (bounce_base + p.bounce_off);
+                const int io_fd = p.use_direct ? p.rs.fd_direct : p.rs.fd;
+                const int fb_fd = p.use_direct ? p.rs.fd : -1;
+                size_t pos = 0;
+                while (pos < p.io_len) {
+                    const size_t n = std::min(kChunkBytes, p.io_len - pos);
+                    ctx.ranges.push_back(ExpertFileRange{io_fd, p.io_off + pos, io_dst + pos, n, 0, -1, fb_fd});
+                    pos += n;
+                }
+                p.chunk_end = ctx.ranges.size();
+            }
+            ctx.results.assign(ctx.ranges.size(), -ENOSYS);
+            const bool ran = ctx.reader.submit_expert_ranges(
+                ctx.ranges.data(), ctx.ranges.size(), ctx.results.data());
+            if (ran) {
+                for (size_t i = 0; i < 6; ++i) {
+                    const auto& p = parts[i];
+                    if (p.len == 0) continue;
+                    bool ok = true;
+                    size_t got_total = 0;
+                    for (size_t k = p.chunk_begin; k < p.chunk_end; ++k) {
+                        const int64_t res = ctx.results[k];
+                        const auto& r = ctx.ranges[k];
+                        if (res <= 0 || static_cast<size_t>(res) > r.size) {
+                            ok = false;
+                            break;
+                        }
+                        got_total += static_cast<size_t>(res);
+                        if (static_cast<size_t>(res) < r.size) {
+                            // Short read (e.g. EOF on O_DIRECT aligned tail): only OK if it covers the requested bytes.
+                            if (k + 1 != p.chunk_end || got_total < p.rel + p.len) {
+                                ok = false;
+                            }
+                            break;
+                        }
+                    }
+                    if (!ok || got_total < p.rel + p.len) {
+                        pread_exact_slice(p.rs.fd, static_cast<uint64_t>(p.rs.file_offset),
+                                          dst + p.dest_off, p.len);
+                    } else if (!p.direct_into_dst) {
+                        std::memcpy(dst + p.dest_off, bounce_base + p.bounce_off + p.rel, p.len);
+                    }
+                }
+                return;
+            }
+        }
+    }
+#endif
+
+    for (size_t i = 0; i < 6; ++i) {
+        const auto& p = parts[i];
+        if (p.len == 0) continue;
+        pread_exact_slice(p.rs.fd, static_cast<uint64_t>(p.rs.file_offset), dst + p.dest_off, p.len);
+    }
 }
 
 ErgoLinearWeight ErgoModel::upload_linear(const SafetensorsFile& st, const std::string& name, int rows, int cols, bool need_gemm_scratch) {
