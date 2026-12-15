@@ -871,6 +871,8 @@ public:
         return std::min(requested_k, 2);
     }
     void clear_slot_vision(int slot_id);
+    void prepare_slot_mrope(int slot_id, const std::vector<PreprocessedImage>& images,
+                            const std::vector<int32_t>& prompt_ids, int32_t image_token_id);
     void prepare_slot_vision(int slot_id, const std::vector<PreprocessedImage>& images,
                              const std::vector<int32_t>& prompt_ids, int32_t image_token_id);
     void set_slot_block_table(int slot_id, const int32_t* blocks, int num_blocks);

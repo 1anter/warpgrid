@@ -8493,6 +8493,29 @@ void Qwen4Model::clear_slot_vision(int slot_id) {
     sl.mrope_delta = 0;
 }
 
+void Qwen4Model::prepare_slot_mrope(
+    int slot_id,
+    const std::vector<PreprocessedImage>& images,
+    const std::vector<int32_t>& prompt_ids,
+    int32_t image_token_id)
+{
+    @autoreleasepool {
+        if (slot_id < 0 || slot_id >= (int)impl_->slots.size()) return;
+        auto& sl = impl_->slots[slot_id];
+        sl.b_mrope_pos = nil;
+        sl.mrope_prompt_len = 0;
+        sl.mrope_delta = 0;
+        if (images.empty()) return;
+        auto mrope = build_qwen4_mrope_positions(images, prompt_ids, image_token_id);
+        if (mrope.prompt_len > 0) {
+            sl.b_mrope_pos = impl_->alloc_buf(mrope.pos_thw.size() * sizeof(int32_t));
+            memcpy(sl.b_mrope_pos.contents, mrope.pos_thw.data(), mrope.pos_thw.size() * sizeof(int32_t));
+            sl.mrope_prompt_len = mrope.prompt_len;
+            sl.mrope_delta = mrope.mrope_delta;
+        }
+    }
+}
+
 void Qwen4Model::prepare_slot_vision(
     int slot_id,
     const std::vector<PreprocessedImage>& images,

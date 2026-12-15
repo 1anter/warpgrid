@@ -476,6 +476,13 @@ class OpenAIServer : public HttpServerBase {
                     }
                 } else {
                     model_.clear_slot_vision(r->slot_id);
+                    if (!r->images.empty()) {
+                        if constexpr (requires(ModelT& m) {
+                            m.prepare_slot_mrope(r->slot_id, r->images, r->prompt_ids, tok_.image_token_id);
+                        }) {
+                            model_.prepare_slot_mrope(r->slot_id, r->images, r->prompt_ids, tok_.image_token_id);
+                        }
+                    }
                 }
                 r->can_commit_ds = false;
                 if (r->slot_id < model_.max_dspark_slots() && model_.draft_k > 0) {

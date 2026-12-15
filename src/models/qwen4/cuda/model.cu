@@ -3990,6 +3990,33 @@ void Qwen4Model::clear_slot_vision(int slot_id) {
     sl.mrope_delta = 0;
 }
 
+void Qwen4Model::prepare_slot_mrope(
+    int slot_id,
+    const std::vector<PreprocessedImage>& images,
+    const std::vector<int32_t>& prompt_ids,
+    int32_t image_token_id)
+{
+    if (slot_id < 0 || slot_id >= (int)slots.size()) return;
+    auto& sl = slots[slot_id];
+    if (sl.d_mrope_pos) {
+        Q4_CUDA_CHECK(cudaStreamSynchronize(stream));
+        cudaFree(sl.d_mrope_pos);
+        sl.d_mrope_pos = nullptr;
+    }
+    sl.mrope_prompt_len = 0;
+    sl.mrope_delta = 0;
+    if (images.empty()) return;
+    auto mrope = build_qwen4_mrope_positions(images, prompt_ids, image_token_id);
+    if (mrope.prompt_len > 0) {
+        Q4_CUDA_CHECK(cudaMalloc(&sl.d_mrope_pos, mrope.pos_thw.size() * sizeof(int32_t)));
+        Q4_CUDA_CHECK(cudaMemcpyAsync(
+            sl.d_mrope_pos, mrope.pos_thw.data(),
+            mrope.pos_thw.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        sl.mrope_prompt_len = mrope.prompt_len;
+        sl.mrope_delta = mrope.mrope_delta;
+    }
+}
+
 void Qwen4Model::prepare_slot_vision(
     int slot_id,
     const std::vector<PreprocessedImage>& images,
@@ -7081,7 +7108,7 @@ void Qwen4Model::forward_verify_greedy(const int32_t* h_tokens, int L, int start
     sl.last_verify_L = L;
     for (int i = 0; i < L && i < 8; ++i) sl.h_verify_tokens[i] = h_tokens[i];
 
-    bool graph_ok = (use_cuda_graph && !profile_stages && !loop_host.active() && L >= 2 && L <= 8 &&
+    bool graph_ok = (use_cuda_graph && !profile_stages && !loop_host.active() && sl.mrope_prompt_len == 0 && L >= 2 && L <= 8 &&
                      tp_comm.can_capture_graph(L, cfg.hidden_size));
     if (graph_ok) {
         ngram_observe(slot_id, start_pos, h_tokens, L);
@@ -7169,7 +7196,7 @@ SpecVerifyResult Qwen4Model::forward_verify_sampled(
     sl.last_verify_L = L;
     for (int i = 0; i < L && i < 8; ++i) sl.h_verify_tokens[i] = h_tokens[i];
 
-    bool graph_ok = (use_cuda_graph && !profile_stages && !loop_host.active() && L >= 2 && L <= 8 &&
+    bool graph_ok = (use_cuda_graph && !profile_stages && !loop_host.active() && sl.mrope_prompt_len == 0 && L >= 2 && L <= 8 &&
                      tp_comm.can_capture_graph(L, cfg.hidden_size));
     if (graph_ok) {
         ngram_observe(slot_id, start_pos, h_tokens, L);
@@ -8119,6 +8146,19 @@ void Qwen4Model::forward_batch_decode_greedy(
         h_out_tokens[0] = forward_and_greedy(&h_tokens[0], 1, h_positions[0], h_slots[0]);
         return;
     }
+    bool any_mrope = false;
+    for (int b = 0; b < B; ++b) {
+        if (h_slots[b] >= 0 && h_slots[b] < (int)slots.size() && slots[h_slots[b]].mrope_prompt_len > 0) {
+            any_mrope = true;
+            break;
+        }
+    }
+    if (any_mrope) {
+        for (int b = 0; b < B; ++b) {
+            h_out_tokens[b] = forward_and_greedy(&h_tokens[b], 1, h_positions[b], h_slots[b]);
+        }
+        return;
+    }
     if (tp_size > 1 && tp_rank == 0) {
         TpStepCmd cmd{};
         cmd.op = TpOp::ForwardBatchDecode;
@@ -8142,6 +8182,22 @@ void Qwen4Model::forward_batch_decode_logits(
     if (B <= 0) return;
     if (B == 1) {
         forward_logits(&h_tokens[0], 1, h_positions[0], h_logits_flat, h_slots[0]);
+        return;
+    }
+    bool any_mrope = false;
+    for (int b = 0; b < B; ++b) {
+        if (h_slots[b] >= 0 && h_slots[b] < (int)slots.size() && slots[h_slots[b]].mrope_prompt_len > 0) {
+            any_mrope = true;
+            break;
+        }
+    }
+    if (any_mrope) {
+        h_logits_flat.resize((size_t)B * (size_t)cfg.vocab_size);
+        std::vector<float> row;
+        for (int b = 0; b < B; ++b) {
+            forward_logits(&h_tokens[b], 1, h_positions[b], row, h_slots[b]);
+            std::copy(row.begin(), row.end(), h_logits_flat.begin() + (size_t)b * (size_t)cfg.vocab_size);
+        }
         return;
     }
     if (tp_size > 1 && tp_rank == 0) {
