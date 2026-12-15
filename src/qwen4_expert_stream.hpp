@@ -437,15 +437,19 @@ inline bool qwen4_should_stream_experts(bool integrated, int tp_size, bool hybri
 }
 
 /** Token history the PLE lookup keeps after a forward of T tokens, as qwen4_ple_update_hist_kernel does. */
-inline void qwen4_ple_advance_hist(int64_t hist[2], const int32_t* tokens, int T) {
-    if (T >= 2) {
-        hist[0] = tokens[T - 2];
-        hist[1] = tokens[T - 1];
-    } else if (T == 1) {
+#ifndef WARPGRID_QWEN4_PLE_ADVANCE_HIST_DEFINED
+#define WARPGRID_QWEN4_PLE_ADVANCE_HIST_DEFINED
+inline void qwen4_ple_advance_hist(int64_t hist[2], const int32_t* tokens, int T) noexcept {
+    if (!hist) return;
+    if (T >= 2 && tokens) {
+        hist[0] = static_cast<int64_t>(tokens[T - 2]);
+        hist[1] = static_cast<int64_t>(tokens[T - 1]);
+    } else if (T == 1 && tokens) {
         hist[0] = hist[1];
-        hist[1] = tokens[0];
+        hist[1] = static_cast<int64_t>(tokens[0]);
     }
 }
+#endif
 
 #ifdef __linux__
 /** Reliable full vectored pread handling EINTR and short reads. */
@@ -685,32 +689,64 @@ public:
             std::atomic_thread_fence(std::memory_order_release);
             *sq_tail_ = tail;
 
+            unsigned submitted = 0;
             unsigned completed = 0;
-            while (completed < cnt) {
-                const unsigned to_submit = (completed == 0) ? static_cast<unsigned>(cnt) : 0;
-                const unsigned min_complete = static_cast<unsigned>(cnt - completed);
-                int r = static_cast<int>(::syscall(__NR_io_uring_enter, fd_, to_submit, min_complete,
-                                                   IORING_ENTER_GETEVENTS, nullptr, 0));
-                if (r < 0) {
-                    if (errno == EINTR) continue;
-                    throw std::runtime_error(std::string("io_uring_enter failed: ") + std::strerror(errno));
-                }
-                uint32_t chead = *cq_head_;
-                const uint32_t ctail = *cq_tail_;
-                std::atomic_thread_fence(std::memory_order_acquire);
-                const uint32_t cmask = *cq_mask_;
-                while (chead != ctail) {
-                    const struct io_uring_cqe& cqe = cqes_[chead & cmask];
-                    const size_t ri = static_cast<size_t>(cqe.user_data);
-                    if (cqe.res < 0 || static_cast<size_t>(cqe.res) != reqs[ri].expected) {
-                        // Fallback to synchronous preadv_full on partial read or transient error.
-                        qwen4_preadv_full(reqs[ri].fd, reqs[ri].iov, reqs[ri].niov, reqs[ri].offset, reqs[ri].expected);
+            auto drain_remaining = [&]() noexcept {
+                while (completed < cnt && ok_) {
+                    const unsigned to_sub = static_cast<unsigned>(cnt) - submitted;
+                    const unsigned min_c = (to_sub > 0) ? 1u : static_cast<unsigned>(cnt - completed);
+                    int dr = static_cast<int>(::syscall(__NR_io_uring_enter, fd_, to_sub, min_c,
+                                                        IORING_ENTER_GETEVENTS, nullptr, 0));
+                    if (dr < 0) {
+                        if (errno == EINTR) continue;
+                        close_all();
+                        return;
                     }
-                    ++chead;
-                    ++completed;
+                    submitted += std::min(to_sub, static_cast<unsigned>(dr));
+                    uint32_t chead = *cq_head_;
+                    const uint32_t ctail = *cq_tail_;
+                    std::atomic_thread_fence(std::memory_order_acquire);
+                    while (chead != ctail) {
+                        ++chead;
+                        ++completed;
+                    }
+                    std::atomic_thread_fence(std::memory_order_release);
+                    *cq_head_ = chead;
                 }
-                std::atomic_thread_fence(std::memory_order_release);
-                *cq_head_ = chead;
+            };
+            try {
+                while (completed < cnt) {
+                    const unsigned to_submit = static_cast<unsigned>(cnt) - submitted;
+                    const unsigned min_complete = (to_submit > 0) ? 1u : static_cast<unsigned>(cnt - completed);
+                    int r = static_cast<int>(::syscall(__NR_io_uring_enter, fd_, to_submit, min_complete,
+                                                       IORING_ENTER_GETEVENTS, nullptr, 0));
+                    if (r < 0) {
+                        if (errno == EINTR) continue;
+                        close_all();
+                        throw std::runtime_error(std::string("io_uring_enter failed: ") + std::strerror(errno));
+                    }
+                    submitted += std::min(to_submit, static_cast<unsigned>(r));
+                    uint32_t chead = *cq_head_;
+                    const uint32_t ctail = *cq_tail_;
+                    std::atomic_thread_fence(std::memory_order_acquire);
+                    const uint32_t cmask = *cq_mask_;
+                    while (chead != ctail) {
+                        const struct io_uring_cqe& cqe = cqes_[chead & cmask];
+                        const size_t ri = static_cast<size_t>(cqe.user_data);
+                        const int32_t res = cqe.res;
+                        ++chead;
+                        ++completed;
+                        std::atomic_thread_fence(std::memory_order_release);
+                        *cq_head_ = chead;
+                        if (res < 0 || static_cast<size_t>(res) != reqs[ri].expected) {
+                            // Fallback to synchronous preadv_full on partial read or transient error.
+                            qwen4_preadv_full(reqs[ri].fd, reqs[ri].iov, reqs[ri].niov, reqs[ri].offset, reqs[ri].expected);
+                        }
+                    }
+                }
+            } catch (...) {
+                drain_remaining();
+                throw;
             }
         }
     }
@@ -752,34 +788,63 @@ public:
             std::atomic_thread_fence(std::memory_order_release);
             *sq_tail_ = tail;
 
+            unsigned submitted = 0;
             unsigned completed = 0;
-            bool submitted = false;
-            while (completed < cnt) {
-                const unsigned to_submit = submitted ? 0u : static_cast<unsigned>(cnt);
-                int r = static_cast<int>(::syscall(__NR_io_uring_enter, fd_, to_submit, 1u,
-                                                   IORING_ENTER_GETEVENTS, nullptr, 0));
-                if (r < 0) {
-                    if (errno == EINTR) continue;
-                    throw std::runtime_error(std::string("io_uring_enter(read_fixed) failed: ") + std::strerror(errno));
-                }
-                submitted = true;
-                uint32_t chead = *cq_head_;
-                const uint32_t ctail = *cq_tail_;
-                std::atomic_thread_fence(std::memory_order_acquire);
-                const uint32_t cmask = *cq_mask_;
-                while (chead != ctail) {
-                    const struct io_uring_cqe& cqe = cqes_[chead & cmask];
-                    const size_t ri = static_cast<size_t>(cqe.user_data);
-                    const int32_t res = cqe.res;
-                    ++chead;
-                    ++completed;
+            auto drain_remaining = [&]() noexcept {
+                while (completed < cnt && ok_) {
+                    const unsigned to_sub = static_cast<unsigned>(cnt) - submitted;
+                    const unsigned min_c = (to_sub > 0) ? 1u : static_cast<unsigned>(cnt - completed);
+                    int dr = static_cast<int>(::syscall(__NR_io_uring_enter, fd_, to_sub, min_c,
+                                                        IORING_ENTER_GETEVENTS, nullptr, 0));
+                    if (dr < 0) {
+                        if (errno == EINTR) continue;
+                        close_all();
+                        return;
+                    }
+                    submitted += std::min(to_sub, static_cast<unsigned>(dr));
+                    uint32_t chead = *cq_head_;
+                    const uint32_t ctail = *cq_tail_;
+                    std::atomic_thread_fence(std::memory_order_acquire);
+                    while (chead != ctail) {
+                        ++chead;
+                        ++completed;
+                    }
                     std::atomic_thread_fence(std::memory_order_release);
                     *cq_head_ = chead;
-                    if (res < 0 || static_cast<size_t>(res) < reqs[ri].min_expected) {
-                        qwen4_pread_full(reqs[ri].fd, reqs[ri].addr, reqs[ri].len, reqs[ri].offset, reqs[ri].min_expected);
-                    }
-                    on_done(ri);
                 }
+            };
+            try {
+                while (completed < cnt) {
+                    const unsigned to_submit = static_cast<unsigned>(cnt) - submitted;
+                    int r = static_cast<int>(::syscall(__NR_io_uring_enter, fd_, to_submit, 1u,
+                                                       IORING_ENTER_GETEVENTS, nullptr, 0));
+                    if (r < 0) {
+                        if (errno == EINTR) continue;
+                        close_all();
+                        throw std::runtime_error(std::string("io_uring_enter(read_fixed) failed: ") + std::strerror(errno));
+                    }
+                    submitted += std::min(to_submit, static_cast<unsigned>(r));
+                    uint32_t chead = *cq_head_;
+                    const uint32_t ctail = *cq_tail_;
+                    std::atomic_thread_fence(std::memory_order_acquire);
+                    const uint32_t cmask = *cq_mask_;
+                    while (chead != ctail) {
+                        const struct io_uring_cqe& cqe = cqes_[chead & cmask];
+                        const size_t ri = static_cast<size_t>(cqe.user_data);
+                        const int32_t res = cqe.res;
+                        ++chead;
+                        ++completed;
+                        std::atomic_thread_fence(std::memory_order_release);
+                        *cq_head_ = chead;
+                        if (res < 0 || static_cast<size_t>(res) < reqs[ri].min_expected) {
+                            qwen4_pread_full(reqs[ri].fd, reqs[ri].addr, reqs[ri].len, reqs[ri].offset, reqs[ri].min_expected);
+                        }
+                        on_done(ri);
+                    }
+                }
+            } catch (...) {
+                drain_remaining();
+                throw;
             }
         }
     }

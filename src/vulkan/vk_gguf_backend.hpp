@@ -234,7 +234,9 @@ class VkGgufBackend {
 public:
     VkGgufBackend() = default;
     ~VkGgufBackend() {
+#ifndef _WIN32
         if (src_fd_ >= 0) ::close(src_fd_);
+#endif
     }
     VkGgufBackend(const VkGgufBackend&) = delete;
     VkGgufBackend& operator=(const VkGgufBackend&) = delete;
@@ -344,6 +346,12 @@ public:
      */
     void set_weight_source(const std::string& path, const uint8_t* base, size_t len) {
         std::lock_guard<std::mutex> lk(mu_);
+#ifdef _WIN32
+        (void)path; (void)base; (void)len;
+        src_fd_ = -1;
+        src_base_ = nullptr;
+        src_len_ = 0;
+#else
         if (src_fd_ >= 0) ::close(src_fd_);
         src_fd_ = -1;
         src_base_ = nullptr;
@@ -353,6 +361,7 @@ public:
         if (src_fd_ < 0) return;
         src_base_ = base;
         src_len_ = len;
+#endif
     }
 
     /** Matrix bytes uploaded by reading the registered weight file. */
@@ -919,6 +928,10 @@ private:
     static constexpr uint64_t kUploadChunk = 64ull << 20;
 
     static bool pread_full(int fd, uint8_t* dst, uint64_t n, uint64_t off) {
+#ifdef _WIN32
+        (void)fd; (void)dst; (void)n; (void)off;
+        return false;
+#else
         uint64_t got = 0;
         while (got < n) {
             const ssize_t r = ::pread(fd, dst + got, static_cast<size_t>(n - got), static_cast<off_t>(off + got));
@@ -927,6 +940,7 @@ private:
             got += static_cast<uint64_t>(r);
         }
         return true;
+#endif
     }
 
     bool upload_from_source(warpgrid::vulkan::VkBuf& buf, const uint8_t* data, uint64_t raw) {

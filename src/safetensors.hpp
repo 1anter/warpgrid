@@ -154,8 +154,12 @@ class SafetensorsFile {
             }
         }
         void* p = nullptr;
+#ifdef _WIN32
+        return nullptr;
+#else
         if (::posix_memalign(&p, kDirectAlign, kDirectBounceBytes) != 0) return nullptr;
         return static_cast<uint8_t*>(p);
+#endif
     }
 
     void release_bounce(uint8_t* p) const noexcept {
@@ -175,6 +179,10 @@ class SafetensorsFile {
      */
     size_t pread_direct_prefix(int fd_direct, uint8_t* bounce, void* dst, size_t n, off_t off,
                                const std::string& ctx) const {
+#ifdef _WIN32
+        (void)fd_direct; (void)bounce; (void)dst; (void)n; (void)off; (void)ctx;
+        return 0;
+#else
         uint8_t* out = static_cast<uint8_t*>(dst);
         size_t done = 0;
         while (done < n) {
@@ -195,6 +203,7 @@ class SafetensorsFile {
             direct_->bytes.fetch_add(take, std::memory_order_relaxed);
         }
         return done;
+#endif
     }
 
     size_t open_shard(const std::string& path, std::unordered_map<std::string, TensorMeta>& shard_meta) {

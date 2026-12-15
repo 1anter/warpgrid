@@ -203,19 +203,39 @@ def run_eval(base_url: str, model_name: str, nvme_dev: str) -> dict:
             "messages": [{"role": "user", "content": "Write a Python function `def is_prime(n: int) -> bool:` that returns True iff n is prime. Output only a python code block."}],
         })
         code = extract_python_code(r["content"])
-        ns: dict = {}
+        harness = (
+            "import json, sys\n"
+            "code = sys.stdin.read()\n"
+            "ns = {}\n"
+            "exec(compile(code, '<eval_is_prime>', 'exec'), ns)\n"
+            "fn = ns.get('is_prime')\n"
+            "if not callable(fn):\n"
+            "    print(json.dumps({'ok': False, 'detail': 'is_prime not defined'}))\n"
+            "    sys.exit(0)\n"
+            "cases = [(0, False), (1, False), (2, True), (3, True), (4, False), (17, True), (18, False), (97, True), (100, False)]\n"
+            "wrong = [(n, exp, fn(n)) for n, exp in cases if fn(n) != exp]\n"
+            "ok = len(wrong) == 0\n"
+            "detail = '9/9 unit cases passed' if ok else f'wrong={wrong}'\n"
+            "print(json.dumps({'ok': ok, 'detail': detail}))\n"
+        )
         try:
-            exec(compile(code, "<eval_is_prime>", "exec"), ns)
-            fn = ns.get("is_prime")
-            if not callable(fn):
-                return False, "is_prime not defined", {
-                    "prompt_tokens": r["prompt_tokens"], "completion_tokens": r["completion_tokens"],
-                    "ttft_s": r["ttft_s"], "prefill_tok_s": r["prefill_tok_s"], "decode_tok_s": r["decode_tok_s"],
-                }
-            cases = [(0, False), (1, False), (2, True), (3, True), (4, False), (17, True), (18, False), (97, True), (100, False)]
-            wrong = [(n, exp, fn(n)) for n, exp in cases if fn(n) != exp]
-            ok = len(wrong) == 0
-            detail = "9/9 unit cases passed" if ok else f"wrong={wrong}"
+            proc = subprocess.run(
+                [sys.executable, "-I", "-c", harness],
+                input=code,
+                text=True,
+                capture_output=True,
+                timeout=5.0,
+            )
+            if proc.returncode != 0:
+                err = (proc.stderr or proc.stdout).strip().splitlines()
+                msg = err[-1] if err else f"rc={proc.returncode}"
+                ok, detail = False, f"exec failed: {msg} | code={code[:80]!r}"
+            else:
+                lines = [ln for ln in proc.stdout.strip().splitlines() if ln.strip()]
+                res = json.loads(lines[-1]) if lines else {"ok": False, "detail": "no output"}
+                ok, detail = bool(res.get("ok")), str(res.get("detail", ""))
+        except subprocess.TimeoutExpired:
+            ok, detail = False, f"exec timed out (>5.0s) | code={code[:80]!r}"
         except Exception as e:
             ok, detail = False, f"exec failed: {e} | code={code[:80]!r}"
         return ok, detail, {

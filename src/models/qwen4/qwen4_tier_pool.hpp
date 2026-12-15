@@ -101,6 +101,8 @@ inline void qwen4_ple_ngram_locate(
     }
 }
 
+#ifndef WARPGRID_QWEN4_PLE_ADVANCE_HIST_DEFINED
+#define WARPGRID_QWEN4_PLE_ADVANCE_HIST_DEFINED
 inline void qwen4_ple_advance_hist(int64_t h_hist[2], const int32_t* h_tokens, int T) noexcept {
     if (!h_hist) return;
     if (T >= 2 && h_tokens) {
@@ -111,6 +113,7 @@ inline void qwen4_ple_advance_hist(int64_t h_hist[2], const int32_t* h_tokens, i
         h_hist[1] = static_cast<int64_t>(h_tokens[0]);
     }
 }
+#endif
 
 // ---------------------------------------------------------------------------
 // 2. Qwen4PleOffload (Rule 1 + Rule 2)

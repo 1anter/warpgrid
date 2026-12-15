@@ -3026,15 +3026,20 @@ public:
      */
     size_t prewarm_page_cache(int threads) const {
         if (!base_ || size_ == 0) return 0;
-        int fd = ::open(path_.c_str(), O_RDONLY);
-        if (fd < 0) return 0;
+#ifdef _WIN32
+        (void)threads;
+        prewarm();
+        return size_;
+#else
+        if (fd_ < 0) return 0;
 #if defined(POSIX_FADV_SEQUENTIAL)
-        ::posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+        ::posix_fadvise(fd_, 0, 0, POSIX_FADV_SEQUENTIAL);
 #endif
         constexpr size_t kBlock = 8ULL << 20;
         const size_t nblocks = (size_ + kBlock - 1) / kBlock;
         const int n = std::max(1, std::min<int>(threads, (int)std::min<size_t>(nblocks, 64)));
         std::atomic<size_t> next{0}, total{0};
+        const int fd = fd_;
         auto drain = [&]() {
             std::vector<uint8_t> buf(kBlock);
             for (size_t b = next.fetch_add(1); b < nblocks; b = next.fetch_add(1)) {
@@ -3043,6 +3048,7 @@ public:
                 size_t got = 0;
                 while (got < want) {
                     const ssize_t r = ::pread(fd, buf.data(), want - got, (off_t)(off + got));
+                    if (r < 0 && errno == EINTR) continue;
                     if (r <= 0) break;
                     got += (size_t)r;
                 }
@@ -3059,8 +3065,8 @@ public:
         }
         drain();
         for (auto& th : pool) th.join();
-        ::close(fd);
         return total.load();
+#endif
     }
 
     static bool has_gguf_magic(const std::string& path) {
@@ -3126,8 +3132,11 @@ public:
             throw std::runtime_error("gguf: file too small (truncated header): " + path);
         }
         void* m = ::mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd, 0);
-        ::close(fd);
-        if (m == MAP_FAILED) throw std::runtime_error("gguf: mmap failed: " + path);
+        if (m == MAP_FAILED) {
+            ::close(fd);
+            throw std::runtime_error("gguf: mmap failed: " + path);
+        }
+        fd_ = fd;
         base_ = static_cast<const uint8_t*>(m);
 #endif
         try {
@@ -3157,6 +3166,10 @@ public:
         win_file_ = nullptr;
 #else
         if (base_) ::munmap(const_cast<uint8_t*>(base_), size_);
+        if (fd_ >= 0) {
+            ::close(fd_);
+            fd_ = -1;
+        }
 #endif
         base_ = nullptr;
         size_ = 0;
@@ -3241,6 +3254,8 @@ private:
 #ifdef _WIN32
     void* win_file_ = nullptr;
     void* win_map_ = nullptr;
+#else
+    int fd_ = -1;
 #endif
     const uint8_t* base_ = nullptr;
     size_t size_ = 0;

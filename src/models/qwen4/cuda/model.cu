@@ -1527,10 +1527,6 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             const double bf16_mib = ((double)cfg.vocab_size * (double)cfg.hidden_size * 2.0) / (1024.0 * 1024.0);
             fprintf(stderr, "[warpgrid-qwen4] lm_head quantized to NVFP4 in VRAM (%.0f MiB, saved %.0f MiB BF16)\n",
                     ((double)cfg.vocab_size * ((double)cfg.hidden_size * 0.5625)) / (1024.0 * 1024.0), bf16_mib);
-            if (stream_experts && !dense_nvfp4_prequant && d_nvfp4_dequant_scratch) {
-                release_weight(d_nvfp4_dequant_scratch);
-                d_nvfp4_dequant_scratch = nullptr;
-            }
         } else {
             lm_head_w = cfg.tie_word_embeddings ? embed_w : load_bf16(hname);
             lm_head_fp4 = quantize_nvfp4(lm_head_w, cfg.vocab_size, cfg.hidden_size, head_nvfp4 || stream_experts);
@@ -3036,7 +3032,7 @@ void Qwen4Model::setup_expert_stream() {
                 }
                 size_t total_pw = 0;
                 if (xs.primary.pool && !prim_entries.empty()) {
-                    const uint8_t pfmt = checkpoint_moe_q3 ? 1 : 0;
+                    const uint8_t pfmt = (checkpoint_moe_q3 || checkpoint_moe_mixed_q3_q2) ? 1 : 0;
                     auto top = select_prewarm_experts(prim_entries, xs.primary.slots);
                     std::vector<std::pair<int, int>> pairs;
                     pairs.reserve(top.size());
@@ -6369,7 +6365,8 @@ void Qwen4Model::forward_verify_greedy(const int32_t* h_tokens, int L, int start
     auto& sl = slots[slot_id];
     Q4_CUDA_CHECK(cudaMemcpyAsync(sl.ple_tok_hist_pre, sl.ple_tok_hist, sizeof(int64_t) * (cfg.ngram_size - 1), cudaMemcpyDeviceToDevice, stream));
     if (slot_id >= 0 && slot_id < (int)h_ple_tok_hist.size()) {
-        h_ple_tok_hist_pre[slot_id] = h_ple_tok_hist[slot_id];
+        h_ple_tok_hist_pre[slot_id] = (stream_experts && (size_t)slot_id < xstream.ple_hist.size())
+            ? xstream.ple_hist[(size_t)slot_id] : h_ple_tok_hist[slot_id];
     }
     sl.last_verify_L = L;
     for (int i = 0; i < L && i < 8; ++i) sl.h_verify_tokens[i] = h_tokens[i];
@@ -6456,7 +6453,8 @@ SpecVerifyResult Qwen4Model::forward_verify_sampled(
     auto& sl = slots[slot_id];
     Q4_CUDA_CHECK(cudaMemcpyAsync(sl.ple_tok_hist_pre, sl.ple_tok_hist, sizeof(int64_t) * (cfg.ngram_size - 1), cudaMemcpyDeviceToDevice, stream));
     if (slot_id >= 0 && slot_id < (int)h_ple_tok_hist.size()) {
-        h_ple_tok_hist_pre[slot_id] = h_ple_tok_hist[slot_id];
+        h_ple_tok_hist_pre[slot_id] = (stream_experts && (size_t)slot_id < xstream.ple_hist.size())
+            ? xstream.ple_hist[(size_t)slot_id] : h_ple_tok_hist[slot_id];
     }
     sl.last_verify_L = L;
     for (int i = 0; i < L && i < 8; ++i) sl.h_verify_tokens[i] = h_tokens[i];
@@ -6707,7 +6705,7 @@ void Qwen4Model::rollback_conv_states(int accepted_len, int slot_id) {
     } else {
         run_rollback_gpu();
     }
-    // Recompute exact 2-token PLE history after `accepted_len` tokens (GPU + host NVMe PLE mirror)
+    // Recompute exact 2-token PLE history after `accepted_len` tokens (GPU + host NVMe/stream PLE mirrors)
     if (accepted_len >= 2) {
         sl.h_ple_hist_pre[0] = sl.h_verify_tokens[accepted_len - 2];
         sl.h_ple_hist_pre[1] = sl.h_verify_tokens[accepted_len - 1];
@@ -6715,12 +6713,20 @@ void Qwen4Model::rollback_conv_states(int accepted_len, int slot_id) {
         if (slot_id >= 0 && slot_id < (int)h_ple_tok_hist.size()) {
             h_ple_tok_hist[slot_id] = { sl.h_ple_hist_pre[0], sl.h_ple_hist_pre[1] };
         }
+        if (slot_id >= 0 && (size_t)slot_id < xstream.ple_hist.size()) {
+            xstream.ple_hist[(size_t)slot_id] = { sl.h_ple_hist_pre[0], sl.h_ple_hist_pre[1] };
+        }
     } else {
         Q4_CUDA_CHECK(cudaMemcpyAsync(sl.ple_tok_hist, sl.ple_tok_hist_pre + 1, sizeof(int64_t), cudaMemcpyDeviceToDevice, stream));
         sl.h_ple_hist_pre[1] = sl.h_verify_tokens[0];
         Q4_CUDA_CHECK(cudaMemcpyAsync(sl.ple_tok_hist + 1, &sl.h_ple_hist_pre[1], sizeof(int64_t), cudaMemcpyHostToDevice, stream));
         if (slot_id >= 0 && slot_id < (int)h_ple_tok_hist.size()) {
             h_ple_tok_hist[slot_id] = { h_ple_tok_hist_pre[slot_id][1], sl.h_ple_hist_pre[1] };
+        }
+        if (slot_id >= 0 && (size_t)slot_id < xstream.ple_hist.size()) {
+            const int64_t prev1 = (slot_id < (int)h_ple_tok_hist_pre.size())
+                ? h_ple_tok_hist_pre[slot_id][1] : (int64_t)cfg.eos_token_id;
+            xstream.ple_hist[(size_t)slot_id] = { prev1, sl.h_ple_hist_pre[1] };
         }
     }
 }
@@ -7686,7 +7692,8 @@ void Qwen4Model::forward_batch_verify_greedy(
         auto& sl = slots[h_slots[b]];
         Q4_CUDA_CHECK(cudaMemcpyAsync(sl.ple_tok_hist_pre, sl.ple_tok_hist, sizeof(int64_t) * (cfg.ngram_size - 1), cudaMemcpyDeviceToDevice, stream));
         if (h_slots[b] >= 0 && h_slots[b] < (int)h_ple_tok_hist.size()) {
-            h_ple_tok_hist_pre[h_slots[b]] = h_ple_tok_hist[h_slots[b]];
+            h_ple_tok_hist_pre[h_slots[b]] = (stream_experts && (size_t)h_slots[b] < xstream.ple_hist.size())
+                ? xstream.ple_hist[(size_t)h_slots[b]] : h_ple_tok_hist[h_slots[b]];
         }
         sl.last_verify_L = L;
         sl.verify_ssm_replay = false;
@@ -7851,7 +7858,8 @@ void Qwen4Model::forward_batch_verify_sampled(
         auto& sl = slots[h_slots[b]];
         Q4_CUDA_CHECK(cudaMemcpyAsync(sl.ple_tok_hist_pre, sl.ple_tok_hist, sizeof(int64_t) * (cfg.ngram_size - 1), cudaMemcpyDeviceToDevice, stream));
         if (h_slots[b] >= 0 && h_slots[b] < (int)h_ple_tok_hist.size()) {
-            h_ple_tok_hist_pre[h_slots[b]] = h_ple_tok_hist[h_slots[b]];
+            h_ple_tok_hist_pre[h_slots[b]] = (stream_experts && (size_t)h_slots[b] < xstream.ple_hist.size())
+                ? xstream.ple_hist[(size_t)h_slots[b]] : h_ple_tok_hist[h_slots[b]];
         }
         sl.last_verify_L = L;
         sl.verify_ssm_replay = false;

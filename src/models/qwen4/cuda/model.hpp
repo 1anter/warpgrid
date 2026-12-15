@@ -43,12 +43,12 @@ struct Qwen4Nvfp4Weight {
     uint8_t* fp4 = nullptr;
     uint8_t* sc = nullptr;
     float global_scale = 1.0f;
-    bool prequant = false;
     bool has_custom_gs = false;
     int split_row = 0;         // SPEC-15A.3: >0 for dual-gscale stacked U8 pairs
     float global_scale_2 = 0.0f;
     int N = 0;
     int K = 0;
+    bool prequant = false;
 };
 
 struct Qwen4Mxfp8Weight {

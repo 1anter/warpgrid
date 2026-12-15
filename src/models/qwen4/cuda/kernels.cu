@@ -12941,50 +12941,6 @@ void launch_qwen4_bf16_gemv_pair(
     qwen4_bf16_gemv_pair_kernel<<<(total + 3) / 4, 128, 0, stream>>>(x, w0, y0, N0, w1, y1, N1, K);
 }
 
-__global__ void qwen4_dequant_nvfp4_to_bf16_kernel(
-    const uint8_t* __restrict__ W_fp4,
-    const uint8_t* __restrict__ W_sc,
-    __nv_bfloat16* __restrict__ Out,
-    int N, int K) {
-    int num_groups = K >> 4;
-    size_t total_groups = (size_t)N * num_groups;
-    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= total_groups) return;
-
-    float sc = q4_fp8_e4m3_to_f32(W_sc[idx]);
-    const uint8_t* src = W_fp4 + idx * 8;
-    __nv_bfloat16* dst = Out + idx * 16;
-    uint2 packed = *reinterpret_cast<const uint2*>(src);
-    uint32_t p0 = packed.x;
-    uint32_t p1 = packed.y;
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        uint8_t b = (p0 >> (i * 8)) & 0xFFu;
-        dst[2 * i + 0] = __float2bfloat16(q4_e2m1_to_f32(b & 0xFu) * sc);
-        dst[2 * i + 1] = __float2bfloat16(q4_e2m1_to_f32(b >> 4)   * sc);
-    }
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        uint8_t b = (p1 >> (i * 8)) & 0xFFu;
-        dst[8 + 2 * i + 0] = __float2bfloat16(q4_e2m1_to_f32(b & 0xFu) * sc);
-        dst[8 + 2 * i + 1] = __float2bfloat16(q4_e2m1_to_f32(b >> 4)   * sc);
-    }
-}
-
-void launch_qwen4_dequant_nvfp4_to_bf16(
-    const uint8_t* w_fp4,
-    const uint8_t* w_scale,
-    __nv_bfloat16* out_bf16,
-    int N, int K,
-    cudaStream_t stream) {
-    size_t total_groups = (size_t)N * (K >> 4);
-    if (total_groups == 0) return;
-    int threads = 256;
-    int blocks = (int)((total_groups + threads - 1) / threads);
-    qwen4_dequant_nvfp4_to_bf16_kernel<<<blocks, threads, 0, stream>>>(
-        w_fp4, w_scale, out_bf16, N, K);
-}
-
 // Resident Q3_G32_SYM_FP8 MoE kernels
 __device__ __forceinline__ void q4_load_bf16x16_to_f32(const __nv_bfloat16* __restrict__ p, float out[16]) {
     const uint4* xp = reinterpret_cast<const uint4*>(p);

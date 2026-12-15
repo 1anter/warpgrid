@@ -905,14 +905,6 @@ void launch_qwen4_bf16_gemv_pair(
     const __nv_bfloat16* w0, __nv_bfloat16* y0, int N0,
     const __nv_bfloat16* w1, __nv_bfloat16* y1, int N1,
     int K, cudaStream_t stream);
-
-// Dequantize NVFP4 [N, K/2] + F8_E4M3 [N, K/16] to BF16 [N, K] (global_scale applied by cuBLAS alpha)
-void launch_qwen4_dequant_nvfp4_to_bf16(
-    const uint8_t* w_fp4,
-    const uint8_t* w_scale,
-    __nv_bfloat16* out_bf16,
-    int N, int K,
-    cudaStream_t stream);
 // Resident Q3_G32_SYM_FP8 MoE forward (3.25 bpw Lloyd-Max 8-level LUT, group_size=32)
 void launch_qwen4_moe_q3_resident(
     const __nv_bfloat16* x,
