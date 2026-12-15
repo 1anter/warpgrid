@@ -6011,6 +6011,7 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         if (!dflash2_dir.empty()) {
             if (draft_k <= 0) draft_k = 7;
             impl_->load_dflash2(dflash2_dir, cfg, max_batch_tokens, n_ds_slots, model_dir + "/tokenizer.json");
+            if (draft_k > impl_->df2_block - 1) draft_k = std::max(1, impl_->df2_block - 1);
         } else if (draft_k > 0) {
             impl_->load_dspark(model_dir, cfg, max_seq_len, max_batch_tokens, draft_vocab_file, n_ds_slots);
         }
