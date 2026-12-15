@@ -3164,7 +3164,7 @@ static void write_synthetic_safetensors(const std::string& path, const std::stri
 }
 
 static void test_safetensors_pread_batch_matches_read_slice() {
-    std::string path = "/tmp/warpgrid_pread_batch_" + std::to_string((int)getpid()) + ".safetensors";
+    std::string path = (std::filesystem::temp_directory_path() / ("warpgrid_pread_batch_" + std::to_string((int)getpid()) + ".safetensors")).string();
     std::mt19937 rng(4242);
     const size_t n0 = 4096 + 13, n1 = 65536 + 7, n2 = 333;
     std::vector<uint8_t> payload(n0 + n1 + n2);
@@ -3231,7 +3231,9 @@ static void test_safetensors_pread_batch_matches_read_slice() {
         EXPECT_TRUE(threw);
         EXPECT_TRUE(std::all_of(valid.begin(), valid.end(), [](uint8_t b) { return b == 0xAB; }));
     }
-    ::unlink(path.c_str());
+    st.close_all();
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
 }
 
 static void test_direct_read_span_covers_slice_with_aligned_bounds() {
@@ -3253,7 +3255,7 @@ static void test_direct_read_span_covers_slice_with_aligned_bounds() {
 }
 
 static void test_safetensors_pread_batch_direct_matches_buffered() {
-    std::string path = "/var/tmp/warpgrid_pread_direct_" + std::to_string((int)getpid()) + ".safetensors";
+    std::string path = (std::filesystem::temp_directory_path() / ("warpgrid_pread_direct_" + std::to_string((int)getpid()) + ".safetensors")).string();
     std::mt19937 rng(777);
     const size_t n0 = 4096 * 3 + 5, n1 = (size_t)9 * 1024 * 1024 + 4099, n2 = 77;
     std::vector<uint8_t> payload(n0 + n1 + n2);
@@ -3304,7 +3306,9 @@ static void test_safetensors_pread_batch_direct_matches_buffered() {
         threw = true;
     }
     EXPECT_TRUE(threw);
-    ::unlink(path.c_str());
+    st.close_all();
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
 }
 
 static void test_safetensors_multishard_and_hardening() {

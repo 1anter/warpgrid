@@ -24,6 +24,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <string>
@@ -908,7 +909,7 @@ void kernel_parity(VkContext& ctx, const VkKernels& k) {
 // frequency cache with a fresh (head_dim, theta) and submits on the shared queue; staging uploads /
 // downloads go through the shared command pool. Exercises the queue / pool / RoPE-cache mutexes.
 void backend_file_upload_test(const DeviceInfo& di) {
-    const std::string path = "/var/tmp/warpgrid_vk_upload_" + std::to_string((int)getpid()) + ".bin";
+    const std::string path = (std::filesystem::temp_directory_path() / ("warpgrid_vk_upload_" + std::to_string((int)getpid()) + ".bin")).string();
     const uint32_t K = 256, N = 96, head = 37;
     Rng rng(4321);
     auto W = rand_vec(rng, size_t(N) * K, -1.0f, 1.0f);
