@@ -35,6 +35,7 @@
 #include "gguf_loader.hpp"
 #include "hw_affinity.hpp"
 #include "model_family.hpp"
+#include "ngram_drafter.hpp"
 #include "plugin_loader.hpp"
 #include "prefix_cache.hpp"
 #include "runtime_profile.hpp"
@@ -1373,10 +1374,7 @@ public:
         if (slot_id < (int)ngram_gate_.size()) {
             ngram_gate_[(size_t)slot_id] = NgramGateState{};
             auto& ng = ngram_gate_[(size_t)slot_id];
-            for (int i = 0; i < n; ++i) {
-                if (think_id_ >= 0 && tokens[i] == think_id_) ng.in_thinking = true;
-                if (think_end_id_ >= 0 && tokens[i] == think_end_id_) ng.in_thinking = false;
-            }
+            for (int i = 0; i < n; ++i) ngram_gate_track_think(ng, tokens[i], think_id_, think_end_id_);
         }
     }
 
@@ -1393,8 +1391,7 @@ public:
             auto& ng = ngram_gate_[(size_t)slot_id];
             const int s_idx = std::max(0, start_pos);
             for (int i = s_idx; i < end_pos && i < (int)h.size(); ++i) {
-                if (think_id_ >= 0 && h[(size_t)i] == think_id_) ng.in_thinking = true;
-                if (think_end_id_ >= 0 && h[(size_t)i] == think_end_id_) ng.in_thinking = false;
+                ngram_gate_track_think(ng, h[(size_t)i], think_id_, think_end_id_);
             }
         }
         record_ngram_commit_unlocked(slot_id, n_tokens);
@@ -1416,8 +1413,7 @@ public:
                 auto& ng = ngram_gate_[(size_t)sid];
                 const int s_idx = std::max(0, starts[b]);
                 for (int i = s_idx; i < end_pos && i < (int)h.size(); ++i) {
-                    if (think_id_ >= 0 && h[(size_t)i] == think_id_) ng.in_thinking = true;
-                    if (think_end_id_ >= 0 && h[(size_t)i] == think_end_id_) ng.in_thinking = false;
+                    ngram_gate_track_think(ng, h[(size_t)i], think_id_, think_end_id_);
                 }
             }
             record_ngram_commit_unlocked(sid, counts[b]);
@@ -1596,14 +1592,6 @@ private:
     std::unique_ptr<AcceleratorPlugin> plugin_;
     std::vector<VkLayerIds> plugin_ids_;
     int plugin_out_ = -1;
-    struct NgramGateState {
-        int last_drafted = 0;
-        int steps = 0;
-        int cooldown = 0;
-        bool probe_next = false;
-        bool in_thinking = false;
-        float accept_ema = 1.0f;
-    };
     std::vector<NgramGateState> ngram_gate_;
     int vk_gpu_kv_len_ = 0;
     int vk_gpu_kv_synced_len_ = 0;
@@ -1723,26 +1711,7 @@ private:
 
     void record_ngram_commit_unlocked(int slot_id, int n_tokens) {
         if (draft_model_ || !spec_ngram || slot_id < 0 || slot_id >= (int)ngram_gate_.size()) return;
-        auto& ng = ngram_gate_[(size_t)slot_id];
-        if (ng.last_drafted <= 0) return;
-        const int acc = std::clamp(n_tokens - 1, 0, ng.last_drafted);
-        const float rate = static_cast<float>(acc) / static_cast<float>(ng.last_drafted);
-        ng.last_drafted = 0;
-        ng.steps += 1;
-        if (ng.probe_next) {
-            ng.probe_next = false;
-            if (rate < 0.35f) {
-                ng.accept_ema = rate;
-                ng.cooldown = 16;
-            } else {
-                ng.accept_ema = std::max(0.5f, rate);
-            }
-            return;
-        }
-        ng.accept_ema = (ng.steps == 1) ? rate : (0.65f * ng.accept_ema + 0.35f * rate);
-        if (ng.steps >= 3 && ng.accept_ema < 0.35f) {
-            ng.cooldown = 16;
-        }
+        ngram_gate_record_commit(ngram_gate_[(size_t)slot_id], n_tokens);
     }
 
     int draft_tokens_unlocked(int32_t anchor_tok, int pos, int k, int32_t* out_drafts, int slot_id, bool allow_gate) {
@@ -1784,55 +1753,10 @@ private:
             return produced;
         }
 
-        // Adaptive N-gram gating: during free-form reasoning prose (e.g. <think>) where acceptance
-        // drops below 35%, pause speculative drafting for 16 tokens then run a cheap k<=2 probe.
-        int eff_k = k;
         NgramGateState* ng = (allow_gate && spec_ngram && slot_id < (int)ngram_gate_.size())
                                  ? &ngram_gate_[(size_t)slot_id]
                                  : nullptr;
-        if (ng) {
-            if (think_id_ >= 0 && anchor_tok == think_id_) ng->in_thinking = true;
-            if (think_end_id_ >= 0 && anchor_tok == think_end_id_) ng->in_thinking = false;
-            if (ng->in_thinking) {
-                ng->last_drafted = 0;
-                return 0;
-            }
-            if (ng->cooldown > 0) {
-                --ng->cooldown;
-                if (ng->cooldown == 0) ng->probe_next = true;
-                ng->last_drafted = 0;
-                return 0;
-            }
-            if (ng->probe_next) eff_k = std::min(k, 2);
-        }
-
-        // Zero-RAM Prompt-Lookup / N-gram drafting: search backward for longest matching suffix (n = 4, 3, 2)
-        // ending with `anchor_tok` at position `pos` inside slot_history_[0..pos-1]. Returns 0 on miss.
-        const int hlen = (int)hist.size();
-        if (hlen < 3) {
-            if (ng) ng->last_drafted = 0;
-            return 0;
-        }
-        for (int n = 4; n >= 2; --n) {
-            if (hlen < n) continue;
-            for (int start = hlen - n; start >= 0; --start) {
-                if (start + n >= hlen) continue;
-                if (hist[(size_t)(start + n - 1)] != anchor_tok) continue;
-                bool ok = true;
-                for (int m = 0; m < n - 1; ++m) {
-                    if (hist[(size_t)(start + m)] != hist[(size_t)(hlen - (n - 1) + m)]) { ok = false; break; }
-                }
-                if (ok) {
-                    int avail = std::min(eff_k, hlen - (start + n));
-                    for (int j = 0; j < avail; ++j) out_drafts[j] = hist[(size_t)(start + n + j)];
-                    for (int j = avail; j < k; ++j) out_drafts[j] = hist[(size_t)(hlen - 1)];
-                    if (ng) ng->last_drafted = avail;
-                    return avail;
-                }
-            }
-        }
-        if (ng) ng->last_drafted = 0;
-        return 0;
+        return ngram_draft(hist, anchor_tok, k, out_drafts, ng, think_id_, think_end_id_);
     }
 
     // ---- config / weights ----
