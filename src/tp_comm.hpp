@@ -647,6 +647,15 @@ void launch_rdma_allreduce_bf16(
     size_t count,
     size_t slot_bytes,
     cudaStream_t stream);
+
+void launch_rdma_allreduce_f32(
+    void* buf,
+    void* d_send_buf,
+    const void* d_recv_buf,
+    RdmaCtrlBlock* d_ctrl,
+    size_t count,
+    size_t slot_bytes,
+    cudaStream_t stream);
 #endif
 
 #ifdef WARPGRID_HAS_IBVERBS
@@ -1150,6 +1159,70 @@ public:
         }
         cudaMemcpyAsync(buf, sptr, bytes, cudaMemcpyHostToDevice, stream);
     }
+
+    void allreduce_f32_sum(void* buf, size_t count, cudaStream_t stream) {
+        if (gpu_driven_) {
+            if (__atomic_load_n(&ctrl_host_->error_flag, __ATOMIC_ACQUIRE) != 0) {
+                throw std::runtime_error("Direct RDMA poller error");
+            }
+            launch_rdma_allreduce_f32(buf, d_send_buf_, d_recv_buf_, ctrl_dev_, count, kSlotBytes, stream);
+            return;
+        }
+        size_t bytes = count * 4;
+        size_t slot = static_cast<size_t>(seq_ & 1u);
+        uint32_t tag = ++seq_;
+        uint8_t* sptr = send_buf_ + slot * kSlotBytes;
+        uint8_t* rptr = recv_buf_ + slot * kSlotBytes;
+
+        cudaMemcpyAsync(sptr, buf, bytes, cudaMemcpyDeviceToHost, stream);
+        cudaStreamSynchronize(stream);
+
+        ibv_sge sge{};
+        sge.addr = reinterpret_cast<uint64_t>(sptr);
+        sge.length = static_cast<uint32_t>(bytes);
+        sge.lkey = send_mr_->lkey;
+
+        ibv_send_wr wr{};
+        wr.wr_id = static_cast<uint64_t>(tag);
+        wr.sg_list = &sge;
+        wr.num_sge = 1;
+        wr.opcode = IBV_WR_RDMA_WRITE_WITH_IMM;
+        wr.send_flags = IBV_SEND_SIGNALED;
+        wr.imm_data = htonl(tag);
+        wr.wr.rdma.remote_addr = peer_recv_addr_ + slot * kSlotBytes;
+        wr.wr.rdma.rkey = peer_recv_rkey_;
+        ibv_send_wr* bad = nullptr;
+        if (ibv_post_send(qp_, &wr, &bad) != 0) {
+            throw std::runtime_error("Direct RDMA ibv_post_send failed");
+        }
+
+        ibv_wc wcs[4];
+        while (static_cast<int32_t>(max_send_tag_ - tag) < 0 ||
+               static_cast<int32_t>(max_recv_tag_ - tag) < 0) {
+            int n = ibv_poll_cq(cq_, 4, wcs);
+            if (n < 0) throw std::runtime_error("Direct RDMA ibv_poll_cq failed");
+            for (int i = 0; i < n; ++i) {
+                if (wcs[i].status != IBV_WC_SUCCESS) {
+                    throw std::runtime_error("Direct RDMA WC error: " + std::to_string(wcs[i].status));
+                }
+                if (wcs[i].opcode == IBV_WC_RDMA_WRITE) {
+                    uint32_t stag = static_cast<uint32_t>(wcs[i].wr_id);
+                    if (static_cast<int32_t>(stag - max_send_tag_) > 0) max_send_tag_ = stag;
+                } else if (wcs[i].opcode == IBV_WC_RECV_RDMA_WITH_IMM) {
+                    uint32_t rtag = ntohl(wcs[i].imm_data);
+                    if (static_cast<int32_t>(rtag - max_recv_tag_) > 0) max_recv_tag_ = rtag;
+                    post_recv_one();
+                }
+            }
+        }
+
+        float* sf = reinterpret_cast<float*>(sptr);
+        const float* rf = reinterpret_cast<const float*>(rptr);
+        for (size_t i = 0; i < count; ++i) {
+            sf[i] += rf[i];
+        }
+        cudaMemcpyAsync(buf, sptr, bytes, cudaMemcpyHostToDevice, stream);
+    }
 };
 #endif
 
@@ -1352,6 +1425,12 @@ public:
 
     void allreduce_f32_sum(void* buf, size_t count, cudaStream_t stream) const {
         if (tp_size <= 1 || !comm_) return;
+#ifdef WARPGRID_HAS_IBVERBS
+        if (rdma_.active() && count * 4 <= TpRdmaDirect::max_bytes()) {
+            rdma_.allreduce_f32_sum(buf, count, stream);
+            return;
+        }
+#endif
         check(fn_allreduce_(buf, buf, count, kNcclFloat32, kNcclSum, comm_, stream), "ncclAllReduce(f32)");
     }
 
