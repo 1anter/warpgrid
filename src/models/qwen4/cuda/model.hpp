@@ -342,11 +342,16 @@ public:
         int32_t* d_nonfinite = nullptr;      // [1]
         float* d_surv_logits = nullptr;      // [kMaxSurvivors]
         int32_t* d_need_fallback = nullptr;  // [1]
+        uint32_t* d_hist = nullptr;          // [256] SPEC-20C top-k lower-bound histogram (1 KiB)
+        float* d_thresh_f32 = nullptr;       // [1] SPEC-20C resolved certified threshold
+        float* d_lmax_safe_f32 = nullptr;    // [1] SPEC-20C BF16-safe max lower bound
+        float* d_pruned_mass_ub = nullptr;   // [1] SPEC-20C tail-mass upper bound
         __nv_bfloat16* d_packed_surv_bf16 = nullptr; // alias of d_chunk_bf16 [0..kMaxSurvivors) (host_offload mode)
         __nv_bfloat16* d_chunk_bf16 = nullptr;       // [chunk_rows, K] (host_offload chunked fallback & quant staging)
         std::vector<uint16_t> h_lm_head_bf16;        // [V, K] exact BF16 in Host RAM (host_offload mode)
         uint16_t* h_packed_surv_pinned = nullptr;    // [kMaxSurvivors, K] pinned H2D staging
         int32_t* h_meta_pinned = nullptr;            // [4 + kMaxSurvivors] pinned D2H staging
+        float* h_surv_logits_pinned = nullptr;       // [kMaxSurvivors + 1] pinned D2H logits + pruned_mass_ub
         HeadScreenStats stats{};
     } head_screen_state;
 
@@ -688,6 +693,10 @@ private:
                      const Qwen4Mxfp8Weight* B_mxfp8 = nullptr, bool reuse_quant_x = false);
     void compute_lm_head_logits(int M, const __nv_bfloat16* A, __nv_bfloat16* C);
     int32_t compute_lm_head_greedy_screened(const __nv_bfloat16* last_h);
+    bool compute_lm_head_sampled_screened(
+        const __nv_bfloat16* last_h, float temp, float top_p, std::mt19937& rng,
+        int32_t bias_tok, float bias_val, int top_k, float min_p,
+        const std::vector<std::pair<int32_t, float>>* dry_penalties, int32_t& out_tok);
     void linear_proj_on_stream(int M, int N, int K, const __nv_bfloat16* A, const __nv_bfloat16* B_bf16,
                                const Qwen4Nvfp4Weight& B_fp4, __nv_bfloat16* C, cudaStream_t s);
     void run_dense_nvfp4_tc_slice(int M, int N, int K, const __nv_bfloat16* A,

@@ -38,7 +38,7 @@ namespace screen {
 
 inline constexpr double kFloat32UnitRoundoff = 5.9604644775390625e-8; // 2^-24
 inline constexpr double kCertSafetyFactor = 1.0 + 1e-5;
-inline constexpr int kDefaultMaxSurvivors = 512;
+inline constexpr int kDefaultMaxSurvivors = 1024;
 inline constexpr int kQ6GroupSize = 64;
 inline constexpr int kQ6BytesPerGroup = 48; // 3 x 16B planes per 64-weight group (ql_lo, ql_hi, qh)
 inline constexpr int kQ6Bias = 31;           // unsigned 6-bit code u = q + 31 in [0, 62]
@@ -757,6 +757,227 @@ public:
         stats_.vocab_size = static_cast<uint64_t>(V_);
     }
 };
+
+// SPEC-20C: Mathematically exact filtered sampling distribution over a certified survivor subset.
+// Matches ink::build_filtered_distribution (src/sampling.hpp) bit-for-bit when the survivor set
+// is guaranteed to contain all tokens surviving top_k / min_p / tail-mass pruning.
+// Sets certified_ok = false (fail-closed) whenever any invariant or tail-mass certificate fails.
+// Never consumes RNG on failure so the caller can safely fall back to exact full-vocab sampling.
+inline std::vector<std::pair<double, int32_t>> build_filtered_distribution_from_survivors(
+    const int32_t* survivor_ids, const float* survivor_logits, int sc,
+    int vocab_size, float temp, float top_p, int top_k, float min_p,
+    int32_t bias_tok, float bias_val,
+    const std::vector<std::pair<int32_t, float>>* dry_penalties,
+    double pruned_mass_ub,
+    bool& certified_ok,
+    bool tail_tightened = false,
+    float tail_tau = -std::numeric_limits<float>::infinity()) {
+    certified_ok = false;
+    std::vector<std::pair<double, int32_t>> probs;
+    if (!survivor_ids || !survivor_logits || sc <= 0 || vocab_size <= 0) return probs;
+    if (!(temp > 0.0f) || !std::isfinite(temp)) return probs;
+    if (!std::isfinite(pruned_mass_ub) || pruned_mass_ub < 0.0) return probs;
+
+    const bool has_bias = (bias_tok >= 0 && bias_tok < vocab_size && bias_val != 0.0f);
+    const bool has_dry = (dry_penalties != nullptr && !dry_penalties->empty());
+    const bool tail_mass_mode = (top_k <= 0 && min_p <= 0.0f);
+    if (tail_mass_mode && !(top_p < 1.0f)) {
+        // Pure temperature sampling without top_k, min_p, or top_p requires exact full-vocab Z.
+        return probs;
+    }
+    if (tail_tightened && !(top_p < 1.0f && std::isfinite(tail_tau))) {
+        return probs;
+    }
+
+    // Build adjusted logits over unique valid survivors and verify bias_tok presence if active.
+    struct AdjSurv {
+        int32_t id;
+        float val;
+    };
+    std::vector<AdjSurv> adj;
+    adj.reserve(static_cast<size_t>(sc));
+    bool saw_bias_tok = !has_bias;
+    for (int i = 0; i < sc; ++i) {
+        const int32_t id = survivor_ids[i];
+        float v = survivor_logits[i];
+        if (id < 0 || id >= vocab_size || !std::isfinite(v)) return probs;
+        if (has_bias && id == bias_tok) {
+            v += bias_val;
+            saw_bias_tok = true;
+        }
+        if (has_dry) {
+            for (const auto& kv : *dry_penalties) {
+                if (kv.first == id) {
+                    v -= kv.second;
+                    break;
+                }
+            }
+        }
+        if (!std::isfinite(v)) return probs;
+        adj.push_back({id, v});
+    }
+    if (!saw_bias_tok) return probs;
+
+    // Sort by ascending id to match full-vocab scan order and deduplicate defensively.
+    std::sort(adj.begin(), adj.end(), [](const AdjSurv& a, const AdjSurv& b) {
+        return a.id < b.id;
+    });
+    size_t uniq_n = 0;
+    for (size_t i = 0; i < adj.size(); ++i) {
+        if (uniq_n == 0 || adj[i].id != adj[uniq_n - 1].id) {
+            adj[uniq_n++] = adj[i];
+        }
+    }
+    adj.resize(uniq_n);
+
+    if (top_k > 0 && !tail_tightened && static_cast<int>(adj.size()) < std::min(top_k, vocab_size)) {
+        return probs;
+    }
+
+    float max_l = adj[0].val;
+    for (size_t i = 1; i < adj.size(); ++i) {
+        if (adj[i].val > max_l) max_l = adj[i].val;
+    }
+
+    const float inv_t = 1.0f / temp;
+    const double prune_eps = (vocab_size > 1024 && top_k <= 0 && min_p <= 0.0f) ? 1e-9 : 0.0;
+    struct WeightedSurv {
+        double w;
+        int32_t id;
+        float val;
+    };
+    std::vector<WeightedSurv> wprobs;
+    wprobs.reserve(adj.size());
+    double sum = 0.0;
+    for (const auto& item : adj) {
+        const double w = std::exp(static_cast<double>(item.val - max_l) * static_cast<double>(inv_t));
+        sum += w;
+        if (w > prune_eps) {
+            wprobs.push_back({w, item.id, item.val});
+        }
+    }
+    if (wprobs.empty() || !(sum > 0.0) || !std::isfinite(sum)) {
+        return probs;
+    }
+
+    auto cmp_desc = [](const WeightedSurv& a, const WeightedSurv& b) {
+        if (a.w != b.w) return a.w > b.w;
+        return a.id < b.id;
+    };
+    bool sorted = false;
+    if (top_k > 0 && top_k < vocab_size) {
+        if (top_k < static_cast<int>(wprobs.size())) {
+            std::partial_sort(wprobs.begin(), wprobs.begin() + top_k, wprobs.end(), cmp_desc);
+            wprobs.resize(static_cast<size_t>(top_k));
+        } else {
+            // Preserve reference full-vocab top_k sort order even when survivor count <= top_k
+            std::sort(wprobs.begin(), wprobs.end(), cmp_desc);
+        }
+        sorted = true;
+        sum = 0.0;
+        for (const auto& kv : wprobs) sum += kv.w;
+    }
+
+    if (min_p > 0.0f) {
+        const double clamped_min_p = std::min(1.0, static_cast<double>(min_p));
+        double max_w = 0.0;
+        size_t best_idx = 0;
+        for (size_t i = 0; i < wprobs.size(); ++i) {
+            if (i == 0 || wprobs[i].w > max_w ||
+                (wprobs[i].w == max_w && wprobs[i].id < wprobs[best_idx].id)) {
+                max_w = wprobs[i].w;
+                best_idx = i;
+            }
+        }
+        auto best_pair = wprobs[best_idx];
+        const double thresh = clamped_min_p * max_w;
+        size_t write = 0;
+        for (size_t i = 0; i < wprobs.size(); ++i) {
+            if (wprobs[i].w >= thresh) {
+                wprobs[write++] = wprobs[i];
+            }
+        }
+        if (write == 0) {
+            wprobs[0] = best_pair;
+            write = 1;
+        }
+        wprobs.resize(write);
+        sum = 0.0;
+        for (const auto& kv : wprobs) sum += kv.w;
+    }
+
+    if (top_p < 1.0f) {
+        if (!sorted) {
+            std::sort(wprobs.begin(), wprobs.end(), cmp_desc);
+        }
+        struct CutRes {
+            size_t cut;
+            bool reached;
+        };
+        auto compute_cut = [&](double denom) -> CutRes {
+            if (!(top_p > 0.0f)) return {1u, true};
+            if (!(denom > 0.0) || !std::isfinite(denom)) return {wprobs.size(), false};
+            double cum = 0.0;
+            for (size_t i = 0; i < wprobs.size(); ++i) {
+                cum += wprobs[i].w / denom;
+                if (cum >= static_cast<double>(top_p)) {
+                    return {i + 1u, true};
+                }
+            }
+            return {wprobs.size(), false};
+        };
+        const CutRes cut_mid = compute_cut(sum);
+        if (tail_mass_mode || tail_tightened) {
+            // Rigorous outward accumulation-error bounds covering BOTH:
+            // (a) GPU FP32 accumulation of pruned mass + discarded z <= -80 tail, and
+            // (b) Host FP64 retained-term accumulation discrepancy between full-vocab and survivor-only sums.
+            const double gamma_v = higham_gamma_f32(vocab_size);
+            if (!(gamma_v < 0.25)) return probs;
+            constexpr double kFloat64UnitRoundoff = 1.1102230246251565e-16; // 2^-53
+            const double vu64 = static_cast<double>(vocab_size) * kFloat64UnitRoundoff;
+            if (!(vu64 < 0.25)) return probs;
+            const double gamma64 = vu64 / (1.0 - vu64);
+            const double fp64_sum_err = 4.0 * gamma64 * sum;
+            const double pruned_ub_strict =
+                pruned_mass_ub * (1.0 + 4.0 * gamma_v) + static_cast<double>(vocab_size) * 1.81e-35;
+
+            double uncertain_kept = 0.0;
+            if (tail_tightened) {
+                for (size_t i = 0; i < cut_mid.cut; ++i) {
+                    if (wprobs[i].val < tail_tau) {
+                        return probs;
+                    }
+                }
+                for (size_t i = cut_mid.cut; i < wprobs.size(); ++i) {
+                    if (wprobs[i].val < tail_tau) {
+                        uncertain_kept += wprobs[i].w;
+                    }
+                }
+            }
+            const double sum_lo = sum - fp64_sum_err - uncertain_kept * (1.0 + 4.0 * gamma64);
+            const double sum_hi = sum + fp64_sum_err + pruned_ub_strict;
+            const CutRes cut_lo = compute_cut(sum_lo);
+            const CutRes cut_hi = compute_cut(sum_hi);
+            // Both endpoints must actually REACH top_p (never certify on survivor exhaustion!) at identical cut.
+            if (!(sum_lo > 0.0) || !cut_lo.reached || !cut_hi.reached ||
+                cut_lo.cut != cut_mid.cut || cut_hi.cut != cut_mid.cut) {
+                return probs;
+            }
+        }
+        wprobs.resize(cut_mid.cut);
+        sum = 0.0;
+        for (const auto& kv : wprobs) sum += kv.w;
+    }
+
+    if (!(sum > 0.0) || !std::isfinite(sum)) {
+        return probs;
+    }
+    const double inv_sum = 1.0 / sum;
+    probs.reserve(wprobs.size());
+    for (const auto& kv : wprobs) probs.push_back({kv.w * inv_sum, kv.id});
+    certified_ok = true;
+    return probs;
+}
 
 } // namespace screen
 } // namespace ink

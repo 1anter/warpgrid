@@ -5,6 +5,7 @@
 
 #include "async_io.hpp"
 #include "certified_lm_head.hpp"
+#include "sampling.hpp"
 #include "predictive_tier_orchestrator.hpp"
 
 #include <cmath>
@@ -1153,9 +1154,150 @@ static int test_spec20a_q6_g64_certified_screen_exact_and_adversarial() {
     return 0;
 }
 
+static int test_spec20c_certified_sampled_distribution_exact() {
+    using namespace ink::screen;
+    std::mt19937 rng(20261215);
+    std::normal_distribution<float> nd(0.0f, 3.0f);
+
+    constexpr int V = 2048;
+    std::vector<float> logits(V);
+    for (int i = 0; i < V; ++i) logits[i] = round_f32_to_bf16_f32(nd(rng));
+    // Sharp peak + realistic top-20 tail
+    logits[42] = 20.5f;
+    logits[100] = 19.75f;
+    logits[777] = 19.25f;
+    logits[1234] = 18.5f;
+    for (int k = 0; k < 25; ++k) logits[200 + k] = 16.0f - 0.15f * static_cast<float>(k);
+
+    auto check_case = [&](float temp, float top_p, int top_k, float min_p,
+                          int32_t bias_tok, float bias_val,
+                          const std::vector<std::pair<int32_t, float>>* dry,
+                          float cutoff_logit, double pruned_mass_ub) -> int {
+        auto ref_dist = ink::build_filtered_distribution(
+            logits.data(), V, temp, top_p, 0.0f, bias_tok, bias_val, top_k, min_p, dry);
+        std::vector<int32_t> s_ids;
+        std::vector<float> s_vals;
+        for (int i = 0; i < V; ++i) {
+            if (logits[i] >= cutoff_logit || (bias_tok >= 0 && i == bias_tok)) {
+                s_ids.push_back(i);
+                s_vals.push_back(logits[i]);
+            }
+        }
+        bool ok = false;
+        auto got_dist = build_filtered_distribution_from_survivors(
+            s_ids.data(), s_vals.data(), static_cast<int>(s_ids.size()),
+            V, temp, top_p, top_k, min_p, bias_tok, bias_val, dry, pruned_mass_ub, ok);
+        CHECK(ok);
+        CHECK(got_dist.size() == ref_dist.size());
+        for (size_t i = 0; i < ref_dist.size(); ++i) {
+            CHECK(got_dist[i].second == ref_dist[i].second);
+            CHECK(std::fabs(got_dist[i].first - ref_dist[i].first) < 1e-14);
+        }
+        std::mt19937 r1(999), r2(999);
+        for (int draw = 0; draw < 16; ++draw) {
+            CHECK(ink::sample_from_distribution(got_dist, r1) == ink::sample_from_distribution(ref_dist, r2));
+        }
+        return 0;
+    };
+
+    // 1. Low-temp coding regime: temp=0.20, top_k=20, top_p=0.95
+    if (check_case(0.20f, 0.95f, 20, 0.0f, -1, 0.0f, nullptr, 12.0f, 0.0) != 0) return 1;
+    // 2. Qwen4 default regime: temp=0.70, top_k=20, top_p=0.80
+    if (check_case(0.70f, 0.80f, 20, 0.0f, -1, 0.0f, nullptr, 12.0f, 0.0) != 0) return 1;
+    // 3. Min-P regime: temp=0.60, top_k=0, min_p=0.05, top_p=0.95
+    if (check_case(0.60f, 0.95f, 0, 0.05f, -1, 0.0f, nullptr, 15.0f, 0.0) != 0) return 1;
+    // 4. Tail-mass regime: temp=0.20, top_k=0, min_p=0.0, top_p=0.95
+    if (check_case(0.20f, 0.95f, 0, 0.0f, -1, 0.0f, nullptr, 16.0f, 1e-7) != 0) return 1;
+    // 5. Thinking bias + DRY penalties combined with top_k=20
+    std::vector<std::pair<int32_t, float>> dry = {{42, 4.0f}, {100, 1.5f}};
+    if (check_case(0.50f, 0.90f, 20, 0.0f, 999, 15.0f, &dry, 12.0f, 0.0) != 0) return 1;
+
+    // 6. Fail-closed checks:
+    {
+        int32_t ids[3] = {42, 100, 777};
+        float vals[3] = {20.5f, 19.75f, 19.25f};
+        bool ok = true;
+        // 6a. Tail-mass certificate fails when pruned_mass_ub can shift top_p cutoff
+        auto d_fail = build_filtered_distribution_from_survivors(
+            ids, vals, 3, V, 0.5f, 0.80f, 0, 0.0f, -1, 0.0f, nullptr, 5.0, ok);
+        CHECK(!ok && d_fail.empty());
+        // 6b. Pure temp sampling without top_k/min_p/top_p fails closed
+        ok = true;
+        (void)build_filtered_distribution_from_survivors(
+            ids, vals, 3, V, 0.7f, 1.0f, 0, 0.0f, -1, 0.0f, nullptr, 0.0, ok);
+        CHECK(!ok);
+        // 6c. Missing bias_tok fails closed
+        ok = true;
+        (void)build_filtered_distribution_from_survivors(
+            ids, vals, 3, V, 0.5f, 0.9f, 2, 0.0f, 555, 2.0f, nullptr, 0.0, ok);
+        CHECK(!ok);
+        // 6d. Fewer survivors than top_k fails closed when not tail-tightened
+        ok = true;
+        (void)build_filtered_distribution_from_survivors(
+            ids, vals, 3, V, 0.5f, 0.9f, 20, 0.0f, -1, 0.0f, nullptr, 0.0, ok);
+        CHECK(!ok);
+        // 6e. Tail-tightened top_k=20 + top_p=0.95 with only 3 survivors >= tail_tau succeeds bit-exact!
+        {
+            auto ref_tt = ink::build_filtered_distribution(
+                logits.data(), V, 0.20f, 0.95f, 0.0f, -1, 0.0f, 20, 0.0f, nullptr);
+            int32_t tt_ids[4] = {42, 100, 777, 1234};
+            float tt_vals[4] = {20.5f, 19.75f, 19.25f, 18.5f};
+            bool ok_tt = false;
+            auto got_tt = build_filtered_distribution_from_survivors(
+                tt_ids, tt_vals, 4, V, 0.20f, 0.95f, 20, 0.0f, -1, 0.0f, nullptr, 1e-7, ok_tt, true, 16.5f);
+            CHECK(ok_tt && got_tt.size() == ref_tt.size());
+            for (size_t i = 0; i < ref_tt.size(); ++i) {
+                CHECK(got_tt[i].second == ref_tt[i].second);
+                CHECK(std::fabs(got_tt[i].first - ref_tt[i].first) < 1e-14);
+            }
+            // If a DRY penalty drags a kept top_p survivor below tail_tau -> must fail closed!
+            // Use temp=1.0 so top_p=0.95 requires multiple tokens including the penalized one.
+            std::vector<std::pair<int32_t, float>> dry_drop = {{100, 2.0f}};
+            bool ok_drop = true;
+            (void)build_filtered_distribution_from_survivors(
+                tt_ids, tt_vals, 4, V, 1.0f, 0.95f, 20, 0.0f, -1, 0.0f, &dry_drop, 1e-7, ok_drop, true, 18.8f);
+            CHECK(!ok_drop);
+        }
+        // 6f. Regression H1: sc == top_k must still sort descending like full-vocab top_k < V
+        {
+            int32_t k2_ids[2] = {10, 20};
+            float k2_vals[2] = {1.0f, 5.0f}; // id 20 has higher logit than id 10
+            bool ok_k2 = false;
+            auto got_k2 = build_filtered_distribution_from_survivors(
+                k2_ids, k2_vals, 2, V, 1.0f, 1.0f, 2, 0.0f, -1, 0.0f, nullptr, 0.0, ok_k2);
+            CHECK(ok_k2 && got_k2.size() == 2 && got_k2[0].second == 20 && got_k2[1].second == 10);
+        }
+        // 6g. Regression H2: tail-mass exhaustion without reaching top_p must fail closed
+        {
+            int32_t s1_id[1] = {42};
+            float s1_val[1] = {0.0f};
+            bool ok_ex = true;
+            const float almost_one = std::nextafter(1.0f, 0.0f);
+            auto d_ex = build_filtered_distribution_from_survivors(
+                s1_id, s1_val, 1, 1024, 1.0f, almost_one, 0, 0.0f, -1, 0.0f, nullptr, 1e-6, ok_ex);
+            CHECK(!ok_ex && d_ex.empty());
+        }
+        // 6h. Regression R2-H1: razor-thin FP64 top_p boundary (within 4*gamma64(V)) must fail closed
+        {
+            int32_t b_ids[2] = {1, 2};
+            float b_vals[2] = {10.0f, 10.0f}; // equal weights 0.5 / 0.5 -> cum[0] = 0.5 exactly
+            bool ok_razor = true;
+            // top_p = 0.5 exactly sits on the FP64 boundary: sum_lo -> cut=1, sum_hi -> cut=2 => must fail closed!
+            auto d_rz = build_filtered_distribution_from_survivors(
+                b_ids, b_vals, 2, 248044, 1.0f, 0.5f, 0, 0.0f, -1, 0.0f, nullptr, 0.0, ok_razor);
+            CHECK(!ok_razor && d_rz.empty());
+        }
+    }
+
+    ++g_pass;
+    std::printf("[PASS] test_spec20c_certified_sampled_distribution_exact (top_k, min_p, tail-mass, bias+DRY, fail-closed)\n");
+    return 0;
+}
+
 int main() {
     if (test_spec16a_certified_screen_exact_and_adversarial() != 0) return 1;
     if (test_spec20a_q6_g64_certified_screen_exact_and_adversarial() != 0) return 1;
+    if (test_spec20c_certified_sampled_distribution_exact() != 0) return 1;
     if (test_spec16b_async_io_fixed_buffers_and_nonblocking() != 0) return 1;
     if (test_spec16b_piece_coordinator_and_belady_demote() != 0) return 1;
     if (test_spec16b_m1_m2_async_error_drain_and_fallback_fd() != 0) return 1;

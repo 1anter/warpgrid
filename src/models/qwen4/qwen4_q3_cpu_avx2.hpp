@@ -517,7 +517,8 @@ private:
             const size_t sc_stride = static_cast<size_t>(inter / 32);
             const int num_groups   = inter / 32;
 
-            float down_gs_w[8];
+            float down_gs_arr[8];
+            float down_w_arr[8];
             const uint8_t* down_q3_base[8];
             const uint8_t* down_sc_base[8];
             const int n_cached = std::min(n_exp, 8);
@@ -525,7 +526,8 @@ private:
                 const uint8_t* base = cur_tasks_[e].base;
                 float dgs = 0.0f;
                 std::memcpy(&dgs, base + layout.down_gs_off, sizeof(float));
-                down_gs_w[e] = dgs * cur_tasks_[e].weight;
+                down_gs_arr[e] = dgs;
+                down_w_arr[e] = cur_tasks_[e].weight;
                 down_q3_base[e] = base + layout.down_q3_off;
                 down_sc_base[e] = base + layout.down_sc_off;
             }
@@ -537,12 +539,14 @@ private:
                 for (int e = 0; e < n_exp; ++e) {
                     const uint8_t* q3b = (e < 8) ? down_q3_base[e] : (cur_tasks_[e].base + layout.down_q3_off);
                     const uint8_t* scb = (e < 8) ? down_sc_base[e] : (cur_tasks_[e].base + layout.down_sc_off);
-                    float scale_w = 0.0f;
+                    float dgs = 0.0f;
+                    float ew = 0.0f;
                     if (e < 8) {
-                        scale_w = down_gs_w[e];
+                        dgs = down_gs_arr[e];
+                        ew = down_w_arr[e];
                     } else {
-                        std::memcpy(&scale_w, cur_tasks_[e].base + layout.down_gs_off, sizeof(float));
-                        scale_w *= cur_tasks_[e].weight;
+                        std::memcpy(&dgs, cur_tasks_[e].base + layout.down_gs_off, sizeof(float));
+                        ew = cur_tasks_[e].weight;
                     }
                     const uint8_t* wd0 = q3b + static_cast<size_t>(d) * w_stride;
                     const uint8_t* sd0 = scb + static_cast<size_t>(d) * sc_stride;
@@ -558,10 +562,10 @@ private:
                         has_pf ? (wd0 + 5 * w_stride) : nullptr,
                         has_pf ? (wd0 + 6 * w_stride) : nullptr,
                         has_pf ? (wd0 + 7 * w_stride) : nullptr);
-                    t0 += v0 * scale_w;
-                    t1 += v1 * scale_w;
-                    t2 += v2 * scale_w;
-                    t3 += v3 * scale_w;
+                    t0 += (v0 * dgs) * ew;
+                    t1 += (v1 * dgs) * ew;
+                    t2 += (v2 * dgs) * ew;
+                    t3 += (v3 * dgs) * ew;
                 }
                 cur_out_[d + 0] = t0;
                 cur_out_[d + 1] = t1;
@@ -573,12 +577,14 @@ private:
                 for (int e = 0; e < n_exp; ++e) {
                     const uint8_t* q3b = (e < 8) ? down_q3_base[e] : (cur_tasks_[e].base + layout.down_q3_off);
                     const uint8_t* scb = (e < 8) ? down_sc_base[e] : (cur_tasks_[e].base + layout.down_sc_off);
-                    float scale_w = 0.0f;
+                    float dgs = 0.0f;
+                    float ew = 0.0f;
                     if (e < 8) {
-                        scale_w = down_gs_w[e];
+                        dgs = down_gs_arr[e];
+                        ew = down_w_arr[e];
                     } else {
-                        std::memcpy(&scale_w, cur_tasks_[e].base + layout.down_gs_off, sizeof(float));
-                        scale_w *= cur_tasks_[e].weight;
+                        std::memcpy(&dgs, cur_tasks_[e].base + layout.down_gs_off, sizeof(float));
+                        ew = cur_tasks_[e].weight;
                     }
                     const uint8_t* wd0 = q3b + static_cast<size_t>(d) * w_stride;
                     const uint8_t* sd0 = scb + static_cast<size_t>(d) * sc_stride;
@@ -587,8 +593,8 @@ private:
                     q4_cpu_detail::q3_dot_row_pair(
                         wd0, sd0, wd0 + w_stride, sd0 + sc_stride,
                         ap, num_groups, fp8_lut, v0, v1);
-                    t0 += v0 * scale_w;
-                    t1 += v1 * scale_w;
+                    t0 += (v0 * dgs) * ew;
+                    t1 += (v1 * dgs) * ew;
                 }
                 cur_out_[d + 0] = t0;
                 cur_out_[d + 1] = t1;
@@ -598,17 +604,19 @@ private:
                 for (int e = 0; e < n_exp; ++e) {
                     const uint8_t* q3b = (e < 8) ? down_q3_base[e] : (cur_tasks_[e].base + layout.down_q3_off);
                     const uint8_t* scb = (e < 8) ? down_sc_base[e] : (cur_tasks_[e].base + layout.down_sc_off);
-                    float scale_w = 0.0f;
+                    float dgs = 0.0f;
+                    float ew = 0.0f;
                     if (e < 8) {
-                        scale_w = down_gs_w[e];
+                        dgs = down_gs_arr[e];
+                        ew = down_w_arr[e];
                     } else {
-                        std::memcpy(&scale_w, cur_tasks_[e].base + layout.down_gs_off, sizeof(float));
-                        scale_w *= cur_tasks_[e].weight;
+                        std::memcpy(&dgs, cur_tasks_[e].base + layout.down_gs_off, sizeof(float));
+                        ew = cur_tasks_[e].weight;
                     }
                     const uint8_t* wd = q3b + static_cast<size_t>(d) * w_stride;
                     const uint8_t* sd = scb + static_cast<size_t>(d) * sc_stride;
                     const float* ap = act_buf_.data() + static_cast<size_t>(e) * static_cast<size_t>(inter);
-                    total += q4_cpu_detail::q3_dot_row(wd, sd, ap, num_groups, fp8_lut) * scale_w;
+                    total += (q4_cpu_detail::q3_dot_row(wd, sd, ap, num_groups, fp8_lut) * dgs) * ew;
                 }
                 cur_out_[d] = total;
             }

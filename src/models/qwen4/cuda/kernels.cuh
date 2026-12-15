@@ -1012,4 +1012,40 @@ void launch_qwen4_lm_head_screen_refine_packed(
     float* d_surv_logits, int32_t* d_argmax,
     int K, cudaStream_t stream);
 
+// SPEC-20C: Certified Sampling LM-Head Screen (temp > 0, top_k / min_p / top_p tail-mass).
+// Runs Pass 0+1 (Q8 or Q6_G64), resolves tight certified threshold (via 256-bin histogram for top_k),
+// and collects certified survivors into d_survivors[0..min(*d_surv_count, max_survivors)-1],
+// plus worst-case pruned softmax weight upper bound in *d_pruned_mass_ub when tail-mass mode is active.
+void launch_qwen4_lm_head_q8_screen_sampled(
+    const __nv_bfloat16* x,
+    const int8_t* q_w, const float* scale_w, const float* err_l2,
+    float* d_yhat, float* d_x_norm, int32_t* d_lmax_ord,
+    uint32_t* d_hist, float* d_thresh_f32, float* d_lmax_safe_f32, float* d_pruned_mass_ub,
+    int32_t* d_tail_tightened,
+    int32_t* d_survivors, int32_t* d_surv_count, int32_t* d_nonfinite,
+    int V, int K, int max_survivors,
+    float temp, float top_p, int top_k_eff, float min_p, float dry_lmax_shift, int32_t force_include_tok,
+    cudaStream_t stream);
+
+void launch_qwen4_head_screen_q6_g64_sampled(
+    const __nv_bfloat16* x,
+    const uint8_t* q6_w, const uint16_t* scales_f16, const float* err_l2,
+    float* d_yhat, float* d_x_norm, int32_t* d_lmax_ord,
+    uint32_t* d_hist, float* d_thresh_f32, float* d_lmax_safe_f32, float* d_pruned_mass_ub,
+    int32_t* d_tail_tightened,
+    int32_t* d_survivors, int32_t* d_surv_count, int32_t* d_nonfinite,
+    int V, int K, int max_survivors,
+    float temp, float top_p, int top_k_eff, float min_p, float dry_lmax_shift, int32_t force_include_tok,
+    cudaStream_t stream);
+
+// Pass 3 (Sampled logits): exact BF16-rounded logits for all sc survivors (without argmax).
+void launch_qwen4_lm_head_screen_refine_vram_logits(
+    const __nv_bfloat16* x, const __nv_bfloat16* w_bf16,
+    const int32_t* d_survivors, int sc,
+    float* d_surv_logits, int K, cudaStream_t stream);
+
+void launch_qwen4_lm_head_screen_refine_packed_logits(
+    const __nv_bfloat16* x, const __nv_bfloat16* d_packed_rows,
+    int sc, float* d_surv_logits, int K, cudaStream_t stream);
+
 } // namespace ink

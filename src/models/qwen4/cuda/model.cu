@@ -86,6 +86,10 @@ Qwen4Model::~Qwen4Model() {
         cudaFreeHost(head_screen_state.h_packed_surv_pinned);
         head_screen_state.h_packed_surv_pinned = nullptr;
     }
+    if (head_screen_state.h_surv_logits_pinned) {
+        cudaFreeHost(head_screen_state.h_surv_logits_pinned);
+        head_screen_state.h_surv_logits_pinned = nullptr;
+    }
     for (auto& lg : decode_loop_graphs) {
         if (lg.g0) cudaGraphExecDestroy(lg.g0);
         if (lg.g1) cudaGraphExecDestroy(lg.g1);
@@ -465,6 +469,124 @@ int32_t Qwen4Model::compute_lm_head_greedy_screened(const __nv_bfloat16* last_h)
     Q4_CUDA_CHECK(cudaMemcpyAsync(&tok, d_argmax, sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
     Q4_CUDA_CHECK(cudaStreamSynchronize(stream));
     return tok;
+}
+
+bool Qwen4Model::compute_lm_head_sampled_screened(
+    const __nv_bfloat16* last_h, float temp, float top_p, std::mt19937& rng,
+    int32_t bias_tok, float bias_val, int top_k, float min_p,
+    const std::vector<std::pair<int32_t, float>>* dry_penalties, int32_t& out_tok) {
+    auto& hs = head_screen_state;
+    if (!hs.active || !(temp > 0.0f) || !std::isfinite(temp)) return false;
+    const bool tail_mass_mode = (top_k <= 0 && min_p <= 0.0f);
+    if (tail_mass_mode && !(top_p < 1.0f)) return false;
+
+    const int V = cfg.vocab_size;
+    const int K = cfg.hidden_size;
+    constexpr int S_max = Qwen4HeadScreenState::kMaxSurvivors;
+
+    const bool has_bias = (bias_tok >= 0 && bias_tok < V && bias_val != 0.0f);
+    if (has_bias && !std::isfinite(bias_val)) return false;
+
+    // Validate DRY contract (all penalties must be finite and non-negative; otherwise fail closed).
+    float max_dry_pen = 0.0f;
+    uint64_t demoted_extra = (has_bias && bias_val < 0.0f) ? 1ULL : 0ULL;
+    if (dry_penalties != nullptr) {
+        for (const auto& kv : *dry_penalties) {
+            if (!std::isfinite(kv.second) || kv.second < 0.0f) {
+                return false;
+            }
+            if (kv.second > max_dry_pen) max_dry_pen = kv.second;
+        }
+        demoted_extra += static_cast<uint64_t>(dry_penalties->size());
+    }
+    const int top_k_eff = (top_k > 0)
+        ? static_cast<int>(std::min<uint64_t>(
+              static_cast<uint64_t>(V),
+              static_cast<uint64_t>(top_k) + demoted_extra))
+        : 0;
+    const float neg_bias_shift = (has_bias && bias_val < 0.0f) ? (-bias_val) : 0.0f;
+    const float dry_lmax_shift = max_dry_pen + neg_bias_shift;
+    if (!std::isfinite(dry_lmax_shift)) return false;
+    const int32_t force_tok = has_bias ? bias_tok : -1;
+
+    ++hs.stats.calls;
+
+    if (hs.bits == 6) {
+        launch_qwen4_head_screen_q6_g64_sampled(
+            last_h, hs.d_q6, hs.d_scale_f16, hs.d_err_l2,
+            hs.d_yhat, hs.d_x_norm, hs.d_lmax_ord,
+            hs.d_hist, hs.d_thresh_f32, hs.d_lmax_safe_f32, hs.d_pruned_mass_ub,
+            hs.d_need_fallback,
+            hs.d_survivors, hs.d_surv_count, hs.d_nonfinite,
+            V, K, S_max, temp, top_p, top_k_eff, min_p, dry_lmax_shift, force_tok, stream);
+    } else {
+        launch_qwen4_lm_head_q8_screen_sampled(
+            last_h, hs.d_q, hs.d_scale, hs.d_err_l2,
+            hs.d_yhat, hs.d_x_norm, hs.d_lmax_ord,
+            hs.d_hist, hs.d_thresh_f32, hs.d_lmax_safe_f32, hs.d_pruned_mass_ub,
+            hs.d_need_fallback,
+            hs.d_survivors, hs.d_surv_count, hs.d_nonfinite,
+            V, K, S_max, temp, top_p, top_k_eff, min_p, dry_lmax_shift, force_tok, stream);
+    }
+
+    Q4_CUDA_CHECK(cudaMemcpyAsync(&hs.h_meta_pinned[0], hs.d_nonfinite, sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+    Q4_CUDA_CHECK(cudaMemcpyAsync(&hs.h_meta_pinned[1], hs.d_surv_count, sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+    Q4_CUDA_CHECK(cudaMemcpyAsync(&hs.h_meta_pinned[2], hs.d_need_fallback, sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+    Q4_CUDA_CHECK(cudaMemcpyAsync(&hs.h_meta_pinned[4], hs.d_survivors, sizeof(int32_t) * S_max, cudaMemcpyDeviceToHost, stream));
+    Q4_CUDA_CHECK(cudaMemcpyAsync(&hs.h_surv_logits_pinned[S_max], hs.d_pruned_mass_ub, sizeof(float), cudaMemcpyDeviceToHost, stream));
+    Q4_CUDA_CHECK(cudaMemcpyAsync(&hs.h_surv_logits_pinned[S_max + 1], hs.d_thresh_f32, sizeof(float), cudaMemcpyDeviceToHost, stream));
+    Q4_CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    const int32_t nf = hs.h_meta_pinned[0];
+    const int32_t sc = hs.h_meta_pinned[1];
+    const bool tail_tightened = (hs.h_meta_pinned[2] != 0);
+    const double pruned_mass_ub = static_cast<double>(hs.h_surv_logits_pinned[S_max]);
+    const float tail_tau = hs.h_surv_logits_pinned[S_max + 1];
+    const int min_req = (top_k > 0 && !tail_tightened) ? std::min(top_k, V) : 1;
+
+    if (nf == 0 && sc >= min_req && sc <= S_max && std::isfinite(pruned_mass_ub) && pruned_mass_ub >= 0.0) {
+        if (!hs.host_offload) {
+            launch_qwen4_lm_head_screen_refine_vram_logits(
+                last_h, lm_head_w, hs.d_survivors, sc, hs.d_surv_logits, K, stream);
+        } else {
+            const size_t row_elems = static_cast<size_t>(K);
+            for (int i = 0; i < sc; ++i) {
+                const int32_t r = hs.h_meta_pinned[4 + i];
+                std::memcpy(
+                    hs.h_packed_surv_pinned + static_cast<size_t>(i) * row_elems,
+                    hs.h_lm_head_bf16.data() + static_cast<size_t>(r) * row_elems,
+                    row_elems * sizeof(uint16_t));
+            }
+            Q4_CUDA_CHECK(cudaMemcpyAsync(
+                hs.d_packed_surv_bf16, hs.h_packed_surv_pinned,
+                static_cast<size_t>(sc) * row_elems * sizeof(uint16_t),
+                cudaMemcpyHostToDevice, stream));
+            launch_qwen4_lm_head_screen_refine_packed_logits(
+                last_h, hs.d_packed_surv_bf16, sc, hs.d_surv_logits, K, stream);
+        }
+        Q4_CUDA_CHECK(cudaMemcpyAsync(
+            hs.h_surv_logits_pinned, hs.d_surv_logits,
+            static_cast<size_t>(sc) * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        Q4_CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        bool certified_ok = false;
+        auto dist = screen::build_filtered_distribution_from_survivors(
+            hs.h_meta_pinned + 4, hs.h_surv_logits_pinned, sc,
+            V, temp, top_p, top_k, min_p, bias_tok, bias_val, dry_penalties,
+            pruned_mass_ub, certified_ok, tail_tightened, tail_tau);
+        if (certified_ok && !dist.empty()) {
+            hs.stats.survivors_sum += static_cast<uint64_t>(sc);
+            if (sc == 1) ++hs.stats.early_exit_1;
+            else ++hs.stats.refined_multi;
+            out_tok = sample_from_distribution(dist, rng);
+            return true;
+        }
+    }
+
+    // Fail-closed: caller executes exact full-vocab BF16 logits + sample_token with untouched RNG.
+    ++hs.stats.fallbacks;
+    hs.stats.survivors_sum += static_cast<uint64_t>(V);
+    return false;
 }
 
 void Qwen4Model::linear_proj_on_stream(int M, int N, int K, const __nv_bfloat16* A, const __nv_bfloat16* B_bf16,
@@ -1129,6 +1251,10 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             hs.d_nonfinite = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t)));
             hs.d_surv_logits = reinterpret_cast<float*>(gpu_alloc(sizeof(float) * Qwen4HeadScreenState::kMaxSurvivors));
             hs.d_need_fallback = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t)));
+            hs.d_hist = reinterpret_cast<uint32_t*>(gpu_alloc(sizeof(uint32_t) * 256));
+            hs.d_thresh_f32 = reinterpret_cast<float*>(gpu_alloc(sizeof(float)));
+            hs.d_lmax_safe_f32 = reinterpret_cast<float*>(gpu_alloc(sizeof(float)));
+            hs.d_pruned_mass_ub = reinterpret_cast<float*>(gpu_alloc(sizeof(float)));
             const size_t chunk_bytes = static_cast<size_t>(hs.chunk_rows) * static_cast<size_t>(K) * sizeof(__nv_bfloat16);
             hs.d_chunk_bf16 = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(chunk_bytes));
             // Safe alias: d_packed_surv_bf16 and d_chunk_bf16 are never used concurrently on stream.
@@ -1136,6 +1262,8 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             Q4_CUDA_CHECK(cudaMallocHost(&hs.h_meta_pinned, sizeof(int32_t) * (4 + Qwen4HeadScreenState::kMaxSurvivors)));
             Q4_CUDA_CHECK(cudaMallocHost(&hs.h_packed_surv_pinned,
                 static_cast<size_t>(Qwen4HeadScreenState::kMaxSurvivors) * K * sizeof(uint16_t)));
+            Q4_CUDA_CHECK(cudaMallocHost(&hs.h_surv_logits_pinned,
+                sizeof(float) * (Qwen4HeadScreenState::kMaxSurvivors + 2)));
 
             const size_t G = static_cast<size_t>(K / screen::kQ6GroupSize);
             const size_t q6_row_bytes = G * static_cast<size_t>(screen::kQ6BytesPerGroup);
@@ -1264,7 +1392,13 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
                 hs.d_nonfinite = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t)));
                 hs.d_surv_logits = reinterpret_cast<float*>(gpu_alloc(sizeof(float) * Qwen4HeadScreenState::kMaxSurvivors));
                 hs.d_need_fallback = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t)));
+                hs.d_hist = reinterpret_cast<uint32_t*>(gpu_alloc(sizeof(uint32_t) * 256));
+                hs.d_thresh_f32 = reinterpret_cast<float*>(gpu_alloc(sizeof(float)));
+                hs.d_lmax_safe_f32 = reinterpret_cast<float*>(gpu_alloc(sizeof(float)));
+                hs.d_pruned_mass_ub = reinterpret_cast<float*>(gpu_alloc(sizeof(float)));
                 Q4_CUDA_CHECK(cudaMallocHost(&hs.h_meta_pinned, sizeof(int32_t) * (4 + Qwen4HeadScreenState::kMaxSurvivors)));
+                Q4_CUDA_CHECK(cudaMallocHost(&hs.h_surv_logits_pinned,
+                    sizeof(float) * (Qwen4HeadScreenState::kMaxSurvivors + 2)));
 
                 if (hs.bits == 6) {
                     launch_qwen4_quantize_bf16_to_q6_g64_certified(
@@ -5798,17 +5932,39 @@ void Qwen4Model::forward_batch_decode_sampled(
             h_out_tokens[0] = forward_and_greedy(&h_tokens[0], 1, h_positions[0], h_slots[0]);
             return;
         }
-        std::vector<float> logits;
-        forward_logits(&h_tokens[0], 1, h_positions[0], logits, h_slots[0]);
         std::vector<std::pair<int32_t, float>> dry_pens;
         const std::vector<std::pair<int32_t, float>>* dp = nullptr;
         if (has_dry) {
             dry_trackers[0]->compute_penalties(nullptr, 0, dry_pens);
             if (!dry_pens.empty()) dp = &dry_pens;
         }
+        const int tk = top_ks ? top_ks[0] : 0;
+        const float mp = min_ps ? min_ps[0] : 0.0f;
+        if (head_screen_state.active && temps[0] > 0.0f && cfg.final_logit_softcapping == 0.0f &&
+            tp_size == 1 && (!df2.loaded || tap_mode == 1)) {
+            forward_hidden(&h_tokens[0], 1, h_positions[0], h_slots[0]);
+            const __nv_bfloat16* last_h = d_mixed;
+            int32_t sampled_tok = 0;
+            if (compute_lm_head_sampled_screened(
+                    last_h, temps[0], top_ps[0], *rngs[0], btok, tb, tk, mp, dp, sampled_tok)) {
+                h_out_tokens[0] = sampled_tok;
+                return;
+            }
+            // Fail-closed exact fallback reusing already-computed d_mixed (zero duplicate forward_hidden)
+            compute_lm_head_logits(1, last_h, d_logits);
+            launch_qwen4_bf16_to_f32(d_logits, d_logits_f32, cfg.vocab_size, stream);
+            std::vector<float> logits(cfg.vocab_size);
+            Q4_CUDA_CHECK(cudaMemcpyAsync(logits.data(), d_logits_f32, sizeof(float) * cfg.vocab_size,
+                                          cudaMemcpyDeviceToHost, stream));
+            Q4_CUDA_CHECK(cudaStreamSynchronize(stream));
+            h_out_tokens[0] = sample_token(logits.data(), cfg.vocab_size, temps[0], top_ps[0], *rngs[0],
+                                           cfg.final_logit_softcapping, btok, tb, tk, mp, dp);
+            return;
+        }
+        std::vector<float> logits;
+        forward_logits(&h_tokens[0], 1, h_positions[0], logits, h_slots[0]);
         h_out_tokens[0] = sample_token(logits.data(), cfg.vocab_size, temps[0], top_ps[0], *rngs[0],
-                                       cfg.final_logit_softcapping, btok, tb,
-                                       top_ks ? top_ks[0] : 0, min_ps ? min_ps[0] : 0.0f, dp);
+                                       cfg.final_logit_softcapping, btok, tb, tk, mp, dp);
         return;
     }
     if (tp_size > 1 && tp_rank == 0) {

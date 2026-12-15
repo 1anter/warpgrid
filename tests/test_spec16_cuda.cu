@@ -4,6 +4,7 @@
 // including tight gaps, exact ties, all-negative logits, NaN activations, and overflow fallback.
 
 #include "certified_lm_head.hpp"
+#include "sampling.hpp"
 #include "models/qwen4/cuda/kernels.cuh"
 
 #include <cmath>
@@ -391,6 +392,158 @@ int main() {
             cudaFree(d_q6_2); cudaFree(d_sc2); cudaFree(d_err2);
         }
 
+        // 7. SPEC-20C: Certified Sampling LM-Head Screen (temp > 0: top_k, min_p, tail-mass, bias+DRY)
+        {
+            // Plant 28 correlated candidate rows around a realistic unit-scale subspace (like real LLM lm_head)
+            std::vector<__nv_bfloat16> h_W_samp = h_W;
+            std::vector<float> base_dir(K);
+            for (int j = 0; j < K; ++j) base_dir[j] = nd(rng);
+            for (int rk = 0; rk < 28; ++rk) {
+                const int r_id = (1000 + rk * 137) % V;
+                const float alpha = 1.0f - 0.015f * static_cast<float>(rk);
+                for (int j = 0; j < K; ++j) {
+                    h_W_samp[static_cast<size_t>(r_id) * K + j] =
+                        f32_to_bf16(alpha * base_dir[j] + 0.15f * nd(rng));
+                }
+            }
+            CUDA_CHECK(cudaMemcpy(d_W, h_W_samp.data(), h_W_samp.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+            ink::launch_qwen4_quantize_bf16_to_q6_g64_certified(d_W, d_q6, d_sc_f16, d_err, V, K, nullptr);
+
+            uint32_t* d_hist = nullptr;
+            int32_t* d_tt = nullptr;
+            float *d_thresh = nullptr, *d_lmax_safe = nullptr, *d_pmass = nullptr;
+            CUDA_CHECK(cudaMalloc(&d_hist, 256 * sizeof(uint32_t)));
+            CUDA_CHECK(cudaMalloc(&d_tt, sizeof(int32_t)));
+            CUDA_CHECK(cudaMalloc(&d_thresh, sizeof(float)));
+            CUDA_CHECK(cudaMalloc(&d_lmax_safe, sizeof(float)));
+            CUDA_CHECK(cudaMalloc(&d_pmass, sizeof(float)));
+
+            std::vector<float> h_base_logits(V);
+            std::vector<__nv_bfloat16> h_base_bf16(V);
+            std::vector<float> h_surv_logits(S_max);
+            std::vector<int32_t> h_surv_s(S_max);
+
+            struct SampleCfg {
+                const char* name;
+                float temp;
+                float top_p;
+                int top_k;
+                float min_p;
+                int32_t bias_tok;
+                float bias_val;
+                bool use_dry;
+            };
+            const SampleCfg cfgs[] = {
+                {"Coding_t0.2_k20_p0.95", 0.20f, 0.95f, 20, 0.0f, -1, 0.0f, false},
+                {"Qwen_t0.7_k20_p0.80", 0.70f, 0.80f, 20, 0.0f, -1, 0.0f, false},
+                {"MinP_t0.5_mp0.05",    0.50f, 0.95f,  0, 0.05f, -1, 0.0f, false},
+                {"Tail_t0.2_p0.95",     0.20f, 0.95f,  0, 0.0f, -1, 0.0f, false},
+                {"BiasDRY_t0.4_k20",    0.40f, 0.90f, 20, 0.0f, 555, 6.0f, true},
+            };
+
+            uint64_t total_surv_s = 0;
+            int total_cases = 0;
+            int certified_hits = 0;
+            for (int cidx = 0; cidx < 5; ++cidx) {
+                const auto& scfg = cfgs[cidx];
+                for (int trial = 0; trial < 4; ++trial) {
+                    const int target = (1000 + trial * 137) % V;
+                    const int target2 = (1000 + (trial + 1) * 137) % V;
+                    for (int j = 0; j < K; ++j) {
+                        float v = 22.0f * base_dir[j] +
+                                  3.0f * __bfloat162float(h_W_samp[static_cast<size_t>(target) * K + j]) +
+                                  2.0f * __bfloat162float(h_W_samp[static_cast<size_t>(target2) * K + j]) +
+                                  0.25f * nd(rng);
+                        h_x[j] = f32_to_bf16(v);
+                    }
+                    CUDA_CHECK(cudaMemcpy(d_x, h_x.data(), K * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+
+                    // Baseline exact full-vocab BF16 logits
+                    ink::launch_qwen4_bf16_gemv(d_x, d_W, d_logits, V, K, nullptr);
+                    CUDA_CHECK(cudaMemcpy(h_base_bf16.data(), d_logits, V * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+                    for (int r = 0; r < V; ++r) h_base_logits[r] = __bfloat162float(h_base_bf16[r]);
+
+                    std::vector<std::pair<int32_t, float>> dry;
+                    if (scfg.use_dry) {
+                        dry.push_back({target, 2.5f});
+                        dry.push_back({target2, 1.0f});
+                        std::sort(dry.begin(), dry.end());
+                    }
+                    const auto* dp = dry.empty() ? nullptr : &dry;
+                    auto ref_dist = ink::build_filtered_distribution(
+                        h_base_logits.data(), V, scfg.temp, scfg.top_p, 0.0f,
+                        scfg.bias_tok, scfg.bias_val, scfg.top_k, scfg.min_p, dp);
+
+                    // SPEC-20C Q6_G64 sampled screen + packed BF16 refine
+                    const int top_k_eff = (scfg.top_k > 0) ? (scfg.top_k + static_cast<int>(dry.size())) : 0;
+                    const float dry_shift = scfg.use_dry ? 2.5f : 0.0f;
+                    ink::launch_qwen4_head_screen_q6_g64_sampled(
+                        d_x, d_q6, d_sc_f16, d_err, d_yhat, d_xnorm, d_lmax,
+                        d_hist, d_thresh, d_lmax_safe, d_pmass, d_tt,
+                        d_surv, d_sc, d_nf, V, K, S_max,
+                        scfg.temp, scfg.top_p, top_k_eff, scfg.min_p, dry_shift, scfg.bias_tok, nullptr);
+                    CUDA_CHECK(cudaDeviceSynchronize());
+
+                    int32_t nf = 0, sc = 0, tt = 0;
+                    float pmass = 0.0f, tau_val = -1e30f;
+                    CUDA_CHECK(cudaMemcpy(&nf, d_nf, sizeof(int32_t), cudaMemcpyDeviceToHost));
+                    CUDA_CHECK(cudaMemcpy(&sc, d_sc, sizeof(int32_t), cudaMemcpyDeviceToHost));
+                    CUDA_CHECK(cudaMemcpy(&tt, d_tt, sizeof(int32_t), cudaMemcpyDeviceToHost));
+                    CUDA_CHECK(cudaMemcpy(&pmass, d_pmass, sizeof(float), cudaMemcpyDeviceToHost));
+                    CUDA_CHECK(cudaMemcpy(&tau_val, d_thresh, sizeof(float), cudaMemcpyDeviceToHost));
+                    if (!(nf == 0 && sc >= 1 && sc <= S_max)) {
+                        std::fprintf(stderr, "SPEC-20C fail cfg=%s trial=%d nf=%d sc=%d pmass=%g\n",
+                                     scfg.name, trial, nf, sc, pmass);
+                    }
+                    CHECK(nf == 0 && sc >= 1 && sc <= S_max);
+                    CUDA_CHECK(cudaMemcpy(h_surv_s.data(), d_surv, sizeof(int32_t) * sc, cudaMemcpyDeviceToHost));
+
+                    // Packed Host-offload refinement path
+                    for (int i = 0; i < sc; ++i) {
+                        std::memcpy(&h_packed[static_cast<size_t>(i) * K],
+                                    &h_W_samp[static_cast<size_t>(h_surv_s[i]) * K], K * sizeof(__nv_bfloat16));
+                    }
+                    CUDA_CHECK(cudaMemcpy(d_packed, h_packed.data(),
+                                          static_cast<size_t>(sc) * K * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+                    ink::launch_qwen4_lm_head_screen_refine_packed_logits(d_x, d_packed, sc, d_surv_logits, K, nullptr);
+                    CUDA_CHECK(cudaMemcpy(h_surv_logits.data(), d_surv_logits, sizeof(float) * sc, cudaMemcpyDeviceToHost));
+
+                    bool cert_ok = false;
+                    auto got_dist = ink::screen::build_filtered_distribution_from_survivors(
+                        h_surv_s.data(), h_surv_logits.data(), sc, V,
+                        scfg.temp, scfg.top_p, scfg.top_k, scfg.min_p,
+                        scfg.bias_tok, scfg.bias_val, dp, static_cast<double>(pmass), cert_ok,
+                        tt != 0, tau_val);
+                    CHECK(cert_ok);
+                    CHECK(got_dist.size() == ref_dist.size());
+                    for (size_t i = 0; i < ref_dist.size(); ++i) {
+                        CHECK(got_dist[i].second == ref_dist[i].second);
+                        CHECK(std::fabs(got_dist[i].first - ref_dist[i].first) < 1e-13);
+                    }
+                    std::mt19937 r1(777 + total_cases), r2(777 + total_cases);
+                    CHECK(ink::sample_from_distribution(got_dist, r1) == ink::sample_from_distribution(ref_dist, r2));
+
+                    // Also verify VRAM refine logits path matches identically on first trial
+                    if (trial == 0) {
+                        std::vector<float> h_vram_logits(sc);
+                        ink::launch_qwen4_lm_head_screen_refine_vram_logits(d_x, d_W, d_surv, sc, d_surv_logits, K, nullptr);
+                        CUDA_CHECK(cudaMemcpy(h_vram_logits.data(), d_surv_logits, sizeof(float) * sc, cudaMemcpyDeviceToHost));
+                        for (int i = 0; i < sc; ++i) CHECK(h_vram_logits[i] == h_surv_logits[i]);
+                    }
+                    total_surv_s += static_cast<uint64_t>(sc);
+                    ++certified_hits;
+                    ++total_cases;
+                }
+            }
+            const double avg_s = static_cast<double>(total_surv_s) / static_cast<double>(total_cases);
+            const double prune_s = (1.0 - avg_s / static_cast<double>(V)) * 100.0;
+            CHECK(certified_hits == total_cases && prune_s > 90.0);
+            std::printf("[PASS] SPEC-20C Q6_G64 Certified Sampling Screen %d/%d bit-exact parity (avg_surv=%.1f, prune=%.2f%%)\n",
+                        certified_hits, total_cases, avg_s, prune_s);
+
+            cudaFree(d_hist); cudaFree(d_tt); cudaFree(d_thresh); cudaFree(d_lmax_safe); cudaFree(d_pmass);
+        }
+
         cudaFree(d_q6);
         cudaFree(d_sc_f16);
     }
@@ -400,6 +553,6 @@ int main() {
     cudaFree(d_xnorm); cudaFree(d_surv_logits); cudaFree(d_lmax);
     cudaFree(d_surv); cudaFree(d_sc); cudaFree(d_nf);
     cudaFree(d_arg_base); cudaFree(d_arg_scr); cudaFree(d_fb);
-    std::printf("SPEC-16 + SPEC-20A CUDA tests: ALL PASSED!\n");
+    std::printf("SPEC-16 + SPEC-20A + SPEC-20C CUDA tests: ALL PASSED!\n");
     return 0;
 }
