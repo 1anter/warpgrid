@@ -554,6 +554,29 @@ void launch_qwen4_nvfp4_w4a16_scaled(
     int M, int N, int K,
     cudaStream_t stream);
 
+struct Qwen4Nvfp4MatDesc {
+    const uint8_t* fp4;
+    const uint8_t* sc;
+    float global_scale;
+    __nv_bfloat16* out;
+    int N;
+};
+
+// Multi-output fused T=1 scaled NVFP4 GEMV (shares input X across up to 4 matrices with independent global_scale)
+void launch_qwen4_nvfp4_w4a16_scaled_multi_t1(
+    const __nv_bfloat16* x,
+    const Qwen4Nvfp4MatDesc* mats,
+    int num_mats,
+    int K,
+    cudaStream_t stream);
+
+// Fused T=1 BF16 GEMV pair (shares input X across 2 small matrices, e.g. lin_in_proj_a & lin_in_proj_b)
+void launch_qwen4_bf16_gemv_pair(
+    const __nv_bfloat16* x,
+    const __nv_bfloat16* w0, __nv_bfloat16* y0, int N0,
+    const __nv_bfloat16* w1, __nv_bfloat16* y1, int N1,
+    int K, cudaStream_t stream);
+
 // Dequantize NVFP4 [N, K/2] + F8_E4M3 [N, K/16] to BF16 [N, K] (global_scale applied by cuBLAS alpha)
 void launch_qwen4_dequant_nvfp4_to_bf16(
     const uint8_t* w_fp4,

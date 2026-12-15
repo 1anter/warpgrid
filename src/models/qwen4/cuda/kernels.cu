@@ -10310,6 +10310,177 @@ void launch_qwen4_nvfp4_w4a16_scaled(
         x, w_fp4, w_scale, global_scale, out_bf16, M, N, K);
 }
 
+struct Qwen4Nvfp4MultiArgs {
+    const uint8_t* fp4[4];
+    const uint8_t* sc[4];
+    float gs[4];
+    __nv_bfloat16* out[4];
+    int N[4];
+    int blk_end[4];
+    int num_mats;
+};
+
+template <int ROWS_PER_WARP>
+__global__ void qwen4_nvfp4_w4a16_scaled_multi_t1_kernel(
+    const __nv_bfloat16* __restrict__ X,
+    Qwen4Nvfp4MultiArgs args,
+    int K) {
+    __shared__ uint32_t s_e2m1_pair[256];
+    for (int i = threadIdx.x; i < 256; i += blockDim.x) {
+        s_e2m1_pair[i] = q4_e2m1_nib_to_bf16_u16((uint32_t)i & 0xFu) |
+                         (q4_e2m1_nib_to_bf16_u16(((uint32_t)i >> 4) & 0xFu) << 16);
+    }
+    __syncthreads();
+
+    int bx = blockIdx.x;
+    int m = 0;
+    int local_bx = bx;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        if (i < args.num_mats && bx >= args.blk_end[i]) {
+            m = i + 1;
+            local_bx = bx - args.blk_end[i];
+        }
+    }
+    if (m >= args.num_mats) return;
+
+    const int N = args.N[m];
+    const uint8_t* __restrict__ W_fp4 = args.fp4[m];
+    const uint8_t* __restrict__ W_sc  = args.sc[m];
+    const float global_scale = args.gs[m];
+    __nv_bfloat16* __restrict__ Y = args.out[m];
+
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int n_base = (local_bx * 4 + wid) * ROWS_PER_WARP;
+    if (n_base >= N) return;
+
+    int num_groups = K >> 4;
+    size_t w_stride = (size_t)(K >> 1);
+    size_t s_stride = (size_t)num_groups;
+
+    float acc[ROWS_PER_WARP];
+    #pragma unroll
+    for (int r = 0; r < ROWS_PER_WARP; ++r) acc[r] = 0.0f;
+
+    const bool full_rows = (n_base + ROWS_PER_WARP <= N);
+    for (int g = lane; g < num_groups; g += 32) {
+        const uint4* xp = reinterpret_cast<const uint4*>(X + (size_t)g * 16);
+        uint4 x0 = __ldg(&xp[0]);
+        uint4 x1 = __ldg(&xp[1]);
+        const __nv_bfloat162* b0 = reinterpret_cast<const __nv_bfloat162*>(&x0);
+        const __nv_bfloat162* b1 = reinterpret_cast<const __nv_bfloat162*>(&x1);
+
+        uint2 w8[ROWS_PER_WARP];
+        uint8_t sc_u8[ROWS_PER_WARP];
+        if (full_rows) {
+            #pragma unroll
+            for (int r = 0; r < ROWS_PER_WARP; ++r) {
+                size_t row = (size_t)(n_base + r);
+                w8[r]    = __ldg(reinterpret_cast<const uint2*>(W_fp4 + row * w_stride + (size_t)g * 8));
+                sc_u8[r] = __ldg(W_sc + row * s_stride + g);
+            }
+            #pragma unroll
+            for (int r = 0; r < ROWS_PER_WARP; ++r) {
+                acc[r] = fmaf(q4_nvfp4_dot16_bf16x2_lut_dev(w8[r], b0, b1, s_e2m1_pair),
+                              q4_fp8_e4m3_to_f32(sc_u8[r]), acc[r]);
+            }
+        } else {
+            #pragma unroll
+            for (int r = 0; r < ROWS_PER_WARP; ++r) {
+                if (n_base + r < N) {
+                    size_t row = (size_t)(n_base + r);
+                    uint2 wr = __ldg(reinterpret_cast<const uint2*>(W_fp4 + row * w_stride + (size_t)g * 8));
+                    uint8_t sr = __ldg(W_sc + row * s_stride + g);
+                    acc[r] = fmaf(q4_nvfp4_dot16_bf16x2_lut_dev(wr, b0, b1, s_e2m1_pair),
+                                  q4_fp8_e4m3_to_f32(sr), acc[r]);
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int r = 0; r < ROWS_PER_WARP; ++r) {
+        float v = q4_warp_sum(acc[r]) * global_scale;
+        if (lane == 0 && (n_base + r) < N) {
+            Y[n_base + r] = __float2bfloat16(v);
+        }
+    }
+}
+
+void launch_qwen4_nvfp4_w4a16_scaled_multi_t1(
+    const __nv_bfloat16* x,
+    const Qwen4Nvfp4MatDesc* mats,
+    int num_mats,
+    int K,
+    cudaStream_t stream) {
+    if (num_mats <= 0 || num_mats > 4 || K <= 0) return;
+    Qwen4Nvfp4MultiArgs args{};
+    args.num_mats = num_mats;
+    int total_blks = 0;
+    for (int i = 0; i < num_mats; ++i) {
+        args.fp4[i] = mats[i].fp4;
+        args.sc[i]  = mats[i].sc;
+        args.gs[i]  = mats[i].global_scale;
+        args.out[i] = mats[i].out;
+        args.N[i]   = mats[i].N;
+        total_blks += (mats[i].N + 15) / 16;
+        args.blk_end[i] = total_blks;
+    }
+    if (total_blks > 0) {
+        qwen4_nvfp4_w4a16_scaled_multi_t1_kernel<4><<<total_blks, 128, 0, stream>>>(x, args, K);
+    }
+}
+
+__global__ void qwen4_bf16_gemv_pair_kernel(
+    const __nv_bfloat16* __restrict__ X,
+    const __nv_bfloat16* __restrict__ W0, __nv_bfloat16* __restrict__ Y0, int N0,
+    const __nv_bfloat16* __restrict__ W1, __nv_bfloat16* __restrict__ Y1, int N1,
+    int K) {
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int idx = blockIdx.x * 4 + wid;
+    const __nv_bfloat16* W = nullptr;
+    __nv_bfloat16* Y = nullptr;
+    int row = 0;
+    if (idx < N0) {
+        W = W0; Y = Y0; row = idx;
+    } else if (idx < N0 + N1) {
+        W = W1; Y = Y1; row = idx - N0;
+    } else {
+        return;
+    }
+    int K8 = K >> 3;
+    const uint4* x4 = reinterpret_cast<const uint4*>(X);
+    const uint4* w4 = reinterpret_cast<const uint4*>(W + (size_t)row * K);
+    float acc = 0.0f;
+    for (int i = lane; i < K8; i += 32) {
+        uint4 xv = __ldg(&x4[i]);
+        uint4 wv = __ldg(&w4[i]);
+        const __nv_bfloat162* xb = reinterpret_cast<const __nv_bfloat162*>(&xv);
+        const __nv_bfloat162* wb = reinterpret_cast<const __nv_bfloat162*>(&wv);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 xf = __bfloat1622float2(xb[j]);
+            float2 wf = __bfloat1622float2(wb[j]);
+            acc = fmaf(xf.x, wf.x, acc);
+            acc = fmaf(xf.y, wf.y, acc);
+        }
+    }
+    acc = q4_warp_sum(acc);
+    if (lane == 0) Y[row] = __float2bfloat16(acc);
+}
+
+void launch_qwen4_bf16_gemv_pair(
+    const __nv_bfloat16* x,
+    const __nv_bfloat16* w0, __nv_bfloat16* y0, int N0,
+    const __nv_bfloat16* w1, __nv_bfloat16* y1, int N1,
+    int K, cudaStream_t stream) {
+    int total = N0 + N1;
+    if (total <= 0 || K <= 0) return;
+    qwen4_bf16_gemv_pair_kernel<<<(total + 3) / 4, 128, 0, stream>>>(x, w0, y0, N0, w1, y1, N1, K);
+}
+
 __global__ void qwen4_dequant_nvfp4_to_bf16_kernel(
     const uint8_t* __restrict__ W_fp4,
     const uint8_t* __restrict__ W_sc,

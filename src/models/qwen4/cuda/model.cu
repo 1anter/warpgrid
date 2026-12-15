@@ -2975,10 +2975,23 @@ void Qwen4Model::forward_hidden(const int32_t* h_tokens, int T, int start_pos, i
                 launch_qwen4_split_2d_bf16(d_lin_qkvz, d_lin_qkv, d_lin_z, T, lin_conv_dim, val_dim, stream);
                 launch_qwen4_split_2d_bf16(d_lin_ab, d_lin_a, d_lin_b, T, lin_vh_loc, lin_vh_loc, stream);
             } else {
-                linear_proj(T, lin_conv_dim, D, d_mixed, lw.lin_in_proj_qkv, lw.lin_qkv_fp4, d_lin_qkv, &lw.lin_qkv_mxfp8, attn_mixed_mxfp8);
-                linear_proj(T, val_dim, D, d_mixed, lw.lin_in_proj_z, lw.lin_z_fp4, d_lin_z, &lw.lin_z_mxfp8, true);
-                gemm_bf16(T, lin_vh_loc, D, d_mixed, lw.lin_in_proj_a, d_lin_a);
-                gemm_bf16(T, lin_vh_loc, D, d_mixed, lw.lin_in_proj_b, d_lin_b);
+                const bool fused_lin_fp4 = (T == 1 &&
+                    lw.lin_qkv_fp4.fp4 && (lw.lin_qkv_fp4.prequant || lw.lin_qkv_fp4.global_scale != 1.0f) &&
+                    lw.lin_z_fp4.fp4   && (lw.lin_z_fp4.prequant   || lw.lin_z_fp4.global_scale != 1.0f));
+                if (fused_lin_fp4) {
+                    const Qwen4Nvfp4MatDesc mats[2] = {
+                        {lw.lin_qkv_fp4.fp4, lw.lin_qkv_fp4.sc, lw.lin_qkv_fp4.global_scale, d_lin_qkv, lin_conv_dim},
+                        {lw.lin_z_fp4.fp4,   lw.lin_z_fp4.sc,   lw.lin_z_fp4.global_scale,   d_lin_z,   val_dim},
+                    };
+                    launch_qwen4_nvfp4_w4a16_scaled_multi_t1(d_mixed, mats, 2, D, stream);
+                    gemm_bf16(T, lin_vh_loc, D, d_mixed, lw.lin_in_proj_a, d_lin_a);
+                    gemm_bf16(T, lin_vh_loc, D, d_mixed, lw.lin_in_proj_b, d_lin_b);
+                } else {
+                    linear_proj(T, lin_conv_dim, D, d_mixed, lw.lin_in_proj_qkv, lw.lin_qkv_fp4, d_lin_qkv, &lw.lin_qkv_mxfp8, attn_mixed_mxfp8);
+                    linear_proj(T, val_dim, D, d_mixed, lw.lin_in_proj_z, lw.lin_z_fp4, d_lin_z, &lw.lin_z_mxfp8, true);
+                    gemm_bf16(T, lin_vh_loc, D, d_mixed, lw.lin_in_proj_a, d_lin_a);
+                    gemm_bf16(T, lin_vh_loc, D, d_mixed, lw.lin_in_proj_b, d_lin_b);
+                }
             }
             sync_mark(prof.lin_proj_ms, ev0, ev1);
 
@@ -3062,10 +3075,25 @@ void Qwen4Model::forward_hidden(const int32_t* h_tokens, int T, int start_pos, i
             }
         } else {
             mark_start();
-            linear_proj(T, q_dim * 2, D, d_mixed, lw.attn_q_proj, lw.attn_q_fp4, d_attn_qproj, &lw.attn_q_mxfp8, attn_mixed_mxfp8);
-            linear_proj(T, kv_dim, D, d_mixed, lw.attn_k_proj, lw.attn_k_fp4, d_attn_k, &lw.attn_k_mxfp8, true);
-            linear_proj(T, kv_dim, D, d_mixed, lw.attn_v_proj, lw.attn_v_fp4, d_attn_v, &lw.attn_v_mxfp8, true);
-            linear_proj(T, idx_qk_dim, D, d_mixed, lw.idx_qk_proj, lw.idx_qk_fp4, d_idx_qk, &lw.idx_qk_mxfp8, true);
+            const bool fused_full_fp4 = (T == 1 &&
+                lw.attn_q_fp4.fp4 && (lw.attn_q_fp4.prequant || lw.attn_q_fp4.global_scale != 1.0f) &&
+                lw.attn_k_fp4.fp4 && (lw.attn_k_fp4.prequant || lw.attn_k_fp4.global_scale != 1.0f) &&
+                lw.attn_v_fp4.fp4 && (lw.attn_v_fp4.prequant || lw.attn_v_fp4.global_scale != 1.0f) &&
+                lw.idx_qk_fp4.fp4 && (lw.idx_qk_fp4.prequant || lw.idx_qk_fp4.global_scale != 1.0f));
+            if (fused_full_fp4) {
+                const Qwen4Nvfp4MatDesc mats[4] = {
+                    {lw.attn_q_fp4.fp4, lw.attn_q_fp4.sc, lw.attn_q_fp4.global_scale, d_attn_qproj, q_dim * 2},
+                    {lw.attn_k_fp4.fp4, lw.attn_k_fp4.sc, lw.attn_k_fp4.global_scale, d_attn_k,     kv_dim},
+                    {lw.attn_v_fp4.fp4, lw.attn_v_fp4.sc, lw.attn_v_fp4.global_scale, d_attn_v,     kv_dim},
+                    {lw.idx_qk_fp4.fp4, lw.idx_qk_fp4.sc, lw.idx_qk_fp4.global_scale, d_idx_qk,     idx_qk_dim},
+                };
+                launch_qwen4_nvfp4_w4a16_scaled_multi_t1(d_mixed, mats, 4, D, stream);
+            } else {
+                linear_proj(T, q_dim * 2, D, d_mixed, lw.attn_q_proj, lw.attn_q_fp4, d_attn_qproj, &lw.attn_q_mxfp8, attn_mixed_mxfp8);
+                linear_proj(T, kv_dim, D, d_mixed, lw.attn_k_proj, lw.attn_k_fp4, d_attn_k, &lw.attn_k_mxfp8, true);
+                linear_proj(T, kv_dim, D, d_mixed, lw.attn_v_proj, lw.attn_v_fp4, d_attn_v, &lw.attn_v_mxfp8, true);
+                linear_proj(T, idx_qk_dim, D, d_mixed, lw.idx_qk_proj, lw.idx_qk_fp4, d_idx_qk, &lw.idx_qk_mxfp8, true);
+            }
             sync_mark(prof.full_proj_ms, ev0, ev1);
 
             mark_start();
