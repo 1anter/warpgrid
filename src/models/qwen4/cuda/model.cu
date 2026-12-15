@@ -1,4 +1,5 @@
 #include "telemetry.hpp"
+#include "cold_moe_cache.hpp"
 #include "models/qwen4/cuda/model.hpp"
 #include "runtime_profile.hpp"
 #include "memory_budget.hpp"
@@ -79,6 +80,7 @@ __global__ static void qwen4_bf16_add_inplace_kernel(__nv_bfloat16* dst, const _
 }
 
 Qwen4Model::~Qwen4Model() {
+    save_xstream_freq_profile();
     for (auto& g : decode_graphs) {
         if (g) cudaGraphExecDestroy(g);
     }
@@ -1925,6 +1927,100 @@ void Qwen4Model::setup_expert_stream() {
             xs.prefetch ? "pre-gating" : "off",
             stream_direct_io && st.direct_io_available() ? "yes" : "no",
             xs.io_threads);
+
+    // Persisted Cold-MoE frequency profile & startup prewarm (cold_moe_cache.hpp)
+    if (xs.mapped) {
+        struct FpSpec {
+            int32_t L, E, D, inter, vocab;
+            uint64_t p_bytes, q2_bytes;
+        } spec{L, E, cfg.hidden_size, cfg.moe_intermediate_size, cfg.vocab_size,
+               static_cast<uint64_t>(xs.primary.expert_bytes),
+               static_cast<uint64_t>(xs.q2.expert_bytes)};
+        uint64_t fp = cold_moe_fnv1a_64(&spec, sizeof(spec));
+        if (!layer_moe_fmt.empty()) {
+            fp ^= cold_moe_fnv1a_64(layer_moe_fmt.data(), layer_moe_fmt.size()) * 1099511628211ULL;
+        }
+        xs.freq_fingerprint = fp;
+        xs.freq_profile_path = default_expert_freq_profile_path("", fp);
+        if (!xs.freq_profile_path.empty()) {
+            ExpertFreqProfileData loaded;
+            if (load_expert_freq_profile(xs.freq_profile_path, fp, static_cast<uint32_t>(L),
+                                         static_cast<uint32_t>(E), loaded) && !loaded.entries.empty()) {
+                const auto pw_t0 = std::chrono::steady_clock::now();
+                std::vector<ExpertFreqEntry> prim_entries, q2_entries;
+                for (const auto& e : loaded.entries) {
+                    if (e.layer >= static_cast<uint32_t>(L) || e.expert >= static_cast<uint32_t>(E)) continue;
+                    const uint8_t lfmt = (e.layer < layer_moe_fmt.size()) ? layer_moe_fmt[e.layer] : 0;
+                    const uint32_t decayed = std::max(1u, e.count / 2u);
+                    if (lfmt == 2 && xs.q2.pool) {
+                        q2_entries.push_back(e);
+                        xs.q2.pool->seed_freq(static_cast<int>(e.layer), static_cast<int>(e.expert), decayed);
+                    } else if (xs.primary.pool) {
+                        prim_entries.push_back(e);
+                        xs.primary.pool->seed_freq(static_cast<int>(e.layer), static_cast<int>(e.expert), decayed);
+                    }
+                }
+                size_t total_pw = 0;
+                if (xs.primary.pool && !prim_entries.empty()) {
+                    const uint8_t pfmt = checkpoint_moe_q3 ? 1 : 0;
+                    auto top = select_prewarm_experts(prim_entries, xs.primary.slots);
+                    std::vector<std::pair<int, int>> pairs;
+                    pairs.reserve(top.size());
+                    for (const auto& e : top) pairs.emplace_back(static_cast<int>(e.layer), static_cast<int>(e.expert));
+                    auto pw_loads = xs.primary.pool->seed_prewarm(pairs);
+                    total_pw += pw_loads.size();
+                    read_experts(xs.primary, pfmt, pw_loads, false);
+                }
+                if (xs.q2.pool && !q2_entries.empty()) {
+                    auto top = select_prewarm_experts(q2_entries, xs.q2.slots);
+                    std::vector<std::pair<int, int>> pairs;
+                    pairs.reserve(top.size());
+                    for (const auto& e : top) pairs.emplace_back(static_cast<int>(e.layer), static_cast<int>(e.expert));
+                    auto pw_loads = xs.q2.pool->seed_prewarm(pairs);
+                    total_pw += pw_loads.size();
+                    read_experts(xs.q2, 2, pw_loads, false);
+                }
+                if (total_pw > 0) {
+                    const double pw_s = q4_ms_since(pw_t0) / 1000.0;
+                    fprintf(stderr, "[warpgrid-qwen4] Prewarmed %zu experts from %s in %.2f s\n",
+                            total_pw, xs.freq_profile_path.c_str(), pw_s);
+                }
+            }
+        }
+    }
+}
+
+void Qwen4Model::save_xstream_freq_profile() {
+    auto& xs = xstream;
+    if (!stream_experts || !xs.mapped || xs.freq_profile_path.empty() || xs.freq_fingerprint == 0) return;
+    uint64_t total_ops = 0;
+    if (xs.primary.pool) total_ops += xs.primary.pool->stats().hits + xs.primary.pool->stats().misses;
+    if (xs.q2.pool) total_ops += xs.q2.pool->stats().hits + xs.q2.pool->stats().misses;
+    if (total_ops == 0) return;
+    ExpertFreqProfileData data;
+    data.model_fingerprint = xs.freq_fingerprint;
+    data.num_layers = static_cast<uint32_t>(cfg.num_hidden_layers);
+    data.num_experts = static_cast<uint32_t>(cfg.num_experts);
+    auto append_pool = [&](const Qwen4ExpertPoolBufs& pb) {
+        if (!pb.pool) return;
+        const auto& freq = pb.pool->expert_freq();
+        const int L = pb.pool->num_layers();
+        const int E = pb.pool->num_experts();
+        for (int l = 0; l < L; ++l) {
+            for (int e = 0; e < E; ++e) {
+                const uint32_t c = freq[static_cast<size_t>(l) * static_cast<size_t>(E) + static_cast<size_t>(e)];
+                if (c > 0u) data.entries.push_back(ExpertFreqEntry{static_cast<uint32_t>(l), static_cast<uint32_t>(e), c});
+            }
+        }
+    };
+    append_pool(xs.primary);
+    append_pool(xs.q2);
+    if (!data.entries.empty()) {
+        try {
+            save_expert_freq_profile(xs.freq_profile_path, data);
+            xs.freq_last_saved_ops = total_ops;
+        } catch (...) {}
+    }
 }
 
 void Qwen4Model::read_experts(Qwen4ExpertPoolBufs& pb, uint8_t fmt, const std::vector<Qwen4ExpertLoad>& loads, bool prefetch) {
@@ -2239,6 +2335,13 @@ void Qwen4Model::stream_moe(int layer, int T) {
         }
     }
     auto loads = pb.pool->acquire(layer, xs.h_ids, n, xs.h_slots, /*is_prefill=*/T > 7);
+    if (layer == cfg.num_hidden_layers - 1 && !xs.freq_profile_path.empty()) {
+        uint64_t ops = (xs.primary.pool ? xs.primary.pool->stats().hits + xs.primary.pool->stats().misses : 0) +
+                       (xs.q2.pool ? xs.q2.pool->stats().hits + xs.q2.pool->stats().misses : 0);
+        if (ops >= xs.freq_last_saved_ops + 8192u) {
+            save_xstream_freq_profile();
+        }
+    }
 
     // Split hit/miss GPU x NVMe overlap for decode (T == 1):
     // Launch resident hit experts on GPU immediately so they execute in parallel with io_uring miss reads.

@@ -47,7 +47,8 @@ public:
           slot_layer_(static_cast<size_t>(num_slots), -1), slot_expert_(static_cast<size_t>(num_slots), -1),
           slot_touch_(static_cast<size_t>(num_slots), 0), slot_rehits_(static_cast<size_t>(num_slots), 0),
           slot_pinned_(static_cast<size_t>(num_slots), 0), slot_prefetched_(static_cast<size_t>(num_slots), 0),
-          map_(static_cast<size_t>(num_layers) * static_cast<size_t>(num_experts), -1) {
+          map_(static_cast<size_t>(num_layers) * static_cast<size_t>(num_experts), -1),
+          expert_freq_(static_cast<size_t>(num_layers) * static_cast<size_t>(num_experts), 0) {
         if (num_slots <= 0 || num_layers <= 0 || num_experts <= 0) {
             throw std::runtime_error("Qwen4ExpertSlotPool needs positive slots, layers and experts");
         }
@@ -84,6 +85,11 @@ public:
             throw std::runtime_error("Qwen4ExpertSlotPool: a layer routes to more experts than the pool has slots");
         }
         schedule_.on_layer(layer);
+        const uint32_t freq_w = is_prefill ? 1u : 2u;
+        for (int e : distinct) {
+            uint32_t& f = expert_freq_[key(layer, e)];
+            f = (f > UINT32_MAX - freq_w) ? UINT32_MAX : (f + freq_w);
+        }
         std::vector<Qwen4ExpertLoad> loads;
         for (int e : distinct) {
             const int s = map_[key(layer, e)];
@@ -148,6 +154,40 @@ public:
     }
 
     const Stats& stats() const { return stats_; }
+    const std::vector<uint32_t>& expert_freq() const { return expert_freq_; }
+    int num_layers() const { return num_layers_; }
+    int num_experts() const { return num_experts_; }
+
+    void seed_freq(int layer, int expert, uint32_t count) {
+        if (!valid(layer, expert) || count == 0u) return;
+        uint32_t& f = expert_freq_[key(layer, expert)];
+        f = (f > UINT32_MAX - count) ? UINT32_MAX : (f + count);
+    }
+
+    /**
+     * Prewarms up to num_slots_ free slots with persisted hot (layer, expert) pairs at load time.
+     * Prewarmed entries enter with slot_rehits_=1 so initial cold prefills do not evict them.
+     */
+    std::vector<Qwen4ExpertLoad> seed_prewarm(const std::vector<std::pair<int, int>>& pairs) {
+        std::vector<Qwen4ExpertLoad> loads;
+        loads.reserve(std::min(pairs.size(), static_cast<size_t>(num_slots_)));
+        int next_free = 0;
+        for (const auto& le : pairs) {
+            const int layer = le.first;
+            const int expert = le.second;
+            if (!valid(layer, expert) || map_[key(layer, expert)] >= 0) continue;
+            while (next_free < num_slots_ && slot_layer_[static_cast<size_t>(next_free)] >= 0) {
+                ++next_free;
+            }
+            if (next_free >= num_slots_) break;
+            assign(next_free, layer, expert, false);
+            slot_touch_[static_cast<size_t>(next_free)] = ++clock_;
+            slot_rehits_[static_cast<size_t>(next_free)] = 1u;
+            loads.push_back({next_free, layer, expert});
+            ++next_free;
+        }
+        return loads;
+    }
 
     /**
      * Cache-aware decode expert skipping: for each token (K routed experts), drops non-resident
@@ -255,6 +295,7 @@ private:
     std::vector<uint8_t> slot_pinned_;
     std::vector<uint8_t> slot_prefetched_;
     std::vector<int> map_;
+    std::vector<uint32_t> expert_freq_;
     std::vector<int> pinned_;
     uint64_t clock_ = 0;
     uint64_t decode_loads_since_aging_ = 0;

@@ -286,6 +286,9 @@ struct Qwen4ExpertStream {
     double prefetch_io_ms = 0.0;
     double ple_io_ms = 0.0;
     double embed_io_ms = 0.0;
+    uint64_t freq_fingerprint = 0;
+    std::string freq_profile_path;
+    uint64_t freq_last_saved_ops = 0;
 };
 
 struct Qwen4LayerWeights {
@@ -841,6 +844,7 @@ private:
     void* pinned_alloc(size_t bytes, bool mapped);
     void release_weight(const void* p);
     void setup_expert_stream();
+    void save_xstream_freq_profile();
     void read_experts(Qwen4ExpertPoolBufs& pb, uint8_t fmt, const std::vector<Qwen4ExpertLoad>& loads, bool prefetch);
     void stream_embed(const int32_t* h_tokens, int T);
     void stream_ple(const Qwen4PLEWeights& ple, int slot_id, const int32_t* h_tokens, int T);
