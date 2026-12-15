@@ -21997,6 +21997,10 @@ int main() {
         });
         EXPECT_TRUE(port > 0);
 
+        auto r_st = cov::http_req(port, "GET", "/status", "");
+        EXPECT_EQ(r_st.status, 200);
+        EXPECT_TRUE(json::parse(r_st.body)["vision_enabled"].as_bool(false));
+
         const std::string png_1x1 =
             "data:image/png;base64,"
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";

@@ -2167,6 +2167,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
     }
 
     void on_before_start() override {
+        metrics_.set_vision_enabled(model_.has_vision());
         worker_ = std::thread(&DeepSeekOpenAIServer::worker_loop, this);
     }
 

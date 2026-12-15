@@ -325,6 +325,7 @@ class ServerMetrics {
     int max_seq_len_;
     bool dflash2_enabled_;
     bool otlp_enabled_;
+    std::atomic<bool> vision_enabled_{false};
     std::chrono::steady_clock::time_point start_time_;
 
     mutable std::mutex mu_;
@@ -668,6 +669,10 @@ public:
         }
     }
 
+    void set_vision_enabled(bool enabled) {
+        vision_enabled_.store(enabled, std::memory_order_relaxed);
+    }
+
     void clear_slot(int slot_id) {
         std::lock_guard<std::mutex> lk(mu_);
         if (slot_id >= 0 && slot_id < max_slots_) {
@@ -703,6 +708,7 @@ public:
         root["max_seq_len"] = json::Value{json::Value::Number, false, (double)max_seq_len_};
         root["dflash2_enabled"] = json::Value{json::Value::Bool, dflash2_enabled_, 0};
         root["otlp_enabled"] = json::Value{json::Value::Bool, otlp_enabled_, 0};
+        root["vision_enabled"] = json::Value{json::Value::Bool, vision_enabled_.load(std::memory_order_relaxed), 0};
 
         root["requests"]["total"] = json::Value{json::Value::Number, false, (double)s.requests_total};
         root["requests"]["active"] = json::Value{json::Value::Number, false, (double)s.requests_active};
