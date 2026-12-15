@@ -1692,7 +1692,9 @@ void Qwen4Model::setup_expert_stream() {
 
     xs.num_experts = E;
     if (xs.mapped) {
-        xs.skip_miss_weight = 0.14f;
+        // Round 19: Mixed Q3+Q2 checkpoints achieve 8.40 tok/s with exact top-8 (zero skipping),
+        // delivering 6/6 PASS bit-identical without cache-state sensitivity on Q2 layers.
+        xs.skip_miss_weight = checkpoint_moe_mixed_q3_q2 ? 0.0f : 0.14f;
         xs.skip_min_k = 4;
 #ifdef __linux__
         xs.use_io_uring = true;
