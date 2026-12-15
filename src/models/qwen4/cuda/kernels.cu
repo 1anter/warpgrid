@@ -636,8 +636,11 @@ __global__ void qwen4_hc_down_silu_inj_nvfp4_t1_kernel(
     if (r >= total_r) return;
 
     __shared__ float smem[4];
-    __shared__ float s_e4m3[256];
-    for (int i = ltid; i < 256; i += 128) s_e4m3[i] = q4_fp8_e4m3_to_f32((uint8_t)i);
+    __shared__ uint32_t s_e2m1_pair[256];
+    for (int i = ltid; i < 256; i += 128) {
+        s_e2m1_pair[i] = q4_e2m1_nib_to_bf16_u16((uint32_t)i & 0xFu) |
+                         (q4_e2m1_nib_to_bf16_u16(((uint32_t)i >> 4) & 0xFu) << 16);
+    }
     __syncthreads();
 
     float acc = 0.0f;
@@ -648,18 +651,25 @@ __global__ void qwen4_hc_down_silu_inj_nvfp4_t1_kernel(
         const uint4* x4 = reinterpret_cast<const uint4*>(x_norm);
         for (int blk = ltid; blk < K_s; blk += 128) {
             uint2 w8 = __ldcs(&w_row[blk]);
-            float sc = s_e4m3[__ldcs(&sc_row[blk])];
+            float sc = q4_fp8_e4m3_to_f32(__ldcs(&sc_row[blk]));
             uint4 x0 = __ldg(&x4[blk * 2]);
             uint4 x1 = __ldg(&x4[blk * 2 + 1]);
             const __nv_bfloat162* p0 = reinterpret_cast<const __nv_bfloat162*>(&x0);
             const __nv_bfloat162* p1 = reinterpret_cast<const __nv_bfloat162*>(&x1);
-            __nv_bfloat162 s2 = __hmul2(q4_e2m1x2_to_bf16x2(w8.x & 0xFFu), p0[0]);
+            uint32_t w00 = s_e2m1_pair[w8.x & 0xFFu];
+            uint32_t w10 = s_e2m1_pair[w8.y & 0xFFu];
+            __nv_bfloat162 s0 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&w00), p0[0]);
+            __nv_bfloat162 s1 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&w10), p1[0]);
             #pragma unroll
-            for (int p = 1; p < 4; ++p) s2 = __hfma2(q4_e2m1x2_to_bf16x2((w8.x >> (p * 8)) & 0xFFu), p0[p], s2);
-            #pragma unroll
-            for (int p = 0; p < 4; ++p) s2 = __hfma2(q4_e2m1x2_to_bf16x2((w8.y >> (p * 8)) & 0xFFu), p1[p], s2);
-            float2 sf = __bfloat1622float2(s2);
-            acc = fmaf(sf.x + sf.y, sc, acc);
+            for (int p = 1; p < 4; ++p) {
+                uint32_t wa = s_e2m1_pair[(w8.x >> (p * 8)) & 0xFFu];
+                uint32_t wb = s_e2m1_pair[(w8.y >> (p * 8)) & 0xFFu];
+                s0 = __hfma2(*reinterpret_cast<const __nv_bfloat162*>(&wa), p0[p], s0);
+                s1 = __hfma2(*reinterpret_cast<const __nv_bfloat162*>(&wb), p1[p], s1);
+            }
+            float2 f0 = __bfloat1622float2(s0);
+            float2 f1 = __bfloat1622float2(s1);
+            acc = fmaf((f0.x + f0.y) + (f1.x + f1.y), sc, acc);
         }
         acc = q4_warp_sum(acc);
         if (lane == 0) smem[wid] = acc;
@@ -805,9 +815,12 @@ __global__ void qwen4_hc_up_mix_nvfp4_t1_kernel(
     int hc_count, int D, float inv_scale) {
     int tid = threadIdx.x; // 0..127
     __shared__ __nv_bfloat162 s_down[128];
-    __shared__ float s_e4m3[256];
+    __shared__ uint32_t s_e2m1_pair[256];
     s_down[tid] = *reinterpret_cast<const __nv_bfloat162*>(hc_down + tid * 2);
-    for (int i = tid; i < 256; i += 128) s_e4m3[i] = q4_fp8_e4m3_to_f32((uint8_t)i);
+    for (int i = tid; i < 256; i += 128) {
+        s_e2m1_pair[i] = q4_e2m1_nib_to_bf16_u16((uint32_t)i & 0xFu) |
+                         (q4_e2m1_nib_to_bf16_u16(((uint32_t)i >> 4) & 0xFu) << 16);
+    }
     __syncthreads();
 
     int hw = tid >> 4;     // 0..7
@@ -823,14 +836,21 @@ __global__ void qwen4_hc_up_mix_nvfp4_t1_kernel(
     for (int s = 0; s < hc_count; ++s) {
         size_t n = (size_t)s * D + d;
         uint2 w8 = __ldcs(reinterpret_cast<const uint2*>(w_up_fp4 + n * 128 + lane16 * 8));
-        float sc = s_e4m3[__ldcs(&w_up_sc[n * 16 + lane16])];
-        __nv_bfloat162 s2 = __hmul2(q4_e2m1x2_to_bf16x2(w8.x & 0xFFu), p0[0]);
+        float sc = q4_fp8_e4m3_to_f32(__ldcs(&w_up_sc[n * 16 + lane16]));
+        uint32_t w00 = s_e2m1_pair[w8.x & 0xFFu];
+        uint32_t w10 = s_e2m1_pair[w8.y & 0xFFu];
+        __nv_bfloat162 s0 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&w00), p0[0]);
+        __nv_bfloat162 s1 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&w10), p1[0]);
         #pragma unroll
-        for (int p = 1; p < 4; ++p) s2 = __hfma2(q4_e2m1x2_to_bf16x2((w8.x >> (p * 8)) & 0xFFu), p0[p], s2);
-        #pragma unroll
-        for (int p = 0; p < 4; ++p) s2 = __hfma2(q4_e2m1x2_to_bf16x2((w8.y >> (p * 8)) & 0xFFu), p1[p], s2);
-        float2 sf = __bfloat1622float2(s2);
-        float val = (sf.x + sf.y) * sc;
+        for (int p = 1; p < 4; ++p) {
+            uint32_t wa = s_e2m1_pair[(w8.x >> (p * 8)) & 0xFFu];
+            uint32_t wb = s_e2m1_pair[(w8.y >> (p * 8)) & 0xFFu];
+            s0 = __hfma2(*reinterpret_cast<const __nv_bfloat162*>(&wa), p0[p], s0);
+            s1 = __hfma2(*reinterpret_cast<const __nv_bfloat162*>(&wb), p1[p], s1);
+        }
+        float2 f0 = __bfloat1622float2(s0);
+        float2 f1 = __bfloat1622float2(s1);
+        float val = ((f0.x + f0.y) + (f1.x + f1.y)) * sc;
         #pragma unroll
         for (int off = 8; off > 0; off >>= 1) {
             val += __shfl_down_sync(0xFFFFFFFFu, val, off, 16);
