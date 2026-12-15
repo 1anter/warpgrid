@@ -8,3 +8,7 @@
 {"run":"L3-OOD","commit":"4073fd0","lever":"ood_6prompts_generalization","decode_tps":3.79,"ttft_s":2.37,"vram_hit_pct":91.0,"avail_59_gib":5.8,"avail_53_gib":6.3,"verdict":"verified"}
 {"run":"L4","commit":"4073fd0","lever":"dyn_slots_400","decode_tps":4.08,"ttft_s":2.10,"vram_hit_pct":95.1,"avail_59_gib":6.2,"avail_53_gib":6.2,"verdict":"rejected"}
 {"run":"QUAL","commit":"4073fd0","lever":"winner_clean_qual_16k_needle","decode_tps":4.08,"ttft_s":2.09,"vram_hit_pct":94.7,"avail_59_gib":6.0,"avail_53_gib":6.0,"verdict":"passed"}
+{"run":"W2.1","commit":"a5f902a","lever":"exl3_4w_ksplit_mma_sm121a","decode_tps":5.54,"ttft_s":1.32,"vram_hit_pct":94.7,"avail_59_gib":6.1,"avail_53_gib":6.2,"verdict":"kept"}
+{"run":"W2.2","commit":"811dc61","lever":"direct_rdma_fp32_allreduce","decode_tps":6.45,"ttft_s":1.30,"vram_hit_pct":95.0,"avail_59_gib":6.1,"avail_53_gib":6.3,"verdict":"kept"}
+{"run":"W2.3","commit":"reverted","lever":"fused_moe_bridge_and_m1_dense_4w_mma","decode_tps":5.46,"ttft_s":1.33,"vram_hit_pct":95.0,"avail_59_gib":6.4,"avail_53_gib":6.3,"verdict":"rejected"}
+{"run":"W2.4","commit":"b31099a","lever":"skip_tcp_sync_step_status_on_gpu_rdma","decode_tps":6.45,"ood_tps":5.07,"ttft_s":1.32,"vram_hit_pct":95.0,"avail_59_gib":5.9,"avail_53_gib":5.8,"verdict":"kept"}

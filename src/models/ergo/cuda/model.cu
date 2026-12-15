@@ -1711,6 +1711,9 @@ void ErgoModel::load(const std::string& model_dir, int max_seq, int chunk, int n
     }
     if (tp_size > 1) {
         tp_comm.ctrl.sync_startup_bool_or(tp_size, tp_rank, tier_pool.num_nvme_experts() > 0, tp_any_nvme);
+        const char* sync_ev = std::getenv("WARPGRID_ERGO_SYNC_EVERY_LAYER");
+        const bool local_need_sync = (!tp_comm.has_gpu_rdma()) || (sync_ev && sync_ev[0] == '1');
+        tp_comm.ctrl.sync_startup_bool_or(tp_size, tp_rank, local_need_sync, tp_decode_layer_sync);
     }
     model_load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::fprintf(stderr,
@@ -2175,11 +2178,7 @@ void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, in
                         }
                     }
 
-                    static const bool force_layer_sync = []() {
-                        const char* ev = std::getenv("WARPGRID_ERGO_SYNC_EVERY_LAYER");
-                        return (ev && ev[0] == '1');
-                    }();
-                    if (tp_size > 1 && tp_any_nvme && (!tp_comm.has_gpu_rdma() || force_layer_sync)) {
+                    if (tp_size > 1 && tp_any_nvme && tp_decode_layer_sync) {
                         const bool all_ok = tp_comm.ctrl.sync_step_status(tp_size, tp_rank, moe_local_err == nullptr);
                         if (!all_ok) {
                             tp_comm.abort();

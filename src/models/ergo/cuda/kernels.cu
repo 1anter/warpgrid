@@ -2909,29 +2909,46 @@ __device__ __forceinline__ void ergo_dq8_h2(const uint32_t* __restrict__ tptr, i
     if constexpr (MODE == 0) {
         constexpr int BITS = PARAM;
         constexpr int words = BITS * 8;
-        const int e7 = (t_offset + 8) * BITS + 256 * BITS;
-        const int e3 = e7 - 4 * BITS;
-        {
-            const int hi = (e7 - 1) >> 5;
-            const int lo = (e7 - (16 + 3 * BITS)) >> 5;
-            const uint32_t t = __funnelshift_r(tptr[exl3_wrap_words(hi, words)],
-                                               tptr[exl3_wrap_words(lo, words)],
-                                               static_cast<uint32_t>((-e7) & 31));
-            w7 = t & 0xFFFFu;
-            w6 = (t >> BITS) & 0xFFFFu;
-            w5 = (t >> (2 * BITS)) & 0xFFFFu;
-            w4 = (t >> (3 * BITS)) & 0xFFFFu;
-        }
-        {
-            const int hi = (e3 - 1) >> 5;
-            const int lo = (e3 - (16 + 3 * BITS)) >> 5;
-            const uint32_t t = __funnelshift_r(tptr[exl3_wrap_words(hi, words)],
-                                               tptr[exl3_wrap_words(lo, words)],
-                                               static_cast<uint32_t>((-e3) & 31));
-            w3 = t & 0xFFFFu;
-            w2 = (t >> BITS) & 0xFFFFu;
-            w1 = (t >> (2 * BITS)) & 0xFFFFu;
-            w0 = (t >> (3 * BITS)) & 0xFFFFu;
+        if constexpr (BITS <= 5) {
+            const int e7 = (t_offset + 8) * BITS + 256 * BITS;
+            const int e3 = e7 - 4 * BITS;
+            {
+                const int hi = (e7 - 1) >> 5;
+                const int lo = (e7 - (16 + 3 * BITS)) >> 5;
+                const uint32_t t = __funnelshift_r(tptr[exl3_wrap_words(hi, words)],
+                                                   tptr[exl3_wrap_words(lo, words)],
+                                                   static_cast<uint32_t>((-e7) & 31));
+                w7 = t & 0xFFFFu;
+                w6 = (t >> BITS) & 0xFFFFu;
+                w5 = (t >> (2 * BITS)) & 0xFFFFu;
+                w4 = (t >> (3 * BITS)) & 0xFFFFu;
+            }
+            {
+                const int hi = (e3 - 1) >> 5;
+                const int lo = (e3 - (16 + 3 * BITS)) >> 5;
+                const uint32_t t = __funnelshift_r(tptr[exl3_wrap_words(hi, words)],
+                                                   tptr[exl3_wrap_words(lo, words)],
+                                                   static_cast<uint32_t>((-e3) & 31));
+                w3 = t & 0xFFFFu;
+                w2 = (t >> BITS) & 0xFFFFu;
+                w1 = (t >> (2 * BITS)) & 0xFFFFu;
+                w0 = (t >> (3 * BITS)) & 0xFFFFu;
+            }
+        } else {
+            auto extract_pair = [&](int end_hi, uint32_t& out_lo, uint32_t& out_hi) {
+                const int hi = (end_hi - 1) >> 5;
+                const int lo = (end_hi - (16 + BITS)) >> 5;
+                const uint32_t t = __funnelshift_r(tptr[exl3_wrap_words(hi, words)],
+                                                   tptr[exl3_wrap_words(lo, words)],
+                                                   static_cast<uint32_t>((-end_hi) & 31));
+                out_hi = t & 0xFFFFu;
+                out_lo = (t >> BITS) & 0xFFFFu;
+            };
+            const int e7 = (t_offset + 8) * BITS + 256 * BITS;
+            extract_pair(e7, w6, w7);
+            extract_pair(e7 - 2 * BITS, w4, w5);
+            extract_pair(e7 - 4 * BITS, w2, w3);
+            extract_pair(e7 - 6 * BITS, w0, w1);
         }
     } else {
         constexpr int KA = PARAM;

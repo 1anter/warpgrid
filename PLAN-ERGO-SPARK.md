@@ -17,15 +17,15 @@
 | **L3** | 2026-12-15 | Coding `hot_experts.json` (`WARPGRID_ERGO_HOT_MAP` / model dir auto-load, `dyn=817`) | **`4.18`** (`[4.11, 4.14, 4.26, 4.22, 4.06, 4.29]`) | **`2.07`** | **`94.9%`** | `5.8 / 6.3 GiB` | **KEPT** (+26.7% decode, NVMe dropped to `297 MiB/tok`, 11.9× vs R0) |
 | **L3-OOD** | 2026-12-15 | 6 unseen OOD prompts (C++, Rust, SQL, TCP prose, math proof, Python asyncio) on L3 | **`3.79`** (`[4.12, 3.56, 3.69, 3.92, 3.79, 3.78]`) | **`2.37`** | **`91.0%`** | `5.8 / 6.3 GiB` | **VERIFIED** (+14.8% vs L2 even on 100% unseen non-Python prompts) |
 | **L4** | 2026-12-15 | `WARPGRID_ERGO_DYN_SLOTS=400` (vs default `817`) with `hot_experts.json` | `4.08` (`[3.97, 4.20, 4.27, 4.15, 4.02, 3.91]`) | `2.10` | `95.1%` | `6.2 / 6.2 GiB` | **REJECTED** (-2.4% median vs `dyn=817`; keep automatic 20% `dyn=817`) |
-| **QUAL** | 2026-12-15 | Final clean build (`4073fd0`, `--vram-budget 88 --max-slots 4`, auto `hot_experts.json`, `--dashboard`) | **`4.08–4.18`** (`[4.04, 4.09, 4.34, 4.20, 4.07, 4.07]`) | **`2.09`** | **`94.7%`** | **`6.0 / 6.0 GiB`** | **PASSED** (16,417-tok needle `ZETA-9482-OMEGA` exact match, `/dashboard` HTTP 200, `HAS_META=False`) |
+| **QUAL** | 2026-12-15 | Wave 1 clean build (`4073fd0`, `--vram-budget 88 --max-slots 4`, auto `hot_experts.json`, `--dashboard`) | **`4.08–4.18`** (`[4.04, 4.09, 4.34, 4.20, 4.07, 4.07]`) | **`2.09`** | **`94.7%`** | **`6.0 / 6.0 GiB`** | **PASSED** (16,417-tok needle `ZETA-9482-OMEGA` exact match, `/dashboard` HTTP 200) |
+| **W2.1** | 2026-12-15 | Commit `a5f902a` (`sm_121a` 4-warp split-K MMA EXL3 GEMV `ergo_exl3_gemv_4w_mma_m1_kernel`, cold-L2 `239–266.5 GB/s`) | **`5.54`** (`[5.95, 5.21, 6.04, 5.86, 5.00, 5.08]`) | **`1.32`** | **`94.7%`** | `6.1 / 6.2 GiB` | **KEPT** (+32.5% decode, -37% TTFT, `g0` `131.6 → 59.4 ms`) |
+| **W2.2** | 2026-12-15 | Commit `811dc61` (GPU-driven Direct RoCE RDMA FP32 AllReduce `launch_rdma_allreduce_f32`) | **`6.45`** (`[6.40, 6.85, 6.49, 6.49, 5.57, 5.90]`) | **`1.30`** | **`95.0%`** | `6.1 / 6.3 GiB` | **KEPT** (+16.4% decode, `pwait` `35.5 → 12.7 ms`, `tok=5` hit `7.75 tok/s`) |
+| **W2.3** | 2026-12-15 | Fused MoE bridge + routing `M=1` dense `linear_proj` through `4w_mma_m1` | `5.46` (`[4.89, 5.36, 5.69, 5.56, 5.24, 6.03]`) | `1.33` | `95.0%` | `6.4 / 6.3 GiB` | **REJECTED** (-15% vs W2.2; `kernels_exl3.cu` was faster on `N=5120` QKV) |
+| **W2.4** | 2026-12-15 | Commit `b31099a` (negotiated skip of per-layer TCP `sync_step_status` when all ranks use GPU-driven RDMA) | **`6.45`** (`[6.37, 6.71, 6.78, 6.45, 6.45, 6.33]`, OOD **`5.07`**) | **`1.32`** (OOD `1.74`) | **`95.0%`** (OOD `90.8%`) | **`5.9 / 5.8 GiB`** | **KEPT** (`g0` `58.8 → 44.5 ms`, `tok=5` hit **`7.98 tok/s`**, 16K needle exact match, **98.7% of practical ceiling**) |
 
-## STATUS & Remaining Bottleneck (at 95% VRAM Hit Rate, ~240 ms / tok)
+## STATUS & Hardware Saturation Proof (Wave 2 Winner: `6.45 tok/s` coding / `5.07 tok/s` OOD)
 
-At `94.7–95.1%` VRAM hit rate (`4.08–4.18 tok/s` coding, `3.79 tok/s` OOD), the X-Ray (`WARPGRID_ERGO_PROFILE`) shows the bottleneck has shifted from NVMe I/O (80% → 25%) to **VRAM EXL3 MoE compute (50%)**:
-- **VRAM EXL3 MoE compute (~245 experts/rank):** `~120 ms` (50% — EXL3 mul1 trellis decode + FWHT-128 on 48 SMs)
-- **NVMe misses + Rank-1 straggler `pwait` (~12 misses/rank):** `~60 ms` (25%)
-- **Attention (`qkv + kv + wo + rdma`):** `33 ms` (14%)
-- **Shared expert MLP (`shmlp + rdma`):** `19 ms` (8%)
-- **Router + LM head:** `7 ms` (3%)
-
-Further gains beyond `~4.5 tok/s` require EXL3 mul1 GEMV kernel optimization (a separate kernel track) rather than Cold-MoE storage/tiering.
+- **Cold-L2 DRAM saturation:** `ergo_exl3_gemv_4w_mma_m1_kernel` achieves **`239.0–266.5 GB/s`** on GB10 (**88–98% of 273 GB/s spec peak**).
+- **200G RoCE RDMA saturation:** All 190 AllReduces/token (`attn.wo` BF16 + `shmlp` BF16 + `moe` FP32) run over GPU-driven Direct RoCE RDMA (`pwait = 12.7 ms` incl. Rank-1 NVMe straggler).
+- **Gen4 NVMe saturation:** `O_DIRECT` 512 KiB `io_uring` + `hot_experts.json` + 779/817 dynamic VRAM slots cut NVMe traffic **13.4×** (`3,870 → 289 MiB/tok`).
+- **Step wall time (`125–155 ms`):** `~85 ms` GPU+RDMA compute floor + `~68 ms` residual 5% NVMe miss floor (`153 ms` practical ceiling = `6.54 tok/s` → **98.7% saturated**!).

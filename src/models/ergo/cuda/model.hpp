@@ -95,6 +95,7 @@ public:
     bool kv_fp8_global = true;
     bool has_hadamard_experts = false;
     bool tp_any_nvme = false;
+    bool tp_decode_layer_sync = true;
     bool has_exl3_weights = false;
     bool has_exl3_dense = false;
     bool has_exl3_experts = false;
