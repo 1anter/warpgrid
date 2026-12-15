@@ -11,6 +11,8 @@
 #include <exception>
 #include <fstream>
 #include <functional>
+#include <iterator>
+#include <limits>
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
@@ -1265,5 +1267,79 @@ struct ErgoParallelTaskRunner {
 
 template <int kSlots>
 using ErgoAsyncSlotQueue = ExpertReadQueue<kSlots>;
+
+inline size_t parse_proc_meminfo_available_bytes(const std::string& meminfo_text) {
+    size_t pos = 0;
+    while (pos < meminfo_text.size()) {
+        size_t eol = meminfo_text.find('\n', pos);
+        if (eol == std::string::npos) eol = meminfo_text.size();
+        const std::string line = meminfo_text.substr(pos, eol - pos);
+        if (line.rfind("MemAvailable:", 0) == 0) {
+            size_t i = 13;
+            while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) ++i;
+            unsigned long long kb = 0;
+            bool any_digit = false;
+            while (i < line.size() && line[i] >= '0' && line[i] <= '9') {
+                any_digit = true;
+                unsigned long long digit = static_cast<unsigned long long>(line[i] - '0');
+                if (kb > (std::numeric_limits<unsigned long long>::max() - digit) / 10ULL) {
+                    kb = std::numeric_limits<unsigned long long>::max();
+                    break;
+                }
+                kb = kb * 10ULL + digit;
+                ++i;
+            }
+            if (!any_digit) return 0u;
+            if (kb > static_cast<unsigned long long>(std::numeric_limits<size_t>::max() / 1024u)) {
+                return std::numeric_limits<size_t>::max();
+            }
+            return static_cast<size_t>(kb) * 1024u;
+        }
+        pos = (eol < meminfo_text.size()) ? (eol + 1) : eol;
+    }
+    return 0u;
+}
+
+inline size_t read_linux_mem_available_bytes() {
+#ifdef __linux__
+    std::ifstream in("/proc/meminfo");
+    if (!in.is_open()) return 0u;
+    std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    return parse_proc_meminfo_available_bytes(content);
+#else
+    return 0u;
+#endif
+}
+
+inline int compute_ergo_default_dyn_slots(size_t pool_budget_bytes, size_t max_blob_bytes,
+                                          size_t exact_local_expert_bytes, int effective_experts,
+                                          size_t pinned_ram_budget) {
+    if (pinned_ram_budget > 0) return 64;
+    const size_t slot_stride = ErgoExpertLayout::align64(max_blob_bytes);
+    if (slot_stride == 0 || effective_experts <= 0) return 0;
+    const size_t stage_bytes = slot_stride * 2u;
+    if (pool_budget_bytes <= stage_bytes) return 0;
+    const size_t usable_pool = (pool_budget_bytes - stage_bytes) & ~size_t(63u);
+    const size_t max_needed = (exact_local_expert_bytes > 0)
+        ? ErgoExpertLayout::align64(exact_local_expert_bytes)
+        : static_cast<size_t>(effective_experts) * slot_stride;
+    if (usable_pool >= max_needed) return 0;
+    const int max_slots = expert_slot_count(usable_pool, slot_stride, effective_experts);
+    if (max_slots < 5) return 0;
+    return std::min(1024, std::max(1, max_slots / 5));
+}
+
+inline size_t compute_ergo_per_layer_vram_budget(size_t rem_vram_bytes, size_t layer_bytes,
+                                                 size_t rem_needed_bytes, int rem_layers,
+                                                 bool all_local_fit_vram) {
+    if (all_local_fit_vram) return std::min(layer_bytes, rem_vram_bytes);
+    if (rem_needed_bytes > 0) {
+        const size_t proportional = static_cast<size_t>(
+            (static_cast<__uint128_t>(rem_vram_bytes) * static_cast<__uint128_t>(layer_bytes)) /
+            static_cast<__uint128_t>(rem_needed_bytes));
+        return std::min(layer_bytes, std::min(rem_vram_bytes, proportional));
+    }
+    return rem_vram_bytes / static_cast<size_t>(std::max(1, rem_layers));
+}
 
 }

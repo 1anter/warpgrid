@@ -14414,6 +14414,94 @@ static void test_ergo_exl3_heterogeneous_bitwidth_layout_and_tp_memory_plan() {
     EXPECT_TRUE(!tp4_imb.fits());
 }
 
+static void test_ergo_cold_moe_budget_dyn_slots_meminfo_and_metaspace_decode() {
+    // 1) /proc/meminfo MemAvailable parser
+    const std::string sample_meminfo =
+        "MemTotal:       126877696 kB\n"
+        "MemFree:          2516582 kB\n"
+        "MemAvailable:    96468992 kB\n"
+        "Buffers:           123456 kB\n";
+    EXPECT_EQ(ink::parse_proc_meminfo_available_bytes(sample_meminfo),
+              static_cast<size_t>(96468992ULL) * 1024ULL);
+    EXPECT_EQ(ink::parse_proc_meminfo_available_bytes("MemTotal: 1000 kB\n"), static_cast<size_t>(0u));
+
+    // 2) Default dynamic VRAM slots on unified memory (pinned_ram_budget == 0)
+    const size_t blob_bytes = ink::ErgoExpertLayout::make_exl3(8192, 4096, 40u, 40u).total_bytes;
+    const int eff_experts = 63 * 128; // TP=2 local experts
+    const size_t exact_bytes = static_cast<size_t>(eff_experts) * ink::ErgoExpertLayout::align64(blob_bytes);
+    const size_t spark_84g = static_cast<size_t>(84ULL) << 30;
+    const int dyn_overflow = ink::compute_ergo_default_dyn_slots(
+        spark_84g, blob_bytes, exact_bytes, eff_experts, /*pinned_ram_budget=*/0u);
+    EXPECT_TRUE(dyn_overflow >= 500 && dyn_overflow <= 1024);
+
+    // When all local experts fit in VRAM, no dynamic slots are reserved on unified memory.
+    const int dyn_fits = ink::compute_ergo_default_dyn_slots(
+        exact_bytes + (static_cast<size_t>(1ULL) << 30), blob_bytes, exact_bytes, eff_experts, 0u);
+    EXPECT_EQ(dyn_fits, 0);
+
+    // When discrete GPU has pinned RAM budget, keep default 64 dynamic slots.
+    const int dyn_discrete = ink::compute_ergo_default_dyn_slots(
+        spark_84g, blob_bytes, exact_bytes, eff_experts, static_cast<size_t>(64ULL) << 30);
+    EXPECT_EQ(dyn_discrete, 64);
+
+    // 3) Balanced per-layer VRAM budget across 63 MoE layers (no layer left starved at 0)
+    size_t rem_vram = static_cast<size_t>(67ULL) << 30;
+    const size_t layer_bytes = static_cast<size_t>(128) * ink::ErgoExpertLayout::align64(blob_bytes);
+    size_t min_layer_vram = std::numeric_limits<size_t>::max();
+    size_t max_layer_vram = 0;
+    for (int ml = 0; ml < 63; ++ml) {
+        const size_t rem_needed = static_cast<size_t>(63 - ml) * layer_bytes;
+        const size_t per_l = ink::compute_ergo_per_layer_vram_budget(
+            rem_vram, layer_bytes, rem_needed, 63 - ml, false);
+        EXPECT_TRUE(per_l > 0 && per_l <= layer_bytes && per_l <= rem_vram);
+        min_layer_vram = std::min(min_layer_vram, per_l);
+        max_layer_vram = std::max(max_layer_vram, per_l);
+        // Simulate aligned expert pinning consuming multiples of blob_bytes
+        const size_t stride = ink::ErgoExpertLayout::align64(blob_bytes);
+        const size_t used = (per_l / stride) * stride;
+        rem_vram -= used;
+    }
+    EXPECT_TRUE(min_layer_vram > 0);
+    EXPECT_TRUE(max_layer_vram - min_layer_vram <= ink::ErgoExpertLayout::align64(blob_bytes) * 2u);
+
+    // 4) select_vram_order prioritizes router_bias, then EXL3 bpb weights when router_bias ties/absent
+    const uint32_t bpb_w[4] = {32u, 64u, 48u, 64u};
+    auto ord_bpb = ink::ErgoHotExpertProfile::select_vram_order(0, 4, nullptr, nullptr, bpb_w);
+    EXPECT_EQ(ord_bpb[0], 1);
+    EXPECT_EQ(ord_bpb[1], 3);
+    EXPECT_EQ(ord_bpb[2], 2);
+    EXPECT_EQ(ord_bpb[3], 0);
+
+    // 5) Ergo tokenizer decodes SentencePiece metaspace (U+2581) in non-special added_tokens
+    std::string tmp_tok = (std::filesystem::temp_directory_path() /
+        ("test_ergo_added_metaspace_" + std::to_string((int)getpid()) + ".json")).string();
+    {
+        std::ofstream tf(tmp_tok);
+        tf << R"({
+          "model": {
+            "vocab": {
+              "▁def": 10, "a": 11
+            },
+            "merges": []
+          },
+          "added_tokens": [
+            {"id": 1, "content": "<ctrl0>", "special": true},
+            {"id": 2, "content": "▁▁▁▁", "special": false},
+            {"id": 3, "content": "▁▁", "special": false}
+          ]
+        })";
+    }
+    ink::Tokenizer tok;
+    tok.load(tmp_tok);
+    tok.set_chat_template(ink::Tokenizer::ChatTemplate::Ergo);
+    EXPECT_EQ(tok.decode_token(2, true), std::string("    "));
+    EXPECT_EQ(tok.decode_token(3, true), std::string("  "));
+    EXPECT_EQ(tok.decode_token(10, true), std::string(" def"));
+    EXPECT_EQ(tok.decode_token(1, true), std::string(""));
+    EXPECT_EQ(tok.decode_token(1, false), std::string("<ctrl0>"));
+    std::remove(tmp_tok.c_str());
+}
+
 static void test_ergo_exl3_mul1_tile_decode_and_half_bit_parity() {
     // 0) Independent golden mul1 codebook state -> weight reference values
     const std::pair<uint16_t, float> golden_mul1[] = {
@@ -16557,6 +16645,7 @@ int main() {
     run_test("test_ergo_tokenizer_encode_chat_non_special_added_token", test_ergo_tokenizer_encode_chat_non_special_added_token);
     run_test("test_ergo_exl3_config_detection_and_index_free_safetensors", test_ergo_exl3_config_detection_and_index_free_safetensors);
     run_test("test_ergo_exl3_heterogeneous_bitwidth_layout_and_tp_memory_plan", test_ergo_exl3_heterogeneous_bitwidth_layout_and_tp_memory_plan);
+    run_test("test_ergo_cold_moe_budget_dyn_slots_meminfo_and_metaspace_decode", test_ergo_cold_moe_budget_dyn_slots_meminfo_and_metaspace_decode);
     run_test("test_ergo_exl3_mul1_tile_decode_and_half_bit_parity", test_ergo_exl3_mul1_tile_decode_and_half_bit_parity);
     run_test("test_reserve_answer_tokens_and_truncated_in_reasoning", test_reserve_answer_tokens_and_truncated_in_reasoning);
     run_test("test_storage_preflight_nvme_hmb_and_slave_chains", test_storage_preflight_nvme_hmb_and_slave_chains);

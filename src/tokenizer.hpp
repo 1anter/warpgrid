@@ -1489,9 +1489,8 @@ public:
         auto sit = special_id_to_str_.find(id);
         if (sit != special_id_to_str_.end()) return skip_special ? "" : sit->second;
         auto ait = added_id_to_str_.find(id);
-        if (ait != added_id_to_str_.end()) return ait->second;
         if (chat_template == ChatTemplate::Ergo) {
-            const std::string& raw = id_to_token_[id];
+            const std::string& raw = (ait != added_id_to_str_.end()) ? ait->second : id_to_token_[id];
             if (raw.size() == 6 && raw[0] == '<' && raw[1] == '0' && raw[2] == 'x' && raw[5] == '>') {
                 unsigned int bv = 0;
                 if (std::sscanf(raw.c_str() + 3, "%02X", &bv) == 1) {
@@ -1511,6 +1510,7 @@ public:
             }
             return out;
         }
+        if (ait != added_id_to_str_.end()) return ait->second;
         return bpe_str_to_bytes(id_to_token_[id]);
     }
 

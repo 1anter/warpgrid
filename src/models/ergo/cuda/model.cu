@@ -1117,8 +1117,15 @@ void ErgoModel::load(const std::string& model_dir, int max_seq, int chunk, int n
     const bool is_unified_mem = (cudaGetDeviceProperties(&dev_prop0, 0) == cudaSuccess && dev_prop0.integrated != 0);
     size_t vram_free = 0, vram_total = 0;
     cudaMemGetInfo(&vram_free, &vram_total);
+    size_t effective_free = vram_free;
+    if (is_unified_mem && vram_expert_budget_bytes == 0) {
+        const size_t mem_avail = read_linux_mem_available_bytes();
+        if (mem_avail > effective_free) {
+            effective_free = mem_avail;
+        }
+    }
     const size_t auto_reserve = is_unified_mem ? ((size_t)6144u << 20) : ((size_t)2560u << 20);
-    size_t auto_budget = (vram_free > auto_reserve) ? (vram_free - auto_reserve) : (vram_free / 2u);
+    size_t auto_budget = (effective_free > auto_reserve) ? (effective_free - auto_reserve) : (effective_free / 2u);
     size_t pool_budget = (vram_expert_budget_bytes > 0) ? vram_expert_budget_bytes : auto_budget;
 
     size_t phys_ram_bytes = 0;
@@ -1145,10 +1152,6 @@ void ErgoModel::load(const std::string& model_dir, int max_seq, int chunk, int n
                    ErgoExpertLayout::make(cfg.cold_expert_quant, D, cfg.moe_intermediate_size).total_bytes)
         : mxfp4_layout.total_bytes;
 
-    int dyn_slots = (pinned_ram_budget == 0) ? 0 : 64;
-    if (const char* ev = std::getenv("WARPGRID_ERGO_DYN_SLOTS"); ev && ev[0] != '\0') {
-        dyn_slots = std::max(0, std::atoi(ev));
-    }
     size_t exact_local_expert_bytes = 0;
     std::vector<size_t> layer_local_expert_bytes((size_t)cfg.num_moe_layers(), 0u);
     std::vector<uint16_t> exl3_up_bpb_map;
@@ -1222,6 +1225,14 @@ void ErgoModel::load(const std::string& model_dir, int max_seq, int chunk, int n
         }
     }
     const int local_experts_total = (tp_size > 1) ? (cfg.num_moe_layers() * tp_plan.experts_local) : 0;
+    const int effective_experts = (local_experts_total > 0)
+        ? local_experts_total
+        : (cfg.num_moe_layers() * cfg.num_experts);
+    int dyn_slots = compute_ergo_default_dyn_slots(
+        pool_budget, max_blob_bytes, exact_local_expert_bytes, effective_experts, pinned_ram_budget);
+    if (const char* ev = std::getenv("WARPGRID_ERGO_DYN_SLOTS"); ev && ev[0] != '\0') {
+        dyn_slots = std::max(0, std::atoi(ev));
+    }
     tier_pool.init(cfg.num_moe_layers(), cfg.num_experts, D, cfg.moe_intermediate_size,
                    pool_budget, max_blob_bytes, use_uva_zerocopy, dyn_slots,
                    local_experts_total, exact_local_expert_bytes);
@@ -1336,6 +1347,7 @@ void ErgoModel::load(const std::string& model_dir, int max_seq, int chunk, int n
 
     std::vector<uint8_t> tmp_expert(max_blob_bytes);
     std::vector<float> h_router_bias(cfg.num_experts, 0.0f);
+    std::vector<uint32_t> h_exl3_bpb_weights(has_exl3_experts ? (size_t)cfg.num_experts : 0u, 0u);
     for (int l = 0; l < cfg.num_hidden_layers; ++l) {
         if (layers[l].is_dense) continue;
         const int ml = layers[l].moe_layer_idx;
@@ -1345,8 +1357,18 @@ void ErgoModel::load(const std::string& model_dir, int max_seq, int chunk, int n
             st.read_into(p + "router_bias", h_router_bias.data(), h_router_bias.size() * sizeof(float));
             rb_ptr = h_router_bias.data();
         }
+        const uint32_t* bpb_ptr = nullptr;
+        if (has_exl3_experts) {
+            std::fill(h_exl3_bpb_weights.begin(), h_exl3_bpb_weights.end(), 0u);
+            for (int e = tp_plan.expert_start; e < tp_plan.expert_end; ++e) {
+                const size_t flat = (size_t)ml * (size_t)cfg.num_experts + (size_t)e;
+                h_exl3_bpb_weights[(size_t)e] =
+                    static_cast<uint32_t>(exl3_up_bpb_map[flat]) + static_cast<uint32_t>(exl3_dn_bpb_map[flat]);
+            }
+            bpb_ptr = h_exl3_bpb_weights.data();
+        }
         auto vram_order = ErgoHotExpertProfile::select_vram_order(
-            ml, cfg.num_experts, has_loaded_hot ? &loaded_hot : nullptr, rb_ptr);
+            ml, cfg.num_experts, has_loaded_hot ? &loaded_hot : nullptr, rb_ptr, bpb_ptr);
         if (has_exl3_experts) {
             std::vector<size_t> exp_lens((size_t)cfg.num_experts, 0u);
             for (int e = tp_plan.expert_start; e < tp_plan.expert_end; ++e) {
@@ -1362,14 +1384,9 @@ void ErgoModel::load(const std::string& model_dir, int max_seq, int chunk, int n
             for (int ml2 = ml; ml2 < cfg.num_moe_layers(); ++ml2) {
                 rem_needed_bytes += layer_local_expert_bytes[(size_t)ml2];
             }
-            size_t per_layer_vram_bytes = all_local_fit_vram
-                ? layer_local_expert_bytes[(size_t)ml]
-                : ((rem_needed_bytes > 0)
-                    ? std::min(layer_local_expert_bytes[(size_t)ml],
-                               std::min(rem_vram_bytes,
-                                        (size_t)(((__uint128_t)rem_vram_bytes * (__uint128_t)layer_local_expert_bytes[(size_t)ml]) /
-                                                 (__uint128_t)rem_needed_bytes)))
-                    : (rem_vram_bytes / (size_t)std::max(1, cfg.num_moe_layers() - ml)));
+            size_t per_layer_vram_bytes = compute_ergo_per_layer_vram_budget(
+                rem_vram_bytes, layer_local_expert_bytes[(size_t)ml], rem_needed_bytes,
+                cfg.num_moe_layers() - ml, all_local_fit_vram);
             size_t vram_bytes_chosen = 0;
 
             if (num_peer_gpus == 0) {
@@ -1506,14 +1523,9 @@ void ErgoModel::load(const std::string& model_dir, int max_seq, int chunk, int n
             for (int ml2 = ml; ml2 < cfg.num_moe_layers(); ++ml2) {
                 rem_needed_bytes += layer_local_expert_bytes[(size_t)ml2];
             }
-            size_t per_layer_vram_bytes = all_local_fit_vram
-                ? layer_local_expert_bytes[(size_t)ml]
-                : ((rem_needed_bytes > 0)
-                    ? std::min(layer_local_expert_bytes[(size_t)ml],
-                               std::min(rem_vram_bytes,
-                                        (size_t)(((__uint128_t)rem_vram_bytes * (__uint128_t)layer_local_expert_bytes[(size_t)ml]) /
-                                                 (__uint128_t)rem_needed_bytes)))
-                    : (rem_vram_bytes / (size_t)std::max(1, cfg.num_moe_layers() - ml)));
+            size_t per_layer_vram_bytes = compute_ergo_per_layer_vram_budget(
+                rem_vram_bytes, layer_local_expert_bytes[(size_t)ml], rem_needed_bytes,
+                cfg.num_moe_layers() - ml, all_local_fit_vram);
             size_t vram_bytes_chosen = 0;
 
             if (num_peer_gpus == 0) {

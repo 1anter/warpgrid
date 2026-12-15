@@ -103,6 +103,7 @@ class ErgoTierPool {
     cudaEvent_t nvme_stage_ev_[kNvmeSlots] = {};
     cudaEvent_t stage_ready_ev_[2] = {nullptr, nullptr};
     cudaEvent_t stage_done_ev_[2] = {nullptr, nullptr};
+    cudaEvent_t stage_promo_done_ev_[2] = {nullptr, nullptr};
     PrefetchSlot prefetched_[2]{};
     int nvme_owner_[kNvmeSlots] = {};
     int stage_toggle_ = 0;
@@ -138,8 +139,11 @@ class ErgoTierPool {
     }
 
     void maybe_promote(int moe_layer, int expert, int idx, uint32_t score,
-                       ErgoExpertEntry& ent, cudaStream_t compute_stream) {
-        if (num_dynamic_slots_ <= 0 || ent.vram_slot >= 0 || ent.vram_pinned || ent.h_pinned == nullptr) return;
+                       ErgoExpertEntry& ent, cudaStream_t compute_stream,
+                       const uint8_t* d_stage_src = nullptr, int stage_buf = -1) {
+        if (num_dynamic_slots_ <= 0 || ent.vram_slot >= 0 || ent.vram_pinned) return;
+        const bool from_device = (d_stage_src != nullptr && stage_buf >= 0);
+        if (!from_device && ent.h_pinned == nullptr) return;
         int victim = TierLfuAgedLruPolicy::select_slot(
             num_dynamic_slots_,
             (uint64_t)score,
@@ -152,7 +156,10 @@ class ErgoTierPool {
             [&](int s) { return dyn_slots_[s].last_step; });
         if (victim < 0) return;
         auto& vs = dyn_slots_[victim];
-        if (vs.promo_inflight) return;
+        if (vs.promo_inflight) {
+            if (cudaEventQuery(vs.done_ev) != cudaSuccess) return;
+            vs.promo_inflight = false;
+        }
         if (vs.moe_layer >= 0) {
             auto& old = entries_[flat_idx(vs.moe_layer, vs.expert)];
             old.vram_slot = -1;
@@ -166,8 +173,16 @@ class ErgoTierPool {
         vs.promo_inflight = true;
         ent.vram_slot = victim;
         ent.vram_ptr = dyn_slot_ptr(victim);
-        cudaMemcpyAsync(ent.vram_ptr, ent.h_pinned, ent.blob_bytes, cudaMemcpyHostToDevice, promo_stream_);
-        cudaEventRecord(vs.done_ev, promo_stream_);
+        if (from_device) {
+            const int sb = stage_buf & 1;
+            cudaStreamWaitEvent(promo_stream_, stage_ready_ev_[sb], 0);
+            cudaMemcpyAsync(ent.vram_ptr, d_stage_src, ent.blob_bytes, cudaMemcpyDeviceToDevice, promo_stream_);
+            cudaEventRecord(vs.done_ev, promo_stream_);
+            cudaEventRecord(stage_promo_done_ev_[sb], promo_stream_);
+        } else {
+            cudaMemcpyAsync(ent.vram_ptr, ent.h_pinned, ent.blob_bytes, cudaMemcpyHostToDevice, promo_stream_);
+            cudaEventRecord(vs.done_ev, promo_stream_);
+        }
         ++stats_.vram_promotions;
     }
 
@@ -231,6 +246,10 @@ public:
             if (stage_done_ev_[i]) {
                 cudaEventDestroy(stage_done_ev_[i]);
                 stage_done_ev_[i] = nullptr;
+            }
+            if (stage_promo_done_ev_[i]) {
+                cudaEventDestroy(stage_promo_done_ev_[i]);
+                stage_promo_done_ev_[i] = nullptr;
             }
             prefetched_[i] = PrefetchSlot{};
         }
@@ -324,6 +343,7 @@ public:
             }
             cudaEventCreateWithFlags(&stage_ready_ev_[i], cudaEventDisableTiming);
             cudaEventCreateWithFlags(&stage_done_ev_[i], cudaEventDisableTiming);
+            cudaEventCreateWithFlags(&stage_promo_done_ev_[i], cudaEventDisableTiming);
             prefetched_[i] = PrefetchSlot{};
         }
         for (int i = 0; i < kNvmeSlots; ++i) {
@@ -595,12 +615,7 @@ public:
 
     bool is_vram_resident(int moe_layer, int expert) const {
         const auto& e = entries_[flat_idx(moe_layer, expert)];
-        if (e.vram_pinned) return true;
-        if (e.vram_slot >= 0) {
-            const auto& vs = dyn_slots_[e.vram_slot];
-            if (!vs.promo_inflight || cudaEventQuery(vs.done_ev) == cudaSuccess) return true;
-        }
-        return false;
+        return e.vram_pinned || e.vram_slot >= 0;
     }
 
     bool is_nvme_expert(int moe_layer, int expert) const {
@@ -649,11 +664,8 @@ public:
             return;
         }
         if (ent.vram_slot >= 0) {
-            const auto& vs = dyn_slots_[ent.vram_slot];
-            if (!vs.promo_inflight || cudaEventQuery(vs.done_ev) == cudaSuccess) {
-                prefetched_[buf] = PrefetchSlot{};
-                return;
-            }
+            prefetched_[buf] = PrefetchSlot{};
+            return;
         }
         if (use_uva_zerocopy_ && ent.d_uva) {
             prefetched_[buf] = PrefetchSlot{};
@@ -661,6 +673,7 @@ public:
         }
         if (ent.h_pinned != nullptr) {
             cudaStreamWaitEvent(dma_stream_, stage_done_ev_[buf], 0);
+            cudaStreamWaitEvent(dma_stream_, stage_promo_done_ev_[buf], 0);
             cudaMemcpyAsync(d_stage_[buf], ent.h_pinned, ent.blob_bytes, cudaMemcpyHostToDevice, dma_stream_);
             cudaEventRecord(stage_ready_ev_[buf], dma_stream_);
             prefetched_[buf] = PrefetchSlot{moe_layer, expert, PrefetchKind::RAM};
@@ -691,12 +704,16 @@ public:
         }
         if (ent.vram_slot >= 0) {
             auto& vs = dyn_slots_[ent.vram_slot];
-            if (!vs.promo_inflight || cudaEventQuery(vs.done_ev) == cudaSuccess) {
-                vs.promo_inflight = false;
-                vs.last_step = step_counter_;
-                ++stats_.vram_hits;
-                return ErgoAcquiredExpert{ent.vram_ptr, ent.quant, -1, true, ent.up_bpb, ent.down_bpb};
+            if (vs.promo_inflight) {
+                if (cudaEventQuery(vs.done_ev) == cudaSuccess) {
+                    vs.promo_inflight = false;
+                } else {
+                    cudaStreamWaitEvent(compute_stream, vs.done_ev, 0);
+                }
             }
+            vs.last_step = step_counter_;
+            ++stats_.vram_hits;
+            return ErgoAcquiredExpert{ent.vram_ptr, ent.quant, -1, true, ent.up_bpb, ent.down_bpb};
         }
 
         if (use_uva_zerocopy_ && ent.d_uva) {
@@ -720,6 +737,7 @@ public:
             nvme_owner_[nvme_slot] = -1;
             wait_nvme_buf(nvme_slot, true);
             cudaStreamWaitEvent(dma_stream_, stage_done_ev_[buf], 0);
+            cudaStreamWaitEvent(dma_stream_, stage_promo_done_ev_[buf], 0);
             cudaMemcpyAsync(d_stage_[buf], h_nvme_stage_[nvme_slot], ent.blob_bytes, cudaMemcpyHostToDevice, dma_stream_);
             cudaEventRecord(nvme_stage_ev_[nvme_slot], dma_stream_);
             cudaEventRecord(stage_ready_ev_[buf], dma_stream_);
@@ -727,11 +745,13 @@ public:
             stats_.nvme_bytes_read += ent.blob_bytes;
             ++stats_.ram_lru_misses;
             ++stats_.pcie_streams;
+            maybe_promote(moe_layer, expert, idx, score, ent, compute_stream, d_stage_[buf], buf);
             return ErgoAcquiredExpert{d_stage_[buf], ent.quant, buf, false, ent.up_bpb, ent.down_bpb};
         }
 
         if (ent.h_pinned != nullptr) {
             cudaStreamWaitEvent(dma_stream_, stage_done_ev_[buf], 0);
+            cudaStreamWaitEvent(dma_stream_, stage_promo_done_ev_[buf], 0);
             cudaMemcpyAsync(d_stage_[buf], ent.h_pinned, ent.blob_bytes, cudaMemcpyHostToDevice, dma_stream_);
             cudaEventRecord(stage_ready_ev_[buf], dma_stream_);
             cudaStreamWaitEvent(compute_stream, stage_ready_ev_[buf], 0);
@@ -759,6 +779,7 @@ public:
             nvme_reader_(ent.nvme_tensor, ent.nvme_off, h_nvme_stage_[nvme_slot], ent.blob_bytes);
         }
         cudaStreamWaitEvent(dma_stream_, stage_done_ev_[buf], 0);
+        cudaStreamWaitEvent(dma_stream_, stage_promo_done_ev_[buf], 0);
         cudaMemcpyAsync(d_stage_[buf], h_nvme_stage_[nvme_slot], ent.blob_bytes, cudaMemcpyHostToDevice, dma_stream_);
         cudaEventRecord(nvme_stage_ev_[nvme_slot], dma_stream_);
         cudaEventRecord(stage_ready_ev_[buf], dma_stream_);
@@ -766,6 +787,7 @@ public:
         stats_.nvme_bytes_read += ent.blob_bytes;
         ++stats_.ram_lru_misses;
         ++stats_.pcie_streams;
+        maybe_promote(moe_layer, expert, idx, score, ent, compute_stream, d_stage_[buf], buf);
         return ErgoAcquiredExpert{d_stage_[buf], ent.quant, buf, false, ent.up_bpb, ent.down_bpb};
     }
 

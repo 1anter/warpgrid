@@ -59,12 +59,13 @@ struct ErgoHotExpertProfile {
     static std::vector<int> select_vram_order(
         int moe_layer, int n_experts,
         const ErgoHotExpertProfile* prof,
-        const float* router_bias)
+        const float* router_bias,
+        const uint32_t* expert_bpb_weights = nullptr)
     {
         std::vector<int> order(std::max(0, n_experts));
         std::iota(order.begin(), order.end(), 0);
         const bool use_prof = prof && prof->num_experts == n_experts && prof->layer_has_counts(moe_layer);
-        if (!use_prof && !router_bias) {
+        if (!use_prof && !router_bias && !expert_bpb_weights) {
             return order;
         }
         std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
@@ -75,6 +76,11 @@ struct ErgoHotExpertProfile {
             }
             if (router_bias) {
                 if (router_bias[a] != router_bias[b]) return router_bias[a] > router_bias[b];
+            }
+            if (expert_bpb_weights) {
+                if (expert_bpb_weights[a] != expert_bpb_weights[b]) {
+                    return expert_bpb_weights[a] > expert_bpb_weights[b];
+                }
             }
             return a < b;
         });
