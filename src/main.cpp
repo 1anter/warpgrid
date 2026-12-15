@@ -1464,6 +1464,7 @@ int main(int argc, char** argv) {
             ds->cache_retention = cache_retention;
             ds->router_top_p = router_top_p;
             ds->router_min_k = router_min_k;
+            ds->disable_vision = disable_vision;
             ds->load(model_dir, max_seq, max_chunk, max_slots);
             if (tp_size > 1 && tp_rank > 0) {
                 ds->run_tp_worker();

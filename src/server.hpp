@@ -1909,6 +1909,7 @@ class OpenAIServer : public HttpServerBase {
     }
 
     void on_before_start() override {
+        metrics_.set_vision_enabled(model_.has_vision());
         metrics_.set_runtime_profile(collect_runtime_profile(model_)); // once, before serving
         metrics_.update_cold_moe_metrics(collect_cold_moe_metrics(model_));
         worker_ = std::thread(&OpenAIServer::worker_loop, this);

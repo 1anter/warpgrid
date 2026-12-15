@@ -147,6 +147,7 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "../src/lifecycle.hpp"
 #include "../src/generic_model.hpp"
 #include "../src/server.hpp"
+#include "../src/deepseek_config.hpp"
 #include "../src/deepseek_server.hpp"
 #define WARPGRID_MOBILE_API_IMPLEMENTATION
 #include "../src/android/warpgrid_mobile_api.h"
@@ -21771,6 +21772,258 @@ int main() {
         float mixed_nan[4] = {2.0f, qnan, 2.0f, -100.0f};
         float p_mixed_nan = ink::compute_topk_pre_conf(mixed_nan, 4, 2.0f);
         EXPECT_TRUE(std::isfinite(p_mixed_nan) && std::fabs(p_mixed_nan - 0.5f) < 1e-4f);
+    });
+
+    run_test("deepseek_vision_config_parsing", [] {
+        auto root = json::parse(R"({
+            "image_token_id": 129264,
+            "text_config": {
+                "vocab_size": 129280,
+                "hidden_size": 5120,
+                "num_hidden_layers": 40
+            },
+            "vision_config": {
+                "model_type": "deepseek_v41_vision",
+                "num_hidden_layers": 32,
+                "hidden_size": 1024,
+                "num_attention_heads": 16,
+                "intermediate_size": 2816,
+                "patch_size": 14,
+                "rope_theta": 10000,
+                "downsample_ratio": 3,
+                "max_image_tokens": 1024,
+                "min_pixels": 295936,
+                "max_wh_ratio": null
+            }
+        })");
+        auto cfg = ink::DeepSeekConfig::from_hf_json(root);
+        EXPECT_TRUE(cfg.has_vision);
+        EXPECT_EQ(cfg.vision_num_hidden_layers, 32);
+        EXPECT_EQ(cfg.vision_hidden_size, 1024);
+        EXPECT_EQ(cfg.vision_num_attention_heads, 16);
+        EXPECT_EQ(cfg.vision_intermediate_size, 2816);
+        EXPECT_EQ(cfg.vision_patch_size, 14);
+        EXPECT_TRUE(std::fabs(cfg.vision_rope_theta - 10000.0f) < 1e-3f);
+        EXPECT_EQ(cfg.vision_downsample_ratio, 3);
+        EXPECT_EQ(cfg.vision_max_image_tokens, 1024);
+        EXPECT_EQ(cfg.vision_min_pixels, 295936);
+        EXPECT_EQ(cfg.vision_max_wh_ratio, 0);
+        EXPECT_EQ(cfg.image_token_id, 129264);
+
+        auto no_vis = ink::DeepSeekConfig::from_hf_json(json::parse(R"({
+            "text_config": { "vocab_size": 129280, "hidden_size": 5120, "num_hidden_layers": 40 }
+        })"));
+        EXPECT_TRUE(!no_vis.has_vision);
+        EXPECT_EQ(no_vis.vision_num_hidden_layers, 0);
+    });
+
+    run_test("shared_openai_image_url_extraction", [] {
+        auto req = json::parse(R"({
+            "messages": [
+                {"role": "user", "content": [
+                    {"type": "text", "text": "describe"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}},
+                    {"type": "input_image", "image_url": "data:image/jpeg;base64,BBB"},
+                    {"type": "image", "url": "data:image/png;base64,CCC"}
+                ]}
+            ]
+        })");
+        std::vector<std::string> urls;
+        EXPECT_TRUE(ink::extract_openai_image_urls(req, urls));
+        EXPECT_EQ((int)urls.size(), 3);
+        EXPECT_EQ(urls[0], std::string("data:image/png;base64,AAA"));
+        EXPECT_EQ(urls[1], std::string("data:image/jpeg;base64,BBB"));
+        EXPECT_EQ(urls[2], std::string("data:image/png;base64,CCC"));
+
+        auto bad = json::parse(R"({
+            "messages": [
+                {"role": "user", "content": [
+                    {"type": "image_url", "image_url": {}}
+                ]}
+            ]
+        })");
+        EXPECT_TRUE(!ink::extract_openai_image_urls(bad, urls));
+    });
+
+    run_test("deepseek_vision_grid_and_preprocess", [] {
+        ink::DeepSeekVisionPreprocessSpec spec{};
+        int nh = 0, nw = 0, bh = 0, bw = 0;
+        ink::deepseek_plan_image_grid(544, 544, spec, nh, nw, bh, bw);
+        EXPECT_EQ(bh, 546);
+        EXPECT_EQ(bw, 546);
+        EXPECT_EQ(nh, 13);
+        EXPECT_EQ(nw, 13);
+        EXPECT_EQ(ink::deepseek_num_image_tokens(nh, nw), 13 * 14 + 2);
+
+        ink::deepseek_plan_image_grid(4000, 3000, spec, nh, nw, bh, bw);
+        EXPECT_TRUE(ink::deepseek_num_image_tokens(nh, nw) <= spec.max_image_tokens);
+        EXPECT_EQ(bh % spec.patch_size, 0);
+        EXPECT_EQ(bw % spec.patch_size, 0);
+
+        const std::string png_1x1 =
+            "data:image/png;base64,"
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+        ink::PreprocessedImage img;
+        EXPECT_TRUE(ink::decode_and_preprocess_deepseek_image(png_1x1, img, spec));
+        EXPECT_EQ(img.grid_h, 13);
+        EXPECT_EQ(img.grid_w, 13);
+        EXPECT_EQ(img.vit_grid_h, 39);
+        EXPECT_EQ(img.vit_grid_w, 39);
+        EXPECT_EQ(img.num_tokens(), 184);
+        EXPECT_EQ(img.num_native_patches(), 39 * 39);
+        EXPECT_EQ((int)img.patches_f32.size(), 39 * 39 * 3 * 14 * 14);
+        EXPECT_TRUE(img.content_hash != 0);
+        EXPECT_TRUE(img.patches_f32[0] > 0.9f);
+        EXPECT_TRUE(img.patches_f32[14 * 14] < -0.9f);
+        EXPECT_TRUE(img.patches_f32[2 * 14 * 14] < -0.9f);
+    });
+
+    run_test("deepseek_vision_chat_token_expansion", [] {
+        ink::Tokenizer tok;
+        std::vector<std::string> vocab;
+        std::vector<int32_t> token_types;
+        for (int c = 0; c < 128; ++c) {
+            vocab.push_back(std::string(1, (char)c));
+            token_types.push_back(1);
+        }
+        const int32_t tok_bos = (int32_t)vocab.size();
+        vocab.push_back("<｜begin▁of▁sentence｜>"); token_types.push_back(3);
+        const int32_t tok_eos = (int32_t)vocab.size();
+        vocab.push_back("<｜end▁of▁sentence｜>"); token_types.push_back(3);
+        vocab.push_back("<｜System｜>"); token_types.push_back(3);
+        vocab.push_back("<｜User｜>"); token_types.push_back(3);
+        vocab.push_back("<｜Assistant｜>"); token_types.push_back(3);
+        vocab.push_back("<think>"); token_types.push_back(3);
+        vocab.push_back("</think>"); token_types.push_back(3);
+        const int32_t tok_img = (int32_t)vocab.size();
+        vocab.push_back("<｜deepseek_image｜>"); token_types.push_back(3);
+        tok.load_from_vectors(vocab, {}, token_types, tok_bos, tok_eos, ink::ChatFormat::DeepSeek);
+        tok.configure_deepseek_format();
+        EXPECT_EQ(tok.image_token_id, tok_img);
+
+        auto req = json::parse(R"({
+            "messages": [
+                {"role": "user", "content": [
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}},
+                    {"type": "text", "text": "what is this?"}
+                ]}
+            ]
+        })");
+        std::vector<int> counts = {7};
+        std::string prompt = tok.render_chat_for_format(req, &counts);
+        auto ids = tok.encode(prompt);
+        int img_cnt = 0;
+        for (int32_t id : ids) {
+            if (id == tok_img) ++img_cnt;
+        }
+        EXPECT_EQ(img_cnt, 7);
+    });
+
+    run_test("deepseek_server_vision_and_no_vision", [] {
+        struct MockDsVisionBackend : public ink::ModelBackend {
+            int32_t tok_eos = 129;
+            int32_t tok_think_end = 134;
+            int32_t tok_ok = (int32_t)'K';
+            bool vision_enabled = true;
+            std::atomic<int> prepare_calls{0};
+            std::atomic<int> clear_calls{0};
+            std::atomic<int> last_img_count{0};
+            std::atomic<int> last_tok_count{0};
+
+            MockDsVisionBackend() {
+                max_slots = 2;
+                max_seq_len = 2048;
+                max_batch_tokens = 256;
+                num_kv_blocks = 64;
+                num_snapshots = 0;
+            }
+            std::string arch_name() const override { return "deepseek41"; }
+            void load(const std::string&, int, int, int) override {}
+            void reset_cache(int) override {}
+            bool has_vision() const override { return vision_enabled; }
+            void prepare_slot_vision(int, const std::vector<ink::PreprocessedImage>& images,
+                                     const std::vector<int32_t>& prompt_ids, int32_t image_token_id) override {
+                prepare_calls.fetch_add(1, std::memory_order_relaxed);
+                last_img_count.store((int)images.size(), std::memory_order_relaxed);
+                int cnt = 0;
+                for (int32_t id : prompt_ids) if (id == image_token_id) ++cnt;
+                last_tok_count.store(cnt, std::memory_order_relaxed);
+            }
+            void clear_slot_vision(int) override {
+                clear_calls.fetch_add(1, std::memory_order_relaxed);
+            }
+            int32_t forward_and_greedy(const int32_t*, int, int, int) override {
+                return tok_think_end;
+            }
+            void forward_batch_decode_greedy(const int32_t* h_tokens, const int32_t*, const int32_t*,
+                                             int B, int32_t* h_out_tokens) override {
+                for (int b = 0; b < B; ++b) {
+                    h_out_tokens[b] = (h_tokens[b] == tok_think_end) ? tok_ok : tok_eos;
+                }
+            }
+            void forward_logits(const int32_t*, int, int, std::vector<float>& h_logits, int) override {
+                h_logits.assign(256, -10.0f);
+                h_logits[(size_t)tok_eos] = 10.0f;
+            }
+        };
+
+        auto* tok = new ink::Tokenizer();
+        std::vector<std::string> vocab;
+        std::vector<int32_t> token_types;
+        for (int c = 0; c < 128; ++c) {
+            vocab.push_back(std::string(1, (char)c));
+            token_types.push_back(1);
+        }
+        const int32_t tok_bos = (int32_t)vocab.size();
+        vocab.push_back("<｜begin▁of▁sentence｜>"); token_types.push_back(3);
+        const int32_t tok_eos = (int32_t)vocab.size();
+        vocab.push_back("<｜end▁of▁sentence｜>"); token_types.push_back(3);
+        vocab.push_back("<｜System｜>"); token_types.push_back(3);
+        vocab.push_back("<｜User｜>"); token_types.push_back(3);
+        vocab.push_back("<｜Assistant｜>"); token_types.push_back(3);
+        vocab.push_back("<think>"); token_types.push_back(3);
+        const int32_t tok_think_end = (int32_t)vocab.size();
+        vocab.push_back("</think>"); token_types.push_back(3);
+        vocab.push_back("<｜deepseek_image｜>"); token_types.push_back(3);
+        tok->load_from_vectors(vocab, {}, token_types, tok_bos, tok_eos, ink::ChatFormat::DeepSeek);
+        tok->think_start_id = tok->find_special_or_vocab("<think>", -1);
+        tok->think_end_id = tok_think_end;
+
+        auto* model = new MockDsVisionBackend();
+        model->tok_eos = tok_eos;
+        model->tok_think_end = tok_think_end;
+        int port = cov::start_server<MockDsVisionBackend>([&](int p) {
+            return new ink::DeepSeekOpenAIServer(*model, *tok, "ds-vis", p);
+        });
+        EXPECT_TRUE(port > 0);
+
+        auto r_st = cov::http_req(port, "GET", "/status", "");
+        EXPECT_EQ(r_st.status, 200);
+        EXPECT_TRUE(json::parse(r_st.body)["vision_enabled"].as_bool(false));
+
+        const std::string png_1x1 =
+            "data:image/png;base64,"
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+        const std::string img_body =
+            std::string("{\"model\":\"ds-vis\",\"max_tokens\":8,\"temperature\":0,\"messages\":[{\"role\":\"user\",\"content\":[") +
+            "{\"type\":\"image_url\",\"image_url\":{\"url\":\"" + png_1x1 + "\"}}," +
+            "{\"type\":\"text\",\"text\":\"describe\"}]}]}";
+
+        auto r_ok = cov::http_req(port, "POST", "/v1/chat/completions", img_body);
+        EXPECT_EQ(r_ok.status, 200);
+        EXPECT_EQ(model->prepare_calls.load(), 1);
+        EXPECT_EQ(model->last_img_count.load(), 1);
+        EXPECT_EQ(model->last_tok_count.load(), 184);
+
+        auto r_txt = cov::http_req(port, "POST", "/v1/chat/completions",
+                                   cov::chat_body("hello", "\"temperature\":0,\"max_tokens\":8"));
+        EXPECT_EQ(r_txt.status, 200);
+        EXPECT_TRUE(model->clear_calls.load() >= 1);
+
+        model->vision_enabled = false;
+        auto r_novis = cov::http_req(port, "POST", "/v1/chat/completions", img_body);
+        EXPECT_EQ(r_novis.status, 400);
+        EXPECT_TRUE(r_novis.body.find("no vision encoder") != std::string::npos);
     });
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

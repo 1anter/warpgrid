@@ -78,6 +78,8 @@ enum class DsTpOp : int32_t {
     ImportSlotState = 17,
     SampledExtract = 18,
     ForwardBatchVerifyCommitDraft = 19,
+    PrepareSlotVision = 20,
+    ClearSlotVision = 21,
 };
 
 struct DsTpStepCmd {
