@@ -2175,7 +2175,11 @@ void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, in
                         }
                     }
 
-                    if (tp_size > 1 && tp_any_nvme) {
+                    static const bool force_layer_sync = []() {
+                        const char* ev = std::getenv("WARPGRID_ERGO_SYNC_EVERY_LAYER");
+                        return (ev && ev[0] == '1');
+                    }();
+                    if (tp_size > 1 && tp_any_nvme && (!tp_comm.has_gpu_rdma() || force_layer_sync)) {
                         const bool all_ok = tp_comm.ctrl.sync_step_status(tp_size, tp_rank, moe_local_err == nullptr);
                         if (!all_ok) {
                             tp_comm.abort();
