@@ -824,11 +824,7 @@ class OpenAIServer : public HttpServerBase {
                 DraftTokenDist h_q_dists[kMaxDraftTokens] = {};
                 std::vector<std::vector<std::pair<double, int32_t>>> q_vec;
                 const std::vector<std::vector<std::pair<double, int32_t>>>* q_ptr = nullptr;
-#ifdef WARPGRID_METAL
-                static const bool vcap_enabled = false;
-#else
                 static const bool vcap_enabled = !(getenv("WARPGRID_DFLASH2_VCAP") != nullptr && atoi(getenv("WARPGRID_DFLASH2_VCAP")) == 0);
-#endif
                 static const int force_verify_k = (getenv("WARPGRID_BATCH_K") != nullptr) ? atoi(getenv("WARPGRID_BATCH_K")) : 0;
                 int verify_k = cur_k;
                 auto t_vcap0 = std::chrono::steady_clock::now();
@@ -999,11 +995,7 @@ class OpenAIServer : public HttpServerBase {
                             h_sel_params[b].top_k = 0;
                         }
                     }
-#ifdef WARPGRID_METAL
-                    static const bool vcap_enabled = false;
-#else
                     static const bool vcap_enabled = !(getenv("WARPGRID_DFLASH2_VCAP") != nullptr && atoi(getenv("WARPGRID_DFLASH2_VCAP")) == 0);
-#endif
                     static const int force_verify_k = (getenv("WARPGRID_BATCH_K") != nullptr) ? atoi(getenv("WARPGRID_BATCH_K")) : 0;
                     int draft_k_batch = is_df2 ? std::min(model_.draft_k, std::max(batch_k, 1)) : batch_k;
                     auto t_vcap_batch0 = std::chrono::steady_clock::now();

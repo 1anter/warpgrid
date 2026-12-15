@@ -936,7 +936,17 @@ struct Qwen4Model::Impl {
         lib = [dev newLibraryWithData:data error:&err];
 #else
         MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
+        bool tried_m4 = false;
+#if defined(__MAC_26_0)
+        if (@available(macOS 26.0, *)) {
+            opts.languageVersion = MTLLanguageVersion4_0;
+            tried_m4 = true;
+        } else {
+            opts.languageVersion = MTLLanguageVersion3_1;
+        }
+#else
         opts.languageVersion = MTLLanguageVersion3_1;
+#endif
         if (@available(macOS 15.0, *)) {
             opts.mathMode = MTLMathModeSafe;
             opts.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
@@ -950,6 +960,11 @@ struct Qwen4Model::Impl {
                                                  length:kMetalSourceLen
                                                encoding:NSUTF8StringEncoding];
         lib = [dev newLibraryWithSource:src options:opts error:&err];
+        if (!lib && tried_m4) {
+            err = nil;
+            opts.languageVersion = MTLLanguageVersion3_1;
+            lib = [dev newLibraryWithSource:src options:opts error:&err];
+        }
 #endif
         if (!lib) {
             throw std::runtime_error(std::string("Failed to load Metal library: ") +
@@ -7411,6 +7426,7 @@ void Qwen4Model::draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft,
             for (int r = 0; r < sel_rank; ++r) {
                 pv[r] = q4_bf16_bits_to_f32(pr[r]) * q4_bf16_bits_to_f32(hr[r]);
             }
+            float scs[16];
             float best_s = -1e30f;
             int32_t first_idx = top_i[pos * 16];
             int32_t best_tok = (impl_->df2_hot_vocab_size > 0) ? impl_->df2_hot_map[first_idx] : first_idx;
@@ -7423,6 +7439,7 @@ void Qwen4Model::draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft,
                     corr += pv[r] * q4_bf16_bits_to_f32(sr[r]);
                 }
                 float sc = top_v[pos * 16 + k] + corr;
+                scs[k] = sc;
                 if (sc > best_s) {
                     best_s = sc;
                     best_tok = cid;
@@ -7433,7 +7450,7 @@ void Qwen4Model::draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft,
                 h_out_q[pos].count = 1;
                 h_out_q[pos].ids[0] = best_tok;
                 h_out_q[pos].probs[0] = 1.0f;
-                h_out_q[pos].pre_conf = 1.0f;
+                h_out_q[pos].pre_conf = compute_topk_pre_conf(scs, 16, best_s);
             }
             pred = best_tok;
         }

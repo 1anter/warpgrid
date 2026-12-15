@@ -306,6 +306,19 @@ struct DraftTokenDist {
     float pre_conf;
 };
 
+inline float compute_topk_pre_conf(const float* scores, int count, float best_score) {
+    if (!scores || count <= 0) return 1.0f;
+    float sum = 0.0f;
+    for (int k = 0; k < count; ++k) {
+        float diff = scores[k] - best_score;
+        if (diff > 0.0f) diff = 0.0f;
+        if (diff > -80.0f) sum += std::exp(diff);
+    }
+    if (!(sum > 0.0f)) return 1.0f;
+    float p = 1.0f / sum;
+    return (p < 0.0f) ? 0.0f : ((p > 1.0f) ? 1.0f : p);
+}
+
 struct DFlash2SelectParams {
     float inv_temp;
     float top_p;

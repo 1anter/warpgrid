@@ -4906,7 +4906,8 @@ struct Inkling2Model::Impl {
         commit_async(cb);
     }
 
-    void run_dflash2_draft(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id) {
+    void run_dflash2_draft(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id,
+                           DraftTokenDist* h_out_q = nullptr) {
         int nd = std::max(1, std::min(df2_block - 1, num_draft));
         uint32_t B = (uint32_t)(nd + 1);
         uint32_t D = (uint32_t)df2_hidden;
@@ -5095,6 +5096,7 @@ struct Inkling2Model::Impl {
             for (int r = 0; r < df2_sel_rank; ++r) {
                 pv[r] = bf16_bits_to_f32(pr[r]) * bf16_bits_to_f32(hr[r]);
             }
+            float scs[16];
             float best_s = -1e30f;
             int32_t first_idx = top_i[pos * 16];
             int32_t best_tok = (df2_hot_vocab_size > 0) ? df2_hot_map[first_idx] : first_idx;
@@ -5107,12 +5109,19 @@ struct Inkling2Model::Impl {
                     corr += pv[r] * bf16_bits_to_f32(sr[r]);
                 }
                 float sc = top_v[pos * 16 + k] + corr;
+                scs[k] = sc;
                 if (sc > best_s) {
                     best_s = sc;
                     best_tok = cid;
                 }
             }
             h_out_drafts[pos] = best_tok;
+            if (h_out_q) {
+                h_out_q[pos].count = 1;
+                h_out_q[pos].ids[0] = best_tok;
+                h_out_q[pos].probs[0] = 1.0f;
+                h_out_q[pos].pre_conf = compute_topk_pre_conf(scs, 16, best_s);
+            }
             pred = best_tok;
         }
     }
@@ -6883,16 +6892,16 @@ void Inkling2Model::draft_tokens(int32_t anchor_tok, int anchor_pos, int num_dra
                                  const DFlash2SelectParams*, DraftTokenDist* h_out_q) {
     @autoreleasepool {
         if (impl_->df2_loaded) {
-            impl_->run_dflash2_draft(anchor_tok, anchor_pos, num_draft, h_out_drafts, slot_id);
+            impl_->run_dflash2_draft(anchor_tok, anchor_pos, num_draft, h_out_drafts, slot_id, h_out_q);
         } else {
             impl_->run_dspark_draft(anchor_tok, anchor_pos, num_draft, h_out_drafts, slot_id);
-        }
-        if (h_out_q) {
-            for (int i = 0; i < num_draft; ++i) {
-                h_out_q[i].count = 1;
-                h_out_q[i].probs[0] = 1.0f;
-                h_out_q[i].ids[0] = h_out_drafts[i];
-                h_out_q[i].pre_conf = 1.0f;
+            if (h_out_q) {
+                for (int i = 0; i < num_draft; ++i) {
+                    h_out_q[i].count = 1;
+                    h_out_q[i].probs[0] = 1.0f;
+                    h_out_q[i].ids[0] = h_out_drafts[i];
+                    h_out_q[i].pre_conf = 1.0f;
+                }
             }
         }
     }
