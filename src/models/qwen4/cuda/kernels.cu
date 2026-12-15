@@ -10397,6 +10397,8 @@ __device__ __forceinline__ float q4_q3_dot16_bf16x2_lut_dev(
     return (f0.x + f0.y) + (f1.x + f1.y);
 }
 
+// 4 warps/block, ROWS_PER_WARP output rows per warp (reuses x across 4 rows -> 4x less x traffic + 4x MLP)
+template <int ROWS_PER_WARP>
 __global__ void qwen4_moe_q3_resident_gate_up_kernel(
     const __nv_bfloat16* __restrict__ x,
     const int32_t* __restrict__ topk_ids,
@@ -10421,28 +10423,22 @@ __global__ void qwen4_moe_q3_resident_gate_up_kernel(
 
     int wid = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
-    int row = blockIdx.y * 4 + wid;
-    if (row >= inter) return;
+    int row_base = (blockIdx.y * 4 + wid) * ROWS_PER_WARP;
+    if (row_base >= inter) return;
 
     size_t w_stride_row = (size_t)(D >> 3) * 3u;
     size_t sc_stride_row = (size_t)(D >> 5);
-    size_t e_w_off = ((size_t)e * inter + row) * w_stride_row;
-    size_t e_sc_off = ((size_t)e * inter + row) * sc_stride_row;
-
-    const uint32_t* wg3 = reinterpret_cast<const uint32_t*>(w_gate + e_w_off);
-    const uint8_t* wg_sc = w_gate_sc + e_sc_off;
-    const uint32_t* wu3 = reinterpret_cast<const uint32_t*>(w_up + e_w_off);
-    const uint8_t* wu_sc = w_up_sc + e_sc_off;
+    size_t base_w_off = ((size_t)e * inter + row_base) * w_stride_row;
+    size_t base_sc_off = ((size_t)e * inter + row_base) * sc_stride_row;
     const __nv_bfloat16* xt = x + (size_t)t * D;
 
-    float acc_g = 0.0f, acc_u = 0.0f;
+    float acc_g[ROWS_PER_WARP], acc_u[ROWS_PER_WARP];
+    #pragma unroll
+    for (int r = 0; r < ROWS_PER_WARP; ++r) { acc_g[r] = 0.0f; acc_u[r] = 0.0f; }
+
     int num_groups = D >> 5;
+    const bool full_rows = (row_base + ROWS_PER_WARP <= inter);
     for (int g = lane; g < num_groups; g += 32) {
-        float sg = q4_fp8_e4m3_to_f32(__ldg(&wg_sc[g]));
-        float su = q4_fp8_e4m3_to_f32(__ldg(&wu_sc[g]));
-        int g3 = g * 3;
-        uint32_t gw0 = __ldg(&wg3[g3 + 0]), gw1 = __ldg(&wg3[g3 + 1]), gw2 = __ldg(&wg3[g3 + 2]);
-        uint32_t uw0 = __ldg(&wu3[g3 + 0]), uw1 = __ldg(&wu3[g3 + 1]), uw2 = __ldg(&wu3[g3 + 2]);
         const uint4* xp = reinterpret_cast<const uint4*>(xt + g * 32);
         uint4 x0 = __ldg(&xp[0]);
         uint4 x1 = __ldg(&xp[1]);
@@ -10452,20 +10448,40 @@ __global__ void qwen4_moe_q3_resident_gate_up_kernel(
         const __nv_bfloat162* b1 = reinterpret_cast<const __nv_bfloat162*>(&x1);
         const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&x2);
         const __nv_bfloat162* b3 = reinterpret_cast<const __nv_bfloat162*>(&x3);
-        float lg = q4_q3_dot16_bf16x2_lut_dev(gw0, gw1 & 0xFFFFu, b0, b1, s_q3_pair)
-                 + q4_q3_dot16_bf16x2_lut_dev((gw1 >> 16) | (gw2 << 16), gw2 >> 16, b2, b3, s_q3_pair);
-        float lu = q4_q3_dot16_bf16x2_lut_dev(uw0, uw1 & 0xFFFFu, b0, b1, s_q3_pair)
-                 + q4_q3_dot16_bf16x2_lut_dev((uw1 >> 16) | (uw2 << 16), uw2 >> 16, b2, b3, s_q3_pair);
-        acc_g = fmaf(lg, sg, acc_g);
-        acc_u = fmaf(lu, su, acc_u);
+        int g3 = g * 3;
+        #pragma unroll
+        for (int r = 0; r < ROWS_PER_WARP; ++r) {
+            if (full_rows || (row_base + r) < inter) {
+                const uint32_t* wg3 = reinterpret_cast<const uint32_t*>(w_gate + base_w_off + (size_t)r * w_stride_row);
+                const uint8_t* wg_sc = w_gate_sc + base_sc_off + (size_t)r * sc_stride_row;
+                const uint32_t* wu3 = reinterpret_cast<const uint32_t*>(w_up + base_w_off + (size_t)r * w_stride_row);
+                const uint8_t* wu_sc = w_up_sc + base_sc_off + (size_t)r * sc_stride_row;
+                float sg = q4_fp8_e4m3_to_f32(__ldg(&wg_sc[g]));
+                float su = q4_fp8_e4m3_to_f32(__ldg(&wu_sc[g]));
+                uint32_t gw0 = __ldg(&wg3[g3 + 0]), gw1 = __ldg(&wg3[g3 + 1]), gw2 = __ldg(&wg3[g3 + 2]);
+                uint32_t uw0 = __ldg(&wu3[g3 + 0]), uw1 = __ldg(&wu3[g3 + 1]), uw2 = __ldg(&wu3[g3 + 2]);
+                float lg = q4_q3_dot16_bf16x2_lut_dev(gw0, gw1 & 0xFFFFu, b0, b1, s_q3_pair)
+                         + q4_q3_dot16_bf16x2_lut_dev((gw1 >> 16) | (gw2 << 16), gw2 >> 16, b2, b3, s_q3_pair);
+                float lu = q4_q3_dot16_bf16x2_lut_dev(uw0, uw1 & 0xFFFFu, b0, b1, s_q3_pair)
+                         + q4_q3_dot16_bf16x2_lut_dev((uw1 >> 16) | (uw2 << 16), uw2 >> 16, b2, b3, s_q3_pair);
+                acc_g[r] = fmaf(lg, sg, acc_g[r]);
+                acc_u[r] = fmaf(lu, su, acc_u[r]);
+            }
+        }
     }
-    acc_g = q4_warp_sum(acc_g) * w_gate_gs[e];
-    acc_u = q4_warp_sum(acc_u) * w_up_gs[e];
-    if (lane == 0) {
-        act_buf[(size_t)tk * inter + row] = __float2bfloat16(q4_silu(acc_g) * acc_u);
+    float ggs = w_gate_gs[e];
+    float ugs = w_up_gs[e];
+    #pragma unroll
+    for (int r = 0; r < ROWS_PER_WARP; ++r) {
+        float vg = q4_warp_sum(acc_g[r]) * ggs;
+        float vu = q4_warp_sum(acc_u[r]) * ugs;
+        if (lane == 0 && (row_base + r) < inter) {
+            act_buf[(size_t)tk * inter + row_base + r] = __float2bfloat16(q4_silu(vg) * vu);
+        }
     }
 }
 
+template <int ROWS_PER_WARP>
 __global__ void qwen4_moe_q3_resident_down_kernel(
     const __nv_bfloat16* __restrict__ act_buf,
     const int32_t* __restrict__ topk_ids,
@@ -10485,30 +10501,32 @@ __global__ void qwen4_moe_q3_resident_down_kernel(
     int t = blockIdx.x;
     int wid = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
-    int d = blockIdx.y * 4 + wid;
-    if (t >= T || d >= D) return;
+    int d_base = (blockIdx.y * 4 + wid) * ROWS_PER_WARP;
+    if (t >= T || d_base >= D) return;
 
     size_t w_stride_row = (size_t)(inter >> 3) * 3u;
     size_t sc_stride_row = (size_t)(inter >> 5);
     int num_groups = inter >> 5;
+    const bool full_rows = (d_base + ROWS_PER_WARP <= D);
 
-    float total = 0.0f;
+    float total[ROWS_PER_WARP];
+    #pragma unroll
+    for (int r = 0; r < ROWS_PER_WARP; ++r) total[r] = 0.0f;
+
     for (int k = 0; k < K; ++k) {
         int tk = t * K + k;
         int e = topk_ids[tk] - e_start;
         if (e < 0 || e >= e_count) continue;
         float rw = topk_weights[tk];
         const __nv_bfloat16* at = act_buf + (size_t)tk * inter;
-        size_t e_w_off = ((size_t)e * D + d) * w_stride_row;
-        size_t e_sc_off = ((size_t)e * D + d) * sc_stride_row;
-        const uint32_t* wd3 = reinterpret_cast<const uint32_t*>(w_down + e_w_off);
-        const uint8_t* wd_sc = w_down_sc + e_sc_off;
+        size_t base_w_off = ((size_t)e * D + d_base) * w_stride_row;
+        size_t base_sc_off = ((size_t)e * D + d_base) * sc_stride_row;
 
-        float acc = 0.0f;
+        float acc[ROWS_PER_WARP];
+        #pragma unroll
+        for (int r = 0; r < ROWS_PER_WARP; ++r) acc[r] = 0.0f;
+
         for (int g = lane; g < num_groups; g += 32) {
-            float sd = q4_fp8_e4m3_to_f32(__ldg(&wd_sc[g]));
-            int g3 = g * 3;
-            uint32_t dw0 = __ldg(&wd3[g3 + 0]), dw1 = __ldg(&wd3[g3 + 1]), dw2 = __ldg(&wd3[g3 + 2]);
             const uint4* ap = reinterpret_cast<const uint4*>(at + g * 32);
             uint4 a0 = __ldg(&ap[0]);
             uint4 a1 = __ldg(&ap[1]);
@@ -10518,24 +10536,44 @@ __global__ void qwen4_moe_q3_resident_down_kernel(
             const __nv_bfloat162* b1 = reinterpret_cast<const __nv_bfloat162*>(&a1);
             const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&a2);
             const __nv_bfloat162* b3 = reinterpret_cast<const __nv_bfloat162*>(&a3);
-            float ld = q4_q3_dot16_bf16x2_lut_dev(dw0, dw1 & 0xFFFFu, b0, b1, s_q3_pair)
-                     + q4_q3_dot16_bf16x2_lut_dev((dw1 >> 16) | (dw2 << 16), dw2 >> 16, b2, b3, s_q3_pair);
-            acc = fmaf(ld, sd, acc);
+            int g3 = g * 3;
+            #pragma unroll
+            for (int r = 0; r < ROWS_PER_WARP; ++r) {
+                if (full_rows || (d_base + r) < D) {
+                    const uint32_t* wd3 = reinterpret_cast<const uint32_t*>(w_down + base_w_off + (size_t)r * w_stride_row);
+                    const uint8_t* wd_sc = w_down_sc + base_sc_off + (size_t)r * sc_stride_row;
+                    float sd = q4_fp8_e4m3_to_f32(__ldg(&wd_sc[g]));
+                    uint32_t dw0 = __ldg(&wd3[g3 + 0]), dw1 = __ldg(&wd3[g3 + 1]), dw2 = __ldg(&wd3[g3 + 2]);
+                    float ld = q4_q3_dot16_bf16x2_lut_dev(dw0, dw1 & 0xFFFFu, b0, b1, s_q3_pair)
+                             + q4_q3_dot16_bf16x2_lut_dev((dw1 >> 16) | (dw2 << 16), dw2 >> 16, b2, b3, s_q3_pair);
+                    acc[r] = fmaf(ld, sd, acc[r]);
+                }
+            }
         }
-        acc = q4_warp_sum(acc) * w_down_gs[e];
-        total = fmaf(acc, rw, total);
+        float dgs = w_down_gs[e] * rw;
+        #pragma unroll
+        for (int r = 0; r < ROWS_PER_WARP; ++r) {
+            total[r] = fmaf(q4_warp_sum(acc[r]), dgs, total[r]);
+        }
     }
     if (lane == 0) {
-        if (fp32_accum != nullptr) {
-            if (!accumulate) {
-                fp32_accum[(size_t)t * D + d] = total;
-            } else {
-                total += fp32_accum[(size_t)t * D + d];
-                out[(size_t)t * D + d] = __float2bfloat16(total);
+        #pragma unroll
+        for (int r = 0; r < ROWS_PER_WARP; ++r) {
+            int d = d_base + r;
+            if (d < D) {
+                float v = total[r];
+                if (fp32_accum != nullptr) {
+                    if (!accumulate) {
+                        fp32_accum[(size_t)t * D + d] = v;
+                    } else {
+                        v += fp32_accum[(size_t)t * D + d];
+                        out[(size_t)t * D + d] = __float2bfloat16(v);
+                    }
+                } else {
+                    if (accumulate) v += __bfloat162float(out[(size_t)t * D + d]);
+                    out[(size_t)t * D + d] = __float2bfloat16(v);
+                }
             }
-        } else {
-            if (accumulate) total += __bfloat162float(out[(size_t)t * D + d]);
-            out[(size_t)t * D + d] = __float2bfloat16(total);
         }
     }
 }
@@ -10553,12 +10591,12 @@ void launch_qwen4_moe_q3_resident(
     cudaStream_t stream,
     int e_start, int e_count, bool accumulate, float* fp32_accum) {
     if (e_count < 0) e_count = 256;
-    dim3 g1(T * K, (inter + 3) / 4);
-    qwen4_moe_q3_resident_gate_up_kernel<<<g1, 128, 0, stream>>>(
+    dim3 g1(T * K, (inter + 15) / 16);
+    qwen4_moe_q3_resident_gate_up_kernel<4><<<g1, 128, 0, stream>>>(
         x, topk_ids, w_gate, w_gate_sc, w_gate_gs, w_up, w_up_sc, w_up_gs,
         act_buf, T, D, inter, K, e_start, e_count);
-    dim3 g2(T, (D + 3) / 4);
-    qwen4_moe_q3_resident_down_kernel<<<g2, 128, 0, stream>>>(
+    dim3 g2(T, (D + 15) / 16);
+    qwen4_moe_q3_resident_down_kernel<4><<<g2, 128, 0, stream>>>(
         act_buf, topk_ids, topk_weights, w_down, w_down_sc, w_down_gs,
         out, T, D, inter, K, e_start, e_count, accumulate, fp32_accum);
 }
@@ -11040,6 +11078,7 @@ __device__ __forceinline__ float q4_q2_dot16_bf16x2_lut_dev(
     return (f0.x + f0.y) + (f1.x + f1.y);
 }
 
+template <int ROWS_PER_WARP>
 __global__ void qwen4_moe_q2_resident_gate_up_kernel(
     const __nv_bfloat16* __restrict__ x,
     const int32_t* __restrict__ topk_ids,
@@ -11063,25 +11102,22 @@ __global__ void qwen4_moe_q2_resident_gate_up_kernel(
 
     int wid = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
-    int row = blockIdx.y * 4 + wid;
-    if (row >= inter) return;
+    int row_base = (blockIdx.y * 4 + wid) * ROWS_PER_WARP;
+    if (row_base >= inter) return;
 
     size_t w_stride_row = (size_t)(D >> 2);
     size_t sc_stride_row = (size_t)(D >> 5);
-    size_t e_w_off = ((size_t)e * inter + row) * w_stride_row;
-    size_t e_sc_off = ((size_t)e * inter + row) * sc_stride_row;
-
-    const uint32_t* wg2 = reinterpret_cast<const uint32_t*>(w_gate + e_w_off);
-    const uint8_t* wg_sc = w_gate_sc + e_sc_off;
-    const uint32_t* wu2 = reinterpret_cast<const uint32_t*>(w_up + e_w_off);
-    const uint8_t* wu_sc = w_up_sc + e_sc_off;
+    size_t base_w_off = ((size_t)e * inter + row_base) * w_stride_row;
+    size_t base_sc_off = ((size_t)e * inter + row_base) * sc_stride_row;
     const __nv_bfloat16* xt = x + (size_t)t * D;
 
-    float acc_g = 0.0f, acc_u = 0.0f;
+    float acc_g[ROWS_PER_WARP], acc_u[ROWS_PER_WARP];
+    #pragma unroll
+    for (int r = 0; r < ROWS_PER_WARP; ++r) { acc_g[r] = 0.0f; acc_u[r] = 0.0f; }
+
     int num_groups = D >> 5;
+    const bool full_rows = (row_base + ROWS_PER_WARP <= inter);
     for (int g = lane; g < num_groups; g += 32) {
-        float sg = q4_fp8_e4m3_to_f32(__ldg(&wg_sc[g]));
-        float su = q4_fp8_e4m3_to_f32(__ldg(&wu_sc[g]));
         const uint4* xp = reinterpret_cast<const uint4*>(xt + g * 32);
         uint4 x0 = __ldg(&xp[0]);
         uint4 x1 = __ldg(&xp[1]);
@@ -11091,20 +11127,37 @@ __global__ void qwen4_moe_q2_resident_gate_up_kernel(
         const __nv_bfloat162* b1 = reinterpret_cast<const __nv_bfloat162*>(&x1);
         const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&x2);
         const __nv_bfloat162* b3 = reinterpret_cast<const __nv_bfloat162*>(&x3);
-        float lg = q4_q2_dot16_bf16x2_lut_dev(__ldg(&wg2[g * 2]), b0, b1, s_q2_pair)
-                 + q4_q2_dot16_bf16x2_lut_dev(__ldg(&wg2[g * 2 + 1]), b2, b3, s_q2_pair);
-        float lu = q4_q2_dot16_bf16x2_lut_dev(__ldg(&wu2[g * 2]), b0, b1, s_q2_pair)
-                 + q4_q2_dot16_bf16x2_lut_dev(__ldg(&wu2[g * 2 + 1]), b2, b3, s_q2_pair);
-        acc_g = fmaf(lg, sg, acc_g);
-        acc_u = fmaf(lu, su, acc_u);
+        #pragma unroll
+        for (int r = 0; r < ROWS_PER_WARP; ++r) {
+            if (full_rows || (row_base + r) < inter) {
+                const uint32_t* wg2 = reinterpret_cast<const uint32_t*>(w_gate + base_w_off + (size_t)r * w_stride_row);
+                const uint8_t* wg_sc = w_gate_sc + base_sc_off + (size_t)r * sc_stride_row;
+                const uint32_t* wu2 = reinterpret_cast<const uint32_t*>(w_up + base_w_off + (size_t)r * w_stride_row);
+                const uint8_t* wu_sc = w_up_sc + base_sc_off + (size_t)r * sc_stride_row;
+                float sg = q4_fp8_e4m3_to_f32(__ldg(&wg_sc[g]));
+                float su = q4_fp8_e4m3_to_f32(__ldg(&wu_sc[g]));
+                float lg = q4_q2_dot16_bf16x2_lut_dev(__ldg(&wg2[g * 2]), b0, b1, s_q2_pair)
+                         + q4_q2_dot16_bf16x2_lut_dev(__ldg(&wg2[g * 2 + 1]), b2, b3, s_q2_pair);
+                float lu = q4_q2_dot16_bf16x2_lut_dev(__ldg(&wu2[g * 2]), b0, b1, s_q2_pair)
+                         + q4_q2_dot16_bf16x2_lut_dev(__ldg(&wu2[g * 2 + 1]), b2, b3, s_q2_pair);
+                acc_g[r] = fmaf(lg, sg, acc_g[r]);
+                acc_u[r] = fmaf(lu, su, acc_u[r]);
+            }
+        }
     }
-    acc_g = q4_warp_sum(acc_g) * w_gate_gs[e];
-    acc_u = q4_warp_sum(acc_u) * w_up_gs[e];
-    if (lane == 0) {
-        act_buf[(size_t)tk * inter + row] = __float2bfloat16(q4_silu(acc_g) * acc_u);
+    float ggs = w_gate_gs[e];
+    float ugs = w_up_gs[e];
+    #pragma unroll
+    for (int r = 0; r < ROWS_PER_WARP; ++r) {
+        float vg = q4_warp_sum(acc_g[r]) * ggs;
+        float vu = q4_warp_sum(acc_u[r]) * ugs;
+        if (lane == 0 && (row_base + r) < inter) {
+            act_buf[(size_t)tk * inter + row_base + r] = __float2bfloat16(q4_silu(vg) * vu);
+        }
     }
 }
 
+template <int ROWS_PER_WARP>
 __global__ void qwen4_moe_q2_resident_down_kernel(
     const __nv_bfloat16* __restrict__ act_buf,
     const int32_t* __restrict__ topk_ids,
@@ -11124,28 +11177,32 @@ __global__ void qwen4_moe_q2_resident_down_kernel(
     int t = blockIdx.x;
     int wid = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
-    int d = blockIdx.y * 4 + wid;
-    if (t >= T || d >= D) return;
+    int d_base = (blockIdx.y * 4 + wid) * ROWS_PER_WARP;
+    if (t >= T || d_base >= D) return;
 
     size_t w_stride_row = (size_t)(inter >> 2);
     size_t sc_stride_row = (size_t)(inter >> 5);
     int num_groups = inter >> 5;
+    const bool full_rows = (d_base + ROWS_PER_WARP <= D);
 
-    float total = 0.0f;
+    float total[ROWS_PER_WARP];
+    #pragma unroll
+    for (int r = 0; r < ROWS_PER_WARP; ++r) total[r] = 0.0f;
+
     for (int k = 0; k < K; ++k) {
         int tk = t * K + k;
         int e = topk_ids[tk] - e_start;
         if (e < 0 || e >= e_count) continue;
         float rw = topk_weights[tk];
         const __nv_bfloat16* at = act_buf + (size_t)tk * inter;
-        size_t e_w_off = ((size_t)e * D + d) * w_stride_row;
-        size_t e_sc_off = ((size_t)e * D + d) * sc_stride_row;
-        const uint32_t* wd2 = reinterpret_cast<const uint32_t*>(w_down + e_w_off);
-        const uint8_t* wd_sc = w_down_sc + e_sc_off;
+        size_t base_w_off = ((size_t)e * D + d_base) * w_stride_row;
+        size_t base_sc_off = ((size_t)e * D + d_base) * sc_stride_row;
 
-        float acc = 0.0f;
+        float acc[ROWS_PER_WARP];
+        #pragma unroll
+        for (int r = 0; r < ROWS_PER_WARP; ++r) acc[r] = 0.0f;
+
         for (int g = lane; g < num_groups; g += 32) {
-            float sd = q4_fp8_e4m3_to_f32(__ldg(&wd_sc[g]));
             const uint4* ap = reinterpret_cast<const uint4*>(at + g * 32);
             uint4 a0 = __ldg(&ap[0]);
             uint4 a1 = __ldg(&ap[1]);
@@ -11155,24 +11212,42 @@ __global__ void qwen4_moe_q2_resident_down_kernel(
             const __nv_bfloat162* b1 = reinterpret_cast<const __nv_bfloat162*>(&a1);
             const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&a2);
             const __nv_bfloat162* b3 = reinterpret_cast<const __nv_bfloat162*>(&a3);
-            float ld = q4_q2_dot16_bf16x2_lut_dev(__ldg(&wd2[g * 2]), b0, b1, s_q2_pair)
-                     + q4_q2_dot16_bf16x2_lut_dev(__ldg(&wd2[g * 2 + 1]), b2, b3, s_q2_pair);
-            acc = fmaf(ld, sd, acc);
+            #pragma unroll
+            for (int r = 0; r < ROWS_PER_WARP; ++r) {
+                if (full_rows || (d_base + r) < D) {
+                    const uint32_t* wd2 = reinterpret_cast<const uint32_t*>(w_down + base_w_off + (size_t)r * w_stride_row);
+                    const uint8_t* wd_sc = w_down_sc + base_sc_off + (size_t)r * sc_stride_row;
+                    float sd = q4_fp8_e4m3_to_f32(__ldg(&wd_sc[g]));
+                    float ld = q4_q2_dot16_bf16x2_lut_dev(__ldg(&wd2[g * 2]), b0, b1, s_q2_pair)
+                             + q4_q2_dot16_bf16x2_lut_dev(__ldg(&wd2[g * 2 + 1]), b2, b3, s_q2_pair);
+                    acc[r] = fmaf(ld, sd, acc[r]);
+                }
+            }
         }
-        acc = q4_warp_sum(acc) * w_down_gs[e];
-        total = fmaf(acc, rw, total);
+        float dgs = w_down_gs[e] * rw;
+        #pragma unroll
+        for (int r = 0; r < ROWS_PER_WARP; ++r) {
+            total[r] = fmaf(q4_warp_sum(acc[r]), dgs, total[r]);
+        }
     }
     if (lane == 0) {
-        if (fp32_accum != nullptr) {
-            if (!accumulate) {
-                fp32_accum[(size_t)t * D + d] = total;
-            } else {
-                total += fp32_accum[(size_t)t * D + d];
-                out[(size_t)t * D + d] = __float2bfloat16(total);
+        #pragma unroll
+        for (int r = 0; r < ROWS_PER_WARP; ++r) {
+            int d = d_base + r;
+            if (d < D) {
+                float v = total[r];
+                if (fp32_accum != nullptr) {
+                    if (!accumulate) {
+                        fp32_accum[(size_t)t * D + d] = v;
+                    } else {
+                        v += fp32_accum[(size_t)t * D + d];
+                        out[(size_t)t * D + d] = __float2bfloat16(v);
+                    }
+                } else {
+                    if (accumulate) v += __bfloat162float(out[(size_t)t * D + d]);
+                    out[(size_t)t * D + d] = __float2bfloat16(v);
+                }
             }
-        } else {
-            if (accumulate) total += __bfloat162float(out[(size_t)t * D + d]);
-            out[(size_t)t * D + d] = __float2bfloat16(total);
         }
     }
 }
@@ -11190,12 +11265,12 @@ void launch_qwen4_moe_q2_resident(
     cudaStream_t stream,
     int e_start, int e_count, bool accumulate, float* fp32_accum) {
     if (e_count < 0) e_count = 256;
-    dim3 g1(T * K, (inter + 3) / 4);
-    qwen4_moe_q2_resident_gate_up_kernel<<<g1, 128, 0, stream>>>(
+    dim3 g1(T * K, (inter + 15) / 16);
+    qwen4_moe_q2_resident_gate_up_kernel<4><<<g1, 128, 0, stream>>>(
         x, topk_ids, w_gate, w_gate_sc, w_gate_gs, w_up, w_up_sc, w_up_gs,
         act_buf, T, D, inter, K, e_start, e_count);
-    dim3 g2(T, (D + 3) / 4);
-    qwen4_moe_q2_resident_down_kernel<<<g2, 128, 0, stream>>>(
+    dim3 g2(T, (D + 15) / 16);
+    qwen4_moe_q2_resident_down_kernel<4><<<g2, 128, 0, stream>>>(
         act_buf, topk_ids, topk_weights, w_down, w_down_sc, w_down_gs,
         out, T, D, inter, K, e_start, e_count, accumulate, fp32_accum);
 }

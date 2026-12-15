@@ -2319,7 +2319,11 @@ void Qwen4Model::stream_moe(int layer, int T) {
     const int n = T * K;
     const uint8_t fmt = (layer >= 0 && (size_t)layer < layer_moe_fmt.size()) ? layer_moe_fmt[(size_t)layer] : 0;
     Qwen4ExpertPoolBufs& pb = (fmt == 2) ? xs.q2 : xs.primary;
-    gemm_bf16(T, E, D, d_mixed, lw.moe_gate, d_router_logits);
+    if (T == 1) {
+        launch_qwen4_bf16_gemv(d_mixed, lw.moe_gate, d_router_logits, E, D, stream);
+    } else {
+        gemm_bf16(T, E, D, d_mixed, lw.moe_gate, d_router_logits);
+    }
     launch_qwen4_moe_router(d_router_logits, d_topk_ids, d_topk_weights, T, E, K, cfg.norm_topk_prob, stream);
     Q4_CUDA_CHECK(cudaMemcpyAsync(xs.h_ids, d_topk_ids, sizeof(int32_t) * n, cudaMemcpyDeviceToHost, stream));
     // In mixed Q3+Q2 checkpoints, protect critical Q3 edge layers from miss skipping to preserve tool/code quality.
