@@ -1639,53 +1639,72 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         int desired_blocks = max_slots * blocks_per_seq;
         int cap_blocks = (int)((cache.prefix_gb * 1073741824.0) / (double)bytes_per_block);
         num_kv_blocks = std::max(std::max(512, blocks_per_seq), std::min(desired_blocks, cap_blocks));
-        num_snapshots = 16;
-        kv_pool_k.resize(n_full);
-        kv_pool_v.resize(n_full);
-        kv_pool_idx_comp_k.resize(n_full);
-        for (int fi = 0; fi < n_full; ++fi) {
-            kv_pool_k[fi] = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * (size_t)num_kv_blocks * blk_kv_elems));
-            kv_pool_v[fi] = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * (size_t)num_kv_blocks * blk_kv_elems));
-            kv_pool_idx_comp_k[fi] = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * (size_t)num_kv_blocks * blk_idx_elems));
-        }
 
         size_t conv_bytes = sizeof(__hip_bfloat16) * (cfg.linear_conv_kernel_dim - 1) * lin_conv_dim;
         size_t ssm_bytes = sizeof(float) * lin_vh_loc * cfg.linear_key_head_dim * cfg.linear_value_head_dim;
         size_t tail_bytes = sizeof(__hip_bfloat16) * cfg.indexer_compress_ratio * cfg.indexer_head_dim;
         size_t ple_conv_bytes = sizeof(__hip_bfloat16) * ple_conv_state_len * hc_D;
+        size_t ple_hist_bytes = sizeof(int64_t) * (cfg.ngram_size - 1);
         size_t df2_layer_bytes = df2.loaded
             ? (sizeof(__hip_bfloat16) * (size_t)df2.kv_cap * df2.num_kv_heads * df2.head_dim)
             : 0;
-
-        snapshots.resize(num_snapshots);
-        for (int s = 0; s < num_snapshots; ++s) {
-            auto& sn = snapshots[s];
-            sn.lin_conv_state.resize(n_lin);
-            sn.lin_ssm_state.resize(n_lin);
-            for (int li = 0; li < n_lin; ++li) {
-                sn.lin_conv_state[li] = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(conv_bytes));
-                sn.lin_ssm_state[li] = reinterpret_cast<float*>(gpu_alloc(ssm_bytes));
+        constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+        double pool_gb = (double)n_full * num_kv_blocks * (2 * blk_kv_elems + blk_idx_elems) * 2.0 / kGiB;
+        double one_snap_gib = (double)(n_lin * (conv_bytes + ssm_bytes) + n_full * tail_bytes +
+                              ple_conv_bytes + ple_hist_bytes +
+                              (df2.loaded ? (size_t)df2.num_layers * 2 * df2_layer_bytes : 0)) / kGiB;
+        if (const char* env_sn = std::getenv("WARPGRID_Q4_SNAPSHOTS")) {
+            num_snapshots = std::max(0, std::atoi(env_sn));
+        } else {
+            size_t pc_free = 0, pc_total = 0;
+            double free_after_pool_gib = 0.0;
+            if (hipMemGetInfo(&pc_free, &pc_total) == hipSuccess) {
+                free_after_pool_gib = std::max(0.0, (double)pc_free / kGiB - pool_gb);
             }
-            sn.idx_k_tail.resize(n_full);
+            num_snapshots = compute_budgeted_num_snapshots(
+                free_after_pool_gib * 0.75, one_snap_gib, /*min_snaps=*/4, /*max_snaps=*/128, 0.25);
+        }
+        if (num_snapshots <= 0) {
+            num_snapshots = 0;
+            num_kv_blocks = desired_blocks;
+        } else {
+            kv_pool_k.resize(n_full);
+            kv_pool_v.resize(n_full);
+            kv_pool_idx_comp_k.resize(n_full);
             for (int fi = 0; fi < n_full; ++fi) {
-                sn.idx_k_tail[fi] = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(tail_bytes));
+                kv_pool_k[fi] = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * (size_t)num_kv_blocks * blk_kv_elems));
+                kv_pool_v[fi] = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * (size_t)num_kv_blocks * blk_kv_elems));
+                kv_pool_idx_comp_k[fi] = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * (size_t)num_kv_blocks * blk_idx_elems));
             }
-            sn.ple_tok_hist = reinterpret_cast<int64_t*>(gpu_alloc(sizeof(int64_t) * (cfg.ngram_size - 1)));
-            sn.ple_conv_state = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(ple_conv_bytes));
-            if (df2.loaded) {
-                sn.df2_k_cache.resize(df2.num_layers);
-                sn.df2_v_cache.resize(df2.num_layers);
-                for (int l = 0; l < df2.num_layers; ++l) {
-                    sn.df2_k_cache[l] = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(df2_layer_bytes));
-                    sn.df2_v_cache[l] = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(df2_layer_bytes));
+
+            snapshots.resize(num_snapshots);
+            for (int s = 0; s < num_snapshots; ++s) {
+                auto& sn = snapshots[s];
+                sn.lin_conv_state.resize(n_lin);
+                sn.lin_ssm_state.resize(n_lin);
+                for (int li = 0; li < n_lin; ++li) {
+                    sn.lin_conv_state[li] = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(conv_bytes));
+                    sn.lin_ssm_state[li] = reinterpret_cast<float*>(gpu_alloc(ssm_bytes));
+                }
+                sn.idx_k_tail.resize(n_full);
+                for (int fi = 0; fi < n_full; ++fi) {
+                    sn.idx_k_tail[fi] = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(tail_bytes));
+                }
+                sn.ple_tok_hist = reinterpret_cast<int64_t*>(gpu_alloc(ple_hist_bytes));
+                sn.ple_conv_state = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(ple_conv_bytes));
+                if (df2.loaded) {
+                    sn.df2_k_cache.resize(df2.num_layers);
+                    sn.df2_v_cache.resize(df2.num_layers);
+                    for (int l = 0; l < df2.num_layers; ++l) {
+                        sn.df2_k_cache[l] = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(df2_layer_bytes));
+                        sn.df2_v_cache[l] = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(df2_layer_bytes));
+                    }
                 }
             }
+            double snap_gb = (double)num_snapshots * one_snap_gib;
+            fprintf(stderr, "[warpgrid-qwen4-rocm] RadixPrefixCache enabled: %d KV blocks (%.2f GiB) + %d boundary snapshots (%.2f GiB)\n",
+                    num_kv_blocks, pool_gb, num_snapshots, snap_gb);
         }
-        double pool_gb = (double)n_full * num_kv_blocks * (2 * blk_kv_elems + blk_idx_elems) * 2.0 / (1024.0 * 1024.0 * 1024.0);
-        double snap_gb = (double)num_snapshots * (n_lin * (conv_bytes + ssm_bytes) + n_full * tail_bytes + ple_conv_bytes +
-                         (df2.loaded ? (size_t)df2.num_layers * 2 * df2_layer_bytes : 0)) / (1024.0 * 1024.0 * 1024.0);
-        fprintf(stderr, "[warpgrid-qwen4-rocm] RadixPrefixCache enabled: %d KV blocks (%.2f GiB) + %d boundary snapshots (%.2f GiB)\n",
-                num_kv_blocks, pool_gb, num_snapshots, snap_gb);
     }
 
     // Warm up hipBLAS Tensile code objects (dense BF16 + strided-batched BF16->FP32/BF16) during load()

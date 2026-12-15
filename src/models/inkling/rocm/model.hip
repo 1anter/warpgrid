@@ -2341,13 +2341,51 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
     for (int i = cfg.loop_core_end; i < cfg.num_hidden_layers; ++i) impl_->visits.push_back({i, 0});
 
     max_blocks_per_seq = (max_seq_len + kKvBlockSize - 1) / kKvBlockSize;
+    int local_cap = cfg.sliding_window_size + max_batch_tokens + 7;
+    size_t free_mem = 0, total_mem = 0;
+    CHECK_HIP(hipMemGetInfo(&free_mem, &total_mem));
     {
         const char* pc_env = std::getenv("WARPGRID_PREFIX_CACHE");
         bool pc_off = (pc_env && (std::strcmp(pc_env, "0") == 0 || std::strcmp(pc_env, "false") == 0));
-        num_snapshots = pc_off ? 0 : std::max(8, max_slots * 2);
+        if (pc_off) {
+            num_snapshots = 0;
+        } else {
+            constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+            size_t snap_bytes = 0;
+            size_t mandatory_kv_bytes = 0;
+            int n_global_est = 0;
+            for (size_t v = 0; v < impl_->visits.size(); ++v) {
+                if (impl_->layers[impl_->visits[v].first].is_local) {
+                    size_t kv_elem = local_kv_fp8 ? 1 : sizeof(__hip_bfloat16);
+                    size_t sc_bytes = local_kv_fp8 ? ((size_t)local_cap * cfg.num_key_value_heads * sizeof(float) * 2) : 0;
+                    size_t per_slot_local = (size_t)local_cap * kv_dim * kv_elem * 2 + sc_bytes;
+                    snap_bytes += per_slot_local;
+                    mandatory_kv_bytes += (size_t)max_slots * per_slot_local;
+                } else {
+                    ++n_global_est;
+                }
+                size_t per_slot_conv = (size_t)(2 * 3 * kv_dim + 2 * 3 * D) * sizeof(__hip_bfloat16);
+                snap_bytes += per_slot_conv;
+                mandatory_kv_bytes += (size_t)max_slots * per_slot_conv;
+            }
+            size_t global_blk_bytes = (size_t)n_global_est *
+                global_kv_block_bytes(cfg.num_key_value_heads, cfg.head_dim, false);
+            size_t mandatory_global_blocks = (kv_budget_gb <= 0.0 && max_slots <= 8)
+                ? ((size_t)max_slots * (size_t)max_blocks_per_seq)
+                : (size_t)max_blocks_per_seq;
+            mandatory_kv_bytes += mandatory_global_blocks * global_blk_bytes;
+            double one_snap_gib = (double)snap_bytes / kGiB;
+            double free_gib = (double)free_mem / kGiB;
+            double mandatory_kv_gib = (double)mandatory_kv_bytes / kGiB;
+            double headroom_gib = (kv_budget_gb > 0.0)
+                ? std::max(0.0, std::min(kv_budget_gb, free_gib - 2.0) - mandatory_kv_gib)
+                : std::max(0.0, free_gib - mandatory_kv_gib - 2.0);
+            double avail_gib = headroom_gib * 0.75;
+            int base_snaps = std::min(16, std::max(8, max_slots * 2));
+            num_snapshots = compute_budgeted_num_snapshots(avail_gib, one_snap_gib, base_snaps, 128, 0.25);
+        }
     }
 
-    int local_cap = cfg.sliding_window_size + max_batch_tokens + 7;
     int num_global_visits = 0;
     size_t fixed_kv_bytes = 0;
     for (size_t v = 0; v < impl_->visits.size(); ++v) {
@@ -2359,8 +2397,6 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
             ++num_global_visits;
         }
     }
-    size_t free_mem = 0, total_mem = 0;
-    CHECK_HIP(hipMemGetInfo(&free_mem, &total_mem));
     num_kv_blocks = compute_paged_kv_blocks(
         max_slots, max_seq_len, num_global_visits,
         cfg.num_key_value_heads, cfg.head_dim,
