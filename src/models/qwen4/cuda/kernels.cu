@@ -10284,6 +10284,79 @@ __global__ void qwen4_nvfp4_w4a16_scaled_kernel(
     }
 }
 
+// Small-M (2..8) Scaled NVFP4 W4A16 GEMM: loads W_fp4 & W_sc ONCE per row n and reuses
+// decoded BF16x2 weights across all M tokens (critical for speculative verify & DFlash2).
+__global__ void qwen4_nvfp4_w4a16_scaled_smallm_kernel(
+    const __nv_bfloat16* __restrict__ X,
+    const uint8_t* __restrict__ W_fp4,
+    const uint8_t* __restrict__ W_sc,
+    float global_scale,
+    __nv_bfloat16* __restrict__ Y,
+    int M, int N, int K) {
+    __shared__ uint32_t s_e2m1_pair[256];
+    for (int i = threadIdx.x; i < 256; i += blockDim.x) {
+        s_e2m1_pair[i] = q4_e2m1_nib_to_bf16_u16((uint32_t)i & 0xFu) |
+                         (q4_e2m1_nib_to_bf16_u16(((uint32_t)i >> 4) & 0xFu) << 16);
+    }
+    __syncthreads();
+
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int n = blockIdx.x * 4 + wid;
+    if (n >= N) return;
+
+    int num_groups = K >> 4;
+    const uint8_t* wn = W_fp4 + (size_t)n * (K >> 1);
+    const uint8_t* sn = W_sc  + (size_t)n * num_groups;
+
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (int g = lane; g < num_groups; g += 32) {
+        uint2 w8 = __ldg(reinterpret_cast<const uint2*>(wn + (size_t)g * 8));
+        float sc = q4_fp8_e4m3_to_f32(__ldg(&sn[g]));
+        __nv_bfloat162 wp[8];
+        uint32_t u0 = s_e2m1_pair[w8.x & 0xFFu];
+        uint32_t u1 = s_e2m1_pair[(w8.x >> 8) & 0xFFu];
+        uint32_t u2 = s_e2m1_pair[(w8.x >> 16) & 0xFFu];
+        uint32_t u3 = s_e2m1_pair[(w8.x >> 24) & 0xFFu];
+        uint32_t u4 = s_e2m1_pair[w8.y & 0xFFu];
+        uint32_t u5 = s_e2m1_pair[(w8.y >> 8) & 0xFFu];
+        uint32_t u6 = s_e2m1_pair[(w8.y >> 16) & 0xFFu];
+        uint32_t u7 = s_e2m1_pair[(w8.y >> 24) & 0xFFu];
+        wp[0] = *reinterpret_cast<const __nv_bfloat162*>(&u0);
+        wp[1] = *reinterpret_cast<const __nv_bfloat162*>(&u1);
+        wp[2] = *reinterpret_cast<const __nv_bfloat162*>(&u2);
+        wp[3] = *reinterpret_cast<const __nv_bfloat162*>(&u3);
+        wp[4] = *reinterpret_cast<const __nv_bfloat162*>(&u4);
+        wp[5] = *reinterpret_cast<const __nv_bfloat162*>(&u5);
+        wp[6] = *reinterpret_cast<const __nv_bfloat162*>(&u6);
+        wp[7] = *reinterpret_cast<const __nv_bfloat162*>(&u7);
+        for (int m = 0; m < M; ++m) {
+            const uint4* xp = reinterpret_cast<const uint4*>(X + (size_t)m * K + (size_t)g * 16);
+            uint4 x0 = __ldg(&xp[0]);
+            uint4 x1 = __ldg(&xp[1]);
+            const __nv_bfloat162* b0 = reinterpret_cast<const __nv_bfloat162*>(&x0);
+            const __nv_bfloat162* b1 = reinterpret_cast<const __nv_bfloat162*>(&x1);
+            __nv_bfloat162 a0 = __hmul2(wp[0], b0[0]);
+            __nv_bfloat162 a1 = __hmul2(wp[4], b1[0]);
+            a0 = __hfma2(wp[1], b0[1], a0);
+            a1 = __hfma2(wp[5], b1[1], a1);
+            a0 = __hfma2(wp[2], b0[2], a0);
+            a1 = __hfma2(wp[6], b1[2], a1);
+            a0 = __hfma2(wp[3], b0[3], a0);
+            a1 = __hfma2(wp[7], b1[3], a1);
+            float2 f0 = __bfloat1622float2(a0);
+            float2 f1 = __bfloat1622float2(a1);
+            acc[m] = fmaf((f0.x + f0.y) + (f1.x + f1.y), sc, acc[m]);
+        }
+    }
+    for (int m = 0; m < M; ++m) {
+        float s = q4_warp_sum(acc[m]) * global_scale;
+        if (lane == 0) {
+            Y[(size_t)m * N + n] = __float2bfloat16(s);
+        }
+    }
+}
+
 void launch_qwen4_nvfp4_w4a16_scaled(
     const __nv_bfloat16* x,
     const uint8_t* w_fp4,
@@ -10303,6 +10376,12 @@ void launch_qwen4_nvfp4_w4a16_scaled(
             qwen4_nvfp4_w4a16_scaled_t1_kernel<1><<<grid, 128, 0, stream>>>(
                 x, w_fp4, w_scale, global_scale, out_bf16, N, K);
         }
+        return;
+    }
+    if (M <= 8) {
+        int grid = (N + 3) / 4;
+        qwen4_nvfp4_w4a16_scaled_smallm_kernel<<<grid, 128, 0, stream>>>(
+            x, w_fp4, w_scale, global_scale, out_bf16, M, N, K);
         return;
     }
     dim3 grid((N + 3) / 4, M);

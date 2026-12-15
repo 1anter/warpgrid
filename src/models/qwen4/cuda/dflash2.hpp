@@ -8,6 +8,7 @@
 #include <cuda_runtime.h>
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -47,6 +48,10 @@ public:
 
     const __nv_bfloat16* target_embed_w = nullptr;
     const __nv_bfloat16* target_unembed_w = nullptr;
+    std::function<void(int32_t, __nv_bfloat16*)> stream_embed_row_fn;
+    __nv_bfloat16* d_mask_embed = nullptr;   // [hidden_size] when streaming embed
+    __nv_bfloat16* d_anchor_embed = nullptr; // [hidden_size] when streaming embed
+    float pruned_unembed_gscale = 1.0f;      // != 1.0f when gathered from prequant lm_head_fp4
 
     int num_layers = 5;
     int hidden_size = 2048;
@@ -140,7 +145,12 @@ public:
               int max_ctx_chunk,
               int n_slots,
               const std::string& tokenizer_json_path,
-              bool fast_nvfp4);
+              bool fast_nvfp4,
+              const uint8_t* lm_head_fp4_src = nullptr,
+              const uint8_t* lm_head_sc_src = nullptr,
+              float lm_head_gscale = 1.0f,
+              std::function<void(int32_t, __nv_bfloat16*)> embed_row_fn = nullptr,
+              bool free_bf16_after_nvfp4 = false);
 
     void store_context_kv(const __nv_bfloat16* aux_taps, int aux_stride, int T, int start_pos, int slot_id = 0);
     void store_context_kv_batch(const __nv_bfloat16* aux_taps, int aux_stride,

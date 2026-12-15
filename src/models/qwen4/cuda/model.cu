@@ -698,11 +698,9 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             max_slots = 1;
             max_batch_tokens = std::min(max_batch_tokens, 512);
             num_kv_blocks = max_slots * ((max_seq_len + kKvBlockSize - 1) / kKvBlockSize);
-            if (!dflash2_dir.empty() || draft_k > 0) {
-                fprintf(stderr, "[warpgrid-qwen4] Speculative decoding is off while experts stream from storage\n");
+            if (!dflash2_dir.empty()) {
+                fprintf(stderr, "[warpgrid-qwen4] Enabling UMA streaming DFlash2 (NVFP4 draft + NVMe embed + NVFP4 lm_head)\n");
             }
-            dflash2_dir.clear();
-            draft_k = 0;
             fprintf(stderr, "[warpgrid-qwen4] Streaming experts, PLE rows and embeddings from storage (weights %.1f GiB, %.1f GiB available, max_chunk=%d)\n",
                     (double)file_bytes / (1ull << 30), (double)avail / (1ull << 30), max_batch_tokens);
         }
@@ -1523,14 +1521,30 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
 
     if (!dflash2_dir.empty()) {
         if (tp_rank == 0) {
-            if (!embed_w || !lm_head_w) {
+            std::string tok_path = model_dir + "/tokenizer-compat/tokenizer.json";
+            if (!std::filesystem::exists(tok_path)) tok_path = model_dir + "/tokenizer.json";
+            if (embed_w && lm_head_w) {
+                df2.load(dflash2_dir, embed_w, lm_head_w, cfg.vocab_size, cublas, stream,
+                         max_batch_tokens, max_slots, tok_path, fast_fp8 || draft_nvfp4);
+            } else if (stream_experts && lm_head_fp4.fp4 && lm_head_fp4.sc) {
+                SafetensorsFile::ResolvedSlice df2_emb_slice = xstream.embed_slice;
+                int emb_D = cfg.hidden_size;
+                int emb_V = cfg.vocab_size;
+                auto h_emb_buf = std::make_shared<std::vector<__nv_bfloat16>>((size_t)emb_D);
+                auto emb_row_fn = [df2_emb_slice, emb_D, emb_V, h_emb_buf, strm = stream](int32_t tok, __nv_bfloat16* d_dst) {
+                    if (tok < 0 || tok >= emb_V) throw std::runtime_error("DFlash2 stream embed tok out of range");
+                    size_t row_bytes = sizeof(__nv_bfloat16) * (size_t)emb_D;
+                    SafetensorsFile::pread_resolved(df2_emb_slice, (size_t)tok * row_bytes, h_emb_buf->data(), row_bytes);
+                    Q4_CUDA_CHECK(cudaMemcpyAsync(d_dst, h_emb_buf->data(), row_bytes, cudaMemcpyHostToDevice, strm));
+                };
+                df2.load(dflash2_dir, nullptr, nullptr, cfg.vocab_size, cublas, stream,
+                         max_batch_tokens, max_slots, tok_path, /*fast_nvfp4=*/true,
+                         lm_head_fp4.fp4, lm_head_fp4.sc, lm_head_fp4.global_scale,
+                         std::move(emb_row_fn), /*free_bf16_after_nvfp4=*/true);
+            } else {
                 throw std::runtime_error(
                     "Qwen4Model CUDA: --dflash2 requires resident BF16 embed_tokens and lm_head weights in VRAM");
             }
-            std::string tok_path = model_dir + "/tokenizer-compat/tokenizer.json";
-            if (!std::filesystem::exists(tok_path)) tok_path = model_dir + "/tokenizer.json";
-            df2.load(dflash2_dir, embed_w, lm_head_w, cfg.vocab_size, cublas, stream,
-                     max_batch_tokens, max_slots, tok_path, fast_fp8 || draft_nvfp4);
             int n_taps = (int)df2.target_layer_ids.size();
             d_aux_taps = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * (size_t)n_taps * T * D));
             int max_k = std::min(7, std::max(1, df2.block_size - 1));
@@ -1545,6 +1559,9 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         size_t conv_one = sizeof(__nv_bfloat16) * (cfg.linear_conv_kernel_dim - 1) * lin_conv_dim;
         size_t qsa_tail_one = sizeof(__nv_bfloat16) * cfg.indexer_compress_ratio * cfg.indexer_head_dim;
         int snap_slots = batch_spec_enabled ? max_slots : 1;
+        int ssm_snap_cnt = stream_experts ? std::max(1, draft_k) : 7;
+        int conv_snap_cnt = stream_experts ? (std::max(1, draft_k) + 1) : 8;
+        int qsa_snap_cnt = stream_experts ? std::max(1, draft_k) : 7;
         for (int s = 0; s < snap_slots; ++s) {
             auto& sl = slots[s];
             sl.verify_ssm_snaps.resize(n_lin);
@@ -1552,17 +1569,17 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             sl.verify_dn_qkv.resize(n_lin);
             sl.verify_dn_ab.resize(n_lin);
             for (int i = 0; i < n_lin; ++i) {
-                sl.verify_ssm_snaps[i] = reinterpret_cast<float*>(gpu_alloc(ssm_one * 7));
-                sl.verify_conv_snaps[i] = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(conv_one * 8));
-                sl.verify_dn_qkv[i] = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * 8 * lin_conv_dim));
-                sl.verify_dn_ab[i] = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * 8 * 2 * lin_vh_loc));
+                sl.verify_ssm_snaps[i] = reinterpret_cast<float*>(gpu_alloc(ssm_one * (size_t)ssm_snap_cnt));
+                sl.verify_conv_snaps[i] = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(conv_one * (size_t)conv_snap_cnt));
+                sl.verify_dn_qkv[i] = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * (size_t)conv_snap_cnt * lin_conv_dim));
+                sl.verify_dn_ab[i] = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * (size_t)conv_snap_cnt * 2 * lin_vh_loc));
             }
             sl.verify_qsa_tail_snaps.resize(n_full);
             for (int i = 0; i < n_full; ++i) {
-                sl.verify_qsa_tail_snaps[i] = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(qsa_tail_one * 7));
+                sl.verify_qsa_tail_snaps[i] = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(qsa_tail_one * (size_t)qsa_snap_cnt));
             }
             sl.verify_ple_conv_snaps = reinterpret_cast<__nv_bfloat16*>(
-                gpu_alloc(sizeof(__nv_bfloat16) * 8 * ple_conv_state_len * hc_D));
+                gpu_alloc(sizeof(__nv_bfloat16) * (size_t)conv_snap_cnt * ple_conv_state_len * hc_D));
         }
     } else if (draft_k > 0) {
         fprintf(stderr, "[warpgrid-qwen4] Ignoring --draft-k %d because --dflash2 was not provided\n", draft_k);

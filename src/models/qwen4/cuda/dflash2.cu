@@ -119,6 +119,17 @@ __global__ static void q4df_embed_block_kernel(
     out[idx] = embed_w[(size_t)tok * D + d];
 }
 
+__global__ static void q4df_embed_block_stream_kernel(
+    const __nv_bfloat16* __restrict__ d_anchor_embed,
+    const __nv_bfloat16* __restrict__ d_mask_embed,
+    __nv_bfloat16* __restrict__ out, int B, int D) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= B * D) return;
+    int b = idx / D;
+    int d = idx % D;
+    out[idx] = (b == 0) ? d_anchor_embed[d] : d_mask_embed[d];
+}
+
 __global__ static void q4df_head_norm_rope_kernel(
     __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w,
     int T, int H, int HD, int start_pos, const int32_t* __restrict__ d_start_pos, float theta, float eps) {
@@ -286,6 +297,17 @@ __global__ static void q4df_gather_rows_bf16_kernel(
     dst[idx] = src[(size_t)ids[row] * D + d];
 }
 
+__global__ static void q4df_gather_rows_u8_kernel(
+    const uint8_t* __restrict__ src, const int32_t* __restrict__ ids,
+    uint8_t* __restrict__ dst, int M, int row_bytes) {
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t total = (size_t)M * (size_t)row_bytes;
+    if (idx >= total) return;
+    size_t row = idx / (size_t)row_bytes;
+    size_t col = idx % (size_t)row_bytes;
+    dst[idx] = src[(size_t)ids[row] * (size_t)row_bytes + col];
+}
+
 Qwen4DFlash2::~Qwen4DFlash2() {
     for (auto& arr : draft_graphs) {
         for (auto& g : arr) {
@@ -351,9 +373,16 @@ void Qwen4DFlash2::load(
     int max_ctx_chunk,
     int n_slots,
     const std::string& tokenizer_json_path,
-    bool fast_nvfp4) {
+    bool fast_nvfp4,
+    const uint8_t* lm_head_fp4_src,
+    const uint8_t* lm_head_sc_src,
+    float lm_head_gscale,
+    std::function<void(int32_t, __nv_bfloat16*)> embed_row_fn,
+    bool free_bf16_after_nvfp4) {
     target_embed_w = embed_w;
     target_unembed_w = unembed_w;
+    stream_embed_row_fn = std::move(embed_row_fn);
+    pruned_unembed_gscale = 1.0f;
     vocab_size = target_vocab_size;
     cublas = shared_cublas;
     stream = shared_stream;
@@ -401,6 +430,11 @@ void Qwen4DFlash2::load(
     df2_final_norm = load_bf16("norm.weight");
     df2_sel_hproj = load_bf16("candidate_selector.hidden_projection.weight");
     df2_sel_hproj_fp4 = quant_nvfp4(df2_sel_hproj, sel_rank, hidden_size);
+    if (free_bf16_after_nvfp4 && use_nvfp4 && df2_sel_hproj_fp4.fp4) {
+        Q4DF_CUDA_CHECK(cudaStreamSynchronize(stream));
+        cudaFree(df2_sel_hproj);
+        df2_sel_hproj = nullptr;
+    }
     df2_sel_pred_cb = load_bf16("candidate_selector.predecessor_codebook");
     df2_sel_succ_cb = load_bf16("candidate_selector.successor_codebook");
 
@@ -446,6 +480,19 @@ void Qwen4DFlash2::load(
         int dyn_out = 2 * 2 * (hidden_size / group_size);
         lw.attn_conv_proj_fp4 = quant_nvfp4(lw.attn_conv_proj, dyn_out, hidden_size);
         lw.mlp_conv_proj_fp4 = quant_nvfp4(lw.mlp_conv_proj, dyn_out, hidden_size);
+        if (free_bf16_after_nvfp4 && use_nvfp4) {
+            // Free BF16 weights that are only ever called with M <= 8 (draft block).
+            // Keep k_proj and v_proj (1 MiB each) because store_context_kv can have M > 8.
+            Q4DF_CUDA_CHECK(cudaStreamSynchronize(stream));
+            auto drop = [](__nv_bfloat16*& p) { if (p) { cudaFree(p); p = nullptr; } };
+            if (lw.q_fp4.fp4) drop(lw.q_proj);
+            if (lw.o_fp4.fp4) drop(lw.o_proj);
+            if (lw.gate_fp4.fp4) drop(lw.gate_proj);
+            if (lw.up_fp4.fp4) drop(lw.up_proj);
+            if (lw.down_fp4.fp4) drop(lw.down_proj);
+            if (lw.attn_conv_proj_fp4.fp4) drop(lw.attn_conv_proj);
+            if (lw.mlp_conv_proj_fp4.fp4) drop(lw.mlp_conv_proj);
+        }
     }
 
     // Build Hot-64K draft LM head (special tokens start at 248044 in Qwen4)
@@ -453,12 +500,34 @@ void Qwen4DFlash2::load(
     draft_vocab_size = (int)hot_map.size();
     d_draft_to_target = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t) * draft_vocab_size));
     Q4DF_CUDA_CHECK(cudaMemcpy(d_draft_to_target, hot_map.data(), sizeof(int32_t) * draft_vocab_size, cudaMemcpyHostToDevice));
-    d_pruned_unembed = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * (size_t)draft_vocab_size * hidden_size));
-    {
+    if (target_unembed_w) {
+        d_pruned_unembed = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * (size_t)draft_vocab_size * hidden_size));
         int n = draft_vocab_size * hidden_size;
         q4df_gather_rows_bf16_kernel<<<(n + 255) / 256, 256, 0, stream>>>(
             target_unembed_w, d_draft_to_target, d_pruned_unembed, draft_vocab_size, hidden_size);
         pruned_unembed_fp4 = quant_nvfp4(d_pruned_unembed, draft_vocab_size, hidden_size);
+    } else if (lm_head_fp4_src && lm_head_sc_src) {
+        int fp4_row = hidden_size / 2;
+        int sc_row  = hidden_size / 16;
+        size_t fp4_bytes = (size_t)draft_vocab_size * (size_t)fp4_row;
+        size_t sc_bytes  = (size_t)draft_vocab_size * (size_t)sc_row;
+        pruned_unembed_fp4.fp4 = reinterpret_cast<uint8_t*>(gpu_alloc(fp4_bytes));
+        pruned_unembed_fp4.sc  = reinterpret_cast<uint8_t*>(gpu_alloc(sc_bytes));
+        q4df_gather_rows_u8_kernel<<<(unsigned)((fp4_bytes + 255) / 256), 256, 0, stream>>>(
+            lm_head_fp4_src, d_draft_to_target, pruned_unembed_fp4.fp4, draft_vocab_size, fp4_row);
+        q4df_gather_rows_u8_kernel<<<(unsigned)((sc_bytes + 255) / 256), 256, 0, stream>>>(
+            lm_head_sc_src, d_draft_to_target, pruned_unembed_fp4.sc, draft_vocab_size, sc_row);
+        pruned_unembed_gscale = lm_head_gscale;
+    } else {
+        throw std::runtime_error("Qwen4DFlash2::load requires either BF16 unembed_w or NVFP4 lm_head_fp4_src");
+    }
+    if (!target_embed_w) {
+        if (!stream_embed_row_fn) {
+            throw std::runtime_error("Qwen4DFlash2::load requires either BF16 embed_w or stream_embed_row_fn");
+        }
+        d_mask_embed = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * (size_t)hidden_size));
+        d_anchor_embed = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * (size_t)hidden_size));
+        stream_embed_row_fn(mask_id, d_mask_embed);
     }
 
     // Allocate per-slot KV caches
@@ -631,12 +700,20 @@ void Qwen4DFlash2::draft_tokens_batch(const int32_t* h_anchors, const int32_t* h
         Q4DF_CUDA_CHECK(cudaMemcpyAsync(d_at, &anchor_tok, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
         Q4DF_CUDA_CHECK(cudaMemcpyAsync(d_ap, &anchor_pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
         Q4DF_CUDA_CHECK(cudaMemcpyAsync(d_sp, &sp, sizeof(DFlash2SelectParams), cudaMemcpyHostToDevice, stream));
+        if (!target_embed_w && stream_embed_row_fn) {
+            stream_embed_row_fn(anchor_tok, d_anchor_embed);
+        }
 
         auto run_draft_gpu = [&]() {
             {
                 int n = B * hidden_size;
-                q4df_embed_block_kernel<<<(n + 255) / 256, 256, 0, stream>>>(
-                    d_at, mask_id, target_embed_w, d_res, B, hidden_size);
+                if (target_embed_w) {
+                    q4df_embed_block_kernel<<<(n + 255) / 256, 256, 0, stream>>>(
+                        d_at, mask_id, target_embed_w, d_res, B, hidden_size);
+                } else {
+                    q4df_embed_block_stream_kernel<<<(n + 255) / 256, 256, 0, stream>>>(
+                        d_anchor_embed, d_mask_embed, d_res, B, hidden_size);
+                }
             }
 
             for (int l = 0; l < num_layers; ++l) {
@@ -691,7 +768,13 @@ void Qwen4DFlash2::draft_tokens_batch(const int32_t* h_anchors, const int32_t* h
                 }
             }
 
-            linear_proj(d_x, d_pruned_unembed, pruned_unembed_fp4, d_logits_bf16, nd, draft_vocab_size, hidden_size);
+            if (pruned_unembed_gscale != 1.0f || !d_pruned_unembed) {
+                launch_qwen4_nvfp4_w4a16_scaled(
+                    d_x, pruned_unembed_fp4.fp4, pruned_unembed_fp4.sc, pruned_unembed_gscale,
+                    d_logits_bf16, nd, draft_vocab_size, hidden_size, stream);
+            } else {
+                linear_proj(d_x, d_pruned_unembed, pruned_unembed_fp4, d_logits_bf16, nd, draft_vocab_size, hidden_size);
+            }
             launch_dflash2_topk16_bf16(d_logits_bf16, d_top_v, d_top_i, d_draft_to_target, nd, draft_vocab_size, stream);
 
             linear_proj(d_x, df2_sel_hproj, df2_sel_hproj_fp4, d_h_sel, nd, sel_rank, hidden_size);
