@@ -403,7 +403,7 @@ DASH_CXXFLAGS := -O2 -std=c++20 -Isrc -Wall -Wextra -Wno-unused-function -pthrea
 warpgrid-tui: tools/warpgrid_tui.cpp src/ultralight_dash.hpp src/json.hpp
 	$(DASH_CXX) $(DASH_CXXFLAGS) tools/warpgrid_tui.cpp -o warpgrid-tui $(if $(filter Darwin,$(UNAME_S)),,-s)
 
-warpgrid-dash: tools/warpgrid_dash_gtk.cpp src/ultralight_dash.hpp src/json.hpp
+warpgrid-dash: warpgrid-tui tools/warpgrid_dash_gtk.cpp src/ultralight_dash.hpp src/json.hpp
 	$(DASH_CXX) $(DASH_CXXFLAGS) tools/warpgrid_dash_gtk.cpp -o warpgrid-dash $$(pkg-config --cflags --libs gtk4) $(if $(filter Darwin,$(UNAME_S)),,-s)
 
 tests/test_ultralight_dash: tests/test_ultralight_dash.cpp src/ultralight_dash.hpp src/json.hpp
@@ -412,7 +412,11 @@ tests/test_ultralight_dash: tests/test_ultralight_dash.cpp src/ultralight_dash.h
 test-ultralight-dash: tests/test_ultralight_dash
 	./tests/test_ultralight_dash
 
-clean-ultralight-dash:
-	rm -f warpgrid-tui warpgrid-dash tests/test_ultralight_dash
+test-ultralight-dash-asan: tests/test_ultralight_dash.cpp src/ultralight_dash.hpp src/json.hpp
+	$(DASH_CXX) -O1 -g -std=c++20 -Isrc -Wall -Wextra -Wno-unused-function -pthread -fsanitize=address,undefined -fno-omit-frame-pointer tests/test_ultralight_dash.cpp -o tests/test_ultralight_dash_asan
+	ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./tests/test_ultralight_dash_asan
 
-.PHONY: bench-test bench-render bench-check bench-pr test-ultralight-dash clean-ultralight-dash
+clean-ultralight-dash:
+	rm -f warpgrid-tui warpgrid-dash tests/test_ultralight_dash tests/test_ultralight_dash_asan
+
+.PHONY: bench-test bench-render bench-check bench-pr test-ultralight-dash test-ultralight-dash-asan clean-ultralight-dash

@@ -65,18 +65,121 @@ static const char* kSampleStatusJson = R"({
 })";
 
 static int test_url_parser() {
+    // Default port matches WarpGrid server default (8888)
+    warpgrid::dash::ParsedUrl def_u;
+    CHECK(def_u.port == 8888);
+    warpgrid::dash::RenderOptions def_opt;
+    CHECK(def_opt.endpoint == "http://127.0.0.1:8888");
+
+    auto u0 = warpgrid::dash::parse_http_url("http://127.0.0.1");
+    CHECK(u0.valid && u0.host == "127.0.0.1" && u0.port == 8888 &&
+          warpgrid::dash::format_host_header(u0) == "127.0.0.1:8888");
+
     auto u1 = warpgrid::dash::parse_http_url("http://127.0.0.1:38471");
     CHECK(u1.valid && u1.host == "127.0.0.1" && u1.port == 38471 && u1.base_path.empty());
-    auto u2 = warpgrid::dash::parse_http_url("localhost:8080/api/");
-    CHECK(u2.valid && u2.host == "localhost" && u2.port == 8080 && u2.base_path == "/api");
+    auto u2 = warpgrid::dash::parse_http_url("localhost:8888/api/");
+    CHECK(u2.valid && u2.host == "localhost" && u2.port == 8888 && u2.base_path == "/api");
+
+    // IPv6 bracket form + Host header formatting + strict port digit validation
     auto u3 = warpgrid::dash::parse_http_url("http://[::1]:9090");
-    CHECK(u3.valid && u3.host == "::1" && u3.port == 9090);
+    CHECK(u3.valid && u3.is_ipv6 && u3.host == "::1" && u3.port == 9090 &&
+          warpgrid::dash::format_host_header(u3) == "[::1]:9090");
+    auto u3b = warpgrid::dash::parse_http_url("http://[::1]");
+    CHECK(u3b.valid && u3b.is_ipv6 && u3b.port == 8888 &&
+          warpgrid::dash::format_host_header(u3b) == "[::1]:8888");
+    CHECK(!warpgrid::dash::parse_http_url("http://[::1]:80abc").valid);
+    CHECK(!warpgrid::dash::parse_http_url("http://[::1]:").valid);
+    CHECK(!warpgrid::dash::parse_http_url("http://[::1]:99999").valid);
+    CHECK(!warpgrid::dash::parse_http_url("http://[]").valid);
+    CHECK(!warpgrid::dash::parse_http_url("http://::1:8888").valid);
+
+    // Reject https, out-of-range port, and CRLF / whitespace / control smuggling
     auto u4 = warpgrid::dash::parse_http_url("https://example.com");
     CHECK(!u4.valid);
     auto u5 = warpgrid::dash::parse_http_url("http://127.0.0.1:99999");
     CHECK(!u5.valid);
+    CHECK(!warpgrid::dash::parse_http_url("http://127.0.0.1:8888/a\r\nX-Injected: 1").valid);
+    CHECK(!warpgrid::dash::parse_http_url("http://127.0.0.1:8888/a HTTP/1.1").valid);
+    CHECK(!warpgrid::dash::parse_http_url("http://evil.com\r\nX: 1:8888").valid);
+    CHECK(!warpgrid::dash::parse_http_url("http://127.0.0.1:8888/foo\nbar").valid);
+
+    // Reject CRLF / control chars in API key before connecting
+    auto bad_key = warpgrid::dash::fetch_status("http://127.0.0.1:8888", "key\r\nX-Evil: 1", 200);
+    CHECK(!bad_key.ok && bad_key.error.find("Invalid API key") != std::string::npos);
+
     ++g_pass;
     std::printf("[PASS] test_url_parser\n");
+    return 0;
+}
+
+static int test_security_sanitization_and_chunked_overflow() {
+    // 1. ANSI CSI, OSC, C0, C1 (UTF-8 and raw 8-bit) terminal escape stripping while preserving valid UTF-8
+    std::string raw = "Qwen4\x1b[31m-35B\x1b[0m \x1b]0;pwned\x07\x1b]52;c;abc\x1b\\ok\r\n\t\xC2\x9B" "2J\x9B" "31m café";
+    std::string clean = warpgrid::dash::sanitize_terminal_text(raw);
+    CHECK(clean.find('\x1b') == std::string::npos);
+    CHECK(clean.find('\r') == std::string::npos);
+    CHECK(clean.find('\n') == std::string::npos);
+    CHECK(clean.find('\x07') == std::string::npos);
+    CHECK(clean.find("pwned") == std::string::npos);
+    CHECK(clean.find("Qwen4-35B") != std::string::npos);
+    CHECK(clean.find("café") != std::string::npos);
+
+    // Raw & UTF-8 C1 OSC/DCS/APC string introducers + C1 ST (0x9C and 0xC2 0x9C) terminators
+    CHECK(warpgrid::dash::sanitize_terminal_text("\x9d" "52;c;PAYLOAD\x07" "ok") == "ok");
+    CHECK(warpgrid::dash::sanitize_terminal_text("\xC2\x9D" "0;secret\xC2\x9C" "visible") == "visible");
+    CHECK(warpgrid::dash::sanitize_terminal_text("\x90" "dcs_payload\x9c" "after") == "after");
+    CHECK(warpgrid::dash::sanitize_terminal_text("\xC2\x9F" "apc_body\x1b\\" "clean") == "clean");
+    CHECK(warpgrid::dash::sanitize_terminal_text("pre\x9e" "pm_secret\xC2\x9C" "post") == "prepost");
+    // UTF-8 continuation byte 0x9C inside valid UTF-8 (e.g. U+00DC 'Ü' = 0xC3 0x9C) must NOT prematurely end OSC
+    CHECK(warpgrid::dash::sanitize_terminal_text("\x1b]0;\xC3\x9C" "hidden\x07visible") == "visible");
+
+    // Verify untrusted server fields in render_tui_frame are sanitized
+    warpgrid::dash::StatusSnapshot evil;
+    evil.ok = true;
+    evil.model = "Bad\x1b[2JModel\rX";
+    evil.backend = "CUDA\x1b]0;title\x07";
+    evil.version = "v1\n\r";
+    evil.profile_available = true;
+    evil.gpu_name = "GPU\x1b[31m4050";
+    warpgrid::dash::SlotInfo sl;
+    sl.active = true;
+    sl.parse_mode = "tool\x1b[5m";
+    evil.slots.push_back(sl);
+    warpgrid::dash::RecentRequestInfo rr;
+    rr.req_id = "id\x1b[31m1";
+    rr.finish_reason = "stop\r\nfake";
+    evil.recent_requests.push_back(rr);
+
+    warpgrid::dash::RenderOptions opt;
+    opt.color = false;
+    opt.unicode = false;
+    opt.interactive_footer = false;
+    std::string frame = warpgrid::dash::render_tui_frame(evil, {}, opt);
+    CHECK(frame.find('\x1b') == std::string::npos);
+    CHECK(frame.find('\r') == std::string::npos);
+    CHECK(frame.find("BadModelX") != std::string::npos);
+    CHECK(frame.find("title") == std::string::npos);
+
+    // Offline error path also sanitized
+    warpgrid::dash::StatusSnapshot off;
+    off.ok = false;
+    off.error = "err\x1b[31mboom\r\n";
+    std::string oframe = warpgrid::dash::render_tui_frame(off, {}, opt);
+    CHECK(oframe.find('\x1b') == std::string::npos);
+    CHECK(oframe.find('\r') == std::string::npos);
+    CHECK(oframe.find("errboom") != std::string::npos);
+
+    // 2. Chunked body decoder: normal + huge hex overflow values (zero wrap/UB under ASan/UBSan)
+    CHECK(warpgrid::dash::decode_chunked_body("5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n") == "hello world");
+    std::string ov1 = warpgrid::dash::decode_chunked_body("FFFFFFFFFFFFFFFF\r\nabc");
+    CHECK(ov1.empty() || ov1 == "abc");
+    std::string ov2 = warpgrid::dash::decode_chunked_body("7fffffffffffffff\r\nabc");
+    CHECK(ov2 == "abc");
+    std::string ov3 = warpgrid::dash::decode_chunked_body("FFFFFFFFFFFFFFFE\r\nxyz");
+    CHECK(ov3 == "xyz");
+
+    ++g_pass;
+    std::printf("[PASS] test_security_sanitization_and_chunked_overflow\n");
     return 0;
 }
 
@@ -232,10 +335,170 @@ static int test_loopback_http_fetch_and_auth() {
     return 0;
 }
 
+static int test_total_request_deadline_trickle() {
+    int srv = ::socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(srv >= 0);
+    int yes = 1;
+    ::setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    CHECK(::bind(srv, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    socklen_t alen = sizeof(addr);
+    CHECK(::getsockname(srv, reinterpret_cast<sockaddr*>(&addr), &alen) == 0);
+    int port = ntohs(addr.sin_port);
+    CHECK(::listen(srv, 2) == 0);
+
+    std::atomic<bool> stop_srv{false};
+    std::thread th([&]() {
+        int c = ::accept(srv, nullptr, nullptr);
+        if (c < 0) return;
+        char req[512];
+        (void)::recv(c, req, sizeof(req), 0);
+        // Trickle 1 byte every 40ms; a per-poll timeout would stall forever, total deadline must abort!
+#ifdef SO_NOSIGPIPE
+        int nosig = 1;
+        ::setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
+#endif
+#ifdef MSG_NOSIGNAL
+        constexpr int kSrvSendFlags = MSG_NOSIGNAL;
+#else
+        constexpr int kSrvSendFlags = 0;
+#endif
+        const char* hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"model\":";
+        for (size_t i = 0; hdr[i] != '\0' && !stop_srv.load(); ++i) {
+            if (::send(c, &hdr[i], 1, kSrvSendFlags) <= 0) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        }
+        ::close(c);
+    });
+
+    auto t0 = std::chrono::steady_clock::now();
+    auto snap = warpgrid::dash::fetch_status("http://127.0.0.1:" + std::to_string(port), "", 180);
+    auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    stop_srv.store(true);
+    th.join();
+    ::close(srv);
+
+    CHECK(!snap.ok);
+    CHECK(snap.error.find("timeout") != std::string::npos || snap.error.find("Timeout") != std::string::npos);
+    CHECK(elapsed_ms < 800);
+    ++g_pass;
+    std::printf("[PASS] test_total_request_deadline_trickle (aborted in %lld ms)\n", (long long)elapsed_ms);
+    return 0;
+}
+
+static int test_nonblocking_write_deadline() {
+    // Peer accepts TCP connection and never reads while client sends an oversized request
+    // (> loopback socket send+recv buffers). Because socket stays O_NONBLOCK after connect,
+    // send() must not block past timeout_ms and must abort with Write timeout.
+    int srv = ::socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(srv >= 0);
+    int yes = 1;
+    ::setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    int small_rcv = 4096;
+    ::setsockopt(srv, SOL_SOCKET, SO_RCVBUF, &small_rcv, sizeof(small_rcv));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    CHECK(::bind(srv, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    socklen_t alen = sizeof(addr);
+    CHECK(::getsockname(srv, reinterpret_cast<sockaddr*>(&addr), &alen) == 0);
+    int port = ntohs(addr.sin_port);
+    CHECK(::listen(srv, 2) == 0);
+
+    std::atomic<bool> stop_srv{false};
+    std::thread th([&]() {
+        int c = ::accept(srv, nullptr, nullptr);
+        if (c < 0) return;
+        while (!stop_srv.load()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        ::close(c);
+    });
+
+    // 8 MiB API key exceeds Linux/macOS loopback TCP buffers so send() must hit EAGAIN and wait on poll().
+    std::string huge_key(8 * 1024 * 1024, 'K');
+    auto t0 = std::chrono::steady_clock::now();
+    auto snap = warpgrid::dash::fetch_status("http://127.0.0.1:" + std::to_string(port), huge_key, 180);
+    auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    stop_srv.store(true);
+    th.join();
+    ::close(srv);
+
+    CHECK(!snap.ok);
+    CHECK(snap.error.find("Write timeout") != std::string::npos);
+    CHECK(elapsed_ms < 1000);
+    ++g_pass;
+    std::printf("[PASS] test_nonblocking_write_deadline (aborted in %lld ms)\n", (long long)elapsed_ms);
+    return 0;
+}
+
+static int test_bounded_dns_resolution() {
+    // 1. Numeric IPv4 & IPv6 fast-path (no DNS call / no thread spawn)
+    std::vector<warpgrid::dash::ResolvedAddr> addrs;
+    std::string err;
+    auto u4 = warpgrid::dash::parse_http_url("http://127.0.0.1:8888");
+    CHECK(u4.valid && warpgrid::dash::try_parse_ip_literal(u4, addrs) && addrs.size() == 1 && addrs[0].family == AF_INET);
+    addrs.clear();
+    auto u6 = warpgrid::dash::parse_http_url("http://[::1]:9090");
+    CHECK(u6.valid && warpgrid::dash::try_parse_ip_literal(u6, addrs) && addrs.size() == 1 && addrs[0].family == AF_INET6);
+
+    // 2. Slow resolver must abort cleanly at deadline
+    auto worker_done = std::make_shared<std::atomic<bool>>(false);
+    auto t0 = std::chrono::steady_clock::now();
+    auto deadline = t0 + std::chrono::milliseconds(80);
+    addrs.clear();
+    err.clear();
+    bool ok = warpgrid::dash::resolve_with_deadline(
+        [worker_done](std::vector<warpgrid::dash::ResolvedAddr>&, std::string&) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(260));
+            worker_done->store(true);
+        },
+        deadline, addrs, err);
+    auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    CHECK(!ok);
+    CHECK(err.find("DNS resolve timeout") != std::string::npos);
+    CHECK(elapsed_ms < 220);
+
+    // Wait for detached test worker to finish cleanly before process exit
+    for (int i = 0; i < 60 && !worker_done->load(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(worker_done->load());
+
+    // 3. Fast resolver completes before deadline
+    addrs.clear();
+    err.clear();
+    bool ok_fast = warpgrid::dash::resolve_with_deadline(
+        [](std::vector<warpgrid::dash::ResolvedAddr>& out, std::string&) {
+            warpgrid::dash::ResolvedAddr ra{};
+            ra.family = AF_INET;
+            ra.addrlen = sizeof(sockaddr_in);
+            out.push_back(ra);
+        },
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(500),
+        addrs, err);
+    CHECK(ok_fast && addrs.size() == 1);
+
+    ++g_pass;
+    std::printf("[PASS] test_bounded_dns_resolution (slow abort in %lld ms)\n", (long long)elapsed_ms);
+    return 0;
+}
+
 int main() {
     if (test_url_parser() != 0) return 1;
+    if (test_security_sanitization_and_chunked_overflow() != 0) return 1;
     if (test_parse_and_render() != 0) return 1;
     if (test_loopback_http_fetch_and_auth() != 0) return 1;
+    if (test_total_request_deadline_trickle() != 0) return 1;
+    if (test_nonblocking_write_deadline() != 0) return 1;
+    if (test_bounded_dns_resolution() != 0) return 1;
     std::printf("Ultralight dashboard tests: %d passed, 0 failed\n", g_pass);
     return 0;
 }

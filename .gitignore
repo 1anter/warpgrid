@@ -23,6 +23,7 @@ tests/test_metal_kernels
 .DS_Store
 tests/test_vulkan_kernels
 tests/test_ultralight_dash
+tests/test_ultralight_dash_asan
 
 # Local demo recordings
 assets/demo-x/

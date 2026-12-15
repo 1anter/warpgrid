@@ -53,7 +53,7 @@ struct TermGuard {
 void print_usage(const char* prog) {
     std::fprintf(stderr,
                  "Usage: %s [options]\n"
-                 "  --url <http://host:port>   WarpGrid server base URL (default: http://127.0.0.1:8080 or $WARPGRID_URL)\n"
+                 "  --url <http://host:port>   WarpGrid server base URL (default: http://127.0.0.1:8888 or $WARPGRID_URL)\n"
                  "  --api-key <key>            Optional Bearer API key (or $WARPGRID_API_KEY)\n"
                  "  --interval <ms>            Poll interval in ms (100..10000, default: 500)\n"
                  "  --once                     Fetch once, print frame to stdout, and exit (0 if OK, 1 if offline)\n"
@@ -118,6 +118,7 @@ int main(int argc, char** argv) {
 
     std::vector<double> ring;
     constexpr size_t kMaxRing = 60;
+    bool stdin_open = true;
 
     while (!g_stop) {
         auto snap = warpgrid::dash::fetch_status(opt.endpoint, api_key);
@@ -150,31 +151,45 @@ int main(int argc, char** argv) {
         std::fputs("\x1b[J", stdout);
         std::fflush(stdout);
 
-        // Wait up to interval_ms while handling interactive keys.
+        // Wait up to interval_ms while handling interactive keys (zero CPU spin if stdin is EOF/closed).
         auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(opt.interval_ms);
         while (!g_stop) {
             auto now = std::chrono::steady_clock::now();
             if (now >= deadline) break;
             int rem_ms = static_cast<int>(
                 std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+            if (!stdin_open) {
+                (void)::poll(nullptr, 0, std::max(1, rem_ms));
+                continue;
+            }
             struct pollfd pfd{STDIN_FILENO, POLLIN, 0};
             int pr = ::poll(&pfd, 1, std::max(1, rem_ms));
-            if (pr > 0 && (pfd.revents & POLLIN)) {
-                char ch = 0;
-                if (::read(STDIN_FILENO, &ch, 1) == 1) {
-                    if (ch == 'q' || ch == 'Q' || ch == 3) {
-                        g_stop = 1;
-                        break;
+            if (pr > 0) {
+                if (pfd.revents & POLLIN) {
+                    char ch = 0;
+                    ssize_t nr = ::read(STDIN_FILENO, &ch, 1);
+                    if (nr == 0 || (nr < 0 && errno != EINTR && errno != EAGAIN)) {
+                        stdin_open = false;
+                        continue;
                     }
-                    if (ch == 'r' || ch == 'R') break;
-                    if (ch == '+' || ch == '=') {
-                        opt.interval_ms = std::max(100, opt.interval_ms - 100);
-                        break;
+                    if (nr == 1) {
+                        if (ch == 'q' || ch == 'Q' || ch == 3) {
+                            g_stop = 1;
+                            break;
+                        }
+                        if (ch == 'r' || ch == 'R') break;
+                        if (ch == '+' || ch == '=') {
+                            opt.interval_ms = std::max(100, opt.interval_ms - 100);
+                            break;
+                        }
+                        if (ch == '-' || ch == '_') {
+                            opt.interval_ms = std::min(10000, opt.interval_ms + 100);
+                            break;
+                        }
                     }
-                    if (ch == '-' || ch == '_') {
-                        opt.interval_ms = std::min(10000, opt.interval_ms + 100);
-                        break;
-                    }
+                } else if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) {
+                    stdin_open = false;
+                    continue;
                 }
             }
         }

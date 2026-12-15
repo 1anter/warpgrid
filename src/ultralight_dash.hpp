@@ -9,21 +9,28 @@
 #include "json.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iomanip>
+#include <memory>
+#include <mutex>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netdb.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -126,10 +133,160 @@ struct StatusSnapshot {
 
 struct ParsedUrl {
     std::string host = "127.0.0.1";
-    int port = 8080;
+    int port = 8888;
     std::string base_path;
+    bool is_ipv6 = false;
     bool valid = false;
 };
+
+inline bool has_ctl_or_crlf(const std::string& s) noexcept {
+    for (unsigned char c : s) {
+        if (c < 0x20u || c == 0x7Fu) return true;
+    }
+    return false;
+}
+
+inline bool has_ws_or_ctl(const std::string& s) noexcept {
+    for (unsigned char c : s) {
+        if (c <= 0x20u || c == 0x7Fu) return true;
+    }
+    return false;
+}
+
+inline bool parse_port_strict(const std::string& port_str, int& out_port) noexcept {
+    if (port_str.empty() || port_str.size() > 5) return false;
+    int val = 0;
+    for (char c : port_str) {
+        if (!std::isdigit(static_cast<unsigned char>(c))) return false;
+        val = val * 10 + (c - '0');
+    }
+    if (val <= 0 || val > 65535) return false;
+    out_port = val;
+    return true;
+}
+
+inline std::string format_host_header(const ParsedUrl& u) {
+    if (u.is_ipv6 || u.host.find(':') != std::string::npos) {
+        return "[" + u.host + "]:" + std::to_string(u.port);
+    }
+    return u.host + ":" + std::to_string(u.port);
+}
+
+inline std::string sanitize_terminal_text(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    const size_t n = s.size();
+    auto skip_csi = [&](size_t j) -> size_t {
+        while (j < n) {
+            unsigned char ch = static_cast<unsigned char>(s[j]);
+            ++j;
+            if (ch >= 0x40u && ch <= 0x7Eu) break;
+        }
+        return j;
+    };
+    auto valid_utf8_len = [&](size_t idx) noexcept -> size_t {
+        unsigned char b0 = static_cast<unsigned char>(s[idx]);
+        size_t sl = 0;
+        if (b0 >= 0xC2u && b0 <= 0xDFu) sl = 2;
+        else if (b0 >= 0xE0u && b0 <= 0xEFu) sl = 3;
+        else if (b0 >= 0xF0u && b0 <= 0xF4u) sl = 4;
+        if (sl < 2 || idx + sl > n) return 0;
+        for (size_t k = 1; k < sl; ++k) {
+            if ((static_cast<unsigned char>(s[idx + k]) & 0xC0u) != 0x80u) return 0;
+        }
+        return sl;
+    };
+    auto skip_st_string = [&](size_t j) -> size_t {
+        while (j < n) {
+            unsigned char ch = static_cast<unsigned char>(s[j]);
+            if (ch == 0x07u) {
+                ++j;
+                break;
+            }
+            if (ch == 0x1Bu && j + 1 < n && s[j + 1] == '\\') {
+                j += 2;
+                break;
+            }
+            if (ch == 0xC2u && j + 1 < n && static_cast<unsigned char>(s[j + 1]) == 0x9Cu) {
+                j += 2;
+                break;
+            }
+            if (size_t ulen = valid_utf8_len(j); ulen >= 2) {
+                j += ulen;
+                continue;
+            }
+            if (ch == 0x9Cu) {
+                ++j;
+                break;
+            }
+            ++j;
+        }
+        return j;
+    };
+    auto is_c1_st_introducer = [](unsigned char b) noexcept -> bool {
+        return b == 0x90u || b == 0x98u || b == 0x9Du || b == 0x9Eu || b == 0x9Fu;
+    };
+    for (size_t i = 0; i < n; ) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c == 0x1Bu) {
+            if (i + 1 >= n) break;
+            unsigned char nxt = static_cast<unsigned char>(s[i + 1]);
+            if (nxt == '[') {
+                i = skip_csi(i + 2);
+            } else if (nxt == ']' || nxt == 'P' || nxt == '_' || nxt == '^' || nxt == 'X') {
+                i = skip_st_string(i + 2);
+            } else {
+                i += (nxt >= 0x20u && nxt <= 0x7Eu) ? 2 : 1;
+            }
+            continue;
+        }
+        if (c < 0x20u || c == 0x7Fu) {
+            if (c == '\t') out.push_back(' ');
+            ++i;
+            continue;
+        }
+        if (c < 0x80u) {
+            out.push_back(static_cast<char>(c));
+            ++i;
+            continue;
+        }
+        // UTF-8 C1 controls (U+0080..U+009F = 0xC2 0x80..0x9F)
+        if (c == 0xC2u && i + 1 < n) {
+            unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+            if (b1 >= 0x80u && b1 <= 0x9Fu) {
+                if (b1 == 0x9Bu) i = skip_csi(i + 2);
+                else if (is_c1_st_introducer(b1)) i = skip_st_string(i + 2);
+                else i += 2;
+                continue;
+            }
+        }
+        // Preserve valid UTF-8 multibyte sequences; drop raw non-UTF-8 C1/control bytes.
+        size_t seq_len = 0;
+        if (c >= 0xC2u && c <= 0xDFu) seq_len = 2;
+        else if (c >= 0xE0u && c <= 0xEFu) seq_len = 3;
+        else if (c >= 0xF0u && c <= 0xF4u) seq_len = 4;
+        if (seq_len >= 2 && i + seq_len <= n) {
+            bool ok_utf8 = true;
+            for (size_t k = 1; k < seq_len; ++k) {
+                unsigned char cc = static_cast<unsigned char>(s[i + k]);
+                if ((cc & 0xC0u) != 0x80u) { ok_utf8 = false; break; }
+            }
+            if (ok_utf8) {
+                out.append(s, i, seq_len);
+                i += seq_len;
+                continue;
+            }
+        }
+        if (c == 0x9Bu) {
+            i = skip_csi(i + 1);
+        } else if (is_c1_st_introducer(c)) {
+            i = skip_st_string(i + 1);
+        } else {
+            ++i;
+        }
+    }
+    return out;
+}
 
 inline ParsedUrl parse_http_url(const std::string& raw) {
     ParsedUrl out;
@@ -137,7 +294,7 @@ inline ParsedUrl parse_http_url(const std::string& raw) {
     // Strip leading/trailing whitespace.
     while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
     while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
-    if (s.empty()) return out;
+    if (s.empty() || has_ctl_or_crlf(s)) return out;
 
     if (s.rfind("http://", 0) == 0) {
         s = s.substr(7);
@@ -150,37 +307,37 @@ inline ParsedUrl parse_http_url(const std::string& raw) {
     std::string authority = (slash == std::string::npos) ? s : s.substr(0, slash);
     out.base_path = (slash == std::string::npos) ? "" : s.substr(slash);
     while (!out.base_path.empty() && out.base_path.back() == '/') out.base_path.pop_back();
-    if (authority.empty()) return out;
+    if (authority.empty() || has_ws_or_ctl(authority) || has_ws_or_ctl(out.base_path)) return out;
 
-    // IPv6 bracket form: [::1]:8080
+    // IPv6 bracket form: [::1]:8888
     if (authority.front() == '[') {
         size_t rb = authority.find(']');
         if (rb == std::string::npos) return out;
         out.host = authority.substr(1, rb - 1);
+        out.is_ipv6 = true;
+        if (out.host.empty() || out.host.find('[') != std::string::npos || out.host.find(']') != std::string::npos) {
+            return out;
+        }
         if (rb + 1 < authority.size()) {
             if (authority[rb + 1] != ':') return out;
-            int p = std::atoi(authority.substr(rb + 2).c_str());
-            if (p <= 0 || p > 65535) return out;
+            int p = 0;
+            if (!parse_port_strict(authority.substr(rb + 2), p)) return out;
             out.port = p;
         }
     } else {
         size_t colon = authority.rfind(':');
         if (colon != std::string::npos) {
             out.host = authority.substr(0, colon);
-            std::string port_str = authority.substr(colon + 1);
-            if (port_str.empty()) return out;
-            for (char c : port_str) {
-                if (!std::isdigit(static_cast<unsigned char>(c))) return out;
-            }
-            int p = std::atoi(port_str.c_str());
-            if (p <= 0 || p > 65535) return out;
+            int p = 0;
+            if (!parse_port_strict(authority.substr(colon + 1), p)) return out;
             out.port = p;
         } else {
             out.host = authority;
         }
+        if (out.host.find(':') != std::string::npos) return out; // Unbracketed IPv6 literal is ambiguous
     }
 
-    if (out.host.empty()) return out;
+    if (out.host.empty() || has_ws_or_ctl(out.host)) return out;
     out.valid = true;
     return out;
 }
@@ -194,18 +351,19 @@ inline std::string decode_chunked_body(const std::string& raw) {
         std::string hex_len = raw.substr(pos, line_end - pos);
         size_t semi = hex_len.find(';');
         if (semi != std::string::npos) hex_len.resize(semi);
+        errno = 0;
         char* endptr = nullptr;
         unsigned long chunk_sz = std::strtoul(hex_len.c_str(), &endptr, 16);
-        if (endptr == hex_len.c_str()) break;
+        if (endptr == hex_len.c_str() || errno == ERANGE) break;
         pos = line_end + 2;
         if (chunk_sz == 0) break;
-        if (pos + chunk_sz > raw.size()) {
+        if (chunk_sz > raw.size() - pos) {
             out.append(raw.data() + pos, raw.size() - pos);
             break;
         }
         out.append(raw.data() + pos, chunk_sz);
         pos += chunk_sz;
-        if (pos + 2 <= raw.size() && raw[pos] == '\r' && raw[pos + 1] == '\n') pos += 2;
+        if (raw.size() - pos >= 2 && raw[pos] == '\r' && raw[pos + 1] == '\n') pos += 2;
     }
     return out;
 }
@@ -384,62 +542,233 @@ inline StatusSnapshot parse_status_json(const std::string& body) {
     return snap;
 }
 
+struct ResolvedAddr {
+    int family = AF_UNSPEC;
+    int socktype = SOCK_STREAM;
+    int protocol = 0;
+    sockaddr_storage addr{};
+    socklen_t addrlen = 0;
+};
+
+inline bool try_parse_ip_literal(const ParsedUrl& u, std::vector<ResolvedAddr>& out) {
+    if (!u.is_ipv6) {
+        sockaddr_in sin{};
+        if (::inet_pton(AF_INET, u.host.c_str(), &sin.sin_addr) == 1) {
+            sin.sin_family = AF_INET;
+            sin.sin_port = htons(static_cast<uint16_t>(u.port));
+            ResolvedAddr ra{};
+            ra.family = AF_INET;
+            ra.socktype = SOCK_STREAM;
+            ra.protocol = 0;
+            std::memcpy(&ra.addr, &sin, sizeof(sin));
+            ra.addrlen = static_cast<socklen_t>(sizeof(sin));
+            out.push_back(ra);
+            return true;
+        }
+    }
+    sockaddr_in6 sin6{};
+    if (::inet_pton(AF_INET6, u.host.c_str(), &sin6.sin6_addr) == 1) {
+        sin6.sin6_family = AF_INET6;
+        sin6.sin6_port = htons(static_cast<uint16_t>(u.port));
+        ResolvedAddr ra{};
+        ra.family = AF_INET6;
+        ra.socktype = SOCK_STREAM;
+        ra.protocol = 0;
+        std::memcpy(&ra.addr, &sin6, sizeof(sin6));
+        ra.addrlen = static_cast<socklen_t>(sizeof(sin6));
+        out.push_back(ra);
+        return true;
+    }
+    return false;
+}
+
+inline std::atomic<int>& inflight_dns_counter() noexcept {
+    static std::atomic<int> g_inflight_dns{0};
+    return g_inflight_dns;
+}
+
+template <typename ResolverFn>
+inline bool resolve_with_deadline(ResolverFn&& fn,
+                                  std::chrono::steady_clock::time_point deadline,
+                                  std::vector<ResolvedAddr>& out_addrs,
+                                  std::string& out_err) {
+    if (std::chrono::steady_clock::now() >= deadline) {
+        out_err = "DNS resolve timeout";
+        return false;
+    }
+    auto& inflight = inflight_dns_counter();
+    constexpr int kMaxInflightDns = 4;
+    int cur = inflight.load(std::memory_order_relaxed);
+    while (cur < kMaxInflightDns &&
+           !inflight.compare_exchange_weak(cur, cur + 1, std::memory_order_acq_rel)) {
+    }
+    if (cur >= kMaxInflightDns) {
+        out_err = "DNS resolve timeout (resolver busy)";
+        return false;
+    }
+
+    struct ResolveState {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool done = false;
+        std::vector<ResolvedAddr> addrs;
+        std::string err;
+    };
+    auto st = std::make_shared<ResolveState>();
+    try {
+        std::thread([st, fn = std::forward<ResolverFn>(fn)]() mutable {
+            struct Guard {
+                ~Guard() { inflight_dns_counter().fetch_sub(1, std::memory_order_release); }
+            } guard;
+            std::vector<ResolvedAddr> local_addrs;
+            std::string local_err;
+            fn(local_addrs, local_err);
+            {
+                std::lock_guard<std::mutex> lk(st->mu);
+                st->addrs = std::move(local_addrs);
+                st->err = std::move(local_err);
+                st->done = true;
+            }
+            st->cv.notify_one();
+        }).detach();
+    } catch (...) {
+        inflight.fetch_sub(1, std::memory_order_release);
+        out_err = "DNS resolve failed: unable to spawn resolver thread";
+        return false;
+    }
+
+    std::unique_lock<std::mutex> lk(st->mu);
+    if (!st->cv.wait_until(lk, deadline, [&]() { return st->done; })) {
+        out_err = "DNS resolve timeout";
+        return false;
+    }
+    if (st->addrs.empty()) {
+        out_err = st->err.empty() ? "DNS resolve failed" : st->err;
+        return false;
+    }
+    out_addrs = std::move(st->addrs);
+    return true;
+}
+
+inline bool resolve_endpoints_with_deadline(const ParsedUrl& u,
+                                            std::chrono::steady_clock::time_point deadline,
+                                            std::vector<ResolvedAddr>& out_addrs,
+                                            std::string& out_err) {
+    out_addrs.clear();
+    if (try_parse_ip_literal(u, out_addrs)) return true;
+
+    const std::string host = u.host;
+    const std::string port_s = std::to_string(u.port);
+    const int family_hint = u.is_ipv6 ? AF_INET6 : AF_UNSPEC;
+    return resolve_with_deadline(
+        [host, port_s, family_hint](std::vector<ResolvedAddr>& addrs, std::string& err) {
+            struct addrinfo hints{};
+            hints.ai_family = family_hint;
+            hints.ai_socktype = SOCK_STREAM;
+            struct addrinfo* res = nullptr;
+            int gai = ::getaddrinfo(host.c_str(), port_s.c_str(), &hints, &res);
+            if (gai != 0 || !res) {
+                err = std::string("DNS resolve failed: ") + ::gai_strerror(gai);
+                if (res) ::freeaddrinfo(res);
+                return;
+            }
+            for (struct addrinfo* p = res; p != nullptr; p = p->ai_next) {
+                if (!p->ai_addr || p->ai_addrlen == 0 ||
+                    static_cast<size_t>(p->ai_addrlen) > sizeof(sockaddr_storage)) {
+                    continue;
+                }
+                ResolvedAddr ra{};
+                ra.family = p->ai_family;
+                ra.socktype = p->ai_socktype;
+                ra.protocol = p->ai_protocol;
+                std::memcpy(&ra.addr, p->ai_addr, static_cast<size_t>(p->ai_addrlen));
+                ra.addrlen = p->ai_addrlen;
+                addrs.push_back(ra);
+            }
+            ::freeaddrinfo(res);
+            if (addrs.empty()) err = "DNS resolve returned no usable addresses";
+        },
+        deadline, out_addrs, out_err);
+}
+
 inline StatusSnapshot fetch_status(const std::string& endpoint_url,
                                    const std::string& api_key = "",
                                    int timeout_ms = 1200) {
     StatusSnapshot snap;
     ParsedUrl u = parse_http_url(endpoint_url);
     if (!u.valid) {
-        snap.error = "Invalid HTTP endpoint URL: " + endpoint_url;
+        snap.error = "Invalid HTTP endpoint URL: " + sanitize_terminal_text(endpoint_url);
+        return snap;
+    }
+    if (has_ctl_or_crlf(api_key)) {
+        snap.error = "Invalid API key (contains control/CRLF characters)";
         return snap;
     }
 
-    struct addrinfo hints{};
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    struct addrinfo* res = nullptr;
-    std::string port_s = std::to_string(u.port);
-    int gai = ::getaddrinfo(u.host.c_str(), port_s.c_str(), &hints, &res);
-    if (gai != 0 || !res) {
-        snap.error = std::string("DNS resolve failed: ") + ::gai_strerror(gai);
+    const int eff_timeout_ms = std::max(1, timeout_ms);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(eff_timeout_ms);
+    auto remaining_ms = [&]() -> int {
+        auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now()).count();
+        return rem > 0 ? static_cast<int>(rem) : 0;
+    };
+
+    std::vector<ResolvedAddr> addrs;
+    std::string resolve_err;
+    if (!resolve_endpoints_with_deadline(u, deadline, addrs, resolve_err)) {
+        snap.error = resolve_err;
         return snap;
     }
 
     int fd = -1;
-    for (struct addrinfo* p = res; p != nullptr; p = p->ai_next) {
-        fd = ::socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+    for (const auto& a : addrs) {
+        int rem = remaining_ms();
+        if (rem <= 0) break;
+        fd = ::socket(a.family, a.socktype, a.protocol);
         if (fd < 0) continue;
+#ifdef SO_NOSIGPIPE
+        int nosig = 1;
+        ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
+#endif
         int flags = ::fcntl(fd, F_GETFL, 0);
-        ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-        int rc = ::connect(fd, p->ai_addr, p->ai_addrlen);
+        if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) {
+            ::close(fd);
+            fd = -1;
+            continue;
+        }
+        // Keep the socket non-blocking for connect, send, and recv so every I/O step
+        // strictly respects the overall request deadline.
+        int rc = ::connect(fd, reinterpret_cast<const sockaddr*>(&a.addr), a.addrlen);
         if (rc == 0) {
-            ::fcntl(fd, F_SETFL, flags);
             break;
         }
         if (errno == EINPROGRESS) {
-            struct pollfd pfd{fd, POLLOUT, 0};
-            int pr = ::poll(&pfd, 1, timeout_ms);
+            int pr = 0;
+            do {
+                rem = remaining_ms();
+                if (rem <= 0) { pr = 0; break; }
+                struct pollfd pfd{fd, POLLOUT, 0};
+                pr = ::poll(&pfd, 1, rem);
+            } while (pr < 0 && errno == EINTR);
             int so_err = 0;
             socklen_t slen = sizeof(so_err);
             if (pr > 0 && ::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) == 0 && so_err == 0) {
-                ::fcntl(fd, F_SETFL, flags);
                 break;
             }
         }
         ::close(fd);
         fd = -1;
     }
-    ::freeaddrinfo(res);
 
     if (fd < 0) {
-        snap.error = "Connection refused/timeout to " + u.host + ":" + port_s;
+        snap.error = "Connection refused/timeout to " + format_host_header(u);
         return snap;
     }
 
     std::string path = u.base_path + "/status";
     std::ostringstream req;
     req << "GET " << path << " HTTP/1.1\r\n"
-        << "Host: " << u.host << ":" << u.port << "\r\n"
+        << "Host: " << format_host_header(u) << "\r\n"
         << "User-Agent: warpgrid-ultralight-dash/1.0\r\n"
         << "Accept: application/json\r\n"
         << "Connection: close\r\n";
@@ -449,15 +778,29 @@ inline StatusSnapshot fetch_status(const std::string& endpoint_url,
     req << "\r\n";
     const std::string req_str = req.str();
 
+#ifdef MSG_NOSIGNAL
+    constexpr int kSendFlags = MSG_NOSIGNAL;
+#else
+    constexpr int kSendFlags = 0;
+#endif
     size_t sent = 0;
     while (sent < req_str.size()) {
-        struct pollfd pfd{fd, POLLOUT, 0};
-        if (::poll(&pfd, 1, timeout_ms) <= 0) {
+        int rem = remaining_ms();
+        if (rem <= 0) {
             ::close(fd);
             snap.error = "Write timeout sending GET /status";
             return snap;
         }
-        ssize_t n = ::send(fd, req_str.data() + sent, req_str.size() - sent, MSG_NOSIGNAL);
+        struct pollfd pfd{fd, POLLOUT, 0};
+        int pr = ::poll(&pfd, 1, rem);
+        if (pr < 0 && errno == EINTR) continue;
+        if (pr <= 0) {
+            ::close(fd);
+            snap.error = "Write timeout sending GET /status";
+            return snap;
+        }
+        ssize_t n = ::send(fd, req_str.data() + sent, req_str.size() - sent, kSendFlags);
+        if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
         if (n <= 0) {
             ::close(fd);
             snap.error = "Socket write error";
@@ -471,11 +814,32 @@ inline StatusSnapshot fetch_status(const std::string& endpoint_url,
     raw.reserve(8192);
     char buf[4096];
     for (;;) {
+        int rem = remaining_ms();
+        if (rem <= 0) {
+            ::close(fd);
+            snap.error = "Read timeout receiving /status";
+            return snap;
+        }
         struct pollfd pfd{fd, POLLIN, 0};
-        int pr = ::poll(&pfd, 1, timeout_ms);
-        if (pr <= 0) break;
+        int pr = ::poll(&pfd, 1, rem);
+        if (pr < 0 && errno == EINTR) continue;
+        if (pr == 0) {
+            ::close(fd);
+            snap.error = "Read timeout receiving /status";
+            return snap;
+        }
+        if (pr < 0) break;
         ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
-        if (n <= 0) break;
+        if (n < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            if (raw.empty()) {
+                ::close(fd);
+                snap.error = "Socket read error";
+                return snap;
+            }
+            break;
+        }
+        if (n == 0) break;
         if (raw.size() + static_cast<size_t>(n) > kMaxRespBytes) {
             ::close(fd);
             snap.error = "Response exceeded 2 MiB safety cap";
@@ -572,7 +936,7 @@ inline std::string format_uptime(double secs) {
 }
 
 struct RenderOptions {
-    std::string endpoint = "http://127.0.0.1:8080";
+    std::string endpoint = "http://127.0.0.1:8888";
     int interval_ms = 500;
     bool color = true;
     bool unicode = true;
@@ -593,14 +957,19 @@ inline std::string render_tui_frame(const StatusSnapshot& s,
         ? "────────────────────────────────────────────────────────────────────────"
         : "------------------------------------------------------------------------";
 
+    auto clean = [](const std::string& raw, const char* fallback) -> std::string {
+        std::string c = sanitize_terminal_text(raw);
+        return c.empty() ? std::string(fallback) : c;
+    };
+
     std::ostringstream o;
     o << std::fixed;
     o << bold << cyan << "WARPGRID ULTRALIGHT DASHBOARD" << reset
-      << dim << "  [" << opt.endpoint << " | " << opt.interval_ms << "ms]" << reset << "\n"
+      << dim << "  [" << sanitize_terminal_text(opt.endpoint) << " | " << opt.interval_ms << "ms]" << reset << "\n"
       << dim << rule << reset << "\n";
 
     if (!s.ok) {
-        o << bold << red << "OFFLINE / ERROR: " << reset << s.error << "\n";
+        o << bold << red << "OFFLINE / ERROR: " << reset << sanitize_terminal_text(s.error) << "\n";
         if (opt.interactive_footer) {
             o << dim << rule << "\n"
               << "Keys: [q] quit  [r] refresh  [+/-] interval" << reset << "\n";
@@ -608,18 +977,20 @@ inline std::string render_tui_frame(const StatusSnapshot& s,
         return o.str();
     }
 
-    o << bold << "Model:   " << reset << (s.model.empty() ? "unknown" : s.model)
-      << "  " << dim << "(" << (s.backend.empty() ? "?" : s.backend)
-      << " | " << (s.version.empty() ? "dev" : s.version)
+    o << bold << "Model:   " << reset << clean(s.model, "unknown")
+      << "  " << dim << "(" << clean(s.backend, "?")
+      << " | " << clean(s.version, "dev")
       << " | up " << format_uptime(s.uptime_s) << ")" << reset << "\n";
 
     if (s.profile_available) {
-        o << bold << "Device:  " << reset << (s.gpu_name.empty() ? "CPU/Generic" : s.gpu_name);
+        o << bold << "Device:  " << reset << clean(s.gpu_name, "CPU/Generic");
         if (s.vram_total_mib > 0.0) {
             o << " (" << std::setprecision(1) << (s.vram_total_mib / 1024.0) << " GiB VRAM)";
         }
-        if (!s.weight_format.empty()) o << "  W=" << s.weight_format;
-        if (!s.kv_format.empty()) o << "  KV=" << s.kv_format;
+        std::string wf = sanitize_terminal_text(s.weight_format);
+        std::string kf = sanitize_terminal_text(s.kv_format);
+        if (!wf.empty()) o << "  W=" << wf;
+        if (!kf.empty()) o << "  KV=" << kf;
         if (s.hybrid_moe) {
             o << "  MoE=" << s.vram_expert_slots << "/" << s.total_experts << " VRAM";
         }
@@ -678,7 +1049,7 @@ inline std::string render_tui_frame(const StatusSnapshot& s,
           << " pos=" << sl.pos
           << " cached=" << sl.cached_tokens
           << " gen=" << sl.generated
-          << " mode=" << (sl.parse_mode.empty() ? "text" : sl.parse_mode) << "\n";
+          << " mode=" << clean(sl.parse_mode, "text") << "\n";
         if (++active_shown >= 4) break;
     }
 
@@ -688,13 +1059,13 @@ inline std::string render_tui_frame(const StatusSnapshot& s,
         const size_t show_n = std::min<size_t>(4, s.recent_requests.size());
         for (size_t k = 0; k < show_n; ++k) {
             const auto& r = s.recent_requests[k];
-            o << "  " << (r.req_id.empty() ? "-" : r.req_id)
+            o << "  " << clean(r.req_id, "-")
               << "  p=" << r.prompt_tokens << "(c=" << r.cached_tokens << ")"
               << "  g=" << r.completion_tokens
               << "  ttft=" << std::setprecision(1) << r.ttft_ms << "ms"
               << "  pf=" << std::setprecision(1) << r.prefill_tps << "t/s"
               << "  dec=" << std::setprecision(1) << r.decode_tps << "t/s"
-              << "  [" << (r.finish_reason.empty() ? "ok" : r.finish_reason) << "]\n";
+              << "  [" << clean(r.finish_reason, "ok") << "]\n";
         }
     }
 

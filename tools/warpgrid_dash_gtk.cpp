@@ -26,7 +26,7 @@
 namespace {
 
 struct AppState {
-    std::string endpoint = "http://127.0.0.1:8080";
+    std::string endpoint = "http://127.0.0.1:8888";
     std::string api_key;
     int interval_ms = 500;
 
@@ -35,6 +35,7 @@ struct AppState {
     std::vector<double> tps_ring;
     std::atomic<bool> running{true};
     std::thread poller;
+    guint timer_id = 0;
 
     GtkWidget* lbl_header = nullptr;
     GtkWidget* lbl_device = nullptr;
@@ -156,6 +157,10 @@ void draw_prefill_cb(GtkDrawingArea*, cairo_t* cr, int width, int height, gpoint
 
 gboolean ui_tick(gpointer user_data) {
     auto* st = static_cast<AppState*>(user_data);
+    if (!st->running.load() || !st->lbl_header) {
+        st->timer_id = 0;
+        return G_SOURCE_REMOVE;
+    }
     warpgrid::dash::StatusSnapshot s;
     {
         std::lock_guard<std::mutex> lk(st->mu);
@@ -244,8 +249,30 @@ gboolean ui_tick(gpointer user_data) {
     return G_SOURCE_CONTINUE;
 }
 
+void on_window_destroy(GtkWidget*, gpointer user_data) {
+    auto* st = static_cast<AppState*>(user_data);
+    st->running.store(false);
+    if (st->timer_id != 0) {
+        g_source_remove(st->timer_id);
+        st->timer_id = 0;
+    }
+    st->lbl_header = nullptr;
+    st->lbl_device = nullptr;
+    st->lbl_perf = nullptr;
+    st->lbl_cache = nullptr;
+    st->bar_kv = nullptr;
+    st->bar_ram = nullptr;
+    st->draw_spark = nullptr;
+    st->draw_prefill = nullptr;
+    st->lbl_recent = nullptr;
+}
+
 void on_activate(GtkApplication* app, gpointer user_data) {
     auto* st = static_cast<AppState*>(user_data);
+    if (st->timer_id != 0) {
+        g_source_remove(st->timer_id);
+        st->timer_id = 0;
+    }
     GtkWidget* win = gtk_application_window_new(app);
     gtk_window_set_title(GTK_WINDOW(win), "WarpGrid Ultralight Dashboard");
     gtk_window_set_default_size(GTK_WINDOW(win), 660, 480);
@@ -296,7 +323,8 @@ void on_activate(GtkApplication* app, gpointer user_data) {
     gtk_label_set_selectable(GTK_LABEL(st->lbl_recent), TRUE);
     gtk_box_append(GTK_BOX(box), st->lbl_recent);
 
-    g_timeout_add(static_cast<guint>(std::clamp(st->interval_ms, 100, 10000)), ui_tick, st);
+    g_signal_connect(win, "destroy", G_CALLBACK(on_window_destroy), st);
+    st->timer_id = g_timeout_add(static_cast<guint>(std::clamp(st->interval_ms, 100, 10000)), ui_tick, st);
     gtk_window_present(GTK_WINDOW(win));
 }
 
@@ -308,11 +336,19 @@ void exec_tui_fallback(const std::string& self_argv0, const std::string& url,
         std::string sibling = self_argv0.substr(0, slash + 1) + "warpgrid-tui";
         if (::access(sibling.c_str(), X_OK) == 0) tui_bin = sibling;
     }
-    std::vector<std::string> args = {tui_bin, "--url", url, "--interval", std::to_string(interval_ms)};
+    // Pass API key via environment (not argv) so it is never exposed in `ps`.
     if (!api_key.empty()) {
-        args.push_back("--api-key");
-        args.push_back(api_key);
+        if (::setenv("WARPGRID_API_KEY", api_key.c_str(), 1) != 0) {
+            std::fprintf(stderr, "Failed to set WARPGRID_API_KEY for TUI fallback.\n");
+            std::exit(1);
+        }
+    } else {
+        if (::unsetenv("WARPGRID_API_KEY") != 0) {
+            std::fprintf(stderr, "Failed to clear WARPGRID_API_KEY for TUI fallback.\n");
+            std::exit(1);
+        }
     }
+    std::vector<std::string> args = {tui_bin, "--url", url, "--interval", std::to_string(interval_ms)};
     if (once) args.push_back("--once");
     std::vector<char*> cargs;
     for (auto& s : args) cargs.push_back(s.data());
@@ -340,16 +376,21 @@ int main(int argc, char** argv) {
         else if (a == "--once") { force_tui = true; once = true; }
         else if (a == "-h" || a == "--help") {
             std::fprintf(stderr,
-                         "Usage: %s [--url http://127.0.0.1:8080] [--api-key KEY] [--interval 500] [--tui] [--once]\n",
+                         "Usage: %s [--url http://127.0.0.1:8888] [--api-key KEY] [--interval 500] [--tui] [--once]\n",
                          argv[0]);
             return 0;
         }
     }
 
+#if !defined(__APPLE__)
     const char* disp = std::getenv("DISPLAY");
     const char* wayl = std::getenv("WAYLAND_DISPLAY");
-    const bool headless = (!disp || disp[0] == '\0') && (!wayl || wayl[0] == '\0');
-    if (force_tui || headless) {
+    const bool env_headless = (!disp || disp[0] == '\0') && (!wayl || wayl[0] == '\0');
+#else
+    // macOS Quartz/Cocoa does not set DISPLAY/WAYLAND_DISPLAY; probe via gtk_init_check() below.
+    const bool env_headless = false;
+#endif
+    if (force_tui || env_headless || !gtk_init_check()) {
         exec_tui_fallback(argv[0], st.endpoint, st.api_key, st.interval_ms, once);
     }
 
@@ -375,10 +416,14 @@ int main(int argc, char** argv) {
         }
     });
 
-    GtkApplication* app = gtk_application_new("org.warpgrid.ultralightdash", G_APPLICATION_DEFAULT_FLAGS);
+    GtkApplication* app = gtk_application_new("org.warpgrid.ultralightdash", G_APPLICATION_NON_UNIQUE);
     g_signal_connect(app, "activate", G_CALLBACK(on_activate), &st);
     char* gtk_argv[2] = {argv[0], nullptr};
     int status = g_application_run(G_APPLICATION(app), 1, gtk_argv);
+    if (st.timer_id != 0) {
+        g_source_remove(st.timer_id);
+        st.timer_id = 0;
+    }
     g_object_unref(app);
 
     st.running.store(false);
