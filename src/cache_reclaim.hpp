@@ -264,6 +264,26 @@ inline bool is_tmp_file_locked(const std::filesystem::path& p) noexcept {
 #endif
 }
 
+inline bool validate_no_traversal(const std::filesystem::path& p, std::filesystem::path& out) noexcept {
+    namespace fs = std::filesystem;
+    if (p.empty()) return false;
+    const std::string raw = p.string();
+    if (raw.find('\0') != std::string::npos) return false;
+    for (const auto& part : p) {
+        if (part == "..") return false;
+    }
+    std::error_code ec;
+    fs::path norm = fs::weakly_canonical(p, ec);
+    if (ec || norm.empty()) {
+        norm = p.lexically_normal();
+    }
+    for (const auto& part : norm) {
+        if (part == "..") return false;
+    }
+    out = norm;
+    return true;
+}
+
 class ManifestDirLock {
     std::unique_lock<std::mutex> mem_lk_;
     int fd_ = -1;
@@ -277,11 +297,14 @@ public:
     explicit ManifestDirLock(const std::string& dir) : mem_lk_(global_mutex()) {
         if (dir.empty()) return;
         namespace fs = std::filesystem;
+        fs::path safe_dir;
+        if (!validate_no_traversal(fs::path(dir), safe_dir)) return;
         std::error_code ec;
-        fs::create_directories(dir, ec);
+        fs::create_directories(safe_dir, ec);
 #ifndef _WIN32
-        fs::path lp = fs::path(dir) / kCacheManifestLockFilename;
-        fd_ = ::open(lp.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0644);
+        fs::path lp = safe_dir / kCacheManifestLockFilename;
+        if (lp.parent_path() != safe_dir) return;
+        fd_ = ::open(lp.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0644);
         if (fd_ >= 0) {
             while (::flock(fd_, LOCK_EX) != 0 && errno == EINTR) {}
         }
@@ -324,9 +347,14 @@ inline bool stat_regular_no_follow(const std::filesystem::path& p, uint64_t& out
 
 inline bool atomic_write_text_file(const std::filesystem::path& dst, const std::string& content, std::string& err) {
     namespace fs = std::filesystem;
+    fs::path safe_dst;
+    if (!validate_no_traversal(dst, safe_dst)) {
+        err = "invalid manifest path";
+        return false;
+    }
     std::error_code ec;
-    if (dst.has_parent_path()) {
-        fs::create_directories(dst.parent_path(), ec);
+    if (safe_dst.has_parent_path()) {
+        fs::create_directories(safe_dst.parent_path(), ec);
         if (ec) {
             err = "create_directories failed: " + ec.message();
             return false;
@@ -334,12 +362,12 @@ inline bool atomic_write_text_file(const std::filesystem::path& dst, const std::
     }
     static std::atomic<uint64_t> s_seq{0};
     uint64_t seq = s_seq.fetch_add(1ull, std::memory_order_relaxed);
-    fs::path tmp = dst.string() + ".tmp." + std::to_string(current_pid()) + "." + std::to_string(seq);
+    fs::path tmp = safe_dst.string() + ".tmp." + std::to_string(current_pid()) + "." + std::to_string(seq);
 
 #ifdef _WIN32
     int fd = ::_open(tmp.string().c_str(), _O_CREAT | _O_EXCL | _O_RDWR | _O_BINARY, _S_IREAD | _S_IWRITE);
 #else
-    int fd = ::open(tmp.c_str(), O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0644);
+    int fd = ::open(tmp.c_str(), O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0644);
 #endif
     if (fd < 0) {
         err = std::string("open manifest tmp failed: ") + std::strerror(errno);
@@ -384,13 +412,13 @@ inline bool atomic_write_text_file(const std::filesystem::path& dst, const std::
     }
 
 #ifdef _WIN32
-    if (!MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+    if (!MoveFileExW(tmp.c_str(), safe_dst.c_str(), MOVEFILE_REPLACE_EXISTING)) {
         err = "MoveFileExW failed for manifest";
         fs::remove(tmp, ec);
         return false;
     }
 #else
-    fs::rename(tmp, dst, ec);
+    fs::rename(tmp, safe_dst, ec);
     if (ec) {
         err = "rename manifest failed: " + ec.message();
         fs::remove(tmp, ec);
@@ -706,7 +734,10 @@ public:
         namespace fs = std::filesystem;
         out_entries.clear();
         if (dir.empty()) return false;
-        fs::path mp = fs::path(dir) / kCacheManifestFilename;
+        fs::path safe_dir;
+        if (!cache_reclaim_detail::validate_no_traversal(fs::path(dir), safe_dir)) return false;
+        fs::path mp = safe_dir / kCacheManifestFilename;
+        if (mp.parent_path() != safe_dir) return false;
         uint64_t sz = 0;
         int64_t mt = 0;
         if (!cache_reclaim_detail::stat_regular_no_follow(mp, sz, mt)) return false;
