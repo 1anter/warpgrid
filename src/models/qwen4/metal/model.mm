@@ -3,6 +3,7 @@
 #include <dispatch/dispatch.h>
 #include "models/qwen4/metal/model.hpp"
 #include "metal/metal_smallbox.hpp"
+#include "ngram_drafter.hpp"
 #include "telemetry.hpp"
 #include "json.hpp"
 #ifdef WARPGRID_METAL_PRECOMPILED
@@ -280,13 +281,13 @@ struct MetalQ4SlotState {
     id<MTLBuffer> ple_tok_hist = nil;          // [2] int64
     id<MTLBuffer> ple_conv_state = nil;        // [9, 8192] BF16
 
-    // Speculative verify rollback snapshots (allocated when DFlash2 is loaded)
+    // Speculative verify rollback snapshots (allocated when DFlash2 is loaded or spec_ngram is set)
     std::vector<id<MTLBuffer>> verify_conv_snaps;     // [30] each [8, 3, 8192] BF16
     std::vector<id<MTLBuffer>> verify_ssm_snaps;      // [30] each [8, 32, 128, 128] FP32
     std::vector<id<MTLBuffer>> verify_qsa_tail_snaps; // [10] each [8, 4, 128] BF16
     id<MTLBuffer> verify_ple_conv_snaps = nil;        // [8, 9, 8192] BF16
     int64_t h_ple_hist_pre[2] = {0, 0};
-    int32_t h_verify_tokens[8] = {};
+    int32_t h_verify_tokens[kQwen4VerifyMaxTokens] = {};
     int last_verify_L = 0;
     int df2_precommitted_len = 0;
 };
@@ -601,21 +602,42 @@ struct Qwen4Model::Impl {
     void ensure_verify_bufs(uint32_t vocab_size, bool need_bf16, bool need_f32) {
         if (need_bf16) {
             if (b_verify_logits == nil) {
-                b_verify_logits = alloc_buf(sizeof(uint16_t) * 8u * (size_t)vocab_size);
+                b_verify_logits = alloc_buf(sizeof(uint16_t) * kQwen4VerifyMaxTokens * (size_t)vocab_size);
             }
             if (b_verify_argmax == nil) {
-                b_verify_argmax = alloc_buf(sizeof(int32_t) * 8u);
+                b_verify_argmax = alloc_buf(sizeof(int32_t) * kQwen4VerifyMaxTokens);
             }
             if (b_verify_argmax_vals == nil) {
-                b_verify_argmax_vals = alloc_buf(sizeof(float) * 8u * 64u);
+                b_verify_argmax_vals = alloc_buf(sizeof(float) * kQwen4VerifyMaxTokens * 64u);
             }
             if (b_verify_argmax_idxs == nil) {
-                b_verify_argmax_idxs = alloc_buf(sizeof(int32_t) * 8u * 64u);
+                b_verify_argmax_idxs = alloc_buf(sizeof(int32_t) * kQwen4VerifyMaxTokens * 64u);
             }
         }
         if (need_f32 && b_verify_logits_f32 == nil) {
-            b_verify_logits_f32 = alloc_buf(sizeof(float) * 8u * (size_t)vocab_size);
+            b_verify_logits_f32 = alloc_buf(sizeof(float) * kQwen4VerifyMaxTokens * (size_t)vocab_size);
         }
+    }
+
+    // Everything forward_verify_* and rollback_conv_states need that no drafter provides.
+    void alloc_verify_rollback_state(const Qwen4VerifySnapshotPlan& vp, uint32_t vocab_size) {
+        for (auto& sl : slots) {
+            const size_t n_lin = sl.lin_conv_state.size();
+            const size_t n_full = sl.idx_k_tail.size();
+            sl.verify_conv_snaps.resize(n_lin);
+            sl.verify_ssm_snaps.resize(n_lin);
+            for (size_t li = 0; li < n_lin; ++li) {
+                sl.verify_conv_snaps[li] = alloc_buf(vp.conv_snap_bytes);
+                sl.verify_ssm_snaps[li]  = alloc_buf(vp.ssm_snap_bytes);
+            }
+            sl.verify_qsa_tail_snaps.resize(n_full);
+            for (size_t fi = 0; fi < n_full; ++fi) {
+                sl.verify_qsa_tail_snaps[fi] = alloc_buf(vp.qsa_tail_snap_bytes);
+            }
+            sl.verify_ple_conv_snaps = alloc_buf(vp.ple_conv_snap_bytes);
+        }
+        ensure_verify_bufs(vocab_size, true, true);
+        verify_snaps_ready = true;
     }
 
     void ensure_batch_decode_bufs(uint32_t B, uint32_t vocab_size, bool need_f32) {
@@ -646,6 +668,18 @@ struct Qwen4Model::Impl {
 
     // DFlash2 speculative drafter state
     bool df2_loaded = false;
+    bool verify_snaps_ready = false;
+    bool ngram_active = false;
+    std::vector<NgramSlotHistory> ngram_hist;
+
+    void ngram_record(int slot_id, const int32_t* tokens, int n, int pos) {
+        if (!ngram_active || slot_id < 0 || slot_id >= (int)ngram_hist.size()) return;
+        ngram_hist[(size_t)slot_id].record(tokens, n, pos);
+    }
+    void ngram_reset(int slot_id) {
+        if (slot_id < 0 || slot_id >= (int)ngram_hist.size()) return;
+        ngram_hist[(size_t)slot_id].reset();
+    }
     int df2_num_layers = 5;
     int df2_hidden = 2048;
     int df2_heads = 16;
@@ -4931,8 +4965,8 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         if (!dflash2_dir.empty() && draft_k <= 0) {
             draft_k = 5;
         }
-        if (dflash2_dir.empty() && draft_k > 0) {
-            fprintf(stderr, "[warpgrid-qwen4-metal] Speculative drafting requires --dflash2 <dir>; disabling draft_k=%d\n", draft_k);
+        if (dflash2_dir.empty() && !spec_ngram && draft_k > 0) {
+            fprintf(stderr, "[warpgrid-qwen4-metal] Speculative drafting requires --dflash2 <dir> or --spec-ngram; disabling draft_k=%d\n", draft_k);
             draft_k = 0;
         }
 
@@ -5115,11 +5149,20 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         pin.hybrid_flag = cli_hybrid;
         pin.no_hybrid_flag = cli_no_hybrid;
         pin.vram_budget_gb = cli_vram_budget;
+        pin.spec_ngram = spec_ngram;
+        pin.ple_conv_state_bytes = sizeof(uint16_t) * (size_t)((cfg.ple_conv_kernel_size - 1) * cfg.ngram_size) *
+                                   (size_t)cfg.hc_count * (size_t)cfg.hidden_size;
 
         int orig_slots = max_slots;
         int orig_seq = max_seq_len;
         int orig_chunk = max_batch_tokens;
-        Qwen4MetalMemoryPlan mem_plan = plan_qwen4_metal_memory(pin);
+        const bool df2_pipelines_ready =
+            impl_->pso_df2_rmsnorm != nil && impl_->pso_df2_add_rmsnorm != nil &&
+            impl_->pso_df2_qk_rope != nil && impl_->pso_df2_conv != nil &&
+            impl_->pso_df2_attn != nil && impl_->pso_df2_topk16_split != nil &&
+            impl_->pso_df2_topk16_merge != nil;
+        Qwen4MetalMemoryPlan mem_plan =
+            plan_qwen4_metal_memory_for_drafter(pin, !dflash2_dir.empty() && df2_pipelines_ready);
         if (mem_plan.budget_impossible) {
             char msg[256];
             std::snprintf(msg, sizeof(msg),
@@ -5203,8 +5246,8 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         max_slots = mem_plan.final_slots;
         max_seq_len = mem_plan.final_seq;
         max_batch_tokens = mem_plan.final_chunk;
-        if (!dflash2_dir.empty() && max_batch_tokens < 8) {
-            max_batch_tokens = 8;
+        if ((!dflash2_dir.empty() || spec_ngram) && max_batch_tokens < (int)kQwen4VerifyMaxTokens) {
+            max_batch_tokens = (int)kQwen4VerifyMaxTokens;
         }
         num_kv_blocks = max_slots * ((max_seq_len + kKvBlockSize - 1) / kKvBlockSize);
 
@@ -5744,6 +5787,22 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             reset_cache(s);
         }
 
+        Qwen4VerifySnapshotPlanInput vsin;
+        vsin.num_linear_layers = n_lin;
+        vsin.num_full_layers = n_full;
+        vsin.slots = max_slots;
+        if (n_lin > 0) {
+            vsin.lin_conv_state_bytes = impl_->slots[0].lin_conv_state[0].length;
+            vsin.lin_ssm_state_bytes = impl_->slots[0].lin_ssm_state[0].length;
+        }
+        if (n_full > 0) vsin.idx_k_tail_bytes = impl_->slots[0].idx_k_tail[0].length;
+        vsin.ple_conv_state_bytes = impl_->slots[0].ple_conv_state.length;
+        vsin.dflash2_requested = !dflash2_dir.empty();
+        vsin.dflash2_pipelines_ready = df2_pipelines_ready;
+        vsin.spec_ngram = spec_ngram;
+        vsin.cold_moe_active = impl_->cold_moe_active;
+        const Qwen4VerifySnapshotPlan verify_plan = plan_qwen4_verify_snapshots(vsin);
+
         // RadixPrefixCache paged KV block pool + boundary snapshots (budgeted against remaining wired budget)
         {
             double free_budget_gib = std::max(0.0, mem_plan.wired_budget_gib - mem_plan.est_total_gib);
@@ -5945,11 +6004,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         impl_->b_logits_f32    = impl_->alloc_buf(sizeof(float) * (size_t)cfg.vocab_size);
 
         // Optional DFlash2 speculative drafter
-        if (!dflash2_dir.empty() && !impl_->cold_moe_active &&
-            impl_->pso_df2_rmsnorm != nil && impl_->pso_df2_add_rmsnorm != nil &&
-            impl_->pso_df2_qk_rope != nil && impl_->pso_df2_conv != nil &&
-            impl_->pso_df2_attn != nil && impl_->pso_df2_topk16_split != nil &&
-            impl_->pso_df2_topk16_merge != nil) {
+        if (verify_plan.dflash2_enabled) {
             std::ifstream cf(dflash2_dir + "/config.json");
             if (!cf) throw std::runtime_error("Cannot open Qwen4 DFlash2 config.json: " + dflash2_dir);
             std::stringstream ss;
@@ -6120,27 +6175,10 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
                 }
             }
 
-            // Allocate per-slot verify rollback snapshots (max L = 8)
-            for (int s = 0; s < max_slots; ++s) {
-                auto& sl = impl_->slots[s];
-                sl.verify_conv_snaps.resize(n_lin);
-                sl.verify_ssm_snaps.resize(n_lin);
-                for (int li = 0; li < n_lin; ++li) {
-                    sl.verify_conv_snaps[li] = impl_->alloc_buf(8u * sl.lin_conv_state[li].length);
-                    sl.verify_ssm_snaps[li]  = impl_->alloc_buf(8u * sl.lin_ssm_state[li].length);
-                }
-                sl.verify_qsa_tail_snaps.resize(n_full);
-                for (int fi = 0; fi < n_full; ++fi) {
-                    sl.verify_qsa_tail_snaps[fi] = impl_->alloc_buf(8u * sl.idx_k_tail[fi].length);
-                }
-                sl.verify_ple_conv_snaps = impl_->alloc_buf(8u * sl.ple_conv_state.length);
-            }
-
-            // Allocate DFlash2 workspace + target aux taps + verify logits
+            // Allocate DFlash2 workspace + target aux taps
             impl_->df2_aux_stride = std::max(max_batch_tokens, max_slots * 8);
             size_t aux_T = (size_t)impl_->df2_aux_stride;
             impl_->b_aux_taps = impl_->alloc_buf(sizeof(uint16_t) * (size_t)n_taps * aux_T * (size_t)D);
-            impl_->ensure_verify_bufs((uint32_t)cfg.vocab_size, true, true);
 
             impl_->df2_ctx_cat = impl_->alloc_buf(sizeof(uint16_t) * aux_T * (size_t)(n_taps * impl_->df2_hidden));
             impl_->df2_ctx_fc = impl_->alloc_buf(sizeof(uint16_t) * aux_T * (size_t)impl_->df2_hidden);
@@ -6174,6 +6212,35 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             if (draft_k > impl_->df2_block - 1) draft_k = impl_->df2_block - 1;
             fprintf(stderr, "[warpgrid-qwen4-metal] Loaded DFlash2 drafter (%d layers, block=%d, draft_k=%d, hot_vocab=%d, fp8=%d)\n",
                     impl_->df2_num_layers, impl_->df2_block, draft_k, draft_v, impl_->fp8_dense_active ? 1 : 0);
+        }
+
+        if (verify_plan.allocate) {
+            impl_->alloc_verify_rollback_state(verify_plan, (uint32_t)cfg.vocab_size);
+            if (spec_ngram) {
+                fprintf(stderr, "[warpgrid-qwen4-metal] Verify rollback snapshots: %d slots x %.2f GiB = %.2f GiB (max L=%d, dflash2=%d, cold_moe=%d)\n",
+                        max_slots, (double)verify_plan.per_slot_bytes / kGiB,
+                        (double)verify_plan.total_bytes / kGiB, (int)kQwen4VerifyMaxTokens,
+                        impl_->df2_loaded ? 1 : 0, impl_->cold_moe_active ? 1 : 0);
+            }
+        }
+
+        const Qwen4SpecDrafterPlan spec_plan = select_qwen4_spec_drafter(
+            impl_->df2_loaded, impl_->df2_block, spec_ngram, impl_->verify_snaps_ready, draft_k);
+        draft_k = spec_plan.draft_k;
+        if (spec_plan.drafter == Qwen4SpecDrafter::Ngram) {
+            impl_->ngram_active = true;
+            impl_->ngram_hist.assign((size_t)max_slots, NgramSlotHistory{});
+            if (!dflash2_dir.empty()) {
+                fprintf(stderr, "[warpgrid-qwen4-metal] --dflash2 and --spec-ngram both set: DFlash2 was not loaded (Cold-MoE active or DFlash2 pipelines missing; cold_moe=%d), using the N-gram drafter\n",
+                        impl_->cold_moe_active ? 1 : 0);
+                dflash2_dir.clear();
+            }
+            fprintf(stderr, "[warpgrid-qwen4-metal] Speculative drafter: ngram-pld (draft_k=%d, slots=%d)\n", draft_k, max_slots);
+        } else if (spec_ngram && spec_plan.drafter == Qwen4SpecDrafter::DFlash2) {
+            fprintf(stderr, "[warpgrid-qwen4-metal] --dflash2 and --spec-ngram both set: DFlash2 loaded and drafts (draft_k=%d), --spec-ngram ignored\n", draft_k);
+        } else if (spec_ngram) {
+            fprintf(stderr, "[warpgrid-qwen4-metal] --spec-ngram: verify rollback state unavailable, speculative drafting disabled\n");
+            draft_k = 0;
         }
 
         if (!ssd_cache_dir.empty() && num_snapshots > 0 && !impl_->kv_pool_k.empty()) {
@@ -6320,6 +6387,7 @@ void Qwen4Model::reset_cache(int slot_id) {
         impl_->slot_saved_blocks[slot_id] = 0;
     }
     sl.df2_precommitted_len = 0;
+    impl_->ngram_reset(slot_id);
 }
 
 void Qwen4Model::set_slot_block_table(int slot_id, const int32_t* blocks, int num_blocks) {
@@ -6408,6 +6476,7 @@ void Qwen4Model::save_boundary_snapshot(int slot_id, int snap_id) {
 void Qwen4Model::restore_boundary_snapshot(int slot_id, int snap_id) {
     if (num_snapshots <= 0 || impl_->kv_pool_k.empty()) return;
     if (slot_id < 0 || slot_id >= max_slots || snap_id < 0 || snap_id >= num_snapshots) return;
+    impl_->ngram_reset(slot_id);
 
     @autoreleasepool {
         auto& sl = impl_->slots[slot_id];
@@ -6680,6 +6749,7 @@ int32_t Qwen4Model::forward_and_greedy(const int32_t* h_tokens, int T, int start
     if (T <= 0) throw std::runtime_error("forward_and_greedy: T must be > 0");
     if (slot_id < 0 || slot_id >= max_slots) throw std::runtime_error("forward_and_greedy: invalid slot_id");
     if (start_pos < 0 || start_pos + T > max_seq_len) throw std::runtime_error("forward_and_greedy: sequence exceeds max_seq_len");
+    impl_->ngram_record(slot_id, h_tokens, T, start_pos);
 
     const int saved_tail_rem = prefill_tail_remaining;
     prefill_tail_remaining = 0;
@@ -6782,6 +6852,7 @@ void Qwen4Model::forward_logits(const int32_t* h_tokens, int T, int start_pos, s
     if (T <= 0) throw std::runtime_error("forward_logits: T must be > 0");
     if (slot_id < 0 || slot_id >= max_slots) throw std::runtime_error("forward_logits: invalid slot_id");
     if (start_pos < 0 || start_pos + T > max_seq_len) throw std::runtime_error("forward_logits: sequence exceeds max_seq_len");
+    impl_->ngram_record(slot_id, h_tokens, T, start_pos);
 
     const int saved_tail_rem = prefill_tail_remaining;
     prefill_tail_remaining = 0;
@@ -6882,6 +6953,7 @@ void Qwen4Model::forward_batch_decode_greedy(const int32_t* h_tokens, const int3
                 if (h_slots[j] == slot_id) has_dup_slot = true;
             }
         }
+        for (int i = 0; i < B; ++i) impl_->ngram_record(h_slots[i], h_tokens + i, 1, h_positions[i]);
         const bool can_batch = (B > 1 && !has_dup_slot && !impl_->nvme_embed_active &&
                                 !impl_->nvme_ple_active && !impl_->cold_moe_active && !impl_->kv_nvme_active &&
                                 impl_->pso_argmax_batch_stage1 != nil && impl_->pso_argmax_batch_stage2 != nil);
@@ -7014,6 +7086,7 @@ void Qwen4Model::forward_batch_decode_logits(const int32_t* h_tokens, const int3
                 if (h_slots[j] == slot_id) has_dup_slot = true;
             }
         }
+        for (int i = 0; i < B; ++i) impl_->ngram_record(h_slots[i], h_tokens + i, 1, h_positions[i]);
         const bool can_batch = (B > 1 && !has_dup_slot && !impl_->nvme_embed_active &&
                                 !impl_->nvme_ple_active && !impl_->cold_moe_active && !impl_->kv_nvme_active);
         if (can_batch) {
@@ -7101,7 +7174,17 @@ bool Qwen4Model::supports_ragged_prefill() const {
            impl_->pso_argmax_batch_stage1 != nil && impl_->pso_argmax_batch_stage2 != nil;
 }
 
-int  Qwen4Model::max_dspark_slots() const { return impl_->df2_loaded ? max_slots : 0; }
+int  Qwen4Model::max_dspark_slots() const {
+    return (impl_->df2_loaded || (impl_->ngram_active && impl_->verify_snaps_ready)) ? max_slots : 0;
+}
+bool Qwen4Model::spec_verify_ready() const { return impl_->verify_snaps_ready; }
+bool Qwen4Model::ngram_drafter_active() const { return impl_->ngram_active; }
+bool Qwen4Model::spec_seed_history(int slot_id, const int32_t* tokens, int n) {
+    if (!impl_->ngram_active || !impl_->verify_snaps_ready || !tokens || n <= 0) return false;
+    if (slot_id < 0 || slot_id >= (int)impl_->ngram_hist.size()) return false;
+    impl_->ngram_hist[(size_t)slot_id].seed(tokens, n);
+    return true;
+}
 bool Qwen4Model::nvme_ple_enabled() const { return impl_->nvme_ple_active; }
 bool Qwen4Model::cold_moe_enabled() const { return impl_->cold_moe_active; }
 int  Qwen4Model::cold_moe_pool_slots() const { return impl_->cold_pool_slots; }
@@ -7111,6 +7194,12 @@ int  Qwen4Model::prefill_mega_chunk_size() const {
 }
 
 void Qwen4Model::commit_dspark_context(int count, int start_pos, int slot_id, int aux_tok_offset) {
+    if (impl_->ngram_active) {
+        if (slot_id >= 0 && slot_id < (int)impl_->ngram_hist.size()) {
+            impl_->ngram_hist[(size_t)slot_id].commit(count, start_pos, think_id, think_end_id);
+        }
+        return;
+    }
     if (!impl_->df2_loaded || !impl_->b_aux_taps || count <= 0) return;
     if (slot_id < 0 || slot_id >= max_slots) return;
     auto& sl = impl_->slots[slot_id];
@@ -7193,6 +7282,12 @@ void Qwen4Model::commit_dspark_context_batch(const int32_t* counts, const int32_
     for (int b = 0; b < B; ++b) {
         commit_dspark_context(counts[b], start_pos[b], slot_ids[b], aux_tok_offsets[b]);
     }
+}
+
+int Qwen4Model::try_draft_tokens(int32_t anchor_tok, int pos, int k, int32_t* out_drafts, int slot_id) {
+    if (!impl_->ngram_active || slot_id < 0 || slot_id >= (int)impl_->ngram_hist.size()) return 0;
+    k = std::min(k, (int)kQwen4VerifyMaxTokens - 1);
+    return impl_->ngram_hist[(size_t)slot_id].draft(anchor_tok, pos, k, out_drafts, think_id, think_end_id);
 }
 
 void Qwen4Model::draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id,
@@ -7452,9 +7547,10 @@ void Qwen4Model::draft_tokens_batch(const int32_t* h_anchors, const int32_t* h_p
 }
 
 void Qwen4Model::forward_verify_greedy(const int32_t* h_tokens, int L, int start_pos, int32_t* h_out_tokens, int slot_id) {
-    if (L <= 0 || L > 8) throw std::runtime_error("forward_verify_greedy: L must be in 1..8");
+    if (L <= 0 || L > (int)kQwen4VerifyMaxTokens) throw std::runtime_error("forward_verify_greedy: L must be in 1..8");
     if (slot_id < 0 || slot_id >= max_slots) throw std::runtime_error("forward_verify_greedy: invalid slot_id");
     if (start_pos < 0 || start_pos + L > max_seq_len) throw std::runtime_error("forward_verify_greedy: sequence exceeds max_seq_len");
+    impl_->ngram_record(slot_id, h_tokens, L, start_pos);
 
     @autoreleasepool {
         impl_->profile_enabled = profile_stages;
@@ -7509,7 +7605,7 @@ void Qwen4Model::forward_verify_greedy(const int32_t* h_tokens, int L, int start
 
 void Qwen4Model::forward_batch_verify_greedy(const int32_t* h_tokens, const int32_t* h_slots,
                                              const int32_t* h_positions, int B, int L, int32_t* h_out_tokens) {
-    if (L <= 0 || L > 8) throw std::runtime_error("forward_batch_verify_greedy: L must be in 1..8");
+    if (L <= 0 || L > (int)kQwen4VerifyMaxTokens) throw std::runtime_error("forward_batch_verify_greedy: L must be in 1..8");
     if (B <= 0) return;
     @autoreleasepool {
         impl_->profile_enabled = profile_stages;
@@ -7523,6 +7619,7 @@ void Qwen4Model::forward_batch_verify_greedy(const int32_t* h_tokens, const int3
                 if (h_slots[j] == slot_id) has_dup_slot = true;
             }
         }
+        for (int i = 0; i < B; ++i) impl_->ngram_record(h_slots[i], h_tokens + (size_t)i * (size_t)L, L, h_positions[i]);
         const bool can_batch = (B > 1 && !has_dup_slot && !impl_->nvme_embed_active &&
                                 !impl_->nvme_ple_active && !impl_->cold_moe_active && !impl_->kv_nvme_active &&
                                 impl_->pso_argmax_batch_stage1 != nil && impl_->pso_argmax_batch_stage2 != nil);
@@ -7678,9 +7775,10 @@ SpecVerifyResult Qwen4Model::forward_verify_sampled(
     float min_p,
     const DryRepetitionTracker* dry_tracker,
     int slot_id) {
-    if (L <= 0 || L > 8) throw std::runtime_error("forward_verify_sampled: L must be in 1..8");
+    if (L <= 0 || L > (int)kQwen4VerifyMaxTokens) throw std::runtime_error("forward_verify_sampled: L must be in 1..8");
     if (slot_id < 0 || slot_id >= max_slots) throw std::runtime_error("forward_verify_sampled: invalid slot_id");
     if (start_pos < 0 || start_pos + L > max_seq_len) throw std::runtime_error("forward_verify_sampled: sequence exceeds max_seq_len");
+    impl_->ngram_record(slot_id, h_tokens, L, start_pos);
 
     @autoreleasepool {
         impl_->ensure_verify_bufs((uint32_t)cfg.vocab_size, false, true);
@@ -7720,7 +7818,7 @@ void Qwen4Model::forward_batch_verify_sampled(
     const std::vector<std::vector<std::pair<double, int32_t>>>* const* draft_dists,
     const float* min_ps,
     const DryRepetitionTracker* const* dry_trackers) {
-    if (L <= 0 || L > 8) throw std::runtime_error("forward_batch_verify_sampled: L must be in 1..8");
+    if (L <= 0 || L > (int)kQwen4VerifyMaxTokens) throw std::runtime_error("forward_batch_verify_sampled: L must be in 1..8");
     if (B <= 0) return;
     @autoreleasepool {
         impl_->profile_enabled = profile_stages;
@@ -7734,6 +7832,7 @@ void Qwen4Model::forward_batch_verify_sampled(
                 if (h_slots[j] == slot_id) has_dup_slot = true;
             }
         }
+        for (int i = 0; i < B; ++i) impl_->ngram_record(h_slots[i], h_tokens + (size_t)i * (size_t)L, L, h_positions[i]);
         const bool can_batch = (B > 1 && !has_dup_slot && !impl_->nvme_embed_active &&
                                 !impl_->nvme_ple_active && !impl_->cold_moe_active && !impl_->kv_nvme_active);
         if (can_batch) {
@@ -7869,6 +7968,11 @@ void Qwen4Model::forward_ragged_prefill_greedy(
     const float* min_ps) {
     (void)h_tok_slots;
     if (B <= 0) return;
+    for (int b = 0; b < B && impl_->ngram_active; ++b) {
+        const int off = h_offsets[b];
+        const int len = h_offsets[b + 1] - off;
+        if (off >= 0 && len > 0 && off + len <= total_T) impl_->ngram_record(h_slots[b], h_tokens + off, len, h_tok_pos[off]);
+    }
     bool can_batch = supports_ragged_prefill() && B > 1 && total_T > 0 && total_T <= max_batch_tokens &&
                      h_offsets[0] == 0 && h_offsets[B] == total_T;
     std::vector<int32_t> seg_positions(B, 0);

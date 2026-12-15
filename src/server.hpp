@@ -459,6 +459,14 @@ class OpenAIServer : public HttpServerBase {
                     model_.reset_cache(r->slot_id);
                     r->pos = 0;
                 }
+                if constexpr (requires { model_.spec_seed_history(r->slot_id, r->prompt_ids.data(), r->cached_tokens); }) {
+                    if (r->cached_tokens > 0 &&
+                        model_.spec_seed_history(r->slot_id, r->prompt_ids.data(), r->cached_tokens)) {
+                        restored_df2 = true;
+                        slot_dspark_valid[r->slot_id] = true;
+                        slot_dspark_written[r->slot_id] = r->cached_tokens;
+                    }
+                }
                 if (!r->images.empty() && has_image_tokens_at_or_after(r->prompt_ids, tok_.image_token_id, r->pos)) {
                     try {
                         model_.prepare_slot_vision(r->slot_id, r->images, r->prompt_ids, tok_.image_token_id);
