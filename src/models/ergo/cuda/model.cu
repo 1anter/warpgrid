@@ -1702,7 +1702,13 @@ void ErgoModel::load(const std::string& model_dir, int max_seq, int chunk, int n
     }
 
     cudaStreamSynchronize(stream);
-    st_backing.advise_dontneed();
+    st_backing.evict_pages();
+    if (tier_pool.num_nvme_experts() > 0) {
+        const char* od_ev = std::getenv("WARPGRID_ERGO_ODIRECT");
+        if (!od_ev || od_ev[0] != '0') {
+            st_backing.enable_all_shards_direct_io();
+        }
+    }
     if (tp_size > 1) {
         tp_comm.ctrl.sync_startup_bool_or(tp_size, tp_rank, tier_pool.num_nvme_experts() > 0, tp_any_nvme);
     }

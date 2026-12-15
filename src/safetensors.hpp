@@ -908,6 +908,15 @@ public:
 #endif
     }
 
+    void enable_all_shards_direct_io() {
+#ifdef __linux__
+        for (auto& sh : shards_) {
+            if (sh.fd_direct >= 0 || sh.path.empty()) continue;
+            sh.fd_direct = ::open(sh.path.c_str(), O_RDONLY | O_DIRECT);
+        }
+#endif
+    }
+
     int raw_fd() const { return shards_.empty() ? -1 : shards_[0].fd; }
     int direct_fd() const { return shards_.empty() ? -1 : shards_[0].fd_direct; }
 
