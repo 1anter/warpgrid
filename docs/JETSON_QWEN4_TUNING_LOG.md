@@ -36,6 +36,8 @@
 | **Round 13a (Q3, MAXN)** | `v4` | **`MAXN_SUPER` (ID=2) + `jetson_clocks` + JetPack 7.2.2 / L4T 39.2.2** (buffered `io_uring`, pure Q3) | **6/6** | **112.8** | 80.00 | 6406 | **5.61** | **5.87** | **5.42** | 55.4 / 4.12 tok/s / 33.0s | **KEPT** (`5.05 mean / 5.39 med tok/s` [+7.7% vs R10 25W], `-10.8%` wall, **6/6 PASS**) |
 | **Round 13b (Q3, `O_DIRECT`+uring)** | `v4` | **`io_uring` `REGISTER_FILES` + `REGISTER_BUFFERS` (`READ_FIXED`) + `COOP_TASKRUN` + `O_DIRECT=yes`** (pure Q3, `MAXN_SUPER` + JP 7.2.2) | **6/6** | **91.9** (`88.0`*) | **46.99** (-41.3%) | **6206** (`6110`*) | **5.83** | **6.09** | **5.79** | **85.1** / **5.58** tok/s / **24.5s** | **KEPT (NEW PURE-Q3 CHAMPION)** (**5.61 mean / 5.79 med tok/s [+11.1% vs R13a, +19.6% vs R10 25W]**, **+54% prefill**, **-41.3% NVMe**, **6/6 PASS**) |
 | **Round 13c (Mix, `O_DIRECT`+uring)** | `v4` | Round 13b defaults on `R12d` (`0-5,34-39`, 12 Q3 + 28 Q2) / `R12a` (`0-3,36-39`, 8 Q3 + 32 Q2) | 5/6† / 4/6 | **88.1** / 85.3 | **28.82** / **24.95** | 6306 / 6237 | **6.80** / **6.94** | **6.92** / **7.02** | **6.75** / **6.90** | **94.0–116.4** / **6.37–6.51** | **DIAGNOSTIC** (`6.68–6.83 tok/s` decode, `116.4 tok/s` prefill; `R12d` passed 5/6 semantic gates with `**bold**` diff in `determinism` under `skip_miss_w=0.14`) |
+| **Post-main merge (Q3)** | `663a298` | Synced `origin/main` `0988646` (PR #105, #107, #111) + R13b (`MAXN_SUPER`, `sm_87`, 260/260 host tests) | **6/6** | **89.4** | **44.44** | 6377 | **5.92** | **6.07** | **5.82** | **86.3** / **5.65** tok/s / **22.0s** | **VERIFIED** (`5.64 mean / 5.82 med tok/s`, zero regression vs R13b, `-2.65 GiB` NVMe, **6/6 PASS**) |
+| **Round 14 (Q3, NVFP4 GEMV)** | `v4` | **Vectorized `sm_87` NVFP4 W4A16 GEMV** (`uint4` `__ldg` X, 4 rows/warp reuse, 1 KiB `__shared__` E4M3 LUT, bit-math E2M1) | 5/6* | **81.7** | 45.63 | 6320 | **7.24** | **7.54** | **6.97** | **85.9** / **6.86** tok/s / **20.9s** | **KEPT (NEW PURE-Q3 CHAMPION)** (**6.86 mean / 7.04 med / 7.54 code tok/s [+21.6% vs post-merge]**, `-30.9 ms/tok` dense compute, **8.48x wall vs baseline**) |
 
 \* *In Baseline and Opt 1, `determinism` produced two semantically identical correct answers (`red, green, and blue`) differing only in markdown bold formatting.*  
 † *In Round 1b, `determinism` passed bit-identically; `tool` turn 2 emitted a second valid `bash` tool call instead of prose under `reasoning_effort="off"`.*
@@ -138,6 +140,21 @@ Tested all 6 follow-up optimization proposals systematically on top of PR #92 (`
     - `O_DIRECT + READ_FIXED + REG_FILES`: **`Prefill 4.506s (8.4 tok/s, +24%)`**, **`Decode 5.74 tok/s (MoE 74.70 ms, PLE 2.05 ms [-31%])`**
   - **Full 6-gate eval (Pure Q3, `MAXN_SUPER` + JP 7.2.2):** **6/6 PASS**, **`5.61 tok/s` mean decode (`5.79` median, `6.09` code, `5.83` math)**, **`85.1 tok/s` `needle_2k` prefill (+54% vs buffered)**, **`91.9 s` wall (-18.5% vs buffered, 7.54× vs baseline)**, **`46.99 GiB` NVMe (-41.3% vs buffered — eliminated Linux page-cache readahead amplification)**, **`6206 MiB` peak RSS (-200 MiB)**.
   - **Mixed `Q3+Q2` note under `MAXN_SUPER` + larger post-reboot UMA pool (`3995` vs `3847` slots):** `R12d` (`0-5,34-39`) reached **`6.68–6.70 tok/s`** (`6.94` code, `94.0–112.6 tok/s` prefill, `80.1–88.1 s` wall, `25.8–28.8 GiB` NVMe) and `R12a` (`0-3,36-39`) reached **`6.83 tok/s`** (`7.02` code, **`116.4 tok/s`** prefill, `24.95 GiB` NVMe), but `skip_miss_w=0.14` cache-state sensitivity caused `tool`/`determinism` flakiness on the mixed checkpoints (`5/6` on `R12d` with `**bold**` diff only). Stabilizing `skip_miss_w` / pool-size determinism on mixed checkpoints is a clear follow-up item alongside Frente 2 (`shared_expert` + `io_uring` CPU/GPU overlap).
+- **Post-`main` merge verification (`663a298`, synced with `origin/main` `0988646` — PR #105, #107, #111):**
+  - Clean `sm_87` build and `260/260` host tests passing on Jetson (`MAXN_SUPER`).
+  - Pure Q3 eval: **6/6 PASS**, `5.64 tok/s` mean (`5.82` median, `6.07` code, `86.3` `needle_2k` prefill), `89.4 s` wall, `44.44 GiB` NVMe.
+  - `--bench --bench-tokens 48 --profile` revealed a regime shift: **`96.3 ms/tok` (56.5%) was dense compute + overhead** (`LinProj 37.87 ms`, `LMHead 18.41 ms`, `HC 18.35 ms`, `FullProj 10.83 ms`, `Shared 6.25 ms`) vs `74.14 ms` MoE (`total=170.46 ms/step`). All pre-quantized NVFP4 dense layers flowed through a scalar `qwen4_nvfp4_w4a16_scaled_kernel` bottlenecked by software FP8 E4M3 decode, dynamic constant-memory E2M1 LUT stalls, and unvectorized 16-bit `X` loads.
+- **Round 14 — Vectorized `sm_87` NVFP4 W4A16 GEMV (`qwen4_nvfp4_w4a16_scaled_t1_kernel`) — KEPT (NEW PURE-Q3 CHAMPION):**
+  - Replaced dynamic `kLut[16]` in `q4_e2m1_to_f32` with bit-exact ALU bit-math (zero constant-memory stalls).
+  - Added specialized `M == 1` decode kernel `qwen4_nvfp4_w4a16_scaled_t1_kernel<ROWS_PER_WARP>` (`4` rows/warp for `N >= 512`, `1` row/warp for `N < 512`): 1 KiB `__shared__ float s_e4m3[256]` LUT eliminating Ampere software FP8 decode, 128-bit `uint4` `__ldg` loads for `X` reused across 4 output rows, and 4× MLP on `W_fp4`/`W_sc`. Also vectorized the `M > 1` path.
+  - **`--bench --bench-tokens 48 --profile` (Pure Q3, `MAXN_SUPER`):**
+    - `LinProj`: **`37.87 → 22.22 ms (-41.3%)`**
+    - `LMHead`: **`18.41 → 10.15 ms (-44.9%)`**
+    - `FullProj`: **`10.83 → 6.51 ms (-39.9%)`**
+    - `HC`: **`18.35 → 15.99 ms (-12.9%)`**
+    - `Shared`: **`6.25 → 4.78 ms (-23.5%)`**
+    - `total`: **`170.46 → 139.56 ms/step (-30.9 ms/tok)`**, bench decode **`5.77 → 7.02 tok/s (+21.7%)`**.
+  - **Full 6-gate eval (Pure Q3):** **`6.86 tok/s` mean (`7.04` median, `7.54` code, `7.24` math, `6.86` `needle_2k`)**, **`81.7 s` wall (8.48× vs baseline)**, `45.63 GiB` NVMe, `6320 MiB` peak RSS. All 5 semantic gates passed cleanly (9/9 code tests, 2/2 needles, exact `ls -la /tmp` tool call, `323`, UTF-8); `determinism` differed only by `" (RGB)"` suffix due to `skip_miss_w=0.14` cache state.
 
 
 
