@@ -1,0 +1,10 @@
+{"run":"R0","commit":"pre-7feb5bf","lever":"original_baseline","decode_tps":0.35,"ttft_s":10.2,"vram_hit_pct":53.0,"avail_59_gib":8.6,"avail_53_gib":8.8,"verdict":"baseline"}
+{"run":"R1","commit":"7feb5bf","lever":"origin_main_balanced_vram","decode_tps":0.62,"ttft_s":10.0,"vram_hit_pct":63.9,"avail_59_gib":8.6,"avail_53_gib":8.8,"verdict":"baseline"}
+{"run":"R2","commit":"f40a2ee","lever":"nvme_to_vram_d2d_promotion","decode_tps":0.69,"ttft_s":19.1,"vram_hit_pct":81.4,"avail_59_gib":9.0,"avail_53_gib":9.1,"verdict":"kept"}
+{"run":"R3","commit":"2733e32","lever":"buffered_io_uring_2hit_filter","decode_tps":2.14,"ttft_s":5.79,"vram_hit_pct":83.2,"avail_59_gib":6.7,"avail_53_gib":8.9,"verdict":"kept"}
+{"run":"L1","commit":"4073fd0","lever":"odirect_io_uring_vram84","decode_tps":3.15,"ttft_s":2.25,"vram_hit_pct":84.1,"avail_59_gib":10.0,"avail_53_gib":10.0,"verdict":"kept"}
+{"run":"L2","commit":"4073fd0","lever":"vram_budget_88_slots4","decode_tps":3.30,"ttft_s":2.22,"vram_hit_pct":86.1,"avail_59_gib":6.2,"avail_53_gib":6.2,"verdict":"kept"}
+{"run":"L3","commit":"4073fd0","lever":"hot_experts_json_dyn817","decode_tps":4.18,"ttft_s":2.07,"vram_hit_pct":94.9,"avail_59_gib":5.8,"avail_53_gib":6.3,"verdict":"kept"}
+{"run":"L3-OOD","commit":"4073fd0","lever":"ood_6prompts_generalization","decode_tps":3.79,"ttft_s":2.37,"vram_hit_pct":91.0,"avail_59_gib":5.8,"avail_53_gib":6.3,"verdict":"verified"}
+{"run":"L4","commit":"4073fd0","lever":"dyn_slots_400","decode_tps":4.08,"ttft_s":2.10,"vram_hit_pct":95.1,"avail_59_gib":6.2,"avail_53_gib":6.2,"verdict":"rejected"}
+{"run":"QUAL","commit":"4073fd0","lever":"winner_clean_qual_16k_needle","decode_tps":4.08,"ttft_s":2.09,"vram_hit_pct":94.7,"avail_59_gib":6.0,"avail_53_gib":6.0,"verdict":"passed"}
