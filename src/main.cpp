@@ -709,6 +709,7 @@ int main(int argc, char** argv) {
     bool head_nvfp4 = false;
     [[maybe_unused]] bool head_screen = false;
     [[maybe_unused]] bool head_screen_offload = false;
+    [[maybe_unused]] int head_screen_bits = 0;
     [[maybe_unused]] bool hybrid_cpu_miss = false;
     bool draft_nvfp4 = false;
     bool dense_nvfp4 = false;
@@ -915,6 +916,21 @@ int main(int argc, char** argv) {
         else if (a == "--head-nvfp4") head_nvfp4 = true;
         else if (a == "--head-screen") head_screen = true;
         else if (a == "--head-screen-offload") { head_screen = true; head_screen_offload = true; }
+        else if (a == "--head-screen-bits") {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Error: --head-screen-bits requires a value (6 or 8)\n");
+                return 1;
+            }
+            const char* raw = argv[++i];
+            if (std::strcmp(raw, "6") == 0) {
+                head_screen_bits = 6;
+            } else if (std::strcmp(raw, "8") == 0) {
+                head_screen_bits = 8;
+            } else {
+                fprintf(stderr, "Error: invalid --head-screen-bits '%s' (expected: 6 or 8)\n", raw);
+                return 1;
+            }
+        }
         else if (a == "--hybrid-cpu-miss") hybrid_cpu_miss = true;
         else if (a == "--draft-nvfp4") draft_nvfp4 = true;
         else if (a == "--dense-nvfp4") dense_nvfp4 = true;
@@ -1007,6 +1023,9 @@ int main(int argc, char** argv) {
                     "  --export-expert-profile <file> Export online per-layer expert routing hit counters on shutdown\n"
                     "  --prefill-mode <M>     Prefill quality/speed preset: exact (default, 100%% lossless), fast (top-4 MoE prefill, exact tail+decode),\n"
                     "                         or turbo (fast + Prefill Scout: lossy chunk pruning; best for long prose/RAG, not dense code)\n"
+                    "  --head-screen          Qwen4 CUDA certified lossless LM-head screen (keeps exact BF16 argmax parity)\n"
+                    "  --head-screen-offload  Qwen4 CUDA certified LM-head screen with exact BF16 offloaded to Host RAM\n"
+                    "  --head-screen-bits <B> Certified LM-head screen bitwidth: 6 (Q6_G64) or 8 (Q8); default auto (6 under --low-mem offload)\n"
                     "  --tc-dtype <D>         Qwen4 CUDA dense NVFP4 TC dtype: bf16 (default), fp16, tf32, or off (exact SIMT)\n"
                     "  --kv-dtype <D>         Qwen4 CUDA KV cache dtype: bf16 (default) or fp8 (dynamic per-head-token FP8 E4M3, -49.2%% KV VRAM)\n"
                     "  --moe-tc-dtype <D>     Qwen4 CUDA 3-tier Q3 MoE L2-hot TC dtype: fp16 (default), bf16, or off (exact SIMT)\n"
@@ -1467,6 +1486,7 @@ int main(int argc, char** argv) {
             qmodel.head_nvfp4 = head_nvfp4;
             qmodel.head_screen = head_screen;
             qmodel.head_screen_offload = head_screen_offload;
+            qmodel.head_screen_bits = head_screen_bits;
             qmodel.hybrid_cpu_miss = hybrid_cpu_miss;
             qmodel.draft_nvfp4 = draft_nvfp4;
             qmodel.low_mem = low_mem;

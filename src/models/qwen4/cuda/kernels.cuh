@@ -890,11 +890,28 @@ void launch_qwen4_quantize_bf16_to_q8_certified(
     const __nv_bfloat16* w_bf16, int8_t* out_q, float* out_scale, float* out_err_l2,
     int N, int K, cudaStream_t stream);
 
+// SPEC-20A: Certified Q6_G64 LM-Head Screening (Clean-Room Apache-2.0)
+// Quantizes BF16 weight rows (K multiple of 64) to row-planar 4+2 packed 6-bit codes
+// (48 bytes = 3 x uint4 per 64-weight group) + IEEE FP16 group scales + FP64 Cauchy-Schwarz + Higham L2 bound.
+void launch_qwen4_quantize_bf16_to_q6_g64_certified(
+    const __nv_bfloat16* w_bf16,
+    uint8_t* out_q6, uint16_t* out_scales_f16, float* out_err_l2,
+    int N, int K, cudaStream_t stream);
+
 // Runs Pass 0 (||x||_2 + init), Pass 1 (Q8 screen + monotonic atomicMax L_max), Pass 2 (collect certified survivors).
 // Returns survivor list in d_survivors[0..min(*d_surv_count, max_survivors)-1].
 void launch_qwen4_lm_head_q8_screen(
     const __nv_bfloat16* x,
     const int8_t* q_w, const float* scale_w, const float* err_l2,
+    float* d_yhat, float* d_x_norm, int32_t* d_lmax_ord,
+    int32_t* d_survivors, int32_t* d_surv_count, int32_t* d_nonfinite,
+    int V, int K, int max_survivors, cudaStream_t stream);
+
+// SPEC-20A: Runs Pass 0 (||x||_2 + init), Pass 1 (Q6_G64 screen + monotonic atomicMax L_max), Pass 2 (collect certified survivors).
+// Returns survivor list in d_survivors[0..min(*d_surv_count, max_survivors)-1].
+void launch_qwen4_head_screen_q6_g64(
+    const __nv_bfloat16* x,
+    const uint8_t* q6_w, const uint16_t* scales_f16, const float* err_l2,
     float* d_yhat, float* d_x_norm, int32_t* d_lmax_ord,
     int32_t* d_survivors, int32_t* d_surv_count, int32_t* d_nonfinite,
     int V, int K, int max_survivors, cudaStream_t stream);

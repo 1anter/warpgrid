@@ -928,8 +928,234 @@ static int test_spec16b_m3_m4_tail_clamping_and_speculative_isolation() {
     return 0;
 }
 
+static int test_spec20a_q6_g64_certified_screen_exact_and_adversarial() {
+    using namespace ink::screen;
+
+    // 1. Portable IEEE-754 FP16 <-> FP32 bit conversion checks (normal, subnormal, tie-to-even, boundaries)
+    CHECK(f32_to_f16_bits(0.0f) == 0x0000u);
+    CHECK(f32_to_f16_bits(-0.0f) == 0x8000u);
+    CHECK(f32_to_f16_bits(1.0f) == 0x3C00u);
+    CHECK(f32_to_f16_bits(-2.0f) == 0xC000u);
+    CHECK(f32_to_f16_bits(65504.0f) == 0x7BFFu);
+    CHECK(f32_to_f16_bits(65520.0f) == 0x7C00u); // overflow -> +Inf
+    CHECK(f16_bits_to_f32(0x3C00u) == 1.0f);
+    CHECK(f16_bits_to_f32(0x7BFFu) == 65504.0f);
+    CHECK(f16_bits_to_f32(0x0001u) == std::ldexp(1.0f, -24)); // smallest positive subnormal
+    CHECK(f32_to_f16_bits(std::ldexp(1.0f, -24)) == 0x0001u);
+    CHECK(f32_to_f16_bits(std::ldexp(1.0f, -25)) == 0x0000u); // exact tie to even (0)
+    CHECK(f32_to_f16_bits(std::ldexp(3.0f, -25)) == 0x0002u); // exact tie to even (2 * 2^-24)
+    CHECK(std::isnan(f16_bits_to_f32(f32_to_f16_bits(std::numeric_limits<float>::quiet_NaN()))));
+    CHECK(std::isinf(f16_bits_to_f32(f32_to_f16_bits(std::numeric_limits<float>::infinity()))));
+
+    // 2. Direct quantize_row_q6_g64_certified extreme-scale Cauchy-Schwarz checks
+    {
+        constexpr int K = 256;
+        constexpr int G = K / kQ6GroupSize;
+        std::vector<float> w_ext(K, 0.0f);
+        // Group 0: all zeros
+        // Group 1: tiny subnormal-underflow weights (1e-9)
+        for (int j = 64; j < 128; ++j) w_ext[j] = ((j & 1) ? 1.0f : -1.0f) * 1e-9f;
+        // Group 2: huge overflow-saturation weights (3e6 > 31 * 65504 = 2.03e6)
+        for (int j = 128; j < 192; ++j) w_ext[j] = ((j % 3) - 1) * 3.0e6f;
+        // Group 3: single large outlier + small values
+        for (int j = 192; j < 256; ++j) w_ext[j] = 0.001f * static_cast<float>(j - 224);
+        w_ext[200] = 42.5f;
+
+        std::vector<uint8_t> q6(q6_g64_row_bytes(K));
+        std::vector<uint16_t> sc(G);
+        float err = 0.0f;
+        quantize_row_q6_g64_certified(w_ext.data(), K, q6.data(), sc.data(), err);
+        CHECK(std::isfinite(err) && err > 0.0f);
+        CHECK(sc[0] == 0x0000u); // all-zero group
+        CHECK(sc[1] == 0x0001u); // clamped to smallest positive FP16 subnormal
+        CHECK(sc[2] == 0x7BFFu); // clamped to max finite FP16
+
+        std::vector<float> x(K);
+        std::mt19937 rng_e(777);
+        std::normal_distribution<float> nd_e(0.0f, 1.0f);
+        double x_ss = 0.0;
+        double exact_d = 0.0;
+        for (int j = 0; j < K; ++j) {
+            x[j] = nd_e(rng_e);
+            x_ss += static_cast<double>(x[j]) * static_cast<double>(x[j]);
+            exact_d += static_cast<double>(w_ext[j]) * static_cast<double>(x[j]);
+        }
+        const float yhat = dequant_dot_q6_g64_row(q6.data(), sc.data(), x.data(), K);
+        const double bound = static_cast<double>(err) * std::sqrt(x_ss);
+        CHECK(std::fabs(exact_d - static_cast<double>(yhat)) <= bound);
+
+        // Non-finite input must fail closed (err = +inf, zeroed buffers)
+        w_ext[130] = std::numeric_limits<float>::infinity();
+        quantize_row_q6_g64_certified(w_ext.data(), K, q6.data(), sc.data(), err);
+        CHECK(!std::isfinite(err));
+        for (uint8_t b : q6) CHECK(b == 0u);
+        for (uint16_t s : sc) CHECK(s == 0u);
+
+        // Invalid K (not multiple of 64) must fail closed
+        float err_badk = 0.0f;
+        quantize_row_q6_g64_certified(w_ext.data(), 100, q6.data(), sc.data(), err_badk);
+        CHECK(!std::isfinite(err_badk));
+    }
+
+    // 3. Full CertifiedLmHeadHost Q6_G64 (BF16 + FP32) exactness, adversarial ties, Top-K & fail-closed
+    constexpr int V = 1024;
+    constexpr int K = 256;
+    std::mt19937 rng(20261214);
+    std::normal_distribution<float> nd(0.0f, 0.04f);
+
+    std::vector<float> W(static_cast<size_t>(V) * K);
+    std::vector<uint16_t> W_bf16(static_cast<size_t>(V) * K);
+    auto f32_to_bf16_bits = [](float f) -> uint16_t {
+        float r = round_f32_to_bf16_f32(f);
+        uint32_t u = 0;
+        std::memcpy(&u, &r, sizeof(uint32_t));
+        return static_cast<uint16_t>(u >> 16);
+    };
+    for (size_t i = 0; i < W.size(); ++i) {
+        W_bf16[i] = f32_to_bf16_bits(nd(rng));
+        W[i] = bf16_bits_to_f32(W_bf16[i]);
+    }
+
+    // Identical tie pair (42 & 77) and ultra-tight adversarial gap pair (88 & 89)
+    for (int j = 0; j < K; ++j) {
+        W_bf16[static_cast<size_t>(77) * K + j] = W_bf16[static_cast<size_t>(42) * K + j];
+        W[static_cast<size_t>(77) * K + j] = W[static_cast<size_t>(42) * K + j];
+        W_bf16[static_cast<size_t>(89) * K + j] = W_bf16[static_cast<size_t>(88) * K + j];
+        W[static_cast<size_t>(89) * K + j] = W[static_cast<size_t>(88) * K + j];
+    }
+    W[static_cast<size_t>(89) * K + 0] += 1e-5f;
+
+    CertifiedLmHeadHost screen_bf16;
+    screen_bf16.build_from_bf16_q6_g64(W_bf16.data(), V, K, 256);
+    CHECK(screen_bf16.screen_bits() == 6);
+
+    CertifiedLmHeadHost screen_f32;
+    screen_f32.build_from_f32_q6_g64(W.data(), V, K, 256);
+    CHECK(screen_f32.screen_bits() == 6);
+
+    auto exact_dot_bf16 = [&](const float* x) {
+        return [&, x](int r) -> float {
+            const uint16_t* wr = W_bf16.data() + static_cast<size_t>(r) * K;
+            float acc = 0.0f;
+            for (int j = 0; j < K; ++j) acc = std::fma(bf16_bits_to_f32(wr[j]), x[j], acc);
+            return acc;
+        };
+    };
+    auto exact_dot_f32 = [&](const float* x) {
+        return [&, x](int r) -> float {
+            const float* wr = W.data() + static_cast<size_t>(r) * K;
+            float acc = 0.0f;
+            for (int j = 0; j < K; ++j) acc = std::fma(wr[j], x[j], acc);
+            return acc;
+        };
+    };
+
+    int early1_hits = 0;
+    for (int tc = 0; tc < 40; ++tc) {
+        std::vector<float> x(K);
+        if (tc == 0) {
+            for (int j = 0; j < K; ++j) x[j] = bf16_bits_to_f32(W_bf16[static_cast<size_t>(42) * K + j]) * 80.0f;
+        } else if (tc == 1) {
+            for (int j = 0; j < K; ++j) x[j] = -std::fabs(bf16_bits_to_f32(W_bf16[static_cast<size_t>(10) * K + j])) * 50.0f;
+        } else {
+            const int target = (tc * 37) % V;
+            const float alpha = (tc % 3 == 0) ? 25.0f : 3.0f;
+            for (int j = 0; j < K; ++j) {
+                x[j] = alpha * bf16_bits_to_f32(W_bf16[static_cast<size_t>(target) * K + j]) + 0.5f * nd(rng);
+            }
+        }
+
+        for (bool bf16_mode : {false, true}) {
+            auto dot_fn = exact_dot_bf16(x.data());
+            float best_v = -std::numeric_limits<float>::infinity();
+            int32_t oracle_id = 0;
+            for (int r = 0; r < V; ++r) {
+                float v = dot_fn(r);
+                if (bf16_mode) v = round_f32_to_bf16_f32(v);
+                if (r == 0 || v > best_v) { best_v = v; oracle_id = r; }
+            }
+            int surv = 0;
+            bool fb = false;
+            int32_t got_id = screen_bf16.greedy_argmax(x.data(), dot_fn, bf16_mode, &surv, &fb);
+            CHECK(got_id == oracle_id);
+            if (tc == 0) CHECK(got_id == 42);
+            if (surv == 1 && !fb) ++early1_hits;
+        }
+    }
+    CHECK(early1_hits > 0);
+    CHECK(screen_bf16.stats().prune_pct() > 90.0);
+
+    // Adversarial ultra-tight 1e-5 gap (row 89 beats row 88 by 1e-5 in FP32)
+    std::vector<float> x_gap(K, 0.0f);
+    for (int j = 0; j < K; ++j) x_gap[j] = W[static_cast<size_t>(88) * K + j] * 50.0f;
+    x_gap[0] = 1.0f;
+    auto dot_gap = exact_dot_f32(x_gap.data());
+    CHECK(dot_gap(89) > dot_gap(88));
+    float best_gv = -std::numeric_limits<float>::infinity();
+    int32_t best_gi = 0;
+    for (int r = 0; r < V; ++r) {
+        float v = dot_gap(r);
+        if (r == 0 || v > best_gv) { best_gv = v; best_gi = r; }
+    }
+    CHECK(screen_f32.greedy_argmax(x_gap.data(), dot_gap, false) == best_gi);
+
+    // Top-K exact certification under Q6_G64
+    std::vector<float> x_topk(K);
+    for (int j = 0; j < K; ++j) x_topk[j] = 15.0f * bf16_bits_to_f32(W_bf16[static_cast<size_t>(123) * K + j]) + 0.2f * nd(rng);
+    for (int k_top : {1, 5, 16}) {
+        auto dot_fn = exact_dot_bf16(x_topk.data());
+        std::vector<std::pair<float, int32_t>> oracle(V);
+        for (int r = 0; r < V; ++r) oracle[r] = {dot_fn(r), r};
+        std::partial_sort(oracle.begin(), oracle.begin() + k_top, oracle.end(),
+                          [](const auto& a, const auto& b) {
+                              return a.first != b.first ? a.first > b.first : a.second < b.second;
+                          });
+        oracle.resize(k_top);
+        auto got = screen_bf16.exact_topk(x_topk.data(), k_top, dot_fn, false);
+        CHECK(static_cast<int>(got.size()) == k_top);
+        for (int i = 0; i < k_top; ++i) {
+            CHECK(got[i].second == oracle[i].second);
+            CHECK(got[i].first == oracle[i].first);
+        }
+    }
+
+    // Non-multiple-of-64 K falls back cleanly to Q8 in CertifiedLmHeadHost
+    {
+        constexpr int K_odd = 96;
+        std::vector<uint16_t> W_odd(static_cast<size_t>(64) * K_odd, 0x3F80u);
+        CertifiedLmHeadHost screen_odd;
+        screen_odd.build_from_bf16_q6_g64(W_odd.data(), 64, K_odd, 32);
+        CHECK(screen_odd.screen_bits() == 8);
+    }
+
+    // Fail-closed on NaN activation & NaN weight row under Q6_G64
+    {
+        std::vector<float> x_nan(K, 1.0f);
+        x_nan[17] = std::numeric_limits<float>::quiet_NaN();
+        bool fb = false;
+        (void)screen_bf16.greedy_argmax(x_nan.data(), exact_dot_bf16(x_nan.data()), false, nullptr, &fb);
+        CHECK(fb == true);
+
+        std::vector<uint16_t> W_nan = W_bf16;
+        W_nan[static_cast<size_t>(7) * K + 19] = 0x7FC0u; // BF16 qNaN
+        CertifiedLmHeadHost sn;
+        sn.build_from_bf16_q6_g64(W_nan.data(), V, K, 256);
+        CHECK(sn.screen_bits() == 6);
+        CHECK(!std::isfinite(sn.err_l2()[7]));
+        bool fb_w = false;
+        (void)sn.greedy_argmax(x_topk.data(), [&](int r) { return r == 123 ? 10.0f : 0.0f; }, false, nullptr, &fb_w);
+        CHECK(fb_w == true);
+    }
+
+    ++g_pass;
+    std::printf("[PASS] test_spec20a_q6_g64_certified_screen_exact_and_adversarial (early1=%d, prune=%.2f%%)\n",
+                early1_hits, screen_bf16.stats().prune_pct());
+    return 0;
+}
+
 int main() {
     if (test_spec16a_certified_screen_exact_and_adversarial() != 0) return 1;
+    if (test_spec20a_q6_g64_certified_screen_exact_and_adversarial() != 0) return 1;
     if (test_spec16b_async_io_fixed_buffers_and_nonblocking() != 0) return 1;
     if (test_spec16b_piece_coordinator_and_belady_demote() != 0) return 1;
     if (test_spec16b_m1_m2_async_error_drain_and_fallback_fd() != 0) return 1;

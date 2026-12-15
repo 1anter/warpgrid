@@ -39,6 +39,9 @@ namespace screen {
 inline constexpr double kFloat32UnitRoundoff = 5.9604644775390625e-8; // 2^-24
 inline constexpr double kCertSafetyFactor = 1.0 + 1e-5;
 inline constexpr int kDefaultMaxSurvivors = 512;
+inline constexpr int kQ6GroupSize = 64;
+inline constexpr int kQ6BytesPerGroup = 48; // 3 x 16B planes per 64-weight group (ql_lo, ql_hi, qh)
+inline constexpr int kQ6Bias = 31;           // unsigned 6-bit code u = q + 31 in [0, 62]
 
 // Higham gamma_n = (n * u) / (1 - n * u) for n-element FP32 inner product.
 inline double higham_gamma_f32(int K) noexcept {
@@ -172,15 +175,263 @@ inline void quantize_row_bf16_to_q8_certified(const uint16_t* w_bf16, int K,
     out_err_l2 = std::isfinite(e_cert) ? static_cast<float>(e_cert) : std::numeric_limits<float>::infinity();
 }
 
-// Host portable certified LM-head screener (supports exact FP32 or BF16-rounded argmax and Top-K).
+// Portable IEEE-754 FP16 <-> FP32 bit conversions (round-to-nearest-even, matches CUDA __half).
+inline float f16_bits_to_f32(uint16_t h) noexcept {
+    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+    uint32_t exp = (h >> 10) & 0x1Fu;
+    uint32_t mant = h & 0x03FFu;
+    uint32_t u = 0;
+    if (exp == 0) {
+        if (mant == 0) {
+            u = sign;
+        } else {
+            exp = 127 - 14;
+            while ((mant & 0x0400u) == 0) {
+                mant <<= 1;
+                --exp;
+            }
+            mant &= 0x03FFu;
+            u = sign | (exp << 23) | (mant << 13);
+        }
+    } else if (exp == 31) {
+        u = sign | 0x7F800000u | (mant << 13);
+    } else {
+        u = sign | ((exp + (127 - 15)) << 23) | (mant << 13);
+    }
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(float));
+    return f;
+}
+
+inline uint16_t f32_to_f16_bits(float f) noexcept {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, sizeof(uint32_t));
+    const uint16_t sign = static_cast<uint16_t>((u >> 16) & 0x8000u);
+    const uint32_t exp = (u >> 23) & 0xFFu;
+    const uint32_t mant = u & 0x007FFFFFu;
+    if (exp == 255) {
+        if (mant != 0) return static_cast<uint16_t>(sign | 0x7E00u); // quiet NaN
+        return static_cast<uint16_t>(sign | 0x7C00u); // Inf
+    }
+    int32_t hexp = static_cast<int32_t>(exp) - 127 + 15;
+    if (hexp >= 31) {
+        return static_cast<uint16_t>(sign | 0x7C00u);
+    }
+    if (hexp <= 0) {
+        if (hexp < -10) return sign;
+        const uint32_t full_mant = mant | 0x00800000u;
+        const uint32_t shift = static_cast<uint32_t>(14 - hexp);
+        const uint32_t half_mant = full_mant >> shift;
+        const uint32_t rem = full_mant & ((1u << shift) - 1u);
+        const uint32_t half_bit = 1u << (shift - 1u);
+        uint32_t rounded = half_mant;
+        if (rem > half_bit || (rem == half_bit && (half_mant & 1u) != 0u)) {
+            ++rounded;
+        }
+        return static_cast<uint16_t>(sign | rounded);
+    }
+    const uint32_t round_bias = 0x0FFFu + ((mant >> 13) & 1u);
+    uint32_t rounded = mant + round_bias;
+    if (rounded & 0x00800000u) {
+        rounded = 0;
+        ++hexp;
+        if (hexp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+    }
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(hexp) << 10) | (rounded >> 13));
+}
+
+inline uint16_t q6_scale_to_f16_bits(double amax_g) noexcept {
+    if (!(amax_g > 0.0)) return 0x0000u; // all-zero group -> scale 0.0
+    const double s = amax_g / 31.0;
+    if (s >= 65504.0) return 0x7BFFu; // max finite FP16
+    const uint16_t bits = f32_to_f16_bits(static_cast<float>(s));
+    if ((bits & 0x7FFFu) == 0u) return 0x0001u; // smallest positive FP16 subnormal (2^-24)
+    if ((bits & 0x7C00u) == 0x7C00u) return 0x7BFFu;
+    return bits;
+}
+
+inline size_t q6_g64_row_bytes(int K) noexcept {
+    return static_cast<size_t>(K / kQ6GroupSize) * static_cast<size_t>(kQ6BytesPerGroup);
+}
+
+// SPEC-20A: Row-planar 4+2 packed Q6_G64 quantization with exact FP64 Cauchy-Schwarz + Higham L2 bound.
+// Layout per row of K weights (K multiple of 64, G = K / 64 groups, total 48*G bytes = 3*G uint4):
+//   Plane 0 (bytes [0 .. 16*G-1]):    group g at 16*g -> 4 x uint32_t holding low 4 bits of weights 0..31
+//   Plane 1 (bytes [16*G .. 32*G-1]): group g at 16*G + 16*g -> 4 x uint32_t holding low 4 bits of weights 32..63
+//   Plane 2 (bytes [32*G .. 48*G-1]): group g at 32*G + 16*g -> 4 x uint32_t holding high 2 bits of weights 0..63
+// Non-finite inputs or invalid K force out_err_l2 = +inf (fail-closed).
+template <typename ReadValFn>
+inline void quantize_row_q6_g64_certified_impl(ReadValFn&& read_val, int K,
+                                               uint8_t* out_q6, uint16_t* out_scales_f16,
+                                               float& out_err_l2) noexcept {
+    if (!out_q6 || !out_scales_f16 || K <= 0 || (K % kQ6GroupSize) != 0) {
+        out_err_l2 = std::numeric_limits<float>::infinity();
+        return;
+    }
+    const int G = K / kQ6GroupSize;
+    const size_t plane_bytes = static_cast<size_t>(G) * 16u;
+
+    auto fail_closed = [&]() noexcept {
+        std::memset(out_q6, 0, plane_bytes * 3u);
+        std::memset(out_scales_f16, 0, static_cast<size_t>(G) * sizeof(uint16_t));
+        out_err_l2 = std::numeric_limits<float>::infinity();
+    };
+
+    double w_norm2 = 0.0;
+    double err2 = 0.0;
+    uint8_t u_codes[kQ6GroupSize];
+
+    for (int g = 0; g < G; ++g) {
+        const int base = g * kQ6GroupSize;
+        double amax_g = 0.0;
+        for (int k = 0; k < kQ6GroupSize; ++k) {
+            const double v = static_cast<double>(read_val(base + k));
+            if (!std::isfinite(v)) {
+                fail_closed();
+                return;
+            }
+            const double av = std::fabs(v);
+            if (av > amax_g) amax_g = av;
+            w_norm2 += v * v;
+        }
+
+        const uint16_t sc_bits = q6_scale_to_f16_bits(amax_g);
+        const double sc_d = static_cast<double>(f16_bits_to_f32(sc_bits));
+        const double inv_sc = (sc_d > 0.0) ? (1.0 / sc_d) : 0.0;
+        out_scales_f16[static_cast<size_t>(g)] = sc_bits;
+
+        for (int k = 0; k < kQ6GroupSize; ++k) {
+            const double v = static_cast<double>(read_val(base + k));
+            int qi = 0;
+            if (sc_d > 0.0) {
+                double qd = std::nearbyint(v * inv_sc);
+                if (qd > 31.0) qd = 31.0;
+                if (qd < -31.0) qd = -31.0;
+                qi = static_cast<int>(qd);
+            }
+            u_codes[k] = static_cast<uint8_t>(qi + kQ6Bias);
+            const double wh = static_cast<double>(qi) * sc_d;
+            const double d = v - wh;
+            err2 += d * d;
+        }
+
+        // Pack Plane 0 (ql_lo: weights 0..31) and Plane 1 (ql_hi: weights 32..63)
+        uint32_t ql0[4] = {0u, 0u, 0u, 0u};
+        uint32_t ql1[4] = {0u, 0u, 0u, 0u};
+        uint32_t qh[4]  = {0u, 0u, 0u, 0u};
+        for (int w = 0; w < 4; ++w) {
+            uint32_t p0 = 0u, p1 = 0u;
+            for (int t = 0; t < 8; ++t) {
+                p0 |= static_cast<uint32_t>(u_codes[w * 8 + t] & 0x0Fu) << (t * 4);
+                p1 |= static_cast<uint32_t>(u_codes[32 + w * 8 + t] & 0x0Fu) << (t * 4);
+            }
+            ql0[w] = p0;
+            ql1[w] = p1;
+
+            uint32_t ph = 0u;
+            for (int t = 0; t < 16; ++t) {
+                ph |= static_cast<uint32_t>((u_codes[w * 16 + t] >> 4) & 0x03u) << (t * 2);
+            }
+            qh[w] = ph;
+        }
+
+        const size_t goff = static_cast<size_t>(g) * 16u;
+        std::memcpy(out_q6 + goff, ql0, 16u);
+        std::memcpy(out_q6 + plane_bytes + goff, ql1, 16u);
+        std::memcpy(out_q6 + 2u * plane_bytes + goff, qh, 16u);
+    }
+
+    const double gamma_k = higham_gamma_f32(K);
+    const double e_cert = kCertSafetyFactor * std::sqrt(err2) + 4.0 * gamma_k * std::sqrt(w_norm2);
+    out_err_l2 = std::isfinite(e_cert) ? static_cast<float>(e_cert) : std::numeric_limits<float>::infinity();
+}
+
+inline void quantize_row_q6_g64_certified(const float* w_row, int K,
+                                          uint8_t* out_q6, uint16_t* out_scales_f16,
+                                          float& out_err_l2) noexcept {
+    if (!w_row) {
+        out_err_l2 = std::numeric_limits<float>::infinity();
+        return;
+    }
+    quantize_row_q6_g64_certified_impl([w_row](int j) noexcept { return w_row[j]; },
+                                       K, out_q6, out_scales_f16, out_err_l2);
+}
+
+inline void quantize_row_bf16_to_q6_g64_certified(const uint16_t* w_bf16, int K,
+                                                  uint8_t* out_q6, uint16_t* out_scales_f16,
+                                                  float& out_err_l2) noexcept {
+    if (!w_bf16) {
+        out_err_l2 = std::numeric_limits<float>::infinity();
+        return;
+    }
+    quantize_row_q6_g64_certified_impl([w_bf16](int j) noexcept { return bf16_bits_to_f32(w_bf16[j]); },
+                                       K, out_q6, out_scales_f16, out_err_l2);
+}
+
+inline float dequant_dot_q6_g64_row(const uint8_t* q6_row, const uint16_t* scales_f16,
+                                    const float* x, int K) noexcept {
+    const int G = K / kQ6GroupSize;
+    const size_t plane_bytes = static_cast<size_t>(G) * 16u;
+    auto dot8 = [](uint32_t ql_w, uint32_t qh_16, const float* xp) noexcept -> float {
+        float s = 0.0f;
+        for (int t = 0; t < 8; ++t) {
+            const int u = static_cast<int>(((ql_w >> (t * 4)) & 0x0Fu) |
+                                           (((qh_16 >> (t * 2)) & 0x03u) << 4));
+            s = std::fma(static_cast<float>(u - kQ6Bias), xp[t], s);
+        }
+        return s;
+    };
+
+    float acc = 0.0f;
+    for (int g = 0; g < G; ++g) {
+        const size_t goff = static_cast<size_t>(g) * 16u;
+        uint32_t ql0[4], ql1[4], qh[4];
+        std::memcpy(ql0, q6_row + goff, 16u);
+        std::memcpy(ql1, q6_row + plane_bytes + goff, 16u);
+        std::memcpy(qh,  q6_row + 2u * plane_bytes + goff, 16u);
+        const float* xg = x + static_cast<size_t>(g) * kQ6GroupSize;
+        const float gsum = dot8(ql0[0], qh[0],        xg + 0)
+                         + dot8(ql0[1], qh[0] >> 16,  xg + 8)
+                         + dot8(ql0[2], qh[1],        xg + 16)
+                         + dot8(ql0[3], qh[1] >> 16,  xg + 24)
+                         + dot8(ql1[0], qh[2],        xg + 32)
+                         + dot8(ql1[1], qh[2] >> 16,  xg + 40)
+                         + dot8(ql1[2], qh[3],        xg + 48)
+                         + dot8(ql1[3], qh[3] >> 16,  xg + 56);
+        acc = std::fma(f16_bits_to_f32(scales_f16[static_cast<size_t>(g)]), gsum, acc);
+    }
+    return acc;
+}
+
+// Host portable certified LM-head screener (supports Q8 and Q6_G64, exact FP32 or BF16-rounded argmax and Top-K).
 class CertifiedLmHeadHost {
     int V_ = 0;
     int K_ = 0;
     int max_survivors_ = kDefaultMaxSurvivors;
+    int screen_bits_ = 8;
     std::vector<int8_t> q_weights_;
     std::vector<float> scales_;
+    std::vector<uint8_t> q6_weights_;
+    std::vector<uint16_t> q6_scales_f16_;
     std::vector<float> err_l2_;
     mutable HeadScreenStats stats_{};
+
+    float screen_dot_row(int r, const float* x) const noexcept {
+        if (screen_bits_ == 6) {
+            const size_t G = static_cast<size_t>(K_ / kQ6GroupSize);
+            const size_t row_bytes = G * static_cast<size_t>(kQ6BytesPerGroup);
+            return dequant_dot_q6_g64_row(
+                q6_weights_.data() + static_cast<size_t>(r) * row_bytes,
+                q6_scales_f16_.data() + static_cast<size_t>(r) * G,
+                x, K_);
+        }
+        const int8_t* qr = q_weights_.data() + static_cast<size_t>(r) * static_cast<size_t>(K_);
+        float acc = 0.0f;
+        for (int j = 0; j < K_; ++j) {
+            acc = std::fma(static_cast<float>(qr[j]), x[j], acc);
+        }
+        return acc * scales_[static_cast<size_t>(r)];
+    }
 
 public:
     CertifiedLmHeadHost() = default;
@@ -189,6 +440,9 @@ public:
         V_ = V;
         K_ = K;
         max_survivors_ = std::max(1, max_survivors);
+        screen_bits_ = 8;
+        q6_weights_.clear();
+        q6_scales_f16_.clear();
         q_weights_.assign(static_cast<size_t>(V) * static_cast<size_t>(K), 0);
         scales_.assign(static_cast<size_t>(V), 1.0f);
         err_l2_.assign(static_cast<size_t>(V), std::numeric_limits<float>::infinity());
@@ -208,6 +462,9 @@ public:
         V_ = V;
         K_ = K;
         max_survivors_ = std::max(1, max_survivors);
+        screen_bits_ = 8;
+        q6_weights_.clear();
+        q6_scales_f16_.clear();
         q_weights_.assign(static_cast<size_t>(V) * static_cast<size_t>(K), 0);
         scales_.assign(static_cast<size_t>(V), 1.0f);
         err_l2_.assign(static_cast<size_t>(V), std::numeric_limits<float>::infinity());
@@ -219,6 +476,62 @@ public:
                 w_bf16 + static_cast<size_t>(r) * static_cast<size_t>(K), K,
                 q_weights_.data() + static_cast<size_t>(r) * static_cast<size_t>(K),
                 scales_[static_cast<size_t>(r)],
+                err_l2_[static_cast<size_t>(r)]);
+        }
+    }
+
+    void build_from_f32_q6_g64(const float* w_f32, int V, int K, int max_survivors = kDefaultMaxSurvivors) {
+        if (K <= 0 || (K % kQ6GroupSize) != 0) {
+            build_from_f32(w_f32, V, K, max_survivors);
+            return;
+        }
+        V_ = V;
+        K_ = K;
+        max_survivors_ = std::max(1, max_survivors);
+        screen_bits_ = 6;
+        q_weights_.clear();
+        scales_.clear();
+        const size_t G = static_cast<size_t>(K / kQ6GroupSize);
+        const size_t row_bytes = G * static_cast<size_t>(kQ6BytesPerGroup);
+        q6_weights_.assign(static_cast<size_t>(V) * row_bytes, 0u);
+        q6_scales_f16_.assign(static_cast<size_t>(V) * G, 0u);
+        err_l2_.assign(static_cast<size_t>(V), std::numeric_limits<float>::infinity());
+        stats_ = HeadScreenStats{};
+        stats_.vocab_size = static_cast<uint64_t>(V);
+
+        for (int r = 0; r < V; ++r) {
+            quantize_row_q6_g64_certified(
+                w_f32 + static_cast<size_t>(r) * static_cast<size_t>(K), K,
+                q6_weights_.data() + static_cast<size_t>(r) * row_bytes,
+                q6_scales_f16_.data() + static_cast<size_t>(r) * G,
+                err_l2_[static_cast<size_t>(r)]);
+        }
+    }
+
+    void build_from_bf16_q6_g64(const uint16_t* w_bf16, int V, int K, int max_survivors = kDefaultMaxSurvivors) {
+        if (K <= 0 || (K % kQ6GroupSize) != 0) {
+            build_from_bf16(w_bf16, V, K, max_survivors);
+            return;
+        }
+        V_ = V;
+        K_ = K;
+        max_survivors_ = std::max(1, max_survivors);
+        screen_bits_ = 6;
+        q_weights_.clear();
+        scales_.clear();
+        const size_t G = static_cast<size_t>(K / kQ6GroupSize);
+        const size_t row_bytes = G * static_cast<size_t>(kQ6BytesPerGroup);
+        q6_weights_.assign(static_cast<size_t>(V) * row_bytes, 0u);
+        q6_scales_f16_.assign(static_cast<size_t>(V) * G, 0u);
+        err_l2_.assign(static_cast<size_t>(V), std::numeric_limits<float>::infinity());
+        stats_ = HeadScreenStats{};
+        stats_.vocab_size = static_cast<uint64_t>(V);
+
+        for (int r = 0; r < V; ++r) {
+            quantize_row_bf16_to_q6_g64_certified(
+                w_bf16 + static_cast<size_t>(r) * static_cast<size_t>(K), K,
+                q6_weights_.data() + static_cast<size_t>(r) * row_bytes,
+                q6_scales_f16_.data() + static_cast<size_t>(r) * G,
                 err_l2_[static_cast<size_t>(r)]);
         }
     }
@@ -273,12 +586,7 @@ public:
         for (int r = 0; r < V_; ++r) {
             const float er = err_l2_[static_cast<size_t>(r)];
             if (!std::isfinite(er)) return full_fallback();
-            const int8_t* qr = q_weights_.data() + static_cast<size_t>(r) * static_cast<size_t>(K_);
-            float acc = 0.0f;
-            for (int j = 0; j < K_; ++j) {
-                acc = std::fma(static_cast<float>(qr[j]), x[j], acc);
-            }
-            const float yh = acc * scales_[static_cast<size_t>(r)];
+            const float yh = screen_dot_row(r, x);
             const float lb = yh - er * x_norm;
             const float ub = yh + er * x_norm;
             if (!std::isfinite(yh) || !std::isfinite(lb) || !std::isfinite(ub)) {
@@ -387,12 +695,7 @@ public:
         for (int r = 0; r < V_; ++r) {
             const float er = err_l2_[static_cast<size_t>(r)];
             if (!std::isfinite(er)) return full_fallback();
-            const int8_t* qr = q_weights_.data() + static_cast<size_t>(r) * static_cast<size_t>(K_);
-            float acc = 0.0f;
-            for (int j = 0; j < K_; ++j) {
-                acc = std::fma(static_cast<float>(qr[j]), x[j], acc);
-            }
-            const float yh = acc * scales_[static_cast<size_t>(r)];
+            const float yh = screen_dot_row(r, x);
             const float lb = yh - er * x_norm;
             const float ub = yh + er * x_norm;
             if (!std::isfinite(yh) || !std::isfinite(lb) || !std::isfinite(ub)) {
@@ -442,8 +745,11 @@ public:
 
     int vocab_size() const noexcept { return V_; }
     int hidden_size() const noexcept { return K_; }
+    int screen_bits() const noexcept { return screen_bits_; }
     const int8_t* q_weights() const noexcept { return q_weights_.data(); }
     const float* scales() const noexcept { return scales_.data(); }
+    const uint8_t* q6_weights() const noexcept { return q6_weights_.data(); }
+    const uint16_t* q6_scales_f16() const noexcept { return q6_scales_f16_.data(); }
     const float* err_l2() const noexcept { return err_l2_.data(); }
     const HeadScreenStats& stats() const noexcept { return stats_; }
     void reset_stats() noexcept {

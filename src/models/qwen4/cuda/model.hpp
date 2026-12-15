@@ -275,6 +275,7 @@ public:
     bool head_nvfp4 = false;
     bool head_screen = false;
     bool head_screen_offload = false;
+    int head_screen_bits = 0; // 0 = auto (6 when low_mem && head_screen_offload && K%64==0, else 8), or explicit 6|8
     bool hybrid_cpu_miss = false;
     bool draft_nvfp4 = false;
     bool user_no_graph = false;
@@ -317,14 +318,19 @@ public:
     Qwen4TierManager tier_mgr;
     Qwen4MoeTierPool moe_tier_pool;
 
-    // SPEC-16A: Certified LM-Head Screen runtime state (opt-in via --head-screen / --head-screen-offload)
+    // SPEC-16A / SPEC-20A: Certified LM-Head Screen runtime state (opt-in via --head-screen / --head-screen-offload)
     struct Qwen4HeadScreenState {
         static constexpr int kMaxSurvivors = screen::kDefaultMaxSurvivors;
         static constexpr int kChunkRows = 8192;
+        static constexpr int kLowMemChunkRows = 1024;
         bool active = false;
         bool host_offload = false;
-        int8_t* d_q = nullptr;               // [V, K]
-        float* d_scale = nullptr;            // [V]
+        int bits = 8;                        // 6 (Q6_G64) or 8 (Q8_sym_row)
+        int chunk_rows = kChunkRows;
+        int8_t* d_q = nullptr;               // [V, K] (Q8 mode)
+        float* d_scale = nullptr;            // [V] (Q8 mode)
+        uint8_t* d_q6 = nullptr;             // [V, K * 3 / 4] row-planar 4+2 packed (Q6_G64 mode)
+        uint16_t* d_scale_f16 = nullptr;     // [V, K / 64] IEEE FP16 group scales (Q6_G64 mode)
         float* d_err_l2 = nullptr;           // [V]
         float* d_yhat = nullptr;             // [V]
         float* d_x_norm = nullptr;           // [1]
@@ -334,8 +340,8 @@ public:
         int32_t* d_nonfinite = nullptr;      // [1]
         float* d_surv_logits = nullptr;      // [kMaxSurvivors]
         int32_t* d_need_fallback = nullptr;  // [1]
-        __nv_bfloat16* d_packed_surv_bf16 = nullptr; // [kMaxSurvivors, K] (host_offload mode)
-        __nv_bfloat16* d_chunk_bf16 = nullptr;       // [kChunkRows, K] (host_offload chunked fallback)
+        __nv_bfloat16* d_packed_surv_bf16 = nullptr; // alias of d_chunk_bf16 [0..kMaxSurvivors) (host_offload mode)
+        __nv_bfloat16* d_chunk_bf16 = nullptr;       // [chunk_rows, K] (host_offload chunked fallback & quant staging)
         std::vector<uint16_t> h_lm_head_bf16;        // [V, K] exact BF16 in Host RAM (host_offload mode)
         uint16_t* h_packed_surv_pinned = nullptr;    // [kMaxSurvivors, K] pinned H2D staging
         int32_t* h_meta_pinned = nullptr;            // [4 + kMaxSurvivors] pinned D2H staging

@@ -351,7 +351,7 @@ void Qwen4Model::compute_lm_head_logits(int M, const __nv_bfloat16* A, __nv_bflo
     // Safe chunked BF16 fallback for sampling/batch/fallback when lm_head BF16 lives in Host RAM.
     const int V = cfg.vocab_size;
     const int K = cfg.hidden_size;
-    const int chunk_rows = Qwen4HeadScreenState::kChunkRows;
+    const int chunk_rows = head_screen_state.chunk_rows;
     for (int r0 = 0; r0 < V; r0 += chunk_rows) {
         const int nr = std::min(chunk_rows, V - r0);
         const size_t bytes = static_cast<size_t>(nr) * static_cast<size_t>(K) * sizeof(uint16_t);
@@ -384,12 +384,20 @@ int32_t Qwen4Model::compute_lm_head_greedy_screened(const __nv_bfloat16* last_h)
     constexpr int S_max = Qwen4HeadScreenState::kMaxSurvivors;
     ++hs.stats.calls;
 
-    // Pass 0 + 1 + 2: Certified Q8 screening on GPU
-    launch_qwen4_lm_head_q8_screen(
-        last_h, hs.d_q, hs.d_scale, hs.d_err_l2,
-        hs.d_yhat, hs.d_x_norm, hs.d_lmax_ord,
-        hs.d_survivors, hs.d_surv_count, hs.d_nonfinite,
-        V, K, S_max, stream);
+    // Pass 0 + 1 + 2: Certified Q6_G64 or Q8 screening on GPU
+    if (hs.bits == 6) {
+        launch_qwen4_head_screen_q6_g64(
+            last_h, hs.d_q6, hs.d_scale_f16, hs.d_err_l2,
+            hs.d_yhat, hs.d_x_norm, hs.d_lmax_ord,
+            hs.d_survivors, hs.d_surv_count, hs.d_nonfinite,
+            V, K, S_max, stream);
+    } else {
+        launch_qwen4_lm_head_q8_screen(
+            last_h, hs.d_q, hs.d_scale, hs.d_err_l2,
+            hs.d_yhat, hs.d_x_norm, hs.d_lmax_ord,
+            hs.d_survivors, hs.d_surv_count, hs.d_nonfinite,
+            V, K, S_max, stream);
+    }
 
     if (!hs.host_offload) {
         // VRAM mode: exact BF16 refinement (or early-exit if |S|==1) runs entirely on GPU!
@@ -1037,6 +1045,13 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         head_screen_offload = true;
         head_screen = true;
     }
+    if (head_screen_bits == 0) {
+        if (const char* hsb_env = std::getenv("WARPGRID_HEAD_SCREEN_BITS"); hsb_env && hsb_env[0]) {
+            if (std::strcmp(hsb_env, "6") == 0) head_screen_bits = 6;
+            else if (std::strcmp(hsb_env, "8") == 0) head_screen_bits = 8;
+            else fprintf(stderr, "[warpgrid-qwen4] WARNING: ignoring invalid WARPGRID_HEAD_SCREEN_BITS='%s' (expected 6 or 8)\n", hsb_env);
+        }
+    }
     if (head_screen_offload) head_screen = true;
     if (lm_head_prequant && tp_size > 1) {
         throw std::runtime_error("Qwen4Model CUDA: pre-quantized NVFP4 lm_head.weight requires --tp-size 1");
@@ -1045,6 +1060,24 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         const bool can_screen = head_screen && !lm_head_prequant && !head_nvfp4 &&
                                 !cfg.tie_word_embeddings && tp_size == 1 && (cfg.hidden_size % 16) == 0;
         const bool want_offload = can_screen && head_screen_offload;
+        int resolved_screen_bits = 8;
+        if (can_screen) {
+            const bool k_mult64 = (cfg.hidden_size % screen::kQ6GroupSize) == 0;
+            if (head_screen_bits == 6) {
+                if (k_mult64) {
+                    resolved_screen_bits = 6;
+                } else {
+                    fprintf(stderr, "[warpgrid-qwen4] WARNING: --head-screen-bits 6 requires hidden_size (%d) multiple of 64; falling back to Q8\n",
+                            cfg.hidden_size);
+                    resolved_screen_bits = 8;
+                }
+            } else if (head_screen_bits == 8) {
+                resolved_screen_bits = 8;
+            } else {
+                // Auto (0): use Q6_G64 when low_mem && head_screen_offload && (K % 64) == 0, else Q8
+                resolved_screen_bits = (low_mem && want_offload && k_mult64) ? 6 : 8;
+            }
+        }
         if (head_screen && !can_screen) {
             fprintf(stderr, "[warpgrid-qwen4] WARNING: --head-screen disabled (requires tp=1, BF16 untied lm_head, !head-nvfp4)\n");
         }
@@ -1057,12 +1090,16 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             fprintf(stderr, "[warpgrid-qwen4] lm_head loaded as pre-quantized NVFP4 in VRAM (%.0f MiB)\n",
                     ((double)cfg.vocab_size * ((double)cfg.hidden_size * 0.5625)) / (1024.0 * 1024.0));
         } else if (want_offload) {
-            // SPEC-16A Host-Offload mode: keep exact BF16 lm_head in Host RAM and ONLY the 487 MiB Q8 Certified Screen in VRAM!
+            // SPEC-16A / SPEC-20A Host-Offload mode: keep exact BF16 lm_head in Host RAM and ONLY the certified screen in VRAM!
             const int V = cfg.vocab_size;
             const int K = cfg.hidden_size;
             auto& hs = head_screen_state;
             hs.active = true;
             hs.host_offload = true;
+            hs.bits = resolved_screen_bits;
+            hs.chunk_rows = low_mem ? Qwen4HeadScreenState::kLowMemChunkRows : Qwen4HeadScreenState::kChunkRows;
+            static_assert(Qwen4HeadScreenState::kLowMemChunkRows >= Qwen4HeadScreenState::kMaxSurvivors,
+                          "kLowMemChunkRows must be >= kMaxSurvivors so d_packed_surv_bf16 can alias d_chunk_bf16");
             hs.stats.vocab_size = static_cast<uint64_t>(V);
             use_cuda_graph = false;
 
@@ -1070,8 +1107,19 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             hs.h_lm_head_bf16.resize(total_elems);
             st.pread_slice(hname, 0, hs.h_lm_head_bf16.data(), total_elems * sizeof(uint16_t));
 
-            hs.d_q = reinterpret_cast<int8_t*>(gpu_alloc(total_elems));
-            hs.d_scale = reinterpret_cast<float*>(gpu_alloc(static_cast<size_t>(V) * sizeof(float)));
+            size_t screen_weight_bytes = 0;
+            if (hs.bits == 6) {
+                const size_t G = static_cast<size_t>(K / screen::kQ6GroupSize);
+                const size_t q6_bytes = static_cast<size_t>(V) * G * static_cast<size_t>(screen::kQ6BytesPerGroup);
+                const size_t sc_bytes = static_cast<size_t>(V) * G * sizeof(uint16_t);
+                hs.d_q6 = reinterpret_cast<uint8_t*>(gpu_alloc(q6_bytes));
+                hs.d_scale_f16 = reinterpret_cast<uint16_t*>(gpu_alloc(sc_bytes));
+                screen_weight_bytes = q6_bytes + sc_bytes;
+            } else {
+                hs.d_q = reinterpret_cast<int8_t*>(gpu_alloc(total_elems));
+                hs.d_scale = reinterpret_cast<float*>(gpu_alloc(static_cast<size_t>(V) * sizeof(float)));
+                screen_weight_bytes = total_elems + static_cast<size_t>(V) * sizeof(float);
+            }
             hs.d_err_l2 = reinterpret_cast<float*>(gpu_alloc(static_cast<size_t>(V) * sizeof(float)));
             hs.d_yhat = reinterpret_cast<float*>(gpu_alloc(static_cast<size_t>(V) * sizeof(float)));
             hs.d_x_norm = reinterpret_cast<float*>(gpu_alloc(sizeof(float)));
@@ -1081,36 +1129,62 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             hs.d_nonfinite = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t)));
             hs.d_surv_logits = reinterpret_cast<float*>(gpu_alloc(sizeof(float) * Qwen4HeadScreenState::kMaxSurvivors));
             hs.d_need_fallback = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t)));
-            hs.d_packed_surv_bf16 = reinterpret_cast<__nv_bfloat16*>(
-                gpu_alloc(static_cast<size_t>(Qwen4HeadScreenState::kMaxSurvivors) * K * sizeof(__nv_bfloat16)));
-            hs.d_chunk_bf16 = reinterpret_cast<__nv_bfloat16*>(
-                gpu_alloc(static_cast<size_t>(Qwen4HeadScreenState::kChunkRows) * K * sizeof(__nv_bfloat16)));
+            const size_t chunk_bytes = static_cast<size_t>(hs.chunk_rows) * static_cast<size_t>(K) * sizeof(__nv_bfloat16);
+            hs.d_chunk_bf16 = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(chunk_bytes));
+            // Safe alias: d_packed_surv_bf16 and d_chunk_bf16 are never used concurrently on stream.
+            hs.d_packed_surv_bf16 = hs.d_chunk_bf16;
             Q4_CUDA_CHECK(cudaMallocHost(&hs.h_meta_pinned, sizeof(int32_t) * (4 + Qwen4HeadScreenState::kMaxSurvivors)));
             Q4_CUDA_CHECK(cudaMallocHost(&hs.h_packed_surv_pinned,
                 static_cast<size_t>(Qwen4HeadScreenState::kMaxSurvivors) * K * sizeof(uint16_t)));
 
-            for (int r0 = 0; r0 < V; r0 += Qwen4HeadScreenState::kChunkRows) {
-                const int nr = std::min(Qwen4HeadScreenState::kChunkRows, V - r0);
+            const size_t G = static_cast<size_t>(K / screen::kQ6GroupSize);
+            const size_t q6_row_bytes = G * static_cast<size_t>(screen::kQ6BytesPerGroup);
+            for (int r0 = 0; r0 < V; r0 += hs.chunk_rows) {
+                const int nr = std::min(hs.chunk_rows, V - r0);
                 Q4_CUDA_CHECK(cudaMemcpyAsync(
                     hs.d_chunk_bf16,
                     hs.h_lm_head_bf16.data() + static_cast<size_t>(r0) * K,
                     static_cast<size_t>(nr) * K * sizeof(uint16_t),
                     cudaMemcpyHostToDevice, stream));
-                launch_qwen4_quantize_bf16_to_q8_certified(
-                    hs.d_chunk_bf16,
-                    hs.d_q + static_cast<size_t>(r0) * K,
-                    hs.d_scale + r0,
-                    hs.d_err_l2 + r0,
-                    nr, K, stream);
+                if (hs.bits == 6) {
+                    launch_qwen4_quantize_bf16_to_q6_g64_certified(
+                        hs.d_chunk_bf16,
+                        hs.d_q6 + static_cast<size_t>(r0) * q6_row_bytes,
+                        hs.d_scale_f16 + static_cast<size_t>(r0) * G,
+                        hs.d_err_l2 + r0,
+                        nr, K, stream);
+                } else {
+                    launch_qwen4_quantize_bf16_to_q8_certified(
+                        hs.d_chunk_bf16,
+                        hs.d_q + static_cast<size_t>(r0) * K,
+                        hs.d_scale + r0,
+                        hs.d_err_l2 + r0,
+                        nr, K, stream);
+                }
             }
             Q4_CUDA_CHECK(cudaStreamSynchronize(stream));
             lm_head_w = nullptr;
             lm_head_w_loc = nullptr;
             lm_head_fp4 = Qwen4Nvfp4Weight{};
             lm_head_fp4_loc = Qwen4Nvfp4Weight{};
-            fprintf(stderr, "[warpgrid-qwen4] SPEC-16A Certified LM-Head Screen (Q8_sym_row + Host BF16 offload) active: %.1f MiB VRAM (saved %.1f MiB BF16)\n",
-                    (double)(total_elems + (size_t)V * 12 + (size_t)(Qwen4HeadScreenState::kChunkRows + Qwen4HeadScreenState::kMaxSurvivors) * K * 2) / (1024.0 * 1024.0),
-                    (double)(total_elems * 2) / (1024.0 * 1024.0));
+            const double mib = 1024.0 * 1024.0;
+            const double bf16_mib = static_cast<double>(total_elems * 2u) / mib;
+            const double total_vram_mib = static_cast<double>(screen_weight_bytes + static_cast<size_t>(V) * 8u + chunk_bytes) / mib;
+            const double saved_vs_bf16_mib = bf16_mib - total_vram_mib;
+            if (hs.bits == 6) {
+                const double q8_ref_mib = static_cast<double>(
+                    total_elems + static_cast<size_t>(V) * 12u +
+                    static_cast<size_t>(Qwen4HeadScreenState::kChunkRows + Qwen4HeadScreenState::kMaxSurvivors) * static_cast<size_t>(K) * 2u) / mib;
+                fprintf(stderr,
+                        "[warpgrid-qwen4] SPEC-20A Certified LM-Head Screen (Q6_G64 + Host BF16 offload) active: "
+                        "%.1f MiB VRAM (net saved %.1f MiB vs %.1f MiB BF16, %.1f MiB vs Q8 offload)\n",
+                        total_vram_mib, saved_vs_bf16_mib, bf16_mib, q8_ref_mib - total_vram_mib);
+            } else {
+                fprintf(stderr,
+                        "[warpgrid-qwen4] SPEC-16A Certified LM-Head Screen (Q8_sym_row + Host BF16 offload) active: "
+                        "%.1f MiB VRAM (net saved %.1f MiB vs %.1f MiB BF16)\n",
+                        total_vram_mib, saved_vs_bf16_mib, bf16_mib);
+            }
         } else if (low_mem && (head_nvfp4 || fast_fp8) && dflash2_dir.empty() &&
                    !cfg.tie_word_embeddings && tp_size == 1 && (cfg.hidden_size % 16) == 0) {
             // Opt-in (--head-nvfp4 / --fast-fp8) under --low-mem without DFlash2:
@@ -1157,18 +1231,30 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             lm_head_fp4_loc = lm_head_fp4;
             lm_head_fp4_loc.N = vocab_count_loc;
             if (can_screen && lm_head_w != nullptr && lm_head_fp4.fp4 == nullptr) {
-                // SPEC-16A VRAM mode: keep exact BF16 lm_head_w in VRAM and build certified Q8 screen beside it.
+                // SPEC-16A / SPEC-20A VRAM mode: keep exact BF16 lm_head_w in VRAM and build certified Q6_G64 or Q8 screen beside it.
                 const int V = cfg.vocab_size;
                 const int K = cfg.hidden_size;
                 auto& hs = head_screen_state;
                 hs.active = true;
                 hs.host_offload = false;
+                hs.bits = resolved_screen_bits;
                 hs.stats.vocab_size = static_cast<uint64_t>(V);
                 use_cuda_graph = false;
 
                 const size_t total_elems = static_cast<size_t>(V) * static_cast<size_t>(K);
-                hs.d_q = reinterpret_cast<int8_t*>(gpu_alloc(total_elems));
-                hs.d_scale = reinterpret_cast<float*>(gpu_alloc(static_cast<size_t>(V) * sizeof(float)));
+                size_t screen_weight_bytes = 0;
+                if (hs.bits == 6) {
+                    const size_t G = static_cast<size_t>(K / screen::kQ6GroupSize);
+                    const size_t q6_bytes = static_cast<size_t>(V) * G * static_cast<size_t>(screen::kQ6BytesPerGroup);
+                    const size_t sc_bytes = static_cast<size_t>(V) * G * sizeof(uint16_t);
+                    hs.d_q6 = reinterpret_cast<uint8_t*>(gpu_alloc(q6_bytes));
+                    hs.d_scale_f16 = reinterpret_cast<uint16_t*>(gpu_alloc(sc_bytes));
+                    screen_weight_bytes = q6_bytes + sc_bytes;
+                } else {
+                    hs.d_q = reinterpret_cast<int8_t*>(gpu_alloc(total_elems));
+                    hs.d_scale = reinterpret_cast<float*>(gpu_alloc(static_cast<size_t>(V) * sizeof(float)));
+                    screen_weight_bytes = total_elems + static_cast<size_t>(V) * sizeof(float);
+                }
                 hs.d_err_l2 = reinterpret_cast<float*>(gpu_alloc(static_cast<size_t>(V) * sizeof(float)));
                 hs.d_yhat = reinterpret_cast<float*>(gpu_alloc(static_cast<size_t>(V) * sizeof(float)));
                 hs.d_x_norm = reinterpret_cast<float*>(gpu_alloc(sizeof(float)));
@@ -1180,11 +1266,27 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
                 hs.d_need_fallback = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t)));
                 Q4_CUDA_CHECK(cudaMallocHost(&hs.h_meta_pinned, sizeof(int32_t) * (4 + Qwen4HeadScreenState::kMaxSurvivors)));
 
-                launch_qwen4_quantize_bf16_to_q8_certified(
-                    lm_head_w, hs.d_q, hs.d_scale, hs.d_err_l2, V, K, stream);
+                if (hs.bits == 6) {
+                    launch_qwen4_quantize_bf16_to_q6_g64_certified(
+                        lm_head_w, hs.d_q6, hs.d_scale_f16, hs.d_err_l2, V, K, stream);
+                } else {
+                    launch_qwen4_quantize_bf16_to_q8_certified(
+                        lm_head_w, hs.d_q, hs.d_scale, hs.d_err_l2, V, K, stream);
+                }
                 Q4_CUDA_CHECK(cudaStreamSynchronize(stream));
-                fprintf(stderr, "[warpgrid-qwen4] SPEC-16A Certified LM-Head Screen (Q8_sym_row + VRAM BF16) active: %.1f MiB screen\n",
-                        (double)(total_elems + (size_t)V * 12) / (1024.0 * 1024.0));
+                const double mib = 1024.0 * 1024.0;
+                const double screen_mib = static_cast<double>(screen_weight_bytes + static_cast<size_t>(V) * 8u) / mib;
+                if (hs.bits == 6) {
+                    const double q8_mib = static_cast<double>(total_elems + static_cast<size_t>(V) * 12u) / mib;
+                    fprintf(stderr,
+                            "[warpgrid-qwen4] SPEC-20A Certified LM-Head Screen (Q6_G64 + VRAM BF16) active: "
+                            "%.1f MiB screen (saved %.1f MiB vs Q8)\n",
+                            screen_mib, q8_mib - screen_mib);
+                } else {
+                    fprintf(stderr,
+                            "[warpgrid-qwen4] SPEC-16A Certified LM-Head Screen (Q8_sym_row + VRAM BF16) active: %.1f MiB screen\n",
+                            screen_mib);
+                }
             }
         }
     } else {
@@ -2451,7 +2553,8 @@ void Qwen4Model::print_profile() {
     if (head_screen_state.active) {
         const auto& hs = head_screen_state.stats;
         fprintf(stderr,
-                "[profile-qwen4-head-screen] calls=%lu early1=%lu refined=%lu fallbacks=%lu avg_surv=%.2f prune_pct=%.3f%% offload=%d\n",
+                "[profile-qwen4-head-screen] bits=%d calls=%lu early1=%lu refined=%lu fallbacks=%lu avg_surv=%.2f prune_pct=%.3f%% offload=%d\n",
+                head_screen_state.bits,
                 (unsigned long)hs.calls, (unsigned long)hs.early_exit_1,
                 (unsigned long)hs.refined_multi, (unsigned long)hs.fallbacks,
                 hs.avg_survivors(), hs.prune_pct(), head_screen_state.host_offload ? 1 : 0);
