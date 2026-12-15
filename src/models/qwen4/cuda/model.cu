@@ -2019,8 +2019,7 @@ void Qwen4Model::read_experts(Qwen4ExpertPoolBufs& pb, uint8_t fmt, const std::v
                                        static_cast<uint32_t>(read_len), static_cast<uint16_t>(i),
                                        head_pad + ce->total_span};
                         }
-                        xs.io_ring->read_fixed_batch(reqs.data(), cnt);
-                        for (size_t i = 0; i < cnt; ++i) {
+                        xs.io_ring->read_fixed_batch_cb(reqs.data(), cnt, [&](size_t i) {
                             const auto& cj = cjobs[base + i];
                             const uint8_t* src = xs.io_ring->bounce_ptr(i) + heads[i];
                             for (int k = 0; k < 6; ++k) {
@@ -2029,7 +2028,7 @@ void Qwen4Model::read_experts(Qwen4ExpertPoolBufs& pb, uint8_t fmt, const std::v
                                 std::memcpy(cj.dst[part], src, sizes[part]);
                                 src += sizes[part];
                             }
-                        }
+                        });
                     }
                 } else {
                     for (auto& cj : cjobs) {
@@ -2239,7 +2238,70 @@ void Qwen4Model::stream_moe(int layer, int T) {
             Q4_CUDA_CHECK(cudaMemcpyAsync(d_topk_weights, xs.h_weights, sizeof(float) * n, cudaMemcpyHostToDevice, stream));
         }
     }
-    read_experts(pb, fmt, pb.pool->acquire(layer, xs.h_ids, n, xs.h_slots, /*is_prefill=*/T > 7), false);
+    auto loads = pb.pool->acquire(layer, xs.h_ids, n, xs.h_slots, /*is_prefill=*/T > 7);
+
+    // Split hit/miss GPU x NVMe overlap for decode (T == 1):
+    // Launch resident hit experts on GPU immediately so they execute in parallel with io_uring miss reads.
+    if (T == 1 && !loads.empty() && (fmt == 1 || fmt == 2)) {
+        int hit_cnt = 0;
+        for (int k = 0; k < K; ++k) {
+            const int32_t sl = xs.h_slots[k];
+            bool is_miss = false;
+            if (sl >= 0) {
+                for (const auto& ld : loads) {
+                    if (ld.slot == sl) { is_miss = true; break; }
+                }
+            }
+            if (sl >= 0 && !is_miss) {
+                xs.h_slots[K + k] = -1;
+                ++hit_cnt;
+            } else {
+                xs.h_slots[K + k] = sl;
+                xs.h_slots[k] = -1;
+            }
+        }
+        if (hit_cnt > 0) {
+            Q4_CUDA_CHECK(cudaMemcpyAsync(xs.d_slots, xs.h_slots, sizeof(int32_t) * K, cudaMemcpyHostToDevice, stream));
+            if (fmt == 2) {
+                launch_qwen4_moe_q2_resident(
+                    d_mixed, xs.d_slots, d_topk_weights,
+                    pb.d_wg, pb.d_wg_sc, pb.d_gg,
+                    pb.d_wu, pb.d_wu_sc, pb.d_gu,
+                    pb.d_wd, pb.d_wd_sc, pb.d_gd,
+                    d_moe_act, d_sub_out, 1, D, inter, K, stream, 0, pb.slots, /*accumulate=*/false);
+            } else {
+                launch_qwen4_moe_q3_resident(
+                    d_mixed, xs.d_slots, d_topk_weights,
+                    pb.d_wg, pb.d_wg_sc, pb.d_gg,
+                    pb.d_wu, pb.d_wu_sc, pb.d_gu,
+                    pb.d_wd, pb.d_wd_sc, pb.d_gd,
+                    d_moe_act, d_sub_out, 1, D, inter, K, stream, 0, pb.slots, /*accumulate=*/false);
+            }
+            read_experts(pb, fmt, loads, false);
+            Q4_CUDA_CHECK(cudaMemcpyAsync(xs.d_slots + K, xs.h_slots + K, sizeof(int32_t) * K, cudaMemcpyHostToDevice, stream));
+            if (fmt == 2) {
+                launch_qwen4_moe_q2_resident(
+                    d_mixed, xs.d_slots + K, d_topk_weights,
+                    pb.d_wg, pb.d_wg_sc, pb.d_gg,
+                    pb.d_wu, pb.d_wu_sc, pb.d_gu,
+                    pb.d_wd, pb.d_wd_sc, pb.d_gd,
+                    d_moe_act, d_sub_out, 1, D, inter, K, stream, 0, pb.slots, /*accumulate=*/true);
+            } else {
+                launch_qwen4_moe_q3_resident(
+                    d_mixed, xs.d_slots + K, d_topk_weights,
+                    pb.d_wg, pb.d_wg_sc, pb.d_gg,
+                    pb.d_wu, pb.d_wu_sc, pb.d_gu,
+                    pb.d_wd, pb.d_wd_sc, pb.d_gd,
+                    d_moe_act, d_sub_out, 1, D, inter, K, stream, 0, pb.slots, /*accumulate=*/true);
+            }
+            return;
+        } else {
+            // All misses: restore h_slots[0..K-1] from h_slots[K..2K-1]
+            for (int k = 0; k < K; ++k) xs.h_slots[k] = xs.h_slots[K + k];
+        }
+    }
+
+    read_experts(pb, fmt, loads, false);
     Q4_CUDA_CHECK(cudaMemcpyAsync(xs.d_slots, xs.h_slots, sizeof(int32_t) * n, cudaMemcpyHostToDevice, stream));
 
     const bool spec = xs.prefetch && T <= 2 && layer + 1 < cfg.num_hidden_layers;

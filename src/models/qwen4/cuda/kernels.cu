@@ -10375,7 +10375,7 @@ __global__ void qwen4_moe_q3_resident_down_kernel(
     const float* __restrict__ topk_weights,
     const uint8_t* __restrict__ w_down, const uint8_t* __restrict__ w_down_sc, const float* __restrict__ w_down_gs,
     __nv_bfloat16* __restrict__ out,
-    int T, int D, int inter, int K, int e_start, int e_count) {
+    int T, int D, int inter, int K, int e_start, int e_count, bool accumulate) {
     int t = blockIdx.x;
     int wid = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
@@ -10412,6 +10412,7 @@ __global__ void qwen4_moe_q3_resident_down_kernel(
         total = fmaf(acc, rw, total);
     }
     if (lane == 0) {
+        if (accumulate) total += __bfloat162float(out[(size_t)t * D + d]);
         out[(size_t)t * D + d] = __float2bfloat16(total);
     }
 }
@@ -10427,7 +10428,7 @@ void launch_qwen4_moe_q3_resident(
     __nv_bfloat16* out,
     int T, int D, int inter, int K,
     cudaStream_t stream,
-    int e_start, int e_count) {
+    int e_start, int e_count, bool accumulate) {
     if (e_count < 0) e_count = 256;
     dim3 g1(T * K, (inter + 3) / 4);
     qwen4_moe_q3_resident_gate_up_kernel<<<g1, 128, 0, stream>>>(
@@ -10436,7 +10437,7 @@ void launch_qwen4_moe_q3_resident(
     dim3 g2(T, (D + 3) / 4);
     qwen4_moe_q3_resident_down_kernel<<<g2, 128, 0, stream>>>(
         act_buf, topk_ids, topk_weights, w_down, w_down_sc, w_down_gs,
-        out, T, D, inter, K, e_start, e_count);
+        out, T, D, inter, K, e_start, e_count, accumulate);
 }
 
 // Grouped-by-expert Q3_G32_SYM_FP8 prefill kernels: amortize Q3 weight reads across up to BM=8
@@ -10938,7 +10939,7 @@ __global__ void qwen4_moe_q2_resident_down_kernel(
     const float* __restrict__ topk_weights,
     const uint8_t* __restrict__ w_down, const uint8_t* __restrict__ w_down_sc, const float* __restrict__ w_down_gs,
     __nv_bfloat16* __restrict__ out,
-    int T, int D, int inter, int K, int e_start, int e_count) {
+    int T, int D, int inter, int K, int e_start, int e_count, bool accumulate) {
     int t = blockIdx.x;
     int wid = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
@@ -10972,6 +10973,7 @@ __global__ void qwen4_moe_q2_resident_down_kernel(
         total = fmaf(acc, rw, total);
     }
     if (lane == 0) {
+        if (accumulate) total += __bfloat162float(out[(size_t)t * D + d]);
         out[(size_t)t * D + d] = __float2bfloat16(total);
     }
 }
@@ -10987,7 +10989,7 @@ void launch_qwen4_moe_q2_resident(
     __nv_bfloat16* out,
     int T, int D, int inter, int K,
     cudaStream_t stream,
-    int e_start, int e_count) {
+    int e_start, int e_count, bool accumulate) {
     if (e_count < 0) e_count = 256;
     dim3 g1(T * K, (inter + 3) / 4);
     qwen4_moe_q2_resident_gate_up_kernel<<<g1, 128, 0, stream>>>(
@@ -10996,7 +10998,7 @@ void launch_qwen4_moe_q2_resident(
     dim3 g2(T, (D + 3) / 4);
     qwen4_moe_q2_resident_down_kernel<<<g2, 128, 0, stream>>>(
         act_buf, topk_ids, topk_weights, w_down, w_down_sc, w_down_gs,
-        out, T, D, inter, K, e_start, e_count);
+        out, T, D, inter, K, e_start, e_count, accumulate);
 }
 
 __global__ void qwen4_moe_q2_gate_up_wmma_kernel(

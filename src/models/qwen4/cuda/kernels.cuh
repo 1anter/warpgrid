@@ -574,7 +574,7 @@ void launch_qwen4_moe_q3_resident(
     __nv_bfloat16* out,
     int T, int D, int inter, int K,
     cudaStream_t stream,
-    int e_start = 0, int e_count = -1);
+    int e_start = 0, int e_count = -1, bool accumulate = false);
 
 void launch_qwen4_moe_q3_prefill(
     const __nv_bfloat16* x,
@@ -602,7 +602,7 @@ void launch_qwen4_moe_q2_resident(
     __nv_bfloat16* out,
     int T, int D, int inter, int K,
     cudaStream_t stream,
-    int e_start = 0, int e_count = -1);
+    int e_start = 0, int e_count = -1, bool accumulate = false);
 
 void launch_qwen4_moe_q2_prefill(
     const __nv_bfloat16* x,

@@ -674,7 +674,8 @@ public:
         }
     }
 
-    void read_fixed_batch(ReadFixedReq* reqs, size_t n) {
+    template <typename Fn>
+    void read_fixed_batch_cb(ReadFixedReq* reqs, size_t n, Fn&& on_done) {
         if (!ok_ || n == 0) return;
         const size_t chunk = std::max<size_t>(1, sq_entries_);
         for (size_t base = 0; base < n; base += chunk) {
@@ -711,15 +712,16 @@ public:
             *sq_tail_ = tail;
 
             unsigned completed = 0;
+            bool submitted = false;
             while (completed < cnt) {
-                const unsigned to_submit = (completed == 0) ? static_cast<unsigned>(cnt) : 0;
-                const unsigned min_complete = static_cast<unsigned>(cnt - completed);
-                int r = static_cast<int>(::syscall(__NR_io_uring_enter, fd_, to_submit, min_complete,
+                const unsigned to_submit = submitted ? 0u : static_cast<unsigned>(cnt);
+                int r = static_cast<int>(::syscall(__NR_io_uring_enter, fd_, to_submit, 1u,
                                                    IORING_ENTER_GETEVENTS, nullptr, 0));
                 if (r < 0) {
                     if (errno == EINTR) continue;
                     throw std::runtime_error(std::string("io_uring_enter(read_fixed) failed: ") + std::strerror(errno));
                 }
+                submitted = true;
                 uint32_t chead = *cq_head_;
                 const uint32_t ctail = *cq_tail_;
                 std::atomic_thread_fence(std::memory_order_acquire);
@@ -727,16 +729,22 @@ public:
                 while (chead != ctail) {
                     const struct io_uring_cqe& cqe = cqes_[chead & cmask];
                     const size_t ri = static_cast<size_t>(cqe.user_data);
-                    if (cqe.res < 0 || static_cast<size_t>(cqe.res) < reqs[ri].min_expected) {
-                        qwen4_pread_full(reqs[ri].fd, reqs[ri].addr, reqs[ri].len, reqs[ri].offset, reqs[ri].min_expected);
-                    }
+                    const int32_t res = cqe.res;
                     ++chead;
                     ++completed;
+                    std::atomic_thread_fence(std::memory_order_release);
+                    *cq_head_ = chead;
+                    if (res < 0 || static_cast<size_t>(res) < reqs[ri].min_expected) {
+                        qwen4_pread_full(reqs[ri].fd, reqs[ri].addr, reqs[ri].len, reqs[ri].offset, reqs[ri].min_expected);
+                    }
+                    on_done(ri);
                 }
-                std::atomic_thread_fence(std::memory_order_release);
-                *cq_head_ = chead;
             }
         }
+    }
+
+    void read_fixed_batch(ReadFixedReq* reqs, size_t n) {
+        read_fixed_batch_cb(reqs, n, [](size_t) {});
     }
 
 private:
