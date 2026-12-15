@@ -27,6 +27,8 @@ jobs:
         run: make bench-test
       - name: Build and run ultralight dashboard TUI tests
         run: make warpgrid-tui test-ultralight-dash
+      - name: Build and run SPEC-23 HiCache host tests
+        run: make test-spec23-host
 
   macos-host:
     name: macOS Apple Silicon host tests
@@ -37,6 +39,8 @@ jobs:
         run: make test-host
       - name: Build and run ultralight dashboard TUI tests
         run: make warpgrid-tui test-ultralight-dash
+      - name: Build and run SPEC-23 HiCache host tests
+        run: make test-spec23-host
 
   linux-asan:
     name: Linux ASan + UBSan host tests
@@ -47,6 +51,8 @@ jobs:
         run: make asan
       - name: Run ultralight dashboard tests under ASan/UBSan
         run: make test-ultralight-dash-asan
+      - name: Run SPEC-23 HiCache tests under ASan/UBSan
+        run: make test-spec23-host-asan
 
   linux-coverage:
     name: Linux host line coverage (>= 80%)

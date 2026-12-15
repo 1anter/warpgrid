@@ -59,6 +59,8 @@ namespace ink {
 static constexpr uint32_t kSsdKvFlagLocalFp8 = 1u;
 static constexpr uint32_t kSsdKvFlagGlobalInt4Bms = 2u;
 static constexpr uint32_t kSsdKvFlagQwen4MetalBf16 = 4u;
+static constexpr uint32_t kSsdKvFlagQwen4CudaBf16 = 8u;
+static constexpr uint32_t kSsdKvFlagQwen4CudaFp8 = 16u;
 
 struct SsdKvEntryHeader {
     char magic[8] = {'W', 'G', 'K', 'V', '0', '0', '0', '1'};

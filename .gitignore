@@ -31,6 +31,8 @@ tests/test_spec16_host_asan
 tests/test_spec17_cpu_miss
 tests/test_ultralight_dash
 tests/test_ultralight_dash_asan
+tests/test_spec23_hicache_host
+tests/test_spec23_hicache_host_asan
 
 # Local demo recordings
 assets/demo-x/

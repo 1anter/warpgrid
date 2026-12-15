@@ -2,6 +2,7 @@
 #include "certified_lm_head.hpp"
 #include "ngram_suffix_drafter.hpp"
 #include "models/qwen4/config.hpp"
+#include "models/qwen4/hicache_policy.hpp"
 #include "models/qwen4/loop_sidecar.hpp"
 #include "models/qwen4/cuda/dflash2.hpp"
 #include "models/qwen4/cuda/kernels.cuh"
@@ -13,6 +14,7 @@
 #include "qwen4_expert_stream.hpp"
 #include "safetensors.hpp"
 #include "sampling.hpp"
+#include "ssd_prefix_cache.hpp"
 #include "tp_comm.hpp"
 #include "vision_preprocess.hpp"
 #include <array>
@@ -503,6 +505,9 @@ public:
     bool max_chunk_explicit = false;
     double vram_budget_gb = 0.0;
     double ram_budget_gb = 0.0;
+    double hicache_ram_gb = -1.0; // SPEC-23: <0 auto (Tier-2 Host RAM on <=16.5 GiB GPU), 0 off, >0 explicit GiB
+    std::string ssd_cache_dir;    // SPEC-23: Tier-3 NVMe prefix cache directory (--ssd-cache)
+    double ssd_cache_gb = 8.0;    // SPEC-23: Tier-3 NVMe prefix cache quota (--ssd-cache-gb)
     int cpu_threads = 0;
     bool stream_experts = false;
     /** Pre-gating prefetch of the next layer's experts while streaming; off by default, WARPGRID_Q4_STREAM_PREFETCH=1 turns it on. */
@@ -799,9 +804,20 @@ public:
     std::vector<__nv_bfloat16*> h_batch_ple_snap_ptrs;
     int tap_mode = 1; // 1=d_mixed entering layer l+1 (exact RadixArk DFlash2 tap!)
 
-    // Owned GPU allocations freed in destructor
+    // SPEC-23: 3-Tier HiCache (Tier-2 Host RAM + Tier-3 NVMe SSD) runtime state
+    bool hicache_host_backed = false;
+    bool hicache_host_pinned = false;
+    cudaEvent_t hicache_io_ev = nullptr; // fences both D2H save and H2D restore on stream
+    SsdPrefixCacheStore ssd_cache;
+    uint64_t hicache_saves = 0;
+    uint64_t hicache_restores = 0;
+    uint64_t hicache_bytes_saved = 0;
+    uint64_t hicache_bytes_restored = 0;
+
+    // Owned GPU & host allocations freed in destructor
     std::vector<void*> owned_allocs;
     std::vector<void*> owned_host_allocs;
+    std::vector<void*> owned_pageable_host_allocs;
 
     ~Qwen4Model();
 
@@ -825,7 +841,7 @@ public:
 
     // Optional features (variadic stubs until wired in hill-climbing)
     bool has_vision() const { return false; }
-    bool ssd_cache_enabled() const { return false; }
+    bool ssd_cache_enabled() const { return ssd_cache.enabled(); }
     void fill_cold_moe_metrics(ColdMoeMetrics& cm) const;
     void fill_runtime_profile(RuntimeProfile& p) const; // startup only
     bool supports_ragged_prefill() const { return false; }
@@ -849,8 +865,10 @@ public:
     void set_common_prefix_pages(int) {}
     void save_boundary_snapshot(int slot_id, int snap_id);
     void restore_boundary_snapshot(int slot_id, int snap_id);
-    template <typename... Args> bool export_prefix_to_ssd(Args&&...) { return false; }
-    template <typename... Args> bool import_prefix_from_ssd(Args&&...) { return false; }
+    bool export_prefix_to_ssd(int slot_id, const std::vector<int64_t>& tokens,
+                              int num_blocks, const std::vector<int32_t>& phys_blocks, int snap_id);
+    bool import_prefix_from_ssd(const std::vector<int64_t>& prompt_tokens,
+                                RadixPrefixCache& pcache, PrefixMatch& out_match);
     int dspark_swa_window() const { return df2.loaded ? df2.window_size : 0; }
     void commit_dspark_context(int count, int start_pos, int slot_id = 0, int aux_tok_offset = 0);
     void commit_dspark_context_batch(const int32_t* counts, const int32_t* start_pos,
@@ -907,6 +925,9 @@ public:
 
 private:
     void* gpu_alloc(size_t bytes);
+    void* hicache_host_alloc(size_t bytes);
+    Qwen4CudaSsdLayout build_ssd_layout() const;
+    Qwen4CudaHostPoolView build_host_pool_view(int snap_id) const;
     Qwen4Nvfp4Weight quantize_nvfp4(const __nv_bfloat16* w_bf16, int N, int K, bool force = false);
     Qwen4Mxfp8Weight quantize_mxfp8(const __nv_bfloat16* w_bf16, int N, int K);
     void gemm_mxfp8(int M, const Qwen4Mxfp8Weight& W, const __nv_bfloat16* A, __nv_bfloat16* C,

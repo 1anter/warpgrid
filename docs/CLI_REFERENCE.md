@@ -78,6 +78,7 @@ Per-request OpenAI API parameters override these server-wide defaults.
 | `--kv-q8` | *(bool)* | `false` | Enable 8-bit (`Q8`) KV cache in the GGUF generic engine. |
 | `--ssd-cache` | `<dir>[,<dir2>,...]` | *(off)* | Persistent NVMe prefix/slot cache directory. A comma-separated list stripes large entries across all directories with parallel I/O. |
 | `--ssd-cache-gb` | `<float>` | `8.0` | Total disk quota in GiB across all `--ssd-cache` directories. |
+| `--hicache-ram-gb` | `<float>` | `auto` *(on `<=16.5 GiB` GPUs)* | Qwen4 CUDA Tier-2 Host DDR5 RAM HiCache budget in GiB (0 B extra VRAM; allocated after MoE preload with 4 GiB OS headroom). Set `0` to disable host RAM HiCache, or `> 0` for an explicit cap on any GPU. |
 
 ---
 
@@ -304,6 +305,7 @@ Invoke as `warpgrid <subcommand> [options...]`:
 | `WARPGRID_Q4_MOE_TC` | `1` *(enabled)* | Set to `0` to disable Tensor Core MoE kernels on Qwen4 CUDA. |
 | `WARPGRID_Q4_PREFIX_CACHE` | *(auto)* | Force (`1`) or disable (`0`) prefix cache on Qwen4 (CUDA/ROCm). |
 | `WARPGRID_Q4_PREFIX_GB` | `8.0` (`1.0` w/ `--low-mem`) | Prefix cache RAM/VRAM cap in GiB (`>= 0.5`; CUDA/ROCm/Metal). |
+| `WARPGRID_Q4_HICACHE_RAM_GB` | *(auto)* | Default Tier-2 Host RAM HiCache budget in GiB on Qwen4 CUDA when `--hicache-ram-gb` is not specified on the CLI (`0` disables; `> 0` explicit cap). |
 | `WARPGRID_Q4_LOW_MEM` | `0` | Set to `1` to enable `--low-mem` on Qwen4 Metal. |
 | `WARPGRID_Q4_FP8_DENSE` | *(auto)* | Force (`1`) or disable (`0`) FP8 dense weights on Qwen4 Metal. |
 | `WARPGRID_Q4_NVFP4_DENSE` | *(from `--dense-nvfp4`)* | Force (`1`) or disable (`0`) NVFP4 dense weights on Qwen4 Metal. |
