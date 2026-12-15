@@ -2366,6 +2366,8 @@ void Qwen4Model::stream_moe(int layer, int T) {
             }
         }
         if (hit_cnt > 0) {
+            // Reuse d_moe_down_sorted as an FP32 scratch buffer (D floats = 8 KiB) to avoid intermediate BF16 rounding.
+            float* d_fp32_accum = reinterpret_cast<float*>(d_moe_down_sorted);
             Q4_CUDA_CHECK(cudaMemcpyAsync(xs.d_slots, xs.h_slots, sizeof(int32_t) * K, cudaMemcpyHostToDevice, stream));
             if (fmt == 2) {
                 launch_qwen4_moe_q2_resident(
@@ -2373,14 +2375,14 @@ void Qwen4Model::stream_moe(int layer, int T) {
                     pb.d_wg, pb.d_wg_sc, pb.d_gg,
                     pb.d_wu, pb.d_wu_sc, pb.d_gu,
                     pb.d_wd, pb.d_wd_sc, pb.d_gd,
-                    d_moe_act, d_sub_out, 1, D, inter, K, stream, 0, pb.slots, /*accumulate=*/false);
+                    d_moe_act, d_sub_out, 1, D, inter, K, stream, 0, pb.slots, /*accumulate=*/false, d_fp32_accum);
             } else {
                 launch_qwen4_moe_q3_resident(
                     d_mixed, xs.d_slots, d_topk_weights,
                     pb.d_wg, pb.d_wg_sc, pb.d_gg,
                     pb.d_wu, pb.d_wu_sc, pb.d_gu,
                     pb.d_wd, pb.d_wd_sc, pb.d_gd,
-                    d_moe_act, d_sub_out, 1, D, inter, K, stream, 0, pb.slots, /*accumulate=*/false);
+                    d_moe_act, d_sub_out, 1, D, inter, K, stream, 0, pb.slots, /*accumulate=*/false, d_fp32_accum);
             }
             read_experts(pb, fmt, loads, false);
             Q4_CUDA_CHECK(cudaMemcpyAsync(xs.d_slots + K, xs.h_slots + K, sizeof(int32_t) * K, cudaMemcpyHostToDevice, stream));
@@ -2390,14 +2392,14 @@ void Qwen4Model::stream_moe(int layer, int T) {
                     pb.d_wg, pb.d_wg_sc, pb.d_gg,
                     pb.d_wu, pb.d_wu_sc, pb.d_gu,
                     pb.d_wd, pb.d_wd_sc, pb.d_gd,
-                    d_moe_act, d_sub_out, 1, D, inter, K, stream, 0, pb.slots, /*accumulate=*/true);
+                    d_moe_act, d_sub_out, 1, D, inter, K, stream, 0, pb.slots, /*accumulate=*/true, d_fp32_accum);
             } else {
                 launch_qwen4_moe_q3_resident(
                     d_mixed, xs.d_slots + K, d_topk_weights,
                     pb.d_wg, pb.d_wg_sc, pb.d_gg,
                     pb.d_wu, pb.d_wu_sc, pb.d_gu,
                     pb.d_wd, pb.d_wd_sc, pb.d_gd,
-                    d_moe_act, d_sub_out, 1, D, inter, K, stream, 0, pb.slots, /*accumulate=*/true);
+                    d_moe_act, d_sub_out, 1, D, inter, K, stream, 0, pb.slots, /*accumulate=*/true, d_fp32_accum);
             }
             return;
         } else {
