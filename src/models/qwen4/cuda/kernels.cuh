@@ -69,14 +69,16 @@ void launch_qwen4_hc_down_silu_inj_nvfp4(
     const uint8_t* w_down_fp4, const uint8_t* w_down_sc,
     const __nv_bfloat16* w_inj_bf16,
     __nv_bfloat16* hc_down_out, __nv_bfloat16* hc_inj_out,
-    int T, int hc_count, int hc_lowrank, int hc_D, cudaStream_t stream);
+    int T, int hc_count, int hc_lowrank, int hc_D, cudaStream_t stream,
+    float inv_scale = 1.0f / 128.0f);
 
 // 3d. Fused NVFP4 HC up (K=256) + sigmoid-weighted stream mix (zero d_hc_up DRAM traffic)
 void launch_qwen4_hc_up_mix_nvfp4(
     const __nv_bfloat16* x_norm, const __nv_bfloat16* hc_down,
     const uint8_t* w_up_fp4, const uint8_t* w_up_sc,
     __nv_bfloat16* mixed_out,
-    int T, int hc_count, int hc_lowrank, int D, cudaStream_t stream);
+    int T, int hc_count, int hc_lowrank, int D, cudaStream_t stream,
+    float inv_scale = 1.0f / 128.0f);
 
 // 3d-bf16. Fused lossless BF16 HC down + SiLU(x / hc) + optional block_inject (T <= 8, 1-wave on 188 SMs)
 void launch_qwen4_hc_down_silu_inj_bf16(

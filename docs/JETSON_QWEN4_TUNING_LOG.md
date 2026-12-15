@@ -37,7 +37,8 @@
 | **Round 13b (Q3, `O_DIRECT`+uring)** | `v4` | **`io_uring` `REGISTER_FILES` + `REGISTER_BUFFERS` (`READ_FIXED`) + `COOP_TASKRUN` + `O_DIRECT=yes`** (pure Q3, `MAXN_SUPER` + JP 7.2.2) | **6/6** | **91.9** (`88.0`*) | **46.99** (-41.3%) | **6206** (`6110`*) | **5.83** | **6.09** | **5.79** | **85.1** / **5.58** tok/s / **24.5s** | **KEPT (NEW PURE-Q3 CHAMPION)** (**5.61 mean / 5.79 med tok/s [+11.1% vs R13a, +19.6% vs R10 25W]**, **+54% prefill**, **-41.3% NVMe**, **6/6 PASS**) |
 | **Round 13c (Mix, `O_DIRECT`+uring)** | `v4` | Round 13b defaults on `R12d` (`0-5,34-39`, 12 Q3 + 28 Q2) / `R12a` (`0-3,36-39`, 8 Q3 + 32 Q2) | 5/6† / 4/6 | **88.1** / 85.3 | **28.82** / **24.95** | 6306 / 6237 | **6.80** / **6.94** | **6.92** / **7.02** | **6.75** / **6.90** | **94.0–116.4** / **6.37–6.51** | **DIAGNOSTIC** (`6.68–6.83 tok/s` decode, `116.4 tok/s` prefill; `R12d` passed 5/6 semantic gates with `**bold**` diff in `determinism` under `skip_miss_w=0.14`) |
 | **Post-main merge (Q3)** | `663a298` | Synced `origin/main` `0988646` (PR #105, #107, #111) + R13b (`MAXN_SUPER`, `sm_87`, 260/260 host tests) | **6/6** | **89.4** | **44.44** | 6377 | **5.92** | **6.07** | **5.82** | **86.3** / **5.65** tok/s / **22.0s** | **VERIFIED** (`5.64 mean / 5.82 med tok/s`, zero regression vs R13b, `-2.65 GiB` NVMe, **6/6 PASS**) |
-| **Round 14 (Q3, NVFP4 GEMV)** | `v4` | **Vectorized `sm_87` NVFP4 W4A16 GEMV** (`uint4` `__ldg` X, 4 rows/warp reuse, 1 KiB `__shared__` E4M3 LUT, bit-math E2M1) | 5/6* | **81.7** | 45.63 | 6320 | **7.24** | **7.54** | **6.97** | **85.9** / **6.86** tok/s / **20.9s** | **KEPT (NEW PURE-Q3 CHAMPION)** (**6.86 mean / 7.04 med / 7.54 code tok/s [+21.6% vs post-merge]**, `-30.9 ms/tok` dense compute, **8.48x wall vs baseline**) |
+| **Round 14 (Q3, NVFP4 GEMV)** | `354f56c` | **Vectorized `sm_87` NVFP4 W4A16 GEMV** (`uint4` `__ldg` X, 4 rows/warp reuse, 1 KiB `__shared__` E4M3 LUT, bit-math E2M1) | 5/6* | **81.7** | 45.63 | 6320 | **7.24** | **7.54** | **6.97** | **85.9** / **6.86** tok/s / **20.9s** | **KEPT** (**6.86 mean / 7.04 med / 7.54 code tok/s [+21.6% vs post-merge]**, `-30.9 ms/tok` dense compute, **8.48x wall vs baseline**) |
+| **Round 15 (Q3, Overlap + HC)** | `v4` | **`shared_expert` × `stream_moe` overlap (`aux_stream`) + Fused NVFP4 HC** (`global_scale` + `__shared__` E4M3 LUT + BF16x2) | **6/6** | **80.8** | 45.18 | 6320 | **7.71** | **8.05** | **7.39** | **85.8** / **7.34** tok/s / **22.0s** | **KEPT (NEW PURE-Q3 CHAMPION)** (**6.96 mean / 7.37 med / 8.05 code tok/s [+23.4% vs post-merge]**, `Shared 4.78→0.51ms`, `HC 15.99→10.44ms`, **6/6 PASS bit-identical**) |
 
 \* *In Baseline and Opt 1, `determinism` produced two semantically identical correct answers (`red, green, and blue`) differing only in markdown bold formatting.*  
 † *In Round 1b, `determinism` passed bit-identically; `tool` turn 2 emitted a second valid `bash` tool call instead of prose under `reasoning_effort="off"`.*
@@ -155,6 +156,14 @@ Tested all 6 follow-up optimization proposals systematically on top of PR #92 (`
     - `Shared`: **`6.25 → 4.78 ms (-23.5%)`**
     - `total`: **`170.46 → 139.56 ms/step (-30.9 ms/tok)`**, bench decode **`5.77 → 7.02 tok/s (+21.7%)`**.
   - **Full 6-gate eval (Pure Q3):** **`6.86 tok/s` mean (`7.04` median, `7.54` code, `7.24` math, `6.86` `needle_2k`)**, **`81.7 s` wall (8.48× vs baseline)**, `45.63 GiB` NVMe, `6320 MiB` peak RSS. All 5 semantic gates passed cleanly (9/9 code tests, 2/2 needles, exact `ls -la /tmp` tool call, `323`, UTF-8); `determinism` differed only by `" (RGB)"` suffix due to `skip_miss_w=0.14` cache state.
+- **Round 15 — `shared_expert` × `stream_moe` GPU/IO Overlap + Fused Pre-Quantized NVFP4 HC — KEPT (NEW PURE-Q3 CHAMPION):**
+  - Enqueued `shared_expert` (`gate`/`up`/`swiglu`/`down`/`glogit`) onto `aux_stream` *before* `stream_moe()` in `forward_hidden()` (`T <= 7`), overlapping the entire shared expert with the router sync + `io_uring` NVMe read.
+  - Parameterized `launch_qwen4_hc_down_silu_inj_nvfp4` and `launch_qwen4_hc_up_mix_nvfp4` with `inv_scale` (enabling fused HC for pre-quantized NVFP4 checkpoints), added 1 KiB `__shared__ float s_e4m3[256]` LUT, and switched `_t1` accumulators from FP16 to native Ampere BF16x2 (`q4_e2m1x2_to_bf16x2` + `__hfma2`) — eliminating 240 kernel launches and 80 cuBLAS calls per token.
+  - **`--bench --bench-tokens 48 --profile` (Pure Q3, `MAXN_SUPER`):**
+    - `Shared`: **`4.78 → 0.51 ms (-89.3%)`**
+    - `HC`: **`15.99 → 10.44 ms (-34.7%)`**
+    - `total`: **`139.56 → 128.58 ms/step (-10.98 ms/tok; -41.88 ms/tok cumulative vs post-merge)`**, bench decode **`7.02 → 7.55 tok/s (+30.8% vs post-merge)`**.
+  - **Full 6-gate eval (Pure Q3):** **6/6 PASS (bit-identical)**, **`6.96 tok/s` mean (`7.37` median, `8.05` code, `7.71` math, `7.39` utf8, `7.34` `needle_2k`)**, **`80.8 s` wall (8.57× vs baseline)**, `45.18 GiB` NVMe, `6320 MiB` peak RSS.
 
 
 
