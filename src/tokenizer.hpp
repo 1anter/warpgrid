@@ -1222,6 +1222,7 @@ public:
             invoke_tool_id = find_sp("<tool_call>", -1);
             tool_call_end_id = find_sp("</tool_call>", -1);
             message_model_id = -1;
+            image_token_id = find_sp("<|image_pad|>", 248056);
             return;
         }
         if (tpl == ChatTemplate::Ergo) {
@@ -1727,7 +1728,9 @@ public:
         return out;
     }
 
-    static std::vector<ChatSegment> render_qwen4_chat_segments(const json::Value& req) {
+    static std::vector<ChatSegment> render_qwen4_chat_segments(
+        const json::Value& req,
+        const std::vector<int>* image_token_counts = nullptr) {
         std::vector<ChatSegment> segs;
         auto emit_special = [&](const std::string& s) {
             if (!s.empty()) segs.push_back({s, true});
@@ -1735,6 +1738,7 @@ public:
         auto emit_literal = [&](const std::string& s) {
             if (!s.empty()) segs.push_back({s, false});
         };
+        size_t img_cursor = 0;
 
         std::string effort = "high";
         if (req.contains("reasoning_effort") && req["reasoning_effort"].is_string()) {
@@ -1815,7 +1819,28 @@ public:
             std::string content = m.contains("content") ? extract_text(m["content"]) : "";
             if (role == "system" || role == "user") {
                 emit_special("<|im_start|>" + role + "\n");
-                emit_literal(content);
+                if (m.contains("content") && m["content"].is_array()) {
+                    for (const auto& part : m["content"].arr) {
+                        if (part.is_string()) {
+                            emit_literal(part.as_str());
+                        } else if (part.is_object() && part.contains("type") && part["type"].is_string() &&
+                                   (part["type"].as_str() == "image_url" || part["type"].as_str() == "input_image" || part["type"].as_str() == "image")) {
+                            int n_tok = 1;
+                            if (image_token_counts && img_cursor < image_token_counts->size()) {
+                                n_tok = std::max(1, (*image_token_counts)[img_cursor]);
+                            }
+                            img_cursor++;
+                            std::string img_seg = "<|vision_start|>";
+                            for (int k = 0; k < n_tok; ++k) img_seg += "<|image_pad|>";
+                            img_seg += "<|vision_end|>";
+                            emit_special(img_seg);
+                        } else if (part.is_object() && part.contains("text") && part["text"].is_string()) {
+                            emit_literal(part["text"].as_str());
+                        }
+                    }
+                } else {
+                    emit_literal(content);
+                }
                 emit_special("<|im_end|>\n");
             } else if (role == "assistant") {
                 auto trim_outer = [](std::string s) -> std::string {
@@ -2136,7 +2161,7 @@ public:
 
     std::vector<int32_t> encode_chat(const json::Value& req, const std::vector<int>* image_token_counts = nullptr) const {
         std::vector<int32_t> ids;
-        const auto segs = (chat_template == ChatTemplate::Qwen4) ? render_qwen4_chat_segments(req)
+        const auto segs = (chat_template == ChatTemplate::Qwen4) ? render_qwen4_chat_segments(req, image_token_counts)
             : (chat_template == ChatTemplate::Ergo) ? render_ergo_chat_segments(req)
             : (chat_template == ChatTemplate::ChatML) ? render_chatml_segments(req, chatml_think_mode)
             : (chat_template == ChatTemplate::DeepSeekR1) ? render_deepseek_r1_segments(req)

@@ -826,6 +826,168 @@ static void test_vision_preprocess_and_multimodal_render() {
     EXPECT_TRUE(rendered.find("<|message_user|><|content_text|>What color is this?<|end_message|>") != std::string::npos);
 }
 
+static void test_qwen4_vision_config_preprocess_and_chat() {
+    std::string cfg_path = "/tmp/warpgrid_test_qwen4_vis_" + std::to_string((int)getpid()) + ".json";
+    {
+        std::ofstream f(cfg_path);
+        f << R"({
+            "model_type": "qwen4_moe",
+            "language_model_only": false,
+            "image_token_id": 248056,
+            "vision_start_token_id": 248053,
+            "vision_end_token_id": 248054,
+            "text_config": {
+                "vocab_size": 248320,
+                "hidden_size": 2048,
+                "num_hidden_layers": 4,
+                "head_dim": 256,
+                "partial_rotary_factor": 0.25
+            },
+            "vision_config": {
+                "model_type": "qwen4_moe_vision",
+                "depth": 27,
+                "hidden_size": 1152,
+                "intermediate_size": 4304,
+                "num_heads": 16,
+                "patch_size": 16,
+                "spatial_merge_size": 2,
+                "temporal_patch_size": 2,
+                "num_position_embeddings": 2304,
+                "out_hidden_size": 2048,
+                "hidden_act": "gelu_pytorch_tanh"
+            }
+        })";
+    }
+    ink::Qwen4Config cfg = ink::Qwen4Config::load(cfg_path);
+    ::unlink(cfg_path.c_str());
+    EXPECT_TRUE(cfg.has_vision);
+    EXPECT_EQ(cfg.vision_depth, 27);
+    EXPECT_EQ(cfg.vision_hidden_size, 1152);
+    EXPECT_EQ(cfg.vision_intermediate_size, 4304);
+    EXPECT_EQ(cfg.vision_num_heads, 16);
+    EXPECT_EQ(cfg.vision_patch_size, 16);
+    EXPECT_EQ(cfg.vision_spatial_merge_size, 2);
+    EXPECT_EQ(cfg.vision_temporal_patch_size, 2);
+    EXPECT_EQ(cfg.vision_num_position_embeddings, 2304);
+    EXPECT_EQ(cfg.vision_out_hidden_size, 2048);
+    EXPECT_EQ(cfg.image_token_id, 248056);
+    EXPECT_EQ(cfg.vision_start_token_id, 248053);
+    EXPECT_EQ(cfg.vision_end_token_id, 248054);
+
+    std::string lm_only_path = "/tmp/warpgrid_test_qwen4_lm_" + std::to_string((int)getpid()) + ".json";
+    {
+        std::ofstream f(lm_only_path);
+        f << R"({
+            "model_type": "qwen4_moe",
+            "language_model_only": true,
+            "text_config": {"vocab_size": 248320, "hidden_size": 2048, "num_hidden_layers": 4},
+            "vision_config": {"depth": 27, "hidden_size": 1152}
+        })";
+    }
+    ink::Qwen4Config lm_cfg = ink::Qwen4Config::load(lm_only_path);
+    ::unlink(lm_only_path.c_str());
+    EXPECT_TRUE(!lm_cfg.has_vision);
+
+    const char* png_1x1_b64 =
+        "data:image/png;base64,"
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+    ink::PreprocessedImage img;
+    EXPECT_TRUE(ink::decode_and_preprocess_image(png_1x1_b64, img, 576, cfg.vision_patch_size, cfg.vision_spatial_merge_size));
+    EXPECT_EQ(img.grid_h, 1);
+    EXPECT_EQ(img.grid_w, 1);
+    EXPECT_EQ(img.num_tokens(), 1);
+    EXPECT_EQ(img.patches_f32.size(), (size_t)(4 * 16 * 16 * 3));
+    EXPECT_TRUE(img.patches_f32[0] > 0.9f);
+    EXPECT_TRUE(img.patches_f32[1] < -0.9f);
+    EXPECT_TRUE(img.patches_f32[2] < -0.9f);
+
+    auto f2bf = [](float v) -> uint16_t {
+        uint32_t u;
+        std::memcpy(&u, &v, 4);
+        return static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+    };
+    auto bf2f = [](uint16_t b) -> float {
+        uint32_t u = static_cast<uint32_t>(b) << 16;
+        float f;
+        std::memcpy(&f, &u, 4);
+        return f;
+    };
+    const int D = 2, C = 3, T = 2, P = 2;
+    std::vector<uint16_t> conv3d((size_t)D * C * T * P * P, 0);
+    for (int o = 0; o < D; ++o) {
+        for (int c = 0; c < C; ++c) {
+            for (int t = 0; t < T; ++t) {
+                for (int y = 0; y < P; ++y) {
+                    for (int x = 0; x < P; ++x) {
+                        size_t idx = ((((size_t)o * C + c) * T + t) * P + y) * P + x;
+                        float val = static_cast<float>(o * 100 + c * 10 + t + y * 2 + x);
+                        conv3d[idx] = f2bf(val);
+                    }
+                }
+            }
+        }
+    }
+    auto folded = ink::fold_conv3d_patch_embed_to_hwc_bf16(conv3d.data(), D, C, T, P);
+    EXPECT_EQ(folded.size(), (size_t)D * P * P * C);
+    for (int o = 0; o < D; ++o) {
+        for (int y = 0; y < P; ++y) {
+            for (int x = 0; x < P; ++x) {
+                for (int c = 0; c < C; ++c) {
+                    size_t dst_idx = (((size_t)o * P + y) * P + x) * C + c;
+                    float expected = static_cast<float>(2 * (o * 100 + c * 10 + y * 2 + x) + 1);
+                    EXPECT_TRUE(std::fabs(bf2f(folded[dst_idx]) - expected) < 0.5f);
+                }
+            }
+        }
+    }
+
+    auto req = json::parse(std::string(R"JSON({
+        "reasoning_effort": "off",
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": ")JSON") + png_1x1_b64 + R"JSON("}},
+                    {"type": "text", "text": "Describe this image."}
+                ]
+            }
+        ]
+    })JSON");
+    std::vector<int> counts = {3};
+    auto segs = ink::Tokenizer::render_qwen4_chat_segments(req, &counts);
+    std::string rendered;
+    for (const auto& s : segs) rendered += s.text;
+    EXPECT_TRUE(rendered.find("<|vision_start|><|image_pad|><|image_pad|><|image_pad|><|vision_end|>Describe this image.") != std::string::npos);
+
+    ink::MetalMemoryPlanInput pin;
+    pin.phys_ram_gib = 36.0;
+    pin.gpu_ws_gib = 27.0;
+    pin.file_gib = 18.0;
+    pin.vision_gib = 0.78;
+    pin.has_vision = true;
+    pin.disable_vision = false;
+    auto plan_on = ink::plan_metal_memory(pin);
+    pin.disable_vision = true;
+    auto plan_off = ink::plan_metal_memory(pin);
+    EXPECT_TRUE(plan_off.avail_kv_gib > plan_on.avail_kv_gib + 0.5);
+
+    ink::PreprocessedImage mimg;
+    mimg.grid_h = 2;
+    mimg.grid_w = 3;
+    std::vector<int32_t> mprompt = {10, 248053, 248056, 248056, 248056, 248056, 248056, 248056, 248054, 11};
+    auto mr = ink::build_qwen4_mrope_positions({mimg}, mprompt, 248056);
+    EXPECT_EQ(mr.prompt_len, 10);
+    EXPECT_EQ(mr.mrope_delta, -3);
+    EXPECT_EQ(mr.pos_thw[2 * 3 + 0], 2);
+    EXPECT_EQ(mr.pos_thw[2 * 3 + 1], 2);
+    EXPECT_EQ(mr.pos_thw[2 * 3 + 2], 2);
+    EXPECT_EQ(mr.pos_thw[7 * 3 + 0], 2);
+    EXPECT_EQ(mr.pos_thw[7 * 3 + 1], 3);
+    EXPECT_EQ(mr.pos_thw[7 * 3 + 2], 4);
+    EXPECT_EQ(mr.pos_thw[8 * 3 + 0], 5);
+    EXPECT_EQ(mr.pos_thw[9 * 3 + 0], 6);
+}
+
 static void test_tokenizer_bpe_roundtrip_synthetic() {
     std::string tmp = (std::filesystem::temp_directory_path() / ("warpgrid_test_tok_" + std::to_string((int)getpid()) + ".json")).string();
     {
@@ -16062,6 +16224,7 @@ int main() {
     run_test("test_tokenizer_render_chat_and_tools", test_tokenizer_render_chat_and_tools);
     run_test("test_tokenizer_render_chat_multiturn_tool_calls", test_tokenizer_render_chat_multiturn_tool_calls);
     run_test("test_vision_preprocess_and_multimodal_render", test_vision_preprocess_and_multimodal_render);
+    run_test("test_qwen4_vision_config_preprocess_and_chat", test_qwen4_vision_config_preprocess_and_chat);
     run_test("test_tokenizer_bpe_roundtrip_synthetic", test_tokenizer_bpe_roundtrip_synthetic);
     run_test("test_tokenizer_encode_chat_literal_special_tokens", test_tokenizer_encode_chat_literal_special_tokens);
     run_test("test_telemetry_metrics_and_formats", test_telemetry_metrics_and_formats);

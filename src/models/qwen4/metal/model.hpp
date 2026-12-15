@@ -6,6 +6,7 @@
 #include "ssd_prefix_cache.hpp"
 #include "safetensors.hpp"
 #include "sampling.hpp"
+#include "vision_preprocess.hpp"
 #include <cstdint>
 #include <memory>
 #include <random>
@@ -49,6 +50,7 @@ public:
     bool dense_nvfp4 = false;
     bool batch_spec_enabled = false;
     bool low_mem = false;
+    bool disable_vision = false;
     bool hybrid_moe = false;
     bool no_hybrid_moe = false;
     double vram_budget_gb = 0.0;
@@ -86,7 +88,9 @@ public:
         forward_batch_decode_logits(h_tokens, h_slots, h_positions, B, h_logits_flat);
     }
 
-    bool has_vision() const { return false; }
+    bool has_vision() const;
+    int  vision_patch_size() const { return cfg.vision_patch_size; }
+    int  vision_merge_size() const { return cfg.vision_spatial_merge_size; }
     bool ssd_cache_enabled() const { return ssd_cache.enabled(); }
     void fill_runtime_profile(RuntimeProfile& p) const;
     void fill_cold_moe_metrics(ColdMoeMetrics& cm) const;
@@ -107,8 +111,9 @@ public:
     bool next_forward_is_prefill = false;
     void set_next_forward_is_prefill(bool pf) { next_forward_is_prefill = pf; }
 
-    template <typename... Args> void clear_slot_vision(Args&&...) {}
-    template <typename... Args> void prepare_slot_vision(Args&&...) {}
+    void clear_slot_vision(int slot_id);
+    void prepare_slot_vision(int slot_id, const std::vector<PreprocessedImage>& images,
+                             const std::vector<int32_t>& prompt_ids, int32_t image_token_id);
     void set_slot_block_table(int slot_id, const int32_t* blocks, int num_blocks);
     void set_common_prefix_pages(int) {}
     void save_boundary_snapshot(int slot_id, int snap_id);

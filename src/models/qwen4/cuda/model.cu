@@ -83,6 +83,14 @@ Qwen4Model::~Qwen4Model() {
     save_xstream_freq_profile();
     if (d_imatrix_moe) { cudaFree(d_imatrix_moe); d_imatrix_moe = nullptr; }
     if (d_imatrix_attn) { cudaFree(d_imatrix_attn); d_imatrix_attn = nullptr; }
+    for (auto& sl : slots) {
+        if (sl.d_vis_embeds) { cudaFree(sl.d_vis_embeds); sl.d_vis_embeds = nullptr; }
+        if (sl.d_vis_pos) { cudaFree(sl.d_vis_pos); sl.d_vis_pos = nullptr; }
+        if (sl.d_mrope_pos) { cudaFree(sl.d_mrope_pos); sl.d_mrope_pos = nullptr; }
+        sl.vis_count = 0;
+        sl.mrope_prompt_len = 0;
+        sl.mrope_delta = 0;
+    }
     for (auto& g : decode_graphs) {
         if (g) cudaGraphExecDestroy(g);
     }
@@ -3031,6 +3039,13 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             }
         }
     }
+    if (!disable_vision && cfg.has_vision) {
+        std::vector<uint8_t> vis_scratch;
+        vision.try_load(st, cfg, vis_scratch);
+    } else if (disable_vision && cfg.has_vision) {
+        fprintf(stderr, "[warpgrid-qwen4] Vision encoder skipped (--no-vision)\n");
+    }
+
     Q4_CUDA_CHECK(cudaStreamSynchronize(stream));
     double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     load_time_s = load_s;
@@ -3943,6 +3958,114 @@ void Qwen4Model::reset_cache(int slot_id) {
     }
     if (slot_id >= 0 && slot_id < (int)ngram_drafters.size()) {
         ngram_drafters[static_cast<size_t>(slot_id)].reset();
+    }
+    if (sl.d_vis_embeds || sl.d_vis_pos || sl.d_mrope_pos) {
+        Q4_CUDA_CHECK(cudaStreamSynchronize(stream));
+        if (sl.d_vis_embeds) { cudaFree(sl.d_vis_embeds); sl.d_vis_embeds = nullptr; }
+        if (sl.d_vis_pos) { cudaFree(sl.d_vis_pos); sl.d_vis_pos = nullptr; }
+        if (sl.d_mrope_pos) { cudaFree(sl.d_mrope_pos); sl.d_mrope_pos = nullptr; }
+        sl.vis_count = 0;
+        sl.mrope_prompt_len = 0;
+        sl.mrope_delta = 0;
+    }
+}
+
+void Qwen4Model::clear_slot_vision(int slot_id) {
+    if (slot_id < 0 || slot_id >= (int)slots.size()) return;
+    if (tp_size > 1 && tp_rank == 0) {
+        TpStepCmd cmd{};
+        cmd.op = TpOp::ClearSlotVision;
+        cmd.slot_id = slot_id;
+        q4_bcast_cmd(tp_comm, cmd);
+    }
+    auto& sl = slots[slot_id];
+    if (sl.d_vis_embeds || sl.d_vis_pos || sl.d_mrope_pos) {
+        Q4_CUDA_CHECK(cudaStreamSynchronize(stream));
+        if (sl.d_vis_embeds) { cudaFree(sl.d_vis_embeds); sl.d_vis_embeds = nullptr; }
+        if (sl.d_vis_pos) { cudaFree(sl.d_vis_pos); sl.d_vis_pos = nullptr; }
+        if (sl.d_mrope_pos) { cudaFree(sl.d_mrope_pos); sl.d_mrope_pos = nullptr; }
+    }
+    sl.vis_count = 0;
+    sl.mrope_prompt_len = 0;
+    sl.mrope_delta = 0;
+}
+
+void Qwen4Model::prepare_slot_vision(
+    int slot_id,
+    const std::vector<PreprocessedImage>& images,
+    const std::vector<int32_t>& prompt_ids,
+    int32_t image_token_id)
+{
+    if (slot_id < 0 || slot_id >= (int)slots.size()) {
+        throw std::runtime_error("prepare_slot_vision: invalid slot_id");
+    }
+    if (tp_size > 1 && tp_rank == 0) {
+        TpStepCmd cmd{};
+        cmd.op = TpOp::PrepareSlotVision;
+        cmd.slot_id = slot_id;
+        cmd.T = static_cast<int32_t>(images.size());
+        cmd.extra = image_token_id;
+        tp_comm.ctrl.broadcast_cmd(cmd, prompt_ids, {}, {});
+        for (const auto& img : images) {
+            int32_t hdr[3] = {
+                img.grid_h, img.grid_w,
+                static_cast<int32_t>(img.patches_f32.size())
+            };
+            tp_comm.ctrl.broadcast_bytes(hdr, sizeof(hdr));
+            if (hdr[2] > 0) {
+                tp_comm.ctrl.broadcast_bytes(
+                    img.patches_f32.data(), static_cast<size_t>(hdr[2]) * sizeof(float));
+            }
+        }
+    }
+    auto& sl = slots[slot_id];
+    if (sl.d_vis_embeds || sl.d_vis_pos || sl.d_mrope_pos) {
+        Q4_CUDA_CHECK(cudaStreamSynchronize(stream));
+        if (sl.d_vis_embeds) { cudaFree(sl.d_vis_embeds); sl.d_vis_embeds = nullptr; }
+        if (sl.d_vis_pos) { cudaFree(sl.d_vis_pos); sl.d_vis_pos = nullptr; }
+        if (sl.d_mrope_pos) { cudaFree(sl.d_mrope_pos); sl.d_mrope_pos = nullptr; }
+    }
+    sl.vis_count = 0;
+    sl.mrope_prompt_len = 0;
+    sl.mrope_delta = 0;
+    if (images.empty() || !vision.loaded) return;
+
+    std::vector<int32_t> pos_list;
+    for (int32_t p = 0; p < static_cast<int32_t>(prompt_ids.size()); ++p) {
+        if (prompt_ids[static_cast<size_t>(p)] == image_token_id) {
+            pos_list.push_back(p);
+        }
+    }
+    int total_vis = 0;
+    for (const auto& img : images) total_vis += img.num_tokens();
+    if (static_cast<int>(pos_list.size()) != total_vis) {
+        throw std::runtime_error("prepare_slot_vision: image token count mismatch");
+    }
+    if (total_vis <= 0) return;
+
+    int D = cfg.hidden_size;
+    Q4_CUDA_CHECK(cudaMalloc(&sl.d_vis_embeds, (size_t)total_vis * D * sizeof(__nv_bfloat16)));
+    Q4_CUDA_CHECK(cudaMalloc(&sl.d_vis_pos, (size_t)total_vis * sizeof(int32_t)));
+    Q4_CUDA_CHECK(cudaMemcpyAsync(
+        sl.d_vis_pos, pos_list.data(),
+        (size_t)total_vis * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+
+    int offset = 0;
+    for (const auto& img : images) {
+        vision.encode_image(
+            img, sl.d_vis_embeds + (int64_t)offset * D, cublas, stream);
+        offset += img.num_tokens();
+    }
+    sl.vis_count = total_vis;
+
+    auto mrope = build_qwen4_mrope_positions(images, prompt_ids, image_token_id);
+    if (mrope.prompt_len > 0) {
+        Q4_CUDA_CHECK(cudaMalloc(&sl.d_mrope_pos, mrope.pos_thw.size() * sizeof(int32_t)));
+        Q4_CUDA_CHECK(cudaMemcpyAsync(
+            sl.d_mrope_pos, mrope.pos_thw.data(),
+            mrope.pos_thw.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        sl.mrope_prompt_len = mrope.prompt_len;
+        sl.mrope_delta = mrope.mrope_delta;
     }
 }
 
@@ -5056,6 +5179,9 @@ void Qwen4Model::forward_hidden(const int32_t* h_tokens, int T, int start_pos, i
     } else {
         run_embed_lookup(h_tokens, T);
     }
+    if (sl.vis_count > 0 && sl.d_vis_embeds && sl.d_vis_pos) {
+        launch_vision_scatter_embeds(d_embed, sl.d_vis_embeds, sl.d_vis_pos, sl.vis_count, start_pos, T, D, stream);
+    }
     launch_qwen4_repeat_hc(d_embed, d_hyper, T, hc, D, stream);
 
     auto sync_mark = [&](double& accum, cudaEvent_t ev0, cudaEvent_t ev1) {
@@ -5454,7 +5580,8 @@ void Qwen4Model::forward_hidden(const int32_t* h_tokens, int T, int start_pos, i
                     d_attn_qproj, d_attn_k, d_attn_v, lw.attn_q_norm, lw.attn_k_norm,
                     d_attn_q, d_attn_gate, sl.k_cache[lw.full_idx], sl.v_cache[lw.full_idx],
                     T, start_pos, q_heads_loc, kv_heads_loc, cfg.head_dim,
-                    cfg.rotary_dim, cfg.rope_theta, cfg.rms_norm_eps, stream);
+                    cfg.rotary_dim, cfg.rope_theta, cfg.rms_norm_eps, stream,
+                    sl.d_mrope_pos, sl.mrope_prompt_len, sl.mrope_delta);
             }
 
             launch_qwen4_qsa_prep_and_compress(
@@ -6405,7 +6532,9 @@ int32_t Qwen4Model::forward_and_greedy(const int32_t* h_tokens, int T, int start
         cmd.n_toks = T;
         q4_bcast_cmd(tp_comm, cmd, h_tokens, cmd.n_toks);
     }
-    bool graph_ok = (T == 1 && use_cuda_graph && !profile_stages && !capture_imatrix &&
+    bool slot_has_vision = (slot_id >= 0 && slot_id < (int)slots.size() &&
+                            (slots[slot_id].vis_count > 0 || slots[slot_id].mrope_prompt_len > 0));
+    bool graph_ok = (T == 1 && use_cuda_graph && !profile_stages && !capture_imatrix && !slot_has_vision &&
                      tp_comm.can_capture_graph(1, cfg.hidden_size));
     if (graph_ok) {
         ngram_observe(slot_id, start_pos, h_tokens, 1);
@@ -8672,6 +8801,24 @@ void Qwen4Model::run_tp_worker_loop() {
             case TpOp::RollbackConv:
                 rollback_conv_states(cmd.extra, cmd.slot_id);
                 break;
+            case TpOp::ClearSlotVision:
+                clear_slot_vision(cmd.slot_id);
+                break;
+            case TpOp::PrepareSlotVision: {
+                std::vector<PreprocessedImage> imgs((size_t)std::max(0, cmd.T));
+                for (int i = 0; i < cmd.T; ++i) {
+                    int32_t hdr[3] = {0, 0, 0};
+                    tp_comm.ctrl.recv_bytes(hdr, sizeof(hdr));
+                    imgs[i].grid_h = hdr[0];
+                    imgs[i].grid_w = hdr[1];
+                    if (hdr[2] > 0) {
+                        imgs[i].patches_f32.resize((size_t)hdr[2]);
+                        tp_comm.ctrl.recv_bytes(imgs[i].patches_f32.data(), (size_t)hdr[2] * sizeof(float));
+                    }
+                }
+                prepare_slot_vision(cmd.slot_id, imgs, toks, cmd.extra);
+                break;
+            }
             default:
                 break;
         }

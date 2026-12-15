@@ -269,6 +269,34 @@ struct MetalQ4LayerWeights {
     id<MTLBuffer> w_down_gs = nil;
 };
 
+struct Q4VisEmbedPosParams { uint32_t gh; uint32_t gw; uint32_t pg; uint32_t D; };
+struct Q4VisLnParams { uint32_t S; uint32_t D; float eps; };
+struct Q4VisRopeParams { uint32_t S; uint32_t n_heads; uint32_t head_dim; uint32_t gw; float theta; };
+struct Q4VisBiasParams { uint32_t S; uint32_t D; uint32_t has_bias; };
+struct Q4VisAttnParams { uint32_t S; uint32_t n_heads; uint32_t head_dim; };
+struct Q4VisMergeParams { uint32_t gh; uint32_t gw; uint32_t D; };
+struct Q4VisScatterParams { uint32_t n_img_toks; int32_t start_pos; uint32_t T; uint32_t D; };
+struct Q4AttnQkPrepMRoPEParams {
+    uint32_t T; uint32_t start_pos; uint32_t Hq; uint32_t Hkv;
+    uint32_t head_dim; uint32_t rotary_dim; float rope_theta; float eps;
+    int32_t mrope_prompt_len; int32_t mrope_delta;
+};
+
+struct MetalQ4VisionLayerWeights {
+    id<MTLBuffer> norm1_w = nil;
+    id<MTLBuffer> norm1_b = nil;
+    id<MTLBuffer> norm2_w = nil;
+    id<MTLBuffer> norm2_b = nil;
+    id<MTLBuffer> qkv_w = nil;
+    id<MTLBuffer> qkv_b = nil;
+    id<MTLBuffer> proj_w = nil;
+    id<MTLBuffer> proj_b = nil;
+    id<MTLBuffer> fc1_w = nil;
+    id<MTLBuffer> fc1_b = nil;
+    id<MTLBuffer> fc2_w = nil;
+    id<MTLBuffer> fc2_b = nil;
+};
+
 struct MetalQ4SlotState {
     std::vector<id<MTLBuffer>> lin_conv_state; // [30] each [3, 8192] BF16
     std::vector<id<MTLBuffer>> lin_ssm_state;  // [30] each [32, 128, 128] FP32
@@ -290,6 +318,12 @@ struct MetalQ4SlotState {
     int32_t h_verify_tokens[kQwen4VerifyMaxTokens] = {};
     int last_verify_L = 0;
     int df2_precommitted_len = 0;
+    id<MTLBuffer> b_vis_embeds = nil;
+    id<MTLBuffer> b_vis_pos = nil;
+    int vis_count = 0;
+    id<MTLBuffer> b_mrope_pos = nil;
+    int mrope_prompt_len = 0;
+    int mrope_delta = 0;
 };
 
 struct MetalQ4BoundarySnapshot {
@@ -480,6 +514,42 @@ struct Qwen4Model::Impl {
     id<MTLComputePipelineState> pso_df2_attn = nil;
     id<MTLComputePipelineState> pso_df2_topk16_split = nil;
     id<MTLComputePipelineState> pso_df2_topk16_merge = nil;
+    id<MTLComputePipelineState> pso_vis_embed_pos = nil;
+    id<MTLComputePipelineState> pso_vis_layernorm = nil;
+    id<MTLComputePipelineState> pso_vis_add_bias_rope = nil;
+    id<MTLComputePipelineState> pso_vis_add_bias = nil;
+    id<MTLComputePipelineState> pso_vis_bidir_attn = nil;
+    id<MTLComputePipelineState> pso_vis_bias_residual = nil;
+    id<MTLComputePipelineState> pso_vis_bias_gelu = nil;
+    id<MTLComputePipelineState> pso_vis_bias_gelu_tanh = nil;
+    id<MTLComputePipelineState> pso_vis_spatial_merge = nil;
+    id<MTLComputePipelineState> pso_vis_scatter_embeds = nil;
+    id<MTLComputePipelineState> pso_attn_qk_prep_mrope = nil;
+
+    bool vision_loaded = false;
+    int vis_hidden = 1152;
+    int vis_layers = 27;
+    int vis_heads = 16;
+    int vis_head_dim = 72;
+    int vis_inter = 4304;
+    int vis_patch = 16;
+    int vis_merge = 2;
+    int vis_temporal = 2;
+    int vis_in_channels = 3;
+    int vis_posemb_grid = 48;
+    int vis_text_hidden = 2048;
+    float vis_ln_eps = 1e-6f;
+    float vis_rope_theta = 10000.0f;
+    id<MTLBuffer> vis_patch_emb_w = nil;
+    id<MTLBuffer> vis_patch_emb_b = nil;
+    id<MTLBuffer> vis_pos_emb = nil;
+    std::vector<MetalQ4VisionLayerWeights> vis_layer_weights;
+    id<MTLBuffer> vis_merger_norm_w = nil;
+    id<MTLBuffer> vis_merger_norm_b = nil;
+    id<MTLBuffer> vis_merger_fc1_w = nil;
+    id<MTLBuffer> vis_merger_fc1_b = nil;
+    id<MTLBuffer> vis_merger_fc2_w = nil;
+    id<MTLBuffer> vis_merger_fc2_b = nil;
 
     // Weights
     MetalQ4Linear embed_w;
@@ -1141,6 +1211,17 @@ struct Qwen4Model::Impl {
         pso_df2_attn = make_pso("dflash2_block_attn_kernel", true);
         pso_df2_topk16_split = make_pso("dflash2_topk16_split_kernel", true);
         pso_df2_topk16_merge = make_pso("dflash2_topk16_merge_kernel", true);
+        pso_vis_embed_pos = make_pso("qwen4_vision_embed_pos_kernel");
+        pso_vis_layernorm = make_pso("vision_layernorm_kernel", true);
+        pso_vis_add_bias_rope = make_pso("qwen4_vision_add_bias_rope_kernel");
+        pso_vis_add_bias = make_pso("vision_add_bias_kernel", true);
+        pso_vis_bidir_attn = make_pso("vision_bidir_attn_kernel", true);
+        pso_vis_bias_residual = make_pso("qwen4_vision_bias_residual_kernel");
+        pso_vis_bias_gelu = make_pso("vision_bias_gelu_kernel", true);
+        pso_vis_bias_gelu_tanh = make_pso("qwen4_vision_bias_gelu_tanh_kernel");
+        pso_vis_spatial_merge = make_pso("qwen4_vision_spatial_merge_kernel");
+        pso_vis_scatter_embeds = make_pso("vision_scatter_embeds_kernel", true);
+        pso_attn_qk_prep_mrope = make_pso("qwen4_attn_qk_prep_mrope_kernel");
     }
 
     void encode_linear_bf16(id<MTLComputeCommandEncoder> enc,
@@ -2610,6 +2691,16 @@ struct Qwen4Model::Impl {
             [enc dispatchThreadgroups:MTLSizeMake((n + 255u) / 256u, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         }
+        if (sl.vis_count > 0 && sl.b_vis_embeds != nil && sl.b_vis_pos != nil && pso_vis_scatter_embeds != nil) {
+            Q4VisScatterParams sp{(uint32_t)sl.vis_count, (int32_t)start_pos, T, D};
+            [enc setComputePipelineState:pso_vis_scatter_embeds];
+            [enc setBuffer:b_embed offset:0 atIndex:0];
+            [enc setBuffer:sl.b_vis_embeds offset:0 atIndex:1];
+            [enc setBuffer:sl.b_vis_pos offset:0 atIndex:2];
+            [enc setBytes:&sp length:sizeof(sp) atIndex:3];
+            [enc dispatchThreads:MTLSizeMake(D, (uint32_t)sl.vis_count, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
         {
             uint32_t n = T * hc_D;
             Q4HcParams p{T, hc, D};
@@ -3041,18 +3132,34 @@ struct Qwen4Model::Impl {
                             const size_t kv_off = (size_t)soff * (size_t)kv_dim * sizeof(uint16_t);
                             const size_t q_off = (size_t)soff * (size_t)q_dim * sizeof(uint16_t);
                             const size_t idx_off = (size_t)soff * (size_t)idx_qk_dim * sizeof(uint16_t);
-                            Q4AttnQkPrepParams p{slen, pos_b, Hq, Hkv, HD, (uint32_t)cfg.rotary_dim, cfg.rope_theta, cfg.rms_norm_eps};
-                            [cenc setComputePipelineState:pso_attn_qk_prep];
-                            [cenc setBuffer:cur_qproj offset:qproj_off atIndex:0];
-                            [cenc setBuffer:cur_k offset:cur_k_off + kv_off atIndex:1];
-                            [cenc setBuffer:cur_v offset:cur_v_off + kv_off atIndex:2];
-                            [cenc setBuffer:lw.attn_q_norm offset:0 atIndex:3];
-                            [cenc setBuffer:lw.attn_k_norm offset:0 atIndex:4];
-                            [cenc setBuffer:b_attn_q offset:q_off atIndex:5];
-                            [cenc setBuffer:b_attn_gate offset:q_off atIndex:6];
-                            [cenc setBuffer:sb.k_cache[lw.full_idx] offset:0 atIndex:7];
-                            [cenc setBuffer:sb.v_cache[lw.full_idx] offset:0 atIndex:8];
-                            [cenc setBytes:&p length:sizeof(p) atIndex:9];
+                            if (sb.mrope_prompt_len > 0 && sb.b_mrope_pos != nil && pso_attn_qk_prep_mrope != nil) {
+                                Q4AttnQkPrepMRoPEParams mp{slen, pos_b, Hq, Hkv, HD, (uint32_t)cfg.rotary_dim, cfg.rope_theta, cfg.rms_norm_eps, sb.mrope_prompt_len, sb.mrope_delta};
+                                [cenc setComputePipelineState:pso_attn_qk_prep_mrope];
+                                [cenc setBuffer:cur_qproj offset:qproj_off atIndex:0];
+                                [cenc setBuffer:cur_k offset:cur_k_off + kv_off atIndex:1];
+                                [cenc setBuffer:cur_v offset:cur_v_off + kv_off atIndex:2];
+                                [cenc setBuffer:lw.attn_q_norm offset:0 atIndex:3];
+                                [cenc setBuffer:lw.attn_k_norm offset:0 atIndex:4];
+                                [cenc setBuffer:b_attn_q offset:q_off atIndex:5];
+                                [cenc setBuffer:b_attn_gate offset:q_off atIndex:6];
+                                [cenc setBuffer:sb.k_cache[lw.full_idx] offset:0 atIndex:7];
+                                [cenc setBuffer:sb.v_cache[lw.full_idx] offset:0 atIndex:8];
+                                [cenc setBuffer:sb.b_mrope_pos offset:0 atIndex:9];
+                                [cenc setBytes:&mp length:sizeof(mp) atIndex:10];
+                            } else {
+                                Q4AttnQkPrepParams p{slen, pos_b, Hq, Hkv, HD, (uint32_t)cfg.rotary_dim, cfg.rope_theta, cfg.rms_norm_eps};
+                                [cenc setComputePipelineState:pso_attn_qk_prep];
+                                [cenc setBuffer:cur_qproj offset:qproj_off atIndex:0];
+                                [cenc setBuffer:cur_k offset:cur_k_off + kv_off atIndex:1];
+                                [cenc setBuffer:cur_v offset:cur_v_off + kv_off atIndex:2];
+                                [cenc setBuffer:lw.attn_q_norm offset:0 atIndex:3];
+                                [cenc setBuffer:lw.attn_k_norm offset:0 atIndex:4];
+                                [cenc setBuffer:b_attn_q offset:q_off atIndex:5];
+                                [cenc setBuffer:b_attn_gate offset:q_off atIndex:6];
+                                [cenc setBuffer:sb.k_cache[lw.full_idx] offset:0 atIndex:7];
+                                [cenc setBuffer:sb.v_cache[lw.full_idx] offset:0 atIndex:8];
+                                [cenc setBytes:&p length:sizeof(p) atIndex:9];
+                            }
                             [cenc dispatchThreadgroups:MTLSizeMake(slen, Hq + Hkv, 1)
                                 threadsPerThreadgroup:MTLSizeMake(HD, 1, 1)];
 
@@ -3122,18 +3229,34 @@ struct Qwen4Model::Impl {
                         const size_t q_off = (size_t)soff * (size_t)q_dim * sizeof(uint16_t);
                         const size_t idx_off = (size_t)soff * (size_t)idx_qk_dim * sizeof(uint16_t);
                         {
-                            Q4AttnQkPrepParams p{slen, pos_b, Hq, Hkv, HD, (uint32_t)cfg.rotary_dim, cfg.rope_theta, cfg.rms_norm_eps};
-                            [enc setComputePipelineState:pso_attn_qk_prep];
-                            [enc setBuffer:cur_qproj offset:qproj_off atIndex:0];
-                            [enc setBuffer:cur_k offset:cur_k_off + kv_off atIndex:1];
-                            [enc setBuffer:cur_v offset:cur_v_off + kv_off atIndex:2];
-                            [enc setBuffer:lw.attn_q_norm offset:0 atIndex:3];
-                            [enc setBuffer:lw.attn_k_norm offset:0 atIndex:4];
-                            [enc setBuffer:b_attn_q offset:q_off atIndex:5];
-                            [enc setBuffer:b_attn_gate offset:q_off atIndex:6];
-                            [enc setBuffer:sb.k_cache[lw.full_idx] offset:0 atIndex:7];
-                            [enc setBuffer:sb.v_cache[lw.full_idx] offset:0 atIndex:8];
-                            [enc setBytes:&p length:sizeof(p) atIndex:9];
+                            if (sb.mrope_prompt_len > 0 && sb.b_mrope_pos != nil && pso_attn_qk_prep_mrope != nil) {
+                                Q4AttnQkPrepMRoPEParams mp{slen, pos_b, Hq, Hkv, HD, (uint32_t)cfg.rotary_dim, cfg.rope_theta, cfg.rms_norm_eps, sb.mrope_prompt_len, sb.mrope_delta};
+                                [enc setComputePipelineState:pso_attn_qk_prep_mrope];
+                                [enc setBuffer:cur_qproj offset:qproj_off atIndex:0];
+                                [enc setBuffer:cur_k offset:cur_k_off + kv_off atIndex:1];
+                                [enc setBuffer:cur_v offset:cur_v_off + kv_off atIndex:2];
+                                [enc setBuffer:lw.attn_q_norm offset:0 atIndex:3];
+                                [enc setBuffer:lw.attn_k_norm offset:0 atIndex:4];
+                                [enc setBuffer:b_attn_q offset:q_off atIndex:5];
+                                [enc setBuffer:b_attn_gate offset:q_off atIndex:6];
+                                [enc setBuffer:sb.k_cache[lw.full_idx] offset:0 atIndex:7];
+                                [enc setBuffer:sb.v_cache[lw.full_idx] offset:0 atIndex:8];
+                                [enc setBuffer:sb.b_mrope_pos offset:0 atIndex:9];
+                                [enc setBytes:&mp length:sizeof(mp) atIndex:10];
+                            } else {
+                                Q4AttnQkPrepParams p{slen, pos_b, Hq, Hkv, HD, (uint32_t)cfg.rotary_dim, cfg.rope_theta, cfg.rms_norm_eps};
+                                [enc setComputePipelineState:pso_attn_qk_prep];
+                                [enc setBuffer:cur_qproj offset:qproj_off atIndex:0];
+                                [enc setBuffer:cur_k offset:cur_k_off + kv_off atIndex:1];
+                                [enc setBuffer:cur_v offset:cur_v_off + kv_off atIndex:2];
+                                [enc setBuffer:lw.attn_q_norm offset:0 atIndex:3];
+                                [enc setBuffer:lw.attn_k_norm offset:0 atIndex:4];
+                                [enc setBuffer:b_attn_q offset:q_off atIndex:5];
+                                [enc setBuffer:b_attn_gate offset:q_off atIndex:6];
+                                [enc setBuffer:sb.k_cache[lw.full_idx] offset:0 atIndex:7];
+                                [enc setBuffer:sb.v_cache[lw.full_idx] offset:0 atIndex:8];
+                                [enc setBytes:&p length:sizeof(p) atIndex:9];
+                            }
                             [enc dispatchThreadgroups:MTLSizeMake(slen, Hq + Hkv, 1)
                                 threadsPerThreadgroup:MTLSizeMake(HD, 1, 1)];
                         }
@@ -3271,18 +3394,34 @@ struct Qwen4Model::Impl {
                                              cur_idx, cur_idx_off, T, start_pos, save_verify_snaps);
                 } else {
                 {
-                    Q4AttnQkPrepParams p{T, start_pos, Hq, Hkv, HD, (uint32_t)cfg.rotary_dim, cfg.rope_theta, cfg.rms_norm_eps};
-                    [enc setComputePipelineState:pso_attn_qk_prep];
-                    [enc setBuffer:cur_qproj offset:0 atIndex:0];
-                    [enc setBuffer:cur_k offset:cur_k_off atIndex:1];
-                    [enc setBuffer:cur_v offset:cur_v_off atIndex:2];
-                    [enc setBuffer:lw.attn_q_norm offset:0 atIndex:3];
-                    [enc setBuffer:lw.attn_k_norm offset:0 atIndex:4];
-                    [enc setBuffer:b_attn_q offset:0 atIndex:5];
-                    [enc setBuffer:b_attn_gate offset:0 atIndex:6];
-                    [enc setBuffer:sl.k_cache[lw.full_idx] offset:0 atIndex:7];
-                    [enc setBuffer:sl.v_cache[lw.full_idx] offset:0 atIndex:8];
-                    [enc setBytes:&p length:sizeof(p) atIndex:9];
+                    if (sl.mrope_prompt_len > 0 && sl.b_mrope_pos != nil && pso_attn_qk_prep_mrope != nil) {
+                        Q4AttnQkPrepMRoPEParams mp{T, start_pos, Hq, Hkv, HD, (uint32_t)cfg.rotary_dim, cfg.rope_theta, cfg.rms_norm_eps, sl.mrope_prompt_len, sl.mrope_delta};
+                        [enc setComputePipelineState:pso_attn_qk_prep_mrope];
+                        [enc setBuffer:cur_qproj offset:0 atIndex:0];
+                        [enc setBuffer:cur_k offset:cur_k_off atIndex:1];
+                        [enc setBuffer:cur_v offset:cur_v_off atIndex:2];
+                        [enc setBuffer:lw.attn_q_norm offset:0 atIndex:3];
+                        [enc setBuffer:lw.attn_k_norm offset:0 atIndex:4];
+                        [enc setBuffer:b_attn_q offset:0 atIndex:5];
+                        [enc setBuffer:b_attn_gate offset:0 atIndex:6];
+                        [enc setBuffer:sl.k_cache[lw.full_idx] offset:0 atIndex:7];
+                        [enc setBuffer:sl.v_cache[lw.full_idx] offset:0 atIndex:8];
+                        [enc setBuffer:sl.b_mrope_pos offset:0 atIndex:9];
+                        [enc setBytes:&mp length:sizeof(mp) atIndex:10];
+                    } else {
+                        Q4AttnQkPrepParams p{T, start_pos, Hq, Hkv, HD, (uint32_t)cfg.rotary_dim, cfg.rope_theta, cfg.rms_norm_eps};
+                        [enc setComputePipelineState:pso_attn_qk_prep];
+                        [enc setBuffer:cur_qproj offset:0 atIndex:0];
+                        [enc setBuffer:cur_k offset:cur_k_off atIndex:1];
+                        [enc setBuffer:cur_v offset:cur_v_off atIndex:2];
+                        [enc setBuffer:lw.attn_q_norm offset:0 atIndex:3];
+                        [enc setBuffer:lw.attn_k_norm offset:0 atIndex:4];
+                        [enc setBuffer:b_attn_q offset:0 atIndex:5];
+                        [enc setBuffer:b_attn_gate offset:0 atIndex:6];
+                        [enc setBuffer:sl.k_cache[lw.full_idx] offset:0 atIndex:7];
+                        [enc setBuffer:sl.v_cache[lw.full_idx] offset:0 atIndex:8];
+                        [enc setBytes:&p length:sizeof(p) atIndex:9];
+                    }
                     [enc dispatchThreadgroups:MTLSizeMake(T, Hq + Hkv, 1)
                         threadsPerThreadgroup:MTLSizeMake(HD, 1, 1)];
                 }
@@ -4381,6 +4520,16 @@ struct Qwen4Model::Impl {
                 [enc dispatchThreadgroups:MTLSizeMake((n + 255u) / 256u, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             }
+            if (sl.vis_count > 0 && sl.b_vis_embeds != nil && sl.b_vis_pos != nil && pso_vis_scatter_embeds != nil) {
+                Q4VisScatterParams sp{(uint32_t)sl.vis_count, (int32_t)(mega_start_pos + c), m, D};
+                [enc setComputePipelineState:pso_vis_scatter_embeds];
+                [enc setBuffer:b_embed offset:0 atIndex:0];
+                [enc setBuffer:sl.b_vis_embeds offset:0 atIndex:1];
+                [enc setBuffer:sl.b_vis_pos offset:0 atIndex:2];
+                [enc setBytes:&sp length:sizeof(sp) atIndex:3];
+                [enc dispatchThreads:MTLSizeMake(D, (uint32_t)sl.vis_count, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
             {
                 uint32_t n = m * hc_D;
                 Q4HcParams p{m, hc, D};
@@ -4548,18 +4697,34 @@ struct Qwen4Model::Impl {
                                                  b_idx_qk, 0, m, cur_pos, false);
                     } else {
                     {
-                        Q4AttnQkPrepParams p{m, cur_pos, Hq, Hkv, HD, (uint32_t)cfg.rotary_dim, cfg.rope_theta, cfg.rms_norm_eps};
-                        [enc setComputePipelineState:pso_attn_qk_prep];
-                        [enc setBuffer:b_attn_qproj offset:0 atIndex:0];
-                        [enc setBuffer:b_attn_k offset:0 atIndex:1];
-                        [enc setBuffer:b_attn_v offset:0 atIndex:2];
-                        [enc setBuffer:lw.attn_q_norm offset:0 atIndex:3];
-                        [enc setBuffer:lw.attn_k_norm offset:0 atIndex:4];
-                        [enc setBuffer:b_attn_q offset:0 atIndex:5];
-                        [enc setBuffer:b_attn_gate offset:0 atIndex:6];
-                        [enc setBuffer:sl.k_cache[lw.full_idx] offset:0 atIndex:7];
-                        [enc setBuffer:sl.v_cache[lw.full_idx] offset:0 atIndex:8];
-                        [enc setBytes:&p length:sizeof(p) atIndex:9];
+                        if (sl.mrope_prompt_len > 0 && sl.b_mrope_pos != nil && pso_attn_qk_prep_mrope != nil) {
+                            Q4AttnQkPrepMRoPEParams mp{m, cur_pos, Hq, Hkv, HD, (uint32_t)cfg.rotary_dim, cfg.rope_theta, cfg.rms_norm_eps, sl.mrope_prompt_len, sl.mrope_delta};
+                            [enc setComputePipelineState:pso_attn_qk_prep_mrope];
+                            [enc setBuffer:b_attn_qproj offset:0 atIndex:0];
+                            [enc setBuffer:b_attn_k offset:0 atIndex:1];
+                            [enc setBuffer:b_attn_v offset:0 atIndex:2];
+                            [enc setBuffer:lw.attn_q_norm offset:0 atIndex:3];
+                            [enc setBuffer:lw.attn_k_norm offset:0 atIndex:4];
+                            [enc setBuffer:b_attn_q offset:0 atIndex:5];
+                            [enc setBuffer:b_attn_gate offset:0 atIndex:6];
+                            [enc setBuffer:sl.k_cache[lw.full_idx] offset:0 atIndex:7];
+                            [enc setBuffer:sl.v_cache[lw.full_idx] offset:0 atIndex:8];
+                            [enc setBuffer:sl.b_mrope_pos offset:0 atIndex:9];
+                            [enc setBytes:&mp length:sizeof(mp) atIndex:10];
+                        } else {
+                            Q4AttnQkPrepParams p{m, cur_pos, Hq, Hkv, HD, (uint32_t)cfg.rotary_dim, cfg.rope_theta, cfg.rms_norm_eps};
+                            [enc setComputePipelineState:pso_attn_qk_prep];
+                            [enc setBuffer:b_attn_qproj offset:0 atIndex:0];
+                            [enc setBuffer:b_attn_k offset:0 atIndex:1];
+                            [enc setBuffer:b_attn_v offset:0 atIndex:2];
+                            [enc setBuffer:lw.attn_q_norm offset:0 atIndex:3];
+                            [enc setBuffer:lw.attn_k_norm offset:0 atIndex:4];
+                            [enc setBuffer:b_attn_q offset:0 atIndex:5];
+                            [enc setBuffer:b_attn_gate offset:0 atIndex:6];
+                            [enc setBuffer:sl.k_cache[lw.full_idx] offset:0 atIndex:7];
+                            [enc setBuffer:sl.v_cache[lw.full_idx] offset:0 atIndex:8];
+                            [enc setBytes:&p length:sizeof(p) atIndex:9];
+                        }
                         [enc dispatchThreadgroups:MTLSizeMake(m, Hq + Hkv, 1)
                             threadsPerThreadgroup:MTLSizeMake(HD, 1, 1)];
                     }
@@ -5105,9 +5270,14 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         size_t embed_bytes = 0;
         size_t ple_table_bytes = 0;
         size_t moe_bytes = 0;
+        const bool want_vision = !disable_vision && cfg.has_vision && st.has("model.visual.merger.linear_fc2.weight");
         for (const auto& kv : st.tensors()) {
             const std::string& name = kv.first;
-            if (name.rfind("model.visual.", 0) == 0 || name.rfind("mtp.", 0) == 0) continue;
+            if (name.rfind("mtp.", 0) == 0) continue;
+            if (name.rfind("model.visual.", 0) == 0) {
+                if (want_vision) dense_bytes += kv.second.nbytes;
+                continue;
+            }
             if (name.find(".ple_embedding.ngram_embedding.shard_") != std::string::npos) {
                 ple_table_bytes += kv.second.nbytes;
             } else if (name.find(".mlp.experts.") != std::string::npos) {
@@ -5736,6 +5906,61 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
                     }
                 }
             }
+        if (want_vision && impl_->pso_vis_layernorm != nil && impl_->pso_vis_bidir_attn != nil &&
+            impl_->pso_vis_scatter_embeds != nil) {
+            impl_->vis_hidden = cfg.vision_hidden_size;
+            impl_->vis_layers = cfg.vision_depth;
+            impl_->vis_heads = cfg.vision_num_heads;
+            impl_->vis_head_dim = cfg.vision_hidden_size / cfg.vision_num_heads;
+            impl_->vis_inter = cfg.vision_intermediate_size;
+            impl_->vis_patch = cfg.vision_patch_size;
+            impl_->vis_merge = cfg.vision_spatial_merge_size;
+            impl_->vis_temporal = cfg.vision_temporal_patch_size;
+            impl_->vis_in_channels = cfg.vision_in_channels;
+            impl_->vis_posemb_grid = static_cast<int>(std::lround(std::sqrt((double)cfg.vision_num_position_embeddings)));
+            impl_->vis_text_hidden = cfg.vision_out_hidden_size;
+            impl_->vis_ln_eps = cfg.vision_layer_norm_eps;
+            impl_->vis_rope_theta = cfg.vision_rope_theta;
+
+            const auto& pe_info = st.info("model.visual.patch_embed.proj.weight");
+            std::vector<uint16_t> raw_pe(pe_info.nbytes / sizeof(uint16_t));
+            st.read_into("model.visual.patch_embed.proj.weight", raw_pe.data(), pe_info.nbytes);
+            auto folded_pe = fold_conv3d_patch_embed_to_hwc_bf16(
+                raw_pe.data(), impl_->vis_hidden, impl_->vis_in_channels, impl_->vis_temporal, impl_->vis_patch);
+            impl_->vis_patch_emb_w = impl_->alloc_buf(folded_pe.size() * sizeof(uint16_t));
+            memcpy(impl_->vis_patch_emb_w.contents, folded_pe.data(), folded_pe.size() * sizeof(uint16_t));
+
+            impl_->vis_patch_emb_b = load_buf("model.visual.patch_embed.proj.bias");
+            impl_->vis_pos_emb = load_buf("model.visual.pos_embed.weight");
+
+            impl_->vis_layer_weights.resize(static_cast<size_t>(impl_->vis_layers));
+            for (int l = 0; l < impl_->vis_layers; ++l) {
+                std::string p = "model.visual.blocks." + std::to_string(l) + ".";
+                auto& lw = impl_->vis_layer_weights[static_cast<size_t>(l)];
+                lw.norm1_w = load_buf(p + "norm1.weight");
+                lw.norm1_b = load_buf(p + "norm1.bias");
+                lw.norm2_w = load_buf(p + "norm2.weight");
+                lw.norm2_b = load_buf(p + "norm2.bias");
+                lw.qkv_w = load_buf(p + "attn.qkv.weight");
+                lw.qkv_b = load_buf(p + "attn.qkv.bias");
+                lw.proj_w = load_buf(p + "attn.proj.weight");
+                lw.proj_b = load_buf(p + "attn.proj.bias");
+                lw.fc1_w = load_buf(p + "mlp.linear_fc1.weight");
+                lw.fc1_b = load_buf(p + "mlp.linear_fc1.bias");
+                lw.fc2_w = load_buf(p + "mlp.linear_fc2.weight");
+                lw.fc2_b = load_buf(p + "mlp.linear_fc2.bias");
+            }
+            impl_->vis_merger_norm_w = load_buf("model.visual.merger.norm.weight");
+            impl_->vis_merger_norm_b = load_buf("model.visual.merger.norm.bias");
+            impl_->vis_merger_fc1_w = load_buf("model.visual.merger.linear_fc1.weight");
+            impl_->vis_merger_fc1_b = load_buf("model.visual.merger.linear_fc1.bias");
+            impl_->vis_merger_fc2_w = load_buf("model.visual.merger.linear_fc2.weight");
+            impl_->vis_merger_fc2_b = load_buf("model.visual.merger.linear_fc2.bias");
+            impl_->vision_loaded = true;
+            fprintf(stderr, "[warpgrid-qwen4-metal] Loaded Qwen4 Vision Tower (%d layers, D=%d -> %d, %d heads, patch=%d, BF16)\n",
+                    impl_->vis_layers, impl_->vis_hidden, impl_->vis_text_hidden, impl_->vis_heads, impl_->vis_patch);
+        } else if (disable_vision && cfg.has_vision) {
+            fprintf(stderr, "[warpgrid-qwen4-metal] Vision encoder skipped (--no-vision)\n");
         }
 
         fp8_stage_bf16 = nil;
@@ -6403,6 +6628,12 @@ void Qwen4Model::reset_cache(int slot_id) {
     }
     sl.df2_precommitted_len = 0;
     impl_->ngram_reset(slot_id);
+    sl.b_vis_embeds = nil;
+    sl.b_vis_pos = nil;
+    sl.vis_count = 0;
+    sl.b_mrope_pos = nil;
+    sl.mrope_prompt_len = 0;
+    sl.mrope_delta = 0;
 }
 
 void Qwen4Model::set_slot_block_table(int slot_id, const int32_t* blocks, int num_blocks) {
@@ -8245,5 +8476,240 @@ void Qwen4Model::print_profile() {
 void Qwen4Model::reset_loop_stats() { impl_->loop_stats.reset(); }
 void Qwen4Model::print_loop_stats() const { impl_->loop_stats.print_summary("warpgrid-qwen4-metal"); }
 Qwen4LoopStats Qwen4Model::get_loop_stats() const { return impl_->loop_stats; }
+bool Qwen4Model::has_vision() const {
+    return impl_->vision_loaded;
+}
+
+void Qwen4Model::clear_slot_vision(int slot_id) {
+    if (slot_id < 0 || slot_id >= (int)impl_->slots.size()) return;
+    auto& sl = impl_->slots[slot_id];
+    sl.b_vis_embeds = nil;
+    sl.b_vis_pos = nil;
+    sl.vis_count = 0;
+    sl.b_mrope_pos = nil;
+    sl.mrope_prompt_len = 0;
+    sl.mrope_delta = 0;
+}
+
+void Qwen4Model::prepare_slot_vision(
+    int slot_id,
+    const std::vector<PreprocessedImage>& images,
+    const std::vector<int32_t>& prompt_ids,
+    int32_t image_token_id)
+{
+    @autoreleasepool {
+        if (slot_id < 0 || slot_id >= (int)impl_->slots.size()) {
+            throw std::runtime_error("prepare_slot_vision: invalid slot_id");
+        }
+        clear_slot_vision(slot_id);
+        if (images.empty() || !impl_->vision_loaded) return;
+
+        std::vector<int32_t> pos_list;
+        for (int32_t p = 0; p < static_cast<int32_t>(prompt_ids.size()); ++p) {
+            if (prompt_ids[static_cast<size_t>(p)] == image_token_id) {
+                pos_list.push_back(p);
+            }
+        }
+        int total_vis = 0;
+        for (const auto& img : images) total_vis += img.num_tokens();
+        if (static_cast<int>(pos_list.size()) != total_vis) {
+            throw std::runtime_error("prepare_slot_vision: image token count mismatch");
+        }
+        if (total_vis <= 0) return;
+
+        auto f32_to_bf16 = [](float v) -> uint16_t {
+            uint32_t u;
+            std::memcpy(&u, &v, 4);
+            return static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+        };
+
+        auto& sl = impl_->slots[slot_id];
+        uint32_t text_D = (uint32_t)impl_->vis_text_hidden;
+        sl.b_vis_embeds = impl_->alloc_buf((size_t)total_vis * text_D * sizeof(uint16_t));
+        sl.b_vis_pos = impl_->alloc_buf((size_t)total_vis * sizeof(int32_t));
+        memcpy(sl.b_vis_pos.contents, pos_list.data(), (size_t)total_vis * sizeof(int32_t));
+
+        uint32_t D = (uint32_t)impl_->vis_hidden;
+        uint32_t I = (uint32_t)impl_->vis_inter;
+        uint32_t P = (uint32_t)(impl_->vis_patch * impl_->vis_patch * impl_->vis_in_channels);
+        uint32_t H = (uint32_t)impl_->vis_heads;
+        uint32_t HD = (uint32_t)impl_->vis_head_dim;
+        uint32_t M_D = 4u * D;
+        uint32_t offset = 0;
+
+        for (const auto& img : images) {
+            uint32_t m_gh = (uint32_t)img.grid_h;
+            uint32_t m_gw = (uint32_t)img.grid_w;
+            uint32_t gh = m_gh * (uint32_t)impl_->vis_merge;
+            uint32_t gw = m_gw * (uint32_t)impl_->vis_merge;
+            uint32_t N = gh * gw;
+            uint32_t M = m_gh * m_gw;
+
+            id<MTLBuffer> b_patches = impl_->alloc_buf((size_t)N * P * sizeof(uint16_t));
+            uint16_t* p_dst = static_cast<uint16_t*>(b_patches.contents);
+            for (size_t k = 0; k < (size_t)N * P; ++k) {
+                p_dst[k] = f32_to_bf16(img.patches_f32[k]);
+            }
+
+            id<MTLBuffer> b_patch_proj = impl_->alloc_buf((size_t)N * D * sizeof(uint16_t));
+            id<MTLBuffer> b_x = impl_->alloc_buf((size_t)N * D * sizeof(uint16_t));
+            id<MTLBuffer> b_norm = impl_->alloc_buf((size_t)N * D * sizeof(uint16_t));
+            id<MTLBuffer> b_q = impl_->alloc_buf((size_t)N * D * sizeof(uint16_t));
+            id<MTLBuffer> b_k = impl_->alloc_buf((size_t)N * D * sizeof(uint16_t));
+            id<MTLBuffer> b_v = impl_->alloc_buf((size_t)N * D * sizeof(uint16_t));
+            id<MTLBuffer> b_attn = impl_->alloc_buf((size_t)N * D * sizeof(uint16_t));
+            id<MTLBuffer> b_proj = impl_->alloc_buf((size_t)N * D * sizeof(uint16_t));
+            id<MTLBuffer> b_mlp = impl_->alloc_buf((size_t)N * I * sizeof(uint16_t));
+            id<MTLBuffer> b_merged = impl_->alloc_buf((size_t)M * M_D * sizeof(uint16_t));
+            id<MTLBuffer> b_proj_h = impl_->alloc_buf((size_t)M * M_D * sizeof(uint16_t));
+
+            id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+
+            impl_->encode_linear_bf16(enc, b_patches, 0, impl_->vis_patch_emb_w, 0,
+                                      b_patch_proj, 0, nil, 0, N, D, P, false);
+
+            Q4VisEmbedPosParams ep{gh, gw, (uint32_t)impl_->vis_posemb_grid, D};
+            [enc setComputePipelineState:impl_->pso_vis_embed_pos];
+            [enc setBuffer:b_patch_proj offset:0 atIndex:0];
+            [enc setBuffer:impl_->vis_patch_emb_b offset:0 atIndex:1];
+            [enc setBuffer:impl_->vis_pos_emb offset:0 atIndex:2];
+            [enc setBuffer:b_x offset:0 atIndex:3];
+            [enc setBytes:&ep length:sizeof(ep) atIndex:4];
+            [enc dispatchThreads:MTLSizeMake(D, N, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            Q4VisLnParams lnp{N, D, impl_->vis_ln_eps};
+            Q4VisRopeParams rp{N, H, HD, gw, impl_->vis_rope_theta};
+            Q4VisBiasParams bp_d{N, D, 1u};
+            Q4VisBiasParams bp_i{N, I, 1u};
+            Q4VisAttnParams ap{N, H, HD};
+            size_t qkv_w_stride = (size_t)D * (size_t)D * sizeof(uint16_t);
+            size_t qkv_b_stride = (size_t)D * sizeof(uint16_t);
+
+            for (int l = 0; l < impl_->vis_layers; ++l) {
+                const auto& lw = impl_->vis_layer_weights[static_cast<size_t>(l)];
+
+                [enc setComputePipelineState:impl_->pso_vis_layernorm];
+                [enc setBuffer:b_x offset:0 atIndex:0];
+                [enc setBuffer:lw.norm1_w offset:0 atIndex:1];
+                [enc setBuffer:lw.norm1_b offset:0 atIndex:2];
+                [enc setBuffer:b_norm offset:0 atIndex:3];
+                [enc setBytes:&lnp length:sizeof(lnp) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                impl_->encode_linear_bf16(enc, b_norm, 0, lw.qkv_w, 0, b_q, 0, nil, 0, N, D, D, false);
+                impl_->encode_linear_bf16(enc, b_norm, 0, lw.qkv_w, qkv_w_stride, b_k, 0, nil, 0, N, D, D, false);
+                impl_->encode_linear_bf16(enc, b_norm, 0, lw.qkv_w, 2u * qkv_w_stride, b_v, 0, nil, 0, N, D, D, false);
+
+                [enc setComputePipelineState:impl_->pso_vis_add_bias_rope];
+                [enc setBuffer:b_q offset:0 atIndex:0];
+                [enc setBuffer:lw.qkv_b offset:0 atIndex:1];
+                [enc setBytes:&rp length:sizeof(rp) atIndex:2];
+                [enc dispatchThreads:MTLSizeMake(H * (HD / 2u), N, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                [enc setComputePipelineState:impl_->pso_vis_add_bias_rope];
+                [enc setBuffer:b_k offset:0 atIndex:0];
+                [enc setBuffer:lw.qkv_b offset:qkv_b_stride atIndex:1];
+                [enc setBytes:&rp length:sizeof(rp) atIndex:2];
+                [enc dispatchThreads:MTLSizeMake(H * (HD / 2u), N, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                [enc setComputePipelineState:impl_->pso_vis_add_bias];
+                [enc setBuffer:b_v offset:0 atIndex:0];
+                [enc setBuffer:lw.qkv_b offset:2u * qkv_b_stride atIndex:1];
+                [enc setBytes:&bp_d length:sizeof(bp_d) atIndex:2];
+                [enc dispatchThreads:MTLSizeMake(D, N, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                [enc setComputePipelineState:impl_->pso_vis_bidir_attn];
+                [enc setBuffer:b_q offset:0 atIndex:0];
+                [enc setBuffer:b_k offset:0 atIndex:1];
+                [enc setBuffer:b_v offset:0 atIndex:2];
+                [enc setBuffer:b_attn offset:0 atIndex:3];
+                [enc setBytes:&ap length:sizeof(ap) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(H, N, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+                impl_->encode_linear_bf16(enc, b_attn, 0, lw.proj_w, 0, b_proj, 0, nil, 0, N, D, D, false);
+
+                [enc setComputePipelineState:impl_->pso_vis_bias_residual];
+                [enc setBuffer:b_x offset:0 atIndex:0];
+                [enc setBuffer:b_proj offset:0 atIndex:1];
+                [enc setBuffer:lw.proj_b offset:0 atIndex:2];
+                [enc setBytes:&bp_d length:sizeof(bp_d) atIndex:3];
+                [enc dispatchThreads:MTLSizeMake(D, N, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                [enc setComputePipelineState:impl_->pso_vis_layernorm];
+                [enc setBuffer:b_x offset:0 atIndex:0];
+                [enc setBuffer:lw.norm2_w offset:0 atIndex:1];
+                [enc setBuffer:lw.norm2_b offset:0 atIndex:2];
+                [enc setBuffer:b_norm offset:0 atIndex:3];
+                [enc setBytes:&lnp length:sizeof(lnp) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                impl_->encode_linear_bf16(enc, b_norm, 0, lw.fc1_w, 0, b_mlp, 0, nil, 0, N, I, D, false);
+
+                [enc setComputePipelineState:impl_->pso_vis_bias_gelu_tanh];
+                [enc setBuffer:b_mlp offset:0 atIndex:0];
+                [enc setBuffer:lw.fc1_b offset:0 atIndex:1];
+                [enc setBytes:&bp_i length:sizeof(bp_i) atIndex:2];
+                [enc dispatchThreads:MTLSizeMake(I, N, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                impl_->encode_linear_bf16(enc, b_mlp, 0, lw.fc2_w, 0, b_proj, 0, nil, 0, N, D, I, false);
+
+                [enc setComputePipelineState:impl_->pso_vis_bias_residual];
+                [enc setBuffer:b_x offset:0 atIndex:0];
+                [enc setBuffer:b_proj offset:0 atIndex:1];
+                [enc setBuffer:lw.fc2_b offset:0 atIndex:2];
+                [enc setBytes:&bp_d length:sizeof(bp_d) atIndex:3];
+                [enc dispatchThreads:MTLSizeMake(D, N, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+
+            [enc setComputePipelineState:impl_->pso_vis_layernorm];
+            [enc setBuffer:b_x offset:0 atIndex:0];
+            [enc setBuffer:impl_->vis_merger_norm_w offset:0 atIndex:1];
+            [enc setBuffer:impl_->vis_merger_norm_b offset:0 atIndex:2];
+            [enc setBuffer:b_norm offset:0 atIndex:3];
+            [enc setBytes:&lnp length:sizeof(lnp) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            Q4VisMergeParams mp{m_gh, m_gw, D};
+            [enc setComputePipelineState:impl_->pso_vis_spatial_merge];
+            [enc setBuffer:b_norm offset:0 atIndex:0];
+            [enc setBuffer:b_merged offset:0 atIndex:1];
+            [enc setBytes:&mp length:sizeof(mp) atIndex:2];
+            [enc dispatchThreads:MTLSizeMake(M_D, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            impl_->encode_linear_bf16(enc, b_merged, 0, impl_->vis_merger_fc1_w, 0, b_proj_h, 0, nil, 0, M, M_D, M_D, false);
+
+            Q4VisBiasParams bp_md{M, M_D, 1u};
+            [enc setComputePipelineState:impl_->pso_vis_bias_gelu];
+            [enc setBuffer:b_proj_h offset:0 atIndex:0];
+            [enc setBuffer:impl_->vis_merger_fc1_b offset:0 atIndex:1];
+            [enc setBytes:&bp_md length:sizeof(bp_md) atIndex:2];
+            [enc dispatchThreads:MTLSizeMake(M_D, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            size_t out_off = (size_t)offset * (size_t)text_D * sizeof(uint16_t);
+            impl_->encode_linear_bf16(enc, b_proj_h, 0, impl_->vis_merger_fc2_w, 0,
+                                      sl.b_vis_embeds, out_off, nil, 0, M, text_D, M_D, false);
+
+            Q4VisBiasParams bp_out{M, text_D, 1u};
+            [enc setComputePipelineState:impl_->pso_vis_add_bias];
+            [enc setBuffer:sl.b_vis_embeds offset:out_off atIndex:0];
+            [enc setBuffer:impl_->vis_merger_fc2_b offset:0 atIndex:1];
+            [enc setBytes:&bp_out length:sizeof(bp_out) atIndex:2];
+            [enc dispatchThreads:MTLSizeMake(text_D, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            [enc endEncoding];
+            impl_->commit_and_wait(cb);
+            offset += M;
+        }
+        sl.vis_count = total_vis;
+        auto mrope = build_qwen4_mrope_positions(images, prompt_ids, image_token_id);
+        if (mrope.prompt_len > 0) {
+            sl.b_mrope_pos = impl_->alloc_buf(mrope.pos_thw.size() * sizeof(int32_t));
+            memcpy(sl.b_mrope_pos.contents, mrope.pos_thw.data(), mrope.pos_thw.size() * sizeof(int32_t));
+            sl.mrope_prompt_len = mrope.prompt_len;
+            sl.mrope_delta = mrope.mrope_delta;
+        }
+    }
+}
 
 } // namespace ink

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -174,15 +175,17 @@ inline bool extract_openai_image_urls(
 inline bool decode_and_preprocess_image(
     const std::string& data_url,
     PreprocessedImage& out,
-    int max_merged_tokens = 576)
+    int max_merged_tokens = 576,
+    int patch_size = 20,
+    int merge_size = 2)
 {
     std::vector<uint8_t> encoded;
     unsigned char* rgb = nullptr;
     int src_w = 0, src_h = 0;
     if (!decode_data_url_rgb(data_url, encoded, rgb, src_w, src_h)) return false;
 
-    const int patch = 20;
-    const int merge = 2;
+    const int patch = std::max(1, patch_size);
+    const int merge = std::max(1, merge_size);
     const int side = patch * merge;
 
     int gh = std::max(1, static_cast<int>(std::lround(static_cast<double>(src_h) / side)));
@@ -401,10 +404,96 @@ inline bool decode_and_preprocess_deepseek_image(
     return true;
 }
 
+inline std::vector<uint16_t> fold_conv3d_patch_embed_to_hwc_bf16(
+    const uint16_t* src,
+    int out_ch,
+    int in_ch,
+    int temporal,
+    int patch)
+{
+    auto bf16_to_f32 = [](uint16_t b) -> float {
+        uint32_t u = static_cast<uint32_t>(b) << 16;
+        float f;
+        std::memcpy(&f, &u, 4);
+        return f;
+    };
+    auto f32_to_bf16 = [](float v) -> uint16_t {
+        uint32_t u;
+        std::memcpy(&u, &v, 4);
+        return static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+    };
+    std::vector<uint16_t> dst(static_cast<size_t>(out_ch) * patch * patch * in_ch);
+    for (int o = 0; o < out_ch; ++o) {
+        for (int dy = 0; dy < patch; ++dy) {
+            for (int dx = 0; dx < patch; ++dx) {
+                for (int c = 0; c < in_ch; ++c) {
+                    float sum = 0.0f;
+                    for (int t = 0; t < temporal; ++t) {
+                        size_t src_idx = ((((static_cast<size_t>(o) * in_ch + c) * temporal + t) * patch + dy) * patch) + dx;
+                        sum += bf16_to_f32(src[src_idx]);
+                    }
+                    size_t dst_idx = (((static_cast<size_t>(o) * patch + dy) * patch + dx) * in_ch) + c;
+                    dst[dst_idx] = f32_to_bf16(sum);
+                }
+            }
+        }
+    }
+    return dst;
+}
+
+struct Qwen4MRoPEPositions {
+    std::vector<int32_t> pos_thw;
+    int prompt_len = 0;
+    int mrope_delta = 0;
+};
+
+inline Qwen4MRoPEPositions build_qwen4_mrope_positions(
+    const std::vector<PreprocessedImage>& images,
+    const std::vector<int32_t>& prompt_ids,
+    int32_t image_token_id)
+{
+    Qwen4MRoPEPositions out;
+    int L = static_cast<int>(prompt_ids.size());
+    out.prompt_len = L;
+    out.pos_thw.assign(static_cast<size_t>(L) * 3u, 0);
+    int cur_pos = 0;
+    size_t img_idx = 0;
+    for (int p = 0; p < L; ++p) {
+        if (prompt_ids[static_cast<size_t>(p)] == image_token_id && img_idx < images.size()) {
+            int gh = std::max(1, images[img_idx].grid_h);
+            int gw = std::max(1, images[img_idx].grid_w);
+            int n_tok = gh * gw;
+            int actual = 0;
+            for (int k = 0; k < n_tok && (p + k) < L && prompt_ids[static_cast<size_t>(p + k)] == image_token_id; ++k) {
+                int gy = k / gw;
+                int gx = k - gy * gw;
+                size_t base = static_cast<size_t>(p + k) * 3u;
+                out.pos_thw[base + 0u] = cur_pos;
+                out.pos_thw[base + 1u] = cur_pos + gy;
+                out.pos_thw[base + 2u] = cur_pos + gx;
+                ++actual;
+            }
+            cur_pos += std::max(gh, gw);
+            p += std::max(0, actual - 1);
+            ++img_idx;
+        } else {
+            size_t base = static_cast<size_t>(p) * 3u;
+            out.pos_thw[base + 0u] = cur_pos;
+            out.pos_thw[base + 1u] = cur_pos;
+            out.pos_thw[base + 2u] = cur_pos;
+            ++cur_pos;
+        }
+    }
+    out.mrope_delta = cur_pos - L;
+    return out;
+}
+
 inline bool extract_and_preprocess_images(
     const json::Value& req,
     std::vector<PreprocessedImage>& images,
-    int max_merged_tokens = 576)
+    int max_merged_tokens = 576,
+    int patch_size = 20,
+    int merge_size = 2)
 {
     images.clear();
     std::vector<std::string> urls;
@@ -412,7 +501,7 @@ inline bool extract_and_preprocess_images(
     images.reserve(urls.size());
     for (const auto& url : urls) {
         PreprocessedImage img;
-        if (!decode_and_preprocess_image(url, img, max_merged_tokens)) return false;
+        if (!decode_and_preprocess_image(url, img, max_merged_tokens, patch_size, merge_size)) return false;
         images.push_back(std::move(img));
     }
     return true;
