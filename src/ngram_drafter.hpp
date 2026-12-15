@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <span>
+#include <vector>
 
 namespace ink {
 
@@ -114,5 +115,87 @@ inline void ngram_gate_record_commit(NgramGateState& ng, int n_tokens) {
         ng.cooldown = kNgramCooldownTokens;
     }
 }
+
+// Per-slot token window + gate for engines whose forwards see tokens by position but whose commit
+// call does not (the server's commit_dspark_context(count, start_pos, slot)). `toks` holds the tokens
+// at positions [base, base + toks.size()); a forward at position p invalidates everything at or after p.
+struct NgramSlotHistory {
+    std::vector<int32_t> toks;
+    int base = 0;
+    int think_tracked_end = 0; // gate.in_thinking reflects the tokens in [base, think_tracked_end)
+    NgramGateState gate;
+
+    int end() const { return base + (int)toks.size(); }
+
+    void reset() {
+        toks.clear();
+        base = 0;
+        think_tracked_end = 0;
+        gate = NgramGateState{};
+    }
+
+    // Cache hit: the slot holds the known tokens [0, n) without having forwarded them. Starts a fresh gate.
+    void seed(const int32_t* tokens, int n) {
+        reset();
+        if (tokens && n > 0) toks.assign(tokens, tokens + n);
+    }
+
+    void truncate(int end_pos) {
+        if (end_pos < base) {
+            toks.clear();
+            base = std::max(0, end_pos);
+        } else if (end_pos < end()) {
+            toks.resize((size_t)(end_pos - base));
+        }
+        if (think_tracked_end > end_pos || think_tracked_end < base) {
+            gate.in_thinking = false;
+            think_tracked_end = base;
+        }
+    }
+
+    // Tokens forwarded at positions [pos, pos + n). A write that is not contiguous with the window
+    // (cache restore, position below base) restarts it at `pos`.
+    void record(const int32_t* tokens, int n, int pos) {
+        if (!tokens || n <= 0 || pos < 0) return;
+        if (pos < base || pos > end()) {
+            toks.clear();
+            base = pos;
+            think_tracked_end = pos;
+            gate.in_thinking = false;
+        } else {
+            truncate(pos);
+        }
+        toks.insert(toks.end(), tokens, tokens + n);
+    }
+
+    void sync_think(int upto, int32_t think_id, int32_t think_end_id) {
+        upto = std::min(upto, end());
+        for (int p = std::max(think_tracked_end, base); p < upto; ++p) {
+            ngram_gate_track_think(gate, toks[(size_t)(p - base)], think_id, think_end_id);
+        }
+        think_tracked_end = std::max(think_tracked_end, upto);
+    }
+
+    // The slot now holds exactly the tokens below start_pos + n_tokens (prefill chunk, plain decode
+    // step, or a verify step that kept the anchor plus the accepted drafts).
+    void commit(int n_tokens, int start_pos, int32_t think_id, int32_t think_end_id) {
+        const int end_pos = std::max(0, start_pos + n_tokens);
+        truncate(end_pos);
+        sync_think(end_pos, think_id, think_end_id);
+        ngram_gate_record_commit(gate, n_tokens);
+    }
+
+    // Drafts for the anchor at `pos`. Returns 0 (out_drafts untouched) unless the window reaches pos.
+    int draft(int32_t anchor_tok, int pos, int k, int32_t* out_drafts, int32_t think_id, int32_t think_end_id) {
+        if (k <= 0 || !out_drafts || pos < 0) return 0;
+        truncate(pos);
+        if (end() != pos) {
+            gate.last_drafted = 0;
+            return 0;
+        }
+        sync_think(pos, think_id, think_end_id);
+        return ngram_draft(toks, anchor_tok, k, out_drafts, &gate, think_id, think_end_id);
+    }
+};
 
 } // namespace ink

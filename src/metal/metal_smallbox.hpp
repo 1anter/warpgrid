@@ -783,16 +783,16 @@ inline Qwen4MetalMemoryPlan plan_qwen4_metal_memory(const Qwen4MetalMemoryPlanIn
             return plan;
         }
         plan.avail_kv_gib = std::max(min_kv_gib, budget_gib - full_weight_gib);
+        auto kv_room = [&](int s) -> double {
+            return in.spec_ngram ? std::max(min_kv_gib, budget_gib - full_weight_gib - est_spec(s))
+                                 : plan.avail_kv_gib;
+        };
         const bool auto_kv_nvme = (in.requested_seq > 131072) &&
-                                  (estimate_qwen4_metal_kv_gib(in, plan.final_slots, plan.final_seq) > plan.avail_kv_gib);
+                                  (estimate_qwen4_metal_kv_gib(in, plan.final_slots, plan.final_seq) > kv_room(plan.final_slots));
         plan.kv_nvme = in.kv_nvme_env_set ? in.kv_nvme_env_val : auto_kv_nvme;
         auto est_kv = [&](int s, int l) -> double {
             return plan.kv_nvme ? estimate_qwen4_metal_kv_nvme_gib(in, s, l)
                                 : estimate_qwen4_metal_kv_gib(in, s, l);
-        };
-        auto kv_room = [&](int s) -> double {
-            return in.spec_ngram ? std::max(min_kv_gib, budget_gib - full_weight_gib - est_spec(s))
-                                 : plan.avail_kv_gib;
         };
         while (plan.final_slots > 1 && est_kv(plan.final_slots, plan.final_seq) > kv_room(plan.final_slots)) {
             plan.final_slots -= 1;
@@ -836,18 +836,18 @@ inline Qwen4MetalMemoryPlan plan_qwen4_metal_memory(const Qwen4MetalMemoryPlanIn
         : std::max(min_kv_gib, std::min(leftover_total_gib * 0.25, 2.0));
     plan.avail_kv_gib = std::min(std::max(min_kv_gib, leftover_total_gib - min_pool_gib), kv_cap_gib);
 
-    const bool auto_kv_nvme = (in.requested_seq > 131072) &&
-                              (estimate_qwen4_metal_kv_gib(in, plan.final_slots, plan.final_seq) > plan.avail_kv_gib);
-    plan.kv_nvme = in.kv_nvme_env_set ? in.kv_nvme_env_val : auto_kv_nvme;
-    auto est_kv = [&](int s, int l) -> double {
-        return plan.kv_nvme ? estimate_qwen4_metal_kv_nvme_gib(in, s, l)
-                            : estimate_qwen4_metal_kv_gib(in, s, l);
-    };
-
     auto kv_room = [&](int s) -> double {
         return in.spec_ngram
             ? std::min(plan.avail_kv_gib, std::max(min_kv_gib, leftover_total_gib - min_pool_gib - est_spec(s)))
             : plan.avail_kv_gib;
+    };
+
+    const bool auto_kv_nvme = (in.requested_seq > 131072) &&
+                              (estimate_qwen4_metal_kv_gib(in, plan.final_slots, plan.final_seq) > kv_room(plan.final_slots));
+    plan.kv_nvme = in.kv_nvme_env_set ? in.kv_nvme_env_val : auto_kv_nvme;
+    auto est_kv = [&](int s, int l) -> double {
+        return plan.kv_nvme ? estimate_qwen4_metal_kv_nvme_gib(in, s, l)
+                            : estimate_qwen4_metal_kv_gib(in, s, l);
     };
 
     while (plan.final_slots > 1 && est_kv(plan.final_slots, plan.final_seq) > kv_room(plan.final_slots)) {
@@ -874,6 +874,18 @@ inline Qwen4MetalMemoryPlan plan_qwen4_metal_memory(const Qwen4MetalMemoryPlanIn
     plan.est_total_gib = resident_no_moe_gib + plan.est_kv_gib + (double)plan.cold_pool_slots * per_expert_gib +
                          plan.est_verify_snap_gib;
     return plan;
+}
+
+// --dflash2 with --spec-ngram: when DFlash2 will load (resident MoE), the plan is the plain --dflash2 one,
+// which does not charge verify snapshots; under Cold-MoE DFlash2 is skipped and the N-gram charge stands.
+inline Qwen4MetalMemoryPlan plan_qwen4_metal_memory_for_drafter(Qwen4MetalMemoryPlanInput in, bool dflash2_usable) {
+    if (in.spec_ngram && dflash2_usable) {
+        Qwen4MetalMemoryPlanInput df2_in = in;
+        df2_in.spec_ngram = false;
+        const Qwen4MetalMemoryPlan df2_plan = plan_qwen4_metal_memory(df2_in);
+        if (!df2_plan.enable_cold_moe && !df2_plan.budget_impossible) return df2_plan;
+    }
+    return plan_qwen4_metal_memory(in);
 }
 
 struct Qwen4VerifySnapshotPlanInput {
@@ -915,6 +927,32 @@ inline Qwen4VerifySnapshotPlan plan_qwen4_verify_snapshots(const Qwen4VerifySnap
     plan.per_slot_bytes = n_lin * (plan.conv_snap_bytes + plan.ssm_snap_bytes) +
                           n_full * plan.qsa_tail_snap_bytes + plan.ple_conv_snap_bytes;
     plan.total_bytes = (size_t)in.slots * plan.per_slot_bytes;
+    return plan;
+}
+
+enum class Qwen4SpecDrafter { None, DFlash2, Ngram };
+
+struct Qwen4SpecDrafterPlan {
+    Qwen4SpecDrafter drafter = Qwen4SpecDrafter::None;
+    int draft_k = 0;
+};
+
+constexpr int kQwen4NgramDefaultDraftK = 5;
+
+// --dflash2 and --spec-ngram together: DFlash2 drafts when it loaded (Cold-MoE skips it), otherwise the
+// prompt-lookup drafter does, provided the verify rollback state exists. None keeps the requested draft_k.
+inline Qwen4SpecDrafterPlan select_qwen4_spec_drafter(bool dflash2_loaded, int dflash2_block, bool spec_ngram,
+                                                      bool verify_ready, int requested_draft_k) {
+    Qwen4SpecDrafterPlan plan;
+    plan.draft_k = requested_draft_k;
+    if (dflash2_loaded) {
+        plan.drafter = Qwen4SpecDrafter::DFlash2;
+        plan.draft_k = std::min(requested_draft_k, std::max(0, dflash2_block - 1));
+    } else if (spec_ngram && verify_ready) {
+        plan.drafter = Qwen4SpecDrafter::Ngram;
+        const int k = requested_draft_k > 0 ? requested_draft_k : kQwen4NgramDefaultDraftK;
+        plan.draft_k = std::clamp(k, 1, (int)kQwen4VerifyMaxTokens - 1);
+    }
     return plan;
 }
 

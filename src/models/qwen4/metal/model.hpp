@@ -37,7 +37,9 @@ public:
     int tp_rank = 0;
     std::string tp_master = "127.0.0.1:29500";
     std::string dflash2_dir;
-    bool spec_ngram = false;      // allocate verify rollback snapshots + verify buffers at load without DFlash2
+    bool spec_ngram = false;      // prompt-lookup N-gram drafter (--spec-ngram); DFlash2 wins when it loads
+    int32_t think_id = -1;        // <think> / </think>: the N-gram drafter pauses inside reasoning blocks
+    int32_t think_end_id = -1;
     std::string loop_sidecar_path;
     std::string loop_mode = "auto";
     bool use_cuda_graph = false;
@@ -91,6 +93,11 @@ public:
     bool supports_ragged_prefill() const;
     int  max_dspark_slots() const;
     bool spec_verify_ready() const;
+    bool ngram_drafter_active() const;
+    // Cache hit (in-place, snapshot or SSD): the slot holds prompt tokens [0, n) it did not forward.
+    // Returns true when the N-gram drafter took them and the request may speculate.
+    bool spec_seed_history(int slot_id, const int32_t* tokens, int n);
+    void set_think_tokens(int32_t t_id, int32_t te_id) { think_id = t_id; think_end_id = te_id; }
     bool nvme_ple_enabled() const;
     bool cold_moe_enabled() const;
     int  cold_moe_pool_slots() const;
@@ -114,6 +121,9 @@ public:
     void commit_dspark_context(int count, int start_pos, int slot_id = 0, int aux_tok_offset = 0);
     void commit_dspark_context_batch(const int32_t* counts, const int32_t* start_pos,
                                      const int32_t* slot_ids, const int32_t* aux_tok_offsets, int B);
+    // N-gram drafter: number of drafts proposed for the anchor at `pos` (0 = miss, gated or inactive;
+    // out_drafts is then untouched).
+    int try_draft_tokens(int32_t anchor_tok, int pos, int k, int32_t* out_drafts, int slot_id = 0);
     void draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id = 0,
                       const DFlash2SelectParams* sel_params = nullptr, DraftTokenDist* h_out_q = nullptr);
     void draft_tokens_batch(const int32_t* h_anchors, const int32_t* h_pos, const int32_t* h_slots,
