@@ -491,6 +491,58 @@ static int test_bounded_dns_resolution() {
     return 0;
 }
 
+int test_nonfinite_throughput_and_bounds() {
+    const double inf = std::numeric_limits<double>::infinity();
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+
+    // Direct helper calls must be UBSan-clean on non-finite inputs
+    std::string sp = warpgrid::dash::render_sparkline({inf, -inf, nan, 100.0, 200.0}, 16, false);
+    CHECK(sp.size() == 5);
+    std::string sp_all_inf = warpgrid::dash::render_sparkline({inf, nan}, 16, false);
+    CHECK(sp_all_inf.size() == 2);
+
+    std::string bar_inf = warpgrid::dash::render_bar(inf, 10, false);
+    std::string bar_nan = warpgrid::dash::render_bar(nan, 10, false);
+    CHECK(bar_inf == "[----------]");
+    CHECK(bar_nan == "[----------]");
+
+    CHECK(warpgrid::dash::format_uptime(inf) == "0s");
+    CHECK(warpgrid::dash::format_uptime(nan) == "0s");
+    CHECK(warpgrid::dash::format_uptime(-42.0) == "0s");
+    CHECK(!warpgrid::dash::format_uptime(1e30).empty());
+
+    // Overflowing JSON numbers (1e309 -> +inf) must normalize cleanly before render
+    const std::string payload = R"({
+        "model": "test-nonfinite",
+        "backend": "metal",
+        "uptime_s": 1e309,
+        "kv_cache": {"blocks_used": 1, "blocks_total": 10, "utilization_pct": 1e309},
+        "latency": {"live_tok_per_sec": 1e309, "decode_tok_per_sec": 1e309},
+        "history": [
+            {"ts_ms": 1, "tok_per_sec": 1e309},
+            {"ts_ms": 2, "tok_per_sec": 120.0}
+        ]
+    })";
+    auto snap = warpgrid::dash::parse_status_json(payload);
+    CHECK(snap.ok);
+    CHECK(std::isfinite(snap.uptime_s) && snap.uptime_s == 0.0);
+    CHECK(std::isfinite(snap.kv_util_pct) && snap.kv_util_pct == 0.0);
+    CHECK(std::isfinite(snap.live_tok_per_sec) && snap.live_tok_per_sec == 0.0);
+    CHECK(snap.history.size() == 2);
+    CHECK(std::isfinite(snap.history[0].tok_per_sec) && snap.history[0].tok_per_sec == 0.0);
+    CHECK(snap.history[1].tok_per_sec == 120.0);
+
+    warpgrid::dash::RenderOptions opt;
+    opt.color = false;
+    opt.unicode = false;
+    std::string frame = warpgrid::dash::render_tui_frame(snap, {inf, nan, 120.0}, opt);
+    CHECK(frame.find("test-nonfinite") != std::string::npos);
+
+    ++g_pass;
+    std::printf("[PASS] test_nonfinite_throughput_and_bounds\n");
+    return 0;
+}
+
 int main() {
     if (test_url_parser() != 0) return 1;
     if (test_security_sanitization_and_chunked_overflow() != 0) return 1;
@@ -499,6 +551,7 @@ int main() {
     if (test_total_request_deadline_trickle() != 0) return 1;
     if (test_nonblocking_write_deadline() != 0) return 1;
     if (test_bounded_dns_resolution() != 0) return 1;
+    if (test_nonfinite_throughput_and_bounds() != 0) return 1;
     std::printf("Ultralight dashboard tests: %d passed, 0 failed\n", g_pass);
     return 0;
 }

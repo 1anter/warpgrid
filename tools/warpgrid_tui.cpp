@@ -14,6 +14,7 @@
 #include <vector>
 
 #include <poll.h>
+#include <sys/ioctl.h>
 #include <termios.h>
 #include <unistd.h>
 
@@ -134,19 +135,31 @@ int main(int argc, char** argv) {
         }
 
         std::string frame = warpgrid::dash::render_tui_frame(snap, ring, opt);
+        int max_rows = 0;
+        struct winsize ws{};
+        if (::ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_row > 0) {
+            max_rows = static_cast<int>(ws.ws_row);
+        }
         std::fputs("\x1b[H", stdout);
-        // Clear each line end to avoid leftover characters without full-screen flicker.
+        // Clear each line end to avoid leftover characters without full-screen flicker,
+        // and bound rows to terminal height (no trailing newline on final row) so an
+        // 80x24 alternate screen never scrolls the header off-screen.
         size_t pos = 0;
+        int row = 0;
         while (pos < frame.size()) {
+            if (max_rows > 0 && row >= max_rows) break;
             size_t nl = frame.find('\n', pos);
-            if (nl == std::string::npos) {
-                std::fwrite(frame.data() + pos, 1, frame.size() - pos, stdout);
+            bool has_more = (nl != std::string::npos) && (nl + 1 < frame.size());
+            bool last_visible = (max_rows > 0 && row + 1 >= max_rows);
+            size_t len = (nl == std::string::npos) ? (frame.size() - pos) : (nl - pos);
+            std::fwrite(frame.data() + pos, 1, len, stdout);
+            if (!has_more || last_visible) {
                 std::fputs("\x1b[K", stdout);
                 break;
             }
-            std::fwrite(frame.data() + pos, 1, nl - pos, stdout);
             std::fputs("\x1b[K\n", stdout);
             pos = nl + 1;
+            ++row;
         }
         std::fputs("\x1b[J", stdout);
         std::fflush(stdout);

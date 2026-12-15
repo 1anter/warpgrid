@@ -382,10 +382,11 @@ inline StatusSnapshot parse_status_json(const std::string& body) {
             snap.error = "status payload is not a JSON object";
             return snap;
         }
+        auto finite_nonneg = [](double v) { return (std::isfinite(v) && v >= 0.0) ? v : 0.0; };
         snap.version = root["version"].as_str();
         snap.model = root["model"].as_str();
         snap.backend = root["backend"].as_str();
-        snap.uptime_s = root["uptime_s"].as_double(0.0);
+        snap.uptime_s = finite_nonneg(root["uptime_s"].as_double(0.0));
         snap.max_slots = root["max_slots"].as_int(0);
         snap.max_seq_len = root["max_seq_len"].as_int(0);
         snap.dflash2_enabled = root["dflash2_enabled"].as_bool(false);
@@ -401,36 +402,36 @@ inline StatusSnapshot parse_status_json(const std::string& body) {
         snap.prompt_tokens_total = tok["prompt_total"].as_i64(0);
         snap.cached_tokens_total = tok["cached_total"].as_i64(0);
         snap.generated_tokens_total = tok["generated_total"].as_i64(0);
-        snap.cache_hit_ratio = tok["cache_hit_ratio"].as_double(0.0);
+        snap.cache_hit_ratio = finite_nonneg(tok["cache_hit_ratio"].as_double(0.0));
 
         const auto& lat = root["latency"];
-        snap.ttft_ms_avg = lat["ttft_ms_avg"].as_double(0.0);
-        snap.ttft_p50_ms = lat["ttft_p50_ms"].as_double(0.0);
-        snap.ttft_p95_ms = lat["ttft_p95_ms"].as_double(0.0);
-        snap.decode_tok_per_sec = lat["decode_tok_per_sec"].as_double(0.0);
-        snap.live_tok_per_sec = lat["live_tok_per_sec"].as_double(0.0);
+        snap.ttft_ms_avg = finite_nonneg(lat["ttft_ms_avg"].as_double(0.0));
+        snap.ttft_p50_ms = finite_nonneg(lat["ttft_p50_ms"].as_double(0.0));
+        snap.ttft_p95_ms = finite_nonneg(lat["ttft_p95_ms"].as_double(0.0));
+        snap.decode_tok_per_sec = finite_nonneg(lat["decode_tok_per_sec"].as_double(0.0));
+        snap.live_tok_per_sec = finite_nonneg(lat["live_tok_per_sec"].as_double(0.0));
 
         const auto& hm = root["host_memory"];
-        snap.host_mem_total_mib = hm["total_mib"].as_double(0.0);
-        snap.host_mem_avail_mib = hm["available_mib"].as_double(0.0);
+        snap.host_mem_total_mib = finite_nonneg(hm["total_mib"].as_double(0.0));
+        snap.host_mem_avail_mib = finite_nonneg(hm["available_mib"].as_double(0.0));
 
         const auto& kv = root["kv_cache"];
         snap.kv_blocks_used = kv["blocks_used"].as_i64(0);
         snap.kv_blocks_total = kv["blocks_total"].as_i64(0);
-        snap.kv_util_pct = kv["utilization_pct"].as_double(0.0);
+        snap.kv_util_pct = finite_nonneg(kv["utilization_pct"].as_double(0.0));
 
         const auto& sp = root["speculative"];
         snap.spec_steps = sp["steps"].as_i64(0);
-        snap.spec_accept_ratio = sp["accept_ratio"].as_double(0.0);
-        snap.spec_mean_a = sp["mean_tokens_per_step"].as_double(0.0);
+        snap.spec_accept_ratio = finite_nonneg(sp["accept_ratio"].as_double(0.0));
+        snap.spec_mean_a = finite_nonneg(sp["mean_tokens_per_step"].as_double(0.0));
 
         const auto& rp = root["runtime_profile"];
         if (rp.is_object()) {
             snap.profile_available = rp["available"].as_bool(false);
             snap.gpu_name = rp["gpu_name"].as_str();
-            snap.vram_total_mib = rp["vram_total_mib"].as_double(0.0);
+            snap.vram_total_mib = finite_nonneg(rp["vram_total_mib"].as_double(0.0));
             snap.kv_format = rp["kv_format"].as_str();
-            snap.kv_total_mib = rp["kv_total_mib"].as_double(0.0);
+            snap.kv_total_mib = finite_nonneg(rp["kv_total_mib"].as_double(0.0));
             snap.weight_format = rp["weight_format"].as_str();
             snap.hybrid_moe = rp["hybrid_moe"].as_bool(false);
             snap.vram_expert_slots = rp["vram_expert_slots"].as_int(0);
@@ -446,7 +447,7 @@ inline StatusSnapshot parse_status_json(const std::string& body) {
                 if (!hv.is_object()) continue;
                 HistoryPoint hp;
                 hp.ts_ms = hv["ts_ms"].as_i64(0);
-                hp.tok_per_sec = hv["tok_per_sec"].as_double(0.0);
+                hp.tok_per_sec = finite_nonneg(hv["tok_per_sec"].as_double(0.0));
                 snap.history.push_back(hp);
             }
         }
@@ -463,7 +464,7 @@ inline StatusSnapshot parse_status_json(const std::string& body) {
                 si.cached_tokens = sv["cached_tokens"].as_i64(0);
                 si.generated = sv["generated"].as_i64(0);
                 si.dflash2_active = sv["dflash2_active"].as_bool(false);
-                si.temperature = sv["temperature"].as_double(0.0);
+                si.temperature = finite_nonneg(sv["temperature"].as_double(0.0));
                 si.parse_mode = sv["parse_mode"].as_str();
                 snap.slots.push_back(std::move(si));
             }
@@ -480,20 +481,18 @@ inline StatusSnapshot parse_status_json(const std::string& body) {
                 ri.prompt_tokens = rv["prompt_tokens"].as_i64(0);
                 ri.cached_tokens = rv["cached_tokens"].as_i64(0);
                 ri.completion_tokens = rv["completion_tokens"].as_i64(0);
-                ri.ttft_ms = rv["ttft_ms"].as_double(0.0);
-                ri.total_ms = rv["total_ms"].as_double(0.0);
-                ri.decode_tps = rv["decode_tps"].as_double(0.0);
-                if (!std::isfinite(ri.decode_tps) || ri.decode_tps < 0.0) ri.decode_tps = 0.0;
-                ri.prefill_tps = rv["prefill_tps"].as_double(0.0);
-                if (!std::isfinite(ri.prefill_tps) || ri.prefill_tps < 0.0) ri.prefill_tps = 0.0;
+                ri.ttft_ms = finite_nonneg(rv["ttft_ms"].as_double(0.0));
+                ri.total_ms = finite_nonneg(rv["total_ms"].as_double(0.0));
+                ri.decode_tps = finite_nonneg(rv["decode_tps"].as_double(0.0));
+                ri.prefill_tps = finite_nonneg(rv["prefill_tps"].as_double(0.0));
                 if (ri.prefill_tps <= 0.0) {
                     const int64_t uncached = uncached_prompt_tokens(ri);
-                    if (std::isfinite(ri.ttft_ms) && ri.ttft_ms > 0.0 && uncached > 0) {
+                    if (ri.ttft_ms > 0.0 && uncached > 0) {
                         const double pf = (static_cast<double>(uncached) * 1000.0) / ri.ttft_ms;
-                        ri.prefill_tps = std::isfinite(pf) ? pf : 0.0;
+                        ri.prefill_tps = finite_nonneg(pf);
                     }
                 }
-                ri.mean_a = rv["mean_a"].as_double(0.0);
+                ri.mean_a = finite_nonneg(rv["mean_a"].as_double(0.0));
                 ri.finish_reason = rv["finish_reason"].as_str();
                 ri.cancelled = rv["cancelled"].as_bool(false);
                 ri.error = rv["error"].as_str();
@@ -882,6 +881,7 @@ inline StatusSnapshot fetch_status(const std::string& endpoint_url,
 }
 
 inline std::string render_bar(double pct, int width = 24, bool unicode = true) {
+    if (!std::isfinite(pct)) pct = 0.0;
     pct = std::clamp(pct, 0.0, 100.0);
     int filled = static_cast<int>(std::round((pct / 100.0) * width));
     filled = std::clamp(filled, 0, width);
@@ -909,13 +909,14 @@ inline std::string render_sparkline(const std::vector<double>& samples, int max_
                        : 0;
     double hi = 0.0;
     for (size_t i = start; i < samples.size(); ++i) {
-        if (samples[i] > hi) hi = samples[i];
+        if (std::isfinite(samples[i]) && samples[i] > hi) hi = samples[i];
     }
     if (hi <= 1e-6) hi = 1.0;
 
     std::string out;
     for (size_t i = start; i < samples.size(); ++i) {
-        double ratio = std::clamp(samples[i] / hi, 0.0, 1.0);
+        double val = (std::isfinite(samples[i]) && samples[i] > 0.0) ? samples[i] : 0.0;
+        double ratio = std::clamp(val / hi, 0.0, 1.0);
         int idx = std::clamp(static_cast<int>(std::round(ratio * 7.0)), 0, 7);
         if (unicode) out += kUtf8Levels[idx];
         else out.push_back(kAsciiLevels[idx]);
@@ -924,7 +925,9 @@ inline std::string render_sparkline(const std::vector<double>& samples, int max_
 }
 
 inline std::string format_uptime(double secs) {
-    int64_t s = static_cast<int64_t>(std::max(0.0, secs));
+    if (!std::isfinite(secs) || secs < 0.0) secs = 0.0;
+    if (secs > 1e15) secs = 1e15;
+    int64_t s = static_cast<int64_t>(secs);
     int64_t h = s / 3600;
     int64_t m = (s % 3600) / 60;
     int64_t r = s % 60;

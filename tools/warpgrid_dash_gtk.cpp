@@ -66,7 +66,13 @@ void draw_series_chart(cairo_t* cr, int width, int height,
     cairo_stroke(cr);
 
     double max_v = 1.0;
-    for (double v : samples) max_v = std::max(max_v, v);
+    for (double v : samples) {
+        if (std::isfinite(v) && v > max_v) max_v = v;
+    }
+    auto sample_ratio = [max_v](double v) {
+        double clean = (std::isfinite(v) && v > 0.0) ? v : 0.0;
+        return std::clamp(clean / max_v, 0.0, 1.0);
+    };
 
     // Corner label
     if (title && title[0] != '\0') {
@@ -91,7 +97,7 @@ void draw_series_chart(cairo_t* cr, int width, int height,
         cairo_set_source_rgba(cr, r, g, b, 0.35);
         for (size_t i = 0; i < samples.size(); ++i) {
             double cx = pad_x + (static_cast<double>(i) + 0.5) * slot_w;
-            double bh = std::clamp(samples[i] / max_v, 0.0, 1.0) * usable_h;
+            double bh = sample_ratio(samples[i]) * usable_h;
             cairo_rectangle(cr, cx - bar_w * 0.5, height - bot_pad - bh, bar_w, bh);
             cairo_fill(cr);
         }
@@ -100,7 +106,7 @@ void draw_series_chart(cairo_t* cr, int width, int height,
             cairo_set_line_width(cr, 2.0);
             for (size_t i = 0; i < samples.size(); ++i) {
                 double cx = pad_x + (static_cast<double>(i) + 0.5) * slot_w;
-                double y = height - bot_pad - (std::clamp(samples[i] / max_v, 0.0, 1.0) * usable_h);
+                double y = height - bot_pad - (sample_ratio(samples[i]) * usable_h);
                 if (i == 0) cairo_move_to(cr, cx, y);
                 else cairo_line_to(cr, cx, y);
             }
@@ -113,7 +119,7 @@ void draw_series_chart(cairo_t* cr, int width, int height,
     cairo_set_line_width(cr, 2.0);
     for (size_t i = 0; i < samples.size(); ++i) {
         double x = pad_x + (usable_w * static_cast<double>(i)) / static_cast<double>(samples.size() - 1);
-        double y = height - bot_pad - (std::clamp(samples[i] / max_v, 0.0, 1.0) * usable_h);
+        double y = height - bot_pad - (sample_ratio(samples[i]) * usable_h);
         if (i == 0) cairo_move_to(cr, x, y);
         else cairo_line_to(cr, x, y);
     }
