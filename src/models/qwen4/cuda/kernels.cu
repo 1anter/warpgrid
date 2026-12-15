@@ -14350,4 +14350,22 @@ void launch_qwen4_lm_head_screen_refine_packed_logits(
         x, d_packed_rows, sc, d_surv_logits, K);
 }
 
+__global__ void qwen4_imatrix_accum_bf16_kernel(
+    const __nv_bfloat16* __restrict__ x, double* __restrict__ accum, int T, int D) {
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= D) return;
+    double sum = 0.0;
+    for (int t = 0; t < T; ++t) {
+        double v = static_cast<double>(__bfloat162float(x[static_cast<size_t>(t) * D + j]));
+        sum += v * v;
+    }
+    accum[j] += sum;
+}
+
+void launch_qwen4_imatrix_accum_bf16(
+    const __nv_bfloat16* x, double* d_accum, int T, int D, cudaStream_t stream) {
+    if (T <= 0 || D <= 0 || !x || !d_accum) return;
+    qwen4_imatrix_accum_bf16_kernel<<<(D + 255) / 256, 256, 0, stream>>>(x, d_accum, T, D);
+}
+
 } // namespace ink

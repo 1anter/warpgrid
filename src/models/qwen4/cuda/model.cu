@@ -46,6 +46,8 @@ __global__ static void qwen4_bf16_add_inplace_kernel(__nv_bfloat16* dst, const _
 }
 
 Qwen4Model::~Qwen4Model() {
+    if (d_imatrix_moe) { cudaFree(d_imatrix_moe); d_imatrix_moe = nullptr; }
+    if (d_imatrix_attn) { cudaFree(d_imatrix_attn); d_imatrix_attn = nullptr; }
     for (auto& g : decode_graphs) {
         if (g) cudaGraphExecDestroy(g);
     }
@@ -2449,11 +2451,22 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         }
         num_ram_slots = std::min(total_experts, std::max(num_ram_slots, min_slots));
 
-        // SPEC-15A.1: Safe auto preload_all_ram when /proc/meminfo is readable and all experts fit with >= 8 GiB headroom
+        // SPEC-22: Adaptive safe auto preload_all_ram with 4 GiB OS headroom (overridable via
+        // WARPGRID_Q4_PRELOAD_HEADROOM_GB, clamped to [2.0, 1024.0] GiB, overflow-safe subtraction)
+        // — eliminates silent cold-NVMe cliffs while preserving OS stability.
         const size_t ram_pool_bytes = static_cast<size_t>(num_ram_slots) * layout.slot_stride;
+        double preload_headroom_gb = 4.0;
+        if (const char* hg = std::getenv("WARPGRID_Q4_PRELOAD_HEADROOM_GB")) {
+            double v = std::atof(hg);
+            if (std::isfinite(v) && v > 0.0) {
+                preload_headroom_gb = std::clamp(v, 2.0, 1024.0);
+            }
+        }
+        const size_t preload_headroom_bytes = static_cast<size_t>(preload_headroom_gb * 1024.0 * 1024.0 * 1024.0);
         bool preload_all_ram = mem_known &&
                                (num_ram_slots >= total_experts) &&
-                               (mem_avail >= ram_pool_bytes + 8ULL * 1024 * 1024 * 1024);
+                               (mem_avail >= preload_headroom_bytes) &&
+                               ((mem_avail - preload_headroom_bytes) >= ram_pool_bytes);
         if (const char* pr = std::getenv("WARPGRID_Q4_PRELOAD_RAM")) {
             preload_all_ram = (std::atoi(pr) != 0) && (num_ram_slots >= total_experts);
         }
@@ -2804,6 +2817,66 @@ void Qwen4Model::restore_boundary_snapshot(int slot_id, int snap_id) {
                                           df2_bytes, cudaMemcpyDeviceToDevice, stream));
         }
     }
+}
+
+void Qwen4Model::enable_imatrix_capture(bool enable) {
+    capture_imatrix = enable;
+    if (enable) {
+        const size_t elems = static_cast<size_t>(cfg.num_hidden_layers) * static_cast<size_t>(cfg.hidden_size);
+        const size_t bytes = elems * sizeof(double);
+        if (!d_imatrix_moe) Q4_CUDA_CHECK(cudaMalloc(&d_imatrix_moe, bytes));
+        if (!d_imatrix_attn) Q4_CUDA_CHECK(cudaMalloc(&d_imatrix_attn, bytes));
+        Q4_CUDA_CHECK(cudaMemsetAsync(d_imatrix_moe, 0, bytes, stream));
+        Q4_CUDA_CHECK(cudaMemsetAsync(d_imatrix_attn, 0, bytes, stream));
+        imatrix_tokens = 0;
+    }
+}
+
+void Qwen4Model::save_imatrix(const std::string& path) const {
+    if (!d_imatrix_moe || !d_imatrix_attn) {
+        throw std::runtime_error("Qwen4Model::save_imatrix: capture buffers not initialized");
+    }
+    if (imatrix_tokens <= 0) {
+        throw std::runtime_error("Qwen4Model::save_imatrix: zero calibration tokens observed");
+    }
+    const uint32_t L = static_cast<uint32_t>(cfg.num_hidden_layers);
+    const uint32_t D = static_cast<uint32_t>(cfg.hidden_size);
+    const size_t elems = static_cast<size_t>(L) * static_cast<size_t>(D);
+    std::vector<double> h_moe(elems), h_attn(elems);
+    Q4_CUDA_CHECK(cudaStreamSynchronize(stream));
+    Q4_CUDA_CHECK(cudaMemcpy(h_moe.data(), d_imatrix_moe, elems * sizeof(double), cudaMemcpyDeviceToHost));
+    Q4_CUDA_CHECK(cudaMemcpy(h_attn.data(), d_imatrix_attn, elems * sizeof(double), cudaMemcpyDeviceToHost));
+    const double inv_tok = 1.0 / static_cast<double>(imatrix_tokens);
+    std::vector<float> f_moe(elems), f_attn(elems);
+    double moe_max = 0.0, moe_sum = 0.0;
+    for (size_t i = 0; i < elems; ++i) {
+        double vm = h_moe[i] * inv_tok;
+        double va = h_attn[i] * inv_tok;
+        if (!std::isfinite(vm) || vm < 0.0 || !std::isfinite(va) || va < 0.0) {
+            throw std::runtime_error("Qwen4Model::save_imatrix: non-finite or negative activation statistic encountered");
+        }
+        f_moe[i] = static_cast<float>(vm);
+        f_attn[i] = static_cast<float>(va);
+        if (!std::isfinite(f_moe[i]) || !std::isfinite(f_attn[i])) {
+            throw std::runtime_error("Qwen4Model::save_imatrix: float32 overflow in activation statistic");
+        }
+        if (vm > moe_max) moe_max = vm;
+        moe_sum += vm;
+    }
+    std::FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) throw std::runtime_error("Cannot open imatrix output: " + path);
+    const char magic[4] = {'W', 'G', 'I', 'M'};
+    const uint32_t hdr[3] = {1u, L, D};
+    bool ok = (std::fwrite(magic, 1, 4, f) == 4) &&
+              (std::fwrite(hdr, sizeof(uint32_t), 3, f) == 3) &&
+              (std::fwrite(f_moe.data(), sizeof(float), elems, f) == elems) &&
+              (std::fwrite(f_attn.data(), sizeof(float), elems, f) == elems);
+    std::fclose(f);
+    if (!ok) throw std::runtime_error("Failed writing WGIM imatrix file: " + path);
+    const double moe_mean = moe_sum / static_cast<double>(std::max<size_t>(1, elems));
+    fprintf(stderr, "[warpgrid-qwen4] SPEC-22 saved WGIM v1 imatrix to %s (L=%u, D=%u, tokens=%lld, moe_mean=%.4f, moe_max=%.2f, outlier_ratio=%.1fx)\n",
+            path.c_str(), L, D, (long long)imatrix_tokens, moe_mean, moe_max,
+            moe_mean > 0.0 ? (moe_max / moe_mean) : 0.0);
 }
 
 void Qwen4Model::reset_profile() {
@@ -3297,7 +3370,7 @@ void Qwen4Model::forward_hidden_tiered_t1_graphed(int32_t tok, int start_pos, in
 void Qwen4Model::forward_hidden(const int32_t* h_tokens, int T, int start_pos, int slot_id, bool save_verify_snaps) {
     ngram_observe(slot_id, start_pos, h_tokens, T);
     if (T == 1 && tiered_moe_q3 && use_tiered_graphs && !user_no_graph &&
-        !profile_stages && !save_verify_snaps && tp_size == 1 &&
+        !profile_stages && !capture_imatrix && !save_verify_snaps && tp_size == 1 &&
         !loop_host.active() && !df2.loaded && aux_stream != nullptr &&
         cfg.num_hidden_layers > 0 && (cfg.hidden_size % 8) == 0 && (sh_inter_loc % 8) == 0 &&
         slot_id >= 0 && slot_id < (int)tiered_decode_graphs.size()) {
@@ -3494,6 +3567,10 @@ void Qwen4Model::forward_hidden(const int32_t* h_tokens, int T, int start_pos, i
         // 2. Attention Hyper-Connection pre-mix (+ fused d_mixed MXFP8 quant for LinProj/FullProj!)
         bool attn_mixed_mxfp8 = fuse_hc_mxfp8 && (lw.attn_hc.up_fp4.fp4 != nullptr) && (cfg.hc_lowrank == 256) && (hc == 4);
         run_hc_pre(lw.attn_hc, true, hc_norm_ready, hc_mxfp8_ready, attn_mixed_mxfp8);
+        if (capture_imatrix && d_imatrix_attn) {
+            launch_qwen4_imatrix_accum_bf16(d_mixed, d_imatrix_attn + static_cast<size_t>(l) * D, T, D, stream);
+            if (l == 0) imatrix_tokens += T;
+        }
         hc_norm_ready = false;
         hc_mxfp8_ready = false;
         if (df2.loaded && d_aux_taps && tap_mode == 1) {
@@ -3737,6 +3814,9 @@ void Qwen4Model::forward_hidden(const int32_t* h_tokens, int T, int start_pos, i
             launch_qwen4_bf16_gemv(d_mixed, lw.shared_expert_gate, d_shared_glogit, 1, D, aux_stream);
             linear_proj_on_stream(1, D, sh_inter, d_shared_gate, lw.shared_down_proj, lw.shared_down_fp4, d_shared_out, aux_stream);
             Q4_CUDA_CHECK(cudaEventRecord(join_ev, aux_stream));
+        }
+        if (capture_imatrix && d_imatrix_moe) {
+            launch_qwen4_imatrix_accum_bf16(d_mixed, d_imatrix_moe + static_cast<size_t>(l) * D, T, D, stream);
         }
         run_moe_layer(l, T, stream);
         sync_mark(prof.moe_ms, ev0, ev1);
@@ -4454,6 +4534,9 @@ void Qwen4Model::forward_decode_loop_segment_gpu(int slot_id, int seg_id) {
             gemm_bf16(T, E, D, d_mixed, lw.moe_gate, d_router_logits);
             launch_qwen4_moe_router(d_router_logits, d_topk_ids, d_topk_weights, T, E, K, cfg.norm_topk_prob, stream);
         }
+        if (capture_imatrix && d_imatrix_moe) {
+            launch_qwen4_imatrix_accum_bf16(d_mixed, d_imatrix_moe + static_cast<size_t>(l) * D, T, D, stream);
+        }
         run_moe_layer(l, T, stream);
 
         if (lw.shared_gate_up_proj != nullptr || lw.shared_gate_up_fp4.fp4 != nullptr) {
@@ -4567,7 +4650,7 @@ int32_t Qwen4Model::forward_and_greedy(const int32_t* h_tokens, int T, int start
         cmd.n_toks = T;
         q4_bcast_cmd(tp_comm, cmd, h_tokens, cmd.n_toks);
     }
-    bool graph_ok = (T == 1 && use_cuda_graph && !profile_stages &&
+    bool graph_ok = (T == 1 && use_cuda_graph && !profile_stages && !capture_imatrix &&
                      tp_comm.can_capture_graph(1, cfg.hidden_size));
     if (graph_ok) {
         ngram_observe(slot_id, start_pos, h_tokens, 1);

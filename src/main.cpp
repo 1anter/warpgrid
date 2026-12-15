@@ -1568,6 +1568,41 @@ int main(int argc, char** argv) {
                 return 0;
             }
 
+            if (!dump_imatrix_path.empty()) {
+#if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
+                std::string ctext = bench_prompt;
+                if (!calib_file.empty()) {
+                    std::ifstream cf(calib_file);
+                    if (!cf) throw std::runtime_error("Cannot open --calib-file: " + calib_file);
+                    ctext.assign((std::istreambuf_iterator<char>(cf)), std::istreambuf_iterator<char>());
+                }
+                auto cids = tok.encode(ctext);
+                int max_t = std::min((int)cids.size(), qmodel.max_seq_len);
+                if (max_t <= 0) {
+                    throw std::runtime_error("--dump-imatrix calibration text encoded to 0 tokens");
+                }
+                fprintf(stderr, "[warpgrid-qwen4] SPEC-22 GPU imatrix calibration on %d tokens...\n", max_t);
+                qmodel.reset_cache();
+                qmodel.enable_imatrix_capture(true);
+                auto t_im0 = std::chrono::steady_clock::now();
+                int pos = 0;
+                while (pos < max_t) {
+                    int n = std::min(qmodel.max_batch_tokens, max_t - pos);
+                    (void)qmodel.forward_and_greedy(cids.data() + pos, n, pos);
+                    pos += n;
+                }
+                qmodel.enable_imatrix_capture(false);
+                qmodel.save_imatrix(dump_imatrix_path);
+                double im_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_im0).count();
+                fprintf(stderr, "[warpgrid-qwen4] SPEC-22 imatrix capture completed in %.2f s (%.1f tok/s)\n",
+                        im_s, max_t / std::max(1e-6, im_s));
+                qmodel.shutdown_tp_workers();
+                return 0;
+#else
+                throw std::runtime_error("--dump-imatrix for Qwen4 is currently supported on CUDA only");
+#endif
+            }
+
             if (bench_prefill > 0) {
                 std::vector<int32_t> ptoks(bench_prefill);
                 for (int i = 0; i < bench_prefill; ++i) ptoks[i] = 1000 + (i % 5000);

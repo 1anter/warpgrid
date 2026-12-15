@@ -273,6 +273,10 @@ public:
     Qwen4LoopStats loop_stats;
     bool use_cuda_graph = true;
     bool profile_stages = false;
+    bool capture_imatrix = false; // SPEC-22: GPU-native FP64 imatrix capture (--dump-imatrix)
+    double* d_imatrix_moe = nullptr;  // [num_layers, D] FP64
+    double* d_imatrix_attn = nullptr; // [num_layers, D] FP64
+    int64_t imatrix_tokens = 0;
     double load_time_s = 0.0; // recorded once by load() for the dashboard runtime profile
     bool fast_fp8 = false;
     bool head_nvfp4 = false;
@@ -668,6 +672,8 @@ public:
     template <typename... Args> void forward_ragged_prefill_greedy(Args&&...) {}
     void reset_profile();
     void print_profile();
+    void enable_imatrix_capture(bool enable);
+    void save_imatrix(const std::string& path) const;
     void reset_loop_stats() { loop_stats.reset(); }
     void print_loop_stats() const { loop_stats.print_summary("warpgrid-qwen4-cuda"); }
     void print_ngram_stats() const;

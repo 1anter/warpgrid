@@ -1048,4 +1048,9 @@ void launch_qwen4_lm_head_screen_refine_packed_logits(
     const __nv_bfloat16* x, const __nv_bfloat16* d_packed_rows,
     int sc, float* d_surv_logits, int K, cudaStream_t stream);
 
+// SPEC-22: Deterministic FP64 activation importance accumulation (E[x_j^2] for --dump-imatrix).
+// 1 thread per column j < D -> zero atomics, 0 B spills, 100% deterministic.
+void launch_qwen4_imatrix_accum_bf16(
+    const __nv_bfloat16* x, double* d_accum, int T, int D, cudaStream_t stream);
+
 } // namespace ink
