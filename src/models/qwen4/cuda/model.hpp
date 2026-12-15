@@ -526,6 +526,7 @@ public:
     std::vector<int> slot_prefilled_pos;
     std::vector<int> slot_saved_blocks;
     std::vector<cudaGraphExec_t> decode_graphs;
+    std::vector<cudaGraphExec_t> stream_lin_pre_graphs;
     std::vector<bool> decode_graph_ready;
     struct LoopDecodeGraphs {
         cudaGraphExec_t g0 = nullptr;       // Embed + Prelude + anchor + pre_snap + Pass 0 + syn1

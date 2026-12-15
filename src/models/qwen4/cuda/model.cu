@@ -85,6 +85,10 @@ Qwen4Model::~Qwen4Model() {
         if (g) cudaGraphExecDestroy(g);
     }
     decode_graphs.clear();
+    for (auto& g : stream_lin_pre_graphs) {
+        if (g) cudaGraphExecDestroy(g);
+    }
+    stream_lin_pre_graphs.clear();
     for (auto& vg : verify_graphs) {
         for (auto& g : vg) {
             if (g) cudaGraphExecDestroy(g);
@@ -2939,6 +2943,26 @@ void Qwen4Model::forward_hidden(const int32_t* h_tokens, int T, int start_pos, i
             sync_mark(prof.ple_ms, ev0, ev1);
         }
 
+        // Optional per-layer CUDA Graph for dense linear-attention pre-MoE block (R27, stream_experts T=1 slot 0)
+        const bool use_stream_lin_graph = (stream_experts && T == 1 && tp_size == 1 && slot_id == 0 &&
+                                           !profile_stages && !save_verify_snaps && !df2.loaded &&
+                                           l > 0 && lw.is_linear && !lw.ple.present && hc_norm_ready);
+        bool capturing_lin_graph = false;
+        if (use_stream_lin_graph) {
+            if (stream_lin_pre_graphs.size() < (size_t)cfg.num_hidden_layers) {
+                stream_lin_pre_graphs.assign(cfg.num_hidden_layers, nullptr);
+            }
+            if (stream_lin_pre_graphs[l] != nullptr) {
+                Q4_CUDA_CHECK(cudaGraphLaunch(stream_lin_pre_graphs[l], stream));
+                hc_norm_ready = false;
+                hc_mxfp8_ready = false;
+            } else {
+                Q4_CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
+                capturing_lin_graph = true;
+            }
+        }
+        bool mlp_mixed_mxfp8 = false;
+        if (!use_stream_lin_graph || capturing_lin_graph) {
         // 2. Attention Hyper-Connection pre-mix (+ fused d_mixed MXFP8 quant for LinProj/FullProj!)
         bool attn_mixed_mxfp8 = fuse_hc_mxfp8 && (lw.attn_hc.up_fp4.fp4 != nullptr) && (cfg.hc_lowrank == 256) && (hc == 4);
         run_hc_pre(lw.attn_hc, true, hc_norm_ready, hc_mxfp8_ready, attn_mixed_mxfp8);
@@ -3136,8 +3160,16 @@ void Qwen4Model::forward_hidden(const int32_t* h_tokens, int T, int start_pos, i
         sync_mark(prof.hc_ms, ev0, ev1);
 
         // 5. MLP Hyper-Connection pre-mix (norm + MXFP8 already computed; fuse d_mixed MXFP8 for Shared!)
-        bool mlp_mixed_mxfp8 = fuse_hc_mxfp8 && (lw.mlp_hc.up_fp4.fp4 != nullptr) && (cfg.hc_lowrank == 256) && (hc == 4);
+        mlp_mixed_mxfp8 = fuse_hc_mxfp8 && (lw.mlp_hc.up_fp4.fp4 != nullptr) && (cfg.hc_lowrank == 256) && (hc == 4);
         run_hc_pre(lw.mlp_hc, true, true, want_mlp_mxfp8, mlp_mixed_mxfp8);
+        if (capturing_lin_graph) {
+            cudaGraph_t graph = nullptr;
+            Q4_CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+            Q4_CUDA_CHECK(cudaGraphInstantiate(&stream_lin_pre_graphs[l], graph, nullptr, nullptr, 0));
+            cudaGraphDestroy(graph);
+            Q4_CUDA_CHECK(cudaGraphLaunch(stream_lin_pre_graphs[l], stream));
+        }
+        } // end !use_stream_lin_graph || capturing_lin_graph
 
         // 6. Sparse MoE (256 experts, top-8: 3-Tier Hybrid, Q3_G32, or NVFP4) + Gated Shared Expert
         const bool overlap_shared = (stream_experts && T <= 7 && tp_size == 1);
