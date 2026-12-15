@@ -74,6 +74,12 @@ inline double estimate_metal_kv_gib(const MetalMemoryPlanInput& in, int slots, i
     return (g_bytes + l_bytes + d_bytes) / kGiB;
 }
 
+inline int clamp_cold_pool_slots(int computed_slots, int min_pool_slots, int max_cold_experts) {
+    if (max_cold_experts <= 0) return 0;
+    computed_slots = std::max(std::min(min_pool_slots, max_cold_experts), computed_slots);
+    return std::min(max_cold_experts, std::max(16, computed_slots));
+}
+
 inline MetalMemoryPlan plan_metal_memory(const MetalMemoryPlanInput& in) {
     constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
     MetalMemoryPlan plan;
@@ -209,9 +215,7 @@ inline MetalMemoryPlan plan_metal_memory(const MetalMemoryPlanInput& in) {
     double pool_budget_gib = std::max(min_pool_gib, leftover_gib - (double)resident_outer * per_outer_layer_gib * weight_mult);
     int max_cold_experts = plan.num_cold_outer_layers * in.n_experts_per_layer;
     int computed_slots = (per_expert_gib > 1e-9) ? expert_slot_count(pool_budget_gib, per_expert_gib, max_cold_experts) : min_pool_slots;
-    computed_slots = std::max(std::min(min_pool_slots, max_cold_experts), computed_slots);
-    computed_slots = std::max(16, std::min(max_cold_experts, computed_slots));
-    plan.cold_pool_slots = computed_slots;
+    plan.cold_pool_slots = clamp_cold_pool_slots(computed_slots, min_pool_slots, max_cold_experts);
     return plan;
 }
 
@@ -833,9 +837,7 @@ inline Qwen4MetalMemoryPlan plan_qwen4_metal_memory(const Qwen4MetalMemoryPlanIn
     plan.num_cold_moe_layers = in.num_layers;
     const int max_cold_experts = plan.num_cold_moe_layers * in.num_experts_per_layer;
     int computed_slots = (per_expert_gib > 1e-9) ? expert_slot_count(pool_budget_gib, per_expert_gib, max_cold_experts) : min_pool_slots;
-    computed_slots = std::max(std::min(min_pool_slots, max_cold_experts), computed_slots);
-    computed_slots = std::max(16, std::min(max_cold_experts, computed_slots));
-    plan.cold_pool_slots = computed_slots;
+    plan.cold_pool_slots = clamp_cold_pool_slots(computed_slots, min_pool_slots, max_cold_experts);
     plan.est_total_gib = resident_no_moe_gib + plan.est_kv_gib + (double)plan.cold_pool_slots * per_expert_gib;
     return plan;
 }
@@ -858,10 +860,9 @@ inline Qwen4PleLocation qwen4_ple_ngram_locate(
     uint32_t t,
     uint32_t h)
 {
-    const int cur_idx = static_cast<int>(t) + 2;
-    const int64_t s0    = (cur_idx < 2)     ? slot_tok_hist[cur_idx]     : static_cast<int64_t>(tokens[cur_idx - 2]);
-    const int64_t prev1 = (cur_idx - 1 < 2) ? slot_tok_hist[cur_idx - 1] : static_cast<int64_t>(tokens[cur_idx - 3]);
-    const int64_t prev2 = (cur_idx - 2 < 2) ? slot_tok_hist[cur_idx - 2] : static_cast<int64_t>(tokens[cur_idx - 4]);
+    const int64_t s0    = static_cast<int64_t>(tokens[t]);
+    const int64_t prev1 = (t < 1u) ? slot_tok_hist[1] : static_cast<int64_t>(tokens[t - 1u]);
+    const int64_t prev2 = (t < 2u) ? slot_tok_hist[t] : static_cast<int64_t>(tokens[t - 2u]);
 
     const int64_t eos = static_cast<int64_t>(eos_token_id);
     const int64_t s1 = (prev1 == eos) ? eos : prev1;

@@ -598,6 +598,26 @@ struct Qwen4Model::Impl {
     uint32_t batch_decode_cap = 0u;
     uint32_t batch_decode_f32_cap = 0u;
 
+    void ensure_verify_bufs(uint32_t vocab_size, bool need_bf16, bool need_f32) {
+        if (need_bf16) {
+            if (b_verify_logits == nil) {
+                b_verify_logits = alloc_buf(sizeof(uint16_t) * 8u * (size_t)vocab_size);
+            }
+            if (b_verify_argmax == nil) {
+                b_verify_argmax = alloc_buf(sizeof(int32_t) * 8u);
+            }
+            if (b_verify_argmax_vals == nil) {
+                b_verify_argmax_vals = alloc_buf(sizeof(float) * 8u * 64u);
+            }
+            if (b_verify_argmax_idxs == nil) {
+                b_verify_argmax_idxs = alloc_buf(sizeof(int32_t) * 8u * 64u);
+            }
+        }
+        if (need_f32 && b_verify_logits_f32 == nil) {
+            b_verify_logits_f32 = alloc_buf(sizeof(float) * 8u * (size_t)vocab_size);
+        }
+    }
+
     void ensure_batch_decode_bufs(uint32_t B, uint32_t vocab_size, bool need_f32) {
         if (B > batch_decode_cap) {
             b_batch_logits      = alloc_buf(sizeof(uint16_t) * (size_t)B * (size_t)vocab_size);
@@ -637,6 +657,7 @@ struct Qwen4Model::Impl {
     int df2_kv_cap = 2048;
     int df2_group_size = 16;
     int df2_sel_rank = 256;
+    std::vector<float> df2_sel_pv;
     int32_t df2_mask_id = 248077;
     float df2_rope_theta = 10000000.0f;
     float df2_eps = 1e-6f;
@@ -5950,6 +5971,9 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
                 impl_->df2_block = (int)dc["block_size"].as_int(8);
                 impl_->df2_group_size = (int)dc["conv_group_size"].as_int(16);
                 impl_->df2_sel_rank = (int)dc["selector_rank"].as_int(256);
+                if (impl_->df2_sel_rank <= 0) {
+                    throw std::runtime_error("DFlash2 config has invalid selector_rank: " + std::to_string(impl_->df2_sel_rank));
+                }
                 impl_->df2_mask_id = (int32_t)dc["mask_token_id"].as_int(248077);
                 if (dc.contains("target_layer_ids") && dc["target_layer_ids"].is_array()) {
                     impl_->df2_target_layer_ids.clear();
@@ -6116,11 +6140,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             impl_->df2_aux_stride = std::max(max_batch_tokens, max_slots * 8);
             size_t aux_T = (size_t)impl_->df2_aux_stride;
             impl_->b_aux_taps = impl_->alloc_buf(sizeof(uint16_t) * (size_t)n_taps * aux_T * (size_t)D);
-            impl_->b_verify_logits = impl_->alloc_buf(sizeof(uint16_t) * 8u * (size_t)cfg.vocab_size);
-            impl_->b_verify_logits_f32 = impl_->alloc_buf(sizeof(float) * 8u * (size_t)cfg.vocab_size);
-            impl_->b_verify_argmax = impl_->alloc_buf(sizeof(int32_t) * 8u);
-        impl_->b_verify_argmax_vals = impl_->alloc_buf(sizeof(float) * 8u * 64u);
-        impl_->b_verify_argmax_idxs = impl_->alloc_buf(sizeof(int32_t) * 8u * 64u);
+            impl_->ensure_verify_bufs((uint32_t)cfg.vocab_size, true, true);
 
             impl_->df2_ctx_cat = impl_->alloc_buf(sizeof(uint16_t) * aux_T * (size_t)(n_taps * impl_->df2_hidden));
             impl_->df2_ctx_fc = impl_->alloc_buf(sizeof(uint16_t) * aux_T * (size_t)impl_->df2_hidden);
@@ -6141,6 +6161,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             impl_->df2_mlp_g = impl_->alloc_buf(sizeof(uint16_t) * B * (size_t)impl_->df2_inter);
             impl_->df2_mlp_u = impl_->alloc_buf(sizeof(uint16_t) * B * (size_t)impl_->df2_inter);
             impl_->df2_h_sel = impl_->alloc_buf(sizeof(uint16_t) * B * (size_t)impl_->df2_sel_rank);
+            impl_->df2_sel_pv.resize(static_cast<size_t>(impl_->df2_sel_rank));
             int draft_v = (impl_->df2_hot_vocab_size > 0) ? impl_->df2_hot_vocab_size : cfg.vocab_size;
             impl_->df2_logits_f32 = impl_->alloc_buf(sizeof(float) * B * (size_t)draft_v);
             impl_->df2_top_v = impl_->alloc_buf(sizeof(float) * B * 16u);
@@ -7375,12 +7396,19 @@ void Qwen4Model::draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft,
         const uint16_t* succ_cb = static_cast<const uint16_t*>(impl_->df2_sel_succ_cb.contents);
 
         (void)sel_params;
+        const int sel_rank = impl_->df2_sel_rank;
+        if (sel_rank <= 0) {
+            throw std::runtime_error("draft_tokens: invalid df2_sel_rank");
+        }
+        if (impl_->df2_sel_pv.size() < static_cast<size_t>(sel_rank)) {
+            impl_->df2_sel_pv.resize(static_cast<size_t>(sel_rank));
+        }
+        float* pv = impl_->df2_sel_pv.data();
         int32_t pred = anchor_tok;
-        float pv[256];
         for (int pos = 0; pos < nd; ++pos) {
-            const uint16_t* pr = pred_cb + (size_t)pred * impl_->df2_sel_rank;
-            const uint16_t* hr = h_sel + (size_t)pos * impl_->df2_sel_rank;
-            for (int r = 0; r < impl_->df2_sel_rank; ++r) {
+            const uint16_t* pr = pred_cb + (size_t)pred * (size_t)sel_rank;
+            const uint16_t* hr = h_sel + (size_t)pos * (size_t)sel_rank;
+            for (int r = 0; r < sel_rank; ++r) {
                 pv[r] = q4_bf16_bits_to_f32(pr[r]) * q4_bf16_bits_to_f32(hr[r]);
             }
             float best_s = -1e30f;
@@ -7389,9 +7417,9 @@ void Qwen4Model::draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft,
             for (int k = 0; k < 16; ++k) {
                 int32_t raw_id = top_i[pos * 16 + k];
                 int32_t cid = (impl_->df2_hot_vocab_size > 0) ? impl_->df2_hot_map[raw_id] : raw_id;
-                const uint16_t* sr = succ_cb + (size_t)cid * impl_->df2_sel_rank;
+                const uint16_t* sr = succ_cb + (size_t)cid * (size_t)sel_rank;
                 float corr = 0.0f;
-                for (int r = 0; r < impl_->df2_sel_rank; ++r) {
+                for (int r = 0; r < sel_rank; ++r) {
                     corr += pv[r] * q4_bf16_bits_to_f32(sr[r]);
                 }
                 float sc = top_v[pos * 16 + k] + corr;
@@ -7430,6 +7458,10 @@ void Qwen4Model::forward_verify_greedy(const int32_t* h_tokens, int L, int start
 
     @autoreleasepool {
         impl_->profile_enabled = profile_stages;
+        if (impl_->pso_argmax_batch_stage1 == nil || impl_->pso_argmax_batch_stage2 == nil) {
+            throw std::runtime_error("forward_verify_greedy: argmax pipeline not initialized");
+        }
+        impl_->ensure_verify_bufs((uint32_t)cfg.vocab_size, true, false);
         auto& sl = impl_->slots[slot_id];
         memcpy(sl.h_ple_hist_pre, sl.ple_tok_hist.contents, sizeof(sl.h_ple_hist_pre));
         sl.last_verify_L = L;
@@ -7500,6 +7532,7 @@ void Qwen4Model::forward_batch_verify_greedy(const int32_t* h_tokens, const int3
             while (off < B) {
                 const int chunk = std::min(max_b, B - off);
                 if (chunk == 1) {
+                    impl_->ensure_verify_bufs((uint32_t)cfg.vocab_size, true, false);
                     int slot_id = h_slots[off];
                     int start_pos = h_positions[off];
                     const int32_t* tok_b = h_tokens + off * L;
@@ -7586,6 +7619,10 @@ void Qwen4Model::forward_batch_verify_greedy(const int32_t* h_tokens, const int3
             }
             return;
         }
+        if (impl_->pso_argmax_batch_stage1 == nil || impl_->pso_argmax_batch_stage2 == nil) {
+            throw std::runtime_error("forward_batch_verify_greedy: argmax pipeline not initialized");
+        }
+        impl_->ensure_verify_bufs((uint32_t)cfg.vocab_size, true, false);
         for (int b = 0; b < B; ++b) {
             int slot_id = h_slots[b];
             int start_pos = h_positions[b];
@@ -7646,6 +7683,7 @@ SpecVerifyResult Qwen4Model::forward_verify_sampled(
     if (start_pos < 0 || start_pos + L > max_seq_len) throw std::runtime_error("forward_verify_sampled: sequence exceeds max_seq_len");
 
     @autoreleasepool {
+        impl_->ensure_verify_bufs((uint32_t)cfg.vocab_size, false, true);
         auto& sl = impl_->slots[slot_id];
         memcpy(sl.h_ple_hist_pre, sl.ple_tok_hist.contents, sizeof(sl.h_ple_hist_pre));
         sl.last_verify_L = L;
@@ -7704,6 +7742,7 @@ void Qwen4Model::forward_batch_verify_sampled(
             while (off < B) {
                 const int chunk = std::min(max_b, B - off);
                 if (chunk == 1) {
+                    impl_->ensure_verify_bufs((uint32_t)cfg.vocab_size, false, true);
                     int slot_id = h_slots[off];
                     int start_pos = h_positions[off];
                     const int32_t* tok_b = h_tokens + off * L;
@@ -7781,6 +7820,7 @@ void Qwen4Model::forward_batch_verify_sampled(
             }
             return;
         }
+        impl_->ensure_verify_bufs((uint32_t)cfg.vocab_size, false, true);
         for (int b = 0; b < B; ++b) {
             int slot_id = h_slots[b];
             int start_pos = h_positions[b];

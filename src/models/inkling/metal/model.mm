@@ -610,6 +610,7 @@ struct Inkling2Model::Impl {
     int df2_mask_id = 200056;
     int df2_group_size = 16;
     int df2_sel_rank = 256;
+    std::vector<float> df2_sel_pv;
     int df2_vocab_unpadded = 200058;
     int df2_hot_vocab_size = 0;
     std::vector<int32_t> df2_hot_map;
@@ -4805,7 +4806,11 @@ struct Inkling2Model::Impl {
         df2_proj_out = alloc_shared((size_t)df2_block * df2_hidden * 2);
         df2_mlp_g = alloc_shared((size_t)df2_block * df2_inter * 2);
         df2_mlp_u = alloc_shared((size_t)df2_block * df2_inter * 2);
-        df2_h_sel = alloc_shared((size_t)df2_block * df2_sel_rank * 2);
+        if (df2_sel_rank <= 0) {
+            throw std::runtime_error("DFlash2 invalid df2_sel_rank");
+        }
+        df2_h_sel = alloc_shared((size_t)df2_block * (size_t)df2_sel_rank * 2);
+        df2_sel_pv.resize(static_cast<size_t>(df2_sel_rank));
         df2_top_v = alloc_shared((size_t)df2_block * 16 * sizeof(float));
         df2_top_i = alloc_shared((size_t)df2_block * 16 * sizeof(int32_t));
         df2_part_v = alloc_shared((size_t)df2_block * 32 * 16 * sizeof(float));
@@ -5076,11 +5081,17 @@ struct Inkling2Model::Impl {
         const uint16_t* pred_cb = static_cast<const uint16_t*>(df2_sel_pred_cb.contents);
         const uint16_t* succ_cb = static_cast<const uint16_t*>(df2_sel_succ_cb.contents);
 
+        if (df2_sel_rank <= 0) {
+            throw std::runtime_error("draft_tokens: invalid df2_sel_rank");
+        }
+        if (df2_sel_pv.size() < static_cast<size_t>(df2_sel_rank)) {
+            df2_sel_pv.resize(static_cast<size_t>(df2_sel_rank));
+        }
+        float* pv = df2_sel_pv.data();
         int32_t pred = anchor_tok;
-        float pv[256];
         for (int pos = 0; pos < nd; ++pos) {
-            const uint16_t* pr = pred_cb + (size_t)pred * df2_sel_rank;
-            const uint16_t* hr = h_sel + (size_t)pos * df2_sel_rank;
+            const uint16_t* pr = pred_cb + (size_t)pred * (size_t)df2_sel_rank;
+            const uint16_t* hr = h_sel + (size_t)pos * (size_t)df2_sel_rank;
             for (int r = 0; r < df2_sel_rank; ++r) {
                 pv[r] = bf16_bits_to_f32(pr[r]) * bf16_bits_to_f32(hr[r]);
             }
@@ -5090,7 +5101,7 @@ struct Inkling2Model::Impl {
             for (int k = 0; k < 16; ++k) {
                 int32_t raw_id = top_i[pos * 16 + k];
                 int32_t cid = (df2_hot_vocab_size > 0) ? df2_hot_map[raw_id] : raw_id;
-                const uint16_t* sr = succ_cb + (size_t)cid * df2_sel_rank;
+                const uint16_t* sr = succ_cb + (size_t)cid * (size_t)df2_sel_rank;
                 float corr = 0.0f;
                 for (int r = 0; r < df2_sel_rank; ++r) {
                     corr += pv[r] * bf16_bits_to_f32(sr[r]);
