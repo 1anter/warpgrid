@@ -138,6 +138,7 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "../src/vision_preprocess.hpp"
 #include "../src/gguf_loader.hpp"
 #include "../src/model_family.hpp"
+#include "../src/ngram_drafter.hpp"
 #include "../src/lifecycle.hpp"
 #include "../src/generic_model.hpp"
 #include "../src/server.hpp"
@@ -13146,6 +13147,379 @@ static void test_android_mobile_c_api_hw_metrics_and_tiny_gguf_smoke() {
     printf("  [android-mobile-api] hw_json + load(kv=q8) + stream(%d tok) + reentry/deferred-unload + strict-utf8 PASS\n", n_gen);
 }
 
+static void test_ngram_drafter_lookup_hit_miss_and_match_preference() {
+    int32_t d[8];
+    auto reset = [&]() { for (auto& x : d) x = -7; };
+
+    // Hit: repeated 4-gram [10,11,12,13] -> continuation copied in order.
+    const std::vector<int32_t> rep = {10, 11, 12, 13, 14, 15, 16, 17, 10, 11, 12};
+    reset();
+    EXPECT_EQ(ink::ngram_lookup(rep, 13, 5, 5, d), 5);
+    EXPECT_TRUE(d[0] == 14 && d[1] == 15 && d[2] == 16 && d[3] == 17 && d[4] == 10);
+    EXPECT_EQ(d[5], -7);
+
+    // Miss: anchor never seen, and anchor seen but with a different preceding token. out_drafts untouched.
+    reset();
+    EXPECT_EQ(ink::ngram_lookup(rep, 99, 5, 5, d), 0);
+    for (int32_t x : d) EXPECT_EQ(x, -7);
+    const std::vector<int32_t> uniq = {1, 2, 3, 4, 5};
+    EXPECT_EQ(ink::ngram_lookup(uniq, 3, 5, 5, d), 0);
+    for (int32_t x : d) EXPECT_EQ(x, -7);
+
+    // Longest match wins: the older 4-gram [1,2,3,9] beats the more recent 2-gram [3,9].
+    const std::vector<int32_t> four = {1, 2, 3, 9, 50, 51, 7, 3, 9, 60, 61, 1, 2, 3};
+    reset();
+    EXPECT_EQ(ink::ngram_lookup(four, 9, 4, 4, d), 4);
+    EXPECT_TRUE(d[0] == 50 && d[1] == 51 && d[2] == 7 && d[3] == 3);
+
+    // The older 4-gram [1,2,3,9] beats the more recent 3-gram [2,3,9] (preceded by 7, so not a 4-gram).
+    const std::vector<int32_t> four_vs_three = {1, 2, 3, 9, 50, 7, 2, 3, 9, 60, 1, 2, 3};
+    reset();
+    EXPECT_EQ(ink::ngram_lookup(four_vs_three, 9, 1, 1, d), 1);
+    EXPECT_EQ(d[0], 50);
+
+    // Order stops at 4: the older 5-token match [1,2,3,4,9] is not preferred over the more recent 4-gram [2,3,4,9].
+    const std::vector<int32_t> no_five = {1, 2, 3, 4, 9, 50, 7, 2, 3, 4, 9, 60, 1, 2, 3, 4};
+    reset();
+    EXPECT_EQ(ink::ngram_lookup(no_five, 9, 1, 1, d), 1);
+    EXPECT_EQ(d[0], 60);
+
+    // No 4-gram: the older 3-gram [2,3,9] beats the more recent 2-gram [3,9].
+    const std::vector<int32_t> three = {5, 2, 3, 9, 50, 7, 3, 9, 60, 8, 2, 3};
+    reset();
+    EXPECT_EQ(ink::ngram_lookup(three, 9, 2, 2, d), 2);
+    EXPECT_TRUE(d[0] == 50 && d[1] == 7);
+    EXPECT_EQ(d[2], -7);
+
+    // Only a 2-gram [3,9] exists.
+    const std::vector<int32_t> two = {7, 3, 9, 60, 61, 4, 3};
+    reset();
+    EXPECT_EQ(ink::ngram_lookup(two, 9, 3, 3, d), 3);
+    EXPECT_TRUE(d[0] == 60 && d[1] == 61 && d[2] == 4);
+
+    // Same n matched twice: the most recent occurrence wins; avail (3) < k (5) pads with hist.back().
+    const std::vector<int32_t> recent = {1, 2, 9, 50, 1, 2, 9, 60, 1, 2};
+    reset();
+    EXPECT_EQ(ink::ngram_lookup(recent, 9, 5, 5, d), 3);
+    EXPECT_TRUE(d[0] == 60 && d[1] == 1 && d[2] == 2);
+    EXPECT_TRUE(d[3] == 2 && d[4] == 2);
+    EXPECT_EQ(d[5], -7);
+
+    // max_drafts < k (probe): only max_drafts continuation tokens, the rest of [0, k) padded.
+    reset();
+    EXPECT_EQ(ink::ngram_lookup(rep, 13, 2, 5, d), 2);
+    EXPECT_TRUE(d[0] == 14 && d[1] == 15);
+    EXPECT_TRUE(d[2] == 12 && d[3] == 12 && d[4] == 12);
+    EXPECT_EQ(d[5], -7);
+}
+
+static void test_ngram_drafter_lookup_bounds_safety() {
+    const std::vector<int32_t> h = {1, 2, 1};
+    const std::vector<int32_t> rep = {10, 11, 12, 13, 14, 15, 16, 17, 10, 11, 12};
+    int32_t buf[10];
+    int32_t* out = buf + 4;
+    auto reset = [&]() { for (auto& x : buf) x = -7; };
+    auto untouched = [&]() { for (int32_t x : buf) { if (x != -7) return false; } return true; };
+
+    // Sanity: these inputs hit with a positive budget.
+    reset();
+    EXPECT_EQ(ink::ngram_lookup(h, 2, 2, 2, out), 1);
+    EXPECT_TRUE(out[0] == 1 && out[1] == 1);
+    EXPECT_TRUE(buf[3] == -7 && out[2] == -7);
+
+    // Negative / zero max_drafts: no drafts, nothing written before or inside the buffer.
+    reset();
+    EXPECT_EQ(ink::ngram_lookup(h, 2, -2, 2, out), 0);
+    EXPECT_TRUE(untouched());
+    EXPECT_EQ(ink::ngram_lookup(h, 2, -100, 4, out), 0);
+    EXPECT_TRUE(untouched());
+    EXPECT_EQ(ink::ngram_lookup(h, 2, 0, 2, out), 0);
+    EXPECT_TRUE(untouched());
+
+    // k <= 0 with a positive max_drafts: nothing written.
+    EXPECT_EQ(ink::ngram_lookup(rep, 13, 3, 0, out), 0);
+    EXPECT_TRUE(untouched());
+    EXPECT_EQ(ink::ngram_lookup(rep, 13, 3, -4, out), 0);
+    EXPECT_TRUE(untouched());
+
+    // Null out_drafts.
+    EXPECT_EQ(ink::ngram_lookup(rep, 13, 3, 3, nullptr), 0);
+    EXPECT_EQ(ink::ngram_draft(rep, 13, 3, nullptr), 0);
+
+    // max_drafts > k is clamped to k: a k-sized buffer is never overrun.
+    reset();
+    EXPECT_EQ(ink::ngram_lookup(rep, 13, 5, 2, out), 2);
+    EXPECT_TRUE(out[0] == 14 && out[1] == 15);
+    for (int i = 0; i < 10; ++i) { if (i != 4 && i != 5) EXPECT_EQ(buf[i], -7); }
+}
+
+static void test_ngram_drafter_short_history_and_ungated_draft() {
+    int32_t d[8];
+    auto reset = [&]() { for (auto& x : d) x = -7; };
+    reset();
+
+    const std::vector<int32_t> h0;
+    const std::vector<int32_t> h1 = {9};
+    const std::vector<int32_t> h2 = {3, 9};
+    EXPECT_EQ(ink::ngram_lookup(h0, 9, 4, 4, d), 0);
+    EXPECT_EQ(ink::ngram_lookup(h1, 9, 4, 4, d), 0);
+    EXPECT_EQ(ink::ngram_lookup(h2, 9, 4, 4, d), 0);
+    EXPECT_EQ(ink::ngram_draft(h2, 9, 4, d), 0);
+    for (int32_t x : d) EXPECT_EQ(x, -7);
+
+    // Shortest history that can hit: 2-gram [3,9] with exactly one continuation token.
+    const std::vector<int32_t> h3 = {3, 9, 3};
+    EXPECT_EQ(ink::ngram_lookup(h3, 9, 4, 4, d), 1);
+    EXPECT_TRUE(d[0] == 3 && d[1] == 3 && d[2] == 3 && d[3] == 3);
+    EXPECT_EQ(d[4], -7);
+
+    // A match needs at least one token after it: the suffix cannot match itself.
+    const std::vector<int32_t> tail = {1, 2, 3, 4, 9};
+    reset();
+    EXPECT_EQ(ink::ngram_lookup(tail, 9, 4, 4, d), 0);
+    for (int32_t x : d) EXPECT_EQ(x, -7);
+    const std::vector<int32_t> same = {4, 4, 4};
+    EXPECT_EQ(ink::ngram_lookup(same, 4, 4, 4, d), 1);
+    EXPECT_EQ(d[0], 4);
+    reset();
+
+    // k <= 0 proposes nothing; without a gate state ngram_draft is the plain lookup.
+    const std::vector<int32_t> rep = {10, 11, 12, 13, 14, 15, 16, 17, 10, 11, 12};
+    EXPECT_EQ(ink::ngram_draft(rep, 13, 0, d), 0);
+    EXPECT_EQ(ink::ngram_draft(rep, 13, -1, d), 0);
+    for (int32_t x : d) EXPECT_EQ(x, -7);
+    EXPECT_EQ(ink::ngram_draft(rep, 13, 3, d), 3);
+    EXPECT_TRUE(d[0] == 14 && d[1] == 15 && d[2] == 16);
+    EXPECT_EQ(d[3], -7);
+}
+
+static void test_ngram_drafter_think_gate() {
+    const std::vector<int32_t> rep = {10, 11, 12, 13, 14, 15, 16, 17, 10, 11, 12};
+    int32_t d[8];
+    for (auto& x : d) x = -7;
+
+    ink::NgramGateState ng;
+    EXPECT_TRUE(!ng.in_thinking);
+    EXPECT_EQ(ink::ngram_draft(rep, 13, 5, d, &ng, 100, 101), 5);
+    EXPECT_EQ(ng.last_drafted, 5);
+
+    // <think> as anchor suspends drafting and clears the pending draft count.
+    for (auto& x : d) x = -7;
+    EXPECT_EQ(ink::ngram_draft(rep, 100, 5, d, &ng, 100, 101), 0);
+    EXPECT_TRUE(ng.in_thinking);
+    EXPECT_EQ(ng.last_drafted, 0);
+    EXPECT_EQ(ink::ngram_draft(rep, 13, 5, d, &ng, 100, 101), 0);
+    EXPECT_EQ(ng.last_drafted, 0);
+    for (int32_t x : d) EXPECT_EQ(x, -7);
+    // The think gate does not consume cooldown steps.
+    ng.cooldown = 4;
+    EXPECT_EQ(ink::ngram_draft(rep, 13, 5, d, &ng, 100, 101), 0);
+    EXPECT_EQ(ng.cooldown, 4);
+    ng.cooldown = 0;
+
+    // </think> re-opens the gate on the same step: a history where the </think> anchor itself hits.
+    const std::vector<int32_t> close_hit = {5, 101, 70, 71, 5};
+    EXPECT_EQ(ink::ngram_draft(close_hit, 101, 2, d, &ng, 100, 101), 2);
+    EXPECT_TRUE(!ng.in_thinking);
+    EXPECT_TRUE(d[0] == 70 && d[1] == 71);
+    EXPECT_EQ(ng.last_drafted, 2);
+    EXPECT_EQ(ink::ngram_draft(rep, 13, 5, d, &ng, 100, 101), 5);
+    EXPECT_EQ(d[0], 14);
+
+    // Untracked markers (-1) never gate, even for a token equal to -1.
+    ink::NgramGateState off;
+    ink::ngram_gate_track_think(off, -1, -1, -1);
+    EXPECT_TRUE(!off.in_thinking);
+    EXPECT_EQ(ink::ngram_gate_budget(off, -1, 5, -1, -1), 5);
+    EXPECT_TRUE(!off.in_thinking);
+    const std::vector<int32_t> neg = {5, -1, 70, 71, 5};
+    EXPECT_EQ(ink::ngram_draft(neg, -1, 2, d, &off), 2);
+    EXPECT_TRUE(d[0] == 70 && d[1] == 71);
+    ink::NgramGateState stuck;
+    stuck.in_thinking = true;
+    ink::ngram_gate_track_think(stuck, -1, -1, -1);
+    EXPECT_TRUE(stuck.in_thinking);
+    EXPECT_EQ(ink::ngram_gate_budget(stuck, -1, 5, -1, -1), 0);
+    EXPECT_TRUE(stuck.in_thinking);
+    EXPECT_EQ(ink::ngram_draft(rep, 13, 5, d, &off), 5);
+
+    // think_id == think_end_id: the end marker wins.
+    ink::NgramGateState same_id;
+    ink::ngram_gate_track_think(same_id, 100, 100, 100);
+    EXPECT_TRUE(!same_id.in_thinking);
+    same_id.in_thinking = true;
+    ink::ngram_gate_track_think(same_id, 100, 100, 100);
+    EXPECT_TRUE(!same_id.in_thinking);
+    EXPECT_EQ(ink::ngram_gate_budget(same_id, 100, 5, 100, 100), 5);
+
+    // k <= 0 returns before the gate: cooldown, think state and pending draft count are untouched.
+    ink::NgramGateState idle;
+    idle.cooldown = 1;
+    idle.last_drafted = 3;
+    for (auto& x : d) x = -7;
+    EXPECT_EQ(ink::ngram_draft(rep, 100, 0, d, &idle, 100, 101), 0);
+    EXPECT_EQ(ink::ngram_draft(rep, 100, -1, d, &idle, 100, 101), 0);
+    EXPECT_EQ(ink::ngram_draft(rep, 13, 0, d, &idle, 100, 101), 0);
+    EXPECT_TRUE(!idle.in_thinking && !idle.probe_next);
+    EXPECT_EQ(idle.cooldown, 1);
+    EXPECT_EQ(idle.last_drafted, 3);
+    for (int32_t x : d) EXPECT_EQ(x, -7);
+    ink::NgramGateState only_open;
+    ink::ngram_gate_track_think(only_open, 100, 100, -1);
+    EXPECT_TRUE(only_open.in_thinking);
+    ink::ngram_gate_track_think(only_open, 101, 100, -1);
+    EXPECT_TRUE(only_open.in_thinking);
+    ink::ngram_gate_track_think(only_open, 101, 100, 101);
+    EXPECT_TRUE(!only_open.in_thinking);
+    EXPECT_EQ(ink::ngram_gate_budget(only_open, 100, 5, 100, 101), 0);
+    EXPECT_EQ(ink::ngram_gate_budget(only_open, 101, 5, 100, 101), 5);
+}
+
+static void test_ngram_drafter_cooldown_then_probe() {
+    const std::vector<int32_t> rep = {10, 11, 12, 13, 14, 15, 16, 17, 10, 11, 12};
+    int32_t d[8];
+    ink::NgramGateState ng;
+
+    // Three fully rejected steps (1 token committed = 0 accepted) open the cooldown, not two.
+    for (int s = 0; s < 3; ++s) {
+        EXPECT_EQ(ng.cooldown, 0);
+        EXPECT_EQ(ink::ngram_draft(rep, 13, 5, d, &ng), 5);
+        ink::ngram_gate_record_commit(ng, 1);
+    }
+    EXPECT_EQ(ng.cooldown, 16);
+    EXPECT_EQ(ink::kNgramCooldownTokens, 16);
+
+    for (auto& x : d) x = -7;
+    for (int c = 0; c < 16; ++c) {
+        EXPECT_TRUE(!ng.probe_next);
+        EXPECT_EQ(ng.cooldown, 16 - c);
+        EXPECT_EQ(ink::ngram_draft(rep, 13, 5, d, &ng), 0);
+        EXPECT_EQ(ng.last_drafted, 0);
+    }
+    for (int32_t x : d) EXPECT_EQ(x, -7);
+    EXPECT_EQ(ng.cooldown, 0);
+    EXPECT_TRUE(ng.probe_next);
+
+    // Probe: k capped at 2, remaining slots of [0, k) padded with hist.back().
+    EXPECT_EQ(ink::ngram_draft(rep, 13, 5, d, &ng), 2);
+    EXPECT_EQ(ng.last_drafted, 2);
+    EXPECT_TRUE(d[0] == 14 && d[1] == 15 && d[2] == 12 && d[3] == 12 && d[4] == 12);
+    EXPECT_EQ(d[5], -7);
+    // A probe with k = 1 stays at 1.
+    ink::NgramGateState p1;
+    p1.probe_next = true;
+    EXPECT_EQ(ink::ngram_draft(rep, 13, 1, d, &p1), 1);
+
+    // Failed probe: straight back to a full cooldown.
+    ink::ngram_gate_record_commit(ng, 1);
+    EXPECT_EQ(ng.cooldown, 16);
+    EXPECT_TRUE(!ng.probe_next);
+    for (int c = 0; c < 16; ++c) EXPECT_EQ(ink::ngram_draft(rep, 13, 5, d, &ng), 0);
+    EXPECT_EQ(ink::ngram_draft(rep, 13, 5, d, &ng), 2);
+
+    // Successful probe (2/2 accepted): full k restored at once.
+    ink::ngram_gate_record_commit(ng, 3);
+    EXPECT_EQ(ng.cooldown, 0);
+    EXPECT_TRUE(!ng.probe_next);
+    EXPECT_EQ(ink::ngram_draft(rep, 13, 5, d, &ng), 5);
+    EXPECT_EQ(ng.last_drafted, 5);
+}
+
+static void test_ngram_drafter_commit_accounting() {
+    auto approx = [](float a, float b) { return std::fabs(a - b) < 1e-5f; };
+
+    // Nothing drafted: a commit is not an observation.
+    ink::NgramGateState ng;
+    ink::ngram_gate_record_commit(ng, 1);
+    EXPECT_EQ(ng.steps, 0);
+    EXPECT_TRUE(approx(ng.accept_ema, 1.0f));
+
+    // First observation replaces the EMA; later ones blend 0.65 / 0.35.
+    ng.last_drafted = 5;
+    ink::ngram_gate_record_commit(ng, 3); // 2 of 5 accepted
+    EXPECT_EQ(ng.steps, 1);
+    EXPECT_EQ(ng.last_drafted, 0);
+    EXPECT_TRUE(approx(ng.accept_ema, 0.4f));
+    ink::ngram_gate_record_commit(ng, 6); // last_drafted already consumed
+    EXPECT_EQ(ng.steps, 1);
+    ng.last_drafted = 4;
+    ink::ngram_gate_record_commit(ng, 100); // accepted clamps to last_drafted
+    EXPECT_EQ(ng.steps, 2);
+    EXPECT_TRUE(approx(ng.accept_ema, 0.65f * 0.4f + 0.35f * 1.0f));
+    ng.last_drafted = 4;
+    ink::ngram_gate_record_commit(ng, 0); // accepted clamps to 0
+    EXPECT_EQ(ng.steps, 3);
+    EXPECT_TRUE(approx(ng.accept_ema, 0.65f * 0.61f));
+    EXPECT_EQ(ng.cooldown, 0);
+
+    // Rates 1, 0, 0 -> EMA 0.4225 at step 3 (no cooldown); a fourth 0 -> 0.2746 < 0.35 -> cooldown.
+    ink::NgramGateState g;
+    g.last_drafted = 5; ink::ngram_gate_record_commit(g, 6);
+    g.last_drafted = 5; ink::ngram_gate_record_commit(g, 1);
+    g.last_drafted = 5; ink::ngram_gate_record_commit(g, 1);
+    EXPECT_EQ(g.steps, 3);
+    EXPECT_TRUE(approx(g.accept_ema, 0.4225f));
+    EXPECT_EQ(g.cooldown, 0);
+    g.last_drafted = 5; ink::ngram_gate_record_commit(g, 1);
+    EXPECT_TRUE(approx(g.accept_ema, 0.274625f));
+    EXPECT_EQ(g.cooldown, 16);
+
+    // A low EMA before step 3 does not trigger the cooldown.
+    ink::NgramGateState early;
+    early.last_drafted = 5; ink::ngram_gate_record_commit(early, 1);
+    early.last_drafted = 5; ink::ngram_gate_record_commit(early, 1);
+    EXPECT_EQ(early.steps, 2);
+    EXPECT_TRUE(approx(early.accept_ema, 0.0f));
+    EXPECT_EQ(early.cooldown, 0);
+
+    // Probe verdicts: 2/5 accepted (>= 35%) re-opens with EMA floored at 0.5; 0/2 cools down again.
+    ink::NgramGateState ok;
+    ok.steps = 7; ok.accept_ema = 0.1f; ok.probe_next = true; ok.last_drafted = 5;
+    ink::ngram_gate_record_commit(ok, 3);
+    EXPECT_TRUE(!ok.probe_next);
+    EXPECT_EQ(ok.cooldown, 0);
+    EXPECT_TRUE(approx(ok.accept_ema, 0.5f));
+    EXPECT_EQ(ok.steps, 8);
+    ink::NgramGateState full;
+    full.probe_next = true; full.last_drafted = 2;
+    ink::ngram_gate_record_commit(full, 3);
+    EXPECT_TRUE(approx(full.accept_ema, 1.0f));
+    EXPECT_EQ(full.cooldown, 0);
+    ink::NgramGateState bad;
+    bad.probe_next = true; bad.last_drafted = 2;
+    ink::ngram_gate_record_commit(bad, 1);
+    EXPECT_TRUE(!bad.probe_next);
+    EXPECT_EQ(bad.cooldown, 16);
+    EXPECT_TRUE(approx(bad.accept_ema, 0.0f));
+
+    // Probe boundary: 1/3 accepted (< 35%) cools down; exactly 35% (7/20) does not.
+    ink::NgramGateState third;
+    third.probe_next = true; third.last_drafted = 3;
+    ink::ngram_gate_record_commit(third, 2);
+    EXPECT_EQ(third.cooldown, 16);
+    EXPECT_TRUE(approx(third.accept_ema, 1.0f / 3.0f));
+    EXPECT_TRUE(7.0f / 20.0f == 0.35f);
+    ink::NgramGateState edge;
+    edge.probe_next = true; edge.last_drafted = 20;
+    ink::ngram_gate_record_commit(edge, 8);
+    EXPECT_EQ(edge.cooldown, 0);
+    EXPECT_TRUE(!edge.probe_next);
+    EXPECT_TRUE(approx(edge.accept_ema, 0.5f));
+
+    // EMA boundary at step 3: exactly 0.35 (0.65 * 0 + 0.35 * 1) does not cool down; 0.315 does.
+    ink::NgramGateState ema_edge;
+    ema_edge.steps = 2; ema_edge.accept_ema = 0.0f; ema_edge.last_drafted = 5;
+    ink::ngram_gate_record_commit(ema_edge, 6);
+    EXPECT_EQ(ema_edge.steps, 3);
+    EXPECT_TRUE(ema_edge.accept_ema == 0.35f);
+    EXPECT_EQ(ema_edge.cooldown, 0);
+    ink::NgramGateState ema_below;
+    ema_below.steps = 2; ema_below.accept_ema = 0.0f; ema_below.last_drafted = 10;
+    ink::ngram_gate_record_commit(ema_below, 10);
+    EXPECT_TRUE(approx(ema_below.accept_ema, 0.315f));
+    EXPECT_EQ(ema_below.cooldown, 16);
+}
+
 static void test_dell_r2_decode_pool_ngram_gate_prewarm_and_c99_plugin() {
     const std::string gguf_path = e7::tmp_path("tiny_dell_r2.gguf");
     e7::TinySpec spec;
@@ -14038,6 +14412,12 @@ int main() {
     run_test("test_portable_snapdragon_arm_riscv_rvv_and_topology", test_portable_snapdragon_arm_riscv_rvv_and_topology);
     run_test("test_android_mobile_c_api_hw_metrics_and_tiny_gguf_smoke", test_android_mobile_c_api_hw_metrics_and_tiny_gguf_smoke);
     run_test("test_dell_r2_decode_pool_ngram_gate_prewarm_and_c99_plugin", test_dell_r2_decode_pool_ngram_gate_prewarm_and_c99_plugin);
+    run_test("test_ngram_drafter_lookup_hit_miss_and_match_preference", test_ngram_drafter_lookup_hit_miss_and_match_preference);
+    run_test("test_ngram_drafter_lookup_bounds_safety", test_ngram_drafter_lookup_bounds_safety);
+    run_test("test_ngram_drafter_short_history_and_ungated_draft", test_ngram_drafter_short_history_and_ungated_draft);
+    run_test("test_ngram_drafter_think_gate", test_ngram_drafter_think_gate);
+    run_test("test_ngram_drafter_cooldown_then_probe", test_ngram_drafter_cooldown_then_probe);
+    run_test("test_ngram_drafter_commit_accounting", test_ngram_drafter_commit_accounting);
     run_test("test_rocm_wave32_wave64_kv_sconv_prep_fused_parity", test_rocm_wave32_wave64_kv_sconv_prep_fused_parity);
     run_test("test_qwen4_rocm_nvfp4_prequantized_dequant_and_roundtrip", test_qwen4_rocm_nvfp4_prequantized_dequant_and_roundtrip);
     run_test("test_qwen4_loop_sidecar_config_and_math", []() {
