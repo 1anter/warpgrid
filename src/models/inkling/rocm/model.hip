@@ -2403,6 +2403,9 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         per_snap_bytes += per_slot_conv;
         mandatory_kv_bytes += (size_t)max_slots * per_slot_conv;
     }
+    if (!dflash2_dir.empty()) {
+        per_snap_bytes += 5u * 2072u * 2u * (size_t)kv_dim * sizeof(__hip_bfloat16);
+    }
     {
         constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
         const char* pc_env = std::getenv("WARPGRID_PREFIX_CACHE");

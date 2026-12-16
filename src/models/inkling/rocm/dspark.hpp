@@ -84,7 +84,9 @@ public:
     __hip_bfloat16* df2_v_snap[5] = {};
     int df2_num_snapshots = 0;
     bool df2_snaps_host_backed = false;
+    bool df2_snaps_host_pinned = true;
     std::vector<void*> host_allocs;
+    std::vector<void*> pageable_host_allocs;
 
     __hip_bfloat16* df2_ctx_cat = nullptr;
     __hip_bfloat16* df2_ctx_fc = nullptr;

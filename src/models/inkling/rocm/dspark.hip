@@ -115,6 +115,9 @@ DSparkDrafterRocm::~DSparkDrafterRocm() {
     for (void* p : host_allocs) {
         if (p) (void)hipHostFree(p);
     }
+    for (void* p : pageable_host_allocs) {
+        if (p) std::free(p);
+    }
     for (void* p : allocs) {
         if (p) (void)hipFree(p);
     }
@@ -298,16 +301,37 @@ void DSparkDrafterRocm::alloc_df2_snapshots(int num_snaps, bool host_backed) {
     if (!loaded || num_snaps <= 0) return;
     df2_num_snapshots = num_snaps;
     df2_snaps_host_backed = host_backed;
+    df2_snaps_host_pinned = host_backed;
     int kv_dim = df2_kv_heads * df2_head_dim;
     size_t sz = (size_t)num_snaps * df2_kv_cap * kv_dim * sizeof(__hip_bfloat16);
     auto alloc_snap = [&](size_t bytes) -> void* {
         if (!host_backed) return alloc_gpu(bytes);
+        const size_t alloc_bytes = std::max<size_t>(bytes, 64u);
         void* p = nullptr;
-        CHECK_HIP_DF(hipHostMalloc(&p, std::max<size_t>(bytes, 64u), hipHostMallocDefault));
+        if (df2_snaps_host_pinned) {
+            hipError_t err = hipHostMalloc(&p, alloc_bytes, hipHostMallocDefault);
+            if (err == hipSuccess && p) {
+                try {
+                    host_allocs.push_back(p);
+                } catch (...) {
+                    (void)hipHostFree(p);
+                    throw;
+                }
+                return p;
+            }
+            (void)hipGetLastError();
+            df2_snaps_host_pinned = false;
+            fprintf(stderr, "[warpgrid-rocm] DFlash2 HiCache: hipHostMalloc(%.1f MiB) fell back to pageable RAM (%s)\n",
+                    static_cast<double>(alloc_bytes) / (1024.0 * 1024.0), hipGetErrorString(err));
+        }
+        p = std::malloc(alloc_bytes);
+        if (!p) {
+            throw std::runtime_error("DFlash2 HiCache host RAM allocation failed (" + std::to_string(alloc_bytes) + " bytes)");
+        }
         try {
-            host_allocs.push_back(p);
+            pageable_host_allocs.push_back(p);
         } catch (...) {
-            (void)hipHostFree(p);
+            std::free(p);
             throw;
         }
         return p;

@@ -693,7 +693,7 @@ static int run_lifecycle(const std::string& cmd, int argc, char** argv) {
 // on-disk safetensors sizes. This is a default-only heuristic: an explicit
 // --max-seq-len is never silently reduced (caller enforces that).
 static int q4_vram_fit_max_seq(const std::string& model_dir, int requested, int max_slots,
-                               int chunk, double vram_budget_gb) {
+                               int chunk, double vram_budget_gb, double hicache_ram_gb = -1.0) {
     using ink::Qwen4Config;
     Qwen4Config cfg;
     try {
@@ -793,8 +793,20 @@ static int q4_vram_fit_max_seq(const std::string& model_dir, int requested, int 
         return static_cast<size_t>(pool_slots) * one_expert;
     };
 
+    int est_integrated = 0;
+    (void)hipDeviceGetAttribute(&est_integrated, hipDeviceAttributeIntegrated, dev);
+    const double est_vram_gib = static_cast<double>(total_b) / (1024.0 * 1024.0 * 1024.0);
+    const double est_hc_ram = ink::resolve_hicache_ram_gb_from_env(hicache_ram_gb);
+    int est_pc_env = (cache.prefix_gb <= 0.0) ? 0 : -1;
+    if (const char* pc = std::getenv("WARPGRID_Q4_PREFIX_CACHE"); pc && cache.prefix_gb > 0.0) {
+        est_pc_env = (std::atoi(pc) != 0) ? 1 : 0;
+    }
+    const bool host_hicache_planned = (est_integrated == 0) && (est_pc_env != 0) &&
+        ((est_hc_ram > 0.0) || (est_hc_ram < 0.0 && est_vram_gib <= 16.5 && est_pc_env != 1));
+    const double est_vram_prefix_gb = host_hicache_planned ? 0.0 : cache.prefix_gb;
+
     const size_t req_post_pool = ink::Qwen4ColdExpertStageLayout::estimate_post_pool_vram_reserve(
-        cfg, requested, max_slots, chunk, cache.stream, cache.prefix_gb, margin);
+        cfg, requested, max_slots, chunk, cache.stream, est_vram_prefix_gb, margin);
     const size_t req_pool_bytes = pool_bytes_for(requested, req_post_pool);
     fprintf(stderr,
             "[warpgrid] VRAM fit: free=%.2f GiB resident=%.2f GiB margin=%.1f GiB slots=%d (of %d)\n",
@@ -804,7 +816,7 @@ static int q4_vram_fit_max_seq(const std::string& model_dir, int requested, int 
     bool found = false;
     for (int seq = requested; seq >= 512; seq -= 512) {
         const size_t post_pool = ink::Qwen4ColdExpertStageLayout::estimate_post_pool_vram_reserve(
-            cfg, seq, max_slots, chunk, cache.stream, cache.prefix_gb, margin);
+            cfg, seq, max_slots, chunk, cache.stream, est_vram_prefix_gb, margin);
         const size_t need = resident_non_pool + pool_bytes_for(seq, post_pool) + post_pool;
         if (need <= free_b) { best = seq; found = true; break; }
     }
@@ -1746,7 +1758,7 @@ int main(int argc, char** argv) {
             // VRAM-fit clamp for the default context size only: an explicit
             // --max-seq-len is never silently reduced (actionable error instead).
             if (!max_seq_explicit) {
-                int fit = q4_vram_fit_max_seq(model_dir, max_seq, max_slots, q4_chunk, vram_budget_gb);
+                int fit = q4_vram_fit_max_seq(model_dir, max_seq, max_slots, q4_chunk, vram_budget_gb, hicache_ram_gb);
                 if (fit > 0 && fit < max_seq) {
                     fprintf(stderr,
                             "[warpgrid] default --max-seq-len %d does not fit available VRAM; "

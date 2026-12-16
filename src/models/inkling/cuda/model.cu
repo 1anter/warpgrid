@@ -1286,6 +1286,7 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         if (tp_size == 1 && unembed_bf16x != nullptr) {
             dspark.target_unembed_bf16x = unembed_bf16x;
         }
+        dspark.alloc_df2_snapshots(snapshots_in_vram, snapshots_in_vram);
     } else if (draft_k > 0 && tp_rank == 0) {
         if (low_mem && unembed_w == nullptr) {
             fprintf(stderr, "[warpgrid] Legacy DSpark drafter requires full BF16 unembed; use --dflash2 in --low-mem mode\n");
@@ -1339,6 +1340,12 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
             }
             per_snap_bytes += 2 * snap_host_round(3 * kvd * sizeof(__nv_bfloat16));
             per_snap_bytes += 2 * snap_host_round(3 * (size_t)cfg.hidden_size * sizeof(__nv_bfloat16));
+        }
+        if (!dflash2_dir.empty() && tp_rank == 0 && dspark.df2_mode) {
+            const size_t df2_kvd = (size_t)dspark.df2_kv_heads * (size_t)dspark.df2_head_dim;
+            const size_t df2_one_kv = (size_t)dspark.df2_kv_cap * df2_kvd * (dspark.df2_kv_fp8 ? 1u : sizeof(__nv_bfloat16));
+            const size_t df2_one_sc = dspark.df2_kv_fp8 ? ((size_t)dspark.df2_kv_cap * (size_t)dspark.df2_kv_heads * sizeof(float)) : 0u;
+            per_snap_bytes += (size_t)dspark.df2_num_layers * (2 * snap_host_round(df2_one_kv) + 2 * snap_host_round(df2_one_sc));
         }
         size_t hc_free = 0, hc_total = 0;
         cudaMemGetInfo(&hc_free, &hc_total);
@@ -1427,7 +1434,7 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         }
     }
 
-    if (!dflash2_dir.empty() && tp_rank == 0) {
+    if (!dflash2_dir.empty() && tp_rank == 0 && num_snapshots > snapshots_in_vram) {
         dspark.alloc_df2_snapshots(num_snapshots, snapshots_in_vram);
         if (dspark.df2_num_snapshots > 0 && dspark.df2_num_snapshots < num_snapshots) {
             fprintf(stderr, "[warpgrid] Note: DFlash2 host snapshot tier unavailable; prefix snapshots %d -> %d\n",
