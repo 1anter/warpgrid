@@ -5,6 +5,7 @@
 #include "kernels_gguf.cuh"
 #include "../ds_cold_moe.hpp"
 #include "../csa2_paged_pool.hpp"
+#include "../csa2_indexer_tile.hpp"
 #include "../telemetry.hpp"
 #include "../ds_tp_comm.hpp"
 #include "../prefix_cache.hpp"
@@ -8706,19 +8707,33 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
                                               impl_->b_idx_w + (size_t)(r_off + skip_t) * (size_t)cfg.index_head_count, need_t);
                         }
                     }
-                    for (uint32_t tc = 0u; tc < (uint32_t)r_len; tc += Impl::kIdxScoreTile) {
-                        uint32_t tn = std::min<uint32_t>(Impl::kIdxScoreTile, (uint32_t)r_len - tc);
-                        cuda_gguf::launch_indexer_score_topk(
-                            impl_->b_idx_q + (size_t)(r_off + (int)tc) * (size_t)cfg.index_head_count * (size_t)cfg.index_head_dim,
-                            impl_->kv_caches[(size_t)src_kv_l].comp_ik + slot_ik_off,
-                            impl_->b_idx_w + (size_t)(r_off + (int)tc) * (size_t)cfg.index_head_count,
-                            impl_->b_idx_scores,
-                            kv.topk_sel + (size_t)(r_off + (int)tc) * topk_cap,
-                            tn, (uint32_t)(r_pos + (int)tc), r_total_comp,
-                            (uint32_t)(max_seq_len + 1), (uint32_t)cfg.index_head_count, (uint32_t)cfg.index_head_dim,
-                            (uint32_t)ratio, (uint32_t)cfg.sliding_window, topk_cap,
-                            1.0f / std::sqrt((float)(cfg.index_head_dim * cfg.index_head_count)), impl_->stream,
-                            false, r_slot_bt, r_epb);
+                    auto run_idx_slice = [&](uint32_t tc_beg, uint32_t tc_end) {
+                        for (uint32_t tc = tc_beg; tc < tc_end; tc += Impl::kIdxScoreTile) {
+                            uint32_t tn = std::min<uint32_t>(Impl::kIdxScoreTile, tc_end - tc);
+                            cuda_gguf::launch_indexer_score_topk(
+                                impl_->b_idx_q + (size_t)(r_off + (int)tc) * (size_t)cfg.index_head_count * (size_t)cfg.index_head_dim,
+                                impl_->kv_caches[(size_t)src_kv_l].comp_ik + slot_ik_off,
+                                impl_->b_idx_w + (size_t)(r_off + (int)tc) * (size_t)cfg.index_head_count,
+                                impl_->b_idx_scores,
+                                kv.topk_sel + (size_t)(r_off + (int)tc) * topk_cap,
+                                tn, (uint32_t)(r_pos + (int)tc), r_total_comp,
+                                (uint32_t)(max_seq_len + 1), (uint32_t)cfg.index_head_count, (uint32_t)cfg.index_head_dim,
+                                (uint32_t)ratio, (uint32_t)cfg.sliding_window, topk_cap,
+                                1.0f / std::sqrt((float)(cfg.index_head_dim * cfg.index_head_count)), impl_->stream,
+                                false, r_slot_bt, r_epb);
+                        }
+                    };
+                    Csa2IndexerTpShard idx_sh = plan_csa2_indexer_tp_shard(
+                        (uint32_t)r_len, r_total_comp, topk_cap, tp_size, tp_rank);
+                    run_idx_slice(idx_sh.shard_begin, idx_sh.shard_begin + idx_sh.shard_len);
+                    if (idx_sh.active) {
+                        impl_->comm.allgather_u8(
+                            kv.topk_sel + (size_t)(r_off + (int)idx_sh.shard_begin) * topk_cap,
+                            kv.topk_sel + (size_t)r_off * topk_cap,
+                            (size_t)idx_sh.shard_len * topk_cap * sizeof(int32_t), impl_->stream);
+                        if (idx_sh.tail_begin < (uint32_t)r_len) {
+                            run_idx_slice(idx_sh.tail_begin, (uint32_t)r_len);
+                        }
                     }
                 }
             }
@@ -8821,19 +8836,33 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
                     impl_->run_linear(lw.idx_proj, impl_->b_norm + (size_t)skip_t * D,
                                       impl_->b_idx_w + (size_t)skip_t * (size_t)cfg.index_head_count, need_t);
                 }
-                for (uint32_t tc = 0u; tc < (uint32_t)T; tc += Impl::kIdxScoreTile) {
-                    uint32_t tn = std::min<uint32_t>(Impl::kIdxScoreTile, (uint32_t)T - tc);
-                    cuda_gguf::launch_indexer_score_topk(
-                        impl_->b_idx_q + (size_t)tc * (size_t)cfg.index_head_count * (size_t)cfg.index_head_dim,
-                        impl_->kv_caches[(size_t)src_kv_l].comp_ik + slot_ik_off,
-                        impl_->b_idx_w + (size_t)tc * (size_t)cfg.index_head_count,
-                        impl_->b_idx_scores,
-                        kv.topk_sel + (size_t)tc * topk_cap,
-                        tn, (uint32_t)(start_pos + (int)tc), total_comp_blocks,
-                        (uint32_t)(max_seq_len + 1), (uint32_t)cfg.index_head_count, (uint32_t)cfg.index_head_dim,
-                        (uint32_t)ratio, (uint32_t)cfg.sliding_window, topk_cap,
-                        1.0f / std::sqrt((float)(cfg.index_head_dim * cfg.index_head_count)), impl_->stream,
-                        false, s_slot_bt, s_epb);
+                auto run_idx_slice = [&](uint32_t tc_beg, uint32_t tc_end) {
+                    for (uint32_t tc = tc_beg; tc < tc_end; tc += Impl::kIdxScoreTile) {
+                        uint32_t tn = std::min<uint32_t>(Impl::kIdxScoreTile, tc_end - tc);
+                        cuda_gguf::launch_indexer_score_topk(
+                            impl_->b_idx_q + (size_t)tc * (size_t)cfg.index_head_count * (size_t)cfg.index_head_dim,
+                            impl_->kv_caches[(size_t)src_kv_l].comp_ik + slot_ik_off,
+                            impl_->b_idx_w + (size_t)tc * (size_t)cfg.index_head_count,
+                            impl_->b_idx_scores,
+                            kv.topk_sel + (size_t)tc * topk_cap,
+                            tn, (uint32_t)(start_pos + (int)tc), total_comp_blocks,
+                            (uint32_t)(max_seq_len + 1), (uint32_t)cfg.index_head_count, (uint32_t)cfg.index_head_dim,
+                            (uint32_t)ratio, (uint32_t)cfg.sliding_window, topk_cap,
+                            1.0f / std::sqrt((float)(cfg.index_head_dim * cfg.index_head_count)), impl_->stream,
+                            false, s_slot_bt, s_epb);
+                    }
+                };
+                Csa2IndexerTpShard idx_sh = plan_csa2_indexer_tp_shard(
+                    (uint32_t)T, total_comp_blocks, topk_cap, tp_size, tp_rank);
+                run_idx_slice(idx_sh.shard_begin, idx_sh.shard_begin + idx_sh.shard_len);
+                if (idx_sh.active) {
+                    impl_->comm.allgather_u8(
+                        kv.topk_sel + (size_t)idx_sh.shard_begin * topk_cap,
+                        kv.topk_sel,
+                        (size_t)idx_sh.shard_len * topk_cap * sizeof(int32_t), impl_->stream);
+                    if (idx_sh.tail_begin < (uint32_t)T) {
+                        run_idx_slice(idx_sh.tail_begin, (uint32_t)T);
+                    }
                 }
             }
             prof_mark(impl_->prof.indexer_ms, t_prof);

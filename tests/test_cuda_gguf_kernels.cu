@@ -3059,6 +3059,92 @@ static void test_cuda_cold_moe_remap_ids_3tier() {
     cudaFree(d_miss_flag); cudaFree(d_dyn_hits); cudaFree(d_slot_hits); cudaFree(d_layer_hits);
 }
 
+static void test_cuda_indexer_tiled2d_longctx_paged_parity() {
+    auto run_case = [](uint32_t T, uint32_t start_pos, uint32_t ratio, uint32_t n_idx_head, bool paged) {
+        const uint32_t idx_dim = 128u;
+        const uint32_t top_k = 512u;
+        const uint32_t swa = 128u;
+        const uint32_t n_comp = (start_pos + T) / ratio;
+        const uint32_t max_comp = n_comp + 16u;
+        const uint32_t epb = paged ? (64u / ratio) : 0u;
+        const uint32_t n_blocks = paged ? ((n_comp + epb - 1u) / epb) : 0u;
+        const uint32_t phys_rows = paged ? (n_blocks * epb) : n_comp;
+        const float iw_scale = 1.0f / std::sqrt((float)(idx_dim * n_idx_head));
+
+        std::vector<float> h_q((size_t)T * n_idx_head * idx_dim);
+        std::vector<float> h_w((size_t)T * n_idx_head);
+        std::vector<uint16_t> h_k((size_t)phys_rows * idx_dim);
+        std::vector<int32_t> h_bt(n_blocks);
+
+        uint32_t rng = 0x12345678u ^ (ratio << 8) ^ (paged ? 0x55u : 0u) ^ T;
+        auto next_f = [&]() -> float {
+            rng = rng * 1664525u + 1013904223u;
+            return ((float)((rng >> 8) & 0xFFFFu) / 32768.0f) - 1.0f;
+        };
+        for (size_t i = 0; i < h_q.size(); ++i) h_q[i] = next_f() * 0.5f;
+        for (size_t i = 0; i < h_w.size(); ++i) h_w[i] = next_f() * 0.25f + 0.1f;
+        for (size_t i = 0; i < h_k.size(); ++i) {
+            __half hv = __float2half(next_f() * 0.5f);
+            std::memcpy(&h_k[i], &hv, sizeof(uint16_t));
+        }
+        for (uint32_t b = 0u; b < n_blocks; ++b) {
+            h_bt[b] = (int32_t)((b * 37u + 13u) % n_blocks);
+        }
+        if (paged && n_blocks > 1u) {
+            std::vector<int32_t> perm(n_blocks);
+            for (uint32_t b = 0u; b < n_blocks; ++b) perm[b] = (int32_t)b;
+            for (uint32_t b = n_blocks - 1u; b > 0u; --b) {
+                rng = rng * 1664525u + 1013904223u;
+                std::swap(perm[b], perm[rng % (b + 1u)]);
+            }
+            h_bt = perm;
+        }
+
+        float *d_q = nullptr, *d_w = nullptr, *d_scores = nullptr;
+        uint16_t* d_k = nullptr;
+        int32_t *d_out_ref = nullptr, *d_out_opt = nullptr, *d_bt = nullptr;
+        EXPECT_TRUE(cudaMalloc(&d_q, h_q.size() * sizeof(float)) == cudaSuccess);
+        EXPECT_TRUE(cudaMalloc(&d_w, h_w.size() * sizeof(float)) == cudaSuccess);
+        EXPECT_TRUE(cudaMalloc(&d_k, h_k.size() * sizeof(uint16_t)) == cudaSuccess);
+        EXPECT_TRUE(cudaMalloc(&d_scores, (size_t)T * max_comp * sizeof(float)) == cudaSuccess);
+        EXPECT_TRUE(cudaMalloc(&d_out_ref, (size_t)T * top_k * sizeof(int32_t)) == cudaSuccess);
+        EXPECT_TRUE(cudaMalloc(&d_out_opt, (size_t)T * top_k * sizeof(int32_t)) == cudaSuccess);
+        if (paged) {
+            EXPECT_TRUE(cudaMalloc(&d_bt, h_bt.size() * sizeof(int32_t)) == cudaSuccess);
+            EXPECT_TRUE(cudaMemcpy(d_bt, h_bt.data(), h_bt.size() * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess);
+        }
+        EXPECT_TRUE(cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+        EXPECT_TRUE(cudaMemcpy(d_w, h_w.data(), h_w.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+        EXPECT_TRUE(cudaMemcpy(d_k, h_k.data(), h_k.size() * sizeof(uint16_t), cudaMemcpyHostToDevice) == cudaSuccess);
+
+        ink::cuda_gguf::launch_indexer_score_topk(
+            d_q, d_k, d_w, d_scores, d_out_ref,
+            T, start_pos, n_comp, max_comp, n_idx_head, idx_dim, ratio, swa, top_k, iw_scale, 0,
+            true, d_bt, epb);
+        ink::cuda_gguf::launch_indexer_score_topk(
+            d_q, d_k, d_w, d_scores, d_out_opt,
+            T, start_pos, n_comp, max_comp, n_idx_head, idx_dim, ratio, swa, top_k, iw_scale, 0,
+            false, d_bt, epb);
+        EXPECT_TRUE(cudaDeviceSynchronize() == cudaSuccess);
+
+        std::vector<int32_t> h_ref((size_t)T * top_k);
+        std::vector<int32_t> h_opt((size_t)T * top_k);
+        EXPECT_TRUE(cudaMemcpy(h_ref.data(), d_out_ref, h_ref.size() * sizeof(int32_t), cudaMemcpyDeviceToHost) == cudaSuccess);
+        EXPECT_TRUE(cudaMemcpy(h_opt.data(), d_out_opt, h_opt.size() * sizeof(int32_t), cudaMemcpyDeviceToHost) == cudaSuccess);
+        EXPECT_TRUE(h_ref == h_opt);
+
+        cudaFree(d_q); cudaFree(d_w); cudaFree(d_k); cudaFree(d_scores);
+        cudaFree(d_out_ref); cudaFree(d_out_opt);
+        if (d_bt) cudaFree(d_bt);
+    };
+
+    run_case(32u, 8192u, 1u, 32u, false);
+    run_case(32u, 8192u, 1u, 32u, true);
+    run_case(32u, 16384u, 2u, 32u, true);
+    run_case(48u, 4096u, 1u, 64u, true);
+    run_case(16u, 500u, 1u, 32u, true);
+}
+
 int main() {
     cudaDeviceProp prop{};
     if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess) {
@@ -3091,6 +3177,7 @@ int main() {
     run_test("test_cuda_batch_prefill_comp_long_context_parity", test_cuda_batch_prefill_comp_long_context_parity);
     run_test("test_cuda_batch_verify_accept_and_ragged_dspark_kv_commit_parity", test_cuda_batch_verify_accept_and_ragged_dspark_kv_commit_parity);
     run_test("test_cuda_cold_moe_remap_ids_3tier", test_cuda_cold_moe_remap_ids_3tier);
+    run_test("test_cuda_indexer_tiled2d_longctx_paged_parity", test_cuda_indexer_tiled2d_longctx_paged_parity);
     printf("GGUF CUDA kernel tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }
