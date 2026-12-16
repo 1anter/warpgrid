@@ -237,6 +237,86 @@ __global__ static void ergods_fill_bf16_kernel(__nv_bfloat16* dst, float val, in
     if (i < n) dst[i] = __float2bfloat16(val);
 }
 
+__global__ static void ergods_copy_markov_row_kernel(
+    const __nv_bfloat16* __restrict__ w1, const int32_t* __restrict__ d_tok,
+    __nv_bfloat16* __restrict__ out, int rank) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < rank) {
+        int32_t tok = *d_tok;
+        out[i] = w1[(size_t)tok * rank + i];
+    }
+}
+
+__global__ static void ergods_add_bias_argmax_kernel(
+    const __nv_bfloat16* __restrict__ logits,
+    const __nv_bfloat16* __restrict__ bias,
+    const int32_t* __restrict__ draft_to_target,
+    int V,
+    int32_t* __restrict__ out_tok,
+    DraftTokenDist* __restrict__ out_q) {
+    __shared__ float sm_val[32];
+    __shared__ int32_t sm_idx[32];
+    __shared__ float sm_gmax;
+    float best_v = -1e38f;
+    int32_t best_i = V;
+    for (int i = threadIdx.x; i < V; i += blockDim.x) {
+        float v = __bfloat162float(logits[i]) + (bias ? __bfloat162float(bias[i]) : 0.0f);
+        if (v > best_v || (v == best_v && i < best_i)) {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    int lane = threadIdx.x & 31;
+    int wid = threadIdx.x >> 5;
+    int nw = (blockDim.x + 31) >> 5;
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_down_sync(0xFFFFFFFF, best_v, off);
+        int32_t oi = __shfl_down_sync(0xFFFFFFFF, best_i, off);
+        if (ov > best_v || (ov == best_v && oi < best_i)) { best_v = ov; best_i = oi; }
+    }
+    if (lane == 0) { sm_val[wid] = best_v; sm_idx[wid] = best_i; }
+    __syncthreads();
+    if (wid == 0) {
+        best_v = (lane < nw) ? sm_val[lane] : -1e38f;
+        best_i = (lane < nw) ? sm_idx[lane] : V;
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_down_sync(0xFFFFFFFF, best_v, off);
+            int32_t oi = __shfl_down_sync(0xFFFFFFFF, best_i, off);
+            if (ov > best_v || (ov == best_v && oi < best_i)) { best_v = ov; best_i = oi; }
+        }
+        if (lane == 0) {
+            int32_t clamped = (best_i >= 0 && best_i < V) ? best_i : 0;
+            int32_t tgt = draft_to_target ? draft_to_target[clamped] : clamped;
+            *out_tok = tgt;
+            sm_gmax = best_v;
+        }
+    }
+    __syncthreads();
+    if (out_q) {
+        float gmax = sm_gmax;
+        float lsum = 0.0f;
+        for (int i = threadIdx.x; i < V; i += blockDim.x) {
+            float v = __bfloat162float(logits[i]) + (bias ? __bfloat162float(bias[i]) : 0.0f);
+            float d = v - gmax;
+            if (d > -20.0f) lsum += expf(d);
+        }
+        lsum = ergods_warp_sum(lsum);
+        if (lane == 0) sm_val[wid] = lsum;
+        __syncthreads();
+        if (wid == 0) {
+            float tot = (lane < nw) ? sm_val[lane] : 0.0f;
+            tot = ergods_warp_sum(tot);
+            if (lane == 0) {
+                float p1 = (tot > 0.0f) ? (1.0f / tot) : 0.0f;
+                out_q->count = 1;
+                out_q->ids[0] = *out_tok;
+                out_q->probs[0] = p1;
+                out_q->pre_conf = p1;
+            }
+        }
+    }
+}
+
 ErgoDSpark::~ErgoDSpark() {
     for (void* p : allocs) {
         if (p) cudaFree(p);
@@ -286,7 +366,8 @@ void ErgoDSpark::load(
     int max_ctx_chunk,
     int n_slots,
     const std::string& tokenizer_json_path,
-    bool fast_nvfp4) {
+    bool fast_nvfp4,
+    std::function<void(const std::vector<int32_t>&, const int32_t*, __nv_bfloat16*)> gather_unembed_fn) {
     target_embed_w = embed_w;
     vocab_size = target_vocab_size;
     cublas = shared_cublas;
@@ -343,7 +424,11 @@ void ErgoDSpark::load(
     d_h_sel_ones = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * (size_t)block_size * markov_rank));
     {
         float mk_scale = 1.0f;
-        if (const char* ev = std::getenv("WARPGRID_ERGO_NO_MARKOV"); ev && ev[0] == '1') mk_scale = 0.0f;
+        markov_enabled = true;
+        if (const char* ev = std::getenv("WARPGRID_ERGO_NO_MARKOV"); ev && ev[0] == '1') {
+            mk_scale = 0.0f;
+            markov_enabled = false;
+        }
         int n = block_size * markov_rank;
         ergods_fill_bf16_kernel<<<(n + 255) / 256, 256, 0, stream>>>(d_h_sel_ones, mk_scale, n);
     }
@@ -414,7 +499,9 @@ void ErgoDSpark::load(
     {
         int64_t n = (int64_t)draft_vocab_size * hidden_size;
         int blocks = (int)((n + 255) / 256);
-        if (lm_head_fp8 && lm_head_scale) {
+        if (gather_unembed_fn) {
+            gather_unembed_fn(hot_map, d_draft_to_target, tmp_unembed);
+        } else if (lm_head_fp8 && lm_head_scale) {
             ergods_gather_fp8_rows_kernel<<<blocks, 256, 0, stream>>>(
                 lm_head_fp8, lm_head_scale, d_draft_to_target, tmp_unembed, draft_vocab_size, hidden_size);
         } else {
@@ -466,6 +553,16 @@ void ErgoDSpark::load(
     d_draft_tok = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t) * max_slots * block_size));
     d_sel_params = reinterpret_cast<DFlash2SelectParams*>(gpu_alloc(sizeof(DFlash2SelectParams) * max_slots));
     d_q_out = reinterpret_cast<DraftTokenDist*>(gpu_alloc(sizeof(DraftTokenDist) * max_slots * block_size));
+    d_markov_bias = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * (size_t)draft_vocab_size));
+    d_markov_prev = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * (size_t)markov_rank));
+    if (draft_vocab_size == vocab_size) {
+        d_markov_w2_pruned = ds_markov_w2;
+    } else {
+        d_markov_w2_pruned = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * (size_t)draft_vocab_size * markov_rank));
+        int64_t n = (int64_t)draft_vocab_size * markov_rank;
+        ergods_gather_bf16_rows_kernel<<<(int)((n + 255) / 256), 256, 0, stream>>>(
+            ds_markov_w2, d_draft_to_target, d_markov_w2_pruned, draft_vocab_size, markov_rank);
+    }
 
     ERGODS_CUDA_CHECK(cudaStreamSynchronize(stream));
     loaded = true;
@@ -509,9 +606,9 @@ void ErgoDSpark::draft_tokens(
     int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts,
     int slot_id, const DFlash2SelectParams* sel_params, DraftTokenDist* h_out_q) {
     if (!loaded || num_draft <= 0) return;
-    int B = std::min(num_draft + 1, block_size);
-    int nd = B - 1;
+    int nd = std::min(num_draft, block_size);
     if (nd <= 0) return;
+    int B = nd; // DSpark sample_from_anchor=true: rows [0..nd-1] = [anchor, mask, ...] predict drafts[0..nd-1]
     int q_dim = num_heads * head_dim;
     int kv_dim = num_kv_heads * head_dim;
 
@@ -583,21 +680,48 @@ void ErgoDSpark::draft_tokens(
             ergods_add_rmsnorm_1centered_kernel<<<B, 256, 0, stream>>>(d_res, d_proj_out, layers[l + 1].input_ln, d_x, hidden_size, rms_norm_eps);
         } else {
             ergods_add_rmsnorm_1centered_kernel<<<nd, 256, 0, stream>>>(
-                d_res + hidden_size, d_proj_out + hidden_size, ds_final_norm, d_x, hidden_size, rms_norm_eps);
+                d_res, d_proj_out, ds_final_norm, d_x, hidden_size, rms_norm_eps);
         }
     }
 
     linear_proj(d_x, d_pruned_unembed, pruned_unembed_fp4, d_logits_bf16, nd, draft_vocab_size, hidden_size);
-    launch_dflash2_topk16_bf16(d_logits_bf16, d_top_v, d_top_i, d_draft_to_target, nd, draft_vocab_size, stream);
-    static const bool swap_mk = []() {
-        const char* ev = std::getenv("WARPGRID_ERGO_SWAP_MARKOV");
-        return ev && ev[0] == '1';
-    }();
-    launch_dflash2_select_path(
-        d_at, d_top_v, d_top_i, d_h_sel_ones,
-        swap_mk ? ds_markov_w2 : ds_markov_w1,
-        swap_mk ? ds_markov_w1 : ds_markov_w2,
-        d_dt, nd, markov_rank, stream, d_sp, d_qo);
+    const bool use_full_vocab_greedy = (sp.inv_temp == 0.0f && sp.softcap == 0.0f && sp.top_k == 0);
+    if (use_full_vocab_greedy) {
+        const float alpha = 1.0f, beta = 0.0f;
+        for (int pos = 0; pos < nd; ++pos) {
+            const int32_t* prev_tok_ptr = (pos == 0) ? d_at : (d_dt + pos - 1);
+            const __nv_bfloat16* bias_ptr = nullptr;
+            if (markov_enabled && ds_markov_w1 && d_markov_w2_pruned) {
+                ergods_copy_markov_row_kernel<<<(markov_rank + 255) / 256, 256, 0, stream>>>(
+                    ds_markov_w1, prev_tok_ptr, d_markov_prev, markov_rank);
+                cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                             draft_vocab_size, 1, markov_rank, &alpha,
+                             d_markov_w2_pruned, CUDA_R_16BF, markov_rank,
+                             d_markov_prev, CUDA_R_16BF, markov_rank, &beta,
+                             d_markov_bias, CUDA_R_16BF, draft_vocab_size,
+                             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                bias_ptr = d_markov_bias;
+            }
+            ergods_add_bias_argmax_kernel<<<1, 512, 0, stream>>>(
+                d_logits_bf16 + (size_t)pos * draft_vocab_size,
+                bias_ptr,
+                d_draft_to_target,
+                draft_vocab_size,
+                d_dt + pos,
+                h_out_q ? (d_qo + pos) : nullptr);
+        }
+    } else {
+        launch_dflash2_topk16_bf16(d_logits_bf16, d_top_v, d_top_i, d_draft_to_target, nd, draft_vocab_size, stream);
+        static const bool swap_mk = []() {
+            const char* ev = std::getenv("WARPGRID_ERGO_SWAP_MARKOV");
+            return ev && ev[0] == '1';
+        }();
+        launch_dflash2_select_path(
+            d_at, d_top_v, d_top_i, d_h_sel_ones,
+            swap_mk ? ds_markov_w2 : ds_markov_w1,
+            swap_mk ? ds_markov_w1 : ds_markov_w2,
+            d_dt, nd, markov_rank, stream, d_sp, d_qo);
+    }
 
     ERGODS_CUDA_CHECK(cudaMemcpyAsync(h_out_drafts, d_dt, sizeof(int32_t) * nd, cudaMemcpyDeviceToHost, stream));
     if (h_out_q) {

@@ -2,6 +2,8 @@
 #include <cuda_fp8.h>
 #include <cmath>
 #include <cfloat>
+#include <cstdlib>
+#include <mutex>
 #include <type_traits>
 
 namespace ink {
@@ -877,12 +879,61 @@ __global__ void relu2_inplace_kernel(__nv_bfloat16* __restrict__ x, int64_t n) {
     x[i] = __float2bfloat16(r);
 }
 
+__device__ __forceinline__ void ergo_router_finalize_topk(
+    int32_t* picked_id, float* picked_prob,
+    int32_t* ids, float* wts,
+    int K, float scaling_factor, float router_top_p, int router_min_k)
+{
+    float denom = 0.0f;
+    for (int k = 0; k < K; ++k) denom += picked_prob[k];
+    if (router_top_p >= 1.0f || K <= 1) {
+        float inv = (denom > 0.0f) ? (scaling_factor / denom) : 0.0f;
+        for (int k = 0; k < K; ++k) {
+            ids[k] = picked_id[k];
+            wts[k] = picked_prob[k] * inv;
+        }
+        return;
+    }
+    for (int i = 1; i < K; ++i) {
+        float kw = picked_prob[i];
+        int32_t ki = picked_id[i];
+        int j = i;
+        while (j > 0 && (picked_prob[j - 1] < kw || (picked_prob[j - 1] == kw && picked_id[j - 1] > ki))) {
+            picked_prob[j] = picked_prob[j - 1];
+            picked_id[j] = picked_id[j - 1];
+            --j;
+        }
+        picked_prob[j] = kw;
+        picked_id[j] = ki;
+    }
+    int min_keep = (router_min_k > 0) ? (router_min_k < K ? router_min_k : K) : 1;
+    float kept_w = 0.0f;
+    int keep = 0;
+    float safe_denom = (denom > 0.0f) ? denom : 1e-20f;
+    for (int k = 0; k < K; ++k) {
+        kept_w += picked_prob[k];
+        keep = k + 1;
+        if (keep >= min_keep && (kept_w / safe_denom) >= router_top_p) break;
+    }
+    float inv = (kept_w > 0.0f) ? (scaling_factor / kept_w) : 0.0f;
+    for (int k = 0; k < K; ++k) {
+        if (k < keep) {
+            ids[k] = picked_id[k];
+            wts[k] = picked_prob[k] * inv;
+        } else {
+            ids[k] = -1;
+            wts[k] = 0.0f;
+        }
+    }
+}
+
 __global__ void router_sigmoid_topk_kernel(
     const float* __restrict__ logits,
     const float* __restrict__ router_bias,
     int32_t* __restrict__ topk_ids,
     float* __restrict__ topk_wts,
-    int E, int K, float scaling_factor)
+    int E, int K, float scaling_factor,
+    float router_top_p, int router_min_k)
 {
     int t = blockIdx.x;
     const float* row = logits + (int64_t)t * E;
@@ -940,13 +991,7 @@ __global__ void router_sigmoid_topk_kernel(
         }
 
         if (tid == 0) {
-            float denom = 0.0f;
-            for (int k = 0; k < K; ++k) denom += sh_sel_prob[k];
-            float inv = (denom > 0.0f) ? (scaling_factor / denom) : 0.0f;
-            for (int k = 0; k < K; ++k) {
-                ids[k] = sh_sel_id[k];
-                wts[k] = sh_sel_prob[k] * inv;
-            }
+            ergo_router_finalize_topk(sh_sel_id, sh_sel_prob, ids, wts, K, scaling_factor, router_top_p, router_min_k);
         }
         return;
     }
@@ -978,13 +1023,7 @@ __global__ void router_sigmoid_topk_kernel(
         }
     }
 
-    float denom = 0.0f;
-    for (int k = 0; k < K; ++k) denom += sel_probs[k];
-    float inv = (denom > 0.0f) ? (scaling_factor / denom) : 0.0f;
-    for (int k = 0; k < K; ++k) {
-        ids[k] = sel_ids[k];
-        wts[k] = sel_probs[k] * inv;
-    }
+    ergo_router_finalize_topk(sel_ids, sel_probs, ids, wts, K, scaling_factor, router_top_p, router_min_k);
 }
 
 __global__ void expert_output_rmsnorm_accum_kernel(
@@ -1770,10 +1809,12 @@ void ergo_relu2_inplace(__nv_bfloat16* x, int64_t n, cudaStream_t stream) {
 void ergo_router_sigmoid_topk(
     const float* logits, const float* router_bias,
     int32_t* topk_ids, float* topk_wts,
-    int T, int E, int K, float scaling_factor, cudaStream_t stream)
+    int T, int E, int K, float scaling_factor, cudaStream_t stream,
+    float router_top_p, int router_min_k)
 {
     int threads = (E <= 256) ? 256 : 1;
-    router_sigmoid_topk_kernel<<<T, threads, 0, stream>>>(logits, router_bias, topk_ids, topk_wts, E, K, scaling_factor);
+    router_sigmoid_topk_kernel<<<T, threads, 0, stream>>>(
+        logits, router_bias, topk_ids, topk_wts, E, K, scaling_factor, router_top_p, router_min_k);
 }
 
 void ergo_expert_output_rmsnorm_accum(
@@ -2691,6 +2732,11 @@ __global__ void ergo_exl3_hadamard128_pre_kernel(
         op[1] = __float2bfloat16(v1);
         op[2] = __float2bfloat16(v2);
         op[3] = __float2bfloat16(v3);
+    } else if constexpr (std::is_same<OutT, __half>::value) {
+        op[0] = __float2half(v0);
+        op[1] = __float2half(v1);
+        op[2] = __float2half(v2);
+        op[3] = __float2half(v3);
     } else {
         *reinterpret_cast<float4*>(op) = make_float4(v0, v1, v2, v3);
     }
@@ -2895,6 +2941,422 @@ __global__ void ergo_exl3_dequant_inner_bf16_kernel(
     out_bf16[(int64_t)n1 * K + k_base + r0 + 9] = __float2bfloat16(d[7]);
 }
 
+template <int MODE, int PARAM>
+__device__ __forceinline__ void ergo_dq8_h2(const uint32_t* __restrict__ tptr, int t_offset,
+                                            uint32_t& b00, uint32_t& b01, uint32_t& b10, uint32_t& b11) {
+    uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
+    if constexpr (MODE == 0) {
+        constexpr int BITS = PARAM;
+        constexpr int words = BITS * 8;
+        if constexpr (BITS <= 5) {
+            const int e7 = (t_offset + 8) * BITS + 256 * BITS;
+            const int e3 = e7 - 4 * BITS;
+            {
+                const int hi = (e7 - 1) >> 5;
+                const int lo = (e7 - (16 + 3 * BITS)) >> 5;
+                const uint32_t t = __funnelshift_r(tptr[exl3_wrap_words(hi, words)],
+                                                   tptr[exl3_wrap_words(lo, words)],
+                                                   static_cast<uint32_t>((-e7) & 31));
+                w7 = t & 0xFFFFu;
+                w6 = (t >> BITS) & 0xFFFFu;
+                w5 = (t >> (2 * BITS)) & 0xFFFFu;
+                w4 = (t >> (3 * BITS)) & 0xFFFFu;
+            }
+            {
+                const int hi = (e3 - 1) >> 5;
+                const int lo = (e3 - (16 + 3 * BITS)) >> 5;
+                const uint32_t t = __funnelshift_r(tptr[exl3_wrap_words(hi, words)],
+                                                   tptr[exl3_wrap_words(lo, words)],
+                                                   static_cast<uint32_t>((-e3) & 31));
+                w3 = t & 0xFFFFu;
+                w2 = (t >> BITS) & 0xFFFFu;
+                w1 = (t >> (2 * BITS)) & 0xFFFFu;
+                w0 = (t >> (3 * BITS)) & 0xFFFFu;
+            }
+        } else {
+            auto extract_pair = [&](int end_hi, uint32_t& out_lo, uint32_t& out_hi) {
+                const int hi = (end_hi - 1) >> 5;
+                const int lo = (end_hi - (16 + BITS)) >> 5;
+                const uint32_t t = __funnelshift_r(tptr[exl3_wrap_words(hi, words)],
+                                                   tptr[exl3_wrap_words(lo, words)],
+                                                   static_cast<uint32_t>((-end_hi) & 31));
+                out_hi = t & 0xFFFFu;
+                out_lo = (t >> BITS) & 0xFFFFu;
+            };
+            const int e7 = (t_offset + 8) * BITS + 256 * BITS;
+            extract_pair(e7, w6, w7);
+            extract_pair(e7 - 2 * BITS, w4, w5);
+            extract_pair(e7 - 4 * BITS, w2, w3);
+            extract_pair(e7 - 6 * BITS, w0, w1);
+        }
+    } else {
+        constexpr int KA = PARAM;
+        constexpr int bits2 = 2 * KA + 1;
+        constexpr int words = 4 * bits2;
+        constexpr int gspan = 18 + 3 * KA;
+        const int e7 = ((t_offset >> 1) + 4) * bits2 + 128 * bits2;
+        const int e3 = e7 - 2 * bits2;
+        {
+            const int hi = (e7 - 1) >> 5;
+            const int lo = (e7 - gspan) >> 5;
+            const uint32_t t = __funnelshift_r(tptr[exl3_wrap_words(hi, words)],
+                                               tptr[exl3_wrap_words(lo, words)],
+                                               static_cast<uint32_t>((-e7) & 31));
+            w7 = t & 0xFFFFu;
+            w6 = (t >> (KA + 1)) & 0xFFFFu;
+            w5 = (t >> (2 * KA + 1)) & 0xFFFFu;
+            w4 = (t >> (3 * KA + 2)) & 0xFFFFu;
+        }
+        {
+            const int hi = (e3 - 1) >> 5;
+            const int lo = (e3 - gspan) >> 5;
+            const uint32_t t = __funnelshift_r(tptr[exl3_wrap_words(hi, words)],
+                                               tptr[exl3_wrap_words(lo, words)],
+                                               static_cast<uint32_t>((-e3) & 31));
+            w3 = t & 0xFFFFu;
+            w2 = (t >> (KA + 1)) & 0xFFFFu;
+            w1 = (t >> (2 * KA + 1)) & 0xFFFFu;
+            w0 = (t >> (3 * KA + 2)) & 0xFFFFu;
+        }
+    }
+    const __half2 h01 = ergo_decode_mul1_pair(w0, w1);
+    const __half2 h23 = ergo_decode_mul1_pair(w2, w3);
+    const __half2 h45 = ergo_decode_mul1_pair(w4, w5);
+    const __half2 h67 = ergo_decode_mul1_pair(w6, w7);
+    b00 = *reinterpret_cast<const uint32_t*>(&h01);
+    b01 = *reinterpret_cast<const uint32_t*>(&h23);
+    b10 = *reinterpret_cast<const uint32_t*>(&h45);
+    b11 = *reinterpret_cast<const uint32_t*>(&h67);
+}
+
+__device__ __forceinline__ void ergo_mma_m16n8k16_f32_f16(
+    float& c0, float& c1, float& c2, float& c3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1)
+{
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+template <int MODE, int PARAM, bool SPLIT_K>
+__global__ __launch_bounds__(128, 4) void ergo_exl3_gemv_4w_mma_kernel(
+    const __half* __restrict__ xh_f16,
+    const uint32_t* __restrict__ trellis,
+    const uint16_t* __restrict__ svh_f16,
+    float* __restrict__ out_sk_or_f32,
+    __nv_bfloat16* __restrict__ y_bf16,
+    int M, int N, int K, int split_k, bool apply_relu2)
+{
+    constexpr int nw = (MODE == 0) ? (PARAM * 8) : (4 * (2 * PARAM + 1));
+    constexpr int blk_int4 = (8 * nw) >> 2;
+    constexpr int N_PASS = (blk_int4 + 31) >> 5;
+
+    const int n_blk = blockIdx.x;
+    const int n_base = n_blk * 128;
+    if (n_base >= N) return;
+    const int sk_id = SPLIT_K ? blockIdx.z : 0;
+    const int tiles_n = N >> 4;
+    const int tiles_k = K >> 4;
+    const int tk_per = SPLIT_K ? ((tiles_k + split_k - 1) / split_k) : tiles_k;
+    const int cta_tk0 = sk_id * tk_per;
+    const int cta_tk1 = min(tiles_k, cta_tk0 + tk_per);
+
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int gid = lane >> 2;
+    const int tid = lane & 3;
+    const int t_off = lane * 8;
+
+    const int cta_ntk = max(0, cta_tk1 - cta_tk0);
+    const int w_per = (cta_ntk + 3) >> 2;
+    const int w_tk0 = cta_tk0 + warp * w_per;
+    const int w_tk1 = min(cta_tk1, w_tk0 + w_per);
+    const size_t k_stride_int4 = ((size_t)tiles_n * (size_t)nw) >> 2;
+
+    __shared__ union {
+        alignas(16) uint32_t w_smem[4][8 * nw];
+        float red_smem[4][128];
+    } sm;
+    uint32_t* my_w = sm.w_smem[warp];
+    int4* my_w4 = reinterpret_cast<int4*>(my_w);
+
+    float c0[8] = {}, c1[8] = {}, c2[8] = {}, c3[8] = {};
+    if (w_tk0 < w_tk1) {
+        const int4* g_ptr = reinterpret_cast<const int4*>(
+            trellis + ((size_t)w_tk0 * (size_t)tiles_n + (size_t)n_blk * 8u) * (size_t)nw);
+        int4 cur[N_PASS];
+        #pragma unroll
+        for (int p = 0; p < N_PASS; ++p) {
+            const int idx4 = p * 32 + lane;
+            if (idx4 < blk_int4) cur[p] = __ldcs(g_ptr + idx4);
+        }
+        for (int tk = w_tk0; tk < w_tk1; ++tk) {
+            #pragma unroll
+            for (int p = 0; p < N_PASS; ++p) {
+                const int idx4 = p * 32 + lane;
+                if (idx4 < blk_int4) my_w4[idx4] = cur[p];
+            }
+            __syncwarp();
+            g_ptr += k_stride_int4;
+            if (tk + 1 < w_tk1) {
+                #pragma unroll
+                for (int p = 0; p < N_PASS; ++p) {
+                    const int idx4 = p * 32 + lane;
+                    if (idx4 < blk_int4) cur[p] = __ldcs(g_ptr + idx4);
+                }
+            }
+            uint32_t a0 = 0u, a2 = 0u;
+            if (gid < M) {
+                const __half* xp = xh_f16 + (size_t)gid * (size_t)K + (tk << 4);
+                a0 = __ldg(reinterpret_cast<const uint32_t*>(xp + tid * 2));
+                a2 = __ldg(reinterpret_cast<const uint32_t*>(xp + tid * 2 + 8));
+            }
+            #pragma unroll
+            for (int nt = 0; nt < 8; ++nt) {
+                uint32_t b00, b01, b10, b11;
+                ergo_dq8_h2<MODE, PARAM>(my_w + nt * nw, t_off, b00, b01, b10, b11);
+                float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+                ergo_mma_m16n8k16_f32_f16(c0[nt], c1[nt], d0, d1, a0, 0u, a2, 0u, b00, b01);
+                ergo_mma_m16n8k16_f32_f16(c2[nt], c3[nt], d2, d3, a0, 0u, a2, 0u, b10, b11);
+            }
+            __syncwarp();
+        }
+    }
+    for (int m = 0; m < M; ++m) {
+        __syncthreads();
+        if (gid == m) {
+            #pragma unroll
+            for (int nt = 0; nt < 8; ++nt) {
+                const int no = nt * 16;
+                sm.red_smem[warp][no + tid * 2 + 0] = c0[nt];
+                sm.red_smem[warp][no + tid * 2 + 1] = c1[nt];
+                sm.red_smem[warp][no + 8 + tid * 2 + 0] = c2[nt];
+                sm.red_smem[warp][no + 8 + tid * 2 + 1] = c3[nt];
+            }
+        }
+        __syncthreads();
+        if (warp == 0) {
+            const int o0 = lane * 4;
+            float v0 = (sm.red_smem[0][o0 + 0] + sm.red_smem[1][o0 + 0]) + (sm.red_smem[2][o0 + 0] + sm.red_smem[3][o0 + 0]);
+            float v1 = (sm.red_smem[0][o0 + 1] + sm.red_smem[1][o0 + 1]) + (sm.red_smem[2][o0 + 1] + sm.red_smem[3][o0 + 1]);
+            float v2 = (sm.red_smem[0][o0 + 2] + sm.red_smem[1][o0 + 2]) + (sm.red_smem[2][o0 + 2] + sm.red_smem[3][o0 + 2]);
+            float v3 = (sm.red_smem[0][o0 + 3] + sm.red_smem[1][o0 + 3]) + (sm.red_smem[2][o0 + 3] + sm.red_smem[3][o0 + 3]);
+            if constexpr (SPLIT_K) {
+                *reinterpret_cast<float4*>(out_sk_or_f32 + ((size_t)sk_id * (size_t)M + (size_t)m) * (size_t)N + n_base + o0) =
+                    make_float4(v0, v1, v2, v3);
+            } else {
+                ergo_warp_fwht128_f4(v0, v1, v2, v3, lane);
+                v0 *= __half2float(__ushort_as_half(svh_f16[n_base + o0 + 0]));
+                v1 *= __half2float(__ushort_as_half(svh_f16[n_base + o0 + 1]));
+                v2 *= __half2float(__ushort_as_half(svh_f16[n_base + o0 + 2]));
+                v3 *= __half2float(__ushort_as_half(svh_f16[n_base + o0 + 3]));
+                if (apply_relu2) {
+                    v0 = (v0 > 0.0f) ? (v0 * v0) : 0.0f;
+                    v1 = (v1 > 0.0f) ? (v1 * v1) : 0.0f;
+                    v2 = (v2 > 0.0f) ? (v2 * v2) : 0.0f;
+                    v3 = (v3 > 0.0f) ? (v3 * v3) : 0.0f;
+                }
+                if (out_sk_or_f32) {
+                    *reinterpret_cast<float4*>(out_sk_or_f32 + (size_t)m * (size_t)N + n_base + o0) = make_float4(v0, v1, v2, v3);
+                }
+                if (y_bf16) {
+                    __nv_bfloat16* ob = y_bf16 + (size_t)m * (size_t)N + n_base + o0;
+                    ob[0] = __float2bfloat16(v0);
+                    ob[1] = __float2bfloat16(v1);
+                    ob[2] = __float2bfloat16(v2);
+                    ob[3] = __float2bfloat16(v3);
+                }
+            }
+        }
+    }
+}
+
+__global__ void ergo_exl3_splitk_reduce_fwht_kernel(
+    const float* __restrict__ sk_buf,
+    const uint16_t* __restrict__ svh_f16,
+    float* __restrict__ y_f32,
+    __nv_bfloat16* __restrict__ y_bf16,
+    int M, int N, int split_k, bool apply_relu2)
+{
+    const int n_base = blockIdx.x * 128;
+    const int m = blockIdx.y;
+    const int lane = threadIdx.x;
+    const int o0 = lane * 4;
+    if (m >= M || n_base + o0 >= N) return;
+    float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+    for (int s = 0; s < split_k; ++s) {
+        const float4 p = *reinterpret_cast<const float4*>(sk_buf + ((size_t)s * (size_t)M + (size_t)m) * (size_t)N + n_base + o0);
+        v0 += p.x; v1 += p.y; v2 += p.z; v3 += p.w;
+    }
+    ergo_warp_fwht128_f4(v0, v1, v2, v3, lane);
+    v0 *= __half2float(__ushort_as_half(svh_f16[n_base + o0 + 0]));
+    v1 *= __half2float(__ushort_as_half(svh_f16[n_base + o0 + 1]));
+    v2 *= __half2float(__ushort_as_half(svh_f16[n_base + o0 + 2]));
+    v3 *= __half2float(__ushort_as_half(svh_f16[n_base + o0 + 3]));
+    if (apply_relu2) {
+        v0 = (v0 > 0.0f) ? (v0 * v0) : 0.0f;
+        v1 = (v1 > 0.0f) ? (v1 * v1) : 0.0f;
+        v2 = (v2 > 0.0f) ? (v2 * v2) : 0.0f;
+        v3 = (v3 > 0.0f) ? (v3 * v3) : 0.0f;
+    }
+    if (y_f32) {
+        *reinterpret_cast<float4*>(y_f32 + (size_t)m * (size_t)N + n_base + o0) = make_float4(v0, v1, v2, v3);
+    }
+    if (y_bf16) {
+        __nv_bfloat16* ob = y_bf16 + (size_t)m * (size_t)N + n_base + o0;
+        ob[0] = __float2bfloat16(v0);
+        ob[1] = __float2bfloat16(v1);
+        ob[2] = __float2bfloat16(v2);
+        ob[3] = __float2bfloat16(v3);
+    }
+}
+
+__global__ void ergo_exl3_gather_hadamard128_pre_bf16_to_f16_kernel(
+    const __nv_bfloat16* __restrict__ x_table,
+    const int32_t* __restrict__ row_ids,
+    const uint16_t* __restrict__ suh_f16,
+    __half* __restrict__ out_f16,
+    int M, int K)
+{
+    int m = blockIdx.y;
+    int blk = blockIdx.x;
+    int lane = threadIdx.x;
+    int k0 = blk * 128 + lane * 4;
+    if (m >= M || k0 >= K) return;
+    int src_row = row_ids[m];
+    const __nv_bfloat16* xp = x_table + (int64_t)src_row * K + k0;
+    float v0 = __bfloat162float(xp[0]) * __half2float(__ushort_as_half(suh_f16[k0 + 0]));
+    float v1 = __bfloat162float(xp[1]) * __half2float(__ushort_as_half(suh_f16[k0 + 1]));
+    float v2 = __bfloat162float(xp[2]) * __half2float(__ushort_as_half(suh_f16[k0 + 2]));
+    float v3 = __bfloat162float(xp[3]) * __half2float(__ushort_as_half(suh_f16[k0 + 3]));
+    ergo_warp_fwht128_f4(v0, v1, v2, v3, lane);
+    __half* op = out_f16 + (int64_t)m * K + k0;
+    op[0] = __float2half(v0);
+    op[1] = __float2half(v1);
+    op[2] = __float2half(v2);
+    op[3] = __float2half(v3);
+}
+
+__global__ void ergo_exl3_splitk_reduce_fwht_to_pre_h128_f16_kernel(
+    const float* __restrict__ sk_buf,
+    const uint16_t* __restrict__ up_svh_f16,
+    const uint16_t* __restrict__ dn_suh_f16,
+    __half* __restrict__ xh_dn_f16,
+    int M, int N, int split_k)
+{
+    const int n_base = blockIdx.x * 128;
+    const int m = blockIdx.y;
+    const int lane = threadIdx.x;
+    const int o0 = lane * 4;
+    if (m >= M || n_base + o0 >= N) return;
+    float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+    for (int s = 0; s < split_k; ++s) {
+        const float4 p = *reinterpret_cast<const float4*>(sk_buf + ((size_t)s * (size_t)M + (size_t)m) * (size_t)N + n_base + o0);
+        v0 += p.x; v1 += p.y; v2 += p.z; v3 += p.w;
+    }
+    ergo_warp_fwht128_f4(v0, v1, v2, v3, lane);
+    v0 *= __half2float(__ushort_as_half(up_svh_f16[n_base + o0 + 0]));
+    v1 *= __half2float(__ushort_as_half(up_svh_f16[n_base + o0 + 1]));
+    v2 *= __half2float(__ushort_as_half(up_svh_f16[n_base + o0 + 2]));
+    v3 *= __half2float(__ushort_as_half(up_svh_f16[n_base + o0 + 3]));
+    v0 = (v0 > 0.0f) ? (v0 * v0) : 0.0f;
+    v1 = (v1 > 0.0f) ? (v1 * v1) : 0.0f;
+    v2 = (v2 > 0.0f) ? (v2 * v2) : 0.0f;
+    v3 = (v3 > 0.0f) ? (v3 * v3) : 0.0f;
+    v0 *= __half2float(__ushort_as_half(dn_suh_f16[n_base + o0 + 0]));
+    v1 *= __half2float(__ushort_as_half(dn_suh_f16[n_base + o0 + 1]));
+    v2 *= __half2float(__ushort_as_half(dn_suh_f16[n_base + o0 + 2]));
+    v3 *= __half2float(__ushort_as_half(dn_suh_f16[n_base + o0 + 3]));
+    ergo_warp_fwht128_f4(v0, v1, v2, v3, lane);
+    __half* op = xh_dn_f16 + (size_t)m * (size_t)N + n_base + o0;
+    op[0] = __float2half(v0);
+    op[1] = __float2half(v1);
+    op[2] = __float2half(v2);
+    op[3] = __float2half(v3);
+}
+
+static float* ergo_exl3_sk_scratch(size_t need_floats) {
+    static constexpr int kMaxDevs = 16;
+    static std::mutex mtx;
+    static float* ptrs[kMaxDevs] = {};
+    static size_t caps[kMaxDevs] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kMaxDevs) return nullptr;
+    std::lock_guard<std::mutex> lk(mtx);
+    if (caps[dev] < need_floats) {
+        if (ptrs[dev]) cudaFree(ptrs[dev]);
+        ptrs[dev] = nullptr;
+        caps[dev] = 0;
+        if (cudaMalloc(&ptrs[dev], need_floats * sizeof(float)) != cudaSuccess) return nullptr;
+        caps[dev] = need_floats;
+    }
+    return ptrs[dev];
+}
+
+static bool can_use_ergo_exl3_4w_mma(int M, int N, int K, uint16_t bpb, const uint8_t* trellis) {
+    static const bool enabled = []() {
+        const char* ev = std::getenv("WARPGRID_ERGO_EXL3_MMA");
+        return !(ev && ev[0] == '0');
+    }();
+    if (!enabled) return false;
+    if (M < 1 || M > 8 || (N & 127) != 0 || (K & 127) != 0) return false;
+    if ((reinterpret_cast<uintptr_t>(trellis) & 15u) != 0u) return false;
+    switch (bpb) {
+        case 16: case 24: case 32: case 40: case 48: case 56:
+        case 64: case 80: case 96: case 112: case 128:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static void dispatch_ergo_exl3_gemv_4w_mma(
+    const __half* xh_f16, const uint8_t* trellis, const uint16_t* svh_f16,
+    float* y_f32, __nv_bfloat16* y_bf16,
+    int M, int N, int K, uint16_t bpb, bool apply_relu2, cudaStream_t stream)
+{
+    int split_k = 1;
+    if (N <= 4096 && (K >> 4) >= 16) split_k = 4;
+    else if (N <= 8192 && (K >> 4) >= 12) split_k = 3;
+
+    float* sk_buf = nullptr;
+    if (split_k > 1) {
+        sk_buf = ergo_exl3_sk_scratch((size_t)split_k * (size_t)M * (size_t)N);
+        if (!sk_buf) split_k = 1;
+    }
+    const uint32_t* tp = reinterpret_cast<const uint32_t*>(trellis);
+    dim3 grid(N / 128, 1, split_k);
+    dim3 red_grid(N / 128, M);
+    auto launch = [&]<int MODE, int PARAM>() {
+        if (split_k > 1) {
+            ergo_exl3_gemv_4w_mma_kernel<MODE, PARAM, true><<<grid, 128, 0, stream>>>(
+                xh_f16, tp, svh_f16, sk_buf, nullptr, M, N, K, split_k, apply_relu2);
+            ergo_exl3_splitk_reduce_fwht_kernel<<<red_grid, 32, 0, stream>>>(
+                sk_buf, svh_f16, y_f32, y_bf16, M, N, split_k, apply_relu2);
+        } else {
+            ergo_exl3_gemv_4w_mma_kernel<MODE, PARAM, false><<<grid, 128, 0, stream>>>(
+                xh_f16, tp, svh_f16, y_f32, y_bf16, M, N, K, 1, apply_relu2);
+        }
+    };
+    switch (bpb) {
+        case 16:  launch.template operator()<0, 1>(); break;
+        case 24:  launch.template operator()<1, 1>(); break;
+        case 32:  launch.template operator()<0, 2>(); break;
+        case 40:  launch.template operator()<1, 2>(); break;
+        case 48:  launch.template operator()<0, 3>(); break;
+        case 56:  launch.template operator()<1, 3>(); break;
+        case 64:  launch.template operator()<0, 4>(); break;
+        case 80:  launch.template operator()<0, 5>(); break;
+        case 96:  launch.template operator()<0, 6>(); break;
+        case 112: launch.template operator()<0, 7>(); break;
+        case 128: launch.template operator()<0, 8>(); break;
+        default: break;
+    }
+}
+
 static void dispatch_ergo_exl3_gemv(
     const float* xh, const uint8_t* trellis, const uint16_t* svh_f16,
     float* y_f32, __nv_bfloat16* y_bf16,
@@ -2991,6 +3453,12 @@ void ergo_exl3_gemv_bf16_in(
 {
     if (M <= 0 || N <= 0 || K <= 0) return;
     dim3 pre_grid(K / 128, M);
+    if (can_use_ergo_exl3_4w_mma(M, N, K, bpb, trellis)) {
+        __half* xh_f16 = reinterpret_cast<__half*>(xh_scratch);
+        ergo_exl3_hadamard128_pre_kernel<__nv_bfloat16, __half><<<pre_grid, 32, 0, stream>>>(x_bf16, suh_f16, xh_f16, M, K);
+        dispatch_ergo_exl3_gemv_4w_mma(xh_f16, trellis, svh_f16, y_f32, y_bf16, M, N, K, bpb, apply_relu2, stream);
+        return;
+    }
     ergo_exl3_hadamard128_pre_kernel<__nv_bfloat16, float><<<pre_grid, 32, 0, stream>>>(x_bf16, suh_f16, xh_scratch, M, K);
     dispatch_ergo_exl3_gemv(xh_scratch, trellis, svh_f16, y_f32, y_bf16, M, N, K, bpb, apply_relu2, stream);
 }
@@ -3003,8 +3471,124 @@ void ergo_exl3_gemv_f32_in(
 {
     if (M <= 0 || N <= 0 || K <= 0) return;
     dim3 pre_grid(K / 128, M);
+    if (can_use_ergo_exl3_4w_mma(M, N, K, bpb, trellis)) {
+        __half* xh_f16 = reinterpret_cast<__half*>(xh_scratch);
+        ergo_exl3_hadamard128_pre_kernel<float, __half><<<pre_grid, 32, 0, stream>>>(x_f32, suh_f16, xh_f16, M, K);
+        dispatch_ergo_exl3_gemv_4w_mma(xh_f16, trellis, svh_f16, y_f32, nullptr, M, N, K, bpb, apply_relu2, stream);
+        return;
+    }
     ergo_exl3_hadamard128_pre_kernel<float, float><<<pre_grid, 32, 0, stream>>>(x_f32, suh_f16, xh_scratch, M, K);
     dispatch_ergo_exl3_gemv(xh_scratch, trellis, svh_f16, y_f32, nullptr, M, N, K, bpb, apply_relu2, stream);
+}
+
+bool ergo_exl3_expert_fused_mma(
+    const __nv_bfloat16* x_bf16_or_table,
+    const int32_t* row_ids_or_null,
+    const uint8_t* up_trellis, const uint16_t* up_suh, const uint16_t* up_svh, uint16_t up_bpb,
+    const uint8_t* dn_trellis, const uint16_t* dn_suh, const uint16_t* dn_svh, uint16_t dn_bpb,
+    float* xh_scratch, float* out_f32,
+    int M, int I_moe, int D, cudaStream_t stream)
+{
+    if (!can_use_ergo_exl3_4w_mma(M, I_moe, D, up_bpb, up_trellis) ||
+        !can_use_ergo_exl3_4w_mma(M, D, I_moe, dn_bpb, dn_trellis)) {
+        return false;
+    }
+    int up_sk = 1;
+    if (I_moe <= 4096 && (D >> 4) >= 16) up_sk = 4;
+    else if (I_moe <= 8192 && (D >> 4) >= 12) up_sk = 3;
+    if (up_sk <= 1) return false;
+    float* sk_buf = ergo_exl3_sk_scratch((size_t)up_sk * (size_t)M * (size_t)I_moe);
+    if (!sk_buf) return false;
+
+    __half* xh_f16 = reinterpret_cast<__half*>(xh_scratch);
+    dim3 pre_grid(D / 128, M);
+    if (row_ids_or_null) {
+        ergo_exl3_gather_hadamard128_pre_bf16_to_f16_kernel<<<pre_grid, 32, 0, stream>>>(
+            x_bf16_or_table, row_ids_or_null, up_suh, xh_f16, M, D);
+    } else {
+        ergo_exl3_hadamard128_pre_kernel<__nv_bfloat16, __half><<<pre_grid, 32, 0, stream>>>(
+            x_bf16_or_table, up_suh, xh_f16, M, D);
+    }
+
+    const uint32_t* up_tp = reinterpret_cast<const uint32_t*>(up_trellis);
+    dim3 up_grid(I_moe / 128, 1, up_sk);
+    auto launch_up = [&]<int MODE, int PARAM>() {
+        ergo_exl3_gemv_4w_mma_kernel<MODE, PARAM, true><<<up_grid, 128, 0, stream>>>(
+            xh_f16, up_tp, up_svh, sk_buf, nullptr, M, I_moe, D, up_sk, true);
+    };
+    switch (up_bpb) {
+        case 16:  launch_up.template operator()<0, 1>(); break;
+        case 24:  launch_up.template operator()<1, 1>(); break;
+        case 32:  launch_up.template operator()<0, 2>(); break;
+        case 40:  launch_up.template operator()<1, 2>(); break;
+        case 48:  launch_up.template operator()<0, 3>(); break;
+        case 56:  launch_up.template operator()<1, 3>(); break;
+        case 64:  launch_up.template operator()<0, 4>(); break;
+        case 80:  launch_up.template operator()<0, 5>(); break;
+        case 96:  launch_up.template operator()<0, 6>(); break;
+        case 112: launch_up.template operator()<0, 7>(); break;
+        case 128: launch_up.template operator()<0, 8>(); break;
+        default: return false;
+    }
+
+    dim3 bridge_grid(I_moe / 128, M);
+    ergo_exl3_splitk_reduce_fwht_to_pre_h128_f16_kernel<<<bridge_grid, 32, 0, stream>>>(
+        sk_buf, up_svh, dn_suh, xh_f16, M, I_moe, up_sk);
+
+    dispatch_ergo_exl3_gemv_4w_mma(
+        xh_f16, dn_trellis, dn_svh, out_f32, nullptr, M, D, I_moe, dn_bpb, false, stream);
+    return true;
+}
+
+__global__ static void ergo_transpose_bf16_kernel(
+    const __nv_bfloat16* __restrict__ src, __nv_bfloat16* __restrict__ dst, int rows, int cols) {
+    __shared__ __nv_bfloat16 tile[32][33];
+    int x = blockIdx.x * 32 + threadIdx.x;
+    int y = blockIdx.y * 32 + threadIdx.y;
+    if (x < cols && y < rows) {
+        tile[threadIdx.y][threadIdx.x] = src[(size_t)y * cols + x];
+    }
+    __syncthreads();
+    int ox = blockIdx.y * 32 + threadIdx.x;
+    int oy = blockIdx.x * 32 + threadIdx.y;
+    if (ox < rows && oy < cols) {
+        dst[(size_t)oy * rows + ox] = tile[threadIdx.x][threadIdx.y];
+    }
+}
+
+void ergo_transpose_bf16(
+    const __nv_bfloat16* src, __nv_bfloat16* dst, int rows, int cols, cudaStream_t stream) {
+    if (rows <= 0 || cols <= 0) return;
+    dim3 block(32, 32);
+    dim3 grid((cols + 31) / 32, (rows + 31) / 32);
+    ergo_transpose_bf16_kernel<<<grid, block, 0, stream>>>(src, dst, rows, cols);
+}
+
+__global__ static void ergo_gather_chunk_rows_bf16_kernel(
+    const __nv_bfloat16* __restrict__ chunk,
+    const int32_t* __restrict__ hot_map,
+    int draft_vocab, int row_start, int chunk_rows,
+    __nv_bfloat16* __restrict__ out, int D) {
+    int i = blockIdx.x;
+    if (i >= draft_vocab) return;
+    int target_row = hot_map[i];
+    int rel = target_row - row_start;
+    if (rel < 0 || rel >= chunk_rows) return;
+    const uint4* src4 = reinterpret_cast<const uint4*>(chunk + (size_t)rel * D);
+    uint4* dst4 = reinterpret_cast<uint4*>(out + (size_t)i * D);
+    int D8 = D >> 3;
+    for (int j = threadIdx.x; j < D8; j += blockDim.x) {
+        dst4[j] = src4[j];
+    }
+}
+
+void ergo_gather_chunk_rows_bf16(
+    const __nv_bfloat16* chunk, const int32_t* d_hot_map,
+    int draft_vocab, int row_start, int chunk_rows,
+    __nv_bfloat16* d_out, int D, cudaStream_t stream) {
+    if (draft_vocab <= 0 || chunk_rows <= 0 || D <= 0) return;
+    ergo_gather_chunk_rows_bf16_kernel<<<draft_vocab, 256, 0, stream>>>(
+        chunk, d_hot_map, draft_vocab, row_start, chunk_rows, d_out, D);
 }
 
 }

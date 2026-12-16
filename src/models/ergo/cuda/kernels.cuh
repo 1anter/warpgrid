@@ -74,7 +74,9 @@ void ergo_router_sigmoid_topk(
     int32_t* topk_ids,
     float* topk_wts,
     int T, int E, int K, float scaling_factor,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    float router_top_p = 1.0f,
+    int router_min_k = 0);
 
 void ergo_expert_output_rmsnorm_accum(
     const float* expert_out,
@@ -243,5 +245,24 @@ void ergo_argmax_bf16(
     const __nv_bfloat16* logits,
     int32_t* d_out_tok,
     int V, cudaStream_t stream);
+
+void ergo_transpose_bf16(
+    const __nv_bfloat16* src,
+    __nv_bfloat16* dst,
+    int rows, int cols, cudaStream_t stream);
+
+void ergo_gather_chunk_rows_bf16(
+    const __nv_bfloat16* chunk,
+    const int32_t* d_hot_map,
+    int draft_vocab, int row_start, int chunk_rows,
+    __nv_bfloat16* d_out, int D, cudaStream_t stream);
+
+bool ergo_exl3_expert_fused_mma(
+    const __nv_bfloat16* x_bf16_or_table,
+    const int32_t* row_ids_or_null,
+    const uint8_t* up_trellis, const uint16_t* up_suh, const uint16_t* up_svh, uint16_t up_bpb,
+    const uint8_t* dn_trellis, const uint16_t* dn_suh, const uint16_t* dn_svh, uint16_t dn_bpb,
+    float* xh_scratch, float* out_f32,
+    int M, int I_moe, int D, cudaStream_t stream);
 
 }

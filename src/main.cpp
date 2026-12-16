@@ -1170,8 +1170,8 @@ int main(int argc, char** argv) {
                     "  --dflash2 <dir>        DFlash2 speculative drafter directory\n"
                     "  --dspark <path>        DeepSeek-V4.1 DSpark speculative drafter path\n"
                     "  --engram <path>        DeepSeek-V4.1 Engram sidecar GGUF path\n"
-                    "  --router-top-p <F>     DeepSeek-V4.1 MoE router top-p expert pruning in (0.0, 1.0] (default: 1.0 = off)\n"
-                    "  --router-min-k <N>     DeepSeek-V4.1 MoE router minimum active experts per token (default: 0)\n"
+                    "  --router-top-p <F>     DeepSeek-V4.1/Ergo MoE router top-p expert pruning in (0.0, 1.0] (default: 1.0 = off)\n"
+                    "  --router-min-k <N>     DeepSeek-V4.1/Ergo MoE router minimum active experts per token (default: 0)\n"
                     "  --loop-sidecar <path>  Qwen4 Adaptive-Loop sidecar (.safetensors or directory)\n"
                     "  --loop-mode <M>        Qwen4 loop mode: auto (default), t1, t2, t3\n"
                     "  --draft-k <N>          Speculative draft width (default: 5..7)\n"
@@ -2251,8 +2251,12 @@ int main(int argc, char** argv) {
             emodel.tp_size = tp_size;
             emodel.tp_rank = tp_rank;
             emodel.tp_master = tp_master;
+            emodel.router_top_p = router_top_p;
+            emodel.router_min_k = router_min_k;
             if (!dflash2_dir.empty()) {
                 emodel.dflash2_dir = dflash2_dir;
+            } else if (!dspark_path.empty()) {
+                emodel.dflash2_dir = dspark_path;
             } else if (const char* ev = std::getenv("WARPGRID_ERGO_DSPARK_DIR"); ev && ev[0] != '\0') {
                 emodel.dflash2_dir = ev;
             }

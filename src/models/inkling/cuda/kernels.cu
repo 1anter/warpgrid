@@ -19467,6 +19467,99 @@ void launch_rdma_allreduce_bf16(
         d_ctrl, count, slot_bytes);
 }
 
+__global__ void rdma_allreduce_f32_kernel(
+    float* __restrict__ buf,
+    uint8_t* __restrict__ d_send_buf,
+    const uint8_t* __restrict__ d_recv_buf,
+    RdmaCtrlBlock* __restrict__ ctrl,
+    size_t count,
+    size_t slot_bytes)
+{
+    __shared__ int rdma_err;
+    if (threadIdx.x == 0) {
+        uint32_t err = 0u;
+        asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(err) : "l"(&ctrl->error_flag) : "memory");
+        rdma_err = (err != 0u) ? 1 : 0;
+    }
+    __syncthreads();
+    if (rdma_err) return;
+
+    const uint32_t seq = ctrl->gpu_seq;
+    const uint32_t tag = seq + 1u;
+    const uint32_t slot = seq & 1u;
+    float* sp = reinterpret_cast<float*>(d_send_buf + static_cast<size_t>(slot) * slot_bytes);
+    const float* rp = reinterpret_cast<const float*>(d_recv_buf + static_cast<size_t>(slot) * slot_bytes);
+
+    const bool vec_ok = ((reinterpret_cast<uintptr_t>(buf) & 15u) == 0u) && ((count & 3u) == 0u);
+    if (vec_ok) {
+        const size_t n_vec = count >> 2;
+        const float4* src4 = reinterpret_cast<const float4*>(buf);
+        float4* dst4 = reinterpret_cast<float4*>(sp);
+        for (size_t i = threadIdx.x; i < n_vec; i += blockDim.x) {
+            dst4[i] = src4[i];
+        }
+    } else {
+        for (size_t i = threadIdx.x; i < count; i += blockDim.x) {
+            sp[i] = buf[i];
+        }
+    }
+    __syncthreads();
+
+    if (threadIdx.x == 0) {
+        ctrl->gpu_seq = tag;
+        ctrl->bytes = static_cast<uint32_t>(count * 4u);
+        ctrl->slot = slot;
+        __threadfence_system();
+        asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(&ctrl->req_tag), "r"(tag) : "memory");
+        uint32_t done = 0u;
+        uint32_t err = 0u;
+        do {
+            asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(done) : "l"(&ctrl->done_tag) : "memory");
+            asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(err) : "l"(&ctrl->error_flag) : "memory");
+            if (static_cast<int32_t>(done - tag) < 0 && err == 0u) {
+                __nanosleep(32);
+            }
+        } while (static_cast<int32_t>(done - tag) < 0 && err == 0u);
+        rdma_err = (err != 0u) ? 1 : 0;
+        __threadfence_system();
+    }
+    __syncthreads();
+    if (rdma_err) return;
+
+    if (vec_ok) {
+        const size_t n_vec = count >> 2;
+        float4* dst4 = reinterpret_cast<float4*>(buf);
+        const float4* r4 = reinterpret_cast<const float4*>(rp);
+        for (size_t i = threadIdx.x; i < n_vec; i += blockDim.x) {
+            float4 a = dst4[i];
+            float4 b = r4[i];
+            a.x += b.x; a.y += b.y; a.z += b.z; a.w += b.w;
+            dst4[i] = a;
+        }
+    } else {
+        for (size_t i = threadIdx.x; i < count; i += blockDim.x) {
+            buf[i] += rp[i];
+        }
+    }
+}
+
+void launch_rdma_allreduce_f32(
+    void* buf,
+    void* d_send_buf,
+    const void* d_recv_buf,
+    RdmaCtrlBlock* d_ctrl,
+    size_t count,
+    size_t slot_bytes,
+    cudaStream_t stream)
+{
+    if (count == 0) return;
+    rdma_allreduce_f32_kernel<<<1, 256, 0, stream>>>(
+        reinterpret_cast<float*>(buf),
+        reinterpret_cast<uint8_t*>(d_send_buf),
+        reinterpret_cast<const uint8_t*>(d_recv_buf),
+        d_ctrl, count, slot_bytes);
+}
+
 __global__ void nvfp4_qkv_gemv_t1_kernel(
     const __nv_bfloat16* __restrict__ q_in,
     const __nv_bfloat16* __restrict__ k_in,

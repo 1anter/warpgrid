@@ -8,6 +8,7 @@
 #include <cuda_runtime.h>
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -69,7 +70,11 @@ public:
     __nv_bfloat16* ds_final_norm = nullptr;
     __nv_bfloat16* ds_markov_w1 = nullptr;
     __nv_bfloat16* ds_markov_w2 = nullptr;
+    __nv_bfloat16* d_markov_w2_pruned = nullptr;
+    __nv_bfloat16* d_markov_bias = nullptr;
+    __nv_bfloat16* d_markov_prev = nullptr;
     __nv_bfloat16* d_h_sel_ones = nullptr;
+    bool markov_enabled = true;
 
     std::vector<ErgoDsLayer> layers;
 
@@ -123,7 +128,8 @@ public:
         int max_ctx_chunk,
         int n_slots,
         const std::string& tokenizer_json_path = "",
-        bool fast_nvfp4 = true);
+        bool fast_nvfp4 = true,
+        std::function<void(const std::vector<int32_t>&, const int32_t*, __nv_bfloat16*)> gather_unembed_fn = nullptr);
 
     void store_context_kv(const __nv_bfloat16* aux_taps, int aux_stride, int T, int start_pos, int slot_id = 0);
 

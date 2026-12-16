@@ -701,4 +701,13 @@ void launch_rdma_allreduce_bf16(
     size_t slot_bytes,
     cudaStream_t stream);
 
+void launch_rdma_allreduce_f32(
+    void* buf,
+    void* d_send_buf,
+    const void* d_recv_buf,
+    RdmaCtrlBlock* d_ctrl,
+    size_t count,
+    size_t slot_bytes,
+    cudaStream_t stream);
+
 } // namespace ink
