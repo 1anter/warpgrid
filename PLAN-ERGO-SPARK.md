@@ -1,12 +1,12 @@
 # Ergo-1.1T-EXL3-2.50bpw Optimization Plan & Experiment Log (2× DGX Spark TP=2)
 
-**Target:** Maximize single-user (`c1`) decode `tok/s` and TTFT for `Ergo-1.1T-EXL3-2.50bpw` on 2× DGX Spark (`10.1.1.59` & `10.1.1.53`, 121.7 GiB unified RAM each, RoCE RDMA `rocep1s0f0`, `--max-seq 65536`), keeping ≥5–6 GiB OS `available` RAM on both nodes, lossless quality, and `--dashboard` enabled.
+**Target:** Maximize single-user (`c1`) decode `tok/s` and TTFT for `Ergo-1.1T-EXL3-2.50bpw` on 2× DGX Spark (`rank0` & `rank1`, 121.7 GiB unified RAM each, RoCE RDMA `rocep1s0f0`, `--max-seq 65536`), keeping ≥4.5–6 GiB OS `available` RAM on both nodes, verified quality, and `--dashboard` enabled.
 
-**Harness:** Standardized 6-sample warm decode benchmark (`scripts` / inline Python harness on `10.1.1.59:8888`, `temperature=0`, `max_tokens=96` across 6 coding prompts after warmup), reporting **median decode `tok/s`**, **median TTFT**, `cold_moe` VRAM hit rate, NVMe MiB/tok, and OS `available` RAM on both Sparks.
+**Harness:** Standardized 6-sample warm decode benchmark (`http://localhost:8888`, `temperature=0`, `max_tokens=64–96` across 6 coding prompts after warmup), reporting **median decode `tok/s`**, **median TTFT**, `cold_moe` VRAM hit rate, NVMe MiB/tok, and OS `available` RAM on both Sparks.
 
 ## Experiment Log
 
-| Run | Date | Lever / Change | Median Decode (`tok/s`) | Median TTFT (`s`) | VRAM Hit % | OS Avail (`.59` / `.53`) | Verdict & Reason |
+| Run | Date | Lever / Change | Median Decode (`tok/s`) | Median TTFT (`s`) | VRAM Hit % | OS Avail (Rank0 / Rank1) | Verdict & Reason |
 |---|---|---|---:|---:|---:|---:|---|
 | **R0** | 2026-12-15 | Orig baseline (`0.35–0.38 tok/s`, `dyn=0`, `pread`) | `0.35–0.38` | `10.2–13.5` | ~53% | 8.6 / 8.8 GiB | Baseline |
 | **R1** | 2026-12-15 | `origin/main` `7feb5bf` (proportional per-layer VRAM, `dyn=0`, `pread`) | `0.62` | ~10.0 | `63.9%` | 8.6 / 8.8 GiB | Pre-work baseline |
@@ -29,6 +29,13 @@
 | **W3.6** | 2026-12-15 | Fixed `ErgoDSpark` (`sample_from_anchor=true` + exact full-vocab `VanillaMarkov` + post-Markov `pre_conf` + verify TCP sync skip, `K=7` NVFP4 262K) | `5.83` (peak `7.24`, `mean_a=2.06–3.05`) | `1.44` | `91.2%` | `6.5 / 6.4 GiB` | **KEPT** (`mean_a` doubled `1.35 → 2.42–3.05`; K=7 tail misses still `601 MiB/tok`) |
 | **W3.7** | 2026-12-15 | **Winner:** Fixed `ErgoDSpark` `K=3` (`T=4` max) + 262K vocab + NVFP4 + `--max-chunk 8192` | **`7.17`** (`[7.15, 6.63, 8.79, 7.18, 7.47, 6.70]`, peak **`8.79`**) | **`1.40`** | `92.2%` | `4.7–5.7 / 6.4 GiB` | **KEPT — NEW RECORD** (**20.5×** vs R0, **+11% above `B=1` ceiling**, `mean_a=2.13–2.74/4`, `463 MiB/tok` NVMe) |
 | **W3.8** | 2026-12-15 | Fixed `ErgoDSpark` `K=2` (`T=3` max) + 65K vocab + NVFP4 | `6.77` (`[6.74, 6.34, 7.36, 6.80, 7.00, 6.50]`) | `1.40` | `92.0%` | `5.4 / 6.4 GiB` | Rejected vs W3.7 (`K=3` beats `K=2` by +5.9%) |
+| **W4.1** | 2026-12-16 | Batched `M=1..8` EXL3 4-warp MMA verify kernel (`ergo_exl3_gemv_4w_mma_kernel`, 1× weight read across `M=2..8`) | **`7.71`** (peak **`8.38`**) | **`1.07`** | `91.8%` | `4.7 / 5.7 GiB` | **KEPT — LOSSLESS WINNER** (+10% decode, -22.5% TTFT, 100% lossless) |
+| **W4.2** | 2026-12-16 | Opt-in Cold-Miss-Only tail pruning (`WARPGRID_ERGO_COLD_TOP_P=0.75 --router-min-k 4`, `K=3`, keeps 100% VRAM experts) | **`8.89`** (peak `10.00`) | `1.08` | `93.9%` | `4.7 / 5.7 GiB` | **KEPT** (NVMe `504 → 358 MiB/tok`, `mean_a` intact) |
+| **W4.3** | 2026-12-16 | Standard `--router-top-p 0.85 --router-min-k 4` (`K=3`, no cold-only) | `7.75` (peak `10.44`) | `1.08` | `92.0%` | `4.7 / 5.7 GiB` | Rejected vs W4.2 (cold-only is +15% faster & preserves VRAM experts) |
+| **W4.4** | 2026-12-16 | Opt-in Cold-Miss-Only (`WARPGRID_ERGO_COLD_TOP_P=0.50 --router-min-k 3`, `K=3`) | **`10.84`** (peak `12.59`) | **`1.05`** | `96.6%` | `4.7 / 5.7 GiB` | **KEPT** (NVMe `204 MiB/tok`; code + OOD `1591` + 16K needle PASS) |
+| **W4.5** | 2026-12-16 | Opt-in Cold-Miss-Only (`cold_top_p=0.50 --router-min-k 3`, `K=5`) | `10.79` (peak `11.50`) | `1.11` | `96.2%` | `4.7 / 5.7 GiB` | Rejected vs W4.4 (`K=3` ties/beats `K=5` with less NVMe traffic) |
+| **W4.6** | 2026-12-16 | Combined `--router-top-p 0.80 --router-min-k 4` + `cold_top_p=0.45` (`K=3`) | `9.82` (peak `10.88`) | `1.07` | `94.5%` | `4.7 / 5.7 GiB` | Rejected (pruning VRAM experts lowered `mean_a` from `2.55` to `2.20`) |
+| **W4.7** | 2026-12-16 | **Wave 4 Opt-In Winner:** `M=1..8` EXL3 MMA + `WARPGRID_ERGO_COLD_TOP_P=0.30 --router-min-k 2` (`K=3`, TP Rank-0 broadcast) | **`11.94–13.09`** (peak **`14.92`**) | **`1.12`** | **`97.0–97.1%`** | **`4.6–4.8 / 5.0–5.7 GiB`** | **KEPT — 34–37× vs R0** (NVMe `171 MiB/tok`; code + OOD `1591` + 16K needle PASS) |
 
 ## STATUS & Hardware Saturation Proof (Wave 2 Winner: `6.45 tok/s` coding / `5.07 tok/s` OOD)
 

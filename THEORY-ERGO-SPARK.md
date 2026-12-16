@@ -1,6 +1,6 @@
 # Ergo-1.1T-EXL3-2.50bpw Theoretical Ceilings on 2× DGX Spark (`sm_121a`, TP=2)
 
-## 1. Measured Hardware (`spark-e068` `10.1.1.59` + `spark-e020` `10.1.1.53`)
+## 1. Measured Hardware (2× NVIDIA DGX Spark TP=2)
 
 | Metric | Measured (per Spark) | Aggregate (2× Spark TP=2) | Source |
 |---|---:|---:|---|
@@ -44,7 +44,7 @@
 
 ## 4. 100% Wall-Time X-Ray of Current Baseline (`2.14–2.45 tok/s`, `WARPGRID_ERGO_PROFILE=40`)
 
-Measured on `spark-e068` (`10.1.1.59`, commit `2733e32`, `--vram-budget 84 --max-slots 4`, `GPU0_VRAM=3421`, `dyn=779`, `NVMe_overflow=4643`):
+Measured on Rank 0 (commit `2733e32`, `--vram-budget 84 --max-slots 4`, `GPU0_VRAM=3421`, `dyn=779`, `NVMe_overflow=4643`):
 
 | Component | Median ms / tok | Share of Step | Notes |
 |---|---:|---:|---|
