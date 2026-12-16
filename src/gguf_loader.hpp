@@ -1071,10 +1071,15 @@ inline float q8_fmac(float a, float b, float acc) {
 
 // Portable reference for one (row, token): same integer sums, scalar fp32 accumulation. Never inlined so
 // every caller (any tile width) runs the exact same instruction sequence.
+#if defined(__GNUC__) && !defined(__clang__)
+#define WG_GGUF_NO_TREE_VECT __attribute__((optimize("no-tree-vectorize")))
+#else
+#define WG_GGUF_NO_TREE_VECT
+#endif
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((noinline))
 #endif
-inline float q8_dot_scalar(uint32_t type, const uint8_t* row, const Q8ActRow& x, int64_t K) {
+WG_GGUF_NO_TREE_VECT inline float q8_dot_scalar(uint32_t type, const uint8_t* row, const Q8ActRow& x, int64_t K) {
     float acc = 0.0f, mins = 0.0f;
     int w[32];
     if (type == GGML_Q4_K || type == GGML_Q5_K) {
@@ -1413,7 +1418,7 @@ __attribute__((target(WG_AVX512_TARGET), flatten)) void q8_avx512_entry(const ui
 // ---------------------------------------------------------------------------
 struct Q8IntScalar {
     template <int kType>
-    static inline int legacy(const uint8_t* p, const int8_t* y) {
+    WG_GGUF_NO_TREE_VECT static inline int legacy(const uint8_t* p, const int8_t* y) {
         int isum = 0;
         if constexpr (kType == GGML_Q8_0) {
             for (int j = 0; j < 32; ++j) isum += (int)(int8_t)p[2 + j] * y[j];
@@ -1424,7 +1429,7 @@ struct Q8IntScalar {
         }
         return isum;
     }
-    static inline void q4k_pair(const uint8_t* q, const int8_t* y, int& i0, int& i1) {
+    WG_GGUF_NO_TREE_VECT static inline void q4k_pair(const uint8_t* q, const int8_t* y, int& i0, int& i1) {
         i0 = 0;
         i1 = 0;
         for (int l = 0; l < 32; ++l) {
@@ -1432,7 +1437,7 @@ struct Q8IntScalar {
             i1 += (q[l] >> 4) * y[32 + l];
         }
     }
-    static inline void q6k_group(const uint8_t* ql, const uint8_t* qh, int g, const int8_t* y, int& sa, int& sbb) {
+    WG_GGUF_NO_TREE_VECT static inline void q6k_group(const uint8_t* ql, const uint8_t* qh, int g, const int8_t* y, int& sa, int& sbb) {
         sa = 0;
         sbb = 0;
         for (int l = 0; l < 32; ++l) {
