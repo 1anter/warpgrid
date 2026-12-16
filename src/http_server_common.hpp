@@ -137,6 +137,33 @@ struct RequestTelemetryInput {
 
 // Shared HTTP/SSE transport, authentication, CORS, observability routes, and
 // socket lifecycle base class for OpenAIServer<ModelT> and DeepSeekOpenAIServer.
+inline int resolve_requested_max_tokens(const json::Value& req, int max_seq_len) {
+    const int fallback = std::max(1, max_seq_len);
+    if (req.contains("max_tokens") && req["max_tokens"].is_number()) {
+        return req["max_tokens"].as_int(fallback);
+    }
+    if (req.contains("max_completion_tokens") && req["max_completion_tokens"].is_number()) {
+        return req["max_completion_tokens"].as_int(fallback);
+    }
+    return fallback;
+}
+
+inline bool parse_bind_ipv4_address(const std::string& host, uint32_t& out_addr, std::string& out_err) {
+    out_err.clear();
+    if (host.empty() || host == "0.0.0.0") {
+        out_addr = static_cast<uint32_t>(INADDR_ANY);
+        return true;
+    }
+    const std::string resolved = (host == "localhost") ? std::string("127.0.0.1") : host;
+    in_addr parsed{};
+    if (::inet_pton(AF_INET, resolved.c_str(), &parsed) != 1) {
+        out_err = "invalid IPv4 bind address for --host: '" + host + "'";
+        return false;
+    }
+    out_addr = parsed.s_addr;
+    return true;
+}
+
 class HttpServerBase {
 public:
     static constexpr int kDefaultMaxConcurrentConnections = 256;
@@ -159,6 +186,7 @@ protected:
 
     std::string served_name_;
     int port_;
+    std::string bind_host_ = "127.0.0.1";
     std::string api_key_;
     bool dashboard_enabled_ = false;
     std::string dashboard_cors_origin_;
@@ -168,6 +196,7 @@ protected:
 
     // Fail-closed GPU/worker health state
     std::atomic<bool> healthy_{true};
+    std::atomic<bool> draining_{false};
     mutable std::mutex health_mu_;
     std::string unhealthy_reason_;
 
@@ -249,6 +278,14 @@ public:
         join_client_threads();
     }
 
+    void set_bind_host(std::string host) {
+        bind_host_ = host.empty() ? std::string("127.0.0.1") : std::move(host);
+    }
+
+    const std::string& bind_host() const {
+        return bind_host_;
+    }
+
     void set_max_connections(int max_conn) {
         std::lock_guard<std::mutex> lk(conn_mu_);
         max_connections_ = std::clamp(max_conn, 1, kMaxConfigurableConnections);
@@ -315,6 +352,27 @@ public:
     std::string unhealthy_reason() const {
         std::lock_guard<std::mutex> lk(health_mu_);
         return unhealthy_reason_;
+    }
+
+    bool is_draining() const {
+        return draining_.load(std::memory_order_acquire);
+    }
+
+    void begin_drain(const std::string& reason = "server draining") {
+        draining_.store(true, std::memory_order_release);
+        mark_unhealthy(reason.empty() ? "server draining" : reason);
+    }
+
+    void request_graceful_shutdown(const std::string& reason = "server shutting down",
+                                   int drain_grace_ms = 5000) {
+        begin_drain(reason);
+        if (drain_grace_ms > 0) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(drain_grace_ms);
+            while (active_connections() > 0 && std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+        }
+        request_stop();
     }
 
     void request_stop() {
@@ -536,11 +594,17 @@ public:
 #endif
         sockaddr_in addr{};
         addr.sin_family = AF_INET;
-        addr.sin_addr.s_addr = INADDR_ANY;
+        uint32_t bind_addr = static_cast<uint32_t>(INADDR_ANY);
+        std::string bind_err;
+        if (!parse_bind_ipv4_address(bind_host_, bind_addr, bind_err)) {
+            close_fd(sfd);
+            throw std::runtime_error(bind_err);
+        }
+        addr.sin_addr.s_addr = bind_addr;
         addr.sin_port = htons(static_cast<uint16_t>(port_));
         if (::bind(sfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
             close_fd(sfd);
-            throw std::runtime_error("bind failed on port " + std::to_string(port_));
+            throw std::runtime_error("bind failed on " + bind_host_ + ":" + std::to_string(port_));
         }
         ::listen(sfd, 128);
         {
@@ -951,6 +1015,62 @@ protected:
     virtual void on_before_start() {}
     virtual void on_request_stop() {}
     virtual void log_listening() const = 0;
+};
+
+namespace detail {
+inline std::atomic<int>& shutdown_signal_slot() {
+    static std::atomic<int> sig{0};
+    return sig;
+}
+inline void shutdown_signal_handler(int signo) {
+    shutdown_signal_slot().store(signo != 0 ? signo : SIGTERM, std::memory_order_relaxed);
+}
+}
+
+inline int shutdown_signal_received() {
+    return detail::shutdown_signal_slot().load(std::memory_order_acquire);
+}
+
+inline void reset_shutdown_signal() {
+    detail::shutdown_signal_slot().store(0, std::memory_order_release);
+}
+
+inline void trigger_shutdown_signal_for_test(int signo) {
+    detail::shutdown_signal_slot().store(signo, std::memory_order_release);
+}
+
+inline void install_shutdown_signal_handlers() {
+    std::signal(SIGTERM, detail::shutdown_signal_handler);
+    std::signal(SIGINT, detail::shutdown_signal_handler);
+}
+
+class SignalShutdownGuard {
+    HttpServerBase& server_;
+    std::atomic<bool> done_{false};
+    std::thread watcher_;
+
+public:
+    explicit SignalShutdownGuard(HttpServerBase& server) : server_(server) {
+        install_shutdown_signal_handlers();
+        watcher_ = std::thread([this]() {
+            while (!done_.load(std::memory_order_acquire)) {
+                int sig = shutdown_signal_received();
+                if (sig != 0) {
+                    const char* name = (sig == SIGINT) ? "SIGINT" : "SIGTERM";
+                    fprintf(stderr, "[warpgrid] Received %s — draining (/health -> 503) and shutting down...\n", name);
+                    fflush(stderr);
+                    server_.request_graceful_shutdown(std::string("server draining (") + name + ")");
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            }
+        });
+    }
+
+    ~SignalShutdownGuard() {
+        done_.store(true, std::memory_order_release);
+        if (watcher_.joinable()) watcher_.join();
+    }
 };
 
 // Shared UTF-8-safe incremental SSE delta writer + keepalive tracker.

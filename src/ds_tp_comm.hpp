@@ -362,10 +362,61 @@ public:
         }
     }
 
-    void recv_cmd(DsTpStepCmd& cmd, std::vector<int32_t>& toks) {
+    static bool recv_all_interruptible(socket_t fd, void* buf, size_t n, const std::atomic<int>* abort_signal) {
+        uint8_t* p = static_cast<uint8_t*>(buf);
+        size_t got = 0;
+        while (got < n) {
+            if (abort_signal && abort_signal->load(std::memory_order_acquire) != 0) {
+                return false;
+            }
+#ifndef _WIN32
+            if (abort_signal) {
+                pollfd pfd{};
+                pfd.fd = fd;
+                pfd.events = POLLIN;
+                int pr = ::poll(&pfd, 1, 200);
+                if (pr == 0) continue;
+                if (pr < 0) {
+                    if (errno == EINTR) continue;
+                    return false;
+                }
+                if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) && !(pfd.revents & POLLIN)) {
+                    return false;
+                }
+            }
+#endif
+            ssize_t r = ::recv(fd, reinterpret_cast<char*>(p + got), static_cast<int>(n - got), 0);
+            if (r == 0) return false;
+            if (r < 0) {
+#ifndef _WIN32
+                if (errno == EINTR) continue;
+#endif
+                return false;
+            }
+            got += static_cast<size_t>(r);
+        }
+        return true;
+    }
+
+    bool recv_cmd(DsTpStepCmd& cmd, std::vector<int32_t>& toks, const std::atomic<int>* abort_signal = nullptr) {
+        if (abort_signal) {
+            if (!recv_all_interruptible(master_fd_, &cmd, sizeof(cmd), abort_signal)) {
+                cmd.op = DsTpOp::Shutdown;
+                toks.clear();
+                return false;
+            }
+            toks.resize((size_t)std::max(0, cmd.n_toks));
+            if (!toks.empty() && !recv_all_interruptible(master_fd_, toks.data(), toks.size() * sizeof(int32_t), abort_signal)) {
+                cmd.op = DsTpOp::Shutdown;
+                toks.clear();
+                return false;
+            }
+            return true;
+        }
         recv_all(master_fd_, &cmd, sizeof(cmd));
         toks.resize((size_t)std::max(0, cmd.n_toks));
         if (!toks.empty()) recv_all(master_fd_, toks.data(), toks.size() * sizeof(int32_t));
+        return true;
     }
 
     int primary_peer_fd() const {

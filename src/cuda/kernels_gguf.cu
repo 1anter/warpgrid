@@ -8490,6 +8490,31 @@ __global__ void k_rdma_pack_bf16_signal(const float* __restrict__ src,
     }
 }
 
+__device__ __forceinline__ uint64_t rdma_globaltimer_ns() {
+    uint64_t t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    return t;
+}
+
+static constexpr uint64_t kRdmaSpinTimeoutNs = 30ULL * 1000000000ULL;
+
+__device__ __forceinline__ uint32_t rdma_wait_seq_or_abort(const uint32_t* __restrict__ ctrl_done,
+                                                           uint32_t target_seq,
+                                                           const uint32_t* __restrict__ ctrl_abort) {
+    const uint64_t t0 = rdma_globaltimer_ns();
+    while ((int32_t)(ld_acquire_sys_u32(ctrl_done) - target_seq) < 0) {
+        uint32_t ab = ld_acquire_sys_u32(ctrl_abort);
+        if (ab != 0u) return ab;
+        if (rdma_globaltimer_ns() - t0 >= kRdmaSpinTimeoutNs) {
+            st_release_sys_u32(const_cast<uint32_t*>(ctrl_abort), 2u);
+            __threadfence_system();
+            return 2u;
+        }
+        __nanosleep(64);
+    }
+    return 0u;
+}
+
 __global__ void k_rdma_wait_add_bf16(const uint16_t* __restrict__ send_arena,
                                      const uint16_t* __restrict__ recv_arena,
                                      float* __restrict__ dst,
@@ -8501,13 +8526,7 @@ __global__ void k_rdma_wait_add_bf16(const uint16_t* __restrict__ send_arena,
     uint32_t tid = threadIdx.x;
     __shared__ uint32_t s_aborted;
     if (tid == 0u) {
-        uint32_t ab = 0u;
-        while ((int32_t)(ld_acquire_sys_u32(ctrl_done) - cur_seq) < 0) {
-            ab = ld_acquire_sys_u32(ctrl_abort);
-            if (ab != 0u) break;
-            __nanosleep(64);
-        }
-        s_aborted = ab;
+        s_aborted = rdma_wait_seq_or_abort(ctrl_done, cur_seq, ctrl_abort);
     }
     __syncthreads();
     if (s_aborted != 0u) return;
@@ -8614,9 +8633,7 @@ __global__ void k_rdma_big_wait(uint32_t lag, const uint32_t* __restrict__ d_big
                                 const uint32_t* __restrict__ ctrl_abort) {
     if (threadIdx.x == 0u) {
         uint32_t target = *d_big_seq - lag;
-        while ((int32_t)(ld_acquire_sys_u32(ctrl_big_done) - target) < 0) {
-            if (ld_acquire_sys_u32(ctrl_abort) != 0u) return;
-        }
+        (void)rdma_wait_seq_or_abort(ctrl_big_done, target, ctrl_abort);
     }
 }
 
@@ -8700,10 +8717,7 @@ __global__ void k_rdma_bcast_send_f32(const float* __restrict__ src0, uint32_t n
         *ctrl_elems = total_u16;
         __threadfence_system();
         st_release_sys_u32(ctrl_doorbell, next_seq);
-        while ((int32_t)(ld_acquire_sys_u32(ctrl_done) - next_seq) < 0) {
-            if (ld_acquire_sys_u32(ctrl_abort) != 0u) break;
-            __nanosleep(64);
-        }
+        (void)rdma_wait_seq_or_abort(ctrl_done, next_seq, ctrl_abort);
     }
 }
 
@@ -8724,13 +8738,7 @@ __global__ void k_rdma_bcast_recv_f32(float* __restrict__ dst0, uint32_t n0,
         *ctrl_elems = 2u;
         __threadfence_system();
         st_release_sys_u32(ctrl_doorbell, next_seq);
-        uint32_t ab = 0u;
-        while ((int32_t)(ld_acquire_sys_u32(ctrl_done) - next_seq) < 0) {
-            ab = ld_acquire_sys_u32(ctrl_abort);
-            if (ab != 0u) break;
-            __nanosleep(64);
-        }
-        s_aborted = ab;
+        s_aborted = rdma_wait_seq_or_abort(ctrl_done, next_seq, ctrl_abort);
     }
     __syncthreads();
     if (s_aborted != 0u) return;
@@ -8766,10 +8774,7 @@ __global__ void k_rdma_bcast_signal_wait(uint32_t total_u16,
         *ctrl_elems = total_u16;
         __threadfence_system();
         st_release_sys_u32(ctrl_doorbell, next_seq);
-        while ((int32_t)(ld_acquire_sys_u32(ctrl_done) - next_seq) < 0) {
-            if (ld_acquire_sys_u32(ctrl_abort) != 0u) break;
-            __nanosleep(64);
-        }
+        (void)rdma_wait_seq_or_abort(ctrl_done, next_seq, ctrl_abort);
     }
 }
 
@@ -8845,13 +8850,7 @@ __global__ void k_rdma_exchange_2_f32(const float* __restrict__ src0, const floa
         *ctrl_elems = n * 4u;
         __threadfence_system();
         st_release_sys_u32(ctrl_doorbell, next_seq);
-        uint32_t ab = 0u;
-        while ((int32_t)(ld_acquire_sys_u32(ctrl_done) - next_seq) < 0) {
-            ab = ld_acquire_sys_u32(ctrl_abort);
-            if (ab != 0u) break;
-            __nanosleep(64);
-        }
-        s_aborted = ab;
+        s_aborted = rdma_wait_seq_or_abort(ctrl_done, next_seq, ctrl_abort);
     }
     __syncthreads();
     if (s_aborted != 0u) return;
@@ -9444,13 +9443,7 @@ __global__ void k_rdma_wait_add_hc_post_bf16(const uint16_t* __restrict__ send_a
     uint32_t cur_seq = *d_seq_counter;
     __shared__ uint32_t s_aborted;
     if (threadIdx.x == 0u) {
-        uint32_t ab = 0u;
-        while ((int32_t)(ld_acquire_sys_u32(ctrl_done) - cur_seq) < 0) {
-            ab = ld_acquire_sys_u32(ctrl_abort);
-            if (ab != 0u) break;
-            __nanosleep(64);
-        }
-        s_aborted = ab;
+        s_aborted = rdma_wait_seq_or_abort(ctrl_done, cur_seq, ctrl_abort);
     }
     __syncthreads();
     if (s_aborted != 0u) return;
