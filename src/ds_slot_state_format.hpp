@@ -120,6 +120,9 @@ struct DsSlotStateLayout {
     int sliding_window = 0;
     size_t kv_ring_cap = 0;
     size_t comp_raw_cap = 0;
+    const int32_t* comp_block_table = nullptr;
+    int comp_block_table_len = 0;
+    uint32_t comp_block_tokens = 64u;
 };
 
 inline void ds_slot_swa_window(const DsSlotStateLayout& layout, int valid_len,
@@ -318,21 +321,37 @@ inline bool ds_export_slot_state_host(const DsSlotStateLayout& layout,
             size_t max_comp = (size_t)(layout.max_seq_len / ratio) + 16u;
             size_t n_comp = std::min(max_comp, (size_t)(valid_len / ratio));
             if (n_comp > 0) {
+                const bool paged = (layout.comp_block_table != nullptr && layout.comp_block_tokens >= (uint32_t)ratio);
+                const size_t epb = paged ? (size_t)(layout.comp_block_tokens / (uint32_t)ratio) : n_comp;
+                auto copy_comp_out = [&](const uint8_t* pool_base, size_t row_bytes) -> bool {
+                    if (!paged) {
+                        size_t nb = n_comp * row_bytes;
+                        std::memcpy(out.data() + off, pool_base + (size_t)slot_id * max_comp * row_bytes, nb);
+                        off += nb;
+                        return true;
+                    }
+                    size_t done = 0;
+                    int lb = 0;
+                    while (done < n_comp) {
+                        if (lb >= layout.comp_block_table_len) return false;
+                        int32_t pb = layout.comp_block_table[lb];
+                        if (pb < 0) return false;
+                        size_t cnt = std::min(epb, n_comp - done);
+                        size_t nb = cnt * row_bytes;
+                        std::memcpy(out.data() + off, pool_base + (size_t)pb * epb * row_bytes, nb);
+                        off += nb;
+                        done += cnt;
+                        ++lb;
+                    }
+                    return true;
+                };
                 if (kv.comp_kv) {
-                    size_t nb = n_comp * (size_t)layout.head_dim * sizeof(uint8_t);
-                    std::memcpy(out.data() + off, kv.comp_kv + (size_t)slot_id * max_comp * (size_t)layout.head_dim, nb);
-                    off += nb;
-                    size_t sc_nb = n_comp * 8u * sizeof(float);
-                    std::memcpy(out.data() + off, kv.comp_kv_scales + (size_t)slot_id * max_comp * 8u, sc_nb);
-                    off += sc_nb;
+                    if (!copy_comp_out(kv.comp_kv, (size_t)layout.head_dim * sizeof(uint8_t))) return false;
+                    if (!copy_comp_out(reinterpret_cast<const uint8_t*>(kv.comp_kv_scales), 8u * sizeof(float))) return false;
                 } else {
-                    size_t nb = n_comp * (size_t)layout.head_dim * sizeof(uint16_t);
-                    std::memcpy(out.data() + off, kv.comp_kv_f16 + (size_t)slot_id * max_comp * (size_t)layout.head_dim, nb);
-                    off += nb;
+                    if (!copy_comp_out(reinterpret_cast<const uint8_t*>(kv.comp_kv_f16), (size_t)layout.head_dim * sizeof(uint16_t))) return false;
                 }
-                size_t ik_nb = n_comp * (size_t)layout.index_head_dim * sizeof(uint16_t);
-                std::memcpy(out.data() + off, kv.comp_ik + (size_t)slot_id * max_comp * (size_t)layout.index_head_dim, ik_nb);
-                off += ik_nb;
+                if (!copy_comp_out(reinterpret_cast<const uint8_t*>(kv.comp_ik), (size_t)layout.index_head_dim * sizeof(uint16_t))) return false;
             }
             size_t tail_start = (size_t)(valid_len / ratio) * (size_t)ratio;
             size_t tail_rows = std::min((size_t)valid_len - tail_start, layout.comp_raw_cap);
@@ -409,30 +428,66 @@ inline bool ds_import_slot_state_host(const DsSlotStateLayout& layout,
             size_t max_comp = (size_t)(layout.max_seq_len / ratio) + 16u;
             size_t n_comp = std::min(max_comp, (size_t)(valid_len / ratio));
             if (n_comp > 0) {
+                const bool paged = (layout.comp_block_table != nullptr && layout.comp_block_tokens >= (uint32_t)ratio);
+                const size_t epb = paged ? (size_t)(layout.comp_block_tokens / (uint32_t)ratio) : n_comp;
+                auto copy_comp_in = [&](uint8_t* pool_base, size_t row_bytes) -> bool {
+                    if (!paged) {
+                        size_t nb = n_comp * row_bytes;
+                        std::memcpy(pool_base + (size_t)slot_id * max_comp * row_bytes, in.data() + off, nb);
+                        off += nb;
+                        return true;
+                    }
+                    size_t done = 0;
+                    int lb = 0;
+                    while (done < n_comp) {
+                        if (lb >= layout.comp_block_table_len) return false;
+                        int32_t pb = layout.comp_block_table[lb];
+                        if (pb < 0) return false;
+                        size_t cnt = std::min(epb, n_comp - done);
+                        size_t nb = cnt * row_bytes;
+                        std::memcpy(pool_base + (size_t)pb * epb * row_bytes, in.data() + off, nb);
+                        off += nb;
+                        done += cnt;
+                        ++lb;
+                    }
+                    return true;
+                };
                 if (kv.comp_kv) {
-                    size_t nb = n_comp * (size_t)layout.head_dim * sizeof(uint8_t);
-                    std::memcpy(kv.comp_kv + (size_t)slot_id * max_comp * (size_t)layout.head_dim, in.data() + off, nb);
-                    off += nb;
-                    size_t sc_nb = n_comp * 8u * sizeof(float);
-                    std::memcpy(kv.comp_kv_scales + (size_t)slot_id * max_comp * 8u, in.data() + off, sc_nb);
-                    off += sc_nb;
+                    if (!copy_comp_in(kv.comp_kv, (size_t)layout.head_dim * sizeof(uint8_t))) return false;
+                    if (!copy_comp_in(reinterpret_cast<uint8_t*>(kv.comp_kv_scales), 8u * sizeof(float))) return false;
                 } else {
-                    size_t nb = n_comp * (size_t)layout.head_dim * sizeof(uint16_t);
-                    std::memcpy(kv.comp_kv_f16 + (size_t)slot_id * max_comp * (size_t)layout.head_dim, in.data() + off, nb);
-                    off += nb;
+                    if (!copy_comp_in(reinterpret_cast<uint8_t*>(kv.comp_kv_f16), (size_t)layout.head_dim * sizeof(uint16_t))) return false;
                 }
-                size_t ik_elems = n_comp * (size_t)layout.index_head_dim;
-                uint16_t* dst_ik = kv.comp_ik + (size_t)slot_id * max_comp * (size_t)layout.index_head_dim;
                 if (is_ik_f16) {
-                    std::memcpy(dst_ik, in.data() + off, ik_elems * sizeof(uint16_t));
-                    off += ik_elems * sizeof(uint16_t);
-                } else {
+                    if (!copy_comp_in(reinterpret_cast<uint8_t*>(kv.comp_ik), (size_t)layout.index_head_dim * sizeof(uint16_t))) return false;
+                } else if (!paged) {
+                    size_t ik_elems = n_comp * (size_t)layout.index_head_dim;
+                    uint16_t* dst_ik = kv.comp_ik + (size_t)slot_id * max_comp * (size_t)layout.index_head_dim;
                     for (size_t i = 0; i < ik_elems; ++i) {
                         float v = 0.0f;
                         std::memcpy(&v, in.data() + off + i * sizeof(float), sizeof(float));
                         dst_ik[i] = ds_fp32_to_fp16_rn(v);
                     }
                     off += ik_elems * sizeof(float);
+                } else {
+                    size_t done = 0;
+                    int lb = 0;
+                    while (done < n_comp) {
+                        if (lb >= layout.comp_block_table_len) return false;
+                        int32_t pb = layout.comp_block_table[lb];
+                        if (pb < 0) return false;
+                        size_t cnt = std::min(epb, n_comp - done);
+                        size_t elems = cnt * (size_t)layout.index_head_dim;
+                        uint16_t* dst_ik = kv.comp_ik + (size_t)pb * epb * (size_t)layout.index_head_dim;
+                        for (size_t i = 0; i < elems; ++i) {
+                            float v = 0.0f;
+                            std::memcpy(&v, in.data() + off + i * sizeof(float), sizeof(float));
+                            dst_ik[i] = ds_fp32_to_fp16_rn(v);
+                        }
+                        off += elems * sizeof(float);
+                        done += cnt;
+                        ++lb;
+                    }
                 }
             }
             if (kv.comp_raw_kv) {

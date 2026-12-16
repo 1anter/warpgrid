@@ -94,7 +94,8 @@ struct GenericRunOptions {
     int vk_prefill_min_t = 0;         // --vk-prefill-min-t <N>
     double vulkan_budget_gb = 0.0;    // --vram-budget <GB>
     double ram_budget_gb = 0.0;       // --ram-budget <GB>
-    double kv_budget_gb = 0.0;        // --kv-budget-gb <GB>
+    double kv_budget_gb = 0.0;
+    int dspark_conf_mode = -1;        // --kv-budget-gb <GB>
     std::string ssd_cache_dir;        // --ssd-cache <dir>
     double ssd_cache_gb = 8.0;        // --ssd-cache-gb <GB>
     std::string draft_model_path;     // --draft-model <small.gguf>
@@ -897,6 +898,7 @@ int main(int argc, char** argv) {
     double ssd_cache_gb = 8.0;
     double hicache_ram_gb = -1.0;
     double kv_budget_gb = 0.0;
+    int dspark_conf_mode = -1;
     int bench_tokens = 128;
     int bench_prefill = 0;
     int draft_k = 0;
@@ -1072,6 +1074,12 @@ int main(int argc, char** argv) {
         else if (a == "--no-gemv") no_gemv = true;
         else if (a == "--no-graph") no_graph = true;
         else if (a == "--kv-budget-gb" && i + 1 < argc) kv_budget_gb = std::stod(argv[++i]);
+        else if (a == "--dspark-conf" && i + 1 < argc) {
+            std::string v = argv[++i];
+            if (v == "0" || v == "off" || v == "false") dspark_conf_mode = 0;
+            else if (v == "1" || v == "on" || v == "true") dspark_conf_mode = 1;
+            else dspark_conf_mode = -1;
+        }
         else if (a == "--head-nvfp4") head_nvfp4 = true;
         else if (a == "--head-screen") head_screen = true;
         else if (a == "--head-screen-offload") { head_screen = true; head_screen_offload = true; }
@@ -1486,7 +1494,10 @@ int main(int argc, char** argv) {
             ds->router_top_p = router_top_p;
             ds->router_min_k = router_min_k;
             ds->disable_vision = disable_vision;
-            ds->load(model_dir, max_seq, max_chunk, max_slots);
+            ds->kv_budget_gb = kv_budget_gb;
+            ds->dspark_conf_mode = dspark_conf_mode;
+            int ds_chunk = max_chunk_explicit ? max_chunk : 2048;
+            ds->load(model_dir, max_seq, ds_chunk, max_slots);
             if (tp_size > 1 && tp_rank > 0) {
                 ds->run_tp_worker();
                 return 0;

@@ -110,7 +110,8 @@ void launch_indexer_score_topk(const float* idx_q, const uint16_t* comp_ik, cons
                                uint32_t T, uint32_t start_pos, uint32_t n_comp, uint32_t max_comp,
                                uint32_t n_idx_head, uint32_t idx_dim, uint32_t ratio,
                                uint32_t sliding_window, uint32_t top_k, float iw_scale, cudaStream_t stream,
-                               bool force_single_cta = false);
+                               bool force_single_cta = false,
+                               const int32_t* slot_bt = nullptr, uint32_t epb = 0u);
 
 void launch_mqa_flash_mma_prefill(const float* q, const uint16_t* kv_cache, const uint16_t* comp_kv,
                                   const int32_t* topk_sel, const float* sinks, float* out,
@@ -136,7 +137,8 @@ void launch_mqa_sink_comp_attn(const float* q, const uint16_t* kv_cache, const u
                                uint32_t kv_ring_cap = 0u);
 
 void launch_kv_write_f16(const float* src, uint16_t* kv_cache_slot, uint32_t T, uint32_t start_pos,
-                         uint32_t head_dim, cudaStream_t stream, uint32_t ring_cap = 0u);
+                         uint32_t head_dim, cudaStream_t stream, uint32_t ring_cap = 0u,
+                         const int32_t* slot_bt = nullptr, uint32_t epb = 0u);
 
 void launch_router_sqrtsoftplus_topk(const float* logits, const float* bias,
                                      int32_t* out_ids, float* out_w,
@@ -262,7 +264,8 @@ void launch_comp_scatter_rope_dpos(const float* new_kv, const float* new_ik,
                                    uint16_t* dst_comp_kv_base, uint16_t* dst_comp_ik_base,
                                    const int32_t* d_pos_slot, uint32_t T, uint32_t max_new,
                                    uint32_t max_comp, uint32_t ratio, uint32_t head_dim,
-                                   uint32_t idx_dim, uint32_t n_rot, float freq_base, cudaStream_t stream);
+                                   uint32_t idx_dim, uint32_t n_rot, float freq_base, cudaStream_t stream,
+                                   const int32_t* comp_bt = nullptr, uint32_t max_blocks_per_slot = 0u);
 
 void launch_comp_group_reduce_batched(const float* raw_kv_base, const float* raw_score_base, const float* norm_w,
                                       float* out_comp_kv, const int32_t* slots, const int32_t* positions,
@@ -273,7 +276,8 @@ void launch_comp_scatter_rope_batched(const float* new_kv, const float* new_ik,
                                       uint16_t* dst_comp_kv_base, uint16_t* dst_comp_ik_base,
                                       const int32_t* slots, const int32_t* positions,
                                       uint32_t B, uint32_t max_comp, uint32_t ratio, uint32_t head_dim,
-                                      uint32_t idx_dim, uint32_t n_rot, float freq_base, cudaStream_t stream);
+                                      uint32_t idx_dim, uint32_t n_rot, float freq_base, cudaStream_t stream,
+                                      const int32_t* comp_bt = nullptr, uint32_t max_blocks_per_slot = 0u);
 
 void launch_indexer_score_topk_dpos(const float* idx_q, const uint16_t* comp_ik_base, const float* idx_w,
                                     float* scratch_scores, int32_t* out_topk, const int32_t* d_pos_slot,
@@ -281,7 +285,8 @@ void launch_indexer_score_topk_dpos(const float* idx_q, const uint16_t* comp_ik_
                                     uint32_t ratio, uint32_t sliding_window, uint32_t top_k,
                                     float iw_scale, cudaStream_t stream,
                                     const int32_t* d_tree_pos = nullptr, const uint8_t* d_tree_mask = nullptr,
-                                    bool force_single_cta = false);
+                                    bool force_single_cta = false,
+                                    const int32_t* comp_bt = nullptr, uint32_t max_blocks_per_slot = 0u);
 
 void launch_mqa_sink_attn_dpos(const float* q, const uint16_t* kv_cache_base, const uint16_t* comp_kv_base,
                                const int32_t* topk_sel, const float* sinks, float* out,
@@ -349,7 +354,8 @@ void launch_indexer_score_topk_batched(const float* idx_q, const uint16_t* comp_
                                        uint32_t max_comp, uint32_t n_idx_head, uint32_t idx_dim,
                                        uint32_t ratio, uint32_t sliding_window, uint32_t top_k,
                                        float iw_scale, cudaStream_t stream,
-                                       bool force_single_cta = false);
+                                       bool force_single_cta = false,
+                                       const int32_t* comp_bt = nullptr, uint32_t max_blocks_per_slot = 0u);
 void launch_mqa_sink_comp_attn_batched(const float* q, const uint16_t* kv_cache_base, const uint16_t* comp_kv_base,
                                        const int32_t* topk_sel, const float* sinks, float* out,
                                        const int32_t* d_slots, const int32_t* d_pos, uint32_t B,
@@ -388,7 +394,8 @@ void launch_l2_prefetch_3(const uint8_t* p0, size_t n0,
 // FP8 E4M3 KV cache (head_dim=512, 8 group-64 FP32 scales per row -> 544 B/row).
 void launch_kv_write_fp8(const float* src, uint8_t* dst, float* dst_scales,
                          uint32_t T, uint32_t start_pos, uint32_t head_dim, cudaStream_t stream,
-                         uint32_t ring_cap = 0u);
+                         uint32_t ring_cap = 0u,
+                         const int32_t* slot_bt = nullptr, uint32_t epb = 0u);
 void launch_kv_norm_rope_write_fp8_dpos(const float* kv_in, const float* norm_w,
                                         uint8_t* kv_cache_base, float* kv_scales_base,
                                         const int32_t* d_pos_slot,
@@ -408,13 +415,15 @@ void launch_comp_scatter_rope_fp8_dpos(const float* new_kv, const float* new_ik,
                                        const int32_t* d_pos_slot, uint32_t T, uint32_t max_new,
                                        uint32_t max_comp, uint32_t ratio, uint32_t head_dim,
                                        uint32_t idx_dim, uint32_t n_rot, float freq_base, cudaStream_t stream,
-                                       const int32_t* d_tree_pos = nullptr);
+                                       const int32_t* d_tree_pos = nullptr,
+                                       const int32_t* comp_bt = nullptr, uint32_t max_blocks_per_slot = 0u);
 void launch_comp_scatter_rope_fp8_batched(const float* new_kv, const float* new_ik,
                                           uint8_t* dst_comp_kv_base, float* dst_comp_scales_base,
                                           uint16_t* dst_comp_ik_base,
                                           const int32_t* d_slots, const int32_t* d_pos, uint32_t B,
                                           uint32_t max_comp, uint32_t ratio, uint32_t head_dim,
-                                          uint32_t idx_dim, uint32_t n_rot, float freq_base, cudaStream_t stream);
+                                          uint32_t idx_dim, uint32_t n_rot, float freq_base, cudaStream_t stream,
+                                          const int32_t* comp_bt = nullptr, uint32_t max_blocks_per_slot = 0u);
 void launch_mqa_sink_attn_fp8(const float* q, const uint8_t* kv_cache, const float* kv_scales,
                               const float* sinks, float* out,
                               uint32_t T, uint32_t start_pos, uint32_t n_heads, uint32_t head_dim,

@@ -44,7 +44,7 @@ Every script in [`recipes/`](recipes/) is executable, defaults to **lossless che
 | Platform | Backend / Build | `Qwen4-35B-A3B` | `Inkling-2-Mini` | `DeepSeek-V4.1-Flash` |
 |---|---|---|---|---|
 | **1× NVIDIA DGX Spark (`TP=1`)** | CUDA `sm_121a` (`make -j CUDA_ARCH=sm_121a`) | [`recipes/qwen4/dgx-spark.sh`](recipes/qwen4/dgx-spark.sh) | [`recipes/inkling/dgx-spark.sh`](recipes/inkling/dgx-spark.sh) | — |
-| **2× NVIDIA DGX Spark (`TP=2`)** | CUDA `sm_121a` (`make -j CUDA_ARCH=sm_121a`) | [`recipes/qwen4/dgx-spark-tp2.sh`](recipes/qwen4/dgx-spark-tp2.sh) | [`recipes/inkling/dgx-spark-tp2.sh`](recipes/inkling/dgx-spark-tp2.sh) | [`recipes/deepseek/dgx-spark-tp2.sh`](recipes/deepseek/dgx-spark-tp2.sh) |
+| **2× NVIDIA DGX Spark (`TP=2`)** | CUDA `sm_121a` (`make -j CUDA_ARCH=sm_121a`) | [`recipes/qwen4/dgx-spark-tp2.sh`](recipes/qwen4/dgx-spark-tp2.sh) | [`recipes/inkling/dgx-spark-tp2.sh`](recipes/inkling/dgx-spark-tp2.sh) | [`recipes/deepseek/dgx-spark-tp2.sh`](recipes/deepseek/dgx-spark-tp2.sh) (`1017`)<br>[`recipes/deepseek/dgx-spark-1214-tp2.sh`](recipes/deepseek/dgx-spark-1214-tp2.sh) (`1214`, `COLD_MOE_PCT=0` + Paged CSA2 `8×262K`) |
 | **NVIDIA RTX PRO 6000 Blackwell** | CUDA `sm_120a` (`make -j CUDA_ARCH=sm_120a`) | [`recipes/qwen4/rtx-pro-6000.sh`](recipes/qwen4/rtx-pro-6000.sh) | [`recipes/inkling/rtx-pro-6000.sh`](recipes/inkling/rtx-pro-6000.sh) | — |
 | **AMD Instinct MI350X** | ROCm/HIP (`make -j ROCM=1 ROCM_ARCH=gfx950`) | [`recipes/qwen4/mi350x-rocm.sh`](recipes/qwen4/mi350x-rocm.sh) | [`recipes/inkling/mi350x-rocm.sh`](recipes/inkling/mi350x-rocm.sh) | — |
 | **Apple M5 Max 128 GB** | Metal 4 (`make -j`) | [`recipes/qwen4/m5max-128gb.sh`](recipes/qwen4/m5max-128gb.sh) | [`recipes/inkling/m5max-128gb.sh`](recipes/inkling/m5max-128gb.sh) | — |
@@ -144,6 +144,17 @@ TP_RANK=0 TP_MASTER=192.168.100.1:29500 NCCL_SOCKET_IFNAME=enp1s0f0np0 \
 TP_RANK=1 TP_MASTER=192.168.100.1:29500 NCCL_SOCKET_IFNAME=enp1s0f0np0 \
   RANK_CACHE_DIR=/path/to/nvme-cache \
   ./recipes/deepseek/dgx-spark-tp2.sh
+
+# DeepSeek-V4.1-Flash-1214 (100% VRAM-resident COLD_MOE_PCT=0 + Shared Paged CSA2 8x262K + 64 GiB SSD spill):
+TP_RANK=0 TP_MASTER=192.168.100.1:29500 NCCL_SOCKET_IFNAME=enp1s0f0np0 \
+  MODEL_DIR=./DeepSeek-V4.1-Flash-1214-EXL3-3.07bpw \
+  ENGRAM_DIR=/path/to/engram \
+  RANK_CACHE_DIR=/path/to/nvme-cache \
+  ./recipes/deepseek/dgx-spark-1214-tp2.sh
+
+TP_RANK=1 TP_MASTER=192.168.100.1:29500 NCCL_SOCKET_IFNAME=enp1s0f0np0 \
+  RANK_CACHE_DIR=/path/to/nvme-cache \
+  ./recipes/deepseek/dgx-spark-1214-tp2.sh
 ```
 
 > **Self-Tuning Cold-MoE (`COLD_MOE_PCT=10` default):** On first run, Rank 0 exports live expert routing hits to `EXPERT_PROFILE` (`${MOE_NVME_DIR}/expert-profile.txt`). Subsequent restarts automatically load that profile via `--hot-experts`, keeping the hottest 90% of routed experts in unified RAM and offloading the coldest 10% (`~9.5 GiB/rank`) to NVMe (`0.003%` cold-miss share). Set `RANK_CACHE_DIR` on an NVMe mount on both nodes for fast warm boots, `REFRESH_EXPERT_PROFILE=1` to re-collect, or `COLD_MOE_PCT=0` to keep 100% of routed experts in RAM.

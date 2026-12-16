@@ -74,6 +74,7 @@ class AlignedPinnedBuffer {
     size_t size_ = 0;
     size_t capacity_ = 0;
     bool is_pinned_ = false;
+    void* dev_ptr_ = nullptr;
 
 public:
     AlignedPinnedBuffer() = default;
@@ -90,11 +91,12 @@ public:
     AlignedPinnedBuffer& operator=(const AlignedPinnedBuffer&) = delete;
 
     AlignedPinnedBuffer(AlignedPinnedBuffer&& other) noexcept
-        : ptr_(other.ptr_), size_(other.size_), capacity_(other.capacity_), is_pinned_(other.is_pinned_) {
+        : ptr_(other.ptr_), size_(other.size_), capacity_(other.capacity_), is_pinned_(other.is_pinned_), dev_ptr_(other.dev_ptr_) {
         other.ptr_ = nullptr;
         other.size_ = 0;
         other.capacity_ = 0;
         other.is_pinned_ = false;
+        other.dev_ptr_ = nullptr;
     }
 
     AlignedPinnedBuffer& operator=(AlignedPinnedBuffer&& other) noexcept {
@@ -104,15 +106,17 @@ public:
             size_ = other.size_;
             capacity_ = other.capacity_;
             is_pinned_ = other.is_pinned_;
+            dev_ptr_ = other.dev_ptr_;
             other.ptr_ = nullptr;
             other.size_ = 0;
             other.capacity_ = 0;
             other.is_pinned_ = false;
+            other.dev_ptr_ = nullptr;
         }
         return *this;
     }
 
-    void allocate(size_t bytes, bool pin_if_cuda = true) {
+    void allocate(size_t bytes, bool pin_if_cuda = true, bool mapped_if_cuda = false) {
         release();
         if (bytes == 0) return;
 
@@ -136,16 +140,32 @@ public:
 
 #if !defined(WARPGRID_NO_CUDA) && !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
         if (pin_if_cuda) {
-            cudaError_t err = cudaHostRegister(ptr_, capacity_, cudaHostRegisterDefault);
+            unsigned int flags = mapped_if_cuda ? cudaHostRegisterMapped : cudaHostRegisterDefault;
+            cudaError_t err = cudaHostRegister(ptr_, capacity_, flags);
+            if (err != cudaSuccess && mapped_if_cuda) {
+                cudaGetLastError();
+                err = cudaHostRegister(ptr_, capacity_, cudaHostRegisterDefault);
+                mapped_if_cuda = false;
+            }
             if (err == cudaSuccess) {
                 is_pinned_ = true;
+                if (mapped_if_cuda) {
+                    void* dp = nullptr;
+                    if (cudaHostGetDevicePointer(&dp, ptr_, 0) == cudaSuccess && dp != nullptr) {
+                        dev_ptr_ = dp;
+                    } else {
+                        cudaGetLastError();
+                        dev_ptr_ = nullptr;
+                    }
+                }
             } else {
-                cudaGetLastError(); // clear error state
+                cudaGetLastError();
                 is_pinned_ = false;
             }
         }
 #else
         (void)pin_if_cuda;
+        (void)mapped_if_cuda;
 #endif
     }
 
@@ -167,10 +187,13 @@ public:
         size_ = 0;
         capacity_ = 0;
         is_pinned_ = false;
+        dev_ptr_ = nullptr;
     }
 
     void* data() { return ptr_; }
     const void* data() const { return ptr_; }
+    void* device_ptr() { return dev_ptr_; }
+    const void* device_ptr() const { return dev_ptr_; }
     size_t size() const { return size_; }
     size_t capacity() const { return capacity_; }
     bool is_pinned() const { return is_pinned_; }

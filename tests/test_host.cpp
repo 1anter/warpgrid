@@ -111,6 +111,7 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "../src/bf16x.hpp"
 #include "../src/ds_cold_moe.hpp"
 #include "../src/ds_slot_state_format.hpp"
+#include "../src/csa2_paged_pool.hpp"
 #include "models/inkling/config.hpp"
 #include "models/qwen4/config.hpp"
 #include "models/qwen4/rocm/cold_moe_offload.hpp"
@@ -21787,8 +21788,8 @@ int main() {
 
         auto res = ink::auto_opt::resolve_policy(hw, model, 0ull, cur);
         EXPECT_EQ(res.config.max_slots, 8);
-        EXPECT_EQ(res.config.max_seq_len, 300000);
-        EXPECT_TRUE(res.config.cold_moe_pct >= 5 && res.config.cold_moe_pct <= 10);
+        EXPECT_TRUE(res.config.max_seq_len >= 262144);
+        EXPECT_EQ(res.config.cold_moe_pct, 0);
         EXPECT_EQ(res.config.draft_k, 5);
         EXPECT_TRUE(res.config.router_top_p > 0.80f && res.config.router_top_p < 0.90f);
         EXPECT_EQ(res.config.router_min_k, 3);
@@ -21796,8 +21797,14 @@ int main() {
         EXPECT_TRUE(res.config.ssd_cache_gb >= 32.0);
         EXPECT_TRUE(!res.config.rank_cache_dir.empty());
         EXPECT_EQ(res.config.engram_path, std::string("/models/engram"));
-        EXPECT_EQ(res.config.hot_experts_path, std::string("/tmp/wg-ds-cold-moe/expert-profile.txt"));
         EXPECT_TRUE(!res.decisions.empty());
+
+        hw.gpu_vram_bytes = 122ull * ink::auto_opt::kGiB;
+        hw.os_total_ram_bytes = 122ull * ink::auto_opt::kGiB;
+        hw.os_avail_ram_bytes = 111ull * ink::auto_opt::kGiB;
+        auto tight = ink::auto_opt::resolve_policy(hw, model, 0ull, cur);
+        EXPECT_TRUE(tight.config.cold_moe_pct >= 5 && tight.config.cold_moe_pct <= 10);
+        EXPECT_EQ(tight.config.hot_experts_path, std::string("/tmp/wg-ds-cold-moe/expert-profile.txt"));
     });
 
     run_test("auto_opt_1x_dgx_spark_qwen4_35b", [] {
@@ -22591,7 +22598,6 @@ int main() {
         cache.release_snapshot_pin(m7.snap_id);
         cache.release_slot_blocks(m7.phys_blocks);
     });
-
     run_test("ergo_hicache_policy_uma_tier3_ssd_and_tp_sync", [] {
         ink::ErgoConfig cfg;
         const auto geom_tp1 = ink::compute_ergo_hicache_geometry(cfg, 1, 0, 32768, true);
@@ -23020,6 +23026,216 @@ int main() {
         t2_plan.ssd_enabled = true;
         ink::ergo_apply_tp_hicache_agreement(t2_plan, 16, 4, true);
         EXPECT_TRUE(t2_plan.ram_pool_bytes > 0u && t2_plan.vram_pool_bytes == 0u);
+    });
+
+    run_test("csa2_paged_pool_budget_math_2x_spark_cold_moe_0", []() {
+        std::vector<ink::Csa2LayerSpec> ds_layers = {
+            {2, true, 512, 128},
+            {2, true, 512, 128},
+            {2, true, 512, 128},
+            {1, true, 512, 128},
+        };
+        EXPECT_EQ(ink::csa2_bytes_per_block(ds_layers), (size_t)128000);
+
+        ink::Csa2PoolBudgetInput spark_in{};
+        spark_in.max_slots = 8;
+        spark_in.max_seq_len = 262144;
+        spark_in.requested_kv_budget_gb = 0.0;
+        spark_in.free_vram_bytes = (size_t)(13.5 * 1024.0 * 1024.0 * 1024.0);
+        spark_in.total_vram_bytes = (size_t)(121.69 * 1024.0 * 1024.0 * 1024.0);
+        spark_in.os_avail_bytes = (size_t)(9.65 * 1024.0 * 1024.0 * 1024.0);
+        spark_in.post_kv_overhead_bytes = (size_t)(4.20 * 1024.0 * 1024.0 * 1024.0);
+        spark_in.is_unified_memory = true;
+        spark_in.csa2_layers = ds_layers;
+
+        auto spark_out = ink::compute_csa2_paged_pool_budget(spark_in);
+        EXPECT_EQ(spark_out.max_blocks_per_slot, 4096);
+        EXPECT_TRUE(spark_out.num_blocks >= 4096);
+        EXPECT_TRUE(spark_out.active_token_capacity >= 262144u);
+        EXPECT_EQ(spark_out.num_snapshots, 4);
+        EXPECT_TRUE(spark_out.pool_bytes + spark_in.post_kv_overhead_bytes + (size_t)(4.5 * 1024.0 * 1024.0 * 1024.0) <= spark_in.os_avail_bytes);
+
+        ink::Csa2PoolBudgetInput explicit_in = spark_in;
+        explicit_in.requested_kv_budget_gb = 2.5;
+        auto explicit_out = ink::compute_csa2_paged_pool_budget(explicit_in);
+        EXPECT_TRUE(explicit_out.num_blocks >= 20000);
+        EXPECT_TRUE(explicit_out.active_token_capacity >= 1280000u);
+
+        EXPECT_EQ(ink::csa2_sync_tp_pool_blocks(12500, 11800), 11800);
+        EXPECT_EQ(ink::csa2_sync_tp_pool_blocks(11800, 12500), 11800);
+    });
+    run_test("csa2_paged_allocator_alloc_free_cow_diverge_and_spill", []() {
+        ink::Csa2PagedBlockAllocator alloc;
+        alloc.init(8, 4, 8);
+        EXPECT_EQ(alloc.total_blocks(), 8);
+        EXPECT_EQ(alloc.free_blocks(), 8);
+
+        std::vector<int32_t> t0;
+        EXPECT_TRUE(alloc.ensure_slot_blocks(0, 256, t0));
+        EXPECT_EQ((int)t0.size(), 4);
+        EXPECT_EQ(alloc.free_blocks(), 4);
+        for (int32_t b : t0) {
+            EXPECT_EQ(alloc.refcount(b), 1);
+            EXPECT_TRUE(!alloc.is_shared(b));
+        }
+
+        EXPECT_TRUE(alloc.share_prefix_blocks(1, t0));
+        EXPECT_EQ(alloc.free_blocks(), 4);
+        for (int32_t b : t0) {
+            EXPECT_EQ(alloc.refcount(b), 2);
+            EXPECT_TRUE(alloc.is_shared(b));
+        }
+
+        int32_t old_phys = -1;
+        int32_t new_phys = alloc.cow_diverge_block(1, 3, &old_phys);
+        EXPECT_TRUE(new_phys >= 0);
+        EXPECT_EQ(old_phys, t0[3]);
+        EXPECT_TRUE(new_phys != old_phys);
+        EXPECT_EQ(alloc.refcount(old_phys), 1);
+        EXPECT_EQ(alloc.refcount(new_phys), 1);
+        EXPECT_EQ(alloc.free_blocks(), 3);
+
+        std::vector<int32_t> t2;
+        EXPECT_TRUE(alloc.ensure_slot_blocks(2, 192, t2));
+        EXPECT_EQ(alloc.free_blocks(), 0);
+
+        std::vector<int32_t> t1;
+        EXPECT_TRUE(!alloc.ensure_slot_blocks(1, 320, t1));
+
+        std::vector<bool> active = {true, true, true, false};
+        std::vector<uint64_t> touch = {10, 30, 20, 0};
+        std::vector<int> pos = {256, 256, 192, 0};
+        int victim = alloc.select_spill_victim(1, active, touch, pos);
+        EXPECT_EQ(victim, 0);
+
+        alloc.release_slot(victim);
+        EXPECT_TRUE(alloc.free_blocks() >= 1);
+        EXPECT_TRUE(alloc.ensure_slot_blocks(1, 320, t1));
+        EXPECT_EQ((int)t1.size(), 5);
+
+        alloc.release_slot(1);
+        alloc.release_slot(2);
+        EXPECT_EQ(alloc.free_blocks(), 8);
+    });
+    run_test("csa2_paged_slot_state_export_import_roundtrip", []() {
+        ink::DsSlotStateLayout layout{};
+        layout.max_slots = 2;
+        layout.max_seq_len = 512;
+        layout.num_layers = 2;
+        layout.head_dim = 512;
+        layout.index_head_dim = 128;
+        layout.sliding_window = 128;
+        layout.kv_ring_cap = 256;
+        layout.comp_raw_cap = 256;
+        layout.comp_block_tokens = 64;
+
+        const int num_phys_blocks = 12;
+        std::vector<uint8_t> kv0((size_t)layout.max_slots * layout.kv_ring_cap * layout.head_dim, 0);
+        std::vector<float> sc0((size_t)layout.max_slots * layout.kv_ring_cap * 8u, 0.0f);
+        std::vector<uint8_t> kv1((size_t)layout.max_slots * layout.kv_ring_cap * layout.head_dim, 0);
+        std::vector<float> sc1((size_t)layout.max_slots * layout.kv_ring_cap * 8u, 0.0f);
+
+        const size_t epb0 = 64u / 2u;
+        const size_t epb1 = 64u / 1u;
+        std::vector<uint8_t> ckv0((size_t)num_phys_blocks * epb0 * layout.head_dim, 0);
+        std::vector<float> csc0((size_t)num_phys_blocks * epb0 * 8u, 0.0f);
+        std::vector<uint16_t> cik0((size_t)num_phys_blocks * epb0 * layout.index_head_dim, 0);
+        std::vector<float> craw0((size_t)layout.max_slots * layout.comp_raw_cap * layout.head_dim, 0.0f);
+        std::vector<float> cscr0((size_t)layout.max_slots * layout.comp_raw_cap * layout.head_dim, 0.0f);
+
+        std::vector<uint8_t> ckv1((size_t)num_phys_blocks * epb1 * layout.head_dim, 0);
+        std::vector<float> csc1((size_t)num_phys_blocks * epb1 * 8u, 0.0f);
+        std::vector<uint16_t> cik1((size_t)num_phys_blocks * epb1 * layout.index_head_dim, 0);
+        std::vector<float> craw1((size_t)layout.max_slots * layout.comp_raw_cap * layout.head_dim, 0.0f);
+
+        std::vector<ink::DsSlotLayerView> layers(2);
+        layers[0].kv_cache = kv0.data();
+        layers[0].kv_scales = sc0.data();
+        layers[0].comp_raw_kv = craw0.data();
+        layers[0].comp_raw_score = cscr0.data();
+        layers[0].comp_kv = ckv0.data();
+        layers[0].comp_kv_scales = csc0.data();
+        layers[0].comp_ik = cik0.data();
+        layers[0].compress_ratio = 2;
+
+        layers[1].kv_cache = kv1.data();
+        layers[1].kv_scales = sc1.data();
+        layers[1].comp_raw_kv = craw1.data();
+        layers[1].comp_kv = ckv1.data();
+        layers[1].comp_kv_scales = csc1.data();
+        layers[1].comp_ik = cik1.data();
+        layers[1].compress_ratio = 1;
+
+        const int valid_len = 195;
+        std::vector<int32_t> src_bt = {7, 2, 10, 5};
+        std::vector<int32_t> dst_bt = {1, 9, 4, 11};
+
+        for (int c = 0; c < valid_len / 2; ++c) {
+            int pb = src_bt[(size_t)(c / (int)epb0)];
+            int off = c % (int)epb0;
+            size_t pc = (size_t)pb * epb0 + (size_t)off;
+            ckv0[pc * layout.head_dim] = (uint8_t)((c * 13 + 7) & 0xFF);
+            csc0[pc * 8u] = (float)c * 0.25f + 1.0f;
+            cik0[pc * layout.index_head_dim] = (uint16_t)(c + 100);
+        }
+        for (int c = 0; c < valid_len; ++c) {
+            int pb = src_bt[(size_t)(c / (int)epb1)];
+            int off = c % (int)epb1;
+            size_t pc = (size_t)pb * epb1 + (size_t)off;
+            ckv1[pc * layout.head_dim] = (uint8_t)((c * 7 + 3) & 0xFF);
+            csc1[pc * 8u] = (float)c * 0.5f + 2.0f;
+            cik1[pc * layout.index_head_dim] = (uint16_t)(c + 500);
+        }
+
+        std::vector<int32_t> hist((size_t)valid_len);
+        for (int i = 0; i < valid_len; ++i) hist[(size_t)i] = 1000 + i;
+
+        layout.comp_block_table = src_bt.data();
+        layout.comp_block_table_len = (int)src_bt.size();
+        std::vector<uint8_t> blob;
+        EXPECT_TRUE(ink::ds_export_slot_state_host(layout, layers, hist, 0, valid_len, blob));
+
+        layout.comp_block_table = dst_bt.data();
+        layout.comp_block_table_len = (int)dst_bt.size();
+        std::vector<int32_t> restored_hist;
+        EXPECT_TRUE(ink::ds_import_slot_state_host(layout, layers, restored_hist, 1, valid_len, blob));
+        EXPECT_EQ(restored_hist, hist);
+
+        for (int c = 0; c < valid_len / 2; ++c) {
+            int pb = dst_bt[(size_t)(c / (int)epb0)];
+            int off = c % (int)epb0;
+            size_t pc = (size_t)pb * epb0 + (size_t)off;
+            EXPECT_EQ(ckv0[pc * layout.head_dim], (uint8_t)((c * 13 + 7) & 0xFF));
+            EXPECT_EQ(csc0[pc * 8u], (float)c * 0.25f + 1.0f);
+            EXPECT_EQ(cik0[pc * layout.index_head_dim], (uint16_t)(c + 100));
+        }
+        for (int c = 0; c < valid_len; ++c) {
+            int pb = dst_bt[(size_t)(c / (int)epb1)];
+            int off = c % (int)epb1;
+            size_t pc = (size_t)pb * epb1 + (size_t)off;
+            EXPECT_EQ(ckv1[pc * layout.head_dim], (uint8_t)((c * 7 + 3) & 0xFF));
+            EXPECT_EQ(csc1[pc * 8u], (float)c * 0.5f + 2.0f);
+            EXPECT_EQ(cik1[pc * layout.index_head_dim], (uint16_t)(c + 500));
+        }
+    });
+    run_test("hybrid_suffix_dspark_fallback", []() {
+        ink::NgramSuffixDrafter drafter;
+        drafter.set_min_order(3);
+        std::vector<int32_t> prompt = {10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 20, 30};
+        drafter.restore_history(prompt);
+        int32_t drafts[8] = {};
+        int n_hit = ink::select_hybrid_suffix_draft(drafter, 40, (int)prompt.size(), 5, drafts, 3);
+        EXPECT_EQ(n_hit, 5);
+        EXPECT_EQ(drafts[0], 50);
+        EXPECT_EQ(drafts[1], 60);
+        EXPECT_EQ(drafts[2], 70);
+        EXPECT_EQ(drafts[3], 80);
+        EXPECT_EQ(drafts[4], 90);
+        drafter.on_commit((int)prompt.size(), 6);
+
+        int32_t miss_drafts[8] = {};
+        int n_miss = ink::select_hybrid_suffix_draft(drafter, 999, (int)prompt.size(), 5, miss_drafts, 3);
+        EXPECT_EQ(n_miss, 0);
     });
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
