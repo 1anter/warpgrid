@@ -7,6 +7,7 @@
 #include "models/inkling/config.hpp"
 #include "models/inkling/cuda/dspark.hpp"
 #include "prefix_cache.hpp"
+#include "hicache_policy.hpp"
 #include "safetensors.hpp"
 #include "sampling.hpp"
 #include "sealkv.cuh"
@@ -375,6 +376,7 @@ public:
     bool max_chunk_explicit = false;
     double vram_budget_gb = 0.0;
     double ram_budget_gb = 0.0;
+    double hicache_ram_gb = -1.0;
     int cpu_threads = 0;
     int cpu_moe_max_m = -1;
     std::string ssd_cache_dir;

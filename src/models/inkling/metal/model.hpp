@@ -2,6 +2,7 @@
 #include "models/inkling/config.hpp"
 #include "prefix_cache.hpp"
 #include "runtime_profile.hpp"
+#include "hicache_policy.hpp"
 #include "safetensors.hpp"
 #include "sampling.hpp"
 #include "ssd_prefix_cache.hpp"
@@ -51,6 +52,7 @@ public:
     bool max_slots_explicit = false;
     bool max_chunk_explicit = false;
     double vram_budget_gb = 0.0;
+    double hicache_ram_gb = -1.0;
     std::string ssd_cache_dir;
     double ssd_cache_gb = 8.0;
     SsdPrefixCacheStore ssd_cache;

@@ -1,4 +1,4 @@
-# SPEC-23 — Native 3-Tier HiCache for Qwen4 CUDA (Tier-2 Host DDR5 RAM + Tier-3 NVMe SSD)
+# SPEC-23 — Native 3-Tier HiCache (Tier-2 Host RAM + Tier-3 NVMe SSD)
 
 ## 1. Motivation & Multi-Tier Symmetry
 
@@ -31,9 +31,14 @@ Therefore:
 
 ---
 
-## 3. Memory Budgeting & Safety Invariants (`src/models/qwen4/hicache_policy.hpp`)
+## 3. Memory Budgeting & Safety Invariants (`src/hicache_policy.hpp`)
 
-All sizing and safety logic lives in a pure C++20 header (`src/models/qwen4/hicache_policy.hpp`, zero CUDA dependencies, unit-tested on Linux/macOS/ASan/UBSan):
+All sizing, container-aware cgroup probing, UMA bypass, and generic KV-block + opaque snapshot blob serialization live in the shared pure C++20 header (`src/hicache_policy.hpp`, zero GPU SDK dependencies, unit-tested on Linux/macOS/ASan/UBSan). Qwen4-specific DeltaNet/PLE layout descriptors (`Qwen4CudaSsdLayout`, `Qwen4CudaHostPoolView`) layer thinly on top in `src/models/qwen4/hicache_policy.hpp` with zero duplicated policy code.
+
+Backend coverage:
+- **Qwen4 CUDA & Qwen4 ROCm:** Full 3-tier HiCache (Tier-1 VRAM, Tier-2 pinned/pageable Host RAM via `cudaHostAlloc`/`hipHostMalloc`, Tier-3 NVMe `SsdPrefixCacheStore`).
+- **Inkling-2-Mini CUDA & Inkling-2-Mini ROCm:** Shared Tier-2 Host RAM boundary snapshot budgeting (`--hicache-ram-gb` / `WARPGRID_HICACHE_RAM_GB`) + Tier-3 NVMe SSD on CUDA.
+- **Qwen4 Metal & Inkling-2-Mini Metal (and CUDA/ROCm UMA APUs):** Automatic Tier-2 Host RAM bypass (`unified_memory = true`, zero wasted unified-memory copy) while honoring Tier-3 `--ssd-cache` / `--ssd-cache-gb` via `hicache_should_use_tier3_ssd()`.
 
 1. **Post-Preload Allocation Priority:** On Tier-2 Host RAM paths, HiCache allocation is **deferred until after `moe_tier_pool.init()` / `tier_mgr.init()` finishes**. MoE weights always get first priority on both VRAM slots and DDR5 `preload_all_ram`.
 2. **Unified OS Headroom Guard (`4.0 GiB` default, container cgroup-aware):** Reads Linux `MemAvailable` clamped against active cgroup v2 (`memory.max`/`memory.current`) or cgroup v1 (`memory.limit_in_bytes`/`memory.usage_in_bytes`) container limits, subtracts `os_headroom_gb` (default `4.0 GiB`, respecting `WARPGRID_Q4_PRELOAD_HEADROOM_GB` clamped `[2.0, 1024.0] GiB`), and applies this reserve consistently to both auto (`min(safe_avail * 0.5, 4.0)` GiB) and explicit (`min(requested, safe_avail)`) budgets — never pushing preloaded MoE weights into swap or OOM-killing a GPU container.
@@ -70,10 +75,11 @@ All sizing and safety logic lives in a pure C++20 header (`src/models/qwen4/hica
 
 | Flag / Env | Default | Behavior |
 | --- | --- | --- |
-| `--hicache-ram-gb <GB>` | `auto` (`-1`) | Auto-enables Tier-2 Host DDR5 RAM HiCache on `<= 16.5 GiB` GPUs (up to `min(50% safe RAM, 4 GiB)`). `0` disables host RAM HiCache (restores legacy VRAM-only policy). `> 0` sets explicit host RAM cap on any GPU (clamped to `safe_avail = MemAvailable - os_headroom_gb`). |
-| `WARPGRID_Q4_HICACHE_RAM_GB` | *(unset)* | Default Tier-2 Host RAM HiCache budget in GiB when `--hicache-ram-gb` is not passed on the CLI (CLI flag takes precedence). |
-| `WARPGRID_Q4_PRELOAD_HEADROOM_GB` | `4.0` | Shared OS RAM reserve (clamped `[2.0, 1024.0]` GiB) respected by both MoE preload and auto HiCache. |
-| `--ssd-cache <dir>` / `--ssd-cache-gb <GB>` | *(off)* / `8.0` | Enables Tier-3 NVMe SSD persistent prefix cache on Qwen4 CUDA (`tp_size == 1`). |
+| `--hicache-ram-gb <GB>` | `auto` (`-1`) | Auto-enables Tier-2 Host RAM HiCache on `<= 16.5 GiB` discrete GPUs (up to `min(50% safe RAM, 4 GiB)`). Bypassed automatically on UMA (Apple Silicon Metal, integrated GPUs/APUs). `0` disables host RAM HiCache. `> 0` sets explicit host RAM cap (clamped to `safe_avail = MemAvailable - os_headroom_gb`). |
+| `WARPGRID_HICACHE_RAM_GB` | *(unset)* | Generic Tier-2 Host RAM HiCache budget in GiB when `--hicache-ram-gb` is not passed on the CLI (takes precedence over `WARPGRID_Q4_HICACHE_RAM_GB`). |
+| `WARPGRID_Q4_HICACHE_RAM_GB` | *(unset)* | Legacy Qwen4 backward-compatible fallback when neither `--hicache-ram-gb` nor `WARPGRID_HICACHE_RAM_GB` is set. |
+| `WARPGRID_HICACHE_HEADROOM_GB` / `WARPGRID_Q4_PRELOAD_HEADROOM_GB` | `4.0` | Shared OS RAM reserve (clamped `[2.0, 1024.0]` GiB) respected by both MoE preload and HiCache (`WARPGRID_HICACHE_HEADROOM_GB` takes precedence). |
+| `--ssd-cache <dir>` / `--ssd-cache-gb <GB>` | *(off)* / `8.0` | Enables Tier-3 NVMe SSD persistent prefix cache across supported backends (`tp_size == 1`). |
 
 ---
 

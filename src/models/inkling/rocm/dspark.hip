@@ -112,6 +112,9 @@ DSparkDrafterRocm::~DSparkDrafterRocm() {
             if (batch_draft_graphs[b][k]) (void)hipGraphExecDestroy(batch_draft_graphs[b][k]);
         }
     }
+    for (void* p : host_allocs) {
+        if (p) (void)hipHostFree(p);
+    }
     for (void* p : allocs) {
         if (p) (void)hipFree(p);
     }
@@ -291,14 +294,27 @@ void DSparkDrafterRocm::load_dflash2(
             df2_num_layers, draft_vocab_size, max_dspark_slots, s);
 }
 
-void DSparkDrafterRocm::alloc_df2_snapshots(int num_snaps) {
+void DSparkDrafterRocm::alloc_df2_snapshots(int num_snaps, bool host_backed) {
     if (!loaded || num_snaps <= 0) return;
     df2_num_snapshots = num_snaps;
+    df2_snaps_host_backed = host_backed;
     int kv_dim = df2_kv_heads * df2_head_dim;
     size_t sz = (size_t)num_snaps * df2_kv_cap * kv_dim * sizeof(__hip_bfloat16);
+    auto alloc_snap = [&](size_t bytes) -> void* {
+        if (!host_backed) return alloc_gpu(bytes);
+        void* p = nullptr;
+        CHECK_HIP_DF(hipHostMalloc(&p, std::max<size_t>(bytes, 64u), hipHostMallocDefault));
+        try {
+            host_allocs.push_back(p);
+        } catch (...) {
+            (void)hipHostFree(p);
+            throw;
+        }
+        return p;
+    };
     for (int i = 0; i < df2_num_layers; ++i) {
-        df2_k_snap[i] = (__hip_bfloat16*)alloc_gpu(sz);
-        df2_v_snap[i] = (__hip_bfloat16*)alloc_gpu(sz);
+        df2_k_snap[i] = (__hip_bfloat16*)alloc_snap(sz);
+        df2_v_snap[i] = (__hip_bfloat16*)alloc_snap(sz);
     }
 }
 
@@ -306,15 +322,16 @@ void DSparkDrafterRocm::save_df2_snapshot(int slot_id, int snap_id, hipStream_t 
     if (!loaded || snap_id < 0 || snap_id >= df2_num_snapshots || slot_id < 0 || slot_id >= max_dspark_slots) return;
     int kv_dim = df2_kv_heads * df2_head_dim;
     size_t slot_bytes = (size_t)df2_kv_cap * kv_dim * sizeof(__hip_bfloat16);
+    const hipMemcpyKind kind = df2_snaps_host_backed ? hipMemcpyDeviceToHost : hipMemcpyDeviceToDevice;
     for (int i = 0; i < df2_num_layers; ++i) {
         CHECK_HIP_DF(hipMemcpyAsync(
             df2_k_snap[i] + (size_t)snap_id * df2_kv_cap * kv_dim,
             df2_k_cache[i] + (size_t)slot_id * df2_kv_cap * kv_dim,
-            slot_bytes, hipMemcpyDeviceToDevice, s));
+            slot_bytes, kind, s));
         CHECK_HIP_DF(hipMemcpyAsync(
             df2_v_snap[i] + (size_t)snap_id * df2_kv_cap * kv_dim,
             df2_v_cache[i] + (size_t)slot_id * df2_kv_cap * kv_dim,
-            slot_bytes, hipMemcpyDeviceToDevice, s));
+            slot_bytes, kind, s));
     }
 }
 
@@ -322,15 +339,16 @@ void DSparkDrafterRocm::restore_df2_snapshot(int slot_id, int snap_id, hipStream
     if (!loaded || snap_id < 0 || snap_id >= df2_num_snapshots || slot_id < 0 || slot_id >= max_dspark_slots) return;
     int kv_dim = df2_kv_heads * df2_head_dim;
     size_t slot_bytes = (size_t)df2_kv_cap * kv_dim * sizeof(__hip_bfloat16);
+    const hipMemcpyKind kind = df2_snaps_host_backed ? hipMemcpyHostToDevice : hipMemcpyDeviceToDevice;
     for (int i = 0; i < df2_num_layers; ++i) {
         CHECK_HIP_DF(hipMemcpyAsync(
             df2_k_cache[i] + (size_t)slot_id * df2_kv_cap * kv_dim,
             df2_k_snap[i] + (size_t)snap_id * df2_kv_cap * kv_dim,
-            slot_bytes, hipMemcpyDeviceToDevice, s));
+            slot_bytes, kind, s));
         CHECK_HIP_DF(hipMemcpyAsync(
             df2_v_cache[i] + (size_t)slot_id * df2_kv_cap * kv_dim,
             df2_v_snap[i] + (size_t)snap_id * df2_kv_cap * kv_dim,
-            slot_bytes, hipMemcpyDeviceToDevice, s));
+            slot_bytes, kind, s));
     }
 }
 

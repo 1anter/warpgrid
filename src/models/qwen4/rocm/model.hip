@@ -533,6 +533,15 @@ Qwen4Model::~Qwen4Model() {
         if (kv.second.op) (void)hipblasLtMatmulDescDestroy(kv.second.op);
     }
     lt_fp8_plans.clear();
+    if (hicache_io_ev) { (void)hipEventDestroy(hicache_io_ev); hicache_io_ev = nullptr; }
+    for (void* p : owned_host_allocs) {
+        if (p) (void)hipHostFree(p);
+    }
+    owned_host_allocs.clear();
+    for (void* p : owned_pageable_host_allocs) {
+        if (p) std::free(p);
+    }
+    owned_pageable_host_allocs.clear();
     for (void* p : owned_allocs) {
         if (p) (void)hipFree(p);
     }
@@ -546,6 +555,38 @@ void* Qwen4Model::gpu_alloc(size_t bytes) {
     void* p = nullptr;
     Q4_HIP_CHECK(hipMalloc(&p, bytes));
     owned_allocs.push_back(p);
+    return p;
+}
+
+void* Qwen4Model::hicache_host_alloc(size_t bytes) {
+    const size_t alloc_bytes = std::max<size_t>(bytes, 64u);
+    void* p = nullptr;
+    if (hicache_host_pinned) {
+        hipError_t err = hipHostMalloc(&p, alloc_bytes, hipHostMallocDefault);
+        if (err == hipSuccess && p) {
+            try {
+                owned_host_allocs.push_back(p);
+            } catch (...) {
+                (void)hipHostFree(p);
+                throw;
+            }
+            return p;
+        }
+        (void)hipGetLastError();
+        hicache_host_pinned = false;
+        fprintf(stderr, "[warpgrid-qwen4-rocm] HiCache: hipHostMalloc(%.1f MiB) fell back to pageable RAM (%s)\n",
+                static_cast<double>(alloc_bytes) / (1024.0 * 1024.0), hipGetErrorString(err));
+    }
+    p = std::malloc(alloc_bytes);
+    if (!p) {
+        throw std::runtime_error("HiCache host RAM allocation failed (" + std::to_string(alloc_bytes) + " bytes)");
+    }
+    try {
+        owned_pageable_host_allocs.push_back(p);
+    } catch (...) {
+        std::free(p);
+        throw;
+    }
     return p;
 }
 
@@ -1296,8 +1337,21 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         size_t max_pool_bytes = std::numeric_limits<size_t>::max();
         size_t free_vram = 0, total_vram = 0;
         if (hipMemGetInfo(&free_vram, &total_vram) == hipSuccess) {
+            int est_dev = 0;
+            int est_integrated = 0;
+            (void)hipGetDevice(&est_dev);
+            (void)hipDeviceGetAttribute(&est_integrated, hipDeviceAttributeIntegrated, est_dev);
+            const double est_vram_gib = static_cast<double>(total_vram) / (1024.0 * 1024.0 * 1024.0);
+            const double est_hc_ram = resolve_hicache_ram_gb_from_env(hicache_ram_gb);
+            int est_pc_env = (cache.prefix_gb <= 0.0) ? 0 : -1;
+            if (const char* pc = std::getenv("WARPGRID_Q4_PREFIX_CACHE"); pc && cache.prefix_gb > 0.0) {
+                est_pc_env = (std::atoi(pc) != 0) ? 1 : 0;
+            }
+            const bool host_hicache_planned = (est_integrated == 0) && (est_pc_env != 0) &&
+                ((est_hc_ram > 0.0) || (est_hc_ram < 0.0 && est_vram_gib <= 16.5 && est_pc_env != 1));
+            const double est_vram_prefix_gb = host_hicache_planned ? 0.0 : cache.prefix_gb;
             const size_t reserve_bytes = Qwen4ColdExpertStageLayout::estimate_post_pool_vram_reserve(
-                cfg, max_seq_len, max_slots, max_batch_tokens, kv_stream, cache.prefix_gb);
+                cfg, max_seq_len, max_slots, max_batch_tokens, kv_stream, est_vram_prefix_gb);
             max_pool_bytes = Qwen4ColdExpertStageLayout::clamp_vram_budget_bytes(
                 pool_budget_gb, free_vram, reserve_bytes);
         }
@@ -1631,79 +1685,167 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         draft_k = 0;
     }
 
-    if (cache.prefix_gb > 0) {
+    {
         size_t blk_kv_elems = (size_t)kKvBlockSize * kv_heads_loc * cfg.head_dim;
         size_t blk_idx_elems = (size_t)(kKvBlockSize / cfg.indexer_compress_ratio) * cfg.indexer_head_dim;
         size_t bytes_per_block = (size_t)n_full * (2 * blk_kv_elems + blk_idx_elems) * sizeof(__hip_bfloat16);
-        int blocks_per_seq = (max_seq_len + kKvBlockSize - 1) / kKvBlockSize;
-        int desired_blocks = max_slots * blocks_per_seq;
-        int cap_blocks = (int)((cache.prefix_gb * 1073741824.0) / (double)bytes_per_block);
-        num_kv_blocks = std::max(std::max(512, blocks_per_seq), std::min(desired_blocks, cap_blocks));
-
         size_t conv_bytes = sizeof(__hip_bfloat16) * (cfg.linear_conv_kernel_dim - 1) * lin_conv_dim;
         size_t ssm_bytes = sizeof(float) * lin_vh_loc * cfg.linear_key_head_dim * cfg.linear_value_head_dim;
         size_t tail_bytes = sizeof(__hip_bfloat16) * cfg.indexer_compress_ratio * cfg.indexer_head_dim;
-        size_t ple_conv_bytes = sizeof(__hip_bfloat16) * ple_conv_state_len * hc_D;
         size_t ple_hist_bytes = sizeof(int64_t) * (cfg.ngram_size - 1);
+        size_t ple_conv_bytes = sizeof(__hip_bfloat16) * ple_conv_state_len * hc_D;
         size_t df2_layer_bytes = df2.loaded
             ? (sizeof(__hip_bfloat16) * (size_t)df2.kv_cap * df2.num_kv_heads * df2.head_dim)
             : 0;
+        size_t bytes_per_snapshot =
+            (size_t)n_lin * (conv_bytes + ssm_bytes) +
+            (size_t)n_full * tail_bytes +
+            ple_hist_bytes + ple_conv_bytes +
+            (df2.loaded ? (size_t)df2.num_layers * 2u * df2_layer_bytes : 0u);
+
         constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
-        double pool_gb = (double)n_full * num_kv_blocks * (2 * blk_kv_elems + blk_idx_elems) * 2.0 / kGiB;
-        double one_snap_gib = (double)(n_lin * (conv_bytes + ssm_bytes) + n_full * tail_bytes +
-                              ple_conv_bytes + ple_hist_bytes +
-                              (df2.loaded ? (size_t)df2.num_layers * 2 * df2_layer_bytes : 0)) / kGiB;
-        if (const char* env_sn = std::getenv("WARPGRID_Q4_SNAPSHOTS")) {
-            num_snapshots = std::max(0, std::atoi(env_sn));
-        } else {
-            size_t pc_free = 0, pc_total = 0;
-            double free_after_pool_gib = 0.0;
-            if (hipMemGetInfo(&pc_free, &pc_total) == hipSuccess) {
-                free_after_pool_gib = std::max(0.0, (double)pc_free / kGiB - pool_gb);
-            }
-            num_snapshots = compute_budgeted_num_snapshots(
-                free_after_pool_gib * 0.75, one_snap_gib, /*min_snaps=*/4, /*max_snaps=*/128, 0.25);
+        int hip_dev = 0;
+        int hip_integrated = 0;
+        (void)hipGetDevice(&hip_dev);
+        (void)hipDeviceGetAttribute(&hip_integrated, hipDeviceAttributeIntegrated, hip_dev);
+        size_t hc_free = 0, hc_total = 0;
+        (void)hipMemGetInfo(&hc_free, &hc_total);
+        const double vram_total_gib = static_cast<double>(hc_total) / kGiB;
+        const double eff_hicache_ram_gb = resolve_hicache_ram_gb_from_env(hicache_ram_gb);
+        const double hicache_headroom_gb = resolve_hicache_headroom_gb_from_env();
+        bool mem_ok = false;
+        const double host_avail_gib = read_host_mem_available_gib(&mem_ok);
+
+        HiCacheBudgetRequest hc_req{};
+        hc_req.low_mem = (vram_total_gib <= 16.5);
+        hc_req.unified_memory = (hip_integrated != 0);
+        hc_req.vram_total_gib = vram_total_gib;
+        hc_req.host_mem_avail_gib = host_avail_gib;
+        hc_req.host_mem_known = mem_ok;
+        hc_req.requested_ram_gb = eff_hicache_ram_gb;
+        hc_req.os_headroom_gb = hicache_headroom_gb;
+        hc_req.max_slots = max_slots;
+        hc_req.max_seq_len = max_seq_len;
+        hc_req.bytes_per_block = bytes_per_block;
+        hc_req.bytes_per_snapshot = bytes_per_snapshot;
+        int prefix_cache_env = (cache.prefix_gb <= 0.0) ? 0 : -1;
+        if (const char* pc = std::getenv("WARPGRID_Q4_PREFIX_CACHE"); pc && cache.prefix_gb > 0.0) {
+            prefix_cache_env = (std::atoi(pc) != 0) ? 1 : 0;
         }
-        if (num_snapshots <= 0) {
-            num_snapshots = 0;
-            num_kv_blocks = desired_blocks;
-        } else {
+        hc_req.prefix_cache_env = prefix_cache_env;
+        if (cache.prefix_gb > 0.0) {
+            hc_req.prefix_gb_env_set = true;
+            hc_req.prefix_gb_env = cache.prefix_gb;
+        }
+        HiCachePlan hc_plan = compute_hicache_plan(hc_req);
+        if (hip_integrated != 0 && eff_hicache_ram_gb > 0.0) {
+            fprintf(stderr, "[warpgrid-qwen4-rocm] HiCache Tier-2 Host RAM bypassed on UMA APU (zero-copy unified memory)\n");
+        }
+        if (hc_plan.enabled && !hc_plan.host_backed) {
+            const double one_snap_gib = static_cast<double>(bytes_per_snapshot) / kGiB;
+            if (const char* env_sn = std::getenv("WARPGRID_Q4_SNAPSHOTS")) {
+                hc_plan.num_snapshots = std::max(0, std::atoi(env_sn));
+            } else {
+                const double free_after_pool_gib = std::max(0.0, static_cast<double>(hc_free) / kGiB - hc_plan.kv_pool_gib);
+                hc_plan.num_snapshots = compute_budgeted_num_snapshots(
+                    free_after_pool_gib * 0.75, one_snap_gib, 4, 128, 0.25);
+            }
+            if (hc_plan.num_snapshots <= 0) {
+                hc_plan.enabled = false;
+                hc_plan.num_kv_blocks = max_slots * ((max_seq_len + kKvBlockSize - 1) / kKvBlockSize);
+                hc_plan.kv_pool_gib = 0.0;
+                hc_plan.snap_pool_gib = 0.0;
+            } else {
+                hc_plan.snap_pool_gib = static_cast<double>(hc_plan.num_snapshots) * one_snap_gib;
+            }
+        }
+        hicache_host_backed = hc_plan.host_backed;
+        hicache_host_pinned = hc_plan.host_backed;
+        num_kv_blocks = hc_plan.num_kv_blocks;
+        num_snapshots = hc_plan.num_snapshots;
+
+        if (hc_plan.enabled && num_snapshots > 0) {
+            auto pool_alloc = [&](size_t sz) -> void* {
+                return hc_plan.host_backed ? hicache_host_alloc(sz) : gpu_alloc(sz);
+            };
             kv_pool_k.resize(n_full);
             kv_pool_v.resize(n_full);
             kv_pool_idx_comp_k.resize(n_full);
             for (int fi = 0; fi < n_full; ++fi) {
-                kv_pool_k[fi] = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * (size_t)num_kv_blocks * blk_kv_elems));
-                kv_pool_v[fi] = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * (size_t)num_kv_blocks * blk_kv_elems));
-                kv_pool_idx_comp_k[fi] = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * (size_t)num_kv_blocks * blk_idx_elems));
+                kv_pool_k[fi] = reinterpret_cast<__hip_bfloat16*>(pool_alloc(sizeof(__hip_bfloat16) * (size_t)num_kv_blocks * blk_kv_elems));
+                kv_pool_v[fi] = reinterpret_cast<__hip_bfloat16*>(pool_alloc(sizeof(__hip_bfloat16) * (size_t)num_kv_blocks * blk_kv_elems));
+                kv_pool_idx_comp_k[fi] = reinterpret_cast<__hip_bfloat16*>(pool_alloc(sizeof(__hip_bfloat16) * (size_t)num_kv_blocks * blk_idx_elems));
             }
-
             snapshots.resize(num_snapshots);
             for (int s = 0; s < num_snapshots; ++s) {
                 auto& sn = snapshots[s];
                 sn.lin_conv_state.resize(n_lin);
                 sn.lin_ssm_state.resize(n_lin);
                 for (int li = 0; li < n_lin; ++li) {
-                    sn.lin_conv_state[li] = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(conv_bytes));
-                    sn.lin_ssm_state[li] = reinterpret_cast<float*>(gpu_alloc(ssm_bytes));
+                    sn.lin_conv_state[li] = reinterpret_cast<__hip_bfloat16*>(pool_alloc(conv_bytes));
+                    sn.lin_ssm_state[li] = reinterpret_cast<float*>(pool_alloc(ssm_bytes));
                 }
                 sn.idx_k_tail.resize(n_full);
                 for (int fi = 0; fi < n_full; ++fi) {
-                    sn.idx_k_tail[fi] = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(tail_bytes));
+                    sn.idx_k_tail[fi] = reinterpret_cast<__hip_bfloat16*>(pool_alloc(tail_bytes));
                 }
-                sn.ple_tok_hist = reinterpret_cast<int64_t*>(gpu_alloc(ple_hist_bytes));
-                sn.ple_conv_state = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(ple_conv_bytes));
+                sn.ple_tok_hist = reinterpret_cast<int64_t*>(pool_alloc(ple_hist_bytes));
+                sn.ple_conv_state = reinterpret_cast<__hip_bfloat16*>(pool_alloc(ple_conv_bytes));
                 if (df2.loaded) {
                     sn.df2_k_cache.resize(df2.num_layers);
                     sn.df2_v_cache.resize(df2.num_layers);
                     for (int l = 0; l < df2.num_layers; ++l) {
-                        sn.df2_k_cache[l] = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(df2_layer_bytes));
-                        sn.df2_v_cache[l] = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(df2_layer_bytes));
+                        sn.df2_k_cache[l] = reinterpret_cast<__hip_bfloat16*>(pool_alloc(df2_layer_bytes));
+                        sn.df2_v_cache[l] = reinterpret_cast<__hip_bfloat16*>(pool_alloc(df2_layer_bytes));
                     }
                 }
             }
-            double snap_gb = (double)num_snapshots * one_snap_gib;
-            fprintf(stderr, "[warpgrid-qwen4-rocm] RadixPrefixCache enabled: %d KV blocks (%.2f GiB) + %d boundary snapshots (%.2f GiB)\n",
-                    num_kv_blocks, pool_gb, num_snapshots, snap_gb);
+            if (hc_plan.host_backed) {
+                if (!hicache_io_ev) {
+                    Q4_HIP_CHECK(hipEventCreateWithFlags(&hicache_io_ev, hipEventDisableTiming));
+                }
+                fprintf(stderr,
+                        "[warpgrid-qwen4-rocm] HiCache Tier-2 (Host RAM, %s): %d KV blocks (%.2f GiB) + %d boundary snapshots (%.2f GiB) [0 B VRAM]\n",
+                        hicache_host_pinned ? "pinned" : "pageable",
+                        num_kv_blocks, hc_plan.kv_pool_gib, num_snapshots, hc_plan.snap_pool_gib);
+            } else {
+                fprintf(stderr, "[warpgrid-qwen4-rocm] RadixPrefixCache enabled: %d KV blocks (%.2f GiB) + %d boundary snapshots (%.2f GiB)\n",
+                        num_kv_blocks, hc_plan.kv_pool_gib, num_snapshots, hc_plan.snap_pool_gib);
+            }
+        } else if (eff_hicache_ram_gb > 0.0) {
+            fprintf(stderr, "[warpgrid-qwen4-rocm] HiCache Tier-2 skipped: %s\n", hc_plan.reason.c_str());
+        }
+
+        const bool pool_ready = (num_snapshots > 0 && !kv_pool_k.empty());
+        if (hicache_should_use_tier3_ssd(ssd_cache_dir, pool_ready, tp_size)) {
+            Sha256Hasher sha;
+            const char tag[] = "WG-QWEN4-ROCM-HICACHE-V1";
+            sha.update(tag, sizeof(tag) - 1);
+            auto hash_i32 = [&](int32_t v) { sha.update(&v, sizeof(v)); };
+            hash_i32(cfg.num_hidden_layers);
+            hash_i32(cfg.hidden_size);
+            hash_i32(cfg.num_attention_heads);
+            hash_i32(cfg.num_key_value_heads);
+            hash_i32(cfg.head_dim);
+            hash_i32(cfg.linear_num_key_heads);
+            hash_i32(cfg.linear_num_value_heads);
+            hash_i32(cfg.linear_key_head_dim);
+            hash_i32(cfg.linear_value_head_dim);
+            hash_i32(cfg.linear_conv_kernel_dim);
+            hash_i32(cfg.indexer_compress_ratio);
+            hash_i32(cfg.indexer_head_dim);
+            hash_i32(cfg.indexer_budget);
+            hash_i32(cfg.vocab_size);
+            hash_i32(fast_fp8 ? 1 : 0);
+            hicache_hash_checkpoint_files(sha, model_dir);
+            uint64_t fp = sha.finalize_u64();
+            ssd_cache.init(ssd_cache_dir, fp, ssd_cache_gb);
+            if (ssd_cache.enabled()) {
+                fprintf(stderr,
+                        "[warpgrid-qwen4-rocm] HiCache Tier-3 (NVMe SSD) enabled: %s (quota=%.1f GiB, BF16+DeltaNet, fp=%016llx)\n",
+                        ssd_cache_dir.c_str(), ssd_cache_gb,
+                        static_cast<unsigned long long>(ssd_cache.model_fingerprint()));
+            }
         }
     }
 
@@ -1818,6 +1960,7 @@ void Qwen4Model::save_boundary_snapshot(int slot_id, int snap_id) {
     const auto& blk_tbl = slot_block_table[slot_id];
     const int n_lin = (int)sl.lin_conv_state.size();
     const int n_full = (int)sl.k_cache.size();
+    const hipMemcpyKind copy_kind = hicache_host_backed ? hipMemcpyDeviceToHost : hipMemcpyDeviceToDevice;
 
     int n_blocks = std::min(slot_prefilled_pos[slot_id] / kKvBlockSize, (int)blk_tbl.size());
     size_t blk_kv_elems = (size_t)kKvBlockSize * kv_heads_loc * cfg.head_dim;
@@ -1831,13 +1974,13 @@ void Qwen4Model::save_boundary_snapshot(int slot_id, int snap_id) {
         for (int fi = 0; fi < n_full; ++fi) {
             Q4_HIP_CHECK(hipMemcpyAsync(kv_pool_k[fi] + (size_t)phys * blk_kv_elems,
                                         sl.k_cache[fi] + (size_t)b * blk_kv_elems,
-                                        blk_kv_bytes, hipMemcpyDeviceToDevice, stream));
+                                        blk_kv_bytes, copy_kind, stream));
             Q4_HIP_CHECK(hipMemcpyAsync(kv_pool_v[fi] + (size_t)phys * blk_kv_elems,
                                         sl.v_cache[fi] + (size_t)b * blk_kv_elems,
-                                        blk_kv_bytes, hipMemcpyDeviceToDevice, stream));
+                                        blk_kv_bytes, copy_kind, stream));
             Q4_HIP_CHECK(hipMemcpyAsync(kv_pool_idx_comp_k[fi] + (size_t)phys * blk_idx_elems,
                                         sl.idx_comp_k[fi] + (size_t)b * blk_idx_elems,
-                                        blk_idx_bytes, hipMemcpyDeviceToDevice, stream));
+                                        blk_idx_bytes, copy_kind, stream));
         }
     }
     slot_saved_blocks[slot_id] = n_blocks;
@@ -1846,30 +1989,33 @@ void Qwen4Model::save_boundary_snapshot(int slot_id, int snap_id) {
     size_t conv_bytes = sizeof(__hip_bfloat16) * (cfg.linear_conv_kernel_dim - 1) * lin_conv_dim_loc;
     size_t ssm_bytes = sizeof(float) * lin_vh_loc * cfg.linear_key_head_dim * cfg.linear_value_head_dim;
     for (int li = 0; li < n_lin; ++li) {
-        Q4_HIP_CHECK(hipMemcpyAsync(sn.lin_conv_state[li], sl.lin_conv_state[li], conv_bytes, hipMemcpyDeviceToDevice, stream));
-        Q4_HIP_CHECK(hipMemcpyAsync(sn.lin_ssm_state[li], sl.lin_ssm_state[li], ssm_bytes, hipMemcpyDeviceToDevice, stream));
+        Q4_HIP_CHECK(hipMemcpyAsync(sn.lin_conv_state[li], sl.lin_conv_state[li], conv_bytes, copy_kind, stream));
+        Q4_HIP_CHECK(hipMemcpyAsync(sn.lin_ssm_state[li], sl.lin_ssm_state[li], ssm_bytes, copy_kind, stream));
     }
     size_t tail_bytes = sizeof(__hip_bfloat16) * cfg.indexer_compress_ratio * cfg.indexer_head_dim;
     for (int fi = 0; fi < n_full; ++fi) {
-        Q4_HIP_CHECK(hipMemcpyAsync(sn.idx_k_tail[fi], sl.idx_k_tail[fi], tail_bytes, hipMemcpyDeviceToDevice, stream));
+        Q4_HIP_CHECK(hipMemcpyAsync(sn.idx_k_tail[fi], sl.idx_k_tail[fi], tail_bytes, copy_kind, stream));
     }
     int ple_conv_state_len = (cfg.ple_conv_kernel_size - 1) * cfg.ngram_size;
-    Q4_HIP_CHECK(hipMemcpyAsync(sn.ple_tok_hist, sl.ple_tok_hist, sizeof(int64_t) * (cfg.ngram_size - 1), hipMemcpyDeviceToDevice, stream));
+    Q4_HIP_CHECK(hipMemcpyAsync(sn.ple_tok_hist, sl.ple_tok_hist, sizeof(int64_t) * (cfg.ngram_size - 1), copy_kind, stream));
     Q4_HIP_CHECK(hipMemcpyAsync(sn.ple_conv_state, sl.ple_conv_state,
                                 sizeof(__hip_bfloat16) * ple_conv_state_len * cfg.hc_count * cfg.hidden_size,
-                                hipMemcpyDeviceToDevice, stream));
+                                copy_kind, stream));
     if (df2.loaded && slot_id < max_dspark_slots() && !sn.df2_k_cache.empty()) {
         size_t df2_elems = (size_t)df2.kv_cap * df2.num_kv_heads * df2.head_dim;
         size_t df2_bytes = sizeof(__hip_bfloat16) * df2_elems;
         for (int l = 0; l < df2.num_layers; ++l) {
             Q4_HIP_CHECK(hipMemcpyAsync(sn.df2_k_cache[l], df2.k_cache[l] + (size_t)slot_id * df2_elems,
-                                        df2_bytes, hipMemcpyDeviceToDevice, stream));
+                                        df2_bytes, copy_kind, stream));
             Q4_HIP_CHECK(hipMemcpyAsync(sn.df2_v_cache[l], df2.v_cache[l] + (size_t)slot_id * df2_elems,
-                                        df2_bytes, hipMemcpyDeviceToDevice, stream));
+                                        df2_bytes, copy_kind, stream));
         }
         sn.df2_valid = true;
     } else {
         sn.df2_valid = false;
+    }
+    if (hicache_host_backed && hicache_io_ev) {
+        Q4_HIP_CHECK(hipEventRecord(hicache_io_ev, stream));
     }
 }
 
@@ -1882,6 +2028,7 @@ void Qwen4Model::restore_boundary_snapshot(int slot_id, int snap_id) {
     const auto& blk_tbl = slot_block_table[slot_id];
     const int n_lin = (int)sl.lin_conv_state.size();
     const int n_full = (int)sl.k_cache.size();
+    const hipMemcpyKind copy_kind = hicache_host_backed ? hipMemcpyHostToDevice : hipMemcpyDeviceToDevice;
 
     int n_blocks = std::min(sn.pos / kKvBlockSize, (int)blk_tbl.size());
     size_t blk_kv_elems = (size_t)kKvBlockSize * kv_heads_loc * cfg.head_dim;
@@ -1895,13 +2042,13 @@ void Qwen4Model::restore_boundary_snapshot(int slot_id, int snap_id) {
         for (int fi = 0; fi < n_full; ++fi) {
             Q4_HIP_CHECK(hipMemcpyAsync(sl.k_cache[fi] + (size_t)b * blk_kv_elems,
                                         kv_pool_k[fi] + (size_t)phys * blk_kv_elems,
-                                        blk_kv_bytes, hipMemcpyDeviceToDevice, stream));
+                                        blk_kv_bytes, copy_kind, stream));
             Q4_HIP_CHECK(hipMemcpyAsync(sl.v_cache[fi] + (size_t)b * blk_kv_elems,
                                         kv_pool_v[fi] + (size_t)phys * blk_kv_elems,
-                                        blk_kv_bytes, hipMemcpyDeviceToDevice, stream));
+                                        blk_kv_bytes, copy_kind, stream));
             Q4_HIP_CHECK(hipMemcpyAsync(sl.idx_comp_k[fi] + (size_t)b * blk_idx_elems,
                                         kv_pool_idx_comp_k[fi] + (size_t)phys * blk_idx_elems,
-                                        blk_idx_bytes, hipMemcpyDeviceToDevice, stream));
+                                        blk_idx_bytes, copy_kind, stream));
         }
     }
     slot_prefilled_pos[slot_id] = n_blocks * kKvBlockSize;
@@ -1910,28 +2057,282 @@ void Qwen4Model::restore_boundary_snapshot(int slot_id, int snap_id) {
     size_t conv_bytes = sizeof(__hip_bfloat16) * (cfg.linear_conv_kernel_dim - 1) * lin_conv_dim_loc;
     size_t ssm_bytes = sizeof(float) * lin_vh_loc * cfg.linear_key_head_dim * cfg.linear_value_head_dim;
     for (int li = 0; li < n_lin; ++li) {
-        Q4_HIP_CHECK(hipMemcpyAsync(sl.lin_conv_state[li], sn.lin_conv_state[li], conv_bytes, hipMemcpyDeviceToDevice, stream));
-        Q4_HIP_CHECK(hipMemcpyAsync(sl.lin_ssm_state[li], sn.lin_ssm_state[li], ssm_bytes, hipMemcpyDeviceToDevice, stream));
+        Q4_HIP_CHECK(hipMemcpyAsync(sl.lin_conv_state[li], sn.lin_conv_state[li], conv_bytes, copy_kind, stream));
+        Q4_HIP_CHECK(hipMemcpyAsync(sl.lin_ssm_state[li], sn.lin_ssm_state[li], ssm_bytes, copy_kind, stream));
     }
     size_t tail_bytes = sizeof(__hip_bfloat16) * cfg.indexer_compress_ratio * cfg.indexer_head_dim;
     for (int fi = 0; fi < n_full; ++fi) {
-        Q4_HIP_CHECK(hipMemcpyAsync(sl.idx_k_tail[fi], sn.idx_k_tail[fi], tail_bytes, hipMemcpyDeviceToDevice, stream));
+        Q4_HIP_CHECK(hipMemcpyAsync(sl.idx_k_tail[fi], sn.idx_k_tail[fi], tail_bytes, copy_kind, stream));
     }
     int ple_conv_state_len = (cfg.ple_conv_kernel_size - 1) * cfg.ngram_size;
-    Q4_HIP_CHECK(hipMemcpyAsync(sl.ple_tok_hist, sn.ple_tok_hist, sizeof(int64_t) * (cfg.ngram_size - 1), hipMemcpyDeviceToDevice, stream));
+    Q4_HIP_CHECK(hipMemcpyAsync(sl.ple_tok_hist, sn.ple_tok_hist, sizeof(int64_t) * (cfg.ngram_size - 1), copy_kind, stream));
     Q4_HIP_CHECK(hipMemcpyAsync(sl.ple_conv_state, sn.ple_conv_state,
                                 sizeof(__hip_bfloat16) * ple_conv_state_len * cfg.hc_count * cfg.hidden_size,
-                                hipMemcpyDeviceToDevice, stream));
+                                copy_kind, stream));
     if (df2.loaded && slot_id < max_dspark_slots() && sn.df2_valid && !sn.df2_k_cache.empty()) {
         size_t df2_elems = (size_t)df2.kv_cap * df2.num_kv_heads * df2.head_dim;
         size_t df2_bytes = sizeof(__hip_bfloat16) * df2_elems;
         for (int l = 0; l < df2.num_layers; ++l) {
             Q4_HIP_CHECK(hipMemcpyAsync(df2.k_cache[l] + (size_t)slot_id * df2_elems, sn.df2_k_cache[l],
-                                        df2_bytes, hipMemcpyDeviceToDevice, stream));
+                                        df2_bytes, copy_kind, stream));
             Q4_HIP_CHECK(hipMemcpyAsync(df2.v_cache[l] + (size_t)slot_id * df2_elems, sn.df2_v_cache[l],
-                                        df2_bytes, hipMemcpyDeviceToDevice, stream));
+                                        df2_bytes, copy_kind, stream));
         }
     }
+    if (hicache_host_backed && hicache_io_ev) {
+        Q4_HIP_CHECK(hipEventRecord(hicache_io_ev, stream));
+    }
+}
+
+bool Qwen4Model::export_prefix_to_ssd(
+    int slot_id, const std::vector<int64_t>& tokens,
+    int num_blocks, const std::vector<int32_t>& phys_blocks, int snap_id)
+{
+    (void)slot_id;
+    if (!ssd_cache.enabled() || num_snapshots <= 0 || kv_pool_k.empty()) return false;
+    if (num_blocks <= 0 || snap_id < 0 || snap_id >= num_snapshots) return false;
+    if (static_cast<int>(phys_blocks.size()) < num_blocks) return false;
+    if (static_cast<int>(tokens.size()) < num_blocks * kKvBlockSize) return false;
+    const auto& sn = snapshots[snap_id];
+    if (sn.pos != num_blocks * kKvBlockSize) return false;
+
+    const int n_full = static_cast<int>(kv_pool_k.size());
+    const int n_lin = static_cast<int>(sn.lin_conv_state.size());
+    const int ple_conv_state_len = (cfg.ple_conv_kernel_size - 1) * cfg.ngram_size;
+    Qwen4CudaSsdLayout lay{};
+    lay.fp8_kv = false;
+    lay.n_full = n_full;
+    lay.n_lin = n_lin;
+    lay.kv_heads_loc = kv_heads_loc;
+    lay.head_dim = cfg.head_dim;
+    lay.hidden_size = cfg.hidden_size;
+    lay.indexer_compress_ratio = cfg.indexer_compress_ratio;
+    lay.indexer_head_dim = cfg.indexer_head_dim;
+    lay.max_seq_len = max_seq_len;
+    lay.blk_kv_bytes = sizeof(__hip_bfloat16) * (size_t)kKvBlockSize * (size_t)kv_heads_loc * (size_t)cfg.head_dim;
+    lay.blk_idx_bytes = sizeof(__hip_bfloat16) * (size_t)(kKvBlockSize / cfg.indexer_compress_ratio) * (size_t)cfg.indexer_head_dim;
+    lay.conv_bytes = sizeof(__hip_bfloat16) * (size_t)(cfg.linear_conv_kernel_dim - 1) * (size_t)lin_conv_dim_loc;
+    lay.ssm_bytes = sizeof(float) * (size_t)lin_vh_loc * (size_t)cfg.linear_key_head_dim * (size_t)cfg.linear_value_head_dim;
+    lay.tail_bytes = sizeof(__hip_bfloat16) * (size_t)cfg.indexer_compress_ratio * (size_t)cfg.indexer_head_dim;
+    lay.ple_tok_hist_bytes = sizeof(int64_t) * (size_t)(cfg.ngram_size - 1);
+    lay.ple_conv_bytes = sizeof(__hip_bfloat16) * (size_t)ple_conv_state_len * (size_t)cfg.hc_count * (size_t)cfg.hidden_size;
+
+    SsdKvPayload payload{};
+    if (hicache_host_backed) {
+        if (hicache_io_ev) Q4_HIP_CHECK(hipEventSynchronize(hicache_io_ev));
+        Qwen4CudaHostPoolView view{};
+        view.kv_k.resize(n_full);
+        view.kv_v.resize(n_full);
+        view.kv_idx.resize(n_full);
+        for (int fi = 0; fi < n_full; ++fi) {
+            view.kv_k[fi] = reinterpret_cast<uint8_t*>(kv_pool_k[fi]);
+            view.kv_v[fi] = reinterpret_cast<uint8_t*>(kv_pool_v[fi]);
+            view.kv_idx[fi] = reinterpret_cast<uint8_t*>(kv_pool_idx_comp_k[fi]);
+        }
+        view.snap_lin_conv.resize(n_lin);
+        view.snap_lin_ssm.resize(n_lin);
+        for (int li = 0; li < n_lin; ++li) {
+            view.snap_lin_conv[li] = reinterpret_cast<uint8_t*>(sn.lin_conv_state[li]);
+            view.snap_lin_ssm[li] = reinterpret_cast<uint8_t*>(sn.lin_ssm_state[li]);
+        }
+        view.snap_idx_tail.resize(n_full);
+        for (int fi = 0; fi < n_full; ++fi) {
+            view.snap_idx_tail[fi] = reinterpret_cast<uint8_t*>(sn.idx_k_tail[fi]);
+        }
+        view.snap_ple_tok_hist = reinterpret_cast<uint8_t*>(sn.ple_tok_hist);
+        view.snap_ple_conv = reinterpret_cast<uint8_t*>(sn.ple_conv_state);
+        view.snap_pos = sn.pos;
+        if (!qwen4_cuda_pack_ssd_payload_from_host(lay, view, tokens, num_blocks, num_kv_blocks, phys_blocks, payload)) {
+            return false;
+        }
+    } else {
+        Q4_HIP_CHECK(hipStreamSynchronize(stream));
+        const size_t g_bytes = lay.expected_global_bytes(num_blocks);
+        const size_t l_bytes = lay.expected_local_bytes();
+        if (g_bytes == 0 || l_bytes == 0) return false;
+        payload.hdr.num_blocks = static_cast<uint32_t>(num_blocks);
+        payload.hdr.num_global_visits = static_cast<uint32_t>(n_full);
+        payload.hdr.num_local_visits = static_cast<uint32_t>(n_lin);
+        payload.hdr.kv_dim = static_cast<uint32_t>(kv_heads_loc * cfg.head_dim);
+        payload.hdr.num_kv_heads = static_cast<uint32_t>(kv_heads_loc);
+        payload.hdr.hidden_size = static_cast<uint32_t>(cfg.hidden_size);
+        payload.hdr.local_cap = static_cast<uint32_t>(cfg.indexer_compress_ratio);
+        payload.hdr.flags = lay.expected_flags();
+        payload.tokens.assign(tokens.begin(), tokens.begin() + static_cast<size_t>(num_blocks) * kKvBlockSize);
+        payload.global_kv_raw.resize(g_bytes);
+        size_t g_off = 0;
+        for (int fi = 0; fi < n_full; ++fi) {
+            for (int b = 0; b < num_blocks; ++b) {
+                const size_t phys = static_cast<size_t>(phys_blocks[b]);
+                Q4_HIP_CHECK(hipMemcpy(payload.global_kv_raw.data() + g_off,
+                                       reinterpret_cast<const uint8_t*>(kv_pool_k[fi]) + phys * lay.blk_kv_bytes,
+                                       lay.blk_kv_bytes, hipMemcpyDeviceToHost));
+                g_off += lay.blk_kv_bytes;
+                Q4_HIP_CHECK(hipMemcpy(payload.global_kv_raw.data() + g_off,
+                                       reinterpret_cast<const uint8_t*>(kv_pool_v[fi]) + phys * lay.blk_kv_bytes,
+                                       lay.blk_kv_bytes, hipMemcpyDeviceToHost));
+                g_off += lay.blk_kv_bytes;
+                Q4_HIP_CHECK(hipMemcpy(payload.global_kv_raw.data() + g_off,
+                                       reinterpret_cast<const uint8_t*>(kv_pool_idx_comp_k[fi]) + phys * lay.blk_idx_bytes,
+                                       lay.blk_idx_bytes, hipMemcpyDeviceToHost));
+                g_off += lay.blk_idx_bytes;
+            }
+        }
+        payload.local_snap_raw.resize(l_bytes);
+        size_t l_off = 0;
+        const int32_t sn_pos = sn.pos;
+        std::memcpy(payload.local_snap_raw.data() + l_off, &sn_pos, sizeof(int32_t));
+        l_off += sizeof(int32_t);
+        for (int li = 0; li < n_lin; ++li) {
+            Q4_HIP_CHECK(hipMemcpy(payload.local_snap_raw.data() + l_off, sn.lin_conv_state[li], lay.conv_bytes, hipMemcpyDeviceToHost));
+            l_off += lay.conv_bytes;
+            Q4_HIP_CHECK(hipMemcpy(payload.local_snap_raw.data() + l_off, sn.lin_ssm_state[li], lay.ssm_bytes, hipMemcpyDeviceToHost));
+            l_off += lay.ssm_bytes;
+        }
+        for (int fi = 0; fi < n_full; ++fi) {
+            Q4_HIP_CHECK(hipMemcpy(payload.local_snap_raw.data() + l_off, sn.idx_k_tail[fi], lay.tail_bytes, hipMemcpyDeviceToHost));
+            l_off += lay.tail_bytes;
+        }
+        Q4_HIP_CHECK(hipMemcpy(payload.local_snap_raw.data() + l_off, sn.ple_tok_hist, lay.ple_tok_hist_bytes, hipMemcpyDeviceToHost));
+        l_off += lay.ple_tok_hist_bytes;
+        Q4_HIP_CHECK(hipMemcpy(payload.local_snap_raw.data() + l_off, sn.ple_conv_state, lay.ple_conv_bytes, hipMemcpyDeviceToHost));
+        l_off += lay.ple_conv_bytes;
+        if (g_off != g_bytes || l_off != l_bytes) return false;
+    }
+    return ssd_cache.save(std::move(payload));
+}
+
+bool Qwen4Model::import_prefix_from_ssd(
+    const std::vector<int64_t>& prompt_tokens,
+    RadixPrefixCache& pcache, PrefixMatch& out_match)
+{
+    if (!ssd_cache.enabled() || num_snapshots <= 0 || kv_pool_k.empty()) return false;
+    SsdKvPayload payload{};
+    if (!ssd_cache.load_longest_match(prompt_tokens, payload)) return false;
+
+    const int n_full = static_cast<int>(kv_pool_k.size());
+    const int n_lin = static_cast<int>(snapshots[0].lin_conv_state.size());
+    const int ple_conv_state_len = (cfg.ple_conv_kernel_size - 1) * cfg.ngram_size;
+    Qwen4CudaSsdLayout lay{};
+    lay.fp8_kv = false;
+    lay.n_full = n_full;
+    lay.n_lin = n_lin;
+    lay.kv_heads_loc = kv_heads_loc;
+    lay.head_dim = cfg.head_dim;
+    lay.hidden_size = cfg.hidden_size;
+    lay.indexer_compress_ratio = cfg.indexer_compress_ratio;
+    lay.indexer_head_dim = cfg.indexer_head_dim;
+    lay.max_seq_len = max_seq_len;
+    lay.blk_kv_bytes = sizeof(__hip_bfloat16) * (size_t)kKvBlockSize * (size_t)kv_heads_loc * (size_t)cfg.head_dim;
+    lay.blk_idx_bytes = sizeof(__hip_bfloat16) * (size_t)(kKvBlockSize / cfg.indexer_compress_ratio) * (size_t)cfg.indexer_head_dim;
+    lay.conv_bytes = sizeof(__hip_bfloat16) * (size_t)(cfg.linear_conv_kernel_dim - 1) * (size_t)lin_conv_dim_loc;
+    lay.ssm_bytes = sizeof(float) * (size_t)lin_vh_loc * (size_t)cfg.linear_key_head_dim * (size_t)cfg.linear_value_head_dim;
+    lay.tail_bytes = sizeof(__hip_bfloat16) * (size_t)cfg.indexer_compress_ratio * (size_t)cfg.indexer_head_dim;
+    lay.ple_tok_hist_bytes = sizeof(int64_t) * (size_t)(cfg.ngram_size - 1);
+    lay.ple_conv_bytes = sizeof(__hip_bfloat16) * (size_t)ple_conv_state_len * (size_t)cfg.hc_count * (size_t)cfg.hidden_size;
+
+    int num_blocks = 0;
+    if (!qwen4_cuda_validate_ssd_payload(lay, payload, num_blocks)) return false;
+
+    std::vector<int32_t> phys_blocks;
+    phys_blocks.reserve(static_cast<size_t>(num_blocks));
+    struct BlocksGuard {
+        RadixPrefixCache& pc;
+        std::vector<int32_t>& blks;
+        ~BlocksGuard() {
+            if (!blks.empty()) pc.release_slot_blocks(blks);
+        }
+    } blocks_guard{pcache, phys_blocks};
+    for (int b = 0; b < num_blocks; ++b) {
+        int32_t blk = pcache.alloc_block();
+        if (blk < 0) return false;
+        phys_blocks.push_back(blk);
+    }
+    int32_t snap_id = pcache.alloc_snapshot();
+    if (snap_id < 0 || snap_id >= num_snapshots) {
+        if (snap_id >= 0) pcache.recycle_unused_snapshot(snap_id);
+        return false;
+    }
+    struct SnapGuard {
+        RadixPrefixCache& pc;
+        int32_t snap = -1;
+        ~SnapGuard() {
+            if (snap >= 0) pc.recycle_unused_snapshot(snap);
+        }
+    } snap_guard{pcache, snap_id};
+
+    auto& sn = snapshots[snap_id];
+    if (hicache_host_backed) {
+        if (hicache_io_ev) Q4_HIP_CHECK(hipEventSynchronize(hicache_io_ev));
+        else Q4_HIP_CHECK(hipStreamSynchronize(stream));
+        Qwen4CudaHostPoolView view{};
+        view.kv_k.resize(n_full);
+        view.kv_v.resize(n_full);
+        view.kv_idx.resize(n_full);
+        for (int fi = 0; fi < n_full; ++fi) {
+            view.kv_k[fi] = reinterpret_cast<uint8_t*>(kv_pool_k[fi]);
+            view.kv_v[fi] = reinterpret_cast<uint8_t*>(kv_pool_v[fi]);
+            view.kv_idx[fi] = reinterpret_cast<uint8_t*>(kv_pool_idx_comp_k[fi]);
+        }
+        view.snap_lin_conv.resize(n_lin);
+        view.snap_lin_ssm.resize(n_lin);
+        for (int li = 0; li < n_lin; ++li) {
+            view.snap_lin_conv[li] = reinterpret_cast<uint8_t*>(sn.lin_conv_state[li]);
+            view.snap_lin_ssm[li] = reinterpret_cast<uint8_t*>(sn.lin_ssm_state[li]);
+        }
+        view.snap_idx_tail.resize(n_full);
+        for (int fi = 0; fi < n_full; ++fi) {
+            view.snap_idx_tail[fi] = reinterpret_cast<uint8_t*>(sn.idx_k_tail[fi]);
+        }
+        view.snap_ple_tok_hist = reinterpret_cast<uint8_t*>(sn.ple_tok_hist);
+        view.snap_ple_conv = reinterpret_cast<uint8_t*>(sn.ple_conv_state);
+        if (!qwen4_cuda_unpack_ssd_payload_to_host(lay, payload, phys_blocks, num_kv_blocks, view)) {
+            return false;
+        }
+        sn.pos = view.snap_pos;
+    } else {
+        Q4_HIP_CHECK(hipStreamSynchronize(stream));
+        size_t g_off = 0;
+        for (int fi = 0; fi < n_full; ++fi) {
+            for (int b = 0; b < num_blocks; ++b) {
+                const size_t phys = static_cast<size_t>(phys_blocks[b]);
+                Q4_HIP_CHECK(hipMemcpy(reinterpret_cast<uint8_t*>(kv_pool_k[fi]) + phys * lay.blk_kv_bytes,
+                                       payload.global_kv_raw.data() + g_off, lay.blk_kv_bytes, hipMemcpyHostToDevice));
+                g_off += lay.blk_kv_bytes;
+                Q4_HIP_CHECK(hipMemcpy(reinterpret_cast<uint8_t*>(kv_pool_v[fi]) + phys * lay.blk_kv_bytes,
+                                       payload.global_kv_raw.data() + g_off, lay.blk_kv_bytes, hipMemcpyHostToDevice));
+                g_off += lay.blk_kv_bytes;
+                Q4_HIP_CHECK(hipMemcpy(reinterpret_cast<uint8_t*>(kv_pool_idx_comp_k[fi]) + phys * lay.blk_idx_bytes,
+                                       payload.global_kv_raw.data() + g_off, lay.blk_idx_bytes, hipMemcpyHostToDevice));
+                g_off += lay.blk_idx_bytes;
+            }
+        }
+        size_t l_off = sizeof(int32_t);
+        int32_t sn_pos = 0;
+        std::memcpy(&sn_pos, payload.local_snap_raw.data(), sizeof(int32_t));
+        sn.pos = sn_pos;
+        for (int li = 0; li < n_lin; ++li) {
+            Q4_HIP_CHECK(hipMemcpy(sn.lin_conv_state[li], payload.local_snap_raw.data() + l_off, lay.conv_bytes, hipMemcpyHostToDevice));
+            l_off += lay.conv_bytes;
+            Q4_HIP_CHECK(hipMemcpy(sn.lin_ssm_state[li], payload.local_snap_raw.data() + l_off, lay.ssm_bytes, hipMemcpyHostToDevice));
+            l_off += lay.ssm_bytes;
+        }
+        for (int fi = 0; fi < n_full; ++fi) {
+            Q4_HIP_CHECK(hipMemcpy(sn.idx_k_tail[fi], payload.local_snap_raw.data() + l_off, lay.tail_bytes, hipMemcpyHostToDevice));
+            l_off += lay.tail_bytes;
+        }
+        Q4_HIP_CHECK(hipMemcpy(sn.ple_tok_hist, payload.local_snap_raw.data() + l_off, lay.ple_tok_hist_bytes, hipMemcpyHostToDevice));
+        l_off += lay.ple_tok_hist_bytes;
+        Q4_HIP_CHECK(hipMemcpy(sn.ple_conv_state, payload.local_snap_raw.data() + l_off, lay.ple_conv_bytes, hipMemcpyHostToDevice));
+        l_off += lay.ple_conv_bytes;
+    }
+    sn.df2_valid = false;
+    pcache.publish_prefix(payload.tokens, num_blocks, phys_blocks, snap_id);
+    snap_guard.snap = -1;
+    pcache.release_slot_blocks(phys_blocks);
+    phys_blocks.clear();
+    out_match = pcache.acquire_prefix(prompt_tokens);
+    return out_match.hit_tokens > 0;
 }
 
 void Qwen4Model::reset_profile() {

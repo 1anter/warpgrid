@@ -307,6 +307,10 @@ struct Inkling2Model::Impl {
     int32_t* d_dry_offsets = nullptr;
 
     std::vector<void*> gpu_allocs;
+    std::vector<void*> host_allocs;
+    std::vector<void*> pageable_host_allocs;
+    bool hicache_host_backed = false;
+    bool hicache_host_pinned = false;
     bool save_conv_snaps = false;
 
     double prof_attn_res_ctrl_ms = 0.0;
@@ -341,6 +345,12 @@ struct Inkling2Model::Impl {
         if (h_moe_tile_exp_pin) (void)hipHostFree(h_moe_tile_exp_pin);
         if (h_moe_tile_off_pin) (void)hipHostFree(h_moe_tile_off_pin);
         if (h_moe_tile_len_pin) (void)hipHostFree(h_moe_tile_len_pin);
+        for (void* p : host_allocs) {
+            if (p) (void)hipHostFree(p);
+        }
+        for (void* p : pageable_host_allocs) {
+            if (p) std::free(p);
+        }
         for (void* p : gpu_allocs) {
             if (p) (void)hipFree(p);
         }
@@ -366,6 +376,38 @@ struct Inkling2Model::Impl {
         void* p = nullptr;
         CHECK_HIP(hipMalloc(&p, bytes));
         gpu_allocs.push_back(p);
+        return p;
+    }
+
+    void* alloc_hicache_host(size_t bytes) {
+        const size_t alloc_bytes = std::max<size_t>(bytes, 64u);
+        void* p = nullptr;
+        if (hicache_host_pinned) {
+            hipError_t err = hipHostMalloc(&p, alloc_bytes, hipHostMallocDefault);
+            if (err == hipSuccess && p) {
+                try {
+                    host_allocs.push_back(p);
+                } catch (...) {
+                    (void)hipHostFree(p);
+                    throw;
+                }
+                return p;
+            }
+            (void)hipGetLastError();
+            hicache_host_pinned = false;
+            fprintf(stderr, "[warpgrid-rocm] HiCache: hipHostMalloc(%.1f MiB) fell back to pageable RAM (%s)\n",
+                    static_cast<double>(alloc_bytes) / (1024.0 * 1024.0), hipGetErrorString(err));
+        }
+        p = std::malloc(alloc_bytes);
+        if (!p) {
+            throw std::runtime_error("HiCache host RAM allocation failed (" + std::to_string(alloc_bytes) + " bytes)");
+        }
+        try {
+            pageable_host_allocs.push_back(p);
+        } catch (...) {
+            std::free(p);
+            throw;
+        }
         return p;
     }
 
@@ -2344,57 +2386,95 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
     int local_cap = cfg.sliding_window_size + max_batch_tokens + 7;
     size_t free_mem = 0, total_mem = 0;
     CHECK_HIP(hipMemGetInfo(&free_mem, &total_mem));
-    {
-        const char* pc_env = std::getenv("WARPGRID_PREFIX_CACHE");
-        bool pc_off = (pc_env && (std::strcmp(pc_env, "0") == 0 || std::strcmp(pc_env, "false") == 0));
-        if (pc_off) {
-            num_snapshots = 0;
-        } else {
-            constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
-            size_t snap_bytes = 0;
-            size_t mandatory_kv_bytes = 0;
-            int n_global_est = 0;
-            for (size_t v = 0; v < impl_->visits.size(); ++v) {
-                if (impl_->layers[impl_->visits[v].first].is_local) {
-                    size_t kv_elem = local_kv_fp8 ? 1 : sizeof(__hip_bfloat16);
-                    size_t sc_bytes = local_kv_fp8 ? ((size_t)local_cap * cfg.num_key_value_heads * sizeof(float) * 2) : 0;
-                    size_t per_slot_local = (size_t)local_cap * kv_dim * kv_elem * 2 + sc_bytes;
-                    snap_bytes += per_slot_local;
-                    mandatory_kv_bytes += (size_t)max_slots * per_slot_local;
-                } else {
-                    ++n_global_est;
-                }
-                size_t per_slot_conv = (size_t)(2 * 3 * kv_dim + 2 * 3 * D) * sizeof(__hip_bfloat16);
-                snap_bytes += per_slot_conv;
-                mandatory_kv_bytes += (size_t)max_slots * per_slot_conv;
-            }
-            size_t global_blk_bytes = (size_t)n_global_est *
-                global_kv_block_bytes(cfg.num_key_value_heads, cfg.head_dim, false);
-            size_t mandatory_global_blocks = (kv_budget_gb <= 0.0 && max_slots <= 8)
-                ? ((size_t)max_slots * (size_t)max_blocks_per_seq)
-                : (size_t)max_blocks_per_seq;
-            mandatory_kv_bytes += mandatory_global_blocks * global_blk_bytes;
-            double one_snap_gib = (double)snap_bytes / kGiB;
-            double free_gib = (double)free_mem / kGiB;
-            double mandatory_kv_gib = (double)mandatory_kv_bytes / kGiB;
-            double headroom_gib = (kv_budget_gb > 0.0)
-                ? std::max(0.0, std::min(kv_budget_gb, free_gib - 2.0) - mandatory_kv_gib)
-                : std::max(0.0, free_gib - mandatory_kv_gib - 2.0);
-            double avail_gib = headroom_gib * 0.75;
-            int base_snaps = std::min(16, std::max(8, max_slots * 2));
-            num_snapshots = compute_budgeted_num_snapshots(avail_gib, one_snap_gib, base_snaps, 128, 0.25);
-        }
-    }
-
     int num_global_visits = 0;
-    size_t fixed_kv_bytes = 0;
+    size_t per_snap_bytes = 0;
+    size_t mandatory_kv_bytes = 0;
     for (size_t v = 0; v < impl_->visits.size(); ++v) {
         if (impl_->layers[impl_->visits[v].first].is_local) {
             size_t kv_elem = local_kv_fp8 ? 1 : sizeof(__hip_bfloat16);
-            size_t sc_bytes = local_kv_fp8 ? ((size_t)(max_slots + num_snapshots) * local_cap * cfg.num_key_value_heads * sizeof(float) * 2) : 0;
-            fixed_kv_bytes += (size_t)(max_slots + num_snapshots) * local_cap * kv_dim * kv_elem * 2 + sc_bytes;
+            size_t sc_bytes = local_kv_fp8 ? ((size_t)local_cap * cfg.num_key_value_heads * sizeof(float) * 2) : 0;
+            size_t per_slot_local = (size_t)local_cap * kv_dim * kv_elem * 2 + sc_bytes;
+            per_snap_bytes += per_slot_local;
+            mandatory_kv_bytes += (size_t)max_slots * per_slot_local;
         } else {
             ++num_global_visits;
+        }
+        size_t per_slot_conv = (size_t)(2 * 3 * kv_dim + 2 * 3 * D) * sizeof(__hip_bfloat16);
+        per_snap_bytes += per_slot_conv;
+        mandatory_kv_bytes += (size_t)max_slots * per_slot_conv;
+    }
+    {
+        constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+        const char* pc_env = std::getenv("WARPGRID_PREFIX_CACHE");
+        bool pc_off = (pc_env && (std::strcmp(pc_env, "0") == 0 || std::strcmp(pc_env, "false") == 0));
+        const size_t bytes_per_blk = (size_t)std::max(1, num_global_visits) *
+            global_kv_block_bytes(cfg.num_key_value_heads, cfg.head_dim, false);
+        const size_t mandatory_global_blocks = (kv_budget_gb <= 0.0 && max_slots <= 8)
+            ? ((size_t)max_slots * (size_t)max_blocks_per_seq)
+            : (size_t)max_blocks_per_seq;
+        const double one_snap_gib = (double)per_snap_bytes / kGiB;
+        const double free_gib = (double)free_mem / kGiB;
+        const double mandatory_kv_gib = (double)(mandatory_kv_bytes + mandatory_global_blocks * bytes_per_blk) / kGiB;
+        const double headroom_gib = (kv_budget_gb > 0.0)
+            ? std::max(0.0, std::min(kv_budget_gb, free_gib - 2.0) - mandatory_kv_gib)
+            : std::max(0.0, free_gib - mandatory_kv_gib - 2.0);
+        const int base_snaps = std::min(16, std::max(8, max_slots * 2));
+        const int vram_budgeted_snaps = compute_budgeted_num_snapshots(headroom_gib * 0.75, one_snap_gib, base_snaps, 128, 0.25);
+
+        int hip_dev = 0;
+        int hip_integrated = 0;
+        (void)hipGetDevice(&hip_dev);
+        (void)hipDeviceGetAttribute(&hip_integrated, hipDeviceAttributeIntegrated, hip_dev);
+        const double vram_total_gib = static_cast<double>(total_mem) / kGiB;
+        const double eff_hicache_ram_gb = resolve_hicache_ram_gb_from_env(hicache_ram_gb, nullptr);
+        const double hicache_headroom_gb = resolve_hicache_headroom_gb_from_env(nullptr);
+        bool mem_ok = false;
+        HiCacheBudgetRequest hc_req{};
+        hc_req.low_mem = (vram_total_gib <= 16.5);
+        hc_req.unified_memory = (hip_integrated != 0);
+        hc_req.snapshots_only_host = true;
+        hc_req.vram_total_gib = vram_total_gib;
+        hc_req.host_mem_avail_gib = read_host_mem_available_gib(&mem_ok);
+        hc_req.host_mem_known = mem_ok;
+        hc_req.requested_ram_gb = eff_hicache_ram_gb;
+        hc_req.os_headroom_gb = hicache_headroom_gb;
+        hc_req.max_slots = max_slots;
+        hc_req.max_seq_len = max_seq_len;
+        hc_req.bytes_per_block = bytes_per_blk;
+        hc_req.bytes_per_snapshot = per_snap_bytes;
+        hc_req.prefix_cache_env = pc_off ? 0 : -1;
+        HiCachePlan hc_plan = compute_hicache_plan(hc_req);
+        if (hip_integrated != 0 && eff_hicache_ram_gb > 0.0) {
+            fprintf(stderr, "[warpgrid-rocm] HiCache Tier-2 Host RAM bypassed on UMA APU (zero-copy unified memory)\n");
+        }
+        if (pc_off) {
+            num_snapshots = 0;
+            impl_->hicache_host_backed = false;
+        } else if (hc_plan.enabled && hc_plan.host_backed) {
+            num_snapshots = hc_plan.num_snapshots;
+            impl_->hicache_host_backed = true;
+            impl_->hicache_host_pinned = true;
+            fprintf(stderr, "[warpgrid-rocm] HiCache Tier-2 (Host RAM): %d boundary snapshots (%.2f GiB, 0 B VRAM)\n",
+                    num_snapshots, hc_plan.snap_pool_gib);
+        } else if (hc_plan.enabled) {
+            impl_->hicache_host_backed = false;
+            num_snapshots = vram_budgeted_snaps;
+        } else {
+            impl_->hicache_host_backed = false;
+            num_snapshots = (eff_hicache_ram_gb > 0.0) ? 0 : vram_budgeted_snaps;
+            if (eff_hicache_ram_gb > 0.0) {
+                fprintf(stderr, "[warpgrid-rocm] HiCache Tier-2 skipped: %s\n", hc_plan.reason.c_str());
+            }
+        }
+    }
+
+    size_t fixed_kv_bytes = 0;
+    const int vram_snap_count = impl_->hicache_host_backed ? 0 : num_snapshots;
+    for (size_t v = 0; v < impl_->visits.size(); ++v) {
+        if (impl_->layers[impl_->visits[v].first].is_local) {
+            size_t kv_elem = local_kv_fp8 ? 1 : sizeof(__hip_bfloat16);
+            size_t sc_bytes = local_kv_fp8 ? ((size_t)(max_slots + vram_snap_count) * local_cap * cfg.num_key_value_heads * sizeof(float) * 2) : 0;
+            fixed_kv_bytes += (size_t)(max_slots + vram_snap_count) * local_cap * kv_dim * kv_elem * 2 + sc_bytes;
         }
     }
     num_kv_blocks = compute_paged_kv_blocks(
@@ -2414,6 +2494,9 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         CHECK_HIP(hipMemcpy(impl_->d_block_tables, init_bt.data(), init_bt.size() * sizeof(int32_t), hipMemcpyHostToDevice));
     }
 
+    auto alloc_snap = [&](size_t bytes) -> void* {
+        return impl_->hicache_host_backed ? impl_->alloc_hicache_host(bytes) : impl_->alloc_gpu(bytes);
+    };
     impl_->caches.resize(impl_->visits.size());
     int global_total_tokens = num_kv_blocks * kKvBlockSize;
     for (size_t v = 0; v < impl_->visits.size(); ++v) {
@@ -2429,18 +2512,18 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
                 vc.k_scale_fp8 = (float*)impl_->alloc_gpu(sc_bytes);
                 vc.v_scale_fp8 = (float*)impl_->alloc_gpu(sc_bytes);
                 if (num_snapshots > 0) {
-                    vc.k_snap_fp8 = (uint8_t*)impl_->alloc_gpu((size_t)num_snapshots * vc.cap * kv_dim);
-                    vc.v_snap_fp8 = (uint8_t*)impl_->alloc_gpu((size_t)num_snapshots * vc.cap * kv_dim);
-                    vc.k_scale_snap = (float*)impl_->alloc_gpu((size_t)num_snapshots * vc.cap * cfg.num_key_value_heads * sizeof(float));
-                    vc.v_scale_snap = (float*)impl_->alloc_gpu((size_t)num_snapshots * vc.cap * cfg.num_key_value_heads * sizeof(float));
+                    vc.k_snap_fp8 = (uint8_t*)alloc_snap((size_t)num_snapshots * vc.cap * kv_dim);
+                    vc.v_snap_fp8 = (uint8_t*)alloc_snap((size_t)num_snapshots * vc.cap * kv_dim);
+                    vc.k_scale_snap = (float*)alloc_snap((size_t)num_snapshots * vc.cap * cfg.num_key_value_heads * sizeof(float));
+                    vc.v_scale_snap = (float*)alloc_snap((size_t)num_snapshots * vc.cap * cfg.num_key_value_heads * sizeof(float));
                 }
             } else {
                 size_t kv_bytes = (size_t)max_slots * vc.cap * kv_dim * sizeof(__hip_bfloat16);
                 vc.k_cache = (__hip_bfloat16*)impl_->alloc_gpu(kv_bytes);
                 vc.v_cache = (__hip_bfloat16*)impl_->alloc_gpu(kv_bytes);
                 if (num_snapshots > 0) {
-                    vc.k_snap = (__hip_bfloat16*)impl_->alloc_gpu((size_t)num_snapshots * vc.cap * kv_dim * sizeof(__hip_bfloat16));
-                    vc.v_snap = (__hip_bfloat16*)impl_->alloc_gpu((size_t)num_snapshots * vc.cap * kv_dim * sizeof(__hip_bfloat16));
+                    vc.k_snap = (__hip_bfloat16*)alloc_snap((size_t)num_snapshots * vc.cap * kv_dim * sizeof(__hip_bfloat16));
+                    vc.v_snap = (__hip_bfloat16*)alloc_snap((size_t)num_snapshots * vc.cap * kv_dim * sizeof(__hip_bfloat16));
                 }
             }
         } else {
@@ -2464,10 +2547,10 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         vc.mlp_conv_snap = (__hip_bfloat16*)impl_->alloc_gpu((size_t)max_slots * 8 * 3 * D * sizeof(__hip_bfloat16));
 
         if (num_snapshots > 0) {
-            vc.k_cs_snap = (__hip_bfloat16*)impl_->alloc_gpu((size_t)num_snapshots * 3 * kv_dim * sizeof(__hip_bfloat16));
-            vc.v_cs_snap = (__hip_bfloat16*)impl_->alloc_gpu((size_t)num_snapshots * 3 * kv_dim * sizeof(__hip_bfloat16));
-            vc.attn_cs_snap = (__hip_bfloat16*)impl_->alloc_gpu((size_t)num_snapshots * 3 * D * sizeof(__hip_bfloat16));
-            vc.mlp_cs_snap = (__hip_bfloat16*)impl_->alloc_gpu((size_t)num_snapshots * 3 * D * sizeof(__hip_bfloat16));
+            vc.k_cs_snap = (__hip_bfloat16*)alloc_snap((size_t)num_snapshots * 3 * kv_dim * sizeof(__hip_bfloat16));
+            vc.v_cs_snap = (__hip_bfloat16*)alloc_snap((size_t)num_snapshots * 3 * kv_dim * sizeof(__hip_bfloat16));
+            vc.attn_cs_snap = (__hip_bfloat16*)alloc_snap((size_t)num_snapshots * 3 * D * sizeof(__hip_bfloat16));
+            vc.mlp_cs_snap = (__hip_bfloat16*)alloc_snap((size_t)num_snapshots * 3 * D * sizeof(__hip_bfloat16));
         }
     }
 
@@ -2592,7 +2675,7 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
             dflash2_dir, impl_->embed_w, impl_->embed_norm_w, impl_->unembed_w,
             impl_->hipblas, impl_->stream, max_T, draft_vocab_file, df2_slots);
         impl_->dspark.use_hip_graph = use_cuda_graph;
-        impl_->dspark.alloc_df2_snapshots(num_snapshots);
+        impl_->dspark.alloc_df2_snapshots(num_snapshots, impl_->hicache_host_backed);
     } else if (draft_k > 0) {
         throw std::runtime_error("--draft-k without --dflash2 is not supported on the ROCm backend; pass --dflash2 <dir>");
     }
@@ -2685,23 +2768,24 @@ void Inkling2Model::save_boundary_snapshot(int slot_id, int snap_id) {
     if (slot_id < 0 || slot_id >= max_slots || snap_id < 0 || snap_id >= num_snapshots) return;
     int D = cfg.hidden_size;
     int kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+    const hipMemcpyKind copy_kind = impl_->hicache_host_backed ? hipMemcpyDeviceToHost : hipMemcpyDeviceToDevice;
     for (auto& vc : impl_->caches) {
-        CHECK_HIP(hipMemcpyAsync(vc.k_cs_snap + (int64_t)snap_id * 3 * kv_dim, vc.k_conv_state + (int64_t)slot_id * 3 * kv_dim, (size_t)3 * kv_dim * sizeof(__hip_bfloat16), hipMemcpyDeviceToDevice, impl_->stream));
-        CHECK_HIP(hipMemcpyAsync(vc.v_cs_snap + (int64_t)snap_id * 3 * kv_dim, vc.v_conv_state + (int64_t)slot_id * 3 * kv_dim, (size_t)3 * kv_dim * sizeof(__hip_bfloat16), hipMemcpyDeviceToDevice, impl_->stream));
-        CHECK_HIP(hipMemcpyAsync(vc.attn_cs_snap + (int64_t)snap_id * 3 * D, vc.attn_conv_state + (int64_t)slot_id * 3 * D, (size_t)3 * D * sizeof(__hip_bfloat16), hipMemcpyDeviceToDevice, impl_->stream));
-        CHECK_HIP(hipMemcpyAsync(vc.mlp_cs_snap + (int64_t)snap_id * 3 * D, vc.mlp_conv_state + (int64_t)slot_id * 3 * D, (size_t)3 * D * sizeof(__hip_bfloat16), hipMemcpyDeviceToDevice, impl_->stream));
+        CHECK_HIP(hipMemcpyAsync(vc.k_cs_snap + (int64_t)snap_id * 3 * kv_dim, vc.k_conv_state + (int64_t)slot_id * 3 * kv_dim, (size_t)3 * kv_dim * sizeof(__hip_bfloat16), copy_kind, impl_->stream));
+        CHECK_HIP(hipMemcpyAsync(vc.v_cs_snap + (int64_t)snap_id * 3 * kv_dim, vc.v_conv_state + (int64_t)slot_id * 3 * kv_dim, (size_t)3 * kv_dim * sizeof(__hip_bfloat16), copy_kind, impl_->stream));
+        CHECK_HIP(hipMemcpyAsync(vc.attn_cs_snap + (int64_t)snap_id * 3 * D, vc.attn_conv_state + (int64_t)slot_id * 3 * D, (size_t)3 * D * sizeof(__hip_bfloat16), copy_kind, impl_->stream));
+        CHECK_HIP(hipMemcpyAsync(vc.mlp_cs_snap + (int64_t)snap_id * 3 * D, vc.mlp_conv_state + (int64_t)slot_id * 3 * D, (size_t)3 * D * sizeof(__hip_bfloat16), copy_kind, impl_->stream));
         if (vc.is_local) {
             if (vc.k_cache_fp8) {
                 size_t kv_b = (size_t)vc.cap * kv_dim;
                 size_t sc_b = (size_t)vc.cap * cfg.num_key_value_heads * sizeof(float);
-                CHECK_HIP(hipMemcpyAsync(vc.k_snap_fp8 + (int64_t)snap_id * vc.cap * kv_dim, vc.k_cache_fp8 + (int64_t)slot_id * vc.cap * kv_dim, kv_b, hipMemcpyDeviceToDevice, impl_->stream));
-                CHECK_HIP(hipMemcpyAsync(vc.v_snap_fp8 + (int64_t)snap_id * vc.cap * kv_dim, vc.v_cache_fp8 + (int64_t)slot_id * vc.cap * kv_dim, kv_b, hipMemcpyDeviceToDevice, impl_->stream));
-                CHECK_HIP(hipMemcpyAsync(vc.k_scale_snap + (int64_t)snap_id * vc.cap * cfg.num_key_value_heads, vc.k_scale_fp8 + (int64_t)slot_id * vc.cap * cfg.num_key_value_heads, sc_b, hipMemcpyDeviceToDevice, impl_->stream));
-                CHECK_HIP(hipMemcpyAsync(vc.v_scale_snap + (int64_t)snap_id * vc.cap * cfg.num_key_value_heads, vc.v_scale_fp8 + (int64_t)slot_id * vc.cap * cfg.num_key_value_heads, sc_b, hipMemcpyDeviceToDevice, impl_->stream));
+                CHECK_HIP(hipMemcpyAsync(vc.k_snap_fp8 + (int64_t)snap_id * vc.cap * kv_dim, vc.k_cache_fp8 + (int64_t)slot_id * vc.cap * kv_dim, kv_b, copy_kind, impl_->stream));
+                CHECK_HIP(hipMemcpyAsync(vc.v_snap_fp8 + (int64_t)snap_id * vc.cap * kv_dim, vc.v_cache_fp8 + (int64_t)slot_id * vc.cap * kv_dim, kv_b, copy_kind, impl_->stream));
+                CHECK_HIP(hipMemcpyAsync(vc.k_scale_snap + (int64_t)snap_id * vc.cap * cfg.num_key_value_heads, vc.k_scale_fp8 + (int64_t)slot_id * vc.cap * cfg.num_key_value_heads, sc_b, copy_kind, impl_->stream));
+                CHECK_HIP(hipMemcpyAsync(vc.v_scale_snap + (int64_t)snap_id * vc.cap * cfg.num_key_value_heads, vc.v_scale_fp8 + (int64_t)slot_id * vc.cap * cfg.num_key_value_heads, sc_b, copy_kind, impl_->stream));
             } else {
                 size_t kv_b = (size_t)vc.cap * kv_dim * sizeof(__hip_bfloat16);
-                CHECK_HIP(hipMemcpyAsync(vc.k_snap + (int64_t)snap_id * vc.cap * kv_dim, vc.k_cache + (int64_t)slot_id * vc.cap * kv_dim, kv_b, hipMemcpyDeviceToDevice, impl_->stream));
-                CHECK_HIP(hipMemcpyAsync(vc.v_snap + (int64_t)snap_id * vc.cap * kv_dim, vc.v_cache + (int64_t)slot_id * vc.cap * kv_dim, kv_b, hipMemcpyDeviceToDevice, impl_->stream));
+                CHECK_HIP(hipMemcpyAsync(vc.k_snap + (int64_t)snap_id * vc.cap * kv_dim, vc.k_cache + (int64_t)slot_id * vc.cap * kv_dim, kv_b, copy_kind, impl_->stream));
+                CHECK_HIP(hipMemcpyAsync(vc.v_snap + (int64_t)snap_id * vc.cap * kv_dim, vc.v_cache + (int64_t)slot_id * vc.cap * kv_dim, kv_b, copy_kind, impl_->stream));
             }
         }
     }
@@ -2712,23 +2796,24 @@ void Inkling2Model::restore_boundary_snapshot(int slot_id, int snap_id) {
     if (slot_id < 0 || slot_id >= max_slots || snap_id < 0 || snap_id >= num_snapshots) return;
     int D = cfg.hidden_size;
     int kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+    const hipMemcpyKind copy_kind = impl_->hicache_host_backed ? hipMemcpyHostToDevice : hipMemcpyDeviceToDevice;
     for (auto& vc : impl_->caches) {
-        CHECK_HIP(hipMemcpyAsync(vc.k_conv_state + (int64_t)slot_id * 3 * kv_dim, vc.k_cs_snap + (int64_t)snap_id * 3 * kv_dim, (size_t)3 * kv_dim * sizeof(__hip_bfloat16), hipMemcpyDeviceToDevice, impl_->stream));
-        CHECK_HIP(hipMemcpyAsync(vc.v_conv_state + (int64_t)slot_id * 3 * kv_dim, vc.v_cs_snap + (int64_t)snap_id * 3 * kv_dim, (size_t)3 * kv_dim * sizeof(__hip_bfloat16), hipMemcpyDeviceToDevice, impl_->stream));
-        CHECK_HIP(hipMemcpyAsync(vc.attn_conv_state + (int64_t)slot_id * 3 * D, vc.attn_cs_snap + (int64_t)snap_id * 3 * D, (size_t)3 * D * sizeof(__hip_bfloat16), hipMemcpyDeviceToDevice, impl_->stream));
-        CHECK_HIP(hipMemcpyAsync(vc.mlp_conv_state + (int64_t)slot_id * 3 * D, vc.mlp_cs_snap + (int64_t)snap_id * 3 * D, (size_t)3 * D * sizeof(__hip_bfloat16), hipMemcpyDeviceToDevice, impl_->stream));
+        CHECK_HIP(hipMemcpyAsync(vc.k_conv_state + (int64_t)slot_id * 3 * kv_dim, vc.k_cs_snap + (int64_t)snap_id * 3 * kv_dim, (size_t)3 * kv_dim * sizeof(__hip_bfloat16), copy_kind, impl_->stream));
+        CHECK_HIP(hipMemcpyAsync(vc.v_conv_state + (int64_t)slot_id * 3 * kv_dim, vc.v_cs_snap + (int64_t)snap_id * 3 * kv_dim, (size_t)3 * kv_dim * sizeof(__hip_bfloat16), copy_kind, impl_->stream));
+        CHECK_HIP(hipMemcpyAsync(vc.attn_conv_state + (int64_t)slot_id * 3 * D, vc.attn_cs_snap + (int64_t)snap_id * 3 * D, (size_t)3 * D * sizeof(__hip_bfloat16), copy_kind, impl_->stream));
+        CHECK_HIP(hipMemcpyAsync(vc.mlp_conv_state + (int64_t)slot_id * 3 * D, vc.mlp_cs_snap + (int64_t)snap_id * 3 * D, (size_t)3 * D * sizeof(__hip_bfloat16), copy_kind, impl_->stream));
         if (vc.is_local) {
             if (vc.k_cache_fp8) {
                 size_t kv_b = (size_t)vc.cap * kv_dim;
                 size_t sc_b = (size_t)vc.cap * cfg.num_key_value_heads * sizeof(float);
-                CHECK_HIP(hipMemcpyAsync(vc.k_cache_fp8 + (int64_t)slot_id * vc.cap * kv_dim, vc.k_snap_fp8 + (int64_t)snap_id * vc.cap * kv_dim, kv_b, hipMemcpyDeviceToDevice, impl_->stream));
-                CHECK_HIP(hipMemcpyAsync(vc.v_cache_fp8 + (int64_t)slot_id * vc.cap * kv_dim, vc.v_snap_fp8 + (int64_t)snap_id * vc.cap * kv_dim, kv_b, hipMemcpyDeviceToDevice, impl_->stream));
-                CHECK_HIP(hipMemcpyAsync(vc.k_scale_fp8 + (int64_t)slot_id * vc.cap * cfg.num_key_value_heads, vc.k_scale_snap + (int64_t)snap_id * vc.cap * cfg.num_key_value_heads, sc_b, hipMemcpyDeviceToDevice, impl_->stream));
-                CHECK_HIP(hipMemcpyAsync(vc.v_scale_fp8 + (int64_t)slot_id * vc.cap * cfg.num_key_value_heads, vc.v_scale_snap + (int64_t)snap_id * vc.cap * cfg.num_key_value_heads, sc_b, hipMemcpyDeviceToDevice, impl_->stream));
+                CHECK_HIP(hipMemcpyAsync(vc.k_cache_fp8 + (int64_t)slot_id * vc.cap * kv_dim, vc.k_snap_fp8 + (int64_t)snap_id * vc.cap * kv_dim, kv_b, copy_kind, impl_->stream));
+                CHECK_HIP(hipMemcpyAsync(vc.v_cache_fp8 + (int64_t)slot_id * vc.cap * kv_dim, vc.v_snap_fp8 + (int64_t)snap_id * vc.cap * kv_dim, kv_b, copy_kind, impl_->stream));
+                CHECK_HIP(hipMemcpyAsync(vc.k_scale_fp8 + (int64_t)slot_id * vc.cap * cfg.num_key_value_heads, vc.k_scale_snap + (int64_t)snap_id * vc.cap * cfg.num_key_value_heads, sc_b, copy_kind, impl_->stream));
+                CHECK_HIP(hipMemcpyAsync(vc.v_scale_fp8 + (int64_t)slot_id * vc.cap * cfg.num_key_value_heads, vc.v_scale_snap + (int64_t)snap_id * vc.cap * cfg.num_key_value_heads, sc_b, copy_kind, impl_->stream));
             } else {
                 size_t kv_b = (size_t)vc.cap * kv_dim * sizeof(__hip_bfloat16);
-                CHECK_HIP(hipMemcpyAsync(vc.k_cache + (int64_t)slot_id * vc.cap * kv_dim, vc.k_snap + (int64_t)snap_id * vc.cap * kv_dim, kv_b, hipMemcpyDeviceToDevice, impl_->stream));
-                CHECK_HIP(hipMemcpyAsync(vc.v_cache + (int64_t)slot_id * vc.cap * kv_dim, vc.v_snap + (int64_t)snap_id * vc.cap * kv_dim, kv_b, hipMemcpyDeviceToDevice, impl_->stream));
+                CHECK_HIP(hipMemcpyAsync(vc.k_cache + (int64_t)slot_id * vc.cap * kv_dim, vc.k_snap + (int64_t)snap_id * vc.cap * kv_dim, kv_b, copy_kind, impl_->stream));
+                CHECK_HIP(hipMemcpyAsync(vc.v_cache + (int64_t)slot_id * vc.cap * kv_dim, vc.v_snap + (int64_t)snap_id * vc.cap * kv_dim, kv_b, copy_kind, impl_->stream));
             }
         }
     }

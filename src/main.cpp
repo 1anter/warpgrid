@@ -1197,7 +1197,7 @@ int main(int argc, char** argv) {
                     "  --no-prewarm           GGUF engine: skip reading the model file into the page cache before loading\n"
                     "  --vk-prefill-min-t <N> Prefill minimum token threshold for Vulkan offload (0 = auto: 16 dGPU, 64 UMA iGPU)\n"
                     "  --ssd-cache <dir>      Persistent NVMe prefix cache directory (--ssd-cache-gb N sets quota)\n"
-                    "  --hicache-ram-gb <GB>  Qwen4 CUDA Tier-2 Host RAM HiCache budget (default: auto on <=16.5 GiB GPUs, 0=off)\n"
+                    "  --hicache-ram-gb <GB>  SPEC-23 Tier-2 Host RAM HiCache budget across discrete-GPU backends (env: WARPGRID_HICACHE_RAM_GB; auto on <=16.5 GiB GPUs, bypassed on UMA, 0=off)\n"
                     "  --reserve-answer-tokens <N> Reserve N tokens inside the completion window for final content after reasoning\n"
                     "  --spec-ngram           Zero-VRAM prompt-lookup N-gram/suffix speculative decoding (GGUF, Qwen4 CUDA, and\n"
                     "                         Qwen4 Apple Metal, where --dflash2 wins if it loads). --draft-k sets the width\n"
@@ -1714,6 +1714,7 @@ int main(int argc, char** argv) {
             qmodel.hybrid_moe = hybrid_moe;
             qmodel.no_hybrid_moe = no_hybrid_moe;
             qmodel.vram_budget_gb = vram_budget_gb;
+            qmodel.hicache_ram_gb = hicache_ram_gb;
             qmodel.ssd_cache_dir = ssd_cache_dir;
             qmodel.ssd_cache_gb = ssd_cache_gb;
             qmodel.spec_ngram = spec_ngram;
@@ -1728,6 +1729,9 @@ int main(int argc, char** argv) {
             qmodel.fast_fp8 = head_nvfp4 || dense_nvfp4;
             qmodel.vram_budget_gb = vram_budget_gb;
             qmodel.ram_budget_gb = ram_budget_gb;
+            qmodel.hicache_ram_gb = hicache_ram_gb;
+            qmodel.ssd_cache_dir = ssd_cache_dir;
+            qmodel.ssd_cache_gb = ssd_cache_gb;
             int q4_chunk = max_chunk_explicit ? max_chunk : 2048;
             if (spec_ngram) fprintf(stderr, "[warpgrid] --spec-ngram is only wired for Qwen4 on Apple Metal and GGUF models; ignoring it\n");
 #endif
@@ -2330,7 +2334,7 @@ int main(int argc, char** argv) {
             (void)served_name; (void)port; (void)max_chunk_explicit; (void)max_slots_explicit; (void)no_gemv;
             (void)no_graph; (void)head_nvfp4; (void)draft_nvfp4; (void)dense_nvfp4; (void)moe_nvfp4;
             (void)local_kv_fp8; (void)low_mem; (void)disable_vision; (void)hybrid_moe; (void)no_hybrid_moe;
-            (void)vram_budget_gb; (void)ram_budget_gb; (void)cpu_moe_max_m; (void)ssd_cache_dir; (void)ssd_cache_gb;
+            (void)vram_budget_gb; (void)ram_budget_gb; (void)hicache_ram_gb; (void)cpu_moe_max_m; (void)ssd_cache_dir; (void)ssd_cache_gb;
             (void)kv_budget_gb; (void)draft_vocab_file; (void)dflash2_dir; (void)dump_imatrix_path; (void)calib_file;
             (void)moe_group_thresh; (void)tp_rank; (void)tp_master; (void)draft_k; (void)tp_force; (void)vulkan_kv_fp16; (void)prewarm;
             (void)decode_threads; (void)prewarm_mmap; (void)plugin_path; (void)plugin_config;
@@ -2385,6 +2389,7 @@ int main(int argc, char** argv) {
         (void)ssd_cache_dir; (void)ssd_cache_gb;
 #endif
         model.kv_budget_gb = kv_budget_gb;
+        model.hicache_ram_gb = hicache_ram_gb;
         model.draft_k = (draft_k == 0 && !dflash2_dir.empty()) ? 7 : draft_k;
         model.draft_vocab_file = draft_vocab_file;
         model.dflash2_dir = dflash2_dir;

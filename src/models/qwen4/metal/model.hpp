@@ -2,6 +2,7 @@
 #include "models/qwen4/config.hpp"
 #include "models/qwen4/loop_sidecar.hpp"
 #include "prefix_cache.hpp"
+#include "hicache_policy.hpp"
 #include "runtime_profile.hpp"
 #include "ssd_prefix_cache.hpp"
 #include "safetensors.hpp"
@@ -30,6 +31,7 @@ public:
     int max_batch_tokens = 512;
     int num_kv_blocks = 0;
     int num_snapshots = 0;
+    double hicache_ram_gb = -1.0;
     std::string ssd_cache_dir;
     double ssd_cache_gb = 8.0;
     SsdPrefixCacheStore ssd_cache;
