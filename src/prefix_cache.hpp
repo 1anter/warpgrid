@@ -300,6 +300,13 @@ public:
         return evict_one_snapshot();
     }
 
+    // Return an unattached snapshot slot obtained via alloc_snapshot() if publication is aborted.
+    void recycle_unused_snapshot(int32_t snap_id) {
+        if (snap_id >= 0 && snap_id < total_snaps_) {
+            free_snaps_.push_back(snap_id);
+        }
+    }
+
     // Publish full blocks [0 .. num_full_blocks) of `tokens` into the radix cache,
     // attaching `snap_id` to the final block `num_full_blocks - 1` (if snap_id >= 0).
     // Any block in `slot_blocks` that is already cached in the radix tree is deduplicated:

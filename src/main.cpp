@@ -883,6 +883,7 @@ int main(int argc, char** argv) {
     int cpu_moe_max_m = -1;
     std::string ssd_cache_dir;
     double ssd_cache_gb = 8.0;
+    double hicache_ram_gb = -1.0;
     double kv_budget_gb = 0.0;
     int bench_tokens = 128;
     int bench_prefill = 0;
@@ -1110,6 +1111,13 @@ int main(int argc, char** argv) {
         else if (a == "--cpu-moe-max-m" && i + 1 < argc) cpu_moe_max_m = std::stoi(argv[++i]);
         else if (a == "--ssd-cache" && i + 1 < argc) { ssd_cache_dir = argv[++i]; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::SsdCacheDir); }
         else if (a == "--ssd-cache-gb" && i + 1 < argc) { ssd_cache_gb = std::stod(argv[++i]); ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::SsdCacheGb); }
+        else if (a == "--hicache-ram-gb" && i + 1 < argc) {
+            hicache_ram_gb = std::stod(argv[++i]);
+            if (!std::isfinite(hicache_ram_gb) || hicache_ram_gb < 0.0) {
+                fprintf(stderr, "Error: --hicache-ram-gb must be a finite number >= 0 (0 disables host RAM HiCache)\n");
+                return 1;
+            }
+        }
         else if (a == "--prefill-mode" && i + 1 < argc) prefill_mode = argv[++i];
         else if (a == "--tc-dtype" && i + 1 < argc) tc_dtype_str = argv[++i];
         else if (a == "--kv-dtype") {
@@ -1189,6 +1197,7 @@ int main(int argc, char** argv) {
                     "  --no-prewarm           GGUF engine: skip reading the model file into the page cache before loading\n"
                     "  --vk-prefill-min-t <N> Prefill minimum token threshold for Vulkan offload (0 = auto: 16 dGPU, 64 UMA iGPU)\n"
                     "  --ssd-cache <dir>      Persistent NVMe prefix cache directory (--ssd-cache-gb N sets quota)\n"
+                    "  --hicache-ram-gb <GB>  Qwen4 CUDA Tier-2 Host RAM HiCache budget (default: auto on <=16.5 GiB GPUs, 0=off)\n"
                     "  --reserve-answer-tokens <N> Reserve N tokens inside the completion window for final content after reasoning\n"
                     "  --spec-ngram           Zero-VRAM prompt-lookup N-gram/suffix speculative decoding (GGUF, Qwen4 CUDA, and\n"
                     "                         Qwen4 Apple Metal, where --dflash2 wins if it loads). --draft-k sets the width\n"
@@ -1653,6 +1662,9 @@ int main(int argc, char** argv) {
             qmodel.max_chunk_explicit = max_chunk_explicit;
             qmodel.vram_budget_gb = vram_budget_gb;
             qmodel.ram_budget_gb = ram_budget_gb;
+            qmodel.hicache_ram_gb = hicache_ram_gb;
+            qmodel.ssd_cache_dir = ssd_cache_dir;
+            qmodel.ssd_cache_gb = ssd_cache_gb;
             qmodel.cpu_threads = cpu_threads;
             if (tc_dtype_str == "bf16") {
                 qmodel.tc_dtype = ink::Qwen4Model::TcDtype::BF16;
