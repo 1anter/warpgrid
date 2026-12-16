@@ -7,6 +7,9 @@
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
+#include <fstream>
+#include <iostream>
+#include <istream>
 #include <limits>
 #include <string>
 #include <string_view>
@@ -239,6 +242,50 @@ inline bool is_request_authorized(std::string_view header_block, std::string_vie
         pos = eol + 1;
     }
     return false;
+}
+
+inline bool read_api_key_from_stream(std::istream& in, std::string& out_key, std::string& out_err) {
+    out_key.clear();
+    out_err.clear();
+    std::string raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    if (in.bad()) {
+        out_err = "failed to read API key";
+        return false;
+    }
+    size_t start = 0;
+    while (start < raw.size() &&
+           (raw[start] == ' ' || raw[start] == '\t' || raw[start] == '\r' || raw[start] == '\n')) {
+        ++start;
+    }
+    size_t end = raw.size();
+    while (end > start &&
+           (raw[end - 1] == ' ' || raw[end - 1] == '\t' || raw[end - 1] == '\r' || raw[end - 1] == '\n')) {
+        --end;
+    }
+    if (end <= start) {
+        out_err = "API key file is empty";
+        return false;
+    }
+    out_key = raw.substr(start, end - start);
+    return true;
+}
+
+inline bool read_api_key_from_file(const std::string& path, std::string& out_key, std::string& out_err) {
+    out_key.clear();
+    out_err.clear();
+    if (path.empty()) {
+        out_err = "--api-key-file requires a file path (or '-' for stdin)";
+        return false;
+    }
+    if (path == "-") {
+        return read_api_key_from_stream(std::cin, out_key, out_err);
+    }
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs.is_open()) {
+        out_err = "cannot open API key file: " + path;
+        return false;
+    }
+    return read_api_key_from_stream(ifs, out_key, out_err);
 }
 
 inline int clamp_max_tokens(int prompt_len, int requested_max_tokens, int max_seq_len) {

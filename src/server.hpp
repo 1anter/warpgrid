@@ -1439,8 +1439,7 @@ class OpenAIServer : public HttpServerBase {
             return;
         }
         auto st = std::make_shared<RequestState>();
-        st->max_tokens = req.contains("max_tokens") ? req["max_tokens"].as_int(512)
-                       : (req.contains("max_completion_tokens") ? req["max_completion_tokens"].as_int(512) : 512);
+        st->max_tokens = resolve_requested_max_tokens(req, model_.max_seq_len);
         auto sp = parse_sampling_params(
             req, default_temp_, default_top_p_, default_thinking_budget_, default_top_k_,
             default_min_p_, default_dry_multiplier_, default_dry_base_,
@@ -1994,8 +1993,8 @@ class OpenAIServer : public HttpServerBase {
     }
 
     void log_listening() const override {
-        fprintf(stderr, "[warpgrid] Listening on 0.0.0.0:%d (version: %s, model: %s, max_slots=%d, continuous batching ON, auth=%s, dashboard=%s, default_temp=%.2f, default_top_p=%.2f, default_top_k=%d, default_min_p=%.2f, dry=%.2f/%.2f/%d/%d, verbose=%s, loop_stop=%s(%s,nudge=%s,thresh=%d), thinking_budget=%d, reserve_answer=%d)\n",
-                port_, warpgrid_version(), served_name_.c_str(), model_.max_slots, api_key_.empty() ? "OFF" : "ON",
+        fprintf(stderr, "[warpgrid] Listening on %s:%d (version: %s, model: %s, max_slots=%d, continuous batching ON, auth=%s, dashboard=%s, default_temp=%.2f, default_top_p=%.2f, default_top_k=%d, default_min_p=%.2f, dry=%.2f/%.2f/%d/%d, verbose=%s, loop_stop=%s(%s,nudge=%s,thresh=%d), thinking_budget=%d, reserve_answer=%d)\n",
+                bind_host_.c_str(), port_, warpgrid_version(), served_name_.c_str(), model_.max_slots, api_key_.empty() ? "OFF" : "ON",
                 dashboard_enabled_ ? "ON (/dashboard)" : "OFF",
                 default_temp_, default_top_p_, default_top_k_, default_min_p_,
                 default_dry_multiplier_, default_dry_base_, default_dry_allowed_length_, default_dry_penalty_last_n_,
