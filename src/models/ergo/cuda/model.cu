@@ -312,7 +312,11 @@ static void read_exl3_expert_blob(const SafetensorsFile& st, const std::string& 
         }
         if (p.len >= 512u * 1024u) any_large = true;
 #ifdef __linux__
-        if (p.rs.fd_direct >= 0) {
+        static const bool allow_odirect = []() {
+            const char* ev = std::getenv("WARPGRID_ERGO_ODIRECT");
+            return !(ev && ev[0] == '0');
+        }();
+        if (allow_odirect && p.rs.fd_direct >= 0) {
             constexpr uint64_t kAlign = 4096ULL;
             const uint64_t foff = static_cast<uint64_t>(p.rs.file_offset);
             const uint64_t aoff = foff & ~(kAlign - 1ULL);
