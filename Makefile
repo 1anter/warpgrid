@@ -5,7 +5,7 @@ WARPGRID_VERSION := $(shell git describe --tags --always --dirty 2>/dev/null || 
 _HASH := \#
 _UPDATE_VERSION_STAMP := $(shell printf '$(_HASH)pragma once\n$(_HASH)define WARPGRID_VERSION "%s"\n' "$(WARPGRID_VERSION)" > src/version_stamp.hpp.tmp && (cmp -s src/version_stamp.hpp.tmp src/version_stamp.hpp 2>/dev/null && rm -f src/version_stamp.hpp.tmp || mv src/version_stamp.hpp.tmp src/version_stamp.hpp))
 NOCUDA_IS_WIN := $(if $(findstring MINGW,$(UNAME_S))$(findstring MSYS,$(UNAME_S))$(findstring CYGWIN,$(UNAME_S)),1,0)
-COMMON_HDRS := src/auth.hpp src/cold_moe_cache.hpp src/models/inkling/config.hpp src/models/qwen4/config.hpp src/models/ergo/config.hpp src/models/ergo/hicache.hpp src/dashboard_html.hpp src/http_server_common.hpp src/hw_affinity.hpp src/json.hpp src/json_schema_grammar.hpp src/loop_guard.hpp src/plugin_abi.h src/plugin_loader.hpp src/prefill_scout.hpp src/prefix_cache.hpp src/ssd_prefix_cache.hpp src/storage_preflight.hpp src/safetensors.hpp src/sampling.hpp src/telemetry.hpp src/memory_budget.hpp src/expert_eviction.hpp src/qwen4_expert_stream.hpp src/runtime_profile.hpp src/models/inkling/cuda/model.hpp src/tokenizer.hpp src/unicode_tables.hpp src/server.hpp src/tp_comm.hpp src/vision_preprocess.hpp src/win32_compat.hpp src/gguf_loader.hpp src/model_family.hpp src/generic_model.hpp src/ngram_drafter.hpp src/lifecycle.hpp src/version_stamp.hpp
+COMMON_HDRS := src/auth.hpp src/cold_moe_cache.hpp src/models/inkling/config.hpp src/models/qwen4/config.hpp src/models/ergo/config.hpp src/models/ergo/hicache.hpp src/dashboard_html.hpp src/http_server_common.hpp src/hw_affinity.hpp src/json.hpp src/json_schema_grammar.hpp src/loop_guard.hpp src/plugin_abi.h src/plugin_loader.hpp src/prefill_scout.hpp src/prefix_cache.hpp src/ssd_prefix_cache.hpp src/storage_preflight.hpp src/safetensors.hpp src/sampling.hpp src/telemetry.hpp src/memory_budget.hpp src/expert_eviction.hpp src/qwen4_expert_stream.hpp src/runtime_profile.hpp src/models/inkling/cuda/model.hpp src/tokenizer.hpp src/unicode_tables.hpp src/server.hpp src/tp_comm.hpp src/vision_preprocess.hpp src/win32_compat.hpp src/gguf_loader.hpp src/model_family.hpp src/generic_model.hpp src/ngram_drafter.hpp src/lifecycle.hpp src/version_stamp.hpp src/vulkan/spv_builder.hpp src/vulkan/vulkan_mobile_plan.hpp
 COMMON_HDRS += src/expert_offload.hpp src/async_io.hpp src/predictive_tier_orchestrator.hpp src/ds_cold_moe.hpp src/models/qwen4/loop_sidecar.hpp src/hicache_policy.hpp src/models/qwen4/hicache_policy.hpp src/deepseek_unicode_tables.hpp src/rank_cache.hpp src/cache_reclaim.hpp src/ds_tp_comm.hpp src/tier_policy.hpp src/auto_optimize.hpp src/csa2_indexer_tile.hpp
 
 ifeq ($(UNAME_S),Darwin)
@@ -250,7 +250,7 @@ endif
 # SPIR-V is built at runtime in pure C++20 (src/vulkan/spv_builder.hpp); no codegen step.
 # make VULKAN=1 tests/test_vulkan_kernels && ./tests/test_vulkan_kernels --device all
 ifeq ($(VULKAN),1)
-VULKAN_HDRS := src/vulkan/spv_builder.hpp src/vulkan/vulkan_win32_loader.hpp src/vulkan/vulkan_runtime.hpp src/vulkan/vulkan_kernels.hpp src/vulkan/topology_probe.hpp src/vulkan/vk_gguf_backend.hpp src/vulkan/vk_device_pool.hpp
+VULKAN_HDRS := src/vulkan/spv_builder.hpp src/vulkan/vulkan_mobile_plan.hpp src/vulkan/vulkan_win32_loader.hpp src/vulkan/vulkan_dlopen_loader.hpp src/vulkan/vulkan_runtime.hpp src/vulkan/vulkan_kernels.hpp src/vulkan/topology_probe.hpp src/vulkan/vk_gguf_backend.hpp src/vulkan/vk_device_pool.hpp
 # -DWARPGRID_VULKAN: the test also runs GenericTransformerModel --vulkan vs CPU end to end.
 VULKAN_CXXFLAGS := -O3 -std=c++20 -pthread -Wall -Wno-unused-function -DWARPGRID_VULKAN $(if $(filter 1,$(NOCUDA_IS_WIN)),-DWARPGRID_WIN32_DLOPEN_VULKAN,)
 VULKAN_LDFLAGS := $(if $(filter 1,$(NOCUDA_IS_WIN)),-lws2_32,-lvulkan -ldl) -lpthread
@@ -316,7 +316,7 @@ NOCUDA_LDLIBS := $(if $(filter 1,$(NOCUDA_IS_WIN)),-lws2_32,$(if $(filter Darwin
 ifeq ($(VULKAN),1)
 NOCUDA_CXXFLAGS += -DWARPGRID_VULKAN $(if $(filter 1,$(NOCUDA_IS_WIN)),-DWARPGRID_WIN32_DLOPEN_VULKAN,)
 NOCUDA_LDLIBS += $(if $(filter 1,$(NOCUDA_IS_WIN)),,-lvulkan)
-NOCUDA_HDRS += src/vulkan/spv_builder.hpp src/vulkan/vulkan_win32_loader.hpp src/vulkan/vulkan_runtime.hpp src/vulkan/vulkan_kernels.hpp src/vulkan/topology_probe.hpp src/vulkan/vk_gguf_backend.hpp src/vulkan/vk_device_pool.hpp
+NOCUDA_HDRS += src/vulkan/spv_builder.hpp src/vulkan/vulkan_mobile_plan.hpp src/vulkan/vulkan_win32_loader.hpp src/vulkan/vulkan_dlopen_loader.hpp src/vulkan/vulkan_runtime.hpp src/vulkan/vulkan_kernels.hpp src/vulkan/topology_probe.hpp src/vulkan/vk_gguf_backend.hpp src/vulkan/vk_device_pool.hpp
 endif
 .DEFAULT_GOAL := $(NOCUDA_TARGET)
 
@@ -346,7 +346,7 @@ ifeq ($(ANDROID),1)
 ANDROID_API ?= 28
 ANDROID_ABI ?= arm64-v8a
 ANDROID_HOST_TAG := $(if $(filter Darwin,$(UNAME_S)),darwin-x86_64,linux-x86_64)
-ANDROID_NDK ?= $(firstword $(ANDROID_NDK_HOME) $(ANDROID_NDK_ROOT) $(shell ls -d $(HOME)/Android/sdk/ndk/* 2>/dev/null | sort -V | tail -n 1))
+ANDROID_NDK ?= $(firstword $(ANDROID_NDK_HOME) $(ANDROID_NDK_ROOT) $(shell ls -d $(ANDROID_HOME)/ndk/* $(ANDROID_SDK_ROOT)/ndk/* /opt/homebrew/share/android-commandlinetools/ndk/* $(HOME)/Library/Android/sdk/ndk/* $(HOME)/Android/sdk/ndk/* 2>/dev/null | sort -V | tail -n 1))
 ANDROID_TOOLCHAIN_BIN := $(ANDROID_NDK)/toolchains/llvm/prebuilt/$(ANDROID_HOST_TAG)/bin
 
 ifeq ($(ANDROID_ABI),arm64-v8a)
@@ -369,9 +369,8 @@ ANDROID_LDFLAGS := -static-libstdc++ -llog -ldl -s
 ANDROID_HDRS := src/auth.hpp src/auto_optimize.hpp src/dashboard_html.hpp src/http_server_common.hpp src/hw_affinity.hpp src/json.hpp src/json_schema_grammar.hpp src/loop_guard.hpp src/prefill_scout.hpp src/prefix_cache.hpp src/sampling.hpp src/ssd_prefix_cache.hpp src/telemetry.hpp src/runtime_profile.hpp src/tokenizer.hpp src/unicode_tables.hpp src/server.hpp src/vision_preprocess.hpp src/gguf_loader.hpp src/model_family.hpp src/generic_model.hpp src/ngram_drafter.hpp src/lifecycle.hpp src/version_stamp.hpp
 
 ifeq ($(VULKAN),1)
-ANDROID_CXXFLAGS += -DWARPGRID_VULKAN
-ANDROID_LDFLAGS += -lvulkan
-ANDROID_HDRS += src/vulkan/spv_builder.hpp src/vulkan/vulkan_runtime.hpp src/vulkan/vulkan_kernels.hpp src/vulkan/topology_probe.hpp src/vulkan/vk_gguf_backend.hpp src/vulkan/vk_device_pool.hpp
+ANDROID_CXXFLAGS += -DWARPGRID_VULKAN -DWARPGRID_DLOPEN_VULKAN
+ANDROID_HDRS += src/vulkan/spv_builder.hpp src/vulkan/vulkan_mobile_plan.hpp src/vulkan/vulkan_dlopen_loader.hpp src/vulkan/vulkan_runtime.hpp src/vulkan/vulkan_kernels.hpp src/vulkan/topology_probe.hpp src/vulkan/vk_gguf_backend.hpp src/vulkan/vk_device_pool.hpp
 endif
 
 ifeq ($(ANDROID_JNI),1)

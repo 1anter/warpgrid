@@ -5,6 +5,7 @@
 #pragma once
 
 #include "spv_builder.hpp"
+#include "vulkan_mobile_plan.hpp"
 #include "vulkan_runtime.hpp"
 
 #include <algorithm>
@@ -190,9 +191,10 @@ inline void dequantize_gguf_q4(GgufQ4 f, const uint8_t* q, size_t M, size_t K, f
 }
 
 // Every native GGUF weight format the Vulkan GEMV/GEMM kernels read verbatim (byte-exact with ggml).
-enum class GgufFmt { Q4_0, Q4_1, Q8_0, Q4_K, Q5_K, Q6_K };
+enum class GgufFmt { Q4_0, Q4_1, Q8_0, Q4_K, Q5_K, Q6_K, F16 };
 
 constexpr uint32_t gguf_fmt_block_elems(GgufFmt f) {
+    if (f == GgufFmt::F16) return 16;
     return (f == GgufFmt::Q4_K || f == GgufFmt::Q5_K || f == GgufFmt::Q6_K) ? spirv::kGgufQK_K : kQ4Block;
 }
 constexpr uint32_t gguf_fmt_block_bytes(GgufFmt f) {
@@ -202,6 +204,7 @@ constexpr uint32_t gguf_fmt_block_bytes(GgufFmt f) {
         case GgufFmt::Q8_0: return spirv::kGgufQ8_0BlockBytes;
         case GgufFmt::Q4_K: return spirv::kGgufQ4_KBlockBytes;
         case GgufFmt::Q5_K: return spirv::kGgufQ5_KBlockBytes;
+        case GgufFmt::F16: return 32u;
         default: return spirv::kGgufQ6_KBlockBytes;
     }
 }
@@ -212,10 +215,12 @@ constexpr const char* gguf_fmt_name(GgufFmt f) {
         case GgufFmt::Q8_0: return "Q8_0";
         case GgufFmt::Q4_K: return "Q4_K";
         case GgufFmt::Q5_K: return "Q5_K";
+        case GgufFmt::F16: return "F16";
         default: return "Q6_K";
     }
 }
 inline size_t gguf_fmt_bytes(GgufFmt f, size_t M, size_t K) {
+    if (f == GgufFmt::F16) return M * K * 2u;
     return M * (K / gguf_fmt_block_elems(f)) * gguf_fmt_block_bytes(f);
 }
 
@@ -239,9 +244,10 @@ struct PcGemv { uint32_t M, K, accumulate; };
 struct PcGemm { uint32_t M, K, T, accumulate; };
 struct PcAttn { uint32_t seq_len, n_heads, n_kv_heads, head_dim; float scale; };
 struct PcAttnCausal { uint32_t start_pos, n_heads, n_kv_heads, head_dim, window; float scale; };
+struct PcAttnPaged { uint32_t start_pos, n_heads, n_kv_heads, head_dim, window, block_size; float scale; };
 static_assert(sizeof(PcRmsNorm) == 8 && sizeof(PcRope) == 12 && sizeof(PcRopeBatch) == 24 &&
               sizeof(PcKvWrite) == 12 && sizeof(PcGemv) == 12 && sizeof(PcGemm) == 16 &&
-              sizeof(PcAttn) == 20 && sizeof(PcAttnCausal) == 24);
+              sizeof(PcAttn) == 20 && sizeof(PcAttnCausal) == 24 && sizeof(PcAttnPaged) == 28);
 
 // Bytes a binding exposes to the shader (range, or the rest of the buffer for VK_WHOLE_SIZE).
 inline uint64_t bound_bytes(const BufView& v) {
@@ -362,6 +368,8 @@ public:
             case Kernel::attn_causal_f16kv:
             case Kernel::attn_causal_q8:
             case Kernel::attn_causal_q4:
+            case Kernel::gemv_f16_gguf:
+            case Kernel::attn_paged_f32:
                 return true;
             default:
                 return false;
@@ -370,22 +378,26 @@ public:
 
     explicit VkKernels(VkContext& ctx, bool force_no_subgroups = false, uint32_t force_subgroup_size = 0)
         : ctx_(&ctx) {
-        static_assert(static_cast<uint32_t>(Kernel::count) == 30);
+        static_assert(static_cast<uint32_t>(Kernel::count) == 34);
         const DeviceInfo& di = ctx.info();
-        const bool sg_min_ok = (di.min_subgroup_size == 0 || di.min_subgroup_size >= 8 || force_subgroup_size >= 8);
-        use_subgroups_ = !force_no_subgroups && di.subgroup_arith_compute && di.subgroup_size >= 8 && sg_min_ok;
-        const bool can_pin = use_subgroups_ && ctx.has_subgroup_size_control() && di.required_subgroup_size_compute;
+        const bool can_ssc = ctx.has_subgroup_size_control() && di.required_subgroup_size_compute;
+        const SubgroupPolicy pol = select_mobile_subgroup_policy(
+            di.vendor_id, di.subgroup_size, di.min_subgroup_size, di.max_subgroup_size,
+            di.subgroup_arith_compute, can_ssc);
+        if (force_no_subgroups) {
+            use_subgroups_ = false;
+        } else if (force_subgroup_size >= 8) {
+            use_subgroups_ = di.subgroup_arith_compute && di.subgroup_size >= 8;
+        } else {
+            use_subgroups_ = pol.use_subgroups;
+        }
+        const bool can_pin = use_subgroups_ && can_ssc;
         uint32_t forced_sg = 0;
         if (can_pin && force_subgroup_size > 0 && force_subgroup_size >= di.min_subgroup_size &&
             force_subgroup_size <= di.max_subgroup_size && (spirv::kLocalSize % force_subgroup_size) == 0) {
             forced_sg = force_subgroup_size;
         }
-        // On Intel Gen12/Xe/Xe2, pinning wide SIMD32 on low-register-pressure reduction/attention kernels
-        // yields 1.4x-2.1x speedup (4 subgroups/WG, 2 barriers), while leaving quantized GEMV/GEMM unpinned
-        // lets Mesa ANV / Intel driver choose SIMD8/16 without GRF spills (+24% on Q4_0 GEMV).
-        const uint32_t auto_wide_sg =
-            (can_pin && di.vendor == Vendor::Intel && di.min_subgroup_size <= 32 && di.max_subgroup_size >= 32) ? 32u
-                                                                                                                 : 0u;
+        const uint32_t auto_wide_sg = can_pin ? pol.pinned_subgroup_size : 0u;
         required_subgroup_size_ = forced_sg ? forced_sg : auto_wide_sg;
         const auto& shaders = spirv::shaders(use_subgroups_);  // built once per process, < 2 ms
         const PushSize push[] = {{Kernel::rmsnorm_f32, sizeof(PcRmsNorm)},   {Kernel::silu_mul_f32, sizeof(PcN)},
@@ -403,7 +415,9 @@ public:
                                  {Kernel::gemm_q6_k_gguf, sizeof(PcGemm)},   {Kernel::kv_write_q8, sizeof(PcKvWrite)},
                                  {Kernel::kv_write_q4, sizeof(PcKvWrite)},   {Kernel::attn_causal_q8, sizeof(PcAttnCausal)},
                                  {Kernel::attn_causal_q4, sizeof(PcAttnCausal)},
-                                 {Kernel::kv_write_f16, sizeof(PcKvWrite)},  {Kernel::attn_causal_f16kv, sizeof(PcAttnCausal)}};
+                                 {Kernel::kv_write_f16, sizeof(PcKvWrite)},  {Kernel::attn_causal_f16kv, sizeof(PcAttnCausal)},
+                                 {Kernel::gelu_mul_f32, sizeof(PcN)},        {Kernel::gemv_f16_gguf, sizeof(PcGemv)},
+                                 {Kernel::gemm_f16_gguf, sizeof(PcGemm)},    {Kernel::attn_paged_f32, sizeof(PcAttnPaged)}};
         for (const auto& p : push) {
             const auto& s = shaders[static_cast<uint32_t>(p.k)];
             if (s.push_constant_bytes != p.bytes)
@@ -411,9 +425,12 @@ public:
         }
         if (ctx.info().max_wg_invocations < spirv::kLocalSize || ctx.info().max_wg_size[0] < spirv::kLocalSize)
             throw std::runtime_error("device cannot run workgroups of " + std::to_string(spirv::kLocalSize));
+        const bool pin_all_kernels = (di.vendor == Vendor::Imagination && pol.pinned_subgroup_size > 0);
         for (uint32_t i = 0; i < static_cast<uint32_t>(Kernel::count); ++i) {
             const auto& s = shaders[i];
-            const uint32_t k_sg = forced_sg ? forced_sg : (prefers_wide_subgroup(static_cast<Kernel>(i)) ? auto_wide_sg : 0u);
+            if (s.num_bindings > ctx.info().max_per_stage_storage_buffers) continue;
+            const uint32_t k_sg = forced_sg ? forced_sg
+                                : ((pin_all_kernels || prefers_wide_subgroup(static_cast<Kernel>(i))) ? auto_wide_sg : 0u);
             pipes_[i] = std::make_unique<VkComputePipeline>(ctx, s.name, s.code.data(), s.code.size(), s.num_bindings,
                                                             s.push_constant_bytes, k_sg);
         }
@@ -436,6 +453,11 @@ public:
         auto g = grid_2d((n + spirv::kLocalSize - 1) / spirv::kLocalSize, ctx_->info().max_wg_count[0]);
         b.dispatch(pipeline(Kernel::silu_mul_f32), {gate, up, out}, &pc, g.first, g.second);
     }
+    void gelu_mul(VkBatch& b, BufView gate, BufView up, BufView out, uint32_t n) const {
+        PcN pc{n};
+        auto g = grid_2d((n + spirv::kLocalSize - 1) / spirv::kLocalSize, ctx_->info().max_wg_count[0]);
+        b.dispatch(pipeline(Kernel::gelu_mul_f32), {gate, up, out}, &pc, g.first, g.second);
+    }
     // NeoX RoPE in place on x[num_heads, head_dim] at position pos (pos < kRopeMaxPos).
     // inv_freq = theta^(-2i/head_dim) is computed once per (head_dim, theta) in double on the host
     // and uploaded as fp32 (hi, lo) pairs; the shader rebuilds the angle in double-float.
@@ -451,7 +473,8 @@ public:
     // T >= prefill_min_t() with K % 16 == 0 dispatches the 2D 64x64x16 shared-memory tiled prefill GEMM).
     uint32_t effective_prefill_min_t() const {
         if (prefill_min_t > 0) return prefill_min_t;
-        if (ctx_ && (ctx_->info().type == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU || ctx_->info().unified_memory))
+        if (ctx_ && (ctx_->info().type == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU || ctx_->info().unified_memory) &&
+            ctx_->info().vendor != Vendor::Imagination)
             return 64u;
         return 16u;
     }
@@ -498,14 +521,16 @@ public:
     void gemv_gguf(VkBatch& b, GgufFmt fmt, BufView W, BufView x, BufView y, uint32_t M, uint32_t K,
                    bool accumulate = false, uint32_t T = 1) const {
         const std::string nm = std::string("gemv_") + gguf_fmt_name(fmt) + "_gguf";
-        if (K % gguf_fmt_block_elems(fmt))
-            throw std::invalid_argument(nm + ": K must be a multiple of " + std::to_string(gguf_fmt_block_elems(fmt)));
+        const uint32_t req_k = (fmt == GgufFmt::F16) ? 4u : gguf_fmt_block_elems(fmt);
+        if (K % req_k)
+            throw std::invalid_argument(nm + ": K must be a multiple of " + std::to_string(req_k));
         if (!W.buf) throw std::invalid_argument(nm + ": null weight buffer");
         if (bound_bytes(W) < pad4(gguf_fmt_bytes(fmt, M, K)))
             throw std::invalid_argument(nm + ": weight binding smaller than the padded GGUF tensor");
         check_tokens(nm.c_str(), x, y, M, K, T);
         if (M == 0) return;
-        if (T >= effective_prefill_min_t()) {
+        const bool can_tiled_gemm = (fmt != GgufFmt::F16) || ((K % spirv::kPrefillTileK) == 0);
+        if (T >= effective_prefill_min_t() && can_tiled_gemm) {
             PcGemm pc{M, K, T, accumulate ? 1u : 0u};
             const uint32_t RM = spirv::kPrefillRowsPerGroup;
             const uint32_t TN = spirv::kPrefillTileT;
@@ -515,7 +540,10 @@ public:
             return;
         }
         PcGemv pc{M, K, accumulate ? 1u : 0u};
-        const uint32_t R = spirv::kQ4_0RowsPerGroup;
+        const uint32_t R = (fmt == GgufFmt::F16) ? 1u
+                         : (fmt == GgufFmt::Q4_K) ? spirv::kQ4KRowsPerGroup
+                         : (fmt == GgufFmt::Q6_K) ? spirv::kQ6KRowsPerGroup
+                         : spirv::kQ4_0RowsPerGroup;
         auto g = grid_2d((uint64_t(M) + R - 1) / R, ctx_->info().max_wg_count[0]);
         b.dispatch(pipeline(kernel_of(fmt)), {W, x, y}, &pc, g.first, g.second, T);
     }
@@ -550,6 +578,7 @@ public:
             case GgufFmt::Q8_0: return Kernel::gemv_q8_0_gguf;
             case GgufFmt::Q4_K: return Kernel::gemv_q4_k_gguf;
             case GgufFmt::Q5_K: return Kernel::gemv_q5_k_gguf;
+            case GgufFmt::F16: return Kernel::gemv_f16_gguf;
             default: return Kernel::gemv_q6_k_gguf;
         }
     }
@@ -560,6 +589,7 @@ public:
             case GgufFmt::Q8_0: return Kernel::gemm_q8_0_gguf;
             case GgufFmt::Q4_K: return Kernel::gemm_q4_k_gguf;
             case GgufFmt::Q5_K: return Kernel::gemm_q5_k_gguf;
+            case GgufFmt::F16: return Kernel::gemm_f16_gguf;
             default: return Kernel::gemm_q6_k_gguf;
         }
     }
@@ -636,6 +666,22 @@ public:
                         : fmt == VkKvFmt::Q8 ? Kernel::attn_causal_q8
                         : (fmt == VkKvFmt::F16 ? Kernel::attn_causal_f16kv : Kernel::attn_causal_f32);
         b.dispatch(pipeline(kk), {q, K, V, O}, &pc, n_heads, T);
+    }
+    void attn_paged(VkBatch& b, BufView q, BufView K, BufView V, BufView O, BufView page_table, uint32_t start_pos,
+                    uint32_t n_heads, uint32_t n_kv_heads, uint32_t head_dim, uint32_t window, uint32_t block_size,
+                    float scale, uint32_t T = 1) const {
+        if (!pipes_[static_cast<uint32_t>(Kernel::attn_paged_f32)])
+            throw std::runtime_error("attn_paged: device maxPerStageDescriptorStorageBuffers < 5");
+        if (T == 0 || block_size == 0) throw std::invalid_argument("attn_paged: invalid T or block_size");
+        if (head_dim == 0 || head_dim % 4 || head_dim > spirv::kAttnMaxHeadDim)
+            throw std::invalid_argument("attn_paged: head_dim must be a positive multiple of 4 and <= 256");
+        if (n_kv_heads == 0 || n_heads % n_kv_heads) throw std::invalid_argument("attn_paged: bad GQA ratio");
+        const uint64_t q_bytes = static_cast<uint64_t>(T) * n_heads * head_dim * 4ull;
+        const uint64_t need_blocks = ((static_cast<uint64_t>(start_pos) + T) + block_size - 1ull) / block_size;
+        if (bound_bytes(q) < q_bytes || bound_bytes(O) < q_bytes || bound_bytes(page_table) < need_blocks * 4ull)
+            throw std::invalid_argument("attn_paged: binding too small");
+        PcAttnPaged pc{start_pos, n_heads, n_kv_heads, head_dim, window, block_size, scale};
+        b.dispatch(pipeline(Kernel::attn_paged_f32), {q, K, V, O, page_table}, &pc, n_heads, T);
     }
     // y[r, :] = softmax(x[r, :])
     void softmax(VkBatch& b, BufView x, BufView y, uint32_t rows, uint32_t ncols) const {
@@ -716,6 +762,15 @@ inline void rmsnorm(const float* x, const float* w, float* y, size_t rows, size_
 
 inline void silu_mul(const float* g, const float* u, float* out, size_t n) {
     for (size_t i = 0; i < n; ++i) out[i] = static_cast<float>(g[i] / (1.0 + std::exp(-static_cast<double>(g[i]))) * u[i]);
+}
+
+inline void gelu_mul(const float* g, const float* u, float* out, size_t n) {
+    constexpr double kSqrt2OverPi = 0.7978845608028654;
+    for (size_t i = 0; i < n; ++i) {
+        const double x = static_cast<double>(g[i]);
+        const double t = std::tanh(kSqrt2OverPi * (x + 0.044715 * x * x * x));
+        out[i] = static_cast<float>(0.5 * x * (1.0 + t) * static_cast<double>(u[i]));
+    }
 }
 
 // Exact golden: angle = pos * theta^(-2i/hd) entirely in double.

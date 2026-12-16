@@ -217,6 +217,7 @@ inline bool vk_format_of(uint32_t ggml_type, int64_t K, bool& is_f32, warpgrid::
     is_f32 = false;
     switch (ggml_type) {
         case gguf::GGML_F32: is_f32 = true; return K % 4 == 0;
+        case gguf::GGML_F16: fmt = GgufFmt::F16; return K % 4 == 0;
         case gguf::GGML_Q4_0: fmt = GgufFmt::Q4_0; break;
         case gguf::GGML_Q4_1: fmt = GgufFmt::Q4_1; break;
         case gguf::GGML_Q8_0: fmt = GgufFmt::Q8_0; break;
@@ -264,7 +265,8 @@ public:
         host_map_end_ = 0;
         mats_.clear();
         imported_slices_.clear();
-        if (di.type == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU || di.unified_memory) {
+        if ((di.type == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU || di.unified_memory) &&
+            di.vendor != wv::Vendor::Imagination) {
             prefill_min_t_ = 64;
         } else {
             prefill_min_t_ = 16;
@@ -512,6 +514,8 @@ public:
         int max_kv_seq = 0;
         warpgrid::vulkan::VkKvFmt kv_fmt = warpgrid::vulkan::VkKvFmt::F32;
         bool has_qkv_bias = false;
+        bool use_gelu = false;
+        float attn_scale = 0.0f;
     };
     struct ResidentLayerDesc {
         int wq = -1, wk = -1, wv = -1, wo = -1, wg = -1, wu = -1, wd = -1;
@@ -585,7 +589,25 @@ public:
             out_norm_id_ = out_norm_id;
             out_mat_id_ = out_mat_id;
         }
-        const uint32_t need_dispatches = std::max<uint32_t>(1024u, static_cast<uint32_t>(resident_layers_) * 24u + 32u);
+        uint32_t extra_slice_dispatches = 0;
+        for (const auto& ld : res_layers_) {
+            for (int mid : {ld.wq, ld.wk, ld.wv, ld.wo, ld.wg, ld.wu, ld.wd}) {
+                if (mid >= 0 && !mats_[static_cast<size_t>(mid)]->slices.empty()) {
+                    extra_slice_dispatches += static_cast<uint32_t>(mats_[static_cast<size_t>(mid)]->slices.size());
+                }
+            }
+        }
+        if (out_mat_id_ >= 0 && !mats_[static_cast<size_t>(out_mat_id_)]->slices.empty()) {
+            extra_slice_dispatches += static_cast<uint32_t>(mats_[static_cast<size_t>(out_mat_id_)]->slices.size());
+        }
+        res_has_sliced_layer_ = false;
+        for (const auto& ld : res_layers_) {
+            for (int mid : {ld.wq, ld.wk, ld.wv, ld.wo, ld.wg, ld.wu, ld.wd}) {
+                if (mid >= 0 && !mats_[static_cast<size_t>(mid)]->slices.empty()) res_has_sliced_layer_ = true;
+            }
+        }
+        const uint32_t need_dispatches = std::max<uint32_t>(
+            1024u, static_cast<uint32_t>(resident_layers_) * 24u + extra_slice_dispatches + 64u);
         res_batch_ = std::make_unique<wv::VkBatch>(*ctx_, need_dispatches);
         return resident_layers_;
     }
@@ -611,18 +633,17 @@ public:
         const uint32_t qd = Hq * hd;
         const uint32_t kvd = Hkv * hd;
         const uint32_t V = static_cast<uint32_t>(res_cfg_.vocab_size);
-        const float attn_scale = 1.0f / std::sqrt(static_cast<float>(hd));
+        const float attn_scale = (res_cfg_.attn_scale > 0.0f) ? res_cfg_.attn_scale : (1.0f / std::sqrt(static_cast<float>(hd)));
 
         const wv::DeviceInfo& di = ctx_->info();
         const uint64_t max_tok_bytes = std::max<uint64_t>({uint64_t(D), uint64_t(I), uint64_t(qd)}) * 4ull;
-        const int tmax = static_cast<int>(std::max<uint64_t>(
+        const int tmax = res_has_sliced_layer_ ? 1 : static_cast<int>(std::max<uint64_t>(
             1, std::min<uint64_t>({128ull, uint64_t(di.max_wg_count[1]), uint64_t(di.max_wg_count[2]),
                                    di.max_storage_buffer_range / std::max<uint64_t>(1, max_tok_bytes)})));
 
         auto dispatch_gemv = [&](int mat_id, wv::BufView xv, wv::BufView yv, bool acc, uint32_t tc) {
             const Mat& m = *mats_[static_cast<size_t>(mat_id)];
-            if (m.f32) k_->gemv_f32(*res_batch_, m.view(), xv, yv, m.N, m.K, acc, tc);
-            else k_->gemv_gguf(*res_batch_, m.fmt, m.view(), xv, yv, m.N, m.K, acc, tc);
+            dispatch_mat(*res_batch_, m, xv, yv, acc, tc);
         };
 
         bool produced_logits = false;
@@ -719,7 +740,8 @@ public:
                 dispatch_gemv(ld.wu, vxn, vu, false, tc);
                 res_batch_->barrier();
 
-                k_->silu_mul(*res_batch_, vg, vu, vact, tc * I);
+                if (res_cfg_.use_gelu) k_->gelu_mul(*res_batch_, vg, vu, vact, tc * I);
+                else k_->silu_mul(*res_batch_, vg, vu, vact, tc * I);
                 res_batch_->barrier();
 
                 dispatch_gemv(ld.wd, vact, vx, true, tc);
@@ -778,9 +800,44 @@ public:
         if (!vkb::vk_format_of(ggml_type, K, f32, fmt)) return -1;
         const uint64_t raw = f32 ? uint64_t(N) * uint64_t(K) * 4 : wv::gguf_fmt_bytes(fmt, size_t(N), size_t(K));
         const uint64_t padded = wv::pad4(raw);
-        if (padded > ctx_->info().max_storage_buffer_range) return -1;
         if (used_ + zero_copy_bytes_ + padded + reserve_ > budget_) return -1;
         auto m = std::make_unique<Mat>();
+        if (padded > ctx_->info().max_storage_buffer_range) {
+            const uint64_t row_bytes = raw / static_cast<uint64_t>(N);
+            const uint64_t out_align_rows = std::max<uint64_t>(1ull, (ctx_->info().min_storage_offset_align + 3ull) / 4ull);
+            const uint64_t slice_align = std::max<uint64_t>(4ull, out_align_rows * row_bytes);
+            auto plan = wv::plan_matrix_row_slices(
+                static_cast<uint32_t>(N), row_bytes, ctx_->info().max_storage_buffer_range - 4ull, slice_align);
+            if (plan.empty()) return -1;
+            uint64_t total_alloc = 0;
+            try {
+                for (const auto& sl : plan) {
+                    const uint64_t sl_pad = wv::pad4(sl.byte_size);
+                    if (used_ + zero_copy_bytes_ + total_alloc + sl_pad + reserve_ > budget_) return -1;
+                    MatSlice ms;
+                    ms.row_start = sl.row_start;
+                    ms.row_count = sl.row_count;
+                    ms.buf = wv::VkBuf(*ctx_, sl_pad);
+                    if (!upload_from_source(ms.buf, data + sl.byte_offset, sl.byte_size)) {
+                        for (uint64_t off = 0; off < sl.byte_size; off += kUploadChunk) {
+                            ms.buf.upload(data + sl.byte_offset + off,
+                                          std::min(kUploadChunk, sl.byte_size - off), off);
+                        }
+                    }
+                    total_alloc += sl_pad;
+                    m->slices.push_back(std::move(ms));
+                }
+            } catch (const std::exception&) {
+                return -1;
+            }
+            m->f32 = f32;
+            m->fmt = fmt;
+            m->K = static_cast<uint32_t>(K);
+            m->N = static_cast<uint32_t>(N);
+            used_ += total_alloc;
+            mats_.push_back(std::move(m));
+            return static_cast<int>(mats_.size()) - 1;
+        }
         bool bound_zero_copy = false;
         if (zero_copy_uma_ && host_map_base_) {
             const uintptr_t p = reinterpret_cast<uintptr_t>(data);
@@ -874,11 +931,31 @@ public:
         }
         const uint32_t K = mats[0]->K;
         const wv::DeviceInfo& di = ctx_->info();
-        // Tokens per submit: dispatch z limit and one storage binding per activation buffer.
+        const uint64_t align = std::max<uint64_t>(1ull, di.min_storage_offset_align);
+        bool has_sliced = false;
+        bool sliced_unaligned_stride = ((uint64_t(K) * 4ull) % align) != 0;
+        uint32_t dispatches_per_tok = 0;
+        for (int i = 0; i < n; ++i) {
+            if (!mats[i]->slices.empty()) {
+                has_sliced = true;
+                if (((uint64_t(mats[i]->N) * 4ull) % align) != 0) sliced_unaligned_stride = true;
+                dispatches_per_tok += static_cast<uint32_t>(mats[i]->slices.size());
+            } else {
+                dispatches_per_tok += 1u;
+            }
+        }
+        if (dispatches_per_tok > batch_cap_) {
+            batch_ = std::make_unique<wv::VkBatch>(*ctx_, dispatches_per_tok);
+            batch_cap_ = dispatches_per_tok;
+        }
         const uint64_t range = di.max_storage_buffer_range;
         const uint64_t per_tok = std::max<uint64_t>(uint64_t(K) * 4, uint64_t(maxN) * 4);
-        const int tmax = static_cast<int>(std::max<uint64_t>(1, std::min<uint64_t>({uint64_t(di.max_wg_count[2]),
-                                                                                    range / per_tok, 4096})));
+        uint64_t tok_lim = std::min<uint64_t>({uint64_t(di.max_wg_count[2]), range / per_tok, 4096ull});
+        if (has_sliced) {
+            tok_lim = std::min<uint64_t>(tok_lim, std::max<uint64_t>(1ull, batch_cap_ / dispatches_per_tok));
+            if (sliced_unaligned_stride) tok_lim = 1ull;
+        }
+        const int tmax = static_cast<int>(std::max<uint64_t>(1ull, tok_lim));
         for (int t0 = 0; t0 < T; t0 += tmax) {
             const uint32_t tc = static_cast<uint32_t>(std::min(tmax, T - t0));
             const uint64_t xb = uint64_t(tc) * K * 4;
@@ -900,8 +977,7 @@ public:
             for (int i = 0; i < n; ++i) {
                 const Mat& m = *mats[i];
                 const wv::BufView xv(dx_, 0, xb), yv(dy_[i], 0, uint64_t(tc) * m.N * 4);
-                if (m.f32) k_->gemv_f32(*batch_, m.view(), xv, yv, m.N, m.K, false, tc);
-                else k_->gemv_gguf(*batch_, m.fmt, m.view(), xv, yv, m.N, m.K, false, tc);
+                dispatch_mat(*batch_, m, xv, yv, false, tc);
             }
             for (int i = 0; i < n; ++i)
                 if (!dy_[i].host_mapped()) batch_->copy(dy_[i], sy_[i], uint64_t(tc) * mats[i]->N * 4);
@@ -972,6 +1048,11 @@ private:
         uint64_t len = 0;
         std::unique_ptr<warpgrid::vulkan::VkBuf> buf;
     };
+    struct MatSlice {
+        warpgrid::vulkan::VkBuf buf;
+        uint32_t row_start = 0;
+        uint32_t row_count = 0;
+    };
     struct Mat {
         warpgrid::vulkan::VkBuf buf;
         const warpgrid::vulkan::VkBuf* alias = nullptr;
@@ -981,12 +1062,33 @@ private:
         bool f32 = false;
         warpgrid::vulkan::GgufFmt fmt = warpgrid::vulkan::GgufFmt::Q4_0;
         uint32_t K = 0, N = 0;
+        std::vector<MatSlice> slices;
 
         warpgrid::vulkan::BufView view() const {
             return zero_copy ? warpgrid::vulkan::BufView(*alias, offset, range)
                              : warpgrid::vulkan::BufView(buf, 0, VK_WHOLE_SIZE);
         }
     };
+
+    void dispatch_mat(warpgrid::vulkan::VkBatch& b, const Mat& m, warpgrid::vulkan::BufView xv,
+                      warpgrid::vulkan::BufView yv, bool acc, uint32_t tc) const {
+        if (m.slices.empty()) {
+            if (m.f32) k_->gemv_f32(b, m.view(), xv, yv, m.N, m.K, acc, tc);
+            else k_->gemv_gguf(b, m.fmt, m.view(), xv, yv, m.N, m.K, acc, tc);
+            return;
+        }
+        for (uint32_t t = 0; t < tc; ++t) {
+            const uint64_t x_off = xv.offset + static_cast<uint64_t>(t) * m.K * 4ull;
+            const warpgrid::vulkan::BufView xt(*xv.buf, x_off, static_cast<uint64_t>(m.K) * 4ull);
+            for (const auto& sl : m.slices) {
+                const uint64_t y_off = yv.offset + (static_cast<uint64_t>(t) * m.N + sl.row_start) * 4ull;
+                const warpgrid::vulkan::BufView ys(*yv.buf, y_off, static_cast<uint64_t>(sl.row_count) * 4ull);
+                const warpgrid::vulkan::BufView ws(sl.buf, 0, VK_WHOLE_SIZE);
+                if (m.f32) k_->gemv_f32(b, ws, xt, ys, sl.row_count, m.K, acc, 1);
+                else k_->gemv_gguf(b, m.fmt, ws, xt, ys, sl.row_count, m.K, acc, 1);
+            }
+        }
+    }
 
     // Grows a scratch buffer to >= bytes (power-of-two steps, >= 64 KiB): allocations only at new
     // high-water marks, never per call in steady state.
@@ -1003,6 +1105,8 @@ private:
     std::unique_ptr<warpgrid::vulkan::VkContext> ctx_;
     std::unique_ptr<warpgrid::vulkan::VkKernels> k_;
     std::unique_ptr<warpgrid::vulkan::VkBatch> batch_;
+    uint32_t batch_cap_ = 16;
+    bool res_has_sliced_layer_ = false;
     std::vector<ImportedSlice> imported_slices_;
     std::vector<std::unique_ptr<Mat>> mats_;
     std::vector<std::unique_ptr<warpgrid::vulkan::VkBuf>> vecs_;

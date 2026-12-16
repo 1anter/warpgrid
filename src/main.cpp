@@ -21,6 +21,7 @@
 #include "server.hpp"
 #include "storage_preflight.hpp"
 #include "tokenizer.hpp"
+#include "vulkan/vulkan_mobile_plan.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -1156,6 +1157,15 @@ int main(int argc, char** argv) {
         else if (a == "--no-hybrid") no_hybrid_moe = true;
         else if (a == "--vram-budget" && i + 1 < argc) vram_budget_gb = std::stod(argv[++i]);
         else if (a == "--vulkan") use_vulkan = true;
+        else if (a == "--backend" && i + 1 < argc) {
+            const auto bc = warpgrid::vulkan::parse_backend_choice(argv[++i]);
+            if (bc == warpgrid::vulkan::BackendChoice::Vulkan) use_vulkan = true;
+            else if (bc == warpgrid::vulkan::BackendChoice::Cpu) { use_vulkan = false; vulkan_device.clear(); vulkan_devices.clear(); }
+            else if (bc == warpgrid::vulkan::BackendChoice::Invalid) {
+                fprintf(stderr, "Error: unknown --backend '%s' (expected: vulkan, cpu, auto)\n", argv[i]);
+                return 1;
+            }
+        }
         else if (a == "--vulkan-device" && i + 1 < argc) { vulkan_device = argv[++i]; use_vulkan = true; }
         else if (a == "--vulkan-devices" && i + 1 < argc) { vulkan_devices = argv[++i]; use_vulkan = true; }
         else if (a == "--vk-prefill-min-t" && i + 1 < argc) vk_prefill_min_t = std::atoi(argv[++i]);
@@ -1256,6 +1266,7 @@ int main(int argc, char** argv) {
                     "  --moe-tc-thresh <N>    Qwen4 CUDA 3-tier Q3 MoE min tokens/expert for TC path (default: 8)\n"
                     "  --bench [--bench-tokens N] [--bench-prefill N] [--profile]\n"
                     "  --vulkan               GGUF engine: offload projections to a Vulkan GPU (make NO_CUDA=1 VULKAN=1)\n"
+                    "  --backend <B>          Compute backend selection: vulkan, cpu, or auto\n"
                     "  --vulkan-device <D>    Vulkan device index or name/vendor substring (intel, rtx, amd, llvmpipe);\n"
                     "                         default: discrete > integrated GPU. --vram-budget <GB> caps the weights\n"
                     "  --vulkan-devices <S>   Multi-GPU heterogeneous Vulkan TP (auto, all, 0,1, amd,intel, nvidia,intel);\n"

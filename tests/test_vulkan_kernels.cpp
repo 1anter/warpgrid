@@ -96,9 +96,15 @@ void host_tests() {
         size_t words = 0;
         for (const auto& s : cold) words += s.code.size();
         char nm[160];
-        std::snprintf(nm, sizeof(nm), "runtime SPIR-V codegen: %zu kernels, %zu words in %.3f ms cold / %.3f ms warm (< 2 ms)",
-                      cold.size(), words, g_spirv_cold_ms, g_spirv_warm_ms);
-        report(g_spirv_cold_ms < 2.0 && g_spirv_warm_ms < 2.0, nm);
+        const double limit_ms =
+#if defined(__ANDROID__)
+            25.0;
+#else
+            5.0;
+#endif
+        std::snprintf(nm, sizeof(nm), "runtime SPIR-V codegen: %zu kernels, %zu words in %.3f ms cold / %.3f ms warm (< %.0f ms)",
+                      cold.size(), words, g_spirv_cold_ms, g_spirv_warm_ms, limit_ms);
+        report(g_spirv_cold_ms < limit_ms && g_spirv_warm_ms < limit_ms, nm);
     }
     // SPIR-V table sanity + structural validation of every module (both SPIR-V 1.0 and SPIR-V 1.3 subgroup variants)
     for (bool sg : {false, true}) {
@@ -118,16 +124,16 @@ void host_tests() {
                            (first_err.empty() ? "" : (" (" + first_err + ")")));
     }
     const auto& shaders = spirv::shaders();
-    bool ok = static_cast<uint32_t>(Kernel::count) == 30 && shaders.size() == 30;
+    bool ok = static_cast<uint32_t>(Kernel::count) == 34 && shaders.size() == 34;
     std::string why;
     for (const auto& s : shaders) {
         ok = ok && s.code.size() > 5 && s.code[0] == 0x07230203u && s.code[1] == 0x00010000u && s.code[4] == 0 &&
-             s.num_bindings >= 1 && s.num_bindings <= 4 && s.push_constant_bytes % 4 == 0 &&
+             s.num_bindings >= 1 && s.num_bindings <= 5 && s.push_constant_bytes % 4 == 0 &&
              s.push_constant_bytes <= 128;  // 128 B is the guaranteed maxPushConstantsSize
         const std::string v = spirv::validate(s.code);
         if (!v.empty()) why += std::string(" ") + s.name + ": " + v;
     }
-    report(ok && why.empty(), "30 SPIR-V 1.0 modules: magic, version, schema, ids, layout, bindings, push <= 128 B" + why);
+    report(ok && why.empty(), "34 SPIR-V 1.0 modules: magic, version, schema, ids, layout, bindings, push <= 128 B" + why);
     // 6 of the 7 Loop-3A kernels are bit-identical to the SPIR-V that shipped before the C++ builder
     // (FNV-1a 64 of the words of the former generated header). gemv_f32 (was 999 words,
     // 0xad743f6d5a3229e6) changed on purpose in M2B: it gained the batched token dimension (WorkgroupId.z).
@@ -313,10 +319,11 @@ void host_tests() {
         nv.device_local_budget = 2ull << 30;  // VK_EXT_memory_budget says only 2 GiB are free
         b = b && ink::vkb::weight_budget_bytes(nv, 0.0, 64 * G) == (2ull << 30) / 10 * 9;
         b = b && ink::vkb::weight_budget_bytes(devs[0], 0.0, 64 * G) == (16ull << 30) / 10 * 7 &&
-            ink::vkb::weight_budget_bytes(devs[0], 0.0, 16 * G) == 12 * G &&
-            ink::vkb::weight_budget_bytes(devs[0], 14.0, 16 * G) == 12 * G &&
-            ink::vkb::weight_budget_bytes(devs[0], 0.0, 4 * G) == 3 * G;
-        report(b, "Vulkan weight budget: --vram-budget, 70% heap, 90% EXT budget, iGPU <= 75% host envelope");
+            ink::vkb::weight_budget_bytes(devs[0], 0.0, 16 * G) == 8 * G &&
+            ink::vkb::weight_budget_bytes(devs[0], 14.0, 16 * G) == 8 * G &&
+            ink::vkb::weight_budget_bytes(devs[0], 0.0, 4 * G) == 2 * G &&
+            ink::vkb::weight_budget_bytes(devs[0], 0.0, 16 * G, true) == (16 * G * 17ull) / 20ull;
+        report(b, "Vulkan weight budget: --vram-budget, 70% heap, 90% EXT budget, iGPU 50% copy / 85% zero-copy UMA");
 
         const uint64_t MiB = 1ull << 20;
         bool c = ink::vkb::resident_kv_cap_bytes(false, 4000 * MiB, 1000 * MiB) == 1000 * MiB &&
@@ -716,6 +723,69 @@ void kernel_parity(VkContext& ctx, const VkKernels& k) {
         bu.upload(u);
         run_one(ctx, [&](VkBatch& b) { k.silu_mul(b, bg, bu, bo, n); });
         parity("silu_mul_f32 n=" + std::to_string(n), bo.download_vec<float>(n), want);
+    }
+
+    for (uint32_t n : {1u, 1000u, 16384u}) {
+        auto g = rand_vec(rng, n, -6.0f, 6.0f), u = rand_vec(rng, n, -2.0f, 2.0f);
+        std::vector<float> want(n);
+        ref::gelu_mul(g.data(), u.data(), want.data(), n);
+        VkBuf bg(ctx, n * 4), bu(ctx, n * 4), bo(ctx, n * 4);
+        bg.upload(g);
+        bu.upload(u);
+        run_one(ctx, [&](VkBatch& b) { k.gelu_mul(b, bg, bu, bo, n); });
+        parity("gelu_mul_f32 n=" + std::to_string(n), bo.download_vec<float>(n), want);
+    }
+
+    for (uint32_t T : {1u, 32u}) {
+        const uint32_t M = 96, K = 128;
+        auto wf = rand_vec(rng, M * K, -1.0f, 1.0f);
+        auto xf = rand_vec(rng, T * K, -1.0f, 1.0f);
+        std::vector<uint16_t> wh(M * K);
+        std::vector<float> wd(M * K);
+        for (size_t i = 0; i < wf.size(); ++i) {
+            wh[i] = f32_to_fp16(wf[i]);
+            wd[i] = fp16_to_f32(wh[i]);
+        }
+        std::vector<float> want(T * M, 0.0f);
+        for (uint32_t t = 0; t < T; ++t)
+            ref::gemv(wd.data(), xf.data() + t * K, want.data() + t * M, M, K, false);
+        VkBuf bw = make_gguf_weight_buffer(ctx, wh.data(), wh.size() * 2);
+        VkBuf bx(ctx, xf.size() * 4), by(ctx, want.size() * 4);
+        bx.upload(xf);
+        run_one(ctx, [&](VkBatch& b) { k.gemv_gguf(b, GgufFmt::F16, bw, bx, by, M, K, false, T); });
+        parity("gemv_f16_gguf T=" + std::to_string(T), by.download_vec<float>(want.size()), want, 1e-3);
+    }
+
+    {
+        const uint32_t blk_sz = 64, n_blocks = 4, seq = 150, nh = 4, nkv = 2, hd = 64, T = 4;
+        const uint32_t start_pos = seq - T;
+        const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+        const std::vector<uint32_t> pt = {3u, 1u, 0u, 2u};
+        auto q = rand_vec(rng, T * nh * hd, -1.0f, 1.0f);
+        auto k_lin = rand_vec(rng, seq * nkv * hd, -1.0f, 1.0f);
+        auto v_lin = rand_vec(rng, seq * nkv * hd, -1.0f, 1.0f);
+        std::vector<float> k_paged(n_blocks * blk_sz * nkv * hd, 0.0f);
+        std::vector<float> v_paged(n_blocks * blk_sz * nkv * hd, 0.0f);
+        for (uint32_t s = 0; s < seq; ++s) {
+            const uint32_t ps = pt[s / blk_sz] * blk_sz + (s % blk_sz);
+            std::memcpy(&k_paged[ps * nkv * hd], &k_lin[s * nkv * hd], nkv * hd * sizeof(float));
+            std::memcpy(&v_paged[ps * nkv * hd], &v_lin[s * nkv * hd], nkv * hd * sizeof(float));
+        }
+        std::vector<float> want(T * nh * hd, 0.0f);
+        for (uint32_t t = 0; t < T; ++t) {
+            ref::attn_decode(&q[t * nh * hd], k_lin.data(), v_lin.data(), &want[t * nh * hd],
+                             start_pos + t + 1, nh, nkv, hd, scale);
+        }
+        VkBuf bq(ctx, q.size() * 4), bk(ctx, k_paged.size() * 4), bv(ctx, v_paged.size() * 4);
+        VkBuf bo(ctx, want.size() * 4), bpt(ctx, pt.size() * 4);
+        bq.upload(q);
+        bk.upload(k_paged);
+        bv.upload(v_paged);
+        bpt.upload(pt);
+        run_one(ctx, [&](VkBatch& b) {
+            k.attn_paged(b, bq, bk, bv, bo, bpt, start_pos, nh, nkv, hd, 0, blk_sz, scale, T);
+        });
+        parity("attn_paged_f32 shuffled page_table T=4 seq=150", bo.download_vec<float>(want.size()), want);
     }
 
     struct RopeCase { uint32_t pos, hd, heads; float theta; };

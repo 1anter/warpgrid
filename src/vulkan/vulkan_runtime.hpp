@@ -23,6 +23,8 @@
 
 #if defined(_WIN32) && defined(WARPGRID_WIN32_DLOPEN_VULKAN)
 #include "vulkan_win32_loader.hpp"
+#elif !defined(_WIN32) && defined(WARPGRID_DLOPEN_VULKAN)
+#include "vulkan_dlopen_loader.hpp"
 #else
 #include <vulkan/vulkan.h>
 #endif
@@ -71,6 +73,14 @@ public:
         }
     }
 };
+
+inline bool vulkan_loader_available() {
+#if !defined(_WIN32) && defined(WARPGRID_DLOPEN_VULKAN)
+    return posix_vk::loader_available();
+#else
+    return true;
+#endif
+}
 
 inline void vk_check(VkResult r, const char* what) {
     if (r != VK_SUCCESS) throw VkError(r, what);
@@ -151,6 +161,7 @@ struct DeviceInfo {
     uint64_t max_storage_buffer_range = 0;
     uint64_t min_storage_offset_align = 0;
     uint32_t max_bound_descriptor_sets = 0;
+    uint32_t max_per_stage_storage_buffers = 4;
     float timestamp_period_ns = 0.0f;
     uint32_t compute_queue_family = UINT32_MAX;
     uint32_t timestamp_valid_bits = 0;
@@ -288,6 +299,7 @@ private:
         d.max_storage_buffer_range = lim.maxStorageBufferRange;
         d.min_storage_offset_align = lim.minStorageBufferOffsetAlignment;
         d.max_bound_descriptor_sets = lim.maxBoundDescriptorSets;
+        d.max_per_stage_storage_buffers = lim.maxPerStageDescriptorStorageBuffers;
         d.timestamp_period_ns = lim.timestampPeriod;
 
         uint32_t n_ext = 0;
@@ -531,9 +543,16 @@ inline std::vector<uint32_t> select_devices(const std::vector<DeviceInfo>& devs,
                     best = &d;
             if (best) add(best->index);
         } else if (tok == "intel" || tok == "amd" || tok == "nvidia" || tok == "apple" || tok == "cpu" ||
-                   tok == "lavapipe" || tok == "software") {
-            Vendor want = tok == "intel" ? Vendor::Intel : tok == "amd" ? Vendor::AMD : tok == "nvidia" ? Vendor::NVIDIA
-                        : tok == "apple" ? Vendor::Apple : Vendor::Software;
+                   tok == "lavapipe" || tok == "software" || tok == "powervr" || tok == "imagination" ||
+                   tok == "qualcomm" || tok == "adreno" || tok == "arm" || tok == "mali") {
+            Vendor want = tok == "intel" ? Vendor::Intel
+                        : tok == "amd" ? Vendor::AMD
+                        : tok == "nvidia" ? Vendor::NVIDIA
+                        : tok == "apple" ? Vendor::Apple
+                        : (tok == "powervr" || tok == "imagination") ? Vendor::Imagination
+                        : (tok == "qualcomm" || tok == "adreno") ? Vendor::Qualcomm
+                        : (tok == "arm" || tok == "mali") ? Vendor::ARM
+                        : Vendor::Software;
             for (auto& d : devs)
                 if (d.vendor == want) add(d.index);
         } else {

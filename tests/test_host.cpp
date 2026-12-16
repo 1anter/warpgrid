@@ -154,6 +154,8 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "../src/model_family.hpp"
 #include "../src/ngram_drafter.hpp"
 #include "../src/lifecycle.hpp"
+#include "vulkan/spv_builder.hpp"
+#include "vulkan/vulkan_mobile_plan.hpp"
 #include "../src/generic_model.hpp"
 #include "../src/server.hpp"
 #include "../src/deepseek_config.hpp"
@@ -24519,6 +24521,86 @@ int main() {
 
             std::remove(tok_path.c_str());
         }
+    });
+    run_test("vulkan_mobile_spirv_and_planning", []() {
+        namespace spv = warpgrid::vulkan::spirv;
+        namespace vmp = warpgrid::vulkan;
+
+        const auto& s10 = spv::shaders(false);
+        const auto& s13 = spv::shaders(true);
+        EXPECT_EQ(s10.size(), static_cast<size_t>(spv::Kernel::count));
+        EXPECT_EQ(s13.size(), static_cast<size_t>(spv::Kernel::count));
+        EXPECT_TRUE(static_cast<uint32_t>(spv::Kernel::gelu_mul_f32) < static_cast<uint32_t>(spv::Kernel::count));
+        EXPECT_TRUE(static_cast<uint32_t>(spv::Kernel::gemv_f16_gguf) < static_cast<uint32_t>(spv::Kernel::count));
+        EXPECT_TRUE(static_cast<uint32_t>(spv::Kernel::gemm_f16_gguf) < static_cast<uint32_t>(spv::Kernel::count));
+        EXPECT_TRUE(static_cast<uint32_t>(spv::Kernel::attn_paged_f32) < static_cast<uint32_t>(spv::Kernel::count));
+
+        for (const auto& s : s10) {
+            EXPECT_EQ(spv::validate(s.code), std::string(""));
+            EXPECT_TRUE(s.push_constant_bytes <= 128u);
+        }
+        for (const auto& s : s13) {
+            EXPECT_EQ(spv::validate(s.code), std::string(""));
+            EXPECT_TRUE(s.push_constant_bytes <= 128u);
+        }
+
+        const uint64_t ssbo_128m = 128ull << 20;
+        auto single = vmp::plan_matrix_row_slices(4096, 2048, ssbo_128m, 4);
+        EXPECT_EQ(single.size(), static_cast<size_t>(1));
+        EXPECT_EQ(single[0].row_start, 0u);
+        EXPECT_EQ(single[0].row_count, 4096u);
+        EXPECT_EQ(single[0].byte_offset, 0ull);
+        EXPECT_EQ(single[0].byte_size, 4096ull * 2048ull);
+
+        auto gemma_head = vmp::plan_matrix_row_slices(262144, 1440, ssbo_128m, 4);
+        EXPECT_TRUE(gemma_head.size() >= 3u);
+        uint32_t covered_rows = 0;
+        for (const auto& sl : gemma_head) {
+            EXPECT_EQ(sl.row_start, covered_rows);
+            EXPECT_TRUE(sl.row_count > 0u);
+            EXPECT_TRUE(sl.byte_size <= ssbo_128m);
+            EXPECT_EQ(sl.byte_offset % 4ull, 0ull);
+            covered_rows += sl.row_count;
+        }
+        EXPECT_EQ(covered_rows, 262144u);
+
+        auto impossible = vmp::plan_matrix_row_slices(10, ssbo_128m + 4, ssbo_128m, 4);
+        EXPECT_TRUE(impossible.empty());
+        EXPECT_TRUE(vmp::plan_matrix_row_slices(0, 128, ssbo_128m, 4).empty());
+
+        auto kv_130k = vmp::plan_mobile_paged_kv(131072, 64, 640, ssbo_128m);
+        EXPECT_TRUE(kv_130k.fits_single_ssbo);
+        EXPECT_EQ(kv_130k.total_blocks, 2048u);
+        EXPECT_EQ(kv_130k.blocks_per_slab, 2048u);
+        EXPECT_EQ(kv_130k.num_slabs, 1u);
+        EXPECT_EQ(kv_130k.total_bytes, 131072ull * 640ull);
+
+        auto kv_130k_big = vmp::plan_mobile_paged_kv(131072, 64, 2048, ssbo_128m);
+        EXPECT_TRUE(!kv_130k_big.fits_single_ssbo);
+        EXPECT_EQ(kv_130k_big.total_blocks, 2048u);
+        EXPECT_TRUE(kv_130k_big.num_slabs >= 2u);
+        EXPECT_TRUE(static_cast<uint64_t>(kv_130k_big.blocks_per_slab) * 64ull * 2048ull <= ssbo_128m);
+
+        auto sg_pvr = vmp::select_mobile_subgroup_policy(0x1010u, 128u, 32u, 128u, true, true);
+        EXPECT_TRUE(!sg_pvr.use_subgroups);
+        EXPECT_EQ(sg_pvr.pinned_subgroup_size, 0u);
+
+        auto sg_intel = vmp::select_mobile_subgroup_policy(0x8086u, 16u, 8u, 32u, true, true);
+        EXPECT_TRUE(sg_intel.use_subgroups);
+        EXPECT_EQ(sg_intel.pinned_subgroup_size, 32u);
+
+        auto sg_nv = vmp::select_mobile_subgroup_policy(0x10DEu, 32u, 32u, 32u, true, false);
+        EXPECT_TRUE(sg_nv.use_subgroups);
+        EXPECT_EQ(sg_nv.pinned_subgroup_size, 0u);
+
+        auto sg_no_arith = vmp::select_mobile_subgroup_policy(0x5143u, 64u, 64u, 64u, false, false);
+        EXPECT_TRUE(!sg_no_arith.use_subgroups);
+
+        EXPECT_EQ(vmp::parse_backend_choice("vulkan"), vmp::BackendChoice::Vulkan);
+        EXPECT_EQ(vmp::parse_backend_choice("VULKAN"), vmp::BackendChoice::Vulkan);
+        EXPECT_EQ(vmp::parse_backend_choice("cpu"), vmp::BackendChoice::Cpu);
+        EXPECT_EQ(vmp::parse_backend_choice("auto"), vmp::BackendChoice::Auto);
+        EXPECT_EQ(vmp::parse_backend_choice("invalid"), vmp::BackendChoice::Invalid);
     });
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
