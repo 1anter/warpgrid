@@ -1655,6 +1655,7 @@ int main(int argc, char** argv) {
             qmodel.head_screen_bits = head_screen_bits;
             qmodel.hybrid_cpu_miss = hybrid_cpu_miss;
             qmodel.draft_nvfp4 = draft_nvfp4;
+            qmodel.disable_vision = disable_vision;
             qmodel.low_mem = low_mem;
             qmodel.hybrid_moe = hybrid_moe;
             qmodel.no_hybrid_moe = no_hybrid_moe;
@@ -1709,6 +1710,7 @@ int main(int argc, char** argv) {
             qmodel.prefill_topk = std::max(0, prefill_topk);
             qmodel.prefill_exact_tail = std::max(0, prefill_exact_tail);
             qmodel.low_mem = low_mem;
+            qmodel.disable_vision = disable_vision;
             qmodel.hybrid_moe = hybrid_moe;
             qmodel.no_hybrid_moe = no_hybrid_moe;
             qmodel.vram_budget_gb = vram_budget_gb;

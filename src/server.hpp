@@ -476,6 +476,13 @@ class OpenAIServer : public HttpServerBase {
                     }
                 } else {
                     model_.clear_slot_vision(r->slot_id);
+                    if (!r->images.empty()) {
+                        if constexpr (requires(ModelT& m) {
+                            m.prepare_slot_mrope(r->slot_id, r->images, r->prompt_ids, tok_.image_token_id);
+                        }) {
+                            model_.prepare_slot_mrope(r->slot_id, r->images, r->prompt_ids, tok_.image_token_id);
+                        }
+                    }
                 }
                 r->can_commit_ds = false;
                 if (r->slot_id < model_.max_dspark_slots() && model_.draft_k > 0) {
@@ -1409,7 +1416,15 @@ class OpenAIServer : public HttpServerBase {
         st->t_start = std::chrono::steady_clock::now();
         st->start_unix_ns = now_unix_ns();
 
-        if (!extract_and_preprocess_images(req, st->images)) {
+        int vis_patch = 20;
+        int vis_merge = 2;
+        if constexpr (requires(const ModelT& m) { m.vision_patch_size(); }) {
+            vis_patch = model_.vision_patch_size();
+        }
+        if constexpr (requires(const ModelT& m) { m.vision_merge_size(); }) {
+            vis_merge = model_.vision_merge_size();
+        }
+        if (!extract_and_preprocess_images(req, st->images, 576, vis_patch, vis_merge)) {
             metrics_.on_request_error();
             send_json(fd, 400, "{\"error\":\"invalid or unsupported image_url (base64 data:image/... URLs only)\"}");
             return;

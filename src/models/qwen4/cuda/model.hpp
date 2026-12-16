@@ -10,6 +10,7 @@
 #include "models/qwen4/cuda/tier_manager.hpp"
 #include "models/qwen4/qwen4_tier_pool.hpp"
 #include "models/inkling/cuda/kernels.cuh"
+#include "models/inkling/cuda/vision.hpp"
 #include "prefix_cache.hpp"
 #include "qwen4_expert_stream.hpp"
 #include "safetensors.hpp"
@@ -412,6 +413,12 @@ struct Qwen4SlotState {
     int last_verify_L = 0;
     int verify_ssm_snap_cap = 0;
     bool verify_ssm_replay = false;
+    __nv_bfloat16* d_vis_embeds = nullptr;
+    int32_t* d_vis_pos = nullptr;
+    int vis_count = 0;
+    int32_t* d_mrope_pos = nullptr;
+    int mrope_prompt_len = 0;
+    int mrope_delta = 0;
 };
 
 struct Qwen4BoundarySnapshot {
@@ -765,6 +772,8 @@ public:
 
     // DFlash2 drafter + 5 aux tap buffers [5, max_T, D] + batched pointer tables
     Qwen4DFlash2 df2;
+    Qwen4VisionCuda vision;
+    bool disable_vision = false;
     __nv_bfloat16* d_aux_taps = nullptr;
     int max_batch_logits = 8;
     int32_t* d_batch_pos = nullptr;
@@ -840,7 +849,9 @@ public:
         const DryRepetitionTracker* const* dry_trackers = nullptr);
 
     // Optional features (variadic stubs until wired in hill-climbing)
-    bool has_vision() const { return false; }
+    bool has_vision() const { return vision.loaded; }
+    int  vision_patch_size() const { return cfg.vision_patch_size; }
+    int  vision_merge_size() const { return cfg.vision_spatial_merge_size; }
     bool ssd_cache_enabled() const { return ssd_cache.enabled(); }
     void fill_cold_moe_metrics(ColdMoeMetrics& cm) const;
     void fill_runtime_profile(RuntimeProfile& p) const; // startup only
@@ -859,8 +870,11 @@ public:
         if (batch_size <= 4) return std::min(requested_k, 3);
         return std::min(requested_k, 2);
     }
-    template <typename... Args> void clear_slot_vision(Args&&...) {}
-    template <typename... Args> void prepare_slot_vision(Args&&...) {}
+    void clear_slot_vision(int slot_id);
+    void prepare_slot_mrope(int slot_id, const std::vector<PreprocessedImage>& images,
+                            const std::vector<int32_t>& prompt_ids, int32_t image_token_id);
+    void prepare_slot_vision(int slot_id, const std::vector<PreprocessedImage>& images,
+                             const std::vector<int32_t>& prompt_ids, int32_t image_token_id);
     void set_slot_block_table(int slot_id, const int32_t* blocks, int num_blocks);
     void set_common_prefix_pages(int) {}
     void save_boundary_snapshot(int slot_id, int snap_id);

@@ -296,7 +296,8 @@ void launch_qwen4_attn_qk_prep_and_cache(
     __nv_bfloat16* q_out, __nv_bfloat16* gate_out,
     __nv_bfloat16* k_cache, __nv_bfloat16* v_cache,
     int T, int start_pos, int Hq, int Hkv, int head_dim, int rotary_dim,
-    float rope_theta, float eps, cudaStream_t stream);
+    float rope_theta, float eps, cudaStream_t stream,
+    const int32_t* d_mrope_pos = nullptr, int mrope_prompt_len = 0, int mrope_delta = 0);
 
 // QSA Indexer: prep Q [T, 4, 128] (norm+RoPE) and update compressed K cache [max_groups, 128]
 // (mean-pool every 4 raw K tokens -> k_norm -> RoPE at group_start_pos)

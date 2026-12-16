@@ -8355,3 +8355,236 @@ kernel void qwen4_loop_masked_copy_kernel(
         dst[gid] = src[gid];
     }
 }
+
+struct Q4VisEmbedPosParams {
+    uint gh;
+    uint gw;
+    uint pg;
+    uint D;
+};
+
+struct Q4VisRopeParams {
+    uint S;
+    uint n_heads;
+    uint head_dim;
+    uint gw;
+    float theta;
+};
+
+struct Q4VisBiasParams {
+    uint S;
+    uint D;
+    uint has_bias;
+};
+
+struct Q4VisMergeParams {
+    uint gh;
+    uint gw;
+    uint D;
+};
+
+kernel void qwen4_vision_embed_pos_kernel(
+    device const bfloat* patch_proj  [[buffer(0)]],
+    device const bfloat* patch_bias  [[buffer(1)]],
+    device const bfloat* pos_emb     [[buffer(2)]],
+    device bfloat* out               [[buffer(3)]],
+    constant Q4VisEmbedPosParams& p  [[buffer(4)]],
+    uint2 gid                        [[thread_position_in_grid]])
+{
+    uint d = gid.x;
+    uint s = gid.y;
+    uint N = p.gh * p.gw;
+    if (d >= p.D || s >= N) return;
+
+    uint py = s / p.gw;
+    uint px = s % p.gw;
+    float fy = (p.gh > 1u) ? (float(py) * float(p.pg - 1u) / float(p.gh - 1u)) : 0.0f;
+    float fx = (p.gw > 1u) ? (float(px) * float(p.pg - 1u) / float(p.gw - 1u)) : 0.0f;
+
+    uint y0 = uint(floor(fy));
+    uint x0 = uint(floor(fx));
+    uint y1 = min(y0 + 1u, p.pg - 1u);
+    uint x1 = min(x0 + 1u, p.pg - 1u);
+    float wy = fy - float(y0);
+    float wx = fx - float(x0);
+
+    float p00 = float(pos_emb[(long(y0) * long(p.pg) + long(x0)) * long(p.D) + long(d)]);
+    float p01 = float(pos_emb[(long(y0) * long(p.pg) + long(x1)) * long(p.D) + long(d)]);
+    float p10 = float(pos_emb[(long(y1) * long(p.pg) + long(x0)) * long(p.D) + long(d)]);
+    float p11 = float(pos_emb[(long(y1) * long(p.pg) + long(x1)) * long(p.D) + long(d)]);
+    float pe = (1.0f - wy) * ((1.0f - wx) * p00 + wx * p01) + wy * ((1.0f - wx) * p10 + wx * p11);
+
+    long idx = long(s) * long(p.D) + long(d);
+    out[idx] = bfloat(float(patch_proj[idx]) + float(patch_bias[d]) + pe);
+}
+
+kernel void qwen4_vision_add_bias_rope_kernel(
+    device bfloat* qk            [[buffer(0)]],
+    device const bfloat* bias    [[buffer(1)]],
+    constant Q4VisRopeParams& p  [[buffer(2)]],
+    uint2 gid                    [[thread_position_in_grid]])
+{
+    uint half_hd = p.head_dim >> 1;
+    uint total_pairs = p.n_heads * half_hd;
+    uint p_idx = gid.x;
+    uint s = gid.y;
+    if (p_idx >= total_pairs || s >= p.S) return;
+
+    uint h = p_idx / half_hd;
+    uint pair = p_idx % half_hd;
+    uint D = p.n_heads * p.head_dim;
+    uint d0 = h * p.head_dim + pair;
+    uint d1 = d0 + half_hd;
+
+    long base = long(s) * long(D);
+    float x0 = float(qk[base + long(d0)]) + float(bias[d0]);
+    float x1 = float(qk[base + long(d1)]) + float(bias[d1]);
+
+    uint py = s / p.gw;
+    uint px = s % p.gw;
+    uint quarter = p.head_dim >> 2;
+    uint fidx = (pair < quarter) ? pair : (pair - quarter);
+    float pos = (pair < quarter) ? float(py) : float(px);
+    float inv_freq = pow(p.theta, -2.0f * float(fidx) / float(half_hd));
+    float angle = pos * inv_freq;
+    float c = cos(angle);
+    float sn = sin(angle);
+
+    qk[base + long(d0)] = bfloat(x0 * c - x1 * sn);
+    qk[base + long(d1)] = bfloat(x1 * c + x0 * sn);
+}
+
+kernel void qwen4_vision_bias_residual_kernel(
+    device bfloat* resid         [[buffer(0)]],
+    device const bfloat* proj    [[buffer(1)]],
+    device const bfloat* bias    [[buffer(2)]],
+    constant Q4VisBiasParams& p  [[buffer(3)]],
+    uint2 gid                    [[thread_position_in_grid]])
+{
+    uint d = gid.x;
+    uint s = gid.y;
+    if (d >= p.D || s >= p.S) return;
+    long idx = long(s) * long(p.D) + long(d);
+    resid[idx] = bfloat(float(resid[idx]) + float(proj[idx]) + float(bias[d]));
+}
+
+kernel void qwen4_vision_bias_gelu_tanh_kernel(
+    device bfloat* x             [[buffer(0)]],
+    device const bfloat* bias    [[buffer(1)]],
+    constant Q4VisBiasParams& p  [[buffer(2)]],
+    uint2 gid                    [[thread_position_in_grid]])
+{
+    uint d = gid.x;
+    uint s = gid.y;
+    if (d >= p.D || s >= p.S) return;
+    long idx = long(s) * long(p.D) + long(d);
+    float v = float(x[idx]) + ((p.has_bias != 0u) ? float(bias[d]) : 0.0f);
+    float inner = 0.7978845608028654f * (v + 0.044715f * v * v * v);
+    float g = 0.5f * v * (1.0f + tanh(inner));
+    x[idx] = bfloat(g);
+}
+
+kernel void qwen4_vision_spatial_merge_kernel(
+    device const bfloat* hidden  [[buffer(0)]],
+    device bfloat* merged        [[buffer(1)]],
+    constant Q4VisMergeParams& p [[buffer(2)]],
+    uint2 gid                    [[thread_position_in_grid]])
+{
+    uint out_d = gid.x;
+    uint m_idx = gid.y;
+    uint M = p.gh * p.gw;
+    if (out_d >= 4u * p.D || m_idx >= M) return;
+
+    uint gy = m_idx / p.gw;
+    uint gx = m_idx % p.gw;
+    uint sub = out_d / p.D;
+    uint d = out_d % p.D;
+    uint dy = sub >> 1;
+    uint dx = sub & 1u;
+    uint src_tok = (gy * 2u + dy) * (p.gw * 2u) + (gx * 2u + dx);
+    merged[long(m_idx) * long(4u * p.D) + long(out_d)] = hidden[long(src_tok) * long(p.D) + long(d)];
+}
+
+struct Q4AttnQkPrepMRoPEParams {
+    uint T;
+    uint start_pos;
+    uint Hq;
+    uint Hkv;
+    uint head_dim;
+    uint rotary_dim;
+    float rope_theta;
+    float eps;
+    int mrope_prompt_len;
+    int mrope_delta;
+};
+
+kernel void qwen4_attn_qk_prep_mrope_kernel(
+    device const bfloat* q_proj_out      [[buffer(0)]],
+    device const bfloat* k_in            [[buffer(1)]],
+    device const bfloat* v_in            [[buffer(2)]],
+    device const bfloat* q_norm_w        [[buffer(3)]],
+    device const bfloat* k_norm_w        [[buffer(4)]],
+    device bfloat* q_out                 [[buffer(5)]],
+    device bfloat* gate_out              [[buffer(6)]],
+    device bfloat* k_cache               [[buffer(7)]],
+    device bfloat* v_cache               [[buffer(8)]],
+    device const int* mrope_pos          [[buffer(9)]],
+    constant Q4AttnQkPrepMRoPEParams& p  [[buffer(10)]],
+    uint2 tgid                           [[threadgroup_position_in_grid]],
+    uint d                               [[thread_index_in_threadgroup]],
+    uint2 tg_size2                       [[threads_per_threadgroup]])
+{
+    uint tg_size = tg_size2.x;
+    uint t = tgid.x;
+    uint h = tgid.y;
+    uint pos = p.start_pos + t;
+    threadgroup float smem[32];
+    threadgroup float s_buf[256];
+
+    if (h < p.Hq) {
+        long in_base = (long(t) * long(p.Hq) + long(h)) * long(2u * p.head_dim);
+        long out_base = (long(t) * long(p.Hq) + long(h)) * long(p.head_dim);
+        float qv = float(q_proj_out[in_base + d]);
+        gate_out[out_base + d] = q_proj_out[in_base + p.head_dim + d];
+        float ss = q4_tg_reduce_sum(qv * qv, d, tg_size, smem);
+        float inv = rsqrt(ss / float(p.head_dim) + p.eps);
+        s_buf[d] = qv * inv * (1.0f + float(q_norm_w[d]));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint half_r = p.rotary_dim >> 1;
+        if (d < half_r) {
+            int rpos = (int(pos) < p.mrope_prompt_len)
+                ? mrope_pos[int(pos) * 3 + int(d % 3u)]
+                : (int(pos) + p.mrope_delta);
+            float x0 = s_buf[d];
+            float x1 = s_buf[d + half_r];
+            q4_apply_rope_pair(x0, x1, d, uint(max(0, rpos)), p.rotary_dim, p.rope_theta);
+            q_out[out_base + d] = bfloat(x0);
+            q_out[out_base + d + half_r] = bfloat(x1);
+        } else if (d >= p.rotary_dim) {
+            q_out[out_base + d] = bfloat(s_buf[d]);
+        }
+    } else {
+        uint kh = h - p.Hq;
+        long in_base = (long(t) * long(p.Hkv) + long(kh)) * long(p.head_dim);
+        long cache_base = (long(pos) * long(p.Hkv) + long(kh)) * long(p.head_dim);
+        v_cache[cache_base + d] = v_in[in_base + d];
+        float kv = float(k_in[in_base + d]);
+        float ss = q4_tg_reduce_sum(kv * kv, d, tg_size, smem);
+        float inv = rsqrt(ss / float(p.head_dim) + p.eps);
+        s_buf[d] = kv * inv * (1.0f + float(k_norm_w[d]));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint half_r = p.rotary_dim >> 1;
+        if (d < half_r) {
+            int rpos = (int(pos) < p.mrope_prompt_len)
+                ? mrope_pos[int(pos) * 3 + int(d % 3u)]
+                : (int(pos) + p.mrope_delta);
+            float x0 = s_buf[d];
+            float x1 = s_buf[d + half_r];
+            q4_apply_rope_pair(x0, x1, d, uint(max(0, rpos)), p.rotary_dim, p.rope_theta);
+            k_cache[cache_base + d] = bfloat(x0);
+            k_cache[cache_base + d + half_r] = bfloat(x1);
+        } else if (d >= p.rotary_dim) {
+            k_cache[cache_base + d] = bfloat(s_buf[d]);
+        }
+    }
+}

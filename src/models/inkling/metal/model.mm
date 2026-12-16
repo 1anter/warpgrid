@@ -7231,4 +7231,18 @@ void Inkling2Model::prepare_slot_vision(
     }
 }
 
+void Inkling2Model::fill_runtime_profile(RuntimeProfile& p) const {
+    if (impl_->device) {
+        p.gpu_name = [impl_->device.name UTF8String];
+        p.vram_total_mib = static_cast<double>(impl_->device.recommendedMaxWorkingSetSize) / (1024.0 * 1024.0);
+    }
+    p.unified_memory = true;
+    p.low_mem = impl_->gpu_low_mem;
+    p.hybrid_moe = impl_->cold_pool_slots > 0;
+    p.kv_format = kv_int4 ? "INT4+BMS" : "FP8";
+    p.prefix_snapshots = num_snapshots;
+    p.ssd_cache_enabled = ssd_cache.enabled();
+    p.ssd_cache_dirs = ssd_cache.enabled() ? static_cast<int>(ssd_cache.dirs().size()) : 0;
+}
+
 }

@@ -154,6 +154,7 @@ tbody tr:hover{background:#f8fbfa}
         <h1>Inference Observability</h1>
         <span class="pill ver" id="version-pill" style="display:none"></span>
         <span class="pill model" id="model-pill" style="display:none"></span>
+        <span class="pill" id="vision-pill" style="display:none">VISION</span>
         <span class="pill" id="cluster-pill"><span class="dot"></span><span id="cluster-pill-text">Connecting…</span></span>
       </div>
       <div class="controls">
@@ -1090,6 +1091,9 @@ tbody tr:hover{background:#f8fbfa}
       modelPill.title = "";
       modelPill.style.display = "none";
     }
+    const visPill = document.getElementById("vision-pill");
+    const hasVision = okSnaps.some(x => Boolean(x.snap.data.vision_enabled));
+    visPill.style.display = hasVision ? "" : "none";
     const verPill = document.getElementById("version-pill");
     const verText = versions.join(" · ");
     if (verText) {

@@ -72,8 +72,22 @@ struct Qwen4Config {
     int mtp_num_hidden_layers = 1;
     bool mtp_hybrid = true;
 
-    // Vision (ignored for text-only serving)
     bool has_vision = false;
+    int vision_depth = 27;
+    int vision_hidden_size = 1152;
+    int vision_intermediate_size = 4304;
+    int vision_num_heads = 16;
+    int vision_in_channels = 3;
+    int vision_patch_size = 16;
+    int vision_spatial_merge_size = 2;
+    int vision_temporal_patch_size = 2;
+    int vision_num_position_embeddings = 2304;
+    int vision_out_hidden_size = 2048;
+    float vision_layer_norm_eps = 1e-6f;
+    float vision_rope_theta = 10000.0f;
+    int image_token_id = 248056;
+    int vision_start_token_id = 248053;
+    int vision_end_token_id = 248054;
 
     // Compatibility fields for OpenAIServer<ModelT>
     int unpadded_vocab_size = 248320;
@@ -230,6 +244,28 @@ struct Qwen4Config {
         if (tc.contains("seed")) c.seed = tc["seed"].as_int(c.seed);
 
         c.mtp_num_hidden_layers = tc["mtp_num_hidden_layers"].as_int(c.mtp_num_hidden_layers);
+
+        if (root.contains("image_token_id")) c.image_token_id = root["image_token_id"].as_int(c.image_token_id);
+        if (root.contains("vision_start_token_id")) c.vision_start_token_id = root["vision_start_token_id"].as_int(c.vision_start_token_id);
+        if (root.contains("vision_end_token_id")) c.vision_end_token_id = root["vision_end_token_id"].as_int(c.vision_end_token_id);
+        bool lm_only = root.contains("language_model_only") && root["language_model_only"].as_bool(false);
+        if (!lm_only && root.contains("vision_config") && root["vision_config"].is_object()) {
+            const auto& vc = root["vision_config"];
+            c.has_vision = true;
+            c.vision_depth = vc["depth"].as_int(c.vision_depth);
+            c.vision_hidden_size = vc["hidden_size"].as_int(c.vision_hidden_size);
+            c.vision_intermediate_size = vc["intermediate_size"].as_int(c.vision_intermediate_size);
+            c.vision_num_heads = vc["num_heads"].as_int(c.vision_num_heads);
+            c.vision_in_channels = vc["in_channels"].as_int(c.vision_in_channels);
+            c.vision_patch_size = vc["patch_size"].as_int(c.vision_patch_size);
+            c.vision_spatial_merge_size = vc["spatial_merge_size"].as_int(c.vision_spatial_merge_size);
+            c.vision_temporal_patch_size = vc["temporal_patch_size"].as_int(c.vision_temporal_patch_size);
+            c.vision_num_position_embeddings = vc["num_position_embeddings"].as_int(c.vision_num_position_embeddings);
+            c.vision_out_hidden_size = vc["out_hidden_size"].as_int(c.vision_out_hidden_size);
+            if (vc.contains("layer_norm_eps")) {
+                c.vision_layer_norm_eps = (float)vc["layer_norm_eps"].as_double(c.vision_layer_norm_eps);
+            }
+        }
         return c;
     }
 };

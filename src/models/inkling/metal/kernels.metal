@@ -10999,33 +10999,45 @@ kernel void vision_bidir_attn_kernel(
 
     uint D = p.n_heads * p.head_dim;
     device const bfloat* q_ptr = Q + long(q_idx) * long(D) + long(h * p.head_dim);
-    float q0 = float(q_ptr[lane]);
-    float q1 = float(q_ptr[lane + 32u]);
+    float q_reg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float a_reg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    uint n_vec = (p.head_dim + 31u) >> 5;
+    for (uint i = 0u; i < n_vec && i < 4u; ++i) {
+        uint d = lane + i * 32u;
+        if (d < p.head_dim) q_reg[i] = float(q_ptr[d]);
+    }
     float scale = rsqrt(float(p.head_dim));
 
     float m_val = -INFINITY;
     float l_val = 0.0f;
-    float a0 = 0.0f;
-    float a1 = 0.0f;
 
     for (uint k_idx = 0u; k_idx < p.S; ++k_idx) {
         device const bfloat* k_ptr = K + long(k_idx) * long(D) + long(h * p.head_dim);
         device const bfloat* v_ptr = V + long(k_idx) * long(D) + long(h * p.head_dim);
-        float dot = fma(q0, float(k_ptr[lane]), q1 * float(k_ptr[lane + 32u]));
+        float dot = 0.0f;
+        for (uint i = 0u; i < n_vec && i < 4u; ++i) {
+            uint d = lane + i * 32u;
+            if (d < p.head_dim) dot = fma(q_reg[i], float(k_ptr[d]), dot);
+        }
         dot = simd_sum(dot) * scale;
         float m_new = max(m_val, dot);
         float alpha = (l_val > 0.0f) ? exp(m_val - m_new) : 0.0f;
         float pr = exp(dot - m_new);
         l_val = l_val * alpha + pr;
-        a0 = a0 * alpha + pr * float(v_ptr[lane]);
-        a1 = a1 * alpha + pr * float(v_ptr[lane + 32u]);
+        for (uint i = 0u; i < n_vec && i < 4u; ++i) {
+            uint d = lane + i * 32u;
+            float vv = (d < p.head_dim) ? float(v_ptr[d]) : 0.0f;
+            a_reg[i] = a_reg[i] * alpha + pr * vv;
+        }
         m_val = m_new;
     }
 
     float inv_l = (l_val > 0.0f) ? (1.0f / l_val) : 0.0f;
     device bfloat* o_ptr = out + long(q_idx) * long(D) + long(h * p.head_dim);
-    o_ptr[lane] = bfloat(a0 * inv_l);
-    o_ptr[lane + 32u] = bfloat(a1 * inv_l);
+    for (uint i = 0u; i < n_vec && i < 4u; ++i) {
+        uint d = lane + i * 32u;
+        if (d < p.head_dim) o_ptr[d] = bfloat(a_reg[i] * inv_l);
+    }
 }
 
 kernel void vision_bias_ls_residual_kernel(

@@ -3929,14 +3929,23 @@ __global__ void qwen4_attn_qk_prep_kernel(
     __nv_bfloat16* __restrict__ k_cache,          // [max_seq, Hkv, HD]
     __nv_bfloat16* __restrict__ v_cache,          // [max_seq, Hkv, HD]
     int T, int start_pos, int Hq, int Hkv, int head_dim, int rotary_dim,
-    float rope_theta, float eps) {
-    // Grid: (T, Hq + Hkv), Block: 256 (head_dim=256)
+    float rope_theta, float eps,
+    const int32_t* __restrict__ d_mrope_pos, int mrope_prompt_len, int mrope_delta) {
     int t = blockIdx.x;
     int h = blockIdx.y;
     int d = threadIdx.x;
     int pos = start_pos + t;
     __shared__ float smem[32];
     __shared__ float s_buf[256];
+
+    auto rope_pos_for_pair = [&](int pair_idx) -> int {
+        if (!d_mrope_pos) return pos;
+        if (pos < mrope_prompt_len) {
+            int axis = pair_idx % 3;
+            return d_mrope_pos[pos * 3 + axis];
+        }
+        return pos + mrope_delta;
+    };
 
     if (h < Hq) {
         size_t in_base = ((size_t)t * Hq + h) * (2 * head_dim);
@@ -3951,7 +3960,7 @@ __global__ void qwen4_attn_qk_prep_kernel(
         if (d < half_r) {
             float x0 = s_buf[d];
             float x1 = s_buf[d + half_r];
-            q4_apply_rope_pair(x0, x1, d, pos, rotary_dim, rope_theta);
+            q4_apply_rope_pair(x0, x1, d, rope_pos_for_pair(d), rotary_dim, rope_theta);
             q_out[out_base + d] = __float2bfloat16(x0);
             q_out[out_base + d + half_r] = __float2bfloat16(x1);
         } else if (d >= rotary_dim) {
@@ -3971,7 +3980,7 @@ __global__ void qwen4_attn_qk_prep_kernel(
         if (d < half_r) {
             float x0 = s_buf[d];
             float x1 = s_buf[d + half_r];
-            q4_apply_rope_pair(x0, x1, d, pos, rotary_dim, rope_theta);
+            q4_apply_rope_pair(x0, x1, d, rope_pos_for_pair(d), rotary_dim, rope_theta);
             k_cache[cache_base + d] = __float2bfloat16(x0);
             k_cache[cache_base + d + half_r] = __float2bfloat16(x1);
         } else if (d >= rotary_dim) {
@@ -3986,12 +3995,14 @@ void launch_qwen4_attn_qk_prep_and_cache(
     __nv_bfloat16* q_out, __nv_bfloat16* gate_out,
     __nv_bfloat16* k_cache, __nv_bfloat16* v_cache,
     int T, int start_pos, int Hq, int Hkv, int head_dim, int rotary_dim,
-    float rope_theta, float eps, cudaStream_t stream) {
+    float rope_theta, float eps, cudaStream_t stream,
+    const int32_t* d_mrope_pos, int mrope_prompt_len, int mrope_delta) {
     dim3 grid(T, Hq + Hkv);
     qwen4_attn_qk_prep_kernel<<<grid, head_dim, 0, stream>>>(
         q_proj_out, k_in, v_in, q_norm_w, k_norm_w,
         q_out, gate_out, k_cache, v_cache,
-        T, start_pos, Hq, Hkv, head_dim, rotary_dim, rope_theta, eps);
+        T, start_pos, Hq, Hkv, head_dim, rotary_dim, rope_theta, eps,
+        d_mrope_pos, mrope_prompt_len, mrope_delta);
 }
 
 // QSA Indexer Q prep (norm + partial RoPE)

@@ -1,6 +1,7 @@
 #pragma once
 #include "models/inkling/config.hpp"
 #include "prefix_cache.hpp"
+#include "runtime_profile.hpp"
 #include "safetensors.hpp"
 #include "sampling.hpp"
 #include "ssd_prefix_cache.hpp"
@@ -170,6 +171,7 @@ public:
     void run_tp_worker_loop() {}
     void shutdown_tp_workers() {}
     bool has_vision() const;
+    void fill_runtime_profile(RuntimeProfile& p) const;
     void prepare_slot_vision(int slot_id, const std::vector<PreprocessedImage>& images,
                              const std::vector<int32_t>& prompt_ids, int32_t image_token_id);
     void clear_slot_vision(int slot_id);
