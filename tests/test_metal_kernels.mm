@@ -10090,6 +10090,258 @@ int main() {
             }
             EXPECT_TRUE(max_mix_err < 5e-3f);
         });
+        run_test("bf16_gemm_tiled32x64_and_f32_parity", []() {
+            struct GemvP { uint32_t M, N, K, out_fp32; };
+            id<MTLComputePipelineState> pso_f32 = g_ctx.pso("bf16_gemm_tiled_f32_kernel");
+            EXPECT_TRUE(pso_f32 != nil);
+            id<MTLComputePipelineState> pso_32x64 = g_ctx.pso("bf16_gemm_tiled32x64_kernel");
+            id<MTLComputePipelineState> pso_32x64_f32 = g_ctx.pso("bf16_gemm_tiled32x64_f32_kernel");
+
+            const uint32_t cases[][3] = {
+                {9u, 17u, 64u},
+                {14u, 129u, 128u},
+                {24u, 256u, 128u},
+                {37u, 65u, 64u},
+                {12u, 1u, 64u}
+            };
+            for (const auto& c : cases) {
+                uint32_t M = c[0], N = c[1], K = c[2];
+                std::vector<uint16_t> hX((size_t)M * K), hW((size_t)N * K);
+                for (size_t i = 0; i < hX.size(); ++i) hX[i] = f32_to_bf16(0.05f * std::sin(float(i * 7 + 3)));
+                for (size_t i = 0; i < hW.size(); ++i) hW[i] = f32_to_bf16(0.05f * std::cos(float(i * 5 + 1)));
+
+                std::vector<float> ref((size_t)M * N, 0.0f);
+                for (uint32_t m = 0; m < M; ++m) {
+                    for (uint32_t n = 0; n < N; ++n) {
+                        float acc = 0.0f;
+                        for (uint32_t k = 0; k < K; ++k) {
+                            acc += bf16_to_f32(hX[m * K + k]) * bf16_to_f32(hW[n * K + k]);
+                        }
+                        ref[m * N + n] = acc;
+                    }
+                }
+
+                id<MTLBuffer> bX = [g_ctx.dev newBufferWithBytes:hX.data() length:hX.size() * 2 options:MTLResourceStorageModeShared];
+                id<MTLBuffer> bW = [g_ctx.dev newBufferWithBytes:hW.data() length:hW.size() * 2 options:MTLResourceStorageModeShared];
+                id<MTLBuffer> bYf = [g_ctx.dev newBufferWithLength:ref.size() * 4 options:MTLResourceStorageModeShared];
+                id<MTLBuffer> bYb = [g_ctx.dev newBufferWithLength:ref.size() * 2 options:MTLResourceStorageModeShared];
+
+                GemvP gp{M, N, K, 1u};
+                id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:pso_f32];
+                [enc setBuffer:bX offset:0 atIndex:0];
+                [enc setBuffer:bW offset:0 atIndex:1];
+                [enc setBuffer:bYf offset:0 atIndex:2];
+                [enc setBytes:&gp length:sizeof(gp) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake((N + 31u) / 32u, (M + 31u) / 32u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+
+                const float* yf = static_cast<const float*>(bYf.contents);
+                float max_err = 0.0f;
+                for (size_t i = 0; i < ref.size(); ++i) max_err = std::max(max_err, std::fabs(yf[i] - ref[i]));
+                EXPECT_TRUE(max_err < 1e-3f);
+
+                if (pso_32x64_f32 != nil) {
+                    memset(bYf.contents, 0, bYf.length);
+                    cb = [g_ctx.q commandBuffer];
+                    enc = [cb computeCommandEncoder];
+                    [enc setComputePipelineState:pso_32x64_f32];
+                    [enc setBuffer:bX offset:0 atIndex:0];
+                    [enc setBuffer:bW offset:0 atIndex:1];
+                    [enc setBuffer:bYf offset:0 atIndex:2];
+                    [enc setBytes:&gp length:sizeof(gp) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake((N + 63u) / 64u, (M + 31u) / 32u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    [enc endEncoding];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                    max_err = 0.0f;
+                    for (size_t i = 0; i < ref.size(); ++i) max_err = std::max(max_err, std::fabs(yf[i] - ref[i]));
+                    EXPECT_TRUE(max_err < 1e-3f);
+                }
+                if (pso_32x64 != nil) {
+                    GemvP gpb{M, N, K, 0u};
+                    memset(bYb.contents, 0, bYb.length);
+                    cb = [g_ctx.q commandBuffer];
+                    enc = [cb computeCommandEncoder];
+                    [enc setComputePipelineState:pso_32x64];
+                    [enc setBuffer:bX offset:0 atIndex:0];
+                    [enc setBuffer:bW offset:0 atIndex:1];
+                    [enc setBuffer:bYb offset:0 atIndex:2];
+                    [enc setBytes:&gpb length:sizeof(gpb) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake((N + 63u) / 64u, (M + 31u) / 32u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    [enc endEncoding];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                    const uint16_t* yb = static_cast<const uint16_t*>(bYb.contents);
+                    max_err = 0.0f;
+                    for (size_t i = 0; i < ref.size(); ++i) max_err = std::max(max_err, std::fabs(bf16_to_f32(yb[i]) - ref[i]));
+                    EXPECT_TRUE(max_err < 5e-3f);
+                }
+            }
+        });
+        run_test("qwen4_df2_batched_conv_and_gather_draft_rows", []() {
+            struct Df2ConvP { uint32_t T, D, group_size, half_idx; };
+            struct Df2ConvBatchP { uint32_t B_seq, block_len, D, group_size, half_idx; };
+            struct Df2GatherP { uint32_t B_seq, block_len, nd, D; float eps; };
+
+            id<MTLComputePipelineState> pso_single = g_ctx.pso("dflash2_grouped_dyn_conv_kernel");
+            id<MTLComputePipelineState> pso_batch = g_ctx.pso("qwen4_df2_grouped_dyn_conv_batch_kernel");
+            id<MTLComputePipelineState> pso_gather = g_ctx.pso("qwen4_df2_gather_draft_rows_rmsnorm_kernel");
+            EXPECT_TRUE(pso_single != nil && pso_batch != nil && pso_gather != nil);
+
+            const uint32_t B_seq = 4u, blk = 6u, nd = 5u, D = 128u, gs = 16u;
+            const uint32_t total_T = B_seq * blk;
+            const uint32_t dyn_dim = 4u * (D / gs);
+
+            std::vector<uint16_t> hX((size_t)total_T * D), hBase((size_t)2u * D), hDyn((size_t)total_T * dyn_dim), hNorm(D);
+            for (size_t i = 0; i < hX.size(); ++i) hX[i] = f32_to_bf16(0.25f * std::sin(float(i * 11 + 2)));
+            for (size_t i = 0; i < hBase.size(); ++i) hBase[i] = f32_to_bf16(0.5f * std::cos(float(i * 3 + 1)));
+            for (size_t i = 0; i < hDyn.size(); ++i) hDyn[i] = f32_to_bf16(0.1f * std::sin(float(i * 13 + 7)));
+            for (size_t i = 0; i < hNorm.size(); ++i) hNorm[i] = f32_to_bf16(1.0f + 0.1f * std::cos(float(i)));
+
+            id<MTLBuffer> bX = [g_ctx.dev newBufferWithBytes:hX.data() length:hX.size() * 2 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bBase = [g_ctx.dev newBufferWithBytes:hBase.data() length:hBase.size() * 2 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bDyn = [g_ctx.dev newBufferWithBytes:hDyn.data() length:hDyn.size() * 2 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bOutSingle = [g_ctx.dev newBufferWithLength:hX.size() * 2 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bOutBatch = [g_ctx.dev newBufferWithLength:hX.size() * 2 options:MTLResourceStorageModeShared];
+
+            id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            for (uint32_t b = 0; b < B_seq; ++b) {
+                Df2ConvP sp{blk, D, gs, 0u};
+                [enc setComputePipelineState:pso_single];
+                [enc setBuffer:bX offset:(size_t)b * blk * D * 2 atIndex:0];
+                [enc setBuffer:bBase offset:0 atIndex:1];
+                [enc setBuffer:bDyn offset:(size_t)b * blk * dyn_dim * 2 atIndex:2];
+                [enc setBuffer:bOutSingle offset:(size_t)b * blk * D * 2 atIndex:3];
+                [enc setBytes:&sp length:sizeof(sp) atIndex:4];
+                [enc dispatchThreads:MTLSizeMake(D, blk, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
+            Df2ConvBatchP bp{B_seq, blk, D, gs, 0u};
+            [enc setComputePipelineState:pso_batch];
+            [enc setBuffer:bX offset:0 atIndex:0];
+            [enc setBuffer:bBase offset:0 atIndex:1];
+            [enc setBuffer:bDyn offset:0 atIndex:2];
+            [enc setBuffer:bOutBatch offset:0 atIndex:3];
+            [enc setBytes:&bp length:sizeof(bp) atIndex:4];
+            [enc dispatchThreads:MTLSizeMake(D, total_T, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+
+            EXPECT_TRUE(memcmp(bOutSingle.contents, bOutBatch.contents, hX.size() * 2) == 0);
+
+            id<MTLBuffer> bNorm = [g_ctx.dev newBufferWithBytes:hNorm.data() length:hNorm.size() * 2 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bGath = [g_ctx.dev newBufferWithLength:(size_t)B_seq * nd * D * 2 options:MTLResourceStorageModeShared];
+            Df2GatherP gp{B_seq, blk, nd, D, 1e-6f};
+            cb = [g_ctx.q commandBuffer];
+            enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:pso_gather];
+            [enc setBuffer:bX offset:0 atIndex:0];
+            [enc setBuffer:bNorm offset:0 atIndex:1];
+            [enc setBuffer:bGath offset:0 atIndex:2];
+            [enc setBytes:&gp length:sizeof(gp) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(B_seq * nd, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+
+            const uint16_t* gath = static_cast<const uint16_t*>(bGath.contents);
+            float max_err = 0.0f;
+            for (uint32_t b = 0; b < B_seq; ++b) {
+                for (uint32_t p = 0; p < nd; ++p) {
+                    const uint32_t src_row = b * blk + 1u + p;
+                    const uint32_t dst_row = b * nd + p;
+                    float ss = 0.0f;
+                    for (uint32_t d = 0; d < D; ++d) {
+                        float v = bf16_to_f32(hX[src_row * D + d]);
+                        ss += v * v;
+                    }
+                    float inv = 1.0f / std::sqrt(ss / float(D) + 1e-6f);
+                    for (uint32_t d = 0; d < D; ++d) {
+                        float ref_v = bf16_to_f32(hX[src_row * D + d]) * inv * bf16_to_f32(hNorm[d]);
+                        max_err = std::max(max_err, std::fabs(bf16_to_f32(gath[dst_row * D + d]) - ref_v));
+                    }
+                }
+            }
+            EXPECT_TRUE(max_err < 5e-3f);
+        });
+        run_test("qwen4_ragged_multislot_rollback_snapshot_isolation", []() {
+            struct ConvP { uint32_t T, dim, k_size; };
+            id<MTLComputePipelineState> pso_snaps = g_ctx.pso("qwen4_causal_conv1d_silu_snaps_kernel");
+            id<MTLComputePipelineState> pso_plain = g_ctx.pso("qwen4_causal_conv1d_silu_kernel");
+            EXPECT_TRUE(pso_snaps != nil && pso_plain != nil);
+
+            const uint32_t dim = 256u, k_size = 4u;
+            const uint32_t L0 = 6u, L1 = 4u, acc0 = 2u, acc1 = 3u;
+            const uint32_t total_T = L0 + L1;
+            std::vector<uint16_t> hIn((size_t)total_T * dim), hW((size_t)dim * k_size);
+            for (size_t i = 0; i < hIn.size(); ++i) hIn[i] = f32_to_bf16(0.2f * std::sin(float(i * 9 + 5)));
+            for (size_t i = 0; i < hW.size(); ++i) hW[i] = f32_to_bf16(0.3f * std::cos(float(i * 4 + 1)));
+
+            size_t state_bytes = (size_t)dim * (k_size - 1u) * 2u;
+            id<MTLBuffer> bIn = [g_ctx.dev newBufferWithBytes:hIn.data() length:hIn.size() * 2 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bW = [g_ctx.dev newBufferWithBytes:hW.data() length:hW.size() * 2 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bOut = [g_ctx.dev newBufferWithLength:hIn.size() * 2 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bState0 = [g_ctx.dev newBufferWithLength:state_bytes options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bState1 = [g_ctx.dev newBufferWithLength:state_bytes options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bRef0 = [g_ctx.dev newBufferWithLength:state_bytes options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bRef1 = [g_ctx.dev newBufferWithLength:state_bytes options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bSnaps0 = [g_ctx.dev newBufferWithLength:state_bytes * 8u options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bSnaps1 = [g_ctx.dev newBufferWithLength:state_bytes * 8u options:MTLResourceStorageModeShared];
+            memset(bState0.contents, 0, state_bytes);
+            memset(bState1.contents, 0, state_bytes);
+            memset(bRef0.contents, 0, state_bytes);
+            memset(bRef1.contents, 0, state_bytes);
+
+            id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            ConvP p0{L0, dim, k_size}, p1{L1, dim, k_size};
+            [enc setComputePipelineState:pso_snaps];
+            [enc setBuffer:bIn offset:0 atIndex:0];
+            [enc setBuffer:bW offset:0 atIndex:1];
+            [enc setBuffer:bState0 offset:0 atIndex:2];
+            [enc setBuffer:bOut offset:0 atIndex:3];
+            [enc setBuffer:bSnaps0 offset:0 atIndex:4];
+            [enc setBytes:&p0 length:sizeof(p0) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            [enc setBuffer:bIn offset:(size_t)L0 * dim * 2 atIndex:0];
+            [enc setBuffer:bState1 offset:0 atIndex:2];
+            [enc setBuffer:bOut offset:(size_t)L0 * dim * 2 atIndex:3];
+            [enc setBuffer:bSnaps1 offset:0 atIndex:4];
+            [enc setBytes:&p1 length:sizeof(p1) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            ConvP r0{acc0, dim, k_size}, r1{acc1, dim, k_size};
+            [enc setComputePipelineState:pso_plain];
+            [enc setBuffer:bIn offset:0 atIndex:0];
+            [enc setBuffer:bW offset:0 atIndex:1];
+            [enc setBuffer:bRef0 offset:0 atIndex:2];
+            [enc setBuffer:bOut offset:0 atIndex:3];
+            [enc setBytes:&r0 length:sizeof(r0) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            [enc setBuffer:bIn offset:(size_t)L0 * dim * 2 atIndex:0];
+            [enc setBuffer:bRef1 offset:0 atIndex:2];
+            [enc setBuffer:bOut offset:(size_t)L0 * dim * 2 atIndex:3];
+            [enc setBytes:&r1 length:sizeof(r1) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc endEncoding];
+
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            [blit copyFromBuffer:bSnaps0 sourceOffset:(size_t)(acc0 - 1u) * state_bytes toBuffer:bState0 destinationOffset:0 size:state_bytes];
+            [blit copyFromBuffer:bSnaps1 sourceOffset:(size_t)(acc1 - 1u) * state_bytes toBuffer:bState1 destinationOffset:0 size:state_bytes];
+            [blit endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+
+            EXPECT_TRUE(memcmp(bState0.contents, bRef0.contents, state_bytes) == 0);
+            EXPECT_TRUE(memcmp(bState1.contents, bRef1.contents, state_bytes) == 0);
+        });
         printf("Metal kernel tests: %d passed, %d failed\n", g_passed, g_failed);
         return g_failed == 0 ? 0 : 1;
     }

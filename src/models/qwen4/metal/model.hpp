@@ -133,6 +133,9 @@ public:
     void forward_verify_greedy(const int32_t* h_tokens, int L, int start_pos, int32_t* h_out_tokens, int slot_id = 0);
     void forward_batch_verify_greedy(const int32_t* h_tokens, const int32_t* h_slots,
                                      const int32_t* h_positions, int B, int L, int32_t* h_out_tokens);
+    void forward_batch_verify_greedy_ragged(const int32_t* h_tokens, const int32_t* h_slots,
+                                            const int32_t* h_positions, const int32_t* h_lens,
+                                            int B, int32_t* h_out_tokens);
     SpecVerifyResult forward_verify_sampled(
         const int32_t* h_tokens, int L, int start_pos,
         float temp, float top_p, std::mt19937& rng,
@@ -144,6 +147,14 @@ public:
         int slot_id = 0);
     void forward_batch_verify_sampled(
         const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions, int B, int L,
+        const float* temps, const float* top_ps, std::mt19937* const* rngs,
+        const ThinkingBudgetTracker* const* think_trackers, SpecVerifyResult* results,
+        const int* top_ks = nullptr,
+        const std::vector<std::vector<std::pair<double, int32_t>>>* const* draft_dists = nullptr,
+        const float* min_ps = nullptr,
+        const DryRepetitionTracker* const* dry_trackers = nullptr);
+    void forward_batch_verify_sampled_ragged(
+        const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions, const int32_t* h_lens, int B,
         const float* temps, const float* top_ps, std::mt19937* const* rngs,
         const ThinkingBudgetTracker* const* think_trackers, SpecVerifyResult* results,
         const int* top_ks = nullptr,

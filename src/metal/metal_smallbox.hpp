@@ -1053,4 +1053,105 @@ inline void qwen4_ple_dequant_fp8_to_bf16(const uint8_t* src, uint16_t* dst, siz
     }
 }
 
+struct Qwen4VerifyBatchChunk {
+    int seg_start = 0;
+    int seg_count = 0;
+    int token_offset = 0;
+    int total_tokens = 0;
+    std::vector<int32_t> local_offsets;
+};
+
+inline std::vector<Qwen4VerifyBatchChunk> plan_qwen4_verify_batch_chunks(
+    const int32_t* seg_lens, int B, int max_batch_tokens, int max_segs_per_chunk = 64) {
+    std::vector<Qwen4VerifyBatchChunk> chunks;
+    if (!seg_lens || B <= 0) return chunks;
+    const int tok_cap = std::max(1, max_batch_tokens);
+    const int seg_cap = std::max(1, max_segs_per_chunk);
+    int seg = 0;
+    int tok_off = 0;
+    while (seg < B) {
+        Qwen4VerifyBatchChunk c;
+        c.seg_start = seg;
+        c.token_offset = tok_off;
+        c.local_offsets.push_back(0);
+        while (seg < B && c.seg_count < seg_cap) {
+            const int len = std::max(1, seg_lens[seg]);
+            if (c.seg_count > 0 && c.total_tokens + len > tok_cap) break;
+            c.total_tokens += len;
+            c.local_offsets.push_back(c.total_tokens);
+            c.seg_count += 1;
+            seg += 1;
+        }
+        tok_off += c.total_tokens;
+        chunks.push_back(std::move(c));
+    }
+    return chunks;
+}
+
+inline bool qwen4_verify_batch_has_duplicate_slots(const int32_t* h_slots, int B) {
+    if (!h_slots || B <= 1) return false;
+    for (int i = 0; i < B; ++i) {
+        for (int j = i + 1; j < B; ++j) {
+            if (h_slots[i] == h_slots[j]) return true;
+        }
+    }
+    return false;
+}
+
+inline std::vector<int32_t> plan_qwen4_df2_commit_offsets(const int32_t* counts, int B) {
+    std::vector<int32_t> offs;
+    if (B <= 0) return offs;
+    offs.reserve(static_cast<size_t>(B) + 1u);
+    int32_t acc = 0;
+    offs.push_back(0);
+    for (int b = 0; b < B; ++b) {
+        int32_t c = (counts && counts[b] > 0) ? counts[b] : 0;
+        acc += c;
+        offs.push_back(acc);
+    }
+    return offs;
+}
+
+enum class Qwen4Bf16GemmKernel {
+    Gemv,
+    Gemv1Sg,
+    Gemv1RowTg,
+    SmallGemm,
+    Tiled32,
+    Tiled32x64Mpp,
+    Tiled64,
+    Tiled128x64
+};
+
+inline Qwen4Bf16GemmKernel select_qwen4_bf16_gemm_kernel(
+    uint32_t M, uint32_t N, uint32_t K, bool out_fp32,
+    bool has_tiled32x64, bool has_tiled128x64, bool has_tiled_f32, bool zero_offsets = true) {
+    if (!out_fp32) {
+        if (M >= 128u && N >= 64u && (K & 31u) == 0u && has_tiled128x64) {
+            return Qwen4Bf16GemmKernel::Tiled128x64;
+        }
+        if (M >= 32u && (K & 31u) == 0u) {
+            return Qwen4Bf16GemmKernel::Tiled64;
+        }
+        if (M >= 9u && (K & 31u) == 0u) {
+            return has_tiled32x64 ? Qwen4Bf16GemmKernel::Tiled32x64Mpp : Qwen4Bf16GemmKernel::Tiled32;
+        }
+        if (M >= 1u && M <= 8u && N <= 512u && (K & 3u) == 0u && zero_offsets) {
+            return Qwen4Bf16GemmKernel::Gemv1RowTg;
+        }
+    } else {
+        if (M >= 9u && (K & 31u) == 0u) {
+            if (has_tiled32x64) return Qwen4Bf16GemmKernel::Tiled32x64Mpp;
+            if (has_tiled_f32) return Qwen4Bf16GemmKernel::Tiled32;
+        }
+    }
+    if (M >= 2u && M <= 8u && N > 128u && (K & 3u) == 0u) {
+        return Qwen4Bf16GemmKernel::SmallGemm;
+    }
+    if (N <= 128u && (K & 3u) == 0u) {
+        return Qwen4Bf16GemmKernel::Gemv1Sg;
+    }
+    return Qwen4Bf16GemmKernel::Gemv;
+}
+
 }
