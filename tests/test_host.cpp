@@ -130,6 +130,7 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "../src/dashboard_html.hpp"
 #include "../src/cpu_moe.hpp"
 #include "../src/json.hpp"
+#include "../src/json_schema_grammar.hpp"
 #include "../src/prefill_scout.hpp"
 #include "../src/prefix_cache.hpp"
 #include "../src/safetensors.hpp"
@@ -23808,6 +23809,405 @@ int main() {
         EXPECT_EQ(events[1], std::string("sync_streams"));
         EXPECT_EQ(events[2], std::string("destroy_graphs"));
         EXPECT_EQ(events[3], std::string("comm_abort"));
+    });
+    run_test("response_format_parse_and_validation", []() {
+        ink::ResponseFormatConfig cfg;
+        std::string err;
+
+        EXPECT_TRUE(ink::parse_response_format(json::parse("{}"), cfg, err));
+        EXPECT_TRUE(cfg.type == ink::ResponseFormatType::Text);
+
+        EXPECT_TRUE(ink::parse_response_format(
+            json::parse("{\"response_format\":{\"type\":\"text\"}}"), cfg, err));
+        EXPECT_TRUE(cfg.type == ink::ResponseFormatType::Text);
+
+        EXPECT_TRUE(ink::parse_response_format(
+            json::parse("{\"response_format\":{\"type\":\"json_object\"}}"), cfg, err));
+        EXPECT_TRUE(cfg.type == ink::ResponseFormatType::JsonObject);
+
+        EXPECT_TRUE(ink::parse_response_format(
+            json::parse("{\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"person\",\"strict\":true,\"schema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"}},\"required\":[\"name\"],\"additionalProperties\":false}}}}"),
+            cfg, err));
+        EXPECT_TRUE(cfg.type == ink::ResponseFormatType::JsonSchema);
+        EXPECT_EQ(cfg.schema_name, std::string("person"));
+        EXPECT_TRUE(cfg.strict);
+
+        EXPECT_TRUE(!ink::parse_response_format(
+            json::parse("{\"response_format\":\"json_object\"}"), cfg, err));
+        EXPECT_TRUE(!ink::parse_response_format(
+            json::parse("{\"response_format\":{\"type\":\"xml\"}}"), cfg, err));
+        EXPECT_TRUE(!ink::parse_response_format(
+            json::parse("{\"response_format\":{\"type\":\"json_schema\"}}"), cfg, err));
+        EXPECT_TRUE(!ink::parse_response_format(
+            json::parse("{\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"x\"}}}"), cfg, err));
+        EXPECT_TRUE(!ink::parse_response_format(
+            json::parse("{\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"x\",\"schema\":{\"type\":\"bogus\"}}}}"), cfg, err));
+        EXPECT_TRUE(!ink::parse_response_format(
+            json::parse("{\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"x\",\"schema\":{\"$ref\":\"#/$defs/missing\"}}}}"), cfg, err));
+        EXPECT_TRUE(!ink::parse_response_format(
+            json::parse("{\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"cyc\",\"schema\":{\"$defs\":{\"a\":{\"$ref\":\"#/$defs/b\"},\"b\":{\"$ref\":\"#/$defs/a\"}},\"$ref\":\"#/$defs/a\"}}}}"), cfg, err));
+        EXPECT_TRUE(!ink::parse_response_format(
+            json::parse("{\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"bad_bounds\",\"schema\":{\"type\":\"array\",\"minItems\":5,\"maxItems\":2}}}}"), cfg, err));
+        EXPECT_TRUE(!ink::parse_response_format(
+            json::parse("{\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"bad_req\",\"schema\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"}},\"required\":[\"b\"],\"additionalProperties\":false}}}}"), cfg, err));
+
+        std::string deep = "{\"type\":\"string\"}";
+        for (int i = 0; i < 40; ++i) {
+            deep = "{\"type\":\"object\",\"properties\":{\"x\":" + deep + "}}";
+        }
+        std::string deep_req = "{\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"deep\",\"schema\":" + deep + "}}}";
+        EXPECT_TRUE(!ink::parse_response_format(json::parse(deep_req), cfg, err));
+    });
+    run_test("json_schema_object_and_nested_properties", []() {
+        auto obj_schema = ink::JsonSchemaMatcher::compile_json_object();
+        EXPECT_TRUE(obj_schema != nullptr);
+        {
+            ink::JsonSchemaMatcher m(obj_schema, nullptr);
+            EXPECT_TRUE(m.accept_bytes("{\"a\": 1, \"b\": [true, null, \"hi\\n\"]}"));
+            EXPECT_TRUE(m.is_accepting());
+            EXPECT_TRUE(m.is_complete());
+        }
+        {
+            ink::JsonSchemaMatcher m(obj_schema, nullptr);
+            EXPECT_TRUE(!m.accept_bytes("[1, 2, 3]"));
+        }
+        {
+            ink::JsonSchemaMatcher m(obj_schema, nullptr);
+            EXPECT_TRUE(!m.accept_bytes("```json\n{}\n```"));
+        }
+
+        std::string err;
+        auto nested = ink::JsonSchemaMatcher::compile_schema(json::parse(
+            "{\"type\":\"object\",\"properties\":{\"user\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"age\":{\"type\":\"integer\"}},\"required\":[\"name\",\"age\"],\"additionalProperties\":false},\"active\":{\"type\":\"boolean\"}},\"required\":[\"user\"],\"additionalProperties\":false}"),
+            err);
+        EXPECT_TRUE(nested != nullptr);
+        {
+            ink::JsonSchemaMatcher m(nested, nullptr);
+            EXPECT_TRUE(m.accept_bytes("{\"active\":true,\"user\":{\"age\":30,\"name\":\"Ada\"}}"));
+            EXPECT_TRUE(m.is_accepting());
+            EXPECT_TRUE(m.is_complete());
+        }
+        {
+            ink::JsonSchemaMatcher m(nested, nullptr);
+            EXPECT_TRUE(!m.accept_bytes("{\"user\":{\"name\":\"Ada\"}}"));
+        }
+        {
+            ink::JsonSchemaMatcher m(nested, nullptr);
+            EXPECT_TRUE(!m.accept_bytes("{\"user\":{\"name\":\"Ada\",\"age\":30,\"extra\":1}}"));
+        }
+        {
+            ink::JsonSchemaMatcher m(nested, nullptr);
+            EXPECT_TRUE(!m.accept_bytes("{\"user\":{\"name\":\"Ada\",\"age\":30},\"user\":{\"name\":\"Ada\",\"age\":30}}"));
+        }
+    });
+    run_test("json_schema_arrays_and_primitives", []() {
+        std::string err;
+        auto arr_schema = ink::JsonSchemaMatcher::compile_schema(json::parse(
+            "{\"type\":\"object\",\"properties\":{\"nums\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":2,\"maxItems\":3},\"tag\":{\"type\":\"string\",\"minLength\":2,\"maxLength\":4},\"nothing\":{\"type\":\"null\"}},\"required\":[\"nums\",\"tag\",\"nothing\"],\"additionalProperties\":false}"),
+            err);
+        EXPECT_TRUE(arr_schema != nullptr);
+        {
+            ink::JsonSchemaMatcher m(arr_schema, nullptr);
+            EXPECT_TRUE(m.accept_bytes("{\"nums\":[-1, 0.5, 2.5e-3],\"tag\":\"a\\nb\",\"nothing\":null}"));
+            EXPECT_TRUE(m.is_complete());
+        }
+        {
+            ink::JsonSchemaMatcher m(arr_schema, nullptr);
+            EXPECT_TRUE(!m.accept_bytes("{\"nums\":[1],\"tag\":\"ok\",\"nothing\":null}"));
+        }
+        {
+            ink::JsonSchemaMatcher m(arr_schema, nullptr);
+            EXPECT_TRUE(!m.accept_bytes("{\"nums\":[1,2,3,4],\"tag\":\"ok\",\"nothing\":null}"));
+        }
+        {
+            ink::JsonSchemaMatcher m(arr_schema, nullptr);
+            EXPECT_TRUE(!m.accept_bytes("{\"nums\":[1,2],\"tag\":\"x\",\"nothing\":null}"));
+        }
+        {
+            ink::JsonSchemaMatcher m(arr_schema, nullptr);
+            EXPECT_TRUE(!m.accept_bytes("{\"nums\":[1,2],\"tag\":\"toolong\",\"nothing\":null}"));
+        }
+        {
+            ink::JsonSchemaMatcher m(arr_schema, nullptr);
+            EXPECT_TRUE(!m.accept_bytes("{\"nums\":[01,2],\"tag\":\"ok\",\"nothing\":null}"));
+        }
+    });
+    run_test("json_schema_enum_const_union_refs", []() {
+        std::string err;
+        auto union_schema = ink::JsonSchemaMatcher::compile_schema(json::parse(
+            "{\"$defs\":{\"circle\":{\"type\":\"object\",\"properties\":{\"kind\":{\"const\":\"circle\"},\"radius\":{\"type\":\"number\"}},\"required\":[\"kind\",\"radius\"],\"additionalProperties\":false},\"rect\":{\"type\":\"object\",\"properties\":{\"kind\":{\"const\":\"rect\"},\"w\":{\"type\":\"integer\"},\"h\":{\"type\":\"integer\"}},\"required\":[\"kind\",\"w\",\"h\"],\"additionalProperties\":false}},\"type\":\"object\",\"properties\":{\"color\":{\"enum\":[\"red\",\"green\",\"blue\"]},\"shape\":{\"oneOf\":[{\"$ref\":\"#/$defs/circle\"},{\"$ref\":\"#/$defs/rect\"}]},\"note\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"null\"}]}},\"required\":[\"color\",\"shape\",\"note\"],\"additionalProperties\":false}"),
+            err);
+        EXPECT_TRUE(union_schema != nullptr);
+        {
+            ink::JsonSchemaMatcher m(union_schema, nullptr);
+            EXPECT_TRUE(m.accept_bytes("{\"color\":\"green\",\"shape\":{\"kind\":\"circle\",\"radius\":3.5},\"note\":null}"));
+            EXPECT_TRUE(m.is_complete());
+        }
+        {
+            ink::JsonSchemaMatcher m(union_schema, nullptr);
+            EXPECT_TRUE(m.accept_bytes("{\"color\":\"blue\",\"shape\":{\"w\":4,\"kind\":\"rect\",\"h\":5},\"note\":\"ok\"}"));
+            EXPECT_TRUE(m.is_complete());
+        }
+        {
+            ink::JsonSchemaMatcher m(union_schema, nullptr);
+            EXPECT_TRUE(!m.accept_bytes("{\"color\":\"yellow\",\"shape\":{\"kind\":\"circle\",\"radius\":1},\"note\":null}"));
+        }
+        {
+            ink::JsonSchemaMatcher m(union_schema, nullptr);
+            EXPECT_TRUE(!m.accept_bytes("{\"color\":\"red\",\"shape\":{\"kind\":\"circle\",\"w\":4},\"note\":null}"));
+        }
+    });
+    run_test("json_schema_vocab_bitmask_thinking_and_eos", []() {
+        std::string tok_path = "/tmp/wg_test_json_schema_tok.json";
+        {
+            std::ofstream ofs(tok_path);
+            ofs << R"({
+              "model": {
+                "type": "BPE",
+                "vocab": {
+                  "{": 0,
+                  "}": 1,
+                  "\"ok\"": 2,
+                  ":": 3,
+                  "true": 4,
+                  "false": 5,
+                  "hello": 6,
+                  "{\"ok\":": 7,
+                  "true}": 8,
+                  "\n": 9
+                },
+                "merges": []
+              },
+              "added_tokens": [
+                {"id": 10, "content": "<think>", "special": true},
+                {"id": 11, "content": "</think>", "special": true},
+                {"id": 12, "content": "<|im_end|>", "special": true}
+              ]
+            })";
+        }
+        ink::Tokenizer tok;
+        tok.load(tok_path);
+        tok.eos_id = 12;
+        tok.thinking_id = 10;
+        tok.thinking_end_id = 11;
+        ink::JsonSchemaVocabIndex vidx;
+        vidx.build(tok);
+        EXPECT_TRUE(vidx.ready());
+
+        std::string err;
+        auto schema = ink::JsonSchemaMatcher::compile_schema(json::parse(
+            "{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}},\"required\":[\"ok\"],\"additionalProperties\":false}"),
+            err);
+        EXPECT_TRUE(schema != nullptr);
+
+        ink::JsonSchemaMatcher m(schema, &vidx, true, tok.thinking_end_id);
+        EXPECT_TRUE(m.is_active());
+        EXPECT_TRUE(!m.is_constraining());
+
+        m.on_token(6);
+        EXPECT_TRUE(!m.is_constraining());
+        m.on_token(tok.thinking_end_id);
+        EXPECT_TRUE(m.is_constraining());
+
+        std::vector<uint64_t> mask;
+        m.compute_allowed_mask(mask);
+        auto is_allowed = [&](int32_t id) {
+            return ((mask[(size_t)id >> 6] >> ((size_t)id & 63u)) & 1ULL) != 0;
+        };
+        EXPECT_TRUE(is_allowed(0));
+        EXPECT_TRUE(is_allowed(7));
+        EXPECT_TRUE(is_allowed(9));
+        EXPECT_TRUE(!is_allowed(6));
+        EXPECT_TRUE(!is_allowed(12));
+
+        m.on_token(7);
+        m.compute_allowed_mask(mask);
+        EXPECT_TRUE(is_allowed(4));
+        EXPECT_TRUE(is_allowed(5));
+        EXPECT_TRUE(is_allowed(8));
+        EXPECT_TRUE(!is_allowed(6));
+        EXPECT_TRUE(!is_allowed(12));
+
+        m.on_token(8);
+        EXPECT_TRUE(m.is_complete());
+        m.compute_allowed_mask(mask);
+        EXPECT_TRUE(is_allowed(12));
+        EXPECT_TRUE(!is_allowed(0));
+        EXPECT_TRUE(!is_allowed(1));
+        EXPECT_TRUE(!is_allowed(6));
+
+        std::vector<float> logits(13, 10.0f);
+        logits[6] = 100.0f;
+        logits[12] = -5.0f;
+        m.apply_mask(logits.data(), 13);
+        std::mt19937 rng(42);
+        int32_t chosen = ink::sample_token(logits.data(), 13, 1.0f, 1.0f, rng, 30.0f);
+        EXPECT_EQ(chosen, 12);
+        std::remove(tok_path.c_str());
+    });
+    run_test("json_schema_http_server_and_edge_cases", []() {
+        std::string err;
+        auto edge_schema = ink::JsonSchemaMatcher::compile_schema(json::parse(
+            "{\"definitions\":{\"code\":{\"enum\":[1,10,100]}},\"type\":\"object\",\"properties\":{\"c\":{\"$ref\":\"#/definitions/code\"},\"opt\":{\"type\":[\"string\",\"null\"]},\"empty\":{\"type\":\"array\",\"items\":false},\"extra\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"integer\"}},\"num\":{\"type\":\"number\"}},\"required\":[\"c\",\"opt\",\"empty\",\"extra\",\"num\"],\"additionalProperties\":false}"),
+            err);
+        EXPECT_TRUE(edge_schema != nullptr);
+        {
+            ink::JsonSchemaMatcher m(edge_schema, nullptr);
+            EXPECT_TRUE(m.accept_bytes("{\"c\":10,\"opt\":\"caf\xC3\xA9\xE4\xB8\xAD\xF0\x9F\x98\x80\\u0041\",\"empty\":[],\"extra\":{\"k1\":-0,\"k2\":42},\"num\":-1.25e+3}"));
+            EXPECT_TRUE(m.is_complete());
+        }
+        {
+            ink::JsonSchemaMatcher m(edge_schema, nullptr);
+            EXPECT_TRUE(m.accept_bytes("{\"c\":1,\"opt\":null,\"empty\":[],\"extra\":{},\"num\":0E-2}"));
+            EXPECT_TRUE(m.is_complete());
+        }
+        {
+            ink::JsonSchemaMatcher m(edge_schema, nullptr);
+            EXPECT_TRUE(!m.accept_bytes("{\"c\":1,\"opt\":\"bad\x01\",\"empty\":[],\"extra\":{},\"num\":0}"));
+        }
+        {
+            ink::JsonSchemaMatcher m(edge_schema, nullptr);
+            EXPECT_TRUE(!m.accept_bytes("{\"c\":1,\"opt\":null,\"empty\":[1],\"extra\":{},\"num\":0}"));
+        }
+
+        auto& fx = cov::server_fixture();
+        const int oai_port = cov::start_server<cov::ScriptedModel>([&](int p) {
+            return new ink::OpenAIServer<cov::ScriptedModel>(*fx.model, *fx.tok, "oai-rf", p);
+        });
+        EXPECT_TRUE(oai_port > 0);
+
+        auto r_bad = cov::http_req(oai_port, "POST", "/v1/chat/completions",
+                                   cov::chat_body("hi", "\"response_format\":{\"type\":\"invalid_mode\"}"));
+        EXPECT_EQ(r_bad.status, 400);
+        EXPECT_TRUE(r_bad.body.find("\"param\":\"response_format\"") != std::string::npos);
+
+        auto r_bad_schema = cov::http_req(oai_port, "POST", "/v1/chat/completions",
+                                          cov::chat_body("hi", "\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"x\",\"schema\":{\"$ref\":\"#/$defs/nope\"}}}"));
+        EXPECT_EQ(r_bad_schema.status, 400);
+
+        fx.model->set_script(fx.tok->encode("{\"ok\":true} TRAILING PROSE", false));
+        auto r_ok = cov::http_req(oai_port, "POST", "/v1/chat/completions",
+                                  cov::chat_body("hi", "\"temperature\":0.0,\"max_tokens\":64,\"reasoning_effort\":\"none\",\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"flag\",\"strict\":true,\"schema\":{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}},\"required\":[\"ok\"],\"additionalProperties\":false}}}"));
+        EXPECT_EQ(r_ok.status, 200);
+        auto j_ok = json::parse(r_ok.body);
+        std::string content = j_ok["choices"].arr[0]["message"]["content"].as_str();
+        auto parsed_content = json::parse(content);
+        EXPECT_TRUE(parsed_content.is_object());
+        EXPECT_TRUE(parsed_content.contains("ok"));
+        EXPECT_TRUE(parsed_content["ok"].is_bool());
+        EXPECT_TRUE(parsed_content["ok"].as_bool(false));
+        EXPECT_EQ(j_ok["choices"].arr[0]["finish_reason"].as_str(), std::string("stop"));
+
+        std::vector<int32_t> think_script;
+        for (int32_t id : fx.tok->encode("reasoning freely", false)) think_script.push_back(id);
+        if (fx.tok->thinking_end_id >= 0) {
+            think_script.push_back(fx.tok->thinking_end_id);
+        } else if (fx.tok->content_text_id >= 0) {
+            think_script.push_back(fx.tok->content_text_id);
+        }
+        for (int32_t id : fx.tok->encode("{\"ok\":false} GARBAGE", false)) think_script.push_back(id);
+        fx.model->set_script(think_script);
+        auto r_think = cov::http_req(oai_port, "POST", "/v1/chat/completions",
+                                     cov::chat_body("hi", "\"temperature\":0.0,\"max_tokens\":64,\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"flag\",\"strict\":true,\"schema\":{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}},\"required\":[\"ok\"],\"additionalProperties\":false}}}"));
+        EXPECT_EQ(r_think.status, 200);
+        auto j_think = json::parse(r_think.body);
+        auto parsed_think = json::parse(j_think["choices"].arr[0]["message"]["content"].as_str());
+        EXPECT_TRUE(parsed_think.is_object());
+        EXPECT_TRUE(parsed_think.contains("ok"));
+        EXPECT_TRUE(!parsed_think["ok"].as_bool(true));
+        EXPECT_EQ(j_think["choices"].arr[0]["finish_reason"].as_str(), std::string("stop"));
+
+        auto benign_schema = ink::JsonSchemaMatcher::compile_schema(json::parse(
+            "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"title\":\"Review\",\"description\":\"Rated item\",\"type\":\"object\",\"properties\":{\"rating\":{\"type\":\"number\",\"minimum\":0,\"maximum\":10,\"multipleOf\":0.5,\"description\":\"0 to 10\"},\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"format\":\"slug\"},\"uniqueItems\":true}},\"required\":[\"rating\"],\"additionalProperties\":false}"),
+            err);
+        EXPECT_TRUE(benign_schema != nullptr);
+        {
+            ink::JsonSchemaMatcher m(benign_schema, nullptr);
+            EXPECT_TRUE(m.accept_bytes("{\"rating\":8.5,\"tags\":[\"fast\",\"clean\"]}"));
+            EXPECT_TRUE(m.is_complete());
+        }
+
+        EXPECT_TRUE(ink::JsonSchemaMatcher::compile_schema(json::parse("{\"type\":\"string\",\"pattern\":\"^[a-z]+$\"}"), err) == nullptr);
+        EXPECT_TRUE(ink::JsonSchemaMatcher::compile_schema(json::parse("{\"allOf\":[{\"type\":\"object\"}]}"), err) == nullptr);
+        EXPECT_TRUE(ink::JsonSchemaMatcher::compile_schema(json::parse("{\"type\":\"object\",\"required\":[\"a\"],\"anyOf\":[{\"type\":\"object\"},{\"type\":\"null\"}]}"), err) == nullptr);
+        EXPECT_TRUE(ink::JsonSchemaMatcher::compile_schema(json::parse("{\"oneOf\":[{\"type\":\"integer\"},{\"type\":\"number\"}]}"), err) == nullptr);
+
+        {
+            std::string ds_tok_path = "/tmp/wg_test_ds_think_tok.json";
+            {
+                std::ofstream ofs(ds_tok_path);
+                ofs << R"({
+                  "model": {
+                    "type": "BPE",
+                    "vocab": {
+                      "{": 0, "}": 1, "\"ok\"": 2, ":": 3, "true": 4, "\n": 5, "step": 6
+                    },
+                    "merges": []
+                  },
+                  "added_tokens": [
+                    {"id": 7, "content": "<think>", "special": true},
+                    {"id": 8, "content": "</think>", "special": true},
+                    {"id": 9, "content": "<|end|>", "special": true}
+                  ]
+                })";
+            }
+            ink::Tokenizer ds_tok;
+            ds_tok.load(ds_tok_path);
+            ds_tok.thinking_id = -1;
+            ds_tok.thinking_end_id = -1;
+            ds_tok.content_text_id = -1;
+            ds_tok.think_start_id = 7;
+            ds_tok.think_end_id = 8;
+            ds_tok.eos_id = 9;
+            ink::JsonSchemaVocabIndex ds_vidx;
+            ds_vidx.build(ds_tok);
+
+            ink::ResponseFormatConfig ds_cfg;
+            std::string ds_err;
+            EXPECT_TRUE(ink::parse_response_format(
+                json::parse("{\"response_format\":{\"type\":\"json_object\"}}"), ds_cfg, ds_err));
+            auto m_open = ink::build_request_grammar_matcher(ds_cfg, &ds_vidx, ds_tok, {6, 7, 5}, ds_err);
+            EXPECT_TRUE(m_open != nullptr);
+            EXPECT_TRUE(m_open->is_active());
+            EXPECT_TRUE(!m_open->is_constraining());
+            EXPECT_EQ(m_open->trigger_token_id(), 8);
+            m_open->on_token(6);
+            EXPECT_TRUE(!m_open->is_constraining());
+            m_open->on_token(8);
+            EXPECT_TRUE(m_open->is_constraining());
+
+            auto m_closed = ink::build_request_grammar_matcher(ds_cfg, &ds_vidx, ds_tok, {6, 7, 5, 8, 5}, ds_err);
+            EXPECT_TRUE(m_closed != nullptr);
+            EXPECT_TRUE(m_closed->is_constraining());
+            std::remove(ds_tok_path.c_str());
+        }
+
+        auto esc_key_schema = ink::JsonSchemaMatcher::compile_schema(json::parse(
+            "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"}},\"additionalProperties\":true}"), err);
+        EXPECT_TRUE(esc_key_schema != nullptr);
+        {
+            ink::JsonSchemaMatcher m(esc_key_schema, nullptr);
+            EXPECT_TRUE(!m.accept_bytes("{\"\\u0061\":\"wrong\"}"));
+        }
+        {
+            ink::JsonSchemaMatcher m(esc_key_schema, nullptr);
+            EXPECT_TRUE(m.accept_bytes("{\"\\u0061\":42}"));
+            EXPECT_TRUE(m.is_complete());
+        }
+
+        auto surr_max1 = ink::JsonSchemaMatcher::compile_schema(json::parse("{\"type\":\"string\",\"maxLength\":1}"), err);
+        EXPECT_TRUE(surr_max1 != nullptr);
+        {
+            ink::JsonSchemaMatcher m(surr_max1, nullptr);
+            EXPECT_TRUE(m.accept_bytes("\"\\uD83D\\uDE00\""));
+            EXPECT_TRUE(m.is_complete());
+        }
+        auto surr_min2 = ink::JsonSchemaMatcher::compile_schema(json::parse("{\"type\":\"string\",\"minLength\":2}"), err);
+        EXPECT_TRUE(surr_min2 != nullptr);
+        {
+            ink::JsonSchemaMatcher m(surr_min2, nullptr);
+            EXPECT_TRUE(!m.accept_bytes("\"\\uD83D\\uDE00\""));
+        }
     });
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

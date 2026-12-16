@@ -933,7 +933,7 @@ struct ScriptedModel : ink::GenericTransformerModel {
     }
     void one_hot(int32_t t, float* row) const {
         for (int i = 0; i < cfg.vocab_size; ++i) row[i] = 0.0f;
-        row[t] = 1.0e4f;
+        if (t >= 0 && t < cfg.vocab_size) row[t] = 1.0e4f;
     }
 
     void prefill_pause() {

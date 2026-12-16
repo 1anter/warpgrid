@@ -652,6 +652,7 @@ inline int32_t argmax_token(const float* logits, int vocab_size) {
 }
 
 inline float apply_softcap_scalar(float v, float softcap, float inv_cap) {
+    if (v == -std::numeric_limits<float>::infinity()) return v;
     return (softcap > 0.0f) ? (std::tanh(v * inv_cap) * softcap) : v;
 }
 

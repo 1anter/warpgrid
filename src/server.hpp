@@ -1,5 +1,6 @@
 #pragma once
 #include "http_server_common.hpp"
+#include "json_schema_grammar.hpp"
 #include "loop_guard.hpp"
 #include "prefill_scout.hpp"
 #include "prefix_cache.hpp"
@@ -68,6 +69,8 @@ class OpenAIServer : public HttpServerBase {
     bool loop_nudge_ = false;
     int loop_tool_threshold_ = 3;
     std::vector<uint8_t> dry_breaker_table_;
+    mutable std::once_flag json_vocab_once_;
+    JsonSchemaVocabIndex json_vocab_index_;
 
     struct RequestState : public RequestChannel {
         uint64_t req_id = 0;
@@ -83,6 +86,9 @@ class OpenAIServer : public HttpServerBase {
         std::mt19937 rng{42};
         ThinkingBudgetTracker think_tracker;
         DryRepetitionTracker dry_tracker;
+        std::unique_ptr<JsonSchemaMatcher> grammar;
+        bool grammar_active() const { return grammar && grammar->is_active(); }
+        bool grammar_constraining() const { return grammar && grammar->is_constraining(); }
         std::chrono::steady_clock::time_point t_start{};
         uint64_t start_unix_ns = 0;
 
@@ -550,7 +556,7 @@ class OpenAIServer : public HttpServerBase {
                     bool leader_active = has_active_leader();
                     for (size_t idx = 0; idx < active.size(); ++idx) {
                         auto& r = active[idx];
-                        if (r->prefill_done || r->cancelled.load(std::memory_order_relaxed)) continue;
+                        if (r->prefill_done || r->cancelled.load(std::memory_order_relaxed) || r->grammar_active()) continue;
                         int plen = (int)r->prompt_ids.size();
                         int p = r->pos;
                         int rem = plen - p;
@@ -743,10 +749,13 @@ class OpenAIServer : public HttpServerBase {
                     model_.set_next_forward_is_prefill(true);
                 }
                 int32_t first_tok = 0;
-                if (last && r->temperature > 0.0f) {
+                if (last && (r->temperature > 0.0f || r->grammar_constraining())) {
                     model_.forward_logits(r->prompt_ids.data() + p, n, p, logits, r->slot_id);
+                    if (r->grammar_constraining()) {
+                        r->grammar->apply_mask(logits.data(), (int)logits.size());
+                    }
                     first_tok = sample_token(logits, r->temperature, r->top_p, r->rng,
-                                             0.0f, -1, 0.0f, r->top_k, r->min_p);
+                                             model_.cfg.final_logit_softcapping, -1, 0.0f, r->top_k, r->min_p);
                 } else {
                     first_tok = model_.forward_and_greedy(r->prompt_ids.data() + p, n, p, r->slot_id);
                 }
@@ -819,6 +828,7 @@ class OpenAIServer : public HttpServerBase {
                     r->last_tok = first_tok;
                     r->think_tracker.on_token(first_tok);
                     r->dry_tracker.on_token(first_tok);
+                    if (r->grammar) r->grammar->on_token(first_tok);
                     r->generated = 1;
                     r->push_token(first_tok);
                     publish_slot(r);
@@ -861,6 +871,7 @@ class OpenAIServer : public HttpServerBase {
             // 3. Single active request on slot 0 with DSpark / N-gram enabled -> speculative decode!
             bool skip_batched_spec = false;
             if (!any_prefilling && active.size() == 1 && (!has_pending || (int)active.size() >= max_slots) && active[0]->slot_id == 0 &&
+                !active[0]->grammar_constraining() &&
                 can_use_speculative_slot(active[0]->dspark_ready, model_.draft_k, active[0]->slot_id,
                                          model_.max_dspark_slots(), false, active[0]->temperature))
             {
@@ -927,6 +938,19 @@ class OpenAIServer : public HttpServerBase {
                 } else {
                     verify_k = try_draft_tokens_compat(model_, r->last_tok, r->pos, cur_k, drafts, 0);
                 }
+                if (r->grammar_active() && verify_k > 0) {
+                    int32_t trig = r->grammar->trigger_token_id();
+                    if (r->last_tok == trig) {
+                        verify_k = 0;
+                    } else {
+                        for (int j = 0; j < verify_k; ++j) {
+                            if (drafts[j] == trig) {
+                                verify_k = 0;
+                                break;
+                            }
+                        }
+                    }
+                }
                 if (verify_k <= 0) {
                     // SPEC-21: Zero-overhead fallthrough on N-gram miss -> normal T=1 sub-graphed decode
                     skip_batched_spec = true;
@@ -981,6 +1005,7 @@ class OpenAIServer : public HttpServerBase {
                 for (int j = 0; j < acc && !done && r->generated < r->max_tokens; ++j) {
                     r->think_tracker.on_token(drafts[j]);
                     r->dry_tracker.on_token(drafts[j]);
+                    if (r->grammar) r->grammar->on_token(drafts[j]);
                     r->push_token(drafts[j]);
                     r->generated++;
                     if (tok_.is_stop_token(drafts[j])) done = true;
@@ -989,6 +1014,7 @@ class OpenAIServer : public HttpServerBase {
                     r->last_tok = next_tok;
                     r->think_tracker.on_token(r->last_tok);
                     r->dry_tracker.on_token(r->last_tok);
+                    if (r->grammar) r->grammar->on_token(r->last_tok);
                     r->push_token(r->last_tok);
                     r->generated++;
                     if (tok_.is_stop_token(r->last_tok)) done = true;
@@ -1014,7 +1040,8 @@ class OpenAIServer : public HttpServerBase {
                 int min_ctx_rem = 1000000;
                 for (int b = 0; b < B; ++b) {
                     auto& r = active[dec_indices[b]];
-                    if (!can_use_speculative_slot(r->dspark_ready, model_.draft_k, r->slot_id,
+                    if (r->grammar_constraining() ||
+                        !can_use_speculative_slot(r->dspark_ready, model_.draft_k, r->slot_id,
                                                   model_.max_dspark_slots(), r->cancelled, r->temperature)) {
                         all_ds = false;
                         break;
@@ -1149,6 +1176,24 @@ class OpenAIServer : public HttpServerBase {
                         }
                     }
                     if (batch_k > 0) {
+                        for (int b = 0; b < B && batch_k > 0; ++b) {
+                            auto& rb = active[dec_indices[b]];
+                            if (rb->grammar_active()) {
+                                int32_t trig = rb->grammar->trigger_token_id();
+                                if (rb->last_tok == trig) {
+                                    batch_k = 0;
+                                    break;
+                                }
+                                for (int j = 0; j < batch_k; ++j) {
+                                    if (drafts[b][j] == trig) {
+                                        batch_k = 0;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (batch_k > 0) {
                     SpecVerifyResult batch_sr[kMaxDFlash2Slots];
                     if (!any_stochastic) {
                         for (int b = 0; b < B; ++b) {
@@ -1233,6 +1278,7 @@ class OpenAIServer : public HttpServerBase {
                         for (int j = 0; j < acc && !done && r->generated < r->max_tokens; ++j) {
                             r->think_tracker.on_token(drafts[b][j]);
                             r->dry_tracker.on_token(drafts[b][j]);
+                            if (r->grammar) r->grammar->on_token(drafts[b][j]);
                             r->push_token(drafts[b][j]);
                             r->generated++;
                             if (tok_.is_stop_token(drafts[b][j])) done = true;
@@ -1241,6 +1287,7 @@ class OpenAIServer : public HttpServerBase {
                             r->last_tok = next_tok;
                             r->think_tracker.on_token(r->last_tok);
                             r->dry_tracker.on_token(r->last_tok);
+                            if (r->grammar) r->grammar->on_token(r->last_tok);
                             r->push_token(r->last_tok);
                             r->generated++;
                             if (tok_.is_stop_token(r->last_tok)) done = true;
@@ -1300,15 +1347,17 @@ class OpenAIServer : public HttpServerBase {
                 std::vector<int32_t> h_toks(B), h_slots(B), h_pos(B), h_out(B);
                 std::vector<uint8_t> keep_ds(B, 0);
                 bool any_stochastic = false;
+                bool any_grammar = false;
                 for (int b = 0; b < B; ++b) {
                     auto& r = active[batch_idx[b]];
-                    keep_ds[b] = (r->dspark_ready && r->slot_id < model_.max_dspark_slots() && model_.draft_k > 0 &&
+                    keep_ds[b] = (!r->grammar_constraining() && r->dspark_ready && r->slot_id < model_.max_dspark_slots() && model_.draft_k > 0 &&
                                   B <= model_.max_batch_tokens &&
                                   slot_dspark_valid[r->slot_id] && slot_dspark_written[r->slot_id] == r->pos) ? 1 : 0;
                     if (!keep_ds[b]) {
                         r->dspark_ready = false;
                         slot_dspark_valid[r->slot_id] = false;
                     }
+                    if (r->grammar_constraining()) any_grammar = true;
                     if (r->temperature > 0.0f || r->think_tracker.end_message_bias() > 0.0f || r->dry_tracker.is_armed()) any_stochastic = true;
                     h_toks[b] = r->last_tok;
                     h_slots[b] = r->slot_id;
@@ -1319,7 +1368,31 @@ class OpenAIServer : public HttpServerBase {
                 int common_pages = use_inplace_cache ? 0
                     : compute_common_prefix_pages(slot_blocks, h_slots.data(), B, min_pos, model_.cfg.rel_extent);
                 model_.set_common_prefix_pages(common_pages);
-                if (!any_stochastic) {
+                auto run_logits_decode = [&]() {
+                    model_.forward_batch_decode_logits(h_toks.data(), h_slots.data(), h_pos.data(), B, verify_logits);
+                    const size_t V = (size_t)model_.cfg.unpadded_vocab_size;
+                    std::vector<std::pair<int32_t, float>> dry_pens;
+                    for (int b = 0; b < B; ++b) {
+                        auto& r = active[batch_idx[b]];
+                        float* row_logits = verify_logits.data() + (size_t)b * V;
+                        if (r->grammar_constraining()) {
+                            r->grammar->apply_mask(row_logits, model_.cfg.unpadded_vocab_size);
+                        }
+                        float tb = r->think_tracker.end_message_bias();
+                        int32_t btok = (tb > 0.0f) ? r->think_tracker.end_message_id : -1;
+                        const std::vector<std::pair<int32_t, float>>* dp = nullptr;
+                        if (r->dry_tracker.is_armed()) {
+                            r->dry_tracker.compute_penalties(nullptr, 0, dry_pens);
+                            if (!dry_pens.empty()) dp = &dry_pens;
+                        }
+                        h_out[b] = sample_token(row_logits,
+                                                model_.cfg.unpadded_vocab_size,
+                                                r->temperature, r->top_p, r->rng,
+                                                model_.cfg.final_logit_softcapping,
+                                                btok, tb, r->top_k, r->min_p, dp);
+                    }
+                };
+                if (!any_stochastic && !any_grammar) {
                     model_.forward_batch_decode_greedy(h_toks.data(), h_slots.data(), h_pos.data(), B, h_out.data());
                 } else if constexpr (requires(ModelT& m,
                                               const int32_t* t, const int32_t* s, const int32_t* p, int n,
@@ -1329,44 +1402,31 @@ class OpenAIServer : public HttpServerBase {
                                               const DryRepetitionTracker* const* drys) {
                     m.forward_batch_decode_sampled(t, s, p, n, temps, top_ps, rngs, thinks, out, top_ks, min_ps, drys);
                 }) {
-                    std::vector<float> b_temps(B), b_top_ps(B), b_min_ps(B);
-                    std::vector<int> b_top_ks(B);
-                    std::vector<std::mt19937*> b_rngs(B);
-                    std::vector<const ThinkingBudgetTracker*> b_thinks(B);
-                    std::vector<const DryRepetitionTracker*> b_drys(B);
-                    for (int b = 0; b < B; ++b) {
-                        auto& r = active[batch_idx[b]];
-                        b_temps[b] = r->temperature;
-                        b_top_ps[b] = r->top_p;
-                        b_min_ps[b] = r->min_p;
-                        b_top_ks[b] = r->top_k;
-                        b_rngs[b] = &r->rng;
-                        b_thinks[b] = (r->think_tracker.end_message_bias() > 0.0f) ? &r->think_tracker : nullptr;
-                        b_drys[b] = r->dry_tracker.is_armed() ? &r->dry_tracker : nullptr;
-                    }
-                    model_.forward_batch_decode_sampled(
-                        h_toks.data(), h_slots.data(), h_pos.data(), B,
-                        b_temps.data(), b_top_ps.data(), b_rngs.data(), b_thinks.data(),
-                        h_out.data(), b_top_ks.data(), b_min_ps.data(), b_drys.data());
-                } else {
-                    model_.forward_batch_decode_logits(h_toks.data(), h_slots.data(), h_pos.data(), B, verify_logits);
-                    const size_t V = (size_t)model_.cfg.unpadded_vocab_size;
-                    std::vector<std::pair<int32_t, float>> dry_pens;
-                    for (int b = 0; b < B; ++b) {
-                        auto& r = active[batch_idx[b]];
-                        float tb = r->think_tracker.end_message_bias();
-                        int32_t btok = (tb > 0.0f) ? r->think_tracker.end_message_id : -1;
-                        const std::vector<std::pair<int32_t, float>>* dp = nullptr;
-                        if (r->dry_tracker.is_armed()) {
-                            r->dry_tracker.compute_penalties(nullptr, 0, dry_pens);
-                            if (!dry_pens.empty()) dp = &dry_pens;
+                    if (!any_grammar) {
+                        std::vector<float> b_temps(B), b_top_ps(B), b_min_ps(B);
+                        std::vector<int> b_top_ks(B);
+                        std::vector<std::mt19937*> b_rngs(B);
+                        std::vector<const ThinkingBudgetTracker*> b_thinks(B);
+                        std::vector<const DryRepetitionTracker*> b_drys(B);
+                        for (int b = 0; b < B; ++b) {
+                            auto& r = active[batch_idx[b]];
+                            b_temps[b] = r->temperature;
+                            b_top_ps[b] = r->top_p;
+                            b_min_ps[b] = r->min_p;
+                            b_top_ks[b] = r->top_k;
+                            b_rngs[b] = &r->rng;
+                            b_thinks[b] = (r->think_tracker.end_message_bias() > 0.0f) ? &r->think_tracker : nullptr;
+                            b_drys[b] = r->dry_tracker.is_armed() ? &r->dry_tracker : nullptr;
                         }
-                        h_out[b] = sample_token(verify_logits.data() + (size_t)b * V,
-                                                model_.cfg.unpadded_vocab_size,
-                                                r->temperature, r->top_p, r->rng,
-                                                model_.cfg.final_logit_softcapping,
-                                                btok, tb, r->top_k, r->min_p, dp);
+                        model_.forward_batch_decode_sampled(
+                            h_toks.data(), h_slots.data(), h_pos.data(), B,
+                            b_temps.data(), b_top_ps.data(), b_rngs.data(), b_thinks.data(),
+                            h_out.data(), b_top_ks.data(), b_min_ps.data(), b_drys.data());
+                    } else {
+                        run_logits_decode();
                     }
+                } else {
+                    run_logits_decode();
                 }
                 for (int b = 0; b < B; ++b) {
                     if (keep_ds[b]) {
@@ -1390,6 +1450,7 @@ class OpenAIServer : public HttpServerBase {
                     r->last_tok = h_out[b];
                     r->think_tracker.on_token(r->last_tok);
                     r->dry_tracker.on_token(r->last_tok);
+                    if (r->grammar) r->grammar->on_token(r->last_tok);
                     r->pos += 1;
                     r->generated += 1;
                     r->push_token(r->last_tok);
@@ -1436,6 +1497,14 @@ class OpenAIServer : public HttpServerBase {
             metrics_.on_request_error();
             send_json(fd, 400, std::string("{\"error\":{\"message\":") + json::escape_str(stop_err) +
                                ",\"type\":\"invalid_request_error\",\"param\":\"stop\"}}");
+            return;
+        }
+        ResponseFormatConfig rf_cfg;
+        std::string rf_err;
+        if (!parse_response_format(req, rf_cfg, rf_err)) {
+            metrics_.on_request_error();
+            send_json(fd, 400, std::string("{\"error\":{\"message\":") + json::escape_str(rf_err) +
+                               ",\"type\":\"invalid_request_error\",\"param\":\"response_format\"}}");
             return;
         }
         auto st = std::make_shared<RequestState>();
@@ -1487,6 +1556,17 @@ class OpenAIServer : public HttpServerBase {
         st->think_tracker.configure(
             tok_.thinking_id, tok_.thinking_end_id, tok_.end_message_id,
             tok_.prompt_opens_thinking(st->prompt_ids));
+        if (rf_cfg.type != ResponseFormatType::Text) {
+            std::call_once(json_vocab_once_, [&]() { json_vocab_index_.build(tok_); });
+            std::string g_err;
+            st->grammar = build_request_grammar_matcher(rf_cfg, &json_vocab_index_, tok_, st->prompt_ids, g_err);
+            if (!st->grammar) {
+                metrics_.on_request_error();
+                send_json(fd, 400, std::string("{\"error\":{\"message\":") + json::escape_str(g_err) +
+                                   ",\"type\":\"invalid_request_error\",\"param\":\"response_format\"}}");
+                return;
+            }
+        }
         if (prefill_scout_.enabled() && st->images.empty()) {
             auto scout_res = prefill_scout_.prune(st->prompt_ids);
             if (scout_res.applied) {

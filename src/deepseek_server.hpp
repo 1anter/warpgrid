@@ -1,6 +1,7 @@
 #pragma once
 #include "csa2_paged_pool.hpp"
 #include "http_server_common.hpp"
+#include "json_schema_grammar.hpp"
 #include "model_backend.hpp"
 #include "prefix_cache.hpp"
 #include "ssd_prefix_cache.hpp"
@@ -70,6 +71,8 @@ class DeepSeekOpenAIServer : public HttpServerBase {
     ModelBackend& model_;
     Tokenizer& tok_;
     DeepSeekSsdSlotCache* ssd_cache_ = nullptr;
+    mutable std::once_flag json_vocab_once_;
+    JsonSchemaVocabIndex json_vocab_index_;
 
     struct RequestState : public RequestChannel {
         uint64_t req_id = 0;
@@ -80,6 +83,9 @@ class DeepSeekOpenAIServer : public HttpServerBase {
         float top_p = 1.0f;
         uint32_t seed = 42;
         std::mt19937 rng{42};
+        std::unique_ptr<JsonSchemaMatcher> grammar;
+        bool grammar_active() const { return grammar && grammar->is_active(); }
+        bool grammar_constraining() const { return grammar && grammar->is_constraining(); }
         std::chrono::steady_clock::time_point t_start{};
         uint64_t start_unix_ns = 0;
 
@@ -986,7 +992,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                 for (size_t idx = 0; idx < active.size() && bp_idx.size() < kMaxBatchPrefillReqs; ++idx) {
                     const auto& r = active[idx];
                     if (r->prefill_done || r->cancelled || !r->prefill_initialized || !r->images.empty()) continue;
-                    if (r->temperature > 0.0f || r->cp_shared > 0 || r->cp_end > 0 || r->cp_ssd > 0) continue;
+                    if (r->temperature > 0.0f || r->grammar_active() || r->cp_shared > 0 || r->cp_end > 0 || r->cp_ssd > 0) continue;
                     int plen = (int)r->prompt_ids.size();
                     int rem = plen - r->pos;
                     if (rem <= 0 || rem > kShortBatchPrefillMaxTokens) continue;
@@ -1085,8 +1091,11 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                 }
                 bool last = (p + n == plen);
                 int32_t first_tok = 0;
-                if (last && r->temperature > 0.0f) {
+                if (last && (r->temperature > 0.0f || r->grammar_constraining())) {
                     model_.forward_logits(r->prompt_ids.data() + p, n, p, logits, r->slot_id);
+                    if (r->grammar_constraining()) {
+                        r->grammar->apply_mask(logits.data(), (int)logits.size());
+                    }
                     first_tok = sample_token(logits, r->temperature, r->top_p, r->rng);
                 } else {
                     first_tok = model_.forward_and_greedy(r->prompt_ids.data() + p, n, p, r->slot_id);
@@ -1095,6 +1104,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                 if (last) {
                     r->prefill_done = true;
                     r->last_tok = first_tok;
+                    if (r->grammar) r->grammar->on_token(first_tok);
                     r->generated = 1;
                     r->push_token(first_tok);
                     if (hybrid_suffix_enabled && r->slot_id >= 0 && r->slot_id < max_slots) {
@@ -1174,6 +1184,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
             // 3. Single active request on slot 0 with DSpark enabled -> speculative decode!
             if (!any_prefilling && active.size() == 1 && (!has_pending || pool_blocked_admission || defer_prefill_for_decode || (int)active.size() >= max_slots) &&
                 active[0]->slot_id == 0 && active[0]->dspark_ready && model_.draft_k > 0 &&
+                !active[0]->grammar_active() &&
                 (active[0]->temperature <= 0.0f || model_.supports_sampled_verify()))
             {
                 invalidate_batch_draft_cache();
@@ -1549,6 +1560,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                 for (int b = 0; b < B; ++b) {
                     auto& r = active[b];
                     if (r->cancelled || r->slot_id >= model_.max_dspark_slots() ||
+                        r->grammar_active() ||
                         !r->dspark_ready || (r->temperature > 0.0f && !model_.supports_sampled_verify())) {
                         all_ds = false;
                         break;
@@ -1914,10 +1926,13 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     auto& r = active[batch_idx[b]];
                     all_toks[b] = r->last_tok;
                     all_pos[b] = r->pos;
-                    if (r->temperature > 0.0f && !can_batch_sampled) {
+                    if ((r->temperature > 0.0f && !can_batch_sampled) || r->grammar_constraining()) {
                         r->dspark_ready = false;
                         slot_dspark_valid[r->slot_id] = false;
                         model_.forward_logits(&all_toks[b], 1, r->pos, logits, r->slot_id);
+                        if (r->grammar_constraining()) {
+                            r->grammar->apply_mask(logits.data(), (int)logits.size());
+                        }
                         all_out[b] = sample_token(logits, r->temperature, r->top_p, r->rng);
                     } else {
                         batched_pos_in_batch.push_back(b);
@@ -1994,6 +2009,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                         continue;
                     }
                     r->last_tok = all_out[b];
+                    if (r->grammar) r->grammar->on_token(r->last_tok);
                     r->pos += 1;
                     r->generated += 1;
                     r->push_token(r->last_tok);
@@ -2047,6 +2063,14 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                                ",\"type\":\"invalid_request_error\",\"param\":\"stop\"}}");
             return;
         }
+        ResponseFormatConfig rf_cfg;
+        std::string rf_err;
+        if (!parse_response_format(req, rf_cfg, rf_err)) {
+            metrics_.on_request_error();
+            send_json(fd, 400, std::string("{\"error\":{\"message\":") + json::escape_str(rf_err) +
+                               ",\"type\":\"invalid_request_error\",\"param\":\"response_format\"}}");
+            return;
+        }
         auto st = std::make_shared<RequestState>();
         st->max_tokens = resolve_requested_max_tokens(req, model_.max_seq_len);
         st->temperature = req.contains("temperature") ? (float)req["temperature"].as_double(0.0) : 0.0f;
@@ -2071,6 +2095,17 @@ class DeepSeekOpenAIServer : public HttpServerBase {
         for (const auto& img : st->images) img_counts.push_back(img.num_tokens());
         std::string prompt = tok_.render_chat_for_format(req, img_counts.empty() ? nullptr : &img_counts);
         st->prompt_ids = tok_.encode(prompt);
+        if (rf_cfg.type != ResponseFormatType::Text) {
+            std::call_once(json_vocab_once_, [&]() { json_vocab_index_.build(tok_); });
+            std::string g_err;
+            st->grammar = build_request_grammar_matcher(rf_cfg, &json_vocab_index_, tok_, st->prompt_ids, g_err);
+            if (!st->grammar) {
+                metrics_.on_request_error();
+                send_json(fd, 400, std::string("{\"error\":{\"message\":") + json::escape_str(g_err) +
+                                   ",\"type\":\"invalid_request_error\",\"param\":\"response_format\"}}");
+                return;
+            }
+        }
         if (!st->images.empty()) {
             int expected_img_toks = 0;
             for (int c : img_counts) expected_img_toks += c;
