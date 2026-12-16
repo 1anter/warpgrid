@@ -122,9 +122,7 @@ inline uint64_t weight_budget_bytes(const DeviceInfo& d, double budget_gb, uint6
     }
     const bool shares_ram = d.unified_memory || d.type == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ||
                             d.type == VK_PHYSICAL_DEVICE_TYPE_CPU;
-    if (shares_ram && host_envelope_bytes > 0) {
-        // Without zero-copy, copying mmap weights into VkBuf duplicates them in RAM (cap at 50%).
-        // With zero-copy UMA import, mmap pages are shared directly with the GPU (safe up to 85%).
+    if (budget_gb <= 0.0 && shares_ram && host_envelope_bytes > 0) {
         const uint64_t uma_cap = zero_copy_uma ? ((host_envelope_bytes * 17ull) / 20ull) : (host_envelope_bytes / 2ull);
         b = std::min<uint64_t>(b, uma_cap);
     }
@@ -998,6 +996,119 @@ public:
         }
     }
 
+    void moe_fused_t1(const float* x_moe, int D, int Ie,
+                      const int* gate_ids, const int* up_ids, const int* down_ids,
+                      const float* weights, int n_exp, bool use_gelu,
+                      float* moe_out,
+                      const float* x_mlp = nullptr, int I_mlp = 0,
+                      int mlp_gate_id = -1, int mlp_up_id = -1, int mlp_down_id = -1,
+                      float* mlp_out = nullptr,
+                      const std::function<void()>& overlap_cpu_fn = nullptr) {
+        namespace wv = warpgrid::vulkan;
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!ctx_) throw std::runtime_error("VkGgufBackend: not initialized");
+        const bool do_mlp = (x_mlp && mlp_out && I_mlp > 0 && mlp_gate_id >= 0 && mlp_up_id >= 0 && mlp_down_id >= 0);
+        if (n_exp <= 0 && !do_mlp) {
+            if (overlap_cpu_fn) overlap_cpu_fn();
+            return;
+        }
+        const uint64_t align = std::max<uint64_t>(16ull, ctx_->info().min_storage_offset_align);
+        auto align_up = [align](uint64_t v) { return (v + align - 1ull) & ~(align - 1ull); };
+        const uint64_t d_stride = align_up(uint64_t(D) * 4ull);
+        const uint64_t ie_stride = align_up(uint64_t(Ie) * 4ull);
+        const uint64_t imlp_stride = do_mlp ? align_up(uint64_t(I_mlp) * 4ull) : 0ull;
+        const uint64_t x_total = d_stride * (do_mlp ? 2ull : 1ull);
+        const uint64_t g_total = ie_stride * uint64_t(n_exp) + imlp_stride;
+        const uint64_t o_total = d_stride * uint64_t(n_exp + (do_mlp ? 1 : 0));
+
+        const uint32_t need_disp = static_cast<uint32_t>(n_exp * 4 + (do_mlp ? 4 : 0) + 8);
+        if (!moe_batch_ || moe_batch_cap_ < need_disp) {
+            moe_batch_cap_ = std::max<uint32_t>(64u, need_disp);
+            moe_batch_ = std::make_unique<wv::VkBatch>(*ctx_, moe_batch_cap_);
+        }
+        ensure(moe_x_, x_total, false);
+        ensure(moe_g_, g_total, false);
+        ensure(moe_u_, g_total, false);
+        ensure(moe_a_, g_total, false);
+        ensure(moe_o_, o_total, false);
+        const bool x_direct = moe_x_.host_mapped();
+        const bool o_direct = moe_o_.host_mapped();
+        if (!x_direct) ensure(moe_sx_, x_total, true);
+        if (!o_direct) ensure(moe_so_, o_total, true);
+
+        uint8_t* xdst = static_cast<uint8_t*>(x_direct ? moe_x_.mapped() : moe_sx_.mapped());
+        if (n_exp > 0) std::memcpy(xdst, x_moe, size_t(D) * 4u);
+        if (do_mlp) std::memcpy(xdst + d_stride, x_mlp, size_t(D) * 4u);
+
+        const wv::BufView x_moe_v(moe_x_, 0, uint64_t(D) * 4ull);
+        const wv::BufView x_mlp_v(moe_x_, d_stride, uint64_t(D) * 4ull);
+
+        moe_batch_->begin();
+        if (!x_direct) moe_batch_->copy(moe_sx_, moe_x_, x_total);
+
+        for (int k = 0; k < n_exp; ++k) {
+            const uint64_t off = uint64_t(k) * ie_stride;
+            const wv::BufView gv(moe_g_, off, uint64_t(Ie) * 4ull);
+            const wv::BufView uv(moe_u_, off, uint64_t(Ie) * 4ull);
+            dispatch_mat(*moe_batch_, *mats_[static_cast<size_t>(gate_ids[k])], x_moe_v, gv, false, 1);
+            dispatch_mat(*moe_batch_, *mats_[static_cast<size_t>(up_ids[k])], x_moe_v, uv, false, 1);
+        }
+        if (do_mlp) {
+            const uint64_t off = uint64_t(n_exp) * ie_stride;
+            const wv::BufView gv(moe_g_, off, uint64_t(I_mlp) * 4ull);
+            const wv::BufView uv(moe_u_, off, uint64_t(I_mlp) * 4ull);
+            dispatch_mat(*moe_batch_, *mats_[static_cast<size_t>(mlp_gate_id)], x_mlp_v, gv, false, 1);
+            dispatch_mat(*moe_batch_, *mats_[static_cast<size_t>(mlp_up_id)], x_mlp_v, uv, false, 1);
+        }
+        moe_batch_->barrier();
+
+        for (int k = 0; k < n_exp; ++k) {
+            const uint64_t off = uint64_t(k) * ie_stride;
+            const wv::BufView gv(moe_g_, off, uint64_t(Ie) * 4ull);
+            const wv::BufView uv(moe_u_, off, uint64_t(Ie) * 4ull);
+            const wv::BufView av(moe_a_, off, uint64_t(Ie) * 4ull);
+            if (use_gelu) k_->gelu_mul(*moe_batch_, gv, uv, av, static_cast<uint32_t>(Ie));
+            else k_->silu_mul(*moe_batch_, gv, uv, av, static_cast<uint32_t>(Ie));
+        }
+        if (do_mlp) {
+            const uint64_t off = uint64_t(n_exp) * ie_stride;
+            const wv::BufView gv(moe_g_, off, uint64_t(I_mlp) * 4ull);
+            const wv::BufView uv(moe_u_, off, uint64_t(I_mlp) * 4ull);
+            const wv::BufView av(moe_a_, off, uint64_t(I_mlp) * 4ull);
+            if (use_gelu) k_->gelu_mul(*moe_batch_, gv, uv, av, static_cast<uint32_t>(I_mlp));
+            else k_->silu_mul(*moe_batch_, gv, uv, av, static_cast<uint32_t>(I_mlp));
+        }
+        moe_batch_->barrier();
+
+        for (int k = 0; k < n_exp; ++k) {
+            const wv::BufView av(moe_a_, uint64_t(k) * ie_stride, uint64_t(Ie) * 4ull);
+            const wv::BufView ov(moe_o_, uint64_t(k) * d_stride, uint64_t(D) * 4ull);
+            dispatch_mat(*moe_batch_, *mats_[static_cast<size_t>(down_ids[k])], av, ov, false, 1);
+        }
+        if (do_mlp) {
+            const wv::BufView av(moe_a_, uint64_t(n_exp) * ie_stride, uint64_t(I_mlp) * 4ull);
+            const wv::BufView ov(moe_o_, uint64_t(n_exp) * d_stride, uint64_t(D) * 4ull);
+            dispatch_mat(*moe_batch_, *mats_[static_cast<size_t>(mlp_down_id)], av, ov, false, 1);
+        }
+        if (!o_direct) moe_batch_->copy(moe_o_, moe_so_, o_total);
+        moe_batch_->end();
+        moe_batch_->submit_async();
+
+        if (overlap_cpu_fn) overlap_cpu_fn();
+
+        moe_batch_->wait();
+
+        const uint8_t* osrc = static_cast<const uint8_t*>(o_direct ? moe_o_.mapped() : moe_so_.mapped());
+        for (int k = 0; k < n_exp; ++k) {
+            const float* src = reinterpret_cast<const float*>(osrc + uint64_t(k) * d_stride);
+            const float w = weights[k];
+            for (int d = 0; d < D; ++d) moe_out[d] += w * src[d];
+        }
+        if (do_mlp) {
+            std::memcpy(mlp_out, osrc + uint64_t(n_exp) * d_stride, size_t(D) * 4u);
+        }
+    }
+
     static constexpr int kMaxGroup = 3;
 
 private:
@@ -1123,6 +1234,9 @@ private:
     size_t src_len_ = 0;
     std::atomic<uint64_t> file_upload_bytes_{0};
     std::unique_ptr<warpgrid::vulkan::VkBatch> res_batch_;
+    std::unique_ptr<warpgrid::vulkan::VkBatch> moe_batch_;
+    uint32_t moe_batch_cap_ = 0;
+    warpgrid::vulkan::VkBuf moe_x_, moe_g_, moe_u_, moe_a_, moe_o_, moe_sx_, moe_so_;
     warpgrid::vulkan::VkBuf rx_, rxn_, rq_, rk_, rv_, ratt_, rg_, ru_, ract_, rlog_, rsx_, rslog_;
     warpgrid::vulkan::VkBuf dx_, sx_, dy_[kMaxGroup], sy_[kMaxGroup];
     double budget_gb_ = 0.0;
