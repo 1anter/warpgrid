@@ -405,16 +405,67 @@ private:
         return true;
     }
 
-    static bool has_other_structural_keywords(const json::Value& s, const char* primary) {
+    static bool has_other_structural_keywords(const json::Value& s, const char* primary, bool allow_type = false) {
         static const char* kStructural[] = {
             "$ref", "const", "enum", "anyOf", "oneOf", "type",
             "properties", "required", "additionalProperties",
             "items", "minItems", "maxItems", "minLength", "maxLength"
         };
         for (const char* kw : kStructural) {
-            if (std::strcmp(kw, primary) != 0 && s.contains(kw)) {
+            if (std::strcmp(kw, primary) == 0) continue;
+            if (allow_type && std::strcmp(kw, "type") == 0) continue;
+            if (s.contains(kw)) {
                 return true;
             }
+        }
+        return false;
+    }
+
+    static bool single_type_mask(const std::string& type_str, uint8_t& out_bit, std::string& err) {
+        if (type_str == "null") { out_bit = 1u << 0; return true; }
+        if (type_str == "boolean") { out_bit = 1u << 1; return true; }
+        if (type_str == "string") { out_bit = 1u << 2; return true; }
+        if (type_str == "array") { out_bit = 1u << 3; return true; }
+        if (type_str == "object") { out_bit = 1u << 4; return true; }
+        if (type_str == "integer") { out_bit = 1u << 5; return true; }
+        if (type_str == "number") { out_bit = (1u << 5) | (1u << 6); return true; }
+        err = "unsupported schema type: '" + type_str + "'";
+        return false;
+    }
+
+    static bool parse_type_mask(const json::Value& tv, uint8_t& out_mask, std::string& err) {
+        out_mask = 0;
+        if (tv.is_string()) {
+            return single_type_mask(tv.str, out_mask, err);
+        }
+        if (tv.is_array() && !tv.arr.empty()) {
+            for (const auto& item : tv.arr) {
+                if (!item.is_string()) {
+                    err = "schema type array entries must be strings";
+                    return false;
+                }
+                uint8_t bit = 0;
+                if (!single_type_mask(item.str, bit, err)) return false;
+                out_mask |= bit;
+            }
+            return true;
+        }
+        err = "schema type must be a string or non-empty array of strings";
+        return false;
+    }
+
+    static bool value_matches_type_mask(const json::Value& v, uint8_t mask) {
+        if (v.is_null()) return (mask & (1u << 0)) != 0;
+        if (v.is_bool()) return (mask & (1u << 1)) != 0;
+        if (v.is_string()) return (mask & (1u << 2)) != 0;
+        if (v.is_array()) return (mask & (1u << 3)) != 0;
+        if (v.is_object()) return (mask & (1u << 4)) != 0;
+        if (v.is_number()) {
+            if (!std::isfinite(v.num)) return false;
+            if (std::floor(v.num) == v.num) {
+                return (mask & ((1u << 5) | (1u << 6))) != 0;
+            }
+            return (mask & (1u << 6)) != 0;
         }
         return false;
     }
@@ -536,9 +587,17 @@ private:
             return ok;
         }
         if (s.contains("const")) {
-            if (has_other_structural_keywords(s, "const")) {
+            if (has_other_structural_keywords(s, "const", true)) {
                 err = "sibling validation keywords alongside const are not supported";
                 return false;
+            }
+            if (s.contains("type")) {
+                uint8_t tmask = 0;
+                if (!parse_type_mask(s["type"], tmask, err)) return false;
+                if (!value_matches_type_mask(s["const"], tmask)) {
+                    err = "const value does not match declared schema type";
+                    return false;
+                }
             }
             if (!alloc_node(out_id, err)) return false;
             auto& node = out_->nodes[out_id];
@@ -547,7 +606,7 @@ private:
             return true;
         }
         if (s.contains("enum")) {
-            if (has_other_structural_keywords(s, "enum")) {
+            if (has_other_structural_keywords(s, "enum", true)) {
                 err = "sibling validation keywords alongside enum are not supported";
                 return false;
             }
@@ -556,15 +615,28 @@ private:
                 err = "schema enum must be a non-empty array";
                 return false;
             }
+            bool has_type = s.contains("type");
+            uint8_t tmask = 0x7Fu;
+            if (has_type && !parse_type_mask(s["type"], tmask, err)) {
+                return false;
+            }
+            std::vector<std::string> lits;
+            lits.reserve(ev.arr.size());
+            for (const auto& item : ev.arr) {
+                if (has_type && !value_matches_type_mask(item, tmask)) continue;
+                std::string lit = json::dump(item);
+                if (std::find(lits.begin(), lits.end(), lit) == lits.end()) {
+                    lits.push_back(std::move(lit));
+                }
+            }
+            if (lits.empty()) {
+                err = "no enum values match declared schema type";
+                return false;
+            }
             if (!alloc_node(out_id, err)) return false;
             auto& node = out_->nodes[out_id];
             node.kind = JsonSchemaNode::Kind::Literal;
-            for (const auto& item : ev.arr) {
-                std::string lit = json::dump(item);
-                if (std::find(node.literals.begin(), node.literals.end(), lit) == node.literals.end()) {
-                    node.literals.push_back(std::move(lit));
-                }
-            }
+            node.literals = std::move(lits);
             return true;
         }
         if (s.contains("anyOf") || s.contains("oneOf")) {
@@ -1579,14 +1651,21 @@ public:
     JsonSchemaMatcher(std::shared_ptr<const CompiledJsonSchema> schema,
                       const JsonSchemaVocabIndex* vocab,
                       bool wait_for_trigger = false,
-                      int32_t trigger_token_id = -1)
+                      int32_t trigger_token_id = -1,
+                      std::vector<int32_t> tool_opener_token_ids = {},
+                      std::vector<std::string> tool_opener_prefixes = {})
         : schema_(std::move(schema)),
           vocab_(vocab),
           active_(schema_ != nullptr && schema_->valid),
           waiting_for_trigger_(wait_for_trigger && trigger_token_id >= 0),
-          trigger_token_id_(trigger_token_id) {
+          trigger_token_id_(trigger_token_id),
+          tool_opener_token_ids_(std::move(tool_opener_token_ids)),
+          tool_opener_prefixes_(std::move(tool_opener_prefixes)) {
         if (active_) {
             state_ = detail::initial_pda_state(*schema_);
+            if (!tool_opener_token_ids_.empty() || !tool_opener_prefixes_.empty()) {
+                branch_ = BranchState::Choice;
+            }
         }
     }
 
@@ -1624,20 +1703,74 @@ public:
     void on_token(int32_t token_id) {
         if (!active_) return;
         if (waiting_for_trigger_) {
+            if (branch_ == BranchState::Choice && is_tool_opener_token(token_id)) {
+                release_to_tool_call();
+                return;
+            }
             if (token_id == trigger_token_id_) {
                 waiting_for_trigger_ = false;
             }
             return;
         }
+        if (branch_ == BranchState::Choice) {
+            if (is_tool_opener_token(token_id)) {
+                release_to_tool_call();
+                return;
+            }
+            if (!vocab_) return;
+            const std::string& bytes = vocab_->token_bytes(token_id);
+            if (bytes.empty()) return;
+            size_t ws = 0;
+            while (ws < bytes.size() && detail::is_json_ws(static_cast<uint8_t>(bytes[ws]))) {
+                ++ws;
+            }
+            if (ws == bytes.size()) {
+                accept_bytes(bytes);
+                return;
+            }
+            std::string rest = bytes.substr(ws);
+            for (const auto& p : tool_opener_prefixes_) {
+                if (rest.size() >= p.size() && rest.compare(0, p.size(), p) == 0) {
+                    release_to_tool_call();
+                    return;
+                }
+            }
+            for (const auto& p : tool_opener_prefixes_) {
+                if (rest.size() < p.size() && p.compare(0, rest.size(), rest) == 0) {
+                    branch_ = BranchState::ToolPrefixMatch;
+                    matched_tool_prefix_ = std::move(rest);
+                    return;
+                }
+            }
+            branch_ = BranchState::JsonLocked;
+            accept_bytes(bytes);
+            return;
+        }
+        if (branch_ == BranchState::ToolPrefixMatch) {
+            if (!vocab_) return;
+            const std::string& bytes = vocab_->token_bytes(token_id);
+            if (bytes.empty()) return;
+            matched_tool_prefix_ += bytes;
+            for (const auto& p : tool_opener_prefixes_) {
+                if (matched_tool_prefix_.size() >= p.size() &&
+                    matched_tool_prefix_.compare(0, p.size(), p) == 0) {
+                    release_to_tool_call();
+                    return;
+                }
+            }
+            for (const auto& p : tool_opener_prefixes_) {
+                if (matched_tool_prefix_.size() < p.size() &&
+                    p.compare(0, matched_tool_prefix_.size(), matched_tool_prefix_) == 0) {
+                    return;
+                }
+            }
+            release_to_tool_call();
+            return;
+        }
         if (!vocab_) return;
         const std::string& bytes = vocab_->token_bytes(token_id);
         if (bytes.empty()) return;
-        detail::PdaState next = state_;
-        for (unsigned char c : bytes) {
-            next = detail::step_state_byte(*schema_, next, c);
-            if (next.threads.empty()) return;
-        }
-        state_ = std::move(next);
+        accept_bytes(bytes);
     }
 
     void compute_allowed_mask(std::vector<uint64_t>& out_bits) const {
@@ -1648,6 +1781,30 @@ public:
         const size_t nwords = vocab_->num_words();
         if (waiting_for_trigger_) {
             out_bits.assign(nwords, ~0ULL);
+            return;
+        }
+        if (branch_ == BranchState::ToolPrefixMatch) {
+            out_bits.assign(nwords, 0ULL);
+            for (const auto& p : tool_opener_prefixes_) {
+                if (matched_tool_prefix_.size() < p.size() &&
+                    p.compare(0, matched_tool_prefix_.size(), matched_tool_prefix_) == 0) {
+                    mark_prefix_matches_from(vocab_->full_trie(), vocab_->full_tok_ids(), 0, p,
+                                             matched_tool_prefix_.size(), out_bits);
+                }
+            }
+            ensure_non_empty_mask(out_bits);
+            return;
+        }
+        if (branch_ == BranchState::Choice) {
+            out_bits.assign(nwords, 0ULL);
+            if (!is_complete()) {
+                dfs_trie(vocab_->full_trie(), vocab_->full_tok_ids(), 0, state_, out_bits);
+            }
+            mark_choice_tool_openers(out_bits);
+            if (is_accepting()) {
+                add_stop_tokens(out_bits);
+            }
+            ensure_non_empty_mask(out_bits);
             return;
         }
         const uint64_t key = state_.hash();
@@ -1668,27 +1825,9 @@ public:
         }
 
         if (is_accepting()) {
-            for (int32_t sid : vocab_->stop_tokens()) {
-                if (sid >= 0 && static_cast<size_t>(sid) < vocab_->vocab_size()) {
-                    out_bits[static_cast<size_t>(sid) >> 6] |= (1ULL << (static_cast<size_t>(sid) & 63u));
-                }
-            }
+            add_stop_tokens(out_bits);
         }
-
-        bool any_allowed = false;
-        for (uint64_t w : out_bits) {
-            if (w != 0ULL) {
-                any_allowed = true;
-                break;
-            }
-        }
-        if (!any_allowed) {
-            for (int32_t sid : vocab_->stop_tokens()) {
-                if (sid >= 0 && static_cast<size_t>(sid) < vocab_->vocab_size()) {
-                    out_bits[static_cast<size_t>(sid) >> 6] |= (1ULL << (static_cast<size_t>(sid) & 63u));
-                }
-            }
-        }
+        ensure_non_empty_mask(out_bits);
 
         if (mask_cache_.size() < kJsonSchemaMaxMaskCache) {
             mask_cache_.emplace(key, CacheEntry{state_, out_bits});
@@ -1740,10 +1879,126 @@ public:
     }
 
 private:
+    enum class BranchState : uint8_t {
+        JsonLocked,
+        Choice,
+        ToolPrefixMatch,
+        Released
+    };
+
     struct CacheEntry {
         detail::PdaState state;
         std::vector<uint64_t> mask;
     };
+
+    bool is_tool_opener_token(int32_t tid) const {
+        for (int32_t id : tool_opener_token_ids_) {
+            if (id == tid) return true;
+        }
+        return false;
+    }
+
+    void release_to_tool_call() {
+        branch_ = BranchState::Released;
+        active_ = false;
+        waiting_for_trigger_ = false;
+    }
+
+    void add_stop_tokens(std::vector<uint64_t>& out_bits) const {
+        for (int32_t sid : vocab_->stop_tokens()) {
+            if (sid >= 0 && static_cast<size_t>(sid) < vocab_->vocab_size()) {
+                out_bits[static_cast<size_t>(sid) >> 6] |= (1ULL << (static_cast<size_t>(sid) & 63u));
+            }
+        }
+    }
+
+    void ensure_non_empty_mask(std::vector<uint64_t>& out_bits) const {
+        for (uint64_t w : out_bits) {
+            if (w != 0ULL) return;
+        }
+        add_stop_tokens(out_bits);
+    }
+
+    static void mark_node_tokens(const std::vector<JsonSchemaVocabIndex::TrieNode>& trie,
+                                 const std::vector<int32_t>& tok_ids,
+                                 uint32_t node_idx,
+                                 std::vector<uint64_t>& out_bits) {
+        const auto& n = trie[node_idx];
+        for (uint32_t k = 0; k < n.tok_count; ++k) {
+            int32_t tid = tok_ids[n.tok_start + k];
+            out_bits[static_cast<size_t>(tid) >> 6] |= (1ULL << (static_cast<size_t>(tid) & 63u));
+        }
+    }
+
+    static void mark_subtree_tokens(const std::vector<JsonSchemaVocabIndex::TrieNode>& trie,
+                                    const std::vector<int32_t>& tok_ids,
+                                    uint32_t node_idx,
+                                    std::vector<uint64_t>& out_bits) {
+        if (node_idx >= trie.size()) return;
+        mark_node_tokens(trie, tok_ids, node_idx, out_bits);
+        uint32_t child = trie[node_idx].first_child;
+        while (child != 0) {
+            mark_subtree_tokens(trie, tok_ids, child, out_bits);
+            child = trie[child].next_sibling;
+        }
+    }
+
+    static void mark_prefix_matches_from(const std::vector<JsonSchemaVocabIndex::TrieNode>& trie,
+                                         const std::vector<int32_t>& tok_ids,
+                                         uint32_t start_node,
+                                         const std::string& target,
+                                         size_t offset,
+                                         std::vector<uint64_t>& out_bits) {
+        uint32_t cur = start_node;
+        for (size_t i = offset; i < target.size(); ++i) {
+            uint8_t want = static_cast<uint8_t>(target[i]);
+            uint32_t child = trie[cur].first_child;
+            uint32_t found = 0;
+            while (child != 0) {
+                if (trie[child].byte_val == want) {
+                    found = child;
+                    break;
+                }
+                child = trie[child].next_sibling;
+            }
+            if (found == 0) return;
+            cur = found;
+            if (i + 1 == target.size()) {
+                mark_subtree_tokens(trie, tok_ids, cur, out_bits);
+            } else {
+                mark_node_tokens(trie, tok_ids, cur, out_bits);
+            }
+        }
+    }
+
+    void mark_ws_prefixed_tool_openers(const std::vector<JsonSchemaVocabIndex::TrieNode>& trie,
+                                       const std::vector<int32_t>& tok_ids,
+                                       uint32_t node_idx,
+                                       int ws_depth,
+                                       std::vector<uint64_t>& out_bits) const {
+        for (const auto& p : tool_opener_prefixes_) {
+            mark_prefix_matches_from(trie, tok_ids, node_idx, p, 0, out_bits);
+        }
+        if (ws_depth >= 16) return;
+        uint32_t child = trie[node_idx].first_child;
+        while (child != 0) {
+            if (detail::is_json_ws(trie[child].byte_val)) {
+                mark_ws_prefixed_tool_openers(trie, tok_ids, child, ws_depth + 1, out_bits);
+            }
+            child = trie[child].next_sibling;
+        }
+    }
+
+    void mark_choice_tool_openers(std::vector<uint64_t>& out_bits) const {
+        for (int32_t tid : tool_opener_token_ids_) {
+            if (tid >= 0 && static_cast<size_t>(tid) < vocab_->vocab_size()) {
+                out_bits[static_cast<size_t>(tid) >> 6] |= (1ULL << (static_cast<size_t>(tid) & 63u));
+            }
+        }
+        if (!tool_opener_prefixes_.empty() && !vocab_->full_trie().empty()) {
+            mark_ws_prefixed_tool_openers(vocab_->full_trie(), vocab_->full_tok_ids(), 0, 0, out_bits);
+        }
+    }
 
     void dfs_trie(const std::vector<JsonSchemaVocabIndex::TrieNode>& trie,
                   const std::vector<int32_t>& tok_ids,
@@ -1773,6 +2028,10 @@ private:
     bool active_ = false;
     bool waiting_for_trigger_ = false;
     int32_t trigger_token_id_ = -1;
+    BranchState branch_ = BranchState::JsonLocked;
+    std::vector<int32_t> tool_opener_token_ids_;
+    std::vector<std::string> tool_opener_prefixes_;
+    std::string matched_tool_prefix_;
     detail::PdaState state_;
     mutable std::unordered_map<uint64_t, CacheEntry> mask_cache_;
 };
@@ -1864,12 +2123,62 @@ inline bool prompt_opens_think_block(const Tokenizer& tok,
     return false;
 }
 
+enum class ToolGrammarMode {
+    JsonOnly,
+    JsonOrToolCall,
+    SkipJsonForToolCall
+};
+
+inline ToolGrammarMode resolve_tool_grammar_mode(const json::Value& req) {
+    if (!req.is_object() || !req.contains("tools") || !req["tools"].is_array() || req["tools"].arr.empty()) {
+        return ToolGrammarMode::JsonOnly;
+    }
+    if (req.contains("tool_choice") && !req["tool_choice"].is_null()) {
+        const auto& tc = req["tool_choice"];
+        if (tc.is_string()) {
+            if (tc.str == "none") return ToolGrammarMode::JsonOnly;
+            if (tc.str == "required") return ToolGrammarMode::SkipJsonForToolCall;
+        } else if (tc.is_object()) {
+            return ToolGrammarMode::SkipJsonForToolCall;
+        }
+    }
+    return ToolGrammarMode::JsonOrToolCall;
+}
+
+inline void collect_tool_call_openers(const Tokenizer& tok,
+                                      std::vector<int32_t>& out_token_ids,
+                                      std::vector<std::string>& out_prefixes) {
+    out_token_ids.clear();
+    out_prefixes.clear();
+    auto add_id = [&](int32_t id) {
+        if (id >= 0 && std::find(out_token_ids.begin(), out_token_ids.end(), id) == out_token_ids.end()) {
+            out_token_ids.push_back(id);
+        }
+    };
+    auto add_prefix = [&](const std::string& p) {
+        if (p.empty()) return;
+        int32_t sp = tok.find_special_or_vocab(p, -1);
+        if (sp >= 0) add_id(sp);
+        if (std::find(out_prefixes.begin(), out_prefixes.end(), p) == out_prefixes.end()) {
+            out_prefixes.push_back(p);
+        }
+    };
+    add_id(tok.invoke_tool_id);
+    if (tok.chat_format == ChatFormat::DeepSeek) {
+        add_prefix("<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "function_calls>");
+        add_prefix("<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" " function_calls>");
+        add_prefix("<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "calls>");
+        add_prefix("<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" " calls>");
+    }
+}
+
 inline std::unique_ptr<JsonSchemaMatcher> build_request_grammar_matcher(
     const ResponseFormatConfig& cfg,
     const JsonSchemaVocabIndex* vocab,
     const Tokenizer& tok,
     const std::vector<int32_t>& prompt_ids,
-    std::string& out_err) {
+    std::string& out_err,
+    bool allow_tool_call = false) {
     out_err.clear();
     if (cfg.type == ResponseFormatType::Text) {
         return nullptr;
@@ -1899,7 +2208,14 @@ inline std::unique_ptr<JsonSchemaMatcher> build_request_grammar_matcher(
             trigger_id = tok.content_text_id;
         }
     }
-    return std::make_unique<JsonSchemaMatcher>(std::move(compiled), vocab, wait_for_trigger, trigger_id);
+    std::vector<int32_t> tool_ids;
+    std::vector<std::string> tool_prefixes;
+    if (allow_tool_call) {
+        collect_tool_call_openers(tok, tool_ids, tool_prefixes);
+    }
+    return std::make_unique<JsonSchemaMatcher>(
+        std::move(compiled), vocab, wait_for_trigger, trigger_id,
+        std::move(tool_ids), std::move(tool_prefixes));
 }
 
 }

@@ -2096,14 +2096,19 @@ class DeepSeekOpenAIServer : public HttpServerBase {
         std::string prompt = tok_.render_chat_for_format(req, img_counts.empty() ? nullptr : &img_counts);
         st->prompt_ids = tok_.encode(prompt);
         if (rf_cfg.type != ResponseFormatType::Text) {
-            std::call_once(json_vocab_once_, [&]() { json_vocab_index_.build(tok_); });
-            std::string g_err;
-            st->grammar = build_request_grammar_matcher(rf_cfg, &json_vocab_index_, tok_, st->prompt_ids, g_err);
-            if (!st->grammar) {
-                metrics_.on_request_error();
-                send_json(fd, 400, std::string("{\"error\":{\"message\":") + json::escape_str(g_err) +
-                                   ",\"type\":\"invalid_request_error\",\"param\":\"response_format\"}}");
-                return;
+            const ToolGrammarMode tg_mode = resolve_tool_grammar_mode(req);
+            if (tg_mode != ToolGrammarMode::SkipJsonForToolCall) {
+                std::call_once(json_vocab_once_, [&]() { json_vocab_index_.build(tok_); });
+                std::string g_err;
+                st->grammar = build_request_grammar_matcher(
+                    rf_cfg, &json_vocab_index_, tok_, st->prompt_ids, g_err,
+                    tg_mode == ToolGrammarMode::JsonOrToolCall);
+                if (!st->grammar) {
+                    metrics_.on_request_error();
+                    send_json(fd, 400, std::string("{\"error\":{\"message\":") + json::escape_str(g_err) +
+                                       ",\"type\":\"invalid_request_error\",\"param\":\"response_format\"}}");
+                    return;
+                }
             }
         }
         if (!st->images.empty()) {

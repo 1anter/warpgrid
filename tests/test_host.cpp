@@ -24209,6 +24209,317 @@ int main() {
             EXPECT_TRUE(!m.accept_bytes("\"\\uD83D\\uDE00\""));
         }
     });
+    run_test("json_schema_tc64_type_with_enum_and_const", []() {
+        std::string err;
+        ink::ResponseFormatConfig cfg;
+        const std::string tc64_req_str =
+            "{\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"movie_review\",\"strict\":true,\"schema\":{"
+            "\"type\":\"object\",\"properties\":{"
+            "\"title\":{\"type\":\"string\"},"
+            "\"year\":{\"type\":\"integer\"},"
+            "\"rating\":{\"type\":\"number\",\"minimum\":0,\"maximum\":10},"
+            "\"genre\":{\"type\":\"string\",\"enum\":[\"action\",\"comedy\",\"drama\",\"horror\",\"sci-fi\",\"thriller\"]},"
+            "\"summary\":{\"type\":\"string\"}"
+            "},\"required\":[\"title\",\"year\",\"rating\",\"genre\",\"summary\"],\"additionalProperties\":false}}}}";
+        auto tc64_req = json::parse(tc64_req_str);
+        EXPECT_TRUE(ink::parse_response_format(tc64_req, cfg, err));
+        EXPECT_TRUE(cfg.type == ink::ResponseFormatType::JsonSchema);
+        auto tc64_schema = ink::JsonSchemaMatcher::compile_schema(cfg.schema, err);
+        EXPECT_TRUE(tc64_schema != nullptr);
+        {
+            ink::JsonSchemaMatcher m(tc64_schema, nullptr);
+            EXPECT_TRUE(m.accept_bytes("{\"title\":\"The Matrix\",\"year\":1999,\"rating\":9.5,\"genre\":\"sci-fi\",\"summary\":\"Classic cyberpunk film.\"}"));
+            EXPECT_TRUE(m.is_complete());
+        }
+        {
+            ink::JsonSchemaMatcher m(tc64_schema, nullptr);
+            EXPECT_TRUE(!m.accept_bytes("{\"title\":\"The Matrix\",\"year\":1999,\"rating\":9.5,\"genre\":\"romance\",\"summary\":\"Classic.\"}"));
+        }
+        {
+            ink::JsonSchemaMatcher m(tc64_schema, nullptr);
+            EXPECT_TRUE(!m.accept_bytes("{\"title\":\"The Matrix\",\"year\":\"1999\",\"rating\":9.5,\"genre\":\"sci-fi\",\"summary\":\"Classic.\"}"));
+        }
+        {
+            ink::JsonSchemaMatcher m(tc64_schema, nullptr);
+            EXPECT_TRUE(!m.accept_bytes("{\"title\":\"The Matrix\",\"year\":1999,\"rating\":9.5,\"genre\":\"sci-fi\",\"summary\":\"Classic.\",\"extra\":1}"));
+        }
+
+        auto typed_const = ink::JsonSchemaMatcher::compile_schema(json::parse("{\"type\":\"string\",\"const\":\"ok\"}"), err);
+        EXPECT_TRUE(typed_const != nullptr);
+        {
+            ink::JsonSchemaMatcher m(typed_const, nullptr);
+            EXPECT_TRUE(m.accept_bytes("\"ok\""));
+            EXPECT_TRUE(m.is_complete());
+        }
+        {
+            ink::JsonSchemaMatcher m(typed_const, nullptr);
+            EXPECT_TRUE(!m.accept_bytes("\"no\""));
+        }
+
+        auto nullable_enum = ink::JsonSchemaMatcher::compile_schema(json::parse("{\"type\":[\"string\",\"null\"],\"enum\":[\"up\",\"down\",null]}"), err);
+        EXPECT_TRUE(nullable_enum != nullptr);
+        {
+            ink::JsonSchemaMatcher m(nullable_enum, nullptr);
+            EXPECT_TRUE(m.accept_bytes("\"up\""));
+            EXPECT_TRUE(m.is_complete());
+        }
+        {
+            ink::JsonSchemaMatcher m(nullable_enum, nullptr);
+            EXPECT_TRUE(m.accept_bytes("null"));
+            EXPECT_TRUE(m.is_complete());
+        }
+
+        auto int_enum = ink::JsonSchemaMatcher::compile_schema(json::parse("{\"type\":\"integer\",\"enum\":[1,2,3]}"), err);
+        EXPECT_TRUE(int_enum != nullptr);
+        {
+            ink::JsonSchemaMatcher m(int_enum, nullptr);
+            EXPECT_TRUE(m.accept_bytes("2"));
+            EXPECT_TRUE(m.is_accepting());
+        }
+
+        EXPECT_TRUE(ink::JsonSchemaMatcher::compile_schema(json::parse("{\"type\":\"bogus\",\"enum\":[\"a\"]}"), err) == nullptr);
+        EXPECT_TRUE(ink::JsonSchemaMatcher::compile_schema(json::parse("{\"type\":\"string\",\"enum\":[1,2]}"), err) == nullptr);
+        EXPECT_TRUE(ink::JsonSchemaMatcher::compile_schema(json::parse("{\"type\":\"integer\",\"const\":\"abc\"}"), err) == nullptr);
+        EXPECT_TRUE(ink::JsonSchemaMatcher::compile_schema(json::parse("{\"enum\":[\"a\"],\"properties\":{}}"), err) == nullptr);
+    });
+    run_test("json_schema_tools_union_qwen4_deepseek_inkling", []() {
+        EXPECT_TRUE(ink::resolve_tool_grammar_mode(json::parse("{}")) == ink::ToolGrammarMode::JsonOnly);
+        EXPECT_TRUE(ink::resolve_tool_grammar_mode(json::parse("{\"tools\":[]}")) == ink::ToolGrammarMode::JsonOnly);
+        EXPECT_TRUE(ink::resolve_tool_grammar_mode(json::parse("{\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\"}}]}")) == ink::ToolGrammarMode::JsonOrToolCall);
+        EXPECT_TRUE(ink::resolve_tool_grammar_mode(json::parse("{\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\"}}],\"tool_choice\":\"auto\"}")) == ink::ToolGrammarMode::JsonOrToolCall);
+        EXPECT_TRUE(ink::resolve_tool_grammar_mode(json::parse("{\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\"}}],\"tool_choice\":\"none\"}")) == ink::ToolGrammarMode::JsonOnly);
+        EXPECT_TRUE(ink::resolve_tool_grammar_mode(json::parse("{\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\"}}],\"tool_choice\":\"required\"}")) == ink::ToolGrammarMode::SkipJsonForToolCall);
+        EXPECT_TRUE(ink::resolve_tool_grammar_mode(json::parse("{\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\"}}],\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"f\"}}}")) == ink::ToolGrammarMode::SkipJsonForToolCall);
+
+        ink::ResponseFormatConfig rf_cfg;
+        std::string err;
+        EXPECT_TRUE(ink::parse_response_format(
+            json::parse("{\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"flag\",\"strict\":true,\"schema\":{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}},\"required\":[\"ok\"],\"additionalProperties\":false}}}}"),
+            rf_cfg, err));
+
+        auto check_allowed = [](const std::vector<uint64_t>& mask, int32_t id) {
+            return ((mask[(size_t)id >> 6] >> ((size_t)id & 63u)) & 1ULL) != 0;
+        };
+
+        {
+            std::string tok_path = "/tmp/wg_test_qwen4_union_tok.json";
+            {
+                std::ofstream ofs(tok_path);
+                ofs << R"({
+                  "model": {
+                    "type": "BPE",
+                    "vocab": {
+                      "{": 0, "}": 1, "{\"ok\":": 2, "true}": 3, "\n": 4, "```": 5, "Sure": 6
+                    },
+                    "merges": []
+                  },
+                  "added_tokens": [
+                    {"id": 7, "content": "<|im_start|>", "special": true},
+                    {"id": 8, "content": "<|im_end|>", "special": true},
+                    {"id": 9, "content": "<think>", "special": true},
+                    {"id": 10, "content": "</think>", "special": true},
+                    {"id": 11, "content": "<tool_call>", "special": true},
+                    {"id": 12, "content": "</tool_call>", "special": true}
+                  ]
+                })";
+            }
+            ink::Tokenizer tok;
+            tok.load(tok_path);
+            tok.set_chat_template(ink::Tokenizer::ChatTemplate::Qwen4);
+            ink::JsonSchemaVocabIndex vidx;
+            vidx.build(tok);
+
+            std::vector<int32_t> prompt_open_think = {9, 4};
+            auto m_json = ink::build_request_grammar_matcher(rf_cfg, &vidx, tok, prompt_open_think, err, true);
+            EXPECT_TRUE(m_json != nullptr);
+            EXPECT_TRUE(!m_json->is_constraining());
+            m_json->on_token(6);
+            EXPECT_TRUE(!m_json->is_constraining());
+            m_json->on_token(10);
+            EXPECT_TRUE(m_json->is_constraining());
+
+            std::vector<uint64_t> mask;
+            m_json->compute_allowed_mask(mask);
+            EXPECT_TRUE(check_allowed(mask, 0));
+            EXPECT_TRUE(check_allowed(mask, 2));
+            EXPECT_TRUE(check_allowed(mask, 4));
+            EXPECT_TRUE(check_allowed(mask, 11));
+            EXPECT_TRUE(!check_allowed(mask, 5));
+            EXPECT_TRUE(!check_allowed(mask, 6));
+
+            m_json->on_token(4);
+            m_json->compute_allowed_mask(mask);
+            EXPECT_TRUE(check_allowed(mask, 11));
+            EXPECT_TRUE(check_allowed(mask, 2));
+            EXPECT_TRUE(!check_allowed(mask, 5));
+
+            m_json->on_token(2);
+            m_json->compute_allowed_mask(mask);
+            EXPECT_TRUE(!check_allowed(mask, 11));
+            EXPECT_TRUE(!check_allowed(mask, 5));
+            EXPECT_TRUE(check_allowed(mask, 3));
+
+            m_json->on_token(3);
+            EXPECT_TRUE(m_json->is_complete());
+            m_json->compute_allowed_mask(mask);
+            EXPECT_TRUE(check_allowed(mask, 8));
+            EXPECT_TRUE(!check_allowed(mask, 11));
+            EXPECT_TRUE(!check_allowed(mask, 5));
+
+            auto m_tool = ink::build_request_grammar_matcher(rf_cfg, &vidx, tok, prompt_open_think, err, true);
+            EXPECT_TRUE(m_tool != nullptr);
+            m_tool->on_token(10);
+            EXPECT_TRUE(m_tool->is_constraining());
+            m_tool->on_token(4);
+            EXPECT_TRUE(m_tool->is_constraining());
+            m_tool->on_token(11);
+            EXPECT_TRUE(!m_tool->is_active());
+            EXPECT_TRUE(!m_tool->is_constraining());
+
+            auto m_none = ink::build_request_grammar_matcher(rf_cfg, &vidx, tok, prompt_open_think, err, false);
+            EXPECT_TRUE(m_none != nullptr);
+            m_none->on_token(10);
+            m_none->compute_allowed_mask(mask);
+            EXPECT_TRUE(!check_allowed(mask, 11));
+            EXPECT_TRUE(check_allowed(mask, 0));
+            EXPECT_TRUE(!check_allowed(mask, 5));
+
+            std::remove(tok_path.c_str());
+        }
+
+        {
+            std::string tok_path = "/tmp/wg_test_ds41_union_tok.json";
+            {
+                std::ofstream ofs(tok_path);
+                ofs << R"({
+                  "model": {
+                    "type": "BPE",
+                    "vocab": {
+                      "{": 0, "}": 1, "{\"ok\":": 2, "true}": 3, "\n": 4, "```": 5, "Sure": 6,
+                      "<\uff5cDSML\uff5c": 7, "function_calls>": 8, " calls>": 9
+                    },
+                    "merges": []
+                  },
+                  "added_tokens": [
+                    {"id": 10, "content": "<think>", "special": true},
+                    {"id": 11, "content": "</think>", "special": true},
+                    {"id": 12, "content": "<\uff5cend\u2581of\u2581sentence\uff5c>", "special": true}
+                  ]
+                })";
+            }
+            ink::Tokenizer tok;
+            tok.load(tok_path);
+            tok.configure_deepseek_format();
+            ink::JsonSchemaVocabIndex vidx;
+            vidx.build(tok);
+
+            std::vector<int32_t> prompt_open_think = {10, 4};
+            auto m_json = ink::build_request_grammar_matcher(rf_cfg, &vidx, tok, prompt_open_think, err, true);
+            EXPECT_TRUE(m_json != nullptr);
+            m_json->on_token(11);
+            EXPECT_TRUE(m_json->is_constraining());
+
+            std::vector<uint64_t> mask;
+            m_json->compute_allowed_mask(mask);
+            EXPECT_TRUE(check_allowed(mask, 0));
+            EXPECT_TRUE(check_allowed(mask, 2));
+            EXPECT_TRUE(check_allowed(mask, 4));
+            EXPECT_TRUE(check_allowed(mask, 7));
+            EXPECT_TRUE(!check_allowed(mask, 5));
+            EXPECT_TRUE(!check_allowed(mask, 6));
+
+            m_json->on_token(2);
+            m_json->compute_allowed_mask(mask);
+            EXPECT_TRUE(!check_allowed(mask, 7));
+            EXPECT_TRUE(check_allowed(mask, 3));
+            m_json->on_token(3);
+            EXPECT_TRUE(m_json->is_complete());
+
+            auto m_tool = ink::build_request_grammar_matcher(rf_cfg, &vidx, tok, prompt_open_think, err, true);
+            EXPECT_TRUE(m_tool != nullptr);
+            m_tool->on_token(11);
+            m_tool->on_token(4);
+            m_tool->on_token(7);
+            EXPECT_TRUE(m_tool->is_active());
+            EXPECT_TRUE(m_tool->is_constraining());
+            m_tool->compute_allowed_mask(mask);
+            EXPECT_TRUE(check_allowed(mask, 8));
+            EXPECT_TRUE(check_allowed(mask, 9));
+            EXPECT_TRUE(!check_allowed(mask, 0));
+            EXPECT_TRUE(!check_allowed(mask, 5));
+            m_tool->on_token(8);
+            EXPECT_TRUE(!m_tool->is_active());
+            EXPECT_TRUE(!m_tool->is_constraining());
+
+            std::remove(tok_path.c_str());
+        }
+
+        {
+            std::string tok_path = "/tmp/wg_test_inkling_union_tok.json";
+            {
+                std::ofstream ofs(tok_path);
+                ofs << R"({
+                  "model": {
+                    "type": "BPE",
+                    "vocab": {
+                      "{": 0, "}": 1, "{\"ok\":": 2, "true}": 3, "\n": 4, "```": 5, "Sure": 6
+                    },
+                    "merges": []
+                  },
+                  "added_tokens": [
+                    {"id": 7, "content": "<|content_thinking|>", "special": true},
+                    {"id": 8, "content": "<|content_text|>", "special": true},
+                    {"id": 9, "content": "<|content_invoke_tool_json|>", "special": true},
+                    {"id": 10, "content": "<|call|>", "special": true},
+                    {"id": 11, "content": "<|content_model_end_sampling|>", "special": true}
+                  ]
+                })";
+            }
+            ink::Tokenizer tok;
+            tok.load(tok_path);
+            ink::JsonSchemaVocabIndex vidx;
+            vidx.build(tok);
+
+            std::vector<int32_t> prompt_no_think = {8};
+            auto m_json = ink::build_request_grammar_matcher(rf_cfg, &vidx, tok, prompt_no_think, err, true);
+            EXPECT_TRUE(m_json != nullptr);
+            EXPECT_TRUE(m_json->is_constraining());
+
+            std::vector<uint64_t> mask;
+            m_json->compute_allowed_mask(mask);
+            EXPECT_TRUE(check_allowed(mask, 0));
+            EXPECT_TRUE(check_allowed(mask, 2));
+            EXPECT_TRUE(check_allowed(mask, 9));
+            EXPECT_TRUE(!check_allowed(mask, 10));
+            EXPECT_TRUE(!check_allowed(mask, 5));
+            EXPECT_TRUE(!check_allowed(mask, 6));
+
+            m_json->on_token(2);
+            m_json->compute_allowed_mask(mask);
+            EXPECT_TRUE(!check_allowed(mask, 9));
+            EXPECT_TRUE(!check_allowed(mask, 10));
+            EXPECT_TRUE(check_allowed(mask, 3));
+            m_json->on_token(3);
+            EXPECT_TRUE(m_json->is_complete());
+
+            auto m_tool_invoke = ink::build_request_grammar_matcher(rf_cfg, &vidx, tok, prompt_no_think, err, true);
+            EXPECT_TRUE(m_tool_invoke != nullptr);
+            m_tool_invoke->on_token(9);
+            EXPECT_TRUE(!m_tool_invoke->is_active());
+
+            std::vector<int32_t> prompt_think = {7};
+            auto m_think_tool = ink::build_request_grammar_matcher(rf_cfg, &vidx, tok, prompt_think, err, true);
+            EXPECT_TRUE(m_think_tool != nullptr);
+            EXPECT_TRUE(!m_think_tool->is_constraining());
+            m_think_tool->on_token(6);
+            EXPECT_TRUE(!m_think_tool->is_constraining());
+            m_think_tool->on_token(9);
+            EXPECT_TRUE(!m_think_tool->is_active());
+            EXPECT_TRUE(!m_think_tool->is_constraining());
+
+            std::remove(tok_path.c_str());
+        }
+    });
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

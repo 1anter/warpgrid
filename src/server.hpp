@@ -1557,14 +1557,19 @@ class OpenAIServer : public HttpServerBase {
             tok_.thinking_id, tok_.thinking_end_id, tok_.end_message_id,
             tok_.prompt_opens_thinking(st->prompt_ids));
         if (rf_cfg.type != ResponseFormatType::Text) {
-            std::call_once(json_vocab_once_, [&]() { json_vocab_index_.build(tok_); });
-            std::string g_err;
-            st->grammar = build_request_grammar_matcher(rf_cfg, &json_vocab_index_, tok_, st->prompt_ids, g_err);
-            if (!st->grammar) {
-                metrics_.on_request_error();
-                send_json(fd, 400, std::string("{\"error\":{\"message\":") + json::escape_str(g_err) +
-                                   ",\"type\":\"invalid_request_error\",\"param\":\"response_format\"}}");
-                return;
+            const ToolGrammarMode tg_mode = resolve_tool_grammar_mode(req);
+            if (tg_mode != ToolGrammarMode::SkipJsonForToolCall) {
+                std::call_once(json_vocab_once_, [&]() { json_vocab_index_.build(tok_); });
+                std::string g_err;
+                st->grammar = build_request_grammar_matcher(
+                    rf_cfg, &json_vocab_index_, tok_, st->prompt_ids, g_err,
+                    tg_mode == ToolGrammarMode::JsonOrToolCall);
+                if (!st->grammar) {
+                    metrics_.on_request_error();
+                    send_json(fd, 400, std::string("{\"error\":{\"message\":") + json::escape_str(g_err) +
+                                       ",\"type\":\"invalid_request_error\",\"param\":\"response_format\"}}");
+                    return;
+                }
             }
         }
         if (prefill_scout_.enabled() && st->images.empty()) {
