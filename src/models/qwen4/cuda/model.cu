@@ -2582,18 +2582,8 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         prefix_gb_env_set = true;
         prefix_gb_env = std::atof(pg);
     }
-    double eff_hicache_ram_gb = hicache_ram_gb;
-    if (eff_hicache_ram_gb < 0.0) {
-        if (const char* hc_env = std::getenv("WARPGRID_Q4_HICACHE_RAM_GB")) {
-            double v = std::atof(hc_env);
-            if (std::isfinite(v) && v >= 0.0) eff_hicache_ram_gb = v;
-        }
-    }
-    double hicache_headroom_gb = 4.0;
-    if (const char* hg = std::getenv("WARPGRID_Q4_PRELOAD_HEADROOM_GB")) {
-        double v = std::atof(hg);
-        if (std::isfinite(v) && v > 0.0) hicache_headroom_gb = std::clamp(v, 2.0, 1024.0);
-    }
+    const double eff_hicache_ram_gb = resolve_hicache_ram_gb_from_env(hicache_ram_gb);
+    const double hicache_headroom_gb = resolve_hicache_headroom_gb_from_env();
 
     const size_t blk_kv_elems = (size_t)kKvBlockSize * (size_t)kv_heads_loc * (size_t)cfg.head_dim;
     const size_t blk_sc_elems = (size_t)kKvBlockSize * (size_t)kv_heads_loc;
@@ -2701,12 +2691,14 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
     };
 
     const bool defer_host_hicache =
+        !xstream.mapped &&
         (prefix_cache_env != 0) &&
         ((eff_hicache_ram_gb > 0.0) || (eff_hicache_ram_gb < 0.0 && low_mem && vram_total_gib <= 16.5 && prefix_cache_env != 1));
 
     if (!defer_host_hicache) {
         HiCacheBudgetRequest pre_req{};
         pre_req.low_mem = low_mem;
+        pre_req.unified_memory = xstream.mapped;
         pre_req.vram_total_gib = vram_total_gib;
         pre_req.host_mem_avail_gib = 0.0;
         pre_req.requested_ram_gb = eff_hicache_ram_gb;
@@ -2719,6 +2711,9 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         pre_req.prefix_gb_env_set = prefix_gb_env_set;
         pre_req.prefix_gb_env = prefix_gb_env;
         HiCachePlan pre_plan = compute_hicache_plan(pre_req);
+        if (xstream.mapped && eff_hicache_ram_gb > 0.0) {
+            fprintf(stderr, "[warpgrid-qwen4] HiCache Tier-2 Host RAM bypassed on UMA GPU (zero-copy unified memory)\n");
+        }
         if (pre_plan.enabled && !pre_plan.host_backed) {
             constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
             const double one_snap_gib = (double)bytes_per_snapshot / kGiB;
@@ -2731,7 +2726,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
                     free_after_pool_gib = std::max(0.0, (double)pc_free / kGiB - pre_plan.kv_pool_gib);
                 }
                 pre_plan.num_snapshots = compute_budgeted_num_snapshots(
-                    free_after_pool_gib * 0.75, one_snap_gib, /*min_snaps=*/4, /*max_snaps=*/128, 0.25);
+                    free_after_pool_gib * 0.75, one_snap_gib, 4, 128, 0.25);
             }
             if (tp_size > 1) {
                 int32_t agreed_snaps = static_cast<int32_t>(pre_plan.num_snapshots);
@@ -2874,13 +2869,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         // WARPGRID_Q4_PRELOAD_HEADROOM_GB, clamped to [2.0, 1024.0] GiB, overflow-safe subtraction)
         // — eliminates silent cold-NVMe cliffs while preserving OS stability.
         const size_t ram_pool_bytes = static_cast<size_t>(num_ram_slots) * layout.slot_stride;
-        double preload_headroom_gb = 4.0;
-        if (const char* hg = std::getenv("WARPGRID_Q4_PRELOAD_HEADROOM_GB")) {
-            double v = std::atof(hg);
-            if (std::isfinite(v) && v > 0.0) {
-                preload_headroom_gb = std::clamp(v, 2.0, 1024.0);
-            }
-        }
+        const double preload_headroom_gb = hicache_headroom_gb;
         const size_t preload_headroom_bytes = static_cast<size_t>(preload_headroom_gb * 1024.0 * 1024.0 * 1024.0);
         bool preload_all_ram = mem_known &&
                                (num_ram_slots >= total_experts) &&
@@ -2935,6 +2924,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
     if (defer_host_hicache) {
         HiCacheBudgetRequest hc_req{};
         hc_req.low_mem = low_mem;
+        hc_req.unified_memory = xstream.mapped;
         hc_req.vram_total_gib = vram_total_gib;
         bool mem_ok = false;
         hc_req.host_mem_avail_gib = read_host_mem_available_gib(&mem_ok);
@@ -2962,10 +2952,12 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
     if (!ssd_cache_dir.empty()) {
         const bool pool_ready = (num_snapshots > 0) &&
                                 !(kv_dtype == KvDtype::FP8 ? kv_pool_k_fp8.empty() : kv_pool_k.empty());
-        if (tp_size != 1) {
-            fprintf(stderr, "[warpgrid-qwen4] NVMe SSD prefix cache skipped: currently supported for tp_size=1 only\n");
-        } else if (!pool_ready) {
-            fprintf(stderr, "[warpgrid-qwen4] NVMe SSD prefix cache skipped: prefix cache pool is disabled\n");
+        if (!hicache_should_use_tier3_ssd(ssd_cache_dir, pool_ready, tp_size)) {
+            if (tp_size != 1) {
+                fprintf(stderr, "[warpgrid-qwen4] NVMe SSD prefix cache skipped: currently supported for tp_size=1 only\n");
+            } else {
+                fprintf(stderr, "[warpgrid-qwen4] NVMe SSD prefix cache skipped: prefix cache pool is disabled\n");
+            }
         } else {
             Sha256Hasher sha;
             const char tag[] = "WG-QWEN4-CUDA-HICACHE-V1";
@@ -2989,73 +2981,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             hash_i32(dense_nvfp4_prequant ? 1 : 0);
             hash_i32(fast_fp8 ? 1 : 0);
             hash_i32(static_cast<int32_t>(tc_dtype));
-            auto hash_file_sample = [&](const std::string& p) {
-                std::ifstream sf(p, std::ios::binary);
-                if (!sf) return;
-                sf.seekg(0, std::ios::end);
-                const std::streamoff fsz = sf.tellg();
-                if (fsz <= 0) return;
-                uint64_t fsz_u64 = static_cast<uint64_t>(fsz);
-                sha.update(&fsz_u64, sizeof(fsz_u64));
-                try {
-                    auto ftime = std::filesystem::last_write_time(p).time_since_epoch().count();
-                    sha.update(&ftime, sizeof(ftime));
-                } catch (...) {}
-                // For safetensors files, hash the full JSON header (up to 4 MiB) plus 8 evenly-spaced
-                // 4 KiB payload samples (matching fast startup without reading 15+ GiB on every boot).
-                constexpr int kNumSamples = 8;
-                char sbuf[4096];
-                sf.seekg(0, std::ios::beg);
-                if (p.size() >= 12 && p.compare(p.size() - 12, 12, ".safetensors") == 0 && fsz >= 8) {
-                    uint64_t hdr_len = 0;
-                    sf.read(reinterpret_cast<char*>(&hdr_len), 8);
-                    if (sf.gcount() == 8) {
-                        sha.update(&hdr_len, 8);
-                        const uint64_t cap_hdr = std::min<uint64_t>(hdr_len, 4ULL * 1024ULL * 1024ULL);
-                        uint64_t rem = cap_hdr;
-                        while (rem > 0 && sf) {
-                            const size_t chunk = static_cast<size_t>(std::min<uint64_t>(rem, sizeof(sbuf)));
-                            sf.read(sbuf, static_cast<std::streamsize>(chunk));
-                            const std::streamsize got = sf.gcount();
-                            if (got <= 0) break;
-                            sha.update(sbuf, static_cast<size_t>(got));
-                            rem -= static_cast<uint64_t>(got);
-                        }
-                    }
-                }
-                for (int si = 0; si < kNumSamples; ++si) {
-                    const std::streamoff max_off = std::max<std::streamoff>(0, fsz - (std::streamoff)sizeof(sbuf));
-                    const std::streamoff off = (kNumSamples > 1)
-                        ? static_cast<std::streamoff>((static_cast<uint64_t>(max_off) * static_cast<uint64_t>(si)) /
-                                                      static_cast<uint64_t>(kNumSamples - 1))
-                        : 0;
-                    sf.clear();
-                    sf.seekg(off, std::ios::beg);
-                    sf.read(sbuf, sizeof(sbuf));
-                    if (sf.gcount() > 0) sha.update(sbuf, static_cast<size_t>(sf.gcount()));
-                }
-            };
-            hash_file_sample(model_dir + "/config.json");
-            hash_file_sample(model_dir + "/tokenizer.json");
-            hash_file_sample(model_dir + "/model.safetensors.index.json");
-            // Hash sorted weight shards (filename, size, mtime, full safetensors header, and 8
-            // multi-point payload samples) for fast startup fingerprinting across sharded checkpoints.
-            std::vector<std::string> shard_paths;
-            try {
-                for (const auto& ent : std::filesystem::directory_iterator(model_dir)) {
-                    if (!ent.is_regular_file()) continue;
-                    std::string fname = ent.path().filename().string();
-                    if (fname.size() >= 12 && fname.compare(fname.size() - 12, 12, ".safetensors") == 0) {
-                        shard_paths.push_back(ent.path().string());
-                    }
-                }
-            } catch (...) {}
-            std::sort(shard_paths.begin(), shard_paths.end());
-            for (const auto& sp : shard_paths) {
-                std::string bname = std::filesystem::path(sp).filename().string();
-                sha.update(bname.data(), bname.size());
-                hash_file_sample(sp);
-            }
+            hicache_hash_checkpoint_files(sha, model_dir);
             const uint64_t fp = sha.finalize_u64();
             ssd_cache.init(ssd_cache_dir, fp, ssd_cache_gb);
             if (ssd_cache.enabled()) {

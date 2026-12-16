@@ -889,16 +889,19 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
     }
 
     max_blocks_per_seq = (max_seq_len + 63) / 64;
+    const size_t kSnapHostAlign = 256;
+    auto snap_host_round = [&](size_t b) { return (b + kSnapHostAlign - 1) & ~(kSnapHostAlign - 1); };
+    bool allow_host_snaps = true;
+    if (const char* env_hs = std::getenv("WARPGRID_HOST_SNAPSHOTS")) allow_host_snaps = (env_hs[0] != '0');
+    if (tp_size > 1) allow_host_snaps = false;
+    const double eff_hicache_ram_gb = resolve_hicache_ram_gb_from_env(hicache_ram_gb, nullptr);
+    const double hicache_headroom_gb = resolve_hicache_headroom_gb_from_env(nullptr);
+    if (eff_hicache_ram_gb == 0.0) allow_host_snaps = false;
+    if (integrated_gpu && eff_hicache_ram_gb > 0.0) {
+        fprintf(stderr, "[warpgrid] HiCache Tier-2 Host RAM bypassed on UMA GPU (zero-copy unified memory)\n");
+    }
+    SnapshotStoragePlan sp{};
     {
-        // Single-slot --low-mem gets 2 boundary snapshots (cp_prev + cp_end) so a follow-up whose last
-        // <=64 tokens differ (NIAH question, new user turn) still hits. Snapshot 0 stays in VRAM exactly
-        // as before; snapshot 1 lives in pinned host RAM (~105 MiB for Inkling Q3 at max_chunk=256), so
-        // the VRAM budget and the hybrid expert pool are unchanged. WARPGRID_HOST_SNAPSHOTS=0 disables it.
-        bool allow_host_snaps = true;
-        if (const char* env_hs = std::getenv("WARPGRID_HOST_SNAPSHOTS")) allow_host_snaps = (env_hs[0] != '0');
-        // TP ranks must agree on num_snapshots/snapshots_in_vram: a per-rank cudaHostAlloc failure would
-        // otherwise leave rank 0 with 2 snapshots and another rank with 1. The pinned-host tier is TP=1 only.
-        if (tp_size > 1) allow_host_snaps = false;
         double avail_snap_gib = 0.0;
         double one_snap_gib = 0.0;
         if (!low_mem) {
@@ -926,7 +929,6 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
             if (!dflash2_dir.empty()) {
                 snap_bytes += 5u * 2072u * 2u * kvd * sizeof(__nv_bfloat16);
             }
-            // Reserve mandatory paged global KV pool (full_blocks when max_slots <= 8, or min 1 seq when > 8).
             size_t global_blk_bytes = (size_t)n_global_est *
                 global_kv_block_bytes(cfg.num_key_value_heads, cfg.head_dim, kv_int4);
             size_t mandatory_global_blocks = (kv_budget_gb <= 0.0 && max_slots <= 8)
@@ -944,53 +946,16 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
                 avail_snap_gib = headroom_gib * 0.75;
             }
         }
-        SnapshotStoragePlan sp = plan_snapshot_storage(low_mem, max_slots, allow_host_snaps, avail_snap_gib, one_snap_gib);
+        sp = plan_snapshot_storage(low_mem, max_slots, allow_host_snaps && !integrated_gpu, avail_snap_gib, one_snap_gib);
         if (tp_size > 1) {
             int32_t agreed_snaps = static_cast<int32_t>(sp.total);
             tp_comm.ctrl.sync_startup_int_min(tp_size, tp_rank, static_cast<int32_t>(sp.total), agreed_snaps);
             sp.total = std::max(0, static_cast<int>(agreed_snaps));
             sp.in_vram = std::min(sp.in_vram, sp.total);
         }
-        num_snapshots = sp.total;
-        snapshots_in_vram = sp.in_vram;
     }
-    const int host_snaps = num_snapshots - snapshots_in_vram;
-    const size_t kSnapHostAlign = 256;
-    auto snap_host_round = [&](size_t b) { return (b + kSnapHostAlign - 1) & ~(kSnapHostAlign - 1); };
-    if (host_snaps > 0) {
-        const size_t kvd = (size_t)cfg.num_key_value_heads * cfg.head_dim;
-        size_t host_bytes = 0;
-        for (size_t v = 0; v < visits.size(); ++v) {
-            if (cfg.is_local(visits[v].first)) {
-                size_t pos = (size_t)host_snaps * (size_t)(cfg.sliding_window_size + max_batch_tokens);
-                if (local_kv_fp8) {
-                    host_bytes += 2 * snap_host_round(pos * kvd);
-                    host_bytes += 2 * snap_host_round(pos * cfg.num_key_value_heads * sizeof(float));
-                } else {
-                    host_bytes += 2 * snap_host_round(pos * kvd * sizeof(__nv_bfloat16));
-                }
-            }
-            host_bytes += 2 * snap_host_round((size_t)host_snaps * 3 * kvd * sizeof(__nv_bfloat16));
-            host_bytes += 2 * snap_host_round((size_t)host_snaps * 3 * cfg.hidden_size * sizeof(__nv_bfloat16));
-        }
-        if (cudaHostAlloc(&snap_host_arena, host_bytes, cudaHostAllocDefault) != cudaSuccess) {
-            cudaGetLastError();
-            snap_host_arena = nullptr;
-            fprintf(stderr, "[warpgrid] Note: could not pin %.1f MiB host RAM for prefix snapshot %d; keeping %d snapshot(s)\n",
-                    (double)host_bytes / (1024.0 * 1024.0), snapshots_in_vram, snapshots_in_vram);
-            num_snapshots = snapshots_in_vram;
-        } else {
-            fprintf(stderr, "[warpgrid] Prefix snapshots: %d (VRAM=%d, pinned host=%d, %.1f MiB host RAM, +0 VRAM)\n",
-                    num_snapshots, snapshots_in_vram, host_snaps, (double)host_bytes / (1024.0 * 1024.0));
-        }
-    }
-    size_t snap_host_off = 0;
-    auto carve_snap_host = [&](size_t bytes) -> void* {
-        if (snap_host_arena == nullptr) return nullptr;
-        void* p = static_cast<uint8_t*>(snap_host_arena) + snap_host_off;
-        snap_host_off += snap_host_round(bytes);
-        return p;
-    };
+    snapshots_in_vram = sp.in_vram;
+    num_snapshots = snapshots_in_vram;
 
     caches.resize(visits.size());
     kv_bytes_total = 0;
@@ -1046,38 +1011,18 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
                 vc.local_v_sc_prefill_snap = (float*)alloc_gpu(sc_sz);
                 kv_bytes_total += 2 * kv_fp8_sz + 2 * sc_sz;
                 fixed_kv_bytes += 2 * kv_fp8_sz + 2 * sc_sz;
-                if (snap_host_arena) {
-                    size_t h_pos = (size_t)host_snaps * vc.cap;
-                    size_t h_kv = h_pos * cfg.num_key_value_heads * cfg.head_dim * sizeof(uint8_t);
-                    size_t h_sc = h_pos * cfg.num_key_value_heads * sizeof(float);
-                    vc.local_k_prefill_snap_fp8_h = (uint8_t*)carve_snap_host(h_kv);
-                    vc.local_v_prefill_snap_fp8_h = (uint8_t*)carve_snap_host(h_kv);
-                    vc.local_k_sc_prefill_snap_h = (float*)carve_snap_host(h_sc);
-                    vc.local_v_sc_prefill_snap_h = (float*)carve_snap_host(h_sc);
-                }
             } else {
                 size_t kv_sz = (size_t)snapshots_in_vram * vc.cap * cfg.num_key_value_heads * cfg.head_dim * sizeof(__nv_bfloat16);
                 vc.local_k_prefill_snap = (__nv_bfloat16*)alloc_gpu(kv_sz);
                 vc.local_v_prefill_snap = (__nv_bfloat16*)alloc_gpu(kv_sz);
                 kv_bytes_total += 2 * kv_sz;
                 fixed_kv_bytes += 2 * kv_sz;
-                if (snap_host_arena) {
-                    size_t h_kv = (size_t)host_snaps * vc.cap * cfg.num_key_value_heads * cfg.head_dim * sizeof(__nv_bfloat16);
-                    vc.local_k_prefill_snap_h = (__nv_bfloat16*)carve_snap_host(h_kv);
-                    vc.local_v_prefill_snap_h = (__nv_bfloat16*)carve_snap_host(h_kv);
-                }
             }
         }
         vc.k_conv_prefill_snap = (__nv_bfloat16*)alloc_gpu((size_t)snapshots_in_vram * 3 * kv_dim * sizeof(__nv_bfloat16));
         vc.v_conv_prefill_snap = (__nv_bfloat16*)alloc_gpu((size_t)snapshots_in_vram * 3 * kv_dim * sizeof(__nv_bfloat16));
         vc.attn_conv_prefill_snap = (__nv_bfloat16*)alloc_gpu((size_t)snapshots_in_vram * 3 * cfg.hidden_size * sizeof(__nv_bfloat16));
         vc.mlp_conv_prefill_snap = (__nv_bfloat16*)alloc_gpu((size_t)snapshots_in_vram * 3 * cfg.hidden_size * sizeof(__nv_bfloat16));
-        if (snap_host_arena) {
-            vc.k_conv_prefill_snap_h = (__nv_bfloat16*)carve_snap_host((size_t)host_snaps * 3 * kv_dim * sizeof(__nv_bfloat16));
-            vc.v_conv_prefill_snap_h = (__nv_bfloat16*)carve_snap_host((size_t)host_snaps * 3 * kv_dim * sizeof(__nv_bfloat16));
-            vc.attn_conv_prefill_snap_h = (__nv_bfloat16*)carve_snap_host((size_t)host_snaps * 3 * cfg.hidden_size * sizeof(__nv_bfloat16));
-            vc.mlp_conv_prefill_snap_h = (__nv_bfloat16*)carve_snap_host((size_t)host_snaps * 3 * cfg.hidden_size * sizeof(__nv_bfloat16));
-        }
     }
 
     size_t free_mem = 0, total_mem = 0;
@@ -1341,29 +1286,7 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         if (tp_size == 1 && unembed_bf16x != nullptr) {
             dspark.target_unembed_bf16x = unembed_bf16x;
         }
-        dspark.alloc_df2_snapshots(num_snapshots, snapshots_in_vram);
-        // If the DFlash2 host tier could not be pinned, df2_num_snapshots falls back to the VRAM count.
-        // Shrink the target's snapshot count to match so the server never marks a snapshot id valid for
-        // DFlash2 without drafter storage behind it. df2_num_snapshots == 0 means DFlash2 snapshots were
-        // not allocated at all (not a host-tier failure); keep the target snapshots then. Only reachable
-        // with tp_size == 1 (host tier is disabled for TP>1), so ranks cannot diverge here.
-        if (dspark.df2_num_snapshots > 0 && dspark.df2_num_snapshots < num_snapshots) {
-            fprintf(stderr, "[warpgrid] Note: DFlash2 host snapshot tier unavailable; prefix snapshots %d -> %d\n",
-                    num_snapshots, dspark.df2_num_snapshots);
-            num_snapshots = dspark.df2_num_snapshots;
-            snapshots_in_vram = std::min(snapshots_in_vram, num_snapshots);
-            if (num_snapshots <= snapshots_in_vram && snap_host_arena != nullptr) {
-                for (auto& vc : caches) {
-                    vc.local_k_prefill_snap_fp8_h = vc.local_v_prefill_snap_fp8_h = nullptr;
-                    vc.local_k_sc_prefill_snap_h = vc.local_v_sc_prefill_snap_h = nullptr;
-                    vc.local_k_prefill_snap_h = vc.local_v_prefill_snap_h = nullptr;
-                    vc.k_conv_prefill_snap_h = vc.v_conv_prefill_snap_h = nullptr;
-                    vc.attn_conv_prefill_snap_h = vc.mlp_conv_prefill_snap_h = nullptr;
-                }
-                cudaFreeHost(snap_host_arena);
-                snap_host_arena = nullptr;
-            }
-        }
+        dspark.alloc_df2_snapshots(snapshots_in_vram, snapshots_in_vram);
     } else if (draft_k > 0 && tp_rank == 0) {
         if (low_mem && unembed_w == nullptr) {
             fprintf(stderr, "[warpgrid] Legacy DSpark drafter requires full BF16 unembed; use --dflash2 in --low-mem mode\n");
@@ -1399,6 +1322,137 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
             tier_mgr.set_freq_profile(default_expert_freq_profile_path(ssd_cache_dir, tier_fp), tier_fp);
         }
         tier_mgr.finalize_allocations(vram_budget_gb, ram_budget_gb, cpu_threads, cpu_moe_max_m, stream);
+    }
+
+    if (allow_host_snaps && !integrated_gpu) {
+        num_snapshots = sp.total;
+        const size_t kvd = (size_t)cfg.num_key_value_heads * cfg.head_dim;
+        size_t per_snap_bytes = 0;
+        for (size_t v = 0; v < visits.size(); ++v) {
+            if (cfg.is_local(visits[v].first)) {
+                size_t pos = (size_t)(cfg.sliding_window_size + max_batch_tokens);
+                if (local_kv_fp8) {
+                    per_snap_bytes += 2 * snap_host_round(pos * kvd);
+                    per_snap_bytes += 2 * snap_host_round(pos * cfg.num_key_value_heads * sizeof(float));
+                } else {
+                    per_snap_bytes += 2 * snap_host_round(pos * kvd * sizeof(__nv_bfloat16));
+                }
+            }
+            per_snap_bytes += 2 * snap_host_round(3 * kvd * sizeof(__nv_bfloat16));
+            per_snap_bytes += 2 * snap_host_round(3 * (size_t)cfg.hidden_size * sizeof(__nv_bfloat16));
+        }
+        if (!dflash2_dir.empty() && tp_rank == 0 && dspark.df2_mode) {
+            const size_t df2_kvd = (size_t)dspark.df2_kv_heads * (size_t)dspark.df2_head_dim;
+            const size_t df2_one_kv = (size_t)dspark.df2_kv_cap * df2_kvd * (dspark.df2_kv_fp8 ? 1u : sizeof(__nv_bfloat16));
+            const size_t df2_one_sc = dspark.df2_kv_fp8 ? ((size_t)dspark.df2_kv_cap * (size_t)dspark.df2_kv_heads * sizeof(float)) : 0u;
+            per_snap_bytes += (size_t)dspark.df2_num_layers * (2 * snap_host_round(df2_one_kv) + 2 * snap_host_round(df2_one_sc));
+        }
+        size_t hc_free = 0, hc_total = 0;
+        cudaMemGetInfo(&hc_free, &hc_total);
+        const double vram_total_gib = (double)hc_total / (1024.0 * 1024.0 * 1024.0);
+        const size_t bytes_per_blk = (size_t)std::max(1, num_global_visits) *
+            global_kv_block_bytes(cfg.num_key_value_heads, cfg.head_dim, kv_int4);
+        bool mem_ok = false;
+        HiCacheBudgetRequest hc_req{};
+        hc_req.low_mem = low_mem;
+        hc_req.unified_memory = integrated_gpu;
+        hc_req.snapshots_only_host = true;
+        hc_req.vram_total_gib = vram_total_gib;
+        hc_req.host_mem_avail_gib = read_host_mem_available_gib(&mem_ok);
+        hc_req.host_mem_known = mem_ok;
+        hc_req.requested_ram_gb = eff_hicache_ram_gb;
+        hc_req.os_headroom_gb = hicache_headroom_gb;
+        hc_req.max_slots = max_slots;
+        hc_req.max_seq_len = max_seq_len;
+        hc_req.bytes_per_block = bytes_per_blk;
+        hc_req.bytes_per_snapshot = per_snap_bytes;
+        HiCachePlan hc_plan = compute_hicache_plan(hc_req);
+        if (hc_plan.enabled && hc_plan.host_backed) {
+            const int target_total = snapshots_in_vram + hc_plan.num_snapshots;
+            if (target_total > num_snapshots) num_snapshots = target_total;
+        } else if (eff_hicache_ram_gb > 0.0) {
+            num_snapshots = snapshots_in_vram;
+            fprintf(stderr, "[warpgrid] HiCache Tier-2 skipped: %s\n", hc_plan.reason.c_str());
+        } else if (!mem_ok && low_mem && vram_total_gib <= 16.5) {
+            num_snapshots = snapshots_in_vram;
+        }
+
+        const int host_snaps = num_snapshots - snapshots_in_vram;
+        if (host_snaps > 0) {
+            size_t host_bytes = 0;
+            for (size_t v = 0; v < visits.size(); ++v) {
+                if (cfg.is_local(visits[v].first)) {
+                    size_t pos = (size_t)host_snaps * (size_t)(cfg.sliding_window_size + max_batch_tokens);
+                    if (local_kv_fp8) {
+                        host_bytes += 2 * snap_host_round(pos * kvd);
+                        host_bytes += 2 * snap_host_round(pos * cfg.num_key_value_heads * sizeof(float));
+                    } else {
+                        host_bytes += 2 * snap_host_round(pos * kvd * sizeof(__nv_bfloat16));
+                    }
+                }
+                host_bytes += 2 * snap_host_round((size_t)host_snaps * 3 * kvd * sizeof(__nv_bfloat16));
+                host_bytes += 2 * snap_host_round((size_t)host_snaps * 3 * cfg.hidden_size * sizeof(__nv_bfloat16));
+            }
+            if (cudaHostAlloc(&snap_host_arena, host_bytes, cudaHostAllocDefault) != cudaSuccess) {
+                cudaGetLastError();
+                snap_host_arena = nullptr;
+                fprintf(stderr, "[warpgrid] Note: could not pin %.1f MiB host RAM for prefix snapshot %d; keeping %d snapshot(s)\n",
+                        (double)host_bytes / (1024.0 * 1024.0), snapshots_in_vram, snapshots_in_vram);
+                num_snapshots = snapshots_in_vram;
+            } else {
+                fprintf(stderr, "[warpgrid] Prefix snapshots: %d (VRAM=%d, pinned host=%d, %.1f MiB host RAM, +0 VRAM)\n",
+                        num_snapshots, snapshots_in_vram, host_snaps, (double)host_bytes / (1024.0 * 1024.0));
+                size_t snap_host_off = 0;
+                auto carve_snap_host = [&](size_t bytes) -> void* {
+                    void* p = static_cast<uint8_t*>(snap_host_arena) + snap_host_off;
+                    snap_host_off += snap_host_round(bytes);
+                    return p;
+                };
+                for (size_t v = 0; v < visits.size(); ++v) {
+                    auto& vc = caches[v];
+                    if (vc.is_local) {
+                        if (local_kv_fp8) {
+                            size_t h_pos = (size_t)host_snaps * vc.cap;
+                            size_t h_kv = h_pos * cfg.num_key_value_heads * cfg.head_dim * sizeof(uint8_t);
+                            size_t h_sc = h_pos * cfg.num_key_value_heads * sizeof(float);
+                            vc.local_k_prefill_snap_fp8_h = (uint8_t*)carve_snap_host(h_kv);
+                            vc.local_v_prefill_snap_fp8_h = (uint8_t*)carve_snap_host(h_kv);
+                            vc.local_k_sc_prefill_snap_h = (float*)carve_snap_host(h_sc);
+                            vc.local_v_sc_prefill_snap_h = (float*)carve_snap_host(h_sc);
+                        } else {
+                            size_t h_kv = (size_t)host_snaps * vc.cap * cfg.num_key_value_heads * cfg.head_dim * sizeof(__nv_bfloat16);
+                            vc.local_k_prefill_snap_h = (__nv_bfloat16*)carve_snap_host(h_kv);
+                            vc.local_v_prefill_snap_h = (__nv_bfloat16*)carve_snap_host(h_kv);
+                        }
+                    }
+                    vc.k_conv_prefill_snap_h = (__nv_bfloat16*)carve_snap_host((size_t)host_snaps * 3 * kv_dim * sizeof(__nv_bfloat16));
+                    vc.v_conv_prefill_snap_h = (__nv_bfloat16*)carve_snap_host((size_t)host_snaps * 3 * kv_dim * sizeof(__nv_bfloat16));
+                    vc.attn_conv_prefill_snap_h = (__nv_bfloat16*)carve_snap_host((size_t)host_snaps * 3 * cfg.hidden_size * sizeof(__nv_bfloat16));
+                    vc.mlp_conv_prefill_snap_h = (__nv_bfloat16*)carve_snap_host((size_t)host_snaps * 3 * cfg.hidden_size * sizeof(__nv_bfloat16));
+                }
+            }
+        }
+    }
+
+    if (!dflash2_dir.empty() && tp_rank == 0 && num_snapshots > snapshots_in_vram) {
+        dspark.alloc_df2_snapshots(num_snapshots, snapshots_in_vram);
+        if (dspark.df2_num_snapshots > 0 && dspark.df2_num_snapshots < num_snapshots) {
+            fprintf(stderr, "[warpgrid] Note: DFlash2 host snapshot tier unavailable; prefix snapshots %d -> %d\n",
+                    num_snapshots, dspark.df2_num_snapshots);
+            num_snapshots = dspark.df2_num_snapshots;
+            snapshots_in_vram = std::min(snapshots_in_vram, num_snapshots);
+            if (num_snapshots <= snapshots_in_vram && snap_host_arena != nullptr) {
+                for (auto& vc : caches) {
+                    vc.local_k_prefill_snap_fp8_h = vc.local_v_prefill_snap_fp8_h = nullptr;
+                    vc.local_k_sc_prefill_snap_h = vc.local_v_sc_prefill_snap_h = nullptr;
+                    vc.local_k_prefill_snap_h = vc.local_v_prefill_snap_h = nullptr;
+                    vc.k_conv_prefill_snap_h = vc.v_conv_prefill_snap_h = nullptr;
+                    vc.attn_conv_prefill_snap_h = vc.mlp_conv_prefill_snap_h = nullptr;
+                }
+                cudaFreeHost(snap_host_arena);
+                snap_host_arena = nullptr;
+            }
+        }
     }
 
     if (!ssd_cache_dir.empty()) {

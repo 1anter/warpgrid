@@ -3,6 +3,7 @@
 #include "models/qwen4/config.hpp"
 #include "models/qwen4/rocm/cold_moe_offload.hpp"
 #include "prefix_cache.hpp"
+#include "models/qwen4/hicache_policy.hpp"
 #include "safetensors.hpp"
 #include "sampling.hpp"
 #include "vision_preprocess.hpp"
@@ -305,6 +306,7 @@ public:
 
 private:
     void* gpu_alloc(size_t bytes);
+    void* hicache_host_alloc(size_t bytes);
     Qwen4Nvfp4Weight quant_nvfp4(const __hip_bfloat16* w, int N, int K);
     void linear_proj(const __hip_bfloat16* X, const __hip_bfloat16* W_bf16, const Qwen4Nvfp4Weight& W_fp4,
                      __hip_bfloat16* Y, int M, int N, int K);
@@ -427,6 +429,9 @@ public:
     uint64_t cold_ram_misses = 0;
     double vram_budget_gb = 0.0;
     double ram_budget_gb = 0.0;
+    double hicache_ram_gb = -1.0;
+    std::string ssd_cache_dir;
+    double ssd_cache_gb = 8.0;
 
     // Public knobs matching OpenAIServer<Qwen4Model> and main.cpp
     int max_slots = 4;
@@ -627,6 +632,12 @@ public:
     int tap_mode = 1;
 
     std::vector<void*> owned_allocs;
+    std::vector<void*> owned_host_allocs;
+    std::vector<void*> owned_pageable_host_allocs;
+    bool hicache_host_backed = false;
+    bool hicache_host_pinned = false;
+    hipEvent_t hicache_io_ev = nullptr;
+    SsdPrefixCacheStore ssd_cache;
 
     ~Qwen4Model();
 
@@ -649,7 +660,7 @@ public:
         const DryRepetitionTracker* const* dry_trackers = nullptr);
 
     bool has_vision() const { return false; }
-    bool ssd_cache_enabled() const { return false; }
+    bool ssd_cache_enabled() const { return ssd_cache.enabled(); }
     void fill_cold_moe_metrics(ColdMoeMetrics& cm) const;
     bool supports_ragged_prefill() const { return false; }
     int  max_dspark_slots() const { return df2.loaded ? (batch_spec_enabled ? max_slots : 1) : 0; }
@@ -665,8 +676,10 @@ public:
     void set_common_prefix_pages(int) {}
     void save_boundary_snapshot(int slot_id, int snap_id);
     void restore_boundary_snapshot(int slot_id, int snap_id);
-    template <typename... Args> bool export_prefix_to_ssd(Args&&...) { return false; }
-    template <typename... Args> bool import_prefix_from_ssd(Args&&...) { return false; }
+    bool export_prefix_to_ssd(int slot_id, const std::vector<int64_t>& tokens,
+                              int num_blocks, const std::vector<int32_t>& phys_blocks, int snap_id);
+    bool import_prefix_from_ssd(const std::vector<int64_t>& prompt_tokens,
+                                RadixPrefixCache& pcache, PrefixMatch& out_match);
     int dspark_swa_window() const { return df2.loaded ? df2.window_size : 0; }
     void commit_dspark_context(int count, int start_pos, int slot_id = 0, int aux_tok_offset = 0);
     void commit_dspark_context_batch(const int32_t* counts, const int32_t* start_pos,
@@ -717,6 +730,7 @@ public:
 
 private:
     void* gpu_alloc(size_t bytes);
+    void* hicache_host_alloc(size_t bytes);
     Qwen4Nvfp4Weight quantize_nvfp4(const __hip_bfloat16* w_bf16, int N, int K);
     Qwen4Fp8Weight   quantize_fp8(const __hip_bfloat16* w_bf16, int N, int K);
     void gemm_bf16(int M, int N, int K, const __hip_bfloat16* A, const __hip_bfloat16* B, __hip_bfloat16* C);

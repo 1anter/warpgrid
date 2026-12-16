@@ -1,4 +1,5 @@
 // SPEC-23 Host/ASan/UBSan Unit Tests: 3-Tier HiCache Policy & Tier-2 Host RAM <-> Tier-3 NVMe SSD Roundtrip.
+#include "hicache_policy.hpp"
 #include "models/qwen4/hicache_policy.hpp"
 
 #include <cmath>
@@ -569,12 +570,189 @@ static int test_ssd_roundtrip_fp8_and_bf16() {
     return 0;
 }
 
+static int test_env_precedence_and_compat() {
+    CHECK(std::fabs(ink::resolve_hicache_ram_gb(6.5, "12.0", "8.0") - 6.5) < 1e-6);
+    CHECK(std::fabs(ink::resolve_hicache_ram_gb(0.0, "12.0", "8.0") - 0.0) < 1e-6);
+    CHECK(std::fabs(ink::resolve_hicache_ram_gb(-1.0, "12.0", "8.0") - 12.0) < 1e-6);
+    CHECK(std::fabs(ink::resolve_hicache_ram_gb(-1.0, "0", "8.0") - 0.0) < 1e-6);
+    CHECK(std::fabs(ink::resolve_hicache_ram_gb(-1.0, nullptr, "8.0") - 8.0) < 1e-6);
+    CHECK(std::fabs(ink::resolve_hicache_ram_gb(-1.0, "", "4.5") - 4.5) < 1e-6);
+    CHECK(std::fabs(ink::resolve_hicache_ram_gb(-1.0, "invalid", "3.5") - 3.5) < 1e-6);
+    CHECK(std::fabs(ink::resolve_hicache_ram_gb(-1.0, "-2.0", "2.5") - 2.5) < 1e-6);
+    CHECK(std::fabs(ink::resolve_hicache_ram_gb(-1.0, "nan", "inf") - (-1.0)) < 1e-6);
+    CHECK(std::fabs(ink::resolve_hicache_ram_gb(-1.0, nullptr, nullptr) - (-1.0)) < 1e-6);
+
+    CHECK(std::fabs(ink::resolve_hicache_headroom_gb("6.0", "10.0") - 6.0) < 1e-6);
+    CHECK(std::fabs(ink::resolve_hicache_headroom_gb(nullptr, "10.0") - 10.0) < 1e-6);
+    CHECK(std::fabs(ink::resolve_hicache_headroom_gb("0.5", "10.0") - 2.0) < 1e-6);
+    CHECK(std::fabs(ink::resolve_hicache_headroom_gb("bad", "bad") - 4.0) < 1e-6);
+
+    ++g_pass;
+    std::printf("[PASS] test_env_precedence_and_compat\n");
+    return 0;
+}
+
+static int test_uma_tier2_bypass_and_tier3_ssd() {
+    ink::HiCacheBudgetRequest uma{};
+    uma.unified_memory = true;
+    uma.low_mem = true;
+    uma.vram_total_gib = 16.0;
+    uma.host_mem_avail_gib = 12.0;
+    uma.host_mem_known = true;
+    uma.requested_ram_gb = 4.0;
+    uma.max_slots = 1;
+    uma.max_seq_len = 32768;
+    uma.bytes_per_block = kQ4Bf16BlkBytes;
+    uma.bytes_per_snapshot = kQ4SnapBytes;
+
+    auto plan = ink::compute_hicache_plan(uma);
+    CHECK(!plan.host_backed);
+    CHECK(plan.enabled);
+    CHECK(plan.reason == "tier1_uma_bypass_tier2");
+
+    uma.requested_ram_gb = -1.0;
+    auto auto_plan = ink::compute_hicache_plan(uma);
+    CHECK(!auto_plan.host_backed);
+    CHECK(auto_plan.enabled);
+
+    CHECK(ink::hicache_should_use_tier3_ssd("/tmp/ssd_cache", true, 1));
+    CHECK(!ink::hicache_should_use_tier3_ssd("", true, 1));
+    CHECK(!ink::hicache_should_use_tier3_ssd("/tmp/ssd_cache", false, 1));
+    CHECK(!ink::hicache_should_use_tier3_ssd("/tmp/ssd_cache", true, 2));
+
+    ++g_pass;
+    std::printf("[PASS] test_uma_tier2_bypass_and_tier3_ssd\n");
+    return 0;
+}
+
+static int test_inkling_and_generic_blob_roundtrip() {
+    static constexpr size_t kInklingFp8BlkBytes = 528ULL * 1024ULL;
+    static constexpr size_t kInklingSnapBytes = 105ULL * 1024ULL * 1024ULL;
+
+    ink::HiCacheBudgetRequest ink_req{};
+    ink_req.low_mem = true;
+    ink_req.vram_total_gib = 6.0;
+    ink_req.host_mem_avail_gib = 16.0;
+    ink_req.host_mem_known = true;
+    ink_req.requested_ram_gb = -1.0;
+    ink_req.os_headroom_gb = 4.0;
+    ink_req.max_slots = 1;
+    ink_req.max_seq_len = 65536;
+    ink_req.bytes_per_block = kInklingFp8BlkBytes;
+    ink_req.bytes_per_snapshot = kInklingSnapBytes;
+
+    auto ink_plan = ink::compute_hicache_plan(ink_req);
+    CHECK(ink_plan.enabled);
+    CHECK(ink_plan.host_backed);
+    CHECK(ink_plan.num_kv_blocks >= 1024);
+    CHECK(ink_plan.num_snapshots >= 2 && ink_plan.num_snapshots <= 16);
+
+    ink_req.snapshots_only_host = true;
+    ink_req.requested_ram_gb = 0.25;
+    auto ink_snap_only = ink::compute_hicache_plan(ink_req);
+    CHECK(ink_snap_only.enabled);
+    CHECK(ink_snap_only.host_backed);
+    CHECK(ink_snap_only.num_snapshots == 2);
+    CHECK(ink_snap_only.kv_pool_gib == 0.0);
+
+    const int n_layers = 2;
+    const int num_pool_blocks = 4;
+    const int num_blocks = 2;
+    const size_t blk_bytes = 128;
+    std::vector<std::vector<uint8_t>> src_k(n_layers, std::vector<uint8_t>(num_pool_blocks * blk_bytes, 0));
+    std::vector<std::vector<uint8_t>> src_v(n_layers, std::vector<uint8_t>(num_pool_blocks * blk_bytes, 0));
+    std::vector<uint8_t> src_snap_a(64);
+    std::vector<uint8_t> src_snap_b(96);
+    for (int l = 0; l < n_layers; ++l) {
+        for (size_t i = 0; i < src_k[l].size(); ++i) {
+            src_k[l][i] = static_cast<uint8_t>((l * 31 + i) & 0xFF);
+            src_v[l][i] = static_cast<uint8_t>((l * 17 + i + 7) & 0xFF);
+        }
+    }
+    for (size_t i = 0; i < src_snap_a.size(); ++i) src_snap_a[i] = static_cast<uint8_t>((i * 5 + 3) & 0xFF);
+    for (size_t i = 0; i < src_snap_b.size(); ++i) src_snap_b[i] = static_cast<uint8_t>((i * 9 + 11) & 0xFF);
+
+    std::vector<ink::HiCacheKvBlockPlane> src_planes;
+    for (int l = 0; l < n_layers; ++l) {
+        src_planes.push_back({src_k[l].data(), nullptr, blk_bytes});
+        src_planes.push_back({src_v[l].data(), nullptr, blk_bytes});
+    }
+    std::vector<ink::HiCacheBlobSlice> src_slices = {
+        {src_snap_a.data(), nullptr, src_snap_a.size()},
+        {src_snap_b.data(), nullptr, src_snap_b.size()},
+    };
+
+    ink::SsdKvEntryHeader hdr{};
+    hdr.num_blocks = static_cast<uint32_t>(num_blocks);
+    hdr.num_global_visits = static_cast<uint32_t>(n_layers);
+    hdr.num_local_visits = 2;
+    hdr.kv_dim = 64;
+    hdr.num_kv_heads = 2;
+    hdr.hidden_size = 128;
+    hdr.local_cap = 4;
+    hdr.flags = ink::kSsdKvFlagLocalFp8;
+
+    std::vector<int64_t> tokens(static_cast<size_t>(num_blocks) * ink::kKvBlockSize);
+    for (size_t i = 0; i < tokens.size(); ++i) tokens[i] = static_cast<int64_t>(1000 + i);
+    std::vector<int32_t> src_phys = {3, 1};
+    ink::SsdKvPayload payload{};
+    CHECK(ink::hicache_pack_kv_blocks_and_snapshot(
+        hdr, tokens, num_blocks, num_pool_blocks, src_phys,
+        static_cast<int32_t>(tokens.size()), src_planes, src_slices, payload));
+
+    std::vector<std::vector<uint8_t>> dst_k(n_layers, std::vector<uint8_t>(num_pool_blocks * blk_bytes, 0));
+    std::vector<std::vector<uint8_t>> dst_v(n_layers, std::vector<uint8_t>(num_pool_blocks * blk_bytes, 0));
+    std::vector<uint8_t> dst_snap_a(64, 0);
+    std::vector<uint8_t> dst_snap_b(96, 0);
+    std::vector<ink::HiCacheKvBlockPlane> dst_planes;
+    for (int l = 0; l < n_layers; ++l) {
+        dst_planes.push_back({nullptr, dst_k[l].data(), blk_bytes});
+        dst_planes.push_back({nullptr, dst_v[l].data(), blk_bytes});
+    }
+    std::vector<ink::HiCacheBlobSlice> dst_slices = {
+        {nullptr, dst_snap_a.data(), dst_snap_a.size()},
+        {nullptr, dst_snap_b.data(), dst_snap_b.size()},
+    };
+
+    std::vector<int32_t> dst_phys = {0, 2};
+    int32_t out_pos = 0;
+    CHECK(ink::hicache_unpack_kv_blocks_and_snapshot(
+        payload, num_pool_blocks, dst_phys, dst_planes, dst_slices, &out_pos));
+    CHECK(out_pos == static_cast<int32_t>(tokens.size()));
+    CHECK(dst_snap_a == src_snap_a);
+    CHECK(dst_snap_b == src_snap_b);
+    for (int l = 0; l < n_layers; ++l) {
+        for (int b = 0; b < num_blocks; ++b) {
+            CHECK(std::memcmp(
+                dst_k[l].data() + static_cast<size_t>(dst_phys[b]) * blk_bytes,
+                src_k[l].data() + static_cast<size_t>(src_phys[b]) * blk_bytes,
+                blk_bytes) == 0);
+            CHECK(std::memcmp(
+                dst_v[l].data() + static_cast<size_t>(dst_phys[b]) * blk_bytes,
+                src_v[l].data() + static_cast<size_t>(src_phys[b]) * blk_bytes,
+                blk_bytes) == 0);
+        }
+    }
+
+    ink::SsdKvPayload bad = payload;
+    bad.local_snap_raw.pop_back();
+    CHECK(!ink::hicache_unpack_kv_blocks_and_snapshot(
+        bad, num_pool_blocks, dst_phys, dst_planes, dst_slices, &out_pos));
+
+    ++g_pass;
+    std::printf("[PASS] test_inkling_and_generic_blob_roundtrip\n");
+    return 0;
+}
+
 int main() {
     if (test_auto_hicache_low_mem_6gib_gpu() != 0) return 1;
     if (test_tight_ram_headroom_safety_guard() != 0) return 1;
     if (test_high_vram_default_and_explicit_hicache() != 0) return 1;
     if (test_cgroup_hierarchy_discovery() != 0) return 1;
     if (test_ssd_roundtrip_fp8_and_bf16() != 0) return 1;
+    if (test_env_precedence_and_compat() != 0) return 1;
+    if (test_uma_tier2_bypass_and_tier3_ssd() != 0) return 1;
+    if (test_inkling_and_generic_blob_roundtrip() != 0) return 1;
     std::printf("SPEC-23 HiCache host tests: %d passed, 0 failed\n", g_pass);
     return 0;
 }

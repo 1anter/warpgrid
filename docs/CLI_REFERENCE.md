@@ -78,7 +78,7 @@ Per-request OpenAI API parameters override these server-wide defaults.
 | `--kv-q8` | *(bool)* | `false` | Enable 8-bit (`Q8`) KV cache in the GGUF generic engine. |
 | `--ssd-cache` | `<dir>[,<dir2>,...]` | *(off)* | Persistent NVMe prefix/slot cache directory. A comma-separated list stripes large entries across all directories with parallel I/O. |
 | `--ssd-cache-gb` | `<float>` | `8.0` | Total disk quota in GiB across all `--ssd-cache` directories. |
-| `--hicache-ram-gb` | `<float>` | `auto` *(on `<=16.5 GiB` GPUs)* | Qwen4 CUDA Tier-2 Host DDR5 RAM HiCache budget in GiB (0 B extra VRAM; allocated after MoE preload with 4 GiB OS headroom). Set `0` to disable host RAM HiCache, or `> 0` for an explicit cap on any GPU. |
+| `--hicache-ram-gb` | `<float>` | `auto` *(on `<=16.5 GiB` discrete GPUs)* | SPEC-23 Tier-2 Host RAM HiCache budget in GiB across discrete-GPU backends (Qwen4 CUDA/ROCm, Inkling-2 CUDA/ROCm; 0 B extra VRAM, container-aware 4 GiB OS headroom). Bypassed automatically on UMA (Apple Silicon Metal, integrated GPUs/APUs) while Tier-3 `--ssd-cache` remains active. Set `0` to disable host RAM HiCache, or `> 0` for an explicit cap. Env: `WARPGRID_HICACHE_RAM_GB` (legacy Qwen4 fallback: `WARPGRID_Q4_HICACHE_RAM_GB`). |
 
 ---
 
@@ -305,7 +305,9 @@ Invoke as `warpgrid <subcommand> [options...]`:
 | `WARPGRID_Q4_MOE_TC` | `1` *(enabled)* | Set to `0` to disable Tensor Core MoE kernels on Qwen4 CUDA. |
 | `WARPGRID_Q4_PREFIX_CACHE` | *(auto)* | Force (`1`) or disable (`0`) prefix cache on Qwen4 (CUDA/ROCm). |
 | `WARPGRID_Q4_PREFIX_GB` | `8.0` (`1.0` w/ `--low-mem`) | Prefix cache RAM/VRAM cap in GiB (`>= 0.5`; CUDA/ROCm/Metal). |
-| `WARPGRID_Q4_HICACHE_RAM_GB` | *(auto)* | Default Tier-2 Host RAM HiCache budget in GiB on Qwen4 CUDA when `--hicache-ram-gb` is not specified on the CLI (`0` disables; `> 0` explicit cap). |
+| `WARPGRID_HICACHE_RAM_GB` | *(auto)* | Generic SPEC-23 Tier-2 Host RAM HiCache budget in GiB across discrete-GPU backends when `--hicache-ram-gb` is not specified on the CLI (`0` disables; `> 0` explicit cap; bypassed on UMA). Takes precedence over `WARPGRID_Q4_HICACHE_RAM_GB`. |
+| `WARPGRID_HICACHE_HEADROOM_GB` | `4.0` | Shared OS RAM headroom reserve in GiB (clamped `[2.0, 1024.0]`) for SPEC-23 Tier-2 Host RAM HiCache across backends. Takes precedence over `WARPGRID_Q4_PRELOAD_HEADROOM_GB`. |
+| `WARPGRID_Q4_HICACHE_RAM_GB` | *(auto)* | Legacy backward-compatible fallback for `WARPGRID_HICACHE_RAM_GB` on Qwen4 CUDA/ROCm when neither `--hicache-ram-gb` nor `WARPGRID_HICACHE_RAM_GB` is set. |
 | `WARPGRID_Q4_LOW_MEM` | `0` | Set to `1` to enable `--low-mem` on Qwen4 Metal. |
 | `WARPGRID_Q4_FP8_DENSE` | *(auto)* | Force (`1`) or disable (`0`) FP8 dense weights on Qwen4 Metal. |
 | `WARPGRID_Q4_NVFP4_DENSE` | *(from `--dense-nvfp4`)* | Force (`1`) or disable (`0`) NVFP4 dense weights on Qwen4 Metal. |

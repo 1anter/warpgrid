@@ -83,6 +83,10 @@ public:
     __hip_bfloat16* df2_k_snap[5] = {};
     __hip_bfloat16* df2_v_snap[5] = {};
     int df2_num_snapshots = 0;
+    bool df2_snaps_host_backed = false;
+    bool df2_snaps_host_pinned = true;
+    std::vector<void*> host_allocs;
+    std::vector<void*> pageable_host_allocs;
 
     __hip_bfloat16* df2_ctx_cat = nullptr;
     __hip_bfloat16* df2_ctx_fc = nullptr;
@@ -139,7 +143,7 @@ public:
         const std::string& draft_vocab_file = "",
         int n_dspark_slots = 4);
 
-    void alloc_df2_snapshots(int num_snaps);
+    void alloc_df2_snapshots(int num_snaps, bool host_backed = false);
     void save_df2_snapshot(int slot_id, int snap_id, hipStream_t s);
     void restore_df2_snapshot(int slot_id, int snap_id, hipStream_t s);
 

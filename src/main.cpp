@@ -693,7 +693,7 @@ static int run_lifecycle(const std::string& cmd, int argc, char** argv) {
 // on-disk safetensors sizes. This is a default-only heuristic: an explicit
 // --max-seq-len is never silently reduced (caller enforces that).
 static int q4_vram_fit_max_seq(const std::string& model_dir, int requested, int max_slots,
-                               int chunk, double vram_budget_gb) {
+                               int chunk, double vram_budget_gb, double hicache_ram_gb = -1.0) {
     using ink::Qwen4Config;
     Qwen4Config cfg;
     try {
@@ -793,8 +793,20 @@ static int q4_vram_fit_max_seq(const std::string& model_dir, int requested, int 
         return static_cast<size_t>(pool_slots) * one_expert;
     };
 
+    int est_integrated = 0;
+    (void)hipDeviceGetAttribute(&est_integrated, hipDeviceAttributeIntegrated, dev);
+    const double est_vram_gib = static_cast<double>(total_b) / (1024.0 * 1024.0 * 1024.0);
+    const double est_hc_ram = ink::resolve_hicache_ram_gb_from_env(hicache_ram_gb);
+    int est_pc_env = (cache.prefix_gb <= 0.0) ? 0 : -1;
+    if (const char* pc = std::getenv("WARPGRID_Q4_PREFIX_CACHE"); pc && cache.prefix_gb > 0.0) {
+        est_pc_env = (std::atoi(pc) != 0) ? 1 : 0;
+    }
+    const bool host_hicache_planned = (est_integrated == 0) && (est_pc_env != 0) &&
+        ((est_hc_ram > 0.0) || (est_hc_ram < 0.0 && est_vram_gib <= 16.5 && est_pc_env != 1));
+    const double est_vram_prefix_gb = host_hicache_planned ? 0.0 : cache.prefix_gb;
+
     const size_t req_post_pool = ink::Qwen4ColdExpertStageLayout::estimate_post_pool_vram_reserve(
-        cfg, requested, max_slots, chunk, cache.stream, cache.prefix_gb, margin);
+        cfg, requested, max_slots, chunk, cache.stream, est_vram_prefix_gb, margin);
     const size_t req_pool_bytes = pool_bytes_for(requested, req_post_pool);
     fprintf(stderr,
             "[warpgrid] VRAM fit: free=%.2f GiB resident=%.2f GiB margin=%.1f GiB slots=%d (of %d)\n",
@@ -804,7 +816,7 @@ static int q4_vram_fit_max_seq(const std::string& model_dir, int requested, int 
     bool found = false;
     for (int seq = requested; seq >= 512; seq -= 512) {
         const size_t post_pool = ink::Qwen4ColdExpertStageLayout::estimate_post_pool_vram_reserve(
-            cfg, seq, max_slots, chunk, cache.stream, cache.prefix_gb, margin);
+            cfg, seq, max_slots, chunk, cache.stream, est_vram_prefix_gb, margin);
         const size_t need = resident_non_pool + pool_bytes_for(seq, post_pool) + post_pool;
         if (need <= free_b) { best = seq; found = true; break; }
     }
@@ -1197,7 +1209,7 @@ int main(int argc, char** argv) {
                     "  --no-prewarm           GGUF engine: skip reading the model file into the page cache before loading\n"
                     "  --vk-prefill-min-t <N> Prefill minimum token threshold for Vulkan offload (0 = auto: 16 dGPU, 64 UMA iGPU)\n"
                     "  --ssd-cache <dir>      Persistent NVMe prefix cache directory (--ssd-cache-gb N sets quota)\n"
-                    "  --hicache-ram-gb <GB>  Qwen4 CUDA Tier-2 Host RAM HiCache budget (default: auto on <=16.5 GiB GPUs, 0=off)\n"
+                    "  --hicache-ram-gb <GB>  SPEC-23 Tier-2 Host RAM HiCache budget across discrete-GPU backends (env: WARPGRID_HICACHE_RAM_GB; auto on <=16.5 GiB GPUs, bypassed on UMA, 0=off)\n"
                     "  --reserve-answer-tokens <N> Reserve N tokens inside the completion window for final content after reasoning\n"
                     "  --spec-ngram           Zero-VRAM prompt-lookup N-gram/suffix speculative decoding (GGUF, Qwen4 CUDA, and\n"
                     "                         Qwen4 Apple Metal, where --dflash2 wins if it loads). --draft-k sets the width\n"
@@ -1714,6 +1726,7 @@ int main(int argc, char** argv) {
             qmodel.hybrid_moe = hybrid_moe;
             qmodel.no_hybrid_moe = no_hybrid_moe;
             qmodel.vram_budget_gb = vram_budget_gb;
+            qmodel.hicache_ram_gb = hicache_ram_gb;
             qmodel.ssd_cache_dir = ssd_cache_dir;
             qmodel.ssd_cache_gb = ssd_cache_gb;
             qmodel.spec_ngram = spec_ngram;
@@ -1728,6 +1741,9 @@ int main(int argc, char** argv) {
             qmodel.fast_fp8 = head_nvfp4 || dense_nvfp4;
             qmodel.vram_budget_gb = vram_budget_gb;
             qmodel.ram_budget_gb = ram_budget_gb;
+            qmodel.hicache_ram_gb = hicache_ram_gb;
+            qmodel.ssd_cache_dir = ssd_cache_dir;
+            qmodel.ssd_cache_gb = ssd_cache_gb;
             int q4_chunk = max_chunk_explicit ? max_chunk : 2048;
             if (spec_ngram) fprintf(stderr, "[warpgrid] --spec-ngram is only wired for Qwen4 on Apple Metal and GGUF models; ignoring it\n");
 #endif
@@ -1742,7 +1758,7 @@ int main(int argc, char** argv) {
             // VRAM-fit clamp for the default context size only: an explicit
             // --max-seq-len is never silently reduced (actionable error instead).
             if (!max_seq_explicit) {
-                int fit = q4_vram_fit_max_seq(model_dir, max_seq, max_slots, q4_chunk, vram_budget_gb);
+                int fit = q4_vram_fit_max_seq(model_dir, max_seq, max_slots, q4_chunk, vram_budget_gb, hicache_ram_gb);
                 if (fit > 0 && fit < max_seq) {
                     fprintf(stderr,
                             "[warpgrid] default --max-seq-len %d does not fit available VRAM; "
@@ -2330,7 +2346,7 @@ int main(int argc, char** argv) {
             (void)served_name; (void)port; (void)max_chunk_explicit; (void)max_slots_explicit; (void)no_gemv;
             (void)no_graph; (void)head_nvfp4; (void)draft_nvfp4; (void)dense_nvfp4; (void)moe_nvfp4;
             (void)local_kv_fp8; (void)low_mem; (void)disable_vision; (void)hybrid_moe; (void)no_hybrid_moe;
-            (void)vram_budget_gb; (void)ram_budget_gb; (void)cpu_moe_max_m; (void)ssd_cache_dir; (void)ssd_cache_gb;
+            (void)vram_budget_gb; (void)ram_budget_gb; (void)hicache_ram_gb; (void)cpu_moe_max_m; (void)ssd_cache_dir; (void)ssd_cache_gb;
             (void)kv_budget_gb; (void)draft_vocab_file; (void)dflash2_dir; (void)dump_imatrix_path; (void)calib_file;
             (void)moe_group_thresh; (void)tp_rank; (void)tp_master; (void)draft_k; (void)tp_force; (void)vulkan_kv_fp16; (void)prewarm;
             (void)decode_threads; (void)prewarm_mmap; (void)plugin_path; (void)plugin_config;
@@ -2385,6 +2401,7 @@ int main(int argc, char** argv) {
         (void)ssd_cache_dir; (void)ssd_cache_gb;
 #endif
         model.kv_budget_gb = kv_budget_gb;
+        model.hicache_ram_gb = hicache_ram_gb;
         model.draft_k = (draft_k == 0 && !dflash2_dir.empty()) ? 7 : draft_k;
         model.draft_vocab_file = draft_vocab_file;
         model.dflash2_dir = dflash2_dir;

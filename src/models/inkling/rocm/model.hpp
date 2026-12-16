@@ -1,6 +1,7 @@
 #pragma once
 #include "models/inkling/config.hpp"
 #include "prefix_cache.hpp"
+#include "hicache_policy.hpp"
 #include "safetensors.hpp"
 #include "sampling.hpp"
 #include "vision_preprocess.hpp"
@@ -46,6 +47,7 @@ public:
     bool local_kv_fp8 = true;
     bool kv_int4 = false;
     double kv_budget_gb = 0.0;
+    double hicache_ram_gb = -1.0;
     bool profile_stages = false;
 
     Inkling2Model();

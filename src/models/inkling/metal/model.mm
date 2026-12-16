@@ -6018,7 +6018,11 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         impl_->unembed_w = nil;
         st.advise_dontneed();
 
-        if (!ssd_cache_dir.empty()) {
+        const double eff_hicache_ram_gb = resolve_hicache_ram_gb_from_env(hicache_ram_gb, nullptr);
+        if (eff_hicache_ram_gb > 0.0) {
+            fprintf(stderr, "[warpgrid-metal] HiCache Tier-2 Host RAM bypassed on Apple Silicon UMA (zero-copy unified memory); Tier-3 NVMe SSD (--ssd-cache) remains active\n");
+        }
+        if (hicache_should_use_tier3_ssd(ssd_cache_dir, num_snapshots > 0, tp_size)) {
             const uint64_t ssd_fp = (impl_->cold_freq_fingerprint != 0u)
                 ? impl_->cold_freq_fingerprint
                 : compute_model_fingerprint(model_dir);

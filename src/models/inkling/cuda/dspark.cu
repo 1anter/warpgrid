@@ -3195,6 +3195,8 @@ void DSparkDrafter::alloc_df2_snapshots(int num_snaps, int num_vram_snaps) {
             num_snaps = num_vram_snaps;  // host tier unavailable: snapshot ids >= this are skipped
         }
     }
+    const bool reuse_vram = (num_vram_snaps > 0 && df2_snaps_in_vram == num_vram_snaps &&
+                             (df2_kv_fp8 ? (df2_k_snap_fp8[0] != nullptr) : (df2_k_snap[0] != nullptr)));
     df2_num_snapshots = num_snaps;
     df2_snaps_in_vram = num_vram_snaps;
     size_t host_off = 0;
@@ -3206,20 +3208,24 @@ void DSparkDrafter::alloc_df2_snapshots(int num_snaps, int num_vram_snaps) {
     };
     for (int i = 0; i < df2_num_layers; ++i) {
         if (df2_kv_fp8) {
-            size_t sz_fp8 = (size_t)num_vram_snaps * one_kv;
-            size_t sz_sc = (size_t)num_vram_snaps * one_sc;
-            df2_k_snap_fp8[i] = (uint8_t*)alloc_gpu(sz_fp8);
-            df2_v_snap_fp8[i] = (uint8_t*)alloc_gpu(sz_fp8);
-            df2_k_sc_snap[i] = (float*)alloc_gpu(sz_sc);
-            df2_v_sc_snap[i] = (float*)alloc_gpu(sz_sc);
+            if (!reuse_vram) {
+                size_t sz_fp8 = (size_t)num_vram_snaps * one_kv;
+                size_t sz_sc = (size_t)num_vram_snaps * one_sc;
+                df2_k_snap_fp8[i] = (uint8_t*)alloc_gpu(sz_fp8);
+                df2_v_snap_fp8[i] = (uint8_t*)alloc_gpu(sz_fp8);
+                df2_k_sc_snap[i] = (float*)alloc_gpu(sz_sc);
+                df2_v_sc_snap[i] = (float*)alloc_gpu(sz_sc);
+            }
             df2_k_snap_fp8_h[i] = (uint8_t*)carve((size_t)host_snaps * one_kv);
             df2_v_snap_fp8_h[i] = (uint8_t*)carve((size_t)host_snaps * one_kv);
             df2_k_sc_snap_h[i] = (float*)carve((size_t)host_snaps * one_sc);
             df2_v_sc_snap_h[i] = (float*)carve((size_t)host_snaps * one_sc);
         } else {
-            size_t sz = (size_t)num_vram_snaps * one_kv;
-            df2_k_snap[i] = (__nv_bfloat16*)alloc_gpu(sz);
-            df2_v_snap[i] = (__nv_bfloat16*)alloc_gpu(sz);
+            if (!reuse_vram) {
+                size_t sz = (size_t)num_vram_snaps * one_kv;
+                df2_k_snap[i] = (__nv_bfloat16*)alloc_gpu(sz);
+                df2_v_snap[i] = (__nv_bfloat16*)alloc_gpu(sz);
+            }
             df2_k_snap_h[i] = (__nv_bfloat16*)carve((size_t)host_snaps * one_kv);
             df2_v_snap_h[i] = (__nv_bfloat16*)carve((size_t)host_snaps * one_kv);
         }

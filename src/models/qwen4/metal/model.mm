@@ -6538,7 +6538,12 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             draft_k = 0;
         }
 
-        if (!ssd_cache_dir.empty() && num_snapshots > 0 && !impl_->kv_pool_k.empty()) {
+        const double eff_hicache_ram_gb = resolve_hicache_ram_gb_from_env(hicache_ram_gb);
+        if (eff_hicache_ram_gb > 0.0) {
+            fprintf(stderr, "[warpgrid-qwen4-metal] HiCache Tier-2 Host RAM bypassed on Apple Silicon UMA (zero-copy unified memory); Tier-3 NVMe SSD (--ssd-cache) remains active\n");
+        }
+        const bool pool_ready = (num_snapshots > 0 && !impl_->kv_pool_k.empty());
+        if (hicache_should_use_tier3_ssd(ssd_cache_dir, pool_ready, tp_size)) {
             Sha256Hasher sha;
             auto mix = [&](uint64_t v) { sha.update(&v, sizeof(v)); };
             auto mix_file = [&](const std::string& path) {
