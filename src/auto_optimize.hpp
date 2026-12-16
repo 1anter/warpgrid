@@ -893,6 +893,9 @@ inline AutoResolution resolve_policy(const HardwareProfile& hw,
                 "sized for " + detail::format_gib(mem_per_rank) + "/rank DeepSeek KV footprint");
         set_int(ExplicitFlag::MaxSeqLen, "--max-seq-len", res.config.max_seq_len, target_seq,
                 "matched to rank memory and model context window");
+        int target_chunk = (mem_per_rank >= 96ull * kGiB) ? 2048 : 1024;
+        set_int(ExplicitFlag::MaxChunk, "--max-chunk", res.config.max_chunk, target_chunk,
+                "DeepSeek-V4.1 prefill chunk size balancing MoE weight reuse and UMA headroom");
 
         set_float(ExplicitFlag::RouterTopP, "--router-top-p", res.config.router_top_p, 0.85f,
                   "DeepSeek-V4.1 MoE router pruning for throughput");
@@ -901,9 +904,9 @@ inline AutoResolution resolve_policy(const HardwareProfile& hw,
 
         if (model.arch == ModelArch::DeepSeekV41Exl3) {
             int want_cold = 0;
-            if (usable_mem >= weights_per_rank + 18ull * kGiB) {
+            if (usable_mem >= weights_per_rank + 10ull * kGiB) {
                 want_cold = 0;
-            } else if (usable_mem >= weights_per_rank + 12ull * kGiB) {
+            } else if (usable_mem >= weights_per_rank + 6ull * kGiB) {
                 want_cold = 5;
             } else {
                 want_cold = 10;

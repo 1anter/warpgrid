@@ -126,38 +126,43 @@ inline bool ds_export_slot_state_cuda(const DsSlotStateLayout& layout,
             size_t max_comp = (size_t)(layout.max_seq_len / ratio) + 16u;
             size_t n_comp = std::min(max_comp, (size_t)(valid_len / ratio));
             if (n_comp > 0) {
+                const bool paged = (layout.comp_block_table != nullptr && layout.comp_block_tokens >= (uint32_t)ratio);
+                const size_t epb = paged ? (size_t)(layout.comp_block_tokens / (uint32_t)ratio) : n_comp;
+                auto copy_comp_d2h = [&](const uint8_t* pool_base, size_t row_bytes) -> bool {
+                    if (!paged) {
+                        size_t nb = n_comp * row_bytes;
+                        if (cudaMemcpyAsync(out.data() + off, pool_base + (size_t)slot_id * max_comp * row_bytes,
+                                            nb, cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
+                            return false;
+                        }
+                        off += nb;
+                        return true;
+                    }
+                    size_t done = 0;
+                    int lb = 0;
+                    while (done < n_comp) {
+                        if (lb >= layout.comp_block_table_len) return false;
+                        int32_t pb = layout.comp_block_table[lb];
+                        if (pb < 0) return false;
+                        size_t cnt = std::min(epb, n_comp - done);
+                        size_t nb = cnt * row_bytes;
+                        if (cudaMemcpyAsync(out.data() + off, pool_base + (size_t)pb * epb * row_bytes,
+                                            nb, cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
+                            return false;
+                        }
+                        off += nb;
+                        done += cnt;
+                        ++lb;
+                    }
+                    return true;
+                };
                 if (kv.comp_kv) {
-                    size_t nb = n_comp * (size_t)layout.head_dim * sizeof(uint8_t);
-                    if (cudaMemcpyAsync(out.data() + off,
-                                        kv.comp_kv + (size_t)slot_id * max_comp * (size_t)layout.head_dim,
-                                        nb, cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
-                        return false;
-                    }
-                    off += nb;
-
-                    size_t sc_nb = n_comp * 8u * sizeof(float);
-                    if (cudaMemcpyAsync(out.data() + off,
-                                        kv.comp_kv_scales + (size_t)slot_id * max_comp * 8u,
-                                        sc_nb, cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
-                        return false;
-                    }
-                    off += sc_nb;
+                    if (!copy_comp_d2h(kv.comp_kv, (size_t)layout.head_dim * sizeof(uint8_t))) return false;
+                    if (!copy_comp_d2h(reinterpret_cast<const uint8_t*>(kv.comp_kv_scales), 8u * sizeof(float))) return false;
                 } else {
-                    size_t nb = n_comp * (size_t)layout.head_dim * sizeof(uint16_t);
-                    if (cudaMemcpyAsync(out.data() + off,
-                                        kv.comp_kv_f16 + (size_t)slot_id * max_comp * (size_t)layout.head_dim,
-                                        nb, cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
-                        return false;
-                    }
-                    off += nb;
+                    if (!copy_comp_d2h(reinterpret_cast<const uint8_t*>(kv.comp_kv_f16), (size_t)layout.head_dim * sizeof(uint16_t))) return false;
                 }
-                size_t ik_nb = n_comp * (size_t)layout.index_head_dim * sizeof(uint16_t);
-                if (cudaMemcpyAsync(out.data() + off,
-                                    kv.comp_ik + (size_t)slot_id * max_comp * (size_t)layout.index_head_dim,
-                                    ik_nb, cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
-                    return false;
-                }
-                off += ik_nb;
+                if (!copy_comp_d2h(reinterpret_cast<const uint8_t*>(kv.comp_ik), (size_t)layout.index_head_dim * sizeof(uint16_t))) return false;
             }
             size_t tail_start = (size_t)(valid_len / ratio) * (size_t)ratio;
             size_t tail_rows = std::min((size_t)valid_len - tail_start, layout.comp_raw_cap);
@@ -255,37 +260,47 @@ inline bool ds_import_slot_state_cuda(const DsSlotStateLayout& layout,
             size_t max_comp = (size_t)(layout.max_seq_len / ratio) + 16u;
             size_t n_comp = std::min(max_comp, (size_t)(valid_len / ratio));
             if (n_comp > 0) {
+                const bool paged = (layout.comp_block_table != nullptr && layout.comp_block_tokens >= (uint32_t)ratio);
+                const size_t epb = paged ? (size_t)(layout.comp_block_tokens / (uint32_t)ratio) : n_comp;
+                auto copy_comp_h2d = [&](uint8_t* pool_base, size_t row_bytes) -> bool {
+                    if (!paged) {
+                        size_t nb = n_comp * row_bytes;
+                        if (cudaMemcpyAsync(pool_base + (size_t)slot_id * max_comp * row_bytes,
+                                            in.data() + off, nb, cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+                            return false;
+                        }
+                        off += nb;
+                        return true;
+                    }
+                    size_t done = 0;
+                    int lb = 0;
+                    while (done < n_comp) {
+                        if (lb >= layout.comp_block_table_len) return false;
+                        int32_t pb = layout.comp_block_table[lb];
+                        if (pb < 0) return false;
+                        size_t cnt = std::min(epb, n_comp - done);
+                        size_t nb = cnt * row_bytes;
+                        if (cudaMemcpyAsync(pool_base + (size_t)pb * epb * row_bytes,
+                                            in.data() + off, nb, cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+                            return false;
+                        }
+                        off += nb;
+                        done += cnt;
+                        ++lb;
+                    }
+                    return true;
+                };
                 if (kv.comp_kv) {
-                    size_t nb = n_comp * (size_t)layout.head_dim * sizeof(uint8_t);
-                    if (cudaMemcpyAsync(kv.comp_kv + (size_t)slot_id * max_comp * (size_t)layout.head_dim,
-                                        in.data() + off, nb, cudaMemcpyHostToDevice, stream) != cudaSuccess) {
-                        return false;
-                    }
-                    off += nb;
-
-                    size_t sc_nb = n_comp * 8u * sizeof(float);
-                    if (cudaMemcpyAsync(kv.comp_kv_scales + (size_t)slot_id * max_comp * 8u,
-                                        in.data() + off, sc_nb, cudaMemcpyHostToDevice, stream) != cudaSuccess) {
-                        return false;
-                    }
-                    off += sc_nb;
+                    if (!copy_comp_h2d(kv.comp_kv, (size_t)layout.head_dim * sizeof(uint8_t))) return false;
+                    if (!copy_comp_h2d(reinterpret_cast<uint8_t*>(kv.comp_kv_scales), 8u * sizeof(float))) return false;
                 } else {
-                    size_t nb = n_comp * (size_t)layout.head_dim * sizeof(uint16_t);
-                    if (cudaMemcpyAsync(kv.comp_kv_f16 + (size_t)slot_id * max_comp * (size_t)layout.head_dim,
-                                        in.data() + off, nb, cudaMemcpyHostToDevice, stream) != cudaSuccess) {
-                        return false;
-                    }
-                    off += nb;
+                    if (!copy_comp_h2d(reinterpret_cast<uint8_t*>(kv.comp_kv_f16), (size_t)layout.head_dim * sizeof(uint16_t))) return false;
                 }
-                size_t ik_elems = n_comp * (size_t)layout.index_head_dim;
-                uint16_t* dst_ik = kv.comp_ik + (size_t)slot_id * max_comp * (size_t)layout.index_head_dim;
                 if (is_ik_f16) {
-                    size_t ik_nb = ik_elems * sizeof(uint16_t);
-                    if (cudaMemcpyAsync(dst_ik, in.data() + off, ik_nb, cudaMemcpyHostToDevice, stream) != cudaSuccess) {
-                        return false;
-                    }
-                    off += ik_nb;
-                } else {
+                    if (!copy_comp_h2d(reinterpret_cast<uint8_t*>(kv.comp_ik), (size_t)layout.index_head_dim * sizeof(uint16_t))) return false;
+                } else if (!paged) {
+                    size_t ik_elems = n_comp * (size_t)layout.index_head_dim;
+                    uint16_t* dst_ik = kv.comp_ik + (size_t)slot_id * max_comp * (size_t)layout.index_head_dim;
                     legacy_ik_bufs.emplace_back(ik_elems);
                     auto& tmp = legacy_ik_bufs.back();
                     for (size_t i = 0; i < ik_elems; ++i) {
@@ -298,6 +313,31 @@ inline bool ds_import_slot_state_cuda(const DsSlotStateLayout& layout,
                         return false;
                     }
                     off += ik_elems * sizeof(float);
+                } else {
+                    size_t done = 0;
+                    int lb = 0;
+                    while (done < n_comp) {
+                        if (lb >= layout.comp_block_table_len) return false;
+                        int32_t pb = layout.comp_block_table[lb];
+                        if (pb < 0) return false;
+                        size_t cnt = std::min(epb, n_comp - done);
+                        size_t elems = cnt * (size_t)layout.index_head_dim;
+                        legacy_ik_bufs.emplace_back(elems);
+                        auto& tmp = legacy_ik_bufs.back();
+                        for (size_t i = 0; i < elems; ++i) {
+                            float v = 0.0f;
+                            std::memcpy(&v, in.data() + off + i * sizeof(float), sizeof(float));
+                            tmp[i] = ds_fp32_to_fp16_rn(v);
+                        }
+                        uint16_t* dst_ik = kv.comp_ik + (size_t)pb * epb * (size_t)layout.index_head_dim;
+                        if (cudaMemcpyAsync(dst_ik, tmp.data(), elems * sizeof(uint16_t),
+                                            cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+                            return false;
+                        }
+                        off += elems * sizeof(float);
+                        done += cnt;
+                        ++lb;
+                    }
                 }
             }
             if (kv.comp_raw_kv) {

@@ -17,6 +17,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
@@ -80,6 +81,9 @@ enum class DsTpOp : int32_t {
     ForwardBatchVerifyCommitDraft = 19,
     PrepareSlotVision = 20,
     ClearSlotVision = 21,
+    SetSlotBlockTable = 22,
+    SaveBoundarySnapshot = 23,
+    RestoreBoundarySnapshot = 24,
 };
 
 struct DsTpStepCmd {
@@ -340,6 +344,15 @@ public:
         }
     }
 
+    void sync_startup_int_min(int tp_size, int tp_rank, int32_t local_val, int32_t& out_min) {
+        if (tp_size <= 1) {
+            out_min = local_val;
+            return;
+        }
+        uint32_t clamped = (local_val > 0) ? static_cast<uint32_t>(local_val) : 0u;
+        out_min = static_cast<int32_t>(allreduce_min_u32(clamped, tp_rank));
+    }
+
     void broadcast_cmd(const DsTpStepCmd& cmd, const int32_t* toks = nullptr, size_t n_toks = 0) {
         DsTpStepCmd wire = cmd;
         wire.n_toks = (int32_t)n_toks;
@@ -353,6 +366,11 @@ public:
         recv_all(master_fd_, &cmd, sizeof(cmd));
         toks.resize((size_t)std::max(0, cmd.n_toks));
         if (!toks.empty()) recv_all(master_fd_, toks.data(), toks.size() * sizeof(int32_t));
+    }
+
+    int primary_peer_fd() const {
+        if (!peer_fds_.empty()) return peer_fds_[0];
+        return master_fd_;
     }
 };
 
@@ -450,6 +468,7 @@ private:
 
     std::atomic<bool> stop_{false};
     std::atomic<bool> fault_{false};
+    int watch_fd_ = -1;
     std::thread poller_;
 
     static bool is_roce_v2_gid(const char* dev_name, int idx) {
@@ -696,6 +715,29 @@ private:
                 idle_iters = 0;
             } else {
                 ++idle_iters;
+#ifndef _WIN32
+                if ((idle_iters & 4095ull) == 0ull && watch_fd_ >= 0) {
+                    struct pollfd pfd{};
+                    pfd.fd = watch_fd_;
+                    pfd.events = POLLIN | POLLERR | POLLHUP;
+                    if (::poll(&pfd, 1, 0) > 0) {
+                        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                            fprintf(stderr, "[warpgrid-rdma] peer control socket closed/errored; aborting RDMA\n");
+                            set_fault();
+                            return;
+                        }
+                        if (pfd.revents & POLLIN) {
+                            char peek = 0;
+                            ssize_t pr = ::recv(watch_fd_, &peek, 1, MSG_PEEK | MSG_DONTWAIT);
+                            if (pr == 0) {
+                                fprintf(stderr, "[warpgrid-rdma] peer control socket EOF; aborting RDMA\n");
+                                set_fault();
+                                return;
+                            }
+                        }
+                    }
+                }
+#endif
                 if (idle_iters < 2000000) {
 #if defined(__aarch64__)
                     asm volatile("yield" ::: "memory");
@@ -999,6 +1041,7 @@ public:
 
         num_rails_ = active_rails;
         big_active_ = all_big_ok && (big_send_dev_ != nullptr) && (big_recv_dev_ != nullptr) && (d_big_seq_ != nullptr);
+        watch_fd_ = ctrl.primary_peer_fd();
         stop_.store(false, std::memory_order_relaxed);
         fault_.store(false, std::memory_order_relaxed);
         poller_ = std::thread([this]() {
