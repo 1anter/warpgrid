@@ -90,6 +90,8 @@ enum class TpOp : int32_t {
     ClearSlotVision = 13,
     ForwardVerifySampled = 14,
     ForwardBatchVerifySampled = 15,
+    ExportPrefixSsd = 16,
+    ImportPrefixSsd = 17,
 };
 
 struct TpStepCmd {
@@ -550,6 +552,32 @@ public:
                 return false;
             }
             return verdict != 0u;
+        }
+    }
+
+    void sync_bool_and(int tp_size, int tp_rank, bool local_ok, bool& out_all_ok) {
+        if (tp_size <= 1) {
+            out_all_ok = local_ok;
+            return;
+        }
+        if (tp_rank == 0) {
+            bool all_ok = local_ok;
+            for (socket_t fd : peer_fds_) {
+                uint8_t peer_ok = 0;
+                recv_all(fd, &peer_ok, 1);
+                if (peer_ok == 0u) all_ok = false;
+            }
+            uint8_t verdict = all_ok ? 1u : 0u;
+            for (socket_t fd : peer_fds_) {
+                send_all(fd, &verdict, 1);
+            }
+            out_all_ok = all_ok;
+        } else {
+            uint8_t my_ok = local_ok ? 1u : 0u;
+            send_all(master_fd_, &my_ok, 1);
+            uint8_t verdict = 0;
+            recv_all(master_fd_, &verdict, 1);
+            out_all_ok = (verdict != 0u);
         }
     }
 

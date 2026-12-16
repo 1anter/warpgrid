@@ -1,5 +1,6 @@
 // SPEC-23 Host/ASan/UBSan Unit Tests: 3-Tier HiCache Policy & Tier-2 Host RAM <-> Tier-3 NVMe SSD Roundtrip.
 #include "hicache_policy.hpp"
+#include "models/ergo/hicache.hpp"
 #include "models/qwen4/hicache_policy.hpp"
 
 #include <cmath>
@@ -744,6 +745,176 @@ static int test_inkling_and_generic_blob_roundtrip() {
     return 0;
 }
 
+static int test_ergo_hicache_ssd_ring_roundtrip() {
+    ink::ErgoConfig cfg;
+    cfg.num_hidden_layers = 4;
+    cfg.global_attention_every_n_layers = 2;
+    cfg.num_attention_heads = 4;
+    cfg.num_key_value_heads = 2;
+    cfg.head_dim = 8;
+    cfg.local_attention_window = 128;
+
+    const int local_cap = 192;
+    const int max_seq = 512;
+    const int num_blocks = 4;
+    const int pos = num_blocks * ink::kKvBlockSize;
+
+    for (bool fp8_global : {true, false}) {
+        const auto geom = ink::compute_ergo_hicache_geometry(cfg, 1, 0, max_seq, fp8_global);
+        CHECK(geom.num_global_layers == 2);
+        CHECK(geom.num_local_layers == 2);
+        CHECK(geom.kv_dim_local == 16);
+        CHECK(geom.local_window == 128);
+
+        const size_t g_layer_bytes = static_cast<size_t>(max_seq) * static_cast<size_t>(geom.kv_dim_local) * geom.global_elem_bytes;
+        const size_t l_layer_bytes = static_cast<size_t>(local_cap) * static_cast<size_t>(geom.kv_dim_local) * 2u;
+
+        std::vector<std::vector<uint8_t>> src_gk(geom.num_global_layers, std::vector<uint8_t>(g_layer_bytes, 0));
+        std::vector<std::vector<uint8_t>> src_gv(geom.num_global_layers, std::vector<uint8_t>(g_layer_bytes, 0));
+        std::vector<std::vector<uint8_t>> src_lk(geom.num_local_layers, std::vector<uint8_t>(l_layer_bytes, 0));
+        std::vector<std::vector<uint8_t>> src_lv(geom.num_local_layers, std::vector<uint8_t>(l_layer_bytes, 0));
+
+        for (int g = 0; g < geom.num_global_layers; ++g) {
+            for (size_t i = 0; i < g_layer_bytes; ++i) {
+                src_gk[g][i] = static_cast<uint8_t>((g * 29 + i * 7 + (fp8_global ? 1 : 3)) & 0xFF);
+                src_gv[g][i] = static_cast<uint8_t>((g * 43 + i * 11 + 5) & 0xFF);
+            }
+        }
+        for (int l = 0; l < geom.num_local_layers; ++l) {
+            for (size_t i = 0; i < l_layer_bytes; ++i) {
+                src_lk[l][i] = static_cast<uint8_t>((l * 19 + i * 13 + 9) & 0xFF);
+                src_lv[l][i] = static_cast<uint8_t>((l * 37 + i * 17 + 2) & 0xFF);
+            }
+        }
+
+        std::vector<const uint8_t*> src_gk_ptrs, src_gv_ptrs, src_lk_ptrs, src_lv_ptrs;
+        for (int g = 0; g < geom.num_global_layers; ++g) {
+            src_gk_ptrs.push_back(src_gk[g].data());
+            src_gv_ptrs.push_back(src_gv[g].data());
+        }
+        for (int l = 0; l < geom.num_local_layers; ++l) {
+            src_lk_ptrs.push_back(src_lk[l].data());
+            src_lv_ptrs.push_back(src_lv[l].data());
+        }
+
+        std::vector<int64_t> tokens(static_cast<size_t>(pos) + 16);
+        for (size_t i = 0; i < tokens.size(); ++i) tokens[i] = static_cast<int64_t>(5000 + i);
+
+        ink::SsdKvPayload payload{};
+        CHECK(ink::ergo_pack_slot_ssd_payload(
+            geom, cfg.hidden_size, local_cap, tokens, num_blocks,
+            src_gk_ptrs, src_gv_ptrs, src_lk_ptrs, src_lv_ptrs, payload));
+
+        const std::string tmp_dir = "/tmp/warpgrid_ergo_ssd_test_" + std::to_string(getpid()) + (fp8_global ? "_fp8" : "_bf16");
+        std::filesystem::remove_all(tmp_dir);
+        ink::SsdPrefixCacheStore ssd;
+        ssd.init(tmp_dir, 0xE260CAFE12345678ULL ^ (fp8_global ? 1ULL : 2ULL), 1.0);
+        CHECK(ssd.enabled());
+        CHECK(ssd.save(std::move(payload)));
+
+        ink::SsdKvPayload loaded{};
+        CHECK(ssd.load_longest_match(tokens, loaded));
+        CHECK(static_cast<int>(loaded.hdr.num_blocks) == num_blocks);
+
+        ink::SsdKvPayload loaded_exact{};
+        std::vector<int64_t> exact_toks(tokens.begin(), tokens.begin() + pos);
+        CHECK(ssd.load_exact_prefix(exact_toks, num_blocks, loaded_exact));
+        CHECK(loaded_exact.global_kv_raw == loaded.global_kv_raw);
+        CHECK(loaded_exact.local_snap_raw == loaded.local_snap_raw);
+
+        std::vector<std::vector<uint8_t>> dst_gk(geom.num_global_layers, std::vector<uint8_t>(g_layer_bytes, 0));
+        std::vector<std::vector<uint8_t>> dst_gv(geom.num_global_layers, std::vector<uint8_t>(g_layer_bytes, 0));
+        std::vector<std::vector<uint8_t>> dst_lk(geom.num_local_layers, std::vector<uint8_t>(l_layer_bytes, 0));
+        std::vector<std::vector<uint8_t>> dst_lv(geom.num_local_layers, std::vector<uint8_t>(l_layer_bytes, 0));
+        std::vector<uint8_t*> dst_gk_ptrs, dst_gv_ptrs, dst_lk_ptrs, dst_lv_ptrs;
+        for (int g = 0; g < geom.num_global_layers; ++g) {
+            dst_gk_ptrs.push_back(dst_gk[g].data());
+            dst_gv_ptrs.push_back(dst_gv[g].data());
+        }
+        for (int l = 0; l < geom.num_local_layers; ++l) {
+            dst_lk_ptrs.push_back(dst_lk[l].data());
+            dst_lv_ptrs.push_back(dst_lv[l].data());
+        }
+
+        int32_t restored_pos = 0;
+        CHECK(ink::ergo_unpack_slot_ssd_payload(
+            geom, cfg.hidden_size, local_cap, loaded,
+            dst_gk_ptrs, dst_gv_ptrs, dst_lk_ptrs, dst_lv_ptrs, &restored_pos));
+        CHECK(restored_pos == pos);
+
+        const size_t used_global_bytes = static_cast<size_t>(pos) * static_cast<size_t>(geom.kv_dim_local) * geom.global_elem_bytes;
+        for (int g = 0; g < geom.num_global_layers; ++g) {
+            CHECK(std::memcmp(dst_gk[g].data(), src_gk[g].data(), used_global_bytes) == 0);
+            CHECK(std::memcmp(dst_gv[g].data(), src_gv[g].data(), used_global_bytes) == 0);
+        }
+
+        const size_t row_bytes = static_cast<size_t>(geom.kv_dim_local) * 2u;
+        const int live_start = std::max(0, pos - geom.local_window);
+        for (int l = 0; l < geom.num_local_layers; ++l) {
+            for (int t = live_start; t < pos; ++t) {
+                const size_t ring_idx = static_cast<size_t>(t % local_cap);
+                CHECK(std::memcmp(dst_lk[l].data() + ring_idx * row_bytes,
+                                  src_lk[l].data() + ring_idx * row_bytes, row_bytes) == 0);
+                CHECK(std::memcmp(dst_lv[l].data() + ring_idx * row_bytes,
+                                  src_lv[l].data() + ring_idx * row_bytes, row_bytes) == 0);
+            }
+        }
+
+        std::filesystem::remove_all(tmp_dir);
+    }
+
+    {
+        const std::string shared_base = "/tmp/warpgrid_ergo_tp2_shared_" + std::to_string(getpid());
+        std::filesystem::remove_all(shared_base);
+        const auto g0 = ink::compute_ergo_hicache_geometry(cfg, 2, 0, max_seq, true);
+        const auto g1 = ink::compute_ergo_hicache_geometry(cfg, 2, 1, max_seq, true);
+        const size_t g_bytes = static_cast<size_t>(max_seq) * static_cast<size_t>(g0.kv_dim_local);
+        const size_t l_bytes = static_cast<size_t>(local_cap) * static_cast<size_t>(g0.kv_dim_local) * 2u;
+        std::vector<std::vector<uint8_t>> r0_gk(g0.num_global_layers, std::vector<uint8_t>(g_bytes, 0x11));
+        std::vector<std::vector<uint8_t>> r0_gv(g0.num_global_layers, std::vector<uint8_t>(g_bytes, 0x22));
+        std::vector<std::vector<uint8_t>> r0_lk(g0.num_local_layers, std::vector<uint8_t>(l_bytes, 0x33));
+        std::vector<std::vector<uint8_t>> r0_lv(g0.num_local_layers, std::vector<uint8_t>(l_bytes, 0x44));
+        std::vector<std::vector<uint8_t>> r1_gk(g1.num_global_layers, std::vector<uint8_t>(g_bytes, 0x55));
+        std::vector<std::vector<uint8_t>> r1_gv(g1.num_global_layers, std::vector<uint8_t>(g_bytes, 0x66));
+        std::vector<std::vector<uint8_t>> r1_lk(g1.num_local_layers, std::vector<uint8_t>(l_bytes, 0x77));
+        std::vector<std::vector<uint8_t>> r1_lv(g1.num_local_layers, std::vector<uint8_t>(l_bytes, 0x88));
+
+        std::vector<const uint8_t*> p0_gk, p0_gv, p0_lk, p0_lv, p1_gk, p1_gv, p1_lk, p1_lv;
+        for (int i = 0; i < g0.num_global_layers; ++i) {
+            p0_gk.push_back(r0_gk[i].data()); p0_gv.push_back(r0_gv[i].data());
+            p1_gk.push_back(r1_gk[i].data()); p1_gv.push_back(r1_gv[i].data());
+        }
+        for (int i = 0; i < g0.num_local_layers; ++i) {
+            p0_lk.push_back(r0_lk[i].data()); p0_lv.push_back(r0_lv[i].data());
+            p1_lk.push_back(r1_lk[i].data()); p1_lv.push_back(r1_lv[i].data());
+        }
+
+        std::vector<int64_t> tp_toks(static_cast<size_t>(pos) + 8);
+        for (size_t i = 0; i < tp_toks.size(); ++i) tp_toks[i] = static_cast<int64_t>(9000 + i);
+        ink::SsdKvPayload pay0{}, pay1{};
+        CHECK(ink::ergo_pack_slot_ssd_payload(g0, cfg.hidden_size, local_cap, tp_toks, num_blocks, p0_gk, p0_gv, p0_lk, p0_lv, pay0));
+        CHECK(ink::ergo_pack_slot_ssd_payload(g1, cfg.hidden_size, local_cap, tp_toks, num_blocks, p1_gk, p1_gv, p1_lk, p1_lv, pay1));
+
+        ink::SsdPrefixCacheStore ssd0, ssd1;
+        ssd0.init(ink::ergo_namespace_ssd_cache_dir(shared_base, 2, 0), 0xAAA0000000000000ULL, 1.0);
+        ssd1.init(ink::ergo_namespace_ssd_cache_dir(shared_base, 2, 1), 0xBBB0000000000001ULL, 1.0);
+        CHECK(ssd0.enabled() && ssd1.enabled());
+        CHECK(ssd0.save(std::move(pay0)));
+        CHECK(ssd1.save(std::move(pay1)));
+
+        ink::SsdKvPayload out0{}, out1{};
+        CHECK(ssd0.load_longest_match(tp_toks, out0));
+        CHECK(ssd1.load_longest_match(tp_toks, out1));
+        CHECK(!out0.global_kv_raw.empty() && out0.global_kv_raw[0] == 0x11);
+        CHECK(!out1.global_kv_raw.empty() && out1.global_kv_raw[0] == 0x55);
+        std::filesystem::remove_all(shared_base);
+    }
+
+    ++g_pass;
+    std::printf("[PASS] test_ergo_hicache_ssd_ring_roundtrip\n");
+    return 0;
+}
+
 int main() {
     if (test_auto_hicache_low_mem_6gib_gpu() != 0) return 1;
     if (test_tight_ram_headroom_safety_guard() != 0) return 1;
@@ -753,6 +924,7 @@ int main() {
     if (test_env_precedence_and_compat() != 0) return 1;
     if (test_uma_tier2_bypass_and_tier3_ssd() != 0) return 1;
     if (test_inkling_and_generic_blob_roundtrip() != 0) return 1;
+    if (test_ergo_hicache_ssd_ring_roundtrip() != 0) return 1;
     std::printf("SPEC-23 HiCache host tests: %d passed, 0 failed\n", g_pass);
     return 0;
 }

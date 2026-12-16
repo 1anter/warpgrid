@@ -84,6 +84,7 @@ class RadixPrefixCache {
     std::deque<int32_t> free_snaps_;
     // Pin counts for snapshots acquired by admitted requests awaiting restore_boundary_snapshot
     std::vector<int> snap_pins_;
+    std::vector<bool> snap_invalidated_;
     // Map physical block ID -> owning radix node (nullptr if block is private/uncached)
     std::vector<Node*> block_owner_;
     // Track all allocated radix nodes (excluding root) for fast LRU victim selection
@@ -208,6 +209,7 @@ public:
         free_snaps_.clear();
         for (int i = 0; i < total_snaps_; ++i) free_snaps_.push_back(i);
         snap_pins_.assign(total_snaps_, 0);
+        snap_invalidated_.assign(total_snaps_, false);
         block_owner_.assign(total_blocks_, nullptr);
         all_nodes_.clear();
     }
@@ -290,6 +292,10 @@ public:
     void release_snapshot_pin(int32_t snap_id) {
         if (snap_id >= 0 && snap_id < total_snaps_ && snap_pins_[snap_id] > 0) {
             snap_pins_[snap_id]--;
+            if (snap_pins_[snap_id] == 0 && snap_invalidated_[snap_id]) {
+                snap_invalidated_[snap_id] = false;
+                free_snaps_.push_back(snap_id);
+            }
         }
     }
 
@@ -311,15 +317,37 @@ public:
         if (!free_snaps_.empty()) {
             int32_t sid = free_snaps_.front();
             free_snaps_.pop_front();
+            snap_invalidated_[sid] = false;
             return sid;
         }
-        return evict_one_snapshot();
+        int32_t sid = evict_one_snapshot();
+        if (sid >= 0) snap_invalidated_[sid] = false;
+        return sid;
     }
 
     // Return an unattached snapshot slot obtained via alloc_snapshot() if publication is aborted.
     void recycle_unused_snapshot(int32_t snap_id) {
         if (snap_id >= 0 && snap_id < total_snaps_) {
             free_snaps_.push_back(snap_id);
+        }
+    }
+
+    void invalidate_snapshot(int32_t snap_id) {
+        if (snap_id < 0 || snap_id >= total_snaps_) return;
+        bool detached = false;
+        for (Node* n : all_nodes_) {
+            if (n->snap_id == snap_id) {
+                n->snap_id = -1;
+                detached = true;
+            }
+        }
+        if (snap_pins_[snap_id] == 0) {
+            if (detached || snap_invalidated_[snap_id]) {
+                snap_invalidated_[snap_id] = false;
+                free_snaps_.push_back(snap_id);
+            }
+        } else if (detached) {
+            snap_invalidated_[snap_id] = true;
         }
     }
 
