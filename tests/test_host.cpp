@@ -20,12 +20,17 @@ inline uint8x16_t vandq_u8(uint8x16_t a, uint8x16_t b) { for (int i = 0; i < 16;
 inline uint8x16_t vorrq_u8(uint8x16_t a, uint8x16_t b) { for (int i = 0; i < 16; ++i) a.v[i] |= b.v[i]; return a; }
 inline uint8x16_t vshrq_n_u8(uint8x16_t a, int n) { for (auto& e : a.v) e = (uint8_t)(e >> n); return a; }
 inline uint8x16_t vshlq_n_u8(uint8x16_t a, int n) { for (auto& e : a.v) e = (uint8_t)(e << n); return a; }
-inline uint8x16_t vshlq_u8(uint8x16_t a, int8x16_t s) { // USHL: signed per-lane count, negative = logical right
+#if defined(__GNUC__) && !defined(__clang__)
+#define WG_TEST_NO_TREE_VECT __attribute__((optimize("no-tree-vectorize")))
+#else
+#define WG_TEST_NO_TREE_VECT
+#endif
+WG_TEST_NO_TREE_VECT inline uint8x16_t vshlq_u8(uint8x16_t a, int8x16_t s) {
     for (int i = 0; i < 16; ++i) a.v[i] = (uint8_t)(s.v[i] >= 0 ? (a.v[i] << s.v[i]) : (a.v[i] >> -s.v[i]));
     return a;
 }
 inline int8x16_t vsubq_s8(int8x16_t a, int8x16_t b) { for (int i = 0; i < 16; ++i) a.v[i] = (int8_t)(a.v[i] - b.v[i]); return a; }
-inline int32x4_t vdotq_s32(int32x4_t acc, int8x16_t a, int8x16_t b) { // SDOT: lane i += sum_k a[4i+k] * b[4i+k]
+WG_TEST_NO_TREE_VECT inline int32x4_t vdotq_s32(int32x4_t acc, int8x16_t a, int8x16_t b) {
     for (int i = 0; i < 4; ++i)
         for (int k = 0; k < 4; ++k) acc.v[i] += (int32_t)a.v[4 * i + k] * (int32_t)b.v[4 * i + k];
     return acc;
@@ -10475,6 +10480,48 @@ static void test_q8_blockwise_neon_sdot_matches_scalar() {
 #endif
 }
 
+static void test_q8_avx512_vnni_extreme_signed_regression() {
+    using namespace ink::gguf;
+    const int64_t K = 512;
+    std::vector<uint8_t> blk(kQ8_0Bytes * (size_t)(K / 32));
+    for (int64_t b = 0; b < K / 32; ++b) {
+        uint8_t* p = blk.data() + (size_t)b * kQ8_0Bytes;
+        const uint16_t one = f32_to_fp16(1.0f);
+        std::memcpy(p, &one, 2);
+        for (int j = 0; j < 32; ++j) p[2 + j] = (uint8_t)(int8_t)((j & 1) ? 127 : -128);
+    }
+    std::vector<float> Y((size_t)(8 * K));
+    for (int t = 0; t < 8; ++t) {
+        for (int64_t k = 0; k < K; ++k) {
+            Y[(size_t)t * K + (size_t)k] = (((k + t) & 1) ? 1.0f : -1.0f);
+        }
+    }
+    Q8ActBuffer B;
+    B.quantize(Y.data(), 8, K);
+    const Q8ActRow yr = B.row(0);
+    const float ref = q8_dot_scalar(GGML_Q8_0, blk.data(), yr, K);
+    float got_scalar = 0.0f;
+    q8_dot_blockwise<Q8IntScalar, GGML_Q8_0, 1>(blk.data(), &yr, K, &got_scalar);
+    EXPECT_TRUE(std::memcmp(&ref, &got_scalar, sizeof(float)) == 0);
+#if WG_GGUF_NEON_DOT || defined(WG_GGUF_NEON_EMULATE)
+    float got_neon = 0.0f;
+    q8_dot_blockwise<Q8IntNeon, GGML_Q8_0, 1>(blk.data(), &yr, K, &got_neon);
+    EXPECT_TRUE(std::memcmp(&ref, &got_neon, sizeof(float)) == 0);
+#endif
+    float got_avx512 = 0.0f;
+    q8_dot_fn(GGML_Q8_0, 1, Q8Isa::Avx512Vnni)(blk.data(), &yr, K, &got_avx512);
+    EXPECT_TRUE(std::memcmp(&ref, &got_avx512, sizeof(float)) == 0);
+    if (auto gemm = q8_gemm_4x8_fn(GGML_Q8_0, Q8Isa::Avx512Vnni)) {
+        const uint8_t* rows[4] = {blk.data(), blk.data(), blk.data(), blk.data()};
+        float out[32] = {};
+        gemm(rows, B.packed()->panel(0), K, out);
+        for (int t = 0; t < 8; ++t) {
+            const float rt = q8_dot_scalar(GGML_Q8_0, blk.data(), B.row(t), K);
+            EXPECT_TRUE(std::memcmp(&rt, &out[t], sizeof(float)) == 0);
+        }
+    }
+}
+
 // ---- Codex review of e594903: set_slot_block_table validation (empty, duplicate, oversize) ----
 
 static void test_prefill_scout_disabled_and_short_prompt_gate() {
@@ -16603,6 +16650,7 @@ int main() {
     run_test("test_gguf_real_qwen35_header_if_present", test_gguf_real_qwen35_header_if_present);
     run_test("test_q8_isa_avx512_dispatch_fallback_safety", test_q8_isa_avx512_dispatch_fallback_safety);
     run_test("test_q8_blockwise_neon_sdot_matches_scalar", test_q8_blockwise_neon_sdot_matches_scalar);
+    run_test("test_q8_avx512_vnni_extreme_signed_regression", test_q8_avx512_vnni_extreme_signed_regression);
     run_test("test_prefill_scout_disabled_and_short_prompt_gate", test_prefill_scout_disabled_and_short_prompt_gate);
     run_test("test_prefill_scout_chunking_sinks_tail_order_and_needle", test_prefill_scout_chunking_sinks_tail_order_and_needle);
     run_test("test_prefill_scout_external_scorer_hook_and_probe", test_prefill_scout_external_scorer_hook_and_probe);
@@ -21792,8 +21840,8 @@ int main() {
         EXPECT_TRUE(res.config.max_seq_len >= 262144);
         EXPECT_EQ(res.config.cold_moe_pct, 0);
         EXPECT_EQ(res.config.draft_k, 5);
-        EXPECT_TRUE(res.config.router_top_p > 0.80f && res.config.router_top_p < 0.90f);
-        EXPECT_EQ(res.config.router_min_k, 3);
+        EXPECT_TRUE(res.config.router_top_p == 1.0f);
+        EXPECT_EQ(res.config.router_min_k, 0);
         EXPECT_TRUE(!res.config.ssd_cache_dir.empty());
         EXPECT_TRUE(res.config.ssd_cache_gb >= 32.0);
         EXPECT_TRUE(!res.config.rank_cache_dir.empty());
@@ -23357,6 +23405,354 @@ int main() {
             s_exact_bucket[i] = (i < 512u) ? 1000.0f : 1.0f;
         }
         check_case(s_exact_bucket, 512u);
+    });
+    run_test("deepseek_v41_jinja_parity_golden_tests", []() {
+        const std::string kEffortPrefix = "Reasoning Effort: ";
+        const std::string kEffortSuffix = " (range 1-100, the higher the value, the more thorough the reasoning)\n\n";
+        const std::string kToolJson =
+            R"({"description":"Get weather","name":"get_weather","parameters":{"properties":{"city":{"type":"string"}},"type":"object"}})";
+        const std::string kToolsHeader =
+            "## Tools\n\n"
+            "You have access to a set of tools to help answer the user's question. "
+            "You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n"
+            "<｜DSML｜ calls>\n"
+            "<｜DSML｜ invoke name=\"$TOOL_NAME\">\n"
+            "<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n"
+            "...\n"
+            "</｜DSML｜ invoke>\n"
+            "<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n"
+            "...\n"
+            "</｜DSML｜ invoke>\n"
+            "</｜DSML｜ calls>\n\n"
+            "String parameters should be specified as is and set `string=\"true\"`. "
+            "For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\n"
+            "If thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\n"
+            "Otherwise, output directly after </think> with tool calls or final response.\n\n"
+            "### Available Tool Schemas\n\n" + kToolJson +
+            "\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n";
+
+        auto check_effort = [&](const std::string& effort, bool thinking, int expected_budget) {
+            auto req = json::parse(std::string(R"({"reasoning_effort":")") + effort +
+                                   R"(","messages":[{"role":"user","content":"Hi"}]})");
+            std::string got = ink::Tokenizer::render_deepseek_chat(req);
+            std::string want = "<｜begin▁of▁sentence｜>";
+            if (thinking) {
+                want += "<｜System｜>" + kEffortPrefix + std::to_string(expected_budget) + kEffortSuffix;
+            }
+            want += "<｜User｜>Hi<｜Assistant｜>";
+            want += thinking ? "<think>" : "</think>";
+            EXPECT_EQ(got, want);
+        };
+        check_effort("none", false, 75);
+        check_effort("minimal", true, 50);
+        check_effort("low", true, 50);
+        check_effort("medium", true, 75);
+        check_effort("high", true, 75);
+        check_effort("max", true, 100);
+        check_effort("xhigh", true, 75);
+
+        {
+            auto req = json::parse(
+                std::string(R"({"tools":[{"type":"function","function":)") + kToolJson + R"(}],)"
+                R"("messages":[)"
+                R"({"role":"system","content":"Sys."},)"
+                R"({"role":"user","content":"Weather in NYC?"},)"
+                R"({"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"get_weather","arguments":{"city":"NYC"}}}]},)"
+                R"({"role":"tool","tool_call_id":"c1","content":"72F sunny"})"
+                R"(]})");
+            std::string got = ink::Tokenizer::render_deepseek_chat(req);
+            std::string want =
+                "<｜begin▁of▁sentence｜><｜System｜>" + kEffortPrefix + "75" + kEffortSuffix +
+                "Sys.\n\n" + kToolsHeader +
+                "<｜User｜>Weather in NYC?"
+                "<｜Assistant｜><think></think>\n\n"
+                "<｜DSML｜ calls>\n"
+                "<｜DSML｜ invoke name=\"get_weather\">\n"
+                "<｜DSML｜ parameter name=\"city\" string=\"true\">NYC</｜DSML｜ parameter>\n"
+                "</｜DSML｜ invoke>\n"
+                "</｜DSML｜ calls><｜end▁of▁sentence｜>"
+                "<｜User｜><tool_result>72F sunny</tool_result>"
+                "<｜Assistant｜><think>";
+            EXPECT_EQ(got, want);
+        }
+
+        {
+            auto req = json::parse(
+                std::string(R"({"tools":[{"type":"function","function":)") + kToolJson + R"(}],)"
+                R"("messages":[)"
+                R"({"role":"system","content":"Sys."},)"
+                R"({"role":"user","content":"Weather in NYC?"},)"
+                R"({"role":"assistant","reasoning_content":"Need weather.","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"get_weather","arguments":{"city":"NYC"}}}]},)"
+                R"({"role":"tool","tool_call_id":"c1","content":"72F sunny"})"
+                R"(]})");
+            std::string got = ink::Tokenizer::render_deepseek_chat(req);
+            std::string want =
+                "<｜begin▁of▁sentence｜><｜System｜>" + kEffortPrefix + "75" + kEffortSuffix +
+                "Sys.\n\n" + kToolsHeader +
+                "<｜User｜>Weather in NYC?"
+                "<｜Assistant｜><think>Need weather.</think>\n\n"
+                "<｜DSML｜ calls>\n"
+                "<｜DSML｜ invoke name=\"get_weather\">\n"
+                "<｜DSML｜ parameter name=\"city\" string=\"true\">NYC</｜DSML｜ parameter>\n"
+                "</｜DSML｜ invoke>\n"
+                "</｜DSML｜ calls><｜end▁of▁sentence｜>"
+                "<｜User｜><tool_result>72F sunny</tool_result>"
+                "<｜Assistant｜><think>";
+            EXPECT_EQ(got, want);
+        }
+
+        {
+            auto req = json::parse(
+                R"({"messages":[)"
+                R"({"role":"user","content":"Weather in NYC?"},)"
+                R"({"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"get_weather","arguments":{"city":"NYC"}}}]},)"
+                R"({"role":"tool","tool_call_id":"c1","content":"72F sunny"})"
+                R"(]})");
+            std::string got = ink::Tokenizer::render_deepseek_chat(req);
+            std::string want =
+                "<｜begin▁of▁sentence｜><｜System｜>" + kEffortPrefix + "75" + kEffortSuffix +
+                "<｜User｜>Weather in NYC?"
+                "<｜Assistant｜><think></think>\n\n"
+                "<｜DSML｜ calls>\n"
+                "<｜DSML｜ invoke name=\"get_weather\">\n"
+                "<｜DSML｜ parameter name=\"city\" string=\"true\">NYC</｜DSML｜ parameter>\n"
+                "</｜DSML｜ invoke>\n"
+                "</｜DSML｜ calls><｜end▁of▁sentence｜>"
+                "<｜User｜><tool_result>72F sunny</tool_result>"
+                "<｜Assistant｜><think>";
+            EXPECT_EQ(got, want);
+        }
+
+        {
+            auto req = json::parse(
+                std::string(R"({"tools":[{"type":"function","function":)") + kToolJson + R"(}],)"
+                R"("messages":[)"
+                R"({"role":"user","content":"First"},)"
+                R"({"role":"assistant","thinking":"R1","content":"A1"},)"
+                R"({"role":"user","content":"Second"},)"
+                R"({"role":"assistant","content":"A2","tool_calls":[{"id":"c1","type":"function","function":{"name":"get_weather","arguments":{"city":"LA"}}}]},)"
+                R"({"role":"tool","tool_call_id":"c1","content":"75F"})"
+                R"(]})");
+            std::string got = ink::Tokenizer::render_deepseek_chat(req);
+            std::string want =
+                "<｜begin▁of▁sentence｜><｜System｜>" + kEffortPrefix + "75" + kEffortSuffix +
+                "\n\n" + kToolsHeader +
+                "<｜User｜>First"
+                "<｜Assistant｜><think>R1</think>A1<｜end▁of▁sentence｜>"
+                "<｜User｜>Second"
+                "<｜Assistant｜><think></think>A2\n\n"
+                "<｜DSML｜ calls>\n"
+                "<｜DSML｜ invoke name=\"get_weather\">\n"
+                "<｜DSML｜ parameter name=\"city\" string=\"true\">LA</｜DSML｜ parameter>\n"
+                "</｜DSML｜ invoke>\n"
+                "</｜DSML｜ calls><｜end▁of▁sentence｜>"
+                "<｜User｜><tool_result>75F</tool_result>"
+                "<｜Assistant｜><think>";
+            EXPECT_EQ(got, want);
+        }
+
+        {
+            auto req = json::parse(
+                R"({"messages":[)"
+                R"({"role":"user","content":"First"},)"
+                R"({"role":"assistant","reasoning_content":"R1","content":"A1"},)"
+                R"({"role":"user","content":"Second"})"
+                R"(]})");
+            std::string got = ink::Tokenizer::render_deepseek_chat(req);
+            std::string want =
+                "<｜begin▁of▁sentence｜><｜System｜>" + kEffortPrefix + "75" + kEffortSuffix +
+                "<｜User｜>First"
+                "<｜Assistant｜></think>A1<｜end▁of▁sentence｜>"
+                "<｜User｜>Second"
+                "<｜Assistant｜><think>";
+            EXPECT_EQ(got, want);
+        }
+
+        {
+            auto req = json::parse(
+                R"({"chat_template_kwargs":{"drop_thinking":false},"messages":[)"
+                R"({"role":"user","content":"First"},)"
+                R"({"role":"assistant","reasoning_content":"R1","content":"A1"},)"
+                R"({"role":"user","content":"Second"})"
+                R"(]})");
+            std::string got = ink::Tokenizer::render_deepseek_chat(req);
+            std::string want =
+                "<｜begin▁of▁sentence｜><｜System｜>" + kEffortPrefix + "75" + kEffortSuffix +
+                "<｜User｜>First"
+                "<｜Assistant｜><think>R1</think>A1<｜end▁of▁sentence｜>"
+                "<｜User｜>Second"
+                "<｜Assistant｜><think>";
+            EXPECT_EQ(got, want);
+        }
+
+        {
+            auto req = json::parse(
+                std::string(R"({"reasoning_effort":"none","tools":[{"type":"function","function":)") + kToolJson + R"(}],)"
+                R"("messages":[)"
+                R"({"role":"user","content":"Weather?"},)"
+                R"({"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"get_weather","arguments":{"city":"NYC"}}}]},)"
+                R"({"role":"tool","tool_call_id":"c1","content":"72F"})"
+                R"(]})");
+            std::string got = ink::Tokenizer::render_deepseek_chat(req);
+            std::string want =
+                "<｜begin▁of▁sentence｜><｜System｜>\n\n" + kToolsHeader +
+                "<｜User｜>Weather?"
+                "<｜Assistant｜></think>\n\n"
+                "<｜DSML｜ calls>\n"
+                "<｜DSML｜ invoke name=\"get_weather\">\n"
+                "<｜DSML｜ parameter name=\"city\" string=\"true\">NYC</｜DSML｜ parameter>\n"
+                "</｜DSML｜ invoke>\n"
+                "</｜DSML｜ calls><｜end▁of▁sentence｜>"
+                "<｜User｜><tool_result>72F</tool_result>"
+                "<｜Assistant｜></think>";
+            EXPECT_EQ(got, want);
+        }
+    });
+    run_test("production_server_defaults_host_api_key_file_and_max_tokens", []() {
+        {
+            auto req_omitted = json::parse(R"({"messages":[{"role":"user","content":"hi"}]})");
+            int req_max = ink::resolve_requested_max_tokens(req_omitted, 32768);
+            EXPECT_EQ(req_max, 32768);
+            EXPECT_EQ(ink::clamp_max_tokens(1000, req_max, 32768), 31768);
+            EXPECT_EQ(ink::clamp_max_tokens(32767, req_max, 32768), 1);
+            EXPECT_EQ(ink::clamp_max_tokens(32768, req_max, 32768), 0);
+
+            auto req_null = json::parse(R"({"max_tokens":null,"messages":[{"role":"user","content":"hi"}]})");
+            EXPECT_EQ(ink::resolve_requested_max_tokens(req_null, 16384), 16384);
+
+            auto req_mct = json::parse(R"({"max_tokens":null,"max_completion_tokens":2048,"messages":[]})");
+            EXPECT_EQ(ink::resolve_requested_max_tokens(req_mct, 16384), 2048);
+
+            auto req_explicit = json::parse(R"({"max_tokens":256,"max_completion_tokens":2048,"messages":[]})");
+            EXPECT_EQ(ink::resolve_requested_max_tokens(req_explicit, 16384), 256);
+        }
+
+        {
+            std::string tmp_key = (std::filesystem::temp_directory_path() / "wg_test_api_key.txt").string();
+            {
+                std::ofstream ofs(tmp_key, std::ios::binary);
+                ofs << "  sk-prod-secret-123  \r\n";
+            }
+            std::string key, err;
+            EXPECT_TRUE(ink::read_api_key_from_file(tmp_key, key, err));
+            EXPECT_EQ(key, std::string("sk-prod-secret-123"));
+            std::filesystem::remove(tmp_key);
+
+            std::string tmp_empty = (std::filesystem::temp_directory_path() / "wg_test_api_key_empty.txt").string();
+            {
+                std::ofstream ofs(tmp_empty, std::ios::binary);
+                ofs << "   \r\n\t  ";
+            }
+            EXPECT_TRUE(!ink::read_api_key_from_file(tmp_empty, key, err));
+            EXPECT_TRUE(!err.empty());
+            std::filesystem::remove(tmp_empty);
+
+            EXPECT_TRUE(!ink::read_api_key_from_file("/nonexistent/wg_api_key_file_xyz", key, err));
+
+            std::istringstream iss("sk-stdin-key\n");
+            EXPECT_TRUE(ink::read_api_key_from_stream(iss, key, err));
+            EXPECT_EQ(key, std::string("sk-stdin-key"));
+        }
+
+        {
+            uint32_t addr = 0;
+            std::string err;
+            EXPECT_TRUE(ink::parse_bind_ipv4_address("127.0.0.1", addr, err));
+            EXPECT_EQ(ntohl(addr), 0x7F000001u);
+            EXPECT_TRUE(ink::parse_bind_ipv4_address("localhost", addr, err));
+            EXPECT_EQ(ntohl(addr), 0x7F000001u);
+            EXPECT_TRUE(ink::parse_bind_ipv4_address("0.0.0.0", addr, err));
+            EXPECT_EQ(addr, static_cast<uint32_t>(INADDR_ANY));
+            EXPECT_TRUE(!ink::parse_bind_ipv4_address("not-an-ip-address", addr, err));
+            EXPECT_TRUE(!err.empty());
+        }
+    });
+    run_test("graceful_shutdown_drain_health_503_and_admission_reject", []() {
+        struct DrainProbeServer : ink::HttpServerBase {
+            std::atomic<bool> stop_hook_called{false};
+            explicit DrainProbeServer(int port)
+                : HttpServerBase("drain-probe", port, "", "", false, "", "cpu", 1, 4096, false) {}
+            void handle_chat(ink::socket_t fd, const json::Value&) override {
+                send_json(fd, 200, R"({"ok":true})");
+            }
+            void on_request_stop() override {
+                stop_hook_called.store(true, std::memory_order_release);
+            }
+            void log_listening() const override {}
+        };
+
+#ifdef _WIN32
+        ink::win32::ensure_winsock();
+#endif
+        ink::socket_t probe_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        EXPECT_TRUE(probe_fd != ink::kInvalidSocket);
+        sockaddr_in pa{};
+        pa.sin_family = AF_INET;
+        pa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        pa.sin_port = 0;
+        EXPECT_EQ(::bind(probe_fd, reinterpret_cast<sockaddr*>(&pa), sizeof(pa)), 0);
+        socklen_t palen = sizeof(pa);
+        EXPECT_EQ(::getsockname(probe_fd, reinterpret_cast<sockaddr*>(&pa), &palen), 0);
+        int port = ntohs(pa.sin_port);
+        ink::win32::close_socket(probe_fd);
+
+        auto send_http = [&](const std::string& req) -> std::string {
+            ink::socket_t cfd = ::socket(AF_INET, SOCK_STREAM, 0);
+            if (cfd == ink::kInvalidSocket) return "";
+            sockaddr_in ca{};
+            ca.sin_family = AF_INET;
+            ca.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            ca.sin_port = htons(static_cast<uint16_t>(port));
+            if (::connect(cfd, reinterpret_cast<sockaddr*>(&ca), sizeof(ca)) != 0) {
+                ink::win32::close_socket(cfd);
+                return "";
+            }
+            (void)::send(cfd, req.data(), static_cast<int>(req.size()), 0);
+            std::string resp;
+            char buf[512];
+            for (;;) {
+                ssize_t n = ::recv(cfd, buf, static_cast<int>(sizeof(buf)), 0);
+                if (n <= 0) break;
+                resp.append(buf, static_cast<size_t>(n));
+            }
+            ink::win32::close_socket(cfd);
+            return resp;
+        };
+
+        DrainProbeServer srv(port);
+        EXPECT_EQ(srv.bind_host(), std::string("127.0.0.1"));
+        std::thread t([&]() { srv.run(); });
+
+        std::string h200;
+        for (int i = 0; i < 40; ++i) {
+            h200 = send_http("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+            if (!h200.empty()) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        EXPECT_TRUE(h200.find("200 OK") != std::string::npos);
+
+        srv.begin_drain("received SIGTERM");
+        EXPECT_TRUE(srv.is_draining());
+        EXPECT_TRUE(!srv.stop_hook_called.load(std::memory_order_acquire));
+
+        std::string h503 = send_http("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        EXPECT_TRUE(h503.find("503") != std::string::npos);
+        EXPECT_TRUE(h503.find("received SIGTERM") != std::string::npos);
+
+        std::string body = R"({"messages":[{"role":"user","content":"hi"}]})";
+        std::string c503 = send_http(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: " +
+            std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
+        EXPECT_TRUE(c503.find("503") != std::string::npos);
+
+        ink::reset_shutdown_signal();
+        {
+            ink::SignalShutdownGuard guard(srv);
+            ink::trigger_shutdown_signal_for_test(SIGTERM);
+            t.join();
+        }
+        EXPECT_TRUE(srv.stop_hook_called.load(std::memory_order_acquire));
+        ink::reset_shutdown_signal();
     });
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

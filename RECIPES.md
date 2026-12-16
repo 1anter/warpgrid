@@ -157,6 +157,8 @@ TP_RANK=1 TP_MASTER=192.168.100.1:29500 NCCL_SOCKET_IFNAME=enp1s0f0np0 \
   ./recipes/deepseek/dgx-spark-1214-tp2.sh
 ```
 
+> **Lossless Routing Default (`ROUTER_TOP_P=1.0`):** DeepSeek recipes default to 100% lossless MoE routing (`ROUTER_TOP_P=1.0`). For extra decode throughput you can opt in to `ROUTER_TOP_P=0.85 ROUTER_MIN_K=3`, noting the observed `114K` long-context exact-recall trade-off so you choose knowingly.
+>
 > **Self-Tuning Cold-MoE (`COLD_MOE_PCT=10` default):** On first run, Rank 0 exports live expert routing hits to `EXPERT_PROFILE` (`${MOE_NVME_DIR}/expert-profile.txt`). Subsequent restarts automatically load that profile via `--hot-experts`, keeping the hottest 90% of routed experts in unified RAM and offloading the coldest 10% (`~9.5 GiB/rank`) to NVMe (`0.003%` cold-miss share). Set `RANK_CACHE_DIR` on an NVMe mount on both nodes for fast warm boots, `REFRESH_EXPERT_PROFILE=1` to re-collect, or `COLD_MOE_PCT=0` to keep 100% of routed experts in RAM.
 
 **Measured `DeepSeek-V4.1-Flash` (`cglab-org/DeepSeek-V4.1-Flash-1017-EXL3-3.07bpw`, `--max-slots 8 --max-seq-len 300000 --draft-k 5 --router-top-p 0.85 --router-min-k 3 --ssd-cache-gb 64 --cold-moe-pct 10` + `--hot-experts`) on 2× DGX Spark (`R620 / CUDA 13.5`):**
