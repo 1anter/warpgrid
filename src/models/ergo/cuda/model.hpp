@@ -90,6 +90,10 @@ public:
     TpNcclComm tp_comm;
     ErgoTpPlan tp_plan;
     std::string dflash2_dir;
+    float router_top_p = 1.0f;
+    int router_min_k = 0;
+    float router_cold_top_p = 1.0f;
+    float router_cold_drop_wt = 0.0f;
     size_t vram_expert_budget_bytes = 0;
     bool use_uva_zerocopy = false;
     bool kv_fp8_global = true;

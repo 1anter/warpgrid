@@ -879,12 +879,61 @@ __global__ void relu2_inplace_kernel(__nv_bfloat16* __restrict__ x, int64_t n) {
     x[i] = __float2bfloat16(r);
 }
 
+__device__ __forceinline__ void ergo_router_finalize_topk(
+    int32_t* picked_id, float* picked_prob,
+    int32_t* ids, float* wts,
+    int K, float scaling_factor, float router_top_p, int router_min_k)
+{
+    float denom = 0.0f;
+    for (int k = 0; k < K; ++k) denom += picked_prob[k];
+    if (router_top_p >= 1.0f || K <= 1) {
+        float inv = (denom > 0.0f) ? (scaling_factor / denom) : 0.0f;
+        for (int k = 0; k < K; ++k) {
+            ids[k] = picked_id[k];
+            wts[k] = picked_prob[k] * inv;
+        }
+        return;
+    }
+    for (int i = 1; i < K; ++i) {
+        float kw = picked_prob[i];
+        int32_t ki = picked_id[i];
+        int j = i;
+        while (j > 0 && (picked_prob[j - 1] < kw || (picked_prob[j - 1] == kw && picked_id[j - 1] > ki))) {
+            picked_prob[j] = picked_prob[j - 1];
+            picked_id[j] = picked_id[j - 1];
+            --j;
+        }
+        picked_prob[j] = kw;
+        picked_id[j] = ki;
+    }
+    int min_keep = (router_min_k > 0) ? (router_min_k < K ? router_min_k : K) : 1;
+    float kept_w = 0.0f;
+    int keep = 0;
+    float safe_denom = (denom > 0.0f) ? denom : 1e-20f;
+    for (int k = 0; k < K; ++k) {
+        kept_w += picked_prob[k];
+        keep = k + 1;
+        if (keep >= min_keep && (kept_w / safe_denom) >= router_top_p) break;
+    }
+    float inv = (kept_w > 0.0f) ? (scaling_factor / kept_w) : 0.0f;
+    for (int k = 0; k < K; ++k) {
+        if (k < keep) {
+            ids[k] = picked_id[k];
+            wts[k] = picked_prob[k] * inv;
+        } else {
+            ids[k] = -1;
+            wts[k] = 0.0f;
+        }
+    }
+}
+
 __global__ void router_sigmoid_topk_kernel(
     const float* __restrict__ logits,
     const float* __restrict__ router_bias,
     int32_t* __restrict__ topk_ids,
     float* __restrict__ topk_wts,
-    int E, int K, float scaling_factor)
+    int E, int K, float scaling_factor,
+    float router_top_p, int router_min_k)
 {
     int t = blockIdx.x;
     const float* row = logits + (int64_t)t * E;
@@ -942,13 +991,7 @@ __global__ void router_sigmoid_topk_kernel(
         }
 
         if (tid == 0) {
-            float denom = 0.0f;
-            for (int k = 0; k < K; ++k) denom += sh_sel_prob[k];
-            float inv = (denom > 0.0f) ? (scaling_factor / denom) : 0.0f;
-            for (int k = 0; k < K; ++k) {
-                ids[k] = sh_sel_id[k];
-                wts[k] = sh_sel_prob[k] * inv;
-            }
+            ergo_router_finalize_topk(sh_sel_id, sh_sel_prob, ids, wts, K, scaling_factor, router_top_p, router_min_k);
         }
         return;
     }
@@ -980,13 +1023,7 @@ __global__ void router_sigmoid_topk_kernel(
         }
     }
 
-    float denom = 0.0f;
-    for (int k = 0; k < K; ++k) denom += sel_probs[k];
-    float inv = (denom > 0.0f) ? (scaling_factor / denom) : 0.0f;
-    for (int k = 0; k < K; ++k) {
-        ids[k] = sel_ids[k];
-        wts[k] = sel_probs[k] * inv;
-    }
+    ergo_router_finalize_topk(sel_ids, sel_probs, ids, wts, K, scaling_factor, router_top_p, router_min_k);
 }
 
 __global__ void expert_output_rmsnorm_accum_kernel(
@@ -1772,10 +1809,12 @@ void ergo_relu2_inplace(__nv_bfloat16* x, int64_t n, cudaStream_t stream) {
 void ergo_router_sigmoid_topk(
     const float* logits, const float* router_bias,
     int32_t* topk_ids, float* topk_wts,
-    int T, int E, int K, float scaling_factor, cudaStream_t stream)
+    int T, int E, int K, float scaling_factor, cudaStream_t stream,
+    float router_top_p, int router_min_k)
 {
     int threads = (E <= 256) ? 256 : 1;
-    router_sigmoid_topk_kernel<<<T, threads, 0, stream>>>(logits, router_bias, topk_ids, topk_wts, E, K, scaling_factor);
+    router_sigmoid_topk_kernel<<<T, threads, 0, stream>>>(
+        logits, router_bias, topk_ids, topk_wts, E, K, scaling_factor, router_top_p, router_min_k);
 }
 
 void ergo_expert_output_rmsnorm_accum(
@@ -3003,13 +3042,13 @@ __device__ __forceinline__ void ergo_mma_m16n8k16_f32_f16(
 }
 
 template <int MODE, int PARAM, bool SPLIT_K>
-__global__ __launch_bounds__(128, 4) void ergo_exl3_gemv_4w_mma_m1_kernel(
+__global__ __launch_bounds__(128, 4) void ergo_exl3_gemv_4w_mma_kernel(
     const __half* __restrict__ xh_f16,
     const uint32_t* __restrict__ trellis,
     const uint16_t* __restrict__ svh_f16,
     float* __restrict__ out_sk_or_f32,
     __nv_bfloat16* __restrict__ y_bf16,
-    int N, int K, int split_k, bool apply_relu2)
+    int M, int N, int K, int split_k, bool apply_relu2)
 {
     constexpr int nw = (MODE == 0) ? (PARAM * 8) : (4 * (2 * PARAM + 1));
     constexpr int blk_int4 = (8 * nw) >> 2;
@@ -3070,8 +3109,8 @@ __global__ __launch_bounds__(128, 4) void ergo_exl3_gemv_4w_mma_m1_kernel(
                 }
             }
             uint32_t a0 = 0u, a2 = 0u;
-            if (gid == 0) {
-                const __half* xp = xh_f16 + (tk << 4);
+            if (gid < M) {
+                const __half* xp = xh_f16 + (size_t)gid * (size_t)K + (tk << 4);
                 a0 = __ldg(reinterpret_cast<const uint32_t*>(xp + tid * 2));
                 a2 = __ldg(reinterpret_cast<const uint32_t*>(xp + tid * 2 + 8));
             }
@@ -3086,48 +3125,50 @@ __global__ __launch_bounds__(128, 4) void ergo_exl3_gemv_4w_mma_m1_kernel(
             __syncwarp();
         }
     }
-    __syncthreads();
-    if (gid == 0) {
-        #pragma unroll
-        for (int nt = 0; nt < 8; ++nt) {
-            const int no = nt * 16;
-            sm.red_smem[warp][no + tid * 2 + 0] = c0[nt];
-            sm.red_smem[warp][no + tid * 2 + 1] = c1[nt];
-            sm.red_smem[warp][no + 8 + tid * 2 + 0] = c2[nt];
-            sm.red_smem[warp][no + 8 + tid * 2 + 1] = c3[nt];
+    for (int m = 0; m < M; ++m) {
+        __syncthreads();
+        if (gid == m) {
+            #pragma unroll
+            for (int nt = 0; nt < 8; ++nt) {
+                const int no = nt * 16;
+                sm.red_smem[warp][no + tid * 2 + 0] = c0[nt];
+                sm.red_smem[warp][no + tid * 2 + 1] = c1[nt];
+                sm.red_smem[warp][no + 8 + tid * 2 + 0] = c2[nt];
+                sm.red_smem[warp][no + 8 + tid * 2 + 1] = c3[nt];
+            }
         }
-    }
-    __syncthreads();
-    if (warp == 0) {
-        const int o0 = lane * 4;
-        float v0 = (sm.red_smem[0][o0 + 0] + sm.red_smem[1][o0 + 0]) + (sm.red_smem[2][o0 + 0] + sm.red_smem[3][o0 + 0]);
-        float v1 = (sm.red_smem[0][o0 + 1] + sm.red_smem[1][o0 + 1]) + (sm.red_smem[2][o0 + 1] + sm.red_smem[3][o0 + 1]);
-        float v2 = (sm.red_smem[0][o0 + 2] + sm.red_smem[1][o0 + 2]) + (sm.red_smem[2][o0 + 2] + sm.red_smem[3][o0 + 2]);
-        float v3 = (sm.red_smem[0][o0 + 3] + sm.red_smem[1][o0 + 3]) + (sm.red_smem[2][o0 + 3] + sm.red_smem[3][o0 + 3]);
-        if constexpr (SPLIT_K) {
-            *reinterpret_cast<float4*>(out_sk_or_f32 + (size_t)sk_id * (size_t)N + n_base + o0) =
-                make_float4(v0, v1, v2, v3);
-        } else {
-            ergo_warp_fwht128_f4(v0, v1, v2, v3, lane);
-            v0 *= __half2float(__ushort_as_half(svh_f16[n_base + o0 + 0]));
-            v1 *= __half2float(__ushort_as_half(svh_f16[n_base + o0 + 1]));
-            v2 *= __half2float(__ushort_as_half(svh_f16[n_base + o0 + 2]));
-            v3 *= __half2float(__ushort_as_half(svh_f16[n_base + o0 + 3]));
-            if (apply_relu2) {
-                v0 = (v0 > 0.0f) ? (v0 * v0) : 0.0f;
-                v1 = (v1 > 0.0f) ? (v1 * v1) : 0.0f;
-                v2 = (v2 > 0.0f) ? (v2 * v2) : 0.0f;
-                v3 = (v3 > 0.0f) ? (v3 * v3) : 0.0f;
-            }
-            if (out_sk_or_f32) {
-                *reinterpret_cast<float4*>(out_sk_or_f32 + n_base + o0) = make_float4(v0, v1, v2, v3);
-            }
-            if (y_bf16) {
-                __nv_bfloat16* ob = y_bf16 + n_base + o0;
-                ob[0] = __float2bfloat16(v0);
-                ob[1] = __float2bfloat16(v1);
-                ob[2] = __float2bfloat16(v2);
-                ob[3] = __float2bfloat16(v3);
+        __syncthreads();
+        if (warp == 0) {
+            const int o0 = lane * 4;
+            float v0 = (sm.red_smem[0][o0 + 0] + sm.red_smem[1][o0 + 0]) + (sm.red_smem[2][o0 + 0] + sm.red_smem[3][o0 + 0]);
+            float v1 = (sm.red_smem[0][o0 + 1] + sm.red_smem[1][o0 + 1]) + (sm.red_smem[2][o0 + 1] + sm.red_smem[3][o0 + 1]);
+            float v2 = (sm.red_smem[0][o0 + 2] + sm.red_smem[1][o0 + 2]) + (sm.red_smem[2][o0 + 2] + sm.red_smem[3][o0 + 2]);
+            float v3 = (sm.red_smem[0][o0 + 3] + sm.red_smem[1][o0 + 3]) + (sm.red_smem[2][o0 + 3] + sm.red_smem[3][o0 + 3]);
+            if constexpr (SPLIT_K) {
+                *reinterpret_cast<float4*>(out_sk_or_f32 + ((size_t)sk_id * (size_t)M + (size_t)m) * (size_t)N + n_base + o0) =
+                    make_float4(v0, v1, v2, v3);
+            } else {
+                ergo_warp_fwht128_f4(v0, v1, v2, v3, lane);
+                v0 *= __half2float(__ushort_as_half(svh_f16[n_base + o0 + 0]));
+                v1 *= __half2float(__ushort_as_half(svh_f16[n_base + o0 + 1]));
+                v2 *= __half2float(__ushort_as_half(svh_f16[n_base + o0 + 2]));
+                v3 *= __half2float(__ushort_as_half(svh_f16[n_base + o0 + 3]));
+                if (apply_relu2) {
+                    v0 = (v0 > 0.0f) ? (v0 * v0) : 0.0f;
+                    v1 = (v1 > 0.0f) ? (v1 * v1) : 0.0f;
+                    v2 = (v2 > 0.0f) ? (v2 * v2) : 0.0f;
+                    v3 = (v3 > 0.0f) ? (v3 * v3) : 0.0f;
+                }
+                if (out_sk_or_f32) {
+                    *reinterpret_cast<float4*>(out_sk_or_f32 + (size_t)m * (size_t)N + n_base + o0) = make_float4(v0, v1, v2, v3);
+                }
+                if (y_bf16) {
+                    __nv_bfloat16* ob = y_bf16 + (size_t)m * (size_t)N + n_base + o0;
+                    ob[0] = __float2bfloat16(v0);
+                    ob[1] = __float2bfloat16(v1);
+                    ob[2] = __float2bfloat16(v2);
+                    ob[3] = __float2bfloat16(v3);
+                }
             }
         }
     }
@@ -3138,15 +3179,16 @@ __global__ void ergo_exl3_splitk_reduce_fwht_kernel(
     const uint16_t* __restrict__ svh_f16,
     float* __restrict__ y_f32,
     __nv_bfloat16* __restrict__ y_bf16,
-    int N, int split_k, bool apply_relu2)
+    int M, int N, int split_k, bool apply_relu2)
 {
     const int n_base = blockIdx.x * 128;
+    const int m = blockIdx.y;
     const int lane = threadIdx.x;
     const int o0 = lane * 4;
-    if (n_base + o0 >= N) return;
+    if (m >= M || n_base + o0 >= N) return;
     float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
     for (int s = 0; s < split_k; ++s) {
-        const float4 p = *reinterpret_cast<const float4*>(sk_buf + (size_t)s * (size_t)N + n_base + o0);
+        const float4 p = *reinterpret_cast<const float4*>(sk_buf + ((size_t)s * (size_t)M + (size_t)m) * (size_t)N + n_base + o0);
         v0 += p.x; v1 += p.y; v2 += p.z; v3 += p.w;
     }
     ergo_warp_fwht128_f4(v0, v1, v2, v3, lane);
@@ -3161,10 +3203,10 @@ __global__ void ergo_exl3_splitk_reduce_fwht_kernel(
         v3 = (v3 > 0.0f) ? (v3 * v3) : 0.0f;
     }
     if (y_f32) {
-        *reinterpret_cast<float4*>(y_f32 + n_base + o0) = make_float4(v0, v1, v2, v3);
+        *reinterpret_cast<float4*>(y_f32 + (size_t)m * (size_t)N + n_base + o0) = make_float4(v0, v1, v2, v3);
     }
     if (y_bf16) {
-        __nv_bfloat16* ob = y_bf16 + n_base + o0;
+        __nv_bfloat16* ob = y_bf16 + (size_t)m * (size_t)N + n_base + o0;
         ob[0] = __float2bfloat16(v0);
         ob[1] = __float2bfloat16(v1);
         ob[2] = __float2bfloat16(v2);
@@ -3196,7 +3238,7 @@ static bool can_use_ergo_exl3_4w_mma(int M, int N, int K, uint16_t bpb, const ui
         return !(ev && ev[0] == '0');
     }();
     if (!enabled) return false;
-    if (M != 1 || (N & 127) != 0 || (K & 127) != 0) return false;
+    if (M < 1 || M > 8 || (N & 127) != 0 || (K & 127) != 0) return false;
     if ((reinterpret_cast<uintptr_t>(trellis) & 15u) != 0u) return false;
     switch (bpb) {
         case 16: case 24: case 32: case 40: case 48: case 56:
@@ -3207,10 +3249,10 @@ static bool can_use_ergo_exl3_4w_mma(int M, int N, int K, uint16_t bpb, const ui
     }
 }
 
-static void dispatch_ergo_exl3_gemv_4w_mma_m1(
+static void dispatch_ergo_exl3_gemv_4w_mma(
     const __half* xh_f16, const uint8_t* trellis, const uint16_t* svh_f16,
     float* y_f32, __nv_bfloat16* y_bf16,
-    int N, int K, uint16_t bpb, bool apply_relu2, cudaStream_t stream)
+    int M, int N, int K, uint16_t bpb, bool apply_relu2, cudaStream_t stream)
 {
     int split_k = 1;
     if (N <= 4096 && (K >> 4) >= 16) split_k = 4;
@@ -3218,20 +3260,21 @@ static void dispatch_ergo_exl3_gemv_4w_mma_m1(
 
     float* sk_buf = nullptr;
     if (split_k > 1) {
-        sk_buf = ergo_exl3_sk_scratch((size_t)split_k * (size_t)N);
+        sk_buf = ergo_exl3_sk_scratch((size_t)split_k * (size_t)M * (size_t)N);
         if (!sk_buf) split_k = 1;
     }
     const uint32_t* tp = reinterpret_cast<const uint32_t*>(trellis);
     dim3 grid(N / 128, 1, split_k);
+    dim3 red_grid(N / 128, M);
     auto launch = [&]<int MODE, int PARAM>() {
         if (split_k > 1) {
-            ergo_exl3_gemv_4w_mma_m1_kernel<MODE, PARAM, true><<<grid, 128, 0, stream>>>(
-                xh_f16, tp, svh_f16, sk_buf, nullptr, N, K, split_k, apply_relu2);
-            ergo_exl3_splitk_reduce_fwht_kernel<<<N / 128, 32, 0, stream>>>(
-                sk_buf, svh_f16, y_f32, y_bf16, N, split_k, apply_relu2);
+            ergo_exl3_gemv_4w_mma_kernel<MODE, PARAM, true><<<grid, 128, 0, stream>>>(
+                xh_f16, tp, svh_f16, sk_buf, nullptr, M, N, K, split_k, apply_relu2);
+            ergo_exl3_splitk_reduce_fwht_kernel<<<red_grid, 32, 0, stream>>>(
+                sk_buf, svh_f16, y_f32, y_bf16, M, N, split_k, apply_relu2);
         } else {
-            ergo_exl3_gemv_4w_mma_m1_kernel<MODE, PARAM, false><<<grid, 128, 0, stream>>>(
-                xh_f16, tp, svh_f16, y_f32, y_bf16, N, K, 1, apply_relu2);
+            ergo_exl3_gemv_4w_mma_kernel<MODE, PARAM, false><<<grid, 128, 0, stream>>>(
+                xh_f16, tp, svh_f16, y_f32, y_bf16, M, N, K, 1, apply_relu2);
         }
     };
     switch (bpb) {
@@ -3349,7 +3392,7 @@ void ergo_exl3_gemv_bf16_in(
     if (can_use_ergo_exl3_4w_mma(M, N, K, bpb, trellis)) {
         __half* xh_f16 = reinterpret_cast<__half*>(xh_scratch);
         ergo_exl3_hadamard128_pre_kernel<__nv_bfloat16, __half><<<pre_grid, 32, 0, stream>>>(x_bf16, suh_f16, xh_f16, M, K);
-        dispatch_ergo_exl3_gemv_4w_mma_m1(xh_f16, trellis, svh_f16, y_f32, y_bf16, N, K, bpb, apply_relu2, stream);
+        dispatch_ergo_exl3_gemv_4w_mma(xh_f16, trellis, svh_f16, y_f32, y_bf16, M, N, K, bpb, apply_relu2, stream);
         return;
     }
     ergo_exl3_hadamard128_pre_kernel<__nv_bfloat16, float><<<pre_grid, 32, 0, stream>>>(x_bf16, suh_f16, xh_scratch, M, K);
@@ -3367,7 +3410,7 @@ void ergo_exl3_gemv_f32_in(
     if (can_use_ergo_exl3_4w_mma(M, N, K, bpb, trellis)) {
         __half* xh_f16 = reinterpret_cast<__half*>(xh_scratch);
         ergo_exl3_hadamard128_pre_kernel<float, __half><<<pre_grid, 32, 0, stream>>>(x_f32, suh_f16, xh_f16, M, K);
-        dispatch_ergo_exl3_gemv_4w_mma_m1(xh_f16, trellis, svh_f16, y_f32, nullptr, N, K, bpb, apply_relu2, stream);
+        dispatch_ergo_exl3_gemv_4w_mma(xh_f16, trellis, svh_f16, y_f32, nullptr, M, N, K, bpb, apply_relu2, stream);
         return;
     }
     ergo_exl3_hadamard128_pre_kernel<float, float><<<pre_grid, 32, 0, stream>>>(x_f32, suh_f16, xh_scratch, M, K);

@@ -74,7 +74,9 @@ void ergo_router_sigmoid_topk(
     int32_t* topk_ids,
     float* topk_wts,
     int T, int E, int K, float scaling_factor,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    float router_top_p = 1.0f,
+    int router_min_k = 0);
 
 void ergo_expert_output_rmsnorm_accum(
     const float* expert_out,

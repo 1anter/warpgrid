@@ -968,12 +968,36 @@ void ErgoModel::load(const std::string& model_dir, int max_seq, int chunk, int n
     num_kv_blocks = max_slots * ((max_seq_len + 63) / 64 + 2);
     num_snapshots = 0;
 
+    if (const char* ev = std::getenv("WARPGRID_ERGO_COLD_TOP_P"); ev && ev[0] != '\0') {
+        float v = std::strtof(ev, nullptr);
+        if (v > 0.0f && v <= 1.0f) router_cold_top_p = v;
+    }
+    if (const char* ev = std::getenv("WARPGRID_ERGO_COLD_DROP_WT"); ev && ev[0] != '\0') {
+        float v = std::strtof(ev, nullptr);
+        if (v >= 0.0f && v < 1.0f) router_cold_drop_wt = v;
+    }
+
     tp_plan = ErgoTpPlan::make(cfg, tp_size, tp_rank);
     if (tp_size > 1) {
         tp_comm.init(tp_size, tp_rank, tp_master);
         ergo_tp_validate_config_agreement(
             tp_comm.ctrl, tp_size, tp_rank,
             ErgoTpLaunchConfig::make(cfg, tp_size, max_seq_len, max_chunk, max_slots));
+        struct ErgoRouterPruneBcast {
+            float top_p;
+            int32_t min_k;
+            float cold_top_p;
+            float cold_drop_wt;
+        } rpb{router_top_p, (int32_t)router_min_k, router_cold_top_p, router_cold_drop_wt};
+        if (tp_rank == 0) {
+            tp_comm.ctrl.broadcast_bytes(&rpb, sizeof(rpb));
+        } else {
+            tp_comm.ctrl.recv_bytes(&rpb, sizeof(rpb));
+            router_top_p = rpb.top_p;
+            router_min_k = (int)rpb.min_k;
+            router_cold_top_p = rpb.cold_top_p;
+            router_cold_drop_wt = rpb.cold_drop_wt;
+        }
         std::fprintf(stderr,
             "[warpgrid-ergo-tp] Rank %d/%d | Q=%d/%d KV=%d/%d | DenseI=%d SharedI=%d | Experts=[%d,%d) (%d/%d) | Vocab=[%d,%d)\n",
             tp_rank, tp_size,
@@ -982,6 +1006,14 @@ void ErgoModel::load(const std::string& model_dir, int max_seq, int chunk, int n
             tp_plan.dense_inter_local, tp_plan.shared_inter_local,
             tp_plan.expert_start, tp_plan.expert_end, tp_plan.experts_local, cfg.num_experts,
             tp_plan.vocab_start, tp_plan.vocab_start + tp_plan.vocab_local);
+        std::fflush(stderr);
+    }
+
+    if (tp_rank == 0 && (router_top_p < 1.0f || router_cold_top_p < 1.0f || router_cold_drop_wt > 0.0f)) {
+        const int eff_min_k = (router_min_k > 0) ? std::min(router_min_k, cfg.num_experts_per_tok) : 1;
+        std::fprintf(stderr,
+            "[warpgrid-ergo] Router pruning: top_p=%.3f min_k=%d/%d cold_top_p=%.3f cold_drop_wt=%.3f\n",
+            router_top_p, eff_min_k, cfg.num_experts_per_tok, router_cold_top_p, router_cold_drop_wt);
         std::fflush(stderr);
     }
 
@@ -1375,8 +1407,7 @@ void ErgoModel::load(const std::string& model_dir, int max_seq, int chunk, int n
                 (size_t)32u * (size_t)std::max({tp_plan.qkv_dim_local, tp_plan.dense_inter_local, tp_plan.shared_inter_local, D}));
             d_exl3_y_f32 = static_cast<float*>(gpu_alloc(max_y_elems * sizeof(float)));
         } else {
-            // Expert-only EXL3: GEMV runs 1 row at a time; batched prefill transforms exp_x/exp_inter in place.
-            d_exl3_xh = static_cast<float*>(gpu_alloc((size_t)std::max(D, cfg.moe_intermediate_size) * sizeof(float)));
+            d_exl3_xh = static_cast<float*>(gpu_alloc((size_t)max_verify_t * (size_t)std::max(D, cfg.moe_intermediate_size) * sizeof(float)));
         }
     }
 
@@ -1555,7 +1586,7 @@ void ErgoModel::load(const std::string& model_dir, int max_seq, int chunk, int n
             cudaMalloc(&pg.d_inter, (size_t)max_verify_t * cfg.moe_intermediate_size * sizeof(float));
             cudaMalloc(&pg.d_out, (size_t)D * max_batch_g1_out * sizeof(float));
             if (has_exl3_experts) {
-                cudaMalloc(&pg.d_exl3_xh, (size_t)std::max(D, cfg.moe_intermediate_size) * sizeof(float));
+                cudaMalloc(&pg.d_exl3_xh, (size_t)max_verify_t * (size_t)std::max(D, cfg.moe_intermediate_size) * sizeof(float));
             }
             cudaMalloc(&pg.d_expert_w_bf16, (size_t)cfg.moe_intermediate_size * D * sizeof(__nv_bfloat16));
             cudaMalloc(&pg.d_prefill_exp_x, (size_t)max_chunk * D * sizeof(__nv_bfloat16));
@@ -2207,9 +2238,12 @@ void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, in
                 } else {
                     gemm_bf16_to_f32_nt(cur_T, cfg.num_experts, D, d_norm, lw.gate_kernel, d_router_logits);
                 }
+                const bool apply_router_prune = (cur_T <= max_verify_t);
                 ergo_router_sigmoid_topk(
                     d_router_logits, lw.router_bias, d_topk_ids, d_topk_wts,
-                    cur_T, cfg.num_experts, K, cfg.moe_routed_scaling_factor, stream);
+                    cur_T, cfg.num_experts, K, cfg.moe_routed_scaling_factor, stream,
+                    apply_router_prune ? router_top_p : 1.0f,
+                    apply_router_prune ? router_min_k : 0);
 
                 if (cur_T != 1) {
                     linear_proj(cur_T, d_norm, lw.shared_up, d_shared_inter);
@@ -2235,6 +2269,18 @@ void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, in
                         }
                     }
                 }
+                if (apply_router_prune && (router_cold_top_p < 1.0f || router_cold_drop_wt > 0.0f)) {
+                    for (int t = 0; t < cur_T; ++t) {
+                        ergo_prune_cold_tail_experts(
+                            h_topk_ids.data() + t * K,
+                            h_topk_wts.data() + t * K,
+                            K, router_cold_top_p, router_cold_drop_wt, router_min_k,
+                            [&](int eid) {
+                                return tp_plan.owns_expert(eid) &&
+                                       tier_pool.is_nvme_expert(lw.moe_layer_idx, eid);
+                            });
+                    }
+                }
                 if (do_prof) prof_shared_ms += now_ms() - t_sh0;
 
                 double t_moe0 = do_prof ? now_ms() : 0.0;
@@ -2257,7 +2303,7 @@ void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, in
                     int n_cpu = 0;
                     int n_ram_total = 0;
                     for (int k = 0; k < K; ++k) {
-                        if (!tp_plan.owns_expert(h_topk_ids[k])) continue;
+                        if (h_topk_ids[k] < 0 || !tp_plan.owns_expert(h_topk_ids[k])) continue;
                         const uint8_t* tmp_ptr = nullptr;
                         ErgoExpertQuant tmp_q = ErgoExpertQuant::MXFP4;
                         if (tier_pool.is_ram_only_expert(lw.moe_layer_idx, h_topk_ids[k], tmp_ptr, tmp_q)) {
@@ -2268,7 +2314,7 @@ void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, in
                     int ram_dma_rr = l;
                     for (int k = 0; k < K; ++k) {
                         int eid = h_topk_ids[k];
-                        if (!tp_plan.owns_expert(eid)) continue;
+                        if (eid < 0 || !tp_plan.owns_expert(eid)) continue;
                         float wt = h_topk_wts[k];
                         int pdev = 0;
                         const uint8_t* ptr = nullptr;
@@ -2510,7 +2556,7 @@ void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, in
                     for (int t = 0; t < cur_T; ++t) {
                         for (int k = 0; k < K; ++k) {
                             int eid = h_topk_ids[t * K + k];
-                            if (!tp_plan.owns_expert(eid)) continue;
+                            if (eid < 0 || !tp_plan.owns_expert(eid)) continue;
                             float wt = h_topk_wts[t * K + k];
                             if (groups[eid].empty()) active_eids.push_back(eid);
                             groups[eid].push_back({t, wt});
@@ -2766,14 +2812,14 @@ void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, in
                                                       const std::vector<std::pair<int, float>>& grp, float* accum_buf) {
                             const int M = (int)grp.size();
                             if (layout.quant == ErgoExpertQuant::EXL3) {
-                                if (M >= 4) {
-                                    const uint8_t* up_trellis = blob_ptr + layout.off_up_a;
-                                    const uint16_t* up_suh = reinterpret_cast<const uint16_t*>(blob_ptr + layout.off_up_sc);
-                                    const uint16_t* up_svh = reinterpret_cast<const uint16_t*>(blob_ptr + layout.off_up_b);
-                                    const uint8_t* dn_trellis = blob_ptr + layout.off_down_a;
-                                    const uint16_t* dn_suh = reinterpret_cast<const uint16_t*>(blob_ptr + layout.off_down_sc);
-                                    const uint16_t* dn_svh = reinterpret_cast<const uint16_t*>(blob_ptr + layout.off_down_b);
-
+                                const uint8_t* up_trellis = blob_ptr + layout.off_up_a;
+                                const uint16_t* up_suh = reinterpret_cast<const uint16_t*>(blob_ptr + layout.off_up_sc);
+                                const uint16_t* up_svh = reinterpret_cast<const uint16_t*>(blob_ptr + layout.off_up_b);
+                                const uint8_t* dn_trellis = blob_ptr + layout.off_down_a;
+                                const uint16_t* dn_suh = reinterpret_cast<const uint16_t*>(blob_ptr + layout.off_down_sc);
+                                const uint16_t* dn_svh = reinterpret_cast<const uint16_t*>(blob_ptr + layout.off_down_b);
+                                const int mma_max_m = std::min(8, max_verify_t);
+                                if (M > mma_max_m) {
                                     ergo_gather_rows_bf16(norm_buf, d_rids, exp_x, M, D, st_exec);
                                     ergo_exl3_hadamard128_pre_bf16_to_bf16(exp_x, up_suh, exp_x, M, D, st_exec);
                                     ergo_exl3_dequant_inner_bf16(up_trellis, layout.up_bpb, I_moe, D, w_scratch, st_exec);
@@ -2806,14 +2852,24 @@ void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, in
                                     ergo_exl3_hadamard128_post_svh_f32(exp_out, dn_svh, M, D, st_exec);
                                     ergo_expert_batch_rmsnorm_accum(
                                         exp_out, e_norm, d_rids, d_rwts, accum_buf, M, D, cfg.rms_norm_eps, st_exec);
+                                } else if (M == 1) {
+                                    run_exl3_expert_single(
+                                        norm_buf + (int64_t)grp[0].first * D, blob_ptr, layout,
+                                        exl3_xh_buf, gemv_inter, gemv_out, st_exec);
+                                    ergo_expert_output_rmsnorm_accum(
+                                        gemv_out, e_norm, grp[0].second, accum_buf + (int64_t)grp[0].first * D, D, cfg.rms_norm_eps, st_exec);
                                 } else {
-                                    for (const auto& tw : grp) {
-                                        run_exl3_expert_single(
-                                            norm_buf + (int64_t)tw.first * D, blob_ptr, layout,
-                                            exl3_xh_buf, gemv_inter, gemv_out, st_exec);
-                                        ergo_expert_output_rmsnorm_accum(
-                                            gemv_out, e_norm, tw.second, accum_buf + (int64_t)tw.first * D, D, cfg.rms_norm_eps, st_exec);
-                                    }
+                                    ergo_gather_rows_bf16(norm_buf, d_rids, exp_x, M, D, st_exec);
+                                    ergo_exl3_gemv_bf16_in(
+                                        exp_x, up_trellis, up_suh, up_svh,
+                                        exl3_xh_buf, gemv_inter, nullptr, M, I_moe, D,
+                                        layout.up_bpb, true, st_exec);
+                                    ergo_exl3_gemv_f32_in(
+                                        gemv_inter, dn_trellis, dn_suh, dn_svh,
+                                        exl3_xh_buf, gemv_out, M, D, I_moe,
+                                        layout.down_bpb, false, st_exec);
+                                    ergo_expert_batch_rmsnorm_accum(
+                                        gemv_out, e_norm, d_rids, d_rwts, accum_buf, M, D, cfg.rms_norm_eps, st_exec);
                                 }
                                 return;
                             }

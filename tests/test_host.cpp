@@ -14667,6 +14667,37 @@ static void test_ergo_exl3_mul1_tile_decode_and_half_bit_parity() {
     }
 }
 
+static void test_ergo_cold_tail_router_pruning() {
+    int32_t ids[8] = {10, 20, 30, 40, 50, 60, 70, 80};
+    float wts[8] = {0.30f, 0.25f, 0.15f, 0.10f, 0.08f, 0.05f, 0.04f, 0.03f};
+    auto is_cold = [](int eid) { return eid == 20 || eid == 60 || eid == 70 || eid == 80; };
+    int dropped = ink::ergo_prune_cold_tail_experts(ids, wts, 8, 0.85f, 0.0f, 4, is_cold);
+    EXPECT_EQ(dropped, 3);
+    EXPECT_EQ(ids[0], 10);
+    EXPECT_EQ(ids[1], 20);
+    EXPECT_EQ(ids[4], 50);
+    EXPECT_EQ(ids[5], -1);
+    EXPECT_EQ(ids[6], -1);
+    EXPECT_EQ(ids[7], -1);
+    EXPECT_TRUE(wts[5] == 0.0f && wts[6] == 0.0f && wts[7] == 0.0f);
+
+    int32_t ids2[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    float wts2[8] = {0.30f, 0.25f, 0.15f, 0.10f, 0.08f, 0.05f, 0.04f, 0.03f};
+    int dropped2 = ink::ergo_prune_cold_tail_experts(
+        ids2, wts2, 8, 1.0f, 0.06f, 5, [](int eid) { return eid >= 5; });
+    EXPECT_EQ(dropped2, 3);
+    EXPECT_EQ(ids2[4], 5);
+    EXPECT_EQ(ids2[5], -1);
+    EXPECT_EQ(ids2[6], -1);
+    EXPECT_EQ(ids2[7], -1);
+
+    int32_t ids3[4] = {1, -1, 2, 3};
+    float wts3[4] = {0.5f, 0.0f, 0.3f, 0.2f};
+    int dropped3 = ink::ergo_prune_cold_tail_experts(
+        ids3, wts3, 4, 0.7f, 0.0f, 2, [](int) { return false; });
+    EXPECT_EQ(dropped3, 0);
+}
+
 static void test_reserve_answer_tokens_and_truncated_in_reasoning() {
     // 1) Pure helper edge cases
     EXPECT_EQ(ink::compute_effective_thinking_budget(0, 8000, 0), 0);
@@ -16647,6 +16678,7 @@ int main() {
     run_test("test_ergo_exl3_heterogeneous_bitwidth_layout_and_tp_memory_plan", test_ergo_exl3_heterogeneous_bitwidth_layout_and_tp_memory_plan);
     run_test("test_ergo_cold_moe_budget_dyn_slots_meminfo_and_metaspace_decode", test_ergo_cold_moe_budget_dyn_slots_meminfo_and_metaspace_decode);
     run_test("test_ergo_exl3_mul1_tile_decode_and_half_bit_parity", test_ergo_exl3_mul1_tile_decode_and_half_bit_parity);
+    run_test("test_ergo_cold_tail_router_pruning", test_ergo_cold_tail_router_pruning);
     run_test("test_reserve_answer_tokens_and_truncated_in_reasoning", test_reserve_answer_tokens_and_truncated_in_reasoning);
     run_test("test_storage_preflight_nvme_hmb_and_slave_chains", test_storage_preflight_nvme_hmb_and_slave_chains);
     run_test("test_portable_snapdragon_arm_riscv_rvv_and_topology", test_portable_snapdragon_arm_riscv_rvv_and_topology);
