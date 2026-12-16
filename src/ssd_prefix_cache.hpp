@@ -61,6 +61,8 @@ static constexpr uint32_t kSsdKvFlagGlobalInt4Bms = 2u;
 static constexpr uint32_t kSsdKvFlagQwen4MetalBf16 = 4u;
 static constexpr uint32_t kSsdKvFlagQwen4CudaBf16 = 8u;
 static constexpr uint32_t kSsdKvFlagQwen4CudaFp8 = 16u;
+static constexpr uint32_t kSsdKvFlagErgoCudaFp8 = 32u;
+static constexpr uint32_t kSsdKvFlagErgoCudaBf16 = 64u;
 
 struct SsdKvEntryHeader {
     char magic[8] = {'W', 'G', 'K', 'V', '0', '0', '0', '1'};
@@ -941,6 +943,24 @@ public:
                 tel_->read_ns.fetch_add(now_ns() - t0, std::memory_order_relaxed);
                 return true;
             }
+        }
+        return false;
+    }
+
+    bool load_exact_prefix(const std::vector<int64_t>& exact_tokens, int num_blocks, SsdKvPayload& out) const {
+        if (!enabled_ || num_blocks <= 0) return false;
+        const size_t need = static_cast<size_t>(num_blocks) * static_cast<size_t>(kKvBlockSize);
+        if (exact_tokens.size() < need) return false;
+        const uint64_t bh = hash_prefix_tokens(exact_tokens, num_blocks);
+        const bool striped = dirs_.size() > 1;
+        auto path = striped ? stripe_path(bh, 0) : entry_path(bh);
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(path, ec)) return false;
+        const uint64_t t0 = now_ns();
+        if (striped ? load_striped(bh, exact_tokens, num_blocks, out) : load_exact_file(path, exact_tokens, num_blocks, out)) {
+            tel_->loads.fetch_add(1, std::memory_order_relaxed);
+            tel_->read_ns.fetch_add(now_ns() - t0, std::memory_order_relaxed);
+            return true;
         }
         return false;
     }

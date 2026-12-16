@@ -117,6 +117,7 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "models/qwen4/rocm/nvfp4_gfx11.hpp"
 #include "models/qwen4/loop_sidecar.hpp"
 #include "models/ergo/config.hpp"
+#include "models/ergo/hicache.hpp"
 #include "models/ergo/hot_experts.hpp"
 #include "models/ergo/cuda/cpu_expert.hpp"
 #include "../src/dashboard_html.hpp"
@@ -22589,6 +22590,216 @@ int main() {
         EXPECT_TRUE(m7.snap_id >= 0);
         cache.release_snapshot_pin(m7.snap_id);
         cache.release_slot_blocks(m7.phys_blocks);
+    });
+
+    run_test("ergo_hicache_policy_uma_tier3_ssd_and_tp_sync", [] {
+        ink::ErgoConfig cfg;
+        const auto geom_tp1 = ink::compute_ergo_hicache_geometry(cfg, 1, 0, 32768, true);
+        EXPECT_EQ(geom_tp1.num_global_layers, 16);
+        EXPECT_EQ(geom_tp1.num_local_layers, 48);
+        EXPECT_EQ(geom_tp1.kv_heads_local, 8);
+        EXPECT_EQ(geom_tp1.kv_dim_local, 1024);
+        EXPECT_EQ(geom_tp1.local_window, 512);
+        EXPECT_EQ(geom_tp1.bytes_per_kv_block, static_cast<size_t>(16u * 2u * 64u * 1024u * 1u));
+        EXPECT_EQ(geom_tp1.bytes_per_snapshot, static_cast<size_t>(48u * 2u * 512u * 1024u * 2u));
+
+        const auto geom_tp2 = ink::compute_ergo_hicache_geometry(cfg, 2, 1, 32768, true);
+        EXPECT_EQ(geom_tp2.kv_heads_local, 4);
+        EXPECT_EQ(geom_tp2.kv_dim_local, 512);
+        EXPECT_EQ(geom_tp2.bytes_per_kv_block, static_cast<size_t>(16u * 2u * 64u * 512u * 1u));
+        EXPECT_EQ(geom_tp2.bytes_per_snapshot, static_cast<size_t>(48u * 2u * 512u * 512u * 2u));
+
+        const auto geom_bf16 = ink::compute_ergo_hicache_geometry(cfg, 2, 0, 32768, false);
+        EXPECT_EQ(geom_bf16.global_elem_bytes, static_cast<size_t>(2u));
+        EXPECT_EQ(geom_bf16.bytes_per_kv_block, static_cast<size_t>(16u * 2u * 64u * 512u * 2u));
+
+        ink::ErgoHiCacheRequest spark{};
+        spark.cfg = cfg;
+        spark.tp_size = 2;
+        spark.tp_rank = 0;
+        spark.max_slots = 2;
+        spark.max_seq_len = 32768;
+        spark.kv_fp8_global = true;
+        spark.unified_memory = true;
+        spark.vram_total_gib = 128.0;
+        spark.vram_free_gib = 1.5;
+        spark.host_mem_avail_gib = 1.5;
+        spark.host_mem_known = true;
+        spark.requested_ram_gb = 0.0;
+        spark.ssd_cache_dir = "/tmp/ergo-spark-ssd";
+        spark.ssd_cache_gb = 32.0;
+
+        auto spark_plan = ink::resolve_ergo_hicache_plan(spark);
+        EXPECT_TRUE(spark_plan.mode == ink::ErgoHiCacheMode::Tier3SsdOnly);
+        EXPECT_TRUE(spark_plan.ssd_enabled);
+        EXPECT_EQ(spark_plan.vram_pool_bytes, static_cast<size_t>(0u));
+        EXPECT_EQ(spark_plan.ram_pool_bytes, static_cast<size_t>(0u));
+        EXPECT_EQ(spark_plan.num_kv_blocks, 2 * (32768 / ink::kKvBlockSize));
+        EXPECT_TRUE(spark_plan.num_snapshots >= 4 && spark_plan.num_snapshots <= 16);
+
+        ink::ErgoHiCacheRequest spark_auto = spark;
+        spark_auto.requested_ram_gb = -1.0;
+        auto spark_auto_plan = ink::resolve_ergo_hicache_plan(spark_auto);
+        EXPECT_TRUE(spark_auto_plan.mode == ink::ErgoHiCacheMode::Tier3SsdOnly);
+        EXPECT_EQ(spark_auto_plan.vram_pool_bytes, static_cast<size_t>(0u));
+        EXPECT_EQ(spark_auto_plan.ram_pool_bytes, static_cast<size_t>(0u));
+
+        ink::ErgoHiCacheRequest spark_no_ssd = spark_auto;
+        spark_no_ssd.ssd_cache_dir.clear();
+        auto spark_no_ssd_plan = ink::resolve_ergo_hicache_plan(spark_no_ssd);
+        EXPECT_TRUE(spark_no_ssd_plan.mode == ink::ErgoHiCacheMode::Disabled);
+        EXPECT_EQ(spark_no_ssd_plan.num_snapshots, 0);
+        EXPECT_EQ(spark_no_ssd_plan.vram_pool_bytes, static_cast<size_t>(0u));
+
+        ink::ErgoHiCacheRequest h100{};
+        h100.cfg = cfg;
+        h100.tp_size = 2;
+        h100.tp_rank = 0;
+        h100.max_slots = 4;
+        h100.max_seq_len = 32768;
+        h100.kv_fp8_global = true;
+        h100.unified_memory = false;
+        h100.vram_total_gib = 80.0;
+        h100.vram_free_gib = 24.0;
+        h100.host_mem_avail_gib = 128.0;
+        h100.host_mem_known = true;
+        h100.requested_ram_gb = -1.0;
+        h100.ssd_cache_dir = "/tmp/ergo-h100-ssd";
+        auto h100_plan = ink::resolve_ergo_hicache_plan(h100);
+        EXPECT_TRUE(h100_plan.mode == ink::ErgoHiCacheMode::Tier1Vram);
+        EXPECT_TRUE(h100_plan.ssd_enabled);
+        EXPECT_TRUE(h100_plan.vram_pool_bytes > 0u);
+        EXPECT_EQ(h100_plan.ram_pool_bytes, static_cast<size_t>(0u));
+        EXPECT_TRUE(h100_plan.num_snapshots >= 4);
+
+        ink::ErgoHiCacheRequest g7e = h100;
+        g7e.vram_free_gib = 1.0;
+        g7e.requested_ram_gb = 12.0;
+        auto g7e_plan = ink::resolve_ergo_hicache_plan(g7e);
+        EXPECT_TRUE(g7e_plan.mode == ink::ErgoHiCacheMode::Tier2HostRam);
+        EXPECT_EQ(g7e_plan.vram_pool_bytes, static_cast<size_t>(0u));
+        EXPECT_TRUE(g7e_plan.ram_pool_bytes > 0u);
+        EXPECT_TRUE(g7e_plan.ssd_enabled);
+        EXPECT_TRUE(g7e_plan.num_snapshots >= 2);
+
+        ink::ErgoHiCacheRequest env_off = h100;
+        env_off.prefix_cache_env = 0;
+        auto off_plan = ink::resolve_ergo_hicache_plan(env_off);
+        EXPECT_TRUE(off_plan.mode == ink::ErgoHiCacheMode::Disabled);
+        EXPECT_EQ(off_plan.num_snapshots, 0);
+        EXPECT_TRUE(!off_plan.ssd_enabled);
+
+        ink::TpControlLink r0;
+        int port = r0.listen_ephemeral("127.0.0.1");
+        EXPECT_TRUE(port > 0);
+        int32_t r1_blocks = -1, r1_snaps = -1, r1_ssd = -1;
+        std::thread r1_thr([&]() {
+            ink::TpControlLink r1;
+            r1.connect_to("127.0.0.1", port, 1, 2);
+            r1.sync_startup_int_min(2, 1, 1024, r1_blocks, 5000);
+            r1.sync_startup_int_min(2, 1, 6, r1_snaps, 5000);
+            r1.sync_startup_int_min(2, 1, 1, r1_ssd, 5000);
+            r1.close_all();
+        });
+        r0.accept_workers(2);
+        int32_t r0_blocks = -1, r0_snaps = -1, r0_ssd = -1;
+        r0.sync_startup_int_min(2, 0, 2048, r0_blocks, 5000);
+        r0.sync_startup_int_min(2, 0, 16, r0_snaps, 5000);
+        r0.sync_startup_int_min(2, 0, 1, r0_ssd, 5000);
+        r1_thr.join();
+        r0.close_all();
+        EXPECT_EQ(r0_blocks, 1024);
+        EXPECT_EQ(r1_blocks, 1024);
+        EXPECT_EQ(r0_snaps, 6);
+        EXPECT_EQ(r1_snaps, 6);
+        EXPECT_EQ(r0_ssd, 1);
+        EXPECT_EQ(r1_ssd, 1);
+
+        auto agreed_plan = h100_plan;
+        ink::ergo_apply_tp_hicache_agreement(agreed_plan, r0_blocks, r0_snaps, r0_ssd != 0);
+        EXPECT_EQ(agreed_plan.num_kv_blocks, 1024);
+        EXPECT_EQ(agreed_plan.num_snapshots, 6);
+        EXPECT_TRUE(agreed_plan.ssd_enabled);
+
+        auto downgraded = spark_plan;
+        ink::ergo_apply_tp_hicache_agreement(downgraded, spark_plan.num_kv_blocks, spark_plan.num_snapshots, false);
+        EXPECT_TRUE(downgraded.mode == ink::ErgoHiCacheMode::Disabled);
+        EXPECT_EQ(downgraded.num_snapshots, 0);
+        EXPECT_TRUE(!downgraded.ssd_enabled);
+
+        auto req_multi_sys = json::parse(
+            R"({"tools":[{"type":"function","function":{"name":"read_file"}}],"messages":[{"role":"system","content":"sys"},{"role":"developer","content":"dev"},{"role":"user","content":"hi"}]})");
+        EXPECT_EQ(ink::ergo_leading_system_message_count(req_multi_sys), 2);
+        auto req_tools_only = json::parse(
+            R"({"tools":[{"type":"function","function":{"name":"read_file"}}],"messages":[{"role":"user","content":"hi"}]})");
+        EXPECT_EQ(ink::ergo_leading_system_message_count(req_tools_only), 1);
+        auto req_no_sys = json::parse(R"({"messages":[{"role":"user","content":"hi"}]})");
+        EXPECT_EQ(ink::ergo_leading_system_message_count(req_no_sys), 1);
+
+        EXPECT_EQ(ink::ergo_namespace_ssd_cache_dir("/mnt/nvme", 1, 0), std::string("/mnt/nvme"));
+        EXPECT_EQ(ink::ergo_namespace_ssd_cache_dir("/mnt/nvme/", 2, 0), std::string("/mnt/nvme/tp_r0_of_2"));
+        EXPECT_EQ(ink::ergo_namespace_ssd_cache_dir("/mnt/nvme0, /mnt/nvme1/", 2, 1),
+                  std::string("/mnt/nvme0/tp_r1_of_2,/mnt/nvme1/tp_r1_of_2"));
+
+        ink::RadixPrefixCache inv_pc;
+        inv_pc.init(16, 2);
+        std::vector<int64_t> inv_toks(140);
+        for (size_t i = 0; i < inv_toks.size(); ++i) inv_toks[i] = static_cast<int64_t>(700 + i);
+        std::vector<int32_t> inv_blks = {inv_pc.alloc_block(), inv_pc.alloc_block()};
+        const int32_t inv_sid = inv_pc.alloc_snapshot();
+        EXPECT_TRUE(inv_sid >= 0);
+        const int32_t pub_sid = inv_pc.publish_prefix(inv_toks, 2, inv_blks, inv_sid);
+        EXPECT_EQ(pub_sid, inv_sid);
+        inv_pc.release_slot_blocks(inv_blks);
+        auto hit_before = inv_pc.acquire_prefix(inv_toks);
+        EXPECT_EQ(hit_before.hit_tokens, 128);
+        EXPECT_EQ(hit_before.snap_id, inv_sid);
+        inv_pc.release_snapshot_pin(hit_before.snap_id);
+        inv_pc.release_slot_blocks(hit_before.phys_blocks);
+        inv_pc.invalidate_snapshot(inv_sid);
+        auto hit_after = inv_pc.acquire_prefix(inv_toks);
+        EXPECT_EQ(hit_after.hit_tokens, 0);
+        EXPECT_EQ(hit_after.snap_id, -1);
+        const int32_t reused_a = inv_pc.alloc_snapshot();
+        const int32_t reused_b = inv_pc.alloc_snapshot();
+        EXPECT_TRUE(reused_a >= 0 && reused_b >= 0 && reused_a != reused_b);
+
+        ink::ErgoHiCacheRequest ctx64k{};
+        ctx64k.cfg = cfg;
+        ctx64k.tp_size = 1;
+        ctx64k.tp_rank = 0;
+        ctx64k.max_slots = 1;
+        ctx64k.max_seq_len = 65536;
+        ctx64k.kv_fp8_global = true;
+        ctx64k.unified_memory = false;
+        ctx64k.vram_total_gib = 80.0;
+        ctx64k.vram_free_gib = 3.8;
+        ctx64k.host_mem_avail_gib = 64.0;
+        ctx64k.host_mem_known = true;
+        ctx64k.requested_ram_gb = -1.0;
+        auto ctx64k_plan = ink::resolve_ergo_hicache_plan(ctx64k);
+        EXPECT_EQ(ctx64k_plan.num_kv_blocks, 1024);
+        EXPECT_TRUE(ctx64k_plan.mode == ink::ErgoHiCacheMode::Disabled);
+
+        ink::RadixPrefixCache pin2_pc;
+        pin2_pc.init(16, 1);
+        std::vector<int32_t> p2_blks = {pin2_pc.alloc_block(), pin2_pc.alloc_block()};
+        const int32_t p2_sid = pin2_pc.alloc_snapshot();
+        EXPECT_EQ(p2_sid, 0);
+        EXPECT_EQ(pin2_pc.publish_prefix(inv_toks, 2, p2_blks, p2_sid), 0);
+        pin2_pc.release_slot_blocks(p2_blks);
+        auto m_a = pin2_pc.acquire_prefix(inv_toks);
+        auto m_b = pin2_pc.acquire_prefix(inv_toks);
+        EXPECT_EQ(m_a.snap_id, 0);
+        EXPECT_EQ(m_b.snap_id, 0);
+        pin2_pc.release_snapshot_pin(m_a.snap_id);
+        pin2_pc.invalidate_snapshot(m_a.snap_id);
+        pin2_pc.release_slot_blocks(m_a.phys_blocks);
+        EXPECT_EQ(pin2_pc.alloc_snapshot(), -1);
+        pin2_pc.release_snapshot_pin(m_b.snap_id);
+        pin2_pc.invalidate_snapshot(m_b.snap_id);
+        pin2_pc.release_slot_blocks(m_b.phys_blocks);
+        EXPECT_EQ(pin2_pc.alloc_snapshot(), 0);
     });
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

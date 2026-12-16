@@ -1,5 +1,6 @@
 #pragma once
 #include "models/ergo/config.hpp"
+#include "models/ergo/hicache.hpp"
 #include "models/ergo/hot_experts.hpp"
 #include "models/ergo/cuda/kernels.cuh"
 #include "models/ergo/cuda/tier_pool.hpp"
@@ -94,6 +95,9 @@ public:
     int router_min_k = 0;
     float router_cold_top_p = 1.0f;
     float router_cold_drop_wt = 0.0f;
+    double hicache_ram_gb = -1.0;
+    std::string ssd_cache_dir;
+    double ssd_cache_gb = 8.0;
     size_t vram_expert_budget_bytes = 0;
     bool use_uva_zerocopy = false;
     bool kv_fp8_global = true;
@@ -166,6 +170,31 @@ public:
     int max_batch_cpu_out = 64;
 
     std::vector<void*> owned_allocs;
+    SsdPrefixCacheStore ssd_cache;
+    ErgoHiCachePlan hicache_plan{};
+    bool hicache_host_backed = false;
+    bool hicache_host_pinned = false;
+    bool hicache_unified_mem = false;
+    cudaEvent_t hicache_io_ev = nullptr;
+    std::vector<void*> hicache_host_allocs;
+    std::vector<bool> hicache_host_is_pinned;
+    std::vector<uint8_t*> kv_pool_k;
+    std::vector<uint8_t*> kv_pool_v;
+    std::vector<uint8_t*> local_snap_k;
+    std::vector<uint8_t*> local_snap_v;
+    std::vector<int32_t> snap_pos;
+    std::vector<std::vector<int64_t>> snap_ssd_tokens;
+    std::vector<int> snap_ssd_blocks;
+    std::vector<SsdKvPayload> snap_staged_payload;
+    std::vector<std::vector<int32_t>> slot_block_tables;
+    std::vector<int> slot_pos;
+    std::vector<int> slot_synced_blocks;
+    std::vector<int> global_layer_ids;
+    std::vector<int> local_layer_ids;
+    uint64_t hicache_saves = 0;
+    uint64_t hicache_restores = 0;
+    uint64_t hicache_bytes_saved = 0;
+    uint64_t hicache_bytes_restored = 0;
 
     int32_t* d_tok_ids = nullptr;
     __nv_bfloat16* d_hidden = nullptr;
@@ -232,7 +261,9 @@ public:
         const DryRepetitionTracker* const* dry_trackers = nullptr);
 
     bool has_vision() const { return false; }
-    bool ssd_cache_enabled() const { return false; }
+    bool ssd_cache_enabled() const { return ssd_cache.enabled() && hicache_plan.ssd_enabled; }
+    bool ssd_only_snapshots() const { return hicache_plan.mode == ErgoHiCacheMode::Tier3SsdOnly; }
+    bool snapshots_include_dspark() const { return false; }
     bool supports_ragged_prefill() const { return false; }
     int inplace_prefix_max_truncate() const { return max_chunk; }
     int max_dspark_slots() const { return dspark.loaded ? 1 : 0; }
@@ -243,12 +274,14 @@ public:
 
     template <typename... Args> void clear_slot_vision(Args&&...) {}
     template <typename... Args> void prepare_slot_vision(Args&&...) {}
-    template <typename... Args> void set_slot_block_table(Args&&...) {}
+    void set_slot_block_table(int slot_id, const int32_t* blocks, int num_blocks);
     void set_common_prefix_pages(int) {}
-    template <typename... Args> void save_boundary_snapshot(Args&&...) {}
-    template <typename... Args> void restore_boundary_snapshot(Args&&...) {}
-    template <typename... Args> bool export_prefix_to_ssd(Args&&...) { return false; }
-    template <typename... Args> bool import_prefix_from_ssd(Args&&...) { return false; }
+    void save_boundary_snapshot(int slot_id, int snap_id);
+    bool restore_boundary_snapshot(int slot_id, int snap_id);
+    bool export_prefix_to_ssd(int slot_id, const std::vector<int64_t>& tokens,
+                              int num_blocks, const std::vector<int32_t>& phys_blocks, int snap_id);
+    bool import_prefix_from_ssd(const std::vector<int64_t>& prompt_tokens,
+                                RadixPrefixCache& pcache, PrefixMatch& out_match);
     void commit_dspark_context(int T, int start_pos, int slot_id = 0, int aux_offset = 0);
     template <typename... Args> void commit_dspark_context_batch(Args&&...) {}
     void draft_tokens(int32_t anchor_tok, int anchor_pos, int k, int32_t* h_out_drafts,
@@ -269,6 +302,14 @@ public:
 
 private:
     void* gpu_alloc(size_t bytes);
+    void* hicache_host_alloc(size_t bytes);
+    void init_hicache_and_ssd(const std::string& model_dir, bool is_unified_mem);
+    uint64_t compute_ssd_fingerprint(const std::string& model_dir) const;
+    bool validate_ssd_payload(const SsdKvPayload& payload, int& out_num_blocks, int32_t& out_pos) const;
+    bool export_prefix_to_ssd_local(int slot_id, const std::vector<int64_t>& tokens,
+                                    int num_blocks, const std::vector<int32_t>& phys_blocks, int snap_id);
+    bool import_ssd_payload_local(const SsdKvPayload& payload, const std::vector<int32_t>& blocks, int snap_id);
+    bool restore_ssd_payload_to_slot(int slot_id, const SsdKvPayload& payload);
     float* upload_f32(const SafetensorsFile& st, const std::string& name);
     float* upload_f32_rows(const SafetensorsFile& st, const std::string& name, int row_start, int local_rows, int row_elems);
     __nv_bfloat16* upload_bf16(const SafetensorsFile& st, const std::string& name);

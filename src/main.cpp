@@ -2253,6 +2253,9 @@ int main(int argc, char** argv) {
             emodel.tp_master = tp_master;
             emodel.router_top_p = router_top_p;
             emodel.router_min_k = router_min_k;
+            emodel.hicache_ram_gb = hicache_ram_gb;
+            emodel.ssd_cache_dir = ssd_cache_dir;
+            emodel.ssd_cache_gb = ssd_cache_gb;
             if (!dflash2_dir.empty()) {
                 emodel.dflash2_dir = dflash2_dir;
             } else if (!dspark_path.empty()) {
