@@ -3191,6 +3191,47 @@ public:
     size_t file_size() const { return size_; }
     const uint8_t* raw_data() const { return base_; }
     size_t data_offset() const { return data_off_; }
+    size_t tensor_file_offset(const GgufTensor& t) const { return data_off_ + (size_t)t.offset; }
+
+    bool read_range(size_t file_offset, void* dst, size_t bytes) const {
+        if (!dst || file_offset > size_ || bytes > size_ - file_offset) return false;
+        if (bytes == 0) return true;
+#if !defined(_WIN32)
+        if (fd_ >= 0) {
+            uint8_t* out = static_cast<uint8_t*>(dst);
+            size_t done = 0;
+            while (done < bytes) {
+                const ssize_t r = ::pread(fd_, out + done, bytes - done, static_cast<off_t>(file_offset + done));
+                if (r <= 0) {
+                    if (r < 0 && errno == EINTR) continue;
+                    return false;
+                }
+                done += static_cast<size_t>(r);
+            }
+            return true;
+        }
+#endif
+        if (!base_) return false;
+        std::memcpy(dst, base_ + file_offset, bytes);
+        return true;
+    }
+
+    void advise_dontneed(size_t file_offset, size_t bytes) const {
+#if !defined(_WIN32)
+        if (!base_ || bytes == 0 || file_offset >= size_) return;
+        const long pg = ::sysconf(_SC_PAGESIZE);
+        const size_t page = (pg > 0) ? static_cast<size_t>(pg) : 4096u;
+        const size_t end = std::min(size_, file_offset + bytes);
+        const size_t lo = (file_offset + page - 1u) & ~(page - 1u);
+        const size_t hi = end & ~(page - 1u);
+        if (hi > lo) {
+            (void)::madvise(const_cast<uint8_t*>(base_ + lo), hi - lo, MADV_DONTNEED);
+        }
+#else
+        (void)file_offset;
+        (void)bytes;
+#endif
+    }
 
     // Promote the private file mapping to PROT_READ|PROT_WRITE (copy-on-write, never modifying the
     // read-only file on disk) so Linux UMA GPU drivers (e.g. Intel i915/Mesa ANV userptr) can pin

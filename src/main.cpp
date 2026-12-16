@@ -103,8 +103,10 @@ struct GenericRunOptions {
     std::string draft_model_path;     // --draft-model <small.gguf>
     bool spec_ngram = false;          // --spec-ngram
     int draft_k = 0;                  // --draft-k <N>
-    std::string plugin_path;          // --plugin <lib.so|lib.dll>
-    std::string plugin_config;        // --plugin-config <str>
+    std::string plugin_path;
+    std::string plugin_config;
+    int cold_moe_pct = 0;
+    int cold_moe_cache_mb = 64;
 };
 
 // GGUF / non-Inkling, non-Qwen4 checkpoints: portable multi-threaded CPU engine (GenericTransformerModel).
@@ -132,6 +134,8 @@ int run_generic_model(GenericRunOptions o, const ink::ModelFamilyInfo& fam) {
     model.draft_k = o.draft_k;
     model.plugin_path = o.plugin_path;
     model.plugin_config = o.plugin_config;
+    model.cold_moe_pct = o.cold_moe_pct;
+    model.cold_moe_cache_mb = o.cold_moe_cache_mb;
     model.load(o.model_path, o.max_seq, o.max_chunk, o.max_slots);
 
     ink::Tokenizer tok;
@@ -2426,6 +2430,8 @@ int main(int argc, char** argv) {
                 o.draft_k = draft_k;
                 o.plugin_path = plugin_path;
                 o.plugin_config = plugin_config;
+                o.cold_moe_pct = ds_cold_moe.cold_pct;
+                o.cold_moe_cache_mb = ds_cold_moe.cache_mb > 0 ? ds_cold_moe.cache_mb : 64;
                 return run_generic_model(std::move(o), fam);
             }
 #if defined(WARPGRID_NO_CUDA)
