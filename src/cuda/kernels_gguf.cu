@@ -1,4 +1,5 @@
 #include "kernels_gguf.cuh"
+#include "../csa2_indexer_tile.hpp"
 #include "../gguf_iq_tables.hpp"
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
@@ -4108,6 +4109,391 @@ __global__ void k_ds_indexer_score_split_mma(const float* __restrict__ idx_q, co
         0u, nullptr, slot_bt, epb);
 }
 
+template <uint32_t THREADS>
+__device__ __forceinline__ void ds_indexer_topk_radix12_impl(
+    const float* __restrict__ score_ptr, int32_t* __restrict__ dst,
+    uint32_t n_elig, uint32_t top_k,
+    uint32_t prefix_blks = 0u, const int32_t* __restrict__ tree_blks = nullptr,
+    const int32_t* __restrict__ slot_bt = nullptr, uint32_t epb = 0u) {
+    uint32_t tid_all = threadIdx.x;
+
+    if (top_k > 512u) {
+        ds_indexer_topk_radix_impl<THREADS>(score_ptr, dst, n_elig, top_k, prefix_blks, tree_blks, slot_bt, epb);
+        return;
+    }
+
+    if (n_elig <= top_k) {
+        for (uint32_t k = tid_all; k < top_k; k += THREADS) {
+            if (k < n_elig) {
+                int32_t logical_idx = (tree_blks != nullptr && k >= prefix_blks) ? tree_blks[k - prefix_blks] : (int32_t)k;
+                dst[k] = (logical_idx >= 0) ? (int32_t)csa2_map_paged_row(slot_bt, (uint32_t)logical_idx, epb) : -1;
+            } else {
+                dst[k] = -1;
+            }
+        }
+        return;
+    }
+
+    __shared__ union {
+        uint32_t hist12[4096];
+        struct {
+            uint32_t cand_u[2048];
+            int32_t cand_i[2048];
+        } c;
+    } s_work;
+    __shared__ uint32_t s_top_u[512];
+    __shared__ int32_t s_top_i[512];
+    __shared__ uint32_t s_chunk_sum[256];
+    __shared__ uint32_t s_bk;
+    __shared__ uint32_t s_rem_bk;
+    __shared__ uint32_t s_cnt_bk;
+    __shared__ uint32_t s_out_pos;
+    __shared__ uint32_t s_cand_pos;
+
+    for (uint32_t b = tid_all; b < 4096u; b += THREADS) {
+        s_work.hist12[b] = 0u;
+    }
+    __syncthreads();
+
+    uintptr_t addr = reinterpret_cast<uintptr_t>(score_ptr);
+    uint32_t pre = ((addr & 3u) != 0u) ? n_elig : (((addr & 15u) == 0u) ? 0u : ((16u - (uint32_t)(addr & 15u)) >> 2));
+    if (pre > n_elig) pre = n_elig;
+    for (uint32_t c = tid_all; c < pre; c += THREADS) {
+        uint32_t u = f32_to_ordered_u32(score_ptr[c]);
+        atomicAdd(&s_work.hist12[u >> 20], 1u);
+    }
+    uint32_t vec_n = (n_elig - pre) >> 2;
+    const float4* score_v4 = reinterpret_cast<const float4*>(score_ptr + pre);
+    for (uint32_t vi = tid_all; vi < vec_n; vi += THREADS) {
+        float4 v = score_v4[vi];
+        atomicAdd(&s_work.hist12[f32_to_ordered_u32(v.x) >> 20], 1u);
+        atomicAdd(&s_work.hist12[f32_to_ordered_u32(v.y) >> 20], 1u);
+        atomicAdd(&s_work.hist12[f32_to_ordered_u32(v.z) >> 20], 1u);
+        atomicAdd(&s_work.hist12[f32_to_ordered_u32(v.w) >> 20], 1u);
+    }
+    uint32_t tail_start = pre + (vec_n << 2);
+    for (uint32_t c = tail_start + tid_all; c < n_elig; c += THREADS) {
+        uint32_t u = f32_to_ordered_u32(score_ptr[c]);
+        atomicAdd(&s_work.hist12[u >> 20], 1u);
+    }
+    __syncthreads();
+
+    uint32_t csum = 0u;
+    uint32_t b_hi = 4095u - tid_all * 16u;
+    #pragma unroll
+    for (uint32_t j = 0u; j < 16u; ++j) {
+        csum += s_work.hist12[b_hi - j];
+    }
+    s_chunk_sum[tid_all] = csum;
+    __syncthreads();
+
+    if (tid_all == 0u) {
+        uint32_t rem = top_k;
+        uint32_t found_bk = 0u;
+        uint32_t found_cnt = 0u;
+        for (uint32_t ch = 0u; ch < 256u; ++ch) {
+            uint32_t sc = s_chunk_sum[ch];
+            if (sc >= rem) {
+                uint32_t start_b = 4095u - ch * 16u;
+                for (uint32_t j = 0u; j < 16u; ++j) {
+                    uint32_t b = start_b - j;
+                    uint32_t cnt = s_work.hist12[b];
+                    if (cnt >= rem) {
+                        found_bk = b;
+                        found_cnt = cnt;
+                        break;
+                    }
+                    rem -= cnt;
+                }
+                break;
+            }
+            rem -= sc;
+        }
+        s_bk = found_bk;
+        s_rem_bk = rem;
+        s_cnt_bk = found_cnt;
+        s_out_pos = 0u;
+        s_cand_pos = 0u;
+    }
+    __syncthreads();
+
+    uint32_t bk = s_bk;
+    uint32_t rem_bk = s_rem_bk;
+    uint32_t cnt_bk = s_cnt_bk;
+    if (cnt_bk > 2048u) {
+        ds_indexer_topk_radix_impl<THREADS>(score_ptr, dst, n_elig, top_k, prefix_blks, tree_blks, slot_bt, epb);
+        return;
+    }
+
+    bool exact_bk = (cnt_bk == rem_bk);
+    auto emit_elem = [&](uint32_t c, uint32_t u) {
+        uint32_t b = u >> 20;
+        if (b > bk || (exact_bk && b == bk)) {
+            uint32_t pos = atomicAdd(&s_out_pos, 1u);
+            s_top_u[pos] = u;
+            s_top_i[pos] = (int32_t)c;
+        } else if (b == bk) {
+            uint32_t pos = atomicAdd(&s_cand_pos, 1u);
+            s_work.c.cand_u[pos] = u;
+            s_work.c.cand_i[pos] = (int32_t)c;
+        }
+    };
+
+    for (uint32_t c = tid_all; c < pre; c += THREADS) {
+        emit_elem(c, f32_to_ordered_u32(score_ptr[c]));
+    }
+    for (uint32_t vi = tid_all; vi < vec_n; vi += THREADS) {
+        float4 v = score_v4[vi];
+        uint32_t c0 = pre + (vi << 2);
+        emit_elem(c0, f32_to_ordered_u32(v.x));
+        emit_elem(c0 + 1u, f32_to_ordered_u32(v.y));
+        emit_elem(c0 + 2u, f32_to_ordered_u32(v.z));
+        emit_elem(c0 + 3u, f32_to_ordered_u32(v.w));
+    }
+    for (uint32_t c = tail_start + tid_all; c < n_elig; c += THREADS) {
+        emit_elem(c, f32_to_ordered_u32(score_ptr[c]));
+    }
+    __syncthreads();
+
+    if (!exact_bk) {
+        uint32_t n_cand = s_cand_pos;
+        uint32_t P = 1u;
+        while (P < n_cand) P <<= 1;
+        for (uint32_t p = n_cand + tid_all; p < P; p += THREADS) {
+            s_work.c.cand_u[p] = 0u;
+            s_work.c.cand_i[p] = 0x7fffffff;
+        }
+        __syncthreads();
+        for (uint32_t k = 2u; k <= P; k <<= 1) {
+            for (uint32_t j = k >> 1; j > 0u; j >>= 1) {
+                for (uint32_t i = tid_all; i < P; i += THREADS) {
+                    uint32_t ixj = i ^ j;
+                    if (ixj > i) {
+                        bool asc = ((i & k) != 0u);
+                        uint32_t ua = s_work.c.cand_u[i], ub = s_work.c.cand_u[ixj];
+                        int32_t ia = s_work.c.cand_i[i], ib = s_work.c.cand_i[ixj];
+                        bool a_before_b = (ua > ub) || (ua == ub && ia < ib);
+                        if (asc ? a_before_b : !a_before_b) {
+                            s_work.c.cand_u[i] = ub;   s_work.c.cand_u[ixj] = ua;
+                            s_work.c.cand_i[i] = ib;   s_work.c.cand_i[ixj] = ia;
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+        }
+        uint32_t base_out = s_out_pos;
+        for (uint32_t r = tid_all; r < rem_bk; r += THREADS) {
+            uint32_t pos = base_out + r;
+            s_top_u[pos] = s_work.c.cand_u[r];
+            s_top_i[pos] = s_work.c.cand_i[r];
+        }
+        __syncthreads();
+    }
+
+    {
+        uint32_t P = 1u;
+        while (P < top_k) P <<= 1;
+        for (uint32_t p = top_k + tid_all; p < P; p += THREADS) {
+            s_top_u[p] = 0u;
+            s_top_i[p] = 0x7fffffff;
+        }
+        __syncthreads();
+        for (uint32_t k = 2u; k <= P; k <<= 1) {
+            for (uint32_t j = k >> 1; j > 0u; j >>= 1) {
+                for (uint32_t i = tid_all; i < P; i += THREADS) {
+                    uint32_t ixj = i ^ j;
+                    if (ixj > i) {
+                        bool asc = ((i & k) != 0u);
+                        uint32_t ua = s_top_u[i], ub = s_top_u[ixj];
+                        int32_t ia = s_top_i[i], ib = s_top_i[ixj];
+                        bool a_before_b = (ua > ub) || (ua == ub && ia < ib);
+                        if (asc ? a_before_b : !a_before_b) {
+                            s_top_u[i] = ub;   s_top_u[ixj] = ua;
+                            s_top_i[i] = ib;   s_top_i[ixj] = ia;
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+        }
+        for (uint32_t k = tid_all; k < top_k; k += THREADS) {
+            int32_t idx = s_top_i[k];
+            int32_t logical_idx = (tree_blks != nullptr && idx >= 0 && (uint32_t)idx >= prefix_blks)
+                ? tree_blks[(uint32_t)idx - prefix_blks]
+                : idx;
+            dst[k] = (logical_idx >= 0) ? (int32_t)csa2_map_paged_row(slot_bt, (uint32_t)logical_idx, epb) : -1;
+        }
+    }
+}
+
+__global__ __launch_bounds__(256, 2) void k_ds_indexer_score_tiled2d_mma(
+    const float* __restrict__ idx_q,
+    const uint16_t* __restrict__ comp_ik,
+    const float* __restrict__ idx_w,
+    float* __restrict__ scratch_scores,
+    uint32_t T, uint32_t start_pos, uint32_t n_comp, uint32_t max_comp,
+    uint32_t n_idx_head, uint32_t ratio, uint32_t top_k, float iw_scale,
+    const int32_t* __restrict__ slot_bt = nullptr, uint32_t epb = 0u) {
+    uint32_t t_base = blockIdx.y * 32u;
+    uint32_t c_base = blockIdx.x * 128u;
+    if (t_base >= T) return;
+
+    uint32_t t_end = min(t_base + 32u, T);
+    uint32_t max_n_elig = (start_pos + t_end) / ratio;
+    if (max_n_elig > n_comp) max_n_elig = n_comp;
+    if (max_n_elig <= top_k || c_base >= max_n_elig) return;
+
+    uint32_t tid_all = threadIdx.x;
+    uint32_t warp = tid_all >> 5;
+    uint32_t lane = tid_all & 31u;
+    uint32_t gid = lane >> 2;
+    uint32_t tid = lane & 3u;
+
+    __shared__ alignas(16) __half k_smem[128][136];
+    __shared__ float s_partial[8][128];
+
+    bool k_aligned16 = ((reinterpret_cast<uintptr_t>(comp_ik) & 15u) == 0u);
+    uint32_t r_local = tid_all >> 4;
+    uint32_t d8 = (tid_all & 15u) << 3;
+    #pragma unroll
+    for (uint32_t r_step = 0u; r_step < 128u; r_step += 16u) {
+        uint32_t r = r_step + r_local;
+        uint32_t c = c_base + r;
+        uint4 packed = {0u, 0u, 0u, 0u};
+        if (c < max_n_elig) {
+            uint32_t phys_blk = csa2_map_paged_row(slot_bt, c, epb);
+            const uint16_t* kp = comp_ik + (size_t)phys_blk * 128u + d8;
+            if (k_aligned16) {
+                packed = *reinterpret_cast<const uint4*>(kp);
+            } else {
+                packed.x = (uint32_t)kp[0] | ((uint32_t)kp[1] << 16);
+                packed.y = (uint32_t)kp[2] | ((uint32_t)kp[3] << 16);
+                packed.z = (uint32_t)kp[4] | ((uint32_t)kp[5] << 16);
+                packed.w = (uint32_t)kp[6] | ((uint32_t)kp[7] << 16);
+            }
+        }
+        *reinterpret_cast<uint4*>(&k_smem[r][d8]) = packed;
+    }
+    __syncthreads();
+
+    for (uint32_t ti = 0u; ti < 4u; ++ti) {
+        uint32_t t = t_base + warp * 4u + ti;
+        if (t >= T) break;
+
+        uint32_t q_pos = start_pos + t;
+        uint32_t n_elig = (q_pos + 1u) / ratio;
+        if (n_elig > n_comp) n_elig = n_comp;
+        if (n_elig <= top_k || c_base >= n_elig) continue;
+
+        const float* qp = idx_q + (size_t)t * n_idx_head * 128u;
+        const float* wp = idx_w + (size_t)t * n_idx_head;
+
+        for (uint32_t hg = 0u; hg * 16u < n_idx_head; ++hg) {
+            uint32_t h0 = hg * 16u + gid;
+            uint32_t h1 = h0 + 8u;
+            const float* qp0 = (h0 < n_idx_head) ? (qp + (size_t)h0 * 128u + tid * 2u) : nullptr;
+            const float* qp1 = (h1 < n_idx_head) ? (qp + (size_t)h1 * 128u + tid * 2u) : nullptr;
+
+            uint32_t q_reg[8][4];
+            #pragma unroll
+            for (int dk_i = 0; dk_i < 8; ++dk_i) {
+                uint32_t dk = (uint32_t)dk_i * 16u;
+                if (qp0) {
+                    half2 h0a = __floats2half2_rn(qp0[dk], qp0[dk + 1u]);
+                    half2 h0b = __floats2half2_rn(qp0[dk + 8u], qp0[dk + 9u]);
+                    q_reg[dk_i][0] = *reinterpret_cast<const uint32_t*>(&h0a);
+                    q_reg[dk_i][2] = *reinterpret_cast<const uint32_t*>(&h0b);
+                } else {
+                    q_reg[dk_i][0] = 0u;
+                    q_reg[dk_i][2] = 0u;
+                }
+                if (qp1) {
+                    half2 h1a = __floats2half2_rn(qp1[dk], qp1[dk + 1u]);
+                    half2 h1b = __floats2half2_rn(qp1[dk + 8u], qp1[dk + 9u]);
+                    q_reg[dk_i][1] = *reinterpret_cast<const uint32_t*>(&h1a);
+                    q_reg[dk_i][3] = *reinterpret_cast<const uint32_t*>(&h1b);
+                } else {
+                    q_reg[dk_i][1] = 0u;
+                    q_reg[dk_i][3] = 0u;
+                }
+            }
+
+            float w0 = (h0 < n_idx_head) ? (wp[h0] * iw_scale) : 0.0f;
+            float w1 = (h1 < n_idx_head) ? (wp[h1] * iw_scale) : 0.0f;
+
+            #pragma unroll
+            for (uint32_t kb = 0u; kb < 4u; ++kb) {
+                uint32_t k_base = kb * 32u;
+                if (c_base + k_base >= n_elig) break;
+
+                float c00 = 0.0f, c01 = 0.0f, c02 = 0.0f, c03 = 0.0f;
+                float c10 = 0.0f, c11 = 0.0f, c12 = 0.0f, c13 = 0.0f;
+                float c20 = 0.0f, c21 = 0.0f, c22 = 0.0f, c23 = 0.0f;
+                float c30 = 0.0f, c31 = 0.0f, c32 = 0.0f, c33 = 0.0f;
+                #pragma unroll
+                for (int dk_i = 0; dk_i < 8; ++dk_i) {
+                    uint32_t d0 = (uint32_t)dk_i * 16u + tid * 2u;
+                    uint32_t qa0 = q_reg[dk_i][0];
+                    uint32_t qa1 = q_reg[dk_i][1];
+                    uint32_t qa2 = q_reg[dk_i][2];
+                    uint32_t qa3 = q_reg[dk_i][3];
+
+                    uint32_t b0 = *reinterpret_cast<const uint32_t*>(&k_smem[k_base + gid][d0]);
+                    uint32_t b1 = *reinterpret_cast<const uint32_t*>(&k_smem[k_base + gid][d0 + 8u]);
+                    mqa_mma_m16n8k16(c00, c01, c02, c03, qa0, qa1, qa2, qa3, b0, b1);
+
+                    b0 = *reinterpret_cast<const uint32_t*>(&k_smem[k_base + 8u + gid][d0]);
+                    b1 = *reinterpret_cast<const uint32_t*>(&k_smem[k_base + 8u + gid][d0 + 8u]);
+                    mqa_mma_m16n8k16(c10, c11, c12, c13, qa0, qa1, qa2, qa3, b0, b1);
+
+                    b0 = *reinterpret_cast<const uint32_t*>(&k_smem[k_base + 16u + gid][d0]);
+                    b1 = *reinterpret_cast<const uint32_t*>(&k_smem[k_base + 16u + gid][d0 + 8u]);
+                    mqa_mma_m16n8k16(c20, c21, c22, c23, qa0, qa1, qa2, qa3, b0, b1);
+
+                    b0 = *reinterpret_cast<const uint32_t*>(&k_smem[k_base + 24u + gid][d0]);
+                    b1 = *reinterpret_cast<const uint32_t*>(&k_smem[k_base + 24u + gid][d0 + 8u]);
+                    mqa_mma_m16n8k16(c30, c31, c32, c33, qa0, qa1, qa2, qa3, b0, b1);
+                }
+
+                auto reduce_pair = [&](float a0, float a1, float b0, float b1, uint32_t k_off) {
+                    float v0 = fmaf(fmaxf(a0, 0.0f), w0, fmaxf(b0, 0.0f) * w1);
+                    float v1 = fmaf(fmaxf(a1, 0.0f), w0, fmaxf(b1, 0.0f) * w1);
+                    v0 += __shfl_xor_sync(0xffffffffu, v0, 4);
+                    v0 += __shfl_xor_sync(0xffffffffu, v0, 8);
+                    v0 += __shfl_xor_sync(0xffffffffu, v0, 16);
+                    v1 += __shfl_xor_sync(0xffffffffu, v1, 4);
+                    v1 += __shfl_xor_sync(0xffffffffu, v1, 8);
+                    v1 += __shfl_xor_sync(0xffffffffu, v1, 16);
+                    if (gid == 0u) {
+                        if (hg == 0u) {
+                            s_partial[warp][k_off + tid * 2u] = v0;
+                            s_partial[warp][k_off + tid * 2u + 1u] = v1;
+                        } else {
+                            s_partial[warp][k_off + tid * 2u] += v0;
+                            s_partial[warp][k_off + tid * 2u + 1u] += v1;
+                        }
+                    }
+                };
+                reduce_pair(c00, c01, c02, c03, k_base);
+                reduce_pair(c10, c11, c12, c13, k_base + 8u);
+                reduce_pair(c20, c21, c22, c23, k_base + 16u);
+                reduce_pair(c30, c31, c32, c33, k_base + 24u);
+            }
+        }
+        __syncwarp();
+
+        float* dst_row = scratch_scores + (size_t)t * max_comp + c_base;
+        #pragma unroll
+        for (uint32_t kb = 0u; kb < 4u; ++kb) {
+            uint32_t k_idx = kb * 32u + lane;
+            if (c_base + k_idx < n_elig) {
+                dst_row[k_idx] = s_partial[warp][k_idx];
+            }
+        }
+    }
+}
+
 __global__ void k_ds_indexer_topk_radix(const float* __restrict__ scratch_scores, int32_t* __restrict__ out_topk,
                                         uint32_t T, uint32_t start_pos, uint32_t n_comp, uint32_t max_comp,
                                         uint32_t ratio, uint32_t top_k,
@@ -4119,7 +4505,7 @@ __global__ void k_ds_indexer_topk_radix(const float* __restrict__ scratch_scores
     uint32_t n_elig = (q_pos + 1u) / ratio;
     if (n_elig > n_comp) n_elig = n_comp;
 
-    ds_indexer_topk_radix_impl<256u>(
+    ds_indexer_topk_radix12_impl<256u>(
         scratch_scores + (size_t)t * max_comp,
         out_topk + (size_t)t * top_k,
         n_elig, top_k, 0u, nullptr, slot_bt, epb);
@@ -4349,15 +4735,28 @@ void launch_indexer_score_topk(const float* idx_q, const uint16_t* comp_ik, cons
                                const int32_t* slot_bt, uint32_t epb) {
     if (T == 0u || top_k == 0u || ratio == 0u) return;
     if (idx_dim == 128u && n_idx_head > 0u && n_idx_head <= 64u) {
-        if (!force_single_cta && T < 32u && n_comp > kDsIndexerMultiCtaMinComp) {
-            uint32_t n_splits = ds_indexer_num_splits(T);
-            k_ds_indexer_score_split_mma<<<dim3(n_splits, T), 128, 0, stream>>>(
-                idx_q, comp_ik, idx_w, scratch_scores,
-                T, start_pos, n_comp, max_comp, n_idx_head, ratio, top_k, iw_scale, slot_bt, epb);
-            k_ds_indexer_topk_radix<<<T, 256, 0, stream>>>(
-                scratch_scores, out_topk,
-                T, start_pos, n_comp, max_comp, ratio, top_k, slot_bt, epb);
-            return;
+        if (!force_single_cta) {
+            Csa2IndexerPrefillPlan plan = plan_csa2_indexer_prefill(
+                T, start_pos, n_comp, n_idx_head, idx_dim, ratio, top_k);
+            if (plan.use_tiled) {
+                k_ds_indexer_score_tiled2d_mma<<<dim3(plan.grid_k, plan.grid_t), 256, 0, stream>>>(
+                    idx_q, comp_ik, idx_w, scratch_scores,
+                    T, start_pos, n_comp, max_comp, n_idx_head, ratio, top_k, iw_scale, slot_bt, epb);
+                k_ds_indexer_topk_radix<<<T, 256, 0, stream>>>(
+                    scratch_scores, out_topk,
+                    T, start_pos, n_comp, max_comp, ratio, top_k, slot_bt, epb);
+                return;
+            }
+            if (T < 32u && n_comp > kDsIndexerMultiCtaMinComp) {
+                uint32_t n_splits = ds_indexer_num_splits(T);
+                k_ds_indexer_score_split_mma<<<dim3(n_splits, T), 128, 0, stream>>>(
+                    idx_q, comp_ik, idx_w, scratch_scores,
+                    T, start_pos, n_comp, max_comp, n_idx_head, ratio, top_k, iw_scale, slot_bt, epb);
+                k_ds_indexer_topk_radix<<<T, 256, 0, stream>>>(
+                    scratch_scores, out_topk,
+                    T, start_pos, n_comp, max_comp, ratio, top_k, slot_bt, epb);
+                return;
+            }
         }
         k_ds_indexer_score_topk_mma<<<T, 128, 0, stream>>>(
             idx_q, comp_ik, idx_w, scratch_scores, out_topk,

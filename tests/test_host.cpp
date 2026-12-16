@@ -112,6 +112,7 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "../src/ds_cold_moe.hpp"
 #include "../src/ds_slot_state_format.hpp"
 #include "../src/csa2_paged_pool.hpp"
+#include "../src/csa2_indexer_tile.hpp"
 #include "models/inkling/config.hpp"
 #include "models/qwen4/config.hpp"
 #include "models/qwen4/rocm/cold_moe_offload.hpp"
@@ -23236,6 +23237,126 @@ int main() {
         int32_t miss_drafts[8] = {};
         int n_miss = ink::select_hybrid_suffix_draft(drafter, 999, (int)prompt.size(), 5, miss_drafts, 3);
         EXPECT_EQ(n_miss, 0);
+    });
+    run_test("csa2_indexer_prefill_plan_dispatch", []() {
+        auto p_dec = ink::plan_csa2_indexer_prefill(1u, 200000u, 200001u, 32u, 128u, 1u, 512u);
+        EXPECT_TRUE(!p_dec.use_tiled);
+
+        auto p_small_s = ink::plan_csa2_indexer_prefill(32u, 0u, 256u, 32u, 128u, 1u, 512u);
+        EXPECT_TRUE(!p_small_s.use_tiled);
+        EXPECT_TRUE(!p_small_s.use_fast_radix);
+
+        auto p_bad_dim = ink::plan_csa2_indexer_prefill(32u, 65536u, 65568u, 32u, 64u, 1u, 512u);
+        EXPECT_TRUE(!p_bad_dim.use_tiled);
+
+        auto p_bad_h = ink::plan_csa2_indexer_prefill(32u, 65536u, 65568u, 128u, 128u, 1u, 512u);
+        EXPECT_TRUE(!p_bad_h.use_tiled);
+
+        auto p_zero_ratio = ink::plan_csa2_indexer_prefill(32u, 65536u, 65568u, 32u, 128u, 0u, 512u);
+        EXPECT_TRUE(!p_zero_ratio.use_tiled);
+        EXPECT_EQ(p_zero_ratio.max_n_elig, 0u);
+
+        auto p_229k_r1 = ink::plan_csa2_indexer_prefill(32u, 229000u, 229032u, 32u, 128u, 1u, 512u);
+        EXPECT_TRUE(p_229k_r1.use_tiled);
+        EXPECT_TRUE(p_229k_r1.use_fast_radix);
+        EXPECT_EQ(p_229k_r1.tile_t, 32u);
+        EXPECT_EQ(p_229k_r1.tile_k, 128u);
+        EXPECT_EQ(p_229k_r1.grid_t, 1u);
+        EXPECT_EQ(p_229k_r1.grid_k, (229032u + 127u) / 128u);
+        EXPECT_EQ(p_229k_r1.max_n_elig, 229032u);
+
+        auto p_229k_r2 = ink::plan_csa2_indexer_prefill(64u, 229000u, 114532u, 32u, 128u, 2u, 512u);
+        EXPECT_TRUE(p_229k_r2.use_tiled);
+        EXPECT_EQ(p_229k_r2.grid_t, 2u);
+        EXPECT_EQ(p_229k_r2.max_n_elig, 114532u);
+        EXPECT_EQ(p_229k_r2.grid_k, (114532u + 127u) / 128u);
+
+        auto p_t8 = ink::plan_csa2_indexer_prefill(8u, 16384u, 16392u, 64u, 128u, 1u, 512u);
+        EXPECT_TRUE(p_t8.use_tiled);
+        EXPECT_EQ(p_t8.grid_t, 1u);
+
+        auto sh1 = ink::plan_csa2_indexer_tp_shard(2048u, 229000u, 512u, 1, 0);
+        EXPECT_TRUE(!sh1.active);
+        EXPECT_EQ(sh1.shard_begin, 0u);
+        EXPECT_EQ(sh1.shard_len, 2048u);
+        EXPECT_EQ(sh1.tail_begin, 2048u);
+
+        auto sh2_r0 = ink::plan_csa2_indexer_tp_shard(2049u, 229000u, 512u, 2, 0);
+        EXPECT_TRUE(sh2_r0.active);
+        EXPECT_EQ(sh2_r0.shard_begin, 0u);
+        EXPECT_EQ(sh2_r0.shard_len, 1024u);
+        EXPECT_EQ(sh2_r0.tail_begin, 2048u);
+
+        auto sh2_r1 = ink::plan_csa2_indexer_tp_shard(2049u, 229000u, 512u, 2, 1);
+        EXPECT_TRUE(sh2_r1.active);
+        EXPECT_EQ(sh2_r1.shard_begin, 1024u);
+        EXPECT_EQ(sh2_r1.shard_len, 1024u);
+        EXPECT_EQ(sh2_r1.tail_begin, 2048u);
+
+        auto sh2_small = ink::plan_csa2_indexer_tp_shard(32u, 229000u, 512u, 2, 0);
+        EXPECT_TRUE(!sh2_small.active);
+    });
+    run_test("csa2_radix12_topk_exact_equivalence", []() {
+        auto check_case = [](const std::vector<float>& scores, uint32_t top_k) {
+            uint32_t n = (uint32_t)scores.size();
+            std::vector<int32_t> got(top_k, -999);
+            ink::csa2_radix12_select_topk_host(scores.data(), n, top_k, got.data());
+
+            if (n <= top_k) {
+                for (uint32_t k = 0u; k < top_k; ++k) {
+                    EXPECT_EQ(got[k], (k < n) ? (int32_t)k : -1);
+                }
+                return;
+            }
+
+            std::vector<int32_t> ref(n);
+            for (uint32_t i = 0u; i < n; ++i) ref[i] = (int32_t)i;
+            std::sort(ref.begin(), ref.end(), [&](int32_t a, int32_t b) {
+                uint32_t ua = ink::csa2_f32_to_ordered_u32(scores[(size_t)a]);
+                uint32_t ub = ink::csa2_f32_to_ordered_u32(scores[(size_t)b]);
+                if (ua != ub) return ua > ub;
+                return a < b;
+            });
+            if (top_k <= 512u) {
+                for (uint32_t k = 0u; k < top_k; ++k) {
+                    EXPECT_EQ(got[k], ref[k]);
+                }
+            } else {
+                std::vector<int32_t> got_sorted = got;
+                std::vector<int32_t> ref_top(ref.begin(), ref.begin() + top_k);
+                std::sort(got_sorted.begin(), got_sorted.end());
+                std::sort(ref_top.begin(), ref_top.end());
+                EXPECT_EQ(got_sorted, ref_top);
+            }
+        };
+
+        std::vector<float> s_small(300u, 1.0f);
+        check_case(s_small, 512u);
+
+        std::vector<float> s_mixed(4096u);
+        for (uint32_t i = 0u; i < 4096u; ++i) {
+            uint32_t h = i * 2654435761u;
+            s_mixed[i] = ((float)(int32_t)(h & 0xFFFFu) - 32768.0f) * 0.01f;
+        }
+        check_case(s_mixed, 512u);
+        check_case(s_mixed, 600u);
+
+        std::vector<float> s_const(8192u, 3.14159f);
+        check_case(s_const, 512u);
+
+        std::vector<float> s_ties(8192u);
+        for (uint32_t i = 0u; i < 8192u; ++i) {
+            if (i < 100u) s_ties[i] = 100.0f + (float)i;
+            else if (i < 6000u) s_ties[i] = 50.0f;
+            else s_ties[i] = -5.0f - (float)(i & 31u);
+        }
+        check_case(s_ties, 512u);
+
+        std::vector<float> s_exact_bucket(2048u);
+        for (uint32_t i = 0u; i < 2048u; ++i) {
+            s_exact_bucket[i] = (i < 512u) ? 1000.0f : 1.0f;
+        }
+        check_case(s_exact_bucket, 512u);
     });
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
