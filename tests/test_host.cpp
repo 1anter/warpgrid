@@ -22290,6 +22290,185 @@ int main() {
         EXPECT_EQ(r_novis.status, 400);
         EXPECT_TRUE(r_novis.body.find("no vision encoder") != std::string::npos);
     });
+
+    run_test("radix_prefix_cache_budgeted_num_snapshots_scaling", [] {
+        // Tight 16 GB box (1.0 GiB prefix budget, 0.06 GiB/snap): stays small & safe.
+        const int tight = ink::compute_budgeted_num_snapshots(1.0, 0.06, 0, 128, 0.25);
+        EXPECT_EQ(tight, 4);
+        EXPECT_TRUE((double)tight * 0.06 <= 1.0 * 0.25 + 1e-9);
+
+        // 36 GB box (~3.75 GiB prefix budget): ~15 snapshots.
+        const int mid36 = ink::compute_budgeted_num_snapshots(3.75, 0.06, 0, 128, 0.25);
+        EXPECT_EQ(mid36, 15);
+
+        // 64 GB box (~15.0 GiB prefix budget): scales to 62 snapshots without starving KV blocks.
+        const int box64 = ink::compute_budgeted_num_snapshots(15.0, 0.06, 0, 128, 0.25);
+        EXPECT_EQ(box64, 62);
+
+        // 128 GB M5 Max (34.24 GiB free -> 25.68 GiB prefix budget, 0.06 GiB/snap):
+        // scales to 107 snapshots (6.42 GiB), leaving 19.26 GiB for paged KV blocks.
+        const double m5_prefix_budget = 34.24 * 0.75;
+        const int m5_snaps = ink::compute_budgeted_num_snapshots(m5_prefix_budget, 0.06, 0, 128, 0.25);
+        EXPECT_TRUE(m5_snaps >= 64 && m5_snaps <= 128);
+        EXPECT_EQ(m5_snaps, 107);
+        EXPECT_TRUE(m5_prefix_budget - (double)m5_snaps * 0.06 >= 18.0);
+
+        // 288 GB MI350X: cleanly capped at 128.
+        EXPECT_EQ(ink::compute_budgeted_num_snapshots(150.0, 0.06, 0, 128, 0.25), 128);
+
+        // Edge cases: zero/negative/NaN/Inf inputs fall back to clamped min_snaps.
+        EXPECT_EQ(ink::compute_budgeted_num_snapshots(0.0, 0.06, 0, 128, 0.25), 0);
+        EXPECT_EQ(ink::compute_budgeted_num_snapshots(-5.0, 0.06, 2, 128, 0.25), 2);
+        EXPECT_EQ(ink::compute_budgeted_num_snapshots(10.0, 0.0, 4, 128, 0.25), 4);
+        EXPECT_EQ(ink::compute_budgeted_num_snapshots(std::numeric_limits<double>::quiet_NaN(), 0.06, 3, 128, 0.25), 3);
+        EXPECT_EQ(ink::compute_budgeted_num_snapshots(std::numeric_limits<double>::infinity(), 0.06, 3, 128, 0.25), 3);
+
+        // plan_snapshot_storage with budget scaling (Inkling CUDA):
+        auto sp_big = ink::plan_snapshot_storage(false, 8, true, 60.0, 0.17);
+        EXPECT_TRUE(sp_big.total >= 64 && sp_big.total <= 128);
+        EXPECT_EQ(sp_big.in_vram, sp_big.total);
+        auto sp_tight = ink::plan_snapshot_storage(false, 8, true, 4.0, 0.17);
+        EXPECT_TRUE(sp_tight.total >= 1 && sp_tight.total <= 12);
+        auto sp_lowmem = ink::plan_snapshot_storage(true, 1, true, 60.0, 0.17);
+        EXPECT_EQ(sp_lowmem.total, 2);
+        EXPECT_EQ(sp_lowmem.in_vram, 1);
+
+        // plan_metal_memory on M5 Max 128 GB (Inkling Metal): scales snapshots beyond 16 without exceeding avail_kv_gib.
+        ink::MetalMemoryPlanInput m5in;
+        m5in.phys_ram_gib = 128.0;
+        m5in.gpu_ws_gib = 107.52;
+        m5in.file_gib = 12.9;
+        m5in.requested_slots = 4;
+        m5in.requested_seq = 65536;
+        m5in.low_mem_flag = false;
+        m5in.hybrid_flag = false;
+        auto m5plan = ink::plan_metal_memory(m5in);
+        EXPECT_TRUE(!m5plan.budget_impossible);
+        EXPECT_TRUE(m5plan.final_snapshots > 16 && m5plan.final_snapshots <= 128);
+        EXPECT_TRUE(m5plan.est_kv_gib <= m5plan.avail_kv_gib + 1e-6);
+
+        // TpControlLink::sync_startup_int_min negotiates the minimum safe snapshot count across TP ranks.
+        ink::TpControlLink r0;
+        int port = r0.listen_ephemeral("127.0.0.1");
+        EXPECT_TRUE(port > 0);
+        int32_t r1_agreed = -1;
+        std::thread r1_thr([&]() {
+            ink::TpControlLink r1;
+            r1.connect_to("127.0.0.1", port, 1, 2);
+            r1.sync_startup_int_min(2, 1, 24, r1_agreed, 5000);
+            r1.close_all();
+        });
+        r0.accept_workers(2);
+        int32_t r0_agreed = -1;
+        r0.sync_startup_int_min(2, 0, 96, r0_agreed, 5000);
+        r1_thr.join();
+        r0.close_all();
+        EXPECT_EQ(r0_agreed, 24);
+        EXPECT_EQ(r1_agreed, 24);
+    });
+
+    run_test("radix_prefix_cache_system_boundary_and_multi_agent_hit", [] {
+        constexpr int32_t kEndMsg = 151645;  // <|im_end|>
+        // Edge cases for find_system_boundary_checkpoint:
+        EXPECT_EQ(ink::find_system_boundary_checkpoint({1, 2, kEndMsg, 3, 4, kEndMsg}, -1), 0);
+        // Single message (only one end_message_id): no separate system boundary.
+        std::vector<int32_t> single_msg(500, 10);
+        single_msg[495] = kEndMsg;
+        EXPECT_EQ(ink::find_system_boundary_checkpoint(single_msg, kEndMsg), 0);
+        // System prompt shorter than 1 KV block (< 64 tokens): returns 0.
+        std::vector<int32_t> tiny_sys(300, 10);
+        tiny_sys[40] = kEndMsg;
+        tiny_sys[295] = kEndMsg;
+        EXPECT_EQ(ink::find_system_boundary_checkpoint(tiny_sys, kEndMsg), 0);
+
+        // Inkling multi-message leading system prefix (tool_declare + system before user):
+        std::vector<int32_t> inkling_tools(5000, 10);
+        inkling_tools[63] = kEndMsg;    // tool_declare
+        inkling_tools[4099] = kEndMsg;  // supplied system prompt
+        inkling_tools[4990] = kEndMsg;  // user message
+        EXPECT_EQ(ink::find_system_boundary_checkpoint(inkling_tools, kEndMsg, 2), 4096);
+
+        // Realistic coding-agent prompt: 4100-token system+tools prompt + diverging user task.
+        auto make_agent_prompt = [&](int agent_seed, int extra_turns) {
+            std::vector<int32_t> p;
+            p.reserve(4100 + 500 * (1 + extra_turns));
+            for (int i = 0; i < 4099; ++i) p.push_back(100 + (i % 5000));
+            p.push_back(kEndMsg);  // idx = 4099 -> aligned = (4100 / 64) * 64 = 4096
+            for (int t = 0; t <= extra_turns; ++t) {
+                for (int i = 0; i < 499; ++i) p.push_back(20000 + agent_seed * 1000 + t * 500 + i);
+                p.push_back(kEndMsg);
+            }
+            p.push_back(151644);  // <|im_start|>assistant
+            return p;
+        };
+
+        auto p_agent1_t1 = make_agent_prompt(1, 0);
+        auto p_agent2_t1 = make_agent_prompt(2, 0);
+        auto p_agent1_t3 = make_agent_prompt(1, 2);
+
+        const int sys_cp_1 = ink::find_system_boundary_checkpoint(p_agent1_t1, kEndMsg);
+        const int sys_cp_3 = ink::find_system_boundary_checkpoint(p_agent1_t3, kEndMsg);
+        const int turn_cp_3 = ink::find_turn_boundary_checkpoint(p_agent1_t3, kEndMsg);
+        EXPECT_EQ(sys_cp_1, 4096);
+        EXPECT_EQ(sys_cp_3, 4096);
+        EXPECT_TRUE(turn_cp_3 > sys_cp_3);
+
+        // Deduplication & sorting in plan_prefill_checkpoints:
+        auto cps_t1 = ink::plan_prefill_checkpoints((int)p_agent1_t1.size(), (int)p_agent1_t1.size(),
+                                                    0, sys_cp_1, false, 64, sys_cp_1);
+        EXPECT_TRUE(std::is_sorted(cps_t1.begin(), cps_t1.end()));
+        EXPECT_EQ(std::count(cps_t1.begin(), cps_t1.end(), 4096), 1);
+
+        auto cps_t3 = ink::plan_prefill_checkpoints((int)p_agent1_t3.size(), (int)p_agent1_t3.size(),
+                                                    0, turn_cp_3, false, 64, sys_cp_3);
+        EXPECT_TRUE(std::is_sorted(cps_t3.begin(), cps_t3.end()));
+        EXPECT_EQ(std::count(cps_t3.begin(), cps_t3.end(), 4096), 1);
+        EXPECT_EQ(std::count(cps_t3.begin(), cps_t3.end(), turn_cp_3), 1);
+
+        // Multi-agent diverging-suffix cache hit simulation:
+        // Agent 1 runs multi-turn (system + taskA + ...), Agent 2 spawns with (system + taskB).
+        ink::RadixPrefixCache cache;
+        cache.init(4096, 8);  // Intentionally small snapshot pool to also stress LRU protection!
+
+        auto run_prefill = [&](const std::vector<int32_t>& prompt, int expected_hit) {
+            auto m = cache.acquire_prefix(prompt);
+            EXPECT_EQ(m.hit_tokens, expected_hit);
+            if (m.snap_id >= 0) cache.release_snapshot_pin(m.snap_id);
+            std::vector<int32_t> slot_blocks = std::move(m.phys_blocks);
+            int nblocks = ((int)prompt.size() + ink::kKvBlockSize - 1) / ink::kKvBlockSize;
+            while ((int)slot_blocks.size() < nblocks) {
+                int32_t b = cache.alloc_block();
+                EXPECT_TRUE(b >= 0);
+                slot_blocks.push_back(b);
+            }
+            int sys_cp = ink::find_system_boundary_checkpoint(prompt, kEndMsg);
+            int turn_cp = ink::find_turn_boundary_checkpoint(prompt, kEndMsg);
+            auto cps = ink::plan_prefill_checkpoints((int)prompt.size(), (int)prompt.size(),
+                                                     m.hit_tokens, turn_cp, false, cache.total_snapshots(), sys_cp);
+            for (int cp : cps) {
+                int32_t sid = cache.alloc_snapshot();
+                EXPECT_TRUE(sid >= 0);
+                cache.publish_prefix(prompt, cp / ink::kKvBlockSize, slot_blocks, sid);
+            }
+            cache.release_slot_blocks(slot_blocks);
+        };
+
+        // Agent 1 runs cold (multi-turn prompt) -> checkpoints 4096 + turn + tail.
+        run_prefill(p_agent1_t3, 0);
+        // Agent 2 spawns with diverging taskB -> MUST hit 4096 (system+tools) instead of cached=0!
+        run_prefill(p_agent2_t1, 4096);
+        // Agents 3, 4, 5, 6 spawn with diverging multi-turn tasks, generating >20 deeper snapshots
+        // against a pool of only 8 snapshots -> shared 4096 snapshot MUST survive LRU eviction!
+        for (int a = 3; a <= 6; ++a) {
+            run_prefill(make_agent_prompt(a, 3), 4096);
+        }
+        // Agent 7 spawns with brand new task -> STILL hits 4096!
+        auto m7 = cache.acquire_prefix(make_agent_prompt(7, 0));
+        EXPECT_EQ(m7.hit_tokens, 4096);
+        EXPECT_TRUE(m7.snap_id >= 0);
+        cache.release_snapshot_pin(m7.snap_id);
+        cache.release_slot_blocks(m7.phys_blocks);
+    });
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

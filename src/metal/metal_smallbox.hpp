@@ -1,6 +1,7 @@
 #pragma once
 #include "cold_moe_cache.hpp"
 #include "expert_offload.hpp"
+#include "prefix_cache.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -139,6 +140,15 @@ inline MetalMemoryPlan plan_metal_memory(const MetalMemoryPlanInput& in) {
         if (snaps > 0 && !in.ssd_cache_enabled &&
             estimate_metal_kv_gib(in, plan.final_slots, plan.final_seq, snaps) > plan.avail_kv_gib) {
             snaps = 0;
+        }
+        if (!plan.gpu_low_mem && snaps > 0) {
+            double slots_kv_gib = estimate_metal_kv_gib(in, plan.final_slots, plan.final_seq, 0);
+            double one_snap_gib = estimate_metal_kv_gib(in, plan.final_slots, plan.final_seq, 1) - slots_kv_gib;
+            double rem_kv_gib = std::max(0.0, plan.avail_kv_gib - slots_kv_gib);
+            int budgeted = compute_budgeted_num_snapshots(rem_kv_gib, one_snap_gib, snaps, 128, 0.25);
+            if (estimate_metal_kv_gib(in, plan.final_slots, plan.final_seq, budgeted) <= plan.avail_kv_gib) {
+                snaps = budgeted;
+            }
         }
         if (plan.gpu_low_mem && plan.final_slots == 1 && snaps == 0 &&
             estimate_metal_kv_gib(in, plan.final_slots, plan.final_seq, 1) <= plan.avail_kv_gib) {

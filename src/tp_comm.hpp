@@ -440,6 +440,71 @@ public:
         }
     }
 
+    // Dedicated startup integer MIN negotiation across all ranks (e.g. prefix-cache snapshot
+    // capacity so heterogeneous or unequally loaded TP GPUs agree on the same snapshot count).
+    void sync_startup_int_min(int tp_size, int tp_rank, int32_t local_val, int32_t& out_min, int timeout_ms = -1) {
+        if (tp_size <= 1) {
+            out_min = local_val;
+            return;
+        }
+        const int eff_timeout = (timeout_ms > 0) ? timeout_ms : default_startup_timeout_ms();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(eff_timeout);
+        if (tp_rank == 0) {
+            int32_t agreed = local_val;
+            for (size_t i = 0; i < peer_fds_.size(); ++i) {
+                socket_t fd = peer_fds_[i];
+                int32_t peer_val = 0;
+                try {
+                    if (fd == kInvalidSocket || !recv_all_until(fd, &peer_val, sizeof(peer_val), deadline)) {
+                        close_all();
+                        throw std::runtime_error("TpControlLink startup int MIN timed out waiting for worker " +
+                                                 std::to_string(i + 1));
+                    }
+                } catch (...) {
+                    close_all();
+                    throw;
+                }
+                if (peer_val < agreed) agreed = peer_val;
+            }
+            for (socket_t fd : peer_fds_) {
+                try {
+                    send_all(fd, &agreed, sizeof(agreed));
+                } catch (...) {
+                    close_all();
+                    throw;
+                }
+            }
+            for (size_t i = 0; i < peer_fds_.size(); ++i) {
+                socket_t fd = peer_fds_[i];
+                uint8_t ack = 0u;
+                try {
+                    if (fd == kInvalidSocket || !recv_all_until(fd, &ack, 1, deadline) || ack != 1u) {
+                        throw std::runtime_error("TpControlLink startup int MIN missing ack from worker " +
+                                                 std::to_string(i + 1));
+                    }
+                } catch (...) {
+                    close_all();
+                    throw;
+                }
+            }
+            out_min = agreed;
+        } else {
+            int32_t agreed = 0;
+            uint8_t ack = 1u;
+            try {
+                send_all(master_fd_, &local_val, sizeof(local_val));
+                if (!recv_all_until(master_fd_, &agreed, sizeof(agreed), deadline)) {
+                    throw std::runtime_error("TpControlLink startup int MIN timed out waiting for master");
+                }
+                send_all(master_fd_, &ack, 1);
+            } catch (...) {
+                close_all();
+                throw;
+            }
+            out_min = agreed;
+        }
+    }
+
     // Bounded all-ranks status barrier before entering blocking GPU collectives.
     // Returns true iff every rank reported local_ok == true within timeout_ms.
     bool sync_step_status(int tp_size, int tp_rank, bool local_ok, int timeout_ms = 5000) {

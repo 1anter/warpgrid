@@ -70,6 +70,7 @@ class RadixPrefixCache {
         int depth = 0;
         int ref_count = 0;
         uint64_t last_touch = 0;
+        uint64_t hit_count = 0;
         Node* parent = nullptr;
         std::unordered_map<uint64_t, std::unique_ptr<Node>> children;
     };
@@ -162,12 +163,26 @@ class RadixPrefixCache {
     int32_t evict_one_snapshot() {
         Node* victim = nullptr;
         uint64_t best_prio = std::numeric_limits<uint64_t>::max();
-        for (int pass = 0; pass < 2 && !victim; ++pass) {
-            bool require_unreferenced = (pass == 0);
+        // Pass 0: evict unreferenced, unshared, never-hit leaf snapshots first (preserving longer
+        //         unshared leaves over tiny ones via depth * 16).
+        // Pass 1: evict unreferenced interior/frequently-hit snapshots (e.g. cold shared prefixes),
+        //         protecting branching points (children.size() > 1) and high hit_count.
+        // Pass 2: fallback to referenced (but unpinned) snapshots only if no unreferenced exist.
+        for (int pass = 0; pass < 3 && !victim; ++pass) {
             for (Node* n : all_nodes_) {
                 if (n->snap_id < 0 || snap_pins_[n->snap_id] != 0) continue;
-                if (require_unreferenced && n->ref_count != 0) continue;
-                uint64_t prio = n->last_touch + static_cast<uint64_t>(n->depth) * 16ULL;
+                if (pass < 2 && n->ref_count != 0) continue;
+                bool is_protected_shared = (!n->children.empty() || n->hit_count > 0);
+                if (pass == 0 && is_protected_shared) continue;
+                uint64_t prio = 0;
+                if (pass == 0) {
+                    prio = n->last_touch + static_cast<uint64_t>(n->depth) * 16ULL;
+                } else {
+                    uint64_t shared_bonus = (n->children.size() > 1)
+                        ? (static_cast<uint64_t>(n->children.size() - 1) * 64ULL) : 0ULL;
+                    uint64_t hit_bonus = std::min<uint64_t>(n->hit_count, 64ULL) * 32ULL;
+                    prio = n->last_touch + shared_bonus + hit_bonus;
+                }
                 if (prio < best_prio) {
                     best_prio = prio;
                     victim = n;
@@ -260,6 +275,7 @@ public:
         for (int b = 0; b < best_len; ++b) {
             path[b]->ref_count++;
             path[b]->last_touch = clock_;
+            path[b]->hit_count++;
             res.phys_blocks.push_back(path[b]->phys_block);
         }
         return res;
@@ -775,28 +791,84 @@ inline int compute_prefill_checkpoint_end(int prompt_len,
     return (end > start_pos) ? end : 0;
 }
 
+// Find the block-aligned end of the leading system/tool-schema prefix (the `system_message_count`-th
+// end-of-message delimiter) when at least one subsequent message delimiter follows (e.g. a user
+// message). Returns 0 if no such boundary exists or if it is shorter than one KV block. Because it
+// rounds down to kKvBlockSize, zero tokens from the diverging user/task message are included.
+inline int find_system_boundary_checkpoint(const std::vector<int32_t>& prompt_ids,
+                                           int32_t end_message_id,
+                                           int system_message_count = 1) {
+    const int prompt_len = static_cast<int>(prompt_ids.size());
+    const int target_count = std::max(1, system_message_count);
+    if (end_message_id < 0 || prompt_len <= kKvBlockSize) return 0;
+    int seen = 0;
+    int target_end = -1;
+    for (int idx = 0; idx < prompt_len; ++idx) {
+        if (prompt_ids[idx] == end_message_id) {
+            ++seen;
+            if (seen == target_count) {
+                target_end = idx;
+            } else if (seen > target_count && target_end >= 0) {
+                int aligned = ((target_end + 1) / kKvBlockSize) * kKvBlockSize;
+                if (aligned >= kKvBlockSize && aligned < prompt_len) {
+                    return aligned;
+                }
+                return 0;
+            }
+        }
+    }
+    return 0;
+}
+
+// Find the block-aligned message-turn boundary before the final user message (second-to-last
+// end_message_id). Requires at least 4 KV blocks so tiny prompts don't add extra splits.
+inline int find_turn_boundary_checkpoint(const std::vector<int32_t>& prompt_ids,
+                                         int32_t end_message_id) {
+    const int prompt_len = static_cast<int>(prompt_ids.size());
+    if (end_message_id < 0 || prompt_len <= 4 * kKvBlockSize) return 0;
+    int seen_end = 0;
+    for (int idx = prompt_len - 1; idx >= 0; --idx) {
+        if (prompt_ids[idx] == end_message_id) {
+            ++seen_end;
+            if (seen_end == 2) {
+                int aligned = ((idx + 1) / kKvBlockSize) * kKvBlockSize;
+                if (aligned >= 4 * kKvBlockSize && aligned < prompt_len) {
+                    return aligned;
+                }
+                return 0;
+            }
+        }
+    }
+    return 0;
+}
+
 inline std::vector<int> plan_prefill_checkpoints(int prompt_len,
                                                  int cacheable_len,
                                                  int start_pos,
                                                  int shared_checkpoint_pos,
                                                  bool has_images,
-                                                 int num_snapshots) {
+                                                 int num_snapshots,
+                                                 int system_checkpoint_pos = 0) {
     std::vector<int> cps;
     if (num_snapshots <= 0) return cps;
     int cp_end = compute_prefill_checkpoint_end(prompt_len, cacheable_len, start_pos, has_images);
     // Candidates in PRIORITY order. Each checkpoint consumes one snapshot slot, so planning more
     // checkpoints than num_snapshots makes the later saves evict the earlier ones (with 1 snapshot,
     // cp_end used to evict the shared message-turn boundary). Keep at most num_snapshots:
-    //   1. shared_checkpoint_pos (message-turn boundary, reused across different follow-ups)
+    //   1. shared_checkpoint_pos (message-turn boundary or pending-batch LCP)
     //   2. cp_prev = cp_end - 64 (lands BEFORE a short trailing question, e.g. NIAH follow-ups)
-    //   3. cp_end  (longest reusable prefix for exact repeats / multi-turn continuations)
-    //   4. cp_wide = cp_end - 512 (only with >= 4 snapshots)
-    // With a single snapshot the shared boundary wins, else cp_end (unchanged legacy behaviour).
+    //   3. system_checkpoint_pos (system + tool-schema boundary shared across concurrent agents)
+    //   4. cp_end  (longest reusable prefix for exact repeats / multi-turn continuations)
+    //   5. cp_wide = cp_end - 512 (only with >= 4 snapshots)
+    // With a single snapshot the shared boundary wins (or system boundary if no shared), else cp_end.
+    auto valid_boundary = [&](int pos) {
+        return pos > start_pos &&
+               pos <= cacheable_len &&
+               pos < prompt_len &&
+               (pos % kKvBlockSize) == 0;
+    };
     std::vector<int> cand;
-    if (shared_checkpoint_pos > start_pos &&
-        shared_checkpoint_pos <= cacheable_len &&
-        shared_checkpoint_pos < prompt_len &&
-        (shared_checkpoint_pos % kKvBlockSize) == 0) {
+    if (valid_boundary(shared_checkpoint_pos)) {
         cand.push_back(shared_checkpoint_pos);
     }
     if (cp_end > start_pos) {
@@ -804,11 +876,16 @@ inline std::vector<int> plan_prefill_checkpoints(int prompt_len,
             int cp_prev = cp_end - kKvBlockSize;
             if (cp_prev > start_pos) cand.push_back(cp_prev);
         }
+        if (valid_boundary(system_checkpoint_pos)) {
+            cand.push_back(system_checkpoint_pos);
+        }
         cand.push_back(cp_end);
         if (num_snapshots >= 4 && cp_end > 8 * kKvBlockSize) {
             int cp_wide = cp_end - 8 * kKvBlockSize;
             if (cp_wide > start_pos) cand.push_back(cp_wide);
         }
+    } else if (valid_boundary(system_checkpoint_pos)) {
+        cand.push_back(system_checkpoint_pos);
     }
     for (int c : cand) {
         if (static_cast<int>(cps.size()) >= num_snapshots) break;
@@ -882,6 +959,31 @@ inline int compute_num_snapshots(int max_slots) {
     return std::max(0, max_slots);
 }
 
+// Compute a budget-aware boundary snapshot count for RadixPrefixCache across Metal/CUDA/ROCm
+// hybrid models (Qwen4 and Inkling). Scales dynamically from tight-memory boxes up to `max_snaps`
+// (default 128) when `one_snap_gib` fits comfortably within `max_budget_fraction` (default 25%)
+// of `avail_budget_gib`, preventing snapshot-pool thrashing under concurrent multi-agent load
+// without starving paged KV blocks or OOMing tight 16 GB machines.
+inline int compute_budgeted_num_snapshots(double avail_budget_gib,
+                                          double one_snap_gib,
+                                          int min_snaps = 0,
+                                          int max_snaps = 128,
+                                          double max_budget_fraction = 0.25) {
+    if (max_snaps <= 0) return 0;
+    const int clamped_min = std::max(0, std::min(min_snaps, max_snaps));
+    if (!(avail_budget_gib > 0.0) || !(one_snap_gib > 0.0) || !(max_budget_fraction > 0.0) ||
+        !std::isfinite(avail_budget_gib) || !std::isfinite(one_snap_gib) ||
+        !std::isfinite(max_budget_fraction)) {
+        return clamped_min;
+    }
+    const double frac = std::min(1.0, max_budget_fraction);
+    const double raw = std::floor((avail_budget_gib * frac) / one_snap_gib);
+    int budgeted = (raw >= static_cast<double>(max_snaps))
+        ? max_snaps
+        : std::max(0, static_cast<int>(raw));
+    return std::max(clamped_min, budgeted);
+}
+
 // Prefix-cache boundary snapshot storage plan. Snapshot ids [0, in_vram) live in VRAM; ids
 // [in_vram, total) live in pinned host RAM (copied with cudaMemcpyDefault), so extra boundary
 // snapshots cost zero VRAM. Only the single-slot --low-mem path (6-8 GB GPUs) uses a host tier:
@@ -892,10 +994,21 @@ struct SnapshotStoragePlan {
     int in_host() const { return total - in_vram; }
 };
 
-inline SnapshotStoragePlan plan_snapshot_storage(bool low_mem, int max_slots, bool allow_host_snapshots) {
+inline SnapshotStoragePlan plan_snapshot_storage(bool low_mem,
+                                                 int max_slots,
+                                                 bool allow_host_snapshots,
+                                                 double avail_budget_gib = 0.0,
+                                                 double one_snap_gib = 0.0) {
     SnapshotStoragePlan p;
     if (!low_mem) {
-        p.total = p.in_vram = compute_num_snapshots(max_slots);
+        const int base = compute_num_snapshots(max_slots);
+        if (avail_budget_gib > 0.0 && one_snap_gib > 0.0) {
+            const int budgeted = compute_budgeted_num_snapshots(avail_budget_gib, one_snap_gib, 0, 128, 0.25);
+            const int hard_cap = compute_budgeted_num_snapshots(avail_budget_gib, one_snap_gib, 1, 128, 0.35);
+            p.total = p.in_vram = std::min(std::max(base, budgeted), hard_cap);
+        } else {
+            p.total = p.in_vram = base;
+        }
     } else if (max_slots == 1) {
         p.in_vram = 1;
         p.total = allow_host_snapshots ? 2 : 1;

@@ -6107,35 +6107,28 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         // RadixPrefixCache paged KV block pool + boundary snapshots (budgeted against remaining wired budget)
         {
             double free_budget_gib = std::max(0.0, mem_plan.wired_budget_gib - mem_plan.est_total_gib);
+            size_t conv_bytes = sizeof(uint16_t) * (size_t)(cfg.linear_conv_kernel_dim - 1) * lin_conv_dim;
+            size_t ssm_bytes = sizeof(float) * (size_t)cfg.linear_num_value_heads *
+                               cfg.linear_key_head_dim * cfg.linear_value_head_dim;
+            size_t tail_bytes = sizeof(uint16_t) * (size_t)cfg.indexer_compress_ratio * cfg.indexer_head_dim;
+            size_t ple_conv_bytes = sizeof(uint16_t) * (size_t)ple_conv_state_len * hc_D;
+            size_t ple_hist_bytes = sizeof(int64_t) * (size_t)std::max(2, cfg.ngram_size - 1);
+            double one_snap_gib = (double)(n_lin * (conv_bytes + ssm_bytes) +
+                                  n_full * tail_bytes + ple_conv_bytes + ple_hist_bytes) / kGiB;
+            double prefix_budget_gib = std::max(0.0, free_budget_gib * 0.75);
+
             int req_snaps = 0;
-            bool env_sn_set = false;
             bool ssd_forced = false;
             if (!impl_->gpu_low_mem && !impl_->cold_moe_active && free_budget_gib >= 1.0) {
-                req_snaps = (pin.phys_ram_gib >= 60.0) ? 16 : ((pin.phys_ram_gib >= 30.0) ? 8 : 0);
+                req_snaps = compute_budgeted_num_snapshots(prefix_budget_gib, one_snap_gib, 0, 128, 0.25);
             } else if (!ssd_cache_dir.empty()) {
                 req_snaps = 2;
                 ssd_forced = true;
             }
             if (const char* env_sn = std::getenv("WARPGRID_Q4_SNAPSHOTS")) {
                 req_snaps = std::max(0, std::atoi(env_sn));
-                env_sn_set = true;
             }
             if (req_snaps > 0 && n_full > 0 && !impl_->kv_nvme_active) {
-                size_t conv_bytes = sizeof(uint16_t) * (size_t)(cfg.linear_conv_kernel_dim - 1) * lin_conv_dim;
-                size_t ssm_bytes = sizeof(float) * (size_t)cfg.linear_num_value_heads *
-                                   cfg.linear_key_head_dim * cfg.linear_value_head_dim;
-                size_t tail_bytes = sizeof(uint16_t) * (size_t)cfg.indexer_compress_ratio * cfg.indexer_head_dim;
-                size_t ple_conv_bytes = sizeof(uint16_t) * (size_t)ple_conv_state_len * hc_D;
-                size_t ple_hist_bytes = sizeof(int64_t) * (size_t)std::max(2, cfg.ngram_size - 1);
-                double one_snap_gib = (double)(n_lin * (conv_bytes + ssm_bytes) +
-                                      n_full * tail_bytes + ple_conv_bytes + ple_hist_bytes) / kGiB;
-
-                double prefix_budget_gib = std::max(0.0, free_budget_gib * 0.75);
-                if (!env_sn_set && !ssd_forced) {
-                    int max_snaps_by_budget = (one_snap_gib > 0.0) ? (int)((prefix_budget_gib * 0.35) / one_snap_gib) : 0;
-                    req_snaps = std::min(req_snaps, std::max(0, max_snaps_by_budget));
-                }
-
                 size_t blk_kv_elems = (size_t)kKvBlockSize * cfg.num_key_value_heads * cfg.head_dim;
                 size_t blk_idx_elems = (size_t)(kKvBlockSize / cfg.indexer_compress_ratio) * cfg.indexer_head_dim;
                 size_t bytes_per_block = (size_t)n_full * (2u * blk_kv_elems + blk_idx_elems) * sizeof(uint16_t);

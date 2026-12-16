@@ -93,6 +93,7 @@ class OpenAIServer : public HttpServerBase {
         int32_t hit_snap_id = -1;
         bool in_place_hit = false;
         int shared_checkpoint_pos = 0;
+        int system_checkpoint_pos = 0;
         bool prefill_initialized = false;
         bool prefill_done = false;
         bool can_commit_ds = false;
@@ -509,7 +510,8 @@ class OpenAIServer : public HttpServerBase {
                                 r->shared_checkpoint_pos <= cache_lim && r->shared_checkpoint_pos < plen)
                     ? r->shared_checkpoint_pos : 0;
                 r->cp_positions = !use_inplace_cache
-                    ? plan_prefill_checkpoints(plen, cache_lim, r->pos, r->cp_shared, unhashed_images, model_.num_snapshots)
+                    ? plan_prefill_checkpoints(plen, cache_lim, r->pos, r->cp_shared, unhashed_images,
+                                               model_.num_snapshots, r->system_checkpoint_pos)
                     : std::vector<int>{};
                 r->cp_idx = 0;
                 r->prefill_initialized = true;
@@ -1468,22 +1470,31 @@ class OpenAIServer : public HttpServerBase {
             for (int32_t t : st->prompt_ids) st->cache_keys.push_back(static_cast<int64_t>(t));
         }
         int prompt_len = (int)st->prompt_ids.size();
-        // Identify message-turn boundary (end of system/history before the final user message)
-        // so single-snapshot low-mem mode and persistent SSD prefix cache share long documents across queries!
-        if (st->shared_checkpoint_pos == 0 && prompt_len > 4 * kKvBlockSize) {
-            int seen_end = 0;
-            for (int idx = prompt_len - 1; idx >= 0; --idx) {
-                if (st->prompt_ids[idx] == tok_.end_message_id) {
-                    ++seen_end;
-                    if (seen_end == 2) {
-                        int aligned = ((idx + 1) / kKvBlockSize) * kKvBlockSize;
-                        if (aligned >= 4 * kKvBlockSize && aligned < prompt_len) {
-                            st->shared_checkpoint_pos = aligned;
-                        }
-                        break;
-                    }
+        // Identify system + tool-schema boundary so concurrent agents sharing the same system
+        // prompt + tools hit RadixPrefixCache on Turn 1 even when their user/task suffixes diverge.
+        // Inkling emits a separate tool_declare message before leading system/developer messages.
+        int leading_sys_msgs = 1;
+        if (tok_.chat_template == Tokenizer::ChatTemplate::Inkling) {
+            int cnt = 0;
+            if (req.contains("tools") && req["tools"].is_array() && !req["tools"].arr.empty()) {
+                ++cnt;
+            }
+            if (req.contains("messages") && req["messages"].is_array()) {
+                for (const auto& m : req["messages"].arr) {
+                    if (!m.is_object() || !m.contains("role") || !m["role"].is_string()) break;
+                    const std::string& role = m["role"].str;
+                    if (role == "system" || role == "developer") ++cnt;
+                    else break;
                 }
             }
+            if (cnt > 0) leading_sys_msgs = cnt;
+        }
+        st->system_checkpoint_pos = find_system_boundary_checkpoint(
+            st->prompt_ids, tok_.end_message_id, leading_sys_msgs);
+        // Identify message-turn boundary (end of system/history before the final user message)
+        // so single-snapshot low-mem mode and persistent SSD prefix cache share long documents across queries!
+        if (st->shared_checkpoint_pos == 0) {
+            st->shared_checkpoint_pos = find_turn_boundary_checkpoint(st->prompt_ids, tok_.end_message_id);
         }
 
         int clamped_max_tokens = clamp_max_tokens(prompt_len, st->max_tokens, model_.max_seq_len);

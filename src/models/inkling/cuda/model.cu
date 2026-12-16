@@ -899,7 +899,58 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         // TP ranks must agree on num_snapshots/snapshots_in_vram: a per-rank cudaHostAlloc failure would
         // otherwise leave rank 0 with 2 snapshots and another rank with 1. The pinned-host tier is TP=1 only.
         if (tp_size > 1) allow_host_snaps = false;
-        SnapshotStoragePlan sp = plan_snapshot_storage(low_mem, max_slots, allow_host_snaps);
+        double avail_snap_gib = 0.0;
+        double one_snap_gib = 0.0;
+        if (!low_mem) {
+            constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+            const size_t kvd = (size_t)cfg.num_key_value_heads * cfg.head_dim;
+            const size_t local_cap = (size_t)(cfg.sliding_window_size + max_batch_tokens);
+            const int n_ds_est = !dflash2_dir.empty() ? std::min(kMaxDFlash2Slots, max_slots) : std::min(4, max_slots);
+            size_t snap_bytes = 0;
+            size_t mandatory_kv_bytes = 0;
+            int n_global_est = 0;
+            for (size_t v = 0; v < visits.size(); ++v) {
+                if (cfg.is_local(visits[v].first)) {
+                    size_t per_slot_local = local_kv_fp8
+                        ? (2 * local_cap * kvd + 2 * local_cap * cfg.num_key_value_heads * sizeof(float))
+                        : (2 * local_cap * kvd * sizeof(__nv_bfloat16));
+                    snap_bytes += per_slot_local;
+                    mandatory_kv_bytes += (size_t)max_slots * per_slot_local;
+                } else {
+                    ++n_global_est;
+                }
+                size_t per_slot_conv = 2 * 3 * kvd * sizeof(__nv_bfloat16) + 2 * 3 * cfg.hidden_size * sizeof(__nv_bfloat16);
+                snap_bytes += per_slot_conv;
+                mandatory_kv_bytes += (size_t)(max_slots + n_ds_est * 8) * per_slot_conv;
+            }
+            if (!dflash2_dir.empty()) {
+                snap_bytes += 5u * 2072u * 2u * kvd * sizeof(__nv_bfloat16);
+            }
+            // Reserve mandatory paged global KV pool (full_blocks when max_slots <= 8, or min 1 seq when > 8).
+            size_t global_blk_bytes = (size_t)n_global_est *
+                global_kv_block_bytes(cfg.num_key_value_heads, cfg.head_dim, kv_int4);
+            size_t mandatory_global_blocks = (kv_budget_gb <= 0.0 && max_slots <= 8)
+                ? ((size_t)max_slots * (size_t)max_blocks_per_seq)
+                : (size_t)max_blocks_per_seq;
+            mandatory_kv_bytes += mandatory_global_blocks * global_blk_bytes;
+            one_snap_gib = (double)snap_bytes / kGiB;
+            double mandatory_kv_gib = (double)mandatory_kv_bytes / kGiB;
+            size_t snap_free = 0, snap_total = 0;
+            if (cudaMemGetInfo(&snap_free, &snap_total) == cudaSuccess) {
+                double free_gib = (double)snap_free / kGiB;
+                double headroom_gib = (kv_budget_gb > 0.0)
+                    ? std::max(0.0, std::min(kv_budget_gb, free_gib - 2.0) - mandatory_kv_gib)
+                    : std::max(0.0, free_gib - mandatory_kv_gib - 2.0);
+                avail_snap_gib = headroom_gib * 0.75;
+            }
+        }
+        SnapshotStoragePlan sp = plan_snapshot_storage(low_mem, max_slots, allow_host_snaps, avail_snap_gib, one_snap_gib);
+        if (tp_size > 1) {
+            int32_t agreed_snaps = static_cast<int32_t>(sp.total);
+            tp_comm.ctrl.sync_startup_int_min(tp_size, tp_rank, static_cast<int32_t>(sp.total), agreed_snaps);
+            sp.total = std::max(0, static_cast<int>(agreed_snaps));
+            sp.in_vram = std::min(sp.in_vram, sp.total);
+        }
         num_snapshots = sp.total;
         snapshots_in_vram = sp.in_vram;
     }

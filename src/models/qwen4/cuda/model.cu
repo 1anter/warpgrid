@@ -2719,6 +2719,35 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         pre_req.prefix_gb_env_set = prefix_gb_env_set;
         pre_req.prefix_gb_env = prefix_gb_env;
         HiCachePlan pre_plan = compute_hicache_plan(pre_req);
+        if (pre_plan.enabled && !pre_plan.host_backed) {
+            constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+            const double one_snap_gib = (double)bytes_per_snapshot / kGiB;
+            if (const char* env_sn = std::getenv("WARPGRID_Q4_SNAPSHOTS")) {
+                pre_plan.num_snapshots = std::max(0, std::atoi(env_sn));
+            } else if (!low_mem) {
+                double free_after_pool_gib = 0.0;
+                size_t pc_free = 0, pc_total = 0;
+                if (cudaMemGetInfo(&pc_free, &pc_total) == cudaSuccess) {
+                    free_after_pool_gib = std::max(0.0, (double)pc_free / kGiB - pre_plan.kv_pool_gib);
+                }
+                pre_plan.num_snapshots = compute_budgeted_num_snapshots(
+                    free_after_pool_gib * 0.75, one_snap_gib, /*min_snaps=*/4, /*max_snaps=*/128, 0.25);
+            }
+            if (tp_size > 1) {
+                int32_t agreed_snaps = static_cast<int32_t>(pre_plan.num_snapshots);
+                tp_comm.ctrl.sync_startup_int_min(
+                    tp_size, tp_rank, static_cast<int32_t>(pre_plan.num_snapshots), agreed_snaps);
+                pre_plan.num_snapshots = std::max(0, static_cast<int>(agreed_snaps));
+            }
+            if (pre_plan.num_snapshots <= 0) {
+                pre_plan.enabled = false;
+                pre_plan.num_kv_blocks = max_slots * ((max_seq_len + kKvBlockSize - 1) / kKvBlockSize);
+                pre_plan.kv_pool_gib = 0.0;
+                pre_plan.snap_pool_gib = 0.0;
+            } else {
+                pre_plan.snap_pool_gib = (double)pre_plan.num_snapshots * one_snap_gib;
+            }
+        }
         allocate_prefix_cache_pools(pre_plan);
     } else {
         // Logical placeholder until post-preload Tier-2 Host RAM HiCache allocates below (0 B VRAM)
