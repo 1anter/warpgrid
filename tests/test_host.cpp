@@ -23756,6 +23756,59 @@ int main() {
         EXPECT_TRUE(srv.stop_hook_called.load(std::memory_order_acquire));
         ink::reset_shutdown_signal();
     });
+    run_test("tp_teardown_orders_stream_sync_and_graph_destroy_before_nccl", []() {
+        std::vector<std::string> events;
+        ink::teardown_tp_resources(
+            true,
+            false,
+            [&]() { events.push_back("broadcast_shutdown"); },
+            [&]() { events.push_back("signal_abort"); },
+            [&]() { events.push_back("sync_streams"); },
+            [&]() { events.push_back("destroy_graphs"); },
+            [&]() { events.push_back("comm_shutdown"); },
+            [&]() { events.push_back("comm_abort"); });
+        EXPECT_EQ(events.size(), 4u);
+        EXPECT_EQ(events[0], std::string("broadcast_shutdown"));
+        EXPECT_EQ(events[1], std::string("sync_streams"));
+        EXPECT_EQ(events[2], std::string("destroy_graphs"));
+        EXPECT_EQ(events[3], std::string("comm_shutdown"));
+
+        events.clear();
+        ink::teardown_tp_resources(
+            true,
+            false,
+            [&]() {
+                events.push_back("broadcast_shutdown");
+                throw std::runtime_error("peer closed");
+            },
+            [&]() { events.push_back("signal_abort"); },
+            [&]() { events.push_back("sync_streams"); },
+            [&]() { events.push_back("destroy_graphs"); },
+            [&]() { events.push_back("comm_shutdown"); },
+            [&]() { events.push_back("comm_abort"); });
+        EXPECT_EQ(events.size(), 5u);
+        EXPECT_EQ(events[0], std::string("broadcast_shutdown"));
+        EXPECT_EQ(events[1], std::string("signal_abort"));
+        EXPECT_EQ(events[2], std::string("sync_streams"));
+        EXPECT_EQ(events[3], std::string("destroy_graphs"));
+        EXPECT_EQ(events[4], std::string("comm_abort"));
+
+        events.clear();
+        ink::teardown_tp_resources(
+            false,
+            true,
+            [&]() { events.push_back("broadcast_shutdown"); },
+            [&]() { events.push_back("signal_abort"); },
+            [&]() { events.push_back("sync_streams"); },
+            [&]() { events.push_back("destroy_graphs"); },
+            [&]() { events.push_back("comm_shutdown"); },
+            [&]() { events.push_back("comm_abort"); });
+        EXPECT_EQ(events.size(), 4u);
+        EXPECT_EQ(events[0], std::string("signal_abort"));
+        EXPECT_EQ(events[1], std::string("sync_streams"));
+        EXPECT_EQ(events[2], std::string("destroy_graphs"));
+        EXPECT_EQ(events[3], std::string("comm_abort"));
+    });
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

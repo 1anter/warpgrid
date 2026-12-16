@@ -508,6 +508,8 @@ public:
     void commit_dspark_context_batch(const int32_t* counts, const int32_t* start_pos,
                                      const int32_t* slot_ids, const int32_t* aux_tok_offsets, int B);
 
+    void sync_streams();
+    void destroy_cuda_graphs();
     void run_tp_worker_loop();
     void shutdown_tp_workers();
     bool has_vision() const { return vision.loaded; }

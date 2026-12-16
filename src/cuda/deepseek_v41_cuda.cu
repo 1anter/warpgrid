@@ -896,6 +896,36 @@ struct DeepSeekV41Model::Impl {
     std::unordered_map<uint32_t, cudaGraphExec_t> markov_graphs;
     std::unordered_map<uint32_t, bool> markov_graph_warmed;
     bool graphs_disabled = false;
+    bool peer_disconnected = false;
+
+    void sync_streams() {
+        if (stream) cudaStreamSynchronize(stream);
+        if (shexp_stream) cudaStreamSynchronize(shexp_stream);
+        if (cold_h2d_stream) cudaStreamSynchronize(cold_h2d_stream);
+    }
+
+    void destroy_cuda_graphs() {
+        for (auto& kv : fwd_graphs) {
+            kv.second.destroy();
+        }
+        fwd_graphs.clear();
+        for (auto& kv : batch_graphs) {
+            kv.second.destroy();
+        }
+        batch_graphs.clear();
+        for (auto& kv : draft_graphs) {
+            if (kv.second) cudaGraphExecDestroy(kv.second);
+        }
+        draft_graphs.clear();
+        for (auto& kv : draft_batch_graphs) {
+            if (kv.second) cudaGraphExecDestroy(kv.second);
+        }
+        draft_batch_graphs.clear();
+        for (auto& kv : markov_graphs) {
+            if (kv.second) cudaGraphExecDestroy(kv.second);
+        }
+        markov_graphs.clear();
+    }
 
     struct CudaStageProf {
         double mhc_ms = 0, attn_proj_ms = 0, indexer_ms = 0, attn_mqa_ms = 0;
@@ -1059,41 +1089,23 @@ struct DeepSeekV41Model::Impl {
     ~Impl() {
         maybe_flush_expert_profile(true);
         cold_moe_reader.close();
-        if (comm.tp_size > 1 && comm.tp_rank == 0) {
-            try {
+        teardown_tp_resources(
+            comm.tp_size > 1 && comm.tp_rank == 0,
+            peer_disconnected || comm.is_faulted(),
+            [this]() {
                 DsTpStepCmd cmd{};
                 cmd.op = DsTpOp::Shutdown;
                 comm.ctrl.broadcast_cmd(cmd);
-            } catch (...) {}
-        }
-        comm.shutdown();
+            },
+            [this]() { comm.signal_abort(); },
+            [this]() { sync_streams(); },
+            [this]() { destroy_cuda_graphs(); },
+            [this]() { comm.shutdown(); },
+            [this]() { comm.abort(); });
         for (auto& sv : slot_vision) {
             sv.release();
         }
         slot_vision.clear();
-        for (auto& kv : fwd_graphs) {
-            kv.second.destroy();
-        }
-        fwd_graphs.clear();
-        for (auto& kv : batch_graphs) {
-            kv.second.destroy();
-        }
-        batch_graphs.clear();
-        for (auto& kv : draft_graphs) {
-            if (kv.second) cudaGraphExecDestroy(kv.second);
-        }
-        draft_graphs.clear();
-        for (auto& kv : draft_batch_graphs) {
-            if (kv.second) cudaGraphExecDestroy(kv.second);
-        }
-        draft_batch_graphs.clear();
-        for (auto& kv : markov_graphs) {
-            if (kv.second) cudaGraphExecDestroy(kv.second);
-        }
-        markov_graphs.clear();
-        if (stream) cudaStreamSynchronize(stream);
-        if (shexp_stream) cudaStreamSynchronize(shexp_stream);
-        if (cold_h2d_stream) cudaStreamSynchronize(cold_h2d_stream);
         if (d_xfer_stage) cudaFree(d_xfer_stage);
         if (h_cold_miss_pin) cudaFreeHost(h_cold_miss_pin);
         if (h_cold_expert_to_slot_pin) cudaFreeHost(h_cold_expert_to_slot_pin);
@@ -6951,13 +6963,13 @@ void DeepSeekV41Model::run_tp_worker() {
             if (!impl_->comm.ctrl.recv_cmd(cmd, toks, &g_ds_tp_worker_sig)) {
                 fprintf(stderr, "[warpgrid-ds-ep] Worker rank %d exiting cleanly (signal=%d or peer closed).\n",
                         tp_rank, g_ds_tp_worker_sig.load(std::memory_order_acquire));
-                impl_->comm.shutdown();
+                impl_->peer_disconnected = true;
                 break;
             }
         } catch (const std::exception& e) {
             fprintf(stderr, "[warpgrid-ds-ep] Worker rank %d peer disconnected (%s), aborting RDMA and exiting cleanly.\n",
                     tp_rank, e.what());
-            impl_->comm.shutdown();
+            impl_->peer_disconnected = true;
             break;
         }
         if (impl_->worker_h2d_pending) {

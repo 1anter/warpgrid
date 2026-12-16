@@ -16,14 +16,22 @@
 namespace ink {
 
 ErgoModel::~ErgoModel() {
+    bool peer_gone = false;
     if (tp_size > 1 && tp_rank == 0) {
         try {
             TpStepCmd cmd{};
             cmd.op = TpOp::Shutdown;
             tp_comm.ctrl.broadcast_cmd(cmd, {}, {}, {});
-        } catch (...) {}
+        } catch (...) {
+            peer_gone = true;
+        }
     }
-    tp_comm.shutdown();
+    if (stream) cudaStreamSynchronize(stream);
+    if (peer_gone) {
+        tp_comm.abort();
+    } else {
+        tp_comm.shutdown();
+    }
     if (!hot_log_path.empty() && !hot_profile.empty()) {
         hot_profile.save_json(hot_log_path);
     }

@@ -21,25 +21,38 @@
 
 namespace ink {
 
-Inkling2Model::~Inkling2Model() {
+void Inkling2Model::sync_streams() {
+    if (stream) cudaStreamSynchronize(stream);
+    for (int s = 0; s < kMoeStreams; ++s) {
+        if (moe_streams[s]) cudaStreamSynchronize(moe_streams[s]);
+    }
+}
+
+void Inkling2Model::destroy_cuda_graphs() {
     for (int b = 0; b <= kMaxSlotsCap; ++b) {
-        if (batch_graph_execs[b]) cudaGraphExecDestroy(batch_graph_execs[b]);
-        if (batch_graphs[b]) cudaGraphDestroy(batch_graphs[b]);
+        if (batch_graph_execs[b]) { cudaGraphExecDestroy(batch_graph_execs[b]); batch_graph_execs[b] = nullptr; }
+        if (batch_graphs[b]) { cudaGraphDestroy(batch_graphs[b]); batch_graphs[b] = nullptr; }
     }
     for (int b = 0; b <= kMaxDFlash2Slots; ++b) {
         for (int l = 0; l <= 8; ++l) {
-            if (batch_verify_graph_execs[b][l]) cudaGraphExecDestroy(batch_verify_graph_execs[b][l]);
-            if (batch_verify_graphs[b][l]) cudaGraphDestroy(batch_verify_graphs[b][l]);
-            if (batch_verify_cascade_graph_execs[b][l]) cudaGraphExecDestroy(batch_verify_cascade_graph_execs[b][l]);
-            if (batch_verify_cascade_graphs[b][l]) cudaGraphDestroy(batch_verify_cascade_graphs[b][l]);
+            if (batch_verify_graph_execs[b][l]) { cudaGraphExecDestroy(batch_verify_graph_execs[b][l]); batch_verify_graph_execs[b][l] = nullptr; }
+            if (batch_verify_graphs[b][l]) { cudaGraphDestroy(batch_verify_graphs[b][l]); batch_verify_graphs[b][l] = nullptr; }
+            if (batch_verify_cascade_graph_execs[b][l]) { cudaGraphExecDestroy(batch_verify_cascade_graph_execs[b][l]); batch_verify_cascade_graph_execs[b][l] = nullptr; }
+            if (batch_verify_cascade_graphs[b][l]) { cudaGraphDestroy(batch_verify_cascade_graphs[b][l]); batch_verify_cascade_graphs[b][l] = nullptr; }
         }
     }
     for (int t = 0; t <= 8; ++t) {
-        if (verify_graph_execs[t]) cudaGraphExecDestroy(verify_graph_execs[t]);
-        if (verify_graphs[t]) cudaGraphDestroy(verify_graphs[t]);
+        if (verify_graph_execs[t]) { cudaGraphExecDestroy(verify_graph_execs[t]); verify_graph_execs[t] = nullptr; }
+        if (verify_graphs[t]) { cudaGraphDestroy(verify_graphs[t]); verify_graphs[t] = nullptr; }
     }
-    if (decode_graph_exec) cudaGraphExecDestroy(decode_graph_exec);
-    if (decode_graph) cudaGraphDestroy(decode_graph);
+    if (decode_graph_exec) { cudaGraphExecDestroy(decode_graph_exec); decode_graph_exec = nullptr; }
+    if (decode_graph) { cudaGraphDestroy(decode_graph); decode_graph = nullptr; }
+}
+
+Inkling2Model::~Inkling2Model() {
+    sync_streams();
+    destroy_cuda_graphs();
+    tp_comm.shutdown();
     if (h_sampled_sums_pin) cudaFreeHost(h_sampled_sums_pin);
     if (h_sampled_cands_pin) cudaFreeHost(h_sampled_cands_pin);
     for (auto& kv : fp4_plan_cache) {
@@ -6305,10 +6318,21 @@ void Inkling2Model::prepare_slot_vision(
 
 void Inkling2Model::shutdown_tp_workers() {
     if (tp_size > 1 && tp_rank == 0) {
+        bool peer_gone = false;
         TpStepCmd c{};
         c.op = TpOp::Shutdown;
-        try { tp_comm.ctrl.broadcast_cmd(c, {}, {}, {}); } catch (...) {}
-        tp_comm.shutdown();
+        try {
+            tp_comm.ctrl.broadcast_cmd(c, {}, {}, {});
+        } catch (...) {
+            peer_gone = true;
+        }
+        sync_streams();
+        destroy_cuda_graphs();
+        if (peer_gone) {
+            tp_comm.abort();
+        } else {
+            tp_comm.shutdown();
+        }
     }
 }
 
@@ -6323,6 +6347,8 @@ void Inkling2Model::run_tp_worker_loop() {
         tp_comm.ctrl.recv_cmd(cmd, toks, slots, pos);
         switch (cmd.op) {
             case TpOp::Shutdown:
+                sync_streams();
+                destroy_cuda_graphs();
                 tp_comm.shutdown();
                 return;
             case TpOp::ResetCache:

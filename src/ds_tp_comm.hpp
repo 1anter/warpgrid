@@ -836,6 +836,10 @@ public:
     uint32_t* ctrl_big_done_dev() const { return reinterpret_cast<uint32_t*>(&ctrl_dev_->big_done_seq); }
     uint32_t* ctrl_big_jobs_dev() const { return ctrl_dev_->big_jobs; }
 
+    void signal_abort() {
+        if (ctrl_host_) ctrl_host_->abort_flag.store(1u, std::memory_order_release);
+    }
+
     void shutdown() {
         if (ctrl_host_) ctrl_host_->abort_flag.store(1u, std::memory_order_release);
         stop_.store(true, std::memory_order_release);
@@ -1133,6 +1137,7 @@ class DsTpNcclComm {
     using FnGetUniqueId = Result (*)(UniqueId*);
     using FnCommInitRank = Result (*)(CommHandle*, int, UniqueId, int);
     using FnCommDestroy = Result (*)(CommHandle);
+    using FnCommAbort = Result (*)(CommHandle);
     using FnAllReduce = Result (*)(const void*, void*, size_t, int, int, CommHandle, cudaStream_t);
     using FnBroadcast = Result (*)(const void*, void*, size_t, int, int, CommHandle, cudaStream_t);
     using FnAllGather = Result (*)(const void*, void*, size_t, int, CommHandle, cudaStream_t);
@@ -1143,6 +1148,7 @@ class DsTpNcclComm {
     FnGetUniqueId fn_get_uid_ = nullptr;
     FnCommInitRank fn_init_rank_ = nullptr;
     FnCommDestroy fn_destroy_ = nullptr;
+    FnCommAbort fn_abort_ = nullptr;
     FnAllReduce fn_allreduce_ = nullptr;
     FnBroadcast fn_broadcast_ = nullptr;
     FnAllGather fn_allgather_ = nullptr;
@@ -1165,12 +1171,55 @@ public:
 
     ~DsTpNcclComm() { shutdown(); }
 
-    void shutdown() {
+    bool is_faulted() const {
+#ifdef WARPGRID_USE_IBVERBS
+        return rdma.faulted();
+#else
+        return false;
+#endif
+    }
+
+    void signal_abort() {
+#ifdef WARPGRID_USE_IBVERBS
+        rdma.signal_abort();
+#endif
+        if (comm_ && fn_abort_) {
+            fn_abort_(comm_);
+            comm_ = nullptr;
+        }
+    }
+
+    void abort() {
+        ctrl.close_all();
 #ifdef WARPGRID_USE_IBVERBS
         rdma.shutdown();
 #endif
-        if (comm_ && fn_destroy_) {
-            fn_destroy_(comm_);
+        if (comm_) {
+            if (fn_abort_) {
+                fn_abort_(comm_);
+            } else if (fn_destroy_) {
+                fn_destroy_(comm_);
+            }
+            comm_ = nullptr;
+        }
+        if (dl_) {
+            ::dlclose(dl_);
+            dl_ = nullptr;
+        }
+    }
+
+    void shutdown() {
+        bool rdma_err = false;
+#ifdef WARPGRID_USE_IBVERBS
+        rdma_err = rdma.faulted();
+        rdma.shutdown();
+#endif
+        if (comm_) {
+            if (rdma_err && fn_abort_) {
+                fn_abort_(comm_);
+            } else if (fn_destroy_) {
+                fn_destroy_(comm_);
+            }
             comm_ = nullptr;
         }
         ctrl.close_all();
@@ -1205,6 +1254,7 @@ public:
         fn_get_uid_ = reinterpret_cast<FnGetUniqueId>(::dlsym(dl_, "ncclGetUniqueId"));
         fn_init_rank_ = reinterpret_cast<FnCommInitRank>(::dlsym(dl_, "ncclCommInitRank"));
         fn_destroy_ = reinterpret_cast<FnCommDestroy>(::dlsym(dl_, "ncclCommDestroy"));
+        fn_abort_ = reinterpret_cast<FnCommAbort>(::dlsym(dl_, "ncclCommAbort"));
         fn_allreduce_ = reinterpret_cast<FnAllReduce>(::dlsym(dl_, "ncclAllReduce"));
         fn_broadcast_ = reinterpret_cast<FnBroadcast>(::dlsym(dl_, "ncclBroadcast"));
         fn_allgather_ = reinterpret_cast<FnAllGather>(::dlsym(dl_, "ncclAllGather"));
@@ -1278,5 +1328,35 @@ public:
     }
 };
 #endif
+
+template <typename BroadcastFn, typename SignalAbortFn, typename SyncFn, typename DestroyGraphsFn, typename ShutdownFn, typename AbortFn>
+inline void teardown_tp_resources(
+    bool should_broadcast,
+    bool force_abort,
+    BroadcastFn&& broadcast_shutdown,
+    SignalAbortFn&& signal_abort,
+    SyncFn&& sync_streams,
+    DestroyGraphsFn&& destroy_graphs,
+    ShutdownFn&& comm_shutdown,
+    AbortFn&& comm_abort) {
+    bool peer_gone = force_abort;
+    if (should_broadcast) {
+        try {
+            broadcast_shutdown();
+        } catch (...) {
+            peer_gone = true;
+        }
+    }
+    if (peer_gone) {
+        signal_abort();
+    }
+    sync_streams();
+    destroy_graphs();
+    if (peer_gone) {
+        comm_abort();
+    } else {
+        comm_shutdown();
+    }
+}
 
 }

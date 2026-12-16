@@ -80,6 +80,8 @@ __global__ static void qwen4_bf16_add_inplace_kernel(__nv_bfloat16* dst, const _
 }
 
 Qwen4Model::~Qwen4Model() {
+    if (stream) cudaStreamSynchronize(stream);
+    if (aux_stream) cudaStreamSynchronize(aux_stream);
     save_xstream_freq_profile();
     if (d_imatrix_moe) { cudaFree(d_imatrix_moe); d_imatrix_moe = nullptr; }
     if (d_imatrix_attn) { cudaFree(d_imatrix_attn); d_imatrix_attn = nullptr; }
@@ -151,6 +153,7 @@ Qwen4Model::~Qwen4Model() {
         destroy_tiered_decode_graphs(tg);
     }
     tiered_decode_graphs.clear();
+    tp_comm.shutdown();
     for (void* p : owned_allocs) {
         if (p) cudaFree(p);
     }
