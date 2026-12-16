@@ -933,6 +933,13 @@ void ErgoModel::run_exl3_expert_single(
     const uint16_t* dn_suh = reinterpret_cast<const uint16_t*>(blob + layout.off_down_sc);
     const uint16_t* dn_svh = reinterpret_cast<const uint16_t*>(blob + layout.off_down_b);
 
+    if (ergo_exl3_expert_fused_mma(
+            x_bf16, nullptr,
+            up_trellis, up_suh, up_svh, layout.up_bpb,
+            dn_trellis, dn_suh, dn_svh, layout.down_bpb,
+            xh_buf, out_f32, 1, layout.moe_inter, layout.hidden_size, st_exec)) {
+        return;
+    }
     ergo_exl3_gemv_bf16_in(
         x_bf16, up_trellis, up_suh, up_svh,
         xh_buf, inter_out, nullptr, 1, layout.moe_inter, layout.hidden_size,
@@ -1555,9 +1562,13 @@ void ErgoModel::load(const std::string& model_dir, int max_seq, int chunk, int n
     if (const char* ev = std::getenv("WARPGRID_ERGO_DYN_SLOTS"); ev && ev[0] != '\0') {
         dyn_slots = std::max(0, std::atoi(ev));
     }
+    bool nvme_uva_zc = is_unified_mem;
+    if (const char* ev = std::getenv("WARPGRID_ERGO_NVME_ZEROCOPY"); ev && ev[0] == '0') {
+        nvme_uva_zc = false;
+    }
     tier_pool.init(cfg.num_moe_layers(), cfg.num_experts, D, cfg.moe_intermediate_size,
                    pool_budget, max_blob_bytes, use_uva_zerocopy, dyn_slots,
-                   local_experts_total, exact_local_expert_bytes);
+                   local_experts_total, exact_local_expert_bytes, nvme_uva_zc);
     const bool all_local_fit_vram =
         (exact_local_expert_bytes > 0 &&
          tier_pool.remaining_pinned_vram_bytes() >= exact_local_expert_bytes);
@@ -2094,11 +2105,14 @@ void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, in
     const bool do_prof = (prof_limit > 0 && prof_tok_count < prof_limit);
     double prof_attn_ms = 0.0, prof_wqkv_ms = 0.0, prof_kv_ms = 0.0, prof_wo_ms = 0.0;
     double prof_shared_ms = 0.0, prof_moe_ms = 0.0, prof_shmlp_ms = 0.0, prof_g0exp_ms = 0.0, prof_pwait_ms = 0.0;
+    double prof_vram_comp_ms = 0.0, prof_nvme_wait_ms = 0.0, prof_nvme_comp_ms = 0.0, prof_tcp_sync_ms = 0.0, prof_ar_ms = 0.0;
     double prof_cpu_ms = 0.0, prof_lm_ms = 0.0;
     int prof_vram0 = 0, prof_vram1 = 0, prof_dma0 = 0, prof_dma1 = 0, prof_cpu = 0, prof_nvme = 0;
+    int prof_vram_m = 0, prof_nvme_m = 0;
     auto now_ms = []() {
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
     };
+    double t_fwd0 = do_prof ? now_ms() : 0.0;
 
     int offset = 0;
     while (offset < T) {
@@ -2249,7 +2263,9 @@ void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, in
                     apply_router_prune ? router_top_p : 1.0f,
                     apply_router_prune ? router_min_k : 0);
 
-                if (cur_T != 1) {
+                const bool defer_shared_for_nvme_overlap =
+                    (cur_T > 1 && cur_T <= max_verify_t && num_peer_gpus == 0 && cpu_drain_max_experts == 0);
+                if (cur_T != 1 && !defer_shared_for_nvme_overlap) {
                     linear_proj(cur_T, d_norm, lw.shared_up, d_shared_inter);
                     ergo_relu2_inplace(d_shared_inter, (int64_t)cur_T * tp_plan.shared_inter_local, stream);
                     linear_proj(cur_T, d_shared_inter, lw.shared_down, d_attn_out);
@@ -2493,10 +2509,6 @@ void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, in
                         try {
                             for (int i = first_nvme; i < n_gpu0; ++i) {
                                 auto acq = tier_pool.acquire_prefetched(lw.moe_layer_idx, gpu0_jobs[i].eid, i, stream);
-                                if (i + kDecodeNvmeAhead < n_gpu0) {
-                                    tier_pool.prefetch_nvme_slot(lw.moe_layer_idx, gpu0_jobs[i + kDecodeNvmeAhead].eid,
-                                                                 i + kDecodeNvmeAhead);
-                                }
                                 const auto layout = tier_pool.layout_for_expert(acq.quant, acq.up_bpb, acq.down_bpb);
                                 if (layout.quant == ErgoExpertQuant::EXL3) {
                                     run_exl3_expert_single(d_norm, acq.ptr, layout, d_exl3_xh, d_expert_inter, d_expert_out, stream);
@@ -2507,6 +2519,10 @@ void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, in
                                     ergo_moe_expert_down(d_expert_inter, acq.ptr, layout, d_expert_out, stream);
                                 }
                                 tier_pool.release_stage(acq.stage_buf, stream);
+                                if (i + kDecodeNvmeAhead < n_gpu0) {
+                                    tier_pool.prefetch_nvme_slot(lw.moe_layer_idx, gpu0_jobs[i + kDecodeNvmeAhead].eid,
+                                                                 i + kDecodeNvmeAhead);
+                                }
                                 const float* e_norm = lw.expert_out_norm + (int64_t)tp_plan.local_expert_index(gpu0_jobs[i].eid) * D;
                                 ergo_expert_output_rmsnorm_accum(d_expert_out, e_norm, gpu0_jobs[i].wt, d_moe_accum, D, cfg.rms_norm_eps, stream);
                             }
@@ -2863,15 +2879,21 @@ void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, in
                                     ergo_expert_output_rmsnorm_accum(
                                         gemv_out, e_norm, grp[0].second, accum_buf + (int64_t)grp[0].first * D, D, cfg.rms_norm_eps, st_exec);
                                 } else {
-                                    ergo_gather_rows_bf16(norm_buf, d_rids, exp_x, M, D, st_exec);
-                                    ergo_exl3_gemv_bf16_in(
-                                        exp_x, up_trellis, up_suh, up_svh,
-                                        exl3_xh_buf, gemv_inter, nullptr, M, I_moe, D,
-                                        layout.up_bpb, true, st_exec);
-                                    ergo_exl3_gemv_f32_in(
-                                        gemv_inter, dn_trellis, dn_suh, dn_svh,
-                                        exl3_xh_buf, gemv_out, M, D, I_moe,
-                                        layout.down_bpb, false, st_exec);
+                                    if (!ergo_exl3_expert_fused_mma(
+                                            norm_buf, d_rids,
+                                            up_trellis, up_suh, up_svh, layout.up_bpb,
+                                            dn_trellis, dn_suh, dn_svh, layout.down_bpb,
+                                            exl3_xh_buf, gemv_out, M, I_moe, D, st_exec)) {
+                                        ergo_gather_rows_bf16(norm_buf, d_rids, exp_x, M, D, st_exec);
+                                        ergo_exl3_gemv_bf16_in(
+                                            exp_x, up_trellis, up_suh, up_svh,
+                                            exl3_xh_buf, gemv_inter, nullptr, M, I_moe, D,
+                                            layout.up_bpb, true, st_exec);
+                                        ergo_exl3_gemv_f32_in(
+                                            gemv_inter, dn_trellis, dn_suh, dn_svh,
+                                            exl3_xh_buf, gemv_out, M, D, I_moe,
+                                            layout.down_bpb, false, st_exec);
+                                    }
                                     ergo_expert_batch_rmsnorm_accum(
                                         gemv_out, e_norm, d_rids, d_rwts, accum_buf, M, D, cfg.rms_norm_eps, st_exec);
                                 }
@@ -3014,25 +3036,63 @@ void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, in
                         for (int p = 0; p < std::min(n_nvme, kNvmeSlots); ++p) {
                             tier_pool.prefetch_nvme_slot(lw.moe_layer_idx, nvme_eids[p], p);
                         }
+                        if (defer_shared_for_nvme_overlap) {
+                            double t_sh_ov0 = do_prof ? now_ms() : 0.0;
+                            linear_proj(cur_T, d_norm, lw.shared_up, d_shared_inter);
+                            ergo_relu2_inplace(d_shared_inter, (int64_t)cur_T * tp_plan.shared_inter_local, stream);
+                            linear_proj(cur_T, d_shared_inter, lw.shared_down, d_attn_out);
+                            if (tp_size > 1) {
+                                tp_comm.allreduce_bf16_sum(d_attn_out, (size_t)cur_T * D, stream);
+                            }
+                            if (do_prof) {
+                                cudaStreamSynchronize(stream);
+                                prof_shmlp_ms += now_ms() - t_sh_ov0;
+                            }
+                        }
                         if (n_g0 > 0 && !tier_pool.is_nvme_expert(lw.moe_layer_idx, g0_eids[0])) {
                             tier_pool.prefetch_expert(lw.moe_layer_idx, g0_eids[0], 0);
                         }
                         try {
                             int nvme_cursor = 0;
+                            double t_vram0 = do_prof ? now_ms() : 0.0;
+                            bool vram_timer_open = do_prof;
                             for (int i = 0; i < n_g0; ++i) {
                                 if (i + 1 < n_g0 && !tier_pool.is_nvme_expert(lw.moe_layer_idx, g0_eids[i + 1])) {
                                     tier_pool.prefetch_expert(lw.moe_layer_idx, g0_eids[i + 1], i + 1);
                                 }
                                 int eid = g0_eids[i];
                                 const bool is_nvme = tier_pool.is_nvme_expert(lw.moe_layer_idx, eid);
+                                if (do_prof && is_nvme && vram_timer_open) {
+                                    cudaStreamSynchronize(stream);
+                                    prof_vram_comp_ms += now_ms() - t_vram0;
+                                    vram_timer_open = false;
+                                }
                                 const int my_nvme_idx = is_nvme ? nvme_cursor++ : -1;
                                 const int my_nvme_slot = (my_nvme_idx >= 0) ? (my_nvme_idx & (kNvmeSlots - 1)) : -1;
                                 const float* e_norm = lw.expert_out_norm + (int64_t)tp_plan.local_expert_index(eid) * D;
+                                double t_nw0 = (do_prof && is_nvme) ? now_ms() : 0.0;
                                 auto acq = tier_pool.acquire_prefetched(
                                     lw.moe_layer_idx, eid, i, stream, allow_promote, my_nvme_slot);
+                                if (do_prof && is_nvme) {
+                                    cudaStreamSynchronize(stream);
+                                    prof_nvme_wait_ms += now_ms() - t_nw0;
+                                    ++prof_nvme;
+                                    prof_nvme_m += (int)groups[eid].size();
+                                } else if (do_prof) {
+                                    ++prof_vram0;
+                                    prof_vram_m += (int)groups[eid].size();
+                                }
+                                const auto layout = tier_pool.layout_for_expert(acq.quant, acq.up_bpb, acq.down_bpb);
+                                int poff = exp_pack_off[eid];
+                                double t_nc0 = (do_prof && is_nvme) ? now_ms() : 0.0;
+                                run_expert_batched(
+                                    cublas, stream, d_norm, d_norm_h64, acq.ptr, layout,
+                                    d_fp8_dequant_scratch, d_prefill_exp_x, d_prefill_exp_inter, d_prefill_exp_out,
+                                    d_expert_inter, d_expert_out, d_exl3_xh, e_norm,
+                                    d_prefill_row_ids + poff, d_prefill_row_wts + poff,
+                                    groups[eid], d_moe_accum);
+                                tier_pool.release_stage(acq.stage_buf, stream);
                                 if (my_nvme_idx >= 0) {
-                                    // Slot my_nvme_slot now has nvme_stage_ev_ recorded on dma_stream_;
-                                    // immediately refill it with the next cold expert in this layer or Layer L+1.
                                     if (my_nvme_idx + kNvmeSlots < n_nvme) {
                                         tier_pool.prefetch_nvme_slot(
                                             lw.moe_layer_idx, nvme_eids[my_nvme_idx + kNvmeSlots], my_nvme_slot);
@@ -3041,15 +3101,14 @@ void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, in
                                             lw.moe_layer_idx + 1, next_nvme_eids[my_nvme_slot], my_nvme_slot);
                                     }
                                 }
-                                const auto layout = tier_pool.layout_for_expert(acq.quant, acq.up_bpb, acq.down_bpb);
-                                int poff = exp_pack_off[eid];
-                                run_expert_batched(
-                                    cublas, stream, d_norm, d_norm_h64, acq.ptr, layout,
-                                    d_fp8_dequant_scratch, d_prefill_exp_x, d_prefill_exp_inter, d_prefill_exp_out,
-                                    d_expert_inter, d_expert_out, d_exl3_xh, e_norm,
-                                    d_prefill_row_ids + poff, d_prefill_row_wts + poff,
-                                    groups[eid], d_moe_accum);
-                                tier_pool.release_stage(acq.stage_buf, stream);
+                                if (do_prof && is_nvme) {
+                                    cudaStreamSynchronize(stream);
+                                    prof_nvme_comp_ms += now_ms() - t_nc0;
+                                }
+                            }
+                            if (do_prof && vram_timer_open) {
+                                cudaStreamSynchronize(stream);
+                                prof_vram_comp_ms += now_ms() - t_vram0;
                             }
                         } catch (...) {
                             prefill_moe_err = std::current_exception();
@@ -3062,7 +3121,8 @@ void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, in
                             ergo_add_f32_inplace(d_moe_accum, pg.d_prefill_accum_on_0, (int64_t)cur_T * D, stream);
                         }
                     }
-                    if (tp_size > 1 && tp_any_nvme) {
+                    double t_tcp0 = do_prof ? now_ms() : 0.0;
+                    if (tp_size > 1 && tp_any_nvme && (cur_T > max_verify_t || tp_decode_layer_sync)) {
                         const bool all_ok = tp_comm.ctrl.sync_step_status(tp_size, tp_rank, prefill_moe_err == nullptr);
                         if (!all_ok) {
                             tp_comm.abort();
@@ -3074,8 +3134,14 @@ void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, in
                         if (tp_size > 1) tp_comm.abort();
                         std::rethrow_exception(prefill_moe_err);
                     }
+                    if (do_prof) prof_tcp_sync_ms += now_ms() - t_tcp0;
+                    double t_ar0 = do_prof ? now_ms() : 0.0;
                     if (tp_size > 1) {
                         tp_comm.allreduce_f32_sum(d_moe_accum, (size_t)cur_T * D, stream);
+                        if (do_prof) {
+                            cudaStreamSynchronize(stream);
+                            prof_ar_ms += now_ms() - t_ar0;
+                        }
                     }
                     ergo_bf16_output_rmsnorm_accum(
                         d_attn_out,
@@ -3143,13 +3209,16 @@ void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, in
         prof_lm_ms = now_ms() - t_lm0;
         ++prof_tok_count;
         if (T > 1 || (prof_tok_count % 4) == 1) {
+            double wall = now_ms() - t_fwd0;
             double tot = prof_attn_ms + prof_shared_ms + prof_moe_ms + prof_lm_ms;
             std::fprintf(stderr,
-                         "[ergo-prof tok=%d T=%d] total=%.1fms (%.2f tok/s) | attn=%.1fms(qkv=%.1f kv=%.1f wo=%.1f) shared=%.1fms moe=%.1fms(shmlp=%.1f g0=%.1f pwait=%.1f cpu=%.1f) lm=%.1fms | vram0=%d vram1=%d dma0=%d dma1=%d cpu=%d nvme=%d\n",
-                         prof_tok_count, T, tot, tot > 0.0 ? (1000.0 * T) / tot : 0.0,
+                         "[ergo-prof tok=%d T=%d] wall=%.1fms sum=%.1fms (%.2f tok/s) | attn=%.1fms(qkv=%.1f kv=%.1f wo=%.1f) shared=%.1fms moe=%.1fms(vram=%.1f nvme_wait=%.1f nvme_comp=%.1f tcp=%.1f ar=%.1f g0=%.1f pwait=%.1f) lm=%.1fms | vram0=%d(m=%d) nvme=%d(m=%d)\n",
+                         prof_tok_count, T, wall, tot, wall > 0.0 ? (1000.0 * T) / wall : 0.0,
                          prof_attn_ms, prof_wqkv_ms, prof_kv_ms, prof_wo_ms,
-                         prof_shared_ms, prof_moe_ms, prof_shmlp_ms, prof_g0exp_ms, prof_pwait_ms, prof_cpu_ms, prof_lm_ms,
-                         prof_vram0, prof_vram1, prof_dma0, prof_dma1, prof_cpu, prof_nvme);
+                         prof_shared_ms, prof_moe_ms,
+                         prof_vram_comp_ms, prof_nvme_wait_ms, prof_nvme_comp_ms, prof_tcp_sync_ms, prof_ar_ms,
+                         prof_g0exp_ms, prof_pwait_ms, prof_lm_ms,
+                         prof_vram0, prof_vram_m, prof_nvme, prof_nvme_m);
             std::fflush(stderr);
         }
     }
@@ -3313,7 +3382,17 @@ void ErgoModel::draft_tokens(
     int32_t anchor_tok, int anchor_pos, int k, int32_t* h_out_drafts,
     int slot_id, const DFlash2SelectParams* sel_params, DraftTokenDist* h_out_q) {
     if (!dspark.loaded || k <= 0) return;
+    static const bool prof_draft = []() {
+        const char* ev = std::getenv("WARPGRID_ERGO_PROFILE");
+        return ev && ev[0] != '\0' && ev[0] != '0';
+    }();
+    auto t0 = prof_draft ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     dspark.draft_tokens(anchor_tok, anchor_pos, k, h_out_drafts, slot_id, sel_params, h_out_q);
+    if (prof_draft) {
+        double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        std::fprintf(stderr, "[ergo-prof-draft] k=%d draft_ms=%.2f\n", k, ms);
+        std::fflush(stderr);
+    }
 }
 
 void ErgoModel::forward_verify_greedy(

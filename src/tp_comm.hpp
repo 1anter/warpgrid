@@ -569,6 +569,11 @@ public:
         recv_all(peer_fds_[static_cast<size_t>(worker_idx)], buf, n);
     }
 
+    socket_t primary_peer_fd() const {
+        if (!peer_fds_.empty()) return peer_fds_[0];
+        return master_fd_;
+    }
+
     void broadcast_cmd(const TpStepCmd& cmd,
                        const std::vector<int32_t>& toks,
                        const std::vector<int32_t>& slots,
@@ -710,6 +715,7 @@ class TpRdmaDirect {
     uint32_t max_recv_tag_ = 0;
     bool ready_ = false;
     bool gpu_driven_ = false;
+    int watch_fd_ = -1;
     std::atomic<bool> stop_{false};
     std::thread poller_;
 
@@ -805,6 +811,7 @@ class TpRdmaDirect {
 
             ibv_wc wcs[4];
             uint32_t req_send_tag = tag - 1u;
+            uint32_t idle_polls = 0u;
             while (static_cast<int32_t>(max_send_tag_ - req_send_tag) < 0 ||
                    static_cast<int32_t>(max_recv_tag_ - tag) < 0) {
                 if (stop_.load(std::memory_order_acquire)) {
@@ -816,6 +823,29 @@ class TpRdmaDirect {
                     __atomic_store_n(&ctrl_host_->error_flag, 2u, __ATOMIC_RELEASE);
                     return;
                 }
+                if (n == 0) {
+                    if ((++idle_polls & 4095u) == 0u && watch_fd_ >= 0) {
+                        struct pollfd pfd{};
+                        pfd.fd = watch_fd_;
+                        pfd.events = POLLIN | POLLERR | POLLHUP;
+                        if (::poll(&pfd, 1, 0) > 0) {
+                            if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                                __atomic_store_n(&ctrl_host_->error_flag, 5u, __ATOMIC_RELEASE);
+                                return;
+                            }
+                            if (pfd.revents & POLLIN) {
+                                char peek = 0;
+                                ssize_t pr = ::recv(watch_fd_, &peek, 1, MSG_PEEK | MSG_DONTWAIT);
+                                if (pr == 0) {
+                                    __atomic_store_n(&ctrl_host_->error_flag, 5u, __ATOMIC_RELEASE);
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                idle_polls = 0u;
                 for (int i = 0; i < n; ++i) {
                     if (wcs[i].status != IBV_WC_SUCCESS) {
                         __atomic_store_n(&ctrl_host_->error_flag, 3u, __ATOMIC_RELEASE);
@@ -1086,6 +1116,7 @@ public:
             cudaHostGetDevicePointer(&d_send_buf_, send_buf_, 0) == cudaSuccess &&
             cudaHostGetDevicePointer(&d_recv_buf_, recv_buf_, 0) == cudaSuccess &&
             cudaHostGetDevicePointer(&ctrl_dev_, ctrl_host_, 0) == cudaSuccess) {
+            watch_fd_ = static_cast<int>(ctrl.primary_peer_fd());
             stop_.store(false, std::memory_order_release);
             poller_ = std::thread(&TpRdmaDirect::poller_loop, this);
             gpu_driven_ = true;

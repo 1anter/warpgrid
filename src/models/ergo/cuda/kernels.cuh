@@ -257,4 +257,12 @@ void ergo_gather_chunk_rows_bf16(
     int draft_vocab, int row_start, int chunk_rows,
     __nv_bfloat16* d_out, int D, cudaStream_t stream);
 
+bool ergo_exl3_expert_fused_mma(
+    const __nv_bfloat16* x_bf16_or_table,
+    const int32_t* row_ids_or_null,
+    const uint8_t* up_trellis, const uint16_t* up_suh, const uint16_t* up_svh, uint16_t up_bpb,
+    const uint8_t* dn_trellis, const uint16_t* dn_suh, const uint16_t* dn_svh, uint16_t dn_bpb,
+    float* xh_scratch, float* out_f32,
+    int M, int I_moe, int D, cudaStream_t stream);
+
 }

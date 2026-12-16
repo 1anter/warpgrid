@@ -3214,6 +3214,70 @@ __global__ void ergo_exl3_splitk_reduce_fwht_kernel(
     }
 }
 
+__global__ void ergo_exl3_gather_hadamard128_pre_bf16_to_f16_kernel(
+    const __nv_bfloat16* __restrict__ x_table,
+    const int32_t* __restrict__ row_ids,
+    const uint16_t* __restrict__ suh_f16,
+    __half* __restrict__ out_f16,
+    int M, int K)
+{
+    int m = blockIdx.y;
+    int blk = blockIdx.x;
+    int lane = threadIdx.x;
+    int k0 = blk * 128 + lane * 4;
+    if (m >= M || k0 >= K) return;
+    int src_row = row_ids[m];
+    const __nv_bfloat16* xp = x_table + (int64_t)src_row * K + k0;
+    float v0 = __bfloat162float(xp[0]) * __half2float(__ushort_as_half(suh_f16[k0 + 0]));
+    float v1 = __bfloat162float(xp[1]) * __half2float(__ushort_as_half(suh_f16[k0 + 1]));
+    float v2 = __bfloat162float(xp[2]) * __half2float(__ushort_as_half(suh_f16[k0 + 2]));
+    float v3 = __bfloat162float(xp[3]) * __half2float(__ushort_as_half(suh_f16[k0 + 3]));
+    ergo_warp_fwht128_f4(v0, v1, v2, v3, lane);
+    __half* op = out_f16 + (int64_t)m * K + k0;
+    op[0] = __float2half(v0);
+    op[1] = __float2half(v1);
+    op[2] = __float2half(v2);
+    op[3] = __float2half(v3);
+}
+
+__global__ void ergo_exl3_splitk_reduce_fwht_to_pre_h128_f16_kernel(
+    const float* __restrict__ sk_buf,
+    const uint16_t* __restrict__ up_svh_f16,
+    const uint16_t* __restrict__ dn_suh_f16,
+    __half* __restrict__ xh_dn_f16,
+    int M, int N, int split_k)
+{
+    const int n_base = blockIdx.x * 128;
+    const int m = blockIdx.y;
+    const int lane = threadIdx.x;
+    const int o0 = lane * 4;
+    if (m >= M || n_base + o0 >= N) return;
+    float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+    for (int s = 0; s < split_k; ++s) {
+        const float4 p = *reinterpret_cast<const float4*>(sk_buf + ((size_t)s * (size_t)M + (size_t)m) * (size_t)N + n_base + o0);
+        v0 += p.x; v1 += p.y; v2 += p.z; v3 += p.w;
+    }
+    ergo_warp_fwht128_f4(v0, v1, v2, v3, lane);
+    v0 *= __half2float(__ushort_as_half(up_svh_f16[n_base + o0 + 0]));
+    v1 *= __half2float(__ushort_as_half(up_svh_f16[n_base + o0 + 1]));
+    v2 *= __half2float(__ushort_as_half(up_svh_f16[n_base + o0 + 2]));
+    v3 *= __half2float(__ushort_as_half(up_svh_f16[n_base + o0 + 3]));
+    v0 = (v0 > 0.0f) ? (v0 * v0) : 0.0f;
+    v1 = (v1 > 0.0f) ? (v1 * v1) : 0.0f;
+    v2 = (v2 > 0.0f) ? (v2 * v2) : 0.0f;
+    v3 = (v3 > 0.0f) ? (v3 * v3) : 0.0f;
+    v0 *= __half2float(__ushort_as_half(dn_suh_f16[n_base + o0 + 0]));
+    v1 *= __half2float(__ushort_as_half(dn_suh_f16[n_base + o0 + 1]));
+    v2 *= __half2float(__ushort_as_half(dn_suh_f16[n_base + o0 + 2]));
+    v3 *= __half2float(__ushort_as_half(dn_suh_f16[n_base + o0 + 3]));
+    ergo_warp_fwht128_f4(v0, v1, v2, v3, lane);
+    __half* op = xh_dn_f16 + (size_t)m * (size_t)N + n_base + o0;
+    op[0] = __float2half(v0);
+    op[1] = __float2half(v1);
+    op[2] = __float2half(v2);
+    op[3] = __float2half(v3);
+}
+
 static float* ergo_exl3_sk_scratch(size_t need_floats) {
     static constexpr int kMaxDevs = 16;
     static std::mutex mtx;
@@ -3415,6 +3479,65 @@ void ergo_exl3_gemv_f32_in(
     }
     ergo_exl3_hadamard128_pre_kernel<float, float><<<pre_grid, 32, 0, stream>>>(x_f32, suh_f16, xh_scratch, M, K);
     dispatch_ergo_exl3_gemv(xh_scratch, trellis, svh_f16, y_f32, nullptr, M, N, K, bpb, apply_relu2, stream);
+}
+
+bool ergo_exl3_expert_fused_mma(
+    const __nv_bfloat16* x_bf16_or_table,
+    const int32_t* row_ids_or_null,
+    const uint8_t* up_trellis, const uint16_t* up_suh, const uint16_t* up_svh, uint16_t up_bpb,
+    const uint8_t* dn_trellis, const uint16_t* dn_suh, const uint16_t* dn_svh, uint16_t dn_bpb,
+    float* xh_scratch, float* out_f32,
+    int M, int I_moe, int D, cudaStream_t stream)
+{
+    if (!can_use_ergo_exl3_4w_mma(M, I_moe, D, up_bpb, up_trellis) ||
+        !can_use_ergo_exl3_4w_mma(M, D, I_moe, dn_bpb, dn_trellis)) {
+        return false;
+    }
+    int up_sk = 1;
+    if (I_moe <= 4096 && (D >> 4) >= 16) up_sk = 4;
+    else if (I_moe <= 8192 && (D >> 4) >= 12) up_sk = 3;
+    if (up_sk <= 1) return false;
+    float* sk_buf = ergo_exl3_sk_scratch((size_t)up_sk * (size_t)M * (size_t)I_moe);
+    if (!sk_buf) return false;
+
+    __half* xh_f16 = reinterpret_cast<__half*>(xh_scratch);
+    dim3 pre_grid(D / 128, M);
+    if (row_ids_or_null) {
+        ergo_exl3_gather_hadamard128_pre_bf16_to_f16_kernel<<<pre_grid, 32, 0, stream>>>(
+            x_bf16_or_table, row_ids_or_null, up_suh, xh_f16, M, D);
+    } else {
+        ergo_exl3_hadamard128_pre_kernel<__nv_bfloat16, __half><<<pre_grid, 32, 0, stream>>>(
+            x_bf16_or_table, up_suh, xh_f16, M, D);
+    }
+
+    const uint32_t* up_tp = reinterpret_cast<const uint32_t*>(up_trellis);
+    dim3 up_grid(I_moe / 128, 1, up_sk);
+    auto launch_up = [&]<int MODE, int PARAM>() {
+        ergo_exl3_gemv_4w_mma_kernel<MODE, PARAM, true><<<up_grid, 128, 0, stream>>>(
+            xh_f16, up_tp, up_svh, sk_buf, nullptr, M, I_moe, D, up_sk, true);
+    };
+    switch (up_bpb) {
+        case 16:  launch_up.template operator()<0, 1>(); break;
+        case 24:  launch_up.template operator()<1, 1>(); break;
+        case 32:  launch_up.template operator()<0, 2>(); break;
+        case 40:  launch_up.template operator()<1, 2>(); break;
+        case 48:  launch_up.template operator()<0, 3>(); break;
+        case 56:  launch_up.template operator()<1, 3>(); break;
+        case 64:  launch_up.template operator()<0, 4>(); break;
+        case 80:  launch_up.template operator()<0, 5>(); break;
+        case 96:  launch_up.template operator()<0, 6>(); break;
+        case 112: launch_up.template operator()<0, 7>(); break;
+        case 128: launch_up.template operator()<0, 8>(); break;
+        default: return false;
+    }
+
+    dim3 bridge_grid(I_moe / 128, M);
+    ergo_exl3_splitk_reduce_fwht_to_pre_h128_f16_kernel<<<bridge_grid, 32, 0, stream>>>(
+        sk_buf, up_svh, dn_suh, xh_f16, M, I_moe, up_sk);
+
+    dispatch_ergo_exl3_gemv_4w_mma(
+        xh_f16, dn_trellis, dn_svh, out_f32, nullptr, M, D, I_moe, dn_bpb, false, stream);
+    return true;
 }
 
 __global__ static void ergo_transpose_bf16_kernel(

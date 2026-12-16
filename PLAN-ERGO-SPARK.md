@@ -36,6 +36,11 @@
 | **W4.5** | 2026-12-16 | Opt-in Cold-Miss-Only (`cold_top_p=0.50 --router-min-k 3`, `K=5`) | `10.79` (peak `11.50`) | `1.11` | `96.2%` | `4.7 / 5.7 GiB` | Rejected vs W4.4 (`K=3` ties/beats `K=5` with less NVMe traffic) |
 | **W4.6** | 2026-12-16 | Combined `--router-top-p 0.80 --router-min-k 4` + `cold_top_p=0.45` (`K=3`) | `9.82` (peak `10.88`) | `1.07` | `94.5%` | `4.7 / 5.7 GiB` | Rejected (pruning VRAM experts lowered `mean_a` from `2.55` to `2.20`) |
 | **W4.7** | 2026-12-16 | **Wave 4 Opt-In Winner:** `M=1..8` EXL3 MMA + `WARPGRID_ERGO_COLD_TOP_P=0.30 --router-min-k 2` (`K=3`, TP Rank-0 broadcast) | **`11.94–13.09`** (peak **`14.92`**) | **`1.12`** | **`97.0–97.1%`** | **`4.6–4.8 / 5.0–5.7 GiB`** | **KEPT — 34–37× vs R0** (NVMe `171 MiB/tok`; code + OOD `1591` + 16K needle PASS) |
+| **W5.1** | 2026-12-16 | Verify TCP sync skip (with RDMA peer-disconnect watchdog) + overlap `shared` MLP/AllReduce with NVMe prefetch (`cur_T <= 8`) | **`13.32`** (peak `14.87`) | `1.12` | `97.1%` | `4.6 / 5.7 GiB` | **KEPT** (100% lossless structural win) |
+| **W5.3** | 2026-12-16 | `WARPGRID_ERGO_DRAFT_VOCAB=65536` + `--vram-budget 84` on Rank 0 | `12.46` (peak `13.87`) | `1.11` | `97.5%` | `2.5 / 5.7 GiB` | Rejected (`mean_a` dropped `2.54 → 2.20` and Rank 0 avail too low) |
+| **W5.2+W5.4** | 2026-12-16 | Unified-Memory Zero-Copy NVMe Staging (`cudaHostAllocMapped`) + Fused EXL3 MMA Bridge (`up` reduce/FWHT/relu2 → `down` pre-H128 + fused gather-pre-H128) | **`13.65`** (peak **`15.47`**) | **`1.09`** | `97.0%` | `4.5 / 5.7 GiB` | **KEPT** (eliminates 21 MB H2D copy/miss + 2 kernel launches/expert) |
+| **W5-Lossless** | 2026-12-16 | **Wave 5 100% Lossless Record:** `W5.1 + W5.2 + W5.4` (`top_p=1.0`, `cold_top_p=1.0`, `K=3`) | **`8.33`** (peak **`9.26`**) | **`1.07`** | `91.6%` | `4.6 / 5.7 GiB` | **KEPT — +8% lossless over W4.1 (`23.8×` vs R0, zero pruning)** |
+| **W5.5** | 2026-12-16 | **Wave 5 Opt-In Winner:** `W5.1 + W5.2 + W5.4` + `WARPGRID_ERGO_COLD_TOP_P=0.01 --router-min-k 1` (`K=3`, keeps 100% VRAM + top-1 cold) | **`14.02`** (`[13.79, 13.21, 13.89, 16.00, 16.55, 14.14]`, peak **`16.55`**) | `1.23` | **`97.2%`** | **`4.5 / 5.7 GiB`** | **KEPT — 40.1× vs R0** (NVMe `155 MiB/tok`; code + OOD `1591` + 16K needle PASS) |
 
 ## STATUS & Hardware Saturation Proof (Wave 2 Winner: `6.45 tok/s` coding / `5.07 tok/s` OOD)
 
