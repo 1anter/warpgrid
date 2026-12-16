@@ -22801,6 +22801,226 @@ int main() {
         pin2_pc.release_slot_blocks(m_b.phys_blocks);
         EXPECT_EQ(pin2_pc.alloc_snapshot(), 0);
     });
+
+    run_test("ergo_and_shared_hicache_policy_and_pack_roundtrip", [] {
+        bool mem_known = false;
+        (void)ink::read_host_mem_available_gib(&mem_known);
+        bool cg_known = false;
+        constexpr uint64_t kGiB = 1024ULL * 1024ULL * 1024ULL;
+        EXPECT_TRUE(std::fabs(ink::clamp_host_mem_with_cgroup_gib(64.0, true, true, 8ULL * kGiB, 5ULL * kGiB, &cg_known) - 3.0) < 1e-6);
+        EXPECT_TRUE(cg_known);
+        EXPECT_TRUE(std::fabs(ink::clamp_host_mem_with_cgroup_gib(0.0, false, false, 0, 0, &cg_known)) < 1e-9);
+        EXPECT_TRUE(!cg_known);
+
+        EXPECT_TRUE(std::fabs(ink::resolve_hicache_ram_gb(6.0, "12.0", "2.0") - 6.0) < 1e-6);
+        EXPECT_TRUE(std::fabs(ink::resolve_hicache_ram_gb(-1.0, "12.0", "2.0") - 12.0) < 1e-6);
+        EXPECT_TRUE(std::fabs(ink::resolve_hicache_ram_gb(-1.0, "bad", "3.5") - 3.5) < 1e-6);
+        EXPECT_TRUE(std::fabs(ink::resolve_hicache_ram_gb(-1.0, nullptr, nullptr) - (-1.0)) < 1e-6);
+        EXPECT_TRUE(std::fabs(ink::resolve_hicache_headroom_gb("6.0", "10.0") - 6.0) < 1e-6);
+        EXPECT_TRUE(std::fabs(ink::resolve_hicache_headroom_gb(nullptr, "10.0") - 10.0) < 1e-6);
+        EXPECT_TRUE(std::fabs(ink::resolve_hicache_headroom_gb("0.5", "bad") - 2.0) < 1e-6);
+        EXPECT_TRUE(std::fabs(ink::resolve_hicache_headroom_gb("bad", "bad") - 4.0) < 1e-6);
+        EXPECT_TRUE(ink::hicache_should_use_tier3_ssd("/tmp/ssd", true, 1));
+        EXPECT_TRUE(!ink::hicache_should_use_tier3_ssd("", true, 1));
+        EXPECT_TRUE(!ink::hicache_should_use_tier3_ssd("/tmp/ssd", true, 2));
+
+        const std::string cg_root = "/tmp/wg_cg_cov_" + std::to_string(getpid());
+        std::filesystem::remove_all(cg_root);
+        std::filesystem::create_directories(cg_root + "/v2/sub");
+        std::filesystem::create_directories(cg_root + "/v1/sub");
+        {
+            std::ofstream(cg_root + "/v2/memory.max") << "max\n";
+            std::ofstream(cg_root + "/v2/memory.current") << "1000\n";
+            std::ofstream(cg_root + "/v2/sub/memory.max") << (8ULL * kGiB) << "\n";
+            std::ofstream(cg_root + "/v2/sub/memory.current") << (3ULL * kGiB) << "\n";
+            std::ofstream(cg_root + "/v1/memory.limit_in_bytes") << "9223372036854771712\n";
+            std::ofstream(cg_root + "/v1/sub/memory.limit_in_bytes") << (6ULL * kGiB) << "\n";
+            std::ofstream(cg_root + "/v1/sub/memory.usage_in_bytes") << (2ULL * kGiB) << "\n";
+        }
+        const std::string mi_v2 = "1 0 0:1 / " + cg_root + "/v2 rw - cgroup2 cgroup2 rw\n";
+        auto res_v2 = ink::probe_cgroup_memory_from_proc("0::/sub\n", mi_v2);
+        EXPECT_TRUE(res_v2.status == ink::CgroupProbeStatus::Limited);
+        EXPECT_EQ(res_v2.remaining_bytes, 5ULL * kGiB);
+
+        const std::string mi_v1 = "2 0 0:2 / " + cg_root + "/v1 rw - cgroup cgroup rw,memory\n";
+        auto res_v1 = ink::probe_cgroup_memory_from_proc("4:memory:/sub\n", mi_v1);
+        EXPECT_TRUE(res_v1.status == ink::CgroupProbeStatus::Limited);
+        EXPECT_EQ(res_v1.remaining_bytes, 4ULL * kGiB);
+
+        auto res_unres = ink::probe_cgroup_memory_from_proc("0::/missing\n", mi_v2);
+        EXPECT_TRUE(res_unres.status == ink::CgroupProbeStatus::Unresolved);
+        auto res_badpath = ink::probe_cgroup_memory_from_proc("0::/../escape\n", mi_v2);
+        EXPECT_TRUE(res_badpath.status == ink::CgroupProbeStatus::Unresolved);
+
+        std::filesystem::create_directories(cg_root + "/ckpt");
+        {
+            std::ofstream(cg_root + "/ckpt/config.json") << "{\"model_type\":\"ergo\"}\n";
+            std::ofstream(cg_root + "/ckpt/tokenizer.json") << "{}\n";
+            std::ofstream sf(cg_root + "/ckpt/model-00001.safetensors", std::ios::binary);
+            uint64_t hlen = 16;
+            sf.write(reinterpret_cast<const char*>(&hlen), 8);
+            sf.write("{\"a\":{\"x\":1}}   ", 16);
+            std::vector<char> body(8192, 'Z');
+            sf.write(body.data(), static_cast<std::streamsize>(body.size()));
+        }
+        ink::Sha256Hasher sha_a, sha_b;
+        ink::hicache_hash_checkpoint_files(sha_a, cg_root + "/ckpt");
+        ink::hicache_hash_checkpoint_files(sha_b, cg_root + "/ckpt");
+        EXPECT_EQ(sha_a.finalize_u64(), sha_b.finalize_u64());
+        std::filesystem::remove_all(cg_root);
+
+        ink::HiCacheBudgetRequest hc{};
+        hc.low_mem = true;
+        hc.vram_total_gib = 6.0;
+        hc.host_mem_avail_gib = 16.0;
+        hc.host_mem_known = true;
+        hc.requested_ram_gb = -1.0;
+        hc.os_headroom_gb = 4.0;
+        hc.max_slots = 1;
+        hc.max_seq_len = 65536;
+        hc.bytes_per_block = 512ULL * 1024ULL;
+        hc.bytes_per_snapshot = 64ULL * 1024ULL * 1024ULL;
+        auto p_auto = ink::compute_hicache_plan(hc);
+        EXPECT_TRUE(p_auto.enabled && p_auto.host_backed);
+
+        hc.snapshots_only_host = true;
+        hc.requested_ram_gb = 0.25;
+        auto p_snap_only = ink::compute_hicache_plan(hc);
+        EXPECT_TRUE(p_snap_only.enabled && p_snap_only.host_backed && p_snap_only.kv_pool_gib == 0.0);
+
+        hc.snapshots_only_host = false;
+        hc.host_mem_avail_gib = 4.2;
+        hc.requested_ram_gb = -1.0;
+        auto p_tight = ink::compute_hicache_plan(hc);
+        EXPECT_TRUE(!p_tight.enabled);
+
+        hc.host_mem_known = false;
+        auto p_unk = ink::compute_hicache_plan(hc);
+        EXPECT_TRUE(!p_unk.enabled);
+
+        hc.host_mem_known = true;
+        hc.max_slots = 1000000;
+        hc.max_seq_len = 1000000000;
+        auto p_ov = ink::compute_hicache_plan(hc);
+        EXPECT_TRUE(!p_ov.enabled);
+
+        const int n_layers = 2;
+        const int num_pool_blocks = 4;
+        const int num_blocks = 2;
+        const size_t blk_bytes = 64;
+        std::vector<std::vector<uint8_t>> sk(n_layers, std::vector<uint8_t>(num_pool_blocks * blk_bytes, 0x2A));
+        std::vector<std::vector<uint8_t>> sv(n_layers, std::vector<uint8_t>(num_pool_blocks * blk_bytes, 0x5B));
+        std::vector<uint8_t> sa(32, 0x7C), sb(48, 0x9D);
+        std::vector<ink::HiCacheKvBlockPlane> sp, dp;
+        std::vector<std::vector<uint8_t>> dk(n_layers, std::vector<uint8_t>(num_pool_blocks * blk_bytes, 0));
+        std::vector<std::vector<uint8_t>> dv(n_layers, std::vector<uint8_t>(num_pool_blocks * blk_bytes, 0));
+        std::vector<uint8_t> da(32, 0), db(48, 0);
+        for (int l = 0; l < n_layers; ++l) {
+            for (size_t i = 0; i < sk[l].size(); ++i) {
+                sk[l][i] = static_cast<uint8_t>((l * 31 + i * 3 + 1) & 0xFF);
+                sv[l][i] = static_cast<uint8_t>((l * 17 + i * 5 + 7) & 0xFF);
+            }
+            sp.push_back({sk[l].data(), nullptr, blk_bytes});
+            sp.push_back({sv[l].data(), nullptr, blk_bytes});
+            dp.push_back({nullptr, dk[l].data(), blk_bytes});
+            dp.push_back({nullptr, dv[l].data(), blk_bytes});
+        }
+        std::vector<ink::HiCacheBlobSlice> ss = {{sa.data(), nullptr, sa.size()}, {sb.data(), nullptr, sb.size()}};
+        std::vector<ink::HiCacheBlobSlice> ds = {{nullptr, da.data(), da.size()}, {nullptr, db.data(), db.size()}};
+        ink::SsdKvEntryHeader ghdr{};
+        ghdr.num_global_visits = static_cast<uint32_t>(n_layers);
+        std::vector<int64_t> gtoks(static_cast<size_t>(num_blocks) * ink::kKvBlockSize, 42);
+        std::vector<int32_t> sphys = {2, 0}, dphys = {1, 3};
+        ink::SsdKvPayload gpay{};
+        EXPECT_TRUE(ink::hicache_pack_kv_blocks_and_snapshot(
+            ghdr, gtoks, num_blocks, num_pool_blocks, sphys, static_cast<int32_t>(gtoks.size()), sp, ss, gpay));
+        int32_t out_pos = 0;
+        EXPECT_TRUE(ink::hicache_unpack_kv_blocks_and_snapshot(gpay, num_pool_blocks, dphys, dp, ds, &out_pos));
+        EXPECT_EQ(out_pos, static_cast<int32_t>(gtoks.size()));
+        EXPECT_TRUE(da == sa && db == sb);
+        for (int l = 0; l < n_layers; ++l) {
+            for (int b = 0; b < num_blocks; ++b) {
+                EXPECT_EQ(std::memcmp(dk[l].data() + static_cast<size_t>(dphys[b]) * blk_bytes,
+                                      sk[l].data() + static_cast<size_t>(sphys[b]) * blk_bytes, blk_bytes), 0);
+                EXPECT_EQ(std::memcmp(dv[l].data() + static_cast<size_t>(dphys[b]) * blk_bytes,
+                                      sv[l].data() + static_cast<size_t>(sphys[b]) * blk_bytes, blk_bytes), 0);
+            }
+        }
+        gpay.local_snap_raw.pop_back();
+        EXPECT_TRUE(!ink::hicache_unpack_kv_blocks_and_snapshot(gpay, num_pool_blocks, dphys, dp, ds, &out_pos));
+
+        ink::ErgoConfig ecfg;
+        ecfg.num_hidden_layers = 4;
+        ecfg.global_attention_every_n_layers = 2;
+        ecfg.num_attention_heads = 4;
+        ecfg.num_key_value_heads = 2;
+        ecfg.head_dim = 8;
+        ecfg.local_attention_window = 128;
+        const int local_cap = 192;
+        const int max_seq = 512;
+        const int e_blocks = 4;
+        const int e_pos = e_blocks * ink::kKvBlockSize;
+        for (bool fp8 : {true, false}) {
+            const auto geom = ink::compute_ergo_hicache_geometry(ecfg, 1, 0, max_seq, fp8);
+            const size_t g_sz = static_cast<size_t>(max_seq) * static_cast<size_t>(geom.kv_dim_local) * geom.global_elem_bytes;
+            const size_t l_sz = static_cast<size_t>(local_cap) * static_cast<size_t>(geom.kv_dim_local) * 2u;
+            std::vector<std::vector<uint8_t>> sgk(geom.num_global_layers, std::vector<uint8_t>(g_sz, 0));
+            std::vector<std::vector<uint8_t>> sgv(geom.num_global_layers, std::vector<uint8_t>(g_sz, 0));
+            std::vector<std::vector<uint8_t>> slk(geom.num_local_layers, std::vector<uint8_t>(l_sz, 0));
+            std::vector<std::vector<uint8_t>> slv(geom.num_local_layers, std::vector<uint8_t>(l_sz, 0));
+            std::vector<std::vector<uint8_t>> dgk(geom.num_global_layers, std::vector<uint8_t>(g_sz, 0));
+            std::vector<std::vector<uint8_t>> dgv(geom.num_global_layers, std::vector<uint8_t>(g_sz, 0));
+            std::vector<std::vector<uint8_t>> dlk(geom.num_local_layers, std::vector<uint8_t>(l_sz, 0));
+            std::vector<std::vector<uint8_t>> dlv(geom.num_local_layers, std::vector<uint8_t>(l_sz, 0));
+            std::vector<const uint8_t*> pgk, pgv, plk, plv;
+            std::vector<uint8_t*> qgk, qgv, qlk, qlv;
+            for (int i = 0; i < geom.num_global_layers; ++i) {
+                for (size_t j = 0; j < g_sz; ++j) {
+                    sgk[i][j] = static_cast<uint8_t>((i * 29 + j * 7 + (fp8 ? 1 : 3)) & 0xFF);
+                    sgv[i][j] = static_cast<uint8_t>((i * 43 + j * 11 + 5) & 0xFF);
+                }
+                pgk.push_back(sgk[i].data()); pgv.push_back(sgv[i].data());
+                qgk.push_back(dgk[i].data()); qgv.push_back(dgv[i].data());
+            }
+            for (int i = 0; i < geom.num_local_layers; ++i) {
+                for (size_t j = 0; j < l_sz; ++j) {
+                    slk[i][j] = static_cast<uint8_t>((i * 19 + j * 13 + 9) & 0xFF);
+                    slv[i][j] = static_cast<uint8_t>((i * 37 + j * 17 + 2) & 0xFF);
+                }
+                plk.push_back(slk[i].data()); plv.push_back(slv[i].data());
+                qlk.push_back(dlk[i].data()); qlv.push_back(dlv[i].data());
+            }
+            std::vector<int64_t> etoks(static_cast<size_t>(e_pos) + 8, 99);
+            ink::SsdKvPayload epay{};
+            EXPECT_TRUE(ink::ergo_pack_slot_ssd_payload(geom, ecfg.hidden_size, local_cap, etoks, e_blocks, pgk, pgv, plk, plv, epay));
+            int32_t e_out = 0;
+            EXPECT_TRUE(ink::ergo_unpack_slot_ssd_payload(geom, ecfg.hidden_size, local_cap, epay, qgk, qgv, qlk, qlv, &e_out));
+            EXPECT_EQ(e_out, e_pos);
+            const size_t used_g = static_cast<size_t>(e_pos) * static_cast<size_t>(geom.kv_dim_local) * geom.global_elem_bytes;
+            for (int i = 0; i < geom.num_global_layers; ++i) {
+                EXPECT_EQ(std::memcmp(dgk[i].data(), sgk[i].data(), used_g), 0);
+                EXPECT_EQ(std::memcmp(dgv[i].data(), sgv[i].data(), used_g), 0);
+            }
+            const size_t row_b = static_cast<size_t>(geom.kv_dim_local) * 2u;
+            const int live_start = std::max(0, e_pos - geom.local_window);
+            for (int i = 0; i < geom.num_local_layers; ++i) {
+                for (int t = live_start; t < e_pos; ++t) {
+                    const size_t ri = static_cast<size_t>(t % local_cap);
+                    EXPECT_EQ(std::memcmp(dlk[i].data() + ri * row_b, slk[i].data() + ri * row_b, row_b), 0);
+                    EXPECT_EQ(std::memcmp(dlv[i].data() + ri * row_b, slv[i].data() + ri * row_b, row_b), 0);
+                }
+            }
+            epay.hdr.flags ^= 1u;
+            EXPECT_TRUE(!ink::ergo_unpack_slot_ssd_payload(geom, ecfg.hidden_size, local_cap, epay, qgk, qgv, qlk, qlv, &e_out));
+        }
+
+        ink::ErgoHiCachePlan t2_plan{};
+        t2_plan.mode = ink::ErgoHiCacheMode::Tier2HostRam;
+        t2_plan.geom = ink::compute_ergo_hicache_geometry(ecfg, 1, 0, max_seq, true);
+        t2_plan.ssd_enabled = true;
+        ink::ergo_apply_tp_hicache_agreement(t2_plan, 16, 4, true);
+        EXPECT_TRUE(t2_plan.ram_pool_bytes > 0u && t2_plan.vram_pool_bytes == 0u);
+    });
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }
