@@ -2048,8 +2048,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
             return;
         }
         auto st = std::make_shared<RequestState>();
-        st->max_tokens = req.contains("max_tokens") ? req["max_tokens"].as_int(512)
-                       : (req.contains("max_completion_tokens") ? req["max_completion_tokens"].as_int(512) : 512);
+        st->max_tokens = resolve_requested_max_tokens(req, model_.max_seq_len);
         st->temperature = req.contains("temperature") ? (float)req["temperature"].as_double(0.0) : 0.0f;
         st->top_p = req.contains("top_p") ? (float)req["top_p"].as_double(1.0) : 1.0f;
         st->seed = req.contains("seed") ? (uint32_t)req["seed"].as_i64(42) : 42;
@@ -2426,8 +2425,8 @@ class DeepSeekOpenAIServer : public HttpServerBase {
     }
 
     void log_listening() const override {
-        fprintf(stderr, "[warpgrid] Listening on 0.0.0.0:%d (version: %s, model: %s, max_slots=%d, continuous batching ON, auth=%s, dashboard=%s)\n",
-                port_, warpgrid_version(), served_name_.c_str(), model_.max_slots, api_key_.empty() ? "OFF" : "ON",
+        fprintf(stderr, "[warpgrid] Listening on %s:%d (version: %s, model: %s, max_slots=%d, continuous batching ON, auth=%s, dashboard=%s)\n",
+                bind_host_.c_str(), port_, warpgrid_version(), served_name_.c_str(), model_.max_slots, api_key_.empty() ? "OFF" : "ON",
                 dashboard_enabled_ ? "ON (/dashboard)" : "OFF");
     }
 

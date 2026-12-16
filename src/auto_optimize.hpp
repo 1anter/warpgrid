@@ -897,10 +897,10 @@ inline AutoResolution resolve_policy(const HardwareProfile& hw,
         set_int(ExplicitFlag::MaxChunk, "--max-chunk", res.config.max_chunk, target_chunk,
                 "DeepSeek-V4.1 prefill chunk size balancing MoE weight reuse and UMA headroom");
 
-        set_float(ExplicitFlag::RouterTopP, "--router-top-p", res.config.router_top_p, 0.85f,
-                  "DeepSeek-V4.1 MoE router pruning for throughput");
-        set_int(ExplicitFlag::RouterMinK, "--router-min-k", res.config.router_min_k, 3,
-                "minimum active experts floor under router top-p pruning");
+        set_float(ExplicitFlag::RouterTopP, "--router-top-p", res.config.router_top_p, 1.0f,
+                  "lossless DeepSeek-V4.1 MoE routing by default (opt-in --router-top-p 0.85 --router-min-k 3 for extra throughput)");
+        set_int(ExplicitFlag::RouterMinK, "--router-min-k", res.config.router_min_k, 0,
+                "inactive under lossless router-top-p 1.0");
 
         if (model.arch == ModelArch::DeepSeekV41Exl3) {
             int want_cold = 0;

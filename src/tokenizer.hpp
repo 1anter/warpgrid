@@ -2176,21 +2176,34 @@ public:
     static std::string render_deepseek_chat(const json::Value& req, const std::vector<int>* image_token_counts = nullptr) {
         std::string out = "<｜begin▁of▁sentence｜>";
         bool enable_thinking = true;
+        bool explicit_thinking_mode = false;
         int budget = 75;
         if (req.contains("chat_template_kwargs") && req["chat_template_kwargs"].is_object()) {
             const auto& ctk = req["chat_template_kwargs"];
-            if (ctk.contains("enable_thinking")) {
+            if (ctk.contains("thinking_mode") && ctk["thinking_mode"].is_string()) {
+                enable_thinking = (ctk["thinking_mode"].as_str() == "thinking");
+                explicit_thinking_mode = true;
+            } else if (ctk.contains("thinking") && ctk["thinking"].is_bool()) {
+                enable_thinking = ctk["thinking"].as_bool(true);
+                explicit_thinking_mode = true;
+            } else if (ctk.contains("enable_thinking") && ctk["enable_thinking"].is_bool()) {
                 enable_thinking = ctk["enable_thinking"].as_bool(true);
+                explicit_thinking_mode = true;
             }
         }
         if (req.contains("reasoning_effort")) {
             if (req["reasoning_effort"].is_string()) {
                 std::string re = req["reasoning_effort"].as_str();
-                if (re == "none") enable_thinking = false;
-                else if (re == "low") budget = 50;
-                else if (re == "medium") budget = 62;
-                else if (re == "high") budget = 75;
-                else if (re == "max") budget = 100;
+                if (re == "none") {
+                    if (!explicit_thinking_mode) enable_thinking = false;
+                    budget = 75;
+                } else if (re == "minimal" || re == "low") {
+                    budget = 50;
+                } else if (re == "medium" || re == "high" || re == "xhigh") {
+                    budget = 75;
+                } else if (re == "max") {
+                    budget = 100;
+                }
             } else if (req["reasoning_effort"].is_number()) {
                 budget = std::clamp(req["reasoning_effort"].as_int(), 1, 100);
             }
@@ -2267,10 +2280,10 @@ public:
             return res;
         };
 
-        size_t last_user_idx = 0;
+        int last_user_idx = -1;
         for (size_t i = 0; i < msgs.arr.size(); ++i) {
             std::string r = msgs.arr[i]["role"].as_str();
-            if (r == "user" || r == "tool") last_user_idx = i;
+            if (r == "user" || (r == "system" && i > 0)) last_user_idx = static_cast<int>(i);
         }
         bool tools_injected = false;
         bool in_user_turn = false;
@@ -2321,12 +2334,13 @@ public:
                 if (idx > 0) out += "<｜System｜>";
                 out += content;
                 if (has_tools && !tools_injected) {
-                    if (!content.empty()) out += "\n\n";
+                    out += "\n\n";
                     out += build_tools_block();
                     tools_injected = true;
                 }
             } else if (role == "user") {
                 if (has_tools && !tools_injected) {
+                    out += "\n\n";
                     out += build_tools_block();
                     tools_injected = true;
                 }
@@ -2338,6 +2352,7 @@ public:
                 }
             } else if (role == "tool") {
                 if (has_tools && !tools_injected) {
+                    out += "\n\n";
                     out += build_tools_block();
                     tools_injected = true;
                 }
@@ -2354,10 +2369,12 @@ public:
                 std::string rc;
                 if (m.contains("reasoning_content") && m["reasoning_content"].is_string()) {
                     rc = m["reasoning_content"].as_str();
+                } else if (m.contains("thinking") && m["thinking"].is_string()) {
+                    rc = m["thinking"].as_str();
                 } else if (m.contains("reasoning") && m["reasoning"].is_string()) {
                     rc = m["reasoning"].as_str();
                 }
-                if (enable_thinking && (!effective_drop || idx > last_user_idx) && !rc.empty()) {
+                if (enable_thinking && (!effective_drop || static_cast<int>(idx) > last_user_idx)) {
                     out += "<think>" + rc;
                 }
                 out += "</think>" + content;

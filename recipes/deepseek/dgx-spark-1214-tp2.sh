@@ -6,13 +6,14 @@ MODEL_DIR="${MODEL_DIR:-./DeepSeek-V4.1-Flash-1214-EXL3-3.07bpw}"
 ENGRAM_DIR="${ENGRAM_DIR:-}"
 TP_RANK="${TP_RANK:-0}"
 TP_MASTER="${TP_MASTER:-192.168.100.1:29500}"
+HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8000}"
 MAX_SLOTS="${MAX_SLOTS:-8}"
 MAX_SEQ_LEN="${MAX_SEQ_LEN:-262144}"
 MAX_CHUNK="${MAX_CHUNK:-2048}"
 DRAFT_K="${DRAFT_K:-5}"
 KV_BUDGET_GB="${KV_BUDGET_GB:-0}"
-ROUTER_TOP_P="${ROUTER_TOP_P:-0.85}"
+ROUTER_TOP_P="${ROUTER_TOP_P:-1.0}"
 ROUTER_MIN_K="${ROUTER_MIN_K:-3}"
 SSD_CACHE_DIR="${SSD_CACHE_DIR:-/tmp/wg-ds1214-ssd-cache}"
 SSD_CACHE_GB="${SSD_CACHE_GB:-64}"
@@ -76,6 +77,7 @@ fi
 if [[ "${TP_RANK}" == "0" ]]; then
     ARGS+=(
         --model "${MODEL_DIR}"
+        --host "${HOST}"
         --port "${PORT}"
         --dashboard
     )

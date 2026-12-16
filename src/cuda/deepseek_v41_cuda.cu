@@ -19,6 +19,7 @@
 #include <unistd.h>
 #include <algorithm>
 #include <cmath>
+#include <csignal>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -1065,6 +1066,7 @@ struct DeepSeekV41Model::Impl {
                 comm.ctrl.broadcast_cmd(cmd);
             } catch (...) {}
         }
+        comm.shutdown();
         for (auto& sv : slot_vision) {
             sv.release();
         }
@@ -1092,7 +1094,6 @@ struct DeepSeekV41Model::Impl {
         if (stream) cudaStreamSynchronize(stream);
         if (shexp_stream) cudaStreamSynchronize(shexp_stream);
         if (cold_h2d_stream) cudaStreamSynchronize(cold_h2d_stream);
-        comm.shutdown();
         if (d_xfer_stage) cudaFree(d_xfer_stage);
         if (h_cold_miss_pin) cudaFreeHost(h_cold_miss_pin);
         if (h_cold_expert_to_slot_pin) cudaFreeHost(h_cold_expert_to_slot_pin);
@@ -6932,13 +6933,33 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
             (double)free_after / (1024.0 * 1024.0 * 1024.0), (double)total_after / (1024.0 * 1024.0 * 1024.0));
 }
 
+static std::atomic<int> g_ds_tp_worker_sig{0};
+static void ds_tp_worker_signal_handler(int signo) {
+    g_ds_tp_worker_sig.store(signo != 0 ? signo : SIGTERM, std::memory_order_relaxed);
+}
+
 void DeepSeekV41Model::run_tp_worker() {
     if (tp_size <= 1 || tp_rank == 0) return;
+    g_ds_tp_worker_sig.store(0, std::memory_order_release);
+    std::signal(SIGTERM, ds_tp_worker_signal_handler);
+    std::signal(SIGINT, ds_tp_worker_signal_handler);
     fprintf(stderr, "[warpgrid-ds-ep] Worker rank %d entering step loop...\n", tp_rank);
     DsTpStepCmd cmd{};
     std::vector<int32_t> toks;
     while (true) {
-        impl_->comm.ctrl.recv_cmd(cmd, toks);
+        try {
+            if (!impl_->comm.ctrl.recv_cmd(cmd, toks, &g_ds_tp_worker_sig)) {
+                fprintf(stderr, "[warpgrid-ds-ep] Worker rank %d exiting cleanly (signal=%d or peer closed).\n",
+                        tp_rank, g_ds_tp_worker_sig.load(std::memory_order_acquire));
+                impl_->comm.shutdown();
+                break;
+            }
+        } catch (const std::exception& e) {
+            fprintf(stderr, "[warpgrid-ds-ep] Worker rank %d peer disconnected (%s), aborting RDMA and exiting cleanly.\n",
+                    tp_rank, e.what());
+            impl_->comm.shutdown();
+            break;
+        }
         if (impl_->worker_h2d_pending) {
             cuda_check(cudaEventSynchronize(impl_->ev_worker_h2d_done), "worker_h2d_sync");
             impl_->worker_h2d_pending = false;

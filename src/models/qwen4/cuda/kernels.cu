@@ -1971,10 +1971,20 @@ __global__ void qwen4_rdma_exchange_small_kernel(
         asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(&ctrl->req_tag), "r"(tag) : "memory");
         uint32_t done = 0u;
         uint32_t err = 0u;
+        uint64_t t0 = 0ull;
+        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
         do {
             asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(done) : "l"(&ctrl->done_tag) : "memory");
             asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(err) : "l"(&ctrl->error_flag) : "memory");
             if (static_cast<int32_t>(done - tag) < 0 && err == 0u) {
+                uint64_t now = 0ull;
+                asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
+                if (now - t0 >= 30000000000ULL) {
+                    err = 2u;
+                    asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(&ctrl->error_flag), "r"(err) : "memory");
+                    __threadfence_system();
+                    break;
+                }
                 __nanosleep(32);
             }
         } while (static_cast<int32_t>(done - tag) < 0 && err == 0u);
@@ -2019,10 +2029,20 @@ __global__ void qwen4_rdma_signal_wait_kernel(
     asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(&ctrl->req_tag), "r"(tag) : "memory");
     uint32_t done = 0u;
     uint32_t err = 0u;
+    uint64_t t0 = 0ull;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
     do {
         asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(done) : "l"(&ctrl->done_tag) : "memory");
         asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(err) : "l"(&ctrl->error_flag) : "memory");
         if (static_cast<int32_t>(done - tag) < 0 && err == 0u) {
+            uint64_t now = 0ull;
+            asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
+            if (now - t0 >= 30000000000ULL) {
+                err = 2u;
+                asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(&ctrl->error_flag), "r"(err) : "memory");
+                __threadfence_system();
+                break;
+            }
             __nanosleep(32);
         }
     } while (static_cast<int32_t>(done - tag) < 0 && err == 0u);

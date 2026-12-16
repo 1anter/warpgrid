@@ -57,6 +57,7 @@ int effective_prefill_chunk(const ModelT& m) {
 struct GenericRunOptions {
     std::string model_path;
     std::string served_name;
+    std::string bind_host = "127.0.0.1";
     int port = 8888;
     int max_seq = 32768;
     int max_chunk = 512;
@@ -268,6 +269,8 @@ int run_generic_model(GenericRunOptions o, const ink::ModelFamilyInfo& fam) {
         o.default_dry_allowed_length, o.default_dry_penalty_last_n, o.dashboard,
         o.dashboard_cors_origin, o.loop_action, o.loop_nudge, o.loop_tool_threshold,
         o.default_top_k, o.default_reserve_answer_tokens);
+    server.set_bind_host(o.bind_host);
+    ink::SignalShutdownGuard sig_guard(server);
     server.run();
     return 0;
 }
@@ -380,6 +383,22 @@ static int run_lifecycle(const std::string& cmd, int argc, char** argv) {
                 return 1;
             }
             api_key = argv[++i];
+        } else if (a == "--api-key-file") {
+            if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+                fprintf(stderr, "Error: --api-key-file requires a file path (or '-' for stdin)\n");
+                return 1;
+            }
+            std::string kf = argv[++i];
+            if (kf == "-") {
+                std::string key_err;
+                if (!ink::read_api_key_from_file("-", api_key, key_err)) {
+                    fprintf(stderr, "Error: %s\n", key_err.c_str());
+                    return 1;
+                }
+            } else {
+                extra_argv.push_back("--api-key-file");
+                extra_argv.push_back(ink::make_absolute(kf));
+            }
         }
         else extra_argv.push_back(a);
     }
@@ -845,6 +864,7 @@ int main(int argc, char** argv) {
     }
     std::string model_dir;
     std::string served_name = "Inkling-2-Mini";
+    std::string bind_host = "127.0.0.1";
     int port = 8888;
     int max_seq = 32768;
     int max_chunk = 512;
@@ -964,6 +984,19 @@ int main(int argc, char** argv) {
         std::string a = argv[i];
         if (a == "--model" && i + 1 < argc) model_dir = argv[++i];
         else if (a == "--served-model-name" && i + 1 < argc) { served_name = argv[++i]; served_name_explicit = true; }
+        else if (a == "--host") {
+            if (i + 1 >= argc || std::strlen(argv[i + 1]) == 0) {
+                fprintf(stderr, "Error: --host requires an IPv4 bind address (e.g. 127.0.0.1 or 0.0.0.0)\n");
+                return 1;
+            }
+            bind_host = argv[++i];
+            uint32_t parsed_addr = 0;
+            std::string host_err;
+            if (!ink::parse_bind_ipv4_address(bind_host, parsed_addr, host_err)) {
+                fprintf(stderr, "Error: %s\n", host_err.c_str());
+                return 1;
+            }
+        }
         else if (a == "--port" && i + 1 < argc) port = std::stoi(argv[++i]);
         else if ((a == "--max-seq-len" || a == "--max-seq") && i + 1 < argc) { max_seq = std::stoi(argv[++i]); max_seq_explicit = true; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::MaxSeqLen); }
         else if (a == "--max-chunk" && i + 1 < argc) { max_chunk = std::stoi(argv[++i]); max_chunk_explicit = true; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::MaxChunk); }
@@ -1024,6 +1057,17 @@ int main(int argc, char** argv) {
                 return 1;
             }
             api_key = argv[++i];
+        }
+        else if (a == "--api-key-file") {
+            if (i + 1 >= argc || std::strlen(argv[i + 1]) == 0) {
+                fprintf(stderr, "Error: --api-key-file requires a file path (or '-' for stdin)\n");
+                return 1;
+            }
+            std::string key_err;
+            if (!ink::read_api_key_from_file(argv[++i], api_key, key_err)) {
+                fprintf(stderr, "Error: %s\n", key_err.c_str());
+                return 1;
+            }
         }
         else if (a == "--default-temp" && i + 1 < argc) { default_temp = std::stof(argv[++i]); default_temp_explicit = true; }
         else if (a == "--default-top-p" && i + 1 < argc) { default_top_p = std::stof(argv[++i]); default_top_p_explicit = true; }
@@ -1171,7 +1215,10 @@ int main(int argc, char** argv) {
                     "Usage: %s --model <snapshot_dir> [options]\n"
                     "  --auto, --auto-optimize Auto-detect hardware/model and select optimal safe serving switches\n"
                     "  --auto-dry-run         Print auto-resolved switches and equivalent CLI command, then exit 0\n"
+                    "  --host <addr>          HTTP server bind address (default: 127.0.0.1; use 0.0.0.0 for LAN/containers)\n"
                     "  --port <N>             HTTP server port (default: 8888)\n"
+                    "  --api-key <key>        Require Bearer / x-api-key authentication\n"
+                    "  --api-key-file <path>  Read API key from file (or '-' for stdin) without exposing it in argv/env\n"
                     "  --max-seq-len <N>      Max context length (default: 32768)\n"
                     "  --max-chunk <N>        Prefill chunk size (default: 2048 for Qwen4, 512 otherwise)\n"
                     "  --max-slots <N>        Concurrent sequence slots (default: 4)\n"
@@ -1650,6 +1697,8 @@ int main(int argc, char** argv) {
             ink::DeepSeekOpenAIServer server(*ds, tok, served_name, port, otlp_endpoint, api_key,
                                              dashboard, dashboard_cors_origin,
                                              ds_ssd_cache.enabled() ? &ds_ssd_cache : nullptr);
+            server.set_bind_host(bind_host);
+            ink::SignalShutdownGuard sig_guard(server);
             server.run();
             return 0;
         }
@@ -2239,15 +2288,20 @@ int main(int argc, char** argv) {
             if (!default_top_p_explicit) default_top_p = 0.95f;
             if (!default_top_k_explicit) default_top_k = 20;
 
-            ink::OpenAIServer<ink::Qwen4Model> server(
-                qmodel, tok, served_name, port, otlp_endpoint, api_key,
-                default_temp, default_top_p, verbose, loop_stop, default_thinking_budget,
-                default_min_p, default_dry_multiplier, default_dry_base,
-                default_dry_allowed_length, default_dry_penalty_last_n, dashboard,
-                dashboard_cors_origin, loop_action, loop_nudge, loop_tool_threshold,
-                default_top_k, default_reserve_answer_tokens);
-            server.set_prefill_scout(scout_cfg);
-            server.run();
+            {
+                ink::OpenAIServer<ink::Qwen4Model> server(
+                    qmodel, tok, served_name, port, otlp_endpoint, api_key,
+                    default_temp, default_top_p, verbose, loop_stop, default_thinking_budget,
+                    default_min_p, default_dry_multiplier, default_dry_base,
+                    default_dry_allowed_length, default_dry_penalty_last_n, dashboard,
+                    dashboard_cors_origin, loop_action, loop_nudge, loop_tool_threshold,
+                    default_top_k, default_reserve_answer_tokens);
+                server.set_bind_host(bind_host);
+                server.set_prefill_scout(scout_cfg);
+                ink::SignalShutdownGuard sig_guard(server);
+                server.run();
+            }
+            qmodel.shutdown_tp_workers();
             return 0;
         }
 #if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
@@ -2294,7 +2348,9 @@ int main(int argc, char** argv) {
                 default_dry_allowed_length, default_dry_penalty_last_n, dashboard,
                 dashboard_cors_origin, loop_action, loop_nudge, loop_tool_threshold,
                 default_top_k, default_reserve_answer_tokens);
+            server.set_bind_host(bind_host);
             server.set_prefill_scout(scout_cfg);
+            ink::SignalShutdownGuard sig_guard(server);
             server.run();
             return 0;
         }
@@ -2307,6 +2363,7 @@ int main(int argc, char** argv) {
                 GenericRunOptions o;
                 o.model_path = model_dir;
                 o.served_name = served_name;
+                o.bind_host = bind_host;
                 o.port = port;
                 o.max_seq = max_seq;
                 o.max_chunk = max_chunk;
@@ -2663,14 +2720,18 @@ int main(int argc, char** argv) {
         if (!default_temp_explicit) default_temp = 1.0f;
         if (!default_top_p_explicit) default_top_p = 1.0f;
 
-        ink::OpenAIServer<ink::Inkling2Model> server(model, tok, served_name, port, otlp_endpoint, api_key,
-                                 default_temp, default_top_p, verbose, loop_stop, default_thinking_budget,
-                                 default_min_p, default_dry_multiplier, default_dry_base,
-                                 default_dry_allowed_length, default_dry_penalty_last_n, dashboard,
-                                 dashboard_cors_origin, loop_action, loop_nudge, loop_tool_threshold,
-                                 default_top_k, default_reserve_answer_tokens);
-        server.set_prefill_scout(scout_cfg);
-        server.run();
+        {
+            ink::OpenAIServer<ink::Inkling2Model> server(model, tok, served_name, port, otlp_endpoint, api_key,
+                                     default_temp, default_top_p, verbose, loop_stop, default_thinking_budget,
+                                     default_min_p, default_dry_multiplier, default_dry_base,
+                                     default_dry_allowed_length, default_dry_penalty_last_n, dashboard,
+                                     dashboard_cors_origin, loop_action, loop_nudge, loop_tool_threshold,
+                                     default_top_k, default_reserve_answer_tokens);
+            server.set_bind_host(bind_host);
+            server.set_prefill_scout(scout_cfg);
+            ink::SignalShutdownGuard sig_guard(server);
+            server.run();
+        }
         model.shutdown_tp_workers();
 #endif // !WARPGRID_NO_CUDA
     } catch (const std::exception& e) {

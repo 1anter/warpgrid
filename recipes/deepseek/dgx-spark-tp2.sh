@@ -25,7 +25,6 @@
 #     (set REFRESH_EXPERT_PROFILE=1 or delete EXPERT_PROFILE to re-collect).
 #   - Set RANK_CACHE_DIR=/path/to/cache on both nodes for fast warm boots (reuses .wgrc + .wgcm).
 #   - EXL3 checkpoints include embedded DSpark draft weights; omit --dspark.
-#   - Opt-in router pruning: ROUTER_TOP_P=0.85 ROUTER_MIN_K=3 (set ROUTER_TOP_P=1.0 to disable).
 set -euo pipefail
 
 WARPGRID_BIN="${WARPGRID_BIN:-./warpgrid}"
@@ -33,11 +32,12 @@ MODEL_DIR="${MODEL_DIR:-./DeepSeek-V4.1-Flash-1017-EXL3-3.07bpw}"
 ENGRAM_DIR="${ENGRAM_DIR:-}"
 TP_RANK="${TP_RANK:-0}"
 TP_MASTER="${TP_MASTER:-192.168.100.1:29500}"
+HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8000}"
 MAX_SLOTS="${MAX_SLOTS:-8}"
 MAX_SEQ_LEN="${MAX_SEQ_LEN:-300000}"
 DRAFT_K="${DRAFT_K:-5}"
-ROUTER_TOP_P="${ROUTER_TOP_P:-0.85}"
+ROUTER_TOP_P="${ROUTER_TOP_P:-1.0}"
 ROUTER_MIN_K="${ROUTER_MIN_K:-3}"
 SSD_CACHE_DIR="${SSD_CACHE_DIR:-/tmp/wg-ds-ssd-cache}"
 SSD_CACHE_GB="${SSD_CACHE_GB:-64}"
@@ -85,6 +85,7 @@ fi
 if [[ "${TP_RANK}" == "0" ]]; then
     ARGS+=(
         --model "${MODEL_DIR}"
+        --host "${HOST}"
         --port "${PORT}"
         --dashboard
     )
