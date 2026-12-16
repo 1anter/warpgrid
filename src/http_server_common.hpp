@@ -150,13 +150,10 @@ inline int resolve_requested_max_tokens(const json::Value& req, int max_seq_len)
 
 inline bool parse_bind_ipv4_address(const std::string& host, uint32_t& out_addr, std::string& out_err) {
     out_err.clear();
-    if (host.empty() || host == "0.0.0.0") {
-        out_addr = static_cast<uint32_t>(INADDR_ANY);
-        return true;
-    }
-    const std::string resolved = (host == "localhost") ? std::string("127.0.0.1") : host;
+    const char* candidate = host.empty() ? "0.0.0.0"
+                          : (host == "localhost" ? "127.0.0.1" : host.c_str());
     in_addr parsed{};
-    if (::inet_pton(AF_INET, resolved.c_str(), &parsed) != 1) {
+    if (::inet_pton(AF_INET, candidate, &parsed) != 1) {
         out_err = "invalid IPv4 bind address for --host: '" + host + "'";
         return false;
     }

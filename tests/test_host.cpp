@@ -23648,6 +23648,8 @@ int main() {
             std::filesystem::remove(tmp_empty);
 
             EXPECT_TRUE(!ink::read_api_key_from_file("/nonexistent/wg_api_key_file_xyz", key, err));
+            EXPECT_TRUE(!ink::read_api_key_from_file("../etc/passwd", key, err));
+            EXPECT_TRUE(!ink::read_api_key_from_file(std::filesystem::temp_directory_path().string(), key, err));
 
             std::istringstream iss("sk-stdin-key\n");
             EXPECT_TRUE(ink::read_api_key_from_stream(iss, key, err));

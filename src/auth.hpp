@@ -7,6 +7,7 @@
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <istream>
@@ -280,7 +281,29 @@ inline bool read_api_key_from_file(const std::string& path, std::string& out_key
     if (path == "-") {
         return read_api_key_from_stream(std::cin, out_key, out_err);
     }
-    std::ifstream ifs(path, std::ios::binary);
+    if (path.find('\0') != std::string::npos || path.find("..") != std::string::npos) {
+        out_err = "invalid API key file path: " + path;
+        return false;
+    }
+    std::error_code ec;
+    std::filesystem::path raw_path(path);
+    for (const auto& part : raw_path) {
+        if (part == "..") {
+            out_err = "invalid API key file path: " + path;
+            return false;
+        }
+    }
+    std::filesystem::path canon = std::filesystem::canonical(raw_path, ec);
+    if (ec || canon.empty()) {
+        out_err = "cannot open API key file: " + path;
+        return false;
+    }
+    std::filesystem::file_status st = std::filesystem::status(canon, ec);
+    if (ec || !(std::filesystem::is_regular_file(st) || std::filesystem::is_fifo(st))) {
+        out_err = "API key file must be a regular file or FIFO: " + path;
+        return false;
+    }
+    std::ifstream ifs(canon, std::ios::binary);
     if (!ifs.is_open()) {
         out_err = "cannot open API key file: " + path;
         return false;
