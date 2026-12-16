@@ -7142,6 +7142,84 @@ kernel void qwen4_df2_store_ring_kv_kernel(
     v_cache[long(pos) * long(p.kv_dim) + long(d)] = v_in[gid];
 }
 
+struct Q4Df2ConvBatchParams {
+    uint B_seq;
+    uint block_len;
+    uint D;
+    uint group_size;
+    uint half_idx;
+};
+
+kernel void qwen4_df2_grouped_dyn_conv_batch_kernel(
+    device const bfloat* x           [[buffer(0)]],
+    device const bfloat* base_k      [[buffer(1)]],
+    device const bfloat* dyn_k       [[buffer(2)]],
+    device bfloat* out               [[buffer(3)]],
+    constant Q4Df2ConvBatchParams& p [[buffer(4)]],
+    uint2 gid                        [[thread_position_in_grid]])
+{
+    uint d = gid.x;
+    uint t = gid.y;
+    uint total_T = p.B_seq * p.block_len;
+    if (t >= total_T || d >= p.D) return;
+    uint local_t = t % p.block_len;
+    uint nG = p.D / p.group_size;
+    uint g = d / p.group_size;
+    long d_base = long(t) * long(4u * nG) + long(p.half_idx * 2u * nG) + long(g);
+    float w0 = float(base_k[long(d)]) + float(dyn_k[d_base]);
+    float w1 = float(base_k[long(p.D) + long(d)]) + float(dyn_k[d_base + long(nG)]);
+    float x0 = float(x[long(t) * long(p.D) + long(d)]);
+    float x1 = (local_t > 0u) ? float(x[long(t - 1u) * long(p.D) + long(d)]) : 0.0f;
+    out[long(t) * long(p.D) + long(d)] = bfloat(fma(w0, x0, w1 * x1));
+}
+
+struct Q4Df2GatherRmsParams {
+    uint B_seq;
+    uint block_len;
+    uint nd;
+    uint D;
+    float eps;
+};
+
+kernel void qwen4_df2_gather_draft_rows_rmsnorm_kernel(
+    device const bfloat* x          [[buffer(0)]],
+    device const bfloat* w          [[buffer(1)]],
+    device bfloat* out              [[buffer(2)]],
+    constant Q4Df2GatherRmsParams& p [[buffer(3)]],
+    uint tgid                       [[threadgroup_position_in_grid]],
+    uint tid                        [[thread_index_in_threadgroup]],
+    uint tg_size                    [[threads_per_threadgroup]])
+{
+    uint total_nd = p.B_seq * p.nd;
+    if (tgid >= total_nd) return;
+    uint b = tgid / p.nd;
+    uint pos = tgid - b * p.nd;
+    uint src_row = b * p.block_len + 1u + pos;
+    device const bfloat* xr = x + long(src_row) * long(p.D);
+    device bfloat* yr = out + long(tgid) * long(p.D);
+
+    threadgroup float sm[32];
+    float sum_sq = 0.0f;
+    for (uint d = tid; d < p.D; d += tg_size) {
+        float v = float(xr[d]);
+        sum_sq += v * v;
+    }
+    uint lane = tid & 31u;
+    uint sg = tid >> 5;
+    float sg_sum = simd_sum(sum_sq);
+    if (lane == 0u) sm[sg] = sg_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint n_sg = (tg_size + 31u) >> 5;
+    float tot = (tid < n_sg) ? sm[tid] : 0.0f;
+    tot = simd_sum(tot);
+    if (tid == 0u) sm[0] = rsqrt(tot / float(p.D) + p.eps);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float rstd = sm[0];
+    for (uint d = tid; d < p.D; d += tg_size) {
+        yr[d] = bfloat(float(xr[d]) * rstd * float(w[d]));
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 11. M5 Max Metal 4 Verify Active-Expert Dedup MoE + Parallel Batch Argmax
 // ---------------------------------------------------------------------------

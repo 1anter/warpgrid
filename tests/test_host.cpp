@@ -7052,6 +7052,97 @@ static void test_qwen4_spec_drafter_selection() {
     EXPECT_TRUE(p.drafter == D::None);
 }
 
+static void test_qwen4_verify_batch_chunk_packing_uniform_and_ragged() {
+    {
+        const int32_t lens[4] = {6, 6, 6, 6};
+        auto chunks = ink::plan_qwen4_verify_batch_chunks(lens, 4, 1024, 64);
+        EXPECT_EQ(chunks.size(), 1u);
+        EXPECT_EQ(chunks[0].seg_start, 0);
+        EXPECT_EQ(chunks[0].seg_count, 4);
+        EXPECT_EQ(chunks[0].token_offset, 0);
+        EXPECT_EQ(chunks[0].total_tokens, 24);
+        EXPECT_EQ(chunks[0].local_offsets.size(), 5u);
+        EXPECT_EQ(chunks[0].local_offsets[0], 0);
+        EXPECT_EQ(chunks[0].local_offsets[1], 6);
+        EXPECT_EQ(chunks[0].local_offsets[2], 12);
+        EXPECT_EQ(chunks[0].local_offsets[3], 18);
+        EXPECT_EQ(chunks[0].local_offsets[4], 24);
+    }
+    {
+        const int32_t lens[4] = {6, 2, 8, 3};
+        auto chunks = ink::plan_qwen4_verify_batch_chunks(lens, 4, 1024, 64);
+        EXPECT_EQ(chunks.size(), 1u);
+        EXPECT_EQ(chunks[0].seg_start, 0);
+        EXPECT_EQ(chunks[0].seg_count, 4);
+        EXPECT_EQ(chunks[0].token_offset, 0);
+        EXPECT_EQ(chunks[0].total_tokens, 19);
+        EXPECT_EQ(chunks[0].local_offsets[0], 0);
+        EXPECT_EQ(chunks[0].local_offsets[1], 6);
+        EXPECT_EQ(chunks[0].local_offsets[2], 8);
+        EXPECT_EQ(chunks[0].local_offsets[3], 16);
+        EXPECT_EQ(chunks[0].local_offsets[4], 19);
+    }
+    {
+        const int32_t lens[4] = {6, 5, 7, 4};
+        auto chunks = ink::plan_qwen4_verify_batch_chunks(lens, 4, 12, 64);
+        EXPECT_EQ(chunks.size(), 2u);
+        EXPECT_EQ(chunks[0].seg_start, 0);
+        EXPECT_EQ(chunks[0].seg_count, 2);
+        EXPECT_EQ(chunks[0].token_offset, 0);
+        EXPECT_EQ(chunks[0].total_tokens, 11);
+        EXPECT_EQ(chunks[0].local_offsets[2], 11);
+        EXPECT_EQ(chunks[1].seg_start, 2);
+        EXPECT_EQ(chunks[1].seg_count, 2);
+        EXPECT_EQ(chunks[1].token_offset, 11);
+        EXPECT_EQ(chunks[1].total_tokens, 11);
+        EXPECT_EQ(chunks[1].local_offsets[0], 0);
+        EXPECT_EQ(chunks[1].local_offsets[1], 7);
+        EXPECT_EQ(chunks[1].local_offsets[2], 11);
+    }
+    {
+        const int32_t lens[3] = {4, 4, 4};
+        auto chunks = ink::plan_qwen4_verify_batch_chunks(lens, 3, 1024, 2);
+        EXPECT_EQ(chunks.size(), 2u);
+        EXPECT_EQ(chunks[0].seg_count, 2);
+        EXPECT_EQ(chunks[1].seg_start, 2);
+        EXPECT_EQ(chunks[1].seg_count, 1);
+        EXPECT_EQ(chunks[1].token_offset, 8);
+    }
+    {
+        const int32_t uniq_slots[4] = {0, 3, 1, 2};
+        const int32_t dup_slots[4] = {0, 2, 1, 2};
+        EXPECT_TRUE(!ink::qwen4_verify_batch_has_duplicate_slots(uniq_slots, 4));
+        EXPECT_TRUE(ink::qwen4_verify_batch_has_duplicate_slots(dup_slots, 4));
+        EXPECT_TRUE(!ink::qwen4_verify_batch_has_duplicate_slots(uniq_slots, 1));
+    }
+    {
+        const int32_t counts[4] = {3, 1, 6, 2};
+        auto offs = ink::plan_qwen4_df2_commit_offsets(counts, 4);
+        EXPECT_EQ(offs.size(), 5u);
+        EXPECT_EQ(offs[0], 0);
+        EXPECT_EQ(offs[1], 3);
+        EXPECT_EQ(offs[2], 4);
+        EXPECT_EQ(offs[3], 10);
+        EXPECT_EQ(offs[4], 12);
+    }
+}
+
+static void test_qwen4_bf16_gemm_kernel_selection() {
+    using K = ink::Qwen4Bf16GemmKernel;
+    EXPECT_TRUE(ink::select_qwen4_bf16_gemm_kernel(24, 248320, 2048, true, true, true, true) == K::Tiled32x64Mpp);
+    EXPECT_TRUE(ink::select_qwen4_bf16_gemm_kernel(24, 248320, 2048, true, false, false, true) == K::Tiled32);
+    EXPECT_TRUE(ink::select_qwen4_bf16_gemm_kernel(20, 65536, 2048, true, true, true, true) == K::Tiled32x64Mpp);
+    EXPECT_TRUE(ink::select_qwen4_bf16_gemm_kernel(12, 2048, 2048, false, true, true, true) == K::Tiled32x64Mpp);
+    EXPECT_TRUE(ink::select_qwen4_bf16_gemm_kernel(12, 2048, 2048, false, false, false, true) == K::Tiled32);
+    EXPECT_TRUE(ink::select_qwen4_bf16_gemm_kernel(24, 2048, 2048, false, true, true, true) == K::Tiled32x64Mpp);
+    EXPECT_TRUE(ink::select_qwen4_bf16_gemm_kernel(32, 2048, 2048, false, true, true, true) == K::Tiled64);
+    EXPECT_TRUE(ink::select_qwen4_bf16_gemm_kernel(128, 2048, 2048, false, true, true, true) == K::Tiled128x64);
+    EXPECT_TRUE(ink::select_qwen4_bf16_gemm_kernel(6, 2048, 2048, false, true, true, true) == K::SmallGemm);
+    EXPECT_TRUE(ink::select_qwen4_bf16_gemm_kernel(6, 248320, 2048, true, true, true, true) == K::SmallGemm);
+    EXPECT_TRUE(ink::select_qwen4_bf16_gemm_kernel(1, 2048, 2048, false, true, true, true) == K::Gemv);
+    EXPECT_TRUE(ink::select_qwen4_bf16_gemm_kernel(1, 256, 2048, false, true, true, true) == K::Gemv1RowTg);
+}
+
 static void test_metal_smallbox_cold_pool_cap() {
     // Direct helper coverage: max_cold_experts == 0, < 0, < 16, == 16, > 16.
     EXPECT_EQ(ink::clamp_cold_pool_slots(0, 0, 0), 0);
@@ -16323,6 +16414,8 @@ int main() {
     run_test("test_qwen4_memory_plan_spec_ngram_auto_kv_nvme_uses_snapshot_room", test_qwen4_memory_plan_spec_ngram_auto_kv_nvme_uses_snapshot_room);
     run_test("test_qwen4_memory_plan_for_drafter_dflash2_wins_uncharged", test_qwen4_memory_plan_for_drafter_dflash2_wins_uncharged);
     run_test("test_qwen4_spec_drafter_selection", test_qwen4_spec_drafter_selection);
+    run_test("test_qwen4_verify_batch_chunk_packing_uniform_and_ragged", test_qwen4_verify_batch_chunk_packing_uniform_and_ragged);
+    run_test("test_qwen4_bf16_gemm_kernel_selection", test_qwen4_bf16_gemm_kernel_selection);
     run_test("test_metal_smallbox_cold_pool_cap", test_metal_smallbox_cold_pool_cap);
     run_test("test_cpu_moe_i16_q3_q2_parity", test_cpu_moe_i16_q3_q2_parity);
     run_test("test_cpu_moe_i16_extreme_outlier_exact", test_cpu_moe_i16_extreme_outlier_exact);
