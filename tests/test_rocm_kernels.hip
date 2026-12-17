@@ -5118,11 +5118,23 @@ static void test_gfx1100_long_qsa() {
         return result;
     };
     check_prefill_variants("WARPGRID_Q4_QSA_TILED", "gfx1100_long_qsa_scores_and_ids_exact", run);
+    auto decode = [&](int fill) {
+        CHECK_HIP(hipMemset(sel, fill, (budget/4) * sizeof(int)));
+        ink::launch_qwen4_sparse_attn(q, gate, kc, vc, iq, ck, scores, sel, out,
+                                      1, end-1, 1, 1, 32, 4, 128, 4, budget, nullptr);
+        CHECK_HIP(hipDeviceSynchronize());
+        auto result = b.read(sel, budget/4);
+        const auto attention = b.read(reinterpret_cast<uint16_t*>(out), 32);
+        result.insert(result.end(), attention.begin(), attention.end());
+        return result;
+    };
+    check_prefill_variants("WARPGRID_Q4_QSA_DECODE_RADIX", "gfx1100_decode_qsa_radix_exact", decode);
     // A tied cutoff must still keep sink and recent groups, then resolve
     // ties in the original order. All positive values land in one bin.
     CHECK_HIP(hipMemset(iq, 0x3f, T*4*128*2));
     CHECK_HIP(hipMemset(ck, 0x3f, groups*128*2));
     check_prefill_variants("WARPGRID_Q4_QSA_TILED", "gfx1100_long_qsa_ties_exact", run);
+    check_prefill_variants("WARPGRID_Q4_QSA_DECODE_RADIX", "gfx1100_decode_qsa_ties_exact", decode);
 }
 
 // Poison the stage except for the token written by QK prep. The host copy

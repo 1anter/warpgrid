@@ -259,6 +259,20 @@ static bool q4_gfx1100_enabled(const char* option) {
     return !env || std::atoi(env) != 0;
 }
 
+// Keep the single-query selector scoped to the validated wave32 target.
+// The WMMA prefill allowlist includes other RDNA3 and RDNA4 devices.
+static bool q4_decode_radix_enabled() {
+    static const bool gfx1100 = [] {
+        int dev = 0;
+        hipDeviceProp_t prop{};
+        return hipGetDevice(&dev) == hipSuccess && hipGetDeviceProperties(&prop, dev) == hipSuccess &&
+               prop.warpSize == 32 && strncmp(prop.gcnArchName, "gfx1100", 7) == 0 &&
+               (!prop.gcnArchName[7] || prop.gcnArchName[7] == ':');
+    }();
+    const char* setting = std::getenv("WARPGRID_Q4_QSA_DECODE_RADIX");
+    return gfx1100 && (!setting || std::atoi(setting) != 0);
+}
+
 static bool q4_rocm_force_scalar_moe() {
     const char* env = std::getenv("WARPGRID_Q4_ROCM_MOE_MODE");
     return env && strcmp(env, "scalar") == 0;
@@ -3701,7 +3715,10 @@ void launch_qwen4_sparse_attn(
             hipLaunchKernelGGL(qwen4_qsa_score_groups_kernel, dim3((max_groups + threads - 1) / threads, T), dim3(threads), 0, stream,
                                idx_q, comp_k_cache, d_group_scores, T, start_pos, max_groups, idx_heads, idx_dim, compress_ratio);
         }
-        if (tiled && max_groups >= 4096) {
+        // One query still uses the scalar score kernel. Its nonnegative
+        // scores can use the same exact radix cutoff as tiled prefill.
+        const bool decode = T == 1 && idx_heads == 4 && idx_dim == 128 && compress_ratio == 4;
+        if (max_groups >= 4096 && (tiled || (decode && q4_decode_radix_enabled()))) {
             hipLaunchKernelGGL(qwen4_qsa_topk_groups_kernel<true>, dim3(T), dim3(256), 0, stream,
                                d_group_scores, d_selected_groups, T, start_pos, max_groups, compress_ratio, group_budget);
         } else {

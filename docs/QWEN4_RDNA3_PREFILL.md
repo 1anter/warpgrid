@@ -112,3 +112,11 @@ token becomes PCIe-bound. Because Qwen4 full attention uses QSA sparse group
 selection (`group_budget` groups per token), the next cycle should keep the
 compact `idx_comp_k` index resident in VRAM and DMA only the top-k selected KV
 groups from pinned host RAM during decode (10x–40x less PCIe traffic per token).
+
+## Single-query QSA selection
+
+On gfx1100 a single query with at least 4,096 complete groups can use
+the prefill radix selector while retaining the scalar score calculation.
+Set `WARPGRID_Q4_QSA_DECODE_RADIX=0` to use the original threshold scan.
+The ROCm kernel suite compares selected group IDs and attention output
+for random scores and tied cutoffs near 384K tokens.
