@@ -422,10 +422,14 @@ struct Qwen4Model::Impl {
     id<MTLComputePipelineState> pso_moe_q2_down = nil;
     id<MTLComputePipelineState> pso_moe_q3_gate_up = nil;
     id<MTLComputePipelineState> pso_moe_q3_down = nil;
+    id<MTLComputePipelineState> pso_moe_q3_gate_up_t1 = nil;
+    id<MTLComputePipelineState> pso_moe_q3_down_t1 = nil;
     id<MTLComputePipelineState> pso_moe_group_sort = nil;
     id<MTLComputePipelineState> pso_moe_group_sort_active = nil;
     id<MTLComputePipelineState> pso_moe_nvfp4_gate_up_dedup = nil;
     id<MTLComputePipelineState> pso_moe_nvfp4_down_dedup = nil;
+    id<MTLComputePipelineState> pso_moe_q3_gate_up_dedup = nil;
+    id<MTLComputePipelineState> pso_moe_q3_down_dedup = nil;
     id<MTLComputePipelineState> pso_moe_nvfp4_gate_up_grouped = nil;
     id<MTLComputePipelineState> pso_moe_nvfp4_down_grouped = nil;
     id<MTLComputePipelineState> pso_moe_q2_gate_up_grouped = nil;
@@ -1184,10 +1188,14 @@ struct Qwen4Model::Impl {
         pso_moe_q2_down = make_pso("qwen4_moe_q2_down_kernel");
         pso_moe_q3_gate_up = make_pso("qwen4_moe_q3_gate_up_kernel");
         pso_moe_q3_down = make_pso("qwen4_moe_q3_down_kernel");
+        pso_moe_q3_gate_up_t1 = make_pso("qwen4_moe_q3_gate_up_t1_kernel");
+        pso_moe_q3_down_t1 = make_pso("qwen4_moe_q3_down_t1_kernel");
         pso_moe_group_sort = make_pso("qwen4_moe_group_sort_kernel");
         pso_moe_group_sort_active = make_pso("qwen4_moe_group_sort_active_kernel");
         pso_moe_nvfp4_gate_up_dedup = make_pso("qwen4_moe_nvfp4_gate_up_dedup_kernel");
         pso_moe_nvfp4_down_dedup = make_pso("qwen4_moe_nvfp4_down_dedup_kernel");
+        pso_moe_q3_gate_up_dedup = make_pso("qwen4_moe_q3_gate_up_dedup_kernel");
+        pso_moe_q3_down_dedup = make_pso("qwen4_moe_q3_down_dedup_kernel");
         pso_moe_nvfp4_gate_up_grouped = make_pso("qwen4_moe_nvfp4_gate_up_grouped_kernel");
         pso_moe_nvfp4_down_grouped = make_pso("qwen4_moe_nvfp4_down_grouped_kernel");
         pso_moe_q2_gate_up_grouped = make_pso("qwen4_moe_q2_gate_up_grouped_kernel");
@@ -1749,6 +1757,70 @@ struct Qwen4Model::Impl {
                 for (uint32_t t = 0u; t < T; ++t) do_token(t);
             }
             ple_nvme_reads += static_cast<uint64_t>(T) * 16u;
+        }
+        if (profile_enabled) {
+            prof_ple_nvme_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
+        }
+    }
+
+    void stage_ple_nvme_multi(const Qwen4Config& cfg, const int32_t* h_tokens,
+                              const int32_t* seg_slots, uint32_t seg_count,
+                              const int32_t* seg_offsets) {
+        if (!nvme_ple_active || seg_count == 0u) return;
+        auto tp0 = profile_enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        uint64_t total_toks = 0u;
+        for (uint32_t b = 0u; b < seg_count; ++b) {
+            uint32_t slen = seg_offsets ? static_cast<uint32_t>(seg_offsets[b + 1u] - seg_offsets[b]) : 1u;
+            total_toks += slen;
+        }
+        for (auto& lw : layers) {
+            if (!lw.ple.present || !lw.ple.nvme_mode) continue;
+            uint8_t* dst = static_cast<uint8_t*>(lw.ple.staged_fp8.contents);
+            const size_t n_shards = lw.ple.shard_slices.size();
+            const auto* slices = lw.ple.shard_slices.data();
+            auto do_seg = [&](uint32_t b) {
+                uint32_t soff = seg_offsets ? static_cast<uint32_t>(seg_offsets[b]) : b;
+                uint32_t slen = seg_offsets ? static_cast<uint32_t>(seg_offsets[b + 1u] - seg_offsets[b]) : 1u;
+                const int64_t* tok_hist = static_cast<const int64_t*>(slots[seg_slots[b]].ple_tok_hist.contents);
+                const int32_t* tok_b = h_tokens + soff;
+                for (uint32_t t = 0u; t < slen; ++t) {
+                    for (uint32_t h = 0u; h < 16u; ++h) {
+                        Qwen4PleLocation loc = qwen4_ple_ngram_locate(
+                            tok_b, tok_hist,
+                            lw.ple.h_multipliers.data(),
+                            lw.ple.h_head_vocab_sizes.data(),
+                            lw.ple.h_head_offsets.data(),
+                            cfg.eos_token_id, lw.ple.rows_per_shard, t, h);
+                        if (loc.shard < 0 || static_cast<size_t>(loc.shard) >= n_shards || loc.local_row < 0) {
+                            throw std::runtime_error("NVMe PLE multi-seg n-gram lookup out of bounds");
+                        }
+                        SafetensorsFile::pread_resolved(
+                            slices[static_cast<size_t>(loc.shard)],
+                            static_cast<size_t>(loc.local_row) * 128u,
+                            dst + (static_cast<size_t>(soff + t) * 16u + static_cast<size_t>(h)) * 128u,
+                            128u);
+                    }
+                }
+            };
+            if (seg_count >= 2u) {
+                std::mutex err_mu;
+                std::exception_ptr io_err = nullptr;
+                std::mutex* err_mu_ptr = &err_mu;
+                std::exception_ptr* io_err_ptr = &io_err;
+                dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+                dispatch_apply(static_cast<size_t>(seg_count), q, ^(size_t bi) {
+                    try {
+                        do_seg(static_cast<uint32_t>(bi));
+                    } catch (...) {
+                        std::lock_guard<std::mutex> lk(*err_mu_ptr);
+                        if (!*io_err_ptr) *io_err_ptr = std::current_exception();
+                    }
+                });
+                if (io_err) std::rethrow_exception(io_err);
+            } else {
+                do_seg(0u);
+            }
+            ple_nvme_reads += total_toks * 16u;
         }
         if (profile_enabled) {
             prof_ple_nvme_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
@@ -2805,6 +2877,20 @@ struct Qwen4Model::Impl {
                     [enc setBytes:&dp length:sizeof(dp) atIndex:2];
                     [enc dispatchThreadgroups:MTLSizeMake((n_ple + 255u) / 256u, 1, 1)
                         threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    if (multi_seg) {
+                        for (uint32_t b = 0u; b < eff_segs; ++b) {
+                            auto& sb = slots[seg_slots[b]];
+                            const uint32_t soff = seg_off_fn(b);
+                            const uint32_t slen = seg_len_fn(b);
+                            Q4PleUpdateHistParams up{slen};
+                            [enc setComputePipelineState:pso_ple_update_hist];
+                            [enc setBuffer:b_tokens offset:(size_t)soff * sizeof(int32_t) atIndex:0];
+                            [enc setBuffer:sb.ple_tok_hist offset:0 atIndex:1];
+                            [enc setBytes:&up length:sizeof(up) atIndex:2];
+                            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+                                threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+                        }
+                    }
                 } else {
                     if (!lw.ple.shard_resources.empty()) {
                         [enc useResources:lw.ple.shard_resources.data()
@@ -4041,9 +4127,11 @@ struct Qwen4Model::Impl {
                 [enc dispatchThreadgroups:MTLSizeMake((T * D + 255u) / 256u, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 prof_mark(kProfMoE);
-            } else if (T >= 2u && T <= 64u && !moe_is_q && E <= 256u && b_moe_down_tmp != nil &&
+            } else if (T >= 2u && T <= 64u && E <= 256u && b_moe_down_tmp != nil &&
                        b_moe_active_experts != nil && pso_moe_group_sort_active != nil &&
-                       pso_moe_nvfp4_gate_up_dedup != nil && pso_moe_nvfp4_down_dedup != nil) {
+                       ((!moe_is_q && pso_moe_nvfp4_gate_up_dedup != nil && pso_moe_nvfp4_down_dedup != nil) ||
+                        (lw.moe_is_q3 && (D % 1024u) == 0u && inter == 512u &&
+                         pso_moe_q3_gate_up_dedup != nil && pso_moe_q3_down_dedup != nil))) {
                 uint32_t gu_y = (inter + 3u) / 4u;
                 uint32_t dn_y = (D + 15u) / 16u;
                 Q4MoeGroupSortActiveParams sp{T, K, E, gu_y, dn_y};
@@ -4060,7 +4148,9 @@ struct Qwen4Model::Impl {
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
                 Q4MoeNvfp4Params p{D, inter, K, E};
-                [enc setComputePipelineState:pso_moe_nvfp4_gate_up_dedup];
+                id<MTLComputePipelineState> pso_gu_dd = lw.moe_is_q3 ? pso_moe_q3_gate_up_dedup : pso_moe_nvfp4_gate_up_dedup;
+                id<MTLComputePipelineState> pso_dn_dd = lw.moe_is_q3 ? pso_moe_q3_down_dedup : pso_moe_nvfp4_down_dedup;
+                [enc setComputePipelineState:pso_gu_dd];
                 [enc setBuffer:b_mixed offset:0 atIndex:0];
                 [enc setBuffer:b_moe_active_experts offset:0 atIndex:1];
                 [enc setBuffer:b_moe_expert_off offset:0 atIndex:2];
@@ -4078,7 +4168,7 @@ struct Qwen4Model::Impl {
                                        indirectBufferOffset:0
                                       threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-                [enc setComputePipelineState:pso_moe_nvfp4_down_dedup];
+                [enc setComputePipelineState:pso_dn_dd];
                 [enc setBuffer:b_moe_act offset:0 atIndex:0];
                 [enc setBuffer:b_moe_active_experts offset:0 atIndex:1];
                 [enc setBuffer:b_moe_expert_off offset:0 atIndex:2];
@@ -4109,6 +4199,35 @@ struct Qwen4Model::Impl {
                 }
                 [enc dispatchThreadgroups:MTLSizeMake((T * D + 255u) / 256u, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                prof_mark(kProfMoE);
+            } else if (T == 1u && lw.moe_is_q3 && D <= 2048u && inter == 512u && K <= 8u &&
+                       pso_moe_q3_gate_up_t1 != nil && pso_moe_q3_down_t1 != nil) {
+                Q4MoeNvfp4Params p{D, inter, K, E};
+                [enc setComputePipelineState:pso_moe_q3_gate_up_t1];
+                [enc setBuffer:b_mixed offset:0 atIndex:0];
+                [enc setBuffer:b_topk_ids offset:0 atIndex:1];
+                [enc setBuffer:lw.w_gate offset:0 atIndex:2];
+                [enc setBuffer:lw.w_gate_sc offset:0 atIndex:3];
+                [enc setBuffer:lw.w_gate_gs offset:0 atIndex:4];
+                [enc setBuffer:lw.w_up offset:0 atIndex:5];
+                [enc setBuffer:lw.w_up_sc offset:0 atIndex:6];
+                [enc setBuffer:lw.w_up_gs offset:0 atIndex:7];
+                [enc setBuffer:b_moe_act offset:0 atIndex:8];
+                [enc setBytes:&p length:sizeof(p) atIndex:9];
+                [enc dispatchThreadgroups:MTLSizeMake(K, (inter + 3u) / 4u, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                [enc setComputePipelineState:pso_moe_q3_down_t1];
+                [enc setBuffer:b_moe_act offset:0 atIndex:0];
+                [enc setBuffer:b_topk_ids offset:0 atIndex:1];
+                [enc setBuffer:b_topk_weights offset:0 atIndex:2];
+                [enc setBuffer:lw.w_down offset:0 atIndex:3];
+                [enc setBuffer:lw.w_down_sc offset:0 atIndex:4];
+                [enc setBuffer:lw.w_down_gs offset:0 atIndex:5];
+                [enc setBuffer:b_sub_out offset:0 atIndex:6];
+                [enc setBytes:&p length:sizeof(p) atIndex:7];
+                [enc dispatchThreadgroups:MTLSizeMake(1, (D + 15u) / 16u, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 prof_mark(kProfMoE);
             } else if (T == 1u && !moe_is_q && D <= 2048u && inter <= 512u && K <= 8u) {
                 Q4MoeNvfp4Params p{D, inter, K, E};
@@ -7261,8 +7380,7 @@ void Qwen4Model::forward_batch_decode_greedy(const int32_t* h_tokens, const int3
             }
         }
         for (int i = 0; i < B; ++i) impl_->ngram_record(h_slots[i], h_tokens + i, 1, h_positions[i]);
-        const bool can_batch = (B > 1 && !has_dup_slot && !impl_->nvme_embed_active &&
-                                !impl_->nvme_ple_active && !impl_->cold_moe_active && !impl_->kv_nvme_active &&
+        const bool can_batch = (B > 1 && !has_dup_slot && !impl_->cold_moe_active && !impl_->kv_nvme_active &&
                                 impl_->pso_argmax_batch_stage1 != nil && impl_->pso_argmax_batch_stage2 != nil);
         if (can_batch) {
             const int max_b = std::max(1, std::min(64, max_batch_tokens));
@@ -7274,6 +7392,8 @@ void Qwen4Model::forward_batch_decode_greedy(const int32_t* h_tokens, const int3
                     int pos = h_positions[off];
                     impl_->slots[slot_id].df2_precommitted_len = 0;
                     memcpy(impl_->b_tokens.contents, &h_tokens[off], sizeof(int32_t));
+                    impl_->stage_embed_nvme(cfg, &h_tokens[off], 1u);
+                    impl_->stage_ple_nvme(cfg, &h_tokens[off], 1u, slot_id);
                     id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
                     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
                     impl_->encode_forward_hidden(cb, enc, cfg, 1u, (uint32_t)pos, slot_id, false, (uint32_t)off);
@@ -7307,6 +7427,8 @@ void Qwen4Model::forward_batch_decode_greedy(const int32_t* h_tokens, const int3
                 }
                 impl_->ensure_batch_decode_bufs((uint32_t)chunk, (uint32_t)cfg.vocab_size, false);
                 memcpy(impl_->b_tokens.contents, h_tokens + off, sizeof(int32_t) * (size_t)chunk);
+                impl_->stage_embed_nvme(cfg, h_tokens + off, (uint32_t)chunk);
+                impl_->stage_ple_nvme_multi(cfg, h_tokens + off, h_slots + off, (uint32_t)chunk, nullptr);
                 id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
                 id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
                 impl_->encode_forward_hidden(cb, enc, cfg, (uint32_t)chunk, 0u, h_slots[off],
@@ -7394,8 +7516,7 @@ void Qwen4Model::forward_batch_decode_logits(const int32_t* h_tokens, const int3
             }
         }
         for (int i = 0; i < B; ++i) impl_->ngram_record(h_slots[i], h_tokens + i, 1, h_positions[i]);
-        const bool can_batch = (B > 1 && !has_dup_slot && !impl_->nvme_embed_active &&
-                                !impl_->nvme_ple_active && !impl_->cold_moe_active && !impl_->kv_nvme_active);
+        const bool can_batch = (B > 1 && !has_dup_slot && !impl_->cold_moe_active && !impl_->kv_nvme_active);
         if (can_batch) {
             const int max_b = std::max(1, std::min(64, max_batch_tokens));
             int off = 0;
@@ -7406,6 +7527,8 @@ void Qwen4Model::forward_batch_decode_logits(const int32_t* h_tokens, const int3
                     int pos = h_positions[off];
                     impl_->slots[slot_id].df2_precommitted_len = 0;
                     memcpy(impl_->b_tokens.contents, &h_tokens[off], sizeof(int32_t));
+                    impl_->stage_embed_nvme(cfg, &h_tokens[off], 1u);
+                    impl_->stage_ple_nvme(cfg, &h_tokens[off], 1u, slot_id);
                     id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
                     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
                     impl_->encode_forward_hidden(cb, enc, cfg, 1u, (uint32_t)pos, slot_id, false, (uint32_t)off);
@@ -7427,6 +7550,8 @@ void Qwen4Model::forward_batch_decode_logits(const int32_t* h_tokens, const int3
                 }
                 impl_->ensure_batch_decode_bufs((uint32_t)chunk, (uint32_t)cfg.vocab_size, true);
                 memcpy(impl_->b_tokens.contents, h_tokens + off, sizeof(int32_t) * (size_t)chunk);
+                impl_->stage_embed_nvme(cfg, h_tokens + off, (uint32_t)chunk);
+                impl_->stage_ple_nvme_multi(cfg, h_tokens + off, h_slots + off, (uint32_t)chunk, nullptr);
                 id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
                 id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
                 impl_->encode_forward_hidden(cb, enc, cfg, (uint32_t)chunk, 0u, h_slots[off],
@@ -7965,7 +8090,7 @@ void Qwen4Model::draft_tokens_batch(const int32_t* h_anchors, const int32_t* h_p
                                     const DFlash2SelectParams* h_sel_params,
                                     DraftTokenDist* h_out_q) {
     if (!impl_->df2_loaded || B_seq <= 0 || num_draft <= 0) return;
-    if (B_seq == 1 || impl_->nvme_embed_active ||
+    if (B_seq == 1 ||
         impl_->pso_df2_conv_batch == nil || impl_->pso_df2_gather_draft_rmsnorm == nil) {
         for (int b = 0; b < B_seq; ++b) {
             draft_tokens(h_anchors[b], h_pos[b], num_draft, h_out_drafts + b * num_draft, h_slots[b],
@@ -7992,11 +8117,40 @@ void Qwen4Model::draft_tokens_batch(const int32_t* h_anchors, const int32_t* h_p
             tids[(size_t)b * blk] = h_anchors[b];
             for (uint32_t i = 1u; i < blk; ++i) tids[(size_t)b * blk + i] = impl_->df2_mask_id;
         }
+        if (impl_->nvme_embed_active) {
+            const size_t row_bytes = static_cast<size_t>(D) * sizeof(uint16_t);
+            const int64_t vocab = static_cast<int64_t>(cfg.vocab_size);
+            uint8_t* dst = static_cast<uint8_t*>(impl_->df2_res.contents);
+            std::vector<uint8_t> mask_row(row_bytes, 0);
+            if (impl_->df2_mask_id >= 0 && static_cast<int64_t>(impl_->df2_mask_id) < vocab) {
+                SafetensorsFile::pread_resolved(
+                    impl_->embed_slice,
+                    static_cast<size_t>(impl_->df2_mask_id) * row_bytes,
+                    mask_row.data(),
+                    row_bytes);
+            }
+            for (int b = 0; b < B_seq; ++b) {
+                uint8_t* slot_dst = dst + (size_t)b * (size_t)blk * row_bytes;
+                int32_t anchor = h_anchors[b];
+                if (anchor >= 0 && static_cast<int64_t>(anchor) < vocab) {
+                    SafetensorsFile::pread_resolved(
+                        impl_->embed_slice,
+                        static_cast<size_t>(anchor) * row_bytes,
+                        slot_dst,
+                        row_bytes);
+                } else {
+                    std::memset(slot_dst, 0, row_bytes);
+                }
+                for (uint32_t i = 1u; i < blk; ++i) {
+                    std::memcpy(slot_dst + (size_t)i * row_bytes, mask_row.data(), row_bytes);
+                }
+            }
+        }
 
         id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
 
-        {
+        if (!impl_->nvme_embed_active) {
             uint32_t n = total_rows * D;
             if (impl_->embed_w.is_nvfp4) {
                 Q4EmbedNvfp4Params ep{total_rows, D, impl_->embed_w.w_gs};
@@ -8319,8 +8473,7 @@ void Qwen4Model::forward_batch_verify_greedy_ragged(const int32_t* h_tokens, con
         for (int i = 0; i < B; ++i) {
             impl_->ngram_record(h_slots[i], h_tokens + tok_offs[(size_t)i], h_lens[i], h_positions[i]);
         }
-        const bool can_batch = (B > 1 && !has_dup_slot && !impl_->nvme_embed_active &&
-                                !impl_->nvme_ple_active && !impl_->cold_moe_active && !impl_->kv_nvme_active &&
+        const bool can_batch = (B > 1 && !has_dup_slot && !impl_->cold_moe_active && !impl_->kv_nvme_active &&
                                 impl_->pso_argmax_batch_stage1 != nil && impl_->pso_argmax_batch_stage2 != nil);
         if (can_batch) {
             auto chunks = ink::plan_qwen4_verify_batch_chunks(h_lens, B, max_batch_tokens, 64);
@@ -8338,6 +8491,8 @@ void Qwen4Model::forward_batch_verify_greedy_ragged(const int32_t* h_tokens, con
                     sl.last_verify_L = len;
                     for (int i = 0; i < len; ++i) sl.h_verify_tokens[i] = tok_b[i];
                     memcpy(impl_->b_tokens.contents, tok_b, sizeof(int32_t) * (size_t)len);
+                    impl_->stage_embed_nvme(cfg, tok_b, (uint32_t)len);
+                    impl_->stage_ple_nvme(cfg, tok_b, (uint32_t)len, slot_id);
                     id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
                     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
                     impl_->encode_forward_hidden(cb, enc, cfg, (uint32_t)len, (uint32_t)start_pos, slot_id, true, (uint32_t)ch.token_offset);
@@ -8379,6 +8534,10 @@ void Qwen4Model::forward_batch_verify_greedy_ragged(const int32_t* h_tokens, con
                 }
                 impl_->ensure_batch_decode_bufs(total_T, (uint32_t)cfg.vocab_size, false);
                 memcpy(impl_->b_tokens.contents, h_tokens + ch.token_offset, sizeof(int32_t) * (size_t)total_T);
+                impl_->stage_embed_nvme(cfg, h_tokens + ch.token_offset, total_T);
+                impl_->stage_ple_nvme_multi(cfg, h_tokens + ch.token_offset,
+                                            h_slots + ch.seg_start, (uint32_t)ch.seg_count,
+                                            ch.local_offsets.data());
                 id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
                 id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
                 impl_->encode_forward_hidden(cb, enc, cfg, total_T, 0u, h_slots[ch.seg_start], true, (uint32_t)ch.token_offset,
@@ -8553,8 +8712,7 @@ void Qwen4Model::forward_batch_verify_sampled_ragged(
         for (int i = 0; i < B; ++i) {
             impl_->ngram_record(h_slots[i], h_tokens + tok_offs[(size_t)i], h_lens[i], h_positions[i]);
         }
-        const bool can_batch = (B > 1 && !has_dup_slot && !impl_->nvme_embed_active &&
-                                !impl_->nvme_ple_active && !impl_->cold_moe_active && !impl_->kv_nvme_active);
+        const bool can_batch = (B > 1 && !has_dup_slot && !impl_->cold_moe_active && !impl_->kv_nvme_active);
         if (can_batch) {
             auto chunks = ink::plan_qwen4_verify_batch_chunks(h_lens, B, max_batch_tokens, 64);
             for (const auto& ch : chunks) {
@@ -8571,6 +8729,8 @@ void Qwen4Model::forward_batch_verify_sampled_ragged(
                     sl.last_verify_L = len;
                     for (int i = 0; i < len; ++i) sl.h_verify_tokens[i] = tok_b[i];
                     memcpy(impl_->b_tokens.contents, tok_b, sizeof(int32_t) * (size_t)len);
+                    impl_->stage_embed_nvme(cfg, tok_b, (uint32_t)len);
+                    impl_->stage_ple_nvme(cfg, tok_b, (uint32_t)len, slot_id);
                     id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
                     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
                     impl_->encode_forward_hidden(cb, enc, cfg, (uint32_t)len, (uint32_t)start_pos, slot_id, true, (uint32_t)ch.token_offset);
@@ -8606,6 +8766,10 @@ void Qwen4Model::forward_batch_verify_sampled_ragged(
                 }
                 impl_->ensure_batch_decode_bufs(total_T, (uint32_t)cfg.vocab_size, true);
                 memcpy(impl_->b_tokens.contents, h_tokens + ch.token_offset, sizeof(int32_t) * (size_t)total_T);
+                impl_->stage_embed_nvme(cfg, h_tokens + ch.token_offset, total_T);
+                impl_->stage_ple_nvme_multi(cfg, h_tokens + ch.token_offset,
+                                            h_slots + ch.seg_start, (uint32_t)ch.seg_count,
+                                            ch.local_offsets.data());
                 id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
                 id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
                 impl_->encode_forward_hidden(cb, enc, cfg, total_T, 0u, h_slots[ch.seg_start], true, (uint32_t)ch.token_offset,
