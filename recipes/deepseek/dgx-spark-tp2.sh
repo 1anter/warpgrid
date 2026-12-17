@@ -17,7 +17,7 @@
 #
 # Notes:
 #   - Defaults to 8 resident 300K KV slots + 64 GiB NVMe prefix spill (--ssd-cache) for 9+ devs.
-#   - Defaults to COLD_MOE_PCT=10 (~9.5 GiB/rank freed via NVMe offload) for >=8-10 GiB OS headroom;
+#   - Defaults to COLD_MOE_PCT=5 (~4.8 GiB/rank freed via NVMe offload) for ~6.5-7.5 GiB OS headroom;
 #     set COLD_MOE_PCT=0 to keep 100% of routed experts resident in RAM.
 #   - On first run (no EXPERT_PROFILE yet), Rank 0 exports live expert routing hits to
 #     EXPERT_PROFILE; subsequent restarts automatically load it via --hot-experts with a stable
@@ -42,7 +42,7 @@ ROUTER_MIN_K="${ROUTER_MIN_K:-3}"
 SSD_CACHE_DIR="${SSD_CACHE_DIR:-/tmp/wg-ds-ssd-cache}"
 SSD_CACHE_GB="${SSD_CACHE_GB:-64}"
 RANK_CACHE_DIR="${RANK_CACHE_DIR:-}"
-COLD_MOE_PCT="${COLD_MOE_PCT:-10}"
+COLD_MOE_PCT="${COLD_MOE_PCT:-5}"
 MOE_NVME_DIR="${MOE_NVME_DIR:-${RANK_CACHE_DIR:-/tmp/wg-ds-cold-moe}}"
 EXPERT_PROFILE="${EXPERT_PROFILE:-${MOE_NVME_DIR}/expert-profile.txt}"
 REFRESH_EXPERT_PROFILE="${REFRESH_EXPERT_PROFILE:-0}"
