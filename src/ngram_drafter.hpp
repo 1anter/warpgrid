@@ -16,6 +16,24 @@ inline constexpr int kNgramProbeK = 2;
 inline constexpr int kNgramMinGateSteps = 3;
 inline constexpr float kNgramMinAcceptRate = 0.35f;
 
+enum class Qwen4SpecNgramBackend { Cuda, Metal, Rocm };
+
+inline constexpr Qwen4SpecNgramBackend kQwen4SpecNgramBuildBackend =
+#if defined(WARPGRID_METAL)
+    Qwen4SpecNgramBackend::Metal;
+#elif defined(WARPGRID_ROCM)
+    Qwen4SpecNgramBackend::Rocm;
+#else
+    Qwen4SpecNgramBackend::Cuda;
+#endif
+
+// Startup warning for --spec-ngram on Qwen4 safetensors; nullptr where the backend drafts with it.
+inline const char* qwen4_spec_ngram_warning(bool spec_ngram, Qwen4SpecNgramBackend backend) {
+    if (!spec_ngram || backend != Qwen4SpecNgramBackend::Rocm) return nullptr;
+    return "[warpgrid] warn: --spec-ngram is not wired for Qwen4 on ROCm (supported: GGUF, Qwen4 CUDA, "
+           "Qwen4 Apple Metal); ignoring it\n";
+}
+
 struct NgramGateState {
     int last_drafted = 0;
     int steps = 0;

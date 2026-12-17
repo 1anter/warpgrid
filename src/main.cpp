@@ -1780,11 +1780,7 @@ int main(int argc, char** argv) {
             qmodel.moe_tc_thresh = moe_tc_thresh;
             qmodel.spec_ngram = spec_ngram;
             int q4_chunk = max_chunk_explicit ? max_chunk : 4096;
-            if (spec_ngram) fprintf(stderr, "[warpgrid] --spec-ngram is only wired for Qwen4 on Apple Metal and GGUF models; ignoring it\n");
 #elif defined(WARPGRID_METAL)
-            if (spec_ngram) {
-                fprintf(stderr, "[warpgrid] warn: --spec-ngram is currently supported on GGUF and Qwen4 CUDA only\n");
-            }
             if (kv_dtype_str == "fp8") {
                 fprintf(stderr, "[warpgrid] warn: --kv-dtype fp8 is currently supported on Qwen4 CUDA only; using bf16\n");
             }
@@ -1803,9 +1799,6 @@ int main(int argc, char** argv) {
             qmodel.spec_ngram = spec_ngram;
             qmodel.set_think_tokens(tok.thinking_id, tok.thinking_end_id);
 #else
-            if (spec_ngram) {
-                fprintf(stderr, "[warpgrid] warn: --spec-ngram is currently supported on GGUF and Qwen4 CUDA only\n");
-            }
             if (kv_dtype_str == "fp8") {
                 fprintf(stderr, "[warpgrid] warn: --kv-dtype fp8 is currently supported on Qwen4 CUDA only; using bf16\n");
             }
@@ -1816,8 +1809,8 @@ int main(int argc, char** argv) {
             qmodel.ssd_cache_dir = ssd_cache_dir;
             qmodel.ssd_cache_gb = ssd_cache_gb;
             int q4_chunk = max_chunk_explicit ? max_chunk : 2048;
-            if (spec_ngram) fprintf(stderr, "[warpgrid] --spec-ngram is only wired for Qwen4 on Apple Metal and GGUF models; ignoring it\n");
 #endif
+            if (const char* w = ink::qwen4_spec_ngram_warning(spec_ngram, ink::kQwen4SpecNgramBuildBackend)) fputs(w, stderr);
             qmodel.dflash2_dir = dflash2_dir;
             qmodel.loop_sidecar_path = loop_sidecar_path;
             qmodel.loop_mode = loop_mode;

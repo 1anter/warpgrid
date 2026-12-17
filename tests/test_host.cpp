@@ -7221,6 +7221,28 @@ static void test_qwen4_memory_plan_for_drafter_dflash2_wins_uncharged() {
     EXPECT_TRUE(qwen4_memory_plans_equal(ink::plan_qwen4_metal_memory_for_drafter(boundary, false), boundary_ngram));
 }
 
+static void test_qwen4_spec_ngram_warning_matches_backend_wiring() {
+    using B = ink::Qwen4SpecNgramBackend;
+    for (B b : {B::Cuda, B::Metal, B::Rocm}) EXPECT_TRUE(ink::qwen4_spec_ngram_warning(false, b) == nullptr);
+    EXPECT_TRUE(ink::qwen4_spec_ngram_warning(true, B::Cuda) == nullptr);
+    EXPECT_TRUE(ink::qwen4_spec_ngram_warning(true, B::Metal) == nullptr);
+    const char* rocm = ink::qwen4_spec_ngram_warning(true, B::Rocm);
+    EXPECT_TRUE(rocm != nullptr);
+    const std::string w = rocm ? rocm : "";
+    EXPECT_TRUE(w.find("ROCm") != std::string::npos);
+    EXPECT_TRUE(w.find("ignoring it") != std::string::npos);
+    EXPECT_TRUE(w.find("Qwen4 CUDA") != std::string::npos);
+    EXPECT_TRUE(w.find("Qwen4 Apple Metal") != std::string::npos);
+    EXPECT_TRUE(w.find("GGUF") != std::string::npos);
+#if defined(WARPGRID_METAL)
+    EXPECT_TRUE(ink::kQwen4SpecNgramBuildBackend == B::Metal);
+#elif defined(WARPGRID_ROCM)
+    EXPECT_TRUE(ink::kQwen4SpecNgramBuildBackend == B::Rocm);
+#else
+    EXPECT_TRUE(ink::kQwen4SpecNgramBuildBackend == B::Cuda);
+#endif
+}
+
 static void test_qwen4_spec_drafter_selection() {
     using D = ink::Qwen4SpecDrafter;
     auto p = ink::select_qwen4_spec_drafter(false, 8, false, false, 0);
@@ -16785,6 +16807,7 @@ int main() {
     run_test("test_qwen4_memory_plan_spec_ngram_auto_kv_nvme_uses_snapshot_room", test_qwen4_memory_plan_spec_ngram_auto_kv_nvme_uses_snapshot_room);
     run_test("test_qwen4_memory_plan_for_drafter_dflash2_wins_uncharged", test_qwen4_memory_plan_for_drafter_dflash2_wins_uncharged);
     run_test("test_qwen4_spec_drafter_selection", test_qwen4_spec_drafter_selection);
+    run_test("test_qwen4_spec_ngram_warning_matches_backend_wiring", test_qwen4_spec_ngram_warning_matches_backend_wiring);
     run_test("test_qwen4_verify_batch_chunk_packing_uniform_and_ragged", test_qwen4_verify_batch_chunk_packing_uniform_and_ragged);
     run_test("test_qwen4_bf16_gemm_kernel_selection", test_qwen4_bf16_gemm_kernel_selection);
     run_test("test_metal_smallbox_cold_pool_cap", test_metal_smallbox_cold_pool_cap);
