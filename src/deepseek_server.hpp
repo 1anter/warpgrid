@@ -2082,6 +2082,13 @@ class DeepSeekOpenAIServer : public HttpServerBase {
 
     void handle_chat(socket_t fd, const json::Value& req) override {
         bool stream = req.contains("stream") && req["stream"].as_bool(false);
+        std::string req_err, req_param;
+        if (!validate_chat_request_params(req, req_err, req_param)) {
+            metrics_.on_request_error();
+            send_json(fd, 400, std::string("{\"error\":{\"message\":") + json::escape_str(req_err) +
+                               ",\"type\":\"invalid_request_error\",\"param\":" + json::escape_str(req_param) + "}}");
+            return;
+        }
         std::vector<std::string> stop_seqs;
         std::string stop_err;
         if (!parse_stop_sequences(req, stop_seqs, stop_err)) {

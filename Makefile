@@ -513,4 +513,7 @@ test-ultralight-dash-asan: tests/test_ultralight_dash.cpp src/ultralight_dash.hp
 clean-ultralight-dash:
 	rm -f warpgrid-tui warpgrid-dash tests/test_ultralight_dash tests/test_ultralight_dash_asan
 
-.PHONY: bench-test bench-render bench-check bench-pr test-spec16-host test-spec16-host-asan test-spec21-host test-spec21-host-asan test-spec23-host test-spec23-host-asan test-spec16-cuda test-spec17-cpu-miss test-spec18a test-spec18b-kv-fp8 test-spec19 test-spec20b test-ultralight-dash test-ultralight-dash-asan clean-ultralight-dash
+e2e-hardening:
+	python3 scripts/e2e_hardening_suite.py --base-url "$(or $(URL),http://127.0.0.1:8000)" $(if $(MODEL),--model "$(MODEL)",) $(if $(SKIP_VISION),--skip-vision,) $(if $(JSON_OUT),--json-out "$(JSON_OUT)",)
+
+.PHONY: bench-test bench-render bench-check bench-pr e2e-hardening test-spec16-host test-spec16-host-asan test-spec21-host test-spec21-host-asan test-spec23-host test-spec23-host-asan test-spec16-cuda test-spec17-cpu-miss test-spec18a test-spec18b-kv-fp8 test-spec19 test-spec20b test-ultralight-dash test-ultralight-dash-asan clean-ultralight-dash

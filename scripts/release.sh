@@ -30,6 +30,7 @@ SKIP_SPARK=0
 SKIP_TESTS=0
 DOGFOOD_URL="${WARPGRID_DOGFOOD_URL:-}"
 DOGFOOD_MULTI_DEV="${WARPGRID_DOGFOOD_MULTI_DEV:-}"
+DOGFOOD_SKIP_VISION="${WARPGRID_DOGFOOD_SKIP_VISION:-0}"
 SKIP_DOGFOOD=0
 ALLOW_DIRTY=0
 PUBLISH=0
@@ -56,6 +57,7 @@ Options:
   --skip-tests              Skip unit test suites (not recommended for production releases)
   --dogfood-url <url>       OpenAI /v1 URL to run scripts/dogfood_gate.py against (required for --publish)
   --dogfood-multi-dev <csv> Optional jittered multi-dev phases for larger boxes (e.g. "2,4,8")
+  --dogfood-skip-vision     Skip vision tests in scripts/e2e_hardening_suite.py (for text-only endpoints)
   --skip-dogfood            Skip the multi-turn agentic dogfood gate (staging only unless explicitly forced)
   --allow-dirty             Allow uncommitted changes (staging only; blocked with --publish)
   --draft                   Create GitHub release as a draft (implies --publish)
@@ -150,6 +152,10 @@ while [[ $# -gt 0 ]]; do
       [[ $# -ge 2 ]] || die "--dogfood-multi-dev requires an argument"
       DOGFOOD_MULTI_DEV="$2"
       shift 2
+      ;;
+    --dogfood-skip-vision)
+      DOGFOOD_SKIP_VISION=1
+      shift
       ;;
     --skip-dogfood)
       SKIP_DOGFOOD=1
@@ -335,6 +341,12 @@ if [[ "$SKIP_DOGFOOD" -eq 0 && -n "$DOGFOOD_URL" ]]; then
     DOGFOOD_ARGS+=(--multi-dev "$DOGFOOD_MULTI_DEV")
   fi
   python3 "$SCRIPT_DIR/dogfood_gate.py" "${DOGFOOD_ARGS[@]}"
+  log "Running 6-suite E2E inference hardening suite against $DOGFOOD_URL..."
+  HARDENING_ARGS=(--base-url "$DOGFOOD_URL" --json-out "$DIST_DIR/e2e-hardening-$TAG.json")
+  if [[ "$DOGFOOD_SKIP_VISION" -eq 1 ]]; then
+    HARDENING_ARGS+=(--skip-vision)
+  fi
+  python3 "$SCRIPT_DIR/e2e_hardening_suite.py" "${HARDENING_ARGS[@]}"
 fi
 
 # --- Step 5: Tag & Publish (only if --publish) ---

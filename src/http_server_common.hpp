@@ -137,6 +137,26 @@ struct RequestTelemetryInput {
 
 // Shared HTTP/SSE transport, authentication, CORS, observability routes, and
 // socket lifecycle base class for OpenAIServer<ModelT> and DeepSeekOpenAIServer.
+inline bool validate_chat_request_params(const json::Value& req, std::string& out_err, std::string& out_param) {
+    out_err.clear();
+    out_param.clear();
+    if (!req.contains("messages") || !req["messages"].is_array() || req["messages"].arr.empty()) {
+        out_err = "'messages' must be a non-empty array";
+        out_param = "messages";
+        return false;
+    }
+    for (const char* key : {"max_tokens", "max_completion_tokens"}) {
+        if (req.contains(key) && req[key].type != json::Value::Null) {
+            if (!req[key].is_number() || req[key].as_double(0.0) < 1.0) {
+                out_err = std::string("'") + key + "' must be an integer >= 1";
+                out_param = key;
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 inline int resolve_requested_max_tokens(const json::Value& req, int max_seq_len) {
     const int fallback = std::max(1, max_seq_len);
     if (req.contains("max_tokens") && req["max_tokens"].is_number()) {
@@ -557,9 +577,12 @@ public:
         choice["message"] = std::move(msg);
         choice["finish_reason"] = json::Value{json::Value::String, false, 0, finish_reason};
 
+        const auto created_sec = std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
         json::Value resp;
         resp["id"] = json::Value{json::Value::String, false, 0, "chatcmpl-warpgrid"};
         resp["object"] = json::Value{json::Value::String, false, 0, "chat.completion"};
+        resp["created"] = json::Value{json::Value::Number, false, static_cast<double>(created_sec)};
         resp["model"] = json::Value{json::Value::String, false, 0, served_name};
         resp["choices"].type = json::Value::Array;
         resp["choices"].arr.push_back(std::move(choice));

@@ -25366,6 +25366,44 @@ int main() {
             EXPECT_EQ(rows_on_img[h], rows_all_pad[h]);
         }
     });
+    run_test("chat_request_validation_created_and_tool_choice_none", []() {
+        std::string err, param;
+        EXPECT_TRUE(!ink::validate_chat_request_params(json::parse("{}"), err, param));
+        EXPECT_EQ(param, std::string("messages"));
+        EXPECT_TRUE(!ink::validate_chat_request_params(json::parse("{\"messages\":[]}"), err, param));
+        EXPECT_EQ(param, std::string("messages"));
+        EXPECT_TRUE(!ink::validate_chat_request_params(json::parse("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":0}"), err, param));
+        EXPECT_EQ(param, std::string("max_tokens"));
+        EXPECT_TRUE(!ink::validate_chat_request_params(json::parse("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":-5}"), err, param));
+        EXPECT_EQ(param, std::string("max_tokens"));
+        EXPECT_TRUE(!ink::validate_chat_request_params(json::parse("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_completion_tokens\":0}"), err, param));
+        EXPECT_EQ(param, std::string("max_completion_tokens"));
+        EXPECT_TRUE(ink::validate_chat_request_params(json::parse("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":16}"), err, param));
+
+        auto resp = ink::HttpServerBase::build_chat_completion_response("test-model", "hi", "", {}, "stop", 5, 1, 0);
+        EXPECT_TRUE(resp.contains("created"));
+        EXPECT_TRUE(resp["created"].is_number());
+        EXPECT_TRUE(resp["created"].as_i64(0) > 1700000000LL);
+
+        ink::Tokenizer ds_tok;
+        std::vector<std::string> vocab = {"<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>", "<｜User｜>", "<｜Assistant｜>", "<think>", "</think>"};
+        std::vector<int32_t> ttypes(vocab.size(), 3);
+        ds_tok.load_from_vectors(vocab, {}, ttypes, 0, 1, ink::ChatFormat::DeepSeek);
+        auto req_none = json::parse(
+            "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],"
+            "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"parameters\":{\"type\":\"object\"}}}],"
+            "\"tool_choice\":\"none\"}");
+        std::string p_none = ds_tok.render_chat_for_format(req_none);
+        EXPECT_TRUE(p_none.find("## Tools") == std::string::npos);
+        EXPECT_TRUE(p_none.find("DSML") == std::string::npos);
+
+        auto req_auto = json::parse(
+            "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],"
+            "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"parameters\":{\"type\":\"object\"}}}],"
+            "\"tool_choice\":\"auto\"}");
+        std::string p_auto = ds_tok.render_chat_for_format(req_auto);
+        EXPECT_TRUE(p_auto.find("## Tools") != std::string::npos);
+    });
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

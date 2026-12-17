@@ -2653,7 +2653,9 @@ public:
             const auto& ctk = req["chat_template_kwargs"];
             if (ctk.contains("drop_thinking")) drop_thinking = ctk["drop_thinking"].as_bool(true);
         }
-        bool has_tools = req.contains("tools") && req["tools"].is_array() && !req["tools"].arr.empty();
+        bool tool_choice_none = req.contains("tool_choice") && req["tool_choice"].is_string() &&
+                                req["tool_choice"].as_str() == "none";
+        bool has_tools = !tool_choice_none && req.contains("tools") && req["tools"].is_array() && !req["tools"].arr.empty();
         bool effective_drop = drop_thinking && !has_tools;
 
         auto build_tools_block = [&]() -> std::string {
