@@ -1045,9 +1045,14 @@ inline void step_thread_byte(const CompiledJsonSchema& schema, const PdaThread& 
 
         if (f.kind == PdaFrame::Kind::Value) {
             if (is_json_ws(b)) {
+                if (cur.stack.size() == 1) {
+                    if (f.count >= 2u) return;
+                    ++f.count;
+                }
                 push_unique_thread(out, std::move(cur));
                 return;
             }
+            f.count = 0;
             const auto& node = schema.nodes[f.node_id];
             if (node.kind == JsonSchemaNode::Kind::Any) {
                 const bool can_nest = static_cast<int>(cur.stack.size()) < kJsonSchemaMaxRuntimeDepth;

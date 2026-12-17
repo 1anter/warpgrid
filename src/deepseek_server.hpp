@@ -17,6 +17,7 @@
 #include <random>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 namespace ink {
@@ -2242,11 +2243,28 @@ class DeepSeekOpenAIServer : public HttpServerBase {
             tool_calls.push_back(std::move(tc));
         };
 
+        std::unordered_set<std::string> offered_tools;
+        if (req.contains("tools") && req["tools"].is_array()) {
+            for (const auto& t : req["tools"].arr) {
+                if (!t.is_object()) continue;
+                const auto& fn = (t.contains("function") && t["function"].is_object()) ? t["function"] : t;
+                if (fn.contains("name") && fn["name"].is_string()) {
+                    const std::string tname = fn["name"].as_str();
+                    if (!tname.empty()) offered_tools.insert(tname);
+                }
+            }
+        }
+        bool tool_choice_none = req.contains("tool_choice") && req["tool_choice"].is_string() &&
+                                req["tool_choice"].as_str() == "none";
+        const bool allow_dsml_tools = !offered_tools.empty() && !tool_choice_none;
+
         auto finish_dsml_buf = [&]() {
             if (tool_buf.empty()) return;
             auto parsed = Tokenizer::parse_deepseek_dsml_calls(tool_buf);
             for (const auto& kv : parsed) {
-                emit_tool_call(kv.first, kv.second);
+                if (allow_dsml_tools && offered_tools.count(kv.first) > 0) {
+                    emit_tool_call(kv.first, kv.second);
+                }
             }
             tool_buf.clear();
         };
@@ -2340,6 +2358,10 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                                 if (!after.empty()) dsml_pending += after;
                                 break;
                             }
+                        }
+                    } else if (!allow_dsml_tools) {
+                        if (!stop_triggered) {
+                            client_ok = emit_content_with_stop(piece);
                         }
                     } else {
                         dsml_pending += piece;

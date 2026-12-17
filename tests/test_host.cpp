@@ -25201,6 +25201,171 @@ int main() {
         p_cancel_cont.resize(4224, 6);
         EXPECT_EQ(ipc.compute_hit(1, p_cancel_cont, false, false, 0, &ds_reuse), 0);
     });
+    run_test("json_schema_root_bounds_leading_whitespace", []() {
+        ink::Tokenizer tok;
+        std::vector<std::string> vocab = {
+            "<eos>", "<think>", "</think>", "{", "}", "\"capital\"", ":", "\"Paris\"",
+            "\n", " ", "\t", "\n\n", "\n{"
+        };
+        std::vector<int32_t> ttypes(vocab.size(), 1);
+        ttypes[0] = 3; ttypes[1] = 3; ttypes[2] = 3;
+        tok.load_from_vectors(vocab, {}, ttypes, 0, 0, ink::ChatFormat::DeepSeek);
+        tok.think_end_id = 2;
+
+        ink::JsonSchemaVocabIndex vidx;
+        vidx.build(tok);
+        EXPECT_TRUE(vidx.ready());
+
+        std::string err;
+        auto schema = ink::JsonSchemaMatcher::compile_schema(json::parse(
+            "{\"type\":\"object\",\"properties\":{\"capital\":{\"type\":\"string\"}},\"required\":[\"capital\"],\"additionalProperties\":false}"),
+            err);
+        EXPECT_TRUE(schema != nullptr);
+
+        ink::JsonSchemaMatcher m(schema, &vidx, false, -1);
+        std::vector<float> logits(vocab.size(), 0.0f);
+        m.apply_mask(logits.data(), (int)logits.size());
+        EXPECT_TRUE(logits[3] == 0.0f);
+        EXPECT_TRUE(logits[8] == 0.0f);
+        EXPECT_TRUE(logits[11] == 0.0f);
+
+        m.on_token(11);
+        std::fill(logits.begin(), logits.end(), 0.0f);
+        m.apply_mask(logits.data(), (int)logits.size());
+        EXPECT_TRUE(logits[3] == 0.0f);
+        EXPECT_TRUE(logits[8] < -1e20f);
+        EXPECT_TRUE(logits[9] < -1e20f);
+        EXPECT_TRUE(logits[10] < -1e20f);
+        EXPECT_TRUE(logits[11] < -1e20f);
+        EXPECT_TRUE(logits[12] < -1e20f);
+
+        m.on_token(3);
+        std::fill(logits.begin(), logits.end(), 0.0f);
+        m.apply_mask(logits.data(), (int)logits.size());
+        EXPECT_TRUE(logits[5] == 0.0f);
+        EXPECT_TRUE(logits[8] == 0.0f);
+        EXPECT_TRUE(logits[9] == 0.0f);
+    });
+    run_test("deepseek_server_dsml_unoffered_tool_guard", []() {
+        struct MockDsToolBackend : public ink::ModelBackend {
+            std::vector<int32_t> script;
+            std::atomic<size_t> idx{0};
+            int32_t tok_eos = 129;
+
+            MockDsToolBackend() {
+                max_slots = 2;
+                max_seq_len = 2048;
+                max_batch_tokens = 256;
+                num_kv_blocks = 64;
+                num_snapshots = 0;
+            }
+            std::string arch_name() const override { return "deepseek41"; }
+            void load(const std::string&, int, int, int) override {}
+            void reset_cache(int) override {}
+            int32_t forward_and_greedy(const int32_t*, int, int, int) override {
+                idx.store(0, std::memory_order_relaxed);
+                return next_tok();
+            }
+            int32_t next_tok() {
+                size_t i = idx.fetch_add(1, std::memory_order_relaxed);
+                return (i < script.size()) ? script[i] : tok_eos;
+            }
+            void forward_batch_decode_greedy(const int32_t*, const int32_t*, const int32_t*,
+                                             int B, int32_t* h_out_tokens) override {
+                for (int b = 0; b < B; ++b) h_out_tokens[b] = next_tok();
+            }
+            void forward_logits(const int32_t*, int, int, std::vector<float>& h_logits, int) override {
+                h_logits.assign(256, -10.0f);
+                h_logits[(size_t)next_tok()] = 10.0f;
+            }
+        };
+
+        auto* tok = new ink::Tokenizer();
+        std::vector<std::string> vocab;
+        std::vector<int32_t> token_types;
+        for (int c = 0; c < 128; ++c) {
+            vocab.push_back(std::string(1, (char)c));
+            token_types.push_back(1);
+        }
+        const int32_t tok_bos = (int32_t)vocab.size();
+        vocab.push_back("<｜begin▁of▁sentence｜>"); token_types.push_back(3);
+        const int32_t tok_eos = (int32_t)vocab.size();
+        vocab.push_back("<｜end▁of▁sentence｜>"); token_types.push_back(3);
+        vocab.push_back("<｜System｜>"); token_types.push_back(3);
+        vocab.push_back("<｜User｜>"); token_types.push_back(3);
+        vocab.push_back("<｜Assistant｜>"); token_types.push_back(3);
+        vocab.push_back("<think>"); token_types.push_back(3);
+        const int32_t tok_think_end = (int32_t)vocab.size();
+        vocab.push_back("</think>"); token_types.push_back(3);
+        const int32_t tok_dsml_open = (int32_t)vocab.size();
+        vocab.push_back("<｜DSML｜ calls>"); token_types.push_back(1);
+        const int32_t tok_dsml_close = (int32_t)vocab.size();
+        vocab.push_back("</｜DSML｜ calls>"); token_types.push_back(1);
+        const int32_t tok_inv_img = (int32_t)vocab.size();
+        vocab.push_back("<｜DSML｜ invoke name=\"img_gen\"><｜DSML｜ parameter name=\"p\" string=\"true\">cat</｜DSML｜ parameter></｜DSML｜ invoke>"); token_types.push_back(1);
+        const int32_t tok_inv_wx = (int32_t)vocab.size();
+        vocab.push_back("<｜DSML｜ invoke name=\"get_weather\"><｜DSML｜ parameter name=\"city\" string=\"true\">Paris</｜DSML｜ parameter></｜DSML｜ invoke>"); token_types.push_back(1);
+        tok->load_from_vectors(vocab, {}, token_types, tok_bos, tok_eos, ink::ChatFormat::DeepSeek);
+        tok->think_start_id = tok->find_special_or_vocab("<think>", -1);
+        tok->think_end_id = tok_think_end;
+
+        auto* model = new MockDsToolBackend();
+        model->tok_eos = tok_eos;
+        int port = cov::start_server<MockDsToolBackend>([&](int p) {
+            return new ink::DeepSeekOpenAIServer(*model, *tok, "ds-tool-guard", p);
+        });
+        EXPECT_TRUE(port > 0);
+
+        model->script = {tok_think_end, tok_dsml_open, tok_inv_img, tok_dsml_close, tok_eos};
+        auto r_no_tools = cov::http_req(port, "POST", "/v1/chat/completions",
+                                        cov::chat_body("draw a cat", "\"temperature\":0,\"max_tokens\":16"));
+        EXPECT_EQ(r_no_tools.status, 200);
+        auto j_no_tools = json::parse(r_no_tools.body);
+        EXPECT_EQ(j_no_tools["choices"].arr[0]["finish_reason"].as_str(), std::string("stop"));
+        EXPECT_TRUE(!j_no_tools["choices"].arr[0]["message"].contains("tool_calls"));
+
+        const std::string with_wx_tool =
+            "\"temperature\":0,\"max_tokens\":16,\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"parameters\":{\"type\":\"object\"}}}]";
+        model->script = {tok_think_end, tok_dsml_open, tok_inv_img, tok_inv_wx, tok_dsml_close, tok_eos};
+        auto r_filtered = cov::http_req(port, "POST", "/v1/chat/completions",
+                                        cov::chat_body("weather in Paris", with_wx_tool));
+        EXPECT_EQ(r_filtered.status, 200);
+        auto j_filtered = json::parse(r_filtered.body);
+        EXPECT_EQ(j_filtered["choices"].arr[0]["finish_reason"].as_str(), std::string("tool_calls"));
+        const auto& tcs = j_filtered["choices"].arr[0]["message"]["tool_calls"];
+        EXPECT_EQ((int)tcs.arr.size(), 1);
+        EXPECT_EQ(tcs.arr[0]["function"]["name"].as_str(), std::string("get_weather"));
+    });
+    run_test("deepseek_engram_hash_blocks_image_tokens", []() {
+        ink::DeepSeekConfig cfg;
+        cfg.has_vision = true;
+        cfg.image_token_id = 5;
+        cfg.engram_pad_id = 2;
+        cfg.ple_ngram_size = 3;
+        cfg.ple_heads_per_ngram = 2;
+        cfg.ple_n_heads = 4;
+        cfg.ple_layer_multipliers = {11ULL, 23ULL, 37ULL};
+        cfg.ple_head_vocab_sizes = {101u, 103u, 107u, 109u};
+        cfg.ple_head_offsets = {0u, 101u, 204u, 311u};
+        cfg.engram_token_map = {10u, 20u, 30u, 40u, 50u, 60u, 70u};
+
+        std::vector<int32_t> hist_img = {3, 5, 5, 4};
+        std::vector<int32_t> hist_pad = {2, 2, 2, 4};
+        int32_t rows_img[4] = {}, rows_pad[4] = {};
+        cfg.engram_hash_token(0, hist_img, 3, rows_img);
+        cfg.engram_hash_token(0, hist_pad, 3, rows_pad);
+        for (int h = 0; h < 4; ++h) {
+            EXPECT_EQ(rows_img[h], rows_pad[h]);
+        }
+
+        int32_t rows_on_img[4] = {}, rows_all_pad[4] = {};
+        std::vector<int32_t> hist_all_pad = {2, 2, 2, 2};
+        cfg.engram_hash_token(0, hist_img, 2, rows_on_img);
+        cfg.engram_hash_token(0, hist_all_pad, 2, rows_all_pad);
+        for (int h = 0; h < 4; ++h) {
+            EXPECT_EQ(rows_on_img[h], rows_all_pad[h]);
+        }
+    });
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

@@ -182,6 +182,7 @@ struct CudaLayerWeights {
     float* ffn_norm = nullptr;
     CudaWeightBuf router;
     float* router_bias = nullptr;
+    float* router_bias_vl = nullptr;
     CudaWeightBuf ffn_gate_exps;
     CudaWeightBuf ffn_up_exps;
     CudaWeightBuf ffn_down_exps;
@@ -379,11 +380,13 @@ struct DeepSeekV41Model::Impl {
     struct SlotVisionState {
         uint16_t* d_embeds_bf16 = nullptr;
         int32_t* d_positions = nullptr;
+        std::vector<int32_t> h_positions;
         int n_tokens = 0;
         int cap_tokens = 0;
         void release() {
             if (d_embeds_bf16) { cudaFree(d_embeds_bf16); d_embeds_bf16 = nullptr; }
             if (d_positions) { cudaFree(d_positions); d_positions = nullptr; }
+            h_positions.clear();
             n_tokens = 0;
             cap_tokens = 0;
         }
@@ -393,6 +396,7 @@ struct DeepSeekV41Model::Impl {
     void clear_slot_vision_local(int slot_id) {
         if (slot_id >= 0 && (size_t)slot_id < slot_vision.size()) {
             slot_vision[(size_t)slot_id].n_tokens = 0;
+            slot_vision[(size_t)slot_id].h_positions.clear();
         }
     }
 
@@ -404,6 +408,7 @@ struct DeepSeekV41Model::Impl {
         auto& sv = slot_vision[(size_t)slot_id];
         if (n_toks <= 0) {
             sv.n_tokens = 0;
+            sv.h_positions.clear();
             return;
         }
         if (n_toks > sv.cap_tokens) {
@@ -412,6 +417,7 @@ struct DeepSeekV41Model::Impl {
             cuda_check(cudaMalloc(&sv.d_positions, (size_t)n_toks * sizeof(int32_t)), "slot_vision_pos");
             sv.cap_tokens = n_toks;
         }
+        sv.h_positions.assign(h_positions, h_positions + n_toks);
         cuda_check(cudaMemcpyAsync(sv.d_positions, h_positions, (size_t)n_toks * sizeof(int32_t),
                                    cudaMemcpyHostToDevice, stream), "slot_vision_pos_h2d");
         cuda_check(cudaMemcpyAsync(sv.d_embeds_bf16, h_or_d_embeds_bf16,
@@ -419,6 +425,24 @@ struct DeepSeekV41Model::Impl {
                                    embeds_on_device ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice, stream),
                    "slot_vision_embeds_copy");
         sv.n_tokens = n_toks;
+    }
+
+    bool prepare_chunk_image_mask(int slot_id, int start_pos, int T) {
+        if (slot_id < 0 || (size_t)slot_id >= slot_vision.size() || T <= 0 || !b_image_mask) return false;
+        const auto& sv = slot_vision[(size_t)slot_id];
+        if (sv.n_tokens <= 0 || sv.h_positions.empty()) return false;
+        std::vector<uint8_t> h_mask((size_t)T, 0u);
+        bool any = false;
+        for (int32_t p : sv.h_positions) {
+            if (p >= start_pos && p < start_pos + T) {
+                h_mask[(size_t)(p - start_pos)] = 1u;
+                any = true;
+            }
+        }
+        if (!any) return false;
+        cuda_check(cudaMemcpyAsync(b_image_mask, h_mask.data(), (size_t)T * sizeof(uint8_t),
+                                   cudaMemcpyHostToDevice, stream), "chunk_image_mask_h2d");
+        return true;
     }
 
     void scatter_slot_vision(int slot_id, int start_pos, int T, int text_D) {
@@ -704,6 +728,7 @@ struct DeepSeekV41Model::Impl {
     float* b_logits = nullptr;
     int32_t* b_argmax = nullptr;
     float* b_dummy_bias = nullptr;
+    uint8_t* b_image_mask = nullptr;
     float* b_exl3_xh = nullptr;
     int32_t* b_batch_slots = nullptr;
     int32_t* b_batch_pos = nullptr;
@@ -6434,6 +6459,7 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
     impl_->b_comp_new_kv = impl_->alloc_dev<float>(32u * (size_t)cfg.head_dim);
     impl_->b_comp_new_ik = impl_->alloc_dev<float>(32u * (size_t)std::max(1, cfg.index_head_dim));
     impl_->b_dummy_bias = impl_->alloc_dev<float>((size_t)std::max(1, cfg.n_routed_experts));
+    impl_->b_image_mask = impl_->alloc_dev<uint8_t>(Tmax);
 
     if (impl_->d_embed_bf16 == nullptr) {
         impl_->h_hidden.resize(Tmax * D);
@@ -7013,6 +7039,39 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
                     (!vis.blocks.empty() && vis.blocks[0].wo.is_exl3()) ? "EXL3" : "dense");
         }
     }
+    {
+        uint8_t load_vl_bias = 0u;
+        if (tp_size <= 1 || tp_rank == 0) {
+            load_vl_bias = (impl_->is_exl3 && cfg.has_vision && !disable_vision) ? 1u : 0u;
+            if (tp_size > 1) impl_->comm.ctrl.broadcast_bytes(&load_vl_bias, sizeof(load_vl_bias));
+        } else {
+            impl_->comm.ctrl.recv_bytes(&load_vl_bias, sizeof(load_vl_bias));
+        }
+        if (load_vl_bias) {
+            cfg.has_vision = true;
+            if ((tp_size <= 1 || tp_rank == 0) && !st_exl3.has("embed.weight")) st_exl3.open_dir(model_path);
+            int vl_bias_loaded = 0;
+            for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+                auto& lw = impl_->layers[(size_t)l];
+                if (lw.router.ptr == nullptr) continue;
+                std::string bname = "layers." + std::to_string(l) + ".ffn.gate.bias_vl";
+                uint8_t has_vl = 0;
+                if (tp_size <= 1 || tp_rank == 0) {
+                    has_vl = st_exl3.has(bname) ? 1u : 0u;
+                    if (tp_size > 1) impl_->comm.ctrl.broadcast_bytes(&has_vl, sizeof(has_vl));
+                } else {
+                    impl_->comm.ctrl.recv_bytes(&has_vl, sizeof(has_vl));
+                }
+                if (has_vl) {
+                    lw.router_bias_vl = impl_->load_st_f32(st_exl3, bname, true);
+                    ++vl_bias_loaded;
+                }
+            }
+            if (vl_bias_loaded > 0 && (tp_size <= 1 || tp_rank == 0)) {
+                fprintf(stderr, "[warpgrid] Loaded DeepSeek-V4.1 Vision MoE router bias_vl (%d layers)\n", vl_bias_loaded);
+            }
+        }
+    }
 
     size_t free_after = 0, total_after = 0;
     cudaMemGetInfo(&free_after, &total_after);
@@ -7404,6 +7463,7 @@ void DeepSeekV41Model::prepare_slot_vision(
         cuda_check(cudaMalloc(&sv.d_positions, (size_t)total_tokens * sizeof(int32_t)), "slot_vision_pos");
         sv.cap_tokens = total_tokens;
     }
+    sv.h_positions = positions;
     cuda_check(cudaMemcpyAsync(sv.d_positions, positions.data(), (size_t)total_tokens * sizeof(int32_t),
                                cudaMemcpyHostToDevice, impl_->stream), "slot_vision_pos_h2d");
 
@@ -7666,6 +7726,19 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
         ~PrefetchGuard() { try { e.wait_prefetch(); } catch (...) {} }
     } prefetch_guard{engram};
 
+    auto zero_engram_image_rows = [&](float* h_buf, size_t ple_dim_arg) {
+        if (!cfg.has_vision || bp.active || !h_tokens) return;
+        const auto& sv = impl_->slot_vision[(size_t)slot_id];
+        if (sv.n_tokens <= 0) return;
+        for (int t = 0; t < T; ++t) {
+            if (h_tokens[t] == cfg.image_token_id) {
+                std::memset(h_buf + (size_t)t * ple_dim_arg, 0, ple_dim_arg * sizeof(float));
+            }
+        }
+    };
+    const bool chunk_has_img = (!bp.active && cfg.has_vision)
+        ? impl_->prepare_chunk_image_mask(slot_id, start_pos, T)
+        : false;
     auto deliver_engram_layer = [&](int e_idx) {
         size_t ple_dim = (size_t)cfg.ple_n_heads * (size_t)cfg.ple_head_dim;
         if (tp_size <= 1 || tp_rank == 0) {
@@ -7709,6 +7782,7 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
                     dequant_row_fp32(pti.type, pbase + (size_t)all_rows[i] * pstride, dst, (size_t)cfg.ple_head_dim);
                 }
             }
+            zero_engram_image_rows(h_buf, ple_dim);
             cudaMemcpyAsync(impl_->b_engram_rows[(size_t)e_idx], h_buf,
                             (size_t)T * ple_dim * sizeof(float), cudaMemcpyHostToDevice, impl_->stream);
         }
@@ -7767,6 +7841,8 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
                 engram.lookup_two_layers_parallel(cfg.ple_layers[0], rows0.data(), impl_->h_engram_tmp.data(),
                                                   cfg.ple_layers[1], rows1.data(), impl_->h_engram_tmp_async.data(),
                                                   rows0.size(), (size_t)cfg.ple_head_dim);
+                zero_engram_image_rows(impl_->h_engram_tmp.data(), ple_dim);
+                zero_engram_image_rows(impl_->h_engram_tmp_async.data(), ple_dim);
                 cudaMemcpyAsync(impl_->b_engram_rows[0], impl_->h_engram_tmp.data(),
                                 (size_t)T * ple_dim * sizeof(float), cudaMemcpyHostToDevice, impl_->stream);
                 cudaMemcpyAsync(impl_->b_engram_rows[1], impl_->h_engram_tmp_async.data(),
@@ -7800,6 +7876,7 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
                             dequant_row_fp32(pti.type, pbase + (size_t)all_rows[i] * pstride, dst, (size_t)cfg.ple_head_dim);
                         }
                     }
+                    zero_engram_image_rows(h_buf, ple_dim);
                     cudaMemcpyAsync(impl_->b_engram_rows[e_idx], h_buf,
                                     (size_t)T * ple_dim * sizeof(float), cudaMemcpyHostToDevice, impl_->stream);
                 }
@@ -7882,7 +7959,7 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
     uint32_t n_rot = (uint32_t)std::max(0, cfg.n_rot);
     uint32_t topk_cap = (uint32_t)std::max(1, cfg.index_topk);
 
-    if (!bp.active && !impl_->graphs_disabled && !profile_stages && T >= 1 && T <= 8 && cfg.head_dim == 512) {
+    if (!bp.active && !chunk_has_img && !impl_->graphs_disabled && !profile_stages && T >= 1 && T <= 8 && cfg.head_dim == 512) {
         bool skip_indexer = (start_pos + T <= (int)topk_cap);
         uint32_t gkey = ((uint32_t)T * 4u + (uint32_t)impl_->lm_head_mode) * 2u + (skip_indexer ? 1u : 0u);
         if (!impl_->fwd_graph_warmed[gkey]) {
@@ -8628,6 +8705,7 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
                 size_t ple_dim = (size_t)cfg.ple_n_heads * (size_t)cfg.ple_head_dim;
                 if (tp_size <= 1 || tp_rank == 0) {
                     engram.wait_prefetch();
+                    zero_engram_image_rows(impl_->h_engram_tmp.data(), ple_dim);
                     cudaMemcpyAsync(impl_->b_engram_rows[0], impl_->h_engram_tmp.data(),
                                     (size_t)T * ple_dim * sizeof(float), cudaMemcpyHostToDevice, impl_->stream);
                 }
@@ -8663,6 +8741,7 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
                 size_t ple_dim = (size_t)cfg.ple_n_heads * (size_t)cfg.ple_head_dim;
                 if (tp_size <= 1 || tp_rank == 0) {
                     engram.wait_prefetch();
+                    zero_engram_image_rows(impl_->h_engram_tmp_async.data(), ple_dim);
                     cudaMemcpyAsync(impl_->b_engram_rows[1], impl_->h_engram_tmp_async.data(),
                                     (size_t)T * ple_dim * sizeof(float), cudaMemcpyHostToDevice, impl_->stream);
                 }
@@ -9489,11 +9568,14 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
         } else {
             impl_->run_linear(lw.router, impl_->b_norm, impl_->b_router_logits, (uint32_t)T);
         }
+        bool use_vl_bias = chunk_has_img && lw.router_bias_vl != nullptr;
         cuda_gguf::launch_router_sqrtsoftplus_topk(
             impl_->b_router_logits, lw.router_bias ? lw.router_bias : impl_->b_dummy_bias,
             impl_->b_topk_ids, impl_->b_topk_w, (uint32_t)T, (uint32_t)cfg.n_routed_experts,
             (uint32_t)cfg.num_experts_per_tok, lw.router_bias ? 1u : 0u, cfg.route_scale, impl_->stream,
-            router_top_p, (uint32_t)std::max(0, router_min_k));
+            router_top_p, (uint32_t)std::max(0, router_min_k),
+            use_vl_bias ? impl_->b_image_mask : nullptr,
+            use_vl_bias ? lw.router_bias_vl : nullptr);
 
         bool moe_accum_in_ar_bf16 = false;
         if (top_k_u > 0u && lw.ffn_gate_exps.groups > 0u) {

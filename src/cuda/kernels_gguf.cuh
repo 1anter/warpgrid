@@ -144,7 +144,8 @@ void launch_router_sqrtsoftplus_topk(const float* logits, const float* bias,
                                      int32_t* out_ids, float* out_w,
                                      uint32_t T, uint32_t E, uint32_t top_k,
                                      uint32_t has_bias, float route_scale, cudaStream_t stream,
-                                     float router_top_p = 1.0f, uint32_t router_min_k = 0u);
+                                     float router_top_p = 1.0f, uint32_t router_min_k = 0u,
+                                     const uint8_t* image_mask = nullptr, const float* bias_vl = nullptr);
 
 void launch_swiglu(const float* gate, const float* up, float* out, uint32_t n, float clamp_val, cudaStream_t stream);
 

@@ -2826,11 +2826,13 @@ __global__ void k_ds_router_sqrtsoftplus_topk(const float* logits, const float* 
                                               int32_t* out_ids, float* out_w,
                                               uint32_t T, uint32_t E, uint32_t top_k,
                                               uint32_t has_bias, float route_scale,
-                                              float router_top_p, uint32_t router_min_k) {
+                                              float router_top_p, uint32_t router_min_k,
+                                              const uint8_t* image_mask, const float* bias_vl) {
     uint32_t t = blockIdx.x;
     uint32_t lane = threadIdx.x;
     if (t >= T) return;
     const float* lp = logits + (size_t)t * E;
+    const float* bptr = (image_mask && bias_vl && image_mask[t]) ? bias_vl : bias;
     int32_t* ids = out_ids + (size_t)t * top_k;
     float* ws = out_w + (size_t)t * top_k;
 
@@ -2842,7 +2844,7 @@ __global__ void k_ds_router_sqrtsoftplus_topk(const float* logits, const float* 
             float sp = (x > 20.0f) ? x : log1pf(expf(x));
             float p = sqrtf(fmaxf(sp, 0.0f));
             s_p[e] = p;
-            s_s[e] = has_bias ? (p + bias[e]) : p;
+            s_s[e] = has_bias ? (p + bptr[e]) : p;
         }
         __syncwarp();
         float picked_w[16];
@@ -2898,7 +2900,7 @@ __global__ void k_ds_router_sqrtsoftplus_topk(const float* logits, const float* 
             float x = lp[e];
             float sp = (x > 20.0f) ? x : log1pf(expf(x));
             float p = sqrtf(fmaxf(sp, 0.0f));
-            float s = has_bias ? (p + bias[e]) : p;
+            float s = has_bias ? (p + bptr[e]) : p;
             if (s > best_s) {
                 best_s = s;
                 best_e = (int32_t)e;
@@ -5673,9 +5675,11 @@ void launch_router_sqrtsoftplus_topk(const float* logits, const float* bias,
                                      int32_t* out_ids, float* out_w,
                                      uint32_t T, uint32_t E, uint32_t top_k,
                                      uint32_t has_bias, float route_scale, cudaStream_t stream,
-                                     float router_top_p, uint32_t router_min_k) {
+                                     float router_top_p, uint32_t router_min_k,
+                                     const uint8_t* image_mask, const float* bias_vl) {
     k_ds_router_sqrtsoftplus_topk<<<T, 32, 0, stream>>>(
-        logits, bias, out_ids, out_w, T, E, top_k, has_bias, route_scale, router_top_p, router_min_k);
+        logits, bias, out_ids, out_w, T, E, top_k, has_bias, route_scale, router_top_p, router_min_k,
+        image_mask, bias_vl);
 }
 
 void launch_swiglu(const float* gate, const float* up, float* out, uint32_t n, float clamp_val, cudaStream_t stream) {

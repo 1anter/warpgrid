@@ -107,6 +107,7 @@ struct DeepSeekConfig {
 
         auto cid = [&](int32_t t) -> int64_t {
             if (t < 0 || (size_t)t >= engram_token_map.size()) return -1;
+            if (has_vision && t == image_token_id) return -1;
             return (int64_t)engram_token_map[(size_t)t];
         };
 
