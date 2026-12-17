@@ -636,7 +636,7 @@ public:
         }
         uint32_t extra = 0;
         if (out_mat_id_ >= 0 && !mats_[static_cast<size_t>(out_mat_id_)]->slices.empty()) {
-            extra += static_cast<uint32_t>(mats_[static_cast<size_t>(out_mat_id_)]->slices.size());
+            extra += static_cast<uint32_t>(mats_[static_cast<size_t>(out_mat_id_)]->slices.size()) * 16u;
         }
         const uint32_t need_dispatches = std::max<uint32_t>(2048u, static_cast<uint32_t>(g4_resident_layers_) * 40u + extra + 64u);
         res_batch_ = std::make_unique<wv::VkBatch>(*ctx_, need_dispatches);
@@ -644,7 +644,7 @@ public:
     }
 
     bool forward_resident_gemma4(const float* x_in, float* x_out, float* logits_out, int T, int start_pos,
-                                 bool compute_last_logits) {
+                                 bool compute_last_logits, bool compute_all_logits = false) {
         namespace wv = warpgrid::vulkan;
         std::lock_guard<std::mutex> lk(mu_);
         if (!ctx_ || g4_resident_layers_ <= 0 || T <= 0)
@@ -667,7 +667,7 @@ public:
         const wv::DeviceInfo& di = ctx_->info();
         const uint64_t max_tok_bytes = std::max<uint64_t>({uint64_t(D), uint64_t(I), uint64_t(max_qd), uint64_t(K_top) * Ie}) * 4ull;
         const int tmax = static_cast<int>(std::max<uint64_t>(
-            1, std::min<uint64_t>({64ull, uint64_t(di.max_wg_count[1]), uint64_t(di.max_wg_count[2]),
+            1, std::min<uint64_t>({compute_all_logits ? 16ull : 64ull, uint64_t(di.max_wg_count[1]), uint64_t(di.max_wg_count[2]),
                                    di.max_storage_buffer_range / std::max<uint64_t>(1, max_tok_bytes)})));
 
         auto dispatch_gemv = [&](int mat_id, wv::BufView xv, wv::BufView yv, bool acc, uint32_t tc) {
@@ -678,7 +678,10 @@ public:
         for (int t0 = 0; t0 < T; t0 += tmax) {
             const uint32_t tc = static_cast<uint32_t>(std::min(tmax, T - t0));
             const bool is_last_chunk = (t0 + (int)tc == T);
-            const bool do_head = compute_last_logits && is_last_chunk && out_norm_id_ >= 0 && out_mat_id_ >= 0 && logits_out != nullptr;
+            const bool do_all_head = compute_all_logits && out_norm_id_ >= 0 && out_mat_id_ >= 0 && logits_out != nullptr &&
+                                     (uint64_t(tc) * V * 4ull <= di.max_storage_buffer_range);
+            const bool do_head = do_all_head ||
+                                 (compute_last_logits && is_last_chunk && out_norm_id_ >= 0 && out_mat_id_ >= 0 && logits_out != nullptr);
 
             const uint64_t xb = uint64_t(tc) * D * 4ull;
             const uint64_t max_qb = uint64_t(tc) * max_qd * 4ull;
@@ -706,7 +709,7 @@ public:
             ensure(g4_mact_, mab, false);
             if (!rx_.host_mapped()) ensure(rsx_, xb, true);
             if (do_head) {
-                const uint64_t lb = uint64_t(V) * 4ull;
+                const uint64_t lb = uint64_t(do_all_head ? tc : 1u) * V * 4ull;
                 ensure(rlog_, lb, false);
                 if (!rlog_.host_mapped()) ensure(rslog_, lb, true);
             }
@@ -837,27 +840,33 @@ public:
             }
 
             if (do_head) {
-                const uint64_t last_off = uint64_t(tc - 1) * D * 4ull;
+                const uint32_t n_head_toks = do_all_head ? tc : 1u;
+                const uint64_t lb = uint64_t(n_head_toks) * V * 4ull;
                 k_->rmsnorm(*res_batch_, vx, *vecs_[static_cast<size_t>(out_norm_id_)], vxn, tc, D, g4_cfg_.rms_eps);
                 res_batch_->barrier();
-                const uint64_t align = std::max<uint64_t>(1, di.min_storage_offset_align);
-                const wv::BufView vlog(rlog_, 0, uint64_t(V) * 4ull);
-                if (last_off % align == 0) {
-                    const wv::BufView vxn_last(rxn_, last_off, uint64_t(D) * 4ull);
-                    dispatch_gemv(out_mat_id_, vxn_last, vlog, false, 1);
+                const wv::BufView vlog(rlog_, 0, lb);
+                if (do_all_head) {
+                    dispatch_gemv(out_mat_id_, vxn, vlog, false, tc);
                 } else {
-                    res_batch_->copy(rxn_, rx_, uint64_t(D) * 4ull, last_off, 0);
-                    res_batch_->barrier();
-                    const wv::BufView vxn0(rx_, 0, uint64_t(D) * 4ull);
-                    dispatch_gemv(out_mat_id_, vxn0, vlog, false, 1);
+                    const uint64_t last_off = uint64_t(tc - 1) * D * 4ull;
+                    const uint64_t align = std::max<uint64_t>(1, di.min_storage_offset_align);
+                    if (last_off % align == 0) {
+                        const wv::BufView vxn_last(rxn_, last_off, uint64_t(D) * 4ull);
+                        dispatch_gemv(out_mat_id_, vxn_last, vlog, false, 1);
+                    } else {
+                        res_batch_->copy(rxn_, rx_, uint64_t(D) * 4ull, last_off, 0);
+                        res_batch_->barrier();
+                        const wv::BufView vxn0(rx_, 0, uint64_t(D) * 4ull);
+                        dispatch_gemv(out_mat_id_, vxn0, vlog, false, 1);
+                    }
                 }
                 if (g4_cfg_.final_logit_softcapping > 0.0f) {
                     res_batch_->barrier();
-                    k_->softcap(*res_batch_, vlog, V, g4_cfg_.final_logit_softcapping);
+                    k_->softcap(*res_batch_, vlog, n_head_toks * V, g4_cfg_.final_logit_softcapping);
                 }
                 if (!rlog_.host_mapped()) {
                     res_batch_->barrier();
-                    res_batch_->copy(rlog_, rslog_, uint64_t(V) * 4ull);
+                    res_batch_->copy(rlog_, rslog_, lb);
                 }
             } else if (!rx_.host_mapped() && x_out) {
                 res_batch_->copy(rx_, rsx_, xb);
@@ -869,7 +878,11 @@ public:
 
             if (do_head) {
                 const float* src = static_cast<const float*>(rlog_.host_mapped() ? rlog_.mapped() : rslog_.mapped());
-                std::memcpy(logits_out, src, size_t(V) * 4);
+                if (do_all_head) {
+                    std::memcpy(logits_out + size_t(t0) * V, src, size_t(tc) * V * 4);
+                } else {
+                    std::memcpy(logits_out, src, size_t(V) * 4);
+                }
                 produced_logits = true;
             } else if (x_out) {
                 const float* src = static_cast<const float*>(rx_.host_mapped() ? rx_.mapped() : rsx_.mapped());

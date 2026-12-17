@@ -4133,15 +4133,23 @@ private:
             }
             if (contiguous) {
                 auto tr0 = clk::now();
-                const bool want_head = (n_res == cfg.num_layers && n_logits == 1 && logit_rows[0] == T - 1 && vk_->resident_gemma4_has_head());
-                if (want_head) logits_.resize((size_t)cfg.vocab_size);
+                bool want_all_head = (n_res == cfg.num_layers && n_logits == T && T > 1 && T <= 16 && vk_->resident_gemma4_has_head());
+                for (int i = 0; want_all_head && i < n_logits; ++i) {
+                    if (logit_rows[i] != i) want_all_head = false;
+                }
+                const bool want_last_head = (!want_all_head && n_res == cfg.num_layers && n_logits == 1 && logit_rows[0] == T - 1 && vk_->resident_gemma4_has_head());
+                const bool want_head = want_last_head || want_all_head;
+                if (want_head) logits_.resize((size_t)(want_all_head ? T : 1) * (size_t)cfg.vocab_size);
                 const bool got_logits = vk_->forward_resident_gemma4(
                     x_.data(), want_head ? nullptr : x_.data(),
-                    want_head ? logits_.data() : nullptr, T, pos[0], want_head);
+                    want_head ? logits_.data() : nullptr, T, pos[0], want_last_head, want_all_head);
                 if (profile_stages) prof_.proj_ms += ms(tr0, clk::now());
                 if (got_logits) {
-                    for (int vi = cfg.n_vocab_tokens; vi < cfg.vocab_size; ++vi)
-                        logits_[(size_t)vi] = -std::numeric_limits<float>::infinity();
+                    const int n_out = want_all_head ? T : 1;
+                    for (int ri = 0; ri < n_out; ++ri) {
+                        for (int vi = cfg.n_vocab_tokens; vi < cfg.vocab_size; ++vi)
+                            logits_[(size_t)ri * (size_t)cfg.vocab_size + (size_t)vi] = -std::numeric_limits<float>::infinity();
+                    }
                     if (profile_stages) prof_.steps += 1;
                     return;
                 }
