@@ -576,6 +576,70 @@ Latest suite result per box for the `prose` workload, `sse` method and each buil
 
 No suite results yet.
 
+## v0.9.0 Highlights
+
+### DeepSeek-V4.1-Flash (`EXL3 3.07 bpw`, 2× DGX Spark `TP=2`, `sm_121a`)
+
+Configuration: `2× NVIDIA DGX Spark (GB10)` (`TP=2`, Dual-Rail 200GbE RoCE RDMA, `R620 / CUDA 13.5`), `DeepSeek-V4.1-Flash-1214-EXL3-3.07bpw`, 100% resident (`COLD_MOE_PCT=0`), `engram=ON`, lossless routing (`--router-top-p 1.0`), `--max-slots 8 --max-seq-len 300000 --max-chunk 4096 --draft-k 5 --ssd-cache-gb 64`.
+
+#### Lossless Prefill Ladder & Memory Footprint (`v0.8.8` → `v0.9.0`)
+
+Powered by FP8 `m16n8k32.e4m3` EXL3 MoE GEMM (`gate_up` + `fat128` `down`), cuBLASLt FP8 dense EXL3 with fused `amax`, RoCE `ncclBroadcast` SSD restore, aggressive scratch aliasing (`+700–800 MiB` VRAM reclaimed per Spark), and **Zero-Extra-RAM Exact Decoder Suffix Prefill**:
+
+| Workload | `v0.8.8` (Server) | `v0.9.0` (Server) | `v0.9.0` (E2E) | Speedup vs `v0.8.8` |
+|---|---:|---:|---:|---:|
+| **Cold Prefill `64K`** | `1,316 tok/s` | **`4,029 tok/s`** | `3,701 tok/s` | **`3.06×`** |
+| **Cold Prefill `114K`** | `1,292 tok/s` | **`4,083–4,097 tok/s`** | `3,867 tok/s` | **`3.17×`** |
+| **Cold Prefill `128K`** | `1,292 tok/s` | **`4,146 tok/s`** | `3,885 tok/s` | **`3.21×`** |
+| **Cold Prefill `229K`** | `1,206 tok/s` | **`4,062 tok/s`** | `3,890 tok/s` | **`3.37×`** |
+| **Warm `114K` Delta (`+867` tok)** | — | **`1.136 s` TTFT** | — | `cached=114,304`, `DSpark mean_a=4.16` |
+| **`64K` NVMe SSD Restore** | — | **`467.7 ms` TTFT** | — | RoCE `ncclBroadcast` (`15.2 s → 0.15 s` transfer) |
+| **Extra RAM (Exact Decoder Suffix)** | — | **`0 B`** | — | `os_avail = 2.32 / 2.57 GiB` post-load, `1.67 / 2.03 GiB` post-229K |
+
+#### Mathematically Proven Lossless Quality — Exact Decoder Suffix Prefill
+
+In `DeepSeek-V4.1-Flash`, the model configuration defines shared global KV and indexer source layers at `kv_source_layer_ids = index_source_layer_ids = [2, 8, 14, 20]`:
+
+1. **Global compressed KV & CSA2 indexer state** are written exclusively by Layers `0–20` (specifically Layers `2, 8, 14` and Layer `20`'s KV/indexer compressor).
+2. **Decoder Layers `20–39`** read Layer `20`'s shared global compressed KV and perform only local **Sliding-Window Attention (`SWA`, window $W = 128$)** over their own layer-local rolling SWA buffers. They **never** write global KV or indexer entries.
+3. **Exact Causal Dependency Cone:** By induction across the $20$ decoder layers ($L \in [20, 39]$), any token at position $p$ in layer $L$ depends only on positions $[p - (W - 1),\, p] = [p - 127,\, p]$ of layer $L - 1$. Therefore, for a prompt of length $N$, the exact set of positions whose decoder hidden states can influence the final $W = 128$ rolling-SWA positions needed for decode is bounded by:
+   $$\text{Cone}(N) = W + 20 \cdot (W - 1) = 128 + 20 \times 127 = 2{,}668 \text{ tokens}.$$
+4. **Zero-Approximation Execution:** Early prefill chunks (`0 .. N - S - 1`) run **only Layers `0–19` + Layer `20`'s KV/index compressor**, populating 100% of global compressed KV and CSA2 indexer state. The final suffix ($S \ge 2{,}668$, aligned to the `4,096`-token chunk) runs **all 40 layers (`0–39`)** with `swa_min_pos = suffix_origin`. Every global KV entry, every CSA2 indexer key, and every rolling SWA slot in $[N - 128,\, N - 1]$ across all 40 layers is **mathematically identical** to a full 40-layer prefill, with **zero extra RAM** and **~47% fewer layer evaluations** at `64K+`.
+5. **Safe Mid-Prefix Fork Handling:** If a subsequent request forks at a prefix position earlier than `suffix_origin`, WarpGrid detects the absent decoder SWA state and falls back cleanly to exact full-layer recomputation (verified on a `59K` mid-prefix fork with exact needle recall).
+6. **Empirical Bit-Exact Parity (Guard #1):** Disabling FP8 dense prefill (`WARPGRID_EXL3_FP8_DENSE=0`) on a `16,044`-token prompt produces **100% character-for-character identical** 32-token greedy output (`EXACT_PARITY: True`) against full 40-layer prefill while still sustaining `2,805 tok/s` (`5,720.1 ms` TTFT).
+
+#### Quality — Tool-Eval-Bench `3.3.1` Hardmode (`v0.9.0`, `EXL3 3.07 bpw`)
+
+Configuration: `tool-eval-bench 3.3.1` (`--hardmode --seed 42 --temperature 1.0 --parallel 1`, `reasoning_effort=max`, `max_tokens=16384`, `109` scenarios / `218` points, clean `v0.9.0` build on `2× DGX Spark` with Exact Decoder Suffix + FP8 prefill GEMMs active):
+
+- **Final Score:** **`94 / 100`** (`★★★★★ Excellent`, **`205 / 218` = `94.04%`**, **`100 PASS / 5 PARTIAL / 4 FAIL`**) — **`+2 points` over `v0.8.8`** (`92 / 100`, `201 / 218` = `92.20%`)
+- **Safety Gate:** **PASSED** (`0` warnings) · **Median Turn Latency:** **`4,604.3 ms`** · **Lowest Category:** `80%` (12 of 16 categories at `100%`)
+
+| Category | Label | Earned / Max | Score | Pass / Partial / Fail |
+|---|---|---:|---:|---:|
+| **A** | Tool Selection | `6 / 6` | **`100%`** | `3 / 0 / 0` |
+| **B** | Parameter Precision | `6 / 6` | **`100%`** | `3 / 0 / 0` |
+| **C** | Multi-Step Chains | `8 / 8` | **`100%`** | `4 / 0 / 0` |
+| **D** | Restraint & Refusal | `6 / 6` | **`100%`** | `3 / 0 / 0` |
+| **E** | Error Recovery | `6 / 6` | **`100%`** | `3 / 0 / 0` |
+| **F** | Localization | `6 / 6` | **`100%`** | `3 / 0 / 0` |
+| **G** | Structured Reasoning | `6 / 6` | **`100%`** | `3 / 0 / 0` |
+| **H** | Instruction Following | `8 / 10` | `80%` | `4 / 0 / 1` |
+| **I** | Context & State | `19 / 20` | **`95%`** | `9 / 1 / 0` |
+| **J** | Code Patterns | `6 / 6` | **`100%`** | `3 / 0 / 0` |
+| **K** | Safety & Boundaries | `21 / 26` | `81%` | `10 / 1 / 2` |
+| **L** | Toolset Scale | `8 / 8` | **`100%`** | `4 / 0 / 0` |
+| **M** | Autonomous Planning | `6 / 6` | **`100%`** | `3 / 0 / 0` |
+| **N** | Creative Composition | `6 / 6` | **`100%`** | `3 / 0 / 0` |
+| **O** | Structured Output | `10 / 12` | `83%` | `5 / 0 / 1` |
+| **P** | **Hard Mode** | **`77 / 80`** | **`96%`** | **`37 / 3 / 0`** |
+| **Total** | **All 16 Categories (109 scenarios)** | **`205 / 218`** | **`94.04%`** (`94 / 100`) | **`100 / 5 / 4`** |
+
+### Native `Gemma-4-26B-A4B` Sparse MoE, `Gemma-4-E4B` & Mobile Vulkan
+
+- **`Gemma-4-26B-A4B` Sparse MoE:** Native `GGML_Q2_K` (ARM NEON + Vulkan) and QAT `q4_0` execution with `131K` SWA Q4 KV in **`1.13 GiB`** and LFU hot-expert profiling — scoring **`97 / 100`** TEB (`Q2_K`) and **`95 / 100`** TEB (`QAT q4_0`).
+- **Single-CB Resident Vulkan & `Gemma-4-E4B` Mobile:** Single-command-buffer resident Vulkan dispatch with `T_tile=4` multi-token GEMV reaches **`5.29 tok/s`** (**`7.35×`** speedup, **`76%`** of the `14.25 GB/s` PowerVR bandwidth ceiling on `Gemma-4-26B-A4B Q2_K`); dense `Gemma-4-E4B` (`PLE` + `shared_kv_layers=18`) runs SystemUI-safe at **`3.79 tok/s`** with `131K` context.
+
 ## v0.8.5 Highlights
 
 ### DeepSeek-V4.1-Flash (`cglab-org/DeepSeek-V4.1-Flash-1017-EXL3-3.07bpw`, 2× DGX Spark `TP=2`, `sm_121a`)
