@@ -25106,6 +25106,101 @@ int main() {
         const float got = ink::gguf::vec_dot(ink::gguf::GGML_Q2_K, raw.data(), x.data(), 512);
         EXPECT_TRUE(std::fabs((double)got - ref) < 1e-3);
     });
+    run_test("exact_decoder_suffix_prefill_and_min_valid_swa", []() {
+        constexpr int kMinSuffix = 128 + 20 * 127;
+        EXPECT_EQ(kMinSuffix, 2668);
+
+        auto p4k = ink::plan_exact_decoder_suffix_chunk(0, 4096, 4096, 0, kMinSuffix, 0, true, 64);
+        EXPECT_EQ(p4k.chunk_len, 4096);
+        EXPECT_TRUE(!p4k.encoder_only);
+        EXPECT_EQ(p4k.suffix_origin, 0);
+
+        int pos = 0, so = 0, enc_chunks = 0, full_chunks = 0;
+        while (pos < 65536) {
+            auto sp = ink::plan_exact_decoder_suffix_chunk(pos, 4096, 65536, 0, kMinSuffix, so, true, 64);
+            if (sp.encoder_only) {
+                ++enc_chunks;
+                so = sp.suffix_origin;
+            } else {
+                ++full_chunks;
+                EXPECT_EQ(sp.suffix_origin, 61440);
+                EXPECT_TRUE(65536 - pos >= kMinSuffix);
+            }
+            pos += sp.chunk_len;
+        }
+        EXPECT_EQ(enc_chunks, 15);
+        EXPECT_EQ(full_chunks, 1);
+
+        pos = 0; so = 0; enc_chunks = 0; full_chunks = 0;
+        while (pos < 62000) {
+            auto sp = ink::plan_exact_decoder_suffix_chunk(pos, 4096, 62000, 0, kMinSuffix, so, true, 64);
+            if (sp.encoder_only) {
+                ++enc_chunks;
+                so = sp.suffix_origin;
+            } else {
+                ++full_chunks;
+                EXPECT_EQ(sp.suffix_origin, 59328);
+                EXPECT_EQ(sp.chunk_len, 62000 - 59328);
+                EXPECT_TRUE(sp.chunk_len >= kMinSuffix);
+            }
+            pos += sp.chunk_len;
+        }
+        EXPECT_EQ(enc_chunks, 15);
+        EXPECT_EQ(full_chunks, 1);
+
+        auto cp_pre = ink::plan_exact_decoder_suffix_chunk(28672, 4096, 65536, 32768, kMinSuffix, 28672, true, 64);
+        EXPECT_EQ(cp_pre.chunk_len, 4096);
+        EXPECT_TRUE(!cp_pre.encoder_only);
+        EXPECT_EQ(cp_pre.suffix_origin, 28672);
+
+        auto dis = ink::plan_exact_decoder_suffix_chunk(0, 4096, 65536, 0, 0, 0, true, 64);
+        EXPECT_EQ(dis.chunk_len, 4096);
+        EXPECT_TRUE(!dis.encoder_only);
+
+        ink::SlotPrefixCache ipc;
+        ipc.init(2, 0, 128, 64, 128);
+        std::vector<int32_t> p1(115200, 7);
+        ipc.on_admit(0, 0);
+        ipc.record_tokens(0, 0, p1.data(), (int)p1.size());
+        int exact_swa_114k = ink::exact_decoder_suffix_min_valid_swa(110592, kMinSuffix, 128);
+        EXPECT_EQ(exact_swa_114k, 113132);
+        ipc.set_min_valid_swa(0, exact_swa_114k);
+        EXPECT_EQ(ipc.slot_min_valid_swa(0), exact_swa_114k);
+        EXPECT_TRUE(ipc.slot_swa_complete(0));
+
+        std::vector<int32_t> p_delta = p1;
+        p_delta.resize(115888, 9);
+        bool ds_reuse = false;
+        int hit_delta = ipc.compute_hit(0, p_delta, true, true, 115200, &ds_reuse);
+        EXPECT_EQ(hit_delta, 115200);
+        EXPECT_TRUE(ds_reuse);
+
+        std::vector<int32_t> p_warmup_fork(112000, 7);
+        for (size_t i = 111232; i < p_warmup_fork.size(); ++i) p_warmup_fork[i] = 11;
+        int hit_warmup = ipc.compute_hit(0, p_warmup_fork, true, true, 115200, &ds_reuse);
+        EXPECT_EQ(hit_warmup, 0);
+        EXPECT_TRUE(!ds_reuse);
+
+        std::vector<int32_t> p_exact_fork(114000, 7);
+        for (size_t i = 113280; i < p_exact_fork.size(); ++i) p_exact_fork[i] = 12;
+        int hit_exact = ipc.compute_hit(0, p_exact_fork, false, false, 0, &ds_reuse);
+        EXPECT_EQ(hit_exact, 113280);
+
+        std::vector<int32_t> p_fork(65000, 7);
+        for (size_t i = 60000; i < p_fork.size(); ++i) p_fork[i] = 13;
+        int hit_fork = ipc.compute_hit(0, p_fork, true, true, 115200, &ds_reuse);
+        EXPECT_EQ(hit_fork, 0);
+        EXPECT_TRUE(!ds_reuse);
+
+        std::vector<int32_t> p_cancelled(4096, 5);
+        ipc.on_admit(1, 0);
+        ipc.record_tokens(1, 0, p_cancelled.data(), (int)p_cancelled.size());
+        ipc.set_min_valid_swa(1, ink::exact_decoder_suffix_min_valid_swa(4096, kMinSuffix, 128));
+        EXPECT_TRUE(!ipc.slot_swa_complete(1));
+        std::vector<int32_t> p_cancel_cont = p_cancelled;
+        p_cancel_cont.resize(4224, 6);
+        EXPECT_EQ(ipc.compute_hit(1, p_cancel_cont, false, false, 0, &ds_reuse), 0);
+    });
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

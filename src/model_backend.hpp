@@ -64,6 +64,11 @@ public:
     }
 
     virtual int32_t forward_and_greedy(const int32_t* h_tokens, int T, int start_pos, int slot_id = 0) = 0;
+    virtual int exact_decoder_suffix_min_rows() const { return 0; }
+    virtual void set_prefill_decoder_suffix(bool encoder_only, int suffix_origin) {
+        (void)encoder_only;
+        (void)suffix_origin;
+    }
 
     virtual void forward_batch_decode_greedy(
         const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,

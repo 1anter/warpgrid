@@ -1393,6 +1393,25 @@ public:
         return victim;
     }
 
+    void set_min_valid_swa(int slot_id, int pos) {
+        if (slot_id < 0 || slot_id >= max_slots_ || pos <= 0) return;
+        if (pos > min_valid_swa_[(size_t)slot_id]) min_valid_swa_[(size_t)slot_id] = pos;
+    }
+
+    int slot_min_valid_swa(int slot_id) const {
+        if (slot_id < 0 || slot_id >= max_slots_) return 0;
+        return min_valid_swa_[(size_t)slot_id];
+    }
+
+    bool slot_swa_complete(int slot_id, int len = -1) const {
+        if (slot_id < 0 || slot_id >= max_slots_) return false;
+        int mvs = min_valid_swa_[(size_t)slot_id];
+        if (mvs <= 0) return true;
+        int valid_len = (len >= 0) ? len : (int)tokens_[(size_t)slot_id].size();
+        int earliest = (sliding_window_ > 0) ? std::max(0, valid_len - sliding_window_) : 0;
+        return earliest >= mvs;
+    }
+
     void restore_slot(int slot_id, const std::vector<int32_t>& toks) {
         if (slot_id < 0 || slot_id >= max_slots_) return;
         tokens_[(size_t)slot_id] = toks;
@@ -1403,5 +1422,49 @@ public:
         last_touch_[(size_t)slot_id] = ++clock_;
     }
 };
+
+struct ExactDecoderSuffixPlan {
+    int chunk_len = 0;
+    bool encoder_only = false;
+    int suffix_origin = 0;
+};
+
+inline int exact_decoder_suffix_min_valid_swa(int suffix_origin, int min_suffix_rows, int sliding_window) {
+    if (suffix_origin <= 0) return 0;
+    int warmup = (sliding_window > 0 && min_suffix_rows > sliding_window)
+                     ? (min_suffix_rows - sliding_window)
+                     : std::max(0, min_suffix_rows);
+    return suffix_origin + warmup;
+}
+
+inline ExactDecoderSuffixPlan plan_exact_decoder_suffix_chunk(
+    int p, int chunk, int plen, int next_cp, int min_suffix_rows,
+    int current_suffix_origin, bool allow_encoder_only, int block_align = 64) {
+    if (current_suffix_origin > p) current_suffix_origin = 0;
+    int n = std::min(chunk, plen - p);
+    if (next_cp > 0 && p < next_cp && p + n > next_cp) {
+        n = next_cp - p;
+    }
+    if (!allow_encoder_only || min_suffix_rows <= 0 || n <= 0) {
+        return {n, false, current_suffix_origin};
+    }
+    int target = (next_cp > 0 && p < next_cp && next_cp < plen) ? next_cp : plen;
+    if (target - p <= chunk) {
+        return {n, false, current_suffix_origin};
+    }
+    int align = std::max(1, block_align);
+    int max_enc_end = target - min_suffix_rows;
+    int enc_boundary = (max_enc_end > 0) ? ((max_enc_end / align) * align) : 0;
+    if (p < enc_boundary) {
+        if (p + n <= enc_boundary) {
+            return {n, true, p + n};
+        }
+        int enc_len = enc_boundary - p;
+        if (enc_len >= 512 && target - enc_boundary <= chunk) {
+            return {enc_len, true, enc_boundary};
+        }
+    }
+    return {n, false, current_suffix_origin};
+}
 
 } // namespace ink
