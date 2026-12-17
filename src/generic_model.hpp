@@ -1175,8 +1175,8 @@ public:
                 kv_page_tokens = kKvBlockSize;
             }
         }
-        num_kv_blocks = (int)std::min(full_blocks, cap_blocks);
-        num_snapshots = swa_ring_mode_ ? 0 : num_kv_blocks;
+        num_kv_blocks = all_gpu_g4_kv ? (int)full_blocks : (int)std::min(full_blocks, cap_blocks);
+        num_snapshots = (swa_ring_mode_ || all_gpu_g4_kv) ? 0 : num_kv_blocks;
         pool_blocks_.clear();
         pool_blocks_.resize((size_t)num_kv_blocks);
         pool_sinks_.clear();
@@ -3066,6 +3066,15 @@ private:
                 gdescs.push_back(gd);
                 kv_needed_total += kv_bytes_l;
             }
+            if (!gdescs.empty() && gdescs.size() < layers.size()) {
+                size_t cut = gdescs.size();
+                for (size_t l = cut; l < layers.size(); ++l) {
+                    if (!layers[l].has_kv && layers[l].kv_source >= 0 && (size_t)layers[l].kv_source < cut) {
+                        cut = (size_t)layers[l].kv_source;
+                    }
+                }
+                gdescs.resize(cut);
+            }
             if (!gdescs.empty()) {
                 int out_norm_id = -1;
                 if (gdescs.size() == layers.size()) {
@@ -3119,7 +3128,7 @@ private:
             return b;
         };
         size_t chosen_kl = 0;
-        if (!cfg.is_mla && cfg.expert_count == 0 && !layers.empty() && kvd > 0 && req_max_seq > 0 &&
+        if (!cfg.is_mla && !cfg.is_gemma4 && cfg.expert_count == 0 && !layers.empty() && kvd > 0 && req_max_seq > 0 &&
             cfg.head_dim % 4 == 0 && cfg.head_dim <= (int)warpgrid::vulkan::spirv::kAttnMaxHeadDim) {
             const bool can_quant = (cfg.head_dim % (int)warpgrid::vulkan::spirv::kKvQuantBlockElems) == 0;
             const std::vector<warpgrid::vulkan::VkKvFmt> candidates = vkb::resident_kv_candidates(
