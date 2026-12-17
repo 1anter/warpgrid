@@ -27,6 +27,7 @@ ErgoModel::~ErgoModel() {
         }
     }
     if (stream) cudaStreamSynchronize(stream);
+    cuda_exl3::clear_exl3_fp8_dense_scale_cache();
     if (peer_gone) {
         tp_comm.abort();
     } else {
