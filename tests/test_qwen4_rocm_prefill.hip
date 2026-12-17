@@ -17,6 +17,7 @@ int main(int argc, char** argv) {
     setenv("WARPGRID_Q4_COLD_POOL", "512", 1);
     setenv("WARPGRID_Q4_KV_STREAM", "1", 1);
     setenv("WARPGRID_Q4_KV_PREFETCH", "1", 1);
+    setenv("WARPGRID_Q4_KV_GATHER", "1", 1);
     setenv("WARPGRID_Q4_PREFILL_CHUNKS", "3", 1);
     ink::Qwen4Model model;
     model.load(argv[1], end + 1, chunk, 1);
@@ -46,12 +47,18 @@ int main(int argc, char** argv) {
     };
     // Both runs share the same weights. forward_logits synchronizes the
     // compute stream, including the last history upload, before returning.
+    if (!model.kv_gather) {
+        std::fprintf(stderr, "FAIL expected gfx1100 mapped KV gather\n");
+        return 1;
+    }
     const auto copy_stream = model.kv_copy_stream;
     model.kv_copy_stream = nullptr;
+    model.kv_gather = false;
     setenv("WARPGRID_Q4_WMMA_FAST", "0", 1);
     setenv("WARPGRID_Q4_QSA_TILED", "0", 1);
     const auto ref = run(chunk);
     model.kv_copy_stream = copy_stream;
+    model.kv_gather = true;
     setenv("WARPGRID_Q4_WMMA_FAST", "1", 1);
     setenv("WARPGRID_Q4_QSA_TILED", "1", 1);
     const auto got = run(model.prefill_mega_chunk_size());

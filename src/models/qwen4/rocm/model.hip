@@ -854,6 +854,14 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
 
     hipDeviceProp_t prop{};
     Q4_HIP_CHECK(hipGetDeviceProperties(&prop, 0));
+    const char* gather = std::getenv("WARPGRID_Q4_KV_GATHER");
+    const bool mapped_gfx1100 = max_slots == 1 && prop.canMapHostMemory && prop.warpSize == 32 &&
+        std::strncmp(prop.gcnArchName, "gfx1100", 7) == 0 &&
+        (!prop.gcnArchName[7] || prop.gcnArchName[7] == ':');
+    kv_gather = kv_stream && mapped_gfx1100 &&
+        cfg.head_dim == 256 && kv_heads_loc == 2 && cfg.indexer_compress_ratio == 4 &&
+        cfg.indexer_budget > 0 && cfg.indexer_budget % 4 == 0 &&
+        (!gather || std::atoi(gather) != 0);
     fprintf(stderr, "[warpgrid-qwen4-rocm] Loading %s on %s (%s, wave%d) | layers=%d (%d linear + %d full), E=%d top-%d, hc=%d, max_seq=%d, slots=%d, fast_fp8=%d\n",
             model_dir.c_str(), prop.name, prop.gcnArchName, prop.warpSize,
             cfg.num_hidden_layers, cfg.num_linear_layers(), cfg.num_full_layers(),
@@ -1458,6 +1466,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         sl.idx_k_tail.resize(n_full);
         sl.idx_comp_k.resize(n_full);
         if (kv_stream) { sl.k_mirror.assign(n_full, nullptr); sl.v_mirror.assign(n_full, nullptr); }
+        if (kv_gather) sl.mapped_kv.resize(n_full);
         for (int i = 0; i < n_full; ++i) {
             size_t kv_bytes = sizeof(__hip_bfloat16) * (size_t)max_seq_len * kv_heads_loc * cfg.head_dim;
             if (kv_stream) {
@@ -1468,8 +1477,15 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
                 // graphs and prefix snapshots cannot use these null pointers.
                 sl.k_cache[i] = nullptr;
                 sl.v_cache[i] = nullptr;
-                Q4_HIP_CHECK(hipHostMalloc((void**)&sl.k_mirror[i], kv_bytes, hipHostMallocDefault));
-                Q4_HIP_CHECK(hipHostMalloc((void**)&sl.v_mirror[i], kv_bytes, hipHostMallocDefault));
+                const unsigned flags = kv_gather ? hipHostMallocMapped : hipHostMallocDefault;
+                Q4_HIP_CHECK(hipHostMalloc((void**)&sl.k_mirror[i], kv_bytes, flags));
+                Q4_HIP_CHECK(hipHostMalloc((void**)&sl.v_mirror[i], kv_bytes, flags));
+                if (kv_gather) {
+                    void *k = nullptr, *v = nullptr;
+                    Q4_HIP_CHECK(hipHostGetDevicePointer(&k, sl.k_mirror[i], 0));
+                    Q4_HIP_CHECK(hipHostGetDevicePointer(&v, sl.v_mirror[i], 0));
+                    sl.mapped_kv[i] = {static_cast<const __hip_bfloat16*>(k), static_cast<const __hip_bfloat16*>(v)};
+                }
             } else {
                 sl.k_cache[i] = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(kv_bytes));
                 sl.v_cache[i] = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(kv_bytes));
@@ -1523,6 +1539,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
                 "prefetch=%d, prefix snapshots disabled\n",
                 2.0 * stage_bytes * n_full * max_slots / 1073741824.0,
                 2.0 * stage_bytes / 1073741824.0, int(kv_copy_stream != nullptr));
+        fprintf(stderr, "[warpgrid-qwen4-rocm] KV decode gather=%d\n", int(kv_gather));
     }
 
     d_ple_emb      = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * T * cfg.ple_embed_dim));
@@ -2774,6 +2791,8 @@ int Qwen4Model::forward_hidden(const int32_t* tokens, int count, int first_pos, 
     // each history upload after the previous attention has finished reading
     // it, overlapping the following MoE and linear layers. Join before QK prep.
     const bool prefetch = kv_copy_stream && count > 1 && first_pos > 0;
+    const bool gather_history = kv_gather && count == 1 && first_pos >= cfg.indexer_budget &&
+                                !save_verify_snaps && !df2.loaded;
     auto load_history = [&](int fi, hipStream_t dst_stream) {
         const size_t bytes = sizeof(__hip_bfloat16) * (size_t)first_pos * kv_dim;
         Q4_HIP_CHECK(hipMemcpyAsync(d_k_stage, sl.k_mirror[fi], bytes, hipMemcpyHostToDevice, dst_stream));
@@ -3098,15 +3117,13 @@ int Qwen4Model::forward_hidden(const int32_t* tokens, int count, int first_pos, 
             sync_mark(prof.full_proj_ms, ev0, ev1);
 
             mark_start();
-            // KV_STREAM: authoritative KV in host mirror; stage a single full-layer's
-            // KV in VRAM. DMA this layer's history mirror->stage, let qk_prep write the
-            // new T tokens into the stage, persist the new tokens stage->mirror. The
-            // stage holds identical bf16 bytes -> sparse_attn result is bit-exact.
+            // QK prep writes only the new rows, at their absolute positions.
+            // Sparse decode defers the history read until the selector has run.
             __hip_bfloat16* kc = sl.k_cache[lw.full_idx];
             __hip_bfloat16* vc = sl.v_cache[lw.full_idx];
             if (kv_stream) {
                 kc = d_k_stage; vc = d_v_stage;
-                if (start_pos == first_pos && first_pos > 0) {
+                if (!gather_history && start_pos == first_pos && first_pos > 0) {
                     if (prefetch) Q4_HIP_CHECK(hipStreamWaitEvent(stream, kv_stage_ready, 0));
                     else load_history(lw.full_idx, stream);
                 }
@@ -3134,7 +3151,7 @@ int Qwen4Model::forward_hidden(const int32_t* tokens, int count, int first_pos, 
                 d_idx_q, sl.idx_comp_k[lw.full_idx], d_qsa_scores, d_qsa_sel, d_attn_out,
                 T, start_pos, q_heads_loc, kv_heads_loc, cfg.head_dim,
                 cfg.indexer_n_heads, cfg.indexer_head_dim, cfg.indexer_compress_ratio, cfg.indexer_budget,
-                stream);
+                stream, gather_history ? &sl.mapped_kv[lw.full_idx] : nullptr);
             if (start_pos + T == first_pos + count) prefetch_history(lw.full_idx + 1);
             sync_mark(prof.full_attn_ms, ev0, ev1);
 

@@ -5125,6 +5125,68 @@ static void test_gfx1100_long_qsa() {
     check_prefill_variants("WARPGRID_Q4_QSA_TILED", "gfx1100_long_qsa_ties_exact", run);
 }
 
+// Poison the stage except for the token written by QK prep. The host copy
+// of that token deliberately differs, so accidentally fetching it will fail.
+static void test_gfx1100_decode_kv() {
+    constexpr int rows = 16388, kv = 2*256, dim = 16*256, budget = 2048;
+    constexpr size_t bytes = rows * kv * sizeof(__hip_bfloat16);
+    PrefillBuffers b;
+    std::mt19937 rng(401);
+    auto random_bf = [&]() { return h_f2bf((int(rng() % 257) - 128) / 256.f); };
+    auto bf = [&](int n) {
+        std::vector<__hip_bfloat16> data(n);
+        for (auto& v : data) v = random_bf();
+        return b.upload(data);
+    };
+    __hip_bfloat16* host = nullptr;
+    void* mapped = nullptr;
+    CHECK_HIP(hipHostMalloc(&host, 2 * bytes, hipHostMallocMapped));
+    CHECK_HIP(hipHostGetDevicePointer(&mapped, host, 0));
+    const auto* device = static_cast<const __hip_bfloat16*>(mapped);
+    ink::Qwen4MappedKV history{device, device + rows * kv};
+    for (int i = 0; i < 2 * rows * kv; ++i) host[i] = random_bf();
+    auto *q = bf(dim), *gate = bf(dim), *iq = bf(4*128), *ck = bf(rows/4*128);
+    auto *kc = b.alloc<__hip_bfloat16>(rows*kv), *vc = b.alloc<__hip_bfloat16>(rows*kv);
+    auto* out = b.alloc<__hip_bfloat16>(dim);
+    auto* scores = b.alloc<float>(rows/4);
+    auto* sel = b.alloc<int>(budget/4);
+    bool ok = true;
+    for (int pos : {2048, 2049, 2050, 2051, 2052, 8192, 16382, 16383, 16384, 16385, 16386, 16387}) {
+        if (pos == 16386) CHECK_HIP(hipMemset(iq, 0, 4*128*2)); // tied cutoff
+        auto run = [&](bool gather) {
+            if (gather) {
+                CHECK_HIP(hipMemset(kc, 0xff, bytes));
+                CHECK_HIP(hipMemset(vc, 0xff, bytes));
+            } else {
+                CHECK_HIP(hipMemcpy(kc, host, bytes, hipMemcpyHostToDevice));
+                CHECK_HIP(hipMemcpy(vc, host + rows * kv, bytes, hipMemcpyHostToDevice));
+            }
+            CHECK_HIP(hipMemset(kc + pos * kv, 0, kv * 2));
+            CHECK_HIP(hipMemset(vc + pos * kv, 0, kv * 2));
+            ink::launch_qwen4_sparse_attn(q, gate, kc, vc, iq, ck, scores, sel, out,
+                1, pos, 16, 2, 256, 4, 128, 4, budget, nullptr, gather ? &history : nullptr);
+            CHECK_HIP(hipDeviceSynchronize());
+            return std::pair{b.read(sel, budget/4), b.read(reinterpret_cast<uint16_t*>(out), dim)};
+        };
+        const auto ref = run(false);
+        const auto got = run(true);
+        ok &= got == ref;
+        for (uint16_t v : got.second) ok &= (v & 0x7f80) != 0x7f80;
+        if (pos > budget + 4) {
+            // No writes to unselected rows or to the current token.
+            const auto stage = b.read(reinterpret_cast<uint16_t*>(kc), (pos + 1) * kv);
+            for (int row = 0; row < pos; row += 4) {
+                if (row / 4 >= (pos + 1) / 4) continue;
+                if (std::find(got.first.begin(), got.first.end(), row / 4) == got.first.end())
+                    ok &= stage[row * kv] == 0xffff;
+            }
+            ok &= stage[pos * kv] == 0;
+        }
+    }
+    CHECK_HIP(hipHostFree(host));
+    check_true("gfx1100_decode_selected_kv_exact", ok);
+}
+
 int main() {
     hipDeviceProp_t prop{};
     CHECK_HIP(hipGetDeviceProperties(&prop, 0));
@@ -5156,6 +5218,7 @@ int main() {
     if (prop.warpSize == 32 && std::strncmp(prop.gcnArchName, "gfx1100", 7) == 0) {
         test_gfx1100_moe_prefill();
         test_gfx1100_long_qsa();
+        test_gfx1100_decode_kv();
     }
     test_qwen4_rocm_wave5_fused_parity();
     test_inkling_mi350x_optimizations(prop.warpSize == 64);

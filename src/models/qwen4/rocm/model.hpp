@@ -326,6 +326,7 @@ struct Qwen4SlotState {
     // per full-layer; VRAM holds only a shared per-layer stage (Qwen4Model::d_{k,v}_stage).
     std::vector<__hip_bfloat16*> k_mirror;
     std::vector<__hip_bfloat16*> v_mirror;
+    std::vector<Qwen4MappedKV> mapped_kv; // non-owning device aliases
     std::vector<__hip_bfloat16*> idx_k_tail; // [4, 128]
     std::vector<__hip_bfloat16*> idx_comp_k; // [max_seq_len / 4 + 2, 128]
 
@@ -517,6 +518,7 @@ public:
     // full-seq KV lives in host-mapped Qwen4SlotState::{k,v}_mirror. Prefill DMAs the
     // layer's history mirror->stage, writes new tokens into stage, persists stage->mirror.
     bool kv_stream = false;
+    bool kv_gather = false;
     hipStream_t kv_copy_stream = nullptr;
     hipEvent_t kv_stage_free = nullptr;
     hipEvent_t kv_stage_ready = nullptr;

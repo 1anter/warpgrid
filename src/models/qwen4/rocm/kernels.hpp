@@ -225,17 +225,24 @@ void launch_qwen4_qsa_prep_and_compress(
     int compress_ratio, float rope_theta, float eps, hipStream_t stream,
     __hip_bfloat16* snap_tail = nullptr);
 
+// Device aliases of the pinned, authoritative BF16 history for one layer.
+struct Qwen4MappedKV {
+    const __hip_bfloat16* k = nullptr;
+    const __hip_bfloat16* v = nullptr;
+};
+
 // Full Attention + QSA sparse attention + sigmoid(gate)
 // Attends causally to all tokens when total_len <= budget, or to top-(budget/4) QSA groups + tail when > budget
+// With mapped history, only the new token must already be in the device stage.
 void launch_qwen4_sparse_attn(
     const __hip_bfloat16* q, const __hip_bfloat16* gate,
-    const __hip_bfloat16* k_cache, const __hip_bfloat16* v_cache,
+    __hip_bfloat16* k_cache, __hip_bfloat16* v_cache,
     const __hip_bfloat16* idx_q, const __hip_bfloat16* comp_k_cache,
     float* d_group_scores, int32_t* d_selected_groups,
     __hip_bfloat16* out,
     int T, int start_pos, int Hq, int Hkv, int head_dim,
     int idx_heads, int idx_dim, int compress_ratio, int budget,
-    hipStream_t stream);
+    hipStream_t stream, const Qwen4MappedKV* history = nullptr);
 
 // HIP-Graph-safe T>=1 variants reading start_pos from device pointer d_pos
 void launch_qwen4_attn_qk_prep_dpos(

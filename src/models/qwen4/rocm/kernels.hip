@@ -3651,15 +3651,35 @@ __global__ void qwen4_sparse_attn_gqa8_gfx950_kernel(
 #endif
 }
 
+// One block per selected four-token group. Fetch both BF16 planes directly
+// from mapped RAM, keeping the absolute offsets expected by sparse attention.
+// The last group can include the token just written by QK prep. Never read
+// that token from the mirror or overwrite it in the device stage.
+__global__ void qwen4_gather_kv_gfx1100_kernel(
+    const int32_t* __restrict__ selected, int group_budget, int pos,
+    const uint4* __restrict__ host_k, const uint4* __restrict__ host_v,
+    uint4* __restrict__ stage_k, uint4* __restrict__ stage_v) {
+    constexpr int vectors_per_row = 2 * 256 / 8;
+    const int i = blockIdx.x;
+    const int group = i < group_budget ? selected[i] : pos / 4;
+    if (group < 0) return;
+    const int row = group * 4 + threadIdx.x / vectors_per_row;
+    if (row >= pos) return;
+    const size_t j = (size_t)row * vectors_per_row + threadIdx.x % vectors_per_row;
+    const uint4 k = host_k[j], v = host_v[j];
+    stage_k[j] = k;
+    stage_v[j] = v;
+}
+
 void launch_qwen4_sparse_attn(
     const __hip_bfloat16* q, const __hip_bfloat16* gate,
-    const __hip_bfloat16* k_cache, const __hip_bfloat16* v_cache,
+    __hip_bfloat16* k_cache, __hip_bfloat16* v_cache,
     const __hip_bfloat16* idx_q, const __hip_bfloat16* comp_k_cache,
     float* d_group_scores, int32_t* d_selected_groups,
     __hip_bfloat16* out,
     int T, int start_pos, int Hq, int Hkv, int head_dim,
     int idx_heads, int idx_dim, int compress_ratio, int budget,
-    hipStream_t stream) {
+    hipStream_t stream, const Qwen4MappedKV* history) {
     if (T <= 0) return;
     int max_pos = start_pos + T - 1;
     int group_budget = budget / compress_ratio;
@@ -3689,6 +3709,19 @@ void launch_qwen4_sparse_attn(
                                d_group_scores, d_selected_groups, T, start_pos, max_groups, compress_ratio, group_budget);
         }
         sel_ptr = d_selected_groups;
+    }
+    if (history) {
+        if (T != 1 || !sel_ptr || !history->k || !history->v ||
+            Hkv != 2 || head_dim != 256 || compress_ratio != 4)
+            throw std::invalid_argument("Qwen4 mapped KV requires sparse single-token decode with 2x256 KV and four-token groups");
+        // A tail of one contains only the current token. A full group is
+        // already handled by the selector, including when pos % 4 == 3.
+        const int tail = (start_pos + 1) % 4;
+        hipLaunchKernelGGL(qwen4_gather_kv_gfx1100_kernel,
+                           dim3(group_budget + (tail > 1)), dim3(256), 0, stream,
+                           sel_ptr, group_budget, start_pos,
+                           reinterpret_cast<const uint4*>(history->k), reinterpret_cast<const uint4*>(history->v),
+                           reinterpret_cast<uint4*>(k_cache), reinterpret_cast<uint4*>(v_cache));
     }
     if (head_dim == 256 && compress_ratio == 4 && Hq == Hkv * 8 && q4_host_is_gfx950() && T >= 16) {
         hipLaunchKernelGGL(qwen4_sparse_attn_gqa8_gfx950_kernel, dim3(T, Hkv), dim3(256), 0, stream,
