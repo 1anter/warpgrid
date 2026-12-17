@@ -716,7 +716,11 @@ void Qwen4Model::gemm_bf16(int M, int N, int K, const __hip_bfloat16* A, const _
                     hipStreamCaptureStatus cap_st = hipStreamCaptureStatusNone;
                     (void)hipStreamIsCapturing(stream, &cap_st);
                     int best = 0;
-                    if (cap_st == hipStreamCaptureStatusNone && returned > 1) {
+                    // Timing-based plan selection can change BF16 rounding
+                    // between processes. Allow reproducible short-prompt A/Bs.
+                    const char* tune = std::getenv("WARPGRID_Q4_BF16_AUTOTUNE");
+                    if (cap_st == hipStreamCaptureStatusNone && returned > 1 &&
+                        (!tune || std::atoi(tune) != 0)) {
                         float best_ms = 1e9f;
                         hipEvent_t e0 = nullptr, e1 = nullptr;
                         (void)hipEventCreate(&e0);

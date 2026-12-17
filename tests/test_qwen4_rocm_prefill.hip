@@ -8,8 +8,25 @@
 #include <vector>
 
 int main(int argc, char** argv) {
+    // Capture the logits of a short prompt for byte comparisons between
+    // processes. Reusing a model would also reuse its cached hipBLASLt plans.
+    if (argc == 4 && !std::strcmp(argv[2], "--short-logits")) {
+        ink::Qwen4Model model;
+        constexpr int n = 64;
+        model.load(argv[1], 2048, 2048, 1);
+        int32_t tokens[n];
+        for (int i = 0; i < n; ++i) tokens[i] = 1000 + i;
+        std::vector<float> logits;
+        model.forward_logits(tokens, n, 0, logits);
+        if (logits.size() != static_cast<size_t>(model.cfg.vocab_size)) return 1;
+        for (float x : logits) if (!std::isfinite(x)) return 1;
+        FILE* file = std::fopen(argv[3], "wb");
+        if (!file) return 1;
+        const auto written = std::fwrite(logits.data(), sizeof(float), logits.size(), file);
+        return std::fclose(file) == 0 && written == logits.size() ? 0 : 1;
+    }
     if (argc != 2) {
-        std::fprintf(stderr, "Usage: %s /path/to/qwen4-nvfp4\n", argv[0]);
+        std::fprintf(stderr, "Usage: %s /path/to/qwen4-nvfp4 [--short-logits FILE]\n", argv[0]);
         return 2;
     }
     constexpr int chunk = 2048;
