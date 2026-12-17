@@ -837,6 +837,204 @@ static void test_vision_preprocess_and_multimodal_render() {
     EXPECT_TRUE(rendered.find("<|message_user|><|content_text|>What color is this?<|end_message|>") != std::string::npos);
 }
 
+static void test_vision_webp_decode_and_error_handling() {
+    const std::string vp8l_1x1_red =
+        "data:image/webp;base64,UklGRhwAAABXRUJQVlA4TA8AAAAvAAAAAAcQ/Y/+ByKi/wEA";
+    const std::string vp8l_4x4_quad =
+        "data:image/webp;base64,UklGRiwAAABXRUJQVlA4TB8AAAAvA8AAAB8gEEjeHzqN+RcQFPwf3fxHZA/gWvAR/Q8GAA==";
+    const std::string vp8_4x4_quad =
+        "data:image/webp;base64,UklGRpAAAABXRUJQVlA4IIQAAABwAwCdASoEAAQAAIAIJbACdLoA1AD+AX4B+oG8HlIAFm1l1EAA/D//c2drf7gT/9kuBn8Jn+EWcANvwH/zmP+d4TlfjotFUAGSvyH/0b7/8qiu+X82X/8Th/0+F/zQTs//0ef+lzrI7jcOqsdWBRbvcbH/3Qt/+d4NHH/pwz7WXzIgAAA=";
+    const std::string vp8x_4x4_alpha =
+        "data:image/webp;base64,UklGRnYAAABXRUJQVlA4WAoAAAAQAAAAAwAAAwAAQUxQSBEAAAAAgP+A//+A/4CA/4D//4D/gABWUDggPgAAADACAJ0BKgQABAAAwBIloAJ0ugH4AAMhBvuAAP7/K97mnAnTxwUAi6OP/9HG/S4P0cb/0cb/5KZQuhr0AAAA";
+
+    std::vector<uint8_t> encoded;
+    std::vector<uint8_t> rgb;
+    int w = 0, h = 0;
+
+    EXPECT_TRUE(ink::decode_data_url_rgb(vp8l_1x1_red, encoded, rgb, w, h));
+    EXPECT_EQ(w, 1);
+    EXPECT_EQ(h, 1);
+    EXPECT_EQ(rgb.size(), (size_t)3);
+    EXPECT_EQ(rgb[0], 255);
+    EXPECT_EQ(rgb[1], 0);
+    EXPECT_EQ(rgb[2], 0);
+
+    ink::PreprocessedImage img;
+    EXPECT_TRUE(ink::decode_and_preprocess_image(vp8l_1x1_red, img, 576));
+    EXPECT_EQ(img.grid_h, 1);
+    EXPECT_EQ(img.grid_w, 1);
+    EXPECT_TRUE(img.patches_f32[0] > 0.9f);
+    EXPECT_TRUE(img.patches_f32[1] < -0.9f);
+    EXPECT_TRUE(img.patches_f32[2] < -0.9f);
+
+    EXPECT_TRUE(ink::decode_data_url_rgb(vp8l_4x4_quad, encoded, rgb, w, h));
+    EXPECT_EQ(w, 4);
+    EXPECT_EQ(h, 4);
+    EXPECT_EQ(rgb.size(), (size_t)(4 * 4 * 3));
+    EXPECT_EQ(rgb[(0 * 4 + 0) * 3 + 0], 255);
+    EXPECT_EQ(rgb[(0 * 4 + 0) * 3 + 1], 0);
+    EXPECT_EQ(rgb[(0 * 4 + 0) * 3 + 2], 0);
+    EXPECT_EQ(rgb[(0 * 4 + 3) * 3 + 0], 0);
+    EXPECT_EQ(rgb[(0 * 4 + 3) * 3 + 1], 255);
+    EXPECT_EQ(rgb[(0 * 4 + 3) * 3 + 2], 0);
+    EXPECT_EQ(rgb[(3 * 4 + 0) * 3 + 0], 0);
+    EXPECT_EQ(rgb[(3 * 4 + 0) * 3 + 1], 0);
+    EXPECT_EQ(rgb[(3 * 4 + 0) * 3 + 2], 255);
+    EXPECT_EQ(rgb[(3 * 4 + 3) * 3 + 0], 255);
+    EXPECT_EQ(rgb[(3 * 4 + 3) * 3 + 1], 255);
+    EXPECT_EQ(rgb[(3 * 4 + 3) * 3 + 2], 255);
+
+    std::vector<uint8_t> pure_rgb;
+    int pw = 0, ph = 0;
+    EXPECT_TRUE(ink::parse_data_url(vp8l_1x1_red, encoded));
+    EXPECT_TRUE(ink::decode_webp_vp8l_pure(encoded.data(), encoded.size(), pure_rgb, pw, ph));
+    EXPECT_EQ(pw, 1);
+    EXPECT_EQ(ph, 1);
+    EXPECT_EQ(pure_rgb[0], 255);
+    EXPECT_EQ(pure_rgb[1], 0);
+    EXPECT_EQ(pure_rgb[2], 0);
+
+    EXPECT_TRUE(ink::parse_data_url(vp8l_4x4_quad, encoded));
+    EXPECT_TRUE(ink::decode_webp_vp8l_pure(encoded.data(), encoded.size(), pure_rgb, pw, ph));
+    EXPECT_EQ(pw, 4);
+    EXPECT_EQ(ph, 4);
+    EXPECT_EQ(pure_rgb[(0 * 4 + 0) * 3 + 0], 255);
+    EXPECT_EQ(pure_rgb[(0 * 4 + 3) * 3 + 1], 255);
+    EXPECT_EQ(pure_rgb[(3 * 4 + 0) * 3 + 2], 255);
+    EXPECT_EQ(pure_rgb[(3 * 4 + 3) * 3 + 0], 255);
+
+    const std::string vp8l_16x16_grad =
+        "data:image/webp;base64,UklGRnAAAABXRUJQVlA4TGMAAAAvD8ADALkKRPQ/dhHR/wAbSZLaYPP+/3fxIOUCkjQUeCDFAMBECEPY90YYQQgRhBBBCBGEEEEIIwhhBqGwbRtkzPBGiOqwQoBaSpxcxHcEjcHmkpMFb8IsDo8PEnRmC//ubwoA";
+    EXPECT_TRUE(ink::parse_data_url(vp8l_16x16_grad, encoded));
+    EXPECT_TRUE(ink::decode_webp_vp8l_pure(encoded.data(), encoded.size(), pure_rgb, pw, ph));
+    EXPECT_EQ(pw, 16);
+    EXPECT_EQ(ph, 16);
+    for (int gy = 0; gy < 16; ++gy) {
+        for (int gx = 0; gx < 16; ++gx) {
+            size_t idx = (static_cast<size_t>(gy) * 16u + static_cast<size_t>(gx)) * 3u;
+            EXPECT_EQ(pure_rgb[idx + 0u], static_cast<uint8_t>((gx * 16 + gy * 3) & 255));
+            EXPECT_EQ(pure_rgb[idx + 1u], static_cast<uint8_t>((gy * 16 + gx * 5) & 255));
+            EXPECT_EQ(pure_rgb[idx + 2u], static_cast<uint8_t>(((gx ^ gy) * 15 + 40) & 255));
+        }
+    }
+
+    const std::string vp8l_desc_simple =
+        "data:image/webp;base64,UklGRhoAAABXRUJQVlA4TA4AAAAvAQAAADhyQQEK0P8CCA==";
+    EXPECT_TRUE(ink::parse_data_url(vp8l_desc_simple, encoded));
+    EXPECT_TRUE(ink::decode_webp_vp8l_pure(encoded.data(), encoded.size(), pure_rgb, pw, ph));
+    EXPECT_EQ(pw, 2);
+    EXPECT_EQ(ph, 1);
+    EXPECT_EQ(pure_rgb[1], 5);
+    EXPECT_EQ(pure_rgb[4], 200);
+
+    if (ink::webp_has_full_decoder()) {
+        EXPECT_TRUE(ink::decode_data_url_rgb(vp8_4x4_quad, encoded, rgb, w, h));
+        EXPECT_EQ(w, 4);
+        EXPECT_EQ(h, 4);
+        EXPECT_TRUE(rgb[(0 * 4 + 0) * 3 + 0] > 180);
+        EXPECT_TRUE(rgb[(0 * 4 + 3) * 3 + 1] > 180);
+        EXPECT_TRUE(rgb[(3 * 4 + 0) * 3 + 2] > 180);
+        EXPECT_TRUE(rgb[(3 * 4 + 3) * 3 + 0] > 180);
+
+        EXPECT_TRUE(ink::decode_data_url_rgb(vp8x_4x4_alpha, encoded, rgb, w, h));
+        EXPECT_EQ(w, 4);
+        EXPECT_EQ(h, 4);
+        EXPECT_EQ(rgb.size(), (size_t)(4 * 4 * 3));
+    }
+
+#ifdef __APPLE__
+    {
+        std::vector<uint8_t> iio_rgb;
+        int iw = 0, ih = 0;
+        EXPECT_TRUE(ink::parse_data_url(vp8_4x4_quad, encoded));
+        EXPECT_TRUE(ink::decode_webp_via_imageio(encoded.data(), encoded.size(), iio_rgb, iw, ih));
+        EXPECT_EQ(iw, 4);
+        EXPECT_EQ(ih, 4);
+        EXPECT_TRUE(iio_rgb[(0 * 4 + 0) * 3 + 0] > 180);
+        EXPECT_TRUE(ink::parse_data_url(vp8x_4x4_alpha, encoded));
+        EXPECT_TRUE(ink::decode_webp_via_imageio(encoded.data(), encoded.size(), iio_rgb, iw, ih));
+        EXPECT_EQ(iw, 4);
+        EXPECT_EQ(ih, 4);
+        EXPECT_TRUE(std::abs(static_cast<int>(iio_rgb[0]) - static_cast<int>(rgb[0])) <= 2);
+    }
+#endif
+
+    auto req = json::parse(std::string(R"JSON({
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": ")JSON") + vp8l_4x4_quad + R"JSON("}},
+                    {"type": "text", "text": "Describe screenshot"}
+                ]
+            }
+        ]
+    })JSON");
+    std::vector<ink::PreprocessedImage> imgs;
+    EXPECT_TRUE(ink::extract_and_preprocess_images(req, imgs, 576));
+    EXPECT_EQ(imgs.size(), (size_t)1);
+    EXPECT_EQ(imgs[0].grid_h, 1);
+    EXPECT_EQ(imgs[0].grid_w, 1);
+
+    std::vector<ink::PreprocessedImage> ds_imgs;
+    EXPECT_TRUE(ink::extract_and_preprocess_deepseek_images(req, ds_imgs));
+    EXPECT_EQ(ds_imgs.size(), (size_t)1);
+    EXPECT_TRUE(ds_imgs[0].total_tokens > 0);
+
+    auto encode_b64 = [](const std::vector<uint8_t>& bytes) {
+        static const char kTbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        std::string out;
+        out.reserve(((bytes.size() + 2) / 3) * 4);
+        for (size_t i = 0; i < bytes.size(); i += 3) {
+            uint32_t v = static_cast<uint32_t>(bytes[i]) << 16;
+            if (i + 1 < bytes.size()) v |= static_cast<uint32_t>(bytes[i + 1]) << 8;
+            if (i + 2 < bytes.size()) v |= static_cast<uint32_t>(bytes[i + 2]);
+            out.push_back(kTbl[(v >> 18) & 63]);
+            out.push_back(kTbl[(v >> 12) & 63]);
+            out.push_back((i + 1 < bytes.size()) ? kTbl[(v >> 6) & 63] : '=');
+            out.push_back((i + 2 < bytes.size()) ? kTbl[v & 63] : '=');
+        }
+        return std::string("data:image/webp;base64,") + out;
+    };
+
+    const std::vector<uint8_t> trunc_riff = {'R','I','F','F', 4,0,0,0, 'W','E','B'};
+    EXPECT_TRUE(!ink::decode_data_url_rgb(encode_b64(trunc_riff), encoded, rgb, w, h));
+
+    const std::vector<uint8_t> not_webp = {'R','I','F','F', 8,0,0,0, 'W','A','V','E', 0,0,0,0};
+    EXPECT_TRUE(!ink::decode_data_url_rgb(encode_b64(not_webp), encoded, rgb, w, h));
+
+    const std::vector<uint8_t> trunc_vp8l = {'R','I','F','F', 12,0,0,0, 'W','E','B','P', 'V','P','8','L', 4,0,0,0, 0x2f, 0,0};
+    EXPECT_TRUE(!ink::decode_data_url_rgb(encode_b64(trunc_vp8l), encoded, rgb, w, h));
+
+    const std::vector<uint8_t> huge_vp8x = {
+        'R','I','F','F', 22,0,0,0, 'W','E','B','P',
+        'V','P','8','X', 10,0,0,0, 0,0,0,0,
+        0x00, 0x40, 0x00,
+        0x00, 0x00, 0x00
+    };
+    EXPECT_TRUE(!ink::decode_data_url_rgb(encode_b64(huge_vp8x), encoded, rgb, w, h));
+
+    const std::vector<uint8_t> huge_pixels_vp8x = {
+        'R','I','F','F', 22,0,0,0, 'W','E','B','P',
+        'V','P','8','X', 10,0,0,0, 0,0,0,0,
+        0x0f, 0x27, 0x00,
+        0x0f, 0x27, 0x00
+    };
+    EXPECT_TRUE(!ink::decode_data_url_rgb(encode_b64(huge_pixels_vp8x), encoded, rgb, w, h));
+
+    const std::vector<uint8_t> corrupt_vp8l = {
+        'R','I','F','F', 20,0,0,0, 'W','E','B','P',
+        'V','P','8','L', 8,0,0,0, 0x2f, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff
+    };
+    EXPECT_TRUE(!ink::decode_data_url_rgb(encode_b64(corrupt_vp8l), encoded, rgb, w, h));
+
+    const std::vector<uint8_t> corrupt_vp8 = {
+        'R','I','F','F', 22,0,0,0, 'W','E','B','P',
+        'V','P','8',' ', 10,0,0,0, 0x00, 0x00, 0x00, 0x9d, 0x01, 0x2a, 0x04, 0x00, 0x04, 0x00
+    };
+    EXPECT_TRUE(!ink::decode_data_url_rgb(encode_b64(corrupt_vp8), encoded, rgb, w, h));
+}
+
 static void test_qwen4_vision_config_preprocess_and_chat() {
     std::string cfg_path = (std::filesystem::temp_directory_path() /
                             ("warpgrid_test_qwen4_vis_" + std::to_string((int)getpid()) + ".json")).string();
@@ -16496,6 +16694,7 @@ int main() {
     run_test("test_tokenizer_render_chat_and_tools", test_tokenizer_render_chat_and_tools);
     run_test("test_tokenizer_render_chat_multiturn_tool_calls", test_tokenizer_render_chat_multiturn_tool_calls);
     run_test("test_vision_preprocess_and_multimodal_render", test_vision_preprocess_and_multimodal_render);
+    run_test("test_vision_webp_decode_and_error_handling", test_vision_webp_decode_and_error_handling);
     run_test("test_qwen4_vision_config_preprocess_and_chat", test_qwen4_vision_config_preprocess_and_chat);
     run_test("test_tokenizer_bpe_roundtrip_synthetic", test_tokenizer_bpe_roundtrip_synthetic);
     run_test("test_tokenizer_encode_chat_literal_special_tokens", test_tokenizer_encode_chat_literal_special_tokens);
