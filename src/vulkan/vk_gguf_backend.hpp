@@ -1032,9 +1032,10 @@ public:
         out_norm_id_ = -1;
         out_mat_id_ = -1;
         if (!ctx_ || descs.empty() || rc.max_kv_seq <= 0) return 0;
-        if (rc.head_dim % 4 != 0 || rc.head_dim > (int)wv::spirv::kAttnMaxHeadDim) return 0;
         const warpgrid::vulkan::VkKvFmt eff_kv_fmt =
             (rc.kv_fmt == wv::VkKvFmt::Q4 && rc.has_qkv_bias) ? wv::VkKvFmt::Q8 : rc.kv_fmt;
+        const int max_hd = (eff_kv_fmt == wv::VkKvFmt::Q4) ? (int)wv::spirv::kAttnMaxHeadDim : 256;
+        if (rc.head_dim % 4 != 0 || rc.head_dim > max_hd) return 0;
         if (eff_kv_fmt != wv::VkKvFmt::F32 && (rc.head_dim % (int)wv::spirv::kKvQuantBlockElems) != 0) return 0;
         if (rc.num_kv_heads <= 0 || rc.num_heads % rc.num_kv_heads != 0) return 0;
 

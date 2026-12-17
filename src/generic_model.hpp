@@ -1455,11 +1455,19 @@ public:
     // All-position logits [T, vocab] (used by tests / perplexity tooling).
     void forward_all_logits(const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits, int slot_id = 0) {
         std::lock_guard<std::mutex> lk(mu_);
-        std::vector<int32_t> slots((size_t)T, slot_id), pos((size_t)T);
-        std::vector<int> rows((size_t)T);
-        for (int t = 0; t < T; ++t) { pos[(size_t)t] = start_pos + t; rows[(size_t)t] = t; }
-        forward_core(h_tokens, slots.data(), pos.data(), T, rows.data(), T);
-        h_logits.assign(logits_.begin(), logits_.begin() + (size_t)T * cfg.vocab_size);
+        const int step = (swa_ring_mode_ && swa_ring_cap_ > cfg.sliding_window_size)
+                             ? std::max(1, swa_ring_cap_ - cfg.sliding_window_size)
+                             : std::max(1, T);
+        h_logits.resize((size_t)T * cfg.vocab_size);
+        for (int off = 0; off < T; off += step) {
+            const int n = std::min(step, T - off);
+            std::vector<int32_t> slots((size_t)n, slot_id), pos((size_t)n);
+            std::vector<int> rows((size_t)n);
+            for (int t = 0; t < n; ++t) { pos[(size_t)t] = start_pos + off + t; rows[(size_t)t] = t; }
+            forward_core(h_tokens + off, slots.data(), pos.data(), n, rows.data(), n);
+            std::memcpy(h_logits.data() + (size_t)off * cfg.vocab_size, logits_.data(),
+                        (size_t)n * cfg.vocab_size * sizeof(float));
+        }
     }
 
     void forward_batch_decode_greedy(const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
@@ -3129,7 +3137,7 @@ private:
         };
         size_t chosen_kl = 0;
         if (!cfg.is_mla && !cfg.is_gemma4 && cfg.expert_count == 0 && !layers.empty() && kvd > 0 && req_max_seq > 0 &&
-            cfg.head_dim % 4 == 0 && cfg.head_dim <= (int)warpgrid::vulkan::spirv::kAttnMaxHeadDim) {
+            cfg.head_dim % 4 == 0 && cfg.head_dim <= 256) {
             const bool can_quant = (cfg.head_dim % (int)warpgrid::vulkan::spirv::kKvQuantBlockElems) == 0;
             const std::vector<warpgrid::vulkan::VkKvFmt> candidates = vkb::resident_kv_candidates(
                 can_quant, kv_type == KvCacheType::Q4, kv_type == KvCacheType::Q8, vulkan_kv_fp16, kvd % 2 == 0, has_qkv_bias);

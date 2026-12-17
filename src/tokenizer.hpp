@@ -2299,7 +2299,15 @@ public:
                     emit_gstr(val["description"].as_str());
                     add_comma = true;
                 }
-                const std::string utype = (val.contains("type") && val["type"].is_string()) ? upper_ascii(val["type"].as_str()) : "";
+                std::string utype;
+                if (val.contains("type")) {
+                    if (val["type"].is_string()) utype = upper_ascii(val["type"].as_str());
+                    else if (val["type"].is_array()) {
+                        for (const auto& tv : val["type"].arr) {
+                            if (tv.is_string() && upper_ascii(tv.as_str()) != "NULL") { utype = upper_ascii(tv.as_str()); break; }
+                        }
+                    }
+                }
                 if (utype == "STRING" && val.contains("enum") && val["enum"].is_array() && !val["enum"].arr.empty()) {
                     if (add_comma) lit(","); else add_comma = true;
                     lit("enum:");

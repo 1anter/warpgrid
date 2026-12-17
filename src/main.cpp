@@ -283,6 +283,7 @@ int run_generic_model(GenericRunOptions o, const ink::ModelFamilyInfo& fam) {
     server.set_bind_host(o.bind_host);
     ink::SignalShutdownGuard sig_guard(server);
     server.run();
+    if (!o.export_expert_profile_path.empty()) model.export_expert_profile(o.export_expert_profile_path);
     return 0;
 }
 
