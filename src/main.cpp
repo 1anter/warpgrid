@@ -273,16 +273,18 @@ int run_generic_model(GenericRunOptions o, const ink::ModelFamilyInfo& fam) {
         return 0;
     }
 
-    ink::OpenAIServer<ink::GenericTransformerModel> server(
-        model, tok, o.served_name, o.port, o.otlp_endpoint, o.api_key,
-        o.default_temp, o.default_top_p, o.verbose, o.loop_stop, o.default_thinking_budget,
-        o.default_min_p, o.default_dry_multiplier, o.default_dry_base,
-        o.default_dry_allowed_length, o.default_dry_penalty_last_n, o.dashboard,
-        o.dashboard_cors_origin, o.loop_action, o.loop_nudge, o.loop_tool_threshold,
-        o.default_top_k, o.default_reserve_answer_tokens);
-    server.set_bind_host(o.bind_host);
-    ink::SignalShutdownGuard sig_guard(server);
-    server.run();
+    {
+        ink::OpenAIServer<ink::GenericTransformerModel> server(
+            model, tok, o.served_name, o.port, o.otlp_endpoint, o.api_key,
+            o.default_temp, o.default_top_p, o.verbose, o.loop_stop, o.default_thinking_budget,
+            o.default_min_p, o.default_dry_multiplier, o.default_dry_base,
+            o.default_dry_allowed_length, o.default_dry_penalty_last_n, o.dashboard,
+            o.dashboard_cors_origin, o.loop_action, o.loop_nudge, o.loop_tool_threshold,
+            o.default_top_k, o.default_reserve_answer_tokens);
+        server.set_bind_host(o.bind_host);
+        ink::SignalShutdownGuard sig_guard(server);
+        server.run();
+    }
     if (!o.export_expert_profile_path.empty()) model.export_expert_profile(o.export_expert_profile_path);
     return 0;
 }
