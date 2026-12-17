@@ -833,7 +833,36 @@ public:
     std::string plugin_config;
     void export_expert_profile(const std::string& path) const {
         if (path.empty() || expert_hit_counts_.empty()) return;
-        FILE* f = std::fopen(path.c_str(), "w");
+        std::error_code ec;
+        std::filesystem::path p(path);
+        for (const auto& part : p) {
+            if (part == "..") return;
+        }
+        const std::filesystem::path parent = p.has_parent_path() ? p.parent_path() : std::filesystem::current_path(ec);
+        const std::filesystem::path canon_parent = std::filesystem::weakly_canonical(parent, ec);
+        if (ec || canon_parent.empty() || !p.has_filename()) return;
+        const std::string safe_path = (canon_parent / p.filename()).string();
+        FILE* f = nullptr;
+#ifdef _WIN32
+        const int fd = ::_open(safe_path.c_str(), _O_WRONLY | _O_CREAT | _O_TRUNC, _S_IREAD | _S_IWRITE);
+        if (fd >= 0) {
+            f = ::_fdopen(fd, "w");
+            if (!f) ::_close(fd);
+        }
+#else
+        int flags = O_WRONLY | O_CREAT | O_TRUNC;
+#ifdef O_NOFOLLOW
+        flags |= O_NOFOLLOW;
+#endif
+#ifdef O_CLOEXEC
+        flags |= O_CLOEXEC;
+#endif
+        const int fd = ::open(safe_path.c_str(), flags, 0600);
+        if (fd >= 0) {
+            if (::fchmod(fd, 0600) == 0) f = ::fdopen(fd, "w");
+            if (!f) ::close(fd);
+        }
+#endif
         if (!f) return;
         for (size_t l = 0; l < expert_hit_counts_.size(); ++l) {
             const auto& row = expert_hit_counts_[l];
