@@ -68,6 +68,7 @@ void launch_exl3_prefill_dense_f16_to_bf16(const uint16_t* xh_f16, const uint8_t
                                            const uint16_t* svh_f16, uint16_t* y_bf16,
                                            uint32_t M, uint32_t N, uint32_t K, uint32_t bits,
                                            cudaStream_t stream, bool beta_add = false, bool n_major = false);
+void clear_exl3_fp8_dense_scale_cache();
 
 void launch_exl3_swiglu(const float* gate, const float* up, float* out,
                         uint32_t n, float clamp, cudaStream_t stream);

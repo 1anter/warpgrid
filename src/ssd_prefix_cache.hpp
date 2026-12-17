@@ -1662,6 +1662,9 @@ class DeepSeekSsdSlotCache {
                   write_all_fd(fd, payload.data(), payload.size());
 #ifndef _WIN32
         if (ok && ::fsync(fd) != 0) ok = false;
+#if defined(POSIX_FADV_DONTNEED)
+        if (ok) (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+#endif
 #endif
 #ifdef _WIN32
         if (::_close(fd) != 0) ok = false;
@@ -2271,6 +2274,9 @@ public:
             std::vector<uint8_t> payload((size_t)hdr.payload_bytes);
             bool rd_ok = read_all_fd(fd, toks.data(), (size_t)tok_bytes) &&
                          read_all_fd(fd, payload.data(), (size_t)hdr.payload_bytes);
+#if defined(POSIX_FADV_DONTNEED)
+            (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+#endif
             ::close(fd);
             if (!rd_ok ||
                 std::memcmp(toks.data(), prompt.data(), (size_t)tok_bytes) != 0 ||
