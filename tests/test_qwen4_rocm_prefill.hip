@@ -21,8 +21,11 @@ int main(int argc, char** argv) {
     setenv("WARPGRID_Q4_PREFILL_CHUNKS", "3", 1);
     ink::Qwen4Model model;
     model.load(argv[1], end + 1, chunk, 1);
+    const bool prefix = ink::Qwen4RocmCacheOptions().prefix_gb > 0;
     if (model.prefill_mega_chunk_size() < 3 * chunk || !model.kv_copy_stream ||
-        model.num_snapshots || !model.kv_pool_k.empty() || !model.kv_pool_v.empty()) {
+        (prefix ? model.num_snapshots < 2 : model.num_snapshots != 0) ||
+        model.hicache_host_backed != prefix ||
+        !model.kv_pool_k.empty() != prefix || !model.kv_pool_v.empty() != prefix) {
         std::fprintf(stderr, "FAIL expected layer-major prefill with streamed KV on gfx1100\n");
         return 1;
     }
@@ -71,5 +74,31 @@ int main(int argc, char** argv) {
         }
     }
     std::printf("PASS gfx1100 streamed prefill, %zu finite bit-exact logits\n", got.size());
+    if (!prefix) return 0;
+
+    // Overwrite the live mirror before restoring a fragmented prefix.
+    // A contiguous copy cannot accidentally pass this test.
+    const int blocks = 3 * chunk / ink::kKvBlockSize;
+    std::vector<int32_t> table(blocks);
+    for (int b = 0; b < blocks; ++b) table[b] = (b + blocks / 2) % blocks;
+    model.set_slot_block_table(0, table.data(), blocks);
+    model.reset_cache();
+    std::vector<float> expected, actual;
+    model.forward_logits(tokens.data(), 2 * chunk, 0, actual);
+    model.save_boundary_snapshot(0, 0);
+    model.forward_logits(tokens.data() + 2 * chunk, chunk, 2 * chunk, actual);
+    model.save_boundary_snapshot(0, 1);
+    model.forward_logits(tokens.data() + 3 * chunk, 64, 3 * chunk, expected);
+    model.reset_cache();
+    model.forward_logits(tokens.data() + 31, 3 * chunk, 0, actual);
+    model.restore_boundary_snapshot(0, 1);
+    model.forward_logits(tokens.data() + 3 * chunk, 64, 3 * chunk, actual);
+    if (actual.size() != expected.size() || expected.size() != (size_t)model.cfg.vocab_size ||
+        std::memcmp(actual.data(), expected.data(), expected.size() * sizeof(float))) {
+        std::fprintf(stderr, "FAIL streamed prefix restoration\n");
+        return 1;
+    }
+    for (float x : actual) if (!std::isfinite(x)) return 1;
+    std::printf("PASS restored streamed prefix, %zu bit-exact continuation logits\n", actual.size());
     return 0;
 }

@@ -1358,7 +1358,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             }
             const bool host_hicache_planned = (est_integrated == 0) && (est_pc_env != 0) &&
                 ((est_hc_ram > 0.0) || (est_hc_ram < 0.0 && est_vram_gib <= 16.5 && est_pc_env != 1));
-            const double est_vram_prefix_gb = host_hicache_planned ? 0.0 : cache.prefix_gb;
+            const double est_vram_prefix_gb = (cache.stream || host_hicache_planned) ? 0.0 : cache.prefix_gb;
             const size_t reserve_bytes = Qwen4ColdExpertStageLayout::estimate_post_pool_vram_reserve(
                 cfg, max_seq_len, max_slots, max_batch_tokens, kv_stream, est_vram_prefix_gb);
             max_pool_bytes = Qwen4ColdExpertStageLayout::clamp_vram_budget_bytes(
@@ -1563,7 +1563,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             Q4_HIP_CHECK(hipEventCreateWithFlags(&kv_stage_ready, hipEventDisableTiming));
         }
         fprintf(stderr, "[warpgrid-qwen4-rocm] KV stream: %.2f GiB host, %.2f GiB VRAM stage, "
-                "prefetch=%d, prefix snapshots disabled\n",
+                "prefetch=%d\n",
                 2.0 * stage_bytes * n_full * max_slots / 1073741824.0,
                 2.0 * stage_bytes / 1073741824.0, int(kv_copy_stream != nullptr));
         fprintf(stderr, "[warpgrid-qwen4-rocm] KV decode gather=%d\n", int(kv_gather));
@@ -1766,7 +1766,10 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         hc_req.vram_total_gib = vram_total_gib;
         hc_req.host_mem_avail_gib = host_avail_gib;
         hc_req.host_mem_known = mem_ok;
-        hc_req.requested_ram_gb = eff_hicache_ram_gb;
+        // Streamed K/V can only snapshot to a host pool. An explicit
+        // HiCache RAM budget takes precedence over the Qwen4 prefix cap.
+        hc_req.requested_ram_gb = kv_stream && eff_hicache_ram_gb < 0.0
+            ? cache.prefix_gb : eff_hicache_ram_gb;
         hc_req.os_headroom_gb = hicache_headroom_gb;
         hc_req.max_slots = max_slots;
         hc_req.max_seq_len = max_seq_len;
@@ -1775,6 +1778,11 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         int prefix_cache_env = (cache.prefix_gb <= 0.0) ? 0 : -1;
         if (const char* pc = std::getenv("WARPGRID_Q4_PREFIX_CACHE"); pc && cache.prefix_gb > 0.0) {
             prefix_cache_env = (std::atoi(pc) != 0) ? 1 : 0;
+        }
+        if (kv_stream && cache.prefix_gb > 0.0 &&
+            (hc_req.unified_memory || hc_req.requested_ram_gb == 0.0)) {
+            fprintf(stderr, "[warpgrid-qwen4-rocm] Streamed prefix cache requires discrete host RAM and a positive budget\n");
+            prefix_cache_env = 0;
         }
         hc_req.prefix_cache_env = prefix_cache_env;
         if (cache.prefix_gb > 0.0) {
@@ -1856,7 +1864,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
                 fprintf(stderr, "[warpgrid-qwen4-rocm] RadixPrefixCache enabled: %d KV blocks (%.2f GiB) + %d boundary snapshots (%.2f GiB)\n",
                         num_kv_blocks, hc_plan.kv_pool_gib, num_snapshots, hc_plan.snap_pool_gib);
             }
-        } else if (eff_hicache_ram_gb > 0.0) {
+        } else if (hc_req.requested_ram_gb > 0.0 && prefix_cache_env != 0) {
             fprintf(stderr, "[warpgrid-qwen4-rocm] HiCache Tier-2 skipped: %s\n", hc_plan.reason.c_str());
         }
 
@@ -1995,6 +2003,44 @@ void Qwen4Model::set_slot_block_table(int slot_id, const int32_t* blocks, int nu
     }
 }
 
+// Copy consecutive physical blocks together. In streaming mode both K/V
+// endpoints are host pointers. Fence pending mirror writes and reads before
+// touching them from the CPU. The compressed index stays on the GPU.
+void Qwen4Model::copy_prefix_blocks(int slot_id, int begin, int end, bool restore, hipMemcpyKind kind) {
+    if (begin >= end) return;
+    auto& sl = slots[slot_id];
+    const auto& table = slot_block_table[slot_id];
+    const size_t kv = (size_t)kKvBlockSize * kv_heads_loc * cfg.head_dim;
+    const size_t idx = (size_t)(kKvBlockSize / cfg.indexer_compress_ratio) * cfg.indexer_head_dim;
+    if (kv_stream) {
+        Q4_HIP_CHECK(hipStreamSynchronize(stream));
+        if (kv_copy_stream) Q4_HIP_CHECK(hipStreamSynchronize(kv_copy_stream));
+    }
+    for (int b = begin; b < end; ) {
+        const int phys = table[b];
+        if (phys < 0 || phys >= num_kv_blocks) {
+            ++b;
+            continue;
+        }
+        int n = 1;
+        while (b + n < end && phys + n < num_kv_blocks && table[b + n] == phys + n) ++n;
+        auto copy = [&](auto* pool, auto* live, size_t stride, bool host) {
+            auto* dst = pool + phys * stride;
+            auto* src = live + b * stride;
+            if (restore) std::swap(dst, src);
+            const size_t bytes = n * stride * sizeof(*src);
+            if (host) std::memcpy(dst, src, bytes);
+            else Q4_HIP_CHECK(hipMemcpyAsync(dst, src, bytes, kind, stream));
+        };
+        for (size_t fi = 0; fi < sl.k_cache.size(); ++fi) {
+            copy(kv_pool_k[fi], kv_stream ? sl.k_mirror[fi] : sl.k_cache[fi], kv, kv_stream);
+            copy(kv_pool_v[fi], kv_stream ? sl.v_mirror[fi] : sl.v_cache[fi], kv, kv_stream);
+            copy(kv_pool_idx_comp_k[fi], sl.idx_comp_k[fi], idx, false);
+        }
+        b += n;
+    }
+}
+
 void Qwen4Model::save_boundary_snapshot(int slot_id, int snap_id) {
     if (num_snapshots <= 0 || kv_pool_k.empty()) return;
     if (slot_id < 0 || slot_id >= max_slots || snap_id < 0 || snap_id >= num_snapshots) return;
@@ -2007,26 +2053,7 @@ void Qwen4Model::save_boundary_snapshot(int slot_id, int snap_id) {
     const hipMemcpyKind copy_kind = hicache_host_backed ? hipMemcpyDeviceToHost : hipMemcpyDeviceToDevice;
 
     int n_blocks = std::min(slot_prefilled_pos[slot_id] / kKvBlockSize, (int)blk_tbl.size());
-    size_t blk_kv_elems = (size_t)kKvBlockSize * kv_heads_loc * cfg.head_dim;
-    size_t blk_kv_bytes = sizeof(__hip_bfloat16) * blk_kv_elems;
-    size_t blk_idx_elems = (size_t)(kKvBlockSize / cfg.indexer_compress_ratio) * cfg.indexer_head_dim;
-    size_t blk_idx_bytes = sizeof(__hip_bfloat16) * blk_idx_elems;
-
-    for (int b = slot_saved_blocks[slot_id]; b < n_blocks; ++b) {
-        int32_t phys = blk_tbl[b];
-        if (phys < 0 || phys >= num_kv_blocks) continue;
-        for (int fi = 0; fi < n_full; ++fi) {
-            Q4_HIP_CHECK(hipMemcpyAsync(kv_pool_k[fi] + (size_t)phys * blk_kv_elems,
-                                        sl.k_cache[fi] + (size_t)b * blk_kv_elems,
-                                        blk_kv_bytes, copy_kind, stream));
-            Q4_HIP_CHECK(hipMemcpyAsync(kv_pool_v[fi] + (size_t)phys * blk_kv_elems,
-                                        sl.v_cache[fi] + (size_t)b * blk_kv_elems,
-                                        blk_kv_bytes, copy_kind, stream));
-            Q4_HIP_CHECK(hipMemcpyAsync(kv_pool_idx_comp_k[fi] + (size_t)phys * blk_idx_elems,
-                                        sl.idx_comp_k[fi] + (size_t)b * blk_idx_elems,
-                                        blk_idx_bytes, copy_kind, stream));
-        }
-    }
+    copy_prefix_blocks(slot_id, slot_saved_blocks[slot_id], n_blocks, false, copy_kind);
     slot_saved_blocks[slot_id] = n_blocks;
     sn.pos = n_blocks * kKvBlockSize;
 
@@ -2075,26 +2102,7 @@ void Qwen4Model::restore_boundary_snapshot(int slot_id, int snap_id) {
     const hipMemcpyKind copy_kind = hicache_host_backed ? hipMemcpyHostToDevice : hipMemcpyDeviceToDevice;
 
     int n_blocks = std::min(sn.pos / kKvBlockSize, (int)blk_tbl.size());
-    size_t blk_kv_elems = (size_t)kKvBlockSize * kv_heads_loc * cfg.head_dim;
-    size_t blk_kv_bytes = sizeof(__hip_bfloat16) * blk_kv_elems;
-    size_t blk_idx_elems = (size_t)(kKvBlockSize / cfg.indexer_compress_ratio) * cfg.indexer_head_dim;
-    size_t blk_idx_bytes = sizeof(__hip_bfloat16) * blk_idx_elems;
-
-    for (int b = 0; b < n_blocks; ++b) {
-        int32_t phys = blk_tbl[b];
-        if (phys < 0 || phys >= num_kv_blocks) continue;
-        for (int fi = 0; fi < n_full; ++fi) {
-            Q4_HIP_CHECK(hipMemcpyAsync(sl.k_cache[fi] + (size_t)b * blk_kv_elems,
-                                        kv_pool_k[fi] + (size_t)phys * blk_kv_elems,
-                                        blk_kv_bytes, copy_kind, stream));
-            Q4_HIP_CHECK(hipMemcpyAsync(sl.v_cache[fi] + (size_t)b * blk_kv_elems,
-                                        kv_pool_v[fi] + (size_t)phys * blk_kv_elems,
-                                        blk_kv_bytes, copy_kind, stream));
-            Q4_HIP_CHECK(hipMemcpyAsync(sl.idx_comp_k[fi] + (size_t)b * blk_idx_elems,
-                                        kv_pool_idx_comp_k[fi] + (size_t)phys * blk_idx_elems,
-                                        blk_idx_bytes, copy_kind, stream));
-        }
-    }
+    copy_prefix_blocks(slot_id, 0, n_blocks, true, copy_kind);
     slot_prefilled_pos[slot_id] = n_blocks * kKvBlockSize;
     slot_saved_blocks[slot_id] = n_blocks;
 

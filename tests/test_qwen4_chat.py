@@ -146,14 +146,64 @@ def check(long_lines, measure_decode=False):
     return 0 if passed == total else 1
 
 
+def prefix_queries():
+    # Calibrated with Qwen4's tokenizer and reasoning disabled. Changing the
+    # archive number prevents any full block from matching the previous size.
+    for size, lines, pad, a, b in [
+        (262144, 10173, 23, "SOL-7826", "LUA-3591"),
+        (524288, 20351, 22, "SOL-4318", "LUA-9672"),
+    ]:
+        records = [f"Arquivo {size}. Leia os registros e localize os códigos de retirada."]
+        for i in range(lines):
+            if i == lines // 4:
+                records.append(f"O código de retirada do projeto A é {a}.")
+            if i == 3 * lines // 4:
+                records.append(f"O código de retirada do projeto B é {b}.")
+            records.append(f"Registro {i:05d}. O lote de peças passou pela inspeção de rotina no setor {(i * 13) % 41}.")
+        records.append("Fim do arquivo." + " x" * pad)
+        for key, code in [("A", a), ("B", b)]:
+            question = f"Qual é o código de retirada do projeto {key}? Responda somente com o código, sem explicação."
+            yield size, key, code, "\n".join(records + [question])
+
+
+def check_prefix():
+    def ask(prompt):
+        return post("/v1/chat/completions", {
+            "model": "qwen4-nvfp4", "messages": [{"role": "user", "content": prompt}],
+            "temperature": 0, "max_tokens": 16, "stream": False,
+            "reasoning_effort": "none", "chat_template_kwargs": {"enable_thinking": False},
+        })
+
+    # Touch the experts before timing. This prompt has a different prefix.
+    print("Warming up with an independent archive", flush=True)
+    ask(archive_query("SOL-8192", 410))
+    passed = 0
+    for size, key, code, prompt in prefix_queries():
+        print(f"Starting {size} tokens, project {key}", flush=True)
+        answer = ask(prompt)
+        choice, usage = answer["choices"][0], answer["usage"]
+        cached = usage["prompt_tokens_details"]["cached_tokens"]
+        text = (choice["message"].get("content") or "").strip()
+        # Questions diverge 21 tokens from the end, in the final 64-token block.
+        good = (usage["prompt_tokens"] == size and cached == (0 if key == "A" else size - 64)
+                and choice["finish_reason"] == "stop" and text == code)
+        print(json.dumps({"project": key, "prompt": usage["prompt_tokens"], "cached": cached,
+                          "content": text, "passed": good}, ensure_ascii=False), flush=True)
+        passed += good
+    print(f"prefix checks: {passed}/4", flush=True)
+    return 0 if passed == 4 else 1
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--lines", type=int, default=3050)
     parser.add_argument("--measure-decode", action="store_true",
                         help="Run additional SSE probes to record TTFT, prefill tok/s and long-context decode tok/s")
+    parser.add_argument("--prefix-long", action="store_true",
+                        help="Check prompt length, exact cache hits and answers at 256K and 512K")
     args = parser.parse_args()
     command = ["./warpgrid", "--model", "/models/qwen4-nvfp4", "--max-slots", "1",
-               "--max-chunk", "2048", "--max-seq-len", "393216", "--port", str(PORT)]
+               "--max-chunk", "2048", "--max-seq-len", str(524288 + 16 if args.prefix_long else 393216), "--port", str(PORT)]
     with subprocess.Popen(command, env=os.environ) as server:
         try:
             for _ in range(600):
@@ -166,6 +216,8 @@ def main():
                     time.sleep(0.3)
             else:
                 raise RuntimeError("Server startup timeout")
+            if args.prefix_long:
+                return check_prefix()
             return check(args.lines, measure_decode=args.measure_decode)
         finally:
             if server.poll() is None:

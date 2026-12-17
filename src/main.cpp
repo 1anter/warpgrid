@@ -824,7 +824,7 @@ static int q4_vram_fit_max_seq(const std::string& model_dir, int requested, int 
     }
     const bool host_hicache_planned = (est_integrated == 0) && (est_pc_env != 0) &&
         ((est_hc_ram > 0.0) || (est_hc_ram < 0.0 && est_vram_gib <= 16.5 && est_pc_env != 1));
-    const double est_vram_prefix_gb = host_hicache_planned ? 0.0 : cache.prefix_gb;
+    const double est_vram_prefix_gb = (cache.stream || host_hicache_planned) ? 0.0 : cache.prefix_gb;
 
     const size_t req_post_pool = ink::Qwen4ColdExpertStageLayout::estimate_post_pool_vram_reserve(
         cfg, requested, max_slots, chunk, cache.stream, est_vram_prefix_gb, margin);

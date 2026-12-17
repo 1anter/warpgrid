@@ -13,6 +13,7 @@
 #include <hip/hip_runtime.h>
 #include <hipblas/hipblas.h>
 #include <hipblaslt/hipblaslt.h>
+#include <cmath>
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
@@ -26,7 +27,7 @@ namespace ink {
 struct ColdMoeMetrics;
 
 // The default-context VRAM estimator and the loader must agree on which
-// caches exist. Streamed KV has no device cache to snapshot or restore.
+// caches exist. Streamed KV snapshots are opt-in and live in host RAM.
 struct Qwen4RocmCacheOptions {
     bool stream = false;
     double prefix_gb = 8.0;
@@ -34,12 +35,16 @@ struct Qwen4RocmCacheOptions {
     Qwen4RocmCacheOptions() {
         if (const char* s = std::getenv("WARPGRID_Q4_KV_STREAM")) stream = std::atoi(s) != 0;
         const char* pc = std::getenv("WARPGRID_Q4_PREFIX_CACHE");
-        if (stream || (pc && std::atoi(pc) == 0)) {
+        if (pc && std::atoi(pc) == 0) {
             prefix_gb = 0;
-        } else if (const char* gb = std::getenv("WARPGRID_Q4_PREFIX_GB")) {
+            return;
+        }
+        if (stream && !pc) prefix_gb = 0;
+        if (const char* gb = std::getenv("WARPGRID_Q4_PREFIX_GB")) {
             char* end = nullptr;
             double cap = std::strtod(gb, &end);
-            if (end != gb && !*end) prefix_gb = cap == 0.0 ? 0.0 : std::max(1.0, cap);
+            if (end != gb && !*end && std::isfinite(cap))
+                prefix_gb = cap > 0.0 ? std::max(1.0, cap) : 0.0;
         }
     }
 };
@@ -679,6 +684,7 @@ public:
     template <typename... Args> void prepare_slot_vision(Args&&...) {}
     void set_slot_block_table(int slot_id, const int32_t* blocks, int num_blocks);
     void set_common_prefix_pages(int) {}
+    void copy_prefix_blocks(int slot_id, int begin, int end, bool restore, hipMemcpyKind kind);
     void save_boundary_snapshot(int slot_id, int snap_id);
     void restore_boundary_snapshot(int slot_id, int snap_id);
     bool export_prefix_to_ssd(int slot_id, const std::vector<int64_t>& tokens,
