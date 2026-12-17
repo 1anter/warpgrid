@@ -974,7 +974,7 @@ public:
         // Coordinated single host RAM envelope: unified-memory Vulkan weights and KV pool share it.
         const uint64_t host_env = compute_host_ram_envelope();
         const int req_max_seq = (max_seq <= 0) ? 4096 : std::min(max_seq, kGenericMaxContext);
-        init_vulkan(host_env, req_max_seq);
+        init_vulkan(host_env, req_max_seq, std::max(1, n_slots));
         init_plugin(host_env);
 
         if (max_seq <= 0) max_seq = 4096;
@@ -1064,7 +1064,6 @@ public:
         swa_ring_mode_ = false;
         swa_ring_cap_ = 0;
         swa_ring_bytes_ = 0;
-        swa_ring_snaps_.clear();
         layer_swa_ring_off_.assign((size_t)cfg.num_layers, 0);
         if (cfg.is_gemma4 && cfg.sliding_window_size > 0 && max_seq_len > cfg.sliding_window_size * 4 &&
             full_all_layers_bytes > rem) {
@@ -1177,7 +1176,7 @@ public:
             }
         }
         num_kv_blocks = (int)std::min(full_blocks, cap_blocks);
-        num_snapshots = num_kv_blocks;
+        num_snapshots = swa_ring_mode_ ? 0 : num_kv_blocks;
         pool_blocks_.clear();
         pool_blocks_.resize((size_t)num_kv_blocks);
         pool_sinks_.clear();
@@ -1355,29 +1354,13 @@ public:
         s.external = true;
         s.table.assign(blocks, blocks + n);
     }
-    void save_boundary_snapshot(int slot_id, int snap_id) {
-        std::lock_guard<std::mutex> lk(mu_);
-        if (!swa_ring_mode_ || swa_ring_bytes_ == 0 || snap_id < 0 ||
-            slot_id < 0 || slot_id >= (int)slots_.size()) return;
-        const SlotKv& s = slots_[(size_t)slot_id];
-        if (!s.swa_ring) return;
-        if ((int)swa_ring_snaps_.size() <= snap_id) swa_ring_snaps_.resize((size_t)snap_id + 1);
-        swa_ring_snaps_[(size_t)snap_id].assign(s.swa_ring.get(), s.swa_ring.get() + swa_ring_bytes_);
-    }
-    bool restore_boundary_snapshot(int slot_id, int snap_id) {
+    void save_boundary_snapshot(int /*slot_id*/, int /*snap_id*/) {}
+    bool restore_boundary_snapshot(int /*slot_id*/, int /*snap_id*/) {
         std::lock_guard<std::mutex> lk(mu_);
 #ifdef WARPGRID_VULKAN
         if (vk_ && vk_->resident_gemma4_active()) return false;
 #endif
-        if (!swa_ring_mode_ || swa_ring_bytes_ == 0) return true;
-        if (snap_id < 0 || snap_id >= (int)swa_ring_snaps_.size() ||
-            swa_ring_snaps_[(size_t)snap_id].size() != swa_ring_bytes_ ||
-            slot_id < 0 || slot_id >= (int)slots_.size()) {
-            return false;
-        }
-        SlotKv& s = slots_[(size_t)slot_id];
-        if (!s.swa_ring) s.swa_ring.reset(new uint8_t[swa_ring_bytes_]);
-        std::memcpy(s.swa_ring.get(), swa_ring_snaps_[(size_t)snap_id].data(), swa_ring_bytes_);
+        if (swa_ring_mode_ && swa_ring_bytes_ > 0) return false;
         return true;
     }
 
@@ -2006,7 +1989,6 @@ private:
     int swa_ring_cap_ = 0;
     size_t swa_ring_bytes_ = 0;
     std::vector<size_t> layer_swa_ring_off_;
-    std::vector<std::vector<uint8_t>> swa_ring_snaps_;
     std::vector<float> rope_freq_factors_;
     GenericColdMoeStats cold_moe_stats_;
     GenericColdMoeCache cold_moe_cache_;
@@ -2898,7 +2880,7 @@ private:
     }
 
     // ---- Vulkan offload ----
-    void init_vulkan(uint64_t host_env, int req_max_seq) {
+    void init_vulkan(uint64_t host_env, int req_max_seq, int req_slots = 1) {
         vk_ids_.assign(layers.size(), VkLayerIds{});
         vk_out_ = -1;
         vk_gpu_kv_len_ = 0;
@@ -2982,7 +2964,7 @@ private:
         }
         auto up = [&](const GgufMatrix& m) { return m.data ? vk->upload(m.type, m.data, m.K, m.N) : -1; };
         if (cfg.is_gemma4 && (cfg.expert_count == 128 || cfg.expert_count == 0) && !layers.empty() && req_max_seq > 0 &&
-            export_expert_profile_path.empty() && vk->supports_gemma4_resident()) {
+            req_slots == 1 && export_expert_profile_path.empty() && vk->supports_gemma4_resident()) {
             const int D = cfg.hidden_size;
             const int Ie = cfg.expert_ffn_length;
             const float inv_sqrt_d = 1.0f / std::sqrt((float)D);

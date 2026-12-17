@@ -2509,7 +2509,7 @@ inline std::vector<uint32_t> k_attn_decode_f32(uint32_t* nb = nullptr, uint32_t*
     const Buffer O = m.buffer(3, Ty::F32, "O");
     const auto pc = m.push_constants({{"seq_len", Ty::U32}, {"n_heads", Ty::U32}, {"n_kv_heads", Ty::U32},
                                       {"head_dim", Ty::U32}, {"scale", Ty::F32}});
-    const Shared qsh = m.shared(Ty::V4F, kAttnMaxHeadDim / 4, "q_sh");
+    const Shared qsh = m.shared(Ty::V4F, 256u / 4u, "q_sh");
     const Shared psh = m.shared(Ty::F32, kLocalSize, "p_sh");
     const Shared red = m.shared(Ty::F32, kLocalSize, "red");
     const Val lid = m.builtin(builtin::LocalInvocationId)[0];

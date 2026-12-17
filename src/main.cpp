@@ -2437,7 +2437,7 @@ int main(int argc, char** argv) {
                 o.plugin_path = plugin_path;
                 o.plugin_config = plugin_config;
                 o.cold_moe_pct = ds_cold_moe.cold_pct;
-                o.cold_moe_cache_mb = ds_cold_moe.cache_mb > 0 ? ds_cold_moe.cache_mb : 64;
+                o.cold_moe_cache_mb = ds_cold_moe.cache_mb >= 0 ? ds_cold_moe.cache_mb : 64;
                 o.hot_experts_path = ds_cold_moe.hot_experts_path;
                 o.export_expert_profile_path = ds_cold_moe.export_profile_path;
                 return run_generic_model(std::move(o), fam);

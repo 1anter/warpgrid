@@ -721,8 +721,9 @@ public:
                      uint32_t n_heads, uint32_t n_kv_heads, uint32_t head_dim, uint32_t window,
                      float scale, uint32_t T = 1, VkKvFmt fmt = VkKvFmt::F32, uint32_t kv_ring = 0) const {
         if (T == 0) throw std::invalid_argument("attn_causal: T == 0");
-        if (head_dim == 0 || head_dim % 4 || head_dim > spirv::kAttnMaxHeadDim)
-            throw std::invalid_argument("attn_causal: head_dim must be a positive multiple of 4 and <= 512");
+        const uint32_t max_hd = (fmt == VkKvFmt::Q4) ? spirv::kAttnMaxHeadDim : 256u;
+        if (head_dim == 0 || head_dim % 4 || head_dim > max_hd)
+            throw std::invalid_argument("attn_causal: head_dim must be a positive multiple of 4 and <= max_hd");
         if (fmt != VkKvFmt::F32 && (head_dim % spirv::kKvQuantBlockElems) != 0)
             throw std::invalid_argument("attn_causal: compressed KV requires head_dim % 32 == 0");
         if (n_kv_heads == 0 || n_heads % n_kv_heads) throw std::invalid_argument("attn_causal: bad GQA ratio");

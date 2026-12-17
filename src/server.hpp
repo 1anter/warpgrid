@@ -1867,6 +1867,7 @@ class OpenAIServer : public HttpServerBase {
                     client_ok = flush_pending_utf8();
                     finish_tool_buf();
                     finish_reason = "tool_calls";
+                    st->cancelled.store(true, std::memory_order_relaxed);
                     break;
                 }
             }
