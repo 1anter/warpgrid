@@ -590,6 +590,8 @@ class Qwen4ColdRamTier {
     int total_experts_ = 0;
     bool direct_mapped_ = false;
     std::vector<uint8_t> buf_;
+    // Optional caller-owned storage for stable, aligned, direct-mapped rows.
+    uint8_t* mapped_ = nullptr;
     std::vector<int> slot_owner_;
     std::vector<uint64_t> slot_stamp_;
     std::vector<uint8_t> slot_pinned_;
@@ -598,10 +600,12 @@ class Qwen4ColdRamTier {
     std::mutex mtx_;
 
     uint8_t* slot_ptr(int slot) {
+        if (mapped_) return mapped_ + static_cast<size_t>(slot) * layout_.aligned_bytes;
         return buf_.data() + static_cast<size_t>(slot) * layout_.raw_bytes;
     }
 
     const uint8_t* slot_ptr(int slot) const {
+        if (mapped_) return mapped_ + static_cast<size_t>(slot) * layout_.aligned_bytes;
         return buf_.data() + static_cast<size_t>(slot) * layout_.raw_bytes;
     }
 
@@ -611,6 +615,7 @@ public:
         num_slots_ = 0;
         total_experts_ = 0;
         direct_mapped_ = false;
+        mapped_ = nullptr;
         buf_.clear();
         slot_owner_.clear();
         slot_stamp_.clear();
@@ -619,9 +624,13 @@ public:
         clock_ = 0;
     }
 
-    void init(const Qwen4ColdExpertStageLayout& layout, int total_experts, int num_slots) {
+    void init(const Qwen4ColdExpertStageLayout& layout, int total_experts, int num_slots,
+              uint8_t* mapped = nullptr) {
+        if (mapped && (num_slots != total_experts || num_slots <= 0 || !layout.raw_bytes))
+            throw std::invalid_argument("mapped experts require one RAM slot per expert");
         std::lock_guard<std::mutex> lk(mtx_);
         layout_ = layout;
+        mapped_ = mapped;
         total_experts_ = std::max(0, total_experts);
         num_slots_ = std::max(0, std::min(num_slots, total_experts_));
         direct_mapped_ = (num_slots_ > 0 && num_slots_ == total_experts_);
@@ -636,7 +645,7 @@ public:
             expert_to_slot_.clear();
             return;
         }
-        buf_.assign(static_cast<size_t>(num_slots_) * layout_.raw_bytes, 0);
+        buf_.assign(mapped_ ? 0 : static_cast<size_t>(num_slots_) * layout_.raw_bytes, 0);
         slot_owner_.assign(static_cast<size_t>(num_slots_), -1);
         if (!direct_mapped_) {
             slot_stamp_.assign(static_cast<size_t>(num_slots_), 0);
@@ -652,7 +661,24 @@ public:
     bool active() const { return num_slots_ > 0; }
     bool direct_mapped() const { return direct_mapped_; }
     int num_slots() const { return num_slots_; }
-    size_t total_bytes() const { return buf_.size(); }
+    size_t total_bytes() const {
+        return mapped_ ? static_cast<size_t>(num_slots_) * layout_.aligned_bytes : buf_.size();
+    }
+
+    // Direct rows are immutable once published. The caller serializes requests
+    // for the same gid, just as in stage_expert's direct path.
+    ExpertReadStats ensure_direct(int gid, const Qwen4ColdExpertSlices& es, bool& hit) {
+        if (!direct_mapped_ || gid < 0 || gid >= total_experts_)
+            throw std::out_of_range("no direct RAM slot for expert");
+        hit = slot_owner_[gid] == gid;
+        ExpertReadStats stats{};
+        if (!hit) {
+            replace_expert_slot(slot_owner_[gid], gid, [&]() {
+                stats = read_cold_expert_to_stage(es, layout_, slot_ptr(gid), layout_.raw_bytes);
+            });
+        }
+        return stats;
+    }
 
     int slot_owner(int slot) const {
         if (slot < 0 || slot >= num_slots_) return -1;

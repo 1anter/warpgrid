@@ -513,6 +513,30 @@ static void test_qwen4_rocm_cold_moe_read_batch_and_ram_tier() {
     catch (const std::exception&) { bad_threw = true; }
     EXPECT_TRUE(bad_threw);
     EXPECT_EQ(ram.slot_owner(0), -1);
+
+    // The mapped tier shares published rows with the DMA fallback.
+    std::vector<uint8_t> mapped(3 * lo.aligned_bytes, 0xff);
+    bool rejected = false;
+    try { ram.init(lo, 3, 2, mapped.data()); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    EXPECT_TRUE(rejected);
+    ram.init(lo, 3, 3, mapped.data());
+    EXPECT_EQ(ram.total_bytes(), mapped.size());
+    bad_threw = false;
+    try { (void)ram.ensure_direct(0, bad, ram_hit); }
+    catch (const std::exception&) { bad_threw = true; }
+    EXPECT_TRUE(bad_threw);
+    EXPECT_EQ(ram.slot_owner(0), -1);
+    EXPECT_EQ(ram.ensure_direct(1, slices[1], ram_hit).file_bytes, lo.raw_bytes);
+    EXPECT_TRUE(!ram_hit);
+    EXPECT_EQ(mapped[lo.aligned_bytes + lo.off_gate_w], uint8_t(0x11));
+    EXPECT_EQ(ram.stage_expert(1, slices[1], stage.data(), stage.size(), ram_hit).file_bytes, 0u);
+    EXPECT_TRUE(ram_hit);
+    EXPECT_EQ(std::memcmp(stage.data(), mapped.data() + lo.aligned_bytes, lo.raw_bytes), 0);
+    (void)ram.stage_expert(2, slices[2], stage.data(), stage.size(), ram_hit);
+    EXPECT_TRUE(!ram_hit);
+    EXPECT_EQ(ram.ensure_direct(2, slices[2], ram_hit).file_bytes, 0u);
+    EXPECT_TRUE(ram_hit);
 }
 
 static void test_qwen4_rocm_cold_dma_ring_pipeline_and_recovery() {

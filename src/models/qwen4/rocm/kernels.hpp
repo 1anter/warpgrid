@@ -311,6 +311,22 @@ void launch_dequantize_nvfp4_to_bf16(
     const uint8_t* W_fp4, const uint8_t* W_sc, float global_scale,
     __hip_bfloat16* dst_bf16, int N, int K, hipStream_t stream);
 
+// The source records have the same layout as the disk staging buffer:
+// (weights, block scales) x (gate, up, down), then three FP32 scales.
+// Pass descriptors by value so the host can reuse them immediately.
+struct Qwen4ExpertBatch {
+    static constexpr int capacity = 8;
+    struct Entry { const uint8_t* src; int slot; };
+    Entry entries[capacity];
+};
+struct Qwen4ExpertPool {
+    uint8_t* weights[3];
+    uint8_t* scales[3];
+    float* globals[3];
+};
+void launch_qwen4_expert_gather(Qwen4ExpertBatch batch, int count, Qwen4ExpertPool pool,
+                                size_t weight_bytes, size_t scale_bytes, hipStream_t stream);
+
 // MoE Router: softmax(logits) -> top-K (K=8, E=256), norm_topk_prob=true
 void launch_qwen4_moe_router(
     const __hip_bfloat16* logits, int32_t* topk_ids, float* topk_weights,

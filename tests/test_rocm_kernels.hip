@@ -5089,6 +5089,55 @@ static void test_gfx1100_moe_prefill() {
     });
 }
 
+static void test_gfx1100_decode_experts() {
+    constexpr size_t weights = 256 * 16, scales = 9 * 16, span = weights + scales;
+    constexpr size_t stride = 3 * span + 16;
+    constexpr int slots = 11, count = ink::Qwen4ExpertBatch::capacity;
+    PrefillBuffers b;
+    ink::Qwen4ExpertBatch batch{};
+    ink::Qwen4ExpertPool pool{};
+    uint8_t* host = nullptr;
+    void* device = nullptr;
+    CHECK_HIP(hipHostMalloc(&host, count * stride, hipHostMallocMapped));
+    CHECK_HIP(hipHostGetDevicePointer(&device, host, 0));
+    for (int p = 0; p < 3; ++p) {
+        pool.weights[p] = b.alloc<uint8_t>(slots * weights);
+        pool.scales[p] = b.alloc<uint8_t>(slots * scales);
+        pool.globals[p] = b.alloc<float>(slots);
+        CHECK_HIP(hipMemset(pool.weights[p], 0, slots * weights));
+    }
+    std::mt19937 rng(402);
+    for (int i = 0; i < count; ++i) {
+        auto* src = host + i * stride;
+        for (size_t j = 0; j < 3 * span; ++j) src[j] = uint8_t(rng());
+        for (int p = 0; p < 3; ++p) reinterpret_cast<float*>(src + 3 * span)[p] = 1.f + i * 3 + p;
+        batch.entries[i] = {static_cast<const uint8_t*>(device) + i * stride, (i * 7 + 1) % slots};
+    }
+    bool ok = true;
+    for (int n : {1, 3, count}) {
+        ink::launch_qwen4_expert_gather(batch, n, pool, weights, scales, nullptr);
+        CHECK_HIP(hipDeviceSynchronize());
+        for (int p = 0; p < 3; ++p) {
+            const auto w = b.read(pool.weights[p], slots * weights);
+            const auto sc = b.read(pool.scales[p], slots * scales);
+            const auto gs = b.read(pool.globals[p], slots);
+            for (int i = 0; i < count; ++i) {
+                const auto* src = host + i * stride;
+                const int slot = batch.entries[i].slot;
+                if (i >= n) {
+                    ok &= w[slot * weights] == 0;
+                    continue;
+                }
+                ok &= !std::memcmp(w.data() + slot * weights, src + p * span, weights);
+                ok &= !std::memcmp(sc.data() + slot * scales, src + p * span + weights, scales);
+                ok &= gs[slot] == 1.f + i * 3 + p;
+            }
+        }
+    }
+    CHECK_HIP(hipHostFree(host));
+    check_true("gfx1100_decode_expert_gather_exact", ok);
+}
+
 static void test_gfx1100_long_qsa() {
     // A ragged final tile near 384 Ki tokens, including causal masking.
     constexpr int T = 19, end = 393213, groups = end/4, budget = 2048;
@@ -5229,6 +5278,7 @@ int main() {
     test_qwen4_rocm_kernels_parity();
     if (prop.warpSize == 32 && std::strncmp(prop.gcnArchName, "gfx1100", 7) == 0) {
         test_gfx1100_moe_prefill();
+        test_gfx1100_decode_experts();
         test_gfx1100_long_qsa();
         test_gfx1100_decode_kv();
     }

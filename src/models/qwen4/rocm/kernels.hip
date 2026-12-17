@@ -4913,6 +4913,37 @@ __global__ void qwen4_moe_router_kernel(
     }
 }
 
+// One grid for all misses in a single decode layer. Each projection has the
+// same packed size even though the down projection is transposed in shape.
+__global__ void qwen4_expert_gather_gfx1100_kernel(
+    Qwen4ExpertBatch batch, Qwen4ExpertPool pool, int weights, int scales) {
+    const auto entry = batch.entries[blockIdx.z];
+    const int proj = blockIdx.y;
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    const int span = weights + scales;
+    if (j >= span) return;
+    const auto* src = reinterpret_cast<const uint4*>(entry.src);
+    const uint4 data = src[proj * span + j];
+    if (j < weights)
+        reinterpret_cast<uint4*>(pool.weights[proj])[(size_t)entry.slot * weights + j] = data;
+    else
+        reinterpret_cast<uint4*>(pool.scales[proj])[(size_t)entry.slot * scales + j - weights] = data;
+    if (j == 0)
+        pool.globals[proj][entry.slot] = reinterpret_cast<const float*>(src + 3 * span)[proj];
+}
+
+void launch_qwen4_expert_gather(Qwen4ExpertBatch batch, int count, Qwen4ExpertPool pool,
+                                size_t weight_bytes, size_t scale_bytes, hipStream_t stream) {
+    if (!count) return;
+    if (count < 0 || count > Qwen4ExpertBatch::capacity || !weight_bytes || !scale_bytes ||
+        (weight_bytes | scale_bytes) % sizeof(uint4))
+        throw std::invalid_argument("invalid Qwen4 expert gather batch or vector alignment");
+    const int weights = weight_bytes / sizeof(uint4), scales = scale_bytes / sizeof(uint4);
+    hipLaunchKernelGGL(qwen4_expert_gather_gfx1100_kernel,
+                       dim3((weights + scales + 255) / 256, 3, count), dim3(256), 0, stream,
+                       batch, pool, weights, scales);
+}
+
 void launch_qwen4_moe_router(
     const __hip_bfloat16* logits, int32_t* topk_ids, float* topk_weights,
     int T, int E, int K, bool norm_topk_prob, hipStream_t stream) {
