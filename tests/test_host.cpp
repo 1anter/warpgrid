@@ -25036,6 +25036,29 @@ int main() {
 
         std::remove(path.c_str());
     });
+    run_test("gguf_q2_k_dequant_and_dot", [] {
+        EXPECT_TRUE(ink::gguf::type_supported_compute(ink::gguf::GGML_Q2_K));
+        EXPECT_EQ(ink::gguf::row_bytes(ink::gguf::GGML_Q2_K, 512), 168u);
+        std::vector<uint8_t> raw(168, 0);
+        for (int blk = 0; blk < 2; ++blk) {
+            uint8_t* b = raw.data() + blk * 84;
+            for (int i = 0; i < 16; ++i) b[i] = static_cast<uint8_t>(((i % 7) << 4) | ((i + 3) & 0xF));
+            for (int i = 0; i < 64; ++i) b[16 + i] = static_cast<uint8_t>((i * 37 + blk * 19) & 0xFF);
+            const uint16_t hd = ink::gguf::f32_to_fp16(blk == 0 ? 0.125f : 0.25f);
+            const uint16_t hdm = ink::gguf::f32_to_fp16(blk == 0 ? 0.0625f : 0.03125f);
+            std::memcpy(b + 80, &hd, 2);
+            std::memcpy(b + 82, &hdm, 2);
+        }
+        std::vector<float> deq(512, 0.0f), x(512, 0.0f);
+        ink::gguf::dequant_row(ink::gguf::GGML_Q2_K, raw.data(), deq.data(), 512);
+        double ref = 0.0;
+        for (int i = 0; i < 512; ++i) {
+            x[(size_t)i] = std::sin(0.13 * (double)i) * 0.5f;
+            ref += (double)deq[(size_t)i] * (double)x[(size_t)i];
+        }
+        const float got = ink::gguf::vec_dot(ink::gguf::GGML_Q2_K, raw.data(), x.data(), 512);
+        EXPECT_TRUE(std::fabs((double)got - ref) < 1e-3);
+    });
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

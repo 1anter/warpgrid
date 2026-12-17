@@ -219,6 +219,7 @@ inline bool vk_format_of(uint32_t ggml_type, int64_t K, bool& is_f32, warpgrid::
         case gguf::GGML_Q4_0: fmt = GgufFmt::Q4_0; break;
         case gguf::GGML_Q4_1: fmt = GgufFmt::Q4_1; break;
         case gguf::GGML_Q8_0: fmt = GgufFmt::Q8_0; break;
+        case gguf::GGML_Q2_K: fmt = GgufFmt::Q2_K; break;
         case gguf::GGML_Q4_K: fmt = GgufFmt::Q4_K; break;
         case gguf::GGML_Q5_K: fmt = GgufFmt::Q5_K; break;
         case gguf::GGML_Q6_K: fmt = GgufFmt::Q6_K; break;
@@ -497,6 +498,385 @@ public:
         } catch (const std::exception&) {
             return -1;
         }
+    }
+
+    int upload_raw_buf(const uint8_t* data, uint64_t raw) {
+        namespace wv = warpgrid::vulkan;
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!ctx_ || !data || raw == 0) return -1;
+        const uint64_t padded = (raw + 31ull) & ~15ull;
+        if (padded > ctx_->info().max_storage_buffer_range) return -1;
+        if (used_ + zero_copy_bytes_ + padded + reserve_ > budget_) return -1;
+        try {
+            auto buf = std::make_unique<wv::VkBuf>(*ctx_, padded);
+            if (!upload_from_source(*buf, data, raw)) {
+                for (uint64_t off = 0; off < raw; off += kUploadChunk)
+                    buf->upload(data + off, std::min(kUploadChunk, raw - off), off);
+            }
+            used_ += padded;
+            raw_bufs_.push_back(std::move(buf));
+            return static_cast<int>(raw_bufs_.size()) - 1;
+        } catch (const std::exception&) {
+            return -1;
+        }
+    }
+
+    bool supports_gemma4_resident() const {
+        if (!k_) return false;
+        using K = warpgrid::vulkan::spirv::Kernel;
+        return k_->has_pipeline(K::add_scale_f32) &&
+               k_->has_pipeline(K::softcap_f32) &&
+               k_->has_pipeline(K::moe_topk_softmax_f32) &&
+               k_->has_pipeline(K::gemv_moe_q4_0_gate_up_gelu) &&
+               k_->has_pipeline(K::gemv_moe_q4_0_down_acc);
+    }
+
+    struct Gemma4ResidentConfig {
+        int hidden_size = 0, intermediate_size = 0, expert_intermediate = 0;
+        int num_heads = 0, num_experts = 0, num_experts_used = 0;
+        int max_kv_heads = 0, max_head_dim = 0;
+        int max_kv_seq = 0, sliding_window = 1024;
+        int vocab_size = 0;
+        float rms_eps = 1e-6f;
+        float final_logit_softcapping = 30.0f;
+    };
+
+    struct Gemma4ResidentLayerDesc {
+        int wq = -1, wk = -1, wv = -1, wo = -1;
+        int wg = -1, wu = -1, wd = -1, wrouter = -1;
+        int attn_norm = -1, post_attn_norm = -1, q_norm = -1, k_norm = -1;
+        int ffn_norm = -1, post_ffn_norm_1 = -1, pre_ffn_norm_2 = -1;
+        int post_ffn_norm_2 = -1, post_ffn_norm = -1;
+        int router_scale = -1, down_exps_scale = -1;
+        int gu_banks[4] = {-1, -1, -1, -1};
+        int dn_banks[2] = {-1, -1};
+        bool gu_is_q2_k = false;
+        int num_kv_heads = 0, head_dim = 0, rope_dim = 0, sliding_window = 0;
+        bool is_swa = true;
+        float layer_output_scale = 1.0f;
+    };
+
+    bool resident_gemma4_active() const { return g4_resident_layers_ > 0; }
+    int resident_gemma4_layers() const { return g4_resident_layers_; }
+    bool resident_gemma4_has_head() const { return g4_resident_layers_ > 0 && out_norm_id_ >= 0 && out_mat_id_ >= 0; }
+
+    int setup_resident_gemma4(const Gemma4ResidentConfig& cfg,
+                              const std::vector<Gemma4ResidentLayerDesc>& descs,
+                              const std::vector<double>& inv_freq_swa,
+                              const std::vector<double>& inv_freq_global,
+                              int out_norm_id, int out_mat_id) {
+        namespace wv = warpgrid::vulkan;
+        std::lock_guard<std::mutex> lk(mu_);
+        g4_resident_layers_ = 0;
+        g4_layers_.clear();
+        kv_k_.clear();
+        kv_v_.clear();
+        out_norm_id_ = -1;
+        out_mat_id_ = -1;
+        if (!ctx_ || !supports_gemma4_resident() || descs.empty() || cfg.max_kv_seq <= 0) return 0;
+
+        auto upload_freqs = [&](const std::vector<double>& inv, wv::VkBuf& dst) -> bool {
+            std::vector<float> fr(inv.size() * 2);
+            for (size_t i = 0; i < inv.size(); ++i) {
+                fr[2 * i] = static_cast<float>(inv[i]);
+                fr[2 * i + 1] = static_cast<float>(inv[i] - static_cast<double>(fr[2 * i]));
+            }
+            try {
+                dst = wv::VkBuf(*ctx_, fr.size() * 4);
+                dst.upload(fr);
+                return true;
+            } catch (const std::exception&) {
+                return false;
+            }
+        };
+        if (!upload_freqs(inv_freq_swa, g4_rope_swa_) || !upload_freqs(inv_freq_global, g4_rope_global_)) return 0;
+
+        std::vector<float> ones(static_cast<size_t>(cfg.max_head_dim), 1.0f);
+        try {
+            g4_ones_hd_ = wv::VkBuf(*ctx_, ones.size() * 4);
+            g4_ones_hd_.upload(ones);
+        } catch (const std::exception&) {
+            return 0;
+        }
+
+        for (size_t l = 0; l < descs.size(); ++l) {
+            const auto& d = descs[l];
+            if (d.wq < 0 || d.wk < 0 || d.wo < 0 || d.wg < 0 || d.wu < 0 || d.wd < 0 || d.wrouter < 0 ||
+                d.attn_norm < 0 || d.post_attn_norm < 0 || d.q_norm < 0 || d.k_norm < 0 ||
+                d.ffn_norm < 0 || d.post_ffn_norm_1 < 0 || d.pre_ffn_norm_2 < 0 ||
+                d.post_ffn_norm_2 < 0 || d.post_ffn_norm < 0 || d.router_scale < 0 || d.down_exps_scale < 0 ||
+                d.gu_banks[0] < 0 || d.gu_banks[1] < 0 || d.gu_banks[2] < 0 || d.gu_banks[3] < 0 ||
+                d.dn_banks[0] < 0 || d.dn_banks[1] < 0) {
+                break;
+            }
+            const uint64_t kv_dim = static_cast<uint64_t>(d.num_kv_heads) * static_cast<uint64_t>(d.head_dim);
+            const uint64_t kv_slots = (d.is_swa && d.sliding_window > 0)
+                ? static_cast<uint64_t>(d.sliding_window)
+                : static_cast<uint64_t>(cfg.max_kv_seq);
+            const uint64_t kv_one_bytes = kv_slots * wv::kv_token_bytes(wv::VkKvFmt::Q4, kv_dim);
+            if (kv_one_bytes == 0 || kv_one_bytes > ctx_->info().max_storage_buffer_range) break;
+            if (used_ + zero_copy_bytes_ + 2 * kv_one_bytes + reserve_ > budget_) break;
+            try {
+                wv::VkBuf bk(*ctx_, kv_one_bytes);
+                wv::VkBuf bv(*ctx_, kv_one_bytes);
+                kv_k_.push_back(std::move(bk));
+                kv_v_.push_back(std::move(bv));
+                used_ += 2 * kv_one_bytes;
+                g4_layers_.push_back(d);
+            } catch (const std::exception&) {
+                break;
+            }
+        }
+        g4_resident_layers_ = static_cast<int>(g4_layers_.size());
+        if (g4_resident_layers_ == 0) return 0;
+        g4_cfg_ = cfg;
+        if (g4_resident_layers_ == (int)descs.size() && out_norm_id >= 0 && out_mat_id >= 0) {
+            out_norm_id_ = out_norm_id;
+            out_mat_id_ = out_mat_id;
+        }
+        uint32_t extra = 0;
+        if (out_mat_id_ >= 0 && !mats_[static_cast<size_t>(out_mat_id_)]->slices.empty()) {
+            extra += static_cast<uint32_t>(mats_[static_cast<size_t>(out_mat_id_)]->slices.size());
+        }
+        const uint32_t need_dispatches = std::max<uint32_t>(2048u, static_cast<uint32_t>(g4_resident_layers_) * 40u + extra + 64u);
+        res_batch_ = std::make_unique<wv::VkBatch>(*ctx_, need_dispatches);
+        return g4_resident_layers_;
+    }
+
+    bool forward_resident_gemma4(const float* x_in, float* x_out, float* logits_out, int T, int start_pos,
+                                 bool compute_last_logits) {
+        namespace wv = warpgrid::vulkan;
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!ctx_ || g4_resident_layers_ <= 0 || T <= 0)
+            throw std::runtime_error("VkGgufBackend::forward_resident_gemma4: not configured");
+        if (start_pos < 0 || start_pos + T > g4_cfg_.max_kv_seq)
+            throw std::runtime_error("VkGgufBackend::forward_resident_gemma4: position exceeds GPU KV capacity");
+
+        const uint32_t D = static_cast<uint32_t>(g4_cfg_.hidden_size);
+        const uint32_t I = static_cast<uint32_t>(g4_cfg_.intermediate_size);
+        const uint32_t Ie = static_cast<uint32_t>(g4_cfg_.expert_intermediate);
+        const uint32_t Hq = static_cast<uint32_t>(g4_cfg_.num_heads);
+        const uint32_t E = static_cast<uint32_t>(g4_cfg_.num_experts);
+        const uint32_t K_top = static_cast<uint32_t>(g4_cfg_.num_experts_used);
+        const uint32_t max_qd = Hq * static_cast<uint32_t>(g4_cfg_.max_head_dim);
+        const uint32_t max_kvd = static_cast<uint32_t>(g4_cfg_.max_kv_heads) * static_cast<uint32_t>(g4_cfg_.max_head_dim);
+        const uint32_t V = static_cast<uint32_t>(g4_cfg_.vocab_size);
+        const uint32_t gu_epb = E / 4u;
+        const uint32_t dn_epb = E / 2u;
+
+        const wv::DeviceInfo& di = ctx_->info();
+        const uint64_t max_tok_bytes = std::max<uint64_t>({uint64_t(D), uint64_t(I), uint64_t(max_qd), uint64_t(K_top) * Ie}) * 4ull;
+        const int tmax = static_cast<int>(std::max<uint64_t>(
+            1, std::min<uint64_t>({64ull, uint64_t(di.max_wg_count[1]), uint64_t(di.max_wg_count[2]),
+                                   di.max_storage_buffer_range / std::max<uint64_t>(1, max_tok_bytes)})));
+
+        auto dispatch_gemv = [&](int mat_id, wv::BufView xv, wv::BufView yv, bool acc, uint32_t tc) {
+            dispatch_mat(*res_batch_, *mats_[static_cast<size_t>(mat_id)], xv, yv, acc, tc);
+        };
+
+        bool produced_logits = false;
+        for (int t0 = 0; t0 < T; t0 += tmax) {
+            const uint32_t tc = static_cast<uint32_t>(std::min(tmax, T - t0));
+            const bool is_last_chunk = (t0 + (int)tc == T);
+            const bool do_head = compute_last_logits && is_last_chunk && out_norm_id_ >= 0 && out_mat_id_ >= 0 && logits_out != nullptr;
+
+            const uint64_t xb = uint64_t(tc) * D * 4ull;
+            const uint64_t max_qb = uint64_t(tc) * max_qd * 4ull;
+            const uint64_t max_kvb = uint64_t(tc) * max_kvd * 4ull;
+            const uint64_t ib = uint64_t(tc) * I * 4ull;
+            const uint64_t rb = uint64_t(tc) * E * 4ull;
+            const uint64_t kb = uint64_t(tc) * K_top * 4ull;
+            const uint64_t mab = uint64_t(tc) * K_top * Ie * 4ull;
+
+            ensure(rx_, xb, false);
+            ensure(rxn_, xb, false);
+            ensure(rq_, max_qb, false);
+            ensure(rk_, max_kvb, false);
+            ensure(rv_, max_kvb, false);
+            ensure(ratt_, max_qb, false);
+            ensure(rg_, ib, false);
+            ensure(ru_, ib, false);
+            ensure(ract_, ib, false);
+            ensure(g4_proj_, xb, false);
+            ensure(g4_mlp_, xb, false);
+            ensure(g4_moe_out_, xb, false);
+            ensure(g4_rlog_, rb, false);
+            ensure(g4_tids_, kb, false);
+            ensure(g4_tw_, kb, false);
+            ensure(g4_mact_, mab, false);
+            if (!rx_.host_mapped()) ensure(rsx_, xb, true);
+            if (do_head) {
+                const uint64_t lb = uint64_t(V) * 4ull;
+                ensure(rlog_, lb, false);
+                if (!rlog_.host_mapped()) ensure(rslog_, lb, true);
+            }
+
+            if (rx_.host_mapped()) {
+                std::memcpy(rx_.mapped(), x_in + size_t(t0) * D, xb);
+            } else {
+                std::memcpy(rsx_.mapped(), x_in + size_t(t0) * D, xb);
+            }
+
+            res_batch_->begin();
+            if (!rx_.host_mapped()) {
+                res_batch_->copy(rsx_, rx_, xb);
+                res_batch_->barrier();
+            }
+
+            const wv::BufView vx(rx_, 0, xb), vxn(rxn_, 0, xb);
+            const wv::BufView vproj(g4_proj_, 0, xb), vmlp(g4_mlp_, 0, xb), vmoe(g4_moe_out_, 0, xb);
+            const wv::BufView vg(rg_, 0, ib), vu(ru_, 0, ib), vact(ract_, 0, ib);
+            const wv::BufView vrlog(g4_rlog_, 0, rb), vtids(g4_tids_, 0, kb), vtw(g4_tw_, 0, kb), vmact(g4_mact_, 0, mab);
+            const uint32_t chunk_pos = static_cast<uint32_t>(start_pos + t0);
+
+            for (int l = 0; l < g4_resident_layers_; ++l) {
+                const auto& ld = g4_layers_[static_cast<size_t>(l)];
+                const uint32_t Hkv = static_cast<uint32_t>(ld.num_kv_heads);
+                const uint32_t hd = static_cast<uint32_t>(ld.head_dim);
+                const uint32_t qd = Hq * hd;
+                const uint32_t kvd = Hkv * hd;
+                const uint64_t qb = uint64_t(tc) * qd * 4ull;
+                const uint64_t kvb = uint64_t(tc) * kvd * 4ull;
+                const wv::BufView vq(rq_, 0, qb), vk(rk_, 0, kvb), vv(rv_, 0, kvb), vatt(ratt_, 0, qb);
+                const wv::BufView vones(g4_ones_hd_, 0, uint64_t(hd) * 4ull);
+                const uint32_t win = ld.is_swa ? static_cast<uint32_t>(ld.sliding_window) : 0u;
+
+                k_->rmsnorm(*res_batch_, vx, *vecs_[static_cast<size_t>(ld.attn_norm)], vxn, tc, D, g4_cfg_.rms_eps);
+                res_batch_->barrier();
+
+                dispatch_gemv(ld.wq, vxn, vq, false, tc);
+                dispatch_gemv(ld.wk, vxn, vk, false, tc);
+                if (ld.wv >= 0) dispatch_gemv(ld.wv, vxn, vv, false, tc);
+                res_batch_->barrier();
+
+                if (ld.wv < 0) {
+                    res_batch_->copy(rk_, rv_, kvb);
+                    res_batch_->barrier();
+                }
+
+                k_->rmsnorm(*res_batch_, vq, *vecs_[static_cast<size_t>(ld.q_norm)], vq, tc * Hq, hd, g4_cfg_.rms_eps);
+                k_->rmsnorm(*res_batch_, vk, *vecs_[static_cast<size_t>(ld.k_norm)], vk, tc * Hkv, hd, g4_cfg_.rms_eps);
+                k_->rmsnorm(*res_batch_, vv, vones, vv, tc * Hkv, hd, g4_cfg_.rms_eps);
+                res_batch_->barrier();
+
+                const wv::VkBuf& rbuf = ld.is_swa ? g4_rope_swa_ : g4_rope_global_;
+                k_->rope_batch(*res_batch_, vq, rbuf, chunk_pos, hd, Hq, static_cast<uint32_t>(ld.rope_dim), true, 1.0f, tc);
+                k_->rope_batch(*res_batch_, vk, rbuf, chunk_pos, hd, Hkv, static_cast<uint32_t>(ld.rope_dim), true, 1.0f, tc);
+                res_batch_->barrier();
+
+                k_->kv_write(*res_batch_, vk, vv, kv_k_[static_cast<size_t>(l)], kv_v_[static_cast<size_t>(l)],
+                             chunk_pos, kvd, tc, wv::VkKvFmt::Q4, win);
+                res_batch_->barrier();
+
+                k_->attn_causal(*res_batch_, vq, kv_k_[static_cast<size_t>(l)], kv_v_[static_cast<size_t>(l)], vatt,
+                                chunk_pos, Hq, Hkv, hd, win, 1.0f, tc, wv::VkKvFmt::Q4);
+                res_batch_->barrier();
+
+                dispatch_gemv(ld.wo, vatt, vproj, false, tc);
+                res_batch_->barrier();
+
+                k_->rmsnorm(*res_batch_, vproj, *vecs_[static_cast<size_t>(ld.post_attn_norm)], vproj, tc, D, g4_cfg_.rms_eps);
+                res_batch_->barrier();
+
+                k_->add_scale(*res_batch_, vx, vproj, vx, tc * D, 1.0f);
+                res_batch_->barrier();
+
+                k_->rmsnorm(*res_batch_, vx, *vecs_[static_cast<size_t>(ld.ffn_norm)], vxn, tc, D, g4_cfg_.rms_eps);
+                k_->rmsnorm(*res_batch_, vx, *vecs_[static_cast<size_t>(ld.router_scale)], vproj, tc, D, g4_cfg_.rms_eps);
+                k_->rmsnorm(*res_batch_, vx, *vecs_[static_cast<size_t>(ld.pre_ffn_norm_2)], vmlp, tc, D, g4_cfg_.rms_eps);
+                res_batch_->barrier();
+
+                dispatch_gemv(ld.wg, vxn, vg, false, tc);
+                dispatch_gemv(ld.wu, vxn, vu, false, tc);
+                dispatch_gemv(ld.wrouter, vproj, vrlog, false, tc);
+                res_batch_->barrier();
+
+                k_->gelu_mul(*res_batch_, vg, vu, vact, tc * I);
+                k_->moe_topk_softmax(*res_batch_, vrlog, *vecs_[static_cast<size_t>(ld.down_exps_scale)], vtids, vtw, E, K_top, tc);
+                res_batch_->barrier();
+
+                dispatch_gemv(ld.wd, vact, vproj, false, tc);
+                if (ld.gu_is_q2_k) {
+                    k_->gemv_moe_q2_k_gate_up_gelu(
+                        *res_batch_,
+                        *raw_bufs_[static_cast<size_t>(ld.gu_banks[0])],
+                        *raw_bufs_[static_cast<size_t>(ld.gu_banks[1])],
+                        *raw_bufs_[static_cast<size_t>(ld.gu_banks[2])],
+                        *raw_bufs_[static_cast<size_t>(ld.gu_banks[3])],
+                        vmlp, vtids, vmact, Ie, D, K_top, gu_epb, tc);
+                } else {
+                    k_->gemv_moe_q4_0_gate_up_gelu(
+                        *res_batch_,
+                        *raw_bufs_[static_cast<size_t>(ld.gu_banks[0])],
+                        *raw_bufs_[static_cast<size_t>(ld.gu_banks[1])],
+                        *raw_bufs_[static_cast<size_t>(ld.gu_banks[2])],
+                        *raw_bufs_[static_cast<size_t>(ld.gu_banks[3])],
+                        vmlp, vtids, vmact, Ie, D, K_top, gu_epb, tc);
+                }
+                res_batch_->barrier();
+
+                k_->rmsnorm(*res_batch_, vproj, *vecs_[static_cast<size_t>(ld.post_ffn_norm_1)], vmlp, tc, D, g4_cfg_.rms_eps);
+                k_->gemv_moe_q4_0_down_acc(
+                    *res_batch_,
+                    *raw_bufs_[static_cast<size_t>(ld.dn_banks[0])],
+                    *raw_bufs_[static_cast<size_t>(ld.dn_banks[1])],
+                    vmact, vtids, vtw, vmoe, D, Ie, K_top, dn_epb, tc);
+                res_batch_->barrier();
+
+                k_->rmsnorm(*res_batch_, vmoe, *vecs_[static_cast<size_t>(ld.post_ffn_norm_2)], vmoe, tc, D, g4_cfg_.rms_eps);
+                res_batch_->barrier();
+
+                k_->add_scale(*res_batch_, vmlp, vmoe, vproj, tc * D, 1.0f);
+                res_batch_->barrier();
+
+                k_->rmsnorm(*res_batch_, vproj, *vecs_[static_cast<size_t>(ld.post_ffn_norm)], vproj, tc, D, g4_cfg_.rms_eps);
+                res_batch_->barrier();
+
+                k_->add_scale(*res_batch_, vx, vproj, vx, tc * D, ld.layer_output_scale);
+                res_batch_->barrier();
+            }
+
+            if (do_head) {
+                const uint64_t last_off = uint64_t(tc - 1) * D * 4ull;
+                k_->rmsnorm(*res_batch_, vx, *vecs_[static_cast<size_t>(out_norm_id_)], vxn, tc, D, g4_cfg_.rms_eps);
+                res_batch_->barrier();
+                const uint64_t align = std::max<uint64_t>(1, di.min_storage_offset_align);
+                const wv::BufView vlog(rlog_, 0, uint64_t(V) * 4ull);
+                if (last_off % align == 0) {
+                    const wv::BufView vxn_last(rxn_, last_off, uint64_t(D) * 4ull);
+                    dispatch_gemv(out_mat_id_, vxn_last, vlog, false, 1);
+                } else {
+                    res_batch_->copy(rxn_, rx_, uint64_t(D) * 4ull, last_off, 0);
+                    res_batch_->barrier();
+                    const wv::BufView vxn0(rx_, 0, uint64_t(D) * 4ull);
+                    dispatch_gemv(out_mat_id_, vxn0, vlog, false, 1);
+                }
+                if (g4_cfg_.final_logit_softcapping > 0.0f) {
+                    res_batch_->barrier();
+                    k_->softcap(*res_batch_, vlog, V, g4_cfg_.final_logit_softcapping);
+                }
+                if (!rlog_.host_mapped()) {
+                    res_batch_->barrier();
+                    res_batch_->copy(rlog_, rslog_, uint64_t(V) * 4ull);
+                }
+            } else if (!rx_.host_mapped() && x_out) {
+                res_batch_->copy(rx_, rsx_, xb);
+            }
+
+            res_batch_->end();
+            res_batch_->submit_wait();
+            resident_submits_.fetch_add(1, std::memory_order_relaxed);
+
+            if (do_head) {
+                const float* src = static_cast<const float*>(rlog_.host_mapped() ? rlog_.mapped() : rslog_.mapped());
+                std::memcpy(logits_out, src, size_t(V) * 4);
+                produced_logits = true;
+            } else if (x_out) {
+                const float* src = static_cast<const float*>(rx_.host_mapped() ? rx_.mapped() : rsx_.mapped());
+                std::memcpy(x_out + size_t(t0) * D, src, xb);
+            }
+        }
+        return produced_logits;
     }
 
     struct ResidentConfig {
@@ -797,7 +1177,7 @@ public:
         wv::GgufFmt fmt = wv::GgufFmt::Q4_0;
         if (!vkb::vk_format_of(ggml_type, K, f32, fmt)) return -1;
         const uint64_t raw = f32 ? uint64_t(N) * uint64_t(K) * 4 : wv::gguf_fmt_bytes(fmt, size_t(N), size_t(K));
-        const uint64_t padded = wv::pad4(raw);
+        const uint64_t padded = (raw + 31ull) & ~15ull;
         if (used_ + zero_copy_bytes_ + padded + reserve_ > budget_) return -1;
         auto m = std::make_unique<Mat>();
         if (padded > ctx_->info().max_storage_buffer_range) {
@@ -1221,8 +1601,14 @@ private:
     std::vector<ImportedSlice> imported_slices_;
     std::vector<std::unique_ptr<Mat>> mats_;
     std::vector<std::unique_ptr<warpgrid::vulkan::VkBuf>> vecs_;
+    std::vector<std::unique_ptr<warpgrid::vulkan::VkBuf>> raw_bufs_;
     ResidentConfig res_cfg_{};
     std::vector<ResidentLayerDesc> res_layers_;
+    Gemma4ResidentConfig g4_cfg_{};
+    std::vector<Gemma4ResidentLayerDesc> g4_layers_;
+    int g4_resident_layers_ = 0;
+    warpgrid::vulkan::VkBuf g4_rope_swa_, g4_rope_global_, g4_ones_hd_;
+    warpgrid::vulkan::VkBuf g4_proj_, g4_mlp_, g4_moe_out_, g4_rlog_, g4_tids_, g4_tw_, g4_mact_;
     std::vector<warpgrid::vulkan::VkBuf> kv_k_, kv_v_;
     warpgrid::vulkan::VkBuf rope_freqs_buf_;
     int resident_layers_ = 0;

@@ -182,7 +182,8 @@ inline TypeTraits type_traits(uint32_t t) {
 // Types the CPU engine can dequantize / dot.
 inline bool type_supported_compute(uint32_t t) {
     return t == GGML_F32 || t == GGML_F16 || t == GGML_BF16 || t == GGML_Q8_0 || t == GGML_Q4_0 ||
-           t == GGML_Q4_1 || t == GGML_Q5_0 || t == GGML_Q5_1 || t == GGML_Q4_K || t == GGML_Q5_K || t == GGML_Q6_K;
+           t == GGML_Q4_1 || t == GGML_Q5_0 || t == GGML_Q5_1 || t == GGML_Q2_K || t == GGML_Q4_K ||
+           t == GGML_Q5_K || t == GGML_Q6_K;
 }
 
 // Bytes for a row of `n` elements (n must be a multiple of the block size).
@@ -336,6 +337,29 @@ inline void dequant_block_q5_1(const uint8_t* b, float* y) {
     }
 }
 
+inline void dequant_block_q2_k(const uint8_t* b, float* y) {
+    const uint8_t* scales = b;
+    const uint8_t* q = b + 16;
+    const float d = rd_f16(b + 80);
+    const float dmin = rd_f16(b + 82);
+    int is = 0;
+    for (int n = 0; n < QK_K; n += 128) {
+        int shift = 0;
+        for (int j = 0; j < 4; ++j) {
+            uint8_t sc = scales[is++];
+            float dl = d * (float)(sc & 0xF);
+            float ml = dmin * (float)(sc >> 4);
+            for (int l = 0; l < 16; ++l) *y++ = dl * (float)((q[l] >> shift) & 3) - ml;
+            sc = scales[is++];
+            dl = d * (float)(sc & 0xF);
+            ml = dmin * (float)(sc >> 4);
+            for (int l = 0; l < 16; ++l) *y++ = dl * (float)((q[l + 16] >> shift) & 3) - ml;
+            shift += 2;
+        }
+        q += 32;
+    }
+}
+
 inline void dequant_block_q4_k(const uint8_t* b, float* y) {
     float d = rd_f16(b), dmin = rd_f16(b + 2);
     const uint8_t* scales = b + 4;
@@ -412,6 +436,7 @@ inline void dequant_row(uint32_t t, const void* src, float* y, int64_t n) {
         case GGML_Q4_1: for (int64_t i = 0; i < n / 32; ++i) dequant_block_q4_1(p + i * kQ4_1Bytes, y + i * 32); return;
         case GGML_Q5_0: for (int64_t i = 0; i < n / 32; ++i) dequant_block_q5_0(p + i * kQ5_0Bytes, y + i * 32); return;
         case GGML_Q5_1: for (int64_t i = 0; i < n / 32; ++i) dequant_block_q5_1(p + i * kQ5_1Bytes, y + i * 32); return;
+        case GGML_Q2_K: for (int64_t i = 0; i < n / QK_K; ++i) dequant_block_q2_k(p + i * 84, y + i * QK_K); return;
         case GGML_Q4_K: for (int64_t i = 0; i < n / QK_K; ++i) dequant_block_q4_k(p + i * kQ4_KBytes, y + i * QK_K); return;
         case GGML_Q5_K: for (int64_t i = 0; i < n / QK_K; ++i) dequant_block_q5_k(p + i * kQ5_KBytes, y + i * QK_K); return;
         case GGML_Q6_K: for (int64_t i = 0; i < n / QK_K; ++i) dequant_block_q6_k(p + i * kQ6_KBytes, y + i * QK_K); return;
@@ -778,6 +803,83 @@ inline float vec_dot(uint32_t t, const void* row, const float* x, int64_t n) {
         case GGML_Q4_1: return vec_dot_legacy_qm<0>(p, x, n);
         case GGML_Q5_0: return vec_dot_legacy_qm<1>(p, x, n);
         case GGML_Q5_1: return vec_dot_legacy_qm<2>(p, x, n);
+        case GGML_Q2_K: {
+            float sum = 0.0f;
+            const int64_t nb = n / QK_K;
+            for (int64_t i = 0; i < nb; ++i) {
+                const uint8_t* b = p + i * 84;
+                const uint8_t* scales = b;
+                const uint8_t* q = b + 16;
+                const float d = rd_f16(b + 80);
+                const float dmin = rd_f16(b + 82);
+                const float* xb = x + i * QK_K;
+                int is = 0;
+                for (int hn = 0; hn < QK_K; hn += 128) {
+#if defined(__aarch64__)
+                    const uint8x16_t q0 = vld1q_u8(q);
+                    const uint8x16_t q1 = vld1q_u8(q + 16);
+                    const uint8x16_t m3 = vdupq_n_u8(3);
+                    auto dot16 = [&](uint8x16_t qv, const float* xp, uint8_t sc) {
+                        const float dl = d * (float)(sc & 0xF);
+                        const float ml = dmin * (float)(sc >> 4);
+                        const uint16x8_t lo16 = vmovl_u8(vget_low_u8(qv));
+                        const uint16x8_t hi16 = vmovl_u8(vget_high_u8(qv));
+                        const float32x4_t f0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(lo16)));
+                        const float32x4_t f1 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(lo16)));
+                        const float32x4_t f2 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(hi16)));
+                        const float32x4_t f3 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(hi16)));
+                        const float32x4_t x0 = vld1q_f32(xp);
+                        const float32x4_t x1 = vld1q_f32(xp + 4);
+                        const float32x4_t x2 = vld1q_f32(xp + 8);
+                        const float32x4_t x3 = vld1q_f32(xp + 12);
+                        float32x4_t acc = vmulq_f32(f0, x0);
+                        acc = vfmaq_f32(acc, f1, x1);
+                        acc = vfmaq_f32(acc, f2, x2);
+                        acc = vfmaq_f32(acc, f3, x3);
+                        const float32x4_t sx = vaddq_f32(vaddq_f32(x0, x1), vaddq_f32(x2, x3));
+                        return dl * vaddvq_f32(acc) - ml * vaddvq_f32(sx);
+                    };
+                    sum += dot16(vandq_u8(q0, m3), xb + 0, scales[is + 0]);
+                    sum += dot16(vandq_u8(q1, m3), xb + 16, scales[is + 1]);
+                    sum += dot16(vandq_u8(vshrq_n_u8(q0, 2), m3), xb + 32, scales[is + 2]);
+                    sum += dot16(vandq_u8(vshrq_n_u8(q1, 2), m3), xb + 48, scales[is + 3]);
+                    sum += dot16(vandq_u8(vshrq_n_u8(q0, 4), m3), xb + 64, scales[is + 4]);
+                    sum += dot16(vandq_u8(vshrq_n_u8(q1, 4), m3), xb + 80, scales[is + 5]);
+                    sum += dot16(vshrq_n_u8(q0, 6), xb + 96, scales[is + 6]);
+                    sum += dot16(vshrq_n_u8(q1, 6), xb + 112, scales[is + 7]);
+                    is += 8;
+                    xb += 128;
+#else
+                    int shift = 0;
+                    for (int j = 0; j < 4; ++j) {
+                        uint8_t sc0 = scales[is++];
+                        float dl0 = d * (float)(sc0 & 0xF), ml0 = dmin * (float)(sc0 >> 4);
+                        float s0 = 0.0f, sx0 = 0.0f;
+                        for (int l = 0; l < 16; ++l) {
+                            const float xv = xb[l];
+                            s0 += xv * (float)((q[l] >> shift) & 3);
+                            sx0 += xv;
+                        }
+                        sum += dl0 * s0 - ml0 * sx0;
+                        xb += 16;
+                        uint8_t sc1 = scales[is++];
+                        float dl1 = d * (float)(sc1 & 0xF), ml1 = dmin * (float)(sc1 >> 4);
+                        float s1 = 0.0f, sx1 = 0.0f;
+                        for (int l = 0; l < 16; ++l) {
+                            const float xv = xb[l];
+                            s1 += xv * (float)((q[l + 16] >> shift) & 3);
+                            sx1 += xv;
+                        }
+                        sum += dl1 * s1 - ml1 * sx1;
+                        xb += 16;
+                        shift += 2;
+                    }
+#endif
+                    q += 32;
+                }
+            }
+            return sum;
+        }
         case GGML_Q4_K: return vec_dot_qk_45<false>(p, x, n);
         case GGML_Q5_K: return vec_dot_qk_45<true>(p, x, n);
         case GGML_Q6_K: return vec_dot_q6_k(p, x, n);

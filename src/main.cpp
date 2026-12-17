@@ -107,6 +107,8 @@ struct GenericRunOptions {
     std::string plugin_config;
     int cold_moe_pct = 0;
     int cold_moe_cache_mb = 64;
+    std::string hot_experts_path;
+    std::string export_expert_profile_path;
 };
 
 // GGUF / non-Inkling, non-Qwen4 checkpoints: portable multi-threaded CPU engine (GenericTransformerModel).
@@ -136,6 +138,8 @@ int run_generic_model(GenericRunOptions o, const ink::ModelFamilyInfo& fam) {
     model.plugin_config = o.plugin_config;
     model.cold_moe_pct = o.cold_moe_pct;
     model.cold_moe_cache_mb = o.cold_moe_cache_mb;
+    model.hot_experts_path = o.hot_experts_path;
+    model.export_expert_profile_path = o.export_expert_profile_path;
     model.load(o.model_path, o.max_seq, o.max_chunk, o.max_slots);
 
     ink::Tokenizer tok;
@@ -161,6 +165,7 @@ int run_generic_model(GenericRunOptions o, const ink::ModelFamilyInfo& fam) {
         }
         auto t1 = std::chrono::steady_clock::now();
         if (o.profile_mode) model.print_profile();
+        if (!o.export_expert_profile_path.empty()) model.export_expert_profile(o.export_expert_profile_path);
         double s = std::chrono::duration<double>(t1 - t0).count();
         printf("Prefill %d tokens (chunk=%d): %.3f s -> %.1f tok/s, KV %.1f MB\n", o.bench_prefill,
                model.max_batch_tokens, s, o.bench_prefill / s, model.kv_bytes_allocated() / 1e6);
@@ -246,6 +251,7 @@ int run_generic_model(GenericRunOptions o, const ink::ModelFamilyInfo& fam) {
         }
         auto td1 = std::chrono::steady_clock::now();
         if (o.profile_mode) model.print_profile();
+        if (!o.export_expert_profile_path.empty()) model.export_expert_profile(o.export_expert_profile_path);
         double dec_s = std::chrono::duration<double>(td1 - td0).count();
         int dec_n = (int)gen.size() - 1;
         printf("=== OUTPUT (%zu tokens) ===\n%s\n", gen.size(), tok.decode(gen, false).c_str());
@@ -2432,6 +2438,8 @@ int main(int argc, char** argv) {
                 o.plugin_config = plugin_config;
                 o.cold_moe_pct = ds_cold_moe.cold_pct;
                 o.cold_moe_cache_mb = ds_cold_moe.cache_mb > 0 ? ds_cold_moe.cache_mb : 64;
+                o.hot_experts_path = ds_cold_moe.hot_experts_path;
+                o.export_expert_profile_path = ds_cold_moe.export_profile_path;
                 return run_generic_model(std::move(o), fam);
             }
 #if defined(WARPGRID_NO_CUDA)

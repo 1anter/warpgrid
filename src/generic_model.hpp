@@ -824,8 +824,29 @@ public:
     // Optional C99 Accelerator / NPU plugin (--plugin <lib.so|lib.dll> [--plugin-config <str>]).
     std::string plugin_path;
     std::string plugin_config;
+    void export_expert_profile(const std::string& path) const {
+        if (path.empty() || expert_hit_counts_.empty()) return;
+        FILE* f = std::fopen(path.c_str(), "w");
+        if (!f) return;
+        for (size_t l = 0; l < expert_hit_counts_.size(); ++l) {
+            const auto& row = expert_hit_counts_[l];
+            if (row.empty()) continue;
+            std::vector<int> ord(row.size());
+            for (size_t e = 0; e < row.size(); ++e) ord[e] = (int)e;
+            std::sort(ord.begin(), ord.end(), [&](int a, int b) {
+                return row[(size_t)a] != row[(size_t)b] ? row[(size_t)a] > row[(size_t)b] : a < b;
+            });
+            fprintf(f, "%zu", l);
+            for (int e : ord) fprintf(f, " %d:%llu", e, (unsigned long long)row[(size_t)e]);
+            fprintf(f, "\n");
+        }
+        std::fclose(f);
+    }
+
     int cold_moe_pct = 0;
     int cold_moe_cache_mb = 64;
+    std::string hot_experts_path;
+    std::string export_expert_profile_path;
 
     GgufMatrix tok_embd, output;
     std::vector<float> output_norm;
@@ -1109,7 +1130,13 @@ public:
                                      std::to_string(rem / (1024 * 1024)) + " MiB) cannot fit even one " +
                                      std::to_string(kKvBlockSize) + "-token KV block; raise --ram-budget / --kv-budget-gb");
         }
-        if (cap_blocks < blocks_per_slot) {
+        bool all_gpu_g4_kv = false;
+#ifdef WARPGRID_VULKAN
+        all_gpu_g4_kv = (vk_ && vk_->resident_gemma4_layers() == cfg.num_layers);
+#endif
+        if (all_gpu_g4_kv) {
+            kv_private_budget_bytes_ = blk_sz;
+        } else if (cap_blocks < blocks_per_slot) {
             const int clamped_seq = (int)std::min<int64_t>((int64_t)max_seq_len, cap_blocks * kKvBlockSize);
             if (!quiet) {
                 fprintf(stderr, "[generic] clamping max_seq_len %d -> %d to stay strictly within %.2f GB KV budget\n",
@@ -1167,7 +1194,7 @@ public:
 
         // Persistent NVMe prefix cache (optional --ssd-cache)
         model_sha256_ = compute_model_sha256();
-        if (!ssd_cache_dir.empty()) {
+        if (!ssd_cache_dir.empty() && !swa_ring_mode_) {
             uint64_t fp64 = 0;
             for (int i = 0; i < 8; ++i) fp64 = (fp64 << 8) | (uint64_t)model_sha256_[(size_t)i];
             ssd_store_.init(ssd_cache_dir, fp64, ssd_cache_gb);
@@ -1176,6 +1203,9 @@ public:
                         ssd_cache_dir.c_str(), ssd_cache_gb, (unsigned long long)ssd_store_.model_fingerprint());
             }
         } else {
+            if (!ssd_cache_dir.empty() && swa_ring_mode_ && !quiet) {
+                fprintf(stderr, "[generic-ssd] Skipping SSD prefix cache in SWA ring mode to preserve sliding-window ring coherence\n");
+            }
             ssd_store_ = SsdPrefixCacheStore{};
         }
         load_time_s_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - load_t0).count();
@@ -1924,6 +1954,7 @@ private:
     std::vector<float> rope_freq_factors_;
     GenericColdMoeStats cold_moe_stats_;
     GenericColdMoeCache cold_moe_cache_;
+    std::vector<std::vector<uint64_t>> expert_hit_counts_;
 
     std::vector<float> x_, xn_, q_, k_, v_, q_a_, kv_a_, att_, gate_, up_, logits_, cs_, cs_swa_, tmp_d_;
     std::vector<float> part_;                    // split-K partials
@@ -2404,11 +2435,48 @@ private:
     void setup_cold_moe() {
         cold_moe_stats_ = GenericColdMoeStats{};
         cold_moe_cache_.configure(0, 0);
+        if (cfg.expert_count > 0) {
+            expert_hit_counts_.assign((size_t)cfg.num_layers, std::vector<uint64_t>((size_t)cfg.expert_count, 0));
+        }
         const int pct = std::clamp(cold_moe_pct, 0, 50);
         if (pct <= 0 || cfg.expert_count <= 1 || !gguf.raw_data()) return;
         const int E = cfg.expert_count;
         const int cold_per_layer = std::clamp((E * pct + 50) / 100, 1, E - 1);
         const int hot_per_layer = E - cold_per_layer;
+        std::vector<std::vector<int>> ranked((size_t)cfg.num_layers);
+        if (!hot_experts_path.empty()) {
+            if (FILE* f = std::fopen(hot_experts_path.c_str(), "r")) {
+                char line[8192];
+                while (std::fgets(line, sizeof(line), f)) {
+                    char* p = line;
+                    char* end = nullptr;
+                    long lidx = std::strtol(p, &end, 10);
+                    if (end == p || lidx < 0 || lidx >= cfg.num_layers) continue;
+                    p = end;
+                    std::vector<int> ord;
+                    std::vector<uint8_t> seen((size_t)E, 0);
+                    while (*p) {
+                        while (*p == ' ' || *p == '\t') ++p;
+                        if (*p == '\0' || *p == '\n' || *p == '\r') break;
+                        long eid = std::strtol(p, &end, 10);
+                        if (end == p) break;
+                        p = end;
+                        if (*p == ':') {
+                            ++p;
+                            (void)std::strtoull(p, &end, 10);
+                            p = end;
+                        }
+                        if (eid >= 0 && eid < E && !seen[(size_t)eid]) {
+                            seen[(size_t)eid] = 1;
+                            ord.push_back((int)eid);
+                        }
+                    }
+                    for (int e = 0; e < E; ++e) if (!seen[(size_t)e]) ord.push_back(e);
+                    ranked[(size_t)lidx] = std::move(ord);
+                }
+                std::fclose(f);
+            }
+        }
         const uint8_t* base = gguf.raw_data();
         size_t one_expert_bytes = 0;
         cold_moe_stats_.cold_pct = pct;
@@ -2419,7 +2487,9 @@ private:
             L.cold_locs.assign((size_t)E, ColdExpertLoc{});
             cold_moe_stats_.hot_experts_total += hot_per_layer;
             cold_moe_stats_.cold_experts_total += cold_per_layer;
-            for (int e = hot_per_layer; e < E; ++e) {
+            const bool has_rank = ((int)ranked[(size_t)l].size() == E);
+            for (int r = hot_per_layer; r < E; ++r) {
+                const int e = has_rank ? ranked[(size_t)l][(size_t)r] : r;
                 const GgufMatrix& mg = L.exp_gate[(size_t)e];
                 const GgufMatrix& mu = L.exp_up[(size_t)e];
                 const GgufMatrix& md = L.exp_down[(size_t)e];
@@ -2824,6 +2894,124 @@ private:
             vk->attach_host_mapping(gguf.raw_data(), gguf.file_size(), /*page_backed_mmap=*/true);
         }
         auto up = [&](const GgufMatrix& m) { return m.data ? vk->upload(m.type, m.data, m.K, m.N) : -1; };
+        if (cfg.is_gemma4 && cfg.expert_count == 128 && !layers.empty() && req_max_seq > 0 &&
+            vk->supports_gemma4_resident()) {
+            const int D = cfg.hidden_size;
+            const int Ie = cfg.expert_ffn_length;
+            const float inv_sqrt_d = 1.0f / std::sqrt((float)D);
+            int max_hkv = cfg.num_kv_heads, max_hd = cfg.head_dim;
+            for (const auto& L : layers) {
+                max_hkv = std::max(max_hkv, L.num_kv_heads);
+                max_hd = std::max(max_hd, L.head_dim);
+            }
+            std::vector<VkGgufBackend::Gemma4ResidentLayerDesc> gdescs;
+            gdescs.reserve(layers.size());
+            uint64_t kv_needed_total = 0;
+            for (size_t l = 0; l < layers.size(); ++l) {
+                const GenericLayer& L = layers[l];
+                if (!L.is_moe) break;
+                const std::string p = "blk." + std::to_string(l) + ".";
+                const gguf::GgufTensor* t_gu = gguf.tensor(p + "ffn_gate_up_exps.weight");
+                const gguf::GgufTensor* t_dn = gguf.tensor(p + "ffn_down_exps.weight");
+                if (!t_gu || !t_dn || (t_gu->type != gguf::GGML_Q4_0 && t_gu->type != gguf::GGML_Q2_K) || t_dn->type != gguf::GGML_Q4_0) break;
+                const uint8_t* p_gu = t_gu->data;
+                const uint8_t* p_dn = t_dn->data;
+                const uint64_t gu_rb = t_gu->row_size();
+                const uint64_t dn_rb = t_dn->row_size();
+                const uint64_t gu_bank_bytes = 32ull * (uint64_t)(2 * Ie) * gu_rb;
+                const uint64_t dn_bank_bytes = 64ull * (uint64_t)D * dn_rb;
+                const uint64_t kv_dim_l = (uint64_t)L.num_kv_heads * (uint64_t)L.head_dim;
+                const uint64_t kv_slots = (L.is_swa && L.sliding_window > 0) ? (uint64_t)L.sliding_window : (uint64_t)req_max_seq;
+                const uint64_t kv_bytes_l = 2ull * kv_slots * warpgrid::vulkan::kv_token_bytes(warpgrid::vulkan::VkKvFmt::Q4, kv_dim_l);
+                uint64_t dense_bytes = 0;
+                for (const GgufMatrix* w : {&L.wq, &L.wk, &L.wv, &L.wo, &L.w_gate, &L.w_up, &L.w_down, &L.ffn_gate_inp})
+                    if (w->data) dense_bytes += (uint64_t)w->N * w->row_bytes;
+                const uint64_t layer_total = dense_bytes + 4ull * gu_bank_bytes + 2ull * dn_bank_bytes + kv_bytes_l + (4ull << 20);
+                if (vk->remaining_bytes() < layer_total + kv_needed_total) break;
+
+                VkGgufBackend::Gemma4ResidentLayerDesc gd;
+                gd.wq = up(L.wq);
+                gd.wk = up(L.wk);
+                gd.wv = L.has_v_proj ? up(L.wv) : -1;
+                gd.wo = up(L.wo);
+                gd.wg = up(L.w_gate);
+                gd.wu = up(L.w_up);
+                gd.wd = up(L.w_down);
+                gd.wrouter = up(L.ffn_gate_inp);
+                gd.attn_norm = vk->upload_vec(L.attn_norm);
+                gd.post_attn_norm = vk->upload_vec(L.post_attn_norm);
+                gd.q_norm = vk->upload_vec(L.q_norm);
+                gd.k_norm = vk->upload_vec(L.k_norm);
+                gd.ffn_norm = vk->upload_vec(L.ffn_norm);
+                gd.post_ffn_norm_1 = vk->upload_vec(L.post_ffw_norm_1);
+                gd.pre_ffn_norm_2 = vk->upload_vec(L.pre_ffw_norm_2);
+                gd.post_ffn_norm_2 = vk->upload_vec(L.post_ffw_norm_2);
+                gd.post_ffn_norm = vk->upload_vec(L.post_ffw_norm);
+                std::vector<float> rscale((size_t)D, inv_sqrt_d);
+                if ((int)L.ffn_gate_inp_s.size() == D) {
+                    for (int d = 0; d < D; ++d) rscale[(size_t)d] *= L.ffn_gate_inp_s[(size_t)d];
+                }
+                gd.router_scale = vk->upload_vec(rscale);
+                std::vector<float> dscale((size_t)cfg.expert_count, 1.0f);
+                if ((int)L.ffn_down_exps_s.size() == cfg.expert_count) dscale = L.ffn_down_exps_s;
+                gd.down_exps_scale = vk->upload_vec(dscale);
+                bool banks_ok = true;
+                for (int b = 0; b < 4; ++b) {
+                    gd.gu_banks[b] = vk->upload_raw_buf(p_gu + (uint64_t)b * gu_bank_bytes, gu_bank_bytes);
+                    if (gd.gu_banks[b] < 0) banks_ok = false;
+                }
+                for (int b = 0; b < 2; ++b) {
+                    gd.dn_banks[b] = vk->upload_raw_buf(p_dn + (uint64_t)b * dn_bank_bytes, dn_bank_bytes);
+                    if (gd.dn_banks[b] < 0) banks_ok = false;
+                }
+                gd.gu_is_q2_k = (t_gu->type == gguf::GGML_Q2_K);
+                gd.num_kv_heads = L.num_kv_heads;
+                gd.head_dim = L.head_dim;
+                gd.rope_dim = L.rope_dim;
+                gd.sliding_window = L.sliding_window;
+                gd.is_swa = L.is_swa;
+                gd.layer_output_scale = L.layer_output_scale;
+                if (!banks_ok || gd.wq < 0 || gd.wk < 0 || gd.wo < 0 || gd.wg < 0 || gd.wu < 0 || gd.wd < 0 || gd.wrouter < 0) break;
+                gdescs.push_back(gd);
+                kv_needed_total += kv_bytes_l;
+            }
+            if (!gdescs.empty()) {
+                int out_norm_id = -1;
+                if (gdescs.size() == layers.size()) {
+                    const uint64_t head_est = output.data ? (uint64_t)output.N * output.row_bytes : 0;
+                    if (vk->remaining_bytes() >= head_est + kv_needed_total + (4ull << 20)) {
+                        vk_out_ = up(output);
+                        if (vk_out_ >= 0) out_norm_id = vk->upload_vec(output_norm);
+                    }
+                }
+                VkGgufBackend::Gemma4ResidentConfig gc;
+                gc.hidden_size = cfg.hidden_size;
+                gc.intermediate_size = cfg.intermediate_size;
+                gc.expert_intermediate = cfg.expert_ffn_length;
+                gc.num_heads = cfg.num_heads;
+                gc.num_experts = cfg.expert_count;
+                gc.num_experts_used = cfg.expert_used_count;
+                gc.max_kv_heads = max_hkv;
+                gc.max_head_dim = max_hd;
+                gc.max_kv_seq = req_max_seq;
+                gc.sliding_window = cfg.sliding_window_size > 0 ? cfg.sliding_window_size : 1024;
+                gc.vocab_size = cfg.vocab_size;
+                gc.rms_eps = cfg.rms_eps;
+                gc.final_logit_softcapping = cfg.final_logit_softcapping;
+                const int n_g4 = vk->setup_resident_gemma4(gc, gdescs, rope_swa.inv_freq, rope.inv_freq, out_norm_id, vk_out_);
+                if (n_g4 > 0) {
+                    vk_ = std::move(vk);
+                    if (!quiet) {
+                        fprintf(stderr,
+                                "[generic-vulkan] Gemma-4 MoE resident: %d/%d layers%s (1 submit/token, Q4 KV %dctx, %.2f GiB alloc)\n",
+                                n_g4, (int)layers.size(), vk_->resident_gemma4_has_head() ? "+head" : "",
+                                req_max_seq, (double)vk_->allocated_bytes() / (1024.0 * 1024.0 * 1024.0));
+                    }
+                    return;
+                }
+            }
+        }
+
         // Layers first (every layer gains), reserving GPU KV room for dense resident layers before spending
         // the last bytes of budget on tail projections so full-layer 1-submit/token residency activates cleanly.
         const uint64_t kvd = (uint64_t)cfg.num_kv_heads * (uint64_t)cfg.head_dim;
@@ -3537,7 +3725,13 @@ private:
                 });
             }
             double wsum = 0.0;
-            for (int k = 0; k < K; ++k) wsum += probs[(size_t)idx[(size_t)k]];
+            for (int k = 0; k < K; ++k) {
+                wsum += probs[(size_t)idx[(size_t)k]];
+                if ((size_t)layer_idx < expert_hit_counts_.size() &&
+                    (size_t)idx[(size_t)k] < expert_hit_counts_[(size_t)layer_idx].size()) {
+                    ++expert_hit_counts_[(size_t)layer_idx][(size_t)idx[(size_t)k]];
+                }
+            }
             const double denom = gemma4_moe ? std::max(wsum, 6.103515625e-5) : wsum;
             const float norm = (cfg.expert_weights_norm && denom > 0.0) ? (float)(1.0 / denom) : 1.0f;
             for (int k = 0; k < K; ++k) {
@@ -3884,8 +4078,12 @@ private:
             }
             if (toks[t] < 0 || toks[t] >= tok_embd.N) throw std::runtime_error("GenericTransformerModel: token id out of range");
         }
+        bool skip_cpu_pages = false;
+#ifdef WARPGRID_VULKAN
+        skip_cpu_pages = (vk_ && vk_->resident_gemma4_layers() == cfg.num_layers && slots[0] == 0);
+#endif
         for (int t = 0; t < T; ++t) {
-            ensure_pages(slots[t], pos[t]);
+            if (!skip_cpu_pages) ensure_pages(slots[t], pos[t]);
             if (draft_k > 0 && slots[t] < (int)slot_history_.size()) {
                 auto& hist = slot_history_[(size_t)slots[t]];
                 if ((int)hist.size() <= pos[t]) hist.resize((size_t)pos[t] + 1, 0);
@@ -3927,6 +4125,29 @@ private:
 
         int start_layer = 0;
 #ifdef WARPGRID_VULKAN
+        if (vk_ && vk_->resident_gemma4_active()) {
+            const int n_res = vk_->resident_gemma4_layers();
+            bool contiguous = (slots[0] == 0 && pos[0] + T <= max_seq_len);
+            for (int t = 1; contiguous && t < T; ++t) {
+                if (slots[t] != 0 || pos[t] != pos[0] + t) contiguous = false;
+            }
+            if (contiguous) {
+                auto tr0 = clk::now();
+                const bool want_head = (n_res == cfg.num_layers && n_logits == 1 && logit_rows[0] == T - 1 && vk_->resident_gemma4_has_head());
+                if (want_head) logits_.resize((size_t)cfg.vocab_size);
+                const bool got_logits = vk_->forward_resident_gemma4(
+                    x_.data(), want_head ? nullptr : x_.data(),
+                    want_head ? logits_.data() : nullptr, T, pos[0], want_head);
+                if (profile_stages) prof_.proj_ms += ms(tr0, clk::now());
+                if (got_logits) {
+                    for (int vi = cfg.n_vocab_tokens; vi < cfg.vocab_size; ++vi)
+                        logits_[(size_t)vi] = -std::numeric_limits<float>::infinity();
+                    if (profile_stages) prof_.steps += 1;
+                    return;
+                }
+                start_layer = n_res;
+            }
+        }
         if (vk_ && vk_->resident_layers() > 0) {
             const int n_res = vk_->resident_layers();
             const bool ext0 = slots_[0].external;
