@@ -537,6 +537,8 @@ public:
         int max_kv_heads = 0, max_head_dim = 0;
         int max_kv_seq = 0, sliding_window = 1024;
         int vocab_size = 0;
+        int num_layers = 0;
+        int ple_dim = 0;
         float rms_eps = 1e-6f;
         float final_logit_softcapping = 30.0f;
     };
@@ -551,6 +553,10 @@ public:
         int gu_banks[4] = {-1, -1, -1, -1};
         int dn_banks[2] = {-1, -1};
         bool gu_is_q2_k = false;
+        bool is_moe = true;
+        bool has_kv = true;
+        int kv_source = -1;
+        int inp_gate = -1, ple_proj = -1, post_norm = -1;
         int num_kv_heads = 0, head_dim = 0, rope_dim = 0, sliding_window = 0;
         bool is_swa = true;
         float layer_output_scale = 1.0f;
@@ -601,13 +607,24 @@ public:
 
         for (size_t l = 0; l < descs.size(); ++l) {
             const auto& d = descs[l];
-            if (d.wq < 0 || d.wk < 0 || d.wo < 0 || d.wg < 0 || d.wu < 0 || d.wd < 0 || d.wrouter < 0 ||
-                d.attn_norm < 0 || d.post_attn_norm < 0 || d.q_norm < 0 || d.k_norm < 0 ||
-                d.ffn_norm < 0 || d.post_ffn_norm_1 < 0 || d.pre_ffn_norm_2 < 0 ||
-                d.post_ffn_norm_2 < 0 || d.post_ffn_norm < 0 || d.router_scale < 0 || d.down_exps_scale < 0 ||
-                d.gu_banks[0] < 0 || d.gu_banks[1] < 0 || d.gu_banks[2] < 0 || d.gu_banks[3] < 0 ||
-                d.dn_banks[0] < 0 || d.dn_banks[1] < 0) {
+            if (d.wq < 0 || d.wo < 0 || d.wg < 0 || d.wu < 0 || d.wd < 0 ||
+                d.attn_norm < 0 || d.post_attn_norm < 0 || d.q_norm < 0 ||
+                d.ffn_norm < 0 || d.post_ffn_norm < 0) {
                 break;
+            }
+            if (d.has_kv && (d.wk < 0 || d.k_norm < 0)) break;
+            if (d.is_moe && (d.wrouter < 0 || d.post_ffn_norm_1 < 0 || d.pre_ffn_norm_2 < 0 ||
+                             d.post_ffn_norm_2 < 0 || d.router_scale < 0 || d.down_exps_scale < 0 ||
+                             d.gu_banks[0] < 0 || d.gu_banks[1] < 0 || d.gu_banks[2] < 0 || d.gu_banks[3] < 0 ||
+                             d.dn_banks[0] < 0 || d.dn_banks[1] < 0)) {
+                break;
+            }
+            if (!d.has_kv) {
+                if (d.kv_source < 0 || d.kv_source >= (int)kv_k_.size() || !kv_k_[(size_t)d.kv_source].handle()) break;
+                kv_k_.push_back(wv::VkBuf{});
+                kv_v_.push_back(wv::VkBuf{});
+                g4_layers_.push_back(d);
+                continue;
             }
             const uint64_t kv_dim = static_cast<uint64_t>(d.num_kv_heads) * static_cast<uint64_t>(d.head_dim);
             const uint64_t kv_slots = (d.is_swa && d.sliding_window > 0)
@@ -622,7 +639,9 @@ public:
                 kv_k_.push_back(std::move(bk));
                 kv_v_.push_back(std::move(bv));
                 used_ += 2 * kv_one_bytes;
-                g4_layers_.push_back(d);
+                auto dc = d;
+                dc.kv_source = static_cast<int>(l);
+                g4_layers_.push_back(dc);
             } catch (const std::exception&) {
                 break;
             }
@@ -644,7 +663,8 @@ public:
     }
 
     bool forward_resident_gemma4(const float* x_in, float* x_out, float* logits_out, int T, int start_pos,
-                                 bool compute_last_logits, bool compute_all_logits = false) {
+                                 bool compute_last_logits, bool compute_all_logits = false,
+                                 const float* ple_in = nullptr) {
         namespace wv = warpgrid::vulkan;
         std::lock_guard<std::mutex> lk(mu_);
         if (!ctx_ || g4_resident_layers_ <= 0 || T <= 0)
@@ -687,9 +707,12 @@ public:
             const uint64_t max_qb = uint64_t(tc) * max_qd * 4ull;
             const uint64_t max_kvb = uint64_t(tc) * max_kvd * 4ull;
             const uint64_t ib = uint64_t(tc) * I * 4ull;
-            const uint64_t rb = uint64_t(tc) * E * 4ull;
-            const uint64_t kb = uint64_t(tc) * K_top * 4ull;
-            const uint64_t mab = uint64_t(tc) * K_top * Ie * 4ull;
+            const uint64_t rb = E > 0 ? uint64_t(tc) * E * 4ull : 64ull;
+            const uint64_t kb = K_top > 0 ? uint64_t(tc) * K_top * 4ull : 64ull;
+            const uint64_t mab = (K_top > 0 && Ie > 0) ? uint64_t(tc) * K_top * Ie * 4ull : 64ull;
+            const uint32_t P = static_cast<uint32_t>(std::max(0, g4_cfg_.ple_dim));
+            const uint64_t ple_layer_b = P > 0 ? uint64_t(tc) * P * 4ull : 0ull;
+            const uint64_t ple_total_b = ple_layer_b * static_cast<uint64_t>(g4_resident_layers_);
 
             ensure(rx_, xb, false);
             ensure(rxn_, xb, false);
@@ -703,10 +726,26 @@ public:
             ensure(g4_proj_, xb, false);
             ensure(g4_mlp_, xb, false);
             ensure(g4_moe_out_, xb, false);
-            ensure(g4_rlog_, rb, false);
-            ensure(g4_tids_, kb, false);
-            ensure(g4_tw_, kb, false);
-            ensure(g4_mact_, mab, false);
+            if (E > 0) {
+                ensure(g4_rlog_, rb, false);
+                ensure(g4_tids_, kb, false);
+                ensure(g4_tw_, kb, false);
+                ensure(g4_mact_, mab, false);
+            }
+            if (P > 0 && ple_in) {
+                ensure(g4_ple_, ple_total_b, false);
+                ensure(g4_ple_g_, ple_layer_b, false);
+                if (!g4_ple_.host_mapped()) ensure(g4_sple_, ple_total_b, true);
+                float* pdst = static_cast<float*>(g4_ple_.host_mapped() ? g4_ple_.mapped() : g4_sple_.mapped());
+                const size_t Ltot = static_cast<size_t>(g4_cfg_.num_layers > 0 ? g4_cfg_.num_layers : g4_resident_layers_);
+                for (int l = 0; l < g4_resident_layers_; ++l) {
+                    float* pl = pdst + size_t(l) * size_t(tc) * P;
+                    for (uint32_t ti = 0; ti < tc; ++ti) {
+                        const float* src = ple_in + ((size_t(t0 + ti) * Ltot) + size_t(l)) * P;
+                        std::memcpy(pl + size_t(ti) * P, src, size_t(P) * 4u);
+                    }
+                }
+            }
             if (!rx_.host_mapped()) ensure(rsx_, xb, true);
             if (do_head) {
                 const uint64_t lb = uint64_t(do_all_head ? tc : 1u) * V * 4ull;
@@ -725,11 +764,14 @@ public:
                 res_batch_->copy(rsx_, rx_, xb);
                 res_batch_->barrier();
             }
+            if (P > 0 && ple_in && !g4_ple_.host_mapped()) {
+                res_batch_->copy(g4_sple_, g4_ple_, ple_total_b);
+                res_batch_->barrier();
+            }
 
             const wv::BufView vx(rx_, 0, xb), vxn(rxn_, 0, xb);
             const wv::BufView vproj(g4_proj_, 0, xb), vmlp(g4_mlp_, 0, xb), vmoe(g4_moe_out_, 0, xb);
             const wv::BufView vg(rg_, 0, ib), vu(ru_, 0, ib), vact(ract_, 0, ib);
-            const wv::BufView vrlog(g4_rlog_, 0, rb), vtids(g4_tids_, 0, kb), vtw(g4_tw_, 0, kb), vmact(g4_mact_, 0, mab);
             const uint32_t chunk_pos = static_cast<uint32_t>(start_pos + t0);
 
             for (int l = 0; l < g4_resident_layers_; ++l) {
@@ -743,35 +785,44 @@ public:
                 const wv::BufView vq(rq_, 0, qb), vk(rk_, 0, kvb), vv(rv_, 0, kvb), vatt(ratt_, 0, qb);
                 const wv::BufView vones(g4_ones_hd_, 0, uint64_t(hd) * 4ull);
                 const uint32_t win = ld.is_swa ? static_cast<uint32_t>(ld.sliding_window) : 0u;
+                const wv::VkBuf& rbuf = ld.is_swa ? g4_rope_swa_ : g4_rope_global_;
+                const size_t kvs = static_cast<size_t>(ld.kv_source >= 0 ? ld.kv_source : l);
 
                 k_->rmsnorm(*res_batch_, vx, *vecs_[static_cast<size_t>(ld.attn_norm)], vxn, tc, D, g4_cfg_.rms_eps);
                 res_batch_->barrier();
 
                 dispatch_gemv(ld.wq, vxn, vq, false, tc);
-                dispatch_gemv(ld.wk, vxn, vk, false, tc);
-                if (ld.wv >= 0) dispatch_gemv(ld.wv, vxn, vv, false, tc);
+                if (ld.has_kv) {
+                    dispatch_gemv(ld.wk, vxn, vk, false, tc);
+                    if (ld.wv >= 0) dispatch_gemv(ld.wv, vxn, vv, false, tc);
+                }
                 res_batch_->barrier();
 
-                if (ld.wv < 0) {
+                if (ld.has_kv && ld.wv < 0) {
                     res_batch_->copy(rk_, rv_, kvb);
                     res_batch_->barrier();
                 }
 
                 k_->rmsnorm(*res_batch_, vq, *vecs_[static_cast<size_t>(ld.q_norm)], vq, tc * Hq, hd, g4_cfg_.rms_eps);
-                k_->rmsnorm(*res_batch_, vk, *vecs_[static_cast<size_t>(ld.k_norm)], vk, tc * Hkv, hd, g4_cfg_.rms_eps);
-                k_->rmsnorm(*res_batch_, vv, vones, vv, tc * Hkv, hd, g4_cfg_.rms_eps);
+                if (ld.has_kv) {
+                    k_->rmsnorm(*res_batch_, vk, *vecs_[static_cast<size_t>(ld.k_norm)], vk, tc * Hkv, hd, g4_cfg_.rms_eps);
+                    k_->rmsnorm(*res_batch_, vv, vones, vv, tc * Hkv, hd, g4_cfg_.rms_eps);
+                }
                 res_batch_->barrier();
 
-                const wv::VkBuf& rbuf = ld.is_swa ? g4_rope_swa_ : g4_rope_global_;
                 k_->rope_batch(*res_batch_, vq, rbuf, chunk_pos, hd, Hq, static_cast<uint32_t>(ld.rope_dim), true, 1.0f, tc);
-                k_->rope_batch(*res_batch_, vk, rbuf, chunk_pos, hd, Hkv, static_cast<uint32_t>(ld.rope_dim), true, 1.0f, tc);
+                if (ld.has_kv) {
+                    k_->rope_batch(*res_batch_, vk, rbuf, chunk_pos, hd, Hkv, static_cast<uint32_t>(ld.rope_dim), true, 1.0f, tc);
+                }
                 res_batch_->barrier();
 
-                k_->kv_write(*res_batch_, vk, vv, kv_k_[static_cast<size_t>(l)], kv_v_[static_cast<size_t>(l)],
-                             chunk_pos, kvd, tc, wv::VkKvFmt::Q4, win);
-                res_batch_->barrier();
+                if (ld.has_kv) {
+                    k_->kv_write(*res_batch_, vk, vv, kv_k_[kvs], kv_v_[kvs],
+                                 chunk_pos, kvd, tc, wv::VkKvFmt::Q4, win);
+                    res_batch_->barrier();
+                }
 
-                k_->attn_causal(*res_batch_, vq, kv_k_[static_cast<size_t>(l)], kv_v_[static_cast<size_t>(l)], vatt,
+                k_->attn_causal(*res_batch_, vq, kv_k_[kvs], kv_v_[kvs], vatt,
                                 chunk_pos, Hq, Hkv, hd, win, 1.0f, tc, wv::VkKvFmt::Q4);
                 res_batch_->barrier();
 
@@ -784,59 +835,103 @@ public:
                 k_->add_scale(*res_batch_, vx, vproj, vx, tc * D, 1.0f);
                 res_batch_->barrier();
 
-                k_->rmsnorm(*res_batch_, vx, *vecs_[static_cast<size_t>(ld.ffn_norm)], vxn, tc, D, g4_cfg_.rms_eps);
-                k_->rmsnorm(*res_batch_, vx, *vecs_[static_cast<size_t>(ld.router_scale)], vproj, tc, D, g4_cfg_.rms_eps);
-                k_->rmsnorm(*res_batch_, vx, *vecs_[static_cast<size_t>(ld.pre_ffn_norm_2)], vmlp, tc, D, g4_cfg_.rms_eps);
-                res_batch_->barrier();
+                if (ld.is_moe) {
+                    const wv::BufView vrlog(g4_rlog_, 0, rb), vtids(g4_tids_, 0, kb), vtw(g4_tw_, 0, kb), vmact(g4_mact_, 0, mab);
+                    k_->rmsnorm(*res_batch_, vx, *vecs_[static_cast<size_t>(ld.ffn_norm)], vxn, tc, D, g4_cfg_.rms_eps);
+                    k_->rmsnorm(*res_batch_, vx, *vecs_[static_cast<size_t>(ld.router_scale)], vproj, tc, D, g4_cfg_.rms_eps);
+                    k_->rmsnorm(*res_batch_, vx, *vecs_[static_cast<size_t>(ld.pre_ffn_norm_2)], vmlp, tc, D, g4_cfg_.rms_eps);
+                    res_batch_->barrier();
 
-                dispatch_gemv(ld.wg, vxn, vg, false, tc);
-                dispatch_gemv(ld.wu, vxn, vu, false, tc);
-                dispatch_gemv(ld.wrouter, vproj, vrlog, false, tc);
-                res_batch_->barrier();
+                    dispatch_gemv(ld.wg, vxn, vg, false, tc);
+                    dispatch_gemv(ld.wu, vxn, vu, false, tc);
+                    dispatch_gemv(ld.wrouter, vproj, vrlog, false, tc);
+                    res_batch_->barrier();
 
-                k_->gelu_mul(*res_batch_, vg, vu, vact, tc * I);
-                k_->moe_topk_softmax(*res_batch_, vrlog, *vecs_[static_cast<size_t>(ld.down_exps_scale)], vtids, vtw, E, K_top, tc);
-                res_batch_->barrier();
+                    k_->gelu_mul(*res_batch_, vg, vu, vact, tc * I);
+                    k_->moe_topk_softmax(*res_batch_, vrlog, *vecs_[static_cast<size_t>(ld.down_exps_scale)], vtids, vtw, E, K_top, tc);
+                    res_batch_->barrier();
 
-                dispatch_gemv(ld.wd, vact, vproj, false, tc);
-                if (ld.gu_is_q2_k) {
-                    k_->gemv_moe_q2_k_gate_up_gelu(
+                    dispatch_gemv(ld.wd, vact, vproj, false, tc);
+                    if (ld.gu_is_q2_k) {
+                        k_->gemv_moe_q2_k_gate_up_gelu(
+                            *res_batch_,
+                            *raw_bufs_[static_cast<size_t>(ld.gu_banks[0])],
+                            *raw_bufs_[static_cast<size_t>(ld.gu_banks[1])],
+                            *raw_bufs_[static_cast<size_t>(ld.gu_banks[2])],
+                            *raw_bufs_[static_cast<size_t>(ld.gu_banks[3])],
+                            vmlp, vtids, vmact, Ie, D, K_top, gu_epb, tc);
+                    } else {
+                        k_->gemv_moe_q4_0_gate_up_gelu(
+                            *res_batch_,
+                            *raw_bufs_[static_cast<size_t>(ld.gu_banks[0])],
+                            *raw_bufs_[static_cast<size_t>(ld.gu_banks[1])],
+                            *raw_bufs_[static_cast<size_t>(ld.gu_banks[2])],
+                            *raw_bufs_[static_cast<size_t>(ld.gu_banks[3])],
+                            vmlp, vtids, vmact, Ie, D, K_top, gu_epb, tc);
+                    }
+                    res_batch_->barrier();
+
+                    k_->rmsnorm(*res_batch_, vproj, *vecs_[static_cast<size_t>(ld.post_ffn_norm_1)], vmlp, tc, D, g4_cfg_.rms_eps);
+                    k_->gemv_moe_q4_0_down_acc(
                         *res_batch_,
-                        *raw_bufs_[static_cast<size_t>(ld.gu_banks[0])],
-                        *raw_bufs_[static_cast<size_t>(ld.gu_banks[1])],
-                        *raw_bufs_[static_cast<size_t>(ld.gu_banks[2])],
-                        *raw_bufs_[static_cast<size_t>(ld.gu_banks[3])],
-                        vmlp, vtids, vmact, Ie, D, K_top, gu_epb, tc);
+                        *raw_bufs_[static_cast<size_t>(ld.dn_banks[0])],
+                        *raw_bufs_[static_cast<size_t>(ld.dn_banks[1])],
+                        vmact, vtids, vtw, vmoe, D, Ie, K_top, dn_epb, tc);
+                    res_batch_->barrier();
+
+                    k_->rmsnorm(*res_batch_, vmoe, *vecs_[static_cast<size_t>(ld.post_ffn_norm_2)], vmoe, tc, D, g4_cfg_.rms_eps);
+                    res_batch_->barrier();
+
+                    k_->add_scale(*res_batch_, vmlp, vmoe, vproj, tc * D, 1.0f);
+                    res_batch_->barrier();
+
+                    k_->rmsnorm(*res_batch_, vproj, *vecs_[static_cast<size_t>(ld.post_ffn_norm)], vproj, tc, D, g4_cfg_.rms_eps);
+                    res_batch_->barrier();
+
+                    k_->add_scale(*res_batch_, vx, vproj, vx, tc * D, ld.layer_output_scale);
+                    res_batch_->barrier();
                 } else {
-                    k_->gemv_moe_q4_0_gate_up_gelu(
-                        *res_batch_,
-                        *raw_bufs_[static_cast<size_t>(ld.gu_banks[0])],
-                        *raw_bufs_[static_cast<size_t>(ld.gu_banks[1])],
-                        *raw_bufs_[static_cast<size_t>(ld.gu_banks[2])],
-                        *raw_bufs_[static_cast<size_t>(ld.gu_banks[3])],
-                        vmlp, vtids, vmact, Ie, D, K_top, gu_epb, tc);
+                    k_->rmsnorm(*res_batch_, vx, *vecs_[static_cast<size_t>(ld.ffn_norm)], vxn, tc, D, g4_cfg_.rms_eps);
+                    res_batch_->barrier();
+
+                    dispatch_gemv(ld.wg, vxn, vg, false, tc);
+                    dispatch_gemv(ld.wu, vxn, vu, false, tc);
+                    res_batch_->barrier();
+
+                    k_->gelu_mul(*res_batch_, vg, vu, vact, tc * I);
+                    res_batch_->barrier();
+
+                    dispatch_gemv(ld.wd, vact, vproj, false, tc);
+                    res_batch_->barrier();
+
+                    k_->rmsnorm(*res_batch_, vproj, *vecs_[static_cast<size_t>(ld.post_ffn_norm)], vproj, tc, D, g4_cfg_.rms_eps);
+                    res_batch_->barrier();
+
+                    if (P > 0 && ple_in && ld.inp_gate >= 0 && ld.ple_proj >= 0 && ld.post_norm >= 0) {
+                        k_->add_scale(*res_batch_, vx, vproj, vx, tc * D, 1.0f);
+                        res_batch_->barrier();
+
+                        const wv::BufView vpg(g4_ple_g_, 0, ple_layer_b);
+                        const wv::BufView vple(g4_ple_, uint64_t(l) * ple_layer_b, ple_layer_b);
+                        dispatch_gemv(ld.inp_gate, vx, vpg, false, tc);
+                        res_batch_->barrier();
+
+                        k_->gelu_mul(*res_batch_, vpg, vple, vpg, tc * P);
+                        res_batch_->barrier();
+
+                        dispatch_gemv(ld.ple_proj, vpg, vproj, false, tc);
+                        res_batch_->barrier();
+
+                        k_->rmsnorm(*res_batch_, vproj, *vecs_[static_cast<size_t>(ld.post_norm)], vproj, tc, D, g4_cfg_.rms_eps);
+                        res_batch_->barrier();
+
+                        k_->add_scale(*res_batch_, vx, vproj, vx, tc * D, ld.layer_output_scale);
+                        res_batch_->barrier();
+                    } else {
+                        k_->add_scale(*res_batch_, vx, vproj, vx, tc * D, ld.layer_output_scale);
+                        res_batch_->barrier();
+                    }
                 }
-                res_batch_->barrier();
-
-                k_->rmsnorm(*res_batch_, vproj, *vecs_[static_cast<size_t>(ld.post_ffn_norm_1)], vmlp, tc, D, g4_cfg_.rms_eps);
-                k_->gemv_moe_q4_0_down_acc(
-                    *res_batch_,
-                    *raw_bufs_[static_cast<size_t>(ld.dn_banks[0])],
-                    *raw_bufs_[static_cast<size_t>(ld.dn_banks[1])],
-                    vmact, vtids, vtw, vmoe, D, Ie, K_top, dn_epb, tc);
-                res_batch_->barrier();
-
-                k_->rmsnorm(*res_batch_, vmoe, *vecs_[static_cast<size_t>(ld.post_ffn_norm_2)], vmoe, tc, D, g4_cfg_.rms_eps);
-                res_batch_->barrier();
-
-                k_->add_scale(*res_batch_, vmlp, vmoe, vproj, tc * D, 1.0f);
-                res_batch_->barrier();
-
-                k_->rmsnorm(*res_batch_, vproj, *vecs_[static_cast<size_t>(ld.post_ffn_norm)], vproj, tc, D, g4_cfg_.rms_eps);
-                res_batch_->barrier();
-
-                k_->add_scale(*res_batch_, vx, vproj, vx, tc * D, ld.layer_output_scale);
-                res_batch_->barrier();
             }
 
             if (do_head) {
@@ -1622,6 +1717,7 @@ private:
     int g4_resident_layers_ = 0;
     warpgrid::vulkan::VkBuf g4_rope_swa_, g4_rope_global_, g4_ones_hd_;
     warpgrid::vulkan::VkBuf g4_proj_, g4_mlp_, g4_moe_out_, g4_rlog_, g4_tids_, g4_tw_, g4_mact_;
+    warpgrid::vulkan::VkBuf g4_ple_, g4_sple_, g4_ple_g_;
     std::vector<warpgrid::vulkan::VkBuf> kv_k_, kv_v_;
     warpgrid::vulkan::VkBuf rope_freqs_buf_;
     int resident_layers_ = 0;

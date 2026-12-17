@@ -378,6 +378,8 @@ struct GenericConfig {
     float rope_theta_swa = 10000.0f;
     float embed_scale = 1.0f;
     float attn_scale = 0.0f;
+    int shared_kv_layers = 0;
+    int ple_dim = 0;
     std::vector<int> layer_kv_heads;
     std::vector<uint8_t> layer_is_swa;
 };
@@ -549,8 +551,12 @@ struct GenericLayer {
     int rope_dim = 0;
     int sliding_window = 0;
     bool has_v_proj = true;
+    bool has_kv = true;
+    int kv_source = 0;
     bool v_norm = false;
     GgufMatrix wq, wk, wv, wo, w_gate, w_up, w_down;
+    GgufMatrix inp_gate, ple_proj;
+    std::vector<float> post_norm;
     GgufMatrix wq_a, wq_b, wkv_a, wkv_b, wk_b, wv_b;
     std::vector<float> q_a_norm, kv_a_norm;
     bool wv_b_transposed = false;
@@ -849,6 +855,8 @@ public:
     std::string export_expert_profile_path;
 
     GgufMatrix tok_embd, output;
+    GgufMatrix per_layer_tok_embd, per_layer_model_proj;
+    std::vector<float> per_layer_proj_norm;
     std::vector<float> output_norm;
     std::vector<GenericLayer> layers;
     RopeTable rope;
@@ -1016,6 +1024,11 @@ public:
             layer_kv_dim_[(size_t)l] = ldim;
             layer_k_row_bytes_[(size_t)l] = lkb;
             layer_v_row_bytes_[(size_t)l] = lvb;
+            if (!layers[(size_t)l].has_kv) {
+                layer_unit_off_[(size_t)l] = 0;
+                layer_sink_off_[(size_t)l] = 0;
+                continue;
+            }
             layer_unit_off_[(size_t)l] = total_tok_bytes_;
             total_tok_bytes_ += (size_t)lkv * (lkb + lvb);
             layer_sink_off_[(size_t)l] = total_sink_bytes_;
@@ -1061,6 +1074,12 @@ public:
                 const int ldim = layer_kv_dim_[(size_t)l];
                 const size_t lkb = layer_k_row_bytes_[(size_t)l];
                 const size_t lvb = layer_v_row_bytes_[(size_t)l];
+                if (!layers[(size_t)l].has_kv) {
+                    layer_swa_ring_off_[(size_t)l] = 0;
+                    layer_unit_off_[(size_t)l] = 0;
+                    layer_sink_off_[(size_t)l] = 0;
+                    continue;
+                }
                 if (layers[(size_t)l].is_swa) {
                     layer_swa_ring_off_[(size_t)l] = swa_ring_bytes_;
                     swa_ring_bytes_ += (size_t)cfg.sliding_window_size * (size_t)lkv * (lkb + lvb);
@@ -1957,6 +1976,7 @@ private:
     std::vector<std::vector<uint64_t>> expert_hit_counts_;
 
     std::vector<float> x_, xn_, q_, k_, v_, q_a_, kv_a_, att_, gate_, up_, logits_, cs_, cs_swa_, tmp_d_;
+    std::vector<float> ple_, ple_proj_tmp_, ple_g_;
     std::vector<float> part_;                    // split-K partials
     std::vector<std::vector<float>> thr_scores_; // per-thread score buffers
     std::vector<std::vector<float>> thr_vrow_;   // per-thread V row dequant buffer
@@ -2139,6 +2159,8 @@ private:
         cfg.head_dim_swa = (int)g.arch_int("attention.key_length_swa", 0);
         cfg.rope_dim_swa = (int)g.arch_int("rope.dimension_count_swa", cfg.head_dim_swa);
         cfg.rope_theta_swa = (float)g.arch_f("rope.freq_base_swa", 10000.0);
+        cfg.shared_kv_layers = (int)g.arch_int("attention.shared_kv_layers", 0);
+        cfg.ple_dim = (int)g.arch_int("embedding_length_per_layer_input", 0);
         if (cfg.intermediate_size <= 0 && cfg.expert_count > 0) cfg.intermediate_size = cfg.expert_ffn_length;
         if (cfg.hidden_size <= 0 || cfg.num_layers <= 0 || cfg.num_heads <= 0 || cfg.num_kv_heads <= 0 ||
             cfg.intermediate_size <= 0 || cfg.num_heads % cfg.num_kv_heads != 0) {
@@ -2291,12 +2313,34 @@ private:
         if (tok_embd.N < cfg.n_vocab_tokens) throw std::runtime_error("gguf: token_embd has fewer rows than the vocabulary");
         output_norm = vec("output_norm.weight", D);
         if (gguf.tensor("rope_freqs.weight")) rope_freq_factors_ = vec("rope_freqs.weight", cfg.rope_dim / 2);
+        per_layer_tok_embd = {};
+        per_layer_model_proj = {};
+        per_layer_proj_norm.clear();
+        if (cfg.ple_dim > 0) {
+            const int64_t ple_total = (int64_t)cfg.num_layers * (int64_t)cfg.ple_dim;
+            per_layer_tok_embd = mat("per_layer_token_embd.weight", ple_total, 0);
+            per_layer_model_proj = mat("per_layer_model_proj.weight", D, ple_total);
+            per_layer_proj_norm = vec("per_layer_proj_norm.weight", cfg.ple_dim);
+        }
 
+        const int n_kv_layers = (cfg.shared_kv_layers > 0 && cfg.shared_kv_layers < cfg.num_layers)
+                                    ? (cfg.num_layers - cfg.shared_kv_layers)
+                                    : cfg.num_layers;
         layers.assign((size_t)cfg.num_layers, GenericLayer{});
         for (int l = 0; l < cfg.num_layers; ++l) {
             const std::string p = "blk." + std::to_string(l) + ".";
             GenericLayer& L = layers[(size_t)l];
             L.is_swa = ((size_t)l < cfg.layer_is_swa.size()) ? (cfg.layer_is_swa[(size_t)l] != 0) : (cfg.sliding_window_size > 0);
+            L.has_kv = (l < n_kv_layers);
+            L.kv_source = l;
+            if (!L.has_kv) {
+                for (int k = n_kv_layers - 1; k >= 0; --k) {
+                    if (layers[(size_t)k].is_swa == L.is_swa) {
+                        L.kv_source = k;
+                        break;
+                    }
+                }
+            }
             L.num_kv_heads = ((size_t)l < cfg.layer_kv_heads.size() && cfg.layer_kv_heads[(size_t)l] > 0)
                                  ? cfg.layer_kv_heads[(size_t)l]
                                  : cfg.num_kv_heads;
@@ -2318,6 +2362,11 @@ private:
                 L.post_ffw_norm_2 = vec(p + "post_ffw_norm_2.weight", D, false);
                 auto los = vec(p + "layer_output_scale.weight", 1, false);
                 if (!los.empty()) L.layer_output_scale = los[0];
+                if (cfg.ple_dim > 0) {
+                    L.inp_gate = mat(p + "inp_gate.weight", D, cfg.ple_dim, false);
+                    L.ple_proj = mat(p + "proj.weight", cfg.ple_dim, D, false);
+                    L.post_norm = vec(p + "post_norm.weight", D, false);
+                }
             }
             if (cfg.is_mla) {
                 const int d_c = cfg.kv_lora_rank, d_q = cfg.q_lora_rank;
@@ -2365,15 +2414,15 @@ private:
                 L.wo = mat(p + "attn_output.weight", (int64_t)cfg.num_heads * d_v, D);
             } else {
                 L.wq = mat(p + "attn_q.weight", D, l_qd);
-                L.wk = mat(p + "attn_k.weight", D, l_kvd);
-                L.wv = mat(p + "attn_v.weight", D, l_kvd, !cfg.is_gemma4);
+                L.wk = L.has_kv ? mat(p + "attn_k.weight", D, l_kvd) : GgufMatrix{};
+                L.wv = L.has_kv ? mat(p + "attn_v.weight", D, l_kvd, !cfg.is_gemma4) : GgufMatrix{};
                 L.has_v_proj = (L.wv.data != nullptr);
                 L.wo = mat(p + "attn_output.weight", l_qd, D);
                 L.bq = vec(p + "attn_q.bias", l_qd, false);
-                L.bk = vec(p + "attn_k.bias", l_kvd, false);
-                L.bv = vec(p + "attn_v.bias", l_kvd, false);
+                L.bk = L.has_kv ? vec(p + "attn_k.bias", l_kvd, false) : std::vector<float>{};
+                L.bv = L.has_kv ? vec(p + "attn_v.bias", l_kvd, false) : std::vector<float>{};
                 L.q_norm = vec(p + "attn_q_norm.weight", l_hd, false);
-                L.k_norm = vec(p + "attn_k_norm.weight", l_hd, false);
+                L.k_norm = L.has_kv ? vec(p + "attn_k_norm.weight", l_hd, false) : std::vector<float>{};
             }
             const bool layer_is_moe = cfg.expert_count > 0 && l >= cfg.leading_dense_blocks &&
                                       gguf.tensor(p + "ffn_gate_inp.weight") != nullptr;
@@ -2894,7 +2943,7 @@ private:
             vk->attach_host_mapping(gguf.raw_data(), gguf.file_size(), /*page_backed_mmap=*/true);
         }
         auto up = [&](const GgufMatrix& m) { return m.data ? vk->upload(m.type, m.data, m.K, m.N) : -1; };
-        if (cfg.is_gemma4 && cfg.expert_count == 128 && !layers.empty() && req_max_seq > 0 &&
+        if (cfg.is_gemma4 && (cfg.expert_count == 128 || cfg.expert_count == 0) && !layers.empty() && req_max_seq > 0 &&
             vk->supports_gemma4_resident()) {
             const int D = cfg.hidden_size;
             const int Ie = cfg.expert_ffn_length;
@@ -2909,69 +2958,84 @@ private:
             uint64_t kv_needed_total = 0;
             for (size_t l = 0; l < layers.size(); ++l) {
                 const GenericLayer& L = layers[l];
-                if (!L.is_moe) break;
                 const std::string p = "blk." + std::to_string(l) + ".";
-                const gguf::GgufTensor* t_gu = gguf.tensor(p + "ffn_gate_up_exps.weight");
-                const gguf::GgufTensor* t_dn = gguf.tensor(p + "ffn_down_exps.weight");
-                if (!t_gu || !t_dn || (t_gu->type != gguf::GGML_Q4_0 && t_gu->type != gguf::GGML_Q2_K) || t_dn->type != gguf::GGML_Q4_0) break;
-                const uint8_t* p_gu = t_gu->data;
-                const uint8_t* p_dn = t_dn->data;
-                const uint64_t gu_rb = t_gu->row_size();
-                const uint64_t dn_rb = t_dn->row_size();
-                const uint64_t gu_bank_bytes = 32ull * (uint64_t)(2 * Ie) * gu_rb;
-                const uint64_t dn_bank_bytes = 64ull * (uint64_t)D * dn_rb;
+                const gguf::GgufTensor* t_gu = nullptr;
+                const gguf::GgufTensor* t_dn = nullptr;
+                uint64_t gu_bank_bytes = 0, dn_bank_bytes = 0;
+                if (L.is_moe) {
+                    t_gu = gguf.tensor(p + "ffn_gate_up_exps.weight");
+                    t_dn = gguf.tensor(p + "ffn_down_exps.weight");
+                    if (!t_gu || !t_dn || (t_gu->type != gguf::GGML_Q4_0 && t_gu->type != gguf::GGML_Q2_K) || t_dn->type != gguf::GGML_Q4_0) break;
+                    gu_bank_bytes = 32ull * (uint64_t)(2 * Ie) * t_gu->row_size();
+                    dn_bank_bytes = 64ull * (uint64_t)D * t_dn->row_size();
+                }
                 const uint64_t kv_dim_l = (uint64_t)L.num_kv_heads * (uint64_t)L.head_dim;
                 const uint64_t kv_slots = (L.is_swa && L.sliding_window > 0) ? (uint64_t)L.sliding_window : (uint64_t)req_max_seq;
-                const uint64_t kv_bytes_l = 2ull * kv_slots * warpgrid::vulkan::kv_token_bytes(warpgrid::vulkan::VkKvFmt::Q4, kv_dim_l);
+                const uint64_t kv_bytes_l = L.has_kv
+                    ? (2ull * kv_slots * warpgrid::vulkan::kv_token_bytes(warpgrid::vulkan::VkKvFmt::Q4, kv_dim_l))
+                    : 0ull;
                 uint64_t dense_bytes = 0;
-                for (const GgufMatrix* w : {&L.wq, &L.wk, &L.wv, &L.wo, &L.w_gate, &L.w_up, &L.w_down, &L.ffn_gate_inp})
+                for (const GgufMatrix* w : {&L.wq, &L.wk, &L.wv, &L.wo, &L.w_gate, &L.w_up, &L.w_down, &L.ffn_gate_inp, &L.inp_gate, &L.ple_proj})
                     if (w->data) dense_bytes += (uint64_t)w->N * w->row_bytes;
                 const uint64_t layer_total = dense_bytes + 4ull * gu_bank_bytes + 2ull * dn_bank_bytes + kv_bytes_l + (4ull << 20);
                 if (vk->remaining_bytes() < layer_total + kv_needed_total) break;
 
                 VkGgufBackend::Gemma4ResidentLayerDesc gd;
+                gd.is_moe = L.is_moe;
+                gd.has_kv = L.has_kv;
+                gd.kv_source = L.kv_source;
                 gd.wq = up(L.wq);
-                gd.wk = up(L.wk);
-                gd.wv = L.has_v_proj ? up(L.wv) : -1;
+                gd.wk = L.has_kv ? up(L.wk) : -1;
+                gd.wv = (L.has_kv && L.has_v_proj) ? up(L.wv) : -1;
                 gd.wo = up(L.wo);
                 gd.wg = up(L.w_gate);
                 gd.wu = up(L.w_up);
                 gd.wd = up(L.w_down);
-                gd.wrouter = up(L.ffn_gate_inp);
                 gd.attn_norm = vk->upload_vec(L.attn_norm);
                 gd.post_attn_norm = vk->upload_vec(L.post_attn_norm);
                 gd.q_norm = vk->upload_vec(L.q_norm);
-                gd.k_norm = vk->upload_vec(L.k_norm);
+                gd.k_norm = L.has_kv ? vk->upload_vec(L.k_norm) : -1;
                 gd.ffn_norm = vk->upload_vec(L.ffn_norm);
-                gd.post_ffn_norm_1 = vk->upload_vec(L.post_ffw_norm_1);
-                gd.pre_ffn_norm_2 = vk->upload_vec(L.pre_ffw_norm_2);
-                gd.post_ffn_norm_2 = vk->upload_vec(L.post_ffw_norm_2);
                 gd.post_ffn_norm = vk->upload_vec(L.post_ffw_norm);
-                std::vector<float> rscale((size_t)D, inv_sqrt_d);
-                if ((int)L.ffn_gate_inp_s.size() == D) {
-                    for (int d = 0; d < D; ++d) rscale[(size_t)d] *= L.ffn_gate_inp_s[(size_t)d];
+                if (cfg.ple_dim > 0 && L.inp_gate.data && L.ple_proj.data && !L.post_norm.empty()) {
+                    gd.inp_gate = up(L.inp_gate);
+                    gd.ple_proj = up(L.ple_proj);
+                    gd.post_norm = vk->upload_vec(L.post_norm);
                 }
-                gd.router_scale = vk->upload_vec(rscale);
-                std::vector<float> dscale((size_t)cfg.expert_count, 1.0f);
-                if ((int)L.ffn_down_exps_s.size() == cfg.expert_count) dscale = L.ffn_down_exps_s;
-                gd.down_exps_scale = vk->upload_vec(dscale);
                 bool banks_ok = true;
-                for (int b = 0; b < 4; ++b) {
-                    gd.gu_banks[b] = vk->upload_raw_buf(p_gu + (uint64_t)b * gu_bank_bytes, gu_bank_bytes);
-                    if (gd.gu_banks[b] < 0) banks_ok = false;
+                if (L.is_moe) {
+                    gd.wrouter = up(L.ffn_gate_inp);
+                    gd.post_ffn_norm_1 = vk->upload_vec(L.post_ffw_norm_1);
+                    gd.pre_ffn_norm_2 = vk->upload_vec(L.pre_ffw_norm_2);
+                    gd.post_ffn_norm_2 = vk->upload_vec(L.post_ffw_norm_2);
+                    std::vector<float> rscale((size_t)D, inv_sqrt_d);
+                    if ((int)L.ffn_gate_inp_s.size() == D) {
+                        for (int d = 0; d < D; ++d) rscale[(size_t)d] *= L.ffn_gate_inp_s[(size_t)d];
+                    }
+                    gd.router_scale = vk->upload_vec(rscale);
+                    std::vector<float> dscale((size_t)cfg.expert_count, 1.0f);
+                    if ((int)L.ffn_down_exps_s.size() == cfg.expert_count) dscale = L.ffn_down_exps_s;
+                    gd.down_exps_scale = vk->upload_vec(dscale);
+                    const uint8_t* p_gu = t_gu->data;
+                    const uint8_t* p_dn = t_dn->data;
+                    for (int b = 0; b < 4; ++b) {
+                        gd.gu_banks[b] = vk->upload_raw_buf(p_gu + (uint64_t)b * gu_bank_bytes, gu_bank_bytes);
+                        if (gd.gu_banks[b] < 0) banks_ok = false;
+                    }
+                    for (int b = 0; b < 2; ++b) {
+                        gd.dn_banks[b] = vk->upload_raw_buf(p_dn + (uint64_t)b * dn_bank_bytes, dn_bank_bytes);
+                        if (gd.dn_banks[b] < 0) banks_ok = false;
+                    }
+                    gd.gu_is_q2_k = (t_gu->type == gguf::GGML_Q2_K);
                 }
-                for (int b = 0; b < 2; ++b) {
-                    gd.dn_banks[b] = vk->upload_raw_buf(p_dn + (uint64_t)b * dn_bank_bytes, dn_bank_bytes);
-                    if (gd.dn_banks[b] < 0) banks_ok = false;
-                }
-                gd.gu_is_q2_k = (t_gu->type == gguf::GGML_Q2_K);
                 gd.num_kv_heads = L.num_kv_heads;
                 gd.head_dim = L.head_dim;
                 gd.rope_dim = L.rope_dim;
                 gd.sliding_window = L.sliding_window;
                 gd.is_swa = L.is_swa;
                 gd.layer_output_scale = L.layer_output_scale;
-                if (!banks_ok || gd.wq < 0 || gd.wk < 0 || gd.wo < 0 || gd.wg < 0 || gd.wu < 0 || gd.wd < 0 || gd.wrouter < 0) break;
+                if (!banks_ok || gd.wq < 0 || (L.has_kv && gd.wk < 0) || gd.wo < 0 || gd.wg < 0 || gd.wu < 0 || gd.wd < 0 ||
+                    (L.is_moe && gd.wrouter < 0)) break;
                 gdescs.push_back(gd);
                 kv_needed_total += kv_bytes_l;
             }
@@ -2996,6 +3060,8 @@ private:
                 gc.max_kv_seq = req_max_seq;
                 gc.sliding_window = cfg.sliding_window_size > 0 ? cfg.sliding_window_size : 1024;
                 gc.vocab_size = cfg.vocab_size;
+                gc.num_layers = cfg.num_layers;
+                gc.ple_dim = cfg.ple_dim;
                 gc.rms_eps = cfg.rms_eps;
                 gc.final_logit_softcapping = cfg.final_logit_softcapping;
                 const int n_g4 = vk->setup_resident_gemma4(gc, gdescs, rope_swa.inv_freq, rope.inv_freq, out_norm_id, vk_out_);
@@ -3003,7 +3069,8 @@ private:
                     vk_ = std::move(vk);
                     if (!quiet) {
                         fprintf(stderr,
-                                "[generic-vulkan] Gemma-4 MoE resident: %d/%d layers%s (1 submit/token, Q4 KV %dctx, %.2f GiB alloc)\n",
+                                "[generic-vulkan] Gemma-4 %s resident: %d/%d layers%s (1 submit/token, Q4 KV %dctx, %.2f GiB alloc)\n",
+                                cfg.expert_count > 0 ? "MoE" : "Dense",
                                 n_g4, (int)layers.size(), vk_->resident_gemma4_has_head() ? "+head" : "",
                                 req_max_seq, (double)vk_->allocated_bytes() / (1024.0 * 1024.0 * 1024.0));
                     }
@@ -3346,9 +3413,10 @@ private:
             float* mm = ml.data();
             float* ll = ml.data() + G;
             for (int g = 0; g < G; ++g) mm[g] = -std::numeric_limits<float>::infinity();
+            const int kv_layer = L.kv_source;
             for (int j = 0; j < n; ++j) {
-                const uint8_t* krow = kv_row(slot, layer, 0, j0 + j, kvh);
-                const uint32_t ktype = kv_row_type_at(0, j0 + j, layer);
+                const uint8_t* krow = kv_row(slot, kv_layer, 0, j0 + j, kvh);
+                const uint32_t ktype = kv_row_type_at(0, j0 + j, kv_layer);
                 for (int g = 0; g < G; ++g) {
                     float s = gguf::vec_dot(ktype, krow, qbase + (size_t)g * hd, hd) * scale;
                     sc[(size_t)g * n + j] = s;
@@ -3370,7 +3438,7 @@ private:
                 ll[g] = (float)l;
             }
             for (int j = 0; j < n; ++j) {
-                dequant_kv_row(kv_row(slot, layer, 1, j0 + j, kvh), vrow.data(), 1, j0 + j, layer);
+                dequant_kv_row(kv_row(slot, kv_layer, 1, j0 + j, kvh), vrow.data(), 1, j0 + j, kv_layer);
                 for (int g = 0; g < G; ++g) {
                     float p = sc[(size_t)g * n + j];
                     out = part ? part + (size_t)g * (hd + 2) + 2 : att_out + (size_t)g * hd;
@@ -4119,6 +4187,30 @@ private:
             rope.angles(pos[t], cs_.data() + (size_t)t * cfg.rope_dim);
             if (swa_rdim > 0) rope_swa.angles(pos[t], cs_swa_.data() + (size_t)t * swa_rdim);
         }
+        if (cfg.ple_dim > 0 && per_layer_tok_embd.data && per_layer_model_proj.data) {
+            const int P = cfg.ple_dim;
+            const size_t ple_tot = (size_t)cfg.num_layers * (size_t)P;
+            ple_.resize((size_t)T * ple_tot);
+            ple_proj_tmp_.resize((size_t)T * ple_tot);
+            ple_g_.resize((size_t)T * (size_t)P);
+            const float inv_sqrt2 = 0.7071067811865475244f;
+            const float tok_scale = std::sqrt((float)P) * inv_sqrt2;
+            const float proj_eps = cfg.rms_eps * (float)D;
+            for (int t = 0; t < T; ++t) {
+                float* pt = ple_.data() + (size_t)t * ple_tot;
+                gguf::dequant_row(per_layer_tok_embd.type, per_layer_tok_embd.row(toks[t]), pt, (int64_t)ple_tot);
+                for (size_t i = 0; i < ple_tot; ++i) pt[i] *= tok_scale;
+            }
+            matmul(per_layer_model_proj, x_.data(), T, ple_proj_tmp_.data());
+            for (int t = 0; t < T; ++t) {
+                for (int l = 0; l < cfg.num_layers; ++l) {
+                    float* pr = ple_proj_tmp_.data() + ((size_t)t * (size_t)cfg.num_layers + (size_t)l) * (size_t)P;
+                    float* pt = ple_.data() + ((size_t)t * (size_t)cfg.num_layers + (size_t)l) * (size_t)P;
+                    rms_norm_row(pr, per_layer_proj_norm.data(), pr, P, proj_eps);
+                    for (int p = 0; p < P; ++p) pt[p] += pr[p] * inv_sqrt2;
+                }
+            }
+        }
 
         using clk = std::chrono::steady_clock;
         auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
@@ -4142,7 +4234,8 @@ private:
                 if (want_head) logits_.resize((size_t)(want_all_head ? T : 1) * (size_t)cfg.vocab_size);
                 const bool got_logits = vk_->forward_resident_gemma4(
                     x_.data(), want_head ? nullptr : x_.data(),
-                    want_head ? logits_.data() : nullptr, T, pos[0], want_last_head, want_all_head);
+                    want_head ? logits_.data() : nullptr, T, pos[0], want_last_head, want_all_head,
+                    cfg.ple_dim > 0 ? ple_.data() : nullptr);
                 if (profile_stages) prof_.proj_ms += ms(tr0, clk::now());
                 if (got_logits) {
                     const int n_out = want_all_head ? T : 1;
@@ -4312,7 +4405,9 @@ private:
                 const int l_rdim = L.rope_dim;
                 const bool use_swa_rope = (L.is_swa && swa_rdim > 0);
                 const float* cs_buf = use_swa_rope ? cs_swa_.data() : cs_.data();
-                if (L.has_v_proj) {
+                if (!L.has_kv) {
+                    project(L.wq, vid.q, xn_.data(), T, q_.data(), L.bq.empty() ? nullptr : &L.bq, nullptr, pid.q);
+                } else if (L.has_v_proj) {
                     const GgufMatrix* W[3] = {&L.wq, &L.wk, &L.wv};
                     const int ids[3] = {vid.q, vid.k, vid.v};
                     const int pids[3] = {pid.q, pid.k, pid.v};
@@ -4335,14 +4430,16 @@ private:
                         if (!L.q_norm.empty()) rms_norm_row(qh, L.q_norm.data(), qh, l_hd, cfg.rms_eps);
                         if (use_rope) RopeTable::apply(qh, cs, l_rdim, cfg.rope_neox);
                     }
-                    for (int h = 0; h < l_Hkv; ++h) {
-                        float* kh = k_.data() + (size_t)t * l_kvd + (size_t)h * l_hd;
-                        float* vh = v_.data() + (size_t)t * l_kvd + (size_t)h * l_hd;
-                        if (!L.k_norm.empty()) rms_norm_row(kh, L.k_norm.data(), kh, l_hd, cfg.rms_eps);
-                        if (use_rope) RopeTable::apply(kh, cs, l_rdim, cfg.rope_neox);
-                        if (L.v_norm) rms_norm_no_weight_row(vh, vh, l_hd, cfg.rms_eps);
-                        store_kv_row(kh, kv_row(slots[t], l, 0, pos[t], h), 0, pos[t], l);
-                        store_kv_row(vh, kv_row(slots[t], l, 1, pos[t], h), 1, pos[t], l);
+                    if (L.has_kv) {
+                        for (int h = 0; h < l_Hkv; ++h) {
+                            float* kh = k_.data() + (size_t)t * l_kvd + (size_t)h * l_hd;
+                            float* vh = v_.data() + (size_t)t * l_kvd + (size_t)h * l_hd;
+                            if (!L.k_norm.empty()) rms_norm_row(kh, L.k_norm.data(), kh, l_hd, cfg.rms_eps);
+                            if (use_rope) RopeTable::apply(kh, cs, l_rdim, cfg.rope_neox);
+                            if (L.v_norm) rms_norm_no_weight_row(vh, vh, l_hd, cfg.rms_eps);
+                            store_kv_row(kh, kv_row(slots[t], l, 0, pos[t], h), 0, pos[t], l);
+                            store_kv_row(vh, kv_row(slots[t], l, 1, pos[t], h), 1, pos[t], l);
+                        }
                     }
                 }
             }
@@ -4389,6 +4486,23 @@ private:
                     }
                 }
                 for (size_t i = 0; i < (size_t)T * D; ++i) x_[i] += tmp_d_[i];
+                if (cfg.ple_dim > 0 && L.inp_gate.data && L.ple_proj.data) {
+                    const int P = cfg.ple_dim;
+                    matmul(L.inp_gate, x_.data(), T, ple_g_.data());
+                    for (int t = 0; t < T; ++t) {
+                        float* gt = ple_g_.data() + (size_t)t * (size_t)P;
+                        const float* pt = ple_.data() + ((size_t)t * (size_t)cfg.num_layers + (size_t)l) * (size_t)P;
+                        for (int p = 0; p < P; ++p) gt[p] = gelu_tanh_f32(gt[p]) * pt[p];
+                    }
+                    matmul(L.ple_proj, ple_g_.data(), T, tmp_d_.data());
+                    if (!L.post_norm.empty()) {
+                        for (int t = 0; t < T; ++t) {
+                            float* row = tmp_d_.data() + (size_t)t * D;
+                            rms_norm_row(row, L.post_norm.data(), row, D, cfg.rms_eps);
+                        }
+                    }
+                    for (size_t i = 0; i < (size_t)T * D; ++i) x_[i] += tmp_d_[i];
+                }
             }
             if (L.layer_output_scale != 1.0f) {
                 const float ls = L.layer_output_scale;
