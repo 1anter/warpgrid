@@ -2527,7 +2527,8 @@ __global__ void k_ds_mqa_sink_attn_8w(const float* __restrict__ Q, const void* _
                                       uint32_t sliding_window, uint32_t n_comp_sel, float scale,
                                       const float* __restrict__ kv_scales = nullptr,
                                       const float* __restrict__ comp_scales = nullptr,
-                                      uint32_t kv_ring_cap = 0u) {
+                                      uint32_t kv_ring_cap = 0u,
+                                      uint32_t swa_min_pos = 0u) {
     uint32_t warp = threadIdx.x >> 5;
     uint32_t lane = threadIdx.x & 31u;
     uint32_t h = blockIdx.x * 8u + warp;
@@ -2536,6 +2537,7 @@ __global__ void k_ds_mqa_sink_attn_8w(const float* __restrict__ Q, const void* _
 
     uint32_t q_pos = start_pos + t;
     uint32_t win_start = (sliding_window > 0u && q_pos + 1u > sliding_window) ? (q_pos + 1u - sliding_window) : 0u;
+    if (win_start < swa_min_pos) win_start = min(swa_min_pos, q_pos);
     bool valid_h = (h < n_heads);
 
     float q_reg[16];
@@ -2666,7 +2668,7 @@ __global__ void k_ds_mqa_sink_attn(const float* Q, const uint16_t* kv_cache, con
                                    const int32_t* topk_sel, const float* sinks, float* out,
                                    uint32_t T, uint32_t start_pos, uint32_t n_heads, uint32_t head_dim,
                                    uint32_t sliding_window, uint32_t n_comp_sel, float scale,
-                                   uint32_t kv_ring_cap = 0u) {
+                                   uint32_t kv_ring_cap = 0u, uint32_t swa_min_pos = 0u) {
     uint32_t h = blockIdx.x;
     uint32_t t = blockIdx.y;
     uint32_t lane = threadIdx.x;
@@ -2676,6 +2678,7 @@ __global__ void k_ds_mqa_sink_attn(const float* Q, const uint16_t* kv_cache, con
     float* op = out + ((size_t)t * n_heads + h) * head_dim;
     uint32_t q_pos = start_pos + t;
     uint32_t win_start = (sliding_window > 0u && q_pos + 1u > sliding_window) ? (q_pos + 1u - sliding_window) : 0u;
+    if (win_start < swa_min_pos) win_start = min(swa_min_pos, q_pos);
 
     float m = sinks[h];
     float l = 1.0f;
@@ -4789,7 +4792,7 @@ __global__ __launch_bounds__(256, 3) void k_ds_mqa_flash_mma_prefill(
     float* __restrict__ out,
     uint32_t T, uint32_t start_pos, uint32_t n_heads,
     uint32_t sliding_window, uint32_t n_comp_sel, float scale,
-    uint32_t kv_ring_cap = 0u) {
+    uint32_t kv_ring_cap = 0u, uint32_t swa_min_pos = 0u) {
     uint32_t h_base = blockIdx.x * 32u;
     uint32_t t = blockIdx.y;
     if (t >= T || h_base >= n_heads) return;
@@ -4806,6 +4809,7 @@ __global__ __launch_bounds__(256, 3) void k_ds_mqa_flash_mma_prefill(
     bool active_hg = (h_grp < n_heads);
     uint32_t q_pos = start_pos + t;
     uint32_t win_start = (sliding_window > 0u && q_pos + 1u > sliding_window) ? (q_pos + 1u - sliding_window) : 0u;
+    if (win_start < swa_min_pos) win_start = min(swa_min_pos, q_pos);
 
     __shared__ __half kv_smem[16][520];
     __shared__ float s_part[2][4][16][16];
@@ -5088,7 +5092,8 @@ __global__ __launch_bounds__(256, 2) void k_ds_mqa_flash_mma_prefill_bq1(
     uint16_t* __restrict__ out_xh_f16 = nullptr,
     const float* __restrict__ kv_scales = nullptr,
     const float* __restrict__ comp_scales = nullptr,
-    uint32_t kv_ring_cap = 0u) {
+    uint32_t kv_ring_cap = 0u,
+    uint32_t swa_min_pos = 0u) {
     extern __shared__ uint8_t smem_raw[];
     MqaBq1Smem& sm = *reinterpret_cast<MqaBq1Smem*>(smem_raw);
 
@@ -5108,6 +5113,7 @@ __global__ __launch_bounds__(256, 2) void k_ds_mqa_flash_mma_prefill_bq1(
     bool active_hg = (h_grp < n_heads);
     uint32_t q_pos = start_pos + t;
     uint32_t win_start = (sliding_window > 0u && q_pos + 1u > sliding_window) ? (q_pos + 1u - sliding_window) : 0u;
+    if (win_start < swa_min_pos) win_start = min(swa_min_pos, q_pos);
     uint32_t n_nope = (n_rot >= 2u && n_rot <= 512u) ? (512u - n_rot) : 512u;
 
     uint32_t q_reg[8][4];
@@ -5595,7 +5601,7 @@ void launch_mqa_flash_mma_prefill(const float* q, const uint16_t* kv_cache, cons
                                   uint32_t sliding_window, uint32_t n_comp_sel, float scale, cudaStream_t stream,
                                   uint32_t n_rot, float freq_base,
                                   const uint16_t* wo_a_suh, uint16_t* out_xh_f16,
-                                  uint32_t kv_ring_cap) {
+                                  uint32_t kv_ring_cap, uint32_t swa_min_pos) {
     if (T == 0u || n_heads == 0u) return;
     if (T >= 32u) {
         static uint64_t smem_configured_mask = 0ull;
@@ -5611,11 +5617,11 @@ void launch_mqa_flash_mma_prefill(const float* q, const uint16_t* kv_cache, cons
         }
         k_ds_mqa_flash_mma_prefill_bq1<false><<<dim3((n_heads + 31u) / 32u, T, 1), 256, sizeof(MqaBq1Smem), stream>>>(
             q, kv_cache, comp_kv, topk_sel, sinks, out, T, start_pos, n_heads, sliding_window, n_comp_sel, scale, n_rot, freq_base,
-            wo_a_suh, out_xh_f16, nullptr, nullptr, kv_ring_cap);
+            wo_a_suh, out_xh_f16, nullptr, nullptr, kv_ring_cap, swa_min_pos);
         return;
     }
     k_ds_mqa_flash_mma_prefill<<<dim3((n_heads + 31u) / 32u, T, 1), 256, 0, stream>>>(
-        q, kv_cache, comp_kv, topk_sel, sinks, out, T, start_pos, n_heads, sliding_window, n_comp_sel, scale, kv_ring_cap);
+        q, kv_cache, comp_kv, topk_sel, sinks, out, T, start_pos, n_heads, sliding_window, n_comp_sel, scale, kv_ring_cap, swa_min_pos);
 }
 
 void launch_mqa_sink_attn(const float* q, const uint16_t* kv_cache, const float* sinks, float* out,
@@ -5623,21 +5629,21 @@ void launch_mqa_sink_attn(const float* q, const uint16_t* kv_cache, const float*
                           uint32_t sliding_window, float scale, cudaStream_t stream,
                           uint32_t n_rot, float freq_base,
                           const uint16_t* wo_a_suh, uint16_t* out_xh_f16,
-                          uint32_t kv_ring_cap) {
+                          uint32_t kv_ring_cap, uint32_t swa_min_pos) {
     if (head_dim == 512u && n_heads >= 8u) {
         if (T >= 32u) {
             launch_mqa_flash_mma_prefill(
                 q, kv_cache, nullptr, nullptr, sinks, out, T, start_pos, n_heads, sliding_window, 0u, scale, stream, n_rot, freq_base,
-                wo_a_suh, out_xh_f16, kv_ring_cap);
+                wo_a_suh, out_xh_f16, kv_ring_cap, swa_min_pos);
             return;
         }
         k_ds_mqa_sink_attn_8w<<<dim3((n_heads + 7u) / 8u, T, 1), 256, 0, stream>>>(
             q, kv_cache, nullptr, nullptr, sinks, out, T, start_pos, n_heads, sliding_window, 0u, scale,
-            nullptr, nullptr, kv_ring_cap);
+            nullptr, nullptr, kv_ring_cap, swa_min_pos);
         return;
     }
     k_ds_mqa_sink_attn<<<dim3(n_heads, T, 1), 32, 0, stream>>>(
-        q, kv_cache, nullptr, nullptr, sinks, out, T, start_pos, n_heads, head_dim, sliding_window, 0u, scale, kv_ring_cap);
+        q, kv_cache, nullptr, nullptr, sinks, out, T, start_pos, n_heads, head_dim, sliding_window, 0u, scale, kv_ring_cap, swa_min_pos);
 }
 
 void launch_mqa_sink_comp_attn(const float* q, const uint16_t* kv_cache, const uint16_t* comp_kv,
@@ -5646,21 +5652,21 @@ void launch_mqa_sink_comp_attn(const float* q, const uint16_t* kv_cache, const u
                                uint32_t sliding_window, uint32_t n_comp_sel, float scale, cudaStream_t stream,
                                uint32_t n_rot, float freq_base,
                                const uint16_t* wo_a_suh, uint16_t* out_xh_f16,
-                               uint32_t kv_ring_cap) {
+                               uint32_t kv_ring_cap, uint32_t swa_min_pos) {
     if (head_dim == 512u && n_heads >= 8u) {
         if (T >= 32u) {
             launch_mqa_flash_mma_prefill(
                 q, kv_cache, comp_kv, topk_sel, sinks, out, T, start_pos, n_heads, sliding_window, n_comp_sel, scale, stream, n_rot, freq_base,
-                wo_a_suh, out_xh_f16, kv_ring_cap);
+                wo_a_suh, out_xh_f16, kv_ring_cap, swa_min_pos);
             return;
         }
         k_ds_mqa_sink_attn_8w<<<dim3((n_heads + 7u) / 8u, T, 1), 256, 0, stream>>>(
             q, kv_cache, comp_kv, topk_sel, sinks, out, T, start_pos, n_heads, sliding_window, n_comp_sel, scale,
-            nullptr, nullptr, kv_ring_cap);
+            nullptr, nullptr, kv_ring_cap, swa_min_pos);
         return;
     }
     k_ds_mqa_sink_attn<<<dim3(n_heads, T, 1), 32, 0, stream>>>(
-        q, kv_cache, comp_kv, topk_sel, sinks, out, T, start_pos, n_heads, head_dim, sliding_window, n_comp_sel, scale, kv_ring_cap);
+        q, kv_cache, comp_kv, topk_sel, sinks, out, T, start_pos, n_heads, head_dim, sliding_window, n_comp_sel, scale, kv_ring_cap, swa_min_pos);
 }
 
 void launch_router_sqrtsoftplus_topk(const float* logits, const float* bias,
@@ -9953,7 +9959,8 @@ static void launch_mqa_flash_mma_prefill_fp8(const float* q, const uint8_t* kv_c
                                              uint32_t sliding_window, uint32_t n_comp_sel, float scale, cudaStream_t stream,
                                              uint32_t n_rot, float freq_base,
                                              const uint16_t* wo_a_suh, uint16_t* out_xh_f16,
-                                             uint32_t kv_ring_cap, bool q_is_bf16 = false) {
+                                             uint32_t kv_ring_cap, bool q_is_bf16 = false,
+                                             uint32_t swa_min_pos = 0u) {
     if (T == 0u || n_heads == 0u) return;
     static uint64_t smem_configured_mask_fp8 = 0ull;
     static uint64_t smem_configured_mask_fp8_qbf16 = 0ull;
@@ -9977,11 +9984,11 @@ static void launch_mqa_flash_mma_prefill_fp8(const float* q, const uint8_t* kv_c
     if (q_is_bf16) {
         k_ds_mqa_flash_mma_prefill_bq1<true, true><<<dim3((n_heads + 31u) / 32u, T, 1), 256, sizeof(MqaBq1Smem), stream>>>(
             q, kv_cache, comp_kv, topk_sel, sinks, out, T, start_pos, n_heads, sliding_window, n_comp_sel, scale, n_rot, freq_base,
-            wo_a_suh, out_xh_f16, kv_scales, comp_scales, kv_ring_cap);
+            wo_a_suh, out_xh_f16, kv_scales, comp_scales, kv_ring_cap, swa_min_pos);
     } else {
         k_ds_mqa_flash_mma_prefill_bq1<true, false><<<dim3((n_heads + 31u) / 32u, T, 1), 256, sizeof(MqaBq1Smem), stream>>>(
             q, kv_cache, comp_kv, topk_sel, sinks, out, T, start_pos, n_heads, sliding_window, n_comp_sel, scale, n_rot, freq_base,
-            wo_a_suh, out_xh_f16, kv_scales, comp_scales, kv_ring_cap);
+            wo_a_suh, out_xh_f16, kv_scales, comp_scales, kv_ring_cap, swa_min_pos);
     }
 }
 
@@ -9991,17 +9998,17 @@ void launch_mqa_sink_attn_fp8(const float* q, const uint8_t* kv_cache, const flo
                               uint32_t sliding_window, float scale, cudaStream_t stream,
                               uint32_t n_rot, float freq_base,
                               const uint16_t* wo_a_suh, uint16_t* out_xh_f16,
-                              uint32_t kv_ring_cap, bool q_is_bf16) {
+                              uint32_t kv_ring_cap, bool q_is_bf16, uint32_t swa_min_pos) {
     if (T == 0u || n_heads == 0u || head_dim != 512u) return;
     if (T >= 32u) {
         launch_mqa_flash_mma_prefill_fp8(
             q, kv_cache, kv_scales, nullptr, nullptr, nullptr, sinks, out, T, start_pos, n_heads,
-            sliding_window, 0u, scale, stream, n_rot, freq_base, wo_a_suh, out_xh_f16, kv_ring_cap, q_is_bf16);
+            sliding_window, 0u, scale, stream, n_rot, freq_base, wo_a_suh, out_xh_f16, kv_ring_cap, q_is_bf16, swa_min_pos);
         return;
     }
     k_ds_mqa_sink_attn_8w<true><<<dim3((n_heads + 7u) / 8u, T, 1), 256, 0, stream>>>(
         q, kv_cache, nullptr, nullptr, sinks, out, T, start_pos, n_heads, sliding_window, 0u, scale,
-        kv_scales, nullptr, kv_ring_cap);
+        kv_scales, nullptr, kv_ring_cap, swa_min_pos);
 }
 
 void launch_mqa_sink_comp_attn_fp8(const float* q, const uint8_t* kv_cache, const float* kv_scales,
@@ -10011,17 +10018,17 @@ void launch_mqa_sink_comp_attn_fp8(const float* q, const uint8_t* kv_cache, cons
                                    uint32_t sliding_window, uint32_t n_comp_sel, float scale, cudaStream_t stream,
                                    uint32_t n_rot, float freq_base,
                                    const uint16_t* wo_a_suh, uint16_t* out_xh_f16,
-                                   uint32_t kv_ring_cap, bool q_is_bf16) {
+                                   uint32_t kv_ring_cap, bool q_is_bf16, uint32_t swa_min_pos) {
     if (T == 0u || n_heads == 0u || head_dim != 512u) return;
     if (T >= 32u) {
         launch_mqa_flash_mma_prefill_fp8(
             q, kv_cache, kv_scales, comp_kv, comp_scales, topk_sel, sinks, out, T, start_pos, n_heads,
-            sliding_window, n_comp_sel, scale, stream, n_rot, freq_base, wo_a_suh, out_xh_f16, kv_ring_cap, q_is_bf16);
+            sliding_window, n_comp_sel, scale, stream, n_rot, freq_base, wo_a_suh, out_xh_f16, kv_ring_cap, q_is_bf16, swa_min_pos);
         return;
     }
     k_ds_mqa_sink_attn_8w<true><<<dim3((n_heads + 7u) / 8u, T, 1), 256, 0, stream>>>(
         q, kv_cache, comp_kv, topk_sel, sinks, out, T, start_pos, n_heads, sliding_window, n_comp_sel, scale,
-        kv_scales, comp_scales, kv_ring_cap);
+        kv_scales, comp_scales, kv_ring_cap, swa_min_pos);
 }
 
 template <bool BATCHED, uint32_t SPLIT_S = kMqaSplitS>

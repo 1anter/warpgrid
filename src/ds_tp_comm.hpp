@@ -92,6 +92,8 @@ struct DsTpStepCmd {
     int32_t start_pos = 0;
     int32_t slot_id = 0;
     int32_t n_toks = 0;
+    uint8_t encoder_only = 0;
+    int32_t suffix_origin = 0;
 };
 
 inline bool ds_parse_host_port(const std::string& spec, std::string& host, int& port) {

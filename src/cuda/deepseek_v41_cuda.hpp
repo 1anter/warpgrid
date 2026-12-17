@@ -59,6 +59,8 @@ struct DeepSeekV41Model : public ModelBackend {
     bool import_slot_state(int slot_id, int valid_len, const std::vector<uint8_t>& in) override;
     void forward_logits(const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits, int slot_id = 0) override;
     int32_t forward_and_greedy(const int32_t* h_tokens, int T, int start_pos, int slot_id = 0) override;
+    int exact_decoder_suffix_min_rows() const override;
+    void set_prefill_decoder_suffix(bool encoder_only, int suffix_origin) override;
     void forward_verify_greedy(const int32_t* h_tokens, int T, int start_pos, int32_t* h_out_tokens) override;
     void forward_batch_verify_greedy(
         const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
