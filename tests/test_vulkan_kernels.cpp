@@ -124,16 +124,16 @@ void host_tests() {
                            (first_err.empty() ? "" : (" (" + first_err + ")")));
     }
     const auto& shaders = spirv::shaders();
-    bool ok = static_cast<uint32_t>(Kernel::count) == 34 && shaders.size() == 34;
+    bool ok = static_cast<uint32_t>(Kernel::count) == 45 && shaders.size() == 45;
     std::string why;
     for (const auto& s : shaders) {
         ok = ok && s.code.size() > 5 && s.code[0] == 0x07230203u && s.code[1] == 0x00010000u && s.code[4] == 0 &&
-             s.num_bindings >= 1 && s.num_bindings <= 5 && s.push_constant_bytes % 4 == 0 &&
+             s.num_bindings >= 1 && s.num_bindings <= 8 && s.push_constant_bytes % 4 == 0 &&
              s.push_constant_bytes <= 128;  // 128 B is the guaranteed maxPushConstantsSize
         const std::string v = spirv::validate(s.code);
         if (!v.empty()) why += std::string(" ") + s.name + ": " + v;
     }
-    report(ok && why.empty(), "34 SPIR-V 1.0 modules: magic, version, schema, ids, layout, bindings, push <= 128 B" + why);
+    report(ok && why.empty(), "45 SPIR-V 1.0 modules: magic, version, schema, ids, layout, bindings, push <= 128 B" + why);
     // 6 of the 7 Loop-3A kernels are bit-identical to the SPIR-V that shipped before the C++ builder
     // (FNV-1a 64 of the words of the former generated header). gemv_f32 (was 999 words,
     // 0xad743f6d5a3229e6) changed on purpose in M2B: it gained the batched token dimension (WorkgroupId.z).

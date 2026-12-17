@@ -24848,6 +24848,264 @@ int main() {
         EXPECT_EQ(vmp::parse_backend_choice("auto"), vmp::BackendChoice::Auto);
         EXPECT_EQ(vmp::parse_backend_choice("invalid"), vmp::BackendChoice::Invalid);
     });
+
+    run_test("Gemma4_SparseMoE_EndToEnd_ColdMoE_And_Template", []() {
+        using namespace ink::gguf;
+        e7::GgufBuilder b;
+        const int D = 64, I = 64, Ie = 32, E = 8, K = 2, V = 64, Hq = 4;
+        b.string("general.architecture", "gemma4");
+        b.string("general.name", "tiny-gemma4-moe");
+        b.u32("gemma4.block_count", 2);
+        b.u32("gemma4.context_length", 128);
+        b.u32("gemma4.embedding_length", D);
+        b.u32("gemma4.feed_forward_length", I);
+        b.u32("gemma4.expert_feed_forward_length", Ie);
+        b.u32("gemma4.expert_count", E);
+        b.u32("gemma4.expert_used_count", K);
+        b.u32("gemma4.attention.head_count", Hq);
+        b.arr_i32("gemma4.attention.head_count_kv", {4, 2});
+        b.u32("gemma4.attention.key_length", 64);
+        b.u32("gemma4.attention.value_length", 64);
+        b.u32("gemma4.attention.key_length_swa", 32);
+        b.u32("gemma4.attention.value_length_swa", 32);
+        b.u32("gemma4.attention.sliding_window", 4);
+        b.arr_i32("gemma4.attention.sliding_window_pattern", {1, 0});
+        b.f32("gemma4.rope.freq_base", 1000000.0f);
+        b.f32("gemma4.rope.freq_base_swa", 10000.0f);
+        b.u32("gemma4.rope.dimension_count", 64);
+        b.u32("gemma4.rope.dimension_count_swa", 32);
+        b.f32("gemma4.attention.layer_norm_rms_epsilon", 1e-6f);
+        b.f32("gemma4.final_logit_softcapping", 30.0f);
+
+        b.string("tokenizer.ggml.model", "gemma4");
+        b.u32("tokenizer.ggml.bos_token_id", 2);
+        b.u32("tokenizer.ggml.eos_token_id", 1);
+        std::vector<std::string> vocab(V);
+        std::vector<int32_t> ttypes(V, 1);
+        vocab[0] = "<pad>"; ttypes[0] = 3;
+        vocab[1] = "<eos>"; ttypes[1] = 3;
+        vocab[2] = "<bos>"; ttypes[2] = 3;
+        vocab[3] = "<|turn>"; ttypes[3] = 3;
+        vocab[4] = "<turn|>"; ttypes[4] = 3;
+        vocab[5] = "<|channel>"; ttypes[5] = 4;
+        vocab[6] = "<channel|>"; ttypes[6] = 4;
+        vocab[7] = "<|think|>"; ttypes[7] = 3;
+        vocab[8] = "<|tool>"; ttypes[8] = 3;
+        vocab[9] = "<tool|>"; ttypes[9] = 3;
+        vocab[10] = "<|tool_call>"; ttypes[10] = 4;
+        vocab[11] = "<tool_call|>"; ttypes[11] = 4;
+        vocab[12] = "<|tool_response>"; ttypes[12] = 4;
+        vocab[13] = "<tool_response|>"; ttypes[13] = 4;
+        vocab[14] = "<|\"|>"; ttypes[14] = 4;
+        vocab[15] = "\n";
+        vocab[16] = "\n\n";
+        vocab[17] = "\xE2\x96\x81";
+        vocab[18] = "thought";
+        vocab[19] = "model";
+        vocab[20] = "user";
+        vocab[21] = "system";
+        vocab[22] = "H";
+        vocab[23] = "i";
+        vocab[24] = "Hi";
+        vocab[25] = "w";
+        vocab[26] = "o";
+        vocab[27] = "r";
+        vocab[28] = "l";
+        vocab[29] = "d";
+        vocab[30] = "\xE2\x96\x81" "w";
+        vocab[31] = "\xE2\x96\x81" "wo";
+        vocab[32] = "\xE2\x96\x81" "wor";
+        vocab[33] = "\xE2\x96\x81" "worl";
+        vocab[34] = "\xE2\x96\x81" "world";
+        vocab[35] = "<0x21>"; ttypes[35] = 6;
+        vocab[36] = "t";
+        vocab[37] = "h";
+        vocab[38] = "u";
+        vocab[39] = "g";
+        vocab[40] = "th";
+        vocab[41] = "tho";
+        vocab[42] = "thou";
+        vocab[43] = "thoug";
+        vocab[44] = "though";
+        for (int i = 45; i < V; ++i) vocab[(size_t)i] = std::string(1, (char)('a' + (i % 26))) + std::to_string(i);
+        b.arr_str("tokenizer.ggml.tokens", vocab);
+        b.arr_i32("tokenizer.ggml.token_type", ttypes);
+        b.arr_str("tokenizer.ggml.merges", {
+            "H i",
+            "\xE2\x96\x81 w",
+            "\xE2\x96\x81w o",
+            "\xE2\x96\x81wo r",
+            "\xE2\x96\x81wor l",
+            "\xE2\x96\x81worl d",
+            "t h",
+            "th o",
+            "tho u",
+            "thou g",
+            "thoug h",
+            "though t"
+        });
+
+        auto mk = [](size_t n, float seed) {
+            std::vector<float> v(n);
+            for (size_t i = 0; i < n; ++i) v[i] = 0.05f * std::sin(seed + 0.13f * (float)i);
+            return v;
+        };
+        auto ones = [](size_t n, float val = 1.0f) { return std::vector<float>(n, val); };
+
+        b.tensor("token_embd.weight", {D, V}, GGML_Q4_0, mk((size_t)D * V, 1.0f));
+        b.tensor("output_norm.weight", {D}, GGML_F32, ones(D, 1.1f));
+        std::vector<float> rfreq(32, 1.0f);
+        for (int i = 8; i < 32; ++i) rfreq[(size_t)i] = 1e30f;
+        b.tensor("rope_freqs.weight", {32}, GGML_F32, rfreq);
+
+        for (int l = 0; l < 2; ++l) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            const bool swa = (l == 0);
+            const int hd = swa ? 32 : 64;
+            const int hkv = swa ? 4 : 2;
+            const int qd = Hq * hd;
+            const int kvd = hkv * hd;
+            b.tensor(p + "attn_norm.weight", {D}, GGML_F32, ones(D, 1.0f));
+            b.tensor(p + "attn_q.weight", {D, qd}, GGML_Q4_0, mk((size_t)D * qd, 2.0f + l));
+            b.tensor(p + "attn_k.weight", {D, kvd}, GGML_Q4_0, mk((size_t)D * kvd, 3.0f + l));
+            if (swa) {
+                b.tensor(p + "attn_v.weight", {D, kvd}, GGML_Q4_0, mk((size_t)D * kvd, 4.0f + l));
+            }
+            b.tensor(p + "attn_q_norm.weight", {hd}, GGML_F32, ones(hd, 1.0f));
+            b.tensor(p + "attn_k_norm.weight", {hd}, GGML_F32, ones(hd, 1.0f));
+            b.tensor(p + "attn_output.weight", {qd, D}, GGML_Q4_0, mk((size_t)qd * D, 5.0f + l));
+            b.tensor(p + "post_attention_norm.weight", {D}, GGML_F32, ones(D, 1.0f));
+            b.tensor(p + "ffn_norm.weight", {D}, GGML_F32, ones(D, 1.0f));
+            b.tensor(p + "ffn_gate.weight", {D, I}, GGML_Q4_0, mk((size_t)D * I, 6.0f + l));
+            b.tensor(p + "ffn_up.weight", {D, I}, GGML_Q4_0, mk((size_t)D * I, 7.0f + l));
+            b.tensor(p + "ffn_down.weight", {I, D}, GGML_Q4_0, mk((size_t)I * D, 8.0f + l));
+            b.tensor(p + "post_ffw_norm_1.weight", {D}, GGML_F32, ones(D, 1.0f));
+            b.tensor(p + "pre_ffw_norm_2.weight", {D}, GGML_F32, ones(D, 1.0f));
+            b.tensor(p + "ffn_gate_inp.weight", {D, E}, GGML_F32, mk((size_t)D * E, 9.0f + l));
+            b.tensor(p + "ffn_gate_inp.scale", {D}, GGML_F32, ones(D, 2.0f));
+            b.tensor(p + "ffn_gate_up_exps.weight", {D, Ie * 2, E}, GGML_Q4_0, mk((size_t)D * Ie * 2 * E, 10.0f + l));
+            b.tensor(p + "ffn_down_exps.weight", {Ie, D, E}, GGML_Q4_0, mk((size_t)Ie * D * E, 11.0f + l));
+            b.tensor(p + "ffn_down_exps.scale", {E}, GGML_F32, ones(E, 0.98f));
+            b.tensor(p + "post_ffw_norm_2.weight", {D}, GGML_F32, ones(D, 1.0f));
+            b.tensor(p + "post_ffw_norm.weight", {D}, GGML_F32, ones(D, 1.0f));
+            b.tensor(p + "layer_output_scale.weight", {1}, GGML_F32, {0.5f});
+        }
+
+        const std::string path = e7::tmp_path("tiny_gemma4_moe.gguf");
+        e7::write_bytes(path, b.build());
+
+        auto fam = ink::detect_model_family(path);
+        EXPECT_TRUE(fam.family == ink::ModelFamily::LlamaGeneric);
+        EXPECT_TRUE(fam.arch == "gemma4");
+        EXPECT_TRUE(fam.is_moe);
+        EXPECT_TRUE(fam.runnable_generic);
+
+        std::vector<int32_t> prompt = {2, 22, 23, 15, 22, 23};
+        std::vector<float> logits_hot;
+        {
+            ink::GenericTransformerModel m;
+            m.quiet = true;
+            m.kv_type = ink::KvCacheType::Q4;
+            m.load(path, 64, 16, 1);
+            EXPECT_TRUE(m.cfg.is_gemma4);
+            EXPECT_TRUE(m.layers[0].is_swa && m.layers[0].has_v_proj && m.layers[0].head_dim == 32 && m.layers[0].num_kv_heads == 4);
+            EXPECT_TRUE(!m.layers[1].is_swa && !m.layers[1].has_v_proj && m.layers[1].head_dim == 64 && m.layers[1].num_kv_heads == 2);
+            m.forward_and_greedy(prompt.data(), (int)prompt.size(), 0);
+            m.forward_logits(&prompt.back(), 1, (int)prompt.size(), logits_hot);
+            EXPECT_TRUE((int)logits_hot.size() == V);
+            for (int i = 0; i < V; ++i) {
+                EXPECT_TRUE(std::isfinite(logits_hot[(size_t)i]));
+                EXPECT_TRUE(std::fabs(logits_hot[(size_t)i]) <= 30.001f);
+            }
+        }
+
+        for (int cache_mb : {1, 0}) {
+            ink::GenericTransformerModel m;
+            m.quiet = true;
+            m.kv_type = ink::KvCacheType::Q4;
+            m.cold_moe_pct = 50;
+            m.cold_moe_cache_mb = cache_mb;
+            m.load(path, 64, 16, 1);
+            m.forward_and_greedy(prompt.data(), (int)prompt.size(), 0);
+            std::vector<float> logits_cold;
+            m.forward_logits(&prompt.back(), 1, (int)prompt.size(), logits_cold);
+            float max_diff = 0.0f;
+            for (int i = 0; i < V; ++i) max_diff = std::max(max_diff, std::fabs(logits_cold[(size_t)i] - logits_hot[(size_t)i]));
+            EXPECT_TRUE(max_diff < 1e-5f);
+            auto st = m.cold_moe_stats();
+            EXPECT_TRUE(st.cold_experts_total == 8);
+            EXPECT_TRUE(st.hot_experts_total == 8);
+            EXPECT_TRUE(st.cold_bytes_spilled > 0);
+        }
+
+        {
+            ink::gguf::GgufFile g;
+            g.open(path);
+            ink::Tokenizer tok;
+            ink::configure_tokenizer_from_gguf(g, fam, tok, true);
+            EXPECT_TRUE(tok.chat_template == ink::Tokenizer::ChatTemplate::Gemma4);
+            EXPECT_TRUE(tok.eos_id == 4);
+            EXPECT_TRUE(tok.thinking_id == 5);
+            EXPECT_TRUE(tok.thinking_end_id == 6);
+            EXPECT_TRUE(tok.invoke_tool_id == 10);
+            EXPECT_TRUE(tok.tool_call_end_id == 11);
+            EXPECT_TRUE(tok.tool_response_id == 12);
+
+            auto ids = tok.encode("Hi world!\n\n", false);
+            std::string dec;
+            for (int32_t id : ids) dec += tok.decode_token(id, true);
+            EXPECT_TRUE(dec == "Hi world!\n\n");
+
+            std::string fname, fargs;
+            EXPECT_TRUE(tok.parse_tool_call(
+                "call:get_weather{city:<|\"|>Tokyo<|\"|>,days:3,nested:{flag:true,items:[1,<|\"|>a<|\"|>]}}",
+                fname, fargs));
+            EXPECT_TRUE(fname == "get_weather");
+            auto parsed = json::parse(fargs);
+            EXPECT_TRUE(parsed["city"].as_str() == "Tokyo");
+            EXPECT_TRUE(parsed["days"].as_int() == 3);
+            EXPECT_TRUE(parsed["nested"]["flag"].as_bool() == true);
+            EXPECT_TRUE(parsed["nested"]["items"].arr.size() == 2);
+
+            auto req_think = json::parse(R"({
+                "messages": [
+                    {"role": "system", "content": "Be concise."},
+                    {"role": "user", "content": "Hi"},
+                    {"role": "assistant", "tool_calls": [{"id": "c1", "function": {"name": "get_weather", "arguments": "{\"city\":\"Tokyo\"}"}}]},
+                    {"role": "tool", "tool_call_id": "c1", "content": "{\"temp\":22}"}
+                ],
+                "tools": [{"type": "function", "function": {"name": "get_weather", "description": "Weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}]
+            })");
+            auto prompt_ids = tok.encode_chat(req_think);
+            EXPECT_TRUE(!prompt_ids.empty() && prompt_ids[0] == 2);
+            EXPECT_TRUE(tok.prompt_opens_thinking(prompt_ids));
+        }
+
+        std::remove(path.c_str());
+    });
+    run_test("gguf_q2_k_dequant_and_dot", [] {
+        EXPECT_TRUE(ink::gguf::type_supported_compute(ink::gguf::GGML_Q2_K));
+        EXPECT_EQ(ink::gguf::row_bytes(ink::gguf::GGML_Q2_K, 512), 168u);
+        std::vector<uint8_t> raw(168, 0);
+        for (int blk = 0; blk < 2; ++blk) {
+            uint8_t* b = raw.data() + blk * 84;
+            for (int i = 0; i < 16; ++i) b[i] = static_cast<uint8_t>(((i % 7) << 4) | ((i + 3) & 0xF));
+            for (int i = 0; i < 64; ++i) b[16 + i] = static_cast<uint8_t>((i * 37 + blk * 19) & 0xFF);
+            const uint16_t hd = ink::gguf::f32_to_fp16(blk == 0 ? 0.125f : 0.25f);
+            const uint16_t hdm = ink::gguf::f32_to_fp16(blk == 0 ? 0.0625f : 0.03125f);
+            std::memcpy(b + 80, &hd, 2);
+            std::memcpy(b + 82, &hdm, 2);
+        }
+        std::vector<float> deq(512, 0.0f), x(512, 0.0f);
+        ink::gguf::dequant_row(ink::gguf::GGML_Q2_K, raw.data(), deq.data(), 512);
+        double ref = 0.0;
+        for (int i = 0; i < 512; ++i) {
+            x[(size_t)i] = std::sin(0.13 * (double)i) * 0.5f;
+            ref += (double)deq[(size_t)i] * (double)x[(size_t)i];
+        }
+        const float got = ink::gguf::vec_dot(ink::gguf::GGML_Q2_K, raw.data(), x.data(), 512);
+        EXPECT_TRUE(std::fabs((double)got - ref) < 1e-3);
+    });
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

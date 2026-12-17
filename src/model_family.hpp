@@ -295,7 +295,7 @@ inline ModelFamilyInfo detect_from_config_json(const json::Value& root, const st
 
 // Tokenizer models (GGUF tokenizer.ggml.model) the generic engine's Tokenizer can run: byte-level BPE
 // ("gpt2": Qwen, Llama-3, DeepSeek, SmolLM3). SentencePiece ("llama"), WordPiece ("bert") etc. are not.
-inline bool gguf_tokenizer_model_supported(const std::string& model) { return model == "gpt2"; }
+inline bool gguf_tokenizer_model_supported(const std::string& model) { return model == "gpt2" || model == "gemma4"; }
 
 // ---- GGUF ----
 inline ModelFamilyInfo detect_from_gguf(const gguf::GgufFile& g) {

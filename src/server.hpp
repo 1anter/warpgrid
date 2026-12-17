@@ -1714,6 +1714,8 @@ class OpenAIServer : public HttpServerBase {
         }
 
         ParseMode mode = ParseMode::None;
+        bool gemma4_channel_hdr = false;
+        std::string gemma4_hdr_buf;
         std::string full_reasoning, full_content, tool_buf, recent_tail;
         std::string pending_reasoning_utf8, pending_content_utf8;
         std::vector<json::Value> tool_calls;
@@ -1837,10 +1839,14 @@ class OpenAIServer : public HttpServerBase {
                 }
                 if (tid == tok_.thinking_id && tok_.thinking_id >= 0) {
                     client_ok = flush_pending_utf8();
+                    gemma4_channel_hdr = (tok_.chat_template == Tokenizer::ChatTemplate::Gemma4);
+                    gemma4_hdr_buf.clear();
                     set_mode(ParseMode::Thinking);
                     continue;
                 } else if (tid == tok_.thinking_end_id && tok_.thinking_end_id >= 0) {
                     client_ok = flush_pending_utf8();
+                    gemma4_channel_hdr = false;
+                    gemma4_hdr_buf.clear();
                     set_mode(ParseMode::Content);
                     continue;
                 } else if (mode != ParseMode::Thinking && tid == tok_.invoke_tool_id && tok_.invoke_tool_id >= 0) {
@@ -1855,6 +1861,14 @@ class OpenAIServer : public HttpServerBase {
                     finish_tool_buf();
                     set_mode(ParseMode::Content);
                     continue;
+                } else if (tok_.chat_template == Tokenizer::ChatTemplate::Gemma4 &&
+                           mode != ParseMode::Thinking && !tool_calls.empty() &&
+                           tok_.tool_response_id >= 0 && tid == tok_.tool_response_id) {
+                    client_ok = flush_pending_utf8();
+                    finish_tool_buf();
+                    finish_reason = "tool_calls";
+                    st->cancelled.store(true, std::memory_order_relaxed);
+                    break;
                 }
             }
             if (tok_.message_model_id >= 0 && tid == tok_.message_model_id) {
@@ -1887,7 +1901,25 @@ class OpenAIServer : public HttpServerBase {
                     }
                 }
                 if (mode == ParseMode::Thinking) {
-                    client_ok = sse.push_utf8("reasoning", pending_reasoning_utf8, piece, full_reasoning);
+                    if (gemma4_channel_hdr) {
+                        gemma4_hdr_buf += piece;
+                        size_t nl = gemma4_hdr_buf.find('\n');
+                        if (nl != std::string::npos) {
+                            gemma4_channel_hdr = false;
+                            std::string rest = gemma4_hdr_buf.substr(nl + 1);
+                            gemma4_hdr_buf.clear();
+                            if (!rest.empty()) {
+                                client_ok = sse.push_utf8("reasoning", pending_reasoning_utf8, rest, full_reasoning);
+                            }
+                        } else if (gemma4_hdr_buf.size() >= 16) {
+                            gemma4_channel_hdr = false;
+                            std::string flush_s = std::move(gemma4_hdr_buf);
+                            gemma4_hdr_buf.clear();
+                            client_ok = sse.push_utf8("reasoning", pending_reasoning_utf8, flush_s, full_reasoning);
+                        }
+                    } else {
+                        client_ok = sse.push_utf8("reasoning", pending_reasoning_utf8, piece, full_reasoning);
+                    }
                 } else if (mode == ParseMode::Content || mode == ParseMode::None) {
                     auto sr = stop_matcher.push(piece);
                     if (!sr.emit.empty()) {
@@ -1902,7 +1934,9 @@ class OpenAIServer : public HttpServerBase {
                         break;
                     }
                 } else if (mode == ParseMode::ToolJson) {
-                    tool_buf += piece;
+                    tool_buf += (tok_.chat_template == Tokenizer::ChatTemplate::Gemma4)
+                                    ? tok_.decode_token(tid, false)
+                                    : piece;
                 }
                 if (completion_tokens == 1 || (completion_tokens & 15) == 0) {
                     publish_stream_state();

@@ -372,30 +372,201 @@ struct GenericConfig {
     // Fields read by OpenAIServer (inert for this engine)
     int rel_extent = 0;
     float final_logit_softcapping = 0.0f;
+    bool is_gemma4 = false;
+    int head_dim_swa = 0;
+    int rope_dim_swa = 0;
+    float rope_theta_swa = 10000.0f;
+    float embed_scale = 1.0f;
+    float attn_scale = 0.0f;
+    int shared_kv_layers = 0;
+    int ple_dim = 0;
+    std::vector<int> layer_kv_heads;
+    std::vector<uint8_t> layer_is_swa;
 };
 
 struct GgufMatrix {
     uint32_t type = 0;
     const uint8_t* data = nullptr;
-    int64_t K = 0; // inner (row length)
-    int64_t N = 0; // rows (outputs)
+    int64_t K = 0;
+    int64_t N = 0;
     size_t row_bytes = 0;
     const uint8_t* row(int64_t n) const { return data + (size_t)n * row_bytes; }
 };
 
+struct ColdExpertLoc {
+    size_t off_gate = 0;
+    size_t bytes_gate = 0;
+    size_t off_up = 0;
+    size_t bytes_up = 0;
+    size_t off_down = 0;
+    size_t bytes_down = 0;
+    uint32_t type_gate = 0;
+    uint32_t type_up = 0;
+    uint32_t type_down = 0;
+    int64_t K_gu = 0;
+    int64_t N_gu = 0;
+    size_t rb_gu = 0;
+    size_t rb_up = 0;
+    int64_t K_dn = 0;
+    int64_t N_dn = 0;
+    size_t rb_dn = 0;
+    bool is_cold() const { return bytes_down > 0; }
+};
+
+struct GenericColdMoeStats {
+    int cold_pct = 0;
+    int cache_mb = 0;
+    int cold_experts_total = 0;
+    int hot_experts_total = 0;
+    size_t cold_bytes_spilled = 0;
+    uint64_t cache_hits = 0;
+    uint64_t cache_misses = 0;
+    uint64_t pread_bytes = 0;
+    uint64_t evictions = 0;
+};
+
+class GenericColdMoeCache {
+public:
+    struct Entry {
+        uint64_t key = UINT64_MAX;
+        uint64_t last_use = 0;
+        std::vector<uint8_t> gu_buf;
+        std::vector<uint8_t> dn_buf;
+        size_t up_offset = 0;
+    };
+
+    void configure(size_t budget_bytes, size_t expert_bytes) {
+        slots_.clear();
+        key_to_slot_.clear();
+        clock_ = 0;
+        hits_ = misses_ = pread_bytes_ = evictions_ = 0;
+        if (budget_bytes == 0 || expert_bytes == 0) {
+            max_slots_ = 0;
+            return;
+        }
+        max_slots_ = std::max<size_t>(1, budget_bytes / expert_bytes);
+        slots_.resize(max_slots_);
+    }
+
+    bool fetch(const gguf::GgufFile& g, int layer, int expert, const ColdExpertLoc& loc,
+               GgufMatrix& out_gate, GgufMatrix& out_up, GgufMatrix& out_down) {
+        const uint64_t key = (static_cast<uint64_t>(layer) << 32) | static_cast<uint32_t>(expert);
+        if (max_slots_ > 0) {
+            auto it = key_to_slot_.find(key);
+            if (it != key_to_slot_.end()) {
+                Entry& e = slots_[it->second];
+                e.last_use = ++clock_;
+                ++hits_;
+                bind_views(e, loc, out_gate, out_up, out_down);
+                return true;
+            }
+        }
+        ++misses_;
+        Entry* target = nullptr;
+        if (max_slots_ > 0) {
+            size_t victim = 0;
+            uint64_t oldest = UINT64_MAX;
+            for (size_t i = 0; i < slots_.size(); ++i) {
+                if (slots_[i].key == UINT64_MAX) {
+                    victim = i;
+                    oldest = 0;
+                    break;
+                }
+                if (slots_[i].last_use < oldest) {
+                    oldest = slots_[i].last_use;
+                    victim = i;
+                }
+            }
+            if (slots_[victim].key != UINT64_MAX) {
+                key_to_slot_.erase(slots_[victim].key);
+                ++evictions_;
+            }
+            target = &slots_[victim];
+            target->key = key;
+            target->last_use = ++clock_;
+            key_to_slot_[key] = victim;
+        } else {
+            target = &scratch_;
+        }
+        if (!load_entry(g, loc, *target)) {
+            if (max_slots_ > 0 && target->key == key) {
+                key_to_slot_.erase(key);
+                target->key = UINT64_MAX;
+            }
+            return false;
+        }
+        bind_views(*target, loc, out_gate, out_up, out_down);
+        return true;
+    }
+
+    size_t max_slots() const { return max_slots_; }
+    uint64_t hits() const { return hits_; }
+    uint64_t misses() const { return misses_; }
+    uint64_t pread_bytes() const { return pread_bytes_; }
+    uint64_t evictions() const { return evictions_; }
+
+private:
+    bool load_entry(const gguf::GgufFile& g, const ColdExpertLoc& loc, Entry& e) {
+        const bool contiguous_gu = (loc.off_up == loc.off_gate + loc.bytes_gate);
+        const size_t gu_total = loc.bytes_gate + loc.bytes_up;
+        if (e.gu_buf.size() < gu_total) e.gu_buf.resize(gu_total);
+        if (e.dn_buf.size() < loc.bytes_down) e.dn_buf.resize(loc.bytes_down);
+        e.up_offset = loc.bytes_gate;
+        if (contiguous_gu) {
+            if (!g.read_range(loc.off_gate, e.gu_buf.data(), gu_total)) return false;
+        } else {
+            if (!g.read_range(loc.off_gate, e.gu_buf.data(), loc.bytes_gate)) return false;
+            if (!g.read_range(loc.off_up, e.gu_buf.data() + e.up_offset, loc.bytes_up)) return false;
+        }
+        if (!g.read_range(loc.off_down, e.dn_buf.data(), loc.bytes_down)) return false;
+        pread_bytes_ += gu_total + loc.bytes_down;
+        return true;
+    }
+
+    static void bind_views(const Entry& e, const ColdExpertLoc& loc,
+                           GgufMatrix& out_gate, GgufMatrix& out_up, GgufMatrix& out_down) {
+        out_gate = GgufMatrix{loc.type_gate, e.gu_buf.data(), loc.K_gu, loc.N_gu, loc.rb_gu};
+        out_up = GgufMatrix{loc.type_up, e.gu_buf.data() + e.up_offset, loc.K_gu, loc.N_gu, loc.rb_up};
+        out_down = GgufMatrix{loc.type_down, e.dn_buf.data(), loc.K_dn, loc.N_dn, loc.rb_dn};
+    }
+
+    size_t max_slots_ = 0;
+    std::vector<Entry> slots_;
+    Entry scratch_;
+    std::unordered_map<uint64_t, size_t> key_to_slot_;
+    uint64_t clock_ = 0;
+    uint64_t hits_ = 0;
+    uint64_t misses_ = 0;
+    uint64_t pread_bytes_ = 0;
+    uint64_t evictions_ = 0;
+};
+
 struct GenericLayer {
     std::vector<float> attn_norm, ffn_norm, q_norm, k_norm, bq, bk, bv;
+    std::vector<float> post_attn_norm, post_ffw_norm, post_ffw_norm_1, pre_ffw_norm_2, post_ffw_norm_2;
+    std::vector<float> ffn_gate_inp_s, ffn_down_exps_s;
+    float layer_output_scale = 1.0f;
+    bool is_swa = false;
+    int num_kv_heads = 0;
+    int head_dim = 0;
+    int rope_dim = 0;
+    int sliding_window = 0;
+    bool has_v_proj = true;
+    bool has_kv = true;
+    int kv_source = 0;
+    bool v_norm = false;
     GgufMatrix wq, wk, wv, wo, w_gate, w_up, w_down;
-    // MLA attention weights (active when cfg.is_mla == true)
+    GgufMatrix inp_gate, ple_proj;
+    std::vector<float> post_norm;
     GgufMatrix wq_a, wq_b, wkv_a, wkv_b, wk_b, wv_b;
     std::vector<float> q_a_norm, kv_a_norm;
-    bool wv_b_transposed = false; // true when attn_v_b is 3D [v_head_dim, kv_lora_rank, Hq]
-    // Routed MoE layer weights (active when is_moe == true)
+    bool wv_b_transposed = false;
     bool is_moe = false;
-    GgufMatrix ffn_gate_inp; // [D, expert_count] router projection
+    GgufMatrix ffn_gate_inp;
     std::vector<float> ffn_gate_inp_b, ffn_exp_probs_b;
-    std::vector<GgufMatrix> exp_gate, exp_up, exp_down; // [expert_count]
-    GgufMatrix sh_gate, sh_up, sh_down, sh_gate_inp;    // optional shared expert + optional sigmoid gate
+    std::vector<GgufMatrix> exp_gate, exp_up, exp_down;
+    std::vector<ColdExpertLoc> cold_locs;
+    GgufMatrix sh_gate, sh_up, sh_down, sh_gate_inp;
 };
 
 // Llama-3 RoPE frequency scaling (Meta's apply_scaling / HF rope_type "llama3"): high-frequency pairs
@@ -503,6 +674,18 @@ inline void rms_norm_row(const float* x, const float* w, float* y, int n, float 
     for (int i = 0; i < n; ++i) y[i] = x[i] * r * w[i];
 }
 
+inline void rms_norm_no_weight_row(const float* x, float* y, int n, float eps) {
+    double ss = 0.0;
+    for (int i = 0; i < n; ++i) ss += (double)x[i] * x[i];
+    float r = (float)(1.0 / std::sqrt(ss / n + eps));
+    for (int i = 0; i < n; ++i) y[i] = x[i] * r;
+}
+
+inline float gelu_tanh_f32(float x) {
+    constexpr float kSqrt2OverPi = 0.7978845608028654f;
+    return 0.5f * x * (1.0f + std::tanh(kSqrt2OverPi * x * (1.0f + 0.044715f * x * x)));
+}
+
 inline bool gguf_arch_uses_neox_rope(const std::string& arch) {
     return arch.rfind("qwen", 0) == 0 || arch == "phi2" || arch == "phi3" ||
            arch == "gemma3" || arch == "gemma4" || arch == "stablelm" || arch == "gptneox" || arch == "olmo2";
@@ -555,7 +738,9 @@ inline void configure_tokenizer_from_gguf(const gguf::GgufFile& g, const ModelFa
                 Tokenizer::pre_tokenizer_name(tok.pre_tokenizer));
     }
     const std::string& arch = fam.arch;
-    if (fam.family == ModelFamily::DeepSeekDistill ||
+    if (arch == "gemma4" || (tok.find_special_or_vocab("<|turn>", -1) >= 0 && tok.find_special_or_vocab("<turn|>", -1) >= 0)) {
+        tok.set_chat_template(Tokenizer::ChatTemplate::Gemma4);
+    } else if (fam.family == ModelFamily::DeepSeekDistill ||
         (fam.family == ModelFamily::DeepSeekV2MLA && fam.deepseek_r1_template)) {
         tok.set_chat_template(Tokenizer::ChatTemplate::DeepSeekR1);
     } else if (tok.find_special_or_vocab("<|im_start|>", -1) >= 0) {
@@ -646,12 +831,76 @@ public:
     // Optional C99 Accelerator / NPU plugin (--plugin <lib.so|lib.dll> [--plugin-config <str>]).
     std::string plugin_path;
     std::string plugin_config;
+    void export_expert_profile(const std::string& path) const {
+        if (path.empty() || expert_hit_counts_.empty()) return;
+        std::error_code ec;
+        std::filesystem::path p(path);
+        for (const auto& part : p) {
+            if (part == "..") return;
+        }
+        const std::filesystem::path parent = p.has_parent_path() ? p.parent_path() : std::filesystem::current_path(ec);
+        const std::filesystem::path canon_parent = std::filesystem::weakly_canonical(parent, ec);
+        if (ec || canon_parent.empty() || !p.has_filename()) return;
+        const std::string safe_path = (canon_parent / p.filename()).string();
+        FILE* f = nullptr;
+#ifdef _WIN32
+        const int fd = ::_open(safe_path.c_str(), _O_WRONLY | _O_CREAT | _O_TRUNC, _S_IREAD | _S_IWRITE);
+        if (fd >= 0) {
+            f = ::_fdopen(fd, "w");
+            if (!f) ::_close(fd);
+        }
+#else
+        int flags = O_WRONLY | O_CREAT | O_TRUNC;
+#ifdef O_NOFOLLOW
+        flags |= O_NOFOLLOW;
+#endif
+#ifdef O_CLOEXEC
+        flags |= O_CLOEXEC;
+#endif
+        const int fd = ::open(safe_path.c_str(), flags, 0600);
+        if (fd >= 0) {
+            if (::fchmod(fd, 0600) == 0) f = ::fdopen(fd, "w");
+            if (!f) ::close(fd);
+        }
+#endif
+        if (!f) return;
+        for (size_t l = 0; l < expert_hit_counts_.size(); ++l) {
+            const auto& row = expert_hit_counts_[l];
+            if (row.empty()) continue;
+            std::vector<int> ord(row.size());
+            for (size_t e = 0; e < row.size(); ++e) ord[e] = (int)e;
+            std::sort(ord.begin(), ord.end(), [&](int a, int b) {
+                return row[(size_t)a] != row[(size_t)b] ? row[(size_t)a] > row[(size_t)b] : a < b;
+            });
+            fprintf(f, "%zu", l);
+            for (int e : ord) fprintf(f, " %d:%llu", e, (unsigned long long)row[(size_t)e]);
+            fprintf(f, "\n");
+        }
+        std::fclose(f);
+    }
 
-    // Weights
+    int cold_moe_pct = 0;
+    int cold_moe_cache_mb = 64;
+    std::string hot_experts_path;
+    std::string export_expert_profile_path;
+
     GgufMatrix tok_embd, output;
+    GgufMatrix per_layer_tok_embd, per_layer_model_proj;
+    std::vector<float> per_layer_proj_norm;
     std::vector<float> output_norm;
     std::vector<GenericLayer> layers;
     RopeTable rope;
+    RopeTable rope_swa;
+
+    GenericColdMoeStats cold_moe_stats() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        GenericColdMoeStats st = cold_moe_stats_;
+        st.cache_hits = cold_moe_cache_.hits();
+        st.cache_misses = cold_moe_cache_.misses();
+        st.pread_bytes = cold_moe_cache_.pread_bytes();
+        st.evictions = cold_moe_cache_.evictions();
+        return st;
+    }
 
     GenericTransformerModel() = default;
     GenericTransformerModel(const GenericTransformerModel&) = delete;
@@ -689,13 +938,13 @@ public:
                     (double)gguf.file_size() / (1024.0 * 1024.0 * 1024.0),
                     (double)avail_at_open / (1024.0 * 1024.0 * 1024.0));
         }
-        if (prewarm_mmap) {
+        if (prewarm_mmap && cold_moe_pct <= 0) {
             if (!quiet) {
                 fprintf(stderr, "[generic] prewarming mmap weight pages (%.2f GiB)...\n",
                         (double)gguf.file_size() / (1024.0 * 1024.0 * 1024.0));
             }
             gguf.prewarm();
-        } else if (prewarm_threads > 0 && should_prewarm_file(gguf.file_size(), read_mem_available_bytes(), read_mem_total_bytes())) {
+        } else if (cold_moe_pct <= 0 && prewarm_threads > 0 && should_prewarm_file(gguf.file_size(), read_mem_available_bytes(), read_mem_total_bytes())) {
             const auto pw0 = std::chrono::steady_clock::now();
             const size_t pw_bytes = gguf.prewarm_page_cache(prewarm_threads);
             const double pw_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - pw0).count();
@@ -743,10 +992,18 @@ public:
             }
         }
         rope.build(cfg, rope_freq_factors_.empty() ? nullptr : &rope_freq_factors_);
+        if (cfg.head_dim_swa > 0) {
+            GenericConfig swa_cfg = cfg;
+            swa_cfg.head_dim = cfg.head_dim_swa;
+            swa_cfg.rope_dim = cfg.rope_dim_swa > 0 ? cfg.rope_dim_swa : cfg.head_dim_swa;
+            swa_cfg.rope_theta = cfg.rope_theta_swa;
+            rope_swa.build(swa_cfg, nullptr);
+        }
+        setup_cold_moe();
         // Coordinated single host RAM envelope: unified-memory Vulkan weights and KV pool share it.
         const uint64_t host_env = compute_host_ram_envelope();
         const int req_max_seq = (max_seq <= 0) ? 4096 : std::min(max_seq, kGenericMaxContext);
-        init_vulkan(host_env, req_max_seq);
+        init_vulkan(host_env, req_max_seq, std::max(1, n_slots));
         init_plugin(host_env);
 
         if (max_seq <= 0) max_seq = 4096;
@@ -764,7 +1021,12 @@ public:
         if (kv_page_tokens <= 0) kv_page_tokens = 256;
         kv_heads_eff_ = cfg.is_mla ? 1 : cfg.num_kv_heads;
         kv_dim_eff_ = cfg.is_mla ? (cfg.kv_lora_rank + cfg.qk_rope_head_dim) : cfg.head_dim;
-        if (kv_type != KvCacheType::F16 && kv_dim_eff_ % 32 != 0) {
+        bool kv_dim_aligned = (kv_dim_eff_ % 32 == 0);
+        for (int l = 0; l < cfg.num_layers; ++l) {
+            const int ldim = cfg.is_mla ? kv_dim_eff_ : layers[(size_t)l].head_dim;
+            if (ldim % 32 != 0) kv_dim_aligned = false;
+        }
+        if (kv_type != KvCacheType::F16 && !kv_dim_aligned) {
             if (!quiet) fprintf(stderr, "[generic] kv_dim %d is not a multiple of 32: quantized KV disabled, using F16\n", kv_dim_eff_);
             kv_type = KvCacheType::F16;
         }
@@ -774,6 +1036,34 @@ public:
         k_row_bytes_ = gguf::row_bytes(k_row_type_, kv_dim_eff_);
         v_row_bytes_ = cfg.is_mla ? 0 : gguf::row_bytes(v_row_type_, kv_dim_eff_);
         sink_tokens_ = kv_type == KvCacheType::Q4 ? kKvSinkTokens : 0;
+        layer_kv_heads_.resize((size_t)cfg.num_layers);
+        layer_kv_dim_.resize((size_t)cfg.num_layers);
+        layer_k_row_bytes_.resize((size_t)cfg.num_layers);
+        layer_v_row_bytes_.resize((size_t)cfg.num_layers);
+        layer_unit_off_.resize((size_t)cfg.num_layers);
+        layer_sink_off_.resize((size_t)cfg.num_layers);
+        total_tok_bytes_ = 0;
+        total_sink_bytes_ = 0;
+        const size_t nvecs_sink = cfg.is_mla ? 1 : 2;
+        for (int l = 0; l < cfg.num_layers; ++l) {
+            const int lkv = cfg.is_mla ? 1 : layers[(size_t)l].num_kv_heads;
+            const int ldim = cfg.is_mla ? kv_dim_eff_ : layers[(size_t)l].head_dim;
+            const size_t lkb = gguf::row_bytes(k_row_type_, ldim);
+            const size_t lvb = cfg.is_mla ? 0 : gguf::row_bytes(v_row_type_, ldim);
+            layer_kv_heads_[(size_t)l] = lkv;
+            layer_kv_dim_[(size_t)l] = ldim;
+            layer_k_row_bytes_[(size_t)l] = lkb;
+            layer_v_row_bytes_[(size_t)l] = lvb;
+            if (!layers[(size_t)l].has_kv) {
+                layer_unit_off_[(size_t)l] = 0;
+                layer_sink_off_[(size_t)l] = 0;
+                continue;
+            }
+            layer_unit_off_[(size_t)l] = total_tok_bytes_;
+            total_tok_bytes_ += (size_t)lkv * (lkb + lvb);
+            layer_sink_off_[(size_t)l] = total_sink_bytes_;
+            total_sink_bytes_ += nvecs_sink * (size_t)sink_tokens_ * (size_t)lkv * ((size_t)ldim * 2u);
+        }
         slots_.clear();
         slots_.resize((size_t)max_slots);
 
@@ -797,6 +1087,54 @@ public:
         }
         if (kv_pool_max_bytes > 0) {
             rem = std::min<uint64_t>(rem, kv_pool_max_bytes);
+        }
+
+        const uint64_t full_all_layers_bytes = total_tok_bytes_ * (uint64_t)max_seq_len * (uint64_t)max_slots;
+        swa_ring_mode_ = false;
+        swa_ring_cap_ = 0;
+        swa_ring_bytes_ = 0;
+        layer_swa_ring_off_.assign((size_t)cfg.num_layers, 0);
+        if (cfg.is_gemma4 && cfg.sliding_window_size > 0 && max_seq_len > cfg.sliding_window_size * 4 &&
+            full_all_layers_bytes > rem) {
+            swa_ring_mode_ = true;
+            swa_ring_cap_ = cfg.sliding_window_size + std::max(64, max_batch_tokens);
+            total_tok_bytes_ = 0;
+            total_sink_bytes_ = 0;
+            swa_ring_bytes_ = 0;
+            for (int l = 0; l < cfg.num_layers; ++l) {
+                const int lkv = layer_kv_heads_[(size_t)l];
+                const int ldim = layer_kv_dim_[(size_t)l];
+                const size_t lkb = layer_k_row_bytes_[(size_t)l];
+                const size_t lvb = layer_v_row_bytes_[(size_t)l];
+                if (!layers[(size_t)l].has_kv) {
+                    layer_swa_ring_off_[(size_t)l] = 0;
+                    layer_unit_off_[(size_t)l] = 0;
+                    layer_sink_off_[(size_t)l] = 0;
+                    continue;
+                }
+                if (layers[(size_t)l].is_swa) {
+                    layer_swa_ring_off_[(size_t)l] = swa_ring_bytes_;
+                    swa_ring_bytes_ += (size_t)swa_ring_cap_ * (size_t)lkv * (lkb + lvb);
+                    layer_unit_off_[(size_t)l] = 0;
+                    layer_sink_off_[(size_t)l] = 0;
+                } else {
+                    layer_unit_off_[(size_t)l] = total_tok_bytes_;
+                    total_tok_bytes_ += (size_t)lkv * (lkb + lvb);
+                    layer_sink_off_[(size_t)l] = total_sink_bytes_;
+                    total_sink_bytes_ += nvecs_sink * (size_t)sink_tokens_ * (size_t)lkv * ((size_t)ldim * 2u);
+                }
+            }
+            const uint64_t swa_reserve = (uint64_t)max_slots * swa_ring_bytes_;
+            rem = rem > swa_reserve ? (rem - swa_reserve) : 0;
+            if (!quiet) {
+                fprintf(stderr,
+                        "[generic] Gemma-4 SWA ring-buffer KV active: SWA=%d tok (%.1f MiB/slot), Global=%d layers (%.1f KB/tok -> %.2f GiB at %d ctx)\n",
+                        cfg.sliding_window_size, (double)swa_ring_bytes_ / (1024.0 * 1024.0),
+                        cfg.num_layers - (int)std::count_if(layers.begin(), layers.end(), [](const GenericLayer& x) { return x.is_swa; }),
+                        (double)total_tok_bytes_ / 1024.0,
+                        (double)total_tok_bytes_ * (double)max_seq_len / (1024.0 * 1024.0 * 1024.0),
+                        max_seq_len);
+            }
         }
 
         // Lossless speculative decoding: load optional draft model BEFORE finalizing target KV pool so
@@ -843,7 +1181,13 @@ public:
                                      std::to_string(rem / (1024 * 1024)) + " MiB) cannot fit even one " +
                                      std::to_string(kKvBlockSize) + "-token KV block; raise --ram-budget / --kv-budget-gb");
         }
-        if (cap_blocks < blocks_per_slot) {
+        bool all_gpu_g4_kv = false;
+#ifdef WARPGRID_VULKAN
+        all_gpu_g4_kv = (vk_ && vk_->resident_gemma4_layers() == cfg.num_layers);
+#endif
+        if (all_gpu_g4_kv) {
+            kv_private_budget_bytes_ = blk_sz;
+        } else if (cap_blocks < blocks_per_slot) {
             const int clamped_seq = (int)std::min<int64_t>((int64_t)max_seq_len, cap_blocks * kKvBlockSize);
             if (!quiet) {
                 fprintf(stderr, "[generic] clamping max_seq_len %d -> %d to stay strictly within %.2f GB KV budget\n",
@@ -860,8 +1204,8 @@ public:
                 kv_page_tokens = kKvBlockSize;
             }
         }
-        num_kv_blocks = (int)std::min(full_blocks, cap_blocks);
-        num_snapshots = num_kv_blocks;
+        num_kv_blocks = all_gpu_g4_kv ? (int)full_blocks : (int)std::min(full_blocks, cap_blocks);
+        num_snapshots = (swa_ring_mode_ || all_gpu_g4_kv) ? 0 : num_kv_blocks;
         pool_blocks_.clear();
         pool_blocks_.resize((size_t)num_kv_blocks);
         pool_sinks_.clear();
@@ -901,7 +1245,7 @@ public:
 
         // Persistent NVMe prefix cache (optional --ssd-cache)
         model_sha256_ = compute_model_sha256();
-        if (!ssd_cache_dir.empty()) {
+        if (!ssd_cache_dir.empty() && !swa_ring_mode_) {
             uint64_t fp64 = 0;
             for (int i = 0; i < 8; ++i) fp64 = (fp64 << 8) | (uint64_t)model_sha256_[(size_t)i];
             ssd_store_.init(ssd_cache_dir, fp64, ssd_cache_gb);
@@ -910,6 +1254,9 @@ public:
                         ssd_cache_dir.c_str(), ssd_cache_gb, (unsigned long long)ssd_store_.model_fingerprint());
             }
         } else {
+            if (!ssd_cache_dir.empty() && swa_ring_mode_ && !quiet) {
+                fprintf(stderr, "[generic-ssd] Skipping SSD prefix cache in SWA ring mode to preserve sliding-window ring coherence\n");
+            }
             ssd_store_ = SsdPrefixCacheStore{};
         }
         load_time_s_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - load_t0).count();
@@ -948,7 +1295,7 @@ public:
     }
 
     size_t kv_bytes_per_token() const {
-        return (size_t)cfg.num_layers * (size_t)kv_heads_eff_ * (k_row_bytes_ + v_row_bytes_);
+        return total_tok_bytes_;
     }
     size_t kv_bytes_allocated() const {
         std::lock_guard<std::mutex> lk(mu_);
@@ -1028,20 +1375,30 @@ public:
                 vk_gpu_kv_blocks_.clear();
             }
         }
+        const bool extending_same_seq = s.external && !s.table.empty() && n >= (int)s.table.size() &&
+                                      std::equal(s.table.begin(), s.table.end(), blocks);
         s.pages.clear();
         s.sink.reset();
+        if (!extending_same_seq) s.swa_ring.reset();
         s.external = true;
         s.table.assign(blocks, blocks + n);
     }
-    // The prefix KV (sink rows included) lives in the shared blocks, so boundary snapshots carry no state.
     void save_boundary_snapshot(int /*slot_id*/, int /*snap_id*/) {}
-    void restore_boundary_snapshot(int /*slot_id*/, int /*snap_id*/) {}
+    bool restore_boundary_snapshot(int /*slot_id*/, int /*snap_id*/) {
+        std::lock_guard<std::mutex> lk(mu_);
+#ifdef WARPGRID_VULKAN
+        if (vk_ && vk_->resident_gemma4_active()) return false;
+#endif
+        if (swa_ring_mode_ && swa_ring_bytes_ > 0) return false;
+        return true;
+    }
 
     // Copy of the first n_tokens cached positions of a slot (F16 sink rows + the KV pages that hold them).
     struct KvPrefixSnapshot {
         int n_tokens = 0;
         std::vector<uint8_t> sink;
         std::vector<std::vector<uint8_t>> pages;
+        std::vector<uint8_t> swa_ring;
     };
     KvPrefixSnapshot snapshot_prefix(int slot_id, int n_tokens) const {
         std::lock_guard<std::mutex> lk(mu_);
@@ -1055,6 +1412,9 @@ public:
         KvPrefixSnapshot snap;
         snap.n_tokens = n_tokens;
         if (n_tokens > 0 && s.sink) snap.sink.assign(s.sink.get(), s.sink.get() + sink_bytes());
+        if (n_tokens > 0 && swa_ring_mode_ && s.swa_ring && swa_ring_bytes_ > 0) {
+            snap.swa_ring.assign(s.swa_ring.get(), s.swa_ring.get() + swa_ring_bytes_);
+        }
         snap.pages.resize(n_pages);
         for (size_t i = 0; i < n_pages; ++i) {
             if (!s.pages[i]) throw std::runtime_error("GenericTransformerModel: snapshot_prefix over an unallocated page");
@@ -1068,6 +1428,7 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         if (slot_id < 0 || slot_id >= (int)slots_.size()) throw std::runtime_error("GenericTransformerModel: bad slot id");
         if ((!snap.sink.empty() && snap.sink.size() != sink_bytes()) ||
+            (!snap.swa_ring.empty() && snap.swa_ring.size() != swa_ring_bytes_) ||
             std::any_of(snap.pages.begin(), snap.pages.end(), [&](const std::vector<uint8_t>& p) { return p.size() != page_bytes(); })) {
             throw std::runtime_error("GenericTransformerModel: snapshot layout does not match this model's KV cache");
         }
@@ -1078,6 +1439,10 @@ public:
         if (!snap.sink.empty()) {
             s.sink.reset(new uint8_t[sink_bytes()]);
             std::memcpy(s.sink.get(), snap.sink.data(), sink_bytes());
+        }
+        if (!snap.swa_ring.empty()) {
+            s.swa_ring.reset(new uint8_t[swa_ring_bytes_]);
+            std::memcpy(s.swa_ring.get(), snap.swa_ring.data(), swa_ring_bytes_);
         }
         s.pages.resize(snap.pages.size());
         for (size_t i = 0; i < snap.pages.size(); ++i) {
@@ -1093,14 +1458,14 @@ public:
             throw std::runtime_error("GenericTransformerModel: write_kv_row out of range");
         }
         ensure_pages(slot_id, pos);
-        store_kv_row(src, kv_row(slot_id, layer, kv, pos, head), kv, pos);
+        store_kv_row(src, kv_row(slot_id, layer, kv, pos, head), kv, pos, layer);
     }
     void read_kv_row(int slot_id, int layer, int kv, int pos, int head, float* dst) const {
         std::lock_guard<std::mutex> lk(mu_);
         if (slot_id < 0 || slot_id >= (int)slots_.size() || pos < 0 || !kv_row_present(slot_id, pos)) {
             throw std::runtime_error("GenericTransformerModel: read_kv_row out of range");
         }
-        dequant_kv_row(kv_row(slot_id, layer, kv, pos, head), dst, kv, pos);
+        dequant_kv_row(kv_row(slot_id, layer, kv, pos, head), dst, kv, pos, layer);
     }
 
     // ---- forward entry points ----
@@ -1119,11 +1484,19 @@ public:
     // All-position logits [T, vocab] (used by tests / perplexity tooling).
     void forward_all_logits(const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits, int slot_id = 0) {
         std::lock_guard<std::mutex> lk(mu_);
-        std::vector<int32_t> slots((size_t)T, slot_id), pos((size_t)T);
-        std::vector<int> rows((size_t)T);
-        for (int t = 0; t < T; ++t) { pos[(size_t)t] = start_pos + t; rows[(size_t)t] = t; }
-        forward_core(h_tokens, slots.data(), pos.data(), T, rows.data(), T);
-        h_logits.assign(logits_.begin(), logits_.begin() + (size_t)T * cfg.vocab_size);
+        const int step = (swa_ring_mode_ && swa_ring_cap_ > cfg.sliding_window_size)
+                             ? std::max(1, swa_ring_cap_ - cfg.sliding_window_size)
+                             : std::max(1, T);
+        h_logits.resize((size_t)T * cfg.vocab_size);
+        for (int off = 0; off < T; off += step) {
+            const int n = std::min(step, T - off);
+            std::vector<int32_t> slots((size_t)n, slot_id), pos((size_t)n);
+            std::vector<int> rows((size_t)n);
+            for (int t = 0; t < n; ++t) { pos[(size_t)t] = start_pos + off + t; rows[(size_t)t] = t; }
+            forward_core(h_tokens + off, slots.data(), pos.data(), n, rows.data(), n);
+            std::memcpy(h_logits.data() + (size_t)off * cfg.vocab_size, logits_.data(),
+                        (size_t)n * cfg.vocab_size * sizeof(float));
+        }
     }
 
     void forward_batch_decode_greedy(const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
@@ -1590,6 +1963,7 @@ private:
         // Private mode: lazily allocated pages of kv_page_tokens positions.
         std::vector<std::unique_ptr<uint8_t[]>> pages;
         std::unique_ptr<uint8_t[]> sink; // F16 rows of positions < sink_tokens_ (INT4 KV only)
+        std::unique_ptr<uint8_t[]> swa_ring;
         // Shared mode (set_slot_block_table): logical kKvBlockSize-token block i -> physical pool block table[i].
         bool external = false;
         std::vector<int32_t> table;
@@ -1605,7 +1979,10 @@ private:
     CpuThreadPool decode_pool_{1};
     bool use_decode_pool_ = false;
     // Vulkan ids of each layer's projections (-1 = CPU); empty / -1 everywhere without --vulkan.
-    struct VkLayerIds { int q = -1, k = -1, v = -1, o = -1, gate = -1, up = -1, down = -1; };
+    struct VkLayerIds {
+        int q = -1, k = -1, v = -1, o = -1, gate = -1, up = -1, down = -1;
+        std::vector<int> exp_gate, exp_up, exp_down;
+    };
     std::vector<VkLayerIds> vk_ids_;
     int vk_out_ = -1;
     std::unique_ptr<AcceleratorPlugin> plugin_;
@@ -1636,11 +2013,26 @@ private:
     int kv_dim_eff_ = 0;   // kv_lora_rank + qk_rope_head_dim for MLA, cfg.head_dim otherwise
     size_t k_row_bytes_ = 0;
     size_t v_row_bytes_ = 0;
-    int sink_tokens_ = 0; // positions [0, sink_tokens_) live in SlotKv::sink as F16
+    int sink_tokens_ = 0;
+    std::vector<int> layer_kv_heads_;
+    std::vector<int> layer_kv_dim_;
+    std::vector<size_t> layer_k_row_bytes_;
+    std::vector<size_t> layer_v_row_bytes_;
+    std::vector<size_t> layer_unit_off_;
+    std::vector<size_t> layer_sink_off_;
+    size_t total_tok_bytes_ = 0;
+    size_t total_sink_bytes_ = 0;
+    bool swa_ring_mode_ = false;
+    int swa_ring_cap_ = 0;
+    size_t swa_ring_bytes_ = 0;
+    std::vector<size_t> layer_swa_ring_off_;
     std::vector<float> rope_freq_factors_;
+    GenericColdMoeStats cold_moe_stats_;
+    GenericColdMoeCache cold_moe_cache_;
+    std::vector<std::vector<uint64_t>> expert_hit_counts_;
 
-    // Scratch
-    std::vector<float> x_, xn_, q_, k_, v_, q_a_, kv_a_, att_, gate_, up_, logits_, cs_, tmp_d_;
+    std::vector<float> x_, xn_, q_, k_, v_, q_a_, kv_a_, att_, gate_, up_, logits_, cs_, cs_swa_, tmp_d_;
+    std::vector<float> ple_, ple_proj_tmp_, ple_g_;
     std::vector<float> part_;                    // split-K partials
     std::vector<std::vector<float>> thr_scores_; // per-thread score buffers
     std::vector<std::vector<float>> thr_vrow_;   // per-thread V row dequant buffer
@@ -1788,7 +2180,22 @@ private:
         cfg.hidden_size = (int)g.arch_int("embedding_length", 0);
         cfg.num_layers = (int)g.arch_int("block_count", 0);
         cfg.num_heads = (int)g.arch_int("attention.head_count", 0);
-        cfg.num_kv_heads = (int)g.arch_int("attention.head_count_kv", cfg.num_heads);
+        cfg.is_gemma4 = (cfg.arch == "gemma4");
+        if (const auto* kva = g.get_arr_num(cfg.arch + ".attention.head_count_kv"); kva && !kva->empty()) {
+            cfg.layer_kv_heads.resize(kva->size());
+            int max_kv = 0;
+            for (size_t i = 0; i < kva->size(); ++i) {
+                cfg.layer_kv_heads[i] = (int)(*kva)[i];
+                max_kv = std::max(max_kv, cfg.layer_kv_heads[i]);
+            }
+            cfg.num_kv_heads = max_kv > 0 ? max_kv : cfg.num_heads;
+        } else {
+            cfg.num_kv_heads = (int)g.arch_int("attention.head_count_kv", cfg.num_heads);
+        }
+        if (const auto* swp = g.get_arr_num(cfg.arch + ".attention.sliding_window_pattern"); swp && !swp->empty()) {
+            cfg.layer_is_swa.resize(swp->size());
+            for (size_t i = 0; i < swp->size(); ++i) cfg.layer_is_swa[i] = ((*swp)[i] != 0.0) ? 1u : 0u;
+        }
         cfg.intermediate_size = (int)g.arch_int("feed_forward_length", 0);
         cfg.expert_count = (int)g.arch_int("expert_count", 0);
         cfg.expert_used_count = (int)g.arch_int("expert_used_count", 0);
@@ -1797,11 +2204,19 @@ private:
         cfg.leading_dense_blocks = (int)g.arch_int("leading_dense_block_count", 0);
         cfg.expert_gating_func = (int)g.arch_int("expert_gating_func", 1);
         const bool default_norm_topk = (cfg.arch == "qwen3_7_moe" || cfg.arch == "qwen37moe" ||
-                                        cfg.arch == "mixtral" || cfg.arch == "llama");
+                                        cfg.arch == "mixtral" || cfg.arch == "llama" || cfg.is_gemma4);
         cfg.expert_weights_norm = g.get_bool(cfg.arch + ".expert_weights_norm", default_norm_topk);
         cfg.expert_weights_scale = (float)g.arch_f("expert_weights_scale", 1.0);
         cfg.expert_group_count = (int)g.arch_int("expert_group_count", 0);
         cfg.expert_group_used_count = (int)g.arch_int("expert_group_used_count", 0);
+        cfg.final_logit_softcapping = (float)g.arch_f("final_logit_softcapping", 0.0);
+        cfg.embed_scale = cfg.is_gemma4 ? std::sqrt((float)cfg.hidden_size) : 1.0f;
+        cfg.attn_scale = cfg.is_gemma4 ? 1.0f : 0.0f;
+        cfg.head_dim_swa = (int)g.arch_int("attention.key_length_swa", 0);
+        cfg.rope_dim_swa = (int)g.arch_int("rope.dimension_count_swa", cfg.head_dim_swa);
+        cfg.rope_theta_swa = (float)g.arch_f("rope.freq_base_swa", 10000.0);
+        cfg.shared_kv_layers = (int)g.arch_int("attention.shared_kv_layers", 0);
+        cfg.ple_dim = (int)g.arch_int("embedding_length_per_layer_input", 0);
         if (cfg.intermediate_size <= 0 && cfg.expert_count > 0) cfg.intermediate_size = cfg.expert_ffn_length;
         if (cfg.hidden_size <= 0 || cfg.num_layers <= 0 || cfg.num_heads <= 0 || cfg.num_kv_heads <= 0 ||
             cfg.intermediate_size <= 0 || cfg.num_heads % cfg.num_kv_heads != 0) {
@@ -1954,14 +2369,61 @@ private:
         if (tok_embd.N < cfg.n_vocab_tokens) throw std::runtime_error("gguf: token_embd has fewer rows than the vocabulary");
         output_norm = vec("output_norm.weight", D);
         if (gguf.tensor("rope_freqs.weight")) rope_freq_factors_ = vec("rope_freqs.weight", cfg.rope_dim / 2);
+        per_layer_tok_embd = {};
+        per_layer_model_proj = {};
+        per_layer_proj_norm.clear();
+        if (cfg.ple_dim > 0) {
+            const int64_t ple_total = (int64_t)cfg.num_layers * (int64_t)cfg.ple_dim;
+            per_layer_tok_embd = mat("per_layer_token_embd.weight", ple_total, 0);
+            per_layer_model_proj = mat("per_layer_model_proj.weight", D, ple_total);
+            per_layer_proj_norm = vec("per_layer_proj_norm.weight", cfg.ple_dim);
+        }
 
+        const int n_kv_layers = (cfg.shared_kv_layers > 0 && cfg.shared_kv_layers < cfg.num_layers)
+                                    ? (cfg.num_layers - cfg.shared_kv_layers)
+                                    : cfg.num_layers;
         layers.assign((size_t)cfg.num_layers, GenericLayer{});
         for (int l = 0; l < cfg.num_layers; ++l) {
             const std::string p = "blk." + std::to_string(l) + ".";
             GenericLayer& L = layers[(size_t)l];
+            L.is_swa = ((size_t)l < cfg.layer_is_swa.size()) ? (cfg.layer_is_swa[(size_t)l] != 0) : (cfg.sliding_window_size > 0);
+            L.has_kv = (l < n_kv_layers);
+            L.kv_source = l;
+            if (!L.has_kv) {
+                for (int k = n_kv_layers - 1; k >= 0; --k) {
+                    if (layers[(size_t)k].is_swa == L.is_swa) {
+                        L.kv_source = k;
+                        break;
+                    }
+                }
+            }
+            L.num_kv_heads = ((size_t)l < cfg.layer_kv_heads.size() && cfg.layer_kv_heads[(size_t)l] > 0)
+                                 ? cfg.layer_kv_heads[(size_t)l]
+                                 : cfg.num_kv_heads;
+            L.head_dim = (L.is_swa && cfg.head_dim_swa > 0) ? cfg.head_dim_swa : cfg.head_dim;
+            L.rope_dim = (L.is_swa && cfg.rope_dim_swa > 0) ? cfg.rope_dim_swa : cfg.rope_dim;
+            L.sliding_window = L.is_swa ? cfg.sliding_window_size : 0;
+            L.v_norm = cfg.is_gemma4;
+            const int l_hd = L.head_dim;
+            const int l_qd = cfg.num_heads * l_hd;
+            const int l_kvd = L.num_kv_heads * l_hd;
             L.attn_norm = vec(p + "attn_norm.weight", D);
             L.ffn_norm = gguf.tensor(p + "ffn_norm.weight") ? vec(p + "ffn_norm.weight", D)
                                                             : vec(p + "post_attention_norm.weight", D);
+            if (cfg.is_gemma4) {
+                L.post_attn_norm = vec(p + "post_attention_norm.weight", D, false);
+                L.post_ffw_norm = vec(p + "post_ffw_norm.weight", D, false);
+                L.post_ffw_norm_1 = vec(p + "post_ffw_norm_1.weight", D, false);
+                L.pre_ffw_norm_2 = vec(p + "pre_ffw_norm_2.weight", D, false);
+                L.post_ffw_norm_2 = vec(p + "post_ffw_norm_2.weight", D, false);
+                auto los = vec(p + "layer_output_scale.weight", 1, false);
+                if (!los.empty()) L.layer_output_scale = los[0];
+                if (cfg.ple_dim > 0) {
+                    L.inp_gate = mat(p + "inp_gate.weight", D, cfg.ple_dim, false);
+                    L.ple_proj = mat(p + "proj.weight", cfg.ple_dim, D, false);
+                    L.post_norm = vec(p + "post_norm.weight", D, false);
+                }
+            }
             if (cfg.is_mla) {
                 const int d_c = cfg.kv_lora_rank, d_q = cfg.q_lora_rank;
                 const int d_nope = cfg.qk_nope_head_dim, d_rope = cfg.qk_rope_head_dim, d_v = cfg.v_head_dim;
@@ -2007,15 +2469,16 @@ private:
                 }
                 L.wo = mat(p + "attn_output.weight", (int64_t)cfg.num_heads * d_v, D);
             } else {
-                L.wq = mat(p + "attn_q.weight", D, qd);
-                L.wk = mat(p + "attn_k.weight", D, kvd);
-                L.wv = mat(p + "attn_v.weight", D, kvd);
-                L.wo = mat(p + "attn_output.weight", qd, D);
-                L.bq = vec(p + "attn_q.bias", qd, false);
-                L.bk = vec(p + "attn_k.bias", kvd, false);
-                L.bv = vec(p + "attn_v.bias", kvd, false);
-                L.q_norm = vec(p + "attn_q_norm.weight", hd, false);
-                L.k_norm = vec(p + "attn_k_norm.weight", hd, false);
+                L.wq = mat(p + "attn_q.weight", D, l_qd);
+                L.wk = L.has_kv ? mat(p + "attn_k.weight", D, l_kvd) : GgufMatrix{};
+                L.wv = L.has_kv ? mat(p + "attn_v.weight", D, l_kvd, !cfg.is_gemma4) : GgufMatrix{};
+                L.has_v_proj = (L.wv.data != nullptr);
+                L.wo = mat(p + "attn_output.weight", l_qd, D);
+                L.bq = vec(p + "attn_q.bias", l_qd, false);
+                L.bk = L.has_kv ? vec(p + "attn_k.bias", l_kvd, false) : std::vector<float>{};
+                L.bv = L.has_kv ? vec(p + "attn_v.bias", l_kvd, false) : std::vector<float>{};
+                L.q_norm = vec(p + "attn_q_norm.weight", l_hd, false);
+                L.k_norm = L.has_kv ? vec(p + "attn_k_norm.weight", l_hd, false) : std::vector<float>{};
             }
             const bool layer_is_moe = cfg.expert_count > 0 && l >= cfg.leading_dense_blocks &&
                                       gguf.tensor(p + "ffn_gate_inp.weight") != nullptr;
@@ -2024,11 +2487,37 @@ private:
                 const int E = cfg.expert_count, Ie = cfg.expert_ffn_length;
                 L.ffn_gate_inp = mat(p + "ffn_gate_inp.weight", D, E);
                 L.ffn_gate_inp_b = vec(p + "ffn_gate_inp.bias", E, false);
+                L.ffn_gate_inp_s = vec(p + "ffn_gate_inp.scale", D, false);
                 L.ffn_exp_probs_b = vec(p + "exp_probs_b.bias", E, false);
-                L.exp_gate = load_experts_3d(p + "ffn_gate_exps.weight", p + "ffn_gate", D, Ie, E);
-                L.exp_up = load_experts_3d(p + "ffn_up_exps.weight", p + "ffn_up", D, Ie, E);
+                L.ffn_down_exps_s = vec(p + "ffn_down_exps.scale", E, false);
+                if (const gguf::GgufTensor* gu = gguf.tensor(p + "ffn_gate_up_exps.weight")) {
+                    if (!gguf::type_supported_compute(gu->type)) {
+                        throw std::runtime_error("gguf: tensor " + p + "ffn_gate_up_exps.weight has unsupported type " +
+                                                 gguf::type_traits(gu->type).name);
+                    }
+                    if (gu->ne[0] != D || gu->ne[1] != (int64_t)Ie * 2 || gu->ne[2] != E || gu->ne[3] != 1) {
+                        throw std::runtime_error("gguf: tensor " + p + "ffn_gate_up_exps.weight has unexpected shape");
+                    }
+                    const size_t rb = gu->row_size();
+                    const size_t half_bytes = (size_t)Ie * rb;
+                    const size_t exp_bytes = half_bytes * 2u;
+                    L.exp_gate.resize((size_t)E);
+                    L.exp_up.resize((size_t)E);
+                    for (int e = 0; e < E; ++e) {
+                        const uint8_t* eb = gu->data + (size_t)e * exp_bytes;
+                        L.exp_gate[(size_t)e] = GgufMatrix{gu->type, eb, D, Ie, rb};
+                        L.exp_up[(size_t)e] = GgufMatrix{gu->type, eb + half_bytes, D, Ie, rb};
+                    }
+                } else {
+                    L.exp_gate = load_experts_3d(p + "ffn_gate_exps.weight", p + "ffn_gate", D, Ie, E);
+                    L.exp_up = load_experts_3d(p + "ffn_up_exps.weight", p + "ffn_up", D, Ie, E);
+                }
                 L.exp_down = load_experts_3d(p + "ffn_down_exps.weight", p + "ffn_down", Ie, D, E);
-                if (const gguf::GgufTensor* shg = gguf.tensor(p + "ffn_gate_shexp.weight")) {
+                if (cfg.is_gemma4 && gguf.tensor(p + "ffn_gate.weight")) {
+                    L.w_gate = mat(p + "ffn_gate.weight", D, I);
+                    L.w_up = mat(p + "ffn_up.weight", D, I);
+                    L.w_down = mat(p + "ffn_down.weight", I, D);
+                } else if (const gguf::GgufTensor* shg = gguf.tensor(p + "ffn_gate_shexp.weight")) {
                     const int64_t Ish = shg->ne[1];
                     L.sh_gate = mat(p + "ffn_gate_shexp.weight", D, Ish);
                     L.sh_up = mat(p + "ffn_up_shexp.weight", D, Ish);
@@ -2044,6 +2533,110 @@ private:
                 cfg.qkv_bias = !L.bq.empty();
                 cfg.qk_norm = !L.q_norm.empty();
             }
+        }
+        (void)kvd;
+    }
+
+    void setup_cold_moe() {
+        cold_moe_stats_ = GenericColdMoeStats{};
+        cold_moe_cache_.configure(0, 0);
+        if (cfg.expert_count > 0) {
+            expert_hit_counts_.assign((size_t)cfg.num_layers, std::vector<uint64_t>((size_t)cfg.expert_count, 0));
+        }
+        const int pct = std::clamp(cold_moe_pct, 0, 50);
+        if (pct <= 0 || cfg.expert_count <= 1 || !gguf.raw_data()) return;
+        const int E = cfg.expert_count;
+        const int cold_per_layer = std::clamp((E * pct + 50) / 100, 1, E - 1);
+        const int hot_per_layer = E - cold_per_layer;
+        std::vector<std::vector<int>> ranked((size_t)cfg.num_layers);
+        if (!hot_experts_path.empty()) {
+            if (FILE* f = std::fopen(hot_experts_path.c_str(), "r")) {
+                char line[8192];
+                while (std::fgets(line, sizeof(line), f)) {
+                    char* p = line;
+                    char* end = nullptr;
+                    long lidx = std::strtol(p, &end, 10);
+                    if (end == p || lidx < 0 || lidx >= cfg.num_layers) continue;
+                    p = end;
+                    std::vector<int> ord;
+                    std::vector<uint8_t> seen((size_t)E, 0);
+                    while (*p) {
+                        while (*p == ' ' || *p == '\t') ++p;
+                        if (*p == '\0' || *p == '\n' || *p == '\r') break;
+                        long eid = std::strtol(p, &end, 10);
+                        if (end == p) break;
+                        p = end;
+                        if (*p == ':') {
+                            ++p;
+                            (void)std::strtoull(p, &end, 10);
+                            p = end;
+                        }
+                        if (eid >= 0 && eid < E && !seen[(size_t)eid]) {
+                            seen[(size_t)eid] = 1;
+                            ord.push_back((int)eid);
+                        }
+                    }
+                    for (int e = 0; e < E; ++e) if (!seen[(size_t)e]) ord.push_back(e);
+                    ranked[(size_t)lidx] = std::move(ord);
+                }
+                std::fclose(f);
+            }
+        }
+        const uint8_t* base = gguf.raw_data();
+        size_t one_expert_bytes = 0;
+        cold_moe_stats_.cold_pct = pct;
+        cold_moe_stats_.cache_mb = std::max(0, cold_moe_cache_mb);
+        for (int l = 0; l < cfg.num_layers; ++l) {
+            GenericLayer& L = layers[(size_t)l];
+            if (!L.is_moe || (int)L.exp_gate.size() != E) continue;
+            L.cold_locs.assign((size_t)E, ColdExpertLoc{});
+            cold_moe_stats_.hot_experts_total += hot_per_layer;
+            cold_moe_stats_.cold_experts_total += cold_per_layer;
+            const bool has_rank = ((int)ranked[(size_t)l].size() == E);
+            for (int r = hot_per_layer; r < E; ++r) {
+                const int e = has_rank ? ranked[(size_t)l][(size_t)r] : r;
+                const GgufMatrix& mg = L.exp_gate[(size_t)e];
+                const GgufMatrix& mu = L.exp_up[(size_t)e];
+                const GgufMatrix& md = L.exp_down[(size_t)e];
+                if (!mg.data || !mu.data || !md.data) continue;
+                ColdExpertLoc loc;
+                loc.off_gate = static_cast<size_t>(mg.data - base);
+                loc.bytes_gate = static_cast<size_t>(mg.N) * mg.row_bytes;
+                loc.off_up = static_cast<size_t>(mu.data - base);
+                loc.bytes_up = static_cast<size_t>(mu.N) * mu.row_bytes;
+                loc.off_down = static_cast<size_t>(md.data - base);
+                loc.bytes_down = static_cast<size_t>(md.N) * md.row_bytes;
+                loc.type_gate = mg.type;
+                loc.type_up = mu.type;
+                loc.type_down = md.type;
+                loc.K_gu = mg.K;
+                loc.N_gu = mg.N;
+                loc.rb_gu = mg.row_bytes;
+                loc.rb_up = mu.row_bytes;
+                loc.K_dn = md.K;
+                loc.N_dn = md.N;
+                loc.rb_dn = md.row_bytes;
+                const size_t ebytes = loc.bytes_gate + loc.bytes_up + loc.bytes_down;
+                if (one_expert_bytes == 0) one_expert_bytes = ebytes;
+                cold_moe_stats_.cold_bytes_spilled += ebytes;
+                gguf.advise_dontneed(loc.off_gate, loc.bytes_gate);
+                gguf.advise_dontneed(loc.off_up, loc.bytes_up);
+                gguf.advise_dontneed(loc.off_down, loc.bytes_down);
+                L.cold_locs[(size_t)e] = loc;
+                L.exp_gate[(size_t)e].data = nullptr;
+                L.exp_up[(size_t)e].data = nullptr;
+                L.exp_down[(size_t)e].data = nullptr;
+            }
+        }
+        const size_t budget_bytes = static_cast<size_t>(std::max(0, cold_moe_cache_mb)) << 20;
+        cold_moe_cache_.configure(budget_bytes, one_expert_bytes);
+        if (!quiet && cold_moe_stats_.cold_experts_total > 0) {
+            fprintf(stderr,
+                    "[generic-cold-moe] pct=%d%% spilled=%d/%d experts (%.2f GiB on NVMe/UFS via pread), LRU cache=%d MiB\n",
+                    pct, cold_moe_stats_.cold_experts_total,
+                    cold_moe_stats_.cold_experts_total + cold_moe_stats_.hot_experts_total,
+                    (double)cold_moe_stats_.cold_bytes_spilled / (1024.0 * 1024.0 * 1024.0),
+                    cold_moe_stats_.cache_mb);
         }
     }
 
@@ -2072,7 +2665,7 @@ private:
 
     // ---- KV pages / shared blocks (same row layout: [layer][pos in unit][kv head] x {K row, V row}; MLA: 1 latent row) ----
     size_t unit_bytes(int tokens) const {
-        return (size_t)cfg.num_layers * (size_t)tokens * (size_t)kv_heads_eff_ * (k_row_bytes_ + v_row_bytes_);
+        return total_tok_bytes_ * (size_t)tokens;
     }
     size_t page_bytes() const { return unit_bytes(kv_page_tokens); }
     size_t block_bytes() const { return unit_bytes(kKvBlockSize); }
@@ -2082,6 +2675,7 @@ private:
         SlotKv& s = slots_[(size_t)slot_id];
         s.pages.clear();
         s.sink.reset();
+        s.swa_ring.reset();
         if (slot_id < (int)slot_history_.size()) slot_history_[(size_t)slot_id].clear();
         if (slot_id < (int)draft_pos_.size()) draft_pos_[(size_t)slot_id] = 0;
         if (slot_id < (int)ngram_gate_.size()) ngram_gate_[(size_t)slot_id] = NgramGateState{};
@@ -2104,32 +2698,42 @@ private:
         const size_t p = (size_t)(pos / kv_page_tokens);
         return p < s.pages.size() && s.pages[p];
     }
-    size_t sink_row_bytes() const { return (size_t)kv_dim_eff_ * 2; }
-    size_t sink_bytes() const {
-        const size_t nvecs = cfg.is_mla ? 1 : 2;
-        return (size_t)cfg.num_layers * nvecs * (size_t)sink_tokens_ * (size_t)kv_heads_eff_ * sink_row_bytes();
-    }
-    uint32_t kv_row_type_at(int kv, int pos) const {
+    size_t sink_bytes() const { return total_sink_bytes_; }
+    uint32_t kv_row_type_at(int kv, int pos, int layer = -1) const {
+        if (swa_ring_mode_ && layer >= 0 && (size_t)layer < layers.size() && layers[(size_t)layer].is_swa) {
+            return kv == 0 ? k_row_type_ : v_row_type_;
+        }
         return pos < sink_tokens_ ? gguf::GGML_F16 : (kv == 0 ? k_row_type_ : v_row_type_);
     }
     uint8_t* kv_row(int slot, int layer, int kv, int pos, int head) const {
         const SlotKv& s = slots_[(size_t)slot];
+        const size_t l_nkv = (size_t)layer_kv_heads_[(size_t)layer];
+        const size_t l_kb = layer_k_row_bytes_[(size_t)layer];
+        const size_t l_vb = layer_v_row_bytes_[(size_t)layer];
+        const size_t pair_bytes = l_kb + l_vb;
+        if (swa_ring_mode_ && layers[(size_t)layer].is_swa) {
+            const size_t rpos = (size_t)(pos % swa_ring_cap_);
+            const size_t idx = rpos * l_nkv + (size_t)head;
+            return s.swa_ring.get() + layer_swa_ring_off_[(size_t)layer] + idx * pair_bytes + (kv ? l_kb : 0);
+        }
         if (pos < sink_tokens_) {
-            const size_t nvecs = cfg.is_mla ? 1 : 2;
             const size_t kvi = cfg.is_mla ? 0 : (size_t)kv;
-            size_t idx = (((size_t)layer * nvecs + kvi) * (size_t)sink_tokens_ + (size_t)pos) * (size_t)kv_heads_eff_ + (size_t)head;
+            const size_t srb = (size_t)layer_kv_dim_[(size_t)layer] * 2u;
+            const size_t idx = (kvi * (size_t)sink_tokens_ + (size_t)pos) * l_nkv + (size_t)head;
             uint8_t* sink = s.external ? pool_sinks_[(size_t)s.table[0]].get() : s.sink.get();
-            return sink + idx * sink_row_bytes();
+            return sink + layer_sink_off_[(size_t)layer] + idx * srb;
         }
         const int unit = s.external ? kKvBlockSize : kv_page_tokens;
         uint8_t* page = s.external ? pool_blocks_[(size_t)s.table[(size_t)(pos / unit)]].get()
                                    : s.pages[(size_t)(pos / unit)].get();
-        const size_t pair_bytes = k_row_bytes_ + v_row_bytes_;
-        const size_t idx = ((size_t)layer * (size_t)unit + (size_t)(pos % unit)) * (size_t)kv_heads_eff_ + (size_t)head;
-        return page + idx * pair_bytes + (kv ? k_row_bytes_ : 0);
+        const size_t idx = (size_t)(pos % unit) * l_nkv + (size_t)head;
+        return page + layer_unit_off_[(size_t)layer] * (size_t)unit + idx * pair_bytes + (kv ? l_kb : 0);
     }
     void ensure_pages(int slot, int last_pos) {
         SlotKv& s = slots_[(size_t)slot];
+        if (swa_ring_mode_ && swa_ring_bytes_ > 0 && !s.swa_ring) {
+            s.swa_ring.reset(new uint8_t[swa_ring_bytes_]());
+        }
         if (s.external) {
             const size_t need = (size_t)(last_pos / kKvBlockSize) + 1;
             if (s.table.size() < need) {
@@ -2313,7 +2917,7 @@ private:
     }
 
     // ---- Vulkan offload ----
-    void init_vulkan(uint64_t host_env, int req_max_seq) {
+    void init_vulkan(uint64_t host_env, int req_max_seq, int req_slots = 1) {
         vk_ids_.assign(layers.size(), VkLayerIds{});
         vk_out_ = -1;
         vk_gpu_kv_len_ = 0;
@@ -2396,6 +3000,158 @@ private:
             vk->attach_host_mapping(gguf.raw_data(), gguf.file_size(), /*page_backed_mmap=*/true);
         }
         auto up = [&](const GgufMatrix& m) { return m.data ? vk->upload(m.type, m.data, m.K, m.N) : -1; };
+        if (cfg.is_gemma4 && (cfg.expert_count == 128 || cfg.expert_count == 0) && !layers.empty() && req_max_seq > 0 &&
+            req_slots == 1 && export_expert_profile_path.empty() && vk->supports_gemma4_resident()) {
+            const int D = cfg.hidden_size;
+            const int Ie = cfg.expert_ffn_length;
+            const float inv_sqrt_d = 1.0f / std::sqrt((float)D);
+            int max_hkv = cfg.num_kv_heads, max_hd = cfg.head_dim;
+            for (const auto& L : layers) {
+                max_hkv = std::max(max_hkv, L.num_kv_heads);
+                max_hd = std::max(max_hd, L.head_dim);
+            }
+            std::vector<VkGgufBackend::Gemma4ResidentLayerDesc> gdescs;
+            gdescs.reserve(layers.size());
+            uint64_t kv_needed_total = 0;
+            for (size_t l = 0; l < layers.size(); ++l) {
+                const GenericLayer& L = layers[l];
+                const std::string p = "blk." + std::to_string(l) + ".";
+                const gguf::GgufTensor* t_gu = nullptr;
+                const gguf::GgufTensor* t_dn = nullptr;
+                uint64_t gu_bank_bytes = 0, dn_bank_bytes = 0;
+                if (L.is_moe) {
+                    t_gu = gguf.tensor(p + "ffn_gate_up_exps.weight");
+                    t_dn = gguf.tensor(p + "ffn_down_exps.weight");
+                    if (!t_gu || !t_dn || (t_gu->type != gguf::GGML_Q4_0 && t_gu->type != gguf::GGML_Q2_K) || t_dn->type != gguf::GGML_Q4_0) break;
+                    gu_bank_bytes = 32ull * (uint64_t)(2 * Ie) * t_gu->row_size();
+                    dn_bank_bytes = 64ull * (uint64_t)D * t_dn->row_size();
+                }
+                auto next_pow2_u64 = [](uint64_t v) {
+                    uint64_t p = 1;
+                    while (p < v) p <<= 1;
+                    return p;
+                };
+                const uint64_t kv_dim_l = (uint64_t)L.num_kv_heads * (uint64_t)L.head_dim;
+                const uint64_t kv_slots = (L.is_swa && L.sliding_window > 0)
+                    ? next_pow2_u64((uint64_t)L.sliding_window + 64ull)
+                    : (uint64_t)req_max_seq;
+                const uint64_t kv_bytes_l = L.has_kv
+                    ? (2ull * kv_slots * warpgrid::vulkan::kv_token_bytes(warpgrid::vulkan::VkKvFmt::Q4, kv_dim_l))
+                    : 0ull;
+                uint64_t dense_bytes = 0;
+                for (const GgufMatrix* w : {&L.wq, &L.wk, &L.wv, &L.wo, &L.w_gate, &L.w_up, &L.w_down, &L.ffn_gate_inp, &L.inp_gate, &L.ple_proj})
+                    if (w->data) dense_bytes += (uint64_t)w->N * w->row_bytes;
+                const uint64_t layer_total = dense_bytes + 4ull * gu_bank_bytes + 2ull * dn_bank_bytes + kv_bytes_l + (4ull << 20);
+                if (vk->remaining_bytes() < layer_total + kv_needed_total) break;
+
+                VkGgufBackend::Gemma4ResidentLayerDesc gd;
+                gd.is_moe = L.is_moe;
+                gd.has_kv = L.has_kv;
+                gd.kv_source = L.kv_source;
+                gd.wq = up(L.wq);
+                gd.wk = L.has_kv ? up(L.wk) : -1;
+                gd.wv = (L.has_kv && L.has_v_proj) ? up(L.wv) : -1;
+                gd.wo = up(L.wo);
+                gd.wg = up(L.w_gate);
+                gd.wu = up(L.w_up);
+                gd.wd = up(L.w_down);
+                gd.attn_norm = vk->upload_vec(L.attn_norm);
+                gd.post_attn_norm = vk->upload_vec(L.post_attn_norm);
+                gd.q_norm = vk->upload_vec(L.q_norm);
+                gd.k_norm = L.has_kv ? vk->upload_vec(L.k_norm) : -1;
+                gd.ffn_norm = vk->upload_vec(L.ffn_norm);
+                gd.post_ffn_norm = vk->upload_vec(L.post_ffw_norm);
+                if (cfg.ple_dim > 0 && L.inp_gate.data && L.ple_proj.data && !L.post_norm.empty()) {
+                    gd.inp_gate = up(L.inp_gate);
+                    gd.ple_proj = up(L.ple_proj);
+                    gd.post_norm = vk->upload_vec(L.post_norm);
+                }
+                bool banks_ok = true;
+                if (L.is_moe) {
+                    gd.wrouter = up(L.ffn_gate_inp);
+                    gd.post_ffn_norm_1 = vk->upload_vec(L.post_ffw_norm_1);
+                    gd.pre_ffn_norm_2 = vk->upload_vec(L.pre_ffw_norm_2);
+                    gd.post_ffn_norm_2 = vk->upload_vec(L.post_ffw_norm_2);
+                    std::vector<float> rscale((size_t)D, inv_sqrt_d);
+                    if ((int)L.ffn_gate_inp_s.size() == D) {
+                        for (int d = 0; d < D; ++d) rscale[(size_t)d] *= L.ffn_gate_inp_s[(size_t)d];
+                    }
+                    gd.router_scale = vk->upload_vec(rscale);
+                    std::vector<float> dscale((size_t)cfg.expert_count, 1.0f);
+                    if ((int)L.ffn_down_exps_s.size() == cfg.expert_count) dscale = L.ffn_down_exps_s;
+                    gd.down_exps_scale = vk->upload_vec(dscale);
+                    const uint8_t* p_gu = t_gu->data;
+                    const uint8_t* p_dn = t_dn->data;
+                    for (int b = 0; b < 4; ++b) {
+                        gd.gu_banks[b] = vk->upload_raw_buf(p_gu + (uint64_t)b * gu_bank_bytes, gu_bank_bytes);
+                        if (gd.gu_banks[b] < 0) banks_ok = false;
+                    }
+                    for (int b = 0; b < 2; ++b) {
+                        gd.dn_banks[b] = vk->upload_raw_buf(p_dn + (uint64_t)b * dn_bank_bytes, dn_bank_bytes);
+                        if (gd.dn_banks[b] < 0) banks_ok = false;
+                    }
+                    gd.gu_is_q2_k = (t_gu->type == gguf::GGML_Q2_K);
+                }
+                gd.num_kv_heads = L.num_kv_heads;
+                gd.head_dim = L.head_dim;
+                gd.rope_dim = L.rope_dim;
+                gd.sliding_window = L.sliding_window;
+                gd.is_swa = L.is_swa;
+                gd.layer_output_scale = L.layer_output_scale;
+                if (!banks_ok || gd.wq < 0 || (L.has_kv && gd.wk < 0) || gd.wo < 0 || gd.wg < 0 || gd.wu < 0 || gd.wd < 0 ||
+                    (L.is_moe && gd.wrouter < 0)) break;
+                gdescs.push_back(gd);
+                kv_needed_total += kv_bytes_l;
+            }
+            if (!gdescs.empty() && gdescs.size() < layers.size()) {
+                size_t cut = gdescs.size();
+                for (size_t l = cut; l < layers.size(); ++l) {
+                    if (!layers[l].has_kv && layers[l].kv_source >= 0 && (size_t)layers[l].kv_source < cut) {
+                        cut = (size_t)layers[l].kv_source;
+                    }
+                }
+                gdescs.resize(cut);
+            }
+            if (!gdescs.empty()) {
+                int out_norm_id = -1;
+                if (gdescs.size() == layers.size()) {
+                    const uint64_t head_est = output.data ? (uint64_t)output.N * output.row_bytes : 0;
+                    if (vk->remaining_bytes() >= head_est + kv_needed_total + (4ull << 20)) {
+                        vk_out_ = up(output);
+                        if (vk_out_ >= 0) out_norm_id = vk->upload_vec(output_norm);
+                    }
+                }
+                VkGgufBackend::Gemma4ResidentConfig gc;
+                gc.hidden_size = cfg.hidden_size;
+                gc.intermediate_size = cfg.intermediate_size;
+                gc.expert_intermediate = cfg.expert_ffn_length;
+                gc.num_heads = cfg.num_heads;
+                gc.num_experts = cfg.expert_count;
+                gc.num_experts_used = cfg.expert_used_count;
+                gc.max_kv_heads = max_hkv;
+                gc.max_head_dim = max_hd;
+                gc.max_kv_seq = req_max_seq;
+                gc.sliding_window = cfg.sliding_window_size > 0 ? cfg.sliding_window_size : 1024;
+                gc.vocab_size = cfg.vocab_size;
+                gc.num_layers = cfg.num_layers;
+                gc.ple_dim = cfg.ple_dim;
+                gc.rms_eps = cfg.rms_eps;
+                gc.final_logit_softcapping = cfg.final_logit_softcapping;
+                const int n_g4 = vk->setup_resident_gemma4(gc, gdescs, rope_swa.inv_freq, rope.inv_freq, out_norm_id, vk_out_);
+                if (n_g4 > 0) {
+                    vk_ = std::move(vk);
+                    if (!quiet) {
+                        fprintf(stderr,
+                                "[generic-vulkan] Gemma-4 %s resident: %d/%d layers%s (1 submit/token, Q4 KV %dctx, %.2f GiB alloc)\n",
+                                cfg.expert_count > 0 ? "MoE" : "Dense",
+                                n_g4, (int)layers.size(), vk_->resident_gemma4_has_head() ? "+head" : "",
+                                req_max_seq, (double)vk_->allocated_bytes() / (1024.0 * 1024.0 * 1024.0));
+                    }
+                    return;
+                }
+            }
+        }
+
         // Layers first (every layer gains), reserving GPU KV room for dense resident layers before spending
         // the last bytes of budget on tail projections so full-layer 1-submit/token residency activates cleanly.
         const uint64_t kvd = (uint64_t)cfg.num_kv_heads * (uint64_t)cfg.head_dim;
@@ -2409,8 +3165,8 @@ private:
             return b;
         };
         size_t chosen_kl = 0;
-        if (!cfg.is_mla && cfg.expert_count == 0 && !layers.empty() && kvd > 0 && req_max_seq > 0 &&
-            cfg.head_dim % 4 == 0 && cfg.head_dim <= (int)warpgrid::vulkan::spirv::kAttnMaxHeadDim) {
+        if (!cfg.is_mla && !cfg.is_gemma4 && cfg.expert_count == 0 && !layers.empty() && kvd > 0 && req_max_seq > 0 &&
+            cfg.head_dim % 4 == 0 && cfg.head_dim <= 256) {
             const bool can_quant = (cfg.head_dim % (int)warpgrid::vulkan::spirv::kKvQuantBlockElems) == 0;
             const std::vector<warpgrid::vulkan::VkKvFmt> candidates = vkb::resident_kv_candidates(
                 can_quant, kv_type == KvCacheType::Q4, kv_type == KvCacheType::Q8, vulkan_kv_fp16, kvd % 2 == 0, has_qkv_bias);
@@ -2489,10 +3245,45 @@ private:
                 break;
             }
         }
-        // Upload LM head only if it fits while preserving reserved GPU KV headroom.
         const uint64_t head_est = output.data ? (uint64_t)output.N * output.row_bytes : 0;
         if (vk->remaining_bytes() >= head_est + kv_reserved + (1ull << 20)) {
             vk_out_ = up(output);
+        }
+        int vk_moe_experts = 0;
+        int vk_moe_total = 0;
+        if (cfg.expert_count > 0 && kv_reserved == 0) {
+            for (size_t l = 0; l < layers.size(); ++l) {
+                const GenericLayer& L = layers[l];
+                if (!L.is_moe || L.exp_gate.empty()) continue;
+                VkLayerIds& id = vk_ids_[l];
+                const int E = (int)L.exp_gate.size();
+                id.exp_gate.assign((size_t)E, -1);
+                id.exp_up.assign((size_t)E, -1);
+                id.exp_down.assign((size_t)E, -1);
+                vk_moe_total += E;
+                for (int e = 0; e < E; ++e) {
+                    if (!L.exp_gate[(size_t)e].data || !L.exp_up[(size_t)e].data || !L.exp_down[(size_t)e].data) continue;
+                    const uint64_t eb = (uint64_t)L.exp_gate[(size_t)e].N * L.exp_gate[(size_t)e].row_bytes +
+                                        (uint64_t)L.exp_up[(size_t)e].N * L.exp_up[(size_t)e].row_bytes +
+                                        (uint64_t)L.exp_down[(size_t)e].N * L.exp_down[(size_t)e].row_bytes;
+                    if (vk->remaining_bytes() < eb + (32ull << 20)) break;
+                    const int ig = up(L.exp_gate[(size_t)e]);
+                    const int iu = up(L.exp_up[(size_t)e]);
+                    const int idn = up(L.exp_down[(size_t)e]);
+                    if (ig >= 0 && iu >= 0 && idn >= 0) {
+                        id.exp_gate[(size_t)e] = ig;
+                        id.exp_up[(size_t)e] = iu;
+                        id.exp_down[(size_t)e] = idn;
+                        ++vk_moe_experts;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if (!quiet && vk_moe_total > 0) {
+                fprintf(stderr, "[generic-vulkan] MoE experts offloaded to GPU: %d/%d (%.2f GiB alloc)\n",
+                        vk_moe_experts, vk_moe_total, (double)vk->allocated_bytes() / (1024.0 * 1024.0 * 1024.0));
+            }
         }
         // Set up full-layer GPU residency (1 submit/token, zero intermediate CPU round-trips) for dense prefix layers.
         int n_res = 0;
@@ -2632,32 +3423,33 @@ private:
         }
     }
 
-    void store_kv_row(const float* src, uint8_t* dst, int kv, int pos) const {
-        gguf::quantize_row(kv_row_type_at(kv, pos), src, dst, kv_dim_eff_);
+    void store_kv_row(const float* src, uint8_t* dst, int kv, int pos, int layer = -1) const {
+        const int dim = (layer >= 0 && (size_t)layer < layer_kv_dim_.size()) ? layer_kv_dim_[(size_t)layer] : kv_dim_eff_;
+        gguf::quantize_row(kv_row_type_at(kv, pos, layer), src, dst, dim);
     }
 
-    void dequant_kv_row(const uint8_t* src, float* dst, int kv, int pos) const {
-        const uint32_t type = kv_row_type_at(kv, pos);
+    void dequant_kv_row(const uint8_t* src, float* dst, int kv, int pos, int layer = -1) const {
+        const int dim = (layer >= 0 && (size_t)layer < layer_kv_dim_.size()) ? layer_kv_dim_[(size_t)layer] : kv_dim_eff_;
+        const uint32_t type = kv_row_type_at(kv, pos, layer);
 #if WG_GGUF_AVX2 && defined(__F16C__)
         if (type == gguf::GGML_F16) {
             int i = 0;
-            for (; i + 8 <= kv_dim_eff_; i += 8)
+            for (; i + 8 <= dim; i += 8)
                 _mm256_storeu_ps(dst + i, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(src + 2 * i))));
-            for (; i < kv_dim_eff_; ++i) dst[i] = gguf::rd_f16(src + 2 * i);
+            for (; i < dim; ++i) dst[i] = gguf::rd_f16(src + 2 * i);
             return;
         }
 #endif
-        gguf::dequant_row(type, src, dst, kv_dim_eff_);
+        gguf::dequant_row(type, src, dst, dim);
     }
 
-    // ---- attention over the KV cache for every (token, kv-head, split) ----
     void attention(int layer, const int32_t* slots, const int32_t* pos, int T) {
-        const int Hq = cfg.num_heads, Hkv = cfg.num_kv_heads, hd = cfg.head_dim, G = Hq / Hkv;
-        const float scale = 1.0f / std::sqrt((float)hd);
+        const GenericLayer& L = layers[(size_t)layer];
+        const int Hq = cfg.num_heads, Hkv = L.num_kv_heads, hd = L.head_dim, G = Hq / Hkv;
+        const float scale = (cfg.attn_scale > 0.0f) ? cfg.attn_scale : (1.0f / std::sqrt((float)hd));
         CpuThreadPool& active_pool = (T == 1 && use_decode_pool_) ? decode_pool_ : pool_;
         const int nthr = active_pool.size();
-        // Sliding window: the query at position p sees keys [p + 1 - window, p] (clamped at 0).
-        const int window = cfg.sliding_window_size;
+        const int window = L.sliding_window;
         auto first_key = [window](int p) { return window > 0 ? std::max(0, p + 1 - window) : 0; };
         int max_len = 0;
         for (int t = 0; t < T; ++t) max_len = std::max(max_len, pos[t] + 1 - first_key(pos[t]));
@@ -2694,9 +3486,10 @@ private:
             float* mm = ml.data();
             float* ll = ml.data() + G;
             for (int g = 0; g < G; ++g) mm[g] = -std::numeric_limits<float>::infinity();
+            const int kv_layer = L.kv_source;
             for (int j = 0; j < n; ++j) {
-                const uint8_t* krow = kv_row(slot, layer, 0, j0 + j, kvh);
-                const uint32_t ktype = kv_row_type_at(0, j0 + j);
+                const uint8_t* krow = kv_row(slot, kv_layer, 0, j0 + j, kvh);
+                const uint32_t ktype = kv_row_type_at(0, j0 + j, kv_layer);
                 for (int g = 0; g < G; ++g) {
                     float s = gguf::vec_dot(ktype, krow, qbase + (size_t)g * hd, hd) * scale;
                     sc[(size_t)g * n + j] = s;
@@ -2718,7 +3511,7 @@ private:
                 ll[g] = (float)l;
             }
             for (int j = 0; j < n; ++j) {
-                dequant_kv_row(kv_row(slot, layer, 1, j0 + j, kvh), vrow.data(), 1, j0 + j);
+                dequant_kv_row(kv_row(slot, kv_layer, 1, j0 + j, kvh), vrow.data(), 1, j0 + j, kv_layer);
                 for (int g = 0; g < G; ++g) {
                     float p = sc[(size_t)g * n + j];
                     out = part ? part + (size_t)g * (hd + 2) + 2 : att_out + (size_t)g * hd;
@@ -2995,19 +3788,33 @@ private:
         }
     }
 
-    // ---- routed MoE FFN (x += sum_{k in topK} w_k * Expert_k(xn) [+ SharedExpert(xn)]) ----
-    void forward_moe_ffn(const GenericLayer& L, int T) {
+    void forward_moe_ffn(int layer_idx, const GenericLayer& L, int T) {
         const int D = cfg.hidden_size, E = cfg.expert_count, K = cfg.expert_used_count, Ie = cfg.expert_ffn_length;
+        const bool gemma4_moe = cfg.is_gemma4;
         std::vector<float> router_logits((size_t)T * E);
-        matmul(L.ffn_gate_inp, xn_.data(), T, router_logits.data(), L.ffn_gate_inp_b.empty() ? nullptr : &L.ffn_gate_inp_b);
+        if (gemma4_moe) {
+            std::vector<float> router_in((size_t)T * D);
+            const float inv_sqrt_d = 1.0f / std::sqrt((float)D);
+            for (int t = 0; t < T; ++t) {
+                float* rt = router_in.data() + (size_t)t * D;
+                rms_norm_no_weight_row(x_.data() + (size_t)t * D, rt, D, cfg.rms_eps);
+                if (!L.ffn_gate_inp_s.empty()) {
+                    for (int d = 0; d < D; ++d) rt[d] *= inv_sqrt_d * L.ffn_gate_inp_s[(size_t)d];
+                } else {
+                    for (int d = 0; d < D; ++d) rt[d] *= inv_sqrt_d;
+                }
+            }
+            matmul(L.ffn_gate_inp, router_in.data(), T, router_logits.data());
+        } else {
+            matmul(L.ffn_gate_inp, xn_.data(), T, router_logits.data(), L.ffn_gate_inp_b.empty() ? nullptr : &L.ffn_gate_inp_b);
+        }
 
-        // Select top-K experts per token and group tokens by expert for batched matmul.
         std::vector<std::vector<std::pair<int, float>>> exp_tokens((size_t)E);
         std::vector<float> probs((size_t)E);
         std::vector<int> idx((size_t)E);
         for (int t = 0; t < T; ++t) {
             const float* rl = router_logits.data() + (size_t)t * E;
-            if (cfg.expert_gating_func == 2) {
+            if (cfg.expert_gating_func == 2 && !gemma4_moe) {
                 for (int e = 0; e < E; ++e) probs[(size_t)e] = 1.0f / (1.0f + std::exp(-rl[e]));
             } else {
                 float mx = rl[0];
@@ -3023,9 +3830,6 @@ private:
             const int n_grp = cfg.expert_group_count;
             const int topk_grp = cfg.expert_group_used_count;
             if (n_grp > 1 && topk_grp > 0 && topk_grp < n_grp && E % n_grp == 0) {
-                // DeepSeek-V3 group-limited / noaux_tc routing:
-                // 1) score each group by sum of its top-2 expert scores (or top-1 if group size == 1)
-                // 2) pick top `topk_grp` groups, then select top-K experts strictly inside those groups.
                 const int eg = E / n_grp;
                 std::vector<std::pair<float, int>> gscores((size_t)n_grp);
                 for (int g = 0; g < n_grp; ++g) {
@@ -3062,17 +3866,198 @@ private:
                 });
             }
             double wsum = 0.0;
-            for (int k = 0; k < K; ++k) wsum += probs[(size_t)idx[(size_t)k]];
-            const float norm = (cfg.expert_weights_norm && wsum > 0.0) ? (float)(1.0 / wsum) : 1.0f;
+            for (int k = 0; k < K; ++k) {
+                wsum += probs[(size_t)idx[(size_t)k]];
+                if ((size_t)layer_idx < expert_hit_counts_.size() &&
+                    (size_t)idx[(size_t)k] < expert_hit_counts_[(size_t)layer_idx].size()) {
+                    ++expert_hit_counts_[(size_t)layer_idx][(size_t)idx[(size_t)k]];
+                }
+            }
+            const double denom = gemma4_moe ? std::max(wsum, 6.103515625e-5) : wsum;
+            const float norm = (cfg.expert_weights_norm && denom > 0.0) ? (float)(1.0 / denom) : 1.0f;
             for (int k = 0; k < K; ++k) {
                 int e = idx[(size_t)k];
                 float w = probs[(size_t)e] * norm * cfg.expert_weights_scale;
+                if (!L.ffn_down_exps_s.empty()) w *= L.ffn_down_exps_s[(size_t)e];
                 exp_tokens[(size_t)e].push_back({t, w});
             }
         }
 
+        std::vector<float> moe_in;
+        const float* exp_src = xn_.data();
+        if (gemma4_moe && !L.pre_ffw_norm_2.empty()) {
+            moe_in.resize((size_t)T * D);
+            for (int t = 0; t < T; ++t) {
+                rms_norm_row(x_.data() + (size_t)t * D, L.pre_ffw_norm_2.data(), moe_in.data() + (size_t)t * D, D, cfg.rms_eps);
+            }
+            exp_src = moe_in.data();
+        }
+
+        std::vector<float> moe_acc;
+        if (gemma4_moe) moe_acc.assign((size_t)T * D, 0.0f);
+
+        bool ran_fast_t1 = false;
+        bool vk_ran_mlp = false;
+        std::vector<float> mlp_out_vk;
+#ifdef WARPGRID_VULKAN
+        if (vk_ && T == 1 && (size_t)layer_idx < vk_ids_.size()) {
+            const VkLayerIds& vid = vk_ids_[(size_t)layer_idx];
+            std::vector<int> vk_g, vk_u, vk_d, cpu_e;
+            std::vector<float> vk_w, cpu_w;
+            for (int e = 0; e < E; ++e) {
+                if (exp_tokens[(size_t)e].empty()) continue;
+                const float w = exp_tokens[(size_t)e][0].second;
+                if ((size_t)e < vid.exp_gate.size() && vid.exp_gate[(size_t)e] >= 0 &&
+                    vid.exp_up[(size_t)e] >= 0 && vid.exp_down[(size_t)e] >= 0) {
+                    vk_g.push_back(vid.exp_gate[(size_t)e]);
+                    vk_u.push_back(vid.exp_up[(size_t)e]);
+                    vk_d.push_back(vid.exp_down[(size_t)e]);
+                    vk_w.push_back(w);
+                } else {
+                    cpu_e.push_back(e);
+                    cpu_w.push_back(w);
+                }
+            }
+            const bool do_vk_mlp = gemma4_moe && L.w_gate.data && vid.gate >= 0 && vid.up >= 0 && vid.down >= 0;
+            if (!vk_g.empty() || do_vk_mlp) {
+                if (do_vk_mlp) mlp_out_vk.assign((size_t)D, 0.0f);
+                float* acc_base = gemma4_moe ? moe_acc.data() : x_.data();
+                std::vector<float> cpu_acc;
+                auto run_cpu_overlap = [&]() {
+                    if (cpu_e.empty()) return;
+                    cpu_acc.assign((size_t)D, 0.0f);
+                    std::vector<float> cg((size_t)Ie), cu((size_t)Ie), co((size_t)D);
+                    quantize_act(exp_src, 1, D, actq_);
+                    for (size_t ci = 0; ci < cpu_e.size(); ++ci) {
+                        const int e = cpu_e[ci];
+                        GgufMatrix mg = L.exp_gate[(size_t)e];
+                        GgufMatrix mu = L.exp_up[(size_t)e];
+                        GgufMatrix md = L.exp_down[(size_t)e];
+                        if (!mg.data && (size_t)e < L.cold_locs.size() && L.cold_locs[(size_t)e].is_cold()) {
+                            if (!cold_moe_cache_.fetch(gguf, layer_idx, e, L.cold_locs[(size_t)e], mg, mu, md)) {
+                                throw std::runtime_error("GenericTransformerModel: cold-MoE pread failed for layer " +
+                                                         std::to_string(layer_idx) + " expert " + std::to_string(e));
+                            }
+                        }
+                        const bool q8 = uses_q8(mg) || uses_q8(mu);
+                        matmul(mg, exp_src, 1, cg.data(), nullptr, q8 ? &actq_ : nullptr);
+                        matmul(mu, exp_src, 1, cu.data(), nullptr, q8 ? &actq_ : nullptr);
+                        if (gemma4_moe) {
+                            for (int i = 0; i < Ie; ++i) cg[(size_t)i] = gelu_tanh_f32(cg[(size_t)i]) * cu[(size_t)i];
+                        } else {
+                            for (int i = 0; i < Ie; ++i) {
+                                float gv = cg[(size_t)i];
+                                cg[(size_t)i] = gv / (1.0f + std::exp(-gv)) * cu[(size_t)i];
+                            }
+                        }
+                        matmul(md, cg.data(), 1, co.data());
+                        const float w = cpu_w[ci];
+                        for (int d = 0; d < D; ++d) cpu_acc[(size_t)d] += w * co[(size_t)d];
+                    }
+                };
+                vk_->moe_fused_t1(
+                    exp_src, D, Ie,
+                    vk_g.data(), vk_u.data(), vk_d.data(), vk_w.data(), (int)vk_g.size(), gemma4_moe,
+                    acc_base,
+                    do_vk_mlp ? xn_.data() : nullptr, do_vk_mlp ? cfg.intermediate_size : 0,
+                    do_vk_mlp ? vid.gate : -1, do_vk_mlp ? vid.up : -1, do_vk_mlp ? vid.down : -1,
+                    do_vk_mlp ? mlp_out_vk.data() : nullptr,
+                    run_cpu_overlap);
+                if (!cpu_acc.empty()) {
+                    for (int d = 0; d < D; ++d) acc_base[d] += cpu_acc[(size_t)d];
+                }
+                ran_fast_t1 = true;
+                vk_ran_mlp = do_vk_mlp;
+            }
+        }
+#endif
+        if (!ran_fast_t1 && T == 1) {
+            std::vector<int> act_e;
+            std::vector<float> act_w;
+            act_e.reserve((size_t)K);
+            act_w.reserve((size_t)K);
+            for (int e = 0; e < E; ++e) {
+                if (!exp_tokens[(size_t)e].empty()) {
+                    act_e.push_back(e);
+                    act_w.push_back(exp_tokens[(size_t)e][0].second);
+                }
+            }
+            const int Ke = (int)act_e.size();
+            bool can_parallel_cold = true;
+            int n_cold_active = 0;
+            for (int k = 0; k < Ke; ++k) {
+                const int e = act_e[(size_t)k];
+                if (!L.exp_gate[(size_t)e].data) ++n_cold_active;
+            }
+            if (n_cold_active > 0 && cold_moe_cache_.max_slots() < (size_t)Ke) can_parallel_cold = false;
+            if (Ke > 0 && can_parallel_cold) {
+                std::vector<GgufMatrix> mgs((size_t)Ke), mus((size_t)Ke), mds((size_t)Ke);
+                bool all_q8 = true;
+                for (int k = 0; k < Ke; ++k) {
+                    const int e = act_e[(size_t)k];
+                    mgs[(size_t)k] = L.exp_gate[(size_t)e];
+                    mus[(size_t)k] = L.exp_up[(size_t)e];
+                    mds[(size_t)k] = L.exp_down[(size_t)e];
+                    if (!mgs[(size_t)k].data && (size_t)e < L.cold_locs.size() && L.cold_locs[(size_t)e].is_cold()) {
+                        if (!cold_moe_cache_.fetch(gguf, layer_idx, e, L.cold_locs[(size_t)e],
+                                                   mgs[(size_t)k], mus[(size_t)k], mds[(size_t)k])) {
+                            throw std::runtime_error("GenericTransformerModel: cold-MoE pread failed for layer " +
+                                                     std::to_string(layer_idx) + " expert " + std::to_string(e));
+                        }
+                    }
+                    all_q8 = all_q8 && uses_q8(mgs[(size_t)k]) && uses_q8(mus[(size_t)k]) && uses_q8(mds[(size_t)k]);
+                }
+                if (all_q8) {
+                    CpuThreadPool& active_pool = use_decode_pool_ ? decode_pool_ : pool_;
+                    const int nthr = active_pool.size();
+                    quantize_act(exp_src, 1, D, actq_);
+                    const gguf::Q8ActRow xrow = actq_.row(0);
+                    std::vector<float> act_all((size_t)Ke * (size_t)Ie);
+                    const int rchunk = std::max(16, (Ie + std::max(1, nthr * 2 / Ke) - 1) / std::max(1, nthr * 2 / Ke));
+                    const int rchunks_per_exp = (Ie + rchunk - 1) / rchunk;
+                    active_pool.run(Ke * rchunks_per_exp, [&](int task, int) {
+                        const int k = task / rchunks_per_exp;
+                        const int n0 = (task % rchunks_per_exp) * rchunk;
+                        const int n1 = std::min(Ie, n0 + rchunk);
+                        const GgufMatrix& mg = mgs[(size_t)k];
+                        const GgufMatrix& mu = mus[(size_t)k];
+                        const gguf::Q8DotFn fn_g = gguf::q8_dot_fn(mg.type, 1);
+                        const gguf::Q8DotFn fn_u = gguf::q8_dot_fn(mu.type, 1);
+                        float* dst = act_all.data() + (size_t)k * (size_t)Ie;
+                        for (int n = n0; n < n1; ++n) {
+                            float gv = 0.0f, uv = 0.0f;
+                            fn_g(mg.row(n), &xrow, D, &gv);
+                            fn_u(mu.row(n), &xrow, D, &uv);
+                            dst[n] = gemma4_moe ? (gelu_tanh_f32(gv) * uv) : (gv / (1.0f + std::exp(-gv)) * uv);
+                        }
+                    });
+                    quantize_act(act_all.data(), Ke, Ie, actq_tmp_);
+                    float* acc_base = gemma4_moe ? moe_acc.data() : x_.data();
+                    const int dchunk = std::max(16, (D + nthr * 4 - 1) / (nthr * 4));
+                    const int dtasks = (D + dchunk - 1) / dchunk;
+                    active_pool.run(dtasks, [&](int task, int) {
+                        const int d0 = task * dchunk;
+                        const int d1 = std::min(D, d0 + dchunk);
+                        for (int d = d0; d < d1; ++d) {
+                            float acc = 0.0f;
+                            for (int k = 0; k < Ke; ++k) {
+                                const GgufMatrix& md = mds[(size_t)k];
+                                const gguf::Q8DotFn fn_d = gguf::q8_dot_fn(md.type, 1);
+                                const gguf::Q8ActRow arow = actq_tmp_.row(k);
+                                float dv = 0.0f;
+                                fn_d(md.row(d), &arow, Ie, &dv);
+                                acc += act_w[(size_t)k] * dv;
+                            }
+                            acc_base[d] += acc;
+                        }
+                    });
+                    ran_fast_t1 = true;
+                }
+            }
+        }
+
         std::vector<float> ex_in, ex_g, ex_u, ex_out;
-        for (int e = 0; e < E; ++e) {
+        for (int e = 0; !ran_fast_t1 && e < E; ++e) {
             const auto& list = exp_tokens[(size_t)e];
             if (list.empty()) continue;
             const int Te = (int)list.size();
@@ -3081,27 +4066,111 @@ private:
             ex_u.resize((size_t)Te * Ie);
             ex_out.resize((size_t)Te * D);
             for (int i = 0; i < Te; ++i) {
-                std::memcpy(ex_in.data() + (size_t)i * D, xn_.data() + (size_t)list[(size_t)i].first * D, (size_t)D * 4);
+                std::memcpy(ex_in.data() + (size_t)i * D, exp_src + (size_t)list[(size_t)i].first * D, (size_t)D * 4);
             }
-            const bool q8 = uses_q8(L.exp_gate[(size_t)e]) || uses_q8(L.exp_up[(size_t)e]);
-            if (q8) quantize_act(ex_in.data(), Te, D, actq_);
-            matmul(L.exp_gate[(size_t)e], ex_in.data(), Te, ex_g.data(), nullptr, q8 ? &actq_ : nullptr);
-            matmul(L.exp_up[(size_t)e], ex_in.data(), Te, ex_u.data(), nullptr, q8 ? &actq_ : nullptr);
-            for (size_t i = 0; i < (size_t)Te * Ie; ++i) {
-                float gv = ex_g[i];
-                ex_g[i] = gv / (1.0f + std::exp(-gv)) * ex_u[i];
+            GgufMatrix mg = L.exp_gate[(size_t)e];
+            GgufMatrix mu = L.exp_up[(size_t)e];
+            GgufMatrix md = L.exp_down[(size_t)e];
+            if (!mg.data && (size_t)e < L.cold_locs.size() && L.cold_locs[(size_t)e].is_cold()) {
+                if (!cold_moe_cache_.fetch(gguf, layer_idx, e, L.cold_locs[(size_t)e], mg, mu, md)) {
+                    throw std::runtime_error("GenericTransformerModel: cold-MoE pread failed for layer " +
+                                             std::to_string(layer_idx) + " expert " + std::to_string(e));
+                }
             }
-            matmul(L.exp_down[(size_t)e], ex_g.data(), Te, ex_out.data());
+            int vg_id = -1, vu_id = -1, vd_id = -1;
+#ifdef WARPGRID_VULKAN
+            if (vk_ && Te >= 8 && (size_t)layer_idx < vk_ids_.size()) {
+                const VkLayerIds& vid = vk_ids_[(size_t)layer_idx];
+                if ((size_t)e < vid.exp_gate.size() && vid.exp_gate[(size_t)e] >= 0 &&
+                    vid.exp_up[(size_t)e] >= 0 && vid.exp_down[(size_t)e] >= 0) {
+                    vg_id = vid.exp_gate[(size_t)e];
+                    vu_id = vid.exp_up[(size_t)e];
+                    vd_id = vid.exp_down[(size_t)e];
+                }
+            }
+#endif
+            if (vg_id >= 0) {
+                const GgufMatrix* W[2] = {&mg, &mu};
+                const int ids[2] = {vg_id, vu_id};
+                float* ys[2] = {ex_g.data(), ex_u.data()};
+                const std::vector<float>* bs[2] = {nullptr, nullptr};
+                project_group(2, W, ids, ex_in.data(), Te, D, ys, bs);
+            } else {
+                const bool q8 = uses_q8(mg) || uses_q8(mu);
+                if (q8) quantize_act(ex_in.data(), Te, D, actq_);
+                matmul(mg, ex_in.data(), Te, ex_g.data(), nullptr, q8 ? &actq_ : nullptr);
+                matmul(mu, ex_in.data(), Te, ex_u.data(), nullptr, q8 ? &actq_ : nullptr);
+            }
+            if (gemma4_moe) {
+                for (size_t i = 0; i < (size_t)Te * Ie; ++i) {
+                    ex_g[i] = gelu_tanh_f32(ex_g[i]) * ex_u[i];
+                }
+            } else {
+                for (size_t i = 0; i < (size_t)Te * Ie; ++i) {
+                    float gv = ex_g[i];
+                    ex_g[i] = gv / (1.0f + std::exp(-gv)) * ex_u[i];
+                }
+            }
+            if (vd_id >= 0) {
+                project(md, vd_id, ex_g.data(), Te, ex_out.data());
+            } else {
+                matmul(md, ex_g.data(), Te, ex_out.data());
+            }
+            float* acc_base = gemma4_moe ? moe_acc.data() : x_.data();
             for (int i = 0; i < Te; ++i) {
                 const int tok_i = list[(size_t)i].first;
                 const float w = list[(size_t)i].second;
-                float* dst = x_.data() + (size_t)tok_i * D;
+                float* dst = acc_base + (size_t)tok_i * D;
                 const float* src = ex_out.data() + (size_t)i * D;
                 for (int d = 0; d < D; ++d) dst[d] += w * src[d];
             }
         }
 
-        // Optional shared expert (Qwen2-MoE / Qwen3-MoE / DeepSeek style)
+        if (gemma4_moe) {
+            if (!L.post_ffw_norm_2.empty()) {
+                for (int t = 0; t < T; ++t) {
+                    float* row = moe_acc.data() + (size_t)t * D;
+                    rms_norm_row(row, L.post_ffw_norm_2.data(), row, D, cfg.rms_eps);
+                }
+            }
+            std::vector<float> mlp_out((size_t)T * D, 0.0f);
+            if (vk_ran_mlp) {
+                mlp_out = std::move(mlp_out_vk);
+                if (!L.post_ffw_norm_1.empty()) {
+                    rms_norm_row(mlp_out.data(), L.post_ffw_norm_1.data(), mlp_out.data(), D, cfg.rms_eps);
+                }
+            } else if (L.w_gate.data) {
+                const int I = cfg.intermediate_size;
+                const VkLayerIds& vid = vk_ids_[(size_t)layer_idx];
+                const VkLayerIds& pid = plugin_ids_[(size_t)layer_idx];
+                const GgufMatrix* W[2] = {&L.w_gate, &L.w_up};
+                const int ids[2] = {vid.gate, vid.up};
+                const int pids[2] = {pid.gate, pid.up};
+                float* ys[2] = {gate_.data(), up_.data()};
+                const std::vector<float>* bs[2] = {nullptr, nullptr};
+                project_group(2, W, ids, xn_.data(), T, D, ys, bs, pids);
+                for (size_t i = 0; i < (size_t)T * I; ++i) {
+                    gate_[i] = gelu_tanh_f32(gate_[i]) * up_[i];
+                }
+                project(L.w_down, vid.down, gate_.data(), T, mlp_out.data(), nullptr, nullptr, pid.down);
+                if (!L.post_ffw_norm_1.empty()) {
+                    for (int t = 0; t < T; ++t) {
+                        float* row = mlp_out.data() + (size_t)t * D;
+                        rms_norm_row(row, L.post_ffw_norm_1.data(), row, D, cfg.rms_eps);
+                    }
+                }
+            }
+            for (size_t i = 0; i < (size_t)T * D; ++i) moe_acc[i] += mlp_out[i];
+            if (!L.post_ffw_norm.empty()) {
+                for (int t = 0; t < T; ++t) {
+                    float* row = moe_acc.data() + (size_t)t * D;
+                    rms_norm_row(row, L.post_ffw_norm.data(), row, D, cfg.rms_eps);
+                }
+            }
+            for (size_t i = 0; i < (size_t)T * D; ++i) x_[i] += moe_acc[i];
+            return;
+        }
+
         if (L.sh_gate.data) {
             const int Ish = (int)L.sh_gate.N;
             ex_g.resize((size_t)T * Ish);
@@ -3136,7 +4205,12 @@ private:
         if (layers.empty()) throw std::runtime_error("GenericTransformerModel: model not loaded");
         const int D = cfg.hidden_size, I = cfg.intermediate_size, hd = cfg.head_dim;
         const int Hq = cfg.num_heads, Hkv = cfg.num_kv_heads;
-        const size_t qd = (size_t)Hq * hd, kvd = (size_t)Hkv * hd;
+        size_t max_qd = (size_t)Hq * hd, max_kvd = (size_t)Hkv * hd;
+        for (const auto& L : layers) {
+            max_qd = std::max(max_qd, (size_t)Hq * (size_t)L.head_dim);
+            max_kvd = std::max(max_kvd, (size_t)L.num_kv_heads * (size_t)L.head_dim);
+        }
+        const size_t qd = max_qd, kvd = max_kvd;
         for (int t = 0; t < T; ++t) {
             if (slots[t] < 0 || slots[t] >= (int)slots_.size()) throw std::runtime_error("GenericTransformerModel: bad slot id");
             if (pos[t] < 0 || pos[t] >= max_seq_len) {
@@ -3145,8 +4219,19 @@ private:
             }
             if (toks[t] < 0 || toks[t] >= tok_embd.N) throw std::runtime_error("GenericTransformerModel: token id out of range");
         }
+        bool skip_cpu_pages = false;
+#ifdef WARPGRID_VULKAN
+        bool g4_res_contiguous = false;
+        if (vk_ && vk_->resident_gemma4_active()) {
+            g4_res_contiguous = (slots[0] == 0 && pos[0] + T <= max_seq_len);
+            for (int t = 1; g4_res_contiguous && t < T; ++t) {
+                if (slots[t] != 0 || pos[t] != pos[0] + t) g4_res_contiguous = false;
+            }
+            skip_cpu_pages = (g4_res_contiguous && vk_->resident_gemma4_layers() == cfg.num_layers);
+        }
+#endif
         for (int t = 0; t < T; ++t) {
-            ensure_pages(slots[t], pos[t]);
+            if (!skip_cpu_pages) ensure_pages(slots[t], pos[t]);
             if (draft_k > 0 && slots[t] < (int)slot_history_.size()) {
                 auto& hist = slot_history_[(size_t)slots[t]];
                 if ((int)hist.size() <= pos[t]) hist.resize((size_t)pos[t] + 1, 0);
@@ -3170,10 +4255,41 @@ private:
         up_.resize((size_t)T * I);
         tmp_d_.resize((size_t)T * D);
         cs_.resize((size_t)T * cfg.rope_dim);
+        const int swa_rdim = (cfg.head_dim_swa > 0) ? (cfg.rope_dim_swa > 0 ? cfg.rope_dim_swa : cfg.head_dim_swa) : 0;
+        if (swa_rdim > 0) cs_swa_.resize((size_t)T * swa_rdim);
 
         for (int t = 0; t < T; ++t) {
-            gguf::dequant_row(tok_embd.type, tok_embd.row(toks[t]), x_.data() + (size_t)t * D, D);
+            float* xt = x_.data() + (size_t)t * D;
+            gguf::dequant_row(tok_embd.type, tok_embd.row(toks[t]), xt, D);
+            if (cfg.embed_scale != 1.0f) {
+                for (int d = 0; d < D; ++d) xt[d] *= cfg.embed_scale;
+            }
             rope.angles(pos[t], cs_.data() + (size_t)t * cfg.rope_dim);
+            if (swa_rdim > 0) rope_swa.angles(pos[t], cs_swa_.data() + (size_t)t * swa_rdim);
+        }
+        if (cfg.ple_dim > 0 && per_layer_tok_embd.data && per_layer_model_proj.data) {
+            const int P = cfg.ple_dim;
+            const size_t ple_tot = (size_t)cfg.num_layers * (size_t)P;
+            ple_.resize((size_t)T * ple_tot);
+            ple_proj_tmp_.resize((size_t)T * ple_tot);
+            ple_g_.resize((size_t)T * (size_t)P);
+            const float inv_sqrt2 = 0.7071067811865475244f;
+            const float tok_scale = std::sqrt((float)P) * inv_sqrt2;
+            const float proj_eps = cfg.rms_eps * (float)D;
+            for (int t = 0; t < T; ++t) {
+                float* pt = ple_.data() + (size_t)t * ple_tot;
+                gguf::dequant_row(per_layer_tok_embd.type, per_layer_tok_embd.row(toks[t]), pt, (int64_t)ple_tot);
+                for (size_t i = 0; i < ple_tot; ++i) pt[i] *= tok_scale;
+            }
+            matmul(per_layer_model_proj, x_.data(), T, ple_proj_tmp_.data());
+            for (int t = 0; t < T; ++t) {
+                for (int l = 0; l < cfg.num_layers; ++l) {
+                    float* pr = ple_proj_tmp_.data() + ((size_t)t * (size_t)cfg.num_layers + (size_t)l) * (size_t)P;
+                    float* pt = ple_.data() + ((size_t)t * (size_t)cfg.num_layers + (size_t)l) * (size_t)P;
+                    rms_norm_row(pr, per_layer_proj_norm.data(), pr, P, proj_eps);
+                    for (int p = 0; p < P; ++p) pt[p] += pr[p] * inv_sqrt2;
+                }
+            }
         }
 
         using clk = std::chrono::steady_clock;
@@ -3181,6 +4297,34 @@ private:
 
         int start_layer = 0;
 #ifdef WARPGRID_VULKAN
+        if (vk_ && vk_->resident_gemma4_active() && g4_res_contiguous) {
+            const int n_res = vk_->resident_gemma4_layers();
+            {
+                auto tr0 = clk::now();
+                bool want_all_head = (n_res == cfg.num_layers && n_logits == T && T > 1 && T <= 16 && vk_->resident_gemma4_has_head());
+                for (int i = 0; want_all_head && i < n_logits; ++i) {
+                    if (logit_rows[i] != i) want_all_head = false;
+                }
+                const bool want_last_head = (!want_all_head && n_res == cfg.num_layers && n_logits == 1 && logit_rows[0] == T - 1 && vk_->resident_gemma4_has_head());
+                const bool want_head = want_last_head || want_all_head;
+                if (want_head) logits_.resize((size_t)(want_all_head ? T : 1) * (size_t)cfg.vocab_size);
+                const bool got_logits = vk_->forward_resident_gemma4(
+                    x_.data(), want_head ? nullptr : x_.data(),
+                    want_head ? logits_.data() : nullptr, T, pos[0], want_last_head, want_all_head,
+                    cfg.ple_dim > 0 ? ple_.data() : nullptr);
+                if (profile_stages) prof_.proj_ms += ms(tr0, clk::now());
+                if (got_logits) {
+                    const int n_out = want_all_head ? T : 1;
+                    for (int ri = 0; ri < n_out; ++ri) {
+                        for (int vi = cfg.n_vocab_tokens; vi < cfg.vocab_size; ++vi)
+                            logits_[(size_t)ri * (size_t)cfg.vocab_size + (size_t)vi] = -std::numeric_limits<float>::infinity();
+                    }
+                    if (profile_stages) prof_.steps += 1;
+                    return;
+                }
+                start_layer = n_res;
+            }
+        }
         if (vk_ && vk_->resident_layers() > 0) {
             const int n_res = vk_->resident_layers();
             const bool ext0 = slots_[0].external;
@@ -3330,27 +4474,48 @@ private:
                     store_kv_row(lat, kv_row(slots[t], l, 0, pos[t], 0), 0, pos[t]);
                 }
             } else {
-                {
+                const int l_hd = L.head_dim;
+                const int l_Hkv = L.num_kv_heads;
+                const size_t l_qd = (size_t)Hq * l_hd;
+                const size_t l_kvd = (size_t)l_Hkv * l_hd;
+                const int l_rdim = L.rope_dim;
+                const bool use_swa_rope = (L.is_swa && swa_rdim > 0);
+                const float* cs_buf = use_swa_rope ? cs_swa_.data() : cs_.data();
+                if (!L.has_kv) {
+                    project(L.wq, vid.q, xn_.data(), T, q_.data(), L.bq.empty() ? nullptr : &L.bq, nullptr, pid.q);
+                } else if (L.has_v_proj) {
                     const GgufMatrix* W[3] = {&L.wq, &L.wk, &L.wv};
                     const int ids[3] = {vid.q, vid.k, vid.v};
                     const int pids[3] = {pid.q, pid.k, pid.v};
                     float* ys[3] = {q_.data(), k_.data(), v_.data()};
                     const std::vector<float>* bs[3] = {&L.bq, &L.bk, &L.bv};
                     project_group(3, W, ids, xn_.data(), T, D, ys, bs, pids);
+                } else {
+                    const GgufMatrix* W[2] = {&L.wq, &L.wk};
+                    const int ids[2] = {vid.q, vid.k};
+                    const int pids[2] = {pid.q, pid.k};
+                    float* ys[2] = {q_.data(), k_.data()};
+                    const std::vector<float>* bs[2] = {&L.bq, &L.bk};
+                    project_group(2, W, ids, xn_.data(), T, D, ys, bs, pids);
+                    std::memcpy(v_.data(), k_.data(), (size_t)T * l_kvd * sizeof(float));
                 }
                 for (int t = 0; t < T; ++t) {
-                    const float* cs = cs_.data() + (size_t)t * cfg.rope_dim;
+                    const float* cs = cs_buf + (size_t)t * l_rdim;
                     for (int h = 0; h < Hq; ++h) {
-                        float* qh = q_.data() + (size_t)t * qd + (size_t)h * hd;
-                        if (!L.q_norm.empty()) rms_norm_row(qh, L.q_norm.data(), qh, hd, cfg.rms_eps);
-                        if (use_rope) RopeTable::apply(qh, cs, cfg.rope_dim, cfg.rope_neox);
+                        float* qh = q_.data() + (size_t)t * l_qd + (size_t)h * l_hd;
+                        if (!L.q_norm.empty()) rms_norm_row(qh, L.q_norm.data(), qh, l_hd, cfg.rms_eps);
+                        if (use_rope) RopeTable::apply(qh, cs, l_rdim, cfg.rope_neox);
                     }
-                    for (int h = 0; h < Hkv; ++h) {
-                        float* kh = k_.data() + (size_t)t * kvd + (size_t)h * hd;
-                        if (!L.k_norm.empty()) rms_norm_row(kh, L.k_norm.data(), kh, hd, cfg.rms_eps);
-                        if (use_rope) RopeTable::apply(kh, cs, cfg.rope_dim, cfg.rope_neox);
-                        store_kv_row(kh, kv_row(slots[t], l, 0, pos[t], h), 0, pos[t]);
-                        store_kv_row(v_.data() + (size_t)t * kvd + (size_t)h * hd, kv_row(slots[t], l, 1, pos[t], h), 1, pos[t]);
+                    if (L.has_kv) {
+                        for (int h = 0; h < l_Hkv; ++h) {
+                            float* kh = k_.data() + (size_t)t * l_kvd + (size_t)h * l_hd;
+                            float* vh = v_.data() + (size_t)t * l_kvd + (size_t)h * l_hd;
+                            if (!L.k_norm.empty()) rms_norm_row(kh, L.k_norm.data(), kh, l_hd, cfg.rms_eps);
+                            if (use_rope) RopeTable::apply(kh, cs, l_rdim, cfg.rope_neox);
+                            if (L.v_norm) rms_norm_no_weight_row(vh, vh, l_hd, cfg.rms_eps);
+                            store_kv_row(kh, kv_row(slots[t], l, 0, pos[t], h), 0, pos[t], l);
+                            store_kv_row(vh, kv_row(slots[t], l, 1, pos[t], h), 1, pos[t], l);
+                        }
                     }
                 }
             }
@@ -3362,12 +4527,18 @@ private:
             }
             auto t2 = clk::now();
             project(L.wo, vid.o, att_.data(), T, tmp_d_.data(), nullptr, nullptr, pid.o);
+            if (!L.post_attn_norm.empty()) {
+                for (int t = 0; t < T; ++t) {
+                    float* row = tmp_d_.data() + (size_t)t * D;
+                    rms_norm_row(row, L.post_attn_norm.data(), row, D, cfg.rms_eps);
+                }
+            }
             for (size_t i = 0; i < (size_t)T * D; ++i) x_[i] += tmp_d_[i];
             for (int t = 0; t < T; ++t)
                 rms_norm_row(x_.data() + (size_t)t * D, L.ffn_norm.data(), xn_.data() + (size_t)t * D, D, cfg.rms_eps);
             auto t3 = clk::now();
             if (L.is_moe) {
-                forward_moe_ffn(L, T);
+                forward_moe_ffn(l, L, T);
             } else {
                 const GgufMatrix* W[2] = {&L.w_gate, &L.w_up};
                 const int ids[2] = {vid.gate, vid.up};
@@ -3375,12 +4546,43 @@ private:
                 float* ys[2] = {gate_.data(), up_.data()};
                 const std::vector<float>* bs[2] = {nullptr, nullptr};
                 project_group(2, W, ids, xn_.data(), T, D, ys, bs, pids);
-                for (size_t i = 0; i < (size_t)T * I; ++i) {
-                    float gv = gate_[i];
-                    gate_[i] = gv / (1.0f + std::exp(-gv)) * up_[i];
+                if (cfg.is_gemma4) {
+                    for (size_t i = 0; i < (size_t)T * I; ++i) gate_[i] = gelu_tanh_f32(gate_[i]) * up_[i];
+                } else {
+                    for (size_t i = 0; i < (size_t)T * I; ++i) {
+                        float gv = gate_[i];
+                        gate_[i] = gv / (1.0f + std::exp(-gv)) * up_[i];
+                    }
                 }
                 project(L.w_down, vid.down, gate_.data(), T, tmp_d_.data(), nullptr, nullptr, pid.down);
+                if (!L.post_ffw_norm.empty()) {
+                    for (int t = 0; t < T; ++t) {
+                        float* row = tmp_d_.data() + (size_t)t * D;
+                        rms_norm_row(row, L.post_ffw_norm.data(), row, D, cfg.rms_eps);
+                    }
+                }
                 for (size_t i = 0; i < (size_t)T * D; ++i) x_[i] += tmp_d_[i];
+                if (cfg.ple_dim > 0 && L.inp_gate.data && L.ple_proj.data) {
+                    const int P = cfg.ple_dim;
+                    matmul(L.inp_gate, x_.data(), T, ple_g_.data());
+                    for (int t = 0; t < T; ++t) {
+                        float* gt = ple_g_.data() + (size_t)t * (size_t)P;
+                        const float* pt = ple_.data() + ((size_t)t * (size_t)cfg.num_layers + (size_t)l) * (size_t)P;
+                        for (int p = 0; p < P; ++p) gt[p] = gelu_tanh_f32(gt[p]) * pt[p];
+                    }
+                    matmul(L.ple_proj, ple_g_.data(), T, tmp_d_.data());
+                    if (!L.post_norm.empty()) {
+                        for (int t = 0; t < T; ++t) {
+                            float* row = tmp_d_.data() + (size_t)t * D;
+                            rms_norm_row(row, L.post_norm.data(), row, D, cfg.rms_eps);
+                        }
+                    }
+                    for (size_t i = 0; i < (size_t)T * D; ++i) x_[i] += tmp_d_[i];
+                }
+            }
+            if (L.layer_output_scale != 1.0f) {
+                const float ls = L.layer_output_scale;
+                for (size_t i = 0; i < (size_t)T * D; ++i) x_[i] *= ls;
             }
             auto t4 = clk::now();
             if (profile_stages) {
