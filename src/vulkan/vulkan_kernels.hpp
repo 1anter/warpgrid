@@ -244,6 +244,7 @@ struct PcRopeBatch { uint32_t pos0, head_dim, num_heads, rope_dim, mode; float m
 struct PcKvWrite { uint32_t start_pos, kv_dim, T; };
 struct PcGemv { uint32_t M, K, accumulate; };
 struct PcGemm { uint32_t M, K, T, accumulate; };
+struct PcGemvMt { uint32_t M, K, T, accumulate, y_stride, y_row0; };
 struct PcAttn { uint32_t seq_len, n_heads, n_kv_heads, head_dim; float scale; };
 struct PcAttnCausal { uint32_t start_pos, n_heads, n_kv_heads, head_dim, window; float scale; };
 struct PcAttnPaged { uint32_t start_pos, n_heads, n_kv_heads, head_dim, window, block_size; float scale; };
@@ -380,7 +381,7 @@ public:
 
     explicit VkKernels(VkContext& ctx, bool force_no_subgroups = false, uint32_t force_subgroup_size = 0)
         : ctx_(&ctx) {
-        static_assert(static_cast<uint32_t>(Kernel::count) == 42);
+        static_assert(static_cast<uint32_t>(Kernel::count) == 45);
         const DeviceInfo& di = ctx.info();
         const bool can_ssc = ctx.has_subgroup_size_control() && di.required_subgroup_size_compute;
         const SubgroupPolicy pol = select_mobile_subgroup_policy(
@@ -423,7 +424,9 @@ public:
                                  {Kernel::add_scale_f32, 8u},                {Kernel::softcap_f32, 8u},
                                  {Kernel::moe_topk_softmax_f32, 8u},         {Kernel::gemv_moe_q4_0_gate_up_gelu, 16u},
                                  {Kernel::gemv_moe_q4_0_down_acc, 16u},      {Kernel::gemv_q2_k_gguf, sizeof(PcGemv)},
-                                 {Kernel::gemv_moe_q2_k_gate_up_gelu, 16u},  {Kernel::gemm_q2_k_gguf, sizeof(PcGemm)}};
+                                 {Kernel::gemv_moe_q2_k_gate_up_gelu, 16u},  {Kernel::gemm_q2_k_gguf, sizeof(PcGemm)},
+                                 {Kernel::gemv_q4_k_gguf_mt, sizeof(PcGemvMt)}, {Kernel::gemv_q6_k_gguf_mt, sizeof(PcGemvMt)},
+                                 {Kernel::gemv_q4_0_gguf_mt, sizeof(PcGemvMt)}};
         for (const auto& p : push) {
             const auto& s = shaders[static_cast<uint32_t>(p.k)];
             if (s.push_constant_bytes != p.bytes)
@@ -579,6 +582,10 @@ public:
             b.dispatch(pipeline(prefill_kernel_of(fmt)), {W, x, y}, &pc, g.first, g.second, gz);
             return;
         }
+        if (T >= 2 && (fmt == GgufFmt::Q4_K || fmt == GgufFmt::Q6_K || fmt == GgufFmt::Q4_0)) {
+            gemv_gguf_mt_strided(b, fmt, W, x, y, M, K, T, accumulate, M, 0u);
+            return;
+        }
         PcGemv pc{M, K, accumulate ? 1u : 0u};
         const uint32_t R = (fmt == GgufFmt::F16) ? 1u
                          : (fmt == GgufFmt::Q2_K) ? 4u
@@ -587,6 +594,17 @@ public:
                          : spirv::kQ4_0RowsPerGroup;
         auto g = grid_2d((uint64_t(M) + R - 1) / R, ctx_->info().max_wg_count[0]);
         b.dispatch(pipeline(kernel_of(fmt)), {W, x, y}, &pc, g.first, g.second, T);
+    }
+    void gemv_gguf_mt_strided(VkBatch& b, GgufFmt fmt, BufView W, BufView x, BufView y, uint32_t M, uint32_t K,
+                              uint32_t T, bool accumulate, uint32_t y_stride, uint32_t y_row0) const {
+        PcGemvMt pc{M, K, T, accumulate ? 1u : 0u, y_stride, y_row0};
+        const uint32_t R = (fmt == GgufFmt::Q6_K) ? spirv::kQ6KRowsPerGroup : 2u;
+        const Kernel mk = (fmt == GgufFmt::Q4_K) ? Kernel::gemv_q4_k_gguf_mt
+                        : (fmt == GgufFmt::Q6_K) ? Kernel::gemv_q6_k_gguf_mt
+                                                 : Kernel::gemv_q4_0_gguf_mt;
+        auto g = grid_2d((uint64_t(M) + R - 1) / R, ctx_->info().max_wg_count[0]);
+        const uint32_t gz = static_cast<uint32_t>((uint64_t(T) + 3u) / 4u);
+        b.dispatch(pipeline(mk), {W, x, y}, &pc, g.first, g.second, gz);
     }
     void gemv_q4_0_gguf(VkBatch& b, BufView W, BufView x, BufView y, uint32_t M, uint32_t K, bool acc = false,
                         uint32_t T = 1) const {

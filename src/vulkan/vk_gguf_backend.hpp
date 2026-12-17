@@ -1676,6 +1676,15 @@ private:
             else k_->gemv_gguf(b, m.fmt, m.view(), xv, yv, m.N, m.K, acc, tc);
             return;
         }
+        if (!m.f32 && tc >= 2 &&
+            (m.fmt == warpgrid::vulkan::GgufFmt::Q4_K || m.fmt == warpgrid::vulkan::GgufFmt::Q6_K ||
+             m.fmt == warpgrid::vulkan::GgufFmt::Q4_0)) {
+            for (const auto& sl : m.slices) {
+                const warpgrid::vulkan::BufView ws(sl.buf, 0, VK_WHOLE_SIZE);
+                k_->gemv_gguf_mt_strided(b, m.fmt, ws, xv, yv, sl.row_count, m.K, tc, acc, m.N, sl.row_start);
+            }
+            return;
+        }
         for (uint32_t t = 0; t < tc; ++t) {
             const uint64_t x_off = xv.offset + static_cast<uint64_t>(t) * m.K * 4ull;
             const warpgrid::vulkan::BufView xt(*xv.buf, x_off, static_cast<uint64_t>(m.K) * 4ull);
