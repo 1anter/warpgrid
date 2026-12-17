@@ -3237,7 +3237,8 @@ inline std::vector<uint32_t> k_attn_causal_q4(uint32_t* nb = nullptr, uint32_t* 
     const Buffer V = m.buffer(2, Ty::U32, "V", true);
     const Buffer O = m.buffer(3, Ty::F32, "O");
     const auto pc = m.push_constants({{"start_pos", Ty::U32}, {"n_heads", Ty::U32}, {"n_kv_heads", Ty::U32},
-                                      {"head_dim", Ty::U32}, {"window", Ty::U32}, {"scale", Ty::F32}});
+                                      {"head_dim", Ty::U32}, {"window", Ty::U32}, {"scale", Ty::F32},
+                                      {"kv_ring", Ty::U32}});
     const Shared qsh = m.shared(Ty::V4F, kAttnMaxHeadDim / 4, "q_sh");
     const Shared qsum_sh = m.shared(Ty::F32, kAttnMaxHeadDim / 32, "qsum_sh");
     const Shared psh = m.shared(Ty::F32, kLocalSize, "p_sh");
@@ -3285,8 +3286,9 @@ inline std::vector<uint32_t> k_attn_causal_q4(uint32_t* nb = nullptr, uint32_t* 
     const Val w_off2 = 2u + (in_b2 >> 3u), sh2 = (in_b2 & 7u) << 2u;
     const Val b3 = d3 >> 5u, in_b3 = d3 & 31u;
     const Val w_off3 = 2u + (in_b3 >> 3u), sh3 = (in_b3 & 7u) << 2u;
-    const Val win_mask = win - 1u;
-    const Val has_win = win > 0.0;
+    const Val kv_ring = pc[6];
+    const Val ring_mask = kv_ring - 1u;
+    const Val has_ring = kv_ring > 0.0;
     const Val sh_lo = m.cvec(Ty::V4U, {0, 4, 8, 12});
     const Val sh_hi = m.cvec(Ty::V4U, {16, 20, 24, 28});
     const Val m15 = u4c(m, 15);
@@ -3296,7 +3298,7 @@ inline std::vector<uint32_t> k_attn_causal_q4(uint32_t* nb = nullptr, uint32_t* 
         const Var sc = m.var(Ty::F32, kNegBig);
         m.if_(valid, [&] {
             const Val s_raw = lo + rel;
-            const Val s = m.select(has_win, s_raw & win_mask, s_raw);
+            const Val s = m.select(has_ring, s_raw & ring_mask, s_raw);
             const Val kb_h = ((s * nkv) + kvh) * bph;
             const Var dsum = m.var(Ty::F32, 0.0);
             m.for_range(0u, bph, 1u, [&](Val b) {
@@ -3337,7 +3339,7 @@ inline std::vector<uint32_t> k_attn_causal_q4(uint32_t* nb = nullptr, uint32_t* 
         m.for_range(0u, cnt, 1u, [&](Val jj) {
             const Val pj = m.load(psh[jj]);
             const Val tj_raw = lo + (t0 + jj);
-            const Val tj = m.select(has_win, tj_raw & win_mask, tj_raw);
+            const Val tj = m.select(has_ring, tj_raw & ring_mask, tj_raw);
             const Val vb_h = ((tj * nkv) + kvh) * bph;
             m.if_(d0 < D, [&] {
                 const Val bw = (vb_h + b0) * kKvQ4BlockWords;

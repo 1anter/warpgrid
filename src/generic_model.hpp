@@ -406,6 +406,7 @@ struct ColdExpertLoc {
     int64_t K_gu = 0;
     int64_t N_gu = 0;
     size_t rb_gu = 0;
+    size_t rb_up = 0;
     int64_t K_dn = 0;
     int64_t N_dn = 0;
     size_t rb_dn = 0;
@@ -525,7 +526,7 @@ private:
     static void bind_views(const Entry& e, const ColdExpertLoc& loc,
                            GgufMatrix& out_gate, GgufMatrix& out_up, GgufMatrix& out_down) {
         out_gate = GgufMatrix{loc.type_gate, e.gu_buf.data(), loc.K_gu, loc.N_gu, loc.rb_gu};
-        out_up = GgufMatrix{loc.type_up, e.gu_buf.data() + e.up_offset, loc.K_gu, loc.N_gu, loc.rb_gu};
+        out_up = GgufMatrix{loc.type_up, e.gu_buf.data() + e.up_offset, loc.K_gu, loc.N_gu, loc.rb_up};
         out_down = GgufMatrix{loc.type_down, e.dn_buf.data(), loc.K_dn, loc.N_dn, loc.rb_dn};
     }
 
@@ -1061,11 +1062,14 @@ public:
 
         const uint64_t full_all_layers_bytes = total_tok_bytes_ * (uint64_t)max_seq_len * (uint64_t)max_slots;
         swa_ring_mode_ = false;
+        swa_ring_cap_ = 0;
         swa_ring_bytes_ = 0;
+        swa_ring_snaps_.clear();
         layer_swa_ring_off_.assign((size_t)cfg.num_layers, 0);
         if (cfg.is_gemma4 && cfg.sliding_window_size > 0 && max_seq_len > cfg.sliding_window_size * 4 &&
             full_all_layers_bytes > rem) {
             swa_ring_mode_ = true;
+            swa_ring_cap_ = cfg.sliding_window_size + std::max(64, max_batch_tokens);
             total_tok_bytes_ = 0;
             total_sink_bytes_ = 0;
             swa_ring_bytes_ = 0;
@@ -1082,7 +1086,7 @@ public:
                 }
                 if (layers[(size_t)l].is_swa) {
                     layer_swa_ring_off_[(size_t)l] = swa_ring_bytes_;
-                    swa_ring_bytes_ += (size_t)cfg.sliding_window_size * (size_t)lkv * (lkb + lvb);
+                    swa_ring_bytes_ += (size_t)swa_ring_cap_ * (size_t)lkv * (lkb + lvb);
                     layer_unit_off_[(size_t)l] = 0;
                     layer_sink_off_[(size_t)l] = 0;
                 } else {
@@ -1351,15 +1355,38 @@ public:
         s.external = true;
         s.table.assign(blocks, blocks + n);
     }
-    // The prefix KV (sink rows included) lives in the shared blocks, so boundary snapshots carry no state.
-    void save_boundary_snapshot(int /*slot_id*/, int /*snap_id*/) {}
-    void restore_boundary_snapshot(int /*slot_id*/, int /*snap_id*/) {}
+    void save_boundary_snapshot(int slot_id, int snap_id) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!swa_ring_mode_ || swa_ring_bytes_ == 0 || snap_id < 0 ||
+            slot_id < 0 || slot_id >= (int)slots_.size()) return;
+        const SlotKv& s = slots_[(size_t)slot_id];
+        if (!s.swa_ring) return;
+        if ((int)swa_ring_snaps_.size() <= snap_id) swa_ring_snaps_.resize((size_t)snap_id + 1);
+        swa_ring_snaps_[(size_t)snap_id].assign(s.swa_ring.get(), s.swa_ring.get() + swa_ring_bytes_);
+    }
+    bool restore_boundary_snapshot(int slot_id, int snap_id) {
+        std::lock_guard<std::mutex> lk(mu_);
+#ifdef WARPGRID_VULKAN
+        if (vk_ && vk_->resident_gemma4_active()) return false;
+#endif
+        if (!swa_ring_mode_ || swa_ring_bytes_ == 0) return true;
+        if (snap_id < 0 || snap_id >= (int)swa_ring_snaps_.size() ||
+            swa_ring_snaps_[(size_t)snap_id].size() != swa_ring_bytes_ ||
+            slot_id < 0 || slot_id >= (int)slots_.size()) {
+            return false;
+        }
+        SlotKv& s = slots_[(size_t)slot_id];
+        if (!s.swa_ring) s.swa_ring.reset(new uint8_t[swa_ring_bytes_]);
+        std::memcpy(s.swa_ring.get(), swa_ring_snaps_[(size_t)snap_id].data(), swa_ring_bytes_);
+        return true;
+    }
 
     // Copy of the first n_tokens cached positions of a slot (F16 sink rows + the KV pages that hold them).
     struct KvPrefixSnapshot {
         int n_tokens = 0;
         std::vector<uint8_t> sink;
         std::vector<std::vector<uint8_t>> pages;
+        std::vector<uint8_t> swa_ring;
     };
     KvPrefixSnapshot snapshot_prefix(int slot_id, int n_tokens) const {
         std::lock_guard<std::mutex> lk(mu_);
@@ -1373,6 +1400,9 @@ public:
         KvPrefixSnapshot snap;
         snap.n_tokens = n_tokens;
         if (n_tokens > 0 && s.sink) snap.sink.assign(s.sink.get(), s.sink.get() + sink_bytes());
+        if (n_tokens > 0 && swa_ring_mode_ && s.swa_ring && swa_ring_bytes_ > 0) {
+            snap.swa_ring.assign(s.swa_ring.get(), s.swa_ring.get() + swa_ring_bytes_);
+        }
         snap.pages.resize(n_pages);
         for (size_t i = 0; i < n_pages; ++i) {
             if (!s.pages[i]) throw std::runtime_error("GenericTransformerModel: snapshot_prefix over an unallocated page");
@@ -1386,6 +1416,7 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         if (slot_id < 0 || slot_id >= (int)slots_.size()) throw std::runtime_error("GenericTransformerModel: bad slot id");
         if ((!snap.sink.empty() && snap.sink.size() != sink_bytes()) ||
+            (!snap.swa_ring.empty() && snap.swa_ring.size() != swa_ring_bytes_) ||
             std::any_of(snap.pages.begin(), snap.pages.end(), [&](const std::vector<uint8_t>& p) { return p.size() != page_bytes(); })) {
             throw std::runtime_error("GenericTransformerModel: snapshot layout does not match this model's KV cache");
         }
@@ -1396,6 +1427,10 @@ public:
         if (!snap.sink.empty()) {
             s.sink.reset(new uint8_t[sink_bytes()]);
             std::memcpy(s.sink.get(), snap.sink.data(), sink_bytes());
+        }
+        if (!snap.swa_ring.empty()) {
+            s.swa_ring.reset(new uint8_t[swa_ring_bytes_]);
+            std::memcpy(s.swa_ring.get(), snap.swa_ring.data(), swa_ring_bytes_);
         }
         s.pages.resize(snap.pages.size());
         for (size_t i = 0; i < snap.pages.size(); ++i) {
@@ -1968,8 +2003,10 @@ private:
     size_t total_tok_bytes_ = 0;
     size_t total_sink_bytes_ = 0;
     bool swa_ring_mode_ = false;
+    int swa_ring_cap_ = 0;
     size_t swa_ring_bytes_ = 0;
     std::vector<size_t> layer_swa_ring_off_;
+    std::vector<std::vector<uint8_t>> swa_ring_snaps_;
     std::vector<float> rope_freq_factors_;
     GenericColdMoeStats cold_moe_stats_;
     GenericColdMoeCache cold_moe_cache_;
@@ -2556,6 +2593,7 @@ private:
                 loc.K_gu = mg.K;
                 loc.N_gu = mg.N;
                 loc.rb_gu = mg.row_bytes;
+                loc.rb_up = mu.row_bytes;
                 loc.K_dn = md.K;
                 loc.N_dn = md.N;
                 loc.rb_dn = md.row_bytes;
@@ -2655,7 +2693,7 @@ private:
         const size_t l_vb = layer_v_row_bytes_[(size_t)layer];
         const size_t pair_bytes = l_kb + l_vb;
         if (swa_ring_mode_ && layers[(size_t)layer].is_swa) {
-            const size_t rpos = (size_t)(pos % cfg.sliding_window_size);
+            const size_t rpos = (size_t)(pos % swa_ring_cap_);
             const size_t idx = rpos * l_nkv + (size_t)head;
             return s.swa_ring.get() + layer_swa_ring_off_[(size_t)layer] + idx * pair_bytes + (kv ? l_kb : 0);
         }
@@ -2944,7 +2982,7 @@ private:
         }
         auto up = [&](const GgufMatrix& m) { return m.data ? vk->upload(m.type, m.data, m.K, m.N) : -1; };
         if (cfg.is_gemma4 && (cfg.expert_count == 128 || cfg.expert_count == 0) && !layers.empty() && req_max_seq > 0 &&
-            vk->supports_gemma4_resident()) {
+            export_expert_profile_path.empty() && vk->supports_gemma4_resident()) {
             const int D = cfg.hidden_size;
             const int Ie = cfg.expert_ffn_length;
             const float inv_sqrt_d = 1.0f / std::sqrt((float)D);
@@ -2969,8 +3007,15 @@ private:
                     gu_bank_bytes = 32ull * (uint64_t)(2 * Ie) * t_gu->row_size();
                     dn_bank_bytes = 64ull * (uint64_t)D * t_dn->row_size();
                 }
+                auto next_pow2_u64 = [](uint64_t v) {
+                    uint64_t p = 1;
+                    while (p < v) p <<= 1;
+                    return p;
+                };
                 const uint64_t kv_dim_l = (uint64_t)L.num_kv_heads * (uint64_t)L.head_dim;
-                const uint64_t kv_slots = (L.is_swa && L.sliding_window > 0) ? (uint64_t)L.sliding_window : (uint64_t)req_max_seq;
+                const uint64_t kv_slots = (L.is_swa && L.sliding_window > 0)
+                    ? next_pow2_u64((uint64_t)L.sliding_window + 64ull)
+                    : (uint64_t)req_max_seq;
                 const uint64_t kv_bytes_l = L.has_kv
                     ? (2ull * kv_slots * warpgrid::vulkan::kv_token_bytes(warpgrid::vulkan::VkKvFmt::Q4, kv_dim_l))
                     : 0ull;
@@ -4148,7 +4193,14 @@ private:
         }
         bool skip_cpu_pages = false;
 #ifdef WARPGRID_VULKAN
-        skip_cpu_pages = (vk_ && vk_->resident_gemma4_layers() == cfg.num_layers && slots[0] == 0);
+        bool g4_res_contiguous = false;
+        if (vk_ && vk_->resident_gemma4_active()) {
+            g4_res_contiguous = (slots[0] == 0 && pos[0] + T <= max_seq_len);
+            for (int t = 1; g4_res_contiguous && t < T; ++t) {
+                if (slots[t] != 0 || pos[t] != pos[0] + t) g4_res_contiguous = false;
+            }
+            skip_cpu_pages = (g4_res_contiguous && vk_->resident_gemma4_layers() == cfg.num_layers);
+        }
 #endif
         for (int t = 0; t < T; ++t) {
             if (!skip_cpu_pages) ensure_pages(slots[t], pos[t]);
@@ -4217,13 +4269,9 @@ private:
 
         int start_layer = 0;
 #ifdef WARPGRID_VULKAN
-        if (vk_ && vk_->resident_gemma4_active()) {
+        if (vk_ && vk_->resident_gemma4_active() && g4_res_contiguous) {
             const int n_res = vk_->resident_gemma4_layers();
-            bool contiguous = (slots[0] == 0 && pos[0] + T <= max_seq_len);
-            for (int t = 1; contiguous && t < T; ++t) {
-                if (slots[t] != 0 || pos[t] != pos[0] + t) contiguous = false;
-            }
-            if (contiguous) {
+            {
                 auto tr0 = clk::now();
                 bool want_all_head = (n_res == cfg.num_layers && n_logits == T && T > 1 && T <= 16 && vk_->resident_gemma4_has_head());
                 for (int i = 0; want_all_head && i < n_logits; ++i) {
@@ -4522,15 +4570,8 @@ private:
             rms_norm_row(x_.data() + (size_t)logit_rows[i] * D, output_norm.data(), hn.data() + (size_t)i * D, D, cfg.rms_eps);
         logits_.resize((size_t)n_logits * cfg.vocab_size);
         project(output, vk_out_, hn.data(), n_logits, logits_.data(), nullptr, nullptr, plugin_out_);
-        const float cap = cfg.final_logit_softcapping;
         for (int i = 0; i < n_logits; ++i) {
             float* lr = logits_.data() + (size_t)i * cfg.vocab_size;
-            if (cap > 0.0f) {
-                const float inv_cap = 1.0f / cap;
-                for (int vi = 0; vi < cfg.n_vocab_tokens; ++vi) {
-                    lr[vi] = cap * std::tanh(lr[vi] * inv_cap);
-                }
-            }
             for (int vi = cfg.n_vocab_tokens; vi < cfg.vocab_size; ++vi) lr[vi] = -std::numeric_limits<float>::infinity();
         }
         if (profile_stages) {

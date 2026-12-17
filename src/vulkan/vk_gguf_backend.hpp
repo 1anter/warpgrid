@@ -626,9 +626,14 @@ public:
                 g4_layers_.push_back(d);
                 continue;
             }
+            auto next_pow2_u64 = [](uint64_t v) {
+                uint64_t p = 1;
+                while (p < v) p <<= 1;
+                return p;
+            };
             const uint64_t kv_dim = static_cast<uint64_t>(d.num_kv_heads) * static_cast<uint64_t>(d.head_dim);
             const uint64_t kv_slots = (d.is_swa && d.sliding_window > 0)
-                ? static_cast<uint64_t>(d.sliding_window)
+                ? next_pow2_u64(static_cast<uint64_t>(d.sliding_window) + 64ull)
                 : static_cast<uint64_t>(cfg.max_kv_seq);
             const uint64_t kv_one_bytes = kv_slots * wv::kv_token_bytes(wv::VkKvFmt::Q4, kv_dim);
             if (kv_one_bytes == 0 || kv_one_bytes > ctx_->info().max_storage_buffer_range) break;
@@ -785,6 +790,11 @@ public:
                 const wv::BufView vq(rq_, 0, qb), vk(rk_, 0, kvb), vv(rv_, 0, kvb), vatt(ratt_, 0, qb);
                 const wv::BufView vones(g4_ones_hd_, 0, uint64_t(hd) * 4ull);
                 const uint32_t win = ld.is_swa ? static_cast<uint32_t>(ld.sliding_window) : 0u;
+                uint32_t kv_ring = 0u;
+                if (win > 0u) {
+                    kv_ring = 1u;
+                    while (kv_ring < win + 64u) kv_ring <<= 1u;
+                }
                 const wv::VkBuf& rbuf = ld.is_swa ? g4_rope_swa_ : g4_rope_global_;
                 const size_t kvs = static_cast<size_t>(ld.kv_source >= 0 ? ld.kv_source : l);
 
@@ -818,12 +828,12 @@ public:
 
                 if (ld.has_kv) {
                     k_->kv_write(*res_batch_, vk, vv, kv_k_[kvs], kv_v_[kvs],
-                                 chunk_pos, kvd, tc, wv::VkKvFmt::Q4, win);
+                                 chunk_pos, kvd, tc, wv::VkKvFmt::Q4, kv_ring);
                     res_batch_->barrier();
                 }
 
                 k_->attn_causal(*res_batch_, vq, kv_k_[kvs], kv_v_[kvs], vatt,
-                                chunk_pos, Hq, Hkv, hd, win, 1.0f, tc, wv::VkKvFmt::Q4);
+                                chunk_pos, Hq, Hkv, hd, win, 1.0f, tc, wv::VkKvFmt::Q4, kv_ring);
                 res_batch_->barrier();
 
                 dispatch_gemv(ld.wo, vatt, vproj, false, tc);
@@ -954,10 +964,6 @@ public:
                         const wv::BufView vxn0(rx_, 0, uint64_t(D) * 4ull);
                         dispatch_gemv(out_mat_id_, vxn0, vlog, false, 1);
                     }
-                }
-                if (g4_cfg_.final_logit_softcapping > 0.0f) {
-                    res_batch_->barrier();
-                    k_->softcap(*res_batch_, vlog, n_head_toks * V, g4_cfg_.final_logit_softcapping);
                 }
                 if (!rlog_.host_mapped()) {
                     res_batch_->barrier();

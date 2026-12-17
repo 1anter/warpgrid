@@ -247,6 +247,7 @@ struct PcGemm { uint32_t M, K, T, accumulate; };
 struct PcGemvMt { uint32_t M, K, T, accumulate, y_stride, y_row0; };
 struct PcAttn { uint32_t seq_len, n_heads, n_kv_heads, head_dim; float scale; };
 struct PcAttnCausal { uint32_t start_pos, n_heads, n_kv_heads, head_dim, window; float scale; };
+struct PcAttnCausalQ4 { uint32_t start_pos, n_heads, n_kv_heads, head_dim, window; float scale; uint32_t kv_ring; };
 struct PcAttnPaged { uint32_t start_pos, n_heads, n_kv_heads, head_dim, window, block_size; float scale; };
 static_assert(sizeof(PcRmsNorm) == 8 && sizeof(PcRope) == 12 && sizeof(PcRopeBatch) == 24 &&
               sizeof(PcKvWrite) == 12 && sizeof(PcGemv) == 12 && sizeof(PcGemm) == 16 &&
@@ -417,7 +418,7 @@ public:
                                  {Kernel::gemm_q4_k_gguf, sizeof(PcGemm)},   {Kernel::gemm_q5_k_gguf, sizeof(PcGemm)},
                                  {Kernel::gemm_q6_k_gguf, sizeof(PcGemm)},   {Kernel::kv_write_q8, sizeof(PcKvWrite)},
                                  {Kernel::kv_write_q4, 16u},                 {Kernel::attn_causal_q8, sizeof(PcAttnCausal)},
-                                 {Kernel::attn_causal_q4, sizeof(PcAttnCausal)},
+                                 {Kernel::attn_causal_q4, sizeof(PcAttnCausalQ4)},
                                  {Kernel::kv_write_f16, sizeof(PcKvWrite)},  {Kernel::attn_causal_f16kv, sizeof(PcAttnCausal)},
                                  {Kernel::gelu_mul_f32, sizeof(PcN)},        {Kernel::gemv_f16_gguf, sizeof(PcGemv)},
                                  {Kernel::gemm_f16_gguf, sizeof(PcGemm)},    {Kernel::attn_paged_f32, sizeof(PcAttnPaged)},
@@ -718,7 +719,7 @@ public:
     }
     void attn_causal(VkBatch& b, BufView q, BufView K, BufView V, BufView O, uint32_t start_pos,
                      uint32_t n_heads, uint32_t n_kv_heads, uint32_t head_dim, uint32_t window,
-                     float scale, uint32_t T = 1, VkKvFmt fmt = VkKvFmt::F32) const {
+                     float scale, uint32_t T = 1, VkKvFmt fmt = VkKvFmt::F32, uint32_t kv_ring = 0) const {
         if (T == 0) throw std::invalid_argument("attn_causal: T == 0");
         if (head_dim == 0 || head_dim % 4 || head_dim > spirv::kAttnMaxHeadDim)
             throw std::invalid_argument("attn_causal: head_dim must be a positive multiple of 4 and <= 512");
@@ -726,16 +727,20 @@ public:
             throw std::invalid_argument("attn_causal: compressed KV requires head_dim % 32 == 0");
         if (n_kv_heads == 0 || n_heads % n_kv_heads) throw std::invalid_argument("attn_causal: bad GQA ratio");
         const uint64_t q_bytes = static_cast<uint64_t>(T) * n_heads * head_dim * 4ull;
-        const uint64_t kv_pos = (fmt == VkKvFmt::Q4 && window > 0)
-            ? std::min<uint64_t>(static_cast<uint64_t>(start_pos) + T, window)
+        const uint64_t kv_pos = (fmt == VkKvFmt::Q4 && kv_ring > 0)
+            ? std::min<uint64_t>(static_cast<uint64_t>(start_pos) + T, kv_ring)
             : (static_cast<uint64_t>(start_pos) + T);
         const uint64_t kv_bytes = kv_pos * kv_token_bytes(fmt, uint64_t(n_kv_heads) * head_dim);
         if (bound_bytes(q) < q_bytes || bound_bytes(O) < q_bytes ||
             bound_bytes(K) < kv_bytes || bound_bytes(V) < kv_bytes)
             throw std::invalid_argument("attn_causal: binding too small");
+        if (fmt == VkKvFmt::Q4) {
+            PcAttnCausalQ4 pc4{start_pos, n_heads, n_kv_heads, head_dim, window, scale, kv_ring};
+            b.dispatch(pipeline(Kernel::attn_causal_q4), {q, K, V, O}, &pc4, n_heads, T);
+            return;
+        }
         PcAttnCausal pc{start_pos, n_heads, n_kv_heads, head_dim, window, scale};
-        const Kernel kk = fmt == VkKvFmt::Q4 ? Kernel::attn_causal_q4
-                        : fmt == VkKvFmt::Q8 ? Kernel::attn_causal_q8
+        const Kernel kk = fmt == VkKvFmt::Q8 ? Kernel::attn_causal_q8
                         : (fmt == VkKvFmt::F16 ? Kernel::attn_causal_f16kv : Kernel::attn_causal_f32);
         b.dispatch(pipeline(kk), {q, K, V, O}, &pc, n_heads, T);
     }
