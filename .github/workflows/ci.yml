@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -13,8 +14,45 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    name: Classify changed paths
+    runs-on: ubuntu-latest
+    outputs:
+      docs_only: ${{ steps.filter.outputs.docs_only }}
+      host: ${{ steps.filter.outputs.host }}
+      metal: ${{ steps.filter.outputs.metal }}
+      cuda: ${{ steps.filter.outputs.cuda }}
+      rocm: ${{ steps.filter.outputs.rocm }}
+      vulkan: ${{ steps.filter.outputs.vulkan }}
+      windows: ${{ steps.filter.outputs.windows }}
+      workflows: ${{ steps.filter.outputs.workflows }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Validate CI path filters
+        run: |
+          python3 -c "import yaml" 2>/dev/null || python3 -m pip install --quiet pyyaml
+          make ci-check
+      - id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            python3 scripts/ci_paths.py --base "$BASE_SHA" --head "$HEAD_SHA" --github-output "$GITHUB_OUTPUT"
+          else
+            python3 scripts/ci_paths.py --full --github-output "$GITHUB_OUTPUT"
+          fi
+
   linux-nocuda:
     name: Linux NO_CUDA + bench tests
+    needs: changes
+    if: ${{ needs.changes.outputs.docs_only != 'true' && (needs.changes.outputs.host == 'true' || needs.changes.outputs.workflows == 'true') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -32,6 +70,8 @@ jobs:
 
   macos-host:
     name: macOS Apple Silicon host tests
+    needs: changes
+    if: ${{ needs.changes.outputs.docs_only != 'true' && (needs.changes.outputs.host == 'true' || needs.changes.outputs.metal == 'true' || needs.changes.outputs.workflows == 'true') }}
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
@@ -44,6 +84,8 @@ jobs:
 
   linux-asan:
     name: Linux ASan + UBSan host tests
+    needs: changes
+    if: ${{ needs.changes.outputs.docs_only != 'true' && (needs.changes.outputs.host == 'true' || needs.changes.outputs.workflows == 'true') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -56,6 +98,8 @@ jobs:
 
   linux-coverage:
     name: Linux host line coverage (>= 80%)
+    needs: changes
+    if: ${{ needs.changes.outputs.docs_only != 'true' && (needs.changes.outputs.host == 'true' || needs.changes.outputs.workflows == 'true') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -69,6 +113,8 @@ jobs:
 
   macos-coverage:
     name: macOS Apple Silicon host line coverage (>= 80%)
+    needs: changes
+    if: ${{ needs.changes.outputs.docs_only != 'true' && (needs.changes.outputs.host == 'true' || needs.changes.outputs.metal == 'true' || needs.changes.outputs.workflows == 'true') }}
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
@@ -77,6 +123,8 @@ jobs:
 
   windows-mingw:
     name: Windows MSYS2/MinGW NO_CUDA host tests
+    needs: changes
+    if: ${{ needs.changes.outputs.docs_only != 'true' && (needs.changes.outputs.host == 'true' || needs.changes.outputs.windows == 'true' || needs.changes.outputs.workflows == 'true') }}
     runs-on: windows-latest
     defaults:
       run:
@@ -93,6 +141,8 @@ jobs:
 
   linux-rocm-compile:
     name: Linux ROCm/HIP compile-only (gfx950 + gfx1100)
+    needs: changes
+    if: ${{ needs.changes.outputs.docs_only != 'true' && (needs.changes.outputs.host == 'true' || needs.changes.outputs.rocm == 'true' || needs.changes.outputs.workflows == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     container:
@@ -117,3 +167,23 @@ jobs:
           make -j"$(nproc)" ROCM=1 ROCM_ARCH=gfx950,gfx1100 warpgrid tests/test_rocm_kernels
           test -x ./warpgrid
           test -x ./tests/test_rocm_kernels
+
+  ci-gate:
+    name: CI gate
+    if: always()
+    needs: [changes, linux-nocuda, macos-host, linux-asan, linux-coverage, macos-coverage, windows-mingw, linux-rocm-compile]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every needed job to succeed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          needs = json.loads(os.environ["NEEDS"])
+          bad = {k: v["result"] for k, v in needs.items() if v["result"] not in ("success", "skipped")}
+          if bad:
+              print("CI gate failed:", bad)
+              sys.exit(1)
+          print("CI gate passed")
+          PY

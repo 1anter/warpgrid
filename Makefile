@@ -6,7 +6,7 @@ _HASH := \#
 _UPDATE_VERSION_STAMP := $(shell printf '$(_HASH)pragma once\n$(_HASH)define WARPGRID_VERSION "%s"\n' "$(WARPGRID_VERSION)" > src/version_stamp.hpp.tmp && (cmp -s src/version_stamp.hpp.tmp src/version_stamp.hpp 2>/dev/null && rm -f src/version_stamp.hpp.tmp || mv src/version_stamp.hpp.tmp src/version_stamp.hpp))
 NOCUDA_IS_WIN := $(if $(findstring MINGW,$(UNAME_S))$(findstring MSYS,$(UNAME_S))$(findstring CYGWIN,$(UNAME_S)),1,0)
 COMMON_HDRS := src/auth.hpp src/cold_moe_cache.hpp src/models/inkling/config.hpp src/models/qwen4/config.hpp src/models/ergo/config.hpp src/models/ergo/hicache.hpp src/dashboard_html.hpp src/http_server_common.hpp src/hw_affinity.hpp src/json.hpp src/json_schema_grammar.hpp src/loop_guard.hpp src/plugin_abi.h src/plugin_loader.hpp src/prefill_scout.hpp src/prefix_cache.hpp src/ssd_prefix_cache.hpp src/storage_preflight.hpp src/safetensors.hpp src/sampling.hpp src/telemetry.hpp src/memory_budget.hpp src/expert_eviction.hpp src/qwen4_expert_stream.hpp src/runtime_profile.hpp src/models/inkling/cuda/model.hpp src/tokenizer.hpp src/unicode_tables.hpp src/server.hpp src/tp_comm.hpp src/vision_preprocess.hpp src/win32_compat.hpp src/gguf_loader.hpp src/model_family.hpp src/generic_model.hpp src/ngram_drafter.hpp src/lifecycle.hpp src/version_stamp.hpp src/vulkan/spv_builder.hpp src/vulkan/vulkan_mobile_plan.hpp
-COMMON_HDRS += src/expert_offload.hpp src/async_io.hpp src/predictive_tier_orchestrator.hpp src/ds_cold_moe.hpp src/models/qwen4/loop_sidecar.hpp src/hicache_policy.hpp src/models/qwen4/hicache_policy.hpp src/deepseek_unicode_tables.hpp src/rank_cache.hpp src/cache_reclaim.hpp src/ds_tp_comm.hpp src/tier_policy.hpp src/auto_optimize.hpp src/csa2_indexer_tile.hpp
+COMMON_HDRS += src/expert_offload.hpp src/async_io.hpp src/predictive_tier_orchestrator.hpp src/ds_cold_moe.hpp src/models/qwen4/loop_sidecar.hpp src/hicache_policy.hpp src/models/qwen4/hicache_policy.hpp src/deepseek_unicode_tables.hpp src/rank_cache.hpp src/cache_reclaim.hpp src/ds_tp_comm.hpp src/tier_policy.hpp src/auto_optimize.hpp src/csa2_indexer_tile.hpp src/host_test_filter.hpp
 
 ifeq ($(UNAME_S),Darwin)
 CXX := clang++
@@ -439,6 +439,12 @@ bench-check:
 	python3 -m bench.store validate
 	python3 -m bench.render --check
 
+ci-check:
+	python3 -m unittest discover -s tests -p 'test_ci_*.py' -t tests
+
+test-host-filter: tests/test_host
+	./tests/test_host $(if $(FILTER),--filter "$(FILTER)",--list)
+
 URL ?= http://127.0.0.1:8080
 PROFILE ?= quick
 LABEL ?=
@@ -516,4 +522,4 @@ clean-ultralight-dash:
 e2e-hardening:
 	python3 scripts/e2e_hardening_suite.py --base-url "$(or $(URL),http://127.0.0.1:8000)" $(if $(MODEL),--model "$(MODEL)",) $(if $(SKIP_VISION),--skip-vision,) $(if $(JSON_OUT),--json-out "$(JSON_OUT)",)
 
-.PHONY: bench-test bench-render bench-check bench-pr e2e-hardening test-spec16-host test-spec16-host-asan test-spec21-host test-spec21-host-asan test-spec23-host test-spec23-host-asan test-spec16-cuda test-spec17-cpu-miss test-spec18a test-spec18b-kv-fp8 test-spec19 test-spec20b test-ultralight-dash test-ultralight-dash-asan clean-ultralight-dash
+.PHONY: bench-test bench-render bench-check ci-check test-host-filter bench-pr e2e-hardening test-spec16-host test-spec16-host-asan test-spec21-host test-spec21-host-asan test-spec23-host test-spec23-host-asan test-spec16-cuda test-spec17-cpu-miss test-spec18a test-spec18b-kv-fp8 test-spec19 test-spec20b test-ultralight-dash test-ultralight-dash-asan clean-ultralight-dash

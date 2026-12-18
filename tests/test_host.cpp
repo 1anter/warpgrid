@@ -113,6 +113,7 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #endif
 #include "../src/auth.hpp"
 #include "../src/auto_optimize.hpp"
+#include "../src/host_test_filter.hpp"
 #include "../src/bf16x.hpp"
 #include "../src/ds_cold_moe.hpp"
 #include "../src/ds_slot_state_format.hpp"
@@ -188,6 +189,9 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 
 static int g_passed = 0;
 static int g_failed = 0;
+static int g_matched = 0;
+static bool g_list_only = false;
+static std::string g_filter;
 
 #define EXPECT_TRUE(cond) do { \
     if (!(cond)) { \
@@ -207,6 +211,12 @@ static int g_failed = 0;
 } while (0)
 
 static void run_test(const char* name, void (*fn)()) {
+    if (!ink::host_test_name_matches(name, g_filter)) return;
+    ++g_matched;
+    if (g_list_only) {
+        printf("%s\n", name);
+        return;
+    }
     int before = g_failed;
     fn();
     if (g_failed == before) {
@@ -16723,7 +16733,75 @@ static void test_qwen4_rocm_nvfp4_prequantized_dequant_and_roundtrip() {
 
 #include "test_expert_offload.inc"
 
-int main() {
+static void test_host_test_cli_flag_parsing() {
+    ink::HostTestCli cfg;
+    std::string err;
+    const char* argv_ok[] = {"test_host", "--filter", "metal", "--list"};
+    int argc_ok = (int)(sizeof(argv_ok) / sizeof(argv_ok[0]));
+    for (int i = 1; i < argc_ok; ++i) {
+        int rc = ink::parse_host_test_cli_flag(argc_ok, argv_ok, i, cfg, err);
+        EXPECT_EQ(rc, 1);
+    }
+    EXPECT_EQ(cfg.filter, std::string("metal"));
+    EXPECT_TRUE(cfg.list);
+    EXPECT_TRUE(!cfg.help);
+
+    ink::HostTestCli help_cfg;
+    const char* argv_help[] = {"test_host", "--help"};
+    int idx = 1;
+    EXPECT_EQ(ink::parse_host_test_cli_flag(2, argv_help, idx, help_cfg, err), 1);
+    EXPECT_TRUE(help_cfg.help);
+
+    ink::HostTestCli bad_cfg;
+    const char* b1[] = {"test_host", "--filter"};
+    idx = 1;
+    EXPECT_EQ(ink::parse_host_test_cli_flag(2, b1, idx, bad_cfg, err), -1);
+    const char* b2[] = {"test_host", "--filter", ""};
+    idx = 1;
+    EXPECT_EQ(ink::parse_host_test_cli_flag(3, b2, idx, bad_cfg, err), -1);
+    const char* other[] = {"test_host", "--port", "8888"};
+    idx = 1;
+    EXPECT_EQ(ink::parse_host_test_cli_flag(3, other, idx, bad_cfg, err), 0);
+}
+
+static void test_host_test_name_matches() {
+    EXPECT_TRUE(ink::host_test_name_matches("test_metal_kernels", "metal"));
+    EXPECT_TRUE(ink::host_test_name_matches("test_metal_kernels", ""));
+    EXPECT_TRUE(!ink::host_test_name_matches("test_metal_kernels", "rocm"));
+    EXPECT_TRUE(!ink::host_test_name_matches(nullptr, "metal"));
+}
+
+static void test_host_test_exit_code() {
+    EXPECT_EQ(ink::host_test_exit_code(0, 0, false), 2);
+    EXPECT_EQ(ink::host_test_exit_code(0, 0, true), 2);
+    EXPECT_EQ(ink::host_test_exit_code(3, 0, false), 0);
+    EXPECT_EQ(ink::host_test_exit_code(3, 1, false), 1);
+    EXPECT_EQ(ink::host_test_exit_code(3, 0, true), 0);
+}
+
+int main(int argc, char** argv) {
+    ink::HostTestCli cli;
+    std::string cli_err;
+    for (int i = 1; i < argc; ++i) {
+        int rc = ink::parse_host_test_cli_flag(argc, argv, i, cli, cli_err);
+        if (rc < 0) {
+            fprintf(stderr, "error: %s\n", cli_err.c_str());
+            return 2;
+        }
+        if (rc == 0) {
+            fprintf(stderr, "error: unknown argument '%s'\n", argv[i]);
+            return 2;
+        }
+    }
+    if (cli.help) {
+        printf("usage: %s [--filter <substring>] [--list] [--help]\n", argv[0]);
+        return 0;
+    }
+    g_list_only = cli.list;
+    g_filter = cli.filter;
+    run_test("host_test_cli_flag_parsing", test_host_test_cli_flag_parsing);
+    run_test("host_test_name_matches", test_host_test_name_matches);
+    run_test("host_test_exit_code", test_host_test_exit_code);
     run_test("test_expert_read_slices_and_packed_records", test_expert_read_slices_and_packed_records);
     run_test("test_expert_read_bounds_and_failure", test_expert_read_bounds_and_failure);
     run_test("test_expert_pool_limits_and_protection", test_expert_pool_limits_and_protection);
@@ -25404,6 +25482,11 @@ int main() {
         std::string p_auto = ds_tok.render_chat_for_format(req_auto);
         EXPECT_TRUE(p_auto.find("## Tools") != std::string::npos);
     });
-    printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
-    return g_failed == 0 ? 0 : 1;
+    if (g_matched == 0) {
+        fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
+    }
+    if (!g_list_only) {
+        printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
+    }
+    return ink::host_test_exit_code(g_matched, g_failed, g_list_only);
 }
