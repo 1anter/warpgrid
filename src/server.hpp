@@ -1594,6 +1594,11 @@ class OpenAIServer : public HttpServerBase {
         st->think_tracker.configure(
             tok_.thinking_id, tok_.thinking_end_id, tok_.end_message_id,
             tok_.prompt_opens_thinking(st->prompt_ids));
+        if (tok_.chat_template == Tokenizer::ChatTemplate::MuseGlimmer) {
+            st->think_tracker.configure_muse(
+                tok_.muse_start_id, tok_.muse_message_id, tok_.muse_eom_id,
+                [this](int32_t id) { return tok_.decode_token(id, false); });
+        }
         if (rf_cfg.type != ResponseFormatType::Text) {
             const ToolGrammarMode tg_mode = resolve_tool_grammar_mode(req);
             if (tg_mode != ToolGrammarMode::SkipJsonForToolCall) {
@@ -1754,6 +1759,8 @@ class OpenAIServer : public HttpServerBase {
         ParseMode mode = ParseMode::None;
         bool gemma4_channel_hdr = false;
         std::string gemma4_hdr_buf;
+        bool muse_in_header = (tok_.chat_template == Tokenizer::ChatTemplate::MuseGlimmer);
+        std::string muse_hdr_buf;
         std::string full_reasoning, full_content, tool_buf, recent_tail;
         std::string pending_reasoning_utf8, pending_content_utf8;
         std::vector<json::Value> tool_calls;
@@ -1870,6 +1877,30 @@ class OpenAIServer : public HttpServerBase {
                 finish_tool_buf();
                 finish_reason = tool_calls.empty() ? "stop" : "tool_calls";
                 break;
+            }
+            if (tok_.chat_template == Tokenizer::ChatTemplate::MuseGlimmer) {
+                if ((tok_.muse_start_id >= 0 && tid == tok_.muse_start_id) ||
+                    (tok_.muse_eom_id >= 0 && tid == tok_.muse_eom_id)) {
+                    client_ok = flush_pending_utf8();
+                    muse_in_header = true;
+                    muse_hdr_buf.clear();
+                    continue;
+                }
+                if (tok_.muse_message_id >= 0 && tid == tok_.muse_message_id) {
+                    client_ok = flush_pending_utf8();
+                    if (muse_hdr_buf.find("to=self") != std::string::npos) {
+                        set_mode(ParseMode::Thinking);
+                    } else {
+                        set_mode(ParseMode::Content);
+                    }
+                    muse_in_header = false;
+                    muse_hdr_buf.clear();
+                    continue;
+                }
+                if (muse_in_header) {
+                    muse_hdr_buf += tok_.decode_token(tid, false);
+                    continue;
+                }
             }
             if (tok_.uses_think_tags()) {
                 if (completion_tokens == 1 && tok_.prompt_opens_thinking(st->prompt_ids)) {

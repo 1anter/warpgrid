@@ -1,0 +1,537 @@
+#include "models/muse_glimmer/rocm/model.hpp"
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <stdexcept>
+
+namespace ink {
+
+#define MG_CHECK_HIP(call) do { \
+    hipError_t _e = (call); \
+    if (_e != hipSuccess) { \
+        throw std::runtime_error(std::string("HIP error: ") + hipGetErrorString(_e)); \
+    } \
+} while (0)
+
+#define MG_CHECK_HIPBLAS(call) do { \
+    hipblasStatus_t _s = (call); \
+    if (_s != HIPBLAS_STATUS_SUCCESS) { \
+        throw std::runtime_error("hipBLAS error: " + std::to_string((int)_s)); \
+    } \
+} while (0)
+
+MuseGlimmerModel::~MuseGlimmerModel() {
+    destroy_graphs();
+    for (void* p : owned_allocs) {
+        if (p) (void)hipFree(p);
+    }
+    owned_allocs.clear();
+    if (hipblas) {
+        (void)hipblasDestroy(hipblas);
+        hipblas = nullptr;
+    }
+    if (stream) {
+        (void)hipStreamDestroy(stream);
+        stream = nullptr;
+    }
+}
+
+void MuseGlimmerModel::destroy_graphs() {
+    for (auto& g : decode_graphs) {
+        if (g) {
+            (void)hipGraphExecDestroy(g);
+            g = nullptr;
+        }
+    }
+    decode_graphs.clear();
+}
+
+void* MuseGlimmerModel::gpu_alloc(size_t bytes) {
+    void* p = nullptr;
+    MG_CHECK_HIP(hipMalloc(&p, std::max<size_t>(bytes, 16)));
+    owned_allocs.push_back(p);
+    return p;
+}
+
+__hip_bfloat16* MuseGlimmerModel::load_bf16_tensor(const std::string& name) {
+    const auto& info = st.info(name);
+    if (info.dtype != "BF16") {
+        throw std::runtime_error("Expected BF16 tensor for " + name + ", got " + info.dtype);
+    }
+    std::vector<uint8_t> h_buf(info.nbytes);
+    st.read_into(name, h_buf.data(), h_buf.size());
+    auto* d_ptr = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(h_buf.size()));
+    MG_CHECK_HIP(hipMemcpy(d_ptr, h_buf.data(), h_buf.size(), hipMemcpyHostToDevice));
+    weight_bytes_total_ += h_buf.size();
+    return d_ptr;
+}
+
+MuseGlimmerNvfp4Weight MuseGlimmerModel::load_nvfp4_tensor(const std::string& prefix, int N, int K) {
+    const std::string w_name = prefix + ".weight";
+    const std::string sc_name = prefix + ".weight_scale";
+    const std::string gs_name = prefix + ".weight_scale_2";
+    if (!st.has(w_name) || !st.has(sc_name) || !st.has(gs_name)) {
+        throw std::runtime_error("Missing NVFP4 tensor components for " + prefix);
+    }
+    const auto& wi = st.info(w_name);
+    const auto& sci = st.info(sc_name);
+    const auto& gsi = st.info(gs_name);
+    if (wi.dtype != "U8") {
+        throw std::runtime_error("Expected U8 NVFP4 weight for " + w_name + ", got " + wi.dtype);
+    }
+    MuseGlimmerNvfp4Weight w;
+    w.N = N;
+    w.K = K;
+
+    std::vector<uint8_t> h_w(wi.nbytes);
+    st.read_into(w_name, h_w.data(), h_w.size());
+    w.fp4 = reinterpret_cast<uint8_t*>(gpu_alloc(h_w.size()));
+    MG_CHECK_HIP(hipMemcpy(w.fp4, h_w.data(), h_w.size(), hipMemcpyHostToDevice));
+
+    std::vector<uint8_t> h_sc(sci.nbytes);
+    st.read_into(sc_name, h_sc.data(), h_sc.size());
+    w.sc = reinterpret_cast<uint8_t*>(gpu_alloc(h_sc.size()));
+    MG_CHECK_HIP(hipMemcpy(w.sc, h_sc.data(), h_sc.size(), hipMemcpyHostToDevice));
+
+    if (gsi.dtype == "F32") {
+        st.read_into(gs_name, &w.global_scale, sizeof(float));
+    } else if (gsi.dtype == "BF16") {
+        uint16_t u16 = 0;
+        st.read_into(gs_name, &u16, sizeof(uint16_t));
+        uint32_t bits = (uint32_t)u16 << 16;
+        std::memcpy(&w.global_scale, &bits, sizeof(float));
+    } else {
+        throw std::runtime_error("Unsupported weight_scale_2 dtype " + gsi.dtype + " for " + gs_name);
+    }
+    weight_bytes_total_ += h_w.size() + h_sc.size();
+    return w;
+}
+
+void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_chunk, int n_slots) {
+    auto t0 = std::chrono::steady_clock::now();
+    cfg = MuseGlimmerConfig::load(model_dir + "/config.json");
+    logit_softcap_ = cfg.final_logit_softcapping;
+    cfg.final_logit_softcapping = 0.0f;
+    max_seq_len = std::min(max_seq, cfg.max_position_embeddings);
+    max_batch_tokens = std::max(1, max_chunk);
+    max_slots = std::max(1, n_slots);
+    num_snapshots = 0;
+    num_kv_blocks = std::max(1, ((max_seq_len + kKvBlockSize - 1) / kKvBlockSize) * max_slots);
+
+    int dev = 0;
+    MG_CHECK_HIP(hipGetDevice(&dev));
+    hipDeviceProp_t prop{};
+    MG_CHECK_HIP(hipGetDeviceProperties(&prop, dev));
+    gpu_name_ = prop.name;
+    vram_total_mib_ = (double)prop.totalGlobalMem / (1024.0 * 1024.0);
+    unified_memory_ = (prop.integrated != 0);
+
+    MG_CHECK_HIP(hipStreamCreate(&stream));
+    MG_CHECK_HIPBLAS(hipblasCreate(&hipblas));
+    MG_CHECK_HIPBLAS(hipblasSetStream(hipblas, stream));
+
+    st.open(model_dir);
+
+    const std::string lm_prefix = st.has("model.language_model.embed_tokens.weight")
+                                      ? "model.language_model"
+                                      : "model";
+
+    embed_tokens = load_nvfp4_tensor(lm_prefix + ".embed_tokens", cfg.vocab_size, cfg.hidden_size);
+    lm_head = load_nvfp4_tensor("lm_head", cfg.vocab_size, cfg.hidden_size);
+    final_norm = load_bf16_tensor(lm_prefix + ".norm.weight");
+
+    const int D = cfg.hidden_size;
+    const int I = cfg.intermediate_size;
+    const int Qdim = cfg.num_attention_heads * cfg.head_dim;
+    const int KVdim = cfg.num_key_value_heads * cfg.head_dim;
+
+    layers.resize(cfg.num_hidden_layers);
+    for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+        auto& lw = layers[l];
+        lw.is_sliding = cfg.is_sliding(l);
+        lw.rope_theta = cfg.rope_theta_for_layer(l);
+        lw.kv_cap = lw.is_sliding
+                        ? std::min(max_seq_len, cfg.sliding_window + max_batch_tokens)
+                        : max_seq_len;
+
+        const std::string lp = lm_prefix + ".layers." + std::to_string(l);
+        lw.input_layernorm = load_bf16_tensor(lp + ".input_layernorm.weight");
+        lw.post_attention_layernorm = load_bf16_tensor(lp + ".post_attention_layernorm.weight");
+        lw.pre_feedforward_layernorm = load_bf16_tensor(lp + ".pre_feedforward_layernorm.weight");
+        lw.post_feedforward_layernorm = load_bf16_tensor(lp + ".post_feedforward_layernorm.weight");
+
+        lw.q_proj = load_nvfp4_tensor(lp + ".self_attn.q_proj", Qdim, D);
+        lw.k_proj = load_nvfp4_tensor(lp + ".self_attn.k_proj", KVdim, D);
+        lw.v_proj = load_nvfp4_tensor(lp + ".self_attn.v_proj", KVdim, D);
+        lw.gate_proj = load_nvfp4_tensor(lp + ".self_attn.gate_proj", Qdim, D);
+        lw.o_proj = load_nvfp4_tensor(lp + ".self_attn.o_proj", D, Qdim);
+
+        lw.mlp_gate_proj = load_nvfp4_tensor(lp + ".mlp.gate_proj", I, D);
+        lw.mlp_up_proj = load_nvfp4_tensor(lp + ".mlp.up_proj", I, D);
+        lw.mlp_down_proj = load_nvfp4_tensor(lp + ".mlp.down_proj", D, I);
+    }
+
+    slots.resize(max_slots);
+    kv_bytes_total_ = 0;
+    for (int s = 0; s < max_slots; ++s) {
+        slots[s].k_caches.resize(cfg.num_hidden_layers);
+        slots[s].v_caches.resize(cfg.num_hidden_layers);
+        for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+            const size_t bytes = (size_t)layers[l].kv_cap * (size_t)KVdim * sizeof(__hip_bfloat16);
+            slots[s].k_caches[l] = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(bytes));
+            slots[s].v_caches[l] = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(bytes));
+            MG_CHECK_HIP(hipMemsetAsync(slots[s].k_caches[l], 0, bytes, stream));
+            MG_CHECK_HIP(hipMemsetAsync(slots[s].v_caches[l], 0, bytes, stream));
+            kv_bytes_total_ += bytes * 2u;
+        }
+    }
+
+    const int max_T = std::max(max_batch_tokens, max_slots);
+    d_tokens = reinterpret_cast<int32_t*>(gpu_alloc((size_t)max_T * sizeof(int32_t)));
+    d_pos = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t)));
+    d_out_ids = reinterpret_cast<int32_t*>(gpu_alloc((size_t)max_slots * sizeof(int32_t)));
+    d_hidden = reinterpret_cast<__hip_bfloat16*>(gpu_alloc((size_t)max_T * (size_t)D * sizeof(__hip_bfloat16)));
+    d_norm = reinterpret_cast<__hip_bfloat16*>(gpu_alloc((size_t)max_T * (size_t)D * sizeof(__hip_bfloat16)));
+    d_q = reinterpret_cast<__hip_bfloat16*>(gpu_alloc((size_t)max_T * (size_t)Qdim * sizeof(__hip_bfloat16)));
+    d_k = reinterpret_cast<__hip_bfloat16*>(gpu_alloc((size_t)max_T * (size_t)KVdim * sizeof(__hip_bfloat16)));
+    d_v = reinterpret_cast<__hip_bfloat16*>(gpu_alloc((size_t)max_T * (size_t)KVdim * sizeof(__hip_bfloat16)));
+    d_gate = reinterpret_cast<__hip_bfloat16*>(gpu_alloc((size_t)max_T * (size_t)Qdim * sizeof(__hip_bfloat16)));
+    d_attn_out = reinterpret_cast<__hip_bfloat16*>(gpu_alloc((size_t)max_T * (size_t)Qdim * sizeof(__hip_bfloat16)));
+    d_sub_out = reinterpret_cast<__hip_bfloat16*>(gpu_alloc((size_t)max_T * (size_t)D * sizeof(__hip_bfloat16)));
+    d_mlp_gate = reinterpret_cast<__hip_bfloat16*>(gpu_alloc((size_t)max_T * (size_t)I * sizeof(__hip_bfloat16)));
+    d_mlp_up = reinterpret_cast<__hip_bfloat16*>(gpu_alloc((size_t)max_T * (size_t)I * sizeof(__hip_bfloat16)));
+    d_mlp_act = reinterpret_cast<__hip_bfloat16*>(gpu_alloc((size_t)max_T * (size_t)I * sizeof(__hip_bfloat16)));
+
+    const size_t max_w_elems = (size_t)std::max(I, D) * (size_t)std::max(I, D);
+    d_dequant_scratch = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(max_w_elems * sizeof(__hip_bfloat16)));
+    d_logits_f32 = reinterpret_cast<float*>(gpu_alloc((size_t)max_slots * (size_t)cfg.vocab_size * sizeof(float)));
+
+    d_batch_positions = reinterpret_cast<int32_t*>(gpu_alloc((size_t)max_slots * sizeof(int32_t)));
+    d_batch_k_ptrs = reinterpret_cast<__hip_bfloat16**>(
+        gpu_alloc((size_t)cfg.num_hidden_layers * (size_t)max_slots * sizeof(__hip_bfloat16*)));
+    d_batch_v_ptrs = reinterpret_cast<__hip_bfloat16**>(
+        gpu_alloc((size_t)cfg.num_hidden_layers * (size_t)max_slots * sizeof(__hip_bfloat16*)));
+    h_batch_k_ptrs.resize((size_t)cfg.num_hidden_layers * (size_t)max_slots);
+    h_batch_v_ptrs.resize((size_t)cfg.num_hidden_layers * (size_t)max_slots);
+
+    decode_graphs.assign(max_slots, nullptr);
+    if (const char* ev = std::getenv("WARPGRID_DISABLE_HIP_GRAPH"); ev && std::atoi(ev) != 0) {
+        use_hip_graph = false;
+    }
+
+    MG_CHECK_HIP(hipStreamSynchronize(stream));
+    model_load_s_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    fprintf(stderr,
+            "[warpgrid] MuseGlimmer ROCm loaded on %s: %d layers (%d sliding/%d full), D=%d, I=%d, "
+            "weights=%.2f GiB, KV=%.2f GiB (%d slots, max_seq=%d), load=%.2fs, hip_graph=%s\n",
+            gpu_name_.c_str(), cfg.num_hidden_layers, cfg.num_sliding_layers(), cfg.num_full_layers(),
+            D, I, (double)weight_bytes_total_ / (1024.0 * 1024.0 * 1024.0),
+            (double)kv_bytes_total_ / (1024.0 * 1024.0 * 1024.0),
+            max_slots, max_seq_len, model_load_s_, use_hip_graph ? "ON" : "OFF");
+}
+
+void MuseGlimmerModel::fill_runtime_profile(RuntimeProfile& p) const {
+    p.kv_format = "BF16";
+    p.kv_compression_ratio = 1.0;
+    p.kv_bytes_per_token = (double)cfg.num_full_layers() * (double)cfg.num_key_value_heads *
+                           (double)cfg.head_dim * 2.0 * 2.0;
+    p.kv_total_mib = (double)kv_bytes_total_ / (1024.0 * 1024.0);
+    p.weight_format = "NVFP4";
+    p.model_load_s = model_load_s_;
+    p.gpu_name = gpu_name_;
+    p.vram_total_mib = vram_total_mib_;
+    p.unified_memory = unified_memory_;
+    p.prefix_snapshots = num_snapshots;
+}
+
+void MuseGlimmerModel::reset_cache(int slot_id) {
+    if (slot_id < 0 || slot_id >= max_slots) return;
+    const int KVdim = cfg.num_key_value_heads * cfg.head_dim;
+    for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+        const size_t bytes = (size_t)layers[l].kv_cap * (size_t)KVdim * sizeof(__hip_bfloat16);
+        MG_CHECK_HIP(hipMemsetAsync(slots[slot_id].k_caches[l], 0, bytes, stream));
+        MG_CHECK_HIP(hipMemsetAsync(slots[slot_id].v_caches[l], 0, bytes, stream));
+    }
+    MG_CHECK_HIP(hipStreamSynchronize(stream));
+}
+
+void MuseGlimmerModel::linear_proj(
+    int M, const __hip_bfloat16* A, const MuseGlimmerNvfp4Weight& W, __hip_bfloat16* C) {
+    if (M <= 8) {
+        launch_mg_nvfp4_gemv(A, W.fp4, W.sc, W.global_scale, C, M, W.N, W.K, stream);
+        return;
+    }
+    launch_dequantize_nvfp4_to_bf16(W.fp4, W.sc, W.global_scale, d_dequant_scratch, W.N, W.K, stream);
+    const float alpha = 1.0f;
+    const float beta = 0.0f;
+    MG_CHECK_HIPBLAS(hipblasGemmEx(
+        hipblas, HIPBLAS_OP_T, HIPBLAS_OP_N,
+        W.N, M, W.K,
+        &alpha,
+        d_dequant_scratch, HIP_R_16BF, W.K,
+        A, HIP_R_16BF, W.K,
+        &beta,
+        C, HIP_R_16BF, W.N,
+        HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT));
+}
+
+void MuseGlimmerModel::forward_tokens_gpu(int T, int start_pos, int slot_id, bool graph_t1) {
+    const int D = cfg.hidden_size;
+    const int I = cfg.intermediate_size;
+    const int Hq = cfg.num_attention_heads;
+    const int Hkv = cfg.num_key_value_heads;
+    const int HD = cfg.head_dim;
+    const int Qdim = Hq * HD;
+    const int KVdim = Hkv * HD;
+    const int32_t* pos_ptr = graph_t1 ? d_pos : nullptr;
+
+    launch_mg_embed_norm_nvfp4(
+        d_tokens, embed_tokens.fp4, embed_tokens.sc, embed_tokens.global_scale,
+        d_hidden, T, D, cfg.vocab_size, cfg.rms_norm_eps, stream);
+
+    for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+        const auto& lw = layers[l];
+        launch_mg_rmsnorm(d_hidden, lw.input_layernorm, d_norm, T, D, cfg.rms_norm_eps, true, stream);
+
+        if (T <= 8) {
+            launch_mg_nvfp4_gemv_qkvg(
+                d_norm,
+                lw.q_proj.fp4, lw.q_proj.sc, lw.q_proj.global_scale, Qdim, d_q,
+                lw.k_proj.fp4, lw.k_proj.sc, lw.k_proj.global_scale, KVdim, d_k,
+                lw.v_proj.fp4, lw.v_proj.sc, lw.v_proj.global_scale, KVdim, d_v,
+                lw.gate_proj.fp4, lw.gate_proj.sc, lw.gate_proj.global_scale, Qdim, d_gate,
+                T, D, stream);
+        } else {
+            linear_proj(T, d_norm, lw.q_proj, d_q);
+            linear_proj(T, d_norm, lw.k_proj, d_k);
+            linear_proj(T, d_norm, lw.v_proj, d_v);
+            linear_proj(T, d_norm, lw.gate_proj, d_gate);
+        }
+
+        launch_mg_qk_norm_rope_kv_write(
+            d_q, d_k, d_v, slots[slot_id].k_caches[l], slots[slot_id].v_caches[l],
+            pos_ptr, start_pos, T, Hq, Hkv, HD, lw.kv_cap, lw.rope_theta,
+            cfg.rms_norm_eps, cfg.qk_scale_factor, stream);
+
+        launch_mg_attn_gated(
+            d_q, d_gate, slots[slot_id].k_caches[l], slots[slot_id].v_caches[l],
+            d_attn_out, pos_ptr, start_pos, T, Hq, Hkv, HD, lw.kv_cap,
+            lw.is_sliding ? cfg.sliding_window : 0, stream);
+
+        linear_proj(T, d_attn_out, lw.o_proj, d_sub_out);
+        launch_mg_centered_rmsnorm_residual_add(
+            d_sub_out, lw.post_attention_layernorm, d_hidden, T, D, cfg.post_norm_eps, stream);
+
+        launch_mg_rmsnorm(d_hidden, lw.pre_feedforward_layernorm, d_norm, T, D, cfg.rms_norm_eps, true, stream);
+
+        if (T <= 8) {
+            launch_mg_nvfp4_gate_up_swiglu(
+                d_norm,
+                lw.mlp_gate_proj.fp4, lw.mlp_gate_proj.sc, lw.mlp_gate_proj.global_scale,
+                lw.mlp_up_proj.fp4, lw.mlp_up_proj.sc, lw.mlp_up_proj.global_scale,
+                d_mlp_act, T, I, D, stream);
+        } else {
+            linear_proj(T, d_norm, lw.mlp_gate_proj, d_mlp_gate);
+            linear_proj(T, d_norm, lw.mlp_up_proj, d_mlp_up);
+            launch_mg_swiglu(d_mlp_gate, d_mlp_up, d_mlp_act, T * I, stream);
+        }
+
+        linear_proj(T, d_mlp_act, lw.mlp_down_proj, d_sub_out);
+        launch_mg_centered_rmsnorm_residual_add(
+            d_sub_out, lw.post_feedforward_layernorm, d_hidden, T, D, cfg.post_norm_eps, stream);
+    }
+
+    const __hip_bfloat16* last_h = d_hidden + (size_t)(T - 1) * (size_t)D;
+    launch_mg_rmsnorm(last_h, final_norm, d_norm, 1, D, cfg.rms_norm_eps, false, stream);
+    launch_mg_nvfp4_lm_head_softcap(
+        d_norm, lm_head.fp4, lm_head.sc, lm_head.global_scale,
+        cfg.output_multiplier, logit_softcap_,
+        d_logits_f32, 1, cfg.vocab_size, D, stream);
+}
+
+int32_t MuseGlimmerModel::forward_and_greedy(const int32_t* h_tokens, int T, int start_pos, int slot_id) {
+    if (T <= 0) return 0;
+    if (T == 1 && use_hip_graph && slot_id >= 0 && slot_id < max_slots) {
+        MG_CHECK_HIP(hipMemcpyAsync(d_tokens, h_tokens, sizeof(int32_t), hipMemcpyHostToDevice, stream));
+        MG_CHECK_HIP(hipMemcpyAsync(d_pos, &start_pos, sizeof(int32_t), hipMemcpyHostToDevice, stream));
+        if (!decode_graphs[slot_id]) {
+            hipGraph_t graph = nullptr;
+            MG_CHECK_HIP(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal));
+            forward_tokens_gpu(1, start_pos, slot_id, true);
+            launch_mg_argmax_f32(d_logits_f32, 1, cfg.vocab_size, d_out_ids, stream);
+            MG_CHECK_HIP(hipStreamEndCapture(stream, &graph));
+            MG_CHECK_HIP(hipGraphInstantiate(&decode_graphs[slot_id], graph, nullptr, nullptr, 0));
+            MG_CHECK_HIP(hipGraphDestroy(graph));
+        }
+        MG_CHECK_HIP(hipGraphLaunch(decode_graphs[slot_id], stream));
+        int32_t tok = 0;
+        MG_CHECK_HIP(hipMemcpyAsync(&tok, d_out_ids, sizeof(int32_t), hipMemcpyDeviceToHost, stream));
+        MG_CHECK_HIP(hipStreamSynchronize(stream));
+        return tok;
+    }
+
+    int pos = start_pos;
+    int offset = 0;
+    while (offset < T) {
+        const int n = std::min(max_batch_tokens, T - offset);
+        MG_CHECK_HIP(hipMemcpyAsync(d_tokens, h_tokens + offset, (size_t)n * sizeof(int32_t), hipMemcpyHostToDevice, stream));
+        forward_tokens_gpu(n, pos, slot_id, false);
+        pos += n;
+        offset += n;
+    }
+    launch_mg_argmax_f32(d_logits_f32, 1, cfg.vocab_size, d_out_ids, stream);
+    int32_t tok = 0;
+    MG_CHECK_HIP(hipMemcpyAsync(&tok, d_out_ids, sizeof(int32_t), hipMemcpyDeviceToHost, stream));
+    MG_CHECK_HIP(hipStreamSynchronize(stream));
+    return tok;
+}
+
+void MuseGlimmerModel::forward_logits(
+    const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits, int slot_id) {
+    if (T <= 0) return;
+    int pos = start_pos;
+    int offset = 0;
+    while (offset < T) {
+        const int n = std::min(max_batch_tokens, T - offset);
+        MG_CHECK_HIP(hipMemcpyAsync(d_tokens, h_tokens + offset, (size_t)n * sizeof(int32_t), hipMemcpyHostToDevice, stream));
+        forward_tokens_gpu(n, pos, slot_id, false);
+        pos += n;
+        offset += n;
+    }
+    h_logits.resize(cfg.vocab_size);
+    MG_CHECK_HIP(hipMemcpyAsync(
+        h_logits.data(), d_logits_f32, (size_t)cfg.vocab_size * sizeof(float), hipMemcpyDeviceToHost, stream));
+    MG_CHECK_HIP(hipStreamSynchronize(stream));
+}
+
+void MuseGlimmerModel::forward_batch_decode_gpu(
+    const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions, int B) {
+    const int D = cfg.hidden_size;
+    const int I = cfg.intermediate_size;
+    const int Hq = cfg.num_attention_heads;
+    const int Hkv = cfg.num_key_value_heads;
+    const int HD = cfg.head_dim;
+    const int Qdim = Hq * HD;
+    const int KVdim = Hkv * HD;
+
+    MG_CHECK_HIP(hipMemcpyAsync(d_tokens, h_tokens, (size_t)B * sizeof(int32_t), hipMemcpyHostToDevice, stream));
+    MG_CHECK_HIP(hipMemcpyAsync(d_batch_positions, h_positions, (size_t)B * sizeof(int32_t), hipMemcpyHostToDevice, stream));
+
+    for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+        for (int b = 0; b < B; ++b) {
+            h_batch_k_ptrs[(size_t)l * (size_t)B + (size_t)b] = slots[h_slots[b]].k_caches[l];
+            h_batch_v_ptrs[(size_t)l * (size_t)B + (size_t)b] = slots[h_slots[b]].v_caches[l];
+        }
+    }
+    const size_t ptr_bytes = (size_t)cfg.num_hidden_layers * (size_t)B * sizeof(__hip_bfloat16*);
+    MG_CHECK_HIP(hipMemcpyAsync(d_batch_k_ptrs, h_batch_k_ptrs.data(), ptr_bytes, hipMemcpyHostToDevice, stream));
+    MG_CHECK_HIP(hipMemcpyAsync(d_batch_v_ptrs, h_batch_v_ptrs.data(), ptr_bytes, hipMemcpyHostToDevice, stream));
+
+    launch_mg_embed_norm_nvfp4(
+        d_tokens, embed_tokens.fp4, embed_tokens.sc, embed_tokens.global_scale,
+        d_hidden, B, D, cfg.vocab_size, cfg.rms_norm_eps, stream);
+
+    for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+        const auto& lw = layers[l];
+        __hip_bfloat16** k_ptrs_l = d_batch_k_ptrs + (size_t)l * (size_t)B;
+        __hip_bfloat16** v_ptrs_l = d_batch_v_ptrs + (size_t)l * (size_t)B;
+
+        launch_mg_rmsnorm(d_hidden, lw.input_layernorm, d_norm, B, D, cfg.rms_norm_eps, true, stream);
+        launch_mg_nvfp4_gemv_qkvg(
+            d_norm,
+            lw.q_proj.fp4, lw.q_proj.sc, lw.q_proj.global_scale, Qdim, d_q,
+            lw.k_proj.fp4, lw.k_proj.sc, lw.k_proj.global_scale, KVdim, d_k,
+            lw.v_proj.fp4, lw.v_proj.sc, lw.v_proj.global_scale, KVdim, d_v,
+            lw.gate_proj.fp4, lw.gate_proj.sc, lw.gate_proj.global_scale, Qdim, d_gate,
+            B, D, stream);
+
+        launch_mg_qk_norm_rope_kv_write_batch(
+            d_q, d_k, d_v, k_ptrs_l, v_ptrs_l, d_batch_positions,
+            B, Hq, Hkv, HD, lw.kv_cap, lw.rope_theta, cfg.rms_norm_eps, cfg.qk_scale_factor, stream);
+
+        launch_mg_attn_gated_batch(
+            d_q, d_gate, k_ptrs_l, v_ptrs_l, d_attn_out, d_batch_positions,
+            B, Hq, Hkv, HD, lw.kv_cap, lw.is_sliding ? cfg.sliding_window : 0, stream);
+
+        linear_proj(B, d_attn_out, lw.o_proj, d_sub_out);
+        launch_mg_centered_rmsnorm_residual_add(
+            d_sub_out, lw.post_attention_layernorm, d_hidden, B, D, cfg.post_norm_eps, stream);
+
+        launch_mg_rmsnorm(d_hidden, lw.pre_feedforward_layernorm, d_norm, B, D, cfg.rms_norm_eps, true, stream);
+        launch_mg_nvfp4_gate_up_swiglu(
+            d_norm,
+            lw.mlp_gate_proj.fp4, lw.mlp_gate_proj.sc, lw.mlp_gate_proj.global_scale,
+            lw.mlp_up_proj.fp4, lw.mlp_up_proj.sc, lw.mlp_up_proj.global_scale,
+            d_mlp_act, B, I, D, stream);
+        linear_proj(B, d_mlp_act, lw.mlp_down_proj, d_sub_out);
+        launch_mg_centered_rmsnorm_residual_add(
+            d_sub_out, lw.post_feedforward_layernorm, d_hidden, B, D, cfg.post_norm_eps, stream);
+    }
+
+    launch_mg_rmsnorm(d_hidden, final_norm, d_norm, B, D, cfg.rms_norm_eps, false, stream);
+    launch_mg_nvfp4_lm_head_softcap(
+        d_norm, lm_head.fp4, lm_head.sc, lm_head.global_scale,
+        cfg.output_multiplier, logit_softcap_,
+        d_logits_f32, B, cfg.vocab_size, D, stream);
+}
+
+void MuseGlimmerModel::forward_batch_decode_greedy(
+    const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+    int B, int32_t* h_out_tokens) {
+    if (B <= 0) return;
+    if (B == 1) {
+        h_out_tokens[0] = forward_and_greedy(h_tokens, 1, h_positions[0], h_slots[0]);
+        return;
+    }
+    forward_batch_decode_gpu(h_tokens, h_slots, h_positions, B);
+    launch_mg_argmax_f32(d_logits_f32, B, cfg.vocab_size, d_out_ids, stream);
+    MG_CHECK_HIP(hipMemcpyAsync(h_out_tokens, d_out_ids, (size_t)B * sizeof(int32_t), hipMemcpyDeviceToHost, stream));
+    MG_CHECK_HIP(hipStreamSynchronize(stream));
+}
+
+void MuseGlimmerModel::forward_batch_decode_logits(
+    const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+    int B, std::vector<float>& h_logits_flat) {
+    if (B <= 0) return;
+    if (B == 1) {
+        forward_logits(h_tokens, 1, h_positions[0], h_logits_flat, h_slots[0]);
+        return;
+    }
+    forward_batch_decode_gpu(h_tokens, h_slots, h_positions, B);
+    h_logits_flat.resize((size_t)B * (size_t)cfg.vocab_size);
+    MG_CHECK_HIP(hipMemcpyAsync(
+        h_logits_flat.data(), d_logits_f32, h_logits_flat.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
+    MG_CHECK_HIP(hipStreamSynchronize(stream));
+}
+
+void MuseGlimmerModel::forward_batch_decode_sampled(
+    const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions, int B,
+    const float* temps, const float* top_ps, std::mt19937* const* rngs,
+    const ThinkingBudgetTracker* const* think_trackers, int32_t* h_out_tokens,
+    const int* top_ks, const float* min_ps,
+    const DryRepetitionTracker* const* dry_trackers) {
+    if (B <= 0) return;
+    std::vector<float> logits_flat;
+    forward_batch_decode_logits(h_tokens, h_slots, h_positions, B, logits_flat);
+    std::vector<std::pair<int32_t, float>> dry_pens;
+    for (int b = 0; b < B; ++b) {
+        const float* row = logits_flat.data() + (size_t)b * (size_t)cfg.vocab_size;
+        float tb = 0.0f;
+        int32_t btok = -1;
+        if (think_trackers && think_trackers[b]) {
+            tb = think_trackers[b]->end_message_bias();
+            if (tb > 0.0f) btok = think_trackers[b]->end_message_id;
+        }
+        const std::vector<std::pair<int32_t, float>>* dp = nullptr;
+        if (dry_trackers && dry_trackers[b] && dry_trackers[b]->is_armed()) {
+            dry_trackers[b]->compute_penalties(nullptr, 0, dry_pens);
+            if (!dry_pens.empty()) dp = &dry_pens;
+        }
+        h_out_tokens[b] = sample_token(
+            row, cfg.vocab_size, temps[b], top_ps[b], *rngs[b],
+            0.0f, btok, tb, top_ks ? top_ks[b] : 0, min_ps ? min_ps[b] : 0.0f, dp);
+    }
+}
+
+}

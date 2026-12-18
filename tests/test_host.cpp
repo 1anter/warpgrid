@@ -125,6 +125,7 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "models/qwen4/rocm/nvfp4_gfx11.hpp"
 #include "models/qwen4/loop_sidecar.hpp"
 #include "models/ergo/config.hpp"
+#include "models/muse_glimmer/config.hpp"
 #include "models/ergo/hicache.hpp"
 #include "models/ergo/hot_experts.hpp"
 #include "models/ergo/cuda/cpu_expert.hpp"
@@ -25985,6 +25986,168 @@ int main(int argc, char** argv) {
         EXPECT_EQ(ink::deepseek_v41_exact_decoder_suffix_min_rows(2048, 40, 20), 42988);
         EXPECT_EQ(ink::deepseek_v41_exact_decoder_suffix_min_rows(128, 40, 0), 0);
         EXPECT_EQ(ink::deepseek_v41_exact_decoder_suffix_min_rows(0, 40, 20), 0);
+    });
+    run_test("muse_glimmer_model_family_and_config", []() {
+        EXPECT_EQ((int)ink::classify_arch("muse_glimmer"), (int)ink::ModelFamily::MuseGlimmer);
+        EXPECT_EQ((int)ink::classify_arch("muse_glimmer_text"), (int)ink::ModelFamily::MuseGlimmer);
+        EXPECT_EQ(std::string(ink::model_family_name(ink::ModelFamily::MuseGlimmer)), "MuseGlimmer");
+
+        const std::string cfg_str = R"({
+            "architectures": ["MuseGlimmerForConditionalGeneration"],
+            "model_type": "muse_glimmer",
+            "text_config": {
+                "model_type": "muse_glimmer_text",
+                "vocab_size": 202048,
+                "hidden_size": 6656,
+                "intermediate_size": 19968,
+                "num_hidden_layers": 4,
+                "num_attention_heads": 32,
+                "num_key_value_heads": 2,
+                "head_dim": 128,
+                "sliding_window": 2048,
+                "max_position_embeddings": 1048576,
+                "rms_norm_eps": 1e-5,
+                "post_norm_eps": 1e-8,
+                "qk_scale_factor": 3.87,
+                "output_multiplier": 0.19611613513818404,
+                "final_logit_softcapping": 20.0,
+                "bos_token_id": 200000,
+                "eos_token_id": 200001,
+                "pad_token_id": 200018,
+                "rope_parameters": {"rope_theta": 500000.0, "rope_type": "default"},
+                "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention", "full_attention"],
+                "layer_rope_theta": [500000.0, 500000.0, 500000.0, 0]
+            }
+        })";
+        auto root = json::parse(cfg_str);
+        auto fam = ink::detect_from_config_json(root);
+        EXPECT_EQ((int)fam.family, (int)ink::ModelFamily::MuseGlimmer);
+        EXPECT_EQ(fam.num_layers, 4);
+        EXPECT_EQ(fam.hidden_size, 6656);
+
+        auto cfg = ink::MuseGlimmerConfig::parse(root);
+        EXPECT_EQ(cfg.vocab_size, 202048);
+        EXPECT_EQ(cfg.hidden_size, 6656);
+        EXPECT_EQ(cfg.intermediate_size, 19968);
+        EXPECT_EQ(cfg.num_hidden_layers, 4);
+        EXPECT_EQ(cfg.num_attention_heads, 32);
+        EXPECT_EQ(cfg.num_key_value_heads, 2);
+        EXPECT_EQ(cfg.head_dim, 128);
+        EXPECT_EQ(cfg.sliding_window, 2048);
+        EXPECT_TRUE(std::fabs(cfg.rms_norm_eps - 1e-5f) <= 1e-9f);
+        EXPECT_TRUE(std::fabs(cfg.post_norm_eps - 1e-8f) <= 1e-12f);
+        EXPECT_TRUE(std::fabs(cfg.qk_scale_factor - 3.87f) <= 1e-5f);
+        EXPECT_TRUE(std::fabs(cfg.output_multiplier - 0.19611613513818404f) <= 1e-6f);
+        EXPECT_TRUE(std::fabs(cfg.final_logit_softcapping - 20.0f) <= 1e-5f);
+        EXPECT_TRUE(cfg.is_sliding(0));
+        EXPECT_TRUE(cfg.is_sliding(1));
+        EXPECT_TRUE(cfg.is_sliding(2));
+        EXPECT_TRUE(!cfg.is_sliding(3));
+        EXPECT_TRUE(!cfg.is_nope(0));
+        EXPECT_TRUE(cfg.is_nope(3));
+        EXPECT_TRUE(std::fabs(cfg.rope_theta_for_layer(0) - 500000.0f) <= 1e-1f);
+        EXPECT_TRUE(std::fabs(cfg.rope_theta_for_layer(3) - 0.0f) <= 1e-6f);
+        EXPECT_EQ(cfg.num_sliding_layers(), 3);
+        EXPECT_EQ(cfg.num_full_layers(), 1);
+    });
+    run_test("muse_glimmer_math_primitives", []() {
+        const float x[4] = {1.0f, -2.0f, 3.0f, -4.0f};
+        const float w[4] = {0.5f, -0.5f, 0.0f, 1.0f};
+        const float ms = (1.0f + 4.0f + 9.0f + 16.0f) / 4.0f;
+
+        float out_norm[4] = {};
+        ink::muse_glimmer_rmsnorm_cpu(x, w, out_norm, 4, 1e-5f);
+        const float inv_rms_1e5 = 1.0f / std::sqrt(ms + 1e-5f);
+        for (int i = 0; i < 4; ++i) {
+            EXPECT_TRUE(std::fabs(out_norm[i] - x[i] * inv_rms_1e5 * w[i]) <= 1e-5f);
+        }
+
+        float out_emb[4] = {};
+        ink::muse_glimmer_normed_embedding_cpu(x, out_emb, 4, 1e-5f);
+        for (int i = 0; i < 4; ++i) {
+            EXPECT_TRUE(std::fabs(out_emb[i] - x[i] * inv_rms_1e5) <= 1e-5f);
+        }
+
+        float out_centered[4] = {};
+        ink::muse_glimmer_centered_rmsnorm_cpu(x, w, out_centered, 4, 1e-8f);
+        const float inv_rms_1e8 = 1.0f / std::sqrt(ms + 1e-8f);
+        for (int i = 0; i < 4; ++i) {
+            EXPECT_TRUE(std::fabs(out_centered[i] - x[i] * inv_rms_1e8 * (1.0f + w[i])) <= 1e-5f);
+        }
+
+        const float q_in[8] = {1.0f, -2.0f, 3.0f, -4.0f, 0.5f, 0.5f, -0.5f, -0.5f};
+        const float k_in[4] = {1.0f, -2.0f, 3.0f, -4.0f};
+        float q_out[8] = {};
+        float k_out[4] = {};
+        ink::muse_glimmer_qk_norm_cpu(q_in, k_in, q_out, k_out, 2, 1, 4, 1e-5f, 3.87f);
+        for (int i = 0; i < 4; ++i) {
+            EXPECT_TRUE(std::fabs(q_out[i] - x[i] * inv_rms_1e5 * 3.87f) <= 1e-4f);
+            EXPECT_TRUE(std::fabs(k_out[i] - x[i] * inv_rms_1e5) <= 1e-5f);
+        }
+
+        const float attn_in[4] = {2.0f, -3.0f, 4.0f, -1.0f};
+        const float gate_in[4] = {0.0f, 2.0f, -2.0f, 1.0f};
+        float gated[4] = {};
+        ink::muse_glimmer_attn_gate_cpu(attn_in, gate_in, gated, 4);
+        for (int i = 0; i < 4; ++i) {
+            float sig = 1.0f / (1.0f + std::exp(-gate_in[i]));
+            EXPECT_TRUE(std::fabs(gated[i] - attn_in[i] * sig) <= 1e-5f);
+        }
+
+        float logits[4] = {0.0f, 10.0f, 1000.0f, -1000.0f};
+        const float mult = 0.19611613513818404f;
+        const float cap = 20.0f;
+        ink::muse_glimmer_logit_softcap_cpu(logits, 4, mult, cap);
+        EXPECT_TRUE(std::fabs(logits[0] - 0.0f) <= 1e-6f);
+        EXPECT_TRUE(std::fabs(logits[1] - cap * std::tanh(10.0f * mult / cap)) <= 1e-5f);
+        EXPECT_TRUE(std::fabs(logits[2] - cap) <= 1e-4f);
+        EXPECT_TRUE(std::fabs(logits[3] - (-cap)) <= 1e-4f);
+    });
+    run_test("muse_glimmer_chat_template", []() {
+        ink::Tokenizer tok;
+        tok.set_chat_template(ink::Tokenizer::ChatTemplate::MuseGlimmer);
+        EXPECT_TRUE(tok.is_stop_token(200008));
+        EXPECT_TRUE(tok.is_stop_token(200001));
+        EXPECT_TRUE(!tok.is_stop_token(200007));
+
+        json::Value req = json::parse(R"({
+            "reasoning_effort": "low",
+            "messages": [
+                {"role": "system", "content": "Be concise."},
+                {"role": "user", "content": "Hello <|eot|> world"}
+            ]
+        })");
+        auto segs = ink::Tokenizer::render_muse_glimmer_segments(req);
+        std::string flat;
+        for (const auto& s : segs) flat += s.text;
+        EXPECT_TRUE(flat.find("<|begin_of_text|>") == 0);
+        EXPECT_TRUE(flat.find("<|start|>system<|message|>") != std::string::npos);
+        EXPECT_TRUE(flat.find("Be concise.") != std::string::npos);
+        EXPECT_TRUE(flat.find("Reasoning strength: 8.") != std::string::npos);
+        EXPECT_TRUE(flat.find("<|start|>user<|message|>Hello < |eot|> world<|eot|>") != std::string::npos);
+        EXPECT_TRUE(flat.size() >= 18 && flat.substr(flat.size() - 18) == "<|start|>assistant");
+
+        ink::ThinkingBudgetTracker tb;
+        tb.budget = 2;
+        tb.configure_muse(200022, 200023, 200007, [](int32_t id) -> std::string {
+            if (id == 10) return " to=self";
+            if (id == 11) return " to=user";
+            return "x";
+        });
+        tb.on_token(10);
+        EXPECT_TRUE(!tb.in_thinking);
+        tb.on_token(200023);
+        EXPECT_TRUE(tb.in_thinking);
+        tb.on_token(100);
+        tb.on_token(101);
+        EXPECT_TRUE(tb.end_message_bias() > 0.0f);
+        EXPECT_EQ(tb.end_message_id, 200007);
+        tb.on_token(200007);
+        EXPECT_TRUE(!tb.in_thinking);
+        tb.on_token(200022);
+        tb.on_token(11);
+        tb.on_token(200023);
+        EXPECT_TRUE(!tb.in_thinking);
     });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());

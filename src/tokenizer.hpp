@@ -1109,7 +1109,7 @@ public:
     int32_t think_end_id = -1;
     // ChatML: Qwen2/2.5/3/3.5 (<|im_start|>...); DeepSeekR1: R1 / R1-Distill (<｜User｜>/<｜Assistant｜>);
     // Llama3: <|start_header_id|>...<|eot_id|>.
-    enum class ChatTemplate { Inkling, Qwen4, Ergo, ChatML, DeepSeekR1, Llama3, Gemma4 };
+    enum class ChatTemplate { Inkling, Qwen4, Ergo, ChatML, DeepSeekR1, Llama3, Gemma4, MuseGlimmer };
     ChatTemplate chat_template = ChatTemplate::Inkling;
 
     bool is_spm_bpe() const {
@@ -1143,6 +1143,9 @@ public:
     int32_t tool_call_end_id = -1;    // </tool_call> (Qwen4)
     int32_t tool_response_id = -1;
     int32_t image_token_id = 200054;
+    int32_t muse_start_id = -1;
+    int32_t muse_message_id = -1;
+    int32_t muse_eom_id = -1;
 
     bool is_stop_token(int32_t id) const {
         return id == eos_id || (eos_alt_id >= 0 && id == eos_alt_id);
@@ -1272,6 +1275,28 @@ public:
             tool_response_id = find_sp("<|tool_response>", 50);
             message_model_id = -1;
             image_token_id = find_sp("<|image|>", -1);
+            return;
+        }
+        if (tpl == ChatTemplate::MuseGlimmer) {
+            auto find_sp = [&](const std::string& s, int32_t fallback) -> int32_t {
+                return find_special_or_vocab(s, fallback);
+            };
+            bos_text = "<|begin_of_text|>";
+            bos_id = find_sp(bos_text, 200000);
+            eos_id = find_sp("<|eot|>", 200008);
+            eos_alt_id = find_sp("<|end_of_text|>", 200001);
+            end_message_id = eos_id;
+            thinking_id = -1;
+            thinking_end_id = -1;
+            content_text_id = -1;
+            invoke_tool_id = -1;
+            tool_call_end_id = -1;
+            tool_response_id = -1;
+            message_model_id = -1;
+            image_token_id = -1;
+            muse_start_id = find_sp("<|start|>", 200022);
+            muse_message_id = find_sp("<|message|>", 200023);
+            muse_eom_id = find_sp("<|eom|>", 200007);
         }
     }
 
@@ -2596,11 +2621,127 @@ public:
         return segs;
     }
 
+    static std::string muse_glimmer_escape(const std::string& s) {
+        std::string out;
+        out.reserve(s.size());
+        for (size_t i = 0; i < s.size(); ++i) {
+            if (s[i] == '<' && i + 1 < s.size() && s[i + 1] == '|') {
+                out += "< |";
+                ++i;
+            } else if (s.compare(i, 7, "<image>") == 0) {
+                out += "< image>";
+                i += 6;
+            } else if (s.compare(i, 7, "<video>") == 0) {
+                out += "< video>";
+                i += 6;
+            } else {
+                out.push_back(s[i]);
+            }
+        }
+        return out;
+    }
+
+    static std::vector<ChatSegment> render_muse_glimmer_segments(const json::Value& req) {
+        std::vector<ChatSegment> segs;
+        auto sp = [&](const std::string& s) { segs.push_back({s, true}); };
+        auto lit = [&](const std::string& s) { if (!s.empty()) segs.push_back({s, false}); };
+
+        std::string effort = "xhigh";
+        if (req.contains("reasoning_effort") && req["reasoning_effort"].is_string()) {
+            effort = req["reasoning_effort"].as_str();
+        } else if (req.contains("chat_template_kwargs") && req["chat_template_kwargs"].is_object()) {
+            const auto& ctk = req["chat_template_kwargs"];
+            if (ctk.contains("reasoning_effort") && ctk["reasoning_effort"].is_string()) {
+                effort = ctk["reasoning_effort"].as_str();
+            }
+        }
+        int strength = 512;
+        if (effort == "low") strength = 8;
+        else if (effort == "medium") strength = 32;
+        else if (effort == "high") strength = 256;
+
+        std::string instructions;
+        std::vector<const json::Value*> rest;
+        if (req.contains("messages") && req["messages"].is_array()) {
+            const auto& msgs = req["messages"].arr;
+            for (size_t i = 0; i < msgs.size(); ++i) {
+                const auto& m = msgs[i];
+                const std::string role = m["role"].as_str();
+                if (i == 0 && (role == "system" || role == "developer")) {
+                    if (m.contains("content")) instructions = muse_glimmer_escape(chat_extract_text(m["content"]));
+                } else {
+                    rest.push_back(&m);
+                }
+            }
+        }
+
+        sp("<|begin_of_text|>");
+        sp("<|start|>");
+        lit("system");
+        sp("<|message|>");
+        std::string sys_body = "Knowledge cutoff: 2026-02-28.";
+        if (!instructions.empty()) sys_body += "\n\n" + instructions;
+        sys_body += "\n\nReasoning strength: " + std::to_string(strength) + ".";
+        sys_body += "\n\nUse the appropriate recipient for each message:\n\n"
+                    "- \"self\": private reasoning and tool planning.\n"
+                    "- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n"
+                    "- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n"
+                    "# Valid recipients: \"self\", \"commentary\", \"user\".";
+        lit(sys_body);
+        sp("<|eot|>");
+
+        for (size_t i = 0; i < rest.size(); ++i) {
+            const auto& m = *rest[i];
+            const std::string role = m["role"].as_str();
+            const std::string body = m.contains("content") ? muse_glimmer_escape(chat_extract_text(m["content"])) : "";
+            if (role == "system" || role == "developer" || role == "user") {
+                sp("<|start|>");
+                lit(role);
+                sp("<|message|>");
+                lit(body);
+                sp("<|eot|>");
+            } else if (role == "assistant") {
+                std::string reasoning;
+                if (m.contains("reasoning_content") && m["reasoning_content"].is_string()) {
+                    reasoning = muse_glimmer_escape(m["reasoning_content"].as_str());
+                } else if (m.contains("reasoning") && m["reasoning"].is_string()) {
+                    reasoning = muse_glimmer_escape(m["reasoning"].as_str());
+                }
+                if (!reasoning.empty()) {
+                    sp("<|start|>");
+                    lit("assistant to=self");
+                    sp("<|message|>");
+                    lit(reasoning);
+                    sp("<|eom|>");
+                }
+                if (!body.empty() || reasoning.empty()) {
+                    sp("<|start|>");
+                    lit("assistant to=user");
+                    sp("<|message|>");
+                    lit(body);
+                    sp("<|eot|>");
+                }
+            } else if (role == "tool") {
+                const std::string tname = (m.contains("name") && m["name"].is_string()) ? m["name"].as_str() : "tool";
+                sp("<|start|>");
+                lit("tool " + muse_glimmer_escape(tname));
+                sp("<|message|>");
+                lit("<tool_output name=\"" + muse_glimmer_escape(tname) + "\">\n" + body + "\n</tool_output>");
+                sp("<|eot|>");
+            }
+        }
+
+        sp("<|start|>");
+        lit("assistant");
+        return segs;
+    }
+
     std::vector<int32_t> encode_chat(const json::Value& req, const std::vector<int>* image_token_counts = nullptr) const {
         std::vector<int32_t> ids;
         const auto segs = (chat_template == ChatTemplate::Qwen4) ? render_qwen4_chat_segments(req, image_token_counts)
             : (chat_template == ChatTemplate::Ergo) ? render_ergo_chat_segments(req)
             : (chat_template == ChatTemplate::Gemma4) ? render_gemma4_segments(req)
+            : (chat_template == ChatTemplate::MuseGlimmer) ? render_muse_glimmer_segments(req)
             : (chat_template == ChatTemplate::ChatML) ? render_chatml_segments(req, chatml_think_mode)
             : (chat_template == ChatTemplate::DeepSeekR1) ? render_deepseek_r1_segments(req)
             : (chat_template == ChatTemplate::Llama3) ? render_llama3_segments(req)

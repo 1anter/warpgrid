@@ -6,11 +6,13 @@
 #include "deepseek_server.hpp"
 #elif defined(WARPGRID_ROCM)
 #include "models/qwen4/rocm/model.hpp"
+#include "models/muse_glimmer/rocm/model.hpp"
 #include "rocm/deepseek_v41_rocm.hpp"
 #include "deepseek_server.hpp"
 #else
 #include "models/qwen4/cuda/model.hpp"
 #include "models/ergo/cuda/model.hpp"
+#include "models/muse_glimmer/cuda/model.hpp"
 #include "cuda/deepseek_v41_cuda.hpp"
 #include "deepseek_server.hpp"
 #endif
@@ -2364,6 +2366,105 @@ int main(int argc, char** argv) {
 
             ink::OpenAIServer<ink::ErgoModel> server(
                 emodel, tok, served_name, port, otlp_endpoint, api_key,
+                default_temp, default_top_p, verbose, loop_stop, default_thinking_budget,
+                default_min_p, default_dry_multiplier, default_dry_base,
+                default_dry_allowed_length, default_dry_penalty_last_n, dashboard,
+                dashboard_cors_origin, loop_action, loop_nudge, loop_tool_threshold,
+                default_top_k, default_reserve_answer_tokens);
+            server.set_bind_host(bind_host);
+            server.set_prefill_scout(scout_cfg);
+            ink::SignalShutdownGuard sig_guard(server);
+            server.run();
+            return 0;
+        }
+#endif
+#if !defined(WARPGRID_METAL)
+        if (ink::MuseGlimmerConfig::is_muse_glimmer_model_dir(model_dir)) {
+            if (served_name == "Inkling-2-Mini") served_name = "Muse-Glimmer-1.5";
+            ink::Tokenizer tok;
+            tok.load(model_dir + "/tokenizer.json");
+            tok.set_chat_template(ink::Tokenizer::ChatTemplate::MuseGlimmer);
+
+            ink::MuseGlimmerModel mgmodel;
+#if defined(WARPGRID_ROCM)
+            mgmodel.use_hip_graph = !no_graph;
+#else
+            mgmodel.use_cuda_graph = !no_graph;
+#endif
+            int mg_chunk = max_chunk_explicit ? max_chunk : 512;
+            mgmodel.load(model_dir, max_seq, mg_chunk, max_slots);
+
+            if (bench_prefill > 0) {
+                std::vector<int32_t> ptoks(bench_prefill);
+                const int vocab = std::max(2, mgmodel.cfg.vocab_size);
+                for (int i = 0; i < bench_prefill; ++i) ptoks[i] = (1000 + i % 5000) % vocab;
+                mgmodel.reset_cache(0);
+                auto t0 = std::chrono::steady_clock::now();
+                mgmodel.forward_and_greedy(ptoks.data(), bench_prefill, 0, 0);
+                auto t1 = std::chrono::steady_clock::now();
+                double s = std::chrono::duration<double>(t1 - t0).count();
+                printf("Prefill %d tokens (chunk=%d): %.3f s -> %.1f tok/s, KV %.1f MB\n",
+                       bench_prefill, mgmodel.max_batch_tokens, s, bench_prefill / s,
+                       mgmodel.kv_bytes_allocated() / 1e6);
+                return 0;
+            }
+
+            if (bench_mode) {
+                json::Value req;
+                req.type = json::Value::Object;
+                json::Value msgs;
+                msgs.type = json::Value::Array;
+                json::Value um;
+                um.type = json::Value::Object;
+                json::Value role_v;
+                role_v.type = json::Value::String;
+                role_v.str = "user";
+                json::Value content_v;
+                content_v.type = json::Value::String;
+                content_v.str = bench_prompt.empty() ? "What is the capital of France?" : bench_prompt;
+                um.obj["role"] = std::move(role_v);
+                um.obj["content"] = std::move(content_v);
+                msgs.arr.push_back(std::move(um));
+                req.obj["messages"] = std::move(msgs);
+                json::Value eff_v;
+                eff_v.type = json::Value::String;
+                eff_v.str = "low";
+                req.obj["reasoning_effort"] = std::move(eff_v);
+                auto prompt_ids = tok.encode_chat(req);
+                mgmodel.reset_cache(0);
+                auto tp0 = std::chrono::steady_clock::now();
+                int32_t next_tok = mgmodel.forward_and_greedy(prompt_ids.data(), (int)prompt_ids.size(), 0, 0);
+                auto tp1 = std::chrono::steady_clock::now();
+                int pos = (int)prompt_ids.size();
+                std::vector<int32_t> gen_ids;
+                gen_ids.push_back(next_tok);
+                auto td0 = std::chrono::steady_clock::now();
+                int gen_steps = 0;
+                for (int step = 1; step < bench_tokens; ++step) {
+                    if (tok.is_stop_token(next_tok)) break;
+                    next_tok = mgmodel.forward_and_greedy(&next_tok, 1, pos++, 0);
+                    gen_ids.push_back(next_tok);
+                    ++gen_steps;
+                }
+                auto td1 = std::chrono::steady_clock::now();
+                double ps = std::chrono::duration<double>(tp1 - tp0).count();
+                double ds = std::chrono::duration<double>(td1 - td0).count();
+                std::string text;
+                for (int32_t id : gen_ids) {
+                    if (!tok.is_stop_token(id)) text += tok.decode_token(id, false);
+                }
+                printf("Prompt (%zu tok): %.1f ms (%.1f tok/s)\n", prompt_ids.size(), ps * 1e3, prompt_ids.size() / std::max(ps, 1e-9));
+                printf("Decode (%d tok): %.1f ms (%.1f tok/s)\n", gen_steps, ds * 1e3, gen_steps / std::max(ds, 1e-9));
+                printf("Output: %s\n", text.c_str());
+                return 0;
+            }
+
+            if (!default_temp_explicit) default_temp = 1.0f;
+            if (!default_top_p_explicit) default_top_p = 0.95f;
+            if (!default_top_k_explicit) default_top_k = 64;
+
+            ink::OpenAIServer<ink::MuseGlimmerModel> server(
+                mgmodel, tok, served_name, port, otlp_endpoint, api_key,
                 default_temp, default_top_p, verbose, loop_stop, default_thinking_budget,
                 default_min_p, default_dry_multiplier, default_dry_base,
                 default_dry_allowed_length, default_dry_penalty_last_n, dashboard,
