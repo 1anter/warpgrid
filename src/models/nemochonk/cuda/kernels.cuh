@@ -1,0 +1,166 @@
+#pragma once
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+#include <cstdint>
+
+namespace ink {
+
+void launch_nemochonk_embed_broadcast(
+    const int32_t* tok_ids,
+    const __nv_bfloat16* tok_emb,
+    __nv_bfloat16* streams,
+    int T,
+    int dim,
+    int num_residuals,
+    cudaStream_t stream);
+
+void launch_nemochonk_wide_residual_read_rmsnorm(
+    const __nv_bfloat16* streams,
+    const float* read_logit,
+    const __nv_bfloat16* norm_w,
+    __nv_bfloat16* out,
+    int T,
+    int dim,
+    int num_residuals,
+    float eps,
+    cudaStream_t stream);
+
+void launch_nemochonk_wide_residual_write(
+    __nv_bfloat16* streams,
+    const __nv_bfloat16* update,
+    const __nv_bfloat16* extra_update,
+    const float* write_logit,
+    const float* retention_logit,
+    int T,
+    int dim,
+    int num_residuals,
+    float max_forget,
+    cudaStream_t stream);
+
+void launch_nemochonk_bf16_gemv(
+    const __nv_bfloat16* x,
+    const __nv_bfloat16* W,
+    __nv_bfloat16* y,
+    int N,
+    int K,
+    cudaStream_t stream);
+
+void launch_nemochonk_bf16_gemv_f32(
+    const __nv_bfloat16* x,
+    const __nv_bfloat16* W,
+    float* y,
+    int N,
+    int K,
+    cudaStream_t stream);
+
+void launch_nemochonk_mxfp8_linear(
+    const __nv_bfloat16* x,
+    const uint8_t* W_fp8,
+    const float* W_scale_f32,
+    const uint8_t* W_scale_u8,
+    __nv_bfloat16* y,
+    int T,
+    int N,
+    int K,
+    cudaStream_t stream);
+
+void launch_nemochonk_gdp_conv1d_silu(
+    const __nv_bfloat16* x_in,
+    const __nv_bfloat16* w_conv,
+    __nv_bfloat16* conv_state,
+    __nv_bfloat16* x_out,
+    int T,
+    int C,
+    int kernel_size,
+    cudaStream_t stream);
+
+void launch_nemochonk_gdp_recurrence(
+    const __nv_bfloat16* q,
+    const __nv_bfloat16* k,
+    const __nv_bfloat16* v,
+    const __nv_bfloat16* decay_in,
+    const __nv_bfloat16* beta_in,
+    const float* A_log,
+    const float* dt_bias,
+    float* ssm_state,
+    __nv_bfloat16* out,
+    int T,
+    int n_heads,
+    int d_k,
+    int d_v,
+    int num_householder,
+    bool has_lower_bound,
+    float lower_bound,
+    cudaStream_t stream);
+
+void launch_nemochonk_gdp_gated_rmsnorm(
+    const __nv_bfloat16* y_in,
+    const __nv_bfloat16* gate_in,
+    const __nv_bfloat16* o_norm_w,
+    __nv_bfloat16* out,
+    int T,
+    int n_heads,
+    int d_v,
+    float eps,
+    cudaStream_t stream);
+
+void launch_nemochonk_clamped_relu2_bf16(
+    __nv_bfloat16* x,
+    int n_elems,
+    float clamp_scale,
+    cudaStream_t stream);
+
+void launch_nemochonk_rmsnorm_bf16(
+    const __nv_bfloat16* x,
+    const __nv_bfloat16* w,
+    __nv_bfloat16* y,
+    int T,
+    int dim,
+    float eps,
+    cudaStream_t stream);
+
+void launch_nemochonk_moe_router_topk(
+    const float* logits,
+    const float* biases,
+    int32_t* topk_ids,
+    float* topk_wts,
+    int T,
+    int num_experts,
+    int topk,
+    float routed_scale,
+    bool bias_on_logits,
+    cudaStream_t stream);
+
+void launch_nemochonk_mxfp4_expert_w1_clamped_relu2(
+    const __nv_bfloat16* h_lat,
+    const int32_t* topk_ids,
+    const uint8_t* w1_packed,
+    const uint8_t* w1_scale,
+    __nv_bfloat16* inter_out,
+    int T,
+    int topk,
+    int I,
+    int D_lat,
+    float clamp_scale,
+    cudaStream_t stream);
+
+void launch_nemochonk_mxfp4_expert_w2_accum(
+    const __nv_bfloat16* inter_in,
+    const int32_t* topk_ids,
+    const float* topk_wts,
+    const uint8_t* w2_packed,
+    const uint8_t* w2_scale,
+    __nv_bfloat16* y_lat,
+    int T,
+    int topk,
+    int D_lat,
+    int I,
+    cudaStream_t stream);
+
+void launch_nemochonk_argmax_f32(
+    const float* logits,
+    int32_t* out_id,
+    int vocab_size,
+    cudaStream_t stream);
+
+} // namespace ink

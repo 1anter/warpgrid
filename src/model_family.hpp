@@ -20,6 +20,7 @@ enum class ModelFamily {
     Inkling2,        // inkling2 / inkling2_loop (first-class CUDA/Metal/ROCm Inkling2Model)
     Qwen4,           // qwen4_moe NVFP4 MoE + Gated DeltaNet (first-class CUDA/Metal/ROCm Qwen4Model)
     Ergo,            // Amazon-FMR/Ergo 1.1T/55B active MoE (first-class CUDA ErgoModel)
+    NemoChonk,
     QwenDense,       // Qwen 3.7+ (qwen3_7 / qwen3_7_moe; Qwen < 3.7 retired)
     DeepSeekDistill, // (retired: DeepSeek < 4.1 Flash blocked at detection time)
     DeepSeekV2MLA,   // DeepSeek 4.1 Flash+ / Kimi-K2 MLA + MoE (DeepSeek < 4.1 Flash retired)
@@ -33,6 +34,7 @@ inline const char* model_family_name(ModelFamily f) {
         case ModelFamily::Inkling2: return "Inkling2";
         case ModelFamily::Qwen4: return "Qwen4";
         case ModelFamily::Ergo: return "Ergo";
+        case ModelFamily::NemoChonk: return "NemoChonk";
         case ModelFamily::QwenDense: return "QwenDense";
         case ModelFamily::DeepSeekDistill: return "DeepSeekDistill";
         case ModelFamily::DeepSeekV2MLA: return "DeepSeekV2MLA";
@@ -371,6 +373,23 @@ inline ModelFamilyInfo detect_model_family(const std::string& path) {
             return detect_from_gguf(g);
         }
         std::string cfg_text;
+        if (detail::read_text_file(path + "/params.json", cfg_text)) {
+            auto root = json::parse(cfg_text);
+            if (root.is_object() &&
+                root.contains("hybrid_layer_pattern") && root["hybrid_layer_pattern"].is_string() &&
+                root.contains("gdp") && root["gdp"].is_object()) {
+                info.source = ModelSource::ConfigJson;
+                info.family = ModelFamily::NemoChonk;
+                info.arch = "nemochonk";
+                info.num_layers = root["n_layers"].as_int(0);
+                info.hidden_size = root["dim"].as_int(0);
+                info.context_length = root.contains("max_position_embeddings")
+                    ? root["max_position_embeddings"].as_i64(0) : 0;
+                info.is_moe = root.contains("moe") && root["moe"].is_object();
+                info.hybrid_linear_attention = true;
+                return info;
+            }
+        }
         if (!detail::read_text_file(path + "/config.json", cfg_text)) {
             info.note = "no config.json or GGUF file at " + path;
             return info;

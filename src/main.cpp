@@ -11,6 +11,7 @@
 #else
 #include "models/qwen4/cuda/model.hpp"
 #include "models/ergo/cuda/model.hpp"
+#include "models/nemochonk/cuda/model.hpp"
 #include "cuda/deepseek_v41_cuda.hpp"
 #include "deepseek_server.hpp"
 #endif
@@ -2364,6 +2365,62 @@ int main(int argc, char** argv) {
 
             ink::OpenAIServer<ink::ErgoModel> server(
                 emodel, tok, served_name, port, otlp_endpoint, api_key,
+                default_temp, default_top_p, verbose, loop_stop, default_thinking_budget,
+                default_min_p, default_dry_multiplier, default_dry_base,
+                default_dry_allowed_length, default_dry_penalty_last_n, dashboard,
+                dashboard_cors_origin, loop_action, loop_nudge, loop_tool_threshold,
+                default_top_k, default_reserve_answer_tokens);
+            server.set_bind_host(bind_host);
+            server.set_prefill_scout(scout_cfg);
+            ink::SignalShutdownGuard sig_guard(server);
+            server.run();
+            return 0;
+        }
+        if (ink::NemoChonkConfig::is_nemochonk_model_dir(model_dir)) {
+            if (served_name == "Inkling-2-Mini") served_name = "NemoChonk";
+            ink::Tokenizer tok;
+            std::string tok_path = model_dir + "/tekken.json";
+            tok.load_tekken(tok_path);
+            tok.set_chat_template(ink::Tokenizer::ChatTemplate::Mistral5);
+
+            ink::NemoChonkModel nmodel;
+            nmodel.use_cuda_graph = !no_graph;
+            int nc_chunk = max_chunk_explicit ? max_chunk : 512;
+            nmodel.load(model_dir, max_seq, nc_chunk, max_slots);
+
+            if (bench_mode) {
+                std::string prompt = "<s>[INST]What is the capital of France?[/INST]";
+                auto pids = tok.encode(prompt, true);
+                nmodel.reset_cache(0);
+                auto t0 = std::chrono::steady_clock::now();
+                int32_t next_tok = nmodel.forward_and_greedy(pids.data(), (int)pids.size(), 0, 0);
+                auto t1 = std::chrono::steady_clock::now();
+                double prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+                std::vector<int32_t> gen;
+                gen.push_back(next_tok);
+                int pos = (int)pids.size();
+                auto d0 = std::chrono::steady_clock::now();
+                for (int step = 1; step < bench_tokens; ++step) {
+                    if (tok.is_stop_token(next_tok)) break;
+                    next_tok = nmodel.forward_and_greedy(&next_tok, 1, pos, 0);
+                    gen.push_back(next_tok);
+                    ++pos;
+                }
+                auto d1 = std::chrono::steady_clock::now();
+                double dec_s = std::chrono::duration<double>(d1 - d0).count();
+                int dec_n = (int)gen.size() > 1 ? (int)gen.size() - 1 : 0;
+                fprintf(stderr, "[nemochonk bench] prefill=%zu tok in %.2f ms (%.1f tok/s), decode=%d tok in %.3f s (%.2f tok/s)\n",
+                        pids.size(), prefill_ms, prefill_ms > 0 ? pids.size() * 1000.0 / prefill_ms : 0.0,
+                        dec_n, dec_s, dec_s > 0 ? dec_n / dec_s : 0.0);
+                fprintf(stderr, "[nemochonk bench] output: %s\n", tok.decode(gen, false).c_str());
+                return 0;
+            }
+
+            if (!default_temp_explicit) default_temp = 0.0f;
+            if (!default_top_p_explicit) default_top_p = 1.0f;
+
+            ink::OpenAIServer<ink::NemoChonkModel> server(
+                nmodel, tok, served_name, port, otlp_endpoint, api_key,
                 default_temp, default_top_p, verbose, loop_stop, default_thinking_budget,
                 default_min_p, default_dry_multiplier, default_dry_base,
                 default_dry_allowed_length, default_dry_penalty_last_n, dashboard,

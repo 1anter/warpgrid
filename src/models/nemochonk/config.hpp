@@ -1,0 +1,432 @@
+#pragma once
+#include "json.hpp"
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace ink {
+
+enum class NemoChonkMixerType {
+    GDP,
+    DSA,
+};
+
+enum class NemoChonkFfnType {
+    None,
+    Dense,
+    MoE,
+};
+
+enum class NemoChonkDsaSharing {
+    Off,
+    Full,
+    Shared,
+};
+
+enum class NemoChonkRouterBiasSpace {
+    Score,
+    Logit,
+};
+
+struct NemoChonkGdpConfig {
+    int n_qk_heads = 24;
+    int n_v_heads = 24;
+    int qk_head_dim = 128;
+    int v_head_dim = 64;
+    int conv_kernel_size = 4;
+    int num_householder = 3;
+    std::string output_gate = "mamba2";
+    std::string decay_activation = "softplus";
+    bool has_decay_lower_bound = false;
+    float decay_lower_bound = 0.0f;
+
+    int q_dim() const { return n_qk_heads * qk_head_dim; }
+    int k_dim() const { return n_qk_heads * num_householder * qk_head_dim; }
+    int v_dim() const { return n_v_heads * num_householder * v_head_dim; }
+    int out_dim() const { return n_v_heads * v_head_dim; }
+    int conv_dim() const { return q_dim() + k_dim() + v_dim(); }
+};
+
+struct NemoChonkDsaConfig {
+    int topk = 2048;
+    int n_heads = 4;
+    int head_dim = 128;
+    float norm_eps = 1e-6f;
+    bool fp8_indexer = true;
+    bool fp8_kv_cache = true;
+    std::vector<NemoChonkDsaSharing> sublayer_sharing;
+};
+
+struct NemoChonkMoeConfig {
+    int num_experts = 512;
+    int num_experts_per_tok = 10;
+    float routed_scale = 3.16f;
+    int expert_hidden_dim = 4096;
+    int expert_latent_dim = 768;
+    int num_shared_experts = 1;
+    bool expert_latent_rms_norm = true;
+    bool shortcut_moe_pos1 = true;
+    bool use_load_balancing_bias = true;
+    NemoChonkRouterBiasSpace router_bias_space = NemoChonkRouterBiasSpace::Score;
+};
+
+struct NemoChonkBlockSpec {
+    int block_idx = 0;
+    int mixer_sublayer = -1;
+    int ffn_sublayer = -1;
+    NemoChonkMixerType mixer = NemoChonkMixerType::GDP;
+    NemoChonkFfnType ffn = NemoChonkFfnType::None;
+    NemoChonkDsaSharing dsa_sharing = NemoChonkDsaSharing::Off;
+    int dsa_indexer_source_block = -1;
+    int gdp_idx = -1;
+    int dsa_idx = -1;
+    int dsa_indexer_idx = -1;
+    int moe_idx = -1;
+};
+
+struct NemoChonkConfig {
+    int dim = 3072;
+    int n_layers = 72;
+    int head_dim = 256;
+    int hidden_dim = 12288;
+    int n_heads = 16;
+    int n_kv_heads = 1;
+    float norm_eps = 1e-5f;
+    int vocab_size = 262144;
+    int unpadded_vocab_size = 262144;
+    int sliding_window_size = 0;
+    int rel_extent = 0;
+    float final_logit_softcapping = 0.0f;
+    int64_t max_position_embeddings = 1048576;
+    std::string hybrid_layer_pattern;
+    float clamped_relu2_scale = 16.0f;
+    bool unemb_logits_in_fp32 = true;
+    int num_residuals = 3;
+    float max_forget = 0.1f;
+
+    NemoChonkGdpConfig gdp;
+    NemoChonkDsaConfig dsa;
+    NemoChonkMoeConfig moe;
+
+    std::vector<int> sublayer_blocks;
+    std::vector<NemoChonkBlockSpec> blocks;
+    int num_gdp_blocks = 0;
+    int num_dsa_blocks = 0;
+    int num_dsa_indexers = 0;
+    int num_moe_blocks = 0;
+    int num_dense_ffn_blocks = 0;
+
+    static bool is_nemochonk_model_dir(const std::string& model_dir) {
+        std::error_code ec;
+        std::string path = model_dir + "/params.json";
+        if (!std::filesystem::is_regular_file(path, ec)) return false;
+        std::ifstream f(path, std::ios::binary);
+        if (!f) return false;
+        std::stringstream ss;
+        ss << f.rdbuf();
+        try {
+            auto root = json::parse(ss.str());
+            if (!root.is_object()) return false;
+            return root.contains("hybrid_layer_pattern") && root["hybrid_layer_pattern"].is_string() &&
+                   root.contains("gdp") && root["gdp"].is_object();
+        } catch (...) {
+            return false;
+        }
+    }
+
+    static NemoChonkConfig from_json(const json::Value& root) {
+        if (!root.is_object()) throw std::runtime_error("NemoChonk params.json root is not an object");
+        NemoChonkConfig cfg;
+        cfg.dim = root["dim"].as_int(cfg.dim);
+        cfg.n_layers = root["n_layers"].as_int(cfg.n_layers);
+        cfg.head_dim = root["head_dim"].as_int(cfg.head_dim);
+        cfg.hidden_dim = root["hidden_dim"].as_int(cfg.hidden_dim);
+        cfg.n_heads = root["n_heads"].as_int(cfg.n_heads);
+        cfg.n_kv_heads = root["n_kv_heads"].as_int(cfg.n_kv_heads);
+        cfg.norm_eps = (float)root["norm_eps"].as_double(cfg.norm_eps);
+        cfg.vocab_size = root["vocab_size"].as_int(cfg.vocab_size);
+        cfg.unpadded_vocab_size = cfg.vocab_size;
+        if (root.contains("max_position_embeddings")) {
+            cfg.max_position_embeddings = root["max_position_embeddings"].as_i64(cfg.max_position_embeddings);
+        }
+        if (root.contains("hybrid_layer_pattern") && root["hybrid_layer_pattern"].is_string()) {
+            cfg.hybrid_layer_pattern = root["hybrid_layer_pattern"].as_str();
+        }
+        if (root.contains("squared_relu_tanh_clamp_scale") && !root["squared_relu_tanh_clamp_scale"].is_null()) {
+            cfg.clamped_relu2_scale = (float)root["squared_relu_tanh_clamp_scale"].as_double(cfg.clamped_relu2_scale);
+        }
+        if (root.contains("unemb_logits_in_fp32") && root["unemb_logits_in_fp32"].is_bool()) {
+            cfg.unemb_logits_in_fp32 = root["unemb_logits_in_fp32"].as_bool();
+        }
+
+        if (root.contains("residual") && root["residual"].is_object()) {
+            const auto& res = root["residual"];
+            if (res.contains("wide_residual") && res["wide_residual"].is_object()) {
+                const auto& wr = res["wide_residual"];
+                cfg.num_residuals = wr["num_residuals"].as_int(cfg.num_residuals);
+                if (wr.contains("retention") && wr["retention"].is_object()) {
+                    cfg.max_forget = (float)wr["retention"]["max_forget"].as_double(cfg.max_forget);
+                }
+            }
+        }
+
+        if (root.contains("gdp") && root["gdp"].is_object()) {
+            const auto& g = root["gdp"];
+            cfg.gdp.n_qk_heads = g["n_qk_heads"].as_int(cfg.gdp.n_qk_heads);
+            cfg.gdp.n_v_heads = g["n_v_heads"].as_int(cfg.gdp.n_v_heads);
+            cfg.gdp.qk_head_dim = g["qk_head_dim"].as_int(cfg.gdp.qk_head_dim);
+            cfg.gdp.v_head_dim = g["v_head_dim"].as_int(cfg.gdp.v_head_dim);
+            cfg.gdp.conv_kernel_size = g["conv_kernel_size"].as_int(cfg.gdp.conv_kernel_size);
+            cfg.gdp.num_householder = g["num_householder"].as_int(cfg.gdp.num_householder);
+            if (g.contains("output_gate") && g["output_gate"].is_string()) {
+                cfg.gdp.output_gate = g["output_gate"].as_str();
+            }
+            if (g.contains("decay") && g["decay"].is_object()) {
+                const auto& dec = g["decay"];
+                if (dec.contains("activation") && dec["activation"].is_string()) {
+                    cfg.gdp.decay_activation = dec["activation"].as_str();
+                }
+                if (dec.contains("lower_bound") && !dec["lower_bound"].is_null()) {
+                    cfg.gdp.has_decay_lower_bound = true;
+                    cfg.gdp.decay_lower_bound = (float)dec["lower_bound"].as_double(0.0);
+                }
+            }
+        }
+
+        if (root.contains("dsa") && root["dsa"].is_object()) {
+            const auto& d = root["dsa"];
+            cfg.dsa.topk = d["topk"].as_int(cfg.dsa.topk);
+            cfg.dsa.n_heads = d["n_heads"].as_int(cfg.dsa.n_heads);
+            cfg.dsa.head_dim = d["head_dim"].as_int(cfg.dsa.head_dim);
+            cfg.dsa.norm_eps = (float)d["norm_eps"].as_double(cfg.dsa.norm_eps);
+            if (d.contains("fp8_indexer") && d["fp8_indexer"].is_bool()) {
+                cfg.dsa.fp8_indexer = d["fp8_indexer"].as_bool();
+            }
+            if (d.contains("fp8_kv_cache") && d["fp8_kv_cache"].is_bool()) {
+                cfg.dsa.fp8_kv_cache = d["fp8_kv_cache"].as_bool();
+            }
+            if (d.contains("sharing") && d["sharing"].is_string()) {
+                std::stringstream ss(d["sharing"].as_str());
+                std::string tok;
+                while (std::getline(ss, tok, ',')) {
+                    if (tok == "full") cfg.dsa.sublayer_sharing.push_back(NemoChonkDsaSharing::Full);
+                    else if (tok == "shared") cfg.dsa.sublayer_sharing.push_back(NemoChonkDsaSharing::Shared);
+                    else cfg.dsa.sublayer_sharing.push_back(NemoChonkDsaSharing::Off);
+                }
+            }
+        }
+
+        if (root.contains("moe") && root["moe"].is_object()) {
+            const auto& m = root["moe"];
+            cfg.moe.num_experts = m["num_experts"].as_int(cfg.moe.num_experts);
+            cfg.moe.num_experts_per_tok = m["num_experts_per_tok"].as_int(cfg.moe.num_experts_per_tok);
+            cfg.moe.routed_scale = (float)m["routed_scale"].as_double(cfg.moe.routed_scale);
+            cfg.moe.expert_hidden_dim = m["expert_hidden_dim"].as_int(cfg.moe.expert_hidden_dim);
+            cfg.moe.expert_latent_dim = m["expert_latent_dim"].as_int(cfg.moe.expert_latent_dim);
+            cfg.moe.num_shared_experts = m["num_shared_experts"].as_int(cfg.moe.num_shared_experts);
+            if (m.contains("expert_latent_rms_norm") && m["expert_latent_rms_norm"].is_bool()) {
+                cfg.moe.expert_latent_rms_norm = m["expert_latent_rms_norm"].as_bool();
+            }
+            if (m.contains("shortcut_moe_pos1") && m["shortcut_moe_pos1"].is_bool()) {
+                cfg.moe.shortcut_moe_pos1 = m["shortcut_moe_pos1"].as_bool();
+            }
+            if (m.contains("use_load_balancing_bias") && m["use_load_balancing_bias"].is_bool()) {
+                cfg.moe.use_load_balancing_bias = m["use_load_balancing_bias"].as_bool();
+            }
+            if (m.contains("router_bias_space") && m["router_bias_space"].is_string()) {
+                const std::string& bs = m["router_bias_space"].as_str();
+                if (bs == "logit") cfg.moe.router_bias_space = NemoChonkRouterBiasSpace::Logit;
+                else cfg.moe.router_bias_space = NemoChonkRouterBiasSpace::Score;
+            }
+        }
+
+        cfg.build_block_layout();
+        return cfg;
+    }
+
+    static NemoChonkConfig from_json_str(const std::string& s) {
+        return from_json(json::parse(s));
+    }
+
+    static NemoChonkConfig load_from_dir(const std::string& model_dir) {
+        std::string path = model_dir + "/params.json";
+        std::ifstream f(path, std::ios::binary);
+        if (!f) throw std::runtime_error("Cannot open " + path);
+        std::stringstream ss;
+        ss << f.rdbuf();
+        return from_json_str(ss.str());
+    }
+
+    void build_block_layout() {
+        sublayer_blocks.clear();
+        blocks.clear();
+        num_gdp_blocks = 0;
+        num_dsa_blocks = 0;
+        num_dsa_indexers = 0;
+        num_moe_blocks = 0;
+        num_dense_ffn_blocks = 0;
+
+        if (hybrid_layer_pattern.empty()) {
+            throw std::runtime_error("NemoChonkConfig: hybrid_layer_pattern is empty");
+        }
+        sublayer_blocks.resize(hybrid_layer_pattern.size(), -1);
+        int cur_block = -1;
+        int last_full_dsa_block = -1;
+        int last_full_dsa_indexer_idx = -1;
+
+        for (size_t s = 0; s < hybrid_layer_pattern.size(); ++s) {
+            char ch = hybrid_layer_pattern[s];
+            if (ch == 'M' || ch == '*') {
+                ++cur_block;
+                NemoChonkBlockSpec spec;
+                spec.block_idx = cur_block;
+                spec.mixer_sublayer = (int)s;
+                spec.mixer = (ch == 'M') ? NemoChonkMixerType::GDP : NemoChonkMixerType::DSA;
+                if (ch == 'M') {
+                    spec.gdp_idx = num_gdp_blocks++;
+                } else {
+                    spec.dsa_idx = num_dsa_blocks++;
+                    NemoChonkDsaSharing sh = NemoChonkDsaSharing::Full;
+                    if (s < dsa.sublayer_sharing.size()) sh = dsa.sublayer_sharing[s];
+                    spec.dsa_sharing = sh;
+                    if (sh == NemoChonkDsaSharing::Full) {
+                        spec.dsa_indexer_idx = num_dsa_indexers++;
+                        spec.dsa_indexer_source_block = cur_block;
+                        last_full_dsa_block = cur_block;
+                        last_full_dsa_indexer_idx = spec.dsa_indexer_idx;
+                    } else if (sh == NemoChonkDsaSharing::Shared) {
+                        spec.dsa_indexer_idx = last_full_dsa_indexer_idx;
+                        spec.dsa_indexer_source_block = last_full_dsa_block;
+                    }
+                }
+                blocks.push_back(spec);
+                sublayer_blocks[s] = cur_block;
+            } else if (ch == '-' || ch == 'E') {
+                if (cur_block < 0) {
+                    throw std::runtime_error("NemoChonkConfig: FFN sublayer before first mixer");
+                }
+                auto& spec = blocks[(size_t)cur_block];
+                spec.ffn_sublayer = (int)s;
+                if (ch == '-') {
+                    spec.ffn = NemoChonkFfnType::Dense;
+                    ++num_dense_ffn_blocks;
+                } else {
+                    spec.ffn = NemoChonkFfnType::MoE;
+                    spec.moe_idx = num_moe_blocks++;
+                }
+                sublayer_blocks[s] = cur_block;
+            } else {
+                throw std::runtime_error(std::string("NemoChonkConfig: unexpected pattern char: ") + ch);
+            }
+        }
+    }
+};
+
+inline float nemochonk_round_bf16_f32(float x) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &x, sizeof(bits));
+    if ((bits & 0x7FFFFFFFu) > 0x7F800000u) return x;
+    uint32_t lsb = (bits >> 16) & 1u;
+    bits = (bits + 0x7FFFu + lsb) & 0xFFFF0000u;
+    float out = 0.0f;
+    std::memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+inline float nemochonk_clamped_relu2(float x, float clamp_scale = 16.0f) {
+    float c = clamp_scale * std::tanh(x / clamp_scale);
+    float cb = nemochonk_round_bf16_f32(c);
+    float r = cb > 0.0f ? cb : 0.0f;
+    return r * r;
+}
+
+inline void nemochonk_wide_residual_write_ref(
+    float* streams,
+    int dim,
+    int num_residuals,
+    float update_val,
+    const float* write_logit,
+    const float* retention_logit,
+    float max_forget) {
+    auto sigmoid = [](float v) -> float { return 1.0f / (1.0f + std::exp(-v)); };
+    for (int s = 0; s < num_residuals; ++s) {
+        float w = 2.0f * sigmoid(write_logit[s]);
+        float r = 1.0f - max_forget * sigmoid(-retention_logit[s]);
+        for (int d = 0; d < dim; ++d) {
+            streams[s * dim + d] = r * streams[s * dim + d] + w * update_val;
+        }
+    }
+}
+
+inline void nemochonk_route_topk_ref(
+    const float* logits,
+    const float* biases,
+    int num_experts,
+    int topk,
+    float routed_scale,
+    NemoChonkRouterBiasSpace bias_space,
+    int32_t* out_ids,
+    float* out_weights) {
+    std::vector<float> scores((size_t)num_experts);
+    std::vector<float> keys((size_t)num_experts);
+    for (int e = 0; e < num_experts; ++e) {
+        float s = 1.0f / (1.0f + std::exp(-logits[e]));
+        scores[(size_t)e] = s;
+        float b = biases ? biases[e] : 0.0f;
+        keys[(size_t)e] = (bias_space == NemoChonkRouterBiasSpace::Logit) ? (logits[e] + b) : (s + b);
+    }
+    std::vector<int32_t> order((size_t)num_experts);
+    for (int e = 0; e < num_experts; ++e) order[(size_t)e] = e;
+    std::partial_sort(
+        order.begin(),
+        order.begin() + topk,
+        order.end(),
+        [&](int32_t a, int32_t b) {
+            if (keys[(size_t)a] != keys[(size_t)b]) return keys[(size_t)a] > keys[(size_t)b];
+            return a < b;
+        });
+    float sum = 0.0f;
+    for (int k = 0; k < topk; ++k) {
+        out_ids[k] = order[(size_t)k];
+        sum += scores[(size_t)order[(size_t)k]];
+    }
+    float inv_sum = (sum > 0.0f) ? (routed_scale / sum) : 0.0f;
+    for (int k = 0; k < topk; ++k) {
+        out_weights[k] = scores[(size_t)out_ids[k]] * inv_sum;
+    }
+}
+
+inline float nemochonk_mxfp4_e2m1(uint8_t nibble) {
+    static constexpr float kLut[16] = {
+        0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+    };
+    return kLut[nibble & 0x0Fu];
+}
+
+inline float nemochonk_e8m0_to_f32(uint8_t exp_bits) {
+    uint32_t u = (uint32_t)exp_bits << 23;
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+inline float nemochonk_ue8m0_upward_po2_scale(float amax, float amax_floor = 1e-10f) {
+    float a = amax > amax_floor ? amax : amax_floor;
+    float s = a / 448.0f;
+    uint32_t u = 0;
+    std::memcpy(&u, &s, sizeof(u));
+    u = (u + 0x007FFFFFu) & 0x7F800000u;
+    float out = 0.0f;
+    std::memcpy(&out, &u, sizeof(out));
+    return out;
+}
+
+}

@@ -125,6 +125,7 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "models/qwen4/rocm/nvfp4_gfx11.hpp"
 #include "models/qwen4/loop_sidecar.hpp"
 #include "models/ergo/config.hpp"
+#include "models/nemochonk/config.hpp"
 #include "models/ergo/hicache.hpp"
 #include "models/ergo/hot_experts.hpp"
 #include "models/ergo/cuda/cpu_expert.hpp"
@@ -25764,6 +25765,254 @@ int main(int argc, char** argv) {
         EXPECT_EQ(ink::deepseek_v41_exact_decoder_suffix_min_rows(2048, 40, 20), 42988);
         EXPECT_EQ(ink::deepseek_v41_exact_decoder_suffix_min_rows(128, 40, 0), 0);
         EXPECT_EQ(ink::deepseek_v41_exact_decoder_suffix_min_rows(0, 40, 20), 0);
+    });
+    run_test("nemochonk_config_nano_and_flash", []() {
+        const std::string nano_json = R"({
+            "dim": 3072,
+            "n_layers": 72,
+            "head_dim": 256,
+            "hidden_dim": 12288,
+            "n_heads": 16,
+            "n_kv_heads": 1,
+            "norm_eps": 1e-05,
+            "vocab_size": 262144,
+            "max_position_embeddings": 1048576,
+            "hybrid_layer_pattern": "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-",
+            "squared_relu_tanh_clamp_scale": 16.0,
+            "unemb_logits_in_fp32": true,
+            "gdp": {
+                "n_qk_heads": 24,
+                "n_v_heads": 24,
+                "qk_head_dim": 128,
+                "v_head_dim": 64,
+                "conv_kernel_size": 4,
+                "output_gate": "mamba2",
+                "decay": { "activation": "softplus", "lower_bound": null },
+                "num_householder": 3
+            },
+            "dsa": {
+                "topk": 2048,
+                "n_heads": 4,
+                "head_dim": 128,
+                "norm_eps": 1e-06,
+                "sharing": "off,off,off,off,off,full,off,off,off,off,off,off,full,off,off,off,off,off,off,off,off,full,off,off,off,off,off,off,off,off,full,off,off,off,off,off,off,off,off,full,off,off,off,off,off,off,off,off,full,off,off,off,off,off,off,off,off,full,off,off,off,off,off,off,full,off,off,off,off,off,off,off",
+                "fp8_indexer": true,
+                "fp8_kv_cache": true
+            },
+            "moe": {
+                "num_experts": 512,
+                "num_experts_per_tok": 10,
+                "routed_scale": 3.16,
+                "expert_hidden_dim": 4096,
+                "num_shared_experts": 1,
+                "expert_latent_dim": 768,
+                "expert_latent_rms_norm": true,
+                "shortcut_moe_pos1": true,
+                "router_bias_space": "score"
+            },
+            "residual": {
+                "wide_residual": {
+                    "num_residuals": 3,
+                    "retention": { "max_forget": 0.1 }
+                }
+            }
+        })";
+        auto cfg = ink::NemoChonkConfig::from_json_str(nano_json);
+        EXPECT_EQ(cfg.dim, 3072);
+        EXPECT_EQ(cfg.n_layers, 72);
+        EXPECT_EQ(cfg.head_dim, 256);
+        EXPECT_EQ(cfg.hidden_dim, 12288);
+        EXPECT_EQ(cfg.n_heads, 16);
+        EXPECT_EQ(cfg.n_kv_heads, 1);
+        EXPECT_EQ(cfg.vocab_size, 262144);
+        EXPECT_EQ(cfg.num_residuals, 3);
+        EXPECT_TRUE(std::fabs(cfg.max_forget - 0.1f) < 1e-6f);
+        EXPECT_TRUE(std::fabs(cfg.clamped_relu2_scale - 16.0f) < 1e-6f);
+        EXPECT_TRUE(cfg.unemb_logits_in_fp32);
+        EXPECT_EQ(cfg.gdp.n_qk_heads, 24);
+        EXPECT_EQ(cfg.gdp.n_v_heads, 24);
+        EXPECT_EQ(cfg.gdp.qk_head_dim, 128);
+        EXPECT_EQ(cfg.gdp.v_head_dim, 64);
+        EXPECT_EQ(cfg.gdp.conv_kernel_size, 4);
+        EXPECT_EQ(cfg.gdp.num_householder, 3);
+        EXPECT_EQ(cfg.dsa.topk, 2048);
+        EXPECT_EQ(cfg.dsa.n_heads, 4);
+        EXPECT_EQ(cfg.dsa.head_dim, 128);
+        EXPECT_TRUE(cfg.dsa.fp8_indexer);
+        EXPECT_TRUE(cfg.dsa.fp8_kv_cache);
+        EXPECT_EQ(cfg.moe.num_experts, 512);
+        EXPECT_EQ(cfg.moe.num_experts_per_tok, 10);
+        EXPECT_TRUE(std::fabs(cfg.moe.routed_scale - 3.16f) < 1e-5f);
+        EXPECT_EQ(cfg.moe.expert_hidden_dim, 4096);
+        EXPECT_EQ(cfg.moe.expert_latent_dim, 768);
+        EXPECT_EQ(cfg.moe.router_bias_space, ink::NemoChonkRouterBiasSpace::Score);
+        EXPECT_EQ((int)cfg.sublayer_blocks.size(), 72);
+        EXPECT_EQ(cfg.sublayer_blocks[0], 0);
+        EXPECT_EQ(cfg.sublayer_blocks[1], 0);
+        EXPECT_EQ(cfg.sublayer_blocks[4], 2);
+        EXPECT_EQ(cfg.sublayer_blocks[5], 3);
+        EXPECT_EQ(cfg.sublayer_blocks[6], 3);
+        EXPECT_EQ(cfg.blocks[0].mixer, ink::NemoChonkMixerType::GDP);
+        EXPECT_EQ(cfg.blocks[0].ffn, ink::NemoChonkFfnType::Dense);
+        EXPECT_EQ(cfg.blocks[2].mixer, ink::NemoChonkMixerType::GDP);
+        EXPECT_EQ(cfg.blocks[2].ffn, ink::NemoChonkFfnType::None);
+        EXPECT_EQ(cfg.blocks[3].mixer, ink::NemoChonkMixerType::DSA);
+        EXPECT_EQ(cfg.blocks[3].ffn, ink::NemoChonkFfnType::MoE);
+        EXPECT_EQ(cfg.blocks[3].dsa_sharing, ink::NemoChonkDsaSharing::Full);
+        EXPECT_EQ(cfg.num_dsa_blocks, 8);
+        EXPECT_EQ(cfg.num_gdp_blocks, 32);
+        EXPECT_EQ(cfg.num_moe_blocks, 28);
+        EXPECT_EQ(cfg.num_dense_ffn_blocks, 4);
+
+        const std::string flash_json = R"({
+            "dim": 5120,
+            "n_layers": 6,
+            "head_dim": 256,
+            "hidden_dim": 16384,
+            "n_heads": 32,
+            "n_kv_heads": 1,
+            "norm_eps": 1e-05,
+            "vocab_size": 262144,
+            "max_position_embeddings": 1048576,
+            "hybrid_layer_pattern": "M-*E*E",
+            "gdp": { "n_qk_heads": 32, "n_v_heads": 32, "qk_head_dim": 128, "v_head_dim": 64, "conv_kernel_size": 4, "num_householder": 3 },
+            "dsa": { "topk": 2048, "n_heads": 8, "head_dim": 128, "norm_eps": 1e-06, "sharing": "off,off,full,off,shared,off", "fp8_indexer": true, "fp8_kv_cache": true },
+            "moe": { "num_experts": 512, "num_experts_per_tok": 10, "routed_scale": 3.16, "expert_hidden_dim": 4096, "num_shared_experts": 1, "expert_latent_dim": 1024, "router_bias_space": "logit" },
+            "residual": { "wide_residual": { "num_residuals": 3, "retention": { "max_forget": 0.1 } } }
+        })";
+        auto fcfg = ink::NemoChonkConfig::from_json_str(flash_json);
+        EXPECT_EQ(fcfg.moe.router_bias_space, ink::NemoChonkRouterBiasSpace::Logit);
+        EXPECT_EQ((int)fcfg.blocks.size(), 3);
+        EXPECT_EQ(fcfg.blocks[1].dsa_sharing, ink::NemoChonkDsaSharing::Full);
+        EXPECT_EQ(fcfg.blocks[2].dsa_sharing, ink::NemoChonkDsaSharing::Shared);
+        EXPECT_EQ(fcfg.blocks[2].dsa_indexer_source_block, 1);
+
+        namespace fs = std::filesystem;
+        fs::path tmp = fs::temp_directory_path() / "wg_test_nemochonk_detect";
+        fs::create_directories(tmp);
+        {
+            std::ofstream ofs(tmp / "params.json");
+            ofs << nano_json;
+        }
+        auto fam = ink::detect_model_family(tmp.string());
+        EXPECT_EQ(fam.family, ink::ModelFamily::NemoChonk);
+        EXPECT_TRUE(ink::NemoChonkConfig::is_nemochonk_model_dir(tmp.string()));
+        fs::remove_all(tmp);
+    });
+    run_test("nemochonk_tekken_tokenizer_and_chat_template", []() {
+        namespace fs = std::filesystem;
+        fs::path tmp = fs::temp_directory_path() / "wg_test_tekken_tok";
+        fs::create_directories(tmp);
+        const std::string b64_chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        auto b64_enc = [&](const std::string& in) -> std::string {
+            std::string out;
+            int val = 0, valb = -6;
+            for (unsigned char c : in) {
+                val = (val << 8) + c;
+                valb += 8;
+                while (valb >= 0) {
+                    out.push_back(b64_chars[(val >> valb) & 0x3F]);
+                    valb -= 6;
+                }
+            }
+            if (valb > -6) out.push_back(b64_chars[((val << 8) >> (valb + 8)) & 0x3F]);
+            while (out.size() % 4) out.push_back('=');
+            return out;
+        };
+        std::ostringstream js;
+        js << "{\"config\":{\"default_num_special_tokens\":100,\"num_vocab_tokens\":360},\"special_tokens\":[";
+        js << "{\"rank\":0,\"token_str\":\"<unk>\",\"is_control\":true},";
+        js << "{\"rank\":1,\"token_str\":\"<s>\",\"is_control\":true},";
+        js << "{\"rank\":2,\"token_str\":\"</s>\",\"is_control\":true},";
+        js << "{\"rank\":3,\"token_str\":\"[INST]\",\"is_control\":true},";
+        js << "{\"rank\":4,\"token_str\":\"[/INST]\",\"is_control\":true},";
+        js << "{\"rank\":9,\"token_str\":\"[TOOL_CALLS]\",\"is_control\":true},";
+        js << "{\"rank\":17,\"token_str\":\"[SYSTEM_PROMPT]\",\"is_control\":true},";
+        js << "{\"rank\":18,\"token_str\":\"[/SYSTEM_PROMPT]\",\"is_control\":true},";
+        js << "{\"rank\":32,\"token_str\":\"[ARGS]\",\"is_control\":true},";
+        js << "{\"rank\":34,\"token_str\":\"[THINK]\",\"is_control\":false},";
+        js << "{\"rank\":35,\"token_str\":\"[/THINK]\",\"is_control\":false},";
+        js << "{\"rank\":36,\"token_str\":\"[MODEL_SETTINGS]\",\"is_control\":true},";
+        js << "{\"rank\":37,\"token_str\":\"[/MODEL_SETTINGS]\",\"is_control\":true}";
+        js << "],\"vocab\":[";
+        for (int b = 0; b < 256; ++b) {
+            std::string s(1, (char)b);
+            if (b > 0) js << ",";
+            js << "{\"rank\":" << b << ",\"token_bytes\":\"" << b64_enc(s) << "\"}";
+        }
+        const char* extra[] = {"He", "ll", "Hel", "Hell", "Hello", " w", " wo", " wor", " worl", " world"};
+        for (int i = 0; i < 10; ++i) {
+            js << ",{\"rank\":" << (256 + i) << ",\"token_bytes\":\"" << b64_enc(extra[i]) << "\"}";
+        }
+        js << "]}";
+        const std::string tok_path = (tmp / "tekken.json").string();
+        {
+            std::ofstream ofs(tok_path);
+            ofs << js.str();
+        }
+        ink::Tokenizer tok;
+        tok.load_tekken(tok_path);
+        tok.set_chat_template(ink::Tokenizer::ChatTemplate::Mistral5);
+        EXPECT_EQ(tok.bos_id, 1);
+        EXPECT_EQ(tok.eos_id, 2);
+        EXPECT_EQ(tok.thinking_id, 34);
+        EXPECT_EQ(tok.thinking_end_id, 35);
+        EXPECT_EQ(tok.invoke_tool_id, 9);
+
+        auto ids = tok.encode("<s>[INST]Hello world![/INST]");
+        EXPECT_TRUE(ids.size() == 6);
+        EXPECT_EQ(ids[0], 1);
+        EXPECT_EQ(ids[1], 3);
+        EXPECT_EQ(ids[2], 100 + 260);
+        EXPECT_EQ(ids[3], 100 + 265);
+        EXPECT_EQ(ids[4], 100 + (int)'!');
+        EXPECT_EQ(ids[5], 4);
+        EXPECT_EQ(tok.decode(ids, true), "Hello world!");
+        EXPECT_EQ(tok.decode(ids, false), "<s>[INST]Hello world![/INST]");
+
+        std::string fn, fa;
+        EXPECT_TRUE(tok.parse_tool_call("get_weather[ARGS]{\"city\":\"Paris\"}", fn, fa));
+        EXPECT_EQ(fn, "get_weather");
+        EXPECT_EQ(fa, "{\"city\":\"Paris\"}");
+        fs::remove_all(tmp);
+    });
+    run_test("nemochonk_math_wide_residual_clamped_relu2_router_mxfp4", []() {
+        EXPECT_TRUE(std::fabs(ink::nemochonk_clamped_relu2(-2.0f, 16.0f) - 0.0f) < 1e-6f);
+        EXPECT_TRUE(std::fabs(ink::nemochonk_clamped_relu2(0.0f, 16.0f) - 0.0f) < 1e-6f);
+        float c1 = ink::nemochonk_round_bf16_f32(16.0f * std::tanh(2.0f / 16.0f));
+        EXPECT_TRUE(std::fabs(ink::nemochonk_clamped_relu2(2.0f, 16.0f) - c1 * c1) < 1e-5f);
+        EXPECT_TRUE(std::fabs(ink::nemochonk_clamped_relu2(1000.0f, 16.0f) - 256.0f) < 1e-2f);
+
+        float streams[3] = {1.0f, -2.0f, 3.0f};
+        float write_logit[3] = {0.0f, 0.0f, 0.0f};
+        float ret_logit[3] = {0.0f, 0.0f, 0.0f};
+        ink::nemochonk_wide_residual_write_ref(streams, 1, 3, 2.0f, write_logit, ret_logit, 0.1f);
+        EXPECT_TRUE(std::fabs(streams[0] - (0.95f * 1.0f + 1.0f * 2.0f)) < 1e-5f);
+        EXPECT_TRUE(std::fabs(streams[1] - (0.95f * -2.0f + 1.0f * 2.0f)) < 1e-5f);
+        EXPECT_TRUE(std::fabs(streams[2] - (0.95f * 3.0f + 1.0f * 2.0f)) < 1e-5f);
+
+        float logits[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+        float biases[4] = {0.5f, 0.5f, 0.0f, 0.0f};
+        int32_t ids[2] = {-1, -1};
+        float wts[2] = {0.0f, 0.0f};
+        ink::nemochonk_route_topk_ref(logits, biases, 4, 2, 3.16f, ink::NemoChonkRouterBiasSpace::Score, ids, wts);
+        EXPECT_EQ(ids[0], 0);
+        EXPECT_EQ(ids[1], 1);
+        EXPECT_TRUE(std::fabs((wts[0] + wts[1]) - 3.16f) < 1e-5f);
+
+        ink::nemochonk_route_topk_ref(logits, biases, 4, 2, 3.16f, ink::NemoChonkRouterBiasSpace::Logit, ids, wts);
+        EXPECT_EQ(ids[0], 2);
+        EXPECT_EQ(ids[1], 3);
+        EXPECT_TRUE(std::fabs((wts[0] + wts[1]) - 3.16f) < 1e-5f);
+
+        EXPECT_TRUE(std::fabs(ink::nemochonk_mxfp4_e2m1(0x0) - 0.0f) < 1e-6f);
+        EXPECT_TRUE(std::fabs(ink::nemochonk_mxfp4_e2m1(0x7) - 6.0f) < 1e-6f);
+        EXPECT_TRUE(std::fabs(ink::nemochonk_mxfp4_e2m1(0xF) - (-6.0f)) < 1e-6f);
+        EXPECT_TRUE(std::fabs(ink::nemochonk_e8m0_to_f32(127) - 1.0f) < 1e-6f);
+        EXPECT_TRUE(std::fabs(ink::nemochonk_e8m0_to_f32(128) - 2.0f) < 1e-6f);
+        EXPECT_TRUE(std::fabs(ink::nemochonk_e8m0_to_f32(126) - 0.5f) < 1e-6f);
+        EXPECT_TRUE(std::fabs(ink::nemochonk_ue8m0_upward_po2_scale(448.0f, 1e-10f) - 1.0f) < 1e-6f);
+        EXPECT_TRUE(std::fabs(ink::nemochonk_ue8m0_upward_po2_scale(449.0f, 1e-10f) - 2.0f) < 1e-6f);
     });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
