@@ -429,4 +429,84 @@ inline float nemochonk_ue8m0_upward_po2_scale(float amax, float amax_floor = 1e-
     return out;
 }
 
+struct NemoChonkTpPlan {
+    int tp_size = 1;
+    int tp_rank = 0;
+    int gdp_h_start = 0;
+    int gdp_h_local = 0;
+    int dsa_h_start = 0;
+    int dsa_h_local = 0;
+    int dense_i_start = 0;
+    int dense_i_local = 0;
+    int shared_i_start = 0;
+    int shared_i_local = 0;
+    int e_start = 0;
+    int e_count = 0;
+    int vocab_start = 0;
+    int vocab_local = 0;
+
+    static NemoChonkTpPlan make(const NemoChonkConfig& cfg, int tp_size, int tp_rank) {
+        if (tp_size < 1) throw std::runtime_error("NemoChonkTpPlan: tp_size must be >= 1");
+        if (tp_rank < 0 || tp_rank >= tp_size) throw std::runtime_error("NemoChonkTpPlan: tp_rank out of range");
+        auto split_even = [&](int total, const char* name, int& start, int& local) {
+            if (total % tp_size != 0) {
+                throw std::runtime_error(std::string("NemoChonkTpPlan: ") + name + " not divisible by tp_size");
+            }
+            local = total / tp_size;
+            start = tp_rank * local;
+        };
+        NemoChonkTpPlan p;
+        p.tp_size = tp_size;
+        p.tp_rank = tp_rank;
+        split_even(cfg.gdp.n_v_heads, "gdp.n_v_heads", p.gdp_h_start, p.gdp_h_local);
+        split_even(cfg.n_heads, "n_heads", p.dsa_h_start, p.dsa_h_local);
+        split_even(cfg.hidden_dim, "hidden_dim", p.dense_i_start, p.dense_i_local);
+        split_even(cfg.moe.expert_hidden_dim, "moe.expert_hidden_dim", p.shared_i_start, p.shared_i_local);
+        split_even(cfg.vocab_size, "vocab_size", p.vocab_start, p.vocab_local);
+        int base = cfg.moe.num_experts / tp_size;
+        int rem = cfg.moe.num_experts % tp_size;
+        p.e_count = base + (tp_rank < rem ? 1 : 0);
+        p.e_start = tp_rank * base + std::min(tp_rank, rem);
+        return p;
+    }
+};
+
+struct NemoChonkColdMoePlan {
+    int e_count = 0;
+    int cold_pct = 0;
+    int n_hot = 0;
+    int n_cold = 0;
+    int n_dyn_slots = 0;
+    size_t w1_bytes = 0;
+    size_t w1s_bytes = 0;
+    size_t w2_bytes = 0;
+    size_t w2s_bytes = 0;
+    size_t off_w1 = 0;
+    size_t off_w1s = 0;
+    size_t off_w2 = 0;
+    size_t off_w2s = 0;
+    size_t raw_expert_bytes = 0;
+    size_t aligned_expert_bytes = 0;
+
+    static NemoChonkColdMoePlan make(int e_count, int cold_pct, int expert_hidden_dim, int expert_latent_dim) {
+        NemoChonkColdMoePlan p;
+        p.e_count = e_count;
+        p.cold_pct = std::clamp(cold_pct, 0, 50);
+        p.n_cold = (p.cold_pct > 0) ? ((e_count * p.cold_pct) / 100) : 0;
+        p.n_hot = e_count - p.n_cold;
+        p.n_dyn_slots = (p.n_cold > 0) ? std::min(p.n_cold, 32) : 0;
+        p.w1_bytes = (size_t)expert_hidden_dim * (size_t)(expert_latent_dim / 2);
+        p.w1s_bytes = (size_t)expert_hidden_dim * (size_t)(expert_latent_dim / 32);
+        p.w2_bytes = (size_t)expert_latent_dim * (size_t)(expert_hidden_dim / 2);
+        p.w2s_bytes = (size_t)expert_latent_dim * (size_t)(expert_hidden_dim / 32);
+        p.off_w1 = 0;
+        p.off_w1s = p.off_w1 + p.w1_bytes;
+        p.off_w2 = p.off_w1s + p.w1s_bytes;
+        p.off_w2s = p.off_w2 + p.w2_bytes;
+        p.raw_expert_bytes = p.off_w2s + p.w2s_bytes;
+        p.aligned_expert_bytes = (p.raw_expert_bytes + 4095u) & ~size_t(4095u);
+        return p;
+    }
+};
+
 }

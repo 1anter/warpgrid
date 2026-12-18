@@ -119,6 +119,12 @@ void launch_nemochonk_rmsnorm_bf16(
     float eps,
     cudaStream_t stream);
 
+void launch_nemochonk_f32_to_bf16(
+    const float* x,
+    __nv_bfloat16* y,
+    int n_elems,
+    cudaStream_t stream);
+
 void launch_nemochonk_moe_router_topk(
     const float* logits,
     const float* biases,
@@ -129,11 +135,14 @@ void launch_nemochonk_moe_router_topk(
     int topk,
     float routed_scale,
     bool bias_on_logits,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int32_t* topk_slot_ids = nullptr,
+    int e_start = 0,
+    int e_count = 0);
 
 void launch_nemochonk_mxfp4_expert_w1_clamped_relu2(
     const __nv_bfloat16* h_lat,
-    const int32_t* topk_ids,
+    const int32_t* slot_ids,
     const uint8_t* w1_packed,
     const uint8_t* w1_scale,
     __nv_bfloat16* inter_out,
@@ -146,7 +155,7 @@ void launch_nemochonk_mxfp4_expert_w1_clamped_relu2(
 
 void launch_nemochonk_mxfp4_expert_w2_accum(
     const __nv_bfloat16* inter_in,
-    const int32_t* topk_ids,
+    const int32_t* slot_ids,
     const float* topk_wts,
     const uint8_t* w2_packed,
     const uint8_t* w2_scale,
@@ -155,7 +164,8 @@ void launch_nemochonk_mxfp4_expert_w2_accum(
     int topk,
     int D_lat,
     int I,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    float* y_lat_f32 = nullptr);
 
 void launch_nemochonk_argmax_f32(
     const float* logits,
@@ -163,4 +173,17 @@ void launch_nemochonk_argmax_f32(
     int vocab_size,
     cudaStream_t stream);
 
-} // namespace ink
+void launch_nemochonk_argmax_f32_local(
+    const float* logits,
+    float* out_pair,
+    int vocab_local,
+    int vocab_start,
+    cudaStream_t stream);
+
+void launch_nemochonk_argmax_pair_reduce(
+    const float* all_pairs,
+    int32_t* out_id,
+    int tp_size,
+    cudaStream_t stream);
+
+}

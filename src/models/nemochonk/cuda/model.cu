@@ -3,7 +3,10 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
+#include <filesystem>
 #include <stdexcept>
+#include <unistd.h>
 
 namespace ink {
 
@@ -55,9 +58,34 @@ inline float bf16_bits_to_f32(uint16_t h) {
     return f;
 }
 
-} // namespace
+inline void pwrite_all(int fd, const void* buf, size_t n, off_t off) {
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(buf);
+    size_t done = 0;
+    while (done < n) {
+        ssize_t w = ::pwrite(fd, p + done, n - done, off + (off_t)done);
+        if (w <= 0) throw std::runtime_error("NemoChonk Cold-MoE pwrite failed");
+        done += (size_t)w;
+    }
+}
+
+inline void pread_all(int fd, void* buf, size_t n, off_t off) {
+    uint8_t* p = reinterpret_cast<uint8_t*>(buf);
+    size_t done = 0;
+    while (done < n) {
+        ssize_t r = ::pread(fd, p + done, n - done, off + (off_t)done);
+        if (r <= 0) throw std::runtime_error("NemoChonk Cold-MoE pread failed");
+        done += (size_t)r;
+    }
+}
+
+}
 
 NemoChonkModel::~NemoChonkModel() {
+    if (cold_fd >= 0) {
+        ::close(cold_fd);
+        cold_fd = -1;
+        if (!cold_file_path.empty()) ::unlink(cold_file_path.c_str());
+    }
     for (auto& sl : slots) {
         if (sl.decode_graph_exec) cudaGraphExecDestroy(sl.decode_graph_exec);
         if (sl.decode_graph) cudaGraphDestroy(sl.decode_graph);
@@ -68,6 +96,7 @@ NemoChonkModel::~NemoChonkModel() {
     owned_allocs.clear();
     if (cublas) cublasDestroy(cublas);
     if (stream) cudaStreamDestroy(stream);
+    if (tp_size > 1) tp_comm.shutdown();
 }
 
 void* NemoChonkModel::gpu_alloc(size_t bytes) {
@@ -78,85 +107,198 @@ void* NemoChonkModel::gpu_alloc(size_t bytes) {
     return p;
 }
 
-float* NemoChonkModel::upload_f32_from_tensor(const SafetensorsFile& st, const std::string& name) {
+float* NemoChonkModel::upload_f32_from_tensor(
+    const SafetensorsFile& st,
+    const std::string& name,
+    int row_start,
+    int row_count) {
     const auto& ti = st.info(name);
-    size_t n = 1;
-    for (int64_t d : ti.shape) n *= (size_t)d;
-    std::vector<float> host(n);
+    size_t total = 1;
+    for (int64_t d : ti.shape) total *= (size_t)d;
+    size_t start = (size_t)row_start;
+    size_t count = (row_count < 0) ? (total - start) : (size_t)row_count;
+    std::vector<float> host(count);
     if (ti.dtype == "F32") {
-        st.read_into(name, host.data(), n * sizeof(float));
+        std::vector<float> full(total);
+        st.read_into(name, full.data(), total * sizeof(float));
+        std::memcpy(host.data(), full.data() + start, count * sizeof(float));
     } else if (ti.dtype == "BF16") {
-        std::vector<uint16_t> raw(n);
-        st.read_into(name, raw.data(), n * sizeof(uint16_t));
-        for (size_t i = 0; i < n; ++i) host[i] = bf16_bits_to_f32(raw[i]);
+        std::vector<uint16_t> raw(total);
+        st.read_into(name, raw.data(), total * sizeof(uint16_t));
+        for (size_t i = 0; i < count; ++i) host[i] = bf16_bits_to_f32(raw[start + i]);
     } else {
         throw std::runtime_error("Unsupported dtype for f32 upload (" + name + "): " + ti.dtype);
     }
-    float* d = reinterpret_cast<float*>(gpu_alloc(n * sizeof(float)));
-    nc_cuda_check(cudaMemcpy(d, host.data(), n * sizeof(float), cudaMemcpyHostToDevice), "upload_f32");
+    float* d = reinterpret_cast<float*>(gpu_alloc(count * sizeof(float)));
+    nc_cuda_check(cudaMemcpy(d, host.data(), count * sizeof(float), cudaMemcpyHostToDevice), "upload_f32");
     return d;
 }
 
-__nv_bfloat16* NemoChonkModel::upload_bf16_from_tensor(const SafetensorsFile& st, const std::string& name) {
+__nv_bfloat16* NemoChonkModel::upload_bf16_from_tensor(
+    const SafetensorsFile& st,
+    const std::string& name,
+    int row_start,
+    int row_count,
+    int row_cols) {
     const auto& ti = st.info(name);
-    size_t n = 1;
-    for (int64_t d : ti.shape) n *= (size_t)d;
+    size_t total = 1;
+    for (int64_t d : ti.shape) total *= (size_t)d;
+    size_t stride = (row_cols > 0) ? (size_t)row_cols : 1u;
+    size_t elem_start = (size_t)row_start * stride;
+    size_t elem_count = (row_count < 0) ? (total - elem_start) : ((size_t)row_count * stride);
+
     if (ti.dtype == "BF16") {
-        std::vector<uint16_t> host(n);
-        st.read_into(name, host.data(), n * sizeof(uint16_t));
-        __nv_bfloat16* d = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(n * sizeof(__nv_bfloat16)));
-        nc_cuda_check(cudaMemcpy(d, host.data(), n * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice), "upload_bf16");
+        std::vector<uint16_t> host(elem_count);
+        if (elem_start == 0 && elem_count == total) {
+            st.read_into(name, host.data(), elem_count * sizeof(uint16_t));
+        } else {
+            st.read_slice(name, elem_start * sizeof(uint16_t), host.data(), elem_count * sizeof(uint16_t));
+        }
+        __nv_bfloat16* d = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(elem_count * sizeof(__nv_bfloat16)));
+        nc_cuda_check(cudaMemcpy(d, host.data(), elem_count * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice), "upload_bf16");
         return d;
     }
     if (ti.dtype == "F32") {
-        std::vector<float> src(n);
-        st.read_into(name, src.data(), n * sizeof(float));
-        std::vector<uint16_t> host(n);
-        for (size_t i = 0; i < n; ++i) {
+        std::vector<float> src(elem_count);
+        if (elem_start == 0 && elem_count == total) {
+            st.read_into(name, src.data(), elem_count * sizeof(float));
+        } else {
+            st.read_slice(name, elem_start * sizeof(float), src.data(), elem_count * sizeof(float));
+        }
+        std::vector<uint16_t> host(elem_count);
+        for (size_t i = 0; i < elem_count; ++i) {
             uint32_t u = 0;
             std::memcpy(&u, &src[i], 4);
             uint32_t lsb = (u >> 16) & 1u;
             host[i] = (uint16_t)((u + 0x7FFFu + lsb) >> 16);
         }
-        __nv_bfloat16* d = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(n * sizeof(__nv_bfloat16)));
-        nc_cuda_check(cudaMemcpy(d, host.data(), n * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice), "upload_bf16_from_f32");
+        __nv_bfloat16* d = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(elem_count * sizeof(__nv_bfloat16)));
+        nc_cuda_check(cudaMemcpy(d, host.data(), elem_count * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice), "upload_bf16_from_f32");
         return d;
     }
     throw std::runtime_error("Unsupported dtype for bf16 upload (" + name + "): " + ti.dtype);
 }
 
-NemoChonkLinearWeight NemoChonkModel::upload_linear(
+NemoChonkLinearWeight NemoChonkModel::upload_linear_rows(
     const SafetensorsFile& st,
     const std::string& base_name,
-    int rows,
-    int cols) {
+    int total_rows,
+    int cols,
+    int row_start,
+    int local_rows) {
+    (void)total_rows;
     NemoChonkLinearWeight w;
-    w.rows = rows;
+    w.rows = local_rows;
     w.cols = cols;
     std::string w_name = base_name + ".weight";
     const auto& ti = st.info(w_name);
     if (ti.dtype == "F8_E4M3") {
-        size_t n = (size_t)rows * (size_t)cols;
+        size_t n = (size_t)local_rows * (size_t)cols;
         std::vector<uint8_t> host(n);
-        st.read_into(w_name, host.data(), n);
+        st.read_slice(w_name, (size_t)row_start * (size_t)cols, host.data(), n);
         w.fp8 = reinterpret_cast<uint8_t*>(gpu_alloc(n));
-        nc_cuda_check(cudaMemcpy(w.fp8, host.data(), n, cudaMemcpyHostToDevice), "upload_fp8_w");
+        nc_cuda_check(cudaMemcpy(w.fp8, host.data(), n, cudaMemcpyHostToDevice), "upload_fp8_rows");
         std::string s_name = st.has(base_name + ".weight_scale")
             ? (base_name + ".weight_scale")
             : (base_name + ".qscale_weight");
         const auto& si = st.info(s_name);
-        size_t sn = 1;
-        for (int64_t d : si.shape) sn *= (size_t)d;
+        size_t s_cols = (size_t)(cols / 32);
+        size_t sn = (size_t)local_rows * s_cols;
         if (si.dtype == "U8") {
             std::vector<uint8_t> shost(sn);
-            st.read_into(s_name, shost.data(), sn);
+            st.read_slice(s_name, (size_t)row_start * s_cols, shost.data(), sn);
             w.scale_u8 = reinterpret_cast<uint8_t*>(gpu_alloc(sn));
-            nc_cuda_check(cudaMemcpy(w.scale_u8, shost.data(), sn, cudaMemcpyHostToDevice), "upload_fp8_su8");
+            nc_cuda_check(cudaMemcpy(w.scale_u8, shost.data(), sn, cudaMemcpyHostToDevice), "upload_fp8_su8_rows");
         } else {
-            w.scale_f32 = upload_f32_from_tensor(st, s_name);
+            w.scale_f32 = upload_f32_from_tensor(st, s_name, row_start * (int)s_cols, (int)sn);
         }
     } else {
-        w.bf16 = upload_bf16_from_tensor(st, w_name);
+        w.bf16 = upload_bf16_from_tensor(st, w_name, row_start, local_rows, cols);
+    }
+    return w;
+}
+
+NemoChonkLinearWeight NemoChonkModel::upload_linear_cols(
+    const SafetensorsFile& st,
+    const std::string& base_name,
+    int rows,
+    int total_cols,
+    int col_start,
+    int local_cols) {
+    if (col_start == 0 && local_cols == total_cols) {
+        return upload_linear_rows(st, base_name, rows, total_cols, 0, rows);
+    }
+    NemoChonkLinearWeight w;
+    w.rows = rows;
+    w.cols = local_cols;
+    std::string w_name = base_name + ".weight";
+    const auto& ti = st.info(w_name);
+    if (ti.dtype == "F8_E4M3") {
+        std::vector<uint8_t> full((size_t)rows * (size_t)total_cols);
+        st.read_into(w_name, full.data(), full.size());
+        std::vector<uint8_t> sliced((size_t)rows * (size_t)local_cols);
+        for (int r = 0; r < rows; ++r) {
+            std::memcpy(sliced.data() + (size_t)r * local_cols,
+                        full.data() + (size_t)r * total_cols + col_start, (size_t)local_cols);
+        }
+        w.fp8 = reinterpret_cast<uint8_t*>(gpu_alloc(sliced.size()));
+        nc_cuda_check(cudaMemcpy(w.fp8, sliced.data(), sliced.size(), cudaMemcpyHostToDevice), "upload_fp8_cols");
+        std::string s_name = st.has(base_name + ".weight_scale")
+            ? (base_name + ".weight_scale")
+            : (base_name + ".qscale_weight");
+        const auto& si = st.info(s_name);
+        int tot_sb = total_cols / 32;
+        int loc_sb = local_cols / 32;
+        int sb_start = col_start / 32;
+        if (si.dtype == "U8") {
+            std::vector<uint8_t> sfull((size_t)rows * (size_t)tot_sb);
+            st.read_into(s_name, sfull.data(), sfull.size());
+            std::vector<uint8_t> ssliced((size_t)rows * (size_t)loc_sb);
+            for (int r = 0; r < rows; ++r) {
+                std::memcpy(ssliced.data() + (size_t)r * loc_sb,
+                            sfull.data() + (size_t)r * tot_sb + sb_start, (size_t)loc_sb);
+            }
+            w.scale_u8 = reinterpret_cast<uint8_t*>(gpu_alloc(ssliced.size()));
+            nc_cuda_check(cudaMemcpy(w.scale_u8, ssliced.data(), ssliced.size(), cudaMemcpyHostToDevice), "upload_fp8_su8_cols");
+        } else {
+            std::vector<float> sfull((size_t)rows * (size_t)tot_sb);
+            if (si.dtype == "BF16") {
+                std::vector<uint16_t> sraw((size_t)rows * (size_t)tot_sb);
+                st.read_into(s_name, sraw.data(), sraw.size() * sizeof(uint16_t));
+                for (size_t i = 0; i < sraw.size(); ++i) sfull[i] = bf16_bits_to_f32(sraw[i]);
+            } else {
+                st.read_into(s_name, sfull.data(), sfull.size() * sizeof(float));
+            }
+            std::vector<float> ssliced((size_t)rows * (size_t)loc_sb);
+            for (int r = 0; r < rows; ++r) {
+                std::memcpy(ssliced.data() + (size_t)r * loc_sb,
+                            sfull.data() + (size_t)r * tot_sb + sb_start, (size_t)loc_sb * sizeof(float));
+            }
+            w.scale_f32 = reinterpret_cast<float*>(gpu_alloc(ssliced.size() * sizeof(float)));
+            nc_cuda_check(cudaMemcpy(w.scale_f32, ssliced.data(), ssliced.size() * sizeof(float), cudaMemcpyHostToDevice), "upload_fp8_sf32_cols");
+        }
+    } else {
+        std::vector<uint16_t> full((size_t)rows * (size_t)total_cols);
+        if (ti.dtype == "F32") {
+            std::vector<float> fraw((size_t)rows * (size_t)total_cols);
+            st.read_into(w_name, fraw.data(), fraw.size() * sizeof(float));
+            for (size_t i = 0; i < fraw.size(); ++i) {
+                uint32_t u = 0;
+                std::memcpy(&u, &fraw[i], 4);
+                uint32_t lsb = (u >> 16) & 1u;
+                full[i] = (uint16_t)((u + 0x7FFFu + lsb) >> 16);
+            }
+        } else {
+            st.read_into(w_name, full.data(), full.size() * sizeof(uint16_t));
+        }
+        std::vector<uint16_t> sliced((size_t)rows * (size_t)local_cols);
+        for (int r = 0; r < rows; ++r) {
+            std::memcpy(sliced.data() + (size_t)r * local_cols,
+                        full.data() + (size_t)r * total_cols + col_start,
+                        (size_t)local_cols * sizeof(uint16_t));
+        }
+        w.bf16 = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sliced.size() * sizeof(__nv_bfloat16)));
+        nc_cuda_check(cudaMemcpy(w.bf16, sliced.data(), sliced.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice), "upload_bf16_cols");
     }
     return w;
 }
@@ -164,6 +306,10 @@ NemoChonkLinearWeight NemoChonkModel::upload_linear(
 void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk, int n_slots) {
     auto t0 = std::chrono::steady_clock::now();
     cfg = NemoChonkConfig::load_from_dir(model_path);
+    tp_plan = NemoChonkTpPlan::make(cfg, tp_size, tp_rank);
+    cold_plan = NemoChonkColdMoePlan::make(tp_plan.e_count, cold_moe_pct, cfg.moe.expert_hidden_dim, cfg.moe.expert_latent_dim);
+    if (cold_plan.n_cold > 0) use_cuda_graph = false;
+
     max_seq_len = max_seq;
     max_chunk = chunk;
     max_batch_tokens = chunk;
@@ -171,9 +317,25 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
     max_blocks_per_seq = (max_seq_len + 15) / 16;
     num_kv_blocks = max_blocks_per_seq * max_slots;
 
+    if (tp_size > 1) {
+        tp_comm.init(tp_size, tp_rank, tp_master);
+    }
+
     nc_cuda_check(cudaStreamCreate(&stream), "cudaStreamCreate");
     nc_cublas_check(cublasCreate(&cublas), "cublasCreate");
     nc_cublas_check(cublasSetStream(cublas, stream), "cublasSetStream");
+
+    if (cold_plan.n_cold > 0) {
+        static std::atomic<uint64_t> cold_inst_seq{0};
+        uint64_t seq = cold_inst_seq.fetch_add(1, std::memory_order_relaxed);
+        std::string dir = moe_nvme_dir.empty() ? "/tmp/wg-nemochonk-cold-moe" : moe_nvme_dir;
+        std::filesystem::create_directories(dir);
+        cold_file_path = dir + "/nemochonk_cold_r" + std::to_string(tp_rank) +
+                         "_p" + std::to_string((long)::getpid()) + "_" + std::to_string(seq) + ".bin";
+        cold_fd = ::open(cold_file_path.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);
+        if (cold_fd < 0) throw std::runtime_error("Cannot open Cold-MoE spill file: " + cold_file_path);
+        cold_stage_buf.resize(cold_plan.aligned_expert_bytes, 0);
+    }
 
     SafetensorsFile st;
     st.open(model_path);
@@ -184,15 +346,21 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
     d_tok_embeddings = upload_bf16_from_tensor(st, emb_name);
     d_final_read_logit = upload_f32_from_tensor(st, "wide_residual_readout.read_logit");
     d_final_norm = upload_bf16_from_tensor(st, "norm.weight");
-    d_lm_head = upload_bf16_from_tensor(st, "output.weight");
+    d_lm_head = upload_bf16_from_tensor(st, "output.weight", tp_plan.vocab_start, tp_plan.vocab_local, cfg.dim);
 
     blocks.resize(cfg.blocks.size());
     const int D = cfg.dim;
-    const int q_dim = cfg.gdp.q_dim();
-    const int k_dim = cfg.gdp.k_dim();
-    const int v_dim = cfg.gdp.v_dim();
-    const int out_dim = cfg.gdp.out_dim();
-    const int dsa_q_dim = cfg.n_heads * cfg.head_dim;
+    const int q_dim_loc = tp_plan.gdp_h_local * cfg.gdp.qk_head_dim;
+    const int k_dim_loc = tp_plan.gdp_h_local * cfg.gdp.num_householder * cfg.gdp.qk_head_dim;
+    const int v_dim_loc = tp_plan.gdp_h_local * cfg.gdp.num_householder * cfg.gdp.v_head_dim;
+    const int out_dim_loc = tp_plan.gdp_h_local * cfg.gdp.v_head_dim;
+    const int q_row_start = tp_plan.gdp_h_start * cfg.gdp.qk_head_dim;
+    const int k_row_start = tp_plan.gdp_h_start * cfg.gdp.num_householder * cfg.gdp.qk_head_dim;
+    const int v_row_start = tp_plan.gdp_h_start * cfg.gdp.num_householder * cfg.gdp.v_head_dim;
+    const int out_row_start = tp_plan.gdp_h_start * cfg.gdp.v_head_dim;
+
+    const int dsa_q_dim_loc = tp_plan.dsa_h_local * cfg.head_dim;
+    const int dsa_q_row_start = tp_plan.dsa_h_start * cfg.head_dim;
     const int dsa_kv_dim = cfg.n_kv_heads * cfg.head_dim;
 
     for (size_t b = 0; b < cfg.blocks.size(); ++b) {
@@ -208,31 +376,33 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
 
         std::string attn_prefix = "layers." + std::to_string(ms) + ".attention";
         if (bw.spec.mixer == NemoChonkMixerType::GDP) {
-            bw.wq = upload_linear(st, attn_prefix + ".wq", q_dim, D);
-            bw.wk = upload_linear(st, attn_prefix + ".wk", k_dim, D);
-            bw.wv = upload_linear(st, attn_prefix + ".wv", v_dim, D);
-            bw.wo_gate = upload_linear(st, attn_prefix + ".wo_gate", out_dim, D);
-            bw.wo = upload_linear(st, attn_prefix + ".wo", D, out_dim);
-            bw.w_decay = upload_linear(st, attn_prefix + ".w_decay", cfg.gdp.n_v_heads, D);
-            bw.w_beta = upload_linear(st, attn_prefix + ".w_beta", cfg.gdp.n_v_heads * cfg.gdp.num_householder, D);
-            bw.q_conv1d = upload_bf16_from_tensor(st, attn_prefix + ".q_conv1d.weight");
-            bw.k_conv1d = upload_bf16_from_tensor(st, attn_prefix + ".k_conv1d.weight");
-            bw.v_conv1d = upload_bf16_from_tensor(st, attn_prefix + ".v_conv1d.weight");
-            bw.A_log = upload_f32_from_tensor(st, attn_prefix + ".decay.A_log");
-            bw.dt_bias = upload_f32_from_tensor(st, attn_prefix + ".decay.dt_bias");
-            bw.o_norm = upload_bf16_from_tensor(st, attn_prefix + ".o_norm.weight");
+            bw.wq = upload_linear_rows(st, attn_prefix + ".wq", cfg.gdp.q_dim(), D, q_row_start, q_dim_loc);
+            bw.wk = upload_linear_rows(st, attn_prefix + ".wk", cfg.gdp.k_dim(), D, k_row_start, k_dim_loc);
+            bw.wv = upload_linear_rows(st, attn_prefix + ".wv", cfg.gdp.v_dim(), D, v_row_start, v_dim_loc);
+            bw.wo_gate = upload_linear_rows(st, attn_prefix + ".wo_gate", cfg.gdp.out_dim(), D, out_row_start, out_dim_loc);
+            bw.wo = upload_linear_cols(st, attn_prefix + ".wo", D, cfg.gdp.out_dim(), out_row_start, out_dim_loc);
+            bw.w_decay = upload_linear_rows(st, attn_prefix + ".w_decay", cfg.gdp.n_v_heads, D, tp_plan.gdp_h_start, tp_plan.gdp_h_local);
+            bw.w_beta = upload_linear_rows(
+                st, attn_prefix + ".w_beta", cfg.gdp.n_v_heads * cfg.gdp.num_householder, D,
+                tp_plan.gdp_h_start * cfg.gdp.num_householder, tp_plan.gdp_h_local * cfg.gdp.num_householder);
+            bw.q_conv1d = upload_bf16_from_tensor(st, attn_prefix + ".q_conv1d.weight", q_row_start, q_dim_loc, cfg.gdp.conv_kernel_size);
+            bw.k_conv1d = upload_bf16_from_tensor(st, attn_prefix + ".k_conv1d.weight", k_row_start, k_dim_loc, cfg.gdp.conv_kernel_size);
+            bw.v_conv1d = upload_bf16_from_tensor(st, attn_prefix + ".v_conv1d.weight", v_row_start, v_dim_loc, cfg.gdp.conv_kernel_size);
+            bw.A_log = upload_f32_from_tensor(st, attn_prefix + ".decay.A_log", tp_plan.gdp_h_start, tp_plan.gdp_h_local);
+            bw.dt_bias = upload_f32_from_tensor(st, attn_prefix + ".decay.dt_bias", tp_plan.gdp_h_start, tp_plan.gdp_h_local);
+            bw.o_norm = upload_bf16_from_tensor(st, attn_prefix + ".o_norm.weight", out_row_start, out_dim_loc, 1);
         } else {
-            bw.wq = upload_linear(st, attn_prefix + ".wq", dsa_q_dim, D);
-            bw.wk = upload_linear(st, attn_prefix + ".wk", dsa_kv_dim, D);
-            bw.wv = upload_linear(st, attn_prefix + ".wv", dsa_kv_dim, D);
-            bw.wo = upload_linear(st, attn_prefix + ".wo", D, dsa_q_dim);
+            bw.wq = upload_linear_rows(st, attn_prefix + ".wq", cfg.n_heads * cfg.head_dim, D, dsa_q_row_start, dsa_q_dim_loc);
+            bw.wk = upload_linear_rows(st, attn_prefix + ".wk", dsa_kv_dim, D, 0, dsa_kv_dim);
+            bw.wv = upload_linear_rows(st, attn_prefix + ".wv", dsa_kv_dim, D, 0, dsa_kv_dim);
+            bw.wo = upload_linear_cols(st, attn_prefix + ".wo", D, cfg.n_heads * cfg.head_dim, dsa_q_row_start, dsa_q_dim_loc);
             if (bw.spec.dsa_sharing == NemoChonkDsaSharing::Full) {
                 std::string ip = attn_prefix + ".indexer";
                 bw.idx_q_norm_w = upload_bf16_from_tensor(st, ip + ".q_input_norm.weight");
                 bw.idx_q_norm_b = upload_bf16_from_tensor(st, ip + ".q_input_norm.bias");
-                bw.idx_wq_b = upload_linear(st, ip + ".wq_b", cfg.dsa.n_heads * cfg.dsa.head_dim, D);
-                bw.idx_wk = upload_linear(st, ip + ".wk", cfg.dsa.head_dim, D);
-                bw.idx_weights_proj = upload_linear(st, ip + ".weights_proj", cfg.dsa.n_heads, D);
+                bw.idx_wq_b = upload_linear_rows(st, ip + ".wq_b", cfg.dsa.n_heads * cfg.dsa.head_dim, D, 0, cfg.dsa.n_heads * cfg.dsa.head_dim);
+                bw.idx_wk = upload_linear_rows(st, ip + ".wk", cfg.dsa.head_dim, D, 0, cfg.dsa.head_dim);
+                bw.idx_weights_proj = upload_linear_rows(st, ip + ".weights_proj", cfg.dsa.n_heads, D, 0, cfg.dsa.n_heads);
                 bw.idx_k_norm_w = upload_bf16_from_tensor(st, ip + ".k_norm.weight");
                 bw.idx_k_norm_b = upload_bf16_from_tensor(st, ip + ".k_norm.bias");
             }
@@ -250,8 +420,8 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
             std::string ffn_base = !w1_full.empty()
                 ? w1_full.substr(0, w1_full.size() - std::strlen(".w1.weight"))
                 : require_block_tensor(st, ms, fs, "feed_forward.w1.weight").substr(0, require_block_tensor(st, ms, fs, "feed_forward.w1.weight").size() - std::strlen(".w1.weight"));
-            bw.dense_w1 = upload_linear(st, ffn_base + ".w1", cfg.hidden_dim, D);
-            bw.dense_w2 = upload_linear(st, ffn_base + ".w2", D, cfg.hidden_dim);
+            bw.dense_w1 = upload_linear_rows(st, ffn_base + ".w1", cfg.hidden_dim, D, tp_plan.dense_i_start, tp_plan.dense_i_local);
+            bw.dense_w2 = upload_linear_cols(st, ffn_base + ".w2", D, cfg.hidden_dim, tp_plan.dense_i_start, tp_plan.dense_i_local);
         } else if (bw.spec.ffn == NemoChonkFfnType::MoE) {
             std::string sc_r = find_block_tensor(st, ms, fs, "shortcut_moe_reader.read_logit");
             if (sc_r.empty()) sc_r = require_block_tensor(st, ms, fs, "shortcut_moe_connection.reader.read_logit");
@@ -262,49 +432,68 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
             if (!rb.empty()) bw.router_biases = upload_f32_from_tensor(st, rb);
 
             std::string dp = require_block_tensor(st, ms, fs, "routed_expert_down_proj.weight");
-            bw.down_proj = upload_linear(st, dp.substr(0, dp.size() - std::strlen(".weight")), cfg.moe.expert_latent_dim, D);
+            bw.down_proj = upload_linear_rows(st, dp.substr(0, dp.size() - std::strlen(".weight")), cfg.moe.expert_latent_dim, D, 0, cfg.moe.expert_latent_dim);
             bw.routed_norm = upload_bf16_from_tensor(st, require_block_tensor(st, ms, fs, "routed_expert_norm.weight"));
             std::string up = require_block_tensor(st, ms, fs, "routed_expert_up_proj.weight");
-            bw.up_proj = upload_linear(st, up.substr(0, up.size() - std::strlen(".weight")), D, cfg.moe.expert_latent_dim);
+            bw.up_proj = upload_linear_rows(st, up.substr(0, up.size() - std::strlen(".weight")), D, cfg.moe.expert_latent_dim, 0, D);
 
             std::string sw1 = require_block_tensor(st, ms, fs, "shared_experts.w1.weight");
             std::string sw2 = require_block_tensor(st, ms, fs, "shared_experts.w2.weight");
-            bw.shared_w1 = upload_linear(st, sw1.substr(0, sw1.size() - std::strlen(".weight")), cfg.moe.expert_hidden_dim, D);
-            bw.shared_w2 = upload_linear(st, sw2.substr(0, sw2.size() - std::strlen(".weight")), D, cfg.moe.expert_hidden_dim);
+            bw.shared_w1 = upload_linear_rows(
+                st, sw1.substr(0, sw1.size() - std::strlen(".weight")),
+                cfg.moe.expert_hidden_dim, D, tp_plan.shared_i_start, tp_plan.shared_i_local);
+            bw.shared_w2 = upload_linear_cols(
+                st, sw2.substr(0, sw2.size() - std::strlen(".weight")),
+                D, cfg.moe.expert_hidden_dim, tp_plan.shared_i_start, tp_plan.shared_i_local);
 
-            const int E = cfg.moe.num_experts;
-            const int I = cfg.moe.expert_hidden_dim;
-            const int D_lat = cfg.moe.expert_latent_dim;
-            const size_t w1_e_bytes = (size_t)I * (size_t)(D_lat / 2);
-            const size_t w1s_e_bytes = (size_t)I * (size_t)(D_lat / 32);
-            const size_t w2_e_bytes = (size_t)D_lat * (size_t)(I / 2);
-            const size_t w2s_e_bytes = (size_t)D_lat * (size_t)(I / 32);
+            const int vram_slots = cold_plan.n_hot + cold_plan.n_dyn_slots;
+            bw.exp_w1 = reinterpret_cast<uint8_t*>(gpu_alloc((size_t)vram_slots * cold_plan.w1_bytes));
+            bw.exp_w1_scale = reinterpret_cast<uint8_t*>(gpu_alloc((size_t)vram_slots * cold_plan.w1s_bytes));
+            bw.exp_w2 = reinterpret_cast<uint8_t*>(gpu_alloc((size_t)vram_slots * cold_plan.w2_bytes));
+            bw.exp_w2_scale = reinterpret_cast<uint8_t*>(gpu_alloc((size_t)vram_slots * cold_plan.w2s_bytes));
 
-            bw.exp_w1 = reinterpret_cast<uint8_t*>(gpu_alloc((size_t)E * w1_e_bytes));
-            bw.exp_w1_scale = reinterpret_cast<uint8_t*>(gpu_alloc((size_t)E * w1s_e_bytes));
-            bw.exp_w2 = reinterpret_cast<uint8_t*>(gpu_alloc((size_t)E * w2_e_bytes));
-            bw.exp_w2_scale = reinterpret_cast<uint8_t*>(gpu_alloc((size_t)E * w2s_e_bytes));
+            if (cold_plan.n_dyn_slots > 0) {
+                bw.cold_cache.slot_expert.assign((size_t)cold_plan.n_dyn_slots, -1);
+                bw.cold_cache.slot_stamp.assign((size_t)cold_plan.n_dyn_slots, 0u);
+            }
 
-            std::vector<uint8_t> h_w1((size_t)E * w1_e_bytes);
-            std::vector<uint8_t> h_w1s((size_t)E * w1s_e_bytes);
-            std::vector<uint8_t> h_w2((size_t)E * w2_e_bytes);
-            std::vector<uint8_t> h_w2s((size_t)E * w2s_e_bytes);
+            std::vector<uint8_t> h_w1((size_t)cold_plan.n_hot * cold_plan.w1_bytes);
+            std::vector<uint8_t> h_w1s((size_t)cold_plan.n_hot * cold_plan.w1s_bytes);
+            std::vector<uint8_t> h_w2((size_t)cold_plan.n_hot * cold_plan.w2_bytes);
+            std::vector<uint8_t> h_w2s((size_t)cold_plan.n_hot * cold_plan.w2s_bytes);
 
-            for (int e = 0; e < E; ++e) {
-                std::string ep = "experts." + std::to_string(e) + ".";
+            for (int le = 0; le < cold_plan.n_hot; ++le) {
+                int ge = tp_plan.e_start + le;
+                std::string ep = "experts." + std::to_string(ge) + ".";
                 st.read_into(require_block_tensor(st, ms, fs, ep + "w1.weight"),
-                             h_w1.data() + (size_t)e * w1_e_bytes, w1_e_bytes);
+                             h_w1.data() + (size_t)le * cold_plan.w1_bytes, cold_plan.w1_bytes);
                 st.read_into(require_block_tensor(st, ms, fs, ep + "w1.weight_scale"),
-                             h_w1s.data() + (size_t)e * w1s_e_bytes, w1s_e_bytes);
+                             h_w1s.data() + (size_t)le * cold_plan.w1s_bytes, cold_plan.w1s_bytes);
                 st.read_into(require_block_tensor(st, ms, fs, ep + "w2.weight"),
-                             h_w2.data() + (size_t)e * w2_e_bytes, w2_e_bytes);
+                             h_w2.data() + (size_t)le * cold_plan.w2_bytes, cold_plan.w2_bytes);
                 st.read_into(require_block_tensor(st, ms, fs, ep + "w2.weight_scale"),
-                             h_w2s.data() + (size_t)e * w2s_e_bytes, w2s_e_bytes);
+                             h_w2s.data() + (size_t)le * cold_plan.w2s_bytes, cold_plan.w2s_bytes);
             }
             nc_cuda_check(cudaMemcpy(bw.exp_w1, h_w1.data(), h_w1.size(), cudaMemcpyHostToDevice), "exp_w1");
             nc_cuda_check(cudaMemcpy(bw.exp_w1_scale, h_w1s.data(), h_w1s.size(), cudaMemcpyHostToDevice), "exp_w1s");
             nc_cuda_check(cudaMemcpy(bw.exp_w2, h_w2.data(), h_w2.size(), cudaMemcpyHostToDevice), "exp_w2");
             nc_cuda_check(cudaMemcpy(bw.exp_w2_scale, h_w2s.data(), h_w2s.size(), cudaMemcpyHostToDevice), "exp_w2s");
+
+            for (int c = 0; c < cold_plan.n_cold; ++c) {
+                int le = cold_plan.n_hot + c;
+                int ge = tp_plan.e_start + le;
+                std::string ep = "experts." + std::to_string(ge) + ".";
+                st.read_into(require_block_tensor(st, ms, fs, ep + "w1.weight"),
+                             cold_stage_buf.data() + cold_plan.off_w1, cold_plan.w1_bytes);
+                st.read_into(require_block_tensor(st, ms, fs, ep + "w1.weight_scale"),
+                             cold_stage_buf.data() + cold_plan.off_w1s, cold_plan.w1s_bytes);
+                st.read_into(require_block_tensor(st, ms, fs, ep + "w2.weight"),
+                             cold_stage_buf.data() + cold_plan.off_w2, cold_plan.w2_bytes);
+                st.read_into(require_block_tensor(st, ms, fs, ep + "w2.weight_scale"),
+                             cold_stage_buf.data() + cold_plan.off_w2s, cold_plan.w2s_bytes);
+                off_t file_off = (off_t)(((size_t)bw.spec.moe_idx * (size_t)cold_plan.n_cold + (size_t)c) * cold_plan.aligned_expert_bytes);
+                pwrite_all(cold_fd, cold_stage_buf.data(), cold_plan.aligned_expert_bytes, file_off);
+            }
         }
     }
 
@@ -317,11 +506,11 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
         sl.gdp_v_conv.resize((size_t)cfg.num_gdp_blocks, nullptr);
         sl.gdp_ssm.resize((size_t)cfg.num_gdp_blocks, nullptr);
         for (int g = 0; g < cfg.num_gdp_blocks; ++g) {
-            sl.gdp_q_conv[(size_t)g] = reinterpret_cast<__nv_bfloat16*>(gpu_alloc((size_t)q_dim * conv_state_len * sizeof(__nv_bfloat16)));
-            sl.gdp_k_conv[(size_t)g] = reinterpret_cast<__nv_bfloat16*>(gpu_alloc((size_t)k_dim * conv_state_len * sizeof(__nv_bfloat16)));
-            sl.gdp_v_conv[(size_t)g] = reinterpret_cast<__nv_bfloat16*>(gpu_alloc((size_t)v_dim * conv_state_len * sizeof(__nv_bfloat16)));
+            sl.gdp_q_conv[(size_t)g] = reinterpret_cast<__nv_bfloat16*>(gpu_alloc((size_t)q_dim_loc * conv_state_len * sizeof(__nv_bfloat16)));
+            sl.gdp_k_conv[(size_t)g] = reinterpret_cast<__nv_bfloat16*>(gpu_alloc((size_t)k_dim_loc * conv_state_len * sizeof(__nv_bfloat16)));
+            sl.gdp_v_conv[(size_t)g] = reinterpret_cast<__nv_bfloat16*>(gpu_alloc((size_t)v_dim_loc * conv_state_len * sizeof(__nv_bfloat16)));
             sl.gdp_ssm[(size_t)g] = reinterpret_cast<float*>(gpu_alloc(
-                (size_t)cfg.gdp.n_v_heads * cfg.gdp.v_head_dim * cfg.gdp.qk_head_dim * sizeof(float)));
+                (size_t)tp_plan.gdp_h_local * cfg.gdp.v_head_dim * cfg.gdp.qk_head_dim * sizeof(float)));
         }
         sl.dsa_idx_k_cache.resize((size_t)cfg.num_dsa_indexers, nullptr);
         for (int ix = 0; ix < cfg.num_dsa_indexers; ++ix) {
@@ -331,13 +520,15 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
         for (int d = 0; d < cfg.num_dsa_blocks; ++d) {
             sl.dsa_kv_cache[(size_t)d] = reinterpret_cast<uint8_t*>(gpu_alloc((size_t)max_seq_len * kNemoChonkKvRowBytes));
         }
-        reset_cache(s);
+        execute_reset_cache_local(s);
     }
 
     const int Tmax = max_chunk;
     d_tok_ids = reinterpret_cast<int32_t*>(gpu_alloc((size_t)Tmax * sizeof(int32_t)));
     d_decode_pos = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t)));
     d_argmax = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t)));
+    d_local_argmax_pair = reinterpret_cast<float*>(gpu_alloc(2 * sizeof(float)));
+    d_all_argmax_pairs = reinterpret_cast<float*>(gpu_alloc((size_t)std::max(1, tp_size) * 2 * sizeof(float)));
     d_streams = reinterpret_cast<__nv_bfloat16*>(gpu_alloc((size_t)Tmax * cfg.num_residuals * D * sizeof(__nv_bfloat16)));
     d_norm = reinterpret_cast<__nv_bfloat16*>(gpu_alloc((size_t)Tmax * D * sizeof(__nv_bfloat16)));
     d_sc_norm = reinterpret_cast<__nv_bfloat16*>(gpu_alloc((size_t)Tmax * D * sizeof(__nv_bfloat16)));
@@ -345,20 +536,20 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
     d_ffn_out = reinterpret_cast<__nv_bfloat16*>(gpu_alloc((size_t)Tmax * D * sizeof(__nv_bfloat16)));
     d_shared_out = reinterpret_cast<__nv_bfloat16*>(gpu_alloc((size_t)Tmax * D * sizeof(__nv_bfloat16)));
 
-    int max_q = std::max(q_dim, dsa_q_dim);
-    int max_k = std::max(k_dim, dsa_kv_dim);
-    int max_v = std::max(v_dim, dsa_kv_dim);
+    int max_q = std::max(q_dim_loc, dsa_q_dim_loc);
+    int max_k = std::max(k_dim_loc, dsa_kv_dim);
+    int max_v = std::max(v_dim_loc, dsa_kv_dim);
     d_q = reinterpret_cast<__nv_bfloat16*>(gpu_alloc((size_t)Tmax * max_q * sizeof(__nv_bfloat16)));
     d_k = reinterpret_cast<__nv_bfloat16*>(gpu_alloc((size_t)Tmax * max_k * sizeof(__nv_bfloat16)));
     d_v = reinterpret_cast<__nv_bfloat16*>(gpu_alloc((size_t)Tmax * max_v * sizeof(__nv_bfloat16)));
-    d_q_conv = reinterpret_cast<__nv_bfloat16*>(gpu_alloc((size_t)Tmax * q_dim * sizeof(__nv_bfloat16)));
-    d_k_conv = reinterpret_cast<__nv_bfloat16*>(gpu_alloc((size_t)Tmax * k_dim * sizeof(__nv_bfloat16)));
-    d_v_conv = reinterpret_cast<__nv_bfloat16*>(gpu_alloc((size_t)Tmax * v_dim * sizeof(__nv_bfloat16)));
-    d_gate = reinterpret_cast<__nv_bfloat16*>(gpu_alloc((size_t)Tmax * out_dim * sizeof(__nv_bfloat16)));
-    d_decay = reinterpret_cast<__nv_bfloat16*>(gpu_alloc((size_t)Tmax * cfg.gdp.n_v_heads * sizeof(__nv_bfloat16)));
-    d_beta = reinterpret_cast<__nv_bfloat16*>(gpu_alloc((size_t)Tmax * cfg.gdp.n_v_heads * cfg.gdp.num_householder * sizeof(__nv_bfloat16)));
-    d_attn_out = reinterpret_cast<__nv_bfloat16*>(gpu_alloc((size_t)Tmax * std::max(out_dim, dsa_q_dim) * sizeof(__nv_bfloat16)));
-    d_attn_normed = reinterpret_cast<__nv_bfloat16*>(gpu_alloc((size_t)Tmax * out_dim * sizeof(__nv_bfloat16)));
+    d_q_conv = reinterpret_cast<__nv_bfloat16*>(gpu_alloc((size_t)Tmax * q_dim_loc * sizeof(__nv_bfloat16)));
+    d_k_conv = reinterpret_cast<__nv_bfloat16*>(gpu_alloc((size_t)Tmax * k_dim_loc * sizeof(__nv_bfloat16)));
+    d_v_conv = reinterpret_cast<__nv_bfloat16*>(gpu_alloc((size_t)Tmax * v_dim_loc * sizeof(__nv_bfloat16)));
+    d_gate = reinterpret_cast<__nv_bfloat16*>(gpu_alloc((size_t)Tmax * out_dim_loc * sizeof(__nv_bfloat16)));
+    d_decay = reinterpret_cast<__nv_bfloat16*>(gpu_alloc((size_t)Tmax * tp_plan.gdp_h_local * sizeof(__nv_bfloat16)));
+    d_beta = reinterpret_cast<__nv_bfloat16*>(gpu_alloc((size_t)Tmax * tp_plan.gdp_h_local * cfg.gdp.num_householder * sizeof(__nv_bfloat16)));
+    d_attn_out = reinterpret_cast<__nv_bfloat16*>(gpu_alloc((size_t)Tmax * std::max(out_dim_loc, dsa_q_dim_loc) * sizeof(__nv_bfloat16)));
+    d_attn_normed = reinterpret_cast<__nv_bfloat16*>(gpu_alloc((size_t)Tmax * out_dim_loc * sizeof(__nv_bfloat16)));
 
     d_idx_qin = reinterpret_cast<__nv_bfloat16*>(gpu_alloc((size_t)Tmax * D * sizeof(__nv_bfloat16)));
     d_idx_q = reinterpret_cast<__nv_bfloat16*>(gpu_alloc((size_t)Tmax * cfg.dsa.n_heads * cfg.dsa.head_dim * sizeof(__nv_bfloat16)));
@@ -369,36 +560,85 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
     d_idx_scores = reinterpret_cast<float*>(gpu_alloc((size_t)Tmax * (size_t)max_seq_len * sizeof(float)));
     d_topk_indices = reinterpret_cast<int32_t*>(gpu_alloc((size_t)Tmax * (size_t)cfg.dsa.topk * sizeof(int32_t)));
 
-    int max_inter = std::max(cfg.hidden_dim, cfg.moe.expert_hidden_dim);
+    int max_inter = std::max(tp_plan.dense_i_local, tp_plan.shared_i_local);
     d_dense_inter = reinterpret_cast<__nv_bfloat16*>(gpu_alloc((size_t)Tmax * max_inter * sizeof(__nv_bfloat16)));
     d_router_logits = reinterpret_cast<float*>(gpu_alloc((size_t)Tmax * cfg.moe.num_experts * sizeof(float)));
     d_moe_ids = reinterpret_cast<int32_t*>(gpu_alloc((size_t)Tmax * cfg.moe.num_experts_per_tok * sizeof(int32_t)));
+    d_moe_slot_ids = reinterpret_cast<int32_t*>(gpu_alloc((size_t)Tmax * cfg.moe.num_experts_per_tok * sizeof(int32_t)));
     d_moe_wts = reinterpret_cast<float*>(gpu_alloc((size_t)Tmax * cfg.moe.num_experts_per_tok * sizeof(float)));
     d_h_lat = reinterpret_cast<__nv_bfloat16*>(gpu_alloc((size_t)Tmax * cfg.moe.expert_latent_dim * sizeof(__nv_bfloat16)));
     d_moe_inter = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(
         (size_t)Tmax * cfg.moe.num_experts_per_tok * cfg.moe.expert_hidden_dim * sizeof(__nv_bfloat16)));
+    d_y_lat_f32 = reinterpret_cast<float*>(gpu_alloc((size_t)Tmax * cfg.moe.expert_latent_dim * sizeof(float)));
     d_y_lat = reinterpret_cast<__nv_bfloat16*>(gpu_alloc((size_t)Tmax * cfg.moe.expert_latent_dim * sizeof(__nv_bfloat16)));
     d_y_lat_normed = reinterpret_cast<__nv_bfloat16*>(gpu_alloc((size_t)Tmax * cfg.moe.expert_latent_dim * sizeof(__nv_bfloat16)));
-    d_logits = reinterpret_cast<float*>(gpu_alloc((size_t)cfg.vocab_size * sizeof(float)));
+    d_logits_local = reinterpret_cast<float*>(gpu_alloc((size_t)tp_plan.vocab_local * sizeof(float)));
+    d_logits = (tp_size > 1)
+        ? reinterpret_cast<float*>(gpu_alloc((size_t)cfg.vocab_size * sizeof(float)))
+        : d_logits_local;
 
     auto t1 = std::chrono::steady_clock::now();
     model_load_s = std::chrono::duration<double>(t1 - t0).count();
     size_t free_b = 0, total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
-    fprintf(stderr, "[nemochonk] Loaded %zu blocks (%d GDP, %d DSA, %d MoE, %d Dense) in %.2f s | VRAM used=%.2f GB, free=%.2f GB\n",
-            blocks.size(), cfg.num_gdp_blocks, cfg.num_dsa_blocks, cfg.num_moe_blocks, cfg.num_dense_ffn_blocks,
+    fprintf(stderr, "[nemochonk] rank=%d/%d Loaded %zu blocks (%d GDP, %d DSA, %d MoE [hot=%d cold=%d], %d Dense) in %.2f s | VRAM used=%.2f GB, free=%.2f GB\n",
+            tp_rank, tp_size, blocks.size(), cfg.num_gdp_blocks, cfg.num_dsa_blocks, cfg.num_moe_blocks,
+            cold_plan.n_hot, cold_plan.n_cold, cfg.num_dense_ffn_blocks,
             model_load_s, (double)(total_b - free_b) / (1024.0 * 1024.0 * 1024.0),
             (double)free_b / (1024.0 * 1024.0 * 1024.0));
 }
 
-void NemoChonkModel::reset_cache(int slot_id) {
+void NemoChonkModel::bcast_tp_cmd(const DsTpStepCmd& cmd, const int32_t* tokens, int n_toks) {
+    if (tp_size <= 1 || tp_rank != 0) return;
+    tp_comm.ctrl.broadcast_bytes(&cmd, sizeof(cmd));
+    if (n_toks > 0 && tokens) {
+        tp_comm.ctrl.broadcast_bytes(tokens, (size_t)n_toks * sizeof(int32_t));
+    }
+}
+
+void NemoChonkModel::shutdown_tp_workers() {
+    if (tp_size <= 1 || tp_rank != 0) return;
+    DsTpStepCmd cmd{};
+    cmd.op = DsTpOp::Shutdown;
+    try {
+        bcast_tp_cmd(cmd);
+    } catch (...) {
+    }
+}
+
+void NemoChonkModel::run_tp_worker_loop() {
+    if (tp_size <= 1 || tp_rank == 0) return;
+    std::vector<int32_t> tok_buf;
+    while (true) {
+        DsTpStepCmd cmd{};
+        try {
+            tp_comm.ctrl.recv_bytes(&cmd, sizeof(cmd));
+        } catch (...) {
+            break;
+        }
+        if (cmd.op == DsTpOp::Shutdown) break;
+        if (cmd.n_toks > 0) {
+            tok_buf.resize((size_t)cmd.n_toks);
+            tp_comm.ctrl.recv_bytes(tok_buf.data(), (size_t)cmd.n_toks * sizeof(int32_t));
+        }
+        if (cmd.op == DsTpOp::ResetCache) {
+            execute_reset_cache_local(cmd.slot_id);
+        } else if (cmd.op == DsTpOp::ForwardGreedy) {
+            execute_forward_greedy_local(tok_buf.data(), cmd.T, cmd.start_pos, cmd.slot_id);
+        } else if (cmd.op == DsTpOp::ForwardLogits) {
+            execute_forward_logits_local(tok_buf.data(), cmd.T, cmd.start_pos, nullptr, cmd.slot_id);
+        }
+    }
+}
+
+void NemoChonkModel::execute_reset_cache_local(int slot_id) {
     if (slot_id < 0 || slot_id >= (int)slots.size()) return;
     auto& sl = slots[(size_t)slot_id];
     const int conv_state_len = cfg.gdp.conv_kernel_size - 1;
-    const size_t q_bytes = (size_t)cfg.gdp.q_dim() * conv_state_len * sizeof(__nv_bfloat16);
-    const size_t k_bytes = (size_t)cfg.gdp.k_dim() * conv_state_len * sizeof(__nv_bfloat16);
-    const size_t v_bytes = (size_t)cfg.gdp.v_dim() * conv_state_len * sizeof(__nv_bfloat16);
-    const size_t ssm_bytes = (size_t)cfg.gdp.n_v_heads * cfg.gdp.v_head_dim * cfg.gdp.qk_head_dim * sizeof(float);
+    const size_t q_bytes = (size_t)(tp_plan.gdp_h_local * cfg.gdp.qk_head_dim) * conv_state_len * sizeof(__nv_bfloat16);
+    const size_t k_bytes = (size_t)(tp_plan.gdp_h_local * cfg.gdp.num_householder * cfg.gdp.qk_head_dim) * conv_state_len * sizeof(__nv_bfloat16);
+    const size_t v_bytes = (size_t)(tp_plan.gdp_h_local * cfg.gdp.num_householder * cfg.gdp.v_head_dim) * conv_state_len * sizeof(__nv_bfloat16);
+    const size_t ssm_bytes = (size_t)tp_plan.gdp_h_local * cfg.gdp.v_head_dim * cfg.gdp.qk_head_dim * sizeof(float);
     for (int g = 0; g < cfg.num_gdp_blocks; ++g) {
         nc_cuda_check(cudaMemsetAsync(sl.gdp_q_conv[(size_t)g], 0, q_bytes, stream), "memset_q_conv");
         nc_cuda_check(cudaMemsetAsync(sl.gdp_k_conv[(size_t)g], 0, k_bytes, stream), "memset_k_conv");
@@ -406,6 +646,79 @@ void NemoChonkModel::reset_cache(int slot_id) {
         nc_cuda_check(cudaMemsetAsync(sl.gdp_ssm[(size_t)g], 0, ssm_bytes, stream), "memset_ssm");
     }
     nc_cuda_check(cudaStreamSynchronize(stream), "reset_cache_sync");
+}
+
+void NemoChonkModel::reset_cache(int slot_id) {
+    if (tp_size > 1 && tp_rank == 0) {
+        DsTpStepCmd cmd{};
+        cmd.op = DsTpOp::ResetCache;
+        cmd.slot_id = slot_id;
+        bcast_tp_cmd(cmd);
+    }
+    execute_reset_cache_local(slot_id);
+}
+
+void NemoChonkModel::resolve_cold_slots(NemoChonkBlockWeights& bw, int tok_offset, int T_sub) {
+    const int K = cfg.moe.num_experts_per_tok;
+    const int n = T_sub * K;
+    const int base = tok_offset * K;
+    std::vector<int32_t> h_ids((size_t)n);
+    std::vector<int32_t> h_slots((size_t)n, -1);
+    nc_cuda_check(cudaMemcpyAsync(h_ids.data(), d_moe_ids + base, (size_t)n * sizeof(int32_t), cudaMemcpyDeviceToHost, stream), "cold_copy_ids");
+    nc_cuda_check(cudaStreamSynchronize(stream), "cold_sync_ids");
+
+    auto& cc = bw.cold_cache;
+    for (int i = 0; i < n; ++i) {
+        int32_t ge = h_ids[(size_t)i];
+        if (ge < tp_plan.e_start || ge >= tp_plan.e_start + tp_plan.e_count) {
+            h_slots[(size_t)i] = -1;
+            continue;
+        }
+        int32_t le = ge - tp_plan.e_start;
+        if (le < cold_plan.n_hot) {
+            h_slots[(size_t)i] = le;
+            continue;
+        }
+        int32_t cold_idx = le - cold_plan.n_hot;
+        int hit = -1;
+        for (int s = 0; s < cold_plan.n_dyn_slots; ++s) {
+            if (cc.slot_expert[(size_t)s] == cold_idx) {
+                hit = s;
+                break;
+            }
+        }
+        if (hit < 0) {
+            int victim = 0;
+            for (int s = 1; s < cold_plan.n_dyn_slots; ++s) {
+                if (cc.slot_stamp[(size_t)s] < cc.slot_stamp[(size_t)victim]) victim = s;
+            }
+            off_t file_off = (off_t)(((size_t)bw.spec.moe_idx * (size_t)cold_plan.n_cold + (size_t)cold_idx) * cold_plan.aligned_expert_bytes);
+            pread_all(cold_fd, cold_stage_buf.data(), cold_plan.aligned_expert_bytes, file_off);
+            int dst_slot = cold_plan.n_hot + victim;
+            nc_cuda_check(cudaMemcpyAsync(
+                bw.exp_w1 + (size_t)dst_slot * cold_plan.w1_bytes,
+                cold_stage_buf.data() + cold_plan.off_w1, cold_plan.w1_bytes, cudaMemcpyHostToDevice, stream), "cold_w1");
+            nc_cuda_check(cudaMemcpyAsync(
+                bw.exp_w1_scale + (size_t)dst_slot * cold_plan.w1s_bytes,
+                cold_stage_buf.data() + cold_plan.off_w1s, cold_plan.w1s_bytes, cudaMemcpyHostToDevice, stream), "cold_w1s");
+            nc_cuda_check(cudaMemcpyAsync(
+                bw.exp_w2 + (size_t)dst_slot * cold_plan.w2_bytes,
+                cold_stage_buf.data() + cold_plan.off_w2, cold_plan.w2_bytes, cudaMemcpyHostToDevice, stream), "cold_w2");
+            nc_cuda_check(cudaMemcpyAsync(
+                bw.exp_w2_scale + (size_t)dst_slot * cold_plan.w2s_bytes,
+                cold_stage_buf.data() + cold_plan.off_w2s, cold_plan.w2s_bytes, cudaMemcpyHostToDevice, stream), "cold_w2s");
+            cc.slot_expert[(size_t)victim] = cold_idx;
+            hit = victim;
+        }
+        cc.slot_stamp[(size_t)hit] = ++cc.tick;
+        h_slots[(size_t)i] = cold_plan.n_hot + hit;
+    }
+    nc_cuda_check(cudaMemcpyAsync(d_moe_slot_ids + base, h_slots.data(), (size_t)n * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "cold_push_slots");
+}
+
+void NemoChonkModel::allreduce_bf16(__nv_bfloat16* dev_buf, size_t count) {
+    if (tp_size <= 1 || count == 0) return;
+    tp_comm.allreduce_sum_bf16(reinterpret_cast<uint16_t*>(dev_buf), count, stream);
 }
 
 void NemoChonkModel::linear_proj(int T, const __nv_bfloat16* x, const NemoChonkLinearWeight& W, __nv_bfloat16* y) {
@@ -474,16 +787,25 @@ void NemoChonkModel::linear_bf16_to_f32(int T, const __nv_bfloat16* x, const __n
         "linear_bf16_to_f32_gemm");
 }
 
-void NemoChonkModel::run_forward_chunk(int T, int start_pos, const int32_t* d_pos_ptr, int slot_id, bool compute_logits) {
+void NemoChonkModel::run_forward_chunk(
+    int T,
+    int start_pos,
+    const int32_t* d_pos_ptr,
+    int slot_id,
+    bool compute_logits,
+    bool need_full_logits) {
     auto& sl = slots[(size_t)slot_id];
     const int D = cfg.dim;
     const int R = cfg.num_residuals;
     const float eps = cfg.norm_eps;
+    const int q_dim_loc = tp_plan.gdp_h_local * cfg.gdp.qk_head_dim;
+    const int k_dim_loc = tp_plan.gdp_h_local * cfg.gdp.num_householder * cfg.gdp.qk_head_dim;
+    const int v_dim_loc = tp_plan.gdp_h_local * cfg.gdp.num_householder * cfg.gdp.v_head_dim;
 
     launch_nemochonk_embed_broadcast(d_tok_ids, d_tok_embeddings, d_streams, T, D, R, stream);
 
     for (size_t b = 0; b < blocks.size(); ++b) {
-        const auto& bw = blocks[b];
+        auto& bw = blocks[b];
         launch_nemochonk_wide_residual_read_rmsnorm(d_streams, bw.attn_read_logit, bw.attn_norm, d_norm, T, D, R, eps, stream);
         if (bw.spec.ffn == NemoChonkFfnType::MoE) {
             launch_nemochonk_wide_residual_read_rmsnorm(d_streams, bw.sc_read_logit, bw.sc_norm, d_sc_norm, T, D, R, eps, stream);
@@ -498,21 +820,22 @@ void NemoChonkModel::run_forward_chunk(int T, int start_pos, const int32_t* d_po
             linear_proj(T, d_norm, bw.w_decay, d_decay);
             linear_proj(T, d_norm, bw.w_beta, d_beta);
 
-            launch_nemochonk_gdp_conv1d_silu(d_q, bw.q_conv1d, sl.gdp_q_conv[(size_t)g], d_q_conv, T, cfg.gdp.q_dim(), cfg.gdp.conv_kernel_size, stream);
-            launch_nemochonk_gdp_conv1d_silu(d_k, bw.k_conv1d, sl.gdp_k_conv[(size_t)g], d_k_conv, T, cfg.gdp.k_dim(), cfg.gdp.conv_kernel_size, stream);
-            launch_nemochonk_gdp_conv1d_silu(d_v, bw.v_conv1d, sl.gdp_v_conv[(size_t)g], d_v_conv, T, cfg.gdp.v_dim(), cfg.gdp.conv_kernel_size, stream);
+            launch_nemochonk_gdp_conv1d_silu(d_q, bw.q_conv1d, sl.gdp_q_conv[(size_t)g], d_q_conv, T, q_dim_loc, cfg.gdp.conv_kernel_size, stream);
+            launch_nemochonk_gdp_conv1d_silu(d_k, bw.k_conv1d, sl.gdp_k_conv[(size_t)g], d_k_conv, T, k_dim_loc, cfg.gdp.conv_kernel_size, stream);
+            launch_nemochonk_gdp_conv1d_silu(d_v, bw.v_conv1d, sl.gdp_v_conv[(size_t)g], d_v_conv, T, v_dim_loc, cfg.gdp.conv_kernel_size, stream);
 
             launch_nemochonk_gdp_recurrence(
                 d_q_conv, d_k_conv, d_v_conv, d_decay, d_beta,
                 bw.A_log, bw.dt_bias, sl.gdp_ssm[(size_t)g], d_attn_out,
-                T, cfg.gdp.n_v_heads, cfg.gdp.qk_head_dim, cfg.gdp.v_head_dim,
+                T, tp_plan.gdp_h_local, cfg.gdp.qk_head_dim, cfg.gdp.v_head_dim,
                 cfg.gdp.num_householder, cfg.gdp.has_decay_lower_bound, cfg.gdp.decay_lower_bound, stream);
 
             launch_nemochonk_gdp_gated_rmsnorm(
                 d_attn_out, d_gate, bw.o_norm, d_attn_normed,
-                T, cfg.gdp.n_v_heads, cfg.gdp.v_head_dim, eps, stream);
+                T, tp_plan.gdp_h_local, cfg.gdp.v_head_dim, eps, stream);
 
             linear_proj(T, d_attn_normed, bw.wo, d_mixer_out);
+            allreduce_bf16(d_mixer_out, (size_t)T * (size_t)D);
         } else {
             int d_idx = bw.spec.dsa_idx;
             if (bw.spec.dsa_sharing == NemoChonkDsaSharing::Full) {
@@ -545,9 +868,10 @@ void NemoChonkModel::run_forward_chunk(int T, int start_pos, const int32_t* d_po
             float attn_scale = 1.0f / std::sqrt((float)cfg.head_dim);
             launch_nemochonk_sparse_mqa_attn(
                 d_q, sl.dsa_kv_cache[(size_t)d_idx], d_topk_indices, d_attn_out,
-                T, cfg.n_heads, cfg.head_dim, cfg.dsa.topk, attn_scale, stream);
+                T, tp_plan.dsa_h_local, cfg.head_dim, cfg.dsa.topk, attn_scale, stream);
 
             linear_proj(T, d_attn_out, bw.wo, d_mixer_out);
+            allreduce_bf16(d_mixer_out, (size_t)T * (size_t)D);
         }
 
         launch_nemochonk_wide_residual_write(
@@ -557,8 +881,9 @@ void NemoChonkModel::run_forward_chunk(int T, int start_pos, const int32_t* d_po
         if (bw.spec.ffn == NemoChonkFfnType::Dense) {
             launch_nemochonk_wide_residual_read_rmsnorm(d_streams, bw.ffn_read_logit, bw.ffn_norm, d_norm, T, D, R, eps, stream);
             linear_proj(T, d_norm, bw.dense_w1, d_dense_inter);
-            launch_nemochonk_clamped_relu2_bf16(d_dense_inter, T * cfg.hidden_dim, cfg.clamped_relu2_scale, stream);
+            launch_nemochonk_clamped_relu2_bf16(d_dense_inter, T * tp_plan.dense_i_local, cfg.clamped_relu2_scale, stream);
             linear_proj(T, d_dense_inter, bw.dense_w2, d_ffn_out);
+            allreduce_bf16(d_ffn_out, (size_t)T * (size_t)D);
             launch_nemochonk_wide_residual_write(
                 d_streams, d_ffn_out, nullptr, bw.ffn_write_logit, bw.ffn_ret_logit,
                 T, D, R, cfg.max_forget, stream);
@@ -566,23 +891,47 @@ void NemoChonkModel::run_forward_chunk(int T, int start_pos, const int32_t* d_po
             launch_nemochonk_wide_residual_read_rmsnorm(d_streams, bw.ffn_read_logit, bw.ffn_norm, d_norm, T, D, R, eps, stream);
 
             linear_proj(T, d_norm, bw.shared_w1, d_dense_inter);
-            launch_nemochonk_clamped_relu2_bf16(d_dense_inter, T * cfg.moe.expert_hidden_dim, cfg.clamped_relu2_scale, stream);
+            launch_nemochonk_clamped_relu2_bf16(d_dense_inter, T * tp_plan.shared_i_local, cfg.clamped_relu2_scale, stream);
             linear_proj(T, d_dense_inter, bw.shared_w2, d_shared_out);
+            allreduce_bf16(d_shared_out, (size_t)T * (size_t)D);
 
             linear_bf16_to_f32(T, d_sc_norm, bw.gate_w, d_router_logits, cfg.moe.num_experts, D);
             launch_nemochonk_moe_router_topk(
                 d_router_logits, bw.router_biases, d_moe_ids, d_moe_wts,
                 T, cfg.moe.num_experts, cfg.moe.num_experts_per_tok, cfg.moe.routed_scale,
-                cfg.moe.router_bias_space == NemoChonkRouterBiasSpace::Logit, stream);
-
+                cfg.moe.router_bias_space == NemoChonkRouterBiasSpace::Logit, stream,
+                d_moe_slot_ids, tp_plan.e_start, tp_plan.e_count);
             linear_proj(T, d_sc_norm, bw.down_proj, d_h_lat);
-            launch_nemochonk_mxfp4_expert_w1_clamped_relu2(
-                d_h_lat, d_moe_ids, bw.exp_w1, bw.exp_w1_scale, d_moe_inter,
-                T, cfg.moe.num_experts_per_tok, cfg.moe.expert_hidden_dim, cfg.moe.expert_latent_dim,
-                cfg.clamped_relu2_scale, stream);
-            launch_nemochonk_mxfp4_expert_w2_accum(
-                d_moe_inter, d_moe_ids, d_moe_wts, bw.exp_w2, bw.exp_w2_scale, d_y_lat,
-                T, cfg.moe.num_experts_per_tok, cfg.moe.expert_latent_dim, cfg.moe.expert_hidden_dim, stream);
+            if (cold_plan.n_cold > 0) {
+                const int K_exp = cfg.moe.num_experts_per_tok;
+                for (int t0 = 0; t0 < T; ++t0) {
+                    resolve_cold_slots(bw, t0, 1);
+                    launch_nemochonk_mxfp4_expert_w1_clamped_relu2(
+                        d_h_lat + (size_t)t0 * cfg.moe.expert_latent_dim,
+                        d_moe_slot_ids + (size_t)t0 * K_exp,
+                        bw.exp_w1, bw.exp_w1_scale, d_moe_inter,
+                        1, K_exp, cfg.moe.expert_hidden_dim, cfg.moe.expert_latent_dim,
+                        cfg.clamped_relu2_scale, stream);
+                    launch_nemochonk_mxfp4_expert_w2_accum(
+                        d_moe_inter,
+                        d_moe_slot_ids + (size_t)t0 * K_exp,
+                        d_moe_wts + (size_t)t0 * K_exp,
+                        bw.exp_w2, bw.exp_w2_scale,
+                        d_y_lat + (size_t)t0 * cfg.moe.expert_latent_dim,
+                        1, K_exp, cfg.moe.expert_latent_dim, cfg.moe.expert_hidden_dim,
+                        stream, d_y_lat_f32);
+                }
+            } else {
+                launch_nemochonk_mxfp4_expert_w1_clamped_relu2(
+                    d_h_lat, d_moe_slot_ids, bw.exp_w1, bw.exp_w1_scale, d_moe_inter,
+                    T, cfg.moe.num_experts_per_tok, cfg.moe.expert_hidden_dim, cfg.moe.expert_latent_dim,
+                    cfg.clamped_relu2_scale, stream);
+                launch_nemochonk_mxfp4_expert_w2_accum(
+                    d_moe_inter, d_moe_slot_ids, d_moe_wts, bw.exp_w2, bw.exp_w2_scale, d_y_lat,
+                    T, cfg.moe.num_experts_per_tok, cfg.moe.expert_latent_dim, cfg.moe.expert_hidden_dim,
+                    stream, d_y_lat_f32);
+            }
+            allreduce_bf16(d_y_lat, (size_t)T * (size_t)cfg.moe.expert_latent_dim);
             launch_nemochonk_rmsnorm_bf16(
                 d_y_lat, bw.routed_norm, d_y_lat_normed, T, cfg.moe.expert_latent_dim, eps, stream);
             linear_proj(T, d_y_lat_normed, bw.up_proj, d_ffn_out);
@@ -596,12 +945,22 @@ void NemoChonkModel::run_forward_chunk(int T, int start_pos, const int32_t* d_po
     if (compute_logits) {
         const __nv_bfloat16* last_stream = d_streams + (int64_t)(T - 1) * R * D;
         launch_nemochonk_wide_residual_read_rmsnorm(last_stream, d_final_read_logit, d_final_norm, d_norm, 1, D, R, eps, stream);
-        linear_bf16_to_f32(1, d_norm, d_lm_head, d_logits, cfg.vocab_size, D);
-        launch_nemochonk_argmax_f32(d_logits, d_argmax, cfg.vocab_size, stream);
+        linear_bf16_to_f32(1, d_norm, d_lm_head, d_logits_local, tp_plan.vocab_local, D);
+        if (tp_size > 1) {
+            if (need_full_logits) {
+                tp_comm.allgather_f32(d_logits_local, d_logits, (size_t)tp_plan.vocab_local, stream);
+            } else {
+                launch_nemochonk_argmax_f32_local(d_logits_local, d_local_argmax_pair, tp_plan.vocab_local, tp_plan.vocab_start, stream);
+                tp_comm.allgather_f32(d_local_argmax_pair, d_all_argmax_pairs, 2, stream);
+                launch_nemochonk_argmax_pair_reduce(d_all_argmax_pairs, d_argmax, tp_size, stream);
+            }
+        } else {
+            launch_nemochonk_argmax_f32(d_logits_local, d_argmax, cfg.vocab_size, stream);
+        }
     }
 }
 
-int32_t NemoChonkModel::forward_and_greedy(const int32_t* h_tokens, int T, int start_pos, int slot_id) {
+int32_t NemoChonkModel::execute_forward_greedy_local(const int32_t* h_tokens, int T, int start_pos, int slot_id) {
     if (T <= 0) return 0;
     auto& sl = slots[(size_t)slot_id];
 
@@ -611,7 +970,7 @@ int32_t NemoChonkModel::forward_and_greedy(const int32_t* h_tokens, int T, int s
         nc_cuda_check(cudaMemcpyAsync(d_decode_pos, &pos_val, sizeof(int32_t), cudaMemcpyHostToDevice, stream), "copy_pos_1");
         if (!sl.decode_graph_captured) {
             nc_cuda_check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "begin_capture");
-            run_forward_chunk(1, 0, d_decode_pos, slot_id, true);
+            run_forward_chunk(1, 0, d_decode_pos, slot_id, true, false);
             nc_cuda_check(cudaStreamEndCapture(stream, &sl.decode_graph), "end_capture");
             nc_cuda_check(cudaGraphInstantiate(&sl.decode_graph_exec, sl.decode_graph, nullptr, nullptr, 0), "graph_inst");
             sl.decode_graph_captured = true;
@@ -628,7 +987,7 @@ int32_t NemoChonkModel::forward_and_greedy(const int32_t* h_tokens, int T, int s
         int chunk = std::min(max_chunk, T - offset);
         bool is_last = (offset + chunk == T);
         nc_cuda_check(cudaMemcpyAsync(d_tok_ids, h_tokens + offset, (size_t)chunk * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "copy_toks");
-        run_forward_chunk(chunk, start_pos + offset, nullptr, slot_id, is_last);
+        run_forward_chunk(chunk, start_pos + offset, nullptr, slot_id, is_last, false);
         offset += chunk;
     }
     int32_t out_tok = 0;
@@ -637,19 +996,47 @@ int32_t NemoChonkModel::forward_and_greedy(const int32_t* h_tokens, int T, int s
     return out_tok;
 }
 
-void NemoChonkModel::forward_logits(const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits, int slot_id) {
+int32_t NemoChonkModel::forward_and_greedy(const int32_t* h_tokens, int T, int start_pos, int slot_id) {
+    if (tp_size > 1 && tp_rank == 0) {
+        DsTpStepCmd cmd{};
+        cmd.op = DsTpOp::ForwardGreedy;
+        cmd.T = T;
+        cmd.start_pos = start_pos;
+        cmd.slot_id = slot_id;
+        cmd.n_toks = T;
+        bcast_tp_cmd(cmd, h_tokens, T);
+    }
+    return execute_forward_greedy_local(h_tokens, T, start_pos, slot_id);
+}
+
+void NemoChonkModel::execute_forward_logits_local(const int32_t* h_tokens, int T, int start_pos, std::vector<float>* h_logits, int slot_id) {
     if (T <= 0) return;
     int offset = 0;
     while (offset < T) {
         int chunk = std::min(max_chunk, T - offset);
         bool is_last = (offset + chunk == T);
         nc_cuda_check(cudaMemcpyAsync(d_tok_ids, h_tokens + offset, (size_t)chunk * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "copy_toks");
-        run_forward_chunk(chunk, start_pos + offset, nullptr, slot_id, is_last);
+        run_forward_chunk(chunk, start_pos + offset, nullptr, slot_id, is_last, true);
         offset += chunk;
     }
-    h_logits.resize((size_t)cfg.vocab_size);
-    nc_cuda_check(cudaMemcpyAsync(h_logits.data(), d_logits, (size_t)cfg.vocab_size * sizeof(float), cudaMemcpyDeviceToHost, stream), "copy_logits");
+    if (h_logits) {
+        h_logits->resize((size_t)cfg.vocab_size);
+        nc_cuda_check(cudaMemcpyAsync(h_logits->data(), d_logits, (size_t)cfg.vocab_size * sizeof(float), cudaMemcpyDeviceToHost, stream), "copy_logits");
+    }
     nc_cuda_check(cudaStreamSynchronize(stream), "logits_sync");
+}
+
+void NemoChonkModel::forward_logits(const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits, int slot_id) {
+    if (tp_size > 1 && tp_rank == 0) {
+        DsTpStepCmd cmd{};
+        cmd.op = DsTpOp::ForwardLogits;
+        cmd.T = T;
+        cmd.start_pos = start_pos;
+        cmd.slot_id = slot_id;
+        cmd.n_toks = T;
+        bcast_tp_cmd(cmd, h_tokens, T);
+    }
+    execute_forward_logits_local(h_tokens, T, start_pos, &h_logits, slot_id);
 }
 
 void NemoChonkModel::forward_batch_decode_greedy(
@@ -720,4 +1107,4 @@ void NemoChonkModel::forward_batch_decode_sampled(
     }
 }
 
-} // namespace ink
+}

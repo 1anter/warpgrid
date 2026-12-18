@@ -2384,9 +2384,18 @@ int main(int argc, char** argv) {
             tok.set_chat_template(ink::Tokenizer::ChatTemplate::Mistral5);
 
             ink::NemoChonkModel nmodel;
+            nmodel.tp_size = tp_size;
+            nmodel.tp_rank = tp_rank;
+            nmodel.tp_master = tp_master;
+            nmodel.cold_moe_pct = ds_cold_moe.cold_pct;
+            nmodel.moe_nvme_dir = ds_cold_moe.nvme_dir;
             nmodel.use_cuda_graph = !no_graph;
             int nc_chunk = max_chunk_explicit ? max_chunk : 512;
             nmodel.load(model_dir, max_seq, nc_chunk, max_slots);
+            if (tp_size > 1 && tp_rank > 0) {
+                nmodel.run_tp_worker_loop();
+                return 0;
+            }
 
             if (bench_mode) {
                 std::string prompt = "<s>[INST]What is the capital of France?[/INST]";
@@ -2413,23 +2422,27 @@ int main(int argc, char** argv) {
                         pids.size(), prefill_ms, prefill_ms > 0 ? pids.size() * 1000.0 / prefill_ms : 0.0,
                         dec_n, dec_s, dec_s > 0 ? dec_n / dec_s : 0.0);
                 fprintf(stderr, "[nemochonk bench] output: %s\n", tok.decode(gen, false).c_str());
+                nmodel.shutdown_tp_workers();
                 return 0;
             }
 
             if (!default_temp_explicit) default_temp = 0.0f;
             if (!default_top_p_explicit) default_top_p = 1.0f;
 
-            ink::OpenAIServer<ink::NemoChonkModel> server(
-                nmodel, tok, served_name, port, otlp_endpoint, api_key,
-                default_temp, default_top_p, verbose, loop_stop, default_thinking_budget,
-                default_min_p, default_dry_multiplier, default_dry_base,
-                default_dry_allowed_length, default_dry_penalty_last_n, dashboard,
-                dashboard_cors_origin, loop_action, loop_nudge, loop_tool_threshold,
-                default_top_k, default_reserve_answer_tokens);
-            server.set_bind_host(bind_host);
-            server.set_prefill_scout(scout_cfg);
-            ink::SignalShutdownGuard sig_guard(server);
-            server.run();
+            {
+                ink::OpenAIServer<ink::NemoChonkModel> server(
+                    nmodel, tok, served_name, port, otlp_endpoint, api_key,
+                    default_temp, default_top_p, verbose, loop_stop, default_thinking_budget,
+                    default_min_p, default_dry_multiplier, default_dry_base,
+                    default_dry_allowed_length, default_dry_penalty_last_n, dashboard,
+                    dashboard_cors_origin, loop_action, loop_nudge, loop_tool_threshold,
+                    default_top_k, default_reserve_answer_tokens);
+                server.set_bind_host(bind_host);
+                server.set_prefill_scout(scout_cfg);
+                ink::SignalShutdownGuard sig_guard(server);
+                server.run();
+            }
+            nmodel.shutdown_tp_workers();
             return 0;
         }
 #endif

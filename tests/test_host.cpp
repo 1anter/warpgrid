@@ -26014,6 +26014,70 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(std::fabs(ink::nemochonk_ue8m0_upward_po2_scale(448.0f, 1e-10f) - 1.0f) < 1e-6f);
         EXPECT_TRUE(std::fabs(ink::nemochonk_ue8m0_upward_po2_scale(449.0f, 1e-10f) - 2.0f) < 1e-6f);
     });
+    run_test("nemochonk_tp_ep_sharding_and_cold_moe_plan", []() {
+        ink::NemoChonkConfig nano;
+        nano.dim = 3072;
+        nano.n_layers = 6;
+        nano.head_dim = 256;
+        nano.hidden_dim = 12288;
+        nano.n_heads = 16;
+        nano.n_kv_heads = 1;
+        nano.vocab_size = 262144;
+        nano.hybrid_layer_pattern = "M-*EM-";
+        nano.gdp.n_qk_heads = 24;
+        nano.gdp.n_v_heads = 24;
+        nano.gdp.qk_head_dim = 128;
+        nano.gdp.v_head_dim = 64;
+        nano.gdp.num_householder = 3;
+        nano.moe.num_experts = 512;
+        nano.moe.expert_hidden_dim = 4096;
+        nano.moe.expert_latent_dim = 768;
+        nano.build_block_layout();
+
+        for (int tp : {1, 2, 4}) {
+            int gdp_h_sum = 0, dsa_h_sum = 0, dense_sum = 0, shared_sum = 0, exp_sum = 0, vocab_sum = 0;
+            for (int r = 0; r < tp; ++r) {
+                auto p = ink::NemoChonkTpPlan::make(nano, tp, r);
+                EXPECT_EQ(p.gdp_h_start, gdp_h_sum);
+                EXPECT_EQ(p.dsa_h_start, dsa_h_sum);
+                EXPECT_EQ(p.dense_i_start, dense_sum);
+                EXPECT_EQ(p.shared_i_start, shared_sum);
+                EXPECT_EQ(p.e_start, exp_sum);
+                EXPECT_EQ(p.vocab_start, vocab_sum);
+                gdp_h_sum += p.gdp_h_local;
+                dsa_h_sum += p.dsa_h_local;
+                dense_sum += p.dense_i_local;
+                shared_sum += p.shared_i_local;
+                exp_sum += p.e_count;
+                vocab_sum += p.vocab_local;
+            }
+            EXPECT_EQ(gdp_h_sum, 24);
+            EXPECT_EQ(dsa_h_sum, 16);
+            EXPECT_EQ(dense_sum, 12288);
+            EXPECT_EQ(shared_sum, 4096);
+            EXPECT_EQ(exp_sum, 512);
+            EXPECT_EQ(vocab_sum, 262144);
+        }
+
+        auto p0 = ink::NemoChonkTpPlan::make(nano, 2, 0);
+        auto p1 = ink::NemoChonkTpPlan::make(nano, 2, 1);
+        EXPECT_EQ(p0.e_start, 0);
+        EXPECT_EQ(p0.e_count, 256);
+        EXPECT_EQ(p1.e_start, 256);
+        EXPECT_EQ(p1.e_count, 256);
+
+        auto cold0 = ink::NemoChonkColdMoePlan::make(256, 0, 4096, 768);
+        EXPECT_EQ(cold0.n_hot, 256);
+        EXPECT_EQ(cold0.n_cold, 0);
+        EXPECT_EQ(cold0.n_dyn_slots, 0);
+
+        auto cold15 = ink::NemoChonkColdMoePlan::make(256, 15, 4096, 1024);
+        EXPECT_EQ(cold15.n_cold, (256 * 15) / 100);
+        EXPECT_EQ(cold15.n_hot + cold15.n_cold, 256);
+        EXPECT_TRUE(cold15.n_dyn_slots >= 16);
+        EXPECT_EQ(cold15.aligned_expert_bytes % 4096u, 0u);
+        EXPECT_TRUE(cold15.aligned_expert_bytes >= cold15.raw_expert_bytes);
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }
