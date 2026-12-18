@@ -3108,7 +3108,7 @@ int Qwen4Model::forward_hidden(const int32_t* tokens, int count, int first_pos, 
                 T, lin_conv_dim, cfg.linear_conv_kernel_dim, stream,
                 save_verify_snaps ? sl.verify_conv_snaps[lw.linear_idx] : nullptr);
             bool use_sig = (cfg.output_gate_type == "sigmoid");
-            if (!save_verify_snaps && T >= 64 && cfg.linear_value_head_dim == 128 && qwen4_rocm_supports_chunked_deltanet()) {
+            if (!save_verify_snaps && T >= 64 && cfg.linear_value_head_dim == 128 && qwen4_rocm_supports_chunked_deltanet_prefill()) {
                 constexpr int C = 64;
                 const int H = lin_vh_loc;
                 const int HD = 128;
@@ -4137,6 +4137,45 @@ SpecVerifyResult Qwen4Model::forward_verify_sampled(
 
     size_t n_logits = (size_t)L * (size_t)cfg.vocab_size;
     launch_qwen4_bf16_to_f32(d_logits, d_logits_f32, (int)n_logits, stream);
+
+    if (L <= kSampledVerifyMaxRows && min_p <= 0.0f) {
+        SampledVerifyExtractArgs args{};
+        int32_t h_dry_offsets[kSampledVerifyMaxRows + 1] = {};
+        std::vector<SparseDryEntry> h_dry_entries;
+        fill_verify_row_args(args, 0, L - 1, h_tokens + 1, temp, top_p, think_tracker, top_k);
+        const bool dry_ok = pack_sparse_dry_block(dry_tracker, h_tokens + 1, L - 1, 0, h_dry_offsets, h_dry_entries);
+        if (dry_ok) {
+            const SparseDryEntry* dry_ent_ptr = nullptr;
+            const int32_t* dry_off_ptr = nullptr;
+            if (!h_dry_entries.empty()) {
+                Q4_HIP_CHECK(hipMemcpyAsync(d_dry_entries, h_dry_entries.data(),
+                                            h_dry_entries.size() * sizeof(SparseDryEntry),
+                                            hipMemcpyHostToDevice, stream));
+                Q4_HIP_CHECK(hipMemcpyAsync(d_dry_offsets, h_dry_offsets,
+                                            (size_t)(L + 1) * sizeof(int32_t),
+                                            hipMemcpyHostToDevice, stream));
+                dry_ent_ptr = d_dry_entries;
+                dry_off_ptr = d_dry_offsets;
+            }
+            launch_sampled_verify_extract(
+                d_logits_f32, d_sampled_summaries, d_sampled_cands,
+                L, 0, cfg.vocab_size, 0, cfg.vocab_size,
+                cfg.final_logit_softcapping, args, stream, dry_ent_ptr, dry_off_ptr);
+            Q4_HIP_CHECK(hipMemcpyAsync(h_sampled_sums_pin, d_sampled_summaries,
+                                        (size_t)L * sizeof(SampledRowSummary), hipMemcpyDeviceToHost, stream));
+            Q4_HIP_CHECK(hipMemcpyAsync(h_sampled_cands_pin, d_sampled_cands,
+                                        (size_t)L * kSampledVerifyMaxCand * sizeof(SampledCand), hipMemcpyDeviceToHost, stream));
+            Q4_HIP_CHECK(hipStreamSynchronize(stream));
+
+            SpecVerifyResult res{};
+            if (speculative_verify_from_shards(
+                    h_sampled_sums_pin, h_sampled_cands_pin, 1, L, 0, L - 1,
+                    cfg.vocab_size, h_tokens + 1, temp, top_p, rng, res, top_k, draft_dists)) {
+                return res;
+            }
+        }
+    }
+
     h_verify_logits_f32.resize(n_logits);
     Q4_HIP_CHECK(hipMemcpyAsync(h_verify_logits_f32.data(), d_logits_f32,
                                 sizeof(float) * n_logits, hipMemcpyDeviceToHost, stream));
@@ -5157,20 +5196,81 @@ void Qwen4Model::forward_batch_verify_sampled(
     linear_proj(T, cfg.vocab_size, cfg.hidden_size, d_mixed, lm_head_w, lm_head_fp4, d_logits);
     size_t n_logits = (size_t)T * (size_t)cfg.vocab_size;
     launch_qwen4_bf16_to_f32(d_logits, d_logits_f32, (int)n_logits, stream);
-    h_verify_logits_f32.resize(n_logits);
-    Q4_HIP_CHECK(hipMemcpyAsync(h_verify_logits_f32.data(), d_logits_f32, sizeof(float) * n_logits, hipMemcpyDeviceToHost, stream));
-    Q4_HIP_CHECK(hipStreamSynchronize(stream));
 
-    for (int b = 0; b < B; ++b) {
-        const float* row_logits = h_verify_logits_f32.data() + (size_t)b * L * cfg.vocab_size;
-        h_out_results[b] = speculative_verify_sequence(
-            row_logits, L - 1, cfg.vocab_size, h_tokens + b * L + 1,
-            temps[b], top_ps[b], *rngs[b], 0.0f,
-            draft_dists ? draft_dists[b] : nullptr,
-            think_trackers ? think_trackers[b] : nullptr,
-            top_ks ? top_ks[b] : 0,
-            min_ps ? min_ps[b] : 0.0f,
-            dry_trackers ? dry_trackers[b] : nullptr);
+    bool seq_ok[kMaxDFlash2Slots] = {};
+    bool any_fallback = false;
+    if (B <= kMaxDFlash2Slots && T <= kSampledVerifyMaxRows) {
+        SampledVerifyExtractArgs args{};
+        int32_t h_dry_offsets[kSampledVerifyMaxRows + 1] = {};
+        std::vector<SparseDryEntry> h_dry_entries;
+        bool seq_force_cpu[kMaxDFlash2Slots] = {};
+        for (int b = 0; b < B; ++b) {
+            fill_verify_row_args(
+                args, b * L, L - 1, h_tokens + b * L + 1,
+                temps[b], top_ps[b],
+                think_trackers ? think_trackers[b] : nullptr,
+                top_ks ? top_ks[b] : 0);
+            float mp = min_ps ? min_ps[b] : 0.0f;
+            const DryRepetitionTracker* dt = dry_trackers ? dry_trackers[b] : nullptr;
+            bool dry_ok = pack_sparse_dry_block(dt, h_tokens + b * L + 1, L - 1, b * L, h_dry_offsets, h_dry_entries);
+            seq_force_cpu[b] = (mp > 0.0f) || !dry_ok;
+        }
+        const SparseDryEntry* dry_ent_ptr = nullptr;
+        const int32_t* dry_off_ptr = nullptr;
+        if (!h_dry_entries.empty()) {
+            Q4_HIP_CHECK(hipMemcpyAsync(d_dry_entries, h_dry_entries.data(),
+                                        h_dry_entries.size() * sizeof(SparseDryEntry),
+                                        hipMemcpyHostToDevice, stream));
+            Q4_HIP_CHECK(hipMemcpyAsync(d_dry_offsets, h_dry_offsets,
+                                        (size_t)(T + 1) * sizeof(int32_t),
+                                        hipMemcpyHostToDevice, stream));
+            dry_ent_ptr = d_dry_entries;
+            dry_off_ptr = d_dry_offsets;
+        }
+        launch_sampled_verify_extract(
+            d_logits_f32, d_sampled_summaries, d_sampled_cands,
+            T, 0, cfg.vocab_size, 0, cfg.vocab_size,
+            cfg.final_logit_softcapping, args, stream, dry_ent_ptr, dry_off_ptr);
+        Q4_HIP_CHECK(hipMemcpyAsync(h_sampled_sums_pin, d_sampled_summaries,
+                                    (size_t)T * sizeof(SampledRowSummary), hipMemcpyDeviceToHost, stream));
+        Q4_HIP_CHECK(hipMemcpyAsync(h_sampled_cands_pin, d_sampled_cands,
+                                    (size_t)T * kSampledVerifyMaxCand * sizeof(SampledCand), hipMemcpyDeviceToHost, stream));
+        Q4_HIP_CHECK(hipStreamSynchronize(stream));
+
+        for (int b = 0; b < B; ++b) {
+            if (!seq_force_cpu[b]) {
+                SpecVerifyResult sr{};
+                seq_ok[b] = speculative_verify_from_shards(
+                    h_sampled_sums_pin, h_sampled_cands_pin, 1, T, b * L, L - 1,
+                    cfg.vocab_size, h_tokens + b * L + 1,
+                    temps[b], top_ps[b], *rngs[b], sr,
+                    top_ks ? top_ks[b] : 0,
+                    draft_dists ? draft_dists[b] : nullptr);
+                if (seq_ok[b]) h_out_results[b] = sr;
+            }
+            if (!seq_ok[b]) any_fallback = true;
+        }
+    } else {
+        any_fallback = true;
+    }
+
+    if (any_fallback) {
+        h_verify_logits_f32.resize(n_logits);
+        Q4_HIP_CHECK(hipMemcpyAsync(h_verify_logits_f32.data(), d_logits_f32, sizeof(float) * n_logits, hipMemcpyDeviceToHost, stream));
+        Q4_HIP_CHECK(hipStreamSynchronize(stream));
+
+        for (int b = 0; b < B; ++b) {
+            if (b < kMaxDFlash2Slots && seq_ok[b]) continue;
+            const float* row_logits = h_verify_logits_f32.data() + (size_t)b * L * cfg.vocab_size;
+            h_out_results[b] = speculative_verify_sequence(
+                row_logits, L - 1, cfg.vocab_size, h_tokens + b * L + 1,
+                temps[b], top_ps[b], *rngs[b], 0.0f,
+                draft_dists ? draft_dists[b] : nullptr,
+                think_trackers ? think_trackers[b] : nullptr,
+                top_ks ? top_ks[b] : 0,
+                min_ps ? min_ps[b] : 0.0f,
+                dry_trackers ? dry_trackers[b] : nullptr);
+        }
     }
 }
 

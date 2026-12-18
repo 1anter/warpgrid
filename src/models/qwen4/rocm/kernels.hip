@@ -2232,6 +2232,10 @@ bool qwen4_rocm_supports_chunked_deltanet() {
     return q4_host_is_gfx950();
 }
 
+bool qwen4_rocm_supports_chunked_deltanet_prefill() {
+    return q4_host_is_gfx950() || q4_host_is_gfx11_wmma();
+}
+
 __global__ void qwen4_deltanet_chunk_prep_kernel(
     const __hip_bfloat16* __restrict__ qkv_conv,
     const __hip_bfloat16* __restrict__ a_in,
@@ -2609,11 +2613,351 @@ void launch_qwen4_deltanet_chunk_wy_solve(
                        A_raw, M_raw, T_wy_out, M_out, G_buf, beta_buf, num_chunks);
 }
 
+__global__ void qwen4_deltanet_recurrence_gfx11_kernel(
+    float* __restrict__ state,
+    __hip_bfloat16* __restrict__ U_buf,
+    __hip_bfloat16* __restrict__ O_buf,
+    const __hip_bfloat16* __restrict__ W_buf,
+    const __hip_bfloat16* __restrict__ Qs_buf,
+    const __hip_bfloat16* __restrict__ Ks_buf,
+    const float* __restrict__ G_last,
+    int num_chunks) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
+    defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || \
+    defined(__gfx1152__) || defined(__gfx1153__) || defined(__gfx11_generic__)
+    const int hv = blockIdx.x;
+    const int col_start = blockIdx.y * 32;
+    const int tid  = threadIdx.x;
+    const int wid  = tid >> 5;
+    const int lane = tid & 31;
+    const int ml   = lane & 15;
+    const int half = lane >> 4;
+
+    float* S_head = state + (size_t)hv * 128 * 128;
+    q4_f32x8_t S_reg[2];
+    #pragma unroll
+    for (int ci = 0; ci < 2; ++ci) {
+        int c_g = col_start + ci * 16 + ml;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            int row = wid * 16 + 2 * j + half;
+            S_reg[ci][j] = S_head[(size_t)row * 128 + c_g];
+        }
+    }
+
+    __shared__ __align__(32) short s_X[64][128];
+    __shared__ __align__(32) short s_ST[32][128];
+    __shared__ __align__(32) short s_UT[32][64];
+
+    const size_t h_base = (size_t)hv * num_chunks * 64 * 128;
+
+    auto load_64x128 = [&](const __hip_bfloat16* src) {
+        #pragma unroll
+        for (int step = 0; step < 4; ++step) {
+            int u = step * 256 + tid;
+            int row = u >> 4;
+            int d8 = u & 15;
+            *reinterpret_cast<uint4*>(&s_X[row][d8 * 8]) =
+                *reinterpret_cast<const uint4*>(src + (size_t)row * 128 + d8 * 8);
+        }
+    };
+
+    const int wt = wid >> 1;
+    const int wci = wid & 1;
+    const int t_base = wt * 16;
+    const int lc_w = wci * 16 + ml;
+    const int gc_w = col_start + lc_w;
+
+    for (int c = 0; c < num_chunks; ++c) {
+        const size_t c_base = h_base + (size_t)c * 64 * 128;
+        const float decay = expf(G_last[(size_t)hv * num_chunks + c]);
+
+        #pragma unroll
+        for (int ci = 0; ci < 2; ++ci) {
+            int lc = ci * 16 + ml;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                int row = wid * 16 + 2 * j + half;
+                s_ST[lc][row] = q4_f32_to_bf16_bits(S_reg[ci][j]);
+                S_reg[ci][j] *= decay;
+            }
+        }
+
+        load_64x128(W_buf + c_base);
+        __syncthreads();
+        {
+            q4_f32x8_t acc0 = {0,0,0,0,0,0,0,0};
+            q4_f32x8_t acc1 = {0,0,0,0,0,0,0,0};
+            #pragma unroll
+            for (int k = 0; k < 128; k += 32) {
+                q4_s16x16_t a0 = *reinterpret_cast<const q4_s16x16_t*>(&s_X[t_base + ml][k]);
+                q4_s16x16_t b0 = *reinterpret_cast<const q4_s16x16_t*>(&s_ST[lc_w][k]);
+                acc0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a0, b0, acc0);
+                q4_s16x16_t a1 = *reinterpret_cast<const q4_s16x16_t*>(&s_X[t_base + ml][k + 16]);
+                q4_s16x16_t b1 = *reinterpret_cast<const q4_s16x16_t*>(&s_ST[lc_w][k + 16]);
+                acc1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a1, b1, acc1);
+            }
+            q4_f32x8_t acc = acc0 + acc1;
+            __hip_bfloat16* U_c = U_buf + c_base;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                int t = t_base + 2 * j + half;
+                float u_old = __bfloat162float(U_c[(size_t)t * 128 + gc_w]);
+                short u_bits = q4_f32_to_bf16_bits(u_old - acc[j]);
+                *reinterpret_cast<short*>(&U_c[(size_t)t * 128 + gc_w]) = u_bits;
+                s_UT[lc_w][t] = u_bits;
+            }
+        }
+        __syncthreads();
+
+        load_64x128(Qs_buf + c_base);
+        __syncthreads();
+        {
+            q4_f32x8_t acc0 = {0,0,0,0,0,0,0,0};
+            q4_f32x8_t acc1 = {0,0,0,0,0,0,0,0};
+            #pragma unroll
+            for (int k = 0; k < 128; k += 32) {
+                q4_s16x16_t a0 = *reinterpret_cast<const q4_s16x16_t*>(&s_X[t_base + ml][k]);
+                q4_s16x16_t b0 = *reinterpret_cast<const q4_s16x16_t*>(&s_ST[lc_w][k]);
+                acc0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a0, b0, acc0);
+                q4_s16x16_t a1 = *reinterpret_cast<const q4_s16x16_t*>(&s_X[t_base + ml][k + 16]);
+                q4_s16x16_t b1 = *reinterpret_cast<const q4_s16x16_t*>(&s_ST[lc_w][k + 16]);
+                acc1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a1, b1, acc1);
+            }
+            q4_f32x8_t acc = acc0 + acc1;
+            __hip_bfloat16* O_c = O_buf + c_base;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                int t = t_base + 2 * j + half;
+                O_c[(size_t)t * 128 + gc_w] = __float2bfloat16(acc[j]);
+            }
+        }
+        __syncthreads();
+
+        load_64x128(Ks_buf + c_base);
+        __syncthreads();
+        {
+            const int dr = wid * 16 + ml;
+            #pragma unroll
+            for (int k = 0; k < 64; k += 16) {
+                q4_s16x16_t a;
+                #pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    a[j] = s_X[k + j][dr];
+                }
+                q4_s16x16_t b0 = *reinterpret_cast<const q4_s16x16_t*>(&s_UT[0  + ml][k]);
+                q4_s16x16_t b1 = *reinterpret_cast<const q4_s16x16_t*>(&s_UT[16 + ml][k]);
+                S_reg[0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b0, S_reg[0]);
+                S_reg[1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b1, S_reg[1]);
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int ci = 0; ci < 2; ++ci) {
+        int c_g = col_start + ci * 16 + ml;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            int row = wid * 16 + 2 * j + half;
+            S_head[(size_t)row * 128 + c_g] = S_reg[ci][j];
+        }
+    }
+#elif defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12_generic__)
+    const int hv = blockIdx.x;
+    const int col_start = blockIdx.y * 32;
+    const int tid  = threadIdx.x;
+    const int wid  = tid >> 5;
+    const int lane = tid & 31;
+    const int ml   = lane & 15;
+    const int half = lane >> 4;
+
+    float* S_head = state + (size_t)hv * 128 * 128;
+    q4_f32x8_t S_reg[2];
+    #pragma unroll
+    for (int ci = 0; ci < 2; ++ci) {
+        int c_g = col_start + ci * 16 + ml;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            int row = wid * 16 + half * 8 + j;
+            S_reg[ci][j] = S_head[(size_t)row * 128 + c_g];
+        }
+    }
+
+    __shared__ __align__(32) short s_X[64][128];
+    __shared__ __align__(32) short s_ST[32][128];
+    __shared__ __align__(32) short s_UT[32][64];
+
+    const size_t h_base = (size_t)hv * num_chunks * 64 * 128;
+
+    auto load_64x128 = [&](const __hip_bfloat16* src) {
+        #pragma unroll
+        for (int step = 0; step < 4; ++step) {
+            int u = step * 256 + tid;
+            int row = u >> 4;
+            int d8 = u & 15;
+            *reinterpret_cast<uint4*>(&s_X[row][d8 * 8]) =
+                *reinterpret_cast<const uint4*>(src + (size_t)row * 128 + d8 * 8);
+        }
+    };
+
+    const int wt = wid >> 1;
+    const int wci = wid & 1;
+    const int t_base = wt * 16;
+    const int lc_w = wci * 16 + ml;
+    const int gc_w = col_start + lc_w;
+
+    for (int c = 0; c < num_chunks; ++c) {
+        const size_t c_base = h_base + (size_t)c * 64 * 128;
+        const float decay = expf(G_last[(size_t)hv * num_chunks + c]);
+
+        #pragma unroll
+        for (int ci = 0; ci < 2; ++ci) {
+            int lc = ci * 16 + ml;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                int row = wid * 16 + half * 8 + j;
+                s_ST[lc][row] = q4_f32_to_bf16_bits(S_reg[ci][j]);
+                S_reg[ci][j] *= decay;
+            }
+        }
+
+        load_64x128(W_buf + c_base);
+        __syncthreads();
+        {
+            q4_f32x8_t acc0 = {0,0,0,0,0,0,0,0};
+            q4_f32x8_t acc1 = {0,0,0,0,0,0,0,0};
+            #pragma unroll
+            for (int k = 0; k < 128; k += 32) {
+                q4_bf16x8_t a0 = *reinterpret_cast<const q4_bf16x8_t*>(&s_X[t_base + ml][k + half * 8]);
+                q4_bf16x8_t b0 = *reinterpret_cast<const q4_bf16x8_t*>(&s_ST[lc_w][k + half * 8]);
+                acc0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a0, b0, acc0);
+                q4_bf16x8_t a1 = *reinterpret_cast<const q4_bf16x8_t*>(&s_X[t_base + ml][k + 16 + half * 8]);
+                q4_bf16x8_t b1 = *reinterpret_cast<const q4_bf16x8_t*>(&s_ST[lc_w][k + 16 + half * 8]);
+                acc1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a1, b1, acc1);
+            }
+            q4_f32x8_t acc = acc0 + acc1;
+            __hip_bfloat16* U_c = U_buf + c_base;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                int t = t_base + half * 8 + j;
+                float u_old = __bfloat162float(U_c[(size_t)t * 128 + gc_w]);
+                short u_bits = q4_f32_to_bf16_bits(u_old - acc[j]);
+                *reinterpret_cast<short*>(&U_c[(size_t)t * 128 + gc_w]) = u_bits;
+                s_UT[lc_w][t] = u_bits;
+            }
+        }
+        __syncthreads();
+
+        load_64x128(Qs_buf + c_base);
+        __syncthreads();
+        {
+            q4_f32x8_t acc0 = {0,0,0,0,0,0,0,0};
+            q4_f32x8_t acc1 = {0,0,0,0,0,0,0,0};
+            #pragma unroll
+            for (int k = 0; k < 128; k += 32) {
+                q4_bf16x8_t a0 = *reinterpret_cast<const q4_bf16x8_t*>(&s_X[t_base + ml][k + half * 8]);
+                q4_bf16x8_t b0 = *reinterpret_cast<const q4_bf16x8_t*>(&s_ST[lc_w][k + half * 8]);
+                acc0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a0, b0, acc0);
+                q4_bf16x8_t a1 = *reinterpret_cast<const q4_bf16x8_t*>(&s_X[t_base + ml][k + 16 + half * 8]);
+                q4_bf16x8_t b1 = *reinterpret_cast<const q4_bf16x8_t*>(&s_ST[lc_w][k + 16 + half * 8]);
+                acc1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a1, b1, acc1);
+            }
+            q4_f32x8_t acc = acc0 + acc1;
+            __hip_bfloat16* O_c = O_buf + c_base;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                int t = t_base + half * 8 + j;
+                O_c[(size_t)t * 128 + gc_w] = __float2bfloat16(acc[j]);
+            }
+        }
+        __syncthreads();
+
+        load_64x128(Ks_buf + c_base);
+        __syncthreads();
+        {
+            const int dr = wid * 16 + ml;
+            #pragma unroll
+            for (int k = 0; k < 64; k += 16) {
+                q4_bf16x8_t a;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    a[j] = s_X[k + half * 8 + j][dr];
+                }
+                q4_bf16x8_t b0 = *reinterpret_cast<const q4_bf16x8_t*>(&s_UT[0  + ml][k + half * 8]);
+                q4_bf16x8_t b1 = *reinterpret_cast<const q4_bf16x8_t*>(&s_UT[16 + ml][k + half * 8]);
+                S_reg[0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b0, S_reg[0]);
+                S_reg[1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b1, S_reg[1]);
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int ci = 0; ci < 2; ++ci) {
+        int c_g = col_start + ci * 16 + ml;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            int row = wid * 16 + half * 8 + j;
+            S_head[(size_t)row * 128 + c_g] = S_reg[ci][j];
+        }
+    }
+#else
+    (void)state; (void)U_buf; (void)O_buf; (void)W_buf; (void)Qs_buf; (void)Ks_buf; (void)G_last; (void)num_chunks;
+#endif
+}
+
+__global__ void qwen4_deltanet_chunk_out_rmsnorm_gated_w32_kernel(
+    const __hip_bfloat16* __restrict__ O_buf,
+    const __hip_bfloat16* __restrict__ z,
+    const __hip_bfloat16* __restrict__ w,
+    __hip_bfloat16* __restrict__ out,
+    int T_chunks, int num_v_heads, float eps, bool use_sigmoid) {
+    int wid  = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int row  = blockIdx.x * 8 + wid;
+    if (row >= T_chunks * num_v_heads) return;
+    int t  = row / num_v_heads;
+    int hv = row - t * num_v_heads;
+
+    size_t src_off = ((size_t)hv * T_chunks + t) * 128 + lane * 4;
+    size_t dst_off = (size_t)row * 128 + lane * 4;
+
+    uint2 ov = *reinterpret_cast<const uint2*>(O_buf + src_off);
+    float2 f0 = q4_bf16x2_u32_to_f32x2(ov.x);
+    float2 f1 = q4_bf16x2_u32_to_f32x2(ov.y);
+    float ss = f0.x * f0.x + f0.y * f0.y + f1.x * f1.x + f1.y * f1.y;
+    ss = __shfl(q4_warp_sum(ss), 0);
+    float inv = rsqrtf(ss * (1.0f / 128.0f) + eps);
+
+    uint2 wv = *reinterpret_cast<const uint2*>(w + lane * 4);
+    uint2 zv = *reinterpret_cast<const uint2*>(z + dst_off);
+    float2 w0 = q4_bf16x2_u32_to_f32x2(wv.x);
+    float2 w1 = q4_bf16x2_u32_to_f32x2(wv.y);
+    float2 z0 = q4_bf16x2_u32_to_f32x2(zv.x);
+    float2 z1 = q4_bf16x2_u32_to_f32x2(zv.y);
+
+    auto apply = [&](float v, float wi, float zi) -> float {
+        float vn = __bfloat162float(__float2bfloat16(v * inv)) * wi;
+        float g = use_sigmoid ? q4_sigmoid(zi) : q4_silu(zi);
+        return vn * g;
+    };
+    uint2 out_v;
+    out_v.x = q4_f32x2_to_bf16x2_u32(apply(f0.x, w0.x, z0.x), apply(f0.y, w0.y, z0.y));
+    out_v.y = q4_f32x2_to_bf16x2_u32(apply(f1.x, w1.x, z1.x), apply(f1.y, w1.y, z1.y));
+    *reinterpret_cast<uint2*>(out + dst_off) = out_v;
+}
+
 void launch_qwen4_deltanet_recurrence_gfx950(
     float* state, __hip_bfloat16* U_buf, __hip_bfloat16* O_buf,
     const __hip_bfloat16* W_buf, const __hip_bfloat16* Qs_buf, const __hip_bfloat16* Ks_buf,
     const float* G_last, int num_v_heads, int num_chunks, hipStream_t stream) {
     if (num_chunks <= 0) return;
+    if (q4_host_is_gfx11_wmma()) {
+        hipLaunchKernelGGL(qwen4_deltanet_recurrence_gfx11_kernel, dim3(num_v_heads, 4), dim3(256), 0, stream,
+                           state, U_buf, O_buf, W_buf, Qs_buf, Ks_buf, G_last, num_chunks);
+        return;
+    }
     hipLaunchKernelGGL(qwen4_deltanet_recurrence_gfx950_kernel, dim3(num_v_heads, 4), dim3(256), 0, stream,
                        state, U_buf, O_buf, W_buf, Qs_buf, Ks_buf, G_last, num_chunks);
 }
@@ -2627,6 +2971,11 @@ void launch_qwen4_deltanet_chunk_out_rmsnorm_gated(
         int rows = T_chunks * num_v_heads;
         hipLaunchKernelGGL(qwen4_deltanet_chunk_out_rmsnorm_gated_w64_kernel,
                            dim3((rows + 3) / 4), dim3(256), 0, stream,
+                           O_buf, z, w, out, T_chunks, num_v_heads, eps, use_sigmoid);
+    } else if (head_dim == 128 && q4_host_warp_size() == 32) {
+        int rows = T_chunks * num_v_heads;
+        hipLaunchKernelGGL(qwen4_deltanet_chunk_out_rmsnorm_gated_w32_kernel,
+                           dim3((rows + 7) / 8), dim3(256), 0, stream,
                            O_buf, z, w, out, T_chunks, num_v_heads, eps, use_sigmoid);
     }
 }

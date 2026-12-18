@@ -161,6 +161,7 @@ void launch_qwen4_gated_delta_rule(
 
 // Chunked WY-representation Gated DeltaNet Prefill (C=64, head_dim=128, CDNA 4 gfx950 MFMA)
 bool qwen4_rocm_supports_chunked_deltanet();
+bool qwen4_rocm_supports_chunked_deltanet_prefill();
 
 void launch_qwen4_deltanet_chunk_prep(
     const __hip_bfloat16* qkv_conv, const __hip_bfloat16* a, const __hip_bfloat16* b,
