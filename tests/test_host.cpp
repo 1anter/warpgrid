@@ -26078,6 +26078,67 @@ int main(int argc, char** argv) {
         EXPECT_EQ(cold15.aligned_expert_bytes % 4096u, 0u);
         EXPECT_TRUE(cold15.aligned_expert_bytes >= cold15.raw_expert_bytes);
     });
+    run_test("nemochonk_mtp_config_and_online_mxfp8_quant", []() {
+        const std::string js = R"({
+            "dim": 3072,
+            "n_layers": 2,
+            "head_dim": 256,
+            "hidden_dim": 12288,
+            "n_heads": 16,
+            "n_kv_heads": 1,
+            "norm_eps": 1e-05,
+            "vocab_size": 262144,
+            "hybrid_layer_pattern": "M-",
+            "gdp": { "n_qk_heads": 24, "n_v_heads": 24, "qk_head_dim": 128, "v_head_dim": 64, "conv_kernel_size": 4, "num_householder": 3 },
+            "dsa": { "topk": 2048, "n_heads": 4, "head_dim": 128, "norm_eps": 1e-06, "sharing": "off,off", "fp8_indexer": true, "fp8_kv_cache": true },
+            "moe": { "num_experts": 512, "num_experts_per_tok": 10, "routed_scale": 3.16, "expert_hidden_dim": 4096, "num_shared_experts": 1, "expert_latent_dim": 768, "router_bias_space": "score" },
+            "mtp": {
+                "n_layers": 1,
+                "depth": 3,
+                "norm_strategy": "megatron",
+                "is_moe": true,
+                "shortcut_moe": true,
+                "dsa": { "topk": 2048, "n_heads": 4, "head_dim": 128, "norm_eps": 1e-06, "fp8_indexer": true, "fp8_kv_cache": false }
+            }
+        })";
+        auto cfg = ink::NemoChonkConfig::from_json_str(js);
+        EXPECT_TRUE(cfg.mtp.enabled);
+        EXPECT_EQ(cfg.mtp.n_layers, 1);
+        EXPECT_EQ(cfg.mtp.depth, 3);
+        EXPECT_EQ(cfg.mtp.norm_strategy, std::string("megatron"));
+        EXPECT_TRUE(cfg.mtp.is_moe);
+        EXPECT_TRUE(cfg.mtp.shortcut_moe);
+        EXPECT_EQ(cfg.mtp.dsa_topk, 2048);
+        EXPECT_EQ(cfg.mtp.dsa_n_heads, 4);
+        EXPECT_EQ(cfg.mtp.dsa_head_dim, 128);
+
+        std::vector<uint16_t> bf16_row(64);
+        std::vector<float> ref_row(64);
+        for (int i = 0; i < 64; ++i) {
+            float v = (i == 0) ? 0.0f : ((i % 2 == 0 ? 1.0f : -1.0f) * (0.01f * (float)(i + 1)));
+            uint32_t u = 0;
+            std::memcpy(&u, &v, 4);
+            bf16_row[(size_t)i] = (uint16_t)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+            uint32_t r = (uint32_t)bf16_row[(size_t)i] << 16;
+            std::memcpy(&ref_row[(size_t)i], &r, 4);
+        }
+        std::vector<uint8_t> fp8_out(64), sc_out(2);
+        ink::nemochonk_quantize_bf16_to_mxfp8_block32(bf16_row.data(), fp8_out.data(), sc_out.data(), 1, 64);
+        for (int i = 0; i < 64; ++i) {
+            float sc = ink::nemochonk_e8m0_to_f32(sc_out[(size_t)(i / 32)]);
+            float dq = ink::nemochonk_fp8_e4m3_to_f32(fp8_out[(size_t)i]) * sc;
+            float tol = 0.08f * std::fabs(ref_row[(size_t)i]) + 1e-3f;
+            EXPECT_TRUE(std::fabs(dq - ref_row[(size_t)i]) <= tol);
+        }
+
+        int32_t drafts[3] = {10, 20, 30};
+        int32_t ver0[4] = {99, 20, 30, 40};
+        int32_t ver2[4] = {10, 20, 77, 40};
+        int32_t ver3[4] = {10, 20, 30, 40};
+        EXPECT_EQ(ink::nemochonk_verify_accept_count(drafts, ver0, 3), 0);
+        EXPECT_EQ(ink::nemochonk_verify_accept_count(drafts, ver2, 3), 2);
+        EXPECT_EQ(ink::nemochonk_verify_accept_count(drafts, ver3, 3), 3);
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

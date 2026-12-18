@@ -271,6 +271,63 @@ __global__ void nemochonk_bf16_gemv_kernel(
     }
 }
 
+__global__ void nemochonk_mxfp8_linear_fast_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const uint8_t* __restrict__ W_fp8,
+    const float* __restrict__ W_scale_f32,
+    const uint8_t* __restrict__ W_scale_u8,
+    __nv_bfloat16* __restrict__ y,
+    int T,
+    int N,
+    int K) {
+    int n = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    int lane = threadIdx.x & 31;
+    if (n >= N) return;
+
+    const uint8_t* w_row = W_fp8 + (int64_t)n * K;
+    int n_blocks = K >> 5;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (int blk = lane; blk < n_blocks; blk += 32) {
+        float sc = W_scale_f32
+            ? W_scale_f32[(int64_t)n * n_blocks + blk]
+            : d_e8m0_to_f32(W_scale_u8[(int64_t)n * n_blocks + blk]);
+        const uint4* w4 = reinterpret_cast<const uint4*>(w_row + (blk << 5));
+        uint4 wv0 = w4[0];
+        uint4 wv1 = w4[1];
+        const uint8_t* wb0 = reinterpret_cast<const uint8_t*>(&wv0);
+        const uint8_t* wb1 = reinterpret_cast<const uint8_t*>(&wv1);
+        float wf[32];
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            __nv_fp8_e4m3 q0; q0.__x = wb0[j];
+            __nv_fp8_e4m3 q1; q1.__x = wb1[j];
+            wf[j] = (float)q0 * sc;
+            wf[16 + j] = (float)q1 * sc;
+        }
+        for (int t = 0; t < T; ++t) {
+            const uint4* x4 = reinterpret_cast<const uint4*>(x + (int64_t)t * K + (blk << 5));
+            float blk_acc = 0.0f;
+            #pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                uint4 xg = x4[g];
+                const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xg);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float2 xf = __bfloat1622float2(x2[j]);
+                    blk_acc = fmaf(xf.x, wf[g * 8 + j * 2], blk_acc);
+                    blk_acc = fmaf(xf.y, wf[g * 8 + j * 2 + 1], blk_acc);
+                }
+            }
+            acc[t] += blk_acc;
+        }
+    }
+    for (int t = 0; t < T; ++t) {
+        float sum = warp_sum(acc[t]);
+        if (lane == 0) y[(int64_t)t * N + n] = __float2bfloat16(sum);
+    }
+}
+
 __global__ void nemochonk_mxfp8_linear_kernel(
     const __nv_bfloat16* __restrict__ x,
     const uint8_t* __restrict__ W_fp8,
@@ -312,7 +369,8 @@ __global__ void nemochonk_gdp_conv1d_silu_kernel(
     __nv_bfloat16* __restrict__ x_out,
     int T,
     int C,
-    int kernel_size) {
+    int kernel_size,
+    __nv_bfloat16* __restrict__ conv_ckpts) {
     int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
     int state_len = kernel_size - 1;
@@ -338,6 +396,12 @@ __global__ void nemochonk_gdp_conv1d_silu_kernel(
         s0 = s1;
         s1 = s2;
         s2 = xt;
+        if (conv_ckpts) {
+            __nv_bfloat16* ck = conv_ckpts + ((int64_t)t * C + c) * state_len;
+            ck[0] = s0;
+            ck[1] = s1;
+            ck[2] = s2;
+        }
     }
     st[0] = s0;
     st[1] = s1;
@@ -360,7 +424,8 @@ __global__ void nemochonk_gdp_recurrence_kernel(
     int d_v,
     int num_householder,
     bool has_lower_bound,
-    float lower_bound) {
+    float lower_bound,
+    float* __restrict__ ssm_ckpts) {
     int h = blockIdx.x;
     if (h >= n_heads) return;
 
@@ -471,6 +536,17 @@ __global__ void nemochonk_gdp_recurrence_kernel(
                 dot = warp_sum(dot);
                 if (lane == 0) {
                     out[((int64_t)t * n_heads + h) * d_v + r] = __float2bfloat16(dot * inv_sqrt_dk);
+                }
+            }
+        }
+        if (ssm_ckpts) {
+            float* C_h = ssm_ckpts + ((int64_t)t * n_heads + h) * d_v * d_k;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                int r = warp + i * 8;
+                if (r < d_v) {
+                    float4 fv = make_float4(s_reg[i][0], s_reg[i][1], s_reg[i][2], s_reg[i][3]);
+                    reinterpret_cast<float4*>(C_h + (int64_t)r * d_k)[lane] = fv;
                 }
             }
         }
@@ -895,18 +971,162 @@ __global__ void nemochonk_argmax_pair_reduce_kernel(
     const float* __restrict__ all_pairs,
     int32_t* __restrict__ out_id,
     int tp_size) {
+    int t = blockIdx.x;
     if (threadIdx.x != 0) return;
-    float best_v = all_pairs[0];
-    int32_t best_i = __float_as_int(all_pairs[1]);
+    float best_v = all_pairs[(int64_t)t * 2];
+    int32_t best_i = __float_as_int(all_pairs[(int64_t)t * 2 + 1]);
     for (int r = 1; r < tp_size; ++r) {
-        float v = all_pairs[2 * r];
-        int32_t id = __float_as_int(all_pairs[2 * r + 1]);
+        int64_t off = ((int64_t)r * gridDim.x + t) * 2;
+        float v = all_pairs[off];
+        int32_t id = __float_as_int(all_pairs[off + 1]);
         if (v > best_v || (v == best_v && id < best_i)) {
             best_v = v;
             best_i = id;
         }
     }
-    out_id[0] = best_i;
+    out_id[t] = best_i;
+}
+
+__global__ void nemochonk_argmax_f32_batch_kernel(
+    const float* __restrict__ logits,
+    int32_t* __restrict__ out_ids,
+    int vocab_size) {
+    int t = blockIdx.x;
+    const float* row = logits + (int64_t)t * vocab_size;
+    __shared__ float s_val[32];
+    __shared__ int32_t s_idx[32];
+    float best_v = -1e30f;
+    int32_t best_i = 0;
+    for (int i = threadIdx.x; i < vocab_size; i += blockDim.x) {
+        float v = row[i];
+        if (v > best_v) {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    int lane = threadIdx.x & 31;
+    int warp = threadIdx.x >> 5;
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        float ov = __shfl_xor_sync(0xFFFFFFFFu, best_v, offset);
+        int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, best_i, offset);
+        if (ov > best_v || (ov == best_v && oi < best_i)) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+    if (lane == 0) {
+        s_val[warp] = best_v;
+        s_idx[warp] = best_i;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        int n_warps = (blockDim.x + 31) >> 5;
+        best_v = (lane < n_warps) ? s_val[lane] : -1e30f;
+        best_i = (lane < n_warps) ? s_idx[lane] : 0;
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            float ov = __shfl_xor_sync(0xFFFFFFFFu, best_v, offset);
+            int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, best_i, offset);
+            if (ov > best_v || (ov == best_v && oi < best_i)) {
+                best_v = ov;
+                best_i = oi;
+            }
+        }
+        if (lane == 0) out_ids[t] = best_i;
+    }
+}
+
+__global__ void nemochonk_argmax_f32_local_batch_kernel(
+    const float* __restrict__ logits,
+    float* __restrict__ out_pairs,
+    int vocab_local,
+    int vocab_start) {
+    int t = blockIdx.x;
+    const float* row = logits + (int64_t)t * vocab_local;
+    __shared__ float s_val[32];
+    __shared__ int32_t s_idx[32];
+    float best_v = -1e30f;
+    int32_t best_i = vocab_start;
+    for (int i = threadIdx.x; i < vocab_local; i += blockDim.x) {
+        float v = row[i];
+        int32_t gid = vocab_start + i;
+        if (v > best_v) {
+            best_v = v;
+            best_i = gid;
+        }
+    }
+    int lane = threadIdx.x & 31;
+    int warp = threadIdx.x >> 5;
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        float ov = __shfl_xor_sync(0xFFFFFFFFu, best_v, offset);
+        int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, best_i, offset);
+        if (ov > best_v || (ov == best_v && oi < best_i)) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+    if (lane == 0) {
+        s_val[warp] = best_v;
+        s_idx[warp] = best_i;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        int n_warps = (blockDim.x + 31) >> 5;
+        best_v = (lane < n_warps) ? s_val[lane] : -1e30f;
+        best_i = (lane < n_warps) ? s_idx[lane] : vocab_start;
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            float ov = __shfl_xor_sync(0xFFFFFFFFu, best_v, offset);
+            int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, best_i, offset);
+            if (ov > best_v || (ov == best_v && oi < best_i)) {
+                best_v = ov;
+                best_i = oi;
+            }
+        }
+        if (lane == 0) {
+            out_pairs[2 * t] = best_v;
+            out_pairs[2 * t + 1] = __int_as_float(best_i);
+        }
+    }
+}
+
+__global__ void nemochonk_embed_rows_kernel(
+    const int32_t* __restrict__ tok_ids,
+    const __nv_bfloat16* __restrict__ tok_emb,
+    __nv_bfloat16* __restrict__ out,
+    int dim) {
+    int t = blockIdx.x;
+    int tid = tok_ids[t];
+    const __nv_bfloat16* src = tok_emb + (int64_t)tid * dim;
+    __nv_bfloat16* dst = out + (int64_t)t * dim;
+    for (int d = threadIdx.x; d < dim; d += blockDim.x) {
+        dst[d] = src[d];
+    }
+}
+
+__global__ void nemochonk_concat_2d_bf16_kernel(
+    const __nv_bfloat16* __restrict__ a,
+    const __nv_bfloat16* __restrict__ b,
+    __nv_bfloat16* __restrict__ out,
+    int dim) {
+    int t = blockIdx.x;
+    const __nv_bfloat16* sa = a + (int64_t)t * dim;
+    const __nv_bfloat16* sb = b + (int64_t)t * dim;
+    __nv_bfloat16* dst = out + (int64_t)t * (2 * dim);
+    for (int d = threadIdx.x; d < dim; d += blockDim.x) {
+        dst[d] = sa[d];
+        dst[dim + d] = sb[d];
+    }
+}
+
+__global__ void nemochonk_residual_add_bf16_kernel(
+    __nv_bfloat16* __restrict__ res,
+    const __nv_bfloat16* __restrict__ a,
+    const __nv_bfloat16* __restrict__ b,
+    int n_elems) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n_elems) return;
+    float v = __bfloat162float(res[idx]) + __bfloat162float(a[idx]);
+    if (b) v += __bfloat162float(b[idx]);
+    res[idx] = __float2bfloat16(v);
 }
 
 }
@@ -996,6 +1216,12 @@ void launch_nemochonk_mxfp8_linear(
     int K,
     cudaStream_t stream) {
     int warps_per_block = 8;
+    if (T >= 1 && T <= 4 && (K & 31) == 0) {
+        int blocks = (N + warps_per_block - 1) / warps_per_block;
+        nemochonk_mxfp8_linear_fast_kernel<<<blocks, warps_per_block * 32, 0, stream>>>(
+            x, W_fp8, W_scale_f32, W_scale_u8, y, T, N, K);
+        return;
+    }
     dim3 grid((N + warps_per_block - 1) / warps_per_block, T);
     nemochonk_mxfp8_linear_kernel<<<grid, warps_per_block * 32, 0, stream>>>(
         x, W_fp8, W_scale_f32, W_scale_u8, y, T, N, K);
@@ -1009,9 +1235,11 @@ void launch_nemochonk_gdp_conv1d_silu(
     int T,
     int C,
     int kernel_size,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    __nv_bfloat16* conv_ckpts) {
     int blocks = (C + 255) / 256;
-    nemochonk_gdp_conv1d_silu_kernel<<<blocks, 256, 0, stream>>>(x_in, w_conv, conv_state, x_out, T, C, kernel_size);
+    nemochonk_gdp_conv1d_silu_kernel<<<blocks, 256, 0, stream>>>(
+        x_in, w_conv, conv_state, x_out, T, C, kernel_size, conv_ckpts);
 }
 
 void launch_nemochonk_gdp_recurrence(
@@ -1031,10 +1259,11 @@ void launch_nemochonk_gdp_recurrence(
     int num_householder,
     bool has_lower_bound,
     float lower_bound,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    float* ssm_ckpts) {
     nemochonk_gdp_recurrence_kernel<<<n_heads, 256, 0, stream>>>(
         q, k, v, decay_in, beta_in, A_log, dt_bias, ssm_state, out,
-        T, n_heads, d_k, d_v, num_householder, has_lower_bound, lower_bound);
+        T, n_heads, d_k, d_v, num_householder, has_lower_bound, lower_bound, ssm_ckpts);
 }
 
 void launch_nemochonk_gdp_gated_rmsnorm(
@@ -1171,6 +1400,64 @@ void launch_nemochonk_argmax_pair_reduce(
     int tp_size,
     cudaStream_t stream) {
     nemochonk_argmax_pair_reduce_kernel<<<1, 32, 0, stream>>>(all_pairs, out_id, tp_size);
+}
+
+void launch_nemochonk_argmax_f32_batch(
+    const float* logits,
+    int32_t* out_ids,
+    int T,
+    int vocab_size,
+    cudaStream_t stream) {
+    nemochonk_argmax_f32_batch_kernel<<<T, 256, 0, stream>>>(logits, out_ids, vocab_size);
+}
+
+void launch_nemochonk_argmax_f32_local_batch(
+    const float* logits,
+    float* out_pairs,
+    int T,
+    int vocab_local,
+    int vocab_start,
+    cudaStream_t stream) {
+    nemochonk_argmax_f32_local_batch_kernel<<<T, 256, 0, stream>>>(logits, out_pairs, vocab_local, vocab_start);
+}
+
+void launch_nemochonk_argmax_pair_reduce_batch(
+    const float* all_pairs,
+    int32_t* out_ids,
+    int T,
+    int tp_size,
+    cudaStream_t stream) {
+    nemochonk_argmax_pair_reduce_kernel<<<T, 32, 0, stream>>>(all_pairs, out_ids, tp_size);
+}
+
+void launch_nemochonk_embed_rows(
+    const int32_t* tok_ids,
+    const __nv_bfloat16* tok_emb,
+    __nv_bfloat16* out,
+    int T,
+    int dim,
+    cudaStream_t stream) {
+    nemochonk_embed_rows_kernel<<<T, 256, 0, stream>>>(tok_ids, tok_emb, out, dim);
+}
+
+void launch_nemochonk_concat_2d_bf16(
+    const __nv_bfloat16* a,
+    const __nv_bfloat16* b,
+    __nv_bfloat16* out,
+    int T,
+    int dim,
+    cudaStream_t stream) {
+    nemochonk_concat_2d_bf16_kernel<<<T, 256, 0, stream>>>(a, b, out, dim);
+}
+
+void launch_nemochonk_residual_add_bf16(
+    __nv_bfloat16* res,
+    const __nv_bfloat16* a,
+    const __nv_bfloat16* b,
+    int n_elems,
+    cudaStream_t stream) {
+    int blocks = (n_elems + 255) / 256;
+    nemochonk_residual_add_bf16_kernel<<<blocks, 256, 0, stream>>>(res, a, b, n_elems);
 }
 
 }

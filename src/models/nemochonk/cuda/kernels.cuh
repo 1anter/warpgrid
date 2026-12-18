@@ -72,7 +72,8 @@ void launch_nemochonk_gdp_conv1d_silu(
     int T,
     int C,
     int kernel_size,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    __nv_bfloat16* conv_ckpts = nullptr);
 
 void launch_nemochonk_gdp_recurrence(
     const __nv_bfloat16* q,
@@ -91,7 +92,8 @@ void launch_nemochonk_gdp_recurrence(
     int num_householder,
     bool has_lower_bound,
     float lower_bound,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    float* ssm_ckpts = nullptr);
 
 void launch_nemochonk_gdp_gated_rmsnorm(
     const __nv_bfloat16* y_in,
@@ -184,6 +186,51 @@ void launch_nemochonk_argmax_pair_reduce(
     const float* all_pairs,
     int32_t* out_id,
     int tp_size,
+    cudaStream_t stream);
+
+void launch_nemochonk_argmax_f32_batch(
+    const float* logits,
+    int32_t* out_ids,
+    int T,
+    int vocab_size,
+    cudaStream_t stream);
+
+void launch_nemochonk_argmax_f32_local_batch(
+    const float* logits,
+    float* out_pairs,
+    int T,
+    int vocab_local,
+    int vocab_start,
+    cudaStream_t stream);
+
+void launch_nemochonk_argmax_pair_reduce_batch(
+    const float* all_pairs,
+    int32_t* out_ids,
+    int T,
+    int tp_size,
+    cudaStream_t stream);
+
+void launch_nemochonk_embed_rows(
+    const int32_t* tok_ids,
+    const __nv_bfloat16* tok_emb,
+    __nv_bfloat16* out,
+    int T,
+    int dim,
+    cudaStream_t stream);
+
+void launch_nemochonk_concat_2d_bf16(
+    const __nv_bfloat16* a,
+    const __nv_bfloat16* b,
+    __nv_bfloat16* out,
+    int T,
+    int dim,
+    cudaStream_t stream);
+
+void launch_nemochonk_residual_add_bf16(
+    __nv_bfloat16* res,
+    const __nv_bfloat16* a,
+    const __nv_bfloat16* b,
+    int n_elems,
     cudaStream_t stream);
 
 }

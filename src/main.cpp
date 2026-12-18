@@ -2389,6 +2389,8 @@ int main(int argc, char** argv) {
             nmodel.tp_master = tp_master;
             nmodel.cold_moe_pct = ds_cold_moe.cold_pct;
             nmodel.moe_nvme_dir = ds_cold_moe.nvme_dir;
+            nmodel.draft_k = draft_k;
+            nmodel.fast_fp8 = dense_nvfp4 || head_nvfp4;
             nmodel.use_cuda_graph = !no_graph;
             int nc_chunk = max_chunk_explicit ? max_chunk : 512;
             nmodel.load(model_dir, max_seq, nc_chunk, max_slots);
@@ -2409,18 +2411,48 @@ int main(int argc, char** argv) {
                 gen.push_back(next_tok);
                 int pos = (int)pids.size();
                 auto d0 = std::chrono::steady_clock::now();
-                for (int step = 1; step < bench_tokens; ++step) {
-                    if (tok.is_stop_token(next_tok)) break;
-                    next_tok = nmodel.forward_and_greedy(&next_tok, 1, pos, 0);
-                    gen.push_back(next_tok);
-                    ++pos;
+                int total_spec_steps = 0;
+                int total_spec_accepted = 0;
+                if (nmodel.mtp.loaded && nmodel.draft_k > 0) {
+                    int k = std::min(nmodel.draft_k, nmodel.cfg.mtp.depth);
+                    int32_t step_out[8];
+                    while ((int)gen.size() < bench_tokens && pos < nmodel.max_seq_len) {
+                        if (tok.is_stop_token(next_tok)) break;
+                        int rem_ctx = nmodel.max_seq_len - pos;
+                        int rem_out = bench_tokens - (int)gen.size();
+                        int k_step = std::min(k, std::min(rem_ctx - 1, rem_out - 1));
+                        int produced = 0;
+                        if (k_step > 0) {
+                            produced = nmodel.forward_spec_step_greedy(next_tok, pos, k_step, step_out, 0);
+                            ++total_spec_steps;
+                            total_spec_accepted += (produced - 1);
+                        } else {
+                            step_out[0] = nmodel.forward_and_greedy(&next_tok, 1, pos, 0);
+                            produced = 1;
+                        }
+                        for (int i = 0; i < produced && (int)gen.size() < bench_tokens; ++i) {
+                            next_tok = step_out[i];
+                            gen.push_back(next_tok);
+                            ++pos;
+                            if (tok.is_stop_token(next_tok)) break;
+                        }
+                    }
+                } else {
+                    for (int step = 1; step < bench_tokens; ++step) {
+                        if (tok.is_stop_token(next_tok)) break;
+                        next_tok = nmodel.forward_and_greedy(&next_tok, 1, pos, 0);
+                        gen.push_back(next_tok);
+                        ++pos;
+                    }
                 }
                 auto d1 = std::chrono::steady_clock::now();
                 double dec_s = std::chrono::duration<double>(d1 - d0).count();
                 int dec_n = (int)gen.size() > 1 ? (int)gen.size() - 1 : 0;
-                fprintf(stderr, "[nemochonk bench] prefill=%zu tok in %.2f ms (%.1f tok/s), decode=%d tok in %.3f s (%.2f tok/s)\n",
+                double mean_acc = total_spec_steps > 0 ? (double)total_spec_accepted / total_spec_steps : 0.0;
+                fprintf(stderr, "[nemochonk bench] prefill=%zu tok in %.2f ms (%.1f tok/s), decode=%d tok in %.3f s (%.2f tok/s) [mtp=%s mean_a=%.2f fast_fp8=%d]\n",
                         pids.size(), prefill_ms, prefill_ms > 0 ? pids.size() * 1000.0 / prefill_ms : 0.0,
-                        dec_n, dec_s, dec_s > 0 ? dec_n / dec_s : 0.0);
+                        dec_n, dec_s, dec_s > 0 ? dec_n / dec_s : 0.0,
+                        (nmodel.mtp.loaded && nmodel.draft_k > 0) ? "on" : "off", mean_acc, nmodel.fast_fp8 ? 1 : 0);
                 fprintf(stderr, "[nemochonk bench] output: %s\n", tok.decode(gen, false).c_str());
                 nmodel.shutdown_tp_workers();
                 return 0;

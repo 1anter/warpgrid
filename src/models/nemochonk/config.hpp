@@ -77,6 +77,20 @@ struct NemoChonkMoeConfig {
     NemoChonkRouterBiasSpace router_bias_space = NemoChonkRouterBiasSpace::Score;
 };
 
+struct NemoChonkMtpConfig {
+    bool enabled = false;
+    int n_layers = 1;
+    int depth = 3;
+    std::string norm_strategy = "megatron";
+    bool is_moe = true;
+    bool shortcut_moe = true;
+    int dsa_topk = 2048;
+    int dsa_n_heads = 4;
+    int dsa_head_dim = 128;
+    float dsa_norm_eps = 1e-6f;
+    bool dsa_fp8_indexer = true;
+};
+
 struct NemoChonkBlockSpec {
     int block_idx = 0;
     int mixer_sublayer = -1;
@@ -114,6 +128,7 @@ struct NemoChonkConfig {
     NemoChonkGdpConfig gdp;
     NemoChonkDsaConfig dsa;
     NemoChonkMoeConfig moe;
+    NemoChonkMtpConfig mtp;
 
     std::vector<int> sublayer_blocks;
     std::vector<NemoChonkBlockSpec> blocks;
@@ -244,6 +259,31 @@ struct NemoChonkConfig {
                 const std::string& bs = m["router_bias_space"].as_str();
                 if (bs == "logit") cfg.moe.router_bias_space = NemoChonkRouterBiasSpace::Logit;
                 else cfg.moe.router_bias_space = NemoChonkRouterBiasSpace::Score;
+            }
+        }
+
+        if (root.contains("mtp") && root["mtp"].is_object()) {
+            const auto& mp = root["mtp"];
+            cfg.mtp.enabled = true;
+            cfg.mtp.n_layers = mp["n_layers"].as_int(cfg.mtp.n_layers);
+            cfg.mtp.depth = mp["depth"].as_int(cfg.mtp.depth);
+            if (mp.contains("norm_strategy") && mp["norm_strategy"].is_string()) {
+                cfg.mtp.norm_strategy = mp["norm_strategy"].as_str();
+            }
+            if (mp.contains("is_moe") && mp["is_moe"].is_bool()) cfg.mtp.is_moe = mp["is_moe"].as_bool();
+            if (mp.contains("shortcut_moe") && mp["shortcut_moe"].is_bool()) cfg.mtp.shortcut_moe = mp["shortcut_moe"].as_bool();
+            if (mp.contains("dsa") && mp["dsa"].is_object()) {
+                const auto& md = mp["dsa"];
+                cfg.mtp.dsa_topk = md["topk"].as_int(cfg.dsa.topk);
+                cfg.mtp.dsa_n_heads = md["n_heads"].as_int(cfg.dsa.n_heads);
+                cfg.mtp.dsa_head_dim = md["head_dim"].as_int(cfg.dsa.head_dim);
+                cfg.mtp.dsa_norm_eps = (float)md["norm_eps"].as_double(cfg.dsa.norm_eps);
+                if (md.contains("fp8_indexer") && md["fp8_indexer"].is_bool()) cfg.mtp.dsa_fp8_indexer = md["fp8_indexer"].as_bool();
+            } else {
+                cfg.mtp.dsa_topk = cfg.dsa.topk;
+                cfg.mtp.dsa_n_heads = cfg.dsa.n_heads;
+                cfg.mtp.dsa_head_dim = cfg.dsa.head_dim;
+                cfg.mtp.dsa_norm_eps = cfg.dsa.norm_eps;
             }
         }
 
@@ -508,5 +548,90 @@ struct NemoChonkColdMoePlan {
         return p;
     }
 };
+
+inline uint8_t nemochonk_f32_to_fp8_e4m3(float v) {
+    if (!std::isfinite(v)) return 0x7Fu;
+    uint8_t sign = (v < 0.0f) ? 0x80u : 0x00u;
+    float a = std::fabs(v);
+    if (a > 448.0f) a = 448.0f;
+    if (a == 0.0f) return sign;
+    int exp = 0;
+    float frac = std::frexp(a, &exp);
+    int e = exp - 1 + 7;
+    if (e <= 0) {
+        int m = (int)std::lrint(a * 512.0f);
+        if (m > 7) return (uint8_t)(sign | (1u << 3));
+        return (uint8_t)(sign | (uint8_t)m);
+    }
+    int m = (int)std::lrint((frac * 2.0f - 1.0f) * 8.0f);
+    if (m >= 8) {
+        m = 0;
+        ++e;
+    }
+    if (e > 15) {
+        e = 15;
+        m = 6;
+    } else if (e == 15 && m > 6) {
+        m = 6;
+    }
+    return (uint8_t)(sign | ((uint8_t)e << 3) | (uint8_t)m);
+}
+
+inline float nemochonk_fp8_e4m3_to_f32(uint8_t b) {
+    float sign = (b & 0x80u) ? -1.0f : 1.0f;
+    int e = (b >> 3) & 0x0Fu;
+    int m = b & 0x07u;
+    if (e == 0) return sign * ((float)m / 512.0f);
+    if (e == 15 && m == 7) return 0.0f;
+    return sign * std::ldexp(1.0f + (float)m / 8.0f, e - 7);
+}
+
+inline void nemochonk_quantize_bf16_to_mxfp8_block32(
+    const uint16_t* bf16_in,
+    uint8_t* fp8_out,
+    uint8_t* scale_u8_out,
+    int rows,
+    int cols) {
+    int n_blocks = cols / 32;
+    for (int r = 0; r < rows; ++r) {
+        const uint16_t* src = bf16_in + (size_t)r * cols;
+        uint8_t* dst = fp8_out + (size_t)r * cols;
+        uint8_t* sc_dst = scale_u8_out + (size_t)r * n_blocks;
+        for (int b = 0; b < n_blocks; ++b) {
+            float vals[32];
+            float amax = 0.0f;
+            for (int i = 0; i < 32; ++i) {
+                uint32_t u = (uint32_t)src[b * 32 + i] << 16;
+                float f = 0.0f;
+                std::memcpy(&f, &u, 4);
+                vals[i] = f;
+                float af = std::fabs(f);
+                if (af > amax) amax = af;
+            }
+            if (amax == 0.0f) {
+                sc_dst[b] = 0u;
+                std::memset(dst + b * 32, 0, 32);
+                continue;
+            }
+            float sc = nemochonk_ue8m0_upward_po2_scale(amax, 1e-12f);
+            uint32_t su = 0;
+            std::memcpy(&su, &sc, 4);
+            sc_dst[b] = (uint8_t)((su >> 23) & 0xFFu);
+            float inv_sc = 1.0f / sc;
+            for (int i = 0; i < 32; ++i) {
+                dst[b * 32 + i] = nemochonk_f32_to_fp8_e4m3(vals[i] * inv_sc);
+            }
+        }
+    }
+}
+
+inline int nemochonk_verify_accept_count(const int32_t* drafts, const int32_t* verified, int draft_k) {
+    int acc = 0;
+    for (int i = 0; i < draft_k; ++i) {
+        if (verified[i] == drafts[i]) ++acc;
+        else break;
+    }
+    return acc;
+}
 
 }
