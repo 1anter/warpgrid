@@ -29,9 +29,9 @@ inline constexpr Qwen4SpecNgramBackend kQwen4SpecNgramBuildBackend =
 
 // Startup warning for --spec-ngram on Qwen4 safetensors; nullptr where the backend drafts with it.
 inline const char* qwen4_spec_ngram_warning(bool spec_ngram, Qwen4SpecNgramBackend backend) {
-    if (!spec_ngram || backend != Qwen4SpecNgramBackend::Rocm) return nullptr;
-    return "[warpgrid] warn: --spec-ngram is not wired for Qwen4 on ROCm (supported: GGUF, Qwen4 CUDA, "
-           "Qwen4 Apple Metal); ignoring it\n";
+    (void)spec_ngram;
+    (void)backend;
+    return nullptr;
 }
 
 struct NgramGateState {

@@ -3,6 +3,8 @@
 #include "models/qwen4/config.hpp"
 #include "models/qwen4/rocm/cold_moe_offload.hpp"
 #include "prefix_cache.hpp"
+#include "csa2_paged_pool.hpp"
+#include "ngram_suffix_drafter.hpp"
 #include "runtime_profile.hpp"
 #include "models/qwen4/hicache_policy.hpp"
 #include "safetensors.hpp"
@@ -328,6 +330,10 @@ struct Qwen4SlotState {
     // 10 full layers
     std::vector<__hip_bfloat16*> k_cache;    // [max_seq_len, 2, 256]
     std::vector<__hip_bfloat16*> v_cache;    // [max_seq_len, 2, 256]
+    std::vector<uint8_t*> k_cache_fp8;
+    std::vector<uint8_t*> v_cache_fp8;
+    std::vector<float*> k_scale;
+    std::vector<float*> v_scale;
     // KV_STREAM (WARPGRID_Q4_KV_STREAM): host-mapped authoritative full-seq KV mirror,
     // per full-layer; VRAM holds only a shared per-layer stage (Qwen4Model::d_{k,v}_stage).
     std::vector<__hip_bfloat16*> k_mirror;
@@ -456,6 +462,11 @@ public:
     std::string dflash2_dir;
     std::string loop_sidecar_path;
     std::string loop_mode = "auto";
+    enum class KvDtype { BF16, FP8 };
+    KvDtype kv_dtype = KvDtype::BF16;
+    bool spec_ngram = false;
+    std::vector<NgramSuffixDrafter> ngram_drafters;
+    std::vector<bool> slot_last_draft_ngram;
     bool use_cuda_graph = true;
     bool profile_stages = false;
     bool fast_fp8 = false;
@@ -489,6 +500,10 @@ public:
     std::vector<Qwen4BoundarySnapshot> snapshots;
     std::vector<__hip_bfloat16*> kv_pool_k;
     std::vector<__hip_bfloat16*> kv_pool_v;
+    std::vector<uint8_t*> kv_pool_k_fp8;
+    std::vector<uint8_t*> kv_pool_v_fp8;
+    std::vector<float*> kv_pool_k_scale;
+    std::vector<float*> kv_pool_v_scale;
     std::vector<__hip_bfloat16*> kv_pool_idx_comp_k;
     std::vector<std::vector<int32_t>> slot_block_table;
     std::vector<int> slot_prefilled_pos;
@@ -618,6 +633,10 @@ public:
     float**          d_batch_ssm_snap_ptrs = nullptr;
     __hip_bfloat16** d_batch_k_ptrs = nullptr;
     __hip_bfloat16** d_batch_v_ptrs = nullptr;
+    uint8_t**        d_batch_k_fp8_ptrs = nullptr;
+    uint8_t**        d_batch_v_fp8_ptrs = nullptr;
+    float**          d_batch_ks_ptrs = nullptr;
+    float**          d_batch_vs_ptrs = nullptr;
     __hip_bfloat16** d_batch_qsa_tail_ptrs = nullptr;
     __hip_bfloat16** d_batch_qsa_comp_ptrs = nullptr;
     __hip_bfloat16** d_batch_qsa_snap_ptrs = nullptr;
@@ -629,6 +648,10 @@ public:
     std::vector<float*>          h_batch_ssm_snap_ptrs;
     std::vector<__hip_bfloat16*> h_batch_k_ptrs;
     std::vector<__hip_bfloat16*> h_batch_v_ptrs;
+    std::vector<uint8_t*>        h_batch_k_fp8_ptrs;
+    std::vector<uint8_t*>        h_batch_v_fp8_ptrs;
+    std::vector<float*>          h_batch_ks_ptrs;
+    std::vector<float*>          h_batch_vs_ptrs;
     std::vector<__hip_bfloat16*> h_batch_qsa_tail_ptrs;
     std::vector<__hip_bfloat16*> h_batch_qsa_comp_ptrs;
     std::vector<__hip_bfloat16*> h_batch_qsa_snap_ptrs;
@@ -680,7 +703,11 @@ public:
     void fill_cold_moe_metrics(ColdMoeMetrics& cm) const;
     void fill_runtime_profile(RuntimeProfile& p) const;
     bool supports_ragged_prefill() const { return false; }
-    int  max_dspark_slots() const { return df2.loaded ? (batch_spec_enabled ? max_slots : 1) : 0; }
+    int  max_dspark_slots() const { return (df2.loaded || spec_ngram) ? (batch_spec_enabled ? max_slots : 1) : 0; }
+    bool ngram_drafter_active() const { return spec_ngram; }
+    bool spec_seed_history(int slot_id, const int32_t* h_tokens, int count);
+    void ngram_observe(int slot_id, int start_pos, const int32_t* h_tokens, int count);
+    int try_draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id = 0);
     int  effective_batch_draft_k(int batch_size, int requested_k, bool any_stochastic = false) const {
         if (batch_size <= 1 || requested_k <= 1) return requested_k;
         if (any_stochastic) return 0;

@@ -3135,7 +3135,7 @@ __device__ __forceinline__ void nvfp4_unpack16_blk(u32x2_t wv, float bs, f32x2_t
 #endif
 }
 
-template <typename OutT, int BM>
+template <typename OutT, int BM, int NR = 2>
 __global__ void nvfp4_gemv_mb_nt_lds_wave32_kernel(
     const __hip_bfloat16* __restrict__ X,
     const uint8_t* __restrict__ W_fp4,
@@ -3145,61 +3145,92 @@ __global__ void nvfp4_gemv_mb_nt_lds_wave32_kernel(
     float global_scale = 1.0f)
 {
     __shared__ uint4 s_x[2048];
-    int K8 = K >> 3;
-    int total_x = M * K8;
-    const uint4* x4 = reinterpret_cast<const uint4*>(X);
-    for (int i = threadIdx.x; i < total_x; i += blockDim.x) {
-        s_x[i] = x4[i];
-    }
-    __syncthreads();
+    const int K8 = K >> 3;
+    const int max_k8_tile = (2048 / BM) & ~3;
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int base_row = (blockIdx.x * (blockDim.x >> 5) + wid) * NR;
 
-    int wid = threadIdx.x >> 5;
-    int lane = threadIdx.x & 31;
-    int row = blockIdx.x * (blockDim.x >> 5) + wid;
-    if (row >= N) return;
+    const int64_t half_K = K >> 1;
+    const int64_t scale_K = K >> 4;
 
-    int64_t half_K = K >> 1;
-    int64_t scale_K = K >> 4;
-    const u32x2_t* wp2 = reinterpret_cast<const u32x2_t*>(W_fp4 + (int64_t)row * half_K);
-    const uint8_t* sp = W_sc + (int64_t)row * scale_K;
-
-    f32x2_t acc2[BM];
+    f32x2_t acc2[NR][BM];
     #pragma unroll
-    for (int m = 0; m < BM; ++m) acc2[m] = {0.0f, 0.0f};
-
-    for (int blk = lane; blk < scale_K; blk += 32) {
-        float bs = e4m3_to_f32(__builtin_nontemporal_load(sp + blk));
-        u32x2_t wv = __builtin_nontemporal_load(wp2 + blk);
-        f32x2_t w[8];
-        nvfp4_unpack16_blk(wv, bs, w);
+    for (int r = 0; r < NR; ++r) {
         #pragma unroll
-        for (int m = 0; m < BM; ++m) {
-            if (m < M) {
-                uint4 xa = s_x[m * K8 + blk * 2];
-                uint4 xb = s_x[m * K8 + blk * 2 + 1];
-                f32x2_t s = acc2[m];
-                s += w[0] * bf16x2_u32_to_vec2(xa.x);
-                s += w[1] * bf16x2_u32_to_vec2(xa.y);
-                s += w[2] * bf16x2_u32_to_vec2(xa.z);
-                s += w[3] * bf16x2_u32_to_vec2(xa.w);
-                s += w[4] * bf16x2_u32_to_vec2(xb.x);
-                s += w[5] * bf16x2_u32_to_vec2(xb.y);
-                s += w[6] * bf16x2_u32_to_vec2(xb.z);
-                s += w[7] * bf16x2_u32_to_vec2(xb.w);
-                acc2[m] = s;
+        for (int m = 0; m < BM; ++m) acc2[r][m] = {0.0f, 0.0f};
+    }
+
+    const uint4* x4 = reinterpret_cast<const uint4*>(X);
+    for (int k8_0 = 0; k8_0 < K8; k8_0 += max_k8_tile) {
+        const int tile_k8 = (k8_0 + max_k8_tile <= K8) ? max_k8_tile : (K8 - k8_0);
+        const int total_x = M * tile_k8;
+        if (k8_0 > 0) __syncthreads();
+        for (int i = threadIdx.x; i < total_x; i += blockDim.x) {
+            int m = i / tile_k8;
+            int k8 = i - m * tile_k8;
+            s_x[i] = x4[(size_t)m * K8 + k8_0 + k8];
+        }
+        __syncthreads();
+
+        if (base_row < N) {
+            const int blk_0 = k8_0 >> 1;
+            const int tile_blks = tile_k8 >> 1;
+            for (int lb = lane; lb < tile_blks; lb += 32) {
+                const int blk = blk_0 + lb;
+                uint4 xa[BM], xb[BM];
+                #pragma unroll
+                for (int m = 0; m < BM; ++m) {
+                    if (m < M) {
+                        xa[m] = s_x[m * tile_k8 + lb * 2];
+                        xb[m] = s_x[m * tile_k8 + lb * 2 + 1];
+                    }
+                }
+                #pragma unroll
+                for (int r = 0; r < NR; ++r) {
+                    const int row = base_row + r;
+                    if (row < N) {
+                        float bs = e4m3_to_f32(__builtin_nontemporal_load(W_sc + (int64_t)row * scale_K + blk));
+                        u32x2_t wv = __builtin_nontemporal_load(reinterpret_cast<const u32x2_t*>(W_fp4 + (int64_t)row * half_K) + blk);
+                        f32x2_t w[8];
+                        nvfp4_unpack16_blk(wv, bs, w);
+                        #pragma unroll
+                        for (int m = 0; m < BM; ++m) {
+                            if (m < M) {
+                                f32x2_t s = acc2[r][m];
+                                s += w[0] * bf16x2_u32_to_vec2(xa[m].x);
+                                s += w[1] * bf16x2_u32_to_vec2(xa[m].y);
+                                s += w[2] * bf16x2_u32_to_vec2(xa[m].z);
+                                s += w[3] * bf16x2_u32_to_vec2(xa[m].w);
+                                s += w[4] * bf16x2_u32_to_vec2(xb[m].x);
+                                s += w[5] * bf16x2_u32_to_vec2(xb[m].y);
+                                s += w[6] * bf16x2_u32_to_vec2(xb[m].z);
+                                s += w[7] * bf16x2_u32_to_vec2(xb[m].w);
+                                acc2[r][m] = s;
+                            }
+                        }
+                    }
+                }
             }
         }
     }
 
+    if (base_row >= N) return;
     #pragma unroll
-    for (int m = 0; m < BM; ++m) {
-        if (m < M) {
-            float v = warp_reduce_sum(acc2[m][0] + acc2[m][1]) * global_scale;
-            if (lane == 0) {
-                if constexpr (sizeof(OutT) == 2) {
-                    Y[(int64_t)m * N + row] = __float2bfloat16(v);
-                } else {
-                    Y[(int64_t)m * N + row] = v;
+    for (int r = 0; r < NR; ++r) {
+        const int row = base_row + r;
+        if (row < N) {
+            #pragma unroll
+            for (int m = 0; m < BM; ++m) {
+                if (m < M) {
+                    float v = warp_reduce_sum(acc2[r][m][0] + acc2[r][m][1]) * global_scale;
+                    if (lane == 0) {
+                        if constexpr (sizeof(OutT) == 2) {
+                            Y[(int64_t)m * N + row] = __float2bfloat16(v);
+                        } else {
+                            Y[(int64_t)m * N + row] = v;
+                        }
+                    }
                 }
             }
         }
@@ -3307,14 +3338,13 @@ void launch_nvfp4_gemv(
             }
             return;
         }
-        if (M >= 2 && M <= 8 && M * (K >> 3) <= 2048) {
-            dim3 grid((N + 7) >> 3);
+        if (M >= 2 && M <= 8) {
             if (M <= 4) {
-                hipLaunchKernelGGL((nvfp4_gemv_mb_nt_lds_wave32_kernel<__hip_bfloat16, 4>),
-                                   grid, dim3(256), 0, stream, X, W_fp4, W_sc, Y, M, N, K, global_scale);
+                hipLaunchKernelGGL((nvfp4_gemv_mb_nt_lds_wave32_kernel<__hip_bfloat16, 4, 2>),
+                                   dim3((N + 15) >> 4), dim3(256), 0, stream, X, W_fp4, W_sc, Y, M, N, K, global_scale);
             } else {
-                hipLaunchKernelGGL((nvfp4_gemv_mb_nt_lds_wave32_kernel<__hip_bfloat16, 8>),
-                                   grid, dim3(256), 0, stream, X, W_fp4, W_sc, Y, M, N, K, global_scale);
+                hipLaunchKernelGGL((nvfp4_gemv_mb_nt_lds_wave32_kernel<__hip_bfloat16, 8, 2>),
+                                   dim3((N + 15) >> 4), dim3(256), 0, stream, X, W_fp4, W_sc, Y, M, N, K, global_scale);
             }
             return;
         }

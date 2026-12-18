@@ -7276,17 +7276,10 @@ static void test_qwen4_memory_plan_for_drafter_dflash2_wins_uncharged() {
 
 static void test_qwen4_spec_ngram_warning_matches_backend_wiring() {
     using B = ink::Qwen4SpecNgramBackend;
-    for (B b : {B::Cuda, B::Metal, B::Rocm}) EXPECT_TRUE(ink::qwen4_spec_ngram_warning(false, b) == nullptr);
-    EXPECT_TRUE(ink::qwen4_spec_ngram_warning(true, B::Cuda) == nullptr);
-    EXPECT_TRUE(ink::qwen4_spec_ngram_warning(true, B::Metal) == nullptr);
-    const char* rocm = ink::qwen4_spec_ngram_warning(true, B::Rocm);
-    EXPECT_TRUE(rocm != nullptr);
-    const std::string w = rocm ? rocm : "";
-    EXPECT_TRUE(w.find("ROCm") != std::string::npos);
-    EXPECT_TRUE(w.find("ignoring it") != std::string::npos);
-    EXPECT_TRUE(w.find("Qwen4 CUDA") != std::string::npos);
-    EXPECT_TRUE(w.find("Qwen4 Apple Metal") != std::string::npos);
-    EXPECT_TRUE(w.find("GGUF") != std::string::npos);
+    for (B b : {B::Cuda, B::Metal, B::Rocm}) {
+        EXPECT_TRUE(ink::qwen4_spec_ngram_warning(false, b) == nullptr);
+        EXPECT_TRUE(ink::qwen4_spec_ngram_warning(true, b) == nullptr);
+    }
 #if defined(WARPGRID_METAL)
     EXPECT_TRUE(ink::kQwen4SpecNgramBuildBackend == B::Metal);
 #elif defined(WARPGRID_ROCM)

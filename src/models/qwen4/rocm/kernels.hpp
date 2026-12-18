@@ -535,7 +535,10 @@ void launch_qwen4_moe_shared_nvfp4(
     __hip_bfloat16* out_or_null,
     __hip_bfloat16* hyper_inout, const __hip_bfloat16* hc_inj_logits, int hc_count,
     int T, int D, int inter, int sh_inter, int K, hipStream_t stream,
-    int e_start = 0, int e_count = 256);
+    int e_start = 0, int e_count = 256,
+    const uint8_t* sh_w_gate_fp4 = nullptr, const uint8_t* sh_w_gate_sc = nullptr, float sh_w_gate_gs = 1.0f,
+    const uint8_t* sh_w_up_fp4 = nullptr, const uint8_t* sh_w_up_sc = nullptr, float sh_w_up_gs = 1.0f,
+    const uint8_t* sh_w_down_fp4 = nullptr, const uint8_t* sh_w_down_sc = nullptr, float sh_w_down_gs = 1.0f);
 
 void launch_qwen4_hc_down_silu(
     const __hip_bfloat16* x, const __hip_bfloat16* w, __hip_bfloat16* out,
@@ -710,5 +713,64 @@ void launch_qwen4_df2_store_ring_kv(
     const __hip_bfloat16* k_in, const __hip_bfloat16* v_in,
     __hip_bfloat16* k_cache, __hip_bfloat16* v_cache,
     int T, int start_pos, int cap, int kv_dim, hipStream_t stream);
+
+void launch_qwen4_attn_qk_prep_and_cache_fp8(
+    const __hip_bfloat16* q_proj_out, const __hip_bfloat16* k_in, const __hip_bfloat16* v_in,
+    const __hip_bfloat16* q_norm_w, const __hip_bfloat16* k_norm_w,
+    __hip_bfloat16* q_out, __hip_bfloat16* gate_out,
+    uint8_t* k_cache_fp8, uint8_t* v_cache_fp8,
+    float* k_scale, float* v_scale,
+    int T, int start_pos, int Hq, int Hkv, int head_dim, int rotary_dim,
+    float rope_theta, float eps, hipStream_t stream);
+
+void launch_qwen4_attn_qk_prep_dpos_fp8(
+    const __hip_bfloat16* q_proj_out, const __hip_bfloat16* k_in, const __hip_bfloat16* v_in,
+    const __hip_bfloat16* q_norm_w, const __hip_bfloat16* k_norm_w,
+    __hip_bfloat16* q_out, __hip_bfloat16* gate_out,
+    uint8_t* k_cache_fp8, uint8_t* v_cache_fp8,
+    float* k_scale, float* v_scale,
+    int T, const int32_t* d_pos, int Hq, int Hkv, int head_dim, int rotary_dim,
+    float rope_theta, float eps, hipStream_t stream);
+
+void launch_qwen4_attn_qk_prep_batch_fp8(
+    const __hip_bfloat16* q_proj_out, const __hip_bfloat16* k_in, const __hip_bfloat16* v_in,
+    const __hip_bfloat16* q_norm_w, const __hip_bfloat16* k_norm_w,
+    __hip_bfloat16* q_out, __hip_bfloat16* gate_out,
+    uint8_t* const* d_k_caches_fp8, uint8_t* const* d_v_caches_fp8,
+    float* const* d_k_scales, float* const* d_v_scales,
+    int B, int L, const int32_t* d_positions,
+    int Hq, int Hkv, int head_dim, int rotary_dim,
+    float rope_theta, float eps, hipStream_t stream, int qkv_stride = 0);
+
+void launch_qwen4_sparse_attn_fp8(
+    const __hip_bfloat16* q, const __hip_bfloat16* gate,
+    const uint8_t* k_cache_fp8, const uint8_t* v_cache_fp8,
+    const float* k_scale, const float* v_scale,
+    const __hip_bfloat16* idx_q, const __hip_bfloat16* comp_k_cache,
+    float* d_group_scores, int32_t* d_selected_groups,
+    __hip_bfloat16* out,
+    int T, int start_pos, int Hq, int Hkv, int head_dim,
+    int idx_heads, int idx_dim, int compress_ratio, int budget,
+    hipStream_t stream);
+
+void launch_qwen4_sparse_attn_dpos_fp8(
+    const __hip_bfloat16* q, const __hip_bfloat16* gate,
+    const uint8_t* k_cache_fp8, const uint8_t* v_cache_fp8,
+    const float* k_scale, const float* v_scale,
+    const __hip_bfloat16* idx_q, const __hip_bfloat16* comp_k_cache,
+    float* d_group_scores, int32_t* d_selected_groups,
+    __hip_bfloat16* out,
+    int T, const int32_t* d_pos, int max_groups_stride, int Hq, int Hkv, int head_dim,
+    int idx_heads, int idx_dim, int compress_ratio, int budget,
+    hipStream_t stream, float* d_split_buf = nullptr);
+
+void launch_qwen4_dense_attn_batch_fp8(
+    const __hip_bfloat16* q, const __hip_bfloat16* gate,
+    uint8_t* const* d_k_caches_fp8, uint8_t* const* d_v_caches_fp8,
+    float* const* d_k_scales, float* const* d_v_scales,
+    __hip_bfloat16* out, int B, int L, const int32_t* d_positions,
+    int Hq, int Hkv, int head_dim, hipStream_t stream,
+    float* d_split_buf = nullptr, int split_cap_ts = 0,
+    uint8_t* out_fp8 = nullptr);
 
 } // namespace ink

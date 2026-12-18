@@ -5670,6 +5670,149 @@ static void test_qwen4_chunked_deltanet_gfx11_parity() {
     CHECK_HIP(hipFree(d_A)); CHECK_HIP(hipFree(d_M));
 }
 
+static void test_qwen4_fp8_kv_attention_parity() {
+    std::mt19937 rng(4242);
+    std::uniform_real_distribution<float> dist(-0.6f, 0.6f);
+    const int Hq = 16, Hkv = 2, HD = 256, rotary = 64, seq_pre = 12, T_dec = 4;
+    const int max_seq = 64, idx_h = 4, idx_d = 128, comp = 4, budget = 64;
+    const float theta = 1e7f, eps = 1e-6f;
+
+    auto rand_bf16 = [&](size_t n) {
+        std::vector<__hip_bfloat16> v(n);
+        for (auto& x : v) x = h_f2bf(dist(rng));
+        return v;
+    };
+
+    auto h_qproj = rand_bf16((size_t)(seq_pre + T_dec) * Hq * 2 * HD);
+    auto h_k     = rand_bf16((size_t)(seq_pre + T_dec) * Hkv * HD);
+    auto h_v     = rand_bf16((size_t)(seq_pre + T_dec) * Hkv * HD);
+    auto h_qn    = rand_bf16(HD);
+    auto h_kn    = rand_bf16(HD);
+
+    __hip_bfloat16 *d_qproj, *d_k, *d_v, *d_qn, *d_kn;
+    __hip_bfloat16 *d_q, *d_gate, *d_kc_bf16, *d_vc_bf16, *d_out_bf16, *d_out_fp8;
+    uint8_t *d_kc_fp8, *d_vc_fp8;
+    float *d_ks, *d_vs, *d_split, *d_scores;
+    int32_t *d_pos, *d_sel;
+
+    CHECK_HIP(hipMalloc(&d_qproj, h_qproj.size() * 2));
+    CHECK_HIP(hipMalloc(&d_k, h_k.size() * 2));
+    CHECK_HIP(hipMalloc(&d_v, h_v.size() * 2));
+    CHECK_HIP(hipMalloc(&d_qn, HD * 2));
+    CHECK_HIP(hipMalloc(&d_kn, HD * 2));
+    CHECK_HIP(hipMalloc(&d_q, (size_t)seq_pre * Hq * HD * 2));
+    CHECK_HIP(hipMalloc(&d_gate, (size_t)seq_pre * Hq * HD * 2));
+    CHECK_HIP(hipMalloc(&d_kc_bf16, (size_t)max_seq * Hkv * HD * 2));
+    CHECK_HIP(hipMalloc(&d_vc_bf16, (size_t)max_seq * Hkv * HD * 2));
+    CHECK_HIP(hipMalloc(&d_kc_fp8, (size_t)max_seq * Hkv * HD));
+    CHECK_HIP(hipMalloc(&d_vc_fp8, (size_t)max_seq * Hkv * HD));
+    CHECK_HIP(hipMalloc(&d_ks, (size_t)max_seq * Hkv * sizeof(float)));
+    CHECK_HIP(hipMalloc(&d_vs, (size_t)max_seq * Hkv * sizeof(float)));
+    CHECK_HIP(hipMalloc(&d_out_bf16, (size_t)seq_pre * Hq * HD * 2));
+    CHECK_HIP(hipMalloc(&d_out_fp8, (size_t)seq_pre * Hq * HD * 2));
+    CHECK_HIP(hipMalloc(&d_split, (size_t)8 * 32 * Hq * 258 * sizeof(float)));
+    CHECK_HIP(hipMalloc(&d_scores, (size_t)seq_pre * 32 * sizeof(float)));
+    CHECK_HIP(hipMalloc(&d_sel, (size_t)seq_pre * 32 * sizeof(int32_t)));
+    CHECK_HIP(hipMalloc(&d_pos, sizeof(int32_t) * 2));
+
+    CHECK_HIP(hipMemcpy(d_qproj, h_qproj.data(), h_qproj.size() * 2, hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemcpy(d_k, h_k.data(), h_k.size() * 2, hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemcpy(d_v, h_v.data(), h_v.size() * 2, hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemcpy(d_qn, h_qn.data(), HD * 2, hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemcpy(d_kn, h_kn.data(), HD * 2, hipMemcpyHostToDevice));
+
+    ink::launch_qwen4_attn_qk_prep_and_cache(
+        d_qproj, d_k, d_v, d_qn, d_kn, d_q, d_gate, d_kc_bf16, d_vc_bf16,
+        seq_pre, 0, Hq, Hkv, HD, rotary, theta, eps, nullptr);
+    ink::launch_qwen4_sparse_attn(
+        d_q, d_gate, d_kc_bf16, d_vc_bf16, nullptr, nullptr, d_scores, d_sel, d_out_bf16,
+        seq_pre, 0, Hq, Hkv, HD, idx_h, idx_d, comp, budget, nullptr);
+
+    ink::launch_qwen4_attn_qk_prep_and_cache_fp8(
+        d_qproj, d_k, d_v, d_qn, d_kn, d_q, d_gate, d_kc_fp8, d_vc_fp8, d_ks, d_vs,
+        seq_pre, 0, Hq, Hkv, HD, rotary, theta, eps, nullptr);
+    ink::launch_qwen4_sparse_attn_fp8(
+        d_q, d_gate, d_kc_fp8, d_vc_fp8, d_ks, d_vs, nullptr, nullptr, d_scores, d_sel, d_out_fp8,
+        seq_pre, 0, Hq, Hkv, HD, idx_h, idx_d, comp, budget, nullptr);
+    CHECK_HIP(hipDeviceSynchronize());
+
+    auto read_bf = [](const __hip_bfloat16* p, size_t n) {
+        std::vector<__hip_bfloat16> hb(n);
+        CHECK_HIP(hipMemcpy(hb.data(), p, n * 2, hipMemcpyDeviceToHost));
+        std::vector<float> hf(n);
+        for (size_t i = 0; i < n; ++i) hf[i] = h_bf2f(hb[i]);
+        return hf;
+    };
+    check_close("qwen4_fp8_kv_prefill_parity",
+                read_bf(d_out_fp8, (size_t)seq_pre * Hq * HD),
+                read_bf(d_out_bf16, (size_t)seq_pre * Hq * HD), 5e-2f);
+
+    int32_t h_pos[2] = {seq_pre, seq_pre};
+    CHECK_HIP(hipMemcpy(d_pos, h_pos, sizeof(h_pos), hipMemcpyHostToDevice));
+    size_t q_off = (size_t)seq_pre * Hq * 2 * HD;
+    size_t kv_off = (size_t)seq_pre * Hkv * HD;
+
+    ink::launch_qwen4_attn_qk_prep_dpos(
+        d_qproj + q_off, d_k + kv_off, d_v + kv_off, d_qn, d_kn, d_q, d_gate, d_kc_bf16, d_vc_bf16,
+        T_dec, d_pos, Hq, Hkv, HD, rotary, theta, eps, nullptr);
+    ink::launch_qwen4_sparse_attn_dpos(
+        d_q, d_gate, d_kc_bf16, d_vc_bf16, nullptr, nullptr, d_scores, d_sel, d_out_bf16,
+        T_dec, d_pos, 32, Hq, Hkv, HD, idx_h, idx_d, comp, budget, nullptr, d_split);
+
+    ink::launch_qwen4_attn_qk_prep_dpos_fp8(
+        d_qproj + q_off, d_k + kv_off, d_v + kv_off, d_qn, d_kn, d_q, d_gate, d_kc_fp8, d_vc_fp8, d_ks, d_vs,
+        T_dec, d_pos, Hq, Hkv, HD, rotary, theta, eps, nullptr);
+    ink::launch_qwen4_sparse_attn_dpos_fp8(
+        d_q, d_gate, d_kc_fp8, d_vc_fp8, d_ks, d_vs, nullptr, nullptr, d_scores, d_sel, d_out_fp8,
+        T_dec, d_pos, 32, Hq, Hkv, HD, idx_h, idx_d, comp, budget, nullptr, d_split);
+    CHECK_HIP(hipDeviceSynchronize());
+
+    check_close("qwen4_fp8_kv_dpos_split_parity",
+                read_bf(d_out_fp8, (size_t)T_dec * Hq * HD),
+                read_bf(d_out_bf16, (size_t)T_dec * Hq * HD), 5e-2f);
+
+    uint8_t *h_kfp8_ptrs[2] = {d_kc_fp8, d_kc_fp8}, *h_vfp8_ptrs[2] = {d_vc_fp8, d_vc_fp8};
+    float *h_ks_ptrs[2] = {d_ks, d_ks}, *h_vs_ptrs[2] = {d_vs, d_vs};
+    __hip_bfloat16 *h_kbf_ptrs[2] = {d_kc_bf16, d_kc_bf16}, *h_vbf_ptrs[2] = {d_vc_bf16, d_vc_bf16};
+    uint8_t **d_kfp8_p, **d_vfp8_p;
+    float **d_ks_p, **d_vs_p;
+    __hip_bfloat16 **d_kbf_p, **d_vbf_p;
+    CHECK_HIP(hipMalloc(&d_kfp8_p, sizeof(uint8_t*) * 2));
+    CHECK_HIP(hipMalloc(&d_vfp8_p, sizeof(uint8_t*) * 2));
+    CHECK_HIP(hipMalloc(&d_ks_p, sizeof(float*) * 2));
+    CHECK_HIP(hipMalloc(&d_vs_p, sizeof(float*) * 2));
+    CHECK_HIP(hipMalloc(&d_kbf_p, sizeof(__hip_bfloat16*) * 2));
+    CHECK_HIP(hipMalloc(&d_vbf_p, sizeof(__hip_bfloat16*) * 2));
+    CHECK_HIP(hipMemcpy(d_kfp8_p, h_kfp8_ptrs, sizeof(h_kfp8_ptrs), hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemcpy(d_vfp8_p, h_vfp8_ptrs, sizeof(h_vfp8_ptrs), hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemcpy(d_ks_p, h_ks_ptrs, sizeof(h_ks_ptrs), hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemcpy(d_vs_p, h_vs_ptrs, sizeof(h_vs_ptrs), hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemcpy(d_kbf_p, h_kbf_ptrs, sizeof(h_kbf_ptrs), hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemcpy(d_vbf_p, h_vbf_ptrs, sizeof(h_vbf_ptrs), hipMemcpyHostToDevice));
+
+    ink::launch_qwen4_dense_attn_batch(
+        d_q, d_gate, d_kbf_p, d_vbf_p, d_out_bf16, 2, 1, d_pos, Hq, Hkv, HD, nullptr, d_split, 8 * 32);
+    ink::launch_qwen4_dense_attn_batch_fp8(
+        d_q, d_gate, d_kfp8_p, d_vfp8_p, d_ks_p, d_vs_p, d_out_fp8, 2, 1, d_pos, Hq, Hkv, HD, nullptr, d_split, 8 * 32);
+    CHECK_HIP(hipDeviceSynchronize());
+
+    check_close("qwen4_fp8_kv_batch_split_parity",
+                read_bf(d_out_fp8, (size_t)2 * Hq * HD),
+                read_bf(d_out_bf16, (size_t)2 * Hq * HD), 5e-2f);
+
+    CHECK_HIP(hipFree(d_kfp8_p)); CHECK_HIP(hipFree(d_vfp8_p));
+    CHECK_HIP(hipFree(d_ks_p)); CHECK_HIP(hipFree(d_vs_p));
+    CHECK_HIP(hipFree(d_kbf_p)); CHECK_HIP(hipFree(d_vbf_p));
+    CHECK_HIP(hipFree(d_qproj)); CHECK_HIP(hipFree(d_k)); CHECK_HIP(hipFree(d_v));
+    CHECK_HIP(hipFree(d_qn)); CHECK_HIP(hipFree(d_kn));
+    CHECK_HIP(hipFree(d_q)); CHECK_HIP(hipFree(d_gate));
+    CHECK_HIP(hipFree(d_kc_bf16)); CHECK_HIP(hipFree(d_vc_bf16));
+    CHECK_HIP(hipFree(d_kc_fp8)); CHECK_HIP(hipFree(d_vc_fp8));
+    CHECK_HIP(hipFree(d_ks)); CHECK_HIP(hipFree(d_vs));
+    CHECK_HIP(hipFree(d_out_bf16)); CHECK_HIP(hipFree(d_out_fp8));
+    CHECK_HIP(hipFree(d_split)); CHECK_HIP(hipFree(d_scores)); CHECK_HIP(hipFree(d_sel)); CHECK_HIP(hipFree(d_pos));
+}
+
 int main() {
     hipDeviceProp_t prop{};
     CHECK_HIP(hipGetDeviceProperties(&prop, 0));
@@ -5714,6 +5857,7 @@ int main() {
     test_rocm_exl3_bits_x2_all_rates();
     test_deepseek_v41_rocm_kernels_parity();
     test_qwen4_chunked_deltanet_gfx11_parity();
+    test_qwen4_fp8_kv_attention_parity();
 
     printf("=== Summary: %d PASS, %d FAIL ===\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
