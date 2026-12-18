@@ -803,7 +803,7 @@ static int q4_vram_fit_max_seq(const std::string& model_dir, int requested, int 
     const char* ple_env = std::getenv("WARPGRID_Q4_NVME_PLE");
     const bool cold_on = ink::Qwen4ColdExpertStageLayout::resolve_cold_moe_enabled(
         cm_env, ink::qwen4_rocm_supports_chunked_deltanet(), free_b);
-    const bool ple_on = ple_env ? (std::atoi(ple_env) != 0) : true;
+    const bool ple_on = ink::Qwen4ColdExpertStageLayout::resolve_nvme_ple_enabled(ple_env, free_b);
     if (!cold_on) resident_non_pool += expert_disk;
     if (!ple_on) resident_non_pool += ple_disk;
 

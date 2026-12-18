@@ -323,9 +323,17 @@ static void test_qwen4_rocm_cold_moe_pool_and_lru() {
     // Cold-MoE default policy: OFF on >40 GiB gfx950 GPUs (MI350X), ON elsewhere, explicit env wins.
     EXPECT_TRUE(!ink::Qwen4ColdExpertStageLayout::resolve_cold_moe_enabled(nullptr, true, 64u * kOneGiB));
     EXPECT_TRUE(ink::Qwen4ColdExpertStageLayout::resolve_cold_moe_enabled(nullptr, true, 40u * kOneGiB));
-    EXPECT_TRUE(ink::Qwen4ColdExpertStageLayout::resolve_cold_moe_enabled(nullptr, false, 64u * kOneGiB));
+    EXPECT_TRUE(!ink::Qwen4ColdExpertStageLayout::resolve_cold_moe_enabled(nullptr, false, 64u * kOneGiB));
+    EXPECT_TRUE(ink::Qwen4ColdExpertStageLayout::resolve_cold_moe_enabled(nullptr, false, 40u * kOneGiB));
+    EXPECT_TRUE(ink::Qwen4ColdExpertStageLayout::resolve_cold_moe_enabled(nullptr, false, 24u * kOneGiB));
     EXPECT_TRUE(ink::Qwen4ColdExpertStageLayout::resolve_cold_moe_enabled("1", true, 256u * kOneGiB));
     EXPECT_TRUE(!ink::Qwen4ColdExpertStageLayout::resolve_cold_moe_enabled("0", false, 20u * kOneGiB));
+    EXPECT_TRUE(!ink::Qwen4ColdExpertStageLayout::resolve_nvme_ple_enabled(nullptr, 96u * kOneGiB));
+    EXPECT_TRUE(!ink::Qwen4ColdExpertStageLayout::resolve_nvme_ple_enabled(nullptr, 64u * kOneGiB));
+    EXPECT_TRUE(ink::Qwen4ColdExpertStageLayout::resolve_nvme_ple_enabled(nullptr, 56u * kOneGiB));
+    EXPECT_TRUE(ink::Qwen4ColdExpertStageLayout::resolve_nvme_ple_enabled(nullptr, 24u * kOneGiB));
+    EXPECT_TRUE(ink::Qwen4ColdExpertStageLayout::resolve_nvme_ple_enabled("1", 96u * kOneGiB));
+    EXPECT_TRUE(!ink::Qwen4ColdExpertStageLayout::resolve_nvme_ple_enabled("0", 24u * kOneGiB));
     // Pinned kv_stream host mirror reservation prevents auto-enabling full RAM tier on 32 GiB hosts.
     EXPECT_EQ(ink::Qwen4ColdExpertStageLayout::estimate_kv_stream_host_bytes(q4cfg, 393216, 1, false), 0u);
     const size_t kv_host_393k = ink::Qwen4ColdExpertStageLayout::estimate_kv_stream_host_bytes(

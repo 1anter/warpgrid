@@ -162,6 +162,10 @@ struct DeepSeekV41Model::Impl {
     int prefill_suffix_origin = 0;
     uint64_t fingerprint = 0ull;
     std::string loaded_path;
+    double model_load_s = 0.0;
+    std::string gpu_name;
+    double vram_total_mib = 0.0;
+    bool unified_memory = false;
 
     RocmWeightBuf tok_embd;
     float* output_norm = nullptr;
@@ -1280,6 +1284,7 @@ void DeepSeekV41Model::load_tokenizer(Tokenizer& tok) const {
 }
 
 void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_chunk, int n_slots) {
+    const auto load_t0 = std::chrono::steady_clock::now();
     namespace fs = std::filesystem;
     if (!fs::is_directory(model_path)) {
         throw std::runtime_error("ROCm DeepSeek-V4.1 backend requires an EXL3 safetensors directory: " + model_path);
@@ -1627,6 +1632,16 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
     mix((uint64_t)cfg.hidden_size);
     mix((uint64_t)cfg.vocab_size);
     impl_->fingerprint = fp;
+    impl_->model_load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - load_t0).count();
+    int dev_idx = 0;
+    hipDeviceProp_t prop{};
+    if (hipGetDevice(&dev_idx) == hipSuccess && hipGetDeviceProperties(&prop, dev_idx) == hipSuccess) {
+        impl_->gpu_name = prop.name;
+        impl_->vram_total_mib = static_cast<double>(prop.totalGlobalMem) / (1024.0 * 1024.0);
+        int is_int = 0;
+        (void)hipDeviceGetAttribute(&is_int, hipDeviceAttributeIntegrated, dev_idx);
+        impl_->unified_memory = (is_int != 0);
+    }
 }
 
 void DeepSeekV41Model::run_tp_worker() {
@@ -1684,8 +1699,34 @@ void DeepSeekV41Model::fill_cache_storage_metrics(CacheStorageMetrics&) const {}
 
 RuntimeProfile DeepSeekV41Model::runtime_profile() const {
     RuntimeProfile rp;
-    rp.kv_format = "FP16";
-    rp.weight_format = "EXL3";
+    const size_t hd = static_cast<size_t>(cfg.head_dim);
+    const size_t kv_row_bytes = hd * sizeof(uint16_t);
+    const size_t n_slots = static_cast<size_t>(std::max(1, max_slots));
+    const size_t seq = static_cast<size_t>(std::max(1, impl_->max_seq));
+    size_t per_slot_bytes = static_cast<size_t>(cfg.num_hidden_layers) * seq * kv_row_bytes;
+    for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+        int ratio = cfg.compress_ratio_for(l);
+        int src_kv_l = (l < static_cast<int>(cfg.kv_src.size()) && cfg.kv_src[static_cast<size_t>(l)] >= 0)
+            ? cfg.kv_src[static_cast<size_t>(l)] : l;
+        if (ratio > 0 && src_kv_l == l) {
+            size_t n_comp = (seq + static_cast<size_t>(ratio) - 1u) / static_cast<size_t>(ratio);
+            size_t block_bytes = kv_row_bytes + static_cast<size_t>(cfg.index_head_dim) * sizeof(uint16_t);
+            per_slot_bytes += n_comp * block_bytes;
+            per_slot_bytes += seq * hd * sizeof(float) * (ratio > 1 ? 2u : 1u);
+        }
+    }
+    const size_t kv_total_bytes = per_slot_bytes * n_slots;
+    const double bytes_per_tok = static_cast<double>(per_slot_bytes) / static_cast<double>(seq);
+    const double fp16_baseline_bpt = static_cast<double>(static_cast<size_t>(cfg.num_hidden_layers) * kv_row_bytes);
+    rp.kv_format = "FP16-SWA+CSA2";
+    rp.kv_bytes_per_token = bytes_per_tok;
+    rp.kv_compression_ratio = (bytes_per_tok > 0.0) ? (fp16_baseline_bpt / bytes_per_tok) : 1.0;
+    rp.kv_total_mib = static_cast<double>(kv_total_bytes) / (1024.0 * 1024.0);
+    rp.weight_format = tp_size > 1 ? ("EXL3 (TP=" + std::to_string(tp_size) + ")") : "EXL3";
+    rp.model_load_s = impl_->model_load_s;
+    rp.gpu_name = impl_->gpu_name;
+    rp.vram_total_mib = impl_->vram_total_mib;
+    rp.unified_memory = impl_->unified_memory;
     rp.total_experts = cfg.n_routed_experts;
     rp.vram_expert_slots = impl_->ep_plan.e_count;
     return rp;

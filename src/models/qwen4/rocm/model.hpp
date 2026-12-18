@@ -3,6 +3,7 @@
 #include "models/qwen4/config.hpp"
 #include "models/qwen4/rocm/cold_moe_offload.hpp"
 #include "prefix_cache.hpp"
+#include "runtime_profile.hpp"
 #include "models/qwen4/hicache_policy.hpp"
 #include "safetensors.hpp"
 #include "sampling.hpp"
@@ -648,6 +649,11 @@ public:
     bool hicache_host_pinned = false;
     hipEvent_t hicache_io_ev = nullptr;
     SsdPrefixCacheStore ssd_cache;
+    double load_time_s = 0.0;
+    std::string gpu_name;
+    double vram_total_mib = 0.0;
+    bool unified_memory = false;
+    bool dense_nvfp4_prequant = false;
 
     ~Qwen4Model();
 
@@ -672,6 +678,7 @@ public:
     bool has_vision() const { return false; }
     bool ssd_cache_enabled() const { return ssd_cache.enabled(); }
     void fill_cold_moe_metrics(ColdMoeMetrics& cm) const;
+    void fill_runtime_profile(RuntimeProfile& p) const;
     bool supports_ragged_prefill() const { return false; }
     int  max_dspark_slots() const { return df2.loaded ? (batch_spec_enabled ? max_slots : 1) : 0; }
     int  effective_batch_draft_k(int batch_size, int requested_k, bool any_stochastic = false) const {
