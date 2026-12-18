@@ -2535,6 +2535,8 @@ public:
               dashboard_enabled, std::move(dashboard_cors_origin),
 #ifdef WARPGRID_METAL
               "metal",
+#elif defined(WARPGRID_ROCM)
+              "rocm",
 #else
               "cuda",
 #endif

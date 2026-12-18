@@ -27,8 +27,14 @@
 #endif
 #include <vector>
 
-#ifndef WARPGRID_METAL
+#if !defined(WARPGRID_METAL) && !defined(WARPGRID_NO_CUDA)
+#if defined(WARPGRID_ROCM)
+#include <hip/hip_runtime.h>
+using DsGpuStream = hipStream_t;
+#else
 #include <cuda_runtime.h>
+using DsGpuStream = cudaStream_t;
+#endif
 #include <dlfcn.h>
 #ifdef WARPGRID_USE_IBVERBS
 #include <infiniband/verbs.h>
@@ -427,7 +433,7 @@ public:
     }
 };
 
-#ifndef WARPGRID_METAL
+#if !defined(WARPGRID_METAL) && !defined(WARPGRID_NO_CUDA)
 #ifdef WARPGRID_USE_IBVERBS
 class DsTpRdmaAllReduce {
 public:
@@ -1140,9 +1146,9 @@ class DsTpNcclComm {
     using FnCommInitRank = Result (*)(CommHandle*, int, UniqueId, int);
     using FnCommDestroy = Result (*)(CommHandle);
     using FnCommAbort = Result (*)(CommHandle);
-    using FnAllReduce = Result (*)(const void*, void*, size_t, int, int, CommHandle, cudaStream_t);
-    using FnBroadcast = Result (*)(const void*, void*, size_t, int, int, CommHandle, cudaStream_t);
-    using FnAllGather = Result (*)(const void*, void*, size_t, int, CommHandle, cudaStream_t);
+    using FnAllReduce = Result (*)(const void*, void*, size_t, int, int, CommHandle, DsGpuStream);
+    using FnBroadcast = Result (*)(const void*, void*, size_t, int, int, CommHandle, DsGpuStream);
+    using FnAllGather = Result (*)(const void*, void*, size_t, int, CommHandle, DsGpuStream);
     using FnGetErrorString = const char* (*)(Result);
 
     void* dl_ = nullptr;
@@ -1242,8 +1248,14 @@ public:
             throw std::runtime_error("Invalid --tp-master (expected HOST:PORT): " + master_addr);
         }
 
+#if defined(WARPGRID_ROCM)
+        const char* env_rccl = std::getenv("WARPGRID_RCCL_LIB");
+        const char* env_lib = std::getenv("WARPGRID_NCCL_LIB");
+        const char* candidates[] = {env_rccl, env_lib, "librccl.so.1", "librccl.so", "/opt/rocm/lib/librccl.so.1", "/opt/rocm/lib/librccl.so"};
+#else
         const char* env_lib = std::getenv("WARPGRID_NCCL_LIB");
         const char* candidates[] = {env_lib, "libnccl.so.2", "libnccl.so"};
+#endif
         for (const char* path : candidates) {
             if (!path || !path[0]) continue;
             dl_ = ::dlopen(path, RTLD_NOW | RTLD_GLOBAL);
@@ -1299,32 +1311,32 @@ public:
         }
     }
 
-    void allreduce_sum_f32(float* dev_buf, size_t count, cudaStream_t stream) const {
+    void allreduce_sum_f32(float* dev_buf, size_t count, DsGpuStream stream) const {
         if (tp_size <= 1 || count == 0) return;
         check(fn_allreduce_(dev_buf, dev_buf, count, kNcclFloat32, kNcclSum, comm_, stream), "ncclAllReduce");
     }
 
-    void allreduce_sum_bf16(uint16_t* dev_buf, size_t count, cudaStream_t stream) const {
+    void allreduce_sum_bf16(uint16_t* dev_buf, size_t count, DsGpuStream stream) const {
         if (tp_size <= 1 || count == 0) return;
         check(fn_allreduce_(dev_buf, dev_buf, count, kNcclBfloat16, kNcclSum, comm_, stream), "ncclAllReduce_bf16");
     }
 
-    void broadcast_f32(float* dev_buf, size_t count, int root, cudaStream_t stream) const {
+    void broadcast_f32(float* dev_buf, size_t count, int root, DsGpuStream stream) const {
         if (tp_size <= 1 || count == 0) return;
         check(fn_broadcast_(dev_buf, dev_buf, count, kNcclFloat32, root, comm_, stream), "ncclBroadcast(f32)");
     }
 
-    void broadcast_u8(void* dev_buf, size_t bytes, int root, cudaStream_t stream) const {
+    void broadcast_u8(void* dev_buf, size_t bytes, int root, DsGpuStream stream) const {
         if (tp_size <= 1 || bytes == 0) return;
         check(fn_broadcast_(dev_buf, dev_buf, bytes, kNcclUint8, root, comm_, stream), "ncclBroadcast(u8)");
     }
 
-    void allgather_f32(const float* send_buf, float* recv_buf, size_t send_count, cudaStream_t stream) const {
+    void allgather_f32(const float* send_buf, float* recv_buf, size_t send_count, DsGpuStream stream) const {
         if (tp_size <= 1 || send_count == 0) return;
         check(fn_allgather_(send_buf, recv_buf, send_count, kNcclFloat32, comm_, stream), "ncclAllGather(f32)");
     }
 
-    void allgather_u8(const void* send_buf, void* recv_buf, size_t send_bytes, cudaStream_t stream) const {
+    void allgather_u8(const void* send_buf, void* recv_buf, size_t send_bytes, DsGpuStream stream) const {
         if (tp_size <= 1 || send_bytes == 0) return;
         check(fn_allgather_(send_buf, recv_buf, send_bytes, kNcclUint8, comm_, stream), "ncclAllGather(u8)");
     }

@@ -161,6 +161,7 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "../src/server.hpp"
 #include "../src/deepseek_config.hpp"
 #include "../src/deepseek_server.hpp"
+#include "../src/exl3_math.hpp"
 #define WARPGRID_MOBILE_API_IMPLEMENTATION
 #include "../src/android/warpgrid_mobile_api.h"
 #ifndef _WIN32
@@ -25481,6 +25482,121 @@ int main(int argc, char** argv) {
             "\"tool_choice\":\"auto\"}");
         std::string p_auto = ds_tok.render_chat_for_format(req_auto);
         EXPECT_TRUE(p_auto.find("## Tools") != std::string::npos);
+    });
+    run_test("rocm_exl3_bits_x2_unpack_and_dispatch_math", []() {
+        const uint32_t valid_rates[] = {3u, 4u, 5u, 6u, 7u, 8u, 10u, 12u, 16u};
+        const uint32_t invalid_rates[] = {0u, 1u, 2u, 9u, 11u, 13u, 14u, 15u, 17u, 32u};
+        for (uint32_t bx2 : valid_rates) {
+            EXPECT_TRUE(ink::exl3_is_valid_bits_x2(bx2));
+            EXPECT_EQ(ink::exl3_bits_x2_from_trellis_shape((int64_t)bx2 * 8), bx2);
+            EXPECT_EQ(ink::exl3_tile_words(bx2), bx2 * 4u);
+            EXPECT_EQ(ink::exl3_tile_bytes(bx2), bx2 * 16u);
+            EXPECT_EQ(ink::exl3_trellis_bytes(128u, 256u, bx2), (size_t)8u * 16u * bx2 * 16u);
+            int nwords = (int)ink::exl3_tile_words(bx2);
+            for (int t = 0; t < 256; t += 4) {
+                int b0 = ink::exl3_bit_offset_x2(t, (int)bx2);
+                int b_last_end = ink::exl3_bit_offset_x2(t + 3, (int)bx2) + 16;
+                int i0 = b0 >> 5;
+                int i2 = (b_last_end - 1) >> 5;
+                EXPECT_TRUE(i0 >= nwords - 1 && i0 < 2 * nwords);
+                EXPECT_TRUE(i2 >= nwords - 1 && i2 < 2 * nwords);
+                if (bx2 <= 8u) {
+                    EXPECT_TRUE((b_last_end - b0) <= 32);
+                } else {
+                    int b_pair0_end = ink::exl3_bit_offset_x2(t + 1, (int)bx2) + 16;
+                    int b_pair1 = ink::exl3_bit_offset_x2(t + 2, (int)bx2);
+                    EXPECT_TRUE((b_pair0_end - b0) <= 32);
+                    EXPECT_TRUE((b_last_end - b_pair1) <= 32);
+                }
+            }
+        }
+        for (uint32_t bx2 : invalid_rates) {
+            EXPECT_TRUE(!ink::exl3_is_valid_bits_x2(bx2));
+            EXPECT_EQ(ink::exl3_bits_x2_from_trellis_shape((int64_t)bx2 * 8), 0u);
+        }
+        EXPECT_EQ(ink::exl3_bits_x2_from_trellis_shape(25), 0u);
+
+        std::mt19937 rng(202612u);
+        std::uniform_int_distribution<uint32_t> u32dist(0u, 0xffffffffu);
+        std::uniform_real_distribution<float> fdist(-0.5f, 0.5f);
+
+        std::vector<float> fwht_vec(256);
+        for (auto& v : fwht_vec) v = fdist(rng);
+        std::vector<float> fwht_orig = fwht_vec;
+        ink::exl3_fwht128_cpu(fwht_vec.data(), fwht_vec.size());
+        ink::exl3_fwht128_cpu(fwht_vec.data(), fwht_vec.size());
+        for (size_t i = 0; i < fwht_vec.size(); ++i) {
+            EXPECT_TRUE(std::fabs(fwht_vec[i] - fwht_orig[i]) < 1e-5f);
+        }
+
+        for (uint32_t bx2 : valid_rates) {
+            size_t nwords = ink::exl3_tile_words(bx2);
+            std::vector<uint32_t> tile_w(nwords);
+            for (auto& w : tile_w) w = u32dist(rng);
+            float tile[16][16];
+            ink::exl3_decode_tile_cpu(tile_w.data(), (int)bx2, tile);
+            bool any_nonzero = false;
+            for (int r = 0; r < 16; ++r) {
+                for (int c = 0; c < 16; ++c) {
+                    EXPECT_TRUE(std::isfinite(tile[r][c]));
+                    if (tile[r][c] != 0.0f) any_nonzero = true;
+                }
+            }
+            EXPECT_TRUE(any_nonzero);
+
+            const uint32_t K = 128u, N = 128u;
+            std::vector<uint32_t> trellis((size_t)(K / 16u) * (N / 16u) * nwords);
+            for (auto& w : trellis) w = u32dist(rng);
+            std::vector<uint8_t> raw_bytes(trellis.size() * sizeof(uint32_t));
+            std::memcpy(raw_bytes.data(), trellis.data(), raw_bytes.size());
+            std::vector<uint8_t> repacked = raw_bytes;
+            ink::exl3_repack_trellis_n_major(repacked, K / 16u, N / 16u, bx2);
+            EXPECT_EQ(repacked.size(), raw_bytes.size());
+
+            std::vector<float> hx(K);
+            for (auto& v : hx) v = fdist(rng);
+            std::vector<uint16_t> suh(K, ink::exl3_f32_to_f16_bits(1.0f));
+            std::vector<uint16_t> svh(N, ink::exl3_f32_to_f16_bits(1.0f));
+            std::vector<float> hy(N, 0.0f);
+            ink::exl3_gemv_cpu(hx.data(), trellis.data(), suh.data(), svh.data(), hy.data(), 1u, N, K, (int)bx2);
+            for (uint32_t i = 0; i < N; ++i) EXPECT_TRUE(std::isfinite(hy[i]));
+        }
+    });
+    run_test("deepseek_v41_rocm_config_and_sharding_invariants", []() {
+        const int expert_counts[] = {384, 192, 128};
+        const int tp_sizes[] = {1, 2, 4, 8};
+        for (int E : expert_counts) {
+            ink::DeepSeekConfig cfg;
+            cfg.n_routed_experts = E;
+            cfg.num_hidden_layers = 40;
+            cfg.encoder_layers = 20;
+            cfg.hidden_size = 4096;
+            cfg.head_dim = 128;
+            cfg.sliding_window = 128;
+            cfg.ple_layers = {1, 14};
+            EXPECT_TRUE(ink::deepseek_v41_rocm_validate_config(cfg));
+            for (int tp : tp_sizes) {
+                int covered = 0;
+                int expected_start = 0;
+                for (int r = 0; r < tp; ++r) {
+                    auto plan = ink::deepseek_v41_rocm_ep_plan(E, tp, r);
+                    EXPECT_EQ(plan.e_start, expected_start);
+                    EXPECT_TRUE(plan.e_count > 0);
+                    covered += plan.e_count;
+                    expected_start += plan.e_count;
+                }
+                EXPECT_EQ(covered, E);
+            }
+        }
+        EXPECT_TRUE(ink::deepseek_v41_should_apply_fp8_scale("F8_E4M3", true));
+        EXPECT_TRUE(!ink::deepseek_v41_should_apply_fp8_scale("F8_E4M3", false));
+        EXPECT_TRUE(!ink::deepseek_v41_should_apply_fp8_scale("BF16", true));
+        EXPECT_TRUE(!ink::deepseek_v41_should_apply_fp8_scale("F16", true));
+        EXPECT_TRUE(!ink::deepseek_v41_should_apply_fp8_scale("F32", true));
+        EXPECT_EQ(ink::deepseek_v41_exact_decoder_suffix_min_rows(128, 40, 20), 2668);
+        EXPECT_EQ(ink::deepseek_v41_exact_decoder_suffix_min_rows(2048, 40, 20), 42988);
+        EXPECT_EQ(ink::deepseek_v41_exact_decoder_suffix_min_rows(128, 40, 0), 0);
+        EXPECT_EQ(ink::deepseek_v41_exact_decoder_suffix_min_rows(0, 40, 20), 0);
     });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
