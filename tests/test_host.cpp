@@ -21397,7 +21397,7 @@ int main(int argc, char** argv) {
         EXPECT_EQ(ink::ds_cold_moe_resolve_dir(cfg, "/mnt/rc"), std::string("/mnt/nvme/cold"));
 
         ink::DsColdMoeConfig cfg_def;
-        EXPECT_EQ(cfg_def.cache_mb, 0); // opt-in by default
+        EXPECT_EQ(cfg_def.cache_mb, -1);
         EXPECT_EQ(ink::ds_cold_moe_resolve_dir(cfg_def, "/mnt/rc"), std::string("/mnt/rc"));
         EXPECT_EQ(ink::ds_cold_moe_resolve_dir(cfg_def, ""), std::string("/tmp/wg-ds-moe-nvme"));
 
@@ -21716,6 +21716,44 @@ int main(int argc, char** argv) {
         EXPECT_EQ(cache.lookup_slot(0, cold_e2), -1); // overwritten victim stays invalidated
         EXPECT_EQ(cache.lookup_slot(1, cold_e0), -1); // failed candidate NOT published!
         EXPECT_EQ(cache.stats().rollbacks, 1u);
+    });
+    run_test("test_ds_cold_moe_dyn_cache_budget_os_aware", [] {
+        constexpr uint64_t kGiB = 1024ull * 1024ull * 1024ull;
+        constexpr uint64_t kMiB = 1024ull * 1024ull;
+        EXPECT_EQ(ink::ds_cold_moe_dyn_cache_budget_bytes(0, 12ull * kGiB, 8ull * kGiB), 0ull);
+        EXPECT_EQ(ink::ds_cold_moe_dyn_cache_budget_bytes(-1, 10ull * kGiB, 4ull * kGiB), 0ull);
+        EXPECT_EQ(ink::ds_cold_moe_dyn_cache_budget_bytes(-1, 2ull * kGiB, 8ull * kGiB), 0ull);
+        EXPECT_EQ(ink::ds_cold_moe_dyn_cache_budget_bytes(-1, 10ull * kGiB, 8ull * kGiB), 2048ull * kMiB);
+        EXPECT_EQ(ink::ds_cold_moe_dyn_cache_budget_bytes(-1, 10ull * kGiB, 5ull * kGiB), 512ull * kMiB);
+        EXPECT_EQ(ink::ds_cold_moe_dyn_cache_budget_bytes(-1, 12ull * kGiB, 0ull), 2048ull * kMiB);
+        EXPECT_EQ(ink::ds_cold_moe_dyn_cache_budget_bytes(512, 10ull * kGiB, 1ull * kGiB), 0ull);
+        EXPECT_EQ(ink::ds_cold_moe_dyn_cache_budget_bytes(512, 10ull * kGiB, 1ull * kGiB + 256ull * kMiB), 256ull * kMiB);
+        EXPECT_EQ(ink::ds_cold_moe_dyn_cache_budget_bytes(512, 10ull * kGiB, 4ull * kGiB), 512ull * kMiB);
+    });
+    run_test("test_ds_cold_moe_checkpoint_layer_selection", [] {
+        EXPECT_EQ(ink::ds_cold_moe_checkpoint_count(40u, 4u), 9u);
+        EXPECT_EQ(ink::ds_cold_moe_checkpoint_count(4u, 4u), 0u);
+        EXPECT_EQ(ink::ds_cold_moe_checkpoint_count(5u, 4u), 1u);
+        EXPECT_EQ(ink::ds_cold_moe_checkpoint_count(0u, 4u), 0u);
+        EXPECT_EQ(ink::ds_cold_moe_checkpoint_count(40u, 0u), 0u);
+        EXPECT_EQ(ink::ds_cold_moe_checkpoint_layer(0u, 4u, 40u), 0u);
+        EXPECT_EQ(ink::ds_cold_moe_checkpoint_layer(3u, 4u, 40u), 0u);
+        EXPECT_EQ(ink::ds_cold_moe_checkpoint_layer(4u, 4u, 40u), 4u);
+        EXPECT_EQ(ink::ds_cold_moe_checkpoint_layer(7u, 4u, 40u), 4u);
+        EXPECT_EQ(ink::ds_cold_moe_checkpoint_layer(36u, 4u, 40u), 36u);
+        EXPECT_EQ(ink::ds_cold_moe_checkpoint_layer(39u, 4u, 40u), 36u);
+        EXPECT_EQ(ink::ds_cold_moe_checkpoint_layer(40u, 4u, 40u), 0u);
+        EXPECT_EQ(ink::ds_cold_moe_checkpoint_layer(0xFFFFFFFFu, 4u, 40u), 0u);
+        EXPECT_EQ(ink::ds_cold_moe_checkpoint_layer(12u, 0u, 40u), 0u);
+        std::vector<int> topk_src(40, -1);
+        topk_src[10] = 10;
+        topk_src[12] = 10;
+        topk_src[13] = 10;
+        topk_src[24] = 24;
+        topk_src[25] = 24;
+        EXPECT_EQ(ink::ds_cold_moe_safe_checkpoint_layer(13u, 4u, 40u, topk_src.data(), topk_src.size()), 8u);
+        EXPECT_EQ(ink::ds_cold_moe_safe_checkpoint_layer(25u, 4u, 40u, topk_src.data(), topk_src.size()), 24u);
+        EXPECT_EQ(ink::ds_cold_moe_safe_checkpoint_layer(39u, 4u, 40u, topk_src.data(), topk_src.size()), 36u);
     });
     run_test("test_cold_moe_freq_profile_persistence_and_prewarm", test_cold_moe_freq_profile_persistence_and_prewarm);
     run_test("test_cold_moe_cold_start_prefill_warmup", test_cold_moe_cold_start_prefill_warmup);

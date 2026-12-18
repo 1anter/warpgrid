@@ -518,6 +518,8 @@ void launch_cold_moe_remap_ids(const int32_t* topk_ids, const int32_t* expert_to
                                int32_t* out_dyn_ids = nullptr,
                                uint32_t n_hot = 0u,
                                uint32_t* out_dyn_hit_count = nullptr,
-                               uint32_t* out_dyn_slot_hits = nullptr);
+                               uint32_t* out_dyn_slot_hits = nullptr,
+                               uint32_t* out_first_miss_layer = nullptr,
+                               uint32_t layer_idx = 0u);
 
 }

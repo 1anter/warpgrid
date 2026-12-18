@@ -35,16 +35,72 @@ inline constexpr uint64_t kDsColdMoeAlign = 4096ull;
 inline constexpr int kDsColdMoeMaxPct = 50;
 inline constexpr int kDsColdMoeMaxCacheMb = 1048576;
 inline constexpr uint32_t kDsColdMoeMaxDynSlots = 512u;
+inline constexpr uint32_t kDsColdMoeCkptStride = 4u;
+inline constexpr uint64_t kDsColdMoeAutoFloorBytes = 4ull * 1024ull * 1024ull * 1024ull;
+inline constexpr uint64_t kDsColdMoeAutoCapBytes = 2048ull * 1024ull * 1024ull;
+inline constexpr uint64_t kDsColdMoeExplicitFloorBytes = 1024ull * 1024ull * 1024ull;
 
 struct DsColdMoeConfig {
     int cold_pct = 0;                 // 0..50 (0 = disabled)
-    int cache_mb = 0;                 // 0 = off (default, opt-in), >0 = explicit MiB, -1 = auto spare VRAM
+    int cache_mb = -1;
     std::string nvme_dir;             // backing dir (defaults to rank_cache_dir or /tmp/wg-ds-moe-nvme)
     std::string hot_experts_path;     // optional frequency profile input
     std::string export_profile_path;  // optional online hit-counter export path
 
     bool enabled() const noexcept { return cold_pct > 0; }
 };
+
+inline uint64_t ds_cold_moe_dyn_cache_budget_bytes(int cache_mb,
+                                                   uint64_t cuda_free_bytes,
+                                                   uint64_t os_avail_bytes) noexcept {
+    if (cache_mb == 0) return 0ull;
+    const uint64_t effective_free = (os_avail_bytes > 0ull)
+        ? std::min<uint64_t>(cuda_free_bytes, os_avail_bytes)
+        : cuda_free_bytes;
+    if (cache_mb < 0) {
+        if (effective_free <= kDsColdMoeAutoFloorBytes) return 0ull;
+        const uint64_t spare = effective_free - kDsColdMoeAutoFloorBytes;
+        return std::min<uint64_t>(spare / 2ull, kDsColdMoeAutoCapBytes);
+    }
+    if (effective_free <= kDsColdMoeExplicitFloorBytes) return 0ull;
+    const uint64_t avail = effective_free - kDsColdMoeExplicitFloorBytes;
+    const uint64_t want = static_cast<uint64_t>(cache_mb) << 20;
+    return std::min<uint64_t>(avail, want);
+}
+
+inline uint32_t ds_cold_moe_checkpoint_count(uint32_t num_layers, uint32_t stride) noexcept {
+    if (num_layers == 0u || stride == 0u || num_layers <= stride) return 0u;
+    return (num_layers - 1u) / stride;
+}
+
+inline uint32_t ds_cold_moe_checkpoint_layer(uint32_t first_miss_layer,
+                                             uint32_t stride,
+                                             uint32_t num_layers) noexcept {
+    if (stride == 0u || num_layers == 0u || first_miss_layer >= num_layers) return 0u;
+    return (first_miss_layer / stride) * stride;
+}
+
+inline uint32_t ds_cold_moe_safe_checkpoint_layer(uint32_t first_miss_layer,
+                                                  uint32_t stride,
+                                                  uint32_t num_layers,
+                                                  const int* topk_src,
+                                                  size_t topk_src_len) noexcept {
+    uint32_t ckpt = ds_cold_moe_checkpoint_layer(first_miss_layer, stride, num_layers);
+    if (ckpt == 0u || !topk_src || topk_src_len == 0u) return ckpt;
+    const size_t lim = std::min<size_t>(static_cast<size_t>(num_layers), topk_src_len);
+    while (ckpt > 0u) {
+        uint32_t earliest = ckpt;
+        for (size_t l = static_cast<size_t>(ckpt); l < lim; ++l) {
+            const int src = topk_src[l];
+            if (src >= 0 && static_cast<uint32_t>(src) < earliest) {
+                earliest = static_cast<uint32_t>(src);
+            }
+        }
+        if (earliest == ckpt) break;
+        ckpt = ds_cold_moe_checkpoint_layer(earliest, stride, num_layers);
+    }
+    return ckpt;
+}
 
 // Parse a single Cold-MoE CLI flag at argv[i], advancing i if consumed.
 // Returns: 1 = matched & valid, 0 = not a Cold-MoE flag, -1 = matched but invalid (err populated).

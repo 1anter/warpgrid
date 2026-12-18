@@ -1032,6 +1032,14 @@ struct DeepSeekV41Model::Impl {
     uint32_t* d_cold_miss_flag = nullptr;
     uint32_t* h_cold_miss_pin = nullptr;
     float* b_cold_hidden_bak = nullptr;
+    uint16_t* b_cold_sa_ckpt = nullptr;
+    float* b_cold_pre_ckpt = nullptr;
+    uint32_t* b_cold_hits_ckpt = nullptr;
+    uint32_t* h_cold_hits_ckpt_pin = nullptr;
+    uint32_t cold_ckpt_count = 0u;
+    size_t cold_ckpt_max_rows = 0u;
+    size_t cold_ckpt_sa_stride = 0u;
+    size_t cold_ckpt_pre_stride = 0u;
     uint64_t* d_expert_hit_counts = nullptr;
     uint64_t* d_expert_hit_counts_bak = nullptr;
 
@@ -1150,6 +1158,7 @@ struct DeepSeekV41Model::Impl {
         slot_vision.clear();
         if (d_xfer_stage) cudaFree(d_xfer_stage);
         if (h_cold_miss_pin) cudaFreeHost(h_cold_miss_pin);
+        if (h_cold_hits_ckpt_pin) cudaFreeHost(h_cold_hits_ckpt_pin);
         if (h_cold_expert_to_slot_pin) cudaFreeHost(h_cold_expert_to_slot_pin);
         if (h_cold_dyn_slot_hits_pin) cudaFreeHost(h_cold_dyn_slot_hits_pin);
         for (int b = 0; b < kColdMoeNumBanks; ++b) {
@@ -3488,11 +3497,24 @@ struct DeepSeekV41Model::Impl {
         b_topk_ids_hot = alloc_dev<int32_t>(Tmax * top_k_sz);
         // [0] = graph-wide sticky cold miss flag; [1] = per-layer eager cold miss flag;
         // [2] = graph-wide dynamic VRAM cache hit counter; [3] = eager dynamic VRAM cache hit counter.
-        d_cold_miss_flag = alloc_dev<uint32_t>(4u);
-        cuda_check(cudaHostAlloc(&h_cold_miss_pin, 4u * sizeof(uint32_t), cudaHostAllocDefault), "cudaHostAlloc(h_cold_miss_pin)");
-        std::memset(h_cold_miss_pin, 0, 4u * sizeof(uint32_t));
+        d_cold_miss_flag = alloc_dev<uint32_t>(5u);
+        cuda_check(cudaHostAlloc(&h_cold_miss_pin, 5u * sizeof(uint32_t), cudaHostAllocDefault), "cudaHostAlloc(h_cold_miss_pin)");
+        std::memset(h_cold_miss_pin, 0, 5u * sizeof(uint32_t));
         size_t bak_rows = std::max<size_t>(32u, max_slots_u);
         b_cold_hidden_bak = alloc_dev<float>(bak_rows * (size_t)cfg.hidden_size);
+        uint32_t n_ckpt = ds_cold_moe_checkpoint_count((uint32_t)cfg.num_hidden_layers, kDsColdMoeCkptStride);
+        size_t hc_u = (size_t)std::max(1, cfg.hc_mult);
+        if (n_ckpt > 0u) {
+            cold_ckpt_max_rows = bak_rows;
+            cold_ckpt_sa_stride = bak_rows * hc_u * (size_t)cfg.hidden_size;
+            cold_ckpt_pre_stride = bak_rows * hc_u;
+            b_cold_sa_ckpt = alloc_dev<uint16_t>((size_t)n_ckpt * cold_ckpt_sa_stride);
+            b_cold_pre_ckpt = alloc_dev<float>((size_t)n_ckpt * cold_ckpt_pre_stride);
+            b_cold_hits_ckpt = alloc_dev<uint32_t>((size_t)n_ckpt);
+            cuda_check(cudaHostAlloc(&h_cold_hits_ckpt_pin, sizeof(uint32_t), cudaHostAllocDefault), "cudaHostAlloc(h_cold_hits_ckpt_pin)");
+            *h_cold_hits_ckpt_pin = 0u;
+            cold_ckpt_count = n_ckpt;
+        }
 
         size_t max_g_t = 0, max_u_t = 0, max_d_t = 0;
         size_t max_inter = 0, max_hidden = (size_t)cfg.hidden_size;
@@ -3735,20 +3757,9 @@ struct DeepSeekV41Model::Impl {
             size_t free_b = 0u, total_b = 0u;
             uint64_t budget_bytes = 0ull;
             if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
-                if (cm_cfg.cache_mb < 0) {
-                    // Auto mode (--cold-moe-cache-mb auto): preserve at least 4 GiB headroom
-                    // (matching batch CUDA graph capture threshold) and take up to 25% of spare VRAM.
-                    if (free_b > kMinBatchGraphHeadroomBytes) {
-                        budget_bytes = (static_cast<uint64_t>(free_b) - kMinBatchGraphHeadroomBytes) / 4ull;
-                    }
-                } else {
-                    // Explicit MiB budget (--cold-moe-cache-mb <N>): still guard 1 GiB safety floor.
-                    constexpr uint64_t kExplicitFloorBytes = 1024ull << 20;
-                    if (free_b > kExplicitFloorBytes) {
-                        const uint64_t avail = static_cast<uint64_t>(free_b) - kExplicitFloorBytes;
-                        budget_bytes = std::min<uint64_t>(avail, static_cast<uint64_t>(cm_cfg.cache_mb) << 20);
-                    }
-                }
+                const uint64_t os_avail = read_os_mem_available_bytes();
+                budget_bytes = ds_cold_moe_dyn_cache_budget_bytes(
+                    cm_cfg.cache_mb, static_cast<uint64_t>(free_b), os_avail);
             }
             uint64_t total_cold = 0ull;
             for (const auto& lp : cold_moe_plan.layers) total_cold += lp.n_cold;
@@ -7981,6 +7992,7 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
             impl_->sync_cold_vram_cache_dir_async();
             if (impl_->d_cold_miss_flag != nullptr) {
                 cudaMemsetAsync(impl_->d_cold_miss_flag, 0, 4u * sizeof(uint32_t), impl_->stream);
+                cudaMemsetAsync(impl_->d_cold_miss_flag + 4, 0xFF, sizeof(uint32_t), impl_->stream);
             }
             cuda_check(cudaMemcpyAsync(impl_->b_cold_hidden_bak, impl_->b_hidden,
                                        (size_t)T * D * sizeof(float), cudaMemcpyDeviceToDevice, impl_->stream),
@@ -8001,6 +8013,7 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
                     if (impl_->cold_moe_plan.active() && impl_->d_cold_miss_flag != nullptr) {
                         if (!allow_cold_stage) {
                             cudaMemsetAsync(impl_->d_cold_miss_flag, 0, 3u * sizeof(uint32_t), impl_->stream);
+                            cudaMemsetAsync(impl_->d_cold_miss_flag + 4, 0xFF, sizeof(uint32_t), impl_->stream);
                         } else {
                             cudaMemsetAsync(impl_->d_cold_miss_flag + 3, 0, sizeof(uint32_t), impl_->stream);
                         }
@@ -8009,6 +8022,23 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
                 }
                 bool have_inv_rms = false;
                 for (int l = l_begin; l < l_end; ++l) {
+                    if (!allow_cold_stage && impl_->cold_moe_plan.active() && impl_->cold_ckpt_count > 0u &&
+                        l > 0 && ((uint32_t)l % kDsColdMoeCkptStride) == 0u && (size_t)T <= impl_->cold_ckpt_max_rows) {
+                        size_t cidx = static_cast<size_t>((uint32_t)l / kDsColdMoeCkptStride - 1u);
+                        if (cidx < (size_t)impl_->cold_ckpt_count) {
+                            cuda_check(cudaMemcpyAsync(impl_->b_cold_sa_ckpt + cidx * impl_->cold_ckpt_sa_stride, sa,
+                                                       (size_t)T * hc * D * sizeof(uint16_t), cudaMemcpyDeviceToDevice, impl_->stream),
+                                       "cold_moe_save_sa_ckpt");
+                            cuda_check(cudaMemcpyAsync(impl_->b_cold_pre_ckpt + cidx * impl_->cold_ckpt_pre_stride, pre_ffn,
+                                                       (size_t)T * hc * sizeof(float), cudaMemcpyDeviceToDevice, impl_->stream),
+                                       "cold_moe_save_pre_ckpt");
+                            if (impl_->b_cold_hits_ckpt != nullptr && impl_->d_cold_miss_flag != nullptr) {
+                                cuda_check(cudaMemcpyAsync(impl_->b_cold_hits_ckpt + cidx, impl_->d_cold_miss_flag + 2,
+                                                           sizeof(uint32_t), cudaMemcpyDeviceToDevice, impl_->stream),
+                                           "cold_moe_save_hits_ckpt");
+                            }
+                        }
+                    }
                     const auto& lw = impl_->layers[(size_t)l];
                     auto& kv = impl_->kv_caches[(size_t)l];
                     int e_idx = cfg.engram_index(l);
@@ -8247,7 +8277,9 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
                             cold_dyn_layer ? impl_->b_topk_ids_dyn : nullptr,
                             cold_dyn_layer ? impl_->cold_moe_plan.layers[(size_t)l].n_hot : 0u,
                             dyn_hit_ptr,
-                            cold_dyn_layer ? impl_->d_cold_dyn_slot_hits : nullptr);
+                            cold_dyn_layer ? impl_->d_cold_dyn_slot_hits : nullptr,
+                            !allow_cold_stage ? (impl_->d_cold_miss_flag + 4) : nullptr,
+                            static_cast<uint32_t>(l));
                         moe_topk_ids = impl_->b_topk_ids_hot;
                     } else if (layer_hits != nullptr) {
                         cuda_gguf::launch_cold_moe_remap_ids(
@@ -8542,14 +8574,14 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
         };
         auto replay_if_cold_miss = [&](bool had_eager_tail = false) {
             if (!impl_->cold_moe_plan.active()) return;
-            cuda_check(cudaMemcpyAsync(impl_->h_cold_miss_pin, impl_->d_cold_miss_flag, 4u * sizeof(uint32_t),
+            cuda_check(cudaMemcpyAsync(impl_->h_cold_miss_pin, impl_->d_cold_miss_flag, 5u * sizeof(uint32_t),
                                        cudaMemcpyDeviceToHost, impl_->stream), "cold_moe_graph_d2h");
             cuda_check(cudaStreamSynchronize(impl_->stream), "cold_moe_graph_sync");
-            uint8_t local_miss = (impl_->h_cold_miss_pin[0] != 0u) ? 1u : 0u;
-            uint8_t any_miss = (tp_size > 1)
-                ? impl_->comm.ctrl.allreduce_or_u8(local_miss, tp_rank)
-                : local_miss;
-            if (any_miss == 0u) {
+            uint32_t local_first = (impl_->h_cold_miss_pin[0] != 0u) ? impl_->h_cold_miss_pin[4] : 0xFFFFFFFFu;
+            uint32_t first_miss = (tp_size > 1)
+                ? impl_->comm.ctrl.allreduce_min_u32(local_first, tp_rank)
+                : local_first;
+            if (first_miss == 0xFFFFFFFFu) {
                 const uint32_t dyn_hits = impl_->h_cold_miss_pin[2];
                 impl_->cold_moe_dyn_vram_hits += static_cast<uint64_t>(dyn_hits) +
                                                  (had_eager_tail ? static_cast<uint64_t>(impl_->h_cold_miss_pin[3]) : 0ull);
@@ -8559,16 +8591,49 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
             impl_->cold_moe_graph_replays++;
             impl_->ingest_cold_dyn_slot_hits();
             impl_->cold_vram_cache.begin_step();
-            cuda_check(cudaMemcpyAsync(impl_->b_hidden, impl_->b_cold_hidden_bak,
-                                       (size_t)T * D * sizeof(float), cudaMemcpyDeviceToDevice, impl_->stream),
-                       "cold_moe_restore_hidden");
+            bool local_ckpt_valid = !had_eager_tail && impl_->cold_ckpt_count > 0u && (size_t)T <= impl_->cold_ckpt_max_rows;
+            bool all_ckpt_valid = (tp_size > 1)
+                ? (impl_->comm.ctrl.allreduce_and_u8(local_ckpt_valid ? 1u : 0u, tp_rank) != 0u)
+                : local_ckpt_valid;
+            uint32_t replay_l = all_ckpt_valid
+                ? ds_cold_moe_safe_checkpoint_layer(
+                      first_miss, kDsColdMoeCkptStride, (uint32_t)cfg.num_hidden_layers,
+                      cfg.topk_src.data(), cfg.topk_src.size())
+                : 0u;
             if (impl_->d_expert_hit_counts != nullptr && impl_->d_expert_hit_counts_bak != nullptr) {
-                cuda_check(cudaMemcpyAsync(impl_->d_expert_hit_counts, impl_->d_expert_hit_counts_bak,
-                                           (size_t)cfg.num_hidden_layers * (size_t)cfg.n_routed_experts * sizeof(uint64_t),
+                size_t row_off = (size_t)replay_l * (size_t)cfg.n_routed_experts;
+                size_t rem_layers = (size_t)cfg.num_hidden_layers - (size_t)replay_l;
+                cuda_check(cudaMemcpyAsync(impl_->d_expert_hit_counts + row_off,
+                                           impl_->d_expert_hit_counts_bak + row_off,
+                                           rem_layers * (size_t)cfg.n_routed_experts * sizeof(uint64_t),
                                            cudaMemcpyDeviceToDevice, impl_->stream),
                            "cold_moe_restore_hits");
             }
-            emit_fwd_range(0, cfg.num_hidden_layers, true, true, true);
+            if (replay_l > 0u) {
+                size_t cidx = static_cast<size_t>(replay_l / kDsColdMoeCkptStride - 1u);
+                if (impl_->cold_vram_cache.active() && impl_->b_cold_hits_ckpt != nullptr && impl_->h_cold_hits_ckpt_pin != nullptr) {
+                    cuda_check(cudaMemcpyAsync(impl_->h_cold_hits_ckpt_pin, impl_->b_cold_hits_ckpt + cidx,
+                                               sizeof(uint32_t), cudaMemcpyDeviceToHost, impl_->stream),
+                               "cold_moe_d2h_prefix_hits");
+                    cuda_check(cudaStreamSynchronize(impl_->stream), "cold_moe_prefix_hits_sync");
+                    impl_->cold_moe_dyn_vram_hits += static_cast<uint64_t>(*impl_->h_cold_hits_ckpt_pin);
+                }
+                cuda_check(cudaMemcpyAsync(impl_->b_streams_a,
+                                           impl_->b_cold_sa_ckpt + cidx * impl_->cold_ckpt_sa_stride,
+                                           (size_t)T * hc * D * sizeof(uint16_t), cudaMemcpyDeviceToDevice, impl_->stream),
+                           "cold_moe_restore_sa_ckpt");
+                cuda_check(cudaMemcpyAsync(impl_->b_hc_pre_b,
+                                           impl_->b_cold_pre_ckpt + cidx * impl_->cold_ckpt_pre_stride,
+                                           (size_t)T * hc * sizeof(float), cudaMemcpyDeviceToDevice, impl_->stream),
+                           "cold_moe_restore_pre_ckpt");
+                cudaMemsetAsync(impl_->d_cold_miss_flag + 3, 0, sizeof(uint32_t), impl_->stream);
+                emit_fwd_range((int)replay_l, cfg.num_hidden_layers, false, true, true);
+            } else {
+                cuda_check(cudaMemcpyAsync(impl_->b_hidden, impl_->b_cold_hidden_bak,
+                                           (size_t)T * D * sizeof(float), cudaMemcpyDeviceToDevice, impl_->stream),
+                           "cold_moe_restore_hidden");
+                emit_fwd_range(0, cfg.num_hidden_layers, true, true, true);
+            }
             impl_->collect_eager_cold_dyn_hits();
         };
         auto git = impl_->fwd_graphs.find(gkey);
@@ -12574,6 +12639,7 @@ void DeepSeekV41Model::forward_batch_decode_greedy(
             if (impl_->cold_moe_plan.active() && impl_->d_cold_miss_flag != nullptr) {
                 if (!allow_cold_stage) {
                     cudaMemsetAsync(impl_->d_cold_miss_flag, 0, 3u * sizeof(uint32_t), impl_->stream);
+                    cudaMemsetAsync(impl_->d_cold_miss_flag + 4, 0xFF, sizeof(uint32_t), impl_->stream);
                 } else {
                     cudaMemsetAsync(impl_->d_cold_miss_flag + 3, 0, sizeof(uint32_t), impl_->stream);
                 }
@@ -12583,6 +12649,23 @@ void DeepSeekV41Model::forward_batch_decode_greedy(
 
         bool have_inv_rms = false;
         for (int l = l_begin; l < l_end; ++l) {
+            if (!allow_cold_stage && impl_->cold_moe_plan.active() && impl_->cold_ckpt_count > 0u &&
+                l > 0 && ((uint32_t)l % kDsColdMoeCkptStride) == 0u && (size_t)B <= impl_->cold_ckpt_max_rows) {
+                size_t cidx = static_cast<size_t>((uint32_t)l / kDsColdMoeCkptStride - 1u);
+                if (cidx < (size_t)impl_->cold_ckpt_count) {
+                    cuda_check(cudaMemcpyAsync(impl_->b_cold_sa_ckpt + cidx * impl_->cold_ckpt_sa_stride, sa,
+                                               (size_t)B * hc * D * sizeof(uint16_t), cudaMemcpyDeviceToDevice, impl_->stream),
+                               "cold_moe_batch_save_sa_ckpt");
+                    cuda_check(cudaMemcpyAsync(impl_->b_cold_pre_ckpt + cidx * impl_->cold_ckpt_pre_stride, pre_ffn,
+                                               (size_t)B * hc * sizeof(float), cudaMemcpyDeviceToDevice, impl_->stream),
+                               "cold_moe_batch_save_pre_ckpt");
+                    if (impl_->b_cold_hits_ckpt != nullptr && impl_->d_cold_miss_flag != nullptr) {
+                        cuda_check(cudaMemcpyAsync(impl_->b_cold_hits_ckpt + cidx, impl_->d_cold_miss_flag + 2,
+                                                   sizeof(uint32_t), cudaMemcpyDeviceToDevice, impl_->stream),
+                                   "cold_moe_batch_save_hits_ckpt");
+                    }
+                }
+            }
             const auto& lw = impl_->layers[(size_t)l];
             auto& kv = impl_->kv_caches[(size_t)l];
 
@@ -12839,7 +12922,9 @@ void DeepSeekV41Model::forward_batch_decode_greedy(
                     cold_batch_dyn ? impl_->b_topk_ids_dyn : nullptr,
                     cold_batch_dyn ? impl_->cold_moe_plan.layers[(size_t)l].n_hot : 0u,
                     dyn_hit_ptr,
-                    cold_batch_dyn ? impl_->d_cold_dyn_slot_hits : nullptr);
+                    cold_batch_dyn ? impl_->d_cold_dyn_slot_hits : nullptr,
+                    !allow_cold_stage ? (impl_->d_cold_miss_flag + 4) : nullptr,
+                    static_cast<uint32_t>(l));
                 moe_topk_ids = impl_->b_topk_ids_hot;
             } else if (layer_hits != nullptr) {
                 cuda_gguf::launch_cold_moe_remap_ids(
@@ -13006,6 +13091,7 @@ void DeepSeekV41Model::forward_batch_decode_greedy(
             impl_->sync_cold_vram_cache_dir_async();
             if (impl_->d_cold_miss_flag != nullptr) {
                 cudaMemsetAsync(impl_->d_cold_miss_flag, 0, 4u * sizeof(uint32_t), impl_->stream);
+                cudaMemsetAsync(impl_->d_cold_miss_flag + 4, 0xFF, sizeof(uint32_t), impl_->stream);
             }
             cuda_check(cudaMemcpyAsync(impl_->b_cold_hidden_bak, impl_->b_hidden,
                                        (size_t)B * D * sizeof(float), cudaMemcpyDeviceToDevice, impl_->stream),
@@ -13104,29 +13190,62 @@ void DeepSeekV41Model::forward_batch_decode_greedy(
             }
         }
     }
+    uint32_t batch_replay_l = 0u;
     if (any_seg_ran_graph && impl_->cold_moe_plan.active()) {
-        cuda_check(cudaMemcpyAsync(impl_->h_cold_miss_pin, impl_->d_cold_miss_flag, 4u * sizeof(uint32_t),
+        cuda_check(cudaMemcpyAsync(impl_->h_cold_miss_pin, impl_->d_cold_miss_flag, 5u * sizeof(uint32_t),
                                    cudaMemcpyDeviceToHost, impl_->stream), "cold_moe_batch_d2h");
         cuda_check(cudaStreamSynchronize(impl_->stream), "cold_moe_batch_sync");
-        uint8_t local_miss = (impl_->h_cold_miss_pin[0] != 0u) ? 1u : 0u;
-        uint8_t any_miss = (tp_size > 1)
-            ? impl_->comm.ctrl.allreduce_or_u8(local_miss, tp_rank)
-            : local_miss;
-        if (any_miss == 0u) {
+        uint32_t local_first = (impl_->h_cold_miss_pin[0] != 0u) ? impl_->h_cold_miss_pin[4] : 0xFFFFFFFFu;
+        uint32_t first_miss = (tp_size > 1)
+            ? impl_->comm.ctrl.allreduce_min_u32(local_first, tp_rank)
+            : local_first;
+        if (first_miss == 0xFFFFFFFFu) {
             const uint32_t dyn_hits = impl_->h_cold_miss_pin[2];
             impl_->cold_moe_dyn_vram_hits += static_cast<uint64_t>(dyn_hits) +
                                              (partial_graph_eager_tail ? static_cast<uint64_t>(impl_->h_cold_miss_pin[3]) : 0ull);
             if (dyn_hits > 0u) ++impl_->cold_moe_replays_suppressed;
         } else {
             impl_->cold_moe_graph_replays++;
-            cuda_check(cudaMemcpyAsync(impl_->b_hidden, impl_->b_cold_hidden_bak,
-                                       (size_t)B * D * sizeof(float), cudaMemcpyDeviceToDevice, impl_->stream),
-                       "cold_moe_batch_restore_hidden");
+            bool local_ckpt_valid = !partial_graph_eager_tail && impl_->cold_ckpt_count > 0u && (size_t)B <= impl_->cold_ckpt_max_rows;
+            bool all_ckpt_valid = (tp_size > 1)
+                ? (impl_->comm.ctrl.allreduce_and_u8(local_ckpt_valid ? 1u : 0u, tp_rank) != 0u)
+                : local_ckpt_valid;
+            batch_replay_l = all_ckpt_valid
+                ? ds_cold_moe_safe_checkpoint_layer(
+                      first_miss, kDsColdMoeCkptStride, (uint32_t)cfg.num_hidden_layers,
+                      cfg.topk_src.data(), cfg.topk_src.size())
+                : 0u;
             if (impl_->d_expert_hit_counts != nullptr && impl_->d_expert_hit_counts_bak != nullptr) {
-                cuda_check(cudaMemcpyAsync(impl_->d_expert_hit_counts, impl_->d_expert_hit_counts_bak,
-                                           (size_t)cfg.num_hidden_layers * (size_t)cfg.n_routed_experts * sizeof(uint64_t),
+                size_t row_off = (size_t)batch_replay_l * (size_t)cfg.n_routed_experts;
+                size_t rem_layers = (size_t)cfg.num_hidden_layers - (size_t)batch_replay_l;
+                cuda_check(cudaMemcpyAsync(impl_->d_expert_hit_counts + row_off,
+                                           impl_->d_expert_hit_counts_bak + row_off,
+                                           rem_layers * (size_t)cfg.n_routed_experts * sizeof(uint64_t),
                                            cudaMemcpyDeviceToDevice, impl_->stream),
                            "cold_moe_batch_restore_hits");
+            }
+            if (batch_replay_l > 0u) {
+                size_t cidx = static_cast<size_t>(batch_replay_l / kDsColdMoeCkptStride - 1u);
+                if (impl_->cold_vram_cache.active() && impl_->b_cold_hits_ckpt != nullptr && impl_->h_cold_hits_ckpt_pin != nullptr) {
+                    cuda_check(cudaMemcpyAsync(impl_->h_cold_hits_ckpt_pin, impl_->b_cold_hits_ckpt + cidx,
+                                               sizeof(uint32_t), cudaMemcpyDeviceToHost, impl_->stream),
+                               "cold_moe_batch_d2h_prefix_hits");
+                    cuda_check(cudaStreamSynchronize(impl_->stream), "cold_moe_batch_prefix_hits_sync");
+                    impl_->cold_moe_dyn_vram_hits += static_cast<uint64_t>(*impl_->h_cold_hits_ckpt_pin);
+                }
+                cuda_check(cudaMemcpyAsync(impl_->b_streams_a,
+                                           impl_->b_cold_sa_ckpt + cidx * impl_->cold_ckpt_sa_stride,
+                                           (size_t)B * hc * D * sizeof(uint16_t), cudaMemcpyDeviceToDevice, impl_->stream),
+                           "cold_moe_batch_restore_sa_ckpt");
+                cuda_check(cudaMemcpyAsync(impl_->b_hc_pre_b,
+                                           impl_->b_cold_pre_ckpt + cidx * impl_->cold_ckpt_pre_stride,
+                                           (size_t)B * hc * sizeof(float), cudaMemcpyDeviceToDevice, impl_->stream),
+                           "cold_moe_batch_restore_pre_ckpt");
+                cudaMemsetAsync(impl_->d_cold_miss_flag + 3, 0, sizeof(uint32_t), impl_->stream);
+            } else {
+                cuda_check(cudaMemcpyAsync(impl_->b_hidden, impl_->b_cold_hidden_bak,
+                                           (size_t)B * D * sizeof(float), cudaMemcpyDeviceToDevice, impl_->stream),
+                           "cold_moe_batch_restore_hidden");
             }
             ran_graph = false;
         }
@@ -13137,7 +13256,7 @@ void DeepSeekV41Model::forward_batch_decode_greedy(
             impl_->cold_vram_cache.begin_step();
             impl_->sync_cold_vram_cache_dir_async();
         }
-        emit_batch_range(0, cfg.num_hidden_layers, true, true, !batch_engram_delivered, true);
+        emit_batch_range((int)batch_replay_l, cfg.num_hidden_layers, batch_replay_l == 0u, true, !batch_engram_delivered, true);
         if (impl_->cold_vram_cache.active()) {
             impl_->collect_eager_cold_dyn_hits();
         }
