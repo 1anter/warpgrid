@@ -5238,6 +5238,8 @@ static void test_cold_moe_telemetry_counters_export() {
     cm.nvme_bytes_read = 52428800ULL;
     cm.graph_replays = 11;
     cm.graph_replays_suppressed = 247;
+    cm.graph_segments_resumed = 33;
+    cm.graph_replay_layers = 64;
     m.update_cold_moe_metrics(cm);
 
     auto j = json::parse(m.format_status_json());
@@ -5257,6 +5259,8 @@ static void test_cold_moe_telemetry_counters_export() {
     EXPECT_EQ(static_cast<uint64_t>(jc["nvme_bytes_read"].as_double()), 52428800ULL);
     EXPECT_EQ(jc["graph_replays"].as_int(), 11);
     EXPECT_EQ(jc["graph_replays_suppressed"].as_int(), 247);
+    EXPECT_EQ(jc["graph_segments_resumed"].as_int(), 33);
+    EXPECT_EQ(jc["graph_replay_layers"].as_int(), 64);
 
     std::string prom = m.format_prometheus();
     EXPECT_TRUE(prom.find("warpgrid_cold_moe_vram_hits_total 950\n") != std::string::npos);
@@ -5271,6 +5275,8 @@ static void test_cold_moe_telemetry_counters_export() {
     EXPECT_TRUE(prom.find("warpgrid_cold_moe_nvme_bytes_read_total 52428800\n") != std::string::npos);
     EXPECT_TRUE(prom.find("warpgrid_cold_moe_graph_replays_total 11\n") != std::string::npos);
     EXPECT_TRUE(prom.find("warpgrid_cold_moe_graph_replays_suppressed_total 247\n") != std::string::npos);
+    EXPECT_TRUE(prom.find("warpgrid_cold_moe_graph_segments_resumed_total 33\n") != std::string::npos);
+    EXPECT_TRUE(prom.find("warpgrid_cold_moe_graph_replay_layers_total 64\n") != std::string::npos);
 
     struct TierSample {
         uint64_t total_expert_calls = 42, vram_hits = 23, cpu_executions = 2, pcie_streams = 17;
@@ -21754,6 +21760,221 @@ int main(int argc, char** argv) {
         EXPECT_EQ(ink::ds_cold_moe_safe_checkpoint_layer(13u, 4u, 40u, topk_src.data(), topk_src.size()), 8u);
         EXPECT_EQ(ink::ds_cold_moe_safe_checkpoint_layer(25u, 4u, 40u, topk_src.data(), topk_src.size()), 24u);
         EXPECT_EQ(ink::ds_cold_moe_safe_checkpoint_layer(39u, 4u, 40u, topk_src.data(), topk_src.size()), 36u);
+    });
+    run_test("ds_cold_moe_graph_segment_plan_zero_overhead_and_boundaries", [] {
+        EXPECT_TRUE(!ink::ds_cold_moe_use_segmented_resume(false, false, false));
+        EXPECT_TRUE(!ink::ds_cold_moe_use_segmented_resume(false, true, false));
+        EXPECT_TRUE(!ink::ds_cold_moe_use_segmented_resume(false, false, true));
+        EXPECT_TRUE(!ink::ds_cold_moe_use_segmented_resume(true, false, false));
+        EXPECT_TRUE(ink::ds_cold_moe_use_segmented_resume(true, true, false));
+        EXPECT_TRUE(ink::ds_cold_moe_use_segmented_resume(true, false, true));
+
+        const int ple[2] = {1, 14};
+        auto c1_default = ink::ds_cold_moe_build_graph_segments(
+            40, ink::ds_cold_moe_use_segmented_resume(true, false, false), true, ple, 2u, 8);
+        EXPECT_EQ(c1_default.n_segs, 3);
+        EXPECT_EQ(c1_default.seg_start[0], 0);
+        EXPECT_EQ(c1_default.seg_end[0], 1);
+        EXPECT_EQ(c1_default.seg_start[1], 1);
+        EXPECT_EQ(c1_default.seg_end[1], 14);
+        EXPECT_EQ(c1_default.seg_start[2], 14);
+        EXPECT_EQ(c1_default.seg_end[2], 40);
+
+        auto off_no_engram = ink::ds_cold_moe_build_graph_segments(40, false, false, ple, 2u, 8);
+        EXPECT_EQ(off_no_engram.n_segs, 1);
+        EXPECT_EQ(off_no_engram.seg_start[0], 0);
+        EXPECT_EQ(off_no_engram.seg_end[0], 40);
+        EXPECT_EQ(off_no_engram.engram_idx[0], -1);
+
+        auto off_engram = ink::ds_cold_moe_build_graph_segments(40, false, true, ple, 2u, 8);
+        EXPECT_EQ(off_engram.n_segs, 3);
+        EXPECT_EQ(off_engram.seg_start[0], 0);
+        EXPECT_EQ(off_engram.seg_end[0], 1);
+        EXPECT_EQ(off_engram.engram_idx[0], -1);
+        EXPECT_EQ(off_engram.seg_start[1], 1);
+        EXPECT_EQ(off_engram.seg_end[1], 14);
+        EXPECT_EQ(off_engram.engram_idx[1], 0);
+        EXPECT_EQ(off_engram.seg_start[2], 14);
+        EXPECT_EQ(off_engram.seg_end[2], 40);
+        EXPECT_EQ(off_engram.engram_idx[2], 1);
+
+        auto on_8 = ink::ds_cold_moe_build_graph_segments(40, true, false, ple, 2u, 8);
+        EXPECT_EQ(on_8.n_segs, 5);
+        for (int s = 0; s < 5; ++s) {
+            EXPECT_EQ(on_8.seg_start[s], s * 8);
+            EXPECT_EQ(on_8.seg_end[s], (s + 1) * 8);
+            EXPECT_EQ(on_8.engram_idx[s], -1);
+        }
+        EXPECT_EQ(ink::ds_cold_moe_find_segment(on_8, 0u), 0);
+        EXPECT_EQ(ink::ds_cold_moe_find_segment(on_8, 7u), 0);
+        EXPECT_EQ(ink::ds_cold_moe_find_segment(on_8, 8u), 1);
+        EXPECT_EQ(ink::ds_cold_moe_find_segment(on_8, 39u), 4);
+        EXPECT_EQ(ink::ds_cold_moe_find_segment(on_8, 40u), -1);
+        EXPECT_EQ(ink::ds_cold_moe_find_segment(on_8, 0xFFFFFFFFu), -1);
+
+        auto on_engram_4 = ink::ds_cold_moe_build_graph_segments(40, true, true, ple, 2u, 4);
+        EXPECT_EQ(on_engram_4.n_segs, 12);
+        EXPECT_EQ(on_engram_4.seg_start[0], 0);
+        EXPECT_EQ(on_engram_4.seg_end[on_engram_4.n_segs - 1], 40);
+        int seen_e0 = 0;
+        int seen_e1 = 0;
+        for (int s = 0; s < on_engram_4.n_segs; ++s) {
+            EXPECT_TRUE(on_engram_4.seg_start[s] < on_engram_4.seg_end[s]);
+            if (s > 0) EXPECT_EQ(on_engram_4.seg_start[s], on_engram_4.seg_end[s - 1]);
+            if (on_engram_4.engram_idx[s] == 0) {
+                EXPECT_EQ(on_engram_4.seg_start[s], 1);
+                ++seen_e0;
+            }
+            if (on_engram_4.engram_idx[s] == 1) {
+                EXPECT_EQ(on_engram_4.seg_start[s], 14);
+                ++seen_e1;
+            }
+        }
+        EXPECT_EQ(seen_e0, 1);
+        EXPECT_EQ(seen_e1, 1);
+        for (uint32_t l = 0u; l < 40u; ++l) {
+            int seg = ink::ds_cold_moe_find_segment(on_engram_4, l);
+            EXPECT_TRUE(seg >= 0 && seg < on_engram_4.n_segs);
+            EXPECT_TRUE((int)l >= on_engram_4.seg_start[seg] && (int)l < on_engram_4.seg_end[seg]);
+        }
+    });
+    run_test("ds_cold_moe_segmented_resume_loop_multi_miss", [] {
+        auto plan = ink::ds_cold_moe_build_graph_segments(40, true, false, nullptr, 0u, 8);
+        EXPECT_EQ(plan.n_segs, 5);
+        for (int mode = 0; mode < 2; ++mode) {
+            const bool early_abort = (mode == 1);
+            std::vector<uint32_t> pending_misses = {6u, 25u};
+            std::vector<std::pair<int, int>> replayed_ranges;
+            int tail_runs = 0;
+            int graph_launches = 0;
+            auto stats = ink::ds_cold_moe_run_segmented_resume(
+                plan,
+                early_abort,
+                [&](int s) {
+                    ++graph_launches;
+                    if (s == plan.n_segs - 1) ++tail_runs;
+                },
+                [&](int s_begin, int s_end_excl) -> uint32_t {
+                    int lo = plan.seg_start[s_begin];
+                    int hi = plan.seg_end[s_end_excl - 1];
+                    for (uint32_t m : pending_misses) {
+                        if ((int)m >= lo && (int)m < hi) return m;
+                    }
+                    return 0xFFFFFFFFu;
+                },
+                [&](uint32_t first_miss, int s_miss) -> uint32_t {
+                    uint32_t rl = ink::ds_cold_moe_checkpoint_layer(first_miss, 4u, 40u);
+                    int seg_end = plan.seg_end[s_miss];
+                    replayed_ranges.push_back({(int)rl, seg_end});
+                    pending_misses.erase(
+                        std::remove_if(pending_misses.begin(), pending_misses.end(),
+                                       [&](uint32_t m) { return (int)m >= (int)rl && (int)m < seg_end; }),
+                        pending_misses.end());
+                    if (s_miss == plan.n_segs - 1) ++tail_runs;
+                    return rl;
+                });
+            EXPECT_EQ(stats.replays, 1u);
+            EXPECT_EQ(stats.replay_bursts, 2u);
+            EXPECT_EQ(stats.replay_layers, 12u);
+            EXPECT_EQ(replayed_ranges.size(), 2u);
+            EXPECT_EQ(replayed_ranges[0].first, 4);
+            EXPECT_EQ(replayed_ranges[0].second, 8);
+            EXPECT_EQ(replayed_ranges[1].first, 24);
+            EXPECT_EQ(replayed_ranges[1].second, 32);
+            EXPECT_TRUE(stats.segments_resumed >= 4u);
+            EXPECT_TRUE(tail_runs >= 1);
+            if (early_abort) {
+                EXPECT_EQ(graph_launches, 5);
+                EXPECT_EQ(stats.segments_resumed, 4u);
+                EXPECT_EQ(tail_runs, 1);
+            } else {
+                EXPECT_EQ(graph_launches, 10);
+                EXPECT_EQ(stats.segments_resumed, 5u);
+            }
+        }
+        std::vector<uint32_t> bounded_misses = {6u, 25u};
+        std::vector<std::pair<int, int>> bounded_ranges;
+        int bounded_launches = 0;
+        auto bst = ink::ds_cold_moe_run_segmented_resume(
+            plan,
+            false,
+            [&](int) { ++bounded_launches; },
+            [&](int s_begin, int s_end_excl) -> uint32_t {
+                int lo = plan.seg_start[s_begin];
+                int hi = plan.seg_end[s_end_excl - 1];
+                for (uint32_t m : bounded_misses) {
+                    if ((int)m >= lo && (int)m < hi) return m;
+                }
+                return 0xFFFFFFFFu;
+            },
+            [&](uint32_t first_miss, int s_replay_end) -> uint32_t {
+                uint32_t rl = ink::ds_cold_moe_checkpoint_layer(first_miss, 4u, 40u);
+                int seg_end = plan.seg_end[s_replay_end];
+                bounded_ranges.push_back({(int)rl, seg_end});
+                bounded_misses.erase(
+                    std::remove_if(bounded_misses.begin(), bounded_misses.end(),
+                                   [&](uint32_t m) { return (int)m >= (int)rl && (int)m < seg_end; }),
+                    bounded_misses.end());
+                return rl;
+            },
+            1);
+        EXPECT_EQ(bst.replays, 1u);
+        EXPECT_EQ(bst.replay_bursts, 2u);
+        EXPECT_EQ(bst.segments_resumed, 4u);
+        EXPECT_EQ(bst.replay_layers, 20u);
+        EXPECT_EQ(bounded_launches, 9);
+        EXPECT_EQ(bounded_ranges.size(), 2u);
+        EXPECT_EQ(bounded_ranges[0].first, 4);
+        EXPECT_EQ(bounded_ranges[0].second, 8);
+        EXPECT_EQ(bounded_ranges[1].first, 24);
+        EXPECT_EQ(bounded_ranges[1].second, 40);
+
+        const int ple[2] = {1, 14};
+        auto engram_plan = ink::ds_cold_moe_build_graph_segments(40, true, true, ple, 2u, 8);
+        bool engram_delivered[2] = {false, false};
+        int engram_deliver_count[2] = {0, 0};
+        std::vector<uint32_t> ea_misses = {6u, 9u};
+        auto east = ink::ds_cold_moe_run_segmented_resume(
+            engram_plan,
+            true,
+            [&](int s) {
+                int ei = engram_plan.engram_idx[s];
+                if (ei >= 0 && !engram_delivered[ei]) {
+                    engram_delivered[ei] = true;
+                    ++engram_deliver_count[ei];
+                }
+            },
+            [&](int s_begin, int s_end_excl) -> uint32_t {
+                int lo = engram_plan.seg_start[s_begin];
+                int hi = engram_plan.seg_end[s_end_excl - 1];
+                for (uint32_t m : ea_misses) {
+                    if ((int)m >= lo && (int)m < hi) return m;
+                }
+                return 0xFFFFFFFFu;
+            },
+            [&](uint32_t first_miss, int s_replay_end) -> uint32_t {
+                for (int s = 0; s <= s_replay_end; ++s) {
+                    int ei = engram_plan.engram_idx[s];
+                    if (ei >= 0 && !engram_delivered[ei]) {
+                        engram_delivered[ei] = true;
+                        ++engram_deliver_count[ei];
+                    }
+                }
+                uint32_t rl = ink::ds_cold_moe_checkpoint_layer(first_miss, 4u, 40u);
+                int seg_end = engram_plan.seg_end[s_replay_end];
+                ea_misses.erase(
+                    std::remove_if(ea_misses.begin(), ea_misses.end(),
+                                   [&](uint32_t m) { return (int)m >= (int)rl && (int)m < seg_end; }),
+                    ea_misses.end());
+                return rl;
+            },
+            1);
+        EXPECT_EQ(east.replays, 1u);
+        EXPECT_EQ(east.replay_bursts, 2u);
+        EXPECT_TRUE(engram_delivered[0]);
+        EXPECT_TRUE(engram_delivered[1]);
+        EXPECT_EQ(engram_deliver_count[0], 1);
+        EXPECT_EQ(engram_deliver_count[1], 1);
     });
     run_test("test_cold_moe_freq_profile_persistence_and_prewarm", test_cold_moe_freq_profile_persistence_and_prewarm);
     run_test("test_cold_moe_cold_start_prefill_warmup", test_cold_moe_cold_start_prefill_warmup);

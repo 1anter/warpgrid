@@ -36,6 +36,8 @@ inline constexpr int kDsColdMoeMaxPct = 50;
 inline constexpr int kDsColdMoeMaxCacheMb = 1048576;
 inline constexpr uint32_t kDsColdMoeMaxDynSlots = 512u;
 inline constexpr uint32_t kDsColdMoeCkptStride = 4u;
+inline constexpr int kDsColdMoeMaxGraphSegs = 24;
+inline constexpr int kDsColdMoeDefaultSegLayers = 8;
 inline constexpr uint64_t kDsColdMoeAutoFloorBytes = 4ull * 1024ull * 1024ull * 1024ull;
 inline constexpr uint64_t kDsColdMoeAutoCapBytes = 2048ull * 1024ull * 1024ull;
 inline constexpr uint64_t kDsColdMoeExplicitFloorBytes = 1024ull * 1024ull * 1024ull;
@@ -100,6 +102,142 @@ inline uint32_t ds_cold_moe_safe_checkpoint_layer(uint32_t first_miss_layer,
         ckpt = ds_cold_moe_checkpoint_layer(earliest, stride, num_layers);
     }
     return ckpt;
+}
+
+struct DsColdMoeGraphSegPlan {
+    int n_segs = 0;
+    int seg_start[kDsColdMoeMaxGraphSegs] = {};
+    int seg_end[kDsColdMoeMaxGraphSegs] = {};
+    int engram_idx[kDsColdMoeMaxGraphSegs] = {};
+};
+
+inline bool ds_cold_moe_use_segmented_resume(bool cold_moe_active,
+                                             bool is_batched,
+                                             bool allow_single_slot = false) noexcept {
+    return cold_moe_active && (is_batched || allow_single_slot);
+}
+
+inline DsColdMoeGraphSegPlan ds_cold_moe_build_graph_segments(
+    int num_layers,
+    bool cold_moe_active,
+    bool engram_overlap,
+    const int* ple_layers,
+    size_t ple_layers_len,
+    int seg_layers = kDsColdMoeDefaultSegLayers) noexcept {
+    DsColdMoeGraphSegPlan plan{};
+    if (num_layers <= 0) return plan;
+    const bool valid_engram = (engram_overlap && ple_layers != nullptr && ple_layers_len >= 2u &&
+                               ple_layers[0] > 0 && ple_layers[1] > ple_layers[0] &&
+                               ple_layers[1] < num_layers);
+    if (!cold_moe_active) {
+        if (valid_engram) {
+            plan.n_segs = 3;
+            plan.seg_start[0] = 0;             plan.seg_end[0] = ple_layers[0]; plan.engram_idx[0] = -1;
+            plan.seg_start[1] = ple_layers[0]; plan.seg_end[1] = ple_layers[1]; plan.engram_idx[1] = 0;
+            plan.seg_start[2] = ple_layers[1]; plan.seg_end[2] = num_layers;    plan.engram_idx[2] = 1;
+        } else {
+            plan.n_segs = 1;
+            plan.seg_start[0] = 0;             plan.seg_end[0] = num_layers;    plan.engram_idx[0] = -1;
+        }
+        return plan;
+    }
+    int splits[kDsColdMoeMaxGraphSegs];
+    int n_splits = 0;
+    auto push_split = [&](int v) {
+        if (v <= 0 || v >= num_layers) return;
+        for (int i = 0; i < n_splits; ++i) {
+            if (splits[i] == v) return;
+        }
+        if (n_splits < kDsColdMoeMaxGraphSegs - 1) {
+            splits[n_splits++] = v;
+        }
+    };
+    if (valid_engram) {
+        push_split(ple_layers[0]);
+        push_split(ple_layers[1]);
+    }
+    int stride = seg_layers > 0 ? seg_layers : kDsColdMoeDefaultSegLayers;
+    const int min_stride = std::max(1, (num_layers + kDsColdMoeMaxGraphSegs - 4) / (kDsColdMoeMaxGraphSegs - 3));
+    if (stride < min_stride) stride = min_stride;
+    for (int l = stride; l < num_layers; l += stride) {
+        push_split(l);
+    }
+    std::sort(splits, splits + n_splits);
+    int prev = 0;
+    for (int i = 0; i <= n_splits; ++i) {
+        int cur = (i < n_splits) ? splits[i] : num_layers;
+        if (cur <= prev) continue;
+        int s = plan.n_segs++;
+        plan.seg_start[s] = prev;
+        plan.seg_end[s] = cur;
+        plan.engram_idx[s] = -1;
+        if (valid_engram) {
+            if (prev == ple_layers[0]) plan.engram_idx[s] = 0;
+            else if (prev == ple_layers[1]) plan.engram_idx[s] = 1;
+        }
+        prev = cur;
+    }
+    return plan;
+}
+
+inline int ds_cold_moe_find_segment(const DsColdMoeGraphSegPlan& plan,
+                                    uint32_t layer) noexcept {
+    for (int s = 0; s < plan.n_segs; ++s) {
+        if (layer >= static_cast<uint32_t>(plan.seg_start[s]) &&
+            layer < static_cast<uint32_t>(plan.seg_end[s])) {
+            return s;
+        }
+    }
+    return -1;
+}
+
+struct DsColdMoeSegResumeStats {
+    uint64_t replays = 0;
+    uint64_t replay_bursts = 0;
+    uint64_t segments_resumed = 0;
+    uint64_t replay_layers = 0;
+};
+
+template <typename LaunchSegFn, typename CheckMissFn, typename ReplaySegFn>
+inline DsColdMoeSegResumeStats ds_cold_moe_run_segmented_resume(
+    const DsColdMoeGraphSegPlan& plan,
+    bool early_abort,
+    LaunchSegFn&& launch_seg,
+    CheckMissFn&& check_miss,
+    ReplaySegFn&& replay_seg,
+    int max_resumes = -1) {
+    DsColdMoeSegResumeStats st{};
+    int s_start = 0;
+    int resumes_used = 0;
+    while (s_start < plan.n_segs) {
+        const int s_end = early_abort ? (s_start + 1) : plan.n_segs;
+        for (int s = s_start; s < s_end; ++s) {
+            launch_seg(s);
+            if (st.replays > 0u) ++st.segments_resumed;
+        }
+        const uint32_t first_miss = check_miss(s_start, s_end);
+        if (first_miss == 0xFFFFFFFFu) {
+            s_start = s_end;
+            continue;
+        }
+        int s_miss = ds_cold_moe_find_segment(plan, first_miss);
+        if (s_miss < s_start) s_miss = s_start;
+        if (s_miss >= s_end) s_miss = s_end - 1;
+        if (st.replays == 0u) st.replays = 1u;
+        ++st.replay_bursts;
+        const bool force_tail = (max_resumes >= 0 && resumes_used >= max_resumes);
+        const int s_replay_end = force_tail ? (plan.n_segs - 1) : s_miss;
+        const uint32_t replay_l = replay_seg(first_miss, s_replay_end);
+        if (plan.seg_end[s_replay_end] > static_cast<int>(replay_l)) {
+            st.replay_layers += static_cast<uint64_t>(plan.seg_end[s_replay_end] - static_cast<int>(replay_l));
+        }
+        if (force_tail || s_replay_end >= plan.n_segs - 1) {
+            break;
+        }
+        ++resumes_used;
+        s_start = s_replay_end + 1;
+    }
+    return st;
 }
 
 // Parse a single Cold-MoE CLI flag at argv[i], advancing i if consumed.

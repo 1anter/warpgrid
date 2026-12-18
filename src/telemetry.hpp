@@ -292,6 +292,8 @@ struct ColdMoeMetrics {
     uint64_t nvme_bytes_read = 0;
     uint64_t graph_replays = 0;
     uint64_t graph_replays_suppressed = 0;
+    uint64_t graph_segments_resumed = 0;
+    uint64_t graph_replay_layers = 0;
 
     template<class Stats>
     void set_tier_stats(const Stats& stats) {
@@ -787,6 +789,8 @@ public:
             jc["nvme_bytes_read"] = json::Value{json::Value::Number, false, (double)cm.nvme_bytes_read};
             jc["graph_replays"] = json::Value{json::Value::Number, false, (double)cm.graph_replays};
             jc["graph_replays_suppressed"] = json::Value{json::Value::Number, false, (double)cm.graph_replays_suppressed};
+            jc["graph_segments_resumed"] = json::Value{json::Value::Number, false, (double)cm.graph_segments_resumed};
+            jc["graph_replay_layers"] = json::Value{json::Value::Number, false, (double)cm.graph_replay_layers};
         }
 
         {
@@ -986,6 +990,8 @@ public:
         counter("warpgrid_cold_moe_nvme_bytes_read_total", "Cold-MoE NVMe expert bytes read from storage.", cm.nvme_bytes_read);
         counter("warpgrid_cold_moe_graph_replays_total", "Cold-MoE CUDA Graph forward replays triggered by uncached cold misses.", cm.graph_replays);
         counter("warpgrid_cold_moe_graph_replays_suppressed_total", "Cold-MoE CUDA Graph forward steps hitting dynamic VRAM cache with zero replay.", cm.graph_replays_suppressed);
+        counter("warpgrid_cold_moe_graph_segments_resumed_total", "Cold-MoE CUDA Graph segments resumed after eager replay of a missed segment.", cm.graph_segments_resumed);
+        counter("warpgrid_cold_moe_graph_replay_layers_total", "Cold-MoE transformer layers executed eagerly during segmented graph replay.", cm.graph_replay_layers);
         if (s.profile_set) {
             o << "# HELP warpgrid_runtime_info Static runtime profile (labels only).\n"
               << "# TYPE warpgrid_runtime_info gauge\n"
