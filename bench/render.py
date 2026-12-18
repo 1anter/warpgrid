@@ -146,6 +146,24 @@ Configuration: `tool-eval-bench 3.3.1` (`--hardmode --seed 42 --temperature 1.0 
 | **P** | **Hard Mode** | **`77 / 80`** | **`96%`** | **`37 / 3 / 0`** |
 | **Total** | **All 16 Categories (109 scenarios)** | **`205 / 218`** | **`94.04%`** (`94 / 100`) | **`100 / 5 / 4`** |
 
+#### Matched Lossless vs. Opt-In Router Top-P Comparison (`v0.9.2`, `1214 EXL3 3.07 bpw`)
+
+Same binary, same checkpoint (`DeepSeek-V4.1-Flash-1214-EXL3-3.07bpw`), same cluster (`2× DGX Spark TP=2`, `COLD_MOE_PCT=5`, `engram=ON`, `--draft-k 5`), 3-run localhost medians (`temp=0.0` for throughput; `TEB 3.3.1 --hardmode --seed 42 --temperature 1.0 --parallel 1` for quality):
+
+| Metric | Default / Lossless (`--router-top-p 1.0`) | Opt-in (`--router-top-p 0.85 --router-min-k 3`) | Delta |
+|---|---:|---:|---:|
+| `c=1 prose` (`pure / wall`) | `24.4 / 24.5 tok/s` | **`28.5 / 28.6 tok/s`** | `+16.5%` |
+| `c=1 code` (`pure / wall`) | `35.4 / 35.5 tok/s` | **`42.0 / 42.2 tok/s`** | `+18.8%` |
+| `c=4` agg (`pure / wall`) | `101.3 / 99.6 tok/s` | **`122.4 / 115.3 tok/s`** | `+20.8%` |
+| `c=8` agg (`pure / wall`) | `128.4 / 122.1 tok/s` | **`155.4 / 150.0 tok/s`** | `+21.0%` |
+| Cold Prefill `32K` (`server / E2E`) | `3,442 / 3,109 tok/s` | `3,432 / 3,295 tok/s` | `~1.00×` |
+| Cold Prefill `64K` (`server / E2E`) | `3,265 / 3,123 tok/s` | **`3,615 / 3,489 tok/s`** | `+10.7%` |
+| Cold Prefill `128K` (`server / E2E`) | `3,531 / 3,463 tok/s` | **`3,692 / 3,625 tok/s`** | `+4.6%` |
+| **TEB `3.3.1` Hardmode Score** | **`94 / 100`** | **`94 / 100`** | `0` |
+| **TEB `3.3.1` Safety Gate** | **`PASSED` (`0` warnings)** | `1` warning (`TC-108`) | — |
+
+> `--router-top-p` defaults to `1.0` (lossless, all 6/6 experts) because `--router-top-p 0.85` is an opt-in speed/quality tradeoff (note the `TC-108` safety-gate warning and earlier 110K long-context recall note).
+
 ### Native `Gemma-4-26B-A4B` Sparse MoE, `Gemma-4-E4B` & Mobile Vulkan
 
 - **`Gemma-4-26B-A4B` Sparse MoE:** Native `GGML_Q2_K` (ARM NEON + Vulkan) and QAT `q4_0` execution with `131K` SWA Q4 KV in **`1.13 GiB`** and LFU hot-expert profiling — scoring **`97 / 100`** TEB (`Q2_K`) and **`95 / 100`** TEB (`QAT q4_0`).
