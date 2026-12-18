@@ -2,6 +2,8 @@
 #include "models/inkling/cuda/model.hpp"
 #if defined(WARPGRID_METAL)
 #include "models/qwen4/metal/model.hpp"
+#include "metal/deepseek_v41_metal.hpp"
+#include "deepseek_server.hpp"
 #elif defined(WARPGRID_ROCM)
 #include "models/qwen4/rocm/model.hpp"
 #include "rocm/deepseek_v41_rocm.hpp"
@@ -1490,7 +1492,7 @@ int main(int argc, char** argv) {
 
     try {
 #if !defined(WARPGRID_NO_CUDA)
-#if !defined(WARPGRID_METAL)
+#if 1
         // Detect DeepSeek-V4.1 (EXL3 directory or GGUF with deepseek41 architecture, or TP worker without --model)
         enum class Ds41Kind { None, Exl3, Gguf };
         auto detect_ds41 = [&](const std::string& p) -> Ds41Kind {

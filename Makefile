@@ -6,7 +6,7 @@ _HASH := \#
 _UPDATE_VERSION_STAMP := $(shell printf '$(_HASH)pragma once\n$(_HASH)define WARPGRID_VERSION "%s"\n' "$(WARPGRID_VERSION)" > src/version_stamp.hpp.tmp && (cmp -s src/version_stamp.hpp.tmp src/version_stamp.hpp 2>/dev/null && rm -f src/version_stamp.hpp.tmp || mv src/version_stamp.hpp.tmp src/version_stamp.hpp))
 NOCUDA_IS_WIN := $(if $(findstring MINGW,$(UNAME_S))$(findstring MSYS,$(UNAME_S))$(findstring CYGWIN,$(UNAME_S)),1,0)
 COMMON_HDRS := src/auth.hpp src/cold_moe_cache.hpp src/models/inkling/config.hpp src/models/qwen4/config.hpp src/models/ergo/config.hpp src/models/ergo/hicache.hpp src/dashboard_html.hpp src/http_server_common.hpp src/hw_affinity.hpp src/json.hpp src/json_schema_grammar.hpp src/loop_guard.hpp src/plugin_abi.h src/plugin_loader.hpp src/prefill_scout.hpp src/prefix_cache.hpp src/ssd_prefix_cache.hpp src/storage_preflight.hpp src/safetensors.hpp src/sampling.hpp src/telemetry.hpp src/memory_budget.hpp src/expert_eviction.hpp src/qwen4_expert_stream.hpp src/runtime_profile.hpp src/models/inkling/cuda/model.hpp src/tokenizer.hpp src/unicode_tables.hpp src/server.hpp src/tp_comm.hpp src/vision_preprocess.hpp src/win32_compat.hpp src/gguf_loader.hpp src/model_family.hpp src/generic_model.hpp src/ngram_drafter.hpp src/lifecycle.hpp src/version_stamp.hpp src/vulkan/spv_builder.hpp src/vulkan/vulkan_mobile_plan.hpp
-COMMON_HDRS += src/expert_offload.hpp src/async_io.hpp src/predictive_tier_orchestrator.hpp src/ds_cold_moe.hpp src/models/qwen4/loop_sidecar.hpp src/hicache_policy.hpp src/models/qwen4/hicache_policy.hpp src/deepseek_unicode_tables.hpp src/rank_cache.hpp src/cache_reclaim.hpp src/ds_tp_comm.hpp src/tier_policy.hpp src/auto_optimize.hpp src/csa2_indexer_tile.hpp src/host_test_filter.hpp src/exl3_math.hpp
+COMMON_HDRS += src/expert_offload.hpp src/async_io.hpp src/predictive_tier_orchestrator.hpp src/ds_cold_moe.hpp src/models/qwen4/loop_sidecar.hpp src/hicache_policy.hpp src/models/qwen4/hicache_policy.hpp src/deepseek_unicode_tables.hpp src/rank_cache.hpp src/cache_reclaim.hpp src/ds_tp_comm.hpp src/tier_policy.hpp src/auto_optimize.hpp src/csa2_indexer_tile.hpp src/host_test_filter.hpp src/exl3_format.hpp src/exl3_math.hpp
 
 ifeq ($(UNAME_S),Darwin)
 CXX := clang++
@@ -31,19 +31,25 @@ src/metal/inkling_kernels.air: src/models/inkling/metal/kernels.metal
 src/metal/qwen4_kernels.air: src/models/qwen4/metal/kernels.metal
 	xcrun -sdk macosx metal -std=$(METAL_STD) -O2 -fno-fast-math -c src/models/qwen4/metal/kernels.metal -o src/metal/qwen4_kernels.air
 
-src/metal/kernels.metallib: src/metal/inkling_kernels.air src/metal/qwen4_kernels.air
-	xcrun -sdk macosx metallib src/metal/inkling_kernels.air src/metal/qwen4_kernels.air -o src/metal/kernels.metallib
+src/metal/exl3_kernels.air: src/metal/exl3_kernels.metal
+	xcrun -sdk macosx metal -std=$(METAL_STD) -O2 -fno-fast-math -c src/metal/exl3_kernels.metal -o src/metal/exl3_kernels.air
+
+src/metal/deepseek_v41_kernels.air: src/metal/deepseek_v41_kernels.metal
+	xcrun -sdk macosx metal -std=$(METAL_STD) -O2 -fno-fast-math -c src/metal/deepseek_v41_kernels.metal -o src/metal/deepseek_v41_kernels.air
+
+src/metal/kernels.metallib: src/metal/inkling_kernels.air src/metal/qwen4_kernels.air src/metal/exl3_kernels.air src/metal/deepseek_v41_kernels.air
+	xcrun -sdk macosx metallib src/metal/inkling_kernels.air src/metal/qwen4_kernels.air src/metal/exl3_kernels.air src/metal/deepseek_v41_kernels.air -o src/metal/kernels.metallib
 
 src/metal/kernels_metallib_embed.hpp: src/metal/kernels.metallib
 	xxd -i src/metal/kernels.metallib | sed -e 's/unsigned char .*=/static const unsigned char kMetalLibBytes[] =/' -e 's/unsigned int .*=/static const unsigned int kMetalLibLen =/' > src/metal/kernels_metallib_embed.hpp
 else
 METAL_EMBED_HDR := src/metal/kernels_source_embed.hpp
 
-src/metal/kernels_source_embed.hpp: src/models/inkling/metal/kernels.metal src/models/qwen4/metal/kernels.metal
-	cat src/models/inkling/metal/kernels.metal src/models/qwen4/metal/kernels.metal | xxd -i | sed -e '1s/^/static const unsigned char kMetalSourceBytes[] = {\n/' -e '$$s/$$/\n};\nstatic const unsigned int kMetalSourceLen = sizeof(kMetalSourceBytes);/' > src/metal/kernels_source_embed.hpp
+src/metal/kernels_source_embed.hpp: src/models/inkling/metal/kernels.metal src/models/qwen4/metal/kernels.metal src/metal/exl3_kernels.metal src/metal/deepseek_v41_kernels.metal
+	cat src/models/inkling/metal/kernels.metal src/models/qwen4/metal/kernels.metal src/metal/exl3_kernels.metal src/metal/deepseek_v41_kernels.metal | xxd -i | sed -e '1s/^/static const unsigned char kMetalSourceBytes[] = {\n/' -e '$$s/$$/\n};\nstatic const unsigned int kMetalSourceLen = sizeof(kMetalSourceBytes);/' > src/metal/kernels_source_embed.hpp
 endif
 
-src/main.o: src/main.cpp $(COMMON_HDRS) src/models/inkling/metal/model.hpp src/models/qwen4/metal/model.hpp
+src/main.o: src/main.cpp $(COMMON_HDRS) src/models/inkling/metal/model.hpp src/models/qwen4/metal/model.hpp src/metal/deepseek_v41_metal.hpp src/deepseek_server.hpp
 	$(CXX) $(CXXFLAGS) -c src/main.cpp -o src/main.o
 
 src/models/inkling/metal/model.o: src/models/inkling/metal/model.mm src/models/inkling/metal/model.hpp src/metal/metal_smallbox.hpp $(METAL_EMBED_HDR) $(COMMON_HDRS)
@@ -52,8 +58,11 @@ src/models/inkling/metal/model.o: src/models/inkling/metal/model.mm src/models/i
 src/models/qwen4/metal/model.o: src/models/qwen4/metal/model.mm src/models/qwen4/metal/model.hpp src/metal/metal_smallbox.hpp $(METAL_EMBED_HDR) $(COMMON_HDRS)
 	$(CXX) $(OBJCXXFLAGS) -c src/models/qwen4/metal/model.mm -o src/models/qwen4/metal/model.o
 
-$(TARGET): src/main.o src/models/inkling/metal/model.o src/models/qwen4/metal/model.o
-	$(CXX) src/main.o src/models/inkling/metal/model.o src/models/qwen4/metal/model.o -o $(TARGET) $(LDFLAGS)
+src/metal/deepseek_v41_metal.o: src/metal/deepseek_v41_metal.mm src/metal/deepseek_v41_metal.hpp src/deepseek_config.hpp src/engram.hpp src/ds_cold_moe.hpp $(METAL_EMBED_HDR) $(COMMON_HDRS)
+	$(CXX) $(OBJCXXFLAGS) -c src/metal/deepseek_v41_metal.mm -o src/metal/deepseek_v41_metal.o
+
+$(TARGET): src/main.o src/models/inkling/metal/model.o src/models/qwen4/metal/model.o src/metal/deepseek_v41_metal.o
+	$(CXX) src/main.o src/models/inkling/metal/model.o src/models/qwen4/metal/model.o src/metal/deepseek_v41_metal.o -o $(TARGET) $(LDFLAGS)
 
 tests/test_host: tests/test_host.cpp tests/test_host_coverage.inc tests/test_expert_offload.inc $(COMMON_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp src/deepseek_server.hpp src/models/ergo/hot_experts.hpp src/models/ergo/cuda/cpu_expert.hpp src/models/qwen4/rocm/nvfp4_gfx11.hpp src/models/qwen4/rocm/cold_moe_offload.hpp
 	$(CXX) $(CXXFLAGS) tests/test_host.cpp -o tests/test_host
@@ -66,7 +75,7 @@ test: tests/test_host tests/test_metal_kernels
 	./tests/test_metal_kernels
 
 clean:
-	rm -rf $(TARGET) src/main.o src/models/inkling/metal/model.o src/models/qwen4/metal/model.o src/metal/inkling_kernels.air src/metal/qwen4_kernels.air src/metal/kernels.metallib src/metal/kernels_metallib_embed.hpp src/metal/kernels_source_embed.hpp tests/test_host tests/test_host_asan tests/test_host_asan.dSYM tests/test_host_cov tests/test_host_cov.dSYM tests/test_host_cov.profraw tests/test_host_cov.profdata tests/test_metal_kernels
+	rm -rf $(TARGET) src/main.o src/models/inkling/metal/model.o src/models/qwen4/metal/model.o src/metal/deepseek_v41_metal.o src/metal/inkling_kernels.air src/metal/qwen4_kernels.air src/metal/exl3_kernels.air src/metal/deepseek_v41_kernels.air src/metal/kernels.metallib src/metal/kernels_metallib_embed.hpp src/metal/kernels_source_embed.hpp tests/test_host tests/test_host_asan tests/test_host_asan.dSYM tests/test_host_cov tests/test_host_cov.dSYM tests/test_host_cov.profraw tests/test_host_cov.profdata tests/test_metal_kernels
 
 else
 HAS_NVCC := $(shell command -v nvcc >/dev/null 2>&1 || test -x /usr/local/cuda/bin/nvcc && echo 1 || echo 0)

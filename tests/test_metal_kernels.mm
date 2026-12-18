@@ -17,7 +17,9 @@
 #include "../src/safetensors.hpp"
 #include "models/qwen4/loop_sidecar.hpp"
 #include "../src/sampling.hpp"
+#include "../src/exl3_format.hpp"
 #include "metal/metal_smallbox.hpp"
+#include <random>
 
 static int g_passed = 0;
 static int g_failed = 0;
@@ -111,6 +113,24 @@ struct MetalCtx {
         id<MTLComputePipelineState> p = [dev newComputePipelineStateWithFunction:fn error:&err];
         if (!p) {
             fprintf(stderr, "PSO error (%s): %s\n", name, err ? err.localizedDescription.UTF8String : "unknown");
+        }
+        return p;
+    }
+
+    id<MTLComputePipelineState> pso_const_u32(const char* name, uint32_t const0) {
+        MTLFunctionConstantValues* cv = [[MTLFunctionConstantValues alloc] init];
+        [cv setConstantValue:&const0 type:MTLDataTypeUInt atIndex:0];
+        NSError* err = nil;
+        id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:name] constantValues:cv error:&err];
+        if (!fn) {
+            fprintf(stderr, "Missing Metal kernel (%s, const0=%u): %s\n",
+                    name, const0, err ? err.localizedDescription.UTF8String : "unknown");
+            return nil;
+        }
+        id<MTLComputePipelineState> p = [dev newComputePipelineStateWithFunction:fn error:&err];
+        if (!p) {
+            fprintf(stderr, "PSO error (%s, const0=%u): %s\n",
+                    name, const0, err ? err.localizedDescription.UTF8String : "unknown");
         }
         return p;
     }
@@ -10741,6 +10761,365 @@ int main() {
             EXPECT_TRUE(std::memcmp(b_out_multi.contents, b_out_ref.contents, total_T * 2048u * 2u) == 0);
             for (int b = 0; b < 3; ++b) {
                 EXPECT_TRUE(std::memcmp(b_hist_multi[b].contents, b_hist_ref[b].contents, 3 * sizeof(int64_t)) == 0);
+            }
+        });
+        run_test("exl3_mul1_unpack_all_bits_x2", []() {
+            auto f16_to_f32 = [](uint16_t h) -> float {
+                __fp16 hf;
+                std::memcpy(&hf, &h, 2);
+                return (float)hf;
+            };
+            auto f32_to_f16 = [](float f) -> uint16_t {
+                __fp16 hf = (__fp16)f;
+                uint16_t h = 0;
+                std::memcpy(&h, &hf, 2);
+                return h;
+            };
+            auto decode_mul1_cpu = [&](uint16_t state) -> uint16_t {
+                uint32_t x = (uint32_t)state * 0x83DCD12Du;
+                uint32_t sum = (x & 0xffu) + ((x >> 8) & 0xffu) + ((x >> 16) & 0xffu) + ((x >> 24) & 0xffu) + 0x6400u;
+                float fsum = f16_to_f32((uint16_t)sum);
+                float k_inv = f16_to_f32(0x1eee);
+                float k_bias = f16_to_f32(0xc931);
+                return f32_to_f16(std::fma(fsum, k_inv, k_bias));
+            };
+            auto decode_tile_cpu_bits = [&](const uint32_t* words, uint32_t bits_x2, uint16_t out_h[256]) {
+                uint32_t nwords = bits_x2 * 4u;
+                for (uint32_t lane = 0; lane < 32u; ++lane) {
+                    uint32_t r0 = (lane % 4u) * 2u;
+                    uint32_t c0 = lane / 4u;
+                    uint32_t rows[8] = {r0, r0 + 1u, r0 + 8u, r0 + 9u, r0, r0 + 1u, r0 + 8u, r0 + 9u};
+                    uint32_t cols[8] = {c0, c0, c0, c0, c0 + 8u, c0 + 8u, c0 + 8u, c0 + 8u};
+                    for (uint32_t j = 0; j < 8u; ++j) {
+                        uint32_t t_off = lane * 8u + j;
+                        uint32_t b1 = ((t_off + 257u) * bits_x2) >> 1u;
+                        uint32_t b0 = b1 - 16u;
+                        uint32_t i0 = b0 >> 5u;
+                        uint32_t i1 = (b1 - 1u) >> 5u;
+                        uint32_t s0 = ((i1 + 1u) << 5u) - b1;
+                        uint32_t a = words[i0 % nwords];
+                        uint32_t b = words[i1 % nwords];
+                        uint64_t merged = ((uint64_t)a << 32) | (uint64_t)b;
+                        uint16_t state = (uint16_t)((merged >> s0) & 0xffffu);
+                        out_h[rows[j] * 16u + cols[j]] = decode_mul1_cpu(state);
+                    }
+                }
+            };
+            std::mt19937 rng(2026u);
+            for (uint32_t bx2 : ink::kExl3SupportedBitsX2) {
+                auto p_unpack = g_ctx.pso_const_u32("exl3_unpack_tile_kernel", bx2);
+                EXPECT_TRUE(p_unpack != nil);
+                const uint32_t n_tiles = 4u;
+                const uint32_t nwords = bx2 * 4u;
+                std::vector<uint32_t> h_t(n_tiles * nwords);
+                for (auto& w : h_t) w = rng();
+                auto bt = g_ctx.buf(h_t.size() * sizeof(uint32_t), h_t.data());
+                auto bo = g_ctx.buf(n_tiles * 256u * sizeof(uint16_t));
+                struct UnpackParams { uint32_t n_tiles; } up{n_tiles};
+                id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:p_unpack];
+                [enc setBuffer:bt offset:0 atIndex:0];
+                [enc setBuffer:bo offset:0 atIndex:1];
+                [enc setBytes:&up length:sizeof(up) atIndex:2];
+                [enc dispatchThreadgroups:MTLSizeMake(n_tiles, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                [enc endEncoding];
+                EXPECT_TRUE(g_ctx.run_cb(cb));
+                const uint16_t* got = (const uint16_t*)bo.contents;
+                for (uint32_t ti = 0; ti < n_tiles; ++ti) {
+                    uint16_t ref[256];
+                    decode_tile_cpu_bits(h_t.data() + ti * nwords, bx2, ref);
+                    for (uint32_t k = 0; k < 256u; ++k) {
+                        uint16_t g = got[ti * 256u + k];
+                        uint16_t r = ref[k];
+                        EXPECT_TRUE(g == r);
+                    }
+                }
+            }
+        });
+        run_test("exl3_hadamard128_roundtrip_and_parity", []() {
+            auto p_pre = g_ctx.pso("exl3_hadamard128_pre_f32_to_f16");
+            auto p_post = g_ctx.pso("exl3_hadamard128_post_f32");
+            EXPECT_TRUE(p_pre != nil && p_post != nil);
+            auto f32_to_f16 = [](float f) -> uint16_t {
+                __fp16 hf = (__fp16)f;
+                uint16_t h = 0;
+                std::memcpy(&h, &hf, 2);
+                return h;
+            };
+            auto f16_to_f32 = [](uint16_t h) -> float {
+                __fp16 hf;
+                std::memcpy(&hf, &h, 2);
+                return (float)hf;
+            };
+            auto fwht128_cpu = [](std::vector<float>& v) {
+                const float inv_s = 1.0f / std::sqrt(128.0f);
+                for (size_t base = 0; base < v.size(); base += 128) {
+                    for (size_t len = 1; len < 128; len <<= 1) {
+                        for (size_t i = 0; i < 128; i += (len << 1)) {
+                            for (size_t j = 0; j < len; ++j) {
+                                float a = v[base + i + j];
+                                float b = v[base + i + j + len];
+                                v[base + i + j] = a + b;
+                                v[base + i + j + len] = a - b;
+                            }
+                        }
+                    }
+                    for (size_t i = 0; i < 128; ++i) v[base + i] *= inv_s;
+                }
+            };
+            const uint32_t M = 5u, K = 256u;
+            std::mt19937 rng(31415u);
+            std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+            std::vector<float> h_x(M * K);
+            std::vector<uint16_t> h_suh(K);
+            for (auto& v : h_x) v = dist(rng);
+            for (auto& s : h_suh) s = f32_to_f16((rng() & 1u) ? 1.0f : -1.0f);
+            auto bx = g_ctx.buf(h_x.size() * sizeof(float), h_x.data());
+            auto bsuh = g_ctx.buf(h_suh.size() * sizeof(uint16_t), h_suh.data());
+            auto bxh = g_ctx.buf(h_x.size() * sizeof(uint16_t));
+            auto bxh_f32 = g_ctx.buf(h_x.size() * sizeof(float));
+            auto brout = g_ctx.buf(h_x.size() * sizeof(float));
+            struct HParams { uint32_t M; uint32_t K; } hp{M, K};
+            id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:p_pre];
+            [enc setBuffer:bx offset:0 atIndex:0];
+            [enc setBuffer:bsuh offset:0 atIndex:1];
+            [enc setBuffer:bxh offset:0 atIndex:2];
+            [enc setBytes:&hp length:sizeof(hp) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(K / 128u, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            [enc endEncoding];
+            EXPECT_TRUE(g_ctx.run_cb(cb));
+            const uint16_t* got_xh = (const uint16_t*)bxh.contents;
+            float* xh_f32_p = (float*)bxh_f32.contents;
+            float max_err = 0.0f;
+            for (uint32_t m = 0; m < M; ++m) {
+                std::vector<float> ref(K);
+                for (uint32_t k = 0; k < K; ++k) ref[k] = h_x[m * K + k] * f16_to_f32(h_suh[k]);
+                fwht128_cpu(ref);
+                for (uint32_t k = 0; k < K; ++k) {
+                    float gv = f16_to_f32(got_xh[m * K + k]);
+                    xh_f32_p[m * K + k] = gv;
+                    max_err = std::max(max_err, std::fabs(gv - ref[k]));
+                }
+            }
+            EXPECT_TRUE(max_err < 3e-3f);
+            id<MTLCommandBuffer> cb2 = [g_ctx.q commandBuffer];
+            id<MTLComputeCommandEncoder> enc2 = [cb2 computeCommandEncoder];
+            [enc2 setComputePipelineState:p_post];
+            [enc2 setBuffer:bxh_f32 offset:0 atIndex:0];
+            [enc2 setBuffer:bsuh offset:0 atIndex:1];
+            [enc2 setBuffer:brout offset:0 atIndex:2];
+            [enc2 setBytes:&hp length:sizeof(hp) atIndex:3];
+            [enc2 dispatchThreadgroups:MTLSizeMake(K / 128u, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            [enc2 endEncoding];
+            EXPECT_TRUE(g_ctx.run_cb(cb2));
+            const float* got_rt = (const float*)brout.contents;
+            float rt_err = 0.0f;
+            for (size_t i = 0; i < h_x.size(); ++i) {
+                rt_err = std::max(rt_err, std::fabs(got_rt[i] - h_x[i]));
+            }
+            EXPECT_TRUE(rt_err < 3e-3f);
+        });
+        run_test("exl3_gemv_decode_and_gemm_prefill_parity", []() {
+            auto p_pre = g_ctx.pso("exl3_hadamard128_pre_f32_to_f16");
+            EXPECT_TRUE(p_pre != nil);
+            auto f32_to_f16 = [](float f) -> uint16_t {
+                __fp16 hf = (__fp16)f;
+                uint16_t h = 0;
+                std::memcpy(&h, &hf, 2);
+                return h;
+            };
+            auto f16_to_f32 = [](uint16_t h) -> float {
+                __fp16 hf;
+                std::memcpy(&hf, &h, 2);
+                return (float)hf;
+            };
+            auto decode_mul1_f32 = [&](uint16_t state) -> float {
+                uint32_t x = (uint32_t)state * 0x83DCD12Du;
+                uint32_t sum = (x & 0xffu) + ((x >> 8) & 0xffu) + ((x >> 16) & 0xffu) + ((x >> 24) & 0xffu) + 0x6400u;
+                float fsum = f16_to_f32((uint16_t)sum);
+                float k_inv = f16_to_f32(0x1eee);
+                float k_bias = f16_to_f32(0xc931);
+                return f16_to_f32(f32_to_f16(std::fma(fsum, k_inv, k_bias)));
+            };
+            auto fwht128_cpu = [](std::vector<float>& v) {
+                const float inv_s = 1.0f / std::sqrt(128.0f);
+                for (size_t base = 0; base < v.size(); base += 128) {
+                    for (size_t len = 1; len < 128; len <<= 1) {
+                        for (size_t i = 0; i < 128; i += (len << 1)) {
+                            for (size_t j = 0; j < len; ++j) {
+                                float a = v[base + i + j];
+                                float b = v[base + i + j + len];
+                                v[base + i + j] = a + b;
+                                v[base + i + j + len] = a - b;
+                            }
+                        }
+                    }
+                    for (size_t i = 0; i < 128; ++i) v[base + i] *= inv_s;
+                }
+            };
+            auto exl3_cpu = [&](const float* x, const uint32_t* trellis, const uint16_t* suh, const uint16_t* svh,
+                                float* y, uint32_t M, uint32_t N, uint32_t K, uint32_t bits_x2) {
+                uint32_t tk_n = K / 16u, tn_n = N / 16u, nwords = bits_x2 * 4u;
+                for (uint32_t m = 0; m < M; ++m) {
+                    std::vector<float> xh(K);
+                    for (uint32_t k = 0; k < K; ++k) xh[k] = x[m * K + k] * f16_to_f32(suh[k]);
+                    fwht128_cpu(xh);
+                    std::vector<float> yh(N, 0.0f);
+                    for (uint32_t tk = 0; tk < tk_n; ++tk) {
+                        for (uint32_t tn = 0; tn < tn_n; ++tn) {
+                            const uint32_t* tw = trellis + ((size_t)tk * tn_n + tn) * nwords;
+                            for (uint32_t lane = 0; lane < 32u; ++lane) {
+                                uint32_t r0 = (lane % 4u) * 2u;
+                                uint32_t c0 = lane / 4u;
+                                uint32_t rows[8] = {r0, r0 + 1u, r0 + 8u, r0 + 9u, r0, r0 + 1u, r0 + 8u, r0 + 9u};
+                                uint32_t cols[8] = {c0, c0, c0, c0, c0 + 8u, c0 + 8u, c0 + 8u, c0 + 8u};
+                                for (uint32_t j = 0; j < 8u; ++j) {
+                                    uint32_t t_off = lane * 8u + j;
+                                    uint32_t b1 = ((t_off + 257u) * bits_x2) >> 1u;
+                                    uint32_t b0 = b1 - 16u;
+                                    uint32_t i0 = b0 >> 5u;
+                                    uint32_t i1 = (b1 - 1u) >> 5u;
+                                    uint32_t s0 = ((i1 + 1u) << 5u) - b1;
+                                    uint64_t merged = ((uint64_t)tw[i0 % nwords] << 32) | (uint64_t)tw[i1 % nwords];
+                                    float w = decode_mul1_f32((uint16_t)((merged >> s0) & 0xffffu));
+                                    yh[tn * 16u + cols[j]] += xh[tk * 16u + rows[j]] * w;
+                                }
+                            }
+                        }
+                    }
+                    fwht128_cpu(yh);
+                    for (uint32_t n = 0; n < N; ++n) y[m * N + n] = yh[n] * f16_to_f32(svh[n]);
+                }
+            };
+            std::mt19937 rng(777u);
+            std::uniform_real_distribution<float> dist(-0.4f, 0.4f);
+            for (uint32_t bx2 : ink::kExl3SupportedBitsX2) {
+                auto p_gemv = g_ctx.pso_const_u32("exl3_gemv_from_xh_f16", bx2);
+                auto p_gemm = g_ctx.pso_const_u32("exl3_gemm_from_xh_f16", bx2);
+                auto p_post = g_ctx.pso("exl3_hadamard128_post_f32");
+                EXPECT_TRUE(p_gemv != nil && p_gemm != nil && p_post != nil);
+                const uint32_t N = 128u, K = 128u;
+                std::vector<uint32_t> h_t((K / 16u) * (N / 16u) * (bx2 * 4u));
+                for (auto& w : h_t) w = rng();
+                std::vector<uint16_t> h_suh(K), h_svh(N);
+                for (auto& s : h_suh) s = f32_to_f16(dist(rng) + 1.0f);
+                for (auto& s : h_svh) s = f32_to_f16(dist(rng) + 1.0f);
+                auto bt = g_ctx.buf(h_t.size() * sizeof(uint32_t), h_t.data());
+                auto bsuh = g_ctx.buf(K * sizeof(uint16_t), h_suh.data());
+                auto bsvh = g_ctx.buf(N * sizeof(uint16_t), h_svh.data());
+
+                for (uint32_t M : {1u, 4u, 36u}) {
+                    std::vector<float> h_x(M * K), h_ref(M * N, 0.0f);
+                    for (auto& v : h_x) v = dist(rng);
+                    exl3_cpu(h_x.data(), h_t.data(), h_suh.data(), h_svh.data(), h_ref.data(), M, N, K, bx2);
+                    auto bx = g_ctx.buf(h_x.size() * sizeof(float), h_x.data());
+                    auto bxh = g_ctx.buf(h_x.size() * sizeof(uint16_t));
+                    auto byh = g_ctx.buf(h_ref.size() * sizeof(float));
+                    auto by = g_ctx.buf(h_ref.size() * sizeof(float));
+                    struct HParams { uint32_t M; uint32_t K; } hp{M, K}, hpost{M, N};
+                    struct GemvParams { uint32_t M; uint32_t N; uint32_t K; } gp{M, N, K};
+                    id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    [enc setComputePipelineState:p_pre];
+                    [enc setBuffer:bx offset:0 atIndex:0];
+                    [enc setBuffer:bsuh offset:0 atIndex:1];
+                    [enc setBuffer:bxh offset:0 atIndex:2];
+                    [enc setBytes:&hp length:sizeof(hp) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(K / 128u, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    if (M < 16u) {
+                        [enc setComputePipelineState:p_gemv];
+                        [enc setBuffer:bxh offset:0 atIndex:0];
+                        [enc setBuffer:bt offset:0 atIndex:1];
+                        [enc setBuffer:bsvh offset:0 atIndex:2];
+                        [enc setBuffer:by offset:0 atIndex:3];
+                        [enc setBytes:&gp length:sizeof(gp) atIndex:4];
+                        [enc dispatchThreadgroups:MTLSizeMake(N / 128u, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    } else {
+                        [enc setComputePipelineState:p_gemm];
+                        [enc setBuffer:bxh offset:0 atIndex:0];
+                        [enc setBuffer:bt offset:0 atIndex:1];
+                        [enc setBuffer:byh offset:0 atIndex:2];
+                        [enc setBytes:&gp length:sizeof(gp) atIndex:3];
+                        [enc dispatchThreadgroups:MTLSizeMake((N + 63u) / 64u, (M + 31u) / 32u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        [enc setComputePipelineState:p_post];
+                        [enc setBuffer:byh offset:0 atIndex:0];
+                        [enc setBuffer:bsvh offset:0 atIndex:1];
+                        [enc setBuffer:by offset:0 atIndex:2];
+                        [enc setBytes:&hpost length:sizeof(hpost) atIndex:3];
+                        [enc dispatchThreadgroups:MTLSizeMake(N / 128u, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    }
+                    [enc endEncoding];
+                    EXPECT_TRUE(g_ctx.run_cb(cb));
+                    const float* got = (const float*)by.contents;
+                    float max_err = 0.0f;
+                    for (size_t i = 0; i < h_ref.size(); ++i) {
+                        max_err = std::max(max_err, std::fabs(got[i] - h_ref[i]));
+                    }
+                    EXPECT_TRUE(max_err < 2e-2f);
+                }
+            }
+        });
+        run_test("deepseek_v41_metal_kernels_parity", []() {
+            auto p_hc_mix = g_ctx.pso("ds_hc_mixes");
+            auto p_router = g_ctx.pso("ds_router_sqrtsoftplus_topk");
+            auto p_engram = g_ctx.pso("ds_engram_apply_bf16");
+            auto p_comp = g_ctx.pso("ds_comp_group_reduce");
+            auto p_idx = g_ctx.pso("ds_indexer_score_topk");
+            auto p_mqa = g_ctx.pso("ds_mqa_sink_comp_attn");
+            EXPECT_TRUE(p_hc_mix != nil && p_router != nil && p_engram != nil &&
+                        p_comp != nil && p_idx != nil && p_mqa != nil);
+
+            const uint32_t T = 2u, E = 128u, top_k = 6u;
+            std::mt19937 rng(999u);
+            std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+            std::vector<float> logits(T * E), bias(E);
+            for (auto& v : logits) v = dist(rng);
+            for (auto& v : bias) v = dist(rng) * 0.1f;
+            auto bl = g_ctx.buf(logits.size() * sizeof(float), logits.data());
+            auto bb = g_ctx.buf(bias.size() * sizeof(float), bias.data());
+            auto bids = g_ctx.buf(T * top_k * sizeof(int32_t));
+            auto bw = g_ctx.buf(T * top_k * sizeof(float));
+            struct RouterParams {
+                uint32_t T; uint32_t E; uint32_t top_k; uint32_t has_bias;
+                float route_scale; float router_top_p; uint32_t router_min_k;
+            } rp{T, E, top_k, 1u, 1.5f, 1.0f, 0u};
+            id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:p_router];
+            [enc setBuffer:bl offset:0 atIndex:0];
+            [enc setBuffer:bb offset:0 atIndex:1];
+            [enc setBuffer:bids offset:0 atIndex:2];
+            [enc setBuffer:bw offset:0 atIndex:3];
+            [enc setBytes:&rp length:sizeof(rp) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            [enc endEncoding];
+            EXPECT_TRUE(g_ctx.run_cb(cb));
+            const int32_t* g_ids = (const int32_t*)bids.contents;
+            const float* g_w = (const float*)bw.contents;
+            for (uint32_t t = 0; t < T; ++t) {
+                std::vector<std::pair<float, int32_t>> cand;
+                std::vector<float> pvals(E);
+                for (uint32_t e = 0; e < E; ++e) {
+                    float x = logits[t * E + e];
+                    float sp = (x > 20.0f) ? x : std::log1p(std::exp(x));
+                    float p = std::sqrt(std::max(sp, 0.0f));
+                    pvals[e] = p;
+                    cand.push_back({p + bias[e], (int32_t)e});
+                }
+                std::sort(cand.begin(), cand.end(), [](const auto& a, const auto& b) {
+                    if (a.first != b.first) return a.first > b.first;
+                    return a.second < b.second;
+                });
+                float denom = 1e-20f;
+                for (uint32_t k = 0; k < top_k; ++k) denom += pvals[(size_t)cand[k].second];
+                for (uint32_t k = 0; k < top_k; ++k) {
+                    EXPECT_TRUE(g_ids[t * top_k + k] == cand[k].second);
+                    float ref_w = (pvals[(size_t)cand[k].second] / denom) * rp.route_scale;
+                    EXPECT_TRUE(std::fabs(g_w[t * top_k + k] - ref_w) < 1e-5f);
+                }
             }
         });
         printf("Metal kernel tests: %d passed, %d failed\n", g_passed, g_failed);

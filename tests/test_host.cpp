@@ -160,6 +160,10 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "../src/generic_model.hpp"
 #include "../src/server.hpp"
 #include "../src/deepseek_config.hpp"
+#ifndef _WIN32
+#include "../src/engram.hpp"
+#endif
+#include "../src/exl3_format.hpp"
 #include "../src/deepseek_server.hpp"
 #include "../src/exl3_math.hpp"
 #define WARPGRID_MOBILE_API_IMPLEMENTATION
@@ -25483,6 +25487,131 @@ int main(int argc, char** argv) {
         std::string p_auto = ds_tok.render_chat_for_format(req_auto);
         EXPECT_TRUE(p_auto.find("## Tools") != std::string::npos);
     });
+    run_test("exl3_bits_x2_format_and_dimensions", []() {
+        const uint32_t valid_bx2[] = {3u, 4u, 5u, 6u, 7u, 8u, 10u, 12u, 16u};
+        for (uint32_t bx2 : valid_bx2) {
+            EXPECT_TRUE(ink::exl3_is_supported_bits_x2(bx2));
+            EXPECT_EQ(ink::exl3_bits_x2_from_trellis_dim2((int64_t)bx2 * 8, "w"), bx2);
+            EXPECT_EQ(ink::exl3_tile_words(bx2), bx2 * 4u);
+            EXPECT_EQ(ink::exl3_tile_bytes(bx2), (size_t)bx2 * 16u);
+            EXPECT_EQ(ink::exl3_matrix_trellis_bytes(256u, 128u, bx2), (size_t)(128u / 16u) * (256u / 16u) * (size_t)bx2 * 16u);
+        }
+        const uint32_t invalid_bx2[] = {0u, 1u, 2u, 9u, 11u, 13u, 14u, 15u, 17u, 18u};
+        for (uint32_t bx2 : invalid_bx2) {
+            EXPECT_TRUE(!ink::exl3_is_supported_bits_x2(bx2));
+            bool threw = false;
+            try {
+                (void)ink::exl3_bits_x2_from_trellis_dim2((int64_t)bx2 * 8, "bad");
+            } catch (...) {
+                threw = true;
+            }
+            EXPECT_TRUE(threw);
+        }
+        bool threw_unaligned = false;
+        try {
+            (void)ink::exl3_bits_x2_from_trellis_dim2(20, "unaligned");
+        } catch (...) {
+            threw_unaligned = true;
+        }
+        EXPECT_TRUE(threw_unaligned);
+    });
+    run_test("deepseek_v41_arbitrary_n_routed_experts_128_192_384", []() {
+        const int expert_counts[] = {128, 192, 384};
+        for (int n_exp : expert_counts) {
+            std::string cfg_json =
+                "{\"model_type\":\"deepseek_v41\",\"vocab_size\":129280,\"hidden_size\":4096,"
+                "\"num_hidden_layers\":40,\"num_attention_heads\":32,\"head_dim\":512,"
+                "\"qk_rope_head_dim\":64,\"q_lora_rank\":1536,\"o_groups\":4,\"o_lora_rank\":512,"
+                "\"sliding_window\":128,\"moe_intermediate_size\":1536,\"n_shared_experts\":1,"
+                "\"n_routed_experts\":" + std::to_string(n_exp) + ",\"num_experts_per_tok\":6,"
+                "\"engram_layer_ids\":[1,14]}";
+            ink::DeepSeekConfig cfg = ink::DeepSeekConfig::from_hf_json(json::parse(cfg_json));
+            EXPECT_EQ(cfg.n_routed_experts, n_exp);
+            EXPECT_EQ(cfg.num_hidden_layers, 40);
+            EXPECT_EQ(cfg.encoder_layers, 20);
+            EXPECT_EQ(cfg.sliding_window, 128);
+            EXPECT_EQ(cfg.engram_index(1), 0);
+            EXPECT_EQ(cfg.engram_index(14), 1);
+            EXPECT_EQ(cfg.engram_index(2), -1);
+
+            ink::DsColdMoePlan plan = ink::DsColdMoePlan::build(40, (uint32_t)n_exp, 25, false);
+            EXPECT_TRUE(plan.active());
+            EXPECT_EQ(plan.n_experts, (uint32_t)n_exp);
+            EXPECT_EQ(plan.layers.size(), 40u);
+            EXPECT_EQ(plan.layers[0].n_hot + plan.layers[0].n_cold, (uint32_t)n_exp);
+            EXPECT_EQ(plan.layers[0].n_cold, (uint32_t)((n_exp * 25) / 100));
+        }
+    });
+#ifndef _WIN32
+    run_test("engram_honors_safetensors_index_json", []() {
+        namespace fs = std::filesystem;
+        fs::path tmp_dir = fs::temp_directory_path() / ("wg_engram_idx_test_" + std::to_string((long long)getpid()));
+        std::error_code ec;
+        fs::remove_all(tmp_dir, ec);
+        fs::create_directories(tmp_dir, ec);
+
+        auto write_st = [](const fs::path& p, const std::string& w_name, const std::vector<uint8_t>& w_bytes,
+                           const std::string& s_name, const std::vector<uint8_t>& s_bytes) {
+            std::string hdr = "{\"" + w_name + "\":{\"dtype\":\"F8_E4M3\",\"shape\":[2,32],\"data_offsets\":[0," +
+                              std::to_string(w_bytes.size()) + "]},\"" + s_name +
+                              "\":{\"dtype\":\"U8\",\"shape\":[2,1],\"data_offsets\":[" +
+                              std::to_string(w_bytes.size()) + "," +
+                              std::to_string(w_bytes.size() + s_bytes.size()) + "]}}";
+            uint64_t hlen = (uint64_t)hdr.size();
+            std::ofstream ofs(p, std::ios::binary);
+            ofs.write(reinterpret_cast<const char*>(&hlen), 8);
+            ofs.write(hdr.data(), (std::streamsize)hdr.size());
+            ofs.write(reinterpret_cast<const char*>(w_bytes.data()), (std::streamsize)w_bytes.size());
+            ofs.write(reinterpret_cast<const char*>(s_bytes.data()), (std::streamsize)s_bytes.size());
+        };
+
+        std::vector<uint8_t> good_w(64, 0x38u);
+        std::vector<uint8_t> good_s(2, 127u);
+        std::vector<uint8_t> bad_w(64, 0x48u);
+        std::vector<uint8_t> bad_s(2, 129u);
+        write_st(tmp_dir / "model-00001-of-00001.safetensors",
+                 "layers.1.engram.embed.weight", good_w,
+                 "layers.1.engram.embed.scale", good_s);
+        write_st(tmp_dir / "zz_stale_unindexed.safetensors",
+                 "layers.1.engram.embed.weight", bad_w,
+                 "layers.1.engram.embed.scale", bad_s);
+
+        {
+            std::ofstream idx(tmp_dir / "model.safetensors.index.json");
+            idx << "{\"weight_map\":{"
+                << "\"layers.1.engram.embed.weight\":\"model-00001-of-00001.safetensors\","
+                << "\"layers.1.engram.embed.scale\":\"model-00001-of-00001.safetensors\""
+                << "}}";
+        }
+
+        ink::EngramTable tbl;
+        tbl.open(tmp_dir.string(), 16);
+        EXPECT_TRUE(tbl.is_open());
+        EXPECT_TRUE(tbl.is_safetensors());
+        EXPECT_TRUE(tbl.has_layer_table(1));
+        std::vector<float> row(32, 0.0f);
+        tbl.lookup_layer_row(1, 0, row.data(), 32);
+        for (size_t i = 0; i < 32; ++i) {
+            EXPECT_TRUE(std::fabs(row[i] - 1.0f) < 1e-5f);
+        }
+        {
+            std::ofstream bad_idx(tmp_dir / "model.safetensors.index.json");
+            bad_idx << "{\"weight_map\":{"
+                    << "\"layers.1.engram.embed.weight\":\"../outside.safetensors\","
+                    << "\"layers.1.engram.embed.scale\":\"../outside.safetensors\""
+                    << "}}";
+        }
+        bool threw_trav = false;
+        try {
+            ink::EngramTable bad_tbl;
+            bad_tbl.open(tmp_dir.string(), 16);
+        } catch (...) {
+            threw_trav = true;
+        }
+        EXPECT_TRUE(threw_trav);
+        fs::remove_all(tmp_dir, ec);
+    });
+#endif
     run_test("rocm_exl3_bits_x2_unpack_and_dispatch_math", []() {
         const uint32_t valid_rates[] = {3u, 4u, 5u, 6u, 7u, 8u, 10u, 12u, 16u};
         const uint32_t invalid_rates[] = {0u, 1u, 2u, 9u, 11u, 13u, 14u, 15u, 17u, 32u};

@@ -787,27 +787,101 @@ public:
         is_safetensors_ = false;
         std::error_code ec;
         if (std::filesystem::is_directory(path, ec)) {
-            std::vector<std::string> files;
-            for (const auto& ent : std::filesystem::directory_iterator(path, ec)) {
-                if (!ent.is_regular_file()) continue;
-                auto fn = ent.path().filename().string();
-                if (fn.size() > 12 && fn.compare(fn.size() - 12, 12, ".safetensors") == 0) {
-                    files.push_back(ent.path().string());
-                }
-            }
-            std::sort(files.begin(), files.end());
-            std::unordered_map<std::string, const SafetensorsFile*> all_tensors;
-            for (const auto& f : files) {
-                auto sf = std::make_unique<SafetensorsFile>();
-                sf->open(f);
-                sf->enable_random_direct_io(f);
-                const SafetensorsFile* raw = sf.get();
-                for (const auto& kv : raw->all_meta()) {
-                    all_tensors[kv.first] = raw;
-                }
-                st_shards_.push_back(std::move(sf));
-            }
+            namespace fs = std::filesystem;
+            const fs::path dir_path(path);
+            const fs::path index_path = dir_path / "model.safetensors.index.json";
             const std::string suffix = ".engram.embed.weight";
+            const std::string scale_suffix = ".engram.embed.scale";
+            std::unordered_map<std::string, const SafetensorsFile*> all_tensors;
+
+            if (fs::is_regular_file(index_path, ec)) {
+                std::ifstream idx_f(index_path);
+                if (!idx_f) {
+                    throw std::runtime_error("Failed to open Engram safetensors index: " + index_path.string());
+                }
+                std::string idx_text((std::istreambuf_iterator<char>(idx_f)), std::istreambuf_iterator<char>());
+                auto root = json::parse(idx_text);
+                if (!root.is_object() || !root.contains("weight_map") || !root["weight_map"].is_object()) {
+                    throw std::runtime_error("Invalid model.safetensors.index.json in " + path);
+                }
+                const auto& wmap = root["weight_map"].obj;
+                const fs::path canon_dir = fs::weakly_canonical(dir_path, ec);
+                if (ec) {
+                    throw std::runtime_error("Failed to canonicalize Engram directory: " + path);
+                }
+                std::unordered_map<std::string, const SafetensorsFile*> opened_shards;
+                for (const auto& kv : wmap) {
+                    const std::string& tname = kv.first;
+                    bool is_w = tname.size() > suffix.size() &&
+                                tname.compare(tname.size() - suffix.size(), suffix.size(), suffix) == 0;
+                    bool is_s = tname.size() > scale_suffix.size() &&
+                                tname.compare(tname.size() - scale_suffix.size(), scale_suffix.size(), scale_suffix) == 0;
+                    if (!is_w && !is_s) continue;
+                    std::string rel = kv.second.as_str();
+                    if (rel.empty()) continue;
+                    fs::path rel_p(rel);
+                    if (rel_p.is_absolute()) {
+                        throw std::runtime_error("Absolute shard path rejected in Engram index: " + rel);
+                    }
+                    for (const auto& part : rel_p) {
+                        if (part == "..") {
+                            throw std::runtime_error("Path traversal rejected in Engram shard path: " + rel);
+                        }
+                    }
+                    fs::path sp = dir_path / rel_p;
+                    fs::path canon_sp = fs::weakly_canonical(sp, ec);
+                    if (ec) {
+                        throw std::runtime_error("Failed to canonicalize Engram shard path: " + rel);
+                    }
+                    auto dir_it = canon_dir.begin();
+                    auto sp_it = canon_sp.begin();
+                    bool inside = true;
+                    for (; dir_it != canon_dir.end(); ++dir_it, ++sp_it) {
+                        if (sp_it == canon_sp.end() || *dir_it != *sp_it) {
+                            inside = false;
+                            break;
+                        }
+                    }
+                    if (!inside) {
+                        throw std::runtime_error("Escaping shard path rejected in Engram index: " + rel);
+                    }
+                    auto sit = opened_shards.find(rel);
+                    const SafetensorsFile* raw = nullptr;
+                    if (sit == opened_shards.end()) {
+                        auto sf = std::make_unique<SafetensorsFile>();
+                        sf->open(canon_sp.string());
+                        sf->enable_random_direct_io(canon_sp.string());
+                        raw = sf.get();
+                        opened_shards[rel] = raw;
+                        st_shards_.push_back(std::move(sf));
+                    } else {
+                        raw = sit->second;
+                    }
+                    if (raw->has(tname)) {
+                        all_tensors[tname] = raw;
+                    }
+                }
+            } else {
+                std::vector<std::string> files;
+                for (const auto& ent : fs::directory_iterator(path, ec)) {
+                    if (!ent.is_regular_file()) continue;
+                    auto fn = ent.path().filename().string();
+                    if (fn.size() > 12 && fn.compare(fn.size() - 12, 12, ".safetensors") == 0) {
+                        files.push_back(ent.path().string());
+                    }
+                }
+                std::sort(files.begin(), files.end());
+                for (const auto& f : files) {
+                    auto sf = std::make_unique<SafetensorsFile>();
+                    sf->open(f);
+                    sf->enable_random_direct_io(f);
+                    const SafetensorsFile* raw = sf.get();
+                    for (const auto& kv : raw->all_meta()) {
+                        all_tensors[kv.first] = raw;
+                    }
+                    st_shards_.push_back(std::move(sf));
+                }
+            }
             for (const auto& kv : all_tensors) {
                 const std::string& name = kv.first;
                 if (name.size() <= suffix.size() ||
