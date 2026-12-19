@@ -2831,7 +2831,11 @@ int main(int argc, char** argv) {
             if (!bench_mode && bench_prefill == 0 && mgmodel.draft_k > 7) {
                 mgmodel.draft_k = 7;
             }
+#if defined(WARPGRID_METAL)
+            int mg_chunk = max_chunk_explicit ? max_chunk : 2048;
+#else
             int mg_chunk = max_chunk_explicit ? max_chunk : 1024;
+#endif
             mgmodel.load(model_dir, max_seq, mg_chunk, max_slots);
 
             if (bench_prefill > 0) {

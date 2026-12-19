@@ -1743,27 +1743,32 @@ kernel void mg_attn_gated_prefill(
     if (h >= p.Hq || q_base >= p.T) return;
     uint nt = min(32u, p.T - q_base);
     uint kv_head = h / (p.Hq / p.Hkv);
-    float scale = rsqrt(float(HD));
+    float scale2 = rsqrt(float(HD)) * 1.4426950408889634f;
     ulong base_slot = ulong(p.slot_id) * p.slot_stride;
 
     threadgroup bfloat sQ[32 * 128];
-    threadgroup bfloat sKV[32 * 128];
-    threadgroup float sS[32 * 32];
-    threadgroup bfloat sP[32 * 32];
+    threadgroup bfloat sKV[64 * 128];
+    threadgroup bfloat sP[32 * 64];
     threadgroup float sM[32];
     threadgroup float sL[32];
     threadgroup float sAlpha[32];
 
-    uint r_load = tid >> 2u;
-    uint c_load = (tid & 3u) * 32u;
+    uint r_load = tid >> 3u;
+    uint c_load = (tid & 7u) * 16u;
     if (r_load < nt) {
         ulong q_off = (ulong(q_base + r_load) * ulong(p.Hq) + ulong(h)) * ulong(HD) + ulong(c_load);
         device const bfloat4* qp4 = reinterpret_cast<device const bfloat4*>(q + q_off);
         threadgroup bfloat4* dst4 = reinterpret_cast<threadgroup bfloat4*>(sQ + r_load * 128u + c_load);
-        for (uint i = 0u; i < 8u; ++i) dst4[i] = bfloat4(float4(qp4[i]) * scale);
+        dst4[0] = bfloat4(float4(qp4[0]) * scale2);
+        dst4[1] = bfloat4(float4(qp4[1]) * scale2);
+        dst4[2] = bfloat4(float4(qp4[2]) * scale2);
+        dst4[3] = bfloat4(float4(qp4[3]) * scale2);
     } else {
         threadgroup bfloat4* dst4 = reinterpret_cast<threadgroup bfloat4*>(sQ + r_load * 128u + c_load);
-        for (uint i = 0u; i < 8u; ++i) dst4[i] = bfloat4(0.0bf);
+        dst4[0] = bfloat4(0.0bf);
+        dst4[1] = bfloat4(0.0bf);
+        dst4[2] = bfloat4(0.0bf);
+        dst4[3] = bfloat4(0.0bf);
     }
     if (tid < 32u) {
         sM[tid] = -FLT_MAX;
@@ -1773,15 +1778,15 @@ kernel void mg_attn_gated_prefill(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     auto tQ = tensor<threadgroup bfloat, extents<int32_t, 128, 32>, tensor_inline>(sQ, extents<int32_t, 128, 32>());
-    auto tK = tensor<threadgroup bfloat, extents<int32_t, 128, 32>, tensor_inline>(sKV, extents<int32_t, 128, 32>());
-    auto tS = tensor<threadgroup float, extents<int32_t, 32, 32>, tensor_inline>(sS, extents<int32_t, 32, 32>());
-    auto tP = tensor<threadgroup bfloat, extents<int32_t, 32, 32>, tensor_inline>(sP, extents<int32_t, 32, 32>());
-    auto tV = tensor<threadgroup bfloat, extents<int32_t, 128, 32>, tensor_inline>(sKV, extents<int32_t, 128, 32>());
+    auto tK = tensor<threadgroup bfloat, extents<int32_t, 128, 64>, tensor_inline>(sKV, extents<int32_t, 128, 64>());
+    auto tP = tensor<threadgroup bfloat, extents<int32_t, 64, 32>, tensor_inline>(sP, extents<int32_t, 64, 32>());
+    auto tV = tensor<threadgroup bfloat, extents<int32_t, 128, 64>, tensor_inline>(sKV, extents<int32_t, 128, 64>());
 
-    constexpr auto descQK = matmul2d_descriptor(32, 32, 128, false, true, true);
-    matmul2d<descQK, execution_simdgroups<4>> opQK;
-    constexpr auto descPV = matmul2d_descriptor(32, 128, 32, false, false, true, matmul2d_descriptor::mode::multiply_accumulate);
-    matmul2d<descPV, execution_simdgroups<4>> opPV;
+    constexpr auto descQK = matmul2d_descriptor(32, 64, 128, false, true, true);
+    matmul2d<descQK, execution_simdgroups<8>> opQK;
+    constexpr auto descPV = matmul2d_descriptor(32, 128, 64, false, false, true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<descPV, execution_simdgroups<8>> opPV;
+    auto cS = opQK.get_destination_cooperative_tensor<decltype(tQ), decltype(tK), float>();
     auto cO = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tV), float>();
     for (uint i = 0u; i < cO.get_capacity(); ++i) {
         if (cO.is_valid_element(i)) cO[i] = 0.0f;
@@ -1791,77 +1796,124 @@ kernel void mg_attn_gated_prefill(
     uint max_pos = p.start_pos + q_base + nt - 1u;
     uint k_begin = (p.sliding_window > 0u && min_pos >= p.sliding_window) ? (min_pos - p.sliding_window + 1u) : 0u;
     uint k_limit = max_pos + 1u;
+    uint q_row = tid >> 3u;
+    uint sub_c = tid & 7u;
+    uint j0 = sub_c * 8u;
+    uint qp = p.start_pos + q_base + q_row;
+    uint q_k_start = (p.sliding_window > 0u && qp >= p.sliding_window) ? (qp - p.sliding_window + 1u) : 0u;
 
-    for (uint kp0 = k_begin; kp0 < k_limit; kp0 += 32u) {
-        uint n_kv = min(32u, k_limit - kp0);
-        threadgroup bfloat4* kv_dst4 = reinterpret_cast<threadgroup bfloat4*>(sKV + r_load * 128u + c_load);
-        if (r_load < n_kv) {
-            uint slot_k = (kp0 + r_load) % p.kv_cap;
-            ulong off = base_slot + (ulong(slot_k) * ulong(p.Hkv) + ulong(kv_head)) * ulong(HD) + ulong(c_load);
-            device const bfloat4* kp4 = reinterpret_cast<device const bfloat4*>(k_cache + off);
-            for (uint i = 0u; i < 8u; ++i) kv_dst4[i] = kp4[i];
-        } else {
-            for (uint i = 0u; i < 8u; ++i) kv_dst4[i] = bfloat4(0.0bf);
+    for (uint kp0 = k_begin; kp0 < k_limit; kp0 += 64u) {
+        uint n_kv = min(64u, k_limit - kp0);
+        for (uint p2 = 0u; p2 < 2u; ++p2) {
+            uint rr = r_load + p2 * 32u;
+            threadgroup bfloat4* kv_dst4 = reinterpret_cast<threadgroup bfloat4*>(sKV + rr * 128u + c_load);
+            if (rr < n_kv) {
+                uint slot_k = (kp0 + rr) % p.kv_cap;
+                ulong off = base_slot + (ulong(slot_k) * ulong(p.Hkv) + ulong(kv_head)) * ulong(HD) + ulong(c_load);
+                device const bfloat4* kp4 = reinterpret_cast<device const bfloat4*>(k_cache + off);
+                kv_dst4[0] = kp4[0];
+                kv_dst4[1] = kp4[1];
+                kv_dst4[2] = kp4[2];
+                kv_dst4[3] = kp4[3];
+            } else {
+                kv_dst4[0] = bfloat4(0.0bf);
+                kv_dst4[1] = bfloat4(0.0bf);
+                kv_dst4[2] = bfloat4(0.0bf);
+                kv_dst4[3] = bfloat4(0.0bf);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        opQK.run(tQ, tK, tS);
+        opQK.run(tQ, tK, cS);
+        threadgroup float* sS = reinterpret_cast<threadgroup float*>(sKV);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = 0u; i < cS.get_capacity(); ++i) {
+            if (cS.is_valid_element(i)) {
+                auto idx = cS.get_multidimensional_index(i);
+                sS[uint(idx[1]) * 64u + uint(idx[0])] = cS[i];
+            }
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        uint q_row = tid >> 2u;
-        uint sub_c = tid & 3u;
-        uint j0 = sub_c * 8u;
         if (q_row < nt) {
-            uint qp = p.start_pos + q_base + q_row;
-            uint q_k_start = (p.sliding_window > 0u && qp >= p.sliding_window) ? (qp - p.sliding_window + 1u) : 0u;
             float vals[8];
             float m_loc = -FLT_MAX;
-            for (uint jj = 0u; jj < 8u; ++jj) {
-                uint j = j0 + jj;
-                uint kp = kp0 + j;
-                if (j < n_kv && kp >= q_k_start && kp <= qp) {
-                    float v = sS[q_row * 32u + j];
+            bool full_interior = (n_kv == 64u) && (kp0 >= q_k_start) && (kp0 + 63u <= qp);
+            if (full_interior) {
+                for (uint jj = 0u; jj < 8u; ++jj) {
+                    float v = sS[q_row * 64u + j0 + jj];
                     vals[jj] = v;
                     m_loc = max(m_loc, v);
-                } else {
-                    vals[jj] = -FLT_MAX;
+                }
+            } else {
+                for (uint jj = 0u; jj < 8u; ++jj) {
+                    uint j = j0 + jj;
+                    uint kp = kp0 + j;
+                    if (j < n_kv && kp >= q_k_start && kp <= qp) {
+                        float v = sS[q_row * 64u + j];
+                        vals[jj] = v;
+                        m_loc = max(m_loc, v);
+                    } else {
+                        vals[jj] = -FLT_MAX;
+                    }
                 }
             }
             m_loc = max(m_loc, simd_shuffle_xor(m_loc, 1u));
             m_loc = max(m_loc, simd_shuffle_xor(m_loc, 2u));
+            m_loc = max(m_loc, simd_shuffle_xor(m_loc, 4u));
             float m_old = sM[q_row];
             float m_new = max(m_old, m_loc);
-            float al = (m_old > -1e30f) ? exp(m_old - m_new) : 0.0f;
+            float al = (m_old > -1e30f) ? exp2(m_old - m_new) : 0.0f;
             float l_loc = 0.0f;
-            for (uint jj = 0u; jj < 8u; ++jj) {
-                uint j = j0 + jj;
-                uint kp = kp0 + j;
-                if (j < n_kv && kp >= q_k_start && kp <= qp) {
-                    float pr = exp(vals[jj] - m_new);
+            if (full_interior) {
+                for (uint jj = 0u; jj < 8u; ++jj) {
+                    float pr = exp2(vals[jj] - m_new);
                     l_loc += pr;
-                    sP[q_row * 32u + j] = bfloat(pr);
-                } else {
-                    sP[q_row * 32u + j] = bfloat(0.0bf);
+                    sP[q_row * 64u + j0 + jj] = bfloat(pr);
+                }
+            } else {
+                for (uint jj = 0u; jj < 8u; ++jj) {
+                    uint j = j0 + jj;
+                    uint kp = kp0 + j;
+                    if (j < n_kv && kp >= q_k_start && kp <= qp) {
+                        float pr = exp2(vals[jj] - m_new);
+                        l_loc += pr;
+                        sP[q_row * 64u + j] = bfloat(pr);
+                    } else {
+                        sP[q_row * 64u + j] = bfloat(0.0bf);
+                    }
                 }
             }
             l_loc += simd_shuffle_xor(l_loc, 1u);
             l_loc += simd_shuffle_xor(l_loc, 2u);
+            l_loc += simd_shuffle_xor(l_loc, 4u);
             if (sub_c == 0u) {
                 sAlpha[q_row] = al;
                 sM[q_row] = m_new;
                 sL[q_row] = sL[q_row] * al + l_loc;
             }
         } else {
-            for (uint jj = 0u; jj < 8u; ++jj) sP[q_row * 32u + j0 + jj] = bfloat(0.0bf);
+            for (uint jj = 0u; jj < 8u; ++jj) sP[q_row * 64u + j0 + jj] = bfloat(0.0bf);
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        if (r_load < n_kv) {
-            uint slot_k = (kp0 + r_load) % p.kv_cap;
-            ulong off = base_slot + (ulong(slot_k) * ulong(p.Hkv) + ulong(kv_head)) * ulong(HD) + ulong(c_load);
-            device const bfloat4* vp4 = reinterpret_cast<device const bfloat4*>(v_cache + off);
-            for (uint i = 0u; i < 8u; ++i) kv_dst4[i] = vp4[i];
-        } else {
-            for (uint i = 0u; i < 8u; ++i) kv_dst4[i] = bfloat4(0.0bf);
+        for (uint p2 = 0u; p2 < 2u; ++p2) {
+            uint rr = r_load + p2 * 32u;
+            threadgroup bfloat4* kv_dst4 = reinterpret_cast<threadgroup bfloat4*>(sKV + rr * 128u + c_load);
+            if (rr < n_kv) {
+                uint slot_k = (kp0 + rr) % p.kv_cap;
+                ulong off = base_slot + (ulong(slot_k) * ulong(p.Hkv) + ulong(kv_head)) * ulong(HD) + ulong(c_load);
+                device const bfloat4* vp4 = reinterpret_cast<device const bfloat4*>(v_cache + off);
+                kv_dst4[0] = vp4[0];
+                kv_dst4[1] = vp4[1];
+                kv_dst4[2] = vp4[2];
+                kv_dst4[3] = vp4[3];
+            } else {
+                kv_dst4[0] = bfloat4(0.0bf);
+                kv_dst4[1] = bfloat4(0.0bf);
+                kv_dst4[2] = bfloat4(0.0bf);
+                kv_dst4[3] = bfloat4(0.0bf);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 

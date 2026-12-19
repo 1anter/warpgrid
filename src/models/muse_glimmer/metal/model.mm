@@ -771,7 +771,7 @@ struct MuseGlimmerModel::Impl {
                         [enc setBuffer:d_attn_out offset:0 atIndex:4];
                         [enc setBytes:&attnp length:sizeof(attnp) atIndex:5];
                         [enc dispatchThreadgroups:MTLSizeMake(Hq, (T + 31u) / 32u, 1)
-                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                     } else {
                         [enc setComputePipelineState:p_attn_d];
                         [enc setBuffer:d_q offset:0 atIndex:0];
@@ -938,7 +938,7 @@ struct MuseGlimmerModel::Impl {
                     [enc setBuffer:d_attn_out offset:0 atIndex:4];
                     [enc setBytes:&attnp length:sizeof(attnp) atIndex:5];
                     [enc dispatchThreadgroups:MTLSizeMake(Hq, (T + 31u) / 32u, 1)
-                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 } else {
                     [enc setComputePipelineState:p_attn_d];
                     [enc setBuffer:d_q offset:0 atIndex:0];

@@ -11874,12 +11874,68 @@ int main() {
                     [enc2 setBuffer:bvc offset:0 atIndex:3];
                     [enc2 setBuffer:bout_p offset:0 atIndex:4];
                     [enc2 setBytes:&attnp length:sizeof(attnp) atIndex:5];
-                    [enc2 dispatchThreadgroups:MTLSizeMake(Hq, (T + 31u) / 32u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    [enc2 dispatchThreadgroups:MTLSizeMake(Hq, (T + 31u) / 32u, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                     [enc2 endEncoding];
                     EXPECT_TRUE(g_ctx.run_cb(cb2));
                     const uint16_t* got_p = (const uint16_t*)bout_p.contents;
                     for (size_t i = 0; i < hq.size(); ++i) {
                         EXPECT_TRUE(std::fabs(bf16_to_f32(got_p[i]) - bf16_to_f32(got_o[i])) < 4e-2f);
+                    }
+                }
+
+                {
+                    const uint32_t T2 = 96u, kv_cap2 = 128u, sw2 = 80u;
+                    std::vector<uint16_t> hq2(T2 * Hq * HD), hk2(T2 * Hkv * HD), hv2(T2 * Hkv * HD), hg2(T2 * Hq * HD);
+                    for (size_t i = 0; i < hq2.size(); ++i) {
+                        hq2[i] = f32_to_bf16(fdist(rng));
+                        hg2[i] = f32_to_bf16(fdist(rng));
+                    }
+                    for (size_t i = 0; i < hk2.size(); ++i) {
+                        hk2[i] = f32_to_bf16(fdist(rng));
+                        hv2[i] = f32_to_bf16(fdist(rng));
+                    }
+                    auto bq2 = g_ctx.buf(hq2.size() * 2u, hq2.data());
+                    auto bk2 = g_ctx.buf(hk2.size() * 2u, hk2.data());
+                    auto bv2 = g_ctx.buf(hv2.size() * 2u, hv2.data());
+                    auto bg2 = g_ctx.buf(hg2.size() * 2u, hg2.data());
+                    auto bkc2 = g_ctx.buf(kv_cap2 * Hkv * HD * 2u);
+                    auto bvc2 = g_ctx.buf(kv_cap2 * Hkv * HD * 2u);
+                    auto bout_d2 = g_ctx.buf(hq2.size() * 2u);
+                    auto bout_p2 = g_ctx.buf(hq2.size() * 2u);
+                    MgQkRopeParams qkp2{T2, 0u, Hq, Hkv, HD, kv_cap2, 0u, (uint64_t)kv_cap2 * Hkv * HD, 500000.0f, 1e-5f, 3.87f};
+                    MgAttnParams attnp2{T2, 0u, Hq, Hkv, HD, kv_cap2, sw2, 0u, (uint64_t)kv_cap2 * Hkv * HD};
+                    id<MTLCommandBuffer> cb3 = [g_ctx.q commandBuffer];
+                    id<MTLComputeCommandEncoder> enc3 = [cb3 computeCommandEncoder];
+                    [enc3 setComputePipelineState:p_qk];
+                    [enc3 setBuffer:bq2 offset:0 atIndex:0];
+                    [enc3 setBuffer:bk2 offset:0 atIndex:1];
+                    [enc3 setBuffer:bv2 offset:0 atIndex:2];
+                    [enc3 setBuffer:bkc2 offset:0 atIndex:3];
+                    [enc3 setBuffer:bvc2 offset:0 atIndex:4];
+                    [enc3 setBytes:&qkp2 length:sizeof(qkp2) atIndex:5];
+                    [enc3 dispatchThreadgroups:MTLSizeMake(Hq + Hkv, T2, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    [enc3 setComputePipelineState:p_attn];
+                    [enc3 setBuffer:bq2 offset:0 atIndex:0];
+                    [enc3 setBuffer:bg2 offset:0 atIndex:1];
+                    [enc3 setBuffer:bkc2 offset:0 atIndex:2];
+                    [enc3 setBuffer:bvc2 offset:0 atIndex:3];
+                    [enc3 setBuffer:bout_d2 offset:0 atIndex:4];
+                    [enc3 setBytes:&attnp2 length:sizeof(attnp2) atIndex:5];
+                    [enc3 dispatchThreadgroups:MTLSizeMake(Hq, T2, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    [enc3 setComputePipelineState:p_attn_p];
+                    [enc3 setBuffer:bq2 offset:0 atIndex:0];
+                    [enc3 setBuffer:bg2 offset:0 atIndex:1];
+                    [enc3 setBuffer:bkc2 offset:0 atIndex:2];
+                    [enc3 setBuffer:bvc2 offset:0 atIndex:3];
+                    [enc3 setBuffer:bout_p2 offset:0 atIndex:4];
+                    [enc3 setBytes:&attnp2 length:sizeof(attnp2) atIndex:5];
+                    [enc3 dispatchThreadgroups:MTLSizeMake(Hq, (T2 + 31u) / 32u, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    [enc3 endEncoding];
+                    EXPECT_TRUE(g_ctx.run_cb(cb3));
+                    const uint16_t* gd2 = (const uint16_t*)bout_d2.contents;
+                    const uint16_t* gp2 = (const uint16_t*)bout_p2.contents;
+                    for (size_t i = 0; i < hq2.size(); ++i) {
+                        EXPECT_TRUE(std::fabs(bf16_to_f32(gp2[i]) - bf16_to_f32(gd2[i])) < 4e-2f);
                     }
                 }
             }
