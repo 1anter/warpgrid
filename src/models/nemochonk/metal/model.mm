@@ -10,13 +10,17 @@
 #include "metal/kernels_source_embed.hpp"
 #endif
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 namespace ink {
@@ -88,6 +92,26 @@ inline float bf16_bits_to_f32(uint16_t h) {
     return f;
 }
 
+inline void nc_pread_exact(int fd, void* dst, size_t nbytes, int64_t offset) {
+    uint8_t* out = reinterpret_cast<uint8_t*>(dst);
+    size_t got = 0;
+    while (got < nbytes) {
+        size_t chunk = std::min<size_t>(nbytes - got, size_t(128u) << 20);
+        ssize_t r = ::pread(fd, out + got, chunk, static_cast<off_t>(offset + static_cast<int64_t>(got)));
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) throw std::runtime_error("NemoChonk Metal Cold-MoE pread failed");
+        got += static_cast<size_t>(r);
+    }
+}
+
+inline void st_read_nocache(const SafetensorsFile& st, const std::string& name, void* dst, size_t nbytes) {
+    auto rs = st.resolve(name);
+    if (rs.nbytes != nbytes) {
+        throw std::runtime_error("Tensor size mismatch for " + name + ": expected " + std::to_string(nbytes) + ", got " + std::to_string(rs.nbytes));
+    }
+    nc_pread_exact(rs.fd_nocache, dst, nbytes, rs.file_offset);
+}
+
 struct MetalLinearWeight {
     id<MTLBuffer> bf16 = nil;
     id<MTLBuffer> fp8 = nil;
@@ -96,6 +120,26 @@ struct MetalLinearWeight {
     int rows = 0;
     int cols = 0;
     bool is_mxfp8() const { return fp8 != nil && (scale_f32 != nil || scale_u8 != nil); }
+};
+
+struct ColdSliceLoc {
+    size_t shard_idx = 0;
+    int64_t file_offset = 0;
+    size_t nbytes = 0;
+};
+
+struct ColdExpertLoc {
+    ColdSliceLoc w1;
+    ColdSliceLoc w1s;
+    ColdSliceLoc w2;
+    ColdSliceLoc w2s;
+};
+
+struct MetalColdCache {
+    std::vector<int32_t> slot_expert;
+    std::vector<uint64_t> slot_stamp;
+    std::vector<ColdExpertLoc> cold_locs;
+    uint64_t tick = 0;
 };
 
 struct MetalBlockWeights {
@@ -144,6 +188,7 @@ struct MetalBlockWeights {
     id<MTLBuffer> exp_w1_scale = nil;
     id<MTLBuffer> exp_w2 = nil;
     id<MTLBuffer> exp_w2_scale = nil;
+    MetalColdCache cold_cache;
 };
 
 struct MetalMtpWeights {
@@ -255,6 +300,7 @@ struct NemoChonkModel::Impl {
     id<MTLBuffer> d_dense_inter = nil;
     id<MTLBuffer> d_router_logits = nil;
     id<MTLBuffer> d_moe_ids = nil;
+    id<MTLBuffer> d_moe_slot_ids = nil;
     id<MTLBuffer> d_moe_wts = nil;
     id<MTLBuffer> d_h_lat = nil;
     id<MTLBuffer> d_moe_inter = nil;
@@ -278,13 +324,53 @@ struct NemoChonkModel::Impl {
     size_t idx_cache_slot_bytes = 0;
     size_t kv_cache_slot_bytes = 0;
     size_t total_alloc_bytes = 0;
+    NemoChonkColdMoePlan cold_plan;
+    std::vector<int> cold_fds;
+    std::vector<id<MTLBuffer>> all_bufs;
+    id residency_set = nil;
+    uint64_t* cold_hits_ptr = nullptr;
+    uint64_t* cold_misses_ptr = nullptr;
+
+    ~Impl() {
+        if (@available(macOS 15.0, *)) {
+            if (residency_set) {
+                id<MTLResidencySet> rset = (id<MTLResidencySet>)residency_set;
+                if (queue) [queue removeResidencySet:rset];
+                [rset endResidency];
+                residency_set = nil;
+            }
+        }
+        for (int fd : cold_fds) {
+            if (fd >= 0) ::close(fd);
+        }
+        cold_fds.clear();
+    }
 
     id<MTLBuffer> alloc_buf(size_t bytes) {
         size_t sz = std::max<size_t>(bytes, 16u);
         id<MTLBuffer> b = [dev newBufferWithLength:sz options:MTLResourceStorageModeShared];
         if (!b) throw std::runtime_error("NemoChonk Metal allocation failed for " + std::to_string(sz) + " bytes");
         total_alloc_bytes += sz;
+        all_bufs.push_back(b);
         return b;
+    }
+
+    void commit_residency_set() {
+        if (@available(macOS 15.0, *)) {
+            MTLResidencySetDescriptor* rdesc = [[MTLResidencySetDescriptor alloc] init];
+            rdesc.initialCapacity = (NSUInteger)all_bufs.size();
+            NSError* rerr = nil;
+            id<MTLResidencySet> rset = [dev newResidencySetWithDescriptor:rdesc error:&rerr];
+            if (rset) {
+                for (id<MTLBuffer> b : all_bufs) {
+                    [rset addAllocation:b];
+                }
+                [rset requestResidency];
+                [rset commit];
+                [queue addResidencySet:rset];
+                residency_set = rset;
+            }
+        }
     }
 
     id<MTLComputePipelineState> load_pso(const char* name) {
@@ -360,10 +446,10 @@ struct NemoChonkModel::Impl {
         id<MTLBuffer> buf = alloc_buf(total * sizeof(float));
         float* dst = reinterpret_cast<float*>(buf.contents);
         if (ti.dtype == "F32") {
-            st.read_into(name, dst, total * sizeof(float));
+            st_read_nocache(st, name, dst, total * sizeof(float));
         } else if (ti.dtype == "BF16") {
             std::vector<uint16_t> raw(total);
-            st.read_into(name, raw.data(), total * sizeof(uint16_t));
+            st_read_nocache(st, name, raw.data(), total * sizeof(uint16_t));
             for (size_t i = 0; i < total; ++i) dst[i] = bf16_bits_to_f32(raw[i]);
         } else {
             throw std::runtime_error("Unsupported dtype for f32 upload (" + name + "): " + ti.dtype);
@@ -374,10 +460,10 @@ struct NemoChonkModel::Impl {
     void read_bf16_into(const SafetensorsFile& st, const std::string& name, uint16_t* dst, size_t count) {
         const auto& ti = st.info(name);
         if (ti.dtype == "BF16") {
-            st.read_into(name, dst, count * sizeof(uint16_t));
+            st_read_nocache(st, name, dst, count * sizeof(uint16_t));
         } else if (ti.dtype == "F32") {
             std::vector<float> src(count);
-            st.read_into(name, src.data(), count * sizeof(float));
+            st_read_nocache(st, name, src.data(), count * sizeof(float));
             for (size_t i = 0; i < count; ++i) {
                 uint32_t u = 0;
                 std::memcpy(&u, &src[i], 4);
@@ -434,7 +520,7 @@ struct NemoChonkModel::Impl {
         if (ti.dtype == "F8_E4M3") {
             size_t n = (size_t)rows * (size_t)cols;
             w.fp8 = alloc_buf(n);
-            st.read_into(w_name, w.fp8.contents, n);
+            st_read_nocache(st, w_name, w.fp8.contents, n);
             std::string s_name = st.has(base_name + ".weight_scale")
                 ? (base_name + ".weight_scale")
                 : (base_name + ".qscale_weight");
@@ -442,7 +528,7 @@ struct NemoChonkModel::Impl {
             size_t sn = (size_t)rows * (size_t)(cols / 32);
             if (si.dtype == "U8") {
                 w.scale_u8 = alloc_buf(sn);
-                st.read_into(s_name, w.scale_u8.contents, sn);
+                st_read_nocache(st, s_name, w.scale_u8.contents, sn);
             } else {
                 w.scale_f32 = upload_f32(st, s_name);
             }
@@ -494,18 +580,18 @@ struct NemoChonkModel::Impl {
             size_t r_off = 0;
             for (const auto& pt : parts) {
                 size_t pn = (size_t)pt.second * (size_t)cols;
-                st.read_into(pt.first + ".weight", dst + r_off * (size_t)cols, pn);
+                st_read_nocache(st, pt.first + ".weight", dst + r_off * (size_t)cols, pn);
                 std::string sn = st.has(pt.first + ".weight_scale") ? (pt.first + ".weight_scale") : (pt.first + ".qscale_weight");
                 size_t psn = (size_t)pt.second * s_cols;
                 if (all_su8) {
-                    st.read_into(sn, reinterpret_cast<uint8_t*>(w.scale_u8.contents) + r_off * s_cols, psn);
+                    st_read_nocache(st, sn, reinterpret_cast<uint8_t*>(w.scale_u8.contents) + r_off * s_cols, psn);
                 } else {
                     const auto& si = st.info(sn);
                     float* sdst = reinterpret_cast<float*>(w.scale_f32.contents) + r_off * s_cols;
-                    if (si.dtype == "F32") st.read_into(sn, sdst, psn * sizeof(float));
+                    if (si.dtype == "F32") st_read_nocache(st, sn, sdst, psn * sizeof(float));
                     else {
                         std::vector<uint16_t> raw(psn);
-                        st.read_into(sn, raw.data(), psn * sizeof(uint16_t));
+                        st_read_nocache(st, sn, raw.data(), psn * sizeof(uint16_t));
                         for (size_t i = 0; i < psn; ++i) sdst[i] = bf16_bits_to_f32(raw[i]);
                     }
                 }
@@ -694,17 +780,297 @@ struct NemoChonkModel::Impl {
         [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
 
-    void encode_moe_routed(
-        id<MTLComputeCommandEncoder> enc,
+    void load_cold_misses_parallel(
+        MetalBlockWeights& bw,
+        const std::vector<std::pair<int, int>>& miss_loads) {
+        if (miss_loads.empty()) return;
+        uint8_t* p_w1 = reinterpret_cast<uint8_t*>(bw.exp_w1.contents);
+        uint8_t* p_w1s = reinterpret_cast<uint8_t*>(bw.exp_w1_scale.contents);
+        uint8_t* p_w2 = reinterpret_cast<uint8_t*>(bw.exp_w2.contents);
+        uint8_t* p_w2s = reinterpret_cast<uint8_t*>(bw.exp_w2_scale.contents);
+        const auto& cp = cold_plan;
+        const auto& locs = bw.cold_cache.cold_locs;
+        std::atomic<bool> failed{false};
+        std::mutex err_mu;
+        std::string err_msg;
+
+        auto load_one = [&](size_t idx) {
+            if (failed.load(std::memory_order_relaxed)) return;
+            int dst_slot = miss_loads[idx].first;
+            int cold_idx = miss_loads[idx].second;
+            const auto& loc = locs[(size_t)cold_idx];
+            try {
+                nc_pread_exact(cold_fds[loc.w1.shard_idx], p_w1 + (size_t)dst_slot * cp.w1_bytes, cp.w1_bytes, loc.w1.file_offset);
+                nc_pread_exact(cold_fds[loc.w1s.shard_idx], p_w1s + (size_t)dst_slot * cp.w1s_bytes, cp.w1s_bytes, loc.w1s.file_offset);
+                nc_pread_exact(cold_fds[loc.w2.shard_idx], p_w2 + (size_t)dst_slot * cp.w2_bytes, cp.w2_bytes, loc.w2.file_offset);
+                nc_pread_exact(cold_fds[loc.w2s.shard_idx], p_w2s + (size_t)dst_slot * cp.w2s_bytes, cp.w2s_bytes, loc.w2s.file_offset);
+            } catch (const std::exception& e) {
+                std::lock_guard<std::mutex> lk(err_mu);
+                if (!failed.exchange(true)) err_msg = e.what();
+            }
+        };
+
+        if (miss_loads.size() == 1u) {
+            load_one(0u);
+        } else {
+            dispatch_apply(miss_loads.size(), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t idx) {
+                load_one(idx);
+            });
+        }
+        if (failed.load()) {
+            throw std::runtime_error("NemoChonk Metal Cold-MoE NVMe read failed: " + err_msg);
+        }
+    }
+
+    bool resolve_cold_slots(MetalBlockWeights& bw, int tok_offset, int T_sub, int K) {
+        const int n = T_sub * K;
+        const int base = tok_offset * K;
+        const int32_t* h_ids = reinterpret_cast<const int32_t*>(d_moe_ids.contents) + base;
+        int32_t* h_slots = reinterpret_cast<int32_t*>(d_moe_slot_ids.contents) + base;
+
+        if (T_sub > 1) {
+            std::vector<int32_t> uniq;
+            uniq.reserve((size_t)cold_plan.n_dyn_slots);
+            for (int i = 0; i < n; ++i) {
+                int32_t e = h_ids[i];
+                if (e < cold_plan.n_hot || e >= cold_plan.e_count) continue;
+                int32_t ci = e - cold_plan.n_hot;
+                bool seen = false;
+                for (int32_t u : uniq) {
+                    if (u == ci) { seen = true; break; }
+                }
+                if (!seen) {
+                    if ((int)uniq.size() >= cold_plan.n_dyn_slots) return false;
+                    uniq.push_back(ci);
+                }
+            }
+        }
+
+        auto& cc = bw.cold_cache;
+        std::vector<uint8_t> locked((size_t)cold_plan.n_dyn_slots, 0u);
+        for (int i = 0; i < n; ++i) {
+            int32_t e = h_ids[i];
+            if (e < cold_plan.n_hot || e >= cold_plan.e_count) continue;
+            int32_t ci = e - cold_plan.n_hot;
+            for (int s = 0; s < cold_plan.n_dyn_slots; ++s) {
+                if (cc.slot_expert[(size_t)s] == ci) {
+                    locked[(size_t)s] = 1u;
+                    break;
+                }
+            }
+        }
+
+        std::vector<std::pair<int, int>> miss_loads;
+        for (int i = 0; i < n; ++i) {
+            int32_t e = h_ids[i];
+            if (e < 0 || e >= cold_plan.e_count) {
+                h_slots[i] = -1;
+                continue;
+            }
+            if (e < cold_plan.n_hot) {
+                h_slots[i] = e;
+                if (cold_hits_ptr) ++(*cold_hits_ptr);
+                continue;
+            }
+            int32_t ci = e - cold_plan.n_hot;
+            int hit = -1;
+            for (int s = 0; s < cold_plan.n_dyn_slots; ++s) {
+                if (cc.slot_expert[(size_t)s] == ci) {
+                    hit = s;
+                    break;
+                }
+            }
+            if (hit < 0) {
+                if (cold_misses_ptr) ++(*cold_misses_ptr);
+                int victim = -1;
+                for (int s = 0; s < cold_plan.n_dyn_slots; ++s) {
+                    if (locked[(size_t)s]) continue;
+                    if (victim < 0 || cc.slot_stamp[(size_t)s] < cc.slot_stamp[(size_t)victim]) {
+                        victim = s;
+                    }
+                }
+                if (victim < 0) victim = 0;
+                miss_loads.push_back({cold_plan.n_hot + victim, ci});
+                cc.slot_expert[(size_t)victim] = ci;
+                hit = victim;
+            } else {
+                if (cold_hits_ptr) ++(*cold_hits_ptr);
+            }
+            locked[(size_t)hit] = 1u;
+            cc.slot_stamp[(size_t)hit] = ++cc.tick;
+            h_slots[i] = cold_plan.n_hot + hit;
+        }
+
+        load_cold_misses_parallel(bw, miss_loads);
+        return true;
+    }
+
+    void run_cold_moe_prefill(
         const NemoChonkConfig& cfg,
-        const MetalBlockWeights& bw,
+        MetalBlockWeights& bw,
+        int T) {
+        const int K = cfg.moe.num_experts_per_tok;
+        const int I = cfg.moe.expert_hidden_dim;
+        const int D_lat = cfg.moe.expert_latent_dim;
+        const int vram_slots = cold_plan.n_hot + cold_plan.n_dyn_slots;
+        const size_t n = (size_t)T * (size_t)K;
+
+        const int32_t* h_ids = reinterpret_cast<const int32_t*>(d_moe_ids.contents);
+        int32_t* d_slots = reinterpret_cast<int32_t*>(d_moe_slot_ids.contents);
+        std::memset(d_moe_pair_out.contents, 0, n * (size_t)D_lat * sizeof(float));
+
+        std::vector<int32_t> uniq_cold;
+        std::vector<uint8_t> seen_cold((size_t)cold_plan.n_cold, 0u);
+        bool has_hot = false;
+        for (size_t i = 0; i < n; ++i) {
+            int32_t e = h_ids[i];
+            if (e >= 0 && e < cold_plan.n_hot) {
+                d_slots[i] = e;
+                has_hot = true;
+                if (cold_hits_ptr) ++(*cold_hits_ptr);
+            } else {
+                d_slots[i] = -1;
+                if (e >= cold_plan.n_hot && e < cold_plan.e_count) {
+                    int32_t ci = e - cold_plan.n_hot;
+                    if (!seen_cold[(size_t)ci]) {
+                        seen_cold[(size_t)ci] = 1u;
+                        uniq_cold.push_back(ci);
+                    }
+                }
+            }
+        }
+
+        auto run_grouped_wave = [&]() {
+            id<MTLCommandBuffer> wcb = [queue commandBuffer];
+            id<MTLComputeCommandEncoder> wenc = [wcb computeCommandEncoder];
+
+            NcMoeGroupSortParams sp{(uint32_t)T, (uint32_t)K, (uint32_t)vram_slots};
+            [wenc setComputePipelineState:p_moe_sort];
+            [wenc setBuffer:d_moe_slot_ids offset:0 atIndex:0];
+            [wenc setBuffer:d_moe_exp_offsets offset:0 atIndex:1];
+            [wenc setBuffer:d_moe_sorted_pairs offset:0 atIndex:2];
+            [wenc setBuffer:d_moe_active_exps offset:0 atIndex:3];
+            [wenc setBuffer:d_moe_active_count offset:0 atIndex:4];
+            [wenc setBytes:&sp length:sizeof(sp) atIndex:5];
+            [wenc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            NcMoeGroupedW1Params w1p{(uint32_t)T, (uint32_t)K, (uint32_t)vram_slots, (uint32_t)I, (uint32_t)D_lat, cfg.clamped_relu2_scale};
+            [wenc setComputePipelineState:p_moe_w1_grp];
+            [wenc setBuffer:d_h_lat offset:0 atIndex:0];
+            [wenc setBuffer:d_moe_exp_offsets offset:0 atIndex:1];
+            [wenc setBuffer:d_moe_sorted_pairs offset:0 atIndex:2];
+            [wenc setBuffer:d_moe_active_exps offset:0 atIndex:3];
+            [wenc setBuffer:d_moe_active_count offset:0 atIndex:4];
+            [wenc setBuffer:bw.exp_w1 offset:0 atIndex:5];
+            [wenc setBuffer:bw.exp_w1_scale offset:0 atIndex:6];
+            [wenc setBuffer:d_moe_inter offset:0 atIndex:7];
+            [wenc setBytes:&w1p length:sizeof(w1p) atIndex:8];
+            [wenc dispatchThreadgroups:MTLSizeMake((I + 63) / 64, vram_slots, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+            NcMoeGroupedW2Params w2p{(uint32_t)T, (uint32_t)K, (uint32_t)vram_slots, (uint32_t)D_lat, (uint32_t)I};
+            [wenc setComputePipelineState:p_moe_w2_grp];
+            [wenc setBuffer:d_moe_inter offset:0 atIndex:0];
+            [wenc setBuffer:d_moe_exp_offsets offset:0 atIndex:1];
+            [wenc setBuffer:d_moe_sorted_pairs offset:0 atIndex:2];
+            [wenc setBuffer:d_moe_active_exps offset:0 atIndex:3];
+            [wenc setBuffer:d_moe_active_count offset:0 atIndex:4];
+            [wenc setBuffer:d_moe_wts offset:0 atIndex:5];
+            [wenc setBuffer:bw.exp_w2 offset:0 atIndex:6];
+            [wenc setBuffer:bw.exp_w2_scale offset:0 atIndex:7];
+            [wenc setBuffer:d_moe_pair_out offset:0 atIndex:8];
+            [wenc setBytes:&w2p length:sizeof(w2p) atIndex:9];
+            [wenc dispatchThreadgroups:MTLSizeMake((D_lat + 63) / 64, vram_slots, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+            [wenc endEncoding];
+            commit_and_wait(wcb);
+        };
+
+        if (has_hot) {
+            run_grouped_wave();
+        }
+
+        auto& cc = bw.cold_cache;
+        std::vector<uint8_t> is_cached((size_t)cold_plan.n_cold, 0u);
+        for (int s = 0; s < cold_plan.n_dyn_slots; ++s) {
+            int32_t ci = cc.slot_expert[(size_t)s];
+            if (ci >= 0 && ci < cold_plan.n_cold) is_cached[(size_t)ci] = 1u;
+        }
+        std::stable_partition(uniq_cold.begin(), uniq_cold.end(), [&](int32_t ci) {
+            return is_cached[(size_t)ci] != 0u;
+        });
+
+        std::vector<int32_t> cold_to_slot((size_t)cold_plan.n_cold, -1);
+        const int wave_cap = std::max(1, cold_plan.n_dyn_slots);
+        for (size_t w0 = 0; w0 < uniq_cold.size(); w0 += (size_t)wave_cap) {
+            size_t w1 = std::min(uniq_cold.size(), w0 + (size_t)wave_cap);
+            std::vector<uint8_t> locked((size_t)cold_plan.n_dyn_slots, 0u);
+            for (size_t wi = w0; wi < w1; ++wi) {
+                int32_t ci = uniq_cold[wi];
+                for (int s = 0; s < cold_plan.n_dyn_slots; ++s) {
+                    if (cc.slot_expert[(size_t)s] == ci) {
+                        locked[(size_t)s] = 1u;
+                        break;
+                    }
+                }
+            }
+            std::vector<std::pair<int, int>> miss_loads;
+            std::fill(cold_to_slot.begin(), cold_to_slot.end(), -1);
+            for (size_t wi = w0; wi < w1; ++wi) {
+                int32_t ci = uniq_cold[wi];
+                int hit = -1;
+                for (int s = 0; s < cold_plan.n_dyn_slots; ++s) {
+                    if (cc.slot_expert[(size_t)s] == ci) {
+                        hit = s;
+                        break;
+                    }
+                }
+                if (hit < 0) {
+                    if (cold_misses_ptr) ++(*cold_misses_ptr);
+                    int victim = -1;
+                    for (int s = 0; s < cold_plan.n_dyn_slots; ++s) {
+                        if (locked[(size_t)s]) continue;
+                        if (victim < 0 || cc.slot_stamp[(size_t)s] < cc.slot_stamp[(size_t)victim]) {
+                            victim = s;
+                        }
+                    }
+                    if (victim < 0) victim = 0;
+                    miss_loads.push_back({cold_plan.n_hot + victim, ci});
+                    cc.slot_expert[(size_t)victim] = ci;
+                    hit = victim;
+                } else {
+                    if (cold_hits_ptr) ++(*cold_hits_ptr);
+                }
+                locked[(size_t)hit] = 1u;
+                cc.slot_stamp[(size_t)hit] = ++cc.tick;
+                cold_to_slot[(size_t)ci] = cold_plan.n_hot + hit;
+            }
+            load_cold_misses_parallel(bw, miss_loads);
+            for (size_t i = 0; i < n; ++i) {
+                int32_t e = h_ids[i];
+                if (e >= cold_plan.n_hot && e < cold_plan.e_count) {
+                    int32_t ci = e - cold_plan.n_hot;
+                    d_slots[i] = cold_to_slot[(size_t)ci];
+                } else {
+                    d_slots[i] = -1;
+                }
+            }
+            run_grouped_wave();
+        }
+    }
+
+    void run_moe_routed(
+        __strong id<MTLCommandBuffer>& cb,
+        __strong id<MTLComputeCommandEncoder>& enc,
+        const NemoChonkConfig& cfg,
+        MetalBlockWeights& bw,
+        id<MTLBuffer> moe_in,
         int T) {
         const int E = cfg.moe.num_experts;
         const int K = cfg.moe.num_experts_per_tok;
         const int I = cfg.moe.expert_hidden_dim;
         const int D_lat = cfg.moe.expert_latent_dim;
 
-        encode_linear_bf16_f32(enc, T, d_sc_norm, 0, bw.gate_w, d_router_logits, 0, E, cfg.dim);
+        encode_linear_bf16_f32(enc, T, moe_in, 0, bw.gate_w, d_router_logits, 0, E, cfg.dim);
         NcRouterParams rtp{
             (uint32_t)T, (uint32_t)E, (uint32_t)K, cfg.moe.routed_scale,
             bw.router_biases != nil ? 1u : 0u,
@@ -718,9 +1084,61 @@ struct NemoChonkModel::Impl {
         [enc setBytes:&rtp length:sizeof(rtp) atIndex:4];
         [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-        encode_linear(enc, T, d_sc_norm, 0, bw.down_proj, d_h_lat, 0, false);
+        encode_linear(enc, T, moe_in, 0, bw.down_proj, d_h_lat, 0, false);
 
-        if (T >= 16) {
+        if (cold_plan.n_cold > 0) {
+            [enc endEncoding];
+            commit_and_wait(cb);
+            if (T > 4) {
+                run_cold_moe_prefill(cfg, bw, T);
+                cb = [queue commandBuffer];
+                enc = [cb computeCommandEncoder];
+                NcMoeW2Params rp2{(uint32_t)T, (uint32_t)K, (uint32_t)D_lat, (uint32_t)I};
+                [enc setComputePipelineState:p_moe_reduce];
+                [enc setBuffer:d_moe_pair_out offset:0 atIndex:0];
+                [enc setBuffer:d_y_lat offset:0 atIndex:1];
+                [enc setBytes:&rp2 length:sizeof(rp2) atIndex:2];
+                [enc dispatchThreadgroups:MTLSizeMake((D_lat + 255) / 256, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            } else {
+                int t0 = 0;
+                while (t0 < T) {
+                    int t_sub = std::min(4, T - t0);
+                    if (!resolve_cold_slots(bw, t0, t_sub, K)) {
+                        t_sub = 1;
+                        resolve_cold_slots(bw, t0, 1, K);
+                    }
+                    cb = [queue commandBuffer];
+                    enc = [cb computeCommandEncoder];
+
+                    NcMoeW1Params w1p{(uint32_t)t_sub, (uint32_t)K, (uint32_t)I, (uint32_t)D_lat, cfg.clamped_relu2_scale};
+                    [enc setComputePipelineState:p_moe_w1];
+                    [enc setBuffer:d_h_lat offset:(size_t)t0 * (size_t)D_lat * 2u atIndex:0];
+                    [enc setBuffer:d_moe_slot_ids offset:(size_t)t0 * (size_t)K * 4u atIndex:1];
+                    [enc setBuffer:bw.exp_w1 offset:0 atIndex:2];
+                    [enc setBuffer:bw.exp_w1_scale offset:0 atIndex:3];
+                    [enc setBuffer:d_moe_inter offset:0 atIndex:4];
+                    [enc setBytes:&w1p length:sizeof(w1p) atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake((I + 15) / 16, K, t_sub) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                    NcMoeW2Params w2p{(uint32_t)t_sub, (uint32_t)K, (uint32_t)D_lat, (uint32_t)I};
+                    [enc setComputePipelineState:p_moe_w2];
+                    [enc setBuffer:d_moe_inter offset:0 atIndex:0];
+                    [enc setBuffer:d_moe_slot_ids offset:(size_t)t0 * (size_t)K * 4u atIndex:1];
+                    [enc setBuffer:d_moe_wts offset:(size_t)t0 * (size_t)K * 4u atIndex:2];
+                    [enc setBuffer:bw.exp_w2 offset:0 atIndex:3];
+                    [enc setBuffer:bw.exp_w2_scale offset:0 atIndex:4];
+                    [enc setBuffer:d_y_lat offset:(size_t)t0 * (size_t)D_lat * 2u atIndex:5];
+                    [enc setBytes:&w2p length:sizeof(w2p) atIndex:6];
+                    [enc dispatchThreadgroups:MTLSizeMake(D_lat, t_sub, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                    t0 += t_sub;
+                    if (t0 < T) {
+                        [enc endEncoding];
+                        commit_and_wait(cb);
+                    }
+                }
+            }
+        } else if (T >= 16) {
             NcMoeGroupSortParams sp{(uint32_t)T, (uint32_t)K, (uint32_t)E};
             [enc setComputePipelineState:p_moe_sort];
             [enc setBuffer:d_moe_ids offset:0 atIndex:0];
@@ -923,7 +1341,8 @@ struct NemoChonkModel::Impl {
     }
 
     void encode_mtp_step(
-        id<MTLComputeCommandEncoder> enc,
+        __strong id<MTLCommandBuffer>& cb,
+        __strong id<MTLComputeCommandEncoder>& enc,
         const NemoChonkConfig& cfg,
         int max_seq_len,
         int T, int mtp_pos,
@@ -935,7 +1354,7 @@ struct NemoChonkModel::Impl {
         if (!mtp.loaded || T <= 0) return;
         const int D = cfg.dim;
         const float eps = cfg.norm_eps;
-        const auto& ml = mtp.layer;
+        auto& ml = mtp.layer;
 
         NcEmbedRowsParams erp{(uint32_t)T, (uint32_t)D};
         [enc setComputePipelineState:p_embed_rows];
@@ -959,7 +1378,9 @@ struct NemoChonkModel::Impl {
         encode_linear(enc, T, d_mtp_eh, 0, mtp.mtp_linear, d_mtp_res, 0, false);
 
         encode_rmsnorm(enc, d_mtp_res, 0, ml.attn_norm, d_norm, 0, T, D, eps);
-        encode_rmsnorm(enc, d_mtp_res, 0, ml.sc_norm, d_sc_norm, 0, T, D, eps);
+        if (ml.sc_norm != nil) {
+            encode_rmsnorm(enc, d_mtp_res, 0, ml.sc_norm, d_sc_norm, 0, T, D, eps);
+        }
 
         encode_dsa_mixer(
             enc, cfg, ml,
@@ -980,7 +1401,8 @@ struct NemoChonkModel::Impl {
         encode_linear(enc, T, d_norm, 0, ml.shared_w1, d_dense_inter, 0, false, cfg.clamped_relu2_scale);
         encode_linear(enc, T, d_dense_inter, 0, ml.shared_w2, d_shared_out, 0, false);
 
-        encode_moe_routed(enc, cfg, ml, T);
+        id<MTLBuffer> moe_in = (ml.sc_norm != nil) ? d_sc_norm : d_norm;
+        run_moe_routed(cb, enc, cfg, ml, moe_in, T);
 
         NcResAddParams rap2{(uint32_t)(T * D), 1u};
         [enc setComputePipelineState:p_res_add];
@@ -1091,7 +1513,7 @@ struct NemoChonkModel::Impl {
     }
 
     void encode_forward_chunk(
-        id<MTLCommandBuffer> cb,
+        __strong id<MTLCommandBuffer>& cb,
         const NemoChonkConfig& cfg,
         int max_seq_len,
         bool spec_enabled,
@@ -1112,7 +1534,7 @@ struct NemoChonkModel::Impl {
         [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
         for (size_t b = 0; b < blocks.size(); ++b) {
-            const auto& bw = blocks[b];
+            auto& bw = blocks[b];
             if (bw.spec.ffn == NemoChonkFfnType::MoE) {
                 encode_wide_read2(enc, d_streams, bw.attn_read_logit, bw.attn_norm, d_norm, bw.sc_read_logit, bw.sc_norm, d_sc_norm, T, D, R, eps);
             } else {
@@ -1144,7 +1566,7 @@ struct NemoChonkModel::Impl {
                 encode_wide_read(enc, d_streams, 0, bw.ffn_read_logit, bw.ffn_norm, d_norm, 0, T, D, R, eps);
                 encode_linear(enc, T, d_norm, 0, bw.shared_w1, d_dense_inter, 0, false, cfg.clamped_relu2_scale);
                 encode_linear(enc, T, d_dense_inter, 0, bw.shared_w2, d_shared_out, 0, false);
-                encode_moe_routed(enc, cfg, bw, T);
+                run_moe_routed(cb, enc, cfg, bw, d_sc_norm, T);
                 encode_wide_write(enc, d_streams, d_ffn_out, d_shared_out, bw.ffn_write_logit, bw.ffn_ret_logit, T, D, R, cfg.max_forget);
             }
         }
@@ -1162,12 +1584,12 @@ struct NemoChonkModel::Impl {
         if (mtp.loaded && !save_verify_ckpts) {
             encode_wide_read(enc, d_streams, 0, final_read_logit, final_norm, d_mtp_h, 0, T, D, R, eps);
             if (start_pos > 0) {
-                encode_mtp_step(enc, cfg, max_seq_len, 1, start_pos - 1, d_tok_ids, 0,
+                encode_mtp_step(cb, enc, cfg, max_seq_len, 1, start_pos - 1, d_tok_ids, 0,
                                 mtp_last_hidden, (size_t)slot_id * (size_t)D * 2u,
                                 d_mtp_res, 0, nil, 0, slot_id);
             }
             if (T > 1) {
-                encode_mtp_step(enc, cfg, max_seq_len, T - 1, start_pos, d_tok_ids, sizeof(int32_t),
+                encode_mtp_step(cb, enc, cfg, max_seq_len, T - 1, start_pos, d_tok_ids, sizeof(int32_t),
                                 d_mtp_h, 0, d_mtp_res, 0, nil, 0, slot_id);
             }
             [enc endEncoding];
@@ -1201,7 +1623,7 @@ struct NemoChonkModel::Impl {
     }
 
     void encode_batch_decode_step(
-        id<MTLCommandBuffer> cb,
+        __strong id<MTLCommandBuffer>& cb,
         const NemoChonkConfig& cfg,
         int max_seq_len,
         int B, int max_pos_in_batch,
@@ -1220,7 +1642,7 @@ struct NemoChonkModel::Impl {
         [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
         for (size_t b = 0; b < blocks.size(); ++b) {
-            const auto& bw = blocks[b];
+            auto& bw = blocks[b];
             if (bw.spec.ffn == NemoChonkFfnType::MoE) {
                 encode_wide_read2(enc, d_streams, bw.attn_read_logit, bw.attn_norm, d_norm, bw.sc_read_logit, bw.sc_norm, d_sc_norm, B, D, R, eps);
             } else {
@@ -1251,7 +1673,7 @@ struct NemoChonkModel::Impl {
                 encode_wide_read(enc, d_streams, 0, bw.ffn_read_logit, bw.ffn_norm, d_norm, 0, B, D, R, eps);
                 encode_linear(enc, B, d_norm, 0, bw.shared_w1, d_dense_inter, 0, false, cfg.clamped_relu2_scale);
                 encode_linear(enc, B, d_dense_inter, 0, bw.shared_w2, d_shared_out, 0, false);
-                encode_moe_routed(enc, cfg, bw, B);
+                run_moe_routed(cb, enc, cfg, bw, d_sc_norm, B);
                 encode_wide_write(enc, d_streams, d_ffn_out, d_shared_out, bw.ffn_write_logit, bw.ffn_ret_logit, B, D, R, cfg.max_forget);
             }
         }
@@ -1289,6 +1711,10 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
         num_kv_blocks = max_blocks_per_seq * max_slots;
 
         impl->init_metal();
+        impl->cold_hits_ptr = &cold_hits;
+        impl->cold_misses_ptr = &cold_misses;
+        cold_hits = 0;
+        cold_misses = 0;
 
         SafetensorsFile st;
         st.open(model_path);
@@ -1398,22 +1824,6 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
                 std::string sw2 = require_block_tensor(st, ms, fs, "shared_experts.w2.weight");
                 bw.shared_w1 = impl->upload_linear(st, sw1.substr(0, sw1.size() - std::strlen(".weight")), cfg.moe.expert_hidden_dim, D, fast_fp8);
                 bw.shared_w2 = impl->upload_linear(st, sw2.substr(0, sw2.size() - std::strlen(".weight")), D, cfg.moe.expert_hidden_dim, fast_fp8);
-
-                bw.exp_w1 = impl->alloc_buf((size_t)E * w1_bytes);
-                bw.exp_w1_scale = impl->alloc_buf((size_t)E * w1s_bytes);
-                bw.exp_w2 = impl->alloc_buf((size_t)E * w2_bytes);
-                bw.exp_w2_scale = impl->alloc_buf((size_t)E * w2s_bytes);
-                uint8_t* p_w1 = reinterpret_cast<uint8_t*>(bw.exp_w1.contents);
-                uint8_t* p_w1s = reinterpret_cast<uint8_t*>(bw.exp_w1_scale.contents);
-                uint8_t* p_w2 = reinterpret_cast<uint8_t*>(bw.exp_w2.contents);
-                uint8_t* p_w2s = reinterpret_cast<uint8_t*>(bw.exp_w2_scale.contents);
-                for (int e = 0; e < E; ++e) {
-                    std::string ep = "experts." + std::to_string(e) + ".";
-                    st.read_into(require_block_tensor(st, ms, fs, ep + "w1.weight"), p_w1 + (size_t)e * w1_bytes, w1_bytes);
-                    st.read_into(require_block_tensor(st, ms, fs, ep + "w1.weight_scale"), p_w1s + (size_t)e * w1s_bytes, w1s_bytes);
-                    st.read_into(require_block_tensor(st, ms, fs, ep + "w2.weight"), p_w2 + (size_t)e * w2_bytes, w2_bytes);
-                    st.read_into(require_block_tensor(st, ms, fs, ep + "w2.weight_scale"), p_w2s + (size_t)e * w2s_bytes, w2s_bytes);
-                }
             }
         }
 
@@ -1430,6 +1840,7 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
             ml.spec.mixer = NemoChonkMixerType::DSA;
             ml.spec.dsa_sharing = NemoChonkDsaSharing::Full;
             ml.spec.ffn = NemoChonkFfnType::MoE;
+            ml.spec.moe_idx = cfg.num_moe_blocks;
 
             std::string mp = "mtp_layers.0";
             ml.attn_norm = impl->upload_bf16(st, mp + ".attention_norm.weight");
@@ -1451,7 +1862,9 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
             ml.idx_k_norm_b = impl->upload_bf16(st, ip + ".k_norm.bias");
 
             ml.ffn_norm = impl->upload_bf16(st, mp + ".ffn_norm.weight");
-            ml.sc_norm = impl->upload_bf16(st, mp + ".shortcut_moe_pre_norm.weight");
+            if (st.has(mp + ".shortcut_moe_pre_norm.weight")) {
+                ml.sc_norm = impl->upload_bf16(st, mp + ".shortcut_moe_pre_norm.weight");
+            }
             ml.gate_w = impl->upload_bf16(st, mp + ".gate.weight");
             if (st.has(mp + ".router_biases")) ml.router_biases = impl->upload_f32(st, mp + ".router_biases");
             ml.down_proj = impl->upload_linear(st, mp + ".routed_expert_down_proj", cfg.moe.expert_latent_dim, D, fast_fp8);
@@ -1459,22 +1872,6 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
             ml.up_proj = impl->upload_linear(st, mp + ".routed_expert_up_proj", D, cfg.moe.expert_latent_dim, fast_fp8);
             ml.shared_w1 = impl->upload_linear(st, mp + ".shared_experts.w1", cfg.moe.expert_hidden_dim, D, fast_fp8);
             ml.shared_w2 = impl->upload_linear(st, mp + ".shared_experts.w2", D, cfg.moe.expert_hidden_dim, fast_fp8);
-
-            ml.exp_w1 = impl->alloc_buf((size_t)E * w1_bytes);
-            ml.exp_w1_scale = impl->alloc_buf((size_t)E * w1s_bytes);
-            ml.exp_w2 = impl->alloc_buf((size_t)E * w2_bytes);
-            ml.exp_w2_scale = impl->alloc_buf((size_t)E * w2s_bytes);
-            uint8_t* p_w1 = reinterpret_cast<uint8_t*>(ml.exp_w1.contents);
-            uint8_t* p_w1s = reinterpret_cast<uint8_t*>(ml.exp_w1_scale.contents);
-            uint8_t* p_w2 = reinterpret_cast<uint8_t*>(ml.exp_w2.contents);
-            uint8_t* p_w2s = reinterpret_cast<uint8_t*>(ml.exp_w2_scale.contents);
-            for (int e = 0; e < E; ++e) {
-                std::string ep = mp + ".experts." + std::to_string(e) + ".";
-                st.read_into(ep + "w1.weight", p_w1 + (size_t)e * w1_bytes, w1_bytes);
-                st.read_into(ep + "w1.weight_scale", p_w1s + (size_t)e * w1s_bytes, w1s_bytes);
-                st.read_into(ep + "w2.weight", p_w2 + (size_t)e * w2_bytes, w2_bytes);
-                st.read_into(ep + "w2.weight_scale", p_w2s + (size_t)e * w2s_bytes, w2s_bytes);
-            }
         }
 
         if (!mtp.loaded) {
@@ -1566,6 +1963,7 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
         impl->d_dense_inter = impl->alloc_buf((size_t)Tmax * (size_t)max_inter * 2u);
         impl->d_router_logits = impl->alloc_buf((size_t)Tmax * (size_t)E * 4u);
         impl->d_moe_ids = impl->alloc_buf((size_t)Tmax * (size_t)cfg.moe.num_experts_per_tok * 4u);
+        impl->d_moe_slot_ids = impl->alloc_buf((size_t)Tmax * (size_t)cfg.moe.num_experts_per_tok * 4u);
         impl->d_moe_wts = impl->alloc_buf((size_t)Tmax * (size_t)cfg.moe.num_experts_per_tok * 4u);
         impl->d_h_lat = impl->alloc_buf((size_t)Tmax * (size_t)cfg.moe.expert_latent_dim * 2u);
         impl->d_moe_inter = impl->alloc_buf((size_t)Tmax * (size_t)cfg.moe.num_experts_per_tok * (size_t)cfg.moe.expert_hidden_dim * 2u);
@@ -1590,17 +1988,123 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
             impl->d_mtp_tok = impl->alloc_buf((size_t)kMaxVerifyT * 4u);
         }
 
+        const size_t rec_ws = (size_t)[impl->dev recommendedMaxWorkingSetSize];
+        const size_t safe_budget = (rec_ws > 0u) ? (size_t)((double)rec_ws * 0.80) : (86ull * 1024ull * 1024ull * 1024ull);
+        const int num_moe_layers = cfg.num_moe_blocks + (mtp.loaded ? 1 : 0);
+        const size_t raw_exp_bytes = w1_bytes + w1s_bytes + w2_bytes + w2s_bytes;
+        const NemoChonkMetalColdBudget cold_budget = nemochonk_plan_metal_cold_moe(
+            cold_moe_pct, E, num_moe_layers, cfg.moe.num_experts_per_tok,
+            raw_exp_bytes, impl->total_alloc_bytes, safe_budget);
+        if (!cold_budget.fits) {
+            double fixed_gb = (double)impl->total_alloc_bytes / (1024.0 * 1024.0 * 1024.0);
+            double min_exp_gb = (double)((size_t)cold_budget.dyn_slots * (size_t)num_moe_layers * raw_exp_bytes) / (1024.0 * 1024.0 * 1024.0);
+            double bud_gb = (double)safe_budget / (1024.0 * 1024.0 * 1024.0);
+            throw std::runtime_error(
+                "NemoChonk Metal Cold-MoE budget exceeded: fixed=" + std::to_string(fixed_gb) +
+                " GB + min_expert_cache=" + std::to_string(min_exp_gb) +
+                " GB > safe_budget=" + std::to_string(bud_gb) +
+                " GB (try --fast-fp8 or a smaller --max-seq)");
+        }
+        impl->cold_plan = NemoChonkColdMoePlan::make(
+            E, cold_budget.cold_pct, cfg.moe.expert_hidden_dim, cfg.moe.expert_latent_dim,
+            cold_budget.dyn_slots);
+
+        std::vector<std::string> cold_shard_paths;
+        if (impl->cold_plan.n_cold > 0) {
+            cold_shard_paths.reserve(st.num_shards());
+            for (size_t si = 0; si < st.num_shards(); ++si) {
+                cold_shard_paths.push_back(st.shard_path(si));
+            }
+        }
+
+        auto resolve_cold_slice = [&](const std::string& tname, size_t expected_bytes) -> ColdSliceLoc {
+            auto rs = st.resolve(tname);
+            if (rs.nbytes != expected_bytes) {
+                throw std::runtime_error("Cold-MoE tensor size mismatch for " + tname + ": expected " + std::to_string(expected_bytes) + ", got " + std::to_string(rs.nbytes));
+            }
+            return ColdSliceLoc{rs.shard_idx, rs.file_offset, rs.nbytes};
+        };
+
+        auto load_routed_experts = [&](MetalBlockWeights& target, auto&& tname_fn) {
+            const auto& cp = impl->cold_plan;
+            const int vram_slots = cp.n_hot + cp.n_dyn_slots;
+            target.exp_w1 = impl->alloc_buf((size_t)vram_slots * cp.w1_bytes);
+            target.exp_w1_scale = impl->alloc_buf((size_t)vram_slots * cp.w1s_bytes);
+            target.exp_w2 = impl->alloc_buf((size_t)vram_slots * cp.w2_bytes);
+            target.exp_w2_scale = impl->alloc_buf((size_t)vram_slots * cp.w2s_bytes);
+            uint8_t* p_w1 = reinterpret_cast<uint8_t*>(target.exp_w1.contents);
+            uint8_t* p_w1s = reinterpret_cast<uint8_t*>(target.exp_w1_scale.contents);
+            uint8_t* p_w2 = reinterpret_cast<uint8_t*>(target.exp_w2.contents);
+            uint8_t* p_w2s = reinterpret_cast<uint8_t*>(target.exp_w2_scale.contents);
+            for (int e = 0; e < cp.n_hot; ++e) {
+                st_read_nocache(st, tname_fn(e, "w1.weight"), p_w1 + (size_t)e * cp.w1_bytes, cp.w1_bytes);
+                st_read_nocache(st, tname_fn(e, "w1.weight_scale"), p_w1s + (size_t)e * cp.w1s_bytes, cp.w1s_bytes);
+                st_read_nocache(st, tname_fn(e, "w2.weight"), p_w2 + (size_t)e * cp.w2_bytes, cp.w2_bytes);
+                st_read_nocache(st, tname_fn(e, "w2.weight_scale"), p_w2s + (size_t)e * cp.w2s_bytes, cp.w2s_bytes);
+            }
+            if (cp.n_cold > 0) {
+                target.cold_cache.slot_expert.assign((size_t)cp.n_dyn_slots, -1);
+                target.cold_cache.slot_stamp.assign((size_t)cp.n_dyn_slots, 0u);
+                target.cold_cache.cold_locs.resize((size_t)cp.n_cold);
+                target.cold_cache.tick = 0u;
+                for (int c = 0; c < cp.n_cold; ++c) {
+                    int e = cp.n_hot + c;
+                    auto& loc = target.cold_cache.cold_locs[(size_t)c];
+                    loc.w1 = resolve_cold_slice(tname_fn(e, "w1.weight"), cp.w1_bytes);
+                    loc.w1s = resolve_cold_slice(tname_fn(e, "w1.weight_scale"), cp.w1s_bytes);
+                    loc.w2 = resolve_cold_slice(tname_fn(e, "w2.weight"), cp.w2_bytes);
+                    loc.w2s = resolve_cold_slice(tname_fn(e, "w2.weight_scale"), cp.w2s_bytes);
+                }
+            }
+        };
+
+        for (size_t b = 0; b < impl->blocks.size(); ++b) {
+            auto& bw = impl->blocks[b];
+            if (bw.spec.ffn != NemoChonkFfnType::MoE) continue;
+            int ms = bw.spec.mixer_sublayer;
+            int fs = bw.spec.ffn_sublayer;
+            load_routed_experts(bw, [&](int e, const char* sfx) {
+                return require_block_tensor(st, ms, fs, "experts." + std::to_string(e) + "." + sfx);
+            });
+        }
+        if (mtp.loaded) {
+            std::string mp = "mtp_layers.0";
+            load_routed_experts(impl->mtp.layer, [&](int e, const char* sfx) {
+                return mp + ".experts." + std::to_string(e) + "." + sfx;
+            });
+        }
+        st.close_all();
+        if (!cold_shard_paths.empty()) {
+            impl->cold_fds.assign(cold_shard_paths.size(), -1);
+            for (size_t si = 0; si < cold_shard_paths.size(); ++si) {
+                int fd = ::open(cold_shard_paths[si].c_str(), O_RDONLY);
+                if (fd < 0) throw std::runtime_error("Failed to open shard for Cold-MoE: " + cold_shard_paths[si]);
+#ifdef F_NOCACHE
+                (void)::fcntl(fd, F_NOCACHE, 1);
+#endif
+                impl->cold_fds[si] = fd;
+            }
+        }
+        impl->commit_residency_set();
+
         auto t1 = std::chrono::steady_clock::now();
         model_load_s = std::chrono::duration<double>(t1 - t0).count();
-        fprintf(stderr, "[nemochonk-metal] Loaded %zu blocks (%d GDP, %d DSA, %d MoE, %d Dense, mtp=%d, ngram=%d, fast_fp8=%d, lm_fp8=%d) in %.2f s | Metal alloc=%.2f GB | max_seq=%d slots=%d\n",
-                impl->blocks.size(), cfg.num_gdp_blocks, cfg.num_dsa_blocks, cfg.num_moe_blocks, cfg.num_dense_ffn_blocks,
+        fprintf(stderr, "[nemochonk-metal] Loaded %zu blocks (%d GDP, %d DSA, %d MoE [hot=%d cold=%d dyn=%d], %d Dense, mtp=%d, ngram=%d, fast_fp8=%d, lm_fp8=%d) in %.2f s | Metal alloc=%.2f GB (budget=%.2f GB) | max_seq=%d slots=%d\n",
+                impl->blocks.size(), cfg.num_gdp_blocks, cfg.num_dsa_blocks, cfg.num_moe_blocks,
+                impl->cold_plan.n_hot, impl->cold_plan.n_cold, impl->cold_plan.n_dyn_slots,
+                cfg.num_dense_ffn_blocks,
                 mtp.loaded ? 1 : 0, spec_ngram ? 1 : 0, fast_fp8 ? 1 : 0, lm_head.is_mxfp8() ? 1 : 0,
-                model_load_s, (double)impl->total_alloc_bytes / (1024.0 * 1024.0 * 1024.0), max_seq_len, max_slots);
+                model_load_s, (double)impl->total_alloc_bytes / (1024.0 * 1024.0 * 1024.0),
+                (double)safe_budget / (1024.0 * 1024.0 * 1024.0), max_seq_len, max_slots);
     }
 }
 
 void NemoChonkModel::reset_cache(int slot_id) {
     if (slot_id < 0 || slot_id >= max_slots) return;
+    if (slot_id == 0) {
+        cold_hits = 0;
+        cold_misses = 0;
+    }
     auto& sf = impl->slot_flags[(size_t)slot_id];
     sf.verify_pending = false;
     sf.last_draft_skipped_mtp = false;
@@ -1799,7 +2303,7 @@ int NemoChonkModel::try_draft_tokens(int32_t anchor_tok, int anchor_pos, int num
             id<MTLBuffer> prev_h = (i == 0) ? impl->mtp_last_hidden : impl->d_mtp_h;
             size_t prev_off = (i == 0) ? slot_h_off : 0u;
             int mpos = std::max(0, anchor_pos - 1 + i);
-            impl->encode_mtp_step(enc, cfg, max_seq_len, 1, mpos,
+            impl->encode_mtp_step(cb, enc, cfg, max_seq_len, 1, mpos,
                                   impl->d_tok_ids, (size_t)i * sizeof(int32_t),
                                   prev_h, prev_off, impl->d_mtp_h, 0, nil, 0, slot_id);
         }
@@ -1810,7 +2314,7 @@ int NemoChonkModel::try_draft_tokens(int32_t anchor_tok, int anchor_pos, int num
             id<MTLBuffer> prev_h = (i == 0) ? impl->mtp_last_hidden : impl->d_mtp_h;
             size_t prev_off = (i == 0) ? slot_h_off : 0u;
             int mpos = std::max(0, anchor_pos - 1 + i);
-            impl->encode_mtp_step(enc, cfg, max_seq_len, 1, mpos,
+            impl->encode_mtp_step(cb, enc, cfg, max_seq_len, 1, mpos,
                                   in_tok, in_off, prev_h, prev_off,
                                   impl->d_mtp_h, 0, impl->d_mtp_tok, (size_t)produced * sizeof(int32_t), slot_id);
             ++produced;
@@ -1902,12 +2406,12 @@ void NemoChonkModel::commit_dspark_context(int count, int start_pos, int slot_id
             id<MTLCommandBuffer> cb = [impl->queue commandBuffer];
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
             if (skip_flag && start_pos > 0) {
-                impl->encode_mtp_step(enc, cfg, max_seq_len, 1, start_pos - 1,
+                impl->encode_mtp_step(cb, enc, cfg, max_seq_len, 1, start_pos - 1,
                                       impl->d_tok_ids, 0, impl->mtp_last_hidden, slot_h_off,
                                       impl->d_mtp_h, 0, nil, 0, slot_id);
             }
             if (acc > 0) {
-                impl->encode_mtp_step(enc, cfg, max_seq_len, acc, start_pos,
+                impl->encode_mtp_step(cb, enc, cfg, max_seq_len, acc, start_pos,
                                       impl->d_tok_ids, sizeof(int32_t), impl->d_verify_h, 0,
                                       impl->d_mtp_h, 0, nil, 0, slot_id);
             }

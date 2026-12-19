@@ -532,7 +532,7 @@ struct NemoChonkColdMoePlan {
     static NemoChonkColdMoePlan make(int e_count, int cold_pct, int expert_hidden_dim, int expert_latent_dim, int min_dyn_slots = 16) {
         NemoChonkColdMoePlan p;
         p.e_count = e_count;
-        p.cold_pct = std::clamp(cold_pct, 0, 50);
+        p.cold_pct = std::clamp(cold_pct, 0, 100);
         p.n_cold = (p.cold_pct > 0) ? ((e_count * p.cold_pct) / 100) : 0;
         p.n_hot = e_count - p.n_cold;
         int cap = std::max(16, min_dyn_slots);
@@ -550,6 +550,55 @@ struct NemoChonkColdMoePlan {
         return p;
     }
 };
+
+struct NemoChonkMetalColdBudget {
+    int cold_pct = 0;
+    int dyn_slots = 0;
+    bool fits = true;
+};
+
+inline NemoChonkMetalColdBudget nemochonk_plan_metal_cold_moe(
+    int requested_cold_pct,
+    int num_experts,
+    int num_moe_layers,
+    int num_experts_per_tok,
+    size_t expert_bytes,
+    size_t non_expert_bytes,
+    size_t safe_budget_bytes) {
+    NemoChonkMetalColdBudget out{};
+    if (num_experts <= 0 || num_moe_layers <= 0 || expert_bytes == 0) return out;
+    const size_t per_slot_all_layers = (size_t)num_moe_layers * expert_bytes;
+    const size_t total_exp_bytes = (size_t)num_experts * per_slot_all_layers;
+    if (requested_cold_pct <= 0 && non_expert_bytes + total_exp_bytes <= safe_budget_bytes) {
+        return out;
+    }
+    const size_t avail_exp_bytes = (safe_budget_bytes > non_expert_bytes) ? (safe_budget_bytes - non_expert_bytes) : 0u;
+    const int min_slots = std::min(num_experts, std::max(16, num_experts_per_tok));
+    const int max_slots_per_layer = (int)(avail_exp_bytes / per_slot_all_layers);
+    if (max_slots_per_layer < min_slots) {
+        out.cold_pct = 100;
+        out.dyn_slots = min_slots;
+        out.fits = false;
+        return out;
+    }
+    const int budget_slots = std::clamp(max_slots_per_layer, min_slots, num_experts);
+    if (requested_cold_pct > 0) {
+        out.cold_pct = std::clamp(requested_cold_pct, 1, 100);
+        int n_cold = (num_experts * out.cold_pct) / 100;
+        int n_hot = num_experts - n_cold;
+        if (n_hot + min_slots > budget_slots) {
+            out.cold_pct = 100;
+            out.dyn_slots = std::min(num_experts, budget_slots);
+        } else {
+            int spare = budget_slots - n_hot;
+            out.dyn_slots = std::min(n_cold, std::max(min_slots, spare));
+        }
+    } else {
+        out.cold_pct = 100;
+        out.dyn_slots = std::min(num_experts, budget_slots);
+    }
+    return out;
+}
 
 inline uint8_t nemochonk_f32_to_fp8_e4m3(float v) {
     if (!std::isfinite(v)) return 0x7Fu;

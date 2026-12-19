@@ -26900,6 +26900,49 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(std::fabs(ink::nemochonk_cold_moe_hit_rate(90, 10) - 0.90) < 1e-6);
         EXPECT_TRUE(std::fabs(ink::nemochonk_cold_moe_hit_rate(0, 0) - 1.0) < 1e-6);
     });
+    run_test("nemochonk_metal_cold_moe_auto_budget_and_high_pct", []() {
+        auto cold85 = ink::NemoChonkColdMoePlan::make(512, 85, 7168, 1536, 64);
+        EXPECT_EQ(cold85.cold_pct, 85);
+        EXPECT_EQ(cold85.n_cold, 435);
+        EXPECT_EQ(cold85.n_hot, 77);
+        EXPECT_EQ(cold85.n_dyn_slots, 64);
+
+        auto cold100 = ink::NemoChonkColdMoePlan::make(512, 100, 7168, 1536, 72);
+        EXPECT_EQ(cold100.cold_pct, 100);
+        EXPECT_EQ(cold100.n_hot, 0);
+        EXPECT_EQ(cold100.n_cold, 512);
+        EXPECT_EQ(cold100.n_dyn_slots, 72);
+
+        const size_t gb = 1024ull * 1024ull * 1024ull;
+        const size_t exp_bytes = cold100.raw_expert_bytes;
+
+        auto nano_fit = ink::nemochonk_plan_metal_cold_moe(
+            0, 512, 23, 8, 3342336ull, 20ull * gb, 98ull * gb);
+        EXPECT_EQ(nano_fit.cold_pct, 0);
+        EXPECT_EQ(nano_fit.dyn_slots, 0);
+
+        auto flash_bf16 = ink::nemochonk_plan_metal_cold_moe(
+            0, 512, 37, 10, exp_bytes, 67ull * gb, 98ull * gb);
+        EXPECT_EQ(flash_bf16.cold_pct, 100);
+        EXPECT_TRUE(flash_bf16.dyn_slots >= 60 && flash_bf16.dyn_slots <= 80);
+        EXPECT_TRUE(67ull * gb + (size_t)flash_bf16.dyn_slots * 37ull * exp_bytes <= 98ull * gb);
+
+        auto flash_fp8 = ink::nemochonk_plan_metal_cold_moe(
+            0, 512, 37, 10, exp_bytes, 38ull * gb, 98ull * gb);
+        EXPECT_EQ(flash_fp8.cold_pct, 100);
+        EXPECT_TRUE(flash_fp8.dyn_slots > flash_bf16.dyn_slots);
+        EXPECT_TRUE(38ull * gb + (size_t)flash_fp8.dyn_slots * 37ull * exp_bytes <= 98ull * gb);
+
+        auto flash_explicit = ink::nemochonk_plan_metal_cold_moe(
+            85, 512, 37, 10, exp_bytes, 38ull * gb, 98ull * gb);
+        EXPECT_EQ(flash_explicit.cold_pct, 85);
+        EXPECT_TRUE(flash_explicit.dyn_slots >= 16);
+        EXPECT_TRUE(flash_explicit.fits);
+
+        auto flash_oom = ink::nemochonk_plan_metal_cold_moe(
+            0, 512, 37, 10, exp_bytes, 38ull * gb, 40ull * gb);
+        EXPECT_TRUE(!flash_oom.fits);
+    });
     run_test("deepseek_engram_meta_fallback_to_model_dir", []() {
         namespace fs = std::filesystem;
         const fs::path base = fs::temp_directory_path() / "wg_test_engram_fallback";

@@ -2417,7 +2417,7 @@ int main(int argc, char** argv) {
             nmodel.tp_master = tp_master;
             nmodel.cold_moe_pct = ds_cold_moe.cold_pct;
             nmodel.moe_nvme_dir = ds_cold_moe.nvme_dir;
-#if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
+#if !defined(WARPGRID_ROCM)
             nmodel.rank_cache_dir = rank_cache_dir;
 #endif
             nmodel.draft_k = draft_k;
@@ -2486,7 +2486,7 @@ int main(int argc, char** argv) {
                 double dec_s = std::chrono::duration<double>(d1 - d0).count();
                 int dec_n = (int)gen.size() > 1 ? (int)gen.size() - 1 : 0;
                 double mean_acc = total_spec_steps > 0 ? (double)total_spec_accepted / total_spec_steps : 0.0;
-#if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
+#if !defined(WARPGRID_ROCM)
                 double nc_cold_hit = ink::nemochonk_cold_moe_hit_rate(nmodel.cold_hits, nmodel.cold_misses) * 100.0;
 #else
                 double nc_cold_hit = 100.0;

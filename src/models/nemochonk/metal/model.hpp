@@ -29,8 +29,12 @@ public:
     std::string tp_master = "127.0.0.1:29500";
     int cold_moe_pct = 0;
     std::string moe_nvme_dir;
+    std::string rank_cache_dir;
     bool fast_fp8 = false;
     bool spec_ngram = false;
+    bool use_cuda_graph = false;
+    uint64_t cold_hits = 0;
+    uint64_t cold_misses = 0;
     double model_load_s = 0.0;
     static constexpr int kMaxVerifyT = 4;
 
