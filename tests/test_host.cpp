@@ -126,6 +126,7 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "models/qwen4/loop_sidecar.hpp"
 #include "models/ergo/config.hpp"
 #include "models/muse_glimmer/config.hpp"
+#include "models/nemochonk/config.hpp"
 #include "models/ergo/hicache.hpp"
 #include "models/ergo/hot_experts.hpp"
 #include "models/ergo/cuda/cpu_expert.hpp"
@@ -26396,6 +26397,457 @@ int main(int argc, char** argv) {
             R"({"model":"muse-test","stream":false,"temperature":0.0,"max_tokens":4,"messages":[{"role":"user","content":"go"}]})");
         auto jlen = json::parse(len_resp);
         EXPECT_EQ(jlen["choices"].arr[0]["message"]["content"].as_str(), "Hi <atem:func");
+    });
+    run_test("nemochonk_config_nano_and_flash", []() {
+        const std::string nano_json = R"({
+            "dim": 3072,
+            "n_layers": 72,
+            "head_dim": 256,
+            "hidden_dim": 12288,
+            "n_heads": 16,
+            "n_kv_heads": 1,
+            "norm_eps": 1e-05,
+            "vocab_size": 262144,
+            "max_position_embeddings": 1048576,
+            "hybrid_layer_pattern": "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-",
+            "squared_relu_tanh_clamp_scale": 16.0,
+            "unemb_logits_in_fp32": true,
+            "gdp": {
+                "n_qk_heads": 24,
+                "n_v_heads": 24,
+                "qk_head_dim": 128,
+                "v_head_dim": 64,
+                "conv_kernel_size": 4,
+                "output_gate": "mamba2",
+                "decay": { "activation": "softplus", "lower_bound": null },
+                "num_householder": 3
+            },
+            "dsa": {
+                "topk": 2048,
+                "n_heads": 4,
+                "head_dim": 128,
+                "norm_eps": 1e-06,
+                "sharing": "off,off,off,off,off,full,off,off,off,off,off,off,full,off,off,off,off,off,off,off,off,full,off,off,off,off,off,off,off,off,full,off,off,off,off,off,off,off,off,full,off,off,off,off,off,off,off,off,full,off,off,off,off,off,off,off,off,full,off,off,off,off,off,off,full,off,off,off,off,off,off,off",
+                "fp8_indexer": true,
+                "fp8_kv_cache": true
+            },
+            "moe": {
+                "num_experts": 512,
+                "num_experts_per_tok": 10,
+                "routed_scale": 3.16,
+                "expert_hidden_dim": 4096,
+                "num_shared_experts": 1,
+                "expert_latent_dim": 768,
+                "expert_latent_rms_norm": true,
+                "shortcut_moe_pos1": true,
+                "router_bias_space": "score"
+            },
+            "residual": {
+                "wide_residual": {
+                    "num_residuals": 3,
+                    "retention": { "max_forget": 0.1 }
+                }
+            }
+        })";
+        auto cfg = ink::NemoChonkConfig::from_json_str(nano_json);
+        EXPECT_EQ(cfg.dim, 3072);
+        EXPECT_EQ(cfg.n_layers, 72);
+        EXPECT_EQ(cfg.head_dim, 256);
+        EXPECT_EQ(cfg.hidden_dim, 12288);
+        EXPECT_EQ(cfg.n_heads, 16);
+        EXPECT_EQ(cfg.n_kv_heads, 1);
+        EXPECT_EQ(cfg.vocab_size, 262144);
+        EXPECT_EQ(cfg.num_residuals, 3);
+        EXPECT_TRUE(std::fabs(cfg.max_forget - 0.1f) < 1e-6f);
+        EXPECT_TRUE(std::fabs(cfg.clamped_relu2_scale - 16.0f) < 1e-6f);
+        EXPECT_TRUE(cfg.unemb_logits_in_fp32);
+        EXPECT_EQ(cfg.gdp.n_qk_heads, 24);
+        EXPECT_EQ(cfg.gdp.n_v_heads, 24);
+        EXPECT_EQ(cfg.gdp.qk_head_dim, 128);
+        EXPECT_EQ(cfg.gdp.v_head_dim, 64);
+        EXPECT_EQ(cfg.gdp.conv_kernel_size, 4);
+        EXPECT_EQ(cfg.gdp.num_householder, 3);
+        EXPECT_EQ(cfg.dsa.topk, 2048);
+        EXPECT_EQ(cfg.dsa.n_heads, 4);
+        EXPECT_EQ(cfg.dsa.head_dim, 128);
+        EXPECT_TRUE(cfg.dsa.fp8_indexer);
+        EXPECT_TRUE(cfg.dsa.fp8_kv_cache);
+        EXPECT_EQ(cfg.moe.num_experts, 512);
+        EXPECT_EQ(cfg.moe.num_experts_per_tok, 10);
+        EXPECT_TRUE(std::fabs(cfg.moe.routed_scale - 3.16f) < 1e-5f);
+        EXPECT_EQ(cfg.moe.expert_hidden_dim, 4096);
+        EXPECT_EQ(cfg.moe.expert_latent_dim, 768);
+        EXPECT_EQ(cfg.moe.router_bias_space, ink::NemoChonkRouterBiasSpace::Score);
+        EXPECT_EQ((int)cfg.sublayer_blocks.size(), 72);
+        EXPECT_EQ(cfg.sublayer_blocks[0], 0);
+        EXPECT_EQ(cfg.sublayer_blocks[1], 0);
+        EXPECT_EQ(cfg.sublayer_blocks[4], 2);
+        EXPECT_EQ(cfg.sublayer_blocks[5], 3);
+        EXPECT_EQ(cfg.sublayer_blocks[6], 3);
+        EXPECT_EQ(cfg.blocks[0].mixer, ink::NemoChonkMixerType::GDP);
+        EXPECT_EQ(cfg.blocks[0].ffn, ink::NemoChonkFfnType::Dense);
+        EXPECT_EQ(cfg.blocks[2].mixer, ink::NemoChonkMixerType::GDP);
+        EXPECT_EQ(cfg.blocks[2].ffn, ink::NemoChonkFfnType::None);
+        EXPECT_EQ(cfg.blocks[3].mixer, ink::NemoChonkMixerType::DSA);
+        EXPECT_EQ(cfg.blocks[3].ffn, ink::NemoChonkFfnType::MoE);
+        EXPECT_EQ(cfg.blocks[3].dsa_sharing, ink::NemoChonkDsaSharing::Full);
+        EXPECT_EQ(cfg.num_dsa_blocks, 8);
+        EXPECT_EQ(cfg.num_gdp_blocks, 32);
+        EXPECT_EQ(cfg.num_moe_blocks, 28);
+        EXPECT_EQ(cfg.num_dense_ffn_blocks, 4);
+
+        const std::string flash_json = R"({
+            "dim": 5120,
+            "n_layers": 6,
+            "head_dim": 256,
+            "hidden_dim": 16384,
+            "n_heads": 32,
+            "n_kv_heads": 1,
+            "norm_eps": 1e-05,
+            "vocab_size": 262144,
+            "max_position_embeddings": 1048576,
+            "hybrid_layer_pattern": "M-*E*E",
+            "gdp": { "n_qk_heads": 32, "n_v_heads": 32, "qk_head_dim": 128, "v_head_dim": 64, "conv_kernel_size": 4, "num_householder": 3 },
+            "dsa": { "topk": 2048, "n_heads": 8, "head_dim": 128, "norm_eps": 1e-06, "sharing": "off,off,full,off,shared,off", "fp8_indexer": true, "fp8_kv_cache": true },
+            "moe": { "num_experts": 512, "num_experts_per_tok": 10, "routed_scale": 3.16, "expert_hidden_dim": 4096, "num_shared_experts": 1, "expert_latent_dim": 1024, "router_bias_space": "logit" },
+            "residual": { "wide_residual": { "num_residuals": 3, "retention": { "max_forget": 0.1 } } }
+        })";
+        auto fcfg = ink::NemoChonkConfig::from_json_str(flash_json);
+        EXPECT_EQ(fcfg.moe.router_bias_space, ink::NemoChonkRouterBiasSpace::Logit);
+        EXPECT_EQ((int)fcfg.blocks.size(), 3);
+        EXPECT_EQ(fcfg.blocks[1].dsa_sharing, ink::NemoChonkDsaSharing::Full);
+        EXPECT_EQ(fcfg.blocks[2].dsa_sharing, ink::NemoChonkDsaSharing::Shared);
+        EXPECT_EQ(fcfg.blocks[2].dsa_indexer_source_block, 1);
+
+        namespace fs = std::filesystem;
+        fs::path tmp = fs::temp_directory_path() / "wg_test_nemochonk_detect";
+        fs::create_directories(tmp);
+        {
+            std::ofstream ofs(tmp / "params.json");
+            ofs << nano_json;
+        }
+        auto fam = ink::detect_model_family(tmp.string());
+        EXPECT_EQ(fam.family, ink::ModelFamily::NemoChonk);
+        EXPECT_TRUE(ink::NemoChonkConfig::is_nemochonk_model_dir(tmp.string()));
+        fs::remove_all(tmp);
+    });
+    run_test("nemochonk_tekken_tokenizer_and_chat_template", []() {
+        namespace fs = std::filesystem;
+        fs::path tmp = fs::temp_directory_path() / "wg_test_tekken_tok";
+        fs::create_directories(tmp);
+        const std::string b64_chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        auto b64_enc = [&](const std::string& in) -> std::string {
+            std::string out;
+            int val = 0, valb = -6;
+            for (unsigned char c : in) {
+                val = (val << 8) + c;
+                valb += 8;
+                while (valb >= 0) {
+                    out.push_back(b64_chars[(val >> valb) & 0x3F]);
+                    valb -= 6;
+                }
+            }
+            if (valb > -6) out.push_back(b64_chars[((val << 8) >> (valb + 8)) & 0x3F]);
+            while (out.size() % 4) out.push_back('=');
+            return out;
+        };
+        std::ostringstream js;
+        js << "{\"config\":{\"default_num_special_tokens\":100,\"num_vocab_tokens\":360},\"special_tokens\":[";
+        js << "{\"rank\":0,\"token_str\":\"<unk>\",\"is_control\":true},";
+        js << "{\"rank\":1,\"token_str\":\"<s>\",\"is_control\":true},";
+        js << "{\"rank\":2,\"token_str\":\"</s>\",\"is_control\":true},";
+        js << "{\"rank\":3,\"token_str\":\"[INST]\",\"is_control\":true},";
+        js << "{\"rank\":4,\"token_str\":\"[/INST]\",\"is_control\":true},";
+        js << "{\"rank\":9,\"token_str\":\"[TOOL_CALLS]\",\"is_control\":true},";
+        js << "{\"rank\":17,\"token_str\":\"[SYSTEM_PROMPT]\",\"is_control\":true},";
+        js << "{\"rank\":18,\"token_str\":\"[/SYSTEM_PROMPT]\",\"is_control\":true},";
+        js << "{\"rank\":32,\"token_str\":\"[ARGS]\",\"is_control\":true},";
+        js << "{\"rank\":34,\"token_str\":\"[THINK]\",\"is_control\":false},";
+        js << "{\"rank\":35,\"token_str\":\"[/THINK]\",\"is_control\":false},";
+        js << "{\"rank\":36,\"token_str\":\"[MODEL_SETTINGS]\",\"is_control\":true},";
+        js << "{\"rank\":37,\"token_str\":\"[/MODEL_SETTINGS]\",\"is_control\":true}";
+        js << "],\"vocab\":[";
+        for (int b = 0; b < 256; ++b) {
+            std::string s(1, (char)b);
+            if (b > 0) js << ",";
+            js << "{\"rank\":" << b << ",\"token_bytes\":\"" << b64_enc(s) << "\"}";
+        }
+        const char* extra[] = {"He", "ll", "Hel", "Hell", "Hello", " w", " wo", " wor", " worl", " world"};
+        for (int i = 0; i < 10; ++i) {
+            js << ",{\"rank\":" << (256 + i) << ",\"token_bytes\":\"" << b64_enc(extra[i]) << "\"}";
+        }
+        js << "]}";
+        const std::string tok_path = (tmp / "tekken.json").string();
+        {
+            std::ofstream ofs(tok_path);
+            ofs << js.str();
+        }
+        ink::Tokenizer tok;
+        tok.load_tekken(tok_path);
+        tok.set_chat_template(ink::Tokenizer::ChatTemplate::Mistral5);
+        EXPECT_EQ(tok.bos_id, 1);
+        EXPECT_EQ(tok.eos_id, 2);
+        EXPECT_EQ(tok.thinking_id, 34);
+        EXPECT_EQ(tok.thinking_end_id, 35);
+        EXPECT_EQ(tok.invoke_tool_id, 9);
+
+        auto ids = tok.encode("<s>[INST]Hello world![/INST]");
+        EXPECT_TRUE(ids.size() == 6);
+        EXPECT_EQ(ids[0], 1);
+        EXPECT_EQ(ids[1], 3);
+        EXPECT_EQ(ids[2], 100 + 260);
+        EXPECT_EQ(ids[3], 100 + 265);
+        EXPECT_EQ(ids[4], 100 + (int)'!');
+        EXPECT_EQ(ids[5], 4);
+        EXPECT_EQ(tok.decode(ids, true), "Hello world!");
+        EXPECT_EQ(tok.decode(ids, false), "<s>[INST]Hello world![/INST]");
+
+        std::string fn, fa;
+        EXPECT_TRUE(tok.parse_tool_call("get_weather[ARGS]{\"city\":\"Paris\"}", fn, fa));
+        EXPECT_EQ(fn, "get_weather");
+        EXPECT_EQ(fa, "{\"city\":\"Paris\"}");
+        fs::remove_all(tmp);
+    });
+    run_test("nemochonk_math_wide_residual_clamped_relu2_router_mxfp4", []() {
+        EXPECT_TRUE(std::fabs(ink::nemochonk_clamped_relu2(-2.0f, 16.0f) - 0.0f) < 1e-6f);
+        EXPECT_TRUE(std::fabs(ink::nemochonk_clamped_relu2(0.0f, 16.0f) - 0.0f) < 1e-6f);
+        float c1 = ink::nemochonk_round_bf16_f32(16.0f * std::tanh(2.0f / 16.0f));
+        EXPECT_TRUE(std::fabs(ink::nemochonk_clamped_relu2(2.0f, 16.0f) - c1 * c1) < 1e-5f);
+        EXPECT_TRUE(std::fabs(ink::nemochonk_clamped_relu2(1000.0f, 16.0f) - 256.0f) < 1e-2f);
+
+        float streams[3] = {1.0f, -2.0f, 3.0f};
+        float write_logit[3] = {0.0f, 0.0f, 0.0f};
+        float ret_logit[3] = {0.0f, 0.0f, 0.0f};
+        ink::nemochonk_wide_residual_write_ref(streams, 1, 3, 2.0f, write_logit, ret_logit, 0.1f);
+        EXPECT_TRUE(std::fabs(streams[0] - (0.95f * 1.0f + 1.0f * 2.0f)) < 1e-5f);
+        EXPECT_TRUE(std::fabs(streams[1] - (0.95f * -2.0f + 1.0f * 2.0f)) < 1e-5f);
+        EXPECT_TRUE(std::fabs(streams[2] - (0.95f * 3.0f + 1.0f * 2.0f)) < 1e-5f);
+
+        float logits[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+        float biases[4] = {0.5f, 0.5f, 0.0f, 0.0f};
+        int32_t ids[2] = {-1, -1};
+        float wts[2] = {0.0f, 0.0f};
+        ink::nemochonk_route_topk_ref(logits, biases, 4, 2, 3.16f, ink::NemoChonkRouterBiasSpace::Score, ids, wts);
+        EXPECT_EQ(ids[0], 0);
+        EXPECT_EQ(ids[1], 1);
+        EXPECT_TRUE(std::fabs((wts[0] + wts[1]) - 3.16f) < 1e-5f);
+
+        ink::nemochonk_route_topk_ref(logits, biases, 4, 2, 3.16f, ink::NemoChonkRouterBiasSpace::Logit, ids, wts);
+        EXPECT_EQ(ids[0], 2);
+        EXPECT_EQ(ids[1], 3);
+        EXPECT_TRUE(std::fabs((wts[0] + wts[1]) - 3.16f) < 1e-5f);
+
+        EXPECT_TRUE(std::fabs(ink::nemochonk_mxfp4_e2m1(0x0) - 0.0f) < 1e-6f);
+        EXPECT_TRUE(std::fabs(ink::nemochonk_mxfp4_e2m1(0x7) - 6.0f) < 1e-6f);
+        EXPECT_TRUE(std::fabs(ink::nemochonk_mxfp4_e2m1(0xF) - (-6.0f)) < 1e-6f);
+        EXPECT_TRUE(std::fabs(ink::nemochonk_e8m0_to_f32(127) - 1.0f) < 1e-6f);
+        EXPECT_TRUE(std::fabs(ink::nemochonk_e8m0_to_f32(128) - 2.0f) < 1e-6f);
+        EXPECT_TRUE(std::fabs(ink::nemochonk_e8m0_to_f32(126) - 0.5f) < 1e-6f);
+        EXPECT_TRUE(std::fabs(ink::nemochonk_ue8m0_upward_po2_scale(448.0f, 1e-10f) - 1.0f) < 1e-6f);
+        EXPECT_TRUE(std::fabs(ink::nemochonk_ue8m0_upward_po2_scale(449.0f, 1e-10f) - 2.0f) < 1e-6f);
+    });
+    run_test("nemochonk_tp_ep_sharding_and_cold_moe_plan", []() {
+        ink::NemoChonkConfig nano;
+        nano.dim = 3072;
+        nano.n_layers = 6;
+        nano.head_dim = 256;
+        nano.hidden_dim = 12288;
+        nano.n_heads = 16;
+        nano.n_kv_heads = 1;
+        nano.vocab_size = 262144;
+        nano.hybrid_layer_pattern = "M-*EM-";
+        nano.gdp.n_qk_heads = 24;
+        nano.gdp.n_v_heads = 24;
+        nano.gdp.qk_head_dim = 128;
+        nano.gdp.v_head_dim = 64;
+        nano.gdp.num_householder = 3;
+        nano.moe.num_experts = 512;
+        nano.moe.expert_hidden_dim = 4096;
+        nano.moe.expert_latent_dim = 768;
+        nano.build_block_layout();
+
+        for (int tp : {1, 2, 4}) {
+            int gdp_h_sum = 0, dsa_h_sum = 0, dense_sum = 0, shared_sum = 0, exp_sum = 0, vocab_sum = 0;
+            for (int r = 0; r < tp; ++r) {
+                auto p = ink::NemoChonkTpPlan::make(nano, tp, r);
+                EXPECT_EQ(p.gdp_h_start, gdp_h_sum);
+                EXPECT_EQ(p.dsa_h_start, dsa_h_sum);
+                EXPECT_EQ(p.dense_i_start, dense_sum);
+                EXPECT_EQ(p.shared_i_start, shared_sum);
+                EXPECT_EQ(p.e_start, exp_sum);
+                EXPECT_EQ(p.vocab_start, vocab_sum);
+                gdp_h_sum += p.gdp_h_local;
+                dsa_h_sum += p.dsa_h_local;
+                dense_sum += p.dense_i_local;
+                shared_sum += p.shared_i_local;
+                exp_sum += p.e_count;
+                vocab_sum += p.vocab_local;
+            }
+            EXPECT_EQ(gdp_h_sum, 24);
+            EXPECT_EQ(dsa_h_sum, 16);
+            EXPECT_EQ(dense_sum, 12288);
+            EXPECT_EQ(shared_sum, 4096);
+            EXPECT_EQ(exp_sum, 512);
+            EXPECT_EQ(vocab_sum, 262144);
+        }
+
+        auto p0 = ink::NemoChonkTpPlan::make(nano, 2, 0);
+        auto p1 = ink::NemoChonkTpPlan::make(nano, 2, 1);
+        EXPECT_EQ(p0.e_start, 0);
+        EXPECT_EQ(p0.e_count, 256);
+        EXPECT_EQ(p1.e_start, 256);
+        EXPECT_EQ(p1.e_count, 256);
+
+        auto cold0 = ink::NemoChonkColdMoePlan::make(256, 0, 4096, 768);
+        EXPECT_EQ(cold0.n_hot, 256);
+        EXPECT_EQ(cold0.n_cold, 0);
+        EXPECT_EQ(cold0.n_dyn_slots, 0);
+
+        auto cold15 = ink::NemoChonkColdMoePlan::make(256, 15, 4096, 1024);
+        EXPECT_EQ(cold15.n_cold, (256 * 15) / 100);
+        EXPECT_EQ(cold15.n_hot + cold15.n_cold, 256);
+        EXPECT_TRUE(cold15.n_dyn_slots >= 16);
+        EXPECT_EQ(cold15.aligned_expert_bytes % 4096u, 0u);
+        EXPECT_TRUE(cold15.aligned_expert_bytes >= cold15.raw_expert_bytes);
+    });
+    run_test("nemochonk_mtp_config_and_online_mxfp8_quant", []() {
+        const std::string js = R"({
+            "dim": 3072,
+            "n_layers": 2,
+            "head_dim": 256,
+            "hidden_dim": 12288,
+            "n_heads": 16,
+            "n_kv_heads": 1,
+            "norm_eps": 1e-05,
+            "vocab_size": 262144,
+            "hybrid_layer_pattern": "M-",
+            "gdp": { "n_qk_heads": 24, "n_v_heads": 24, "qk_head_dim": 128, "v_head_dim": 64, "conv_kernel_size": 4, "num_householder": 3 },
+            "dsa": { "topk": 2048, "n_heads": 4, "head_dim": 128, "norm_eps": 1e-06, "sharing": "off,off", "fp8_indexer": true, "fp8_kv_cache": true },
+            "moe": { "num_experts": 512, "num_experts_per_tok": 10, "routed_scale": 3.16, "expert_hidden_dim": 4096, "num_shared_experts": 1, "expert_latent_dim": 768, "router_bias_space": "score" },
+            "mtp": {
+                "n_layers": 1,
+                "depth": 3,
+                "norm_strategy": "megatron",
+                "is_moe": true,
+                "shortcut_moe": true,
+                "dsa": { "topk": 2048, "n_heads": 4, "head_dim": 128, "norm_eps": 1e-06, "fp8_indexer": true, "fp8_kv_cache": false }
+            }
+        })";
+        auto cfg = ink::NemoChonkConfig::from_json_str(js);
+        EXPECT_TRUE(cfg.mtp.enabled);
+        EXPECT_EQ(cfg.mtp.n_layers, 1);
+        EXPECT_EQ(cfg.mtp.depth, 3);
+        EXPECT_EQ(cfg.mtp.norm_strategy, std::string("megatron"));
+        EXPECT_TRUE(cfg.mtp.is_moe);
+        EXPECT_TRUE(cfg.mtp.shortcut_moe);
+        EXPECT_EQ(cfg.mtp.dsa_topk, 2048);
+        EXPECT_EQ(cfg.mtp.dsa_n_heads, 4);
+        EXPECT_EQ(cfg.mtp.dsa_head_dim, 128);
+
+        std::vector<uint16_t> bf16_row(64);
+        std::vector<float> ref_row(64);
+        for (int i = 0; i < 64; ++i) {
+            float v = (i == 0) ? 0.0f : ((i % 2 == 0 ? 1.0f : -1.0f) * (0.01f * (float)(i + 1)));
+            uint32_t u = 0;
+            std::memcpy(&u, &v, 4);
+            bf16_row[(size_t)i] = (uint16_t)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+            uint32_t r = (uint32_t)bf16_row[(size_t)i] << 16;
+            std::memcpy(&ref_row[(size_t)i], &r, 4);
+        }
+        std::vector<uint8_t> fp8_out(64), sc_out(2);
+        ink::nemochonk_quantize_bf16_to_mxfp8_block32(bf16_row.data(), fp8_out.data(), sc_out.data(), 1, 64);
+        for (int i = 0; i < 64; ++i) {
+            float sc = ink::nemochonk_e8m0_to_f32(sc_out[(size_t)(i / 32)]);
+            float dq = ink::nemochonk_fp8_e4m3_to_f32(fp8_out[(size_t)i]) * sc;
+            float tol = 0.08f * std::fabs(ref_row[(size_t)i]) + 1e-3f;
+            EXPECT_TRUE(std::fabs(dq - ref_row[(size_t)i]) <= tol);
+        }
+
+        int32_t drafts[3] = {10, 20, 30};
+        int32_t ver0[4] = {99, 20, 30, 40};
+        int32_t ver2[4] = {10, 20, 77, 40};
+        int32_t ver3[4] = {10, 20, 30, 40};
+        EXPECT_EQ(ink::nemochonk_verify_accept_count(drafts, ver0, 3), 0);
+        EXPECT_EQ(ink::nemochonk_verify_accept_count(drafts, ver2, 3), 2);
+        EXPECT_EQ(ink::nemochonk_verify_accept_count(drafts, ver3, 3), 3);
+    });
+    run_test("nemochonk_phase4_fp8_lmhead_hybrid_ngram_and_batch_plan", []() {
+        EXPECT_TRUE(!ink::nemochonk_should_quantize_lm_head(false, 131072, 3072));
+        EXPECT_TRUE(ink::nemochonk_should_quantize_lm_head(true, 131072, 3072));
+        EXPECT_TRUE(!ink::nemochonk_should_quantize_lm_head(true, 131072, 3070));
+        EXPECT_TRUE(!ink::nemochonk_should_quantize_lm_head(true, 0, 3072));
+
+        const int V = 64, D = 64;
+        std::vector<uint16_t> w_bf16((size_t)V * D);
+        std::vector<float> x((size_t)D);
+        for (int c = 0; c < D; ++c) x[(size_t)c] = std::sin(0.17f * (float)(c + 1));
+        for (int r = 0; r < V; ++r) {
+            for (int c = 0; c < D; ++c) {
+                float v = (r == 42) ? (0.4f * x[(size_t)c]) : (0.15f * std::cos(0.11f * (float)(r * 7 + c)));
+                uint32_t u = 0;
+                std::memcpy(&u, &v, 4);
+                w_bf16[(size_t)r * D + c] = (uint16_t)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+            }
+        }
+        std::vector<uint8_t> w_fp8((size_t)V * D), w_su8((size_t)V * (D / 32));
+        ink::nemochonk_quantize_bf16_to_mxfp8_block32(w_bf16.data(), w_fp8.data(), w_su8.data(), V, D);
+        int best_ref = -1, best_q = -1;
+        float max_ref = -1e30f, max_q = -1e30f;
+        for (int r = 0; r < V; ++r) {
+            float acc_ref = 0.0f, acc_q = 0.0f;
+            for (int c = 0; c < D; ++c) {
+                uint32_t u = (uint32_t)w_bf16[(size_t)r * D + c] << 16;
+                float wr = 0.0f;
+                std::memcpy(&wr, &u, 4);
+                float sc = ink::nemochonk_e8m0_to_f32(w_su8[(size_t)r * (D / 32) + (c / 32)]);
+                float wq = ink::nemochonk_fp8_e4m3_to_f32(w_fp8[(size_t)r * D + c]) * sc;
+                acc_ref += x[(size_t)c] * wr;
+                acc_q += x[(size_t)c] * wq;
+            }
+            if (acc_ref > max_ref) { max_ref = acc_ref; best_ref = r; }
+            if (acc_q > max_q) { max_q = acc_q; best_q = r; }
+            EXPECT_TRUE(std::fabs(acc_ref - acc_q) < 0.08f);
+        }
+        EXPECT_EQ(best_ref, 42);
+        EXPECT_EQ(best_q, 42);
+
+        auto p_full = ink::nemochonk_hybrid_draft_plan(3, 3, true);
+        EXPECT_EQ(p_full.use_ngram, 3);
+        EXPECT_EQ(p_full.run_mtp, 0);
+        EXPECT_EQ(p_full.total_drafts, 3);
+
+        auto p_part = ink::nemochonk_hybrid_draft_plan(3, 1, true);
+        EXPECT_EQ(p_part.use_ngram, 1);
+        EXPECT_EQ(p_part.run_mtp, 2);
+        EXPECT_EQ(p_part.total_drafts, 3);
+
+        auto p_miss = ink::nemochonk_hybrid_draft_plan(3, 0, true);
+        EXPECT_EQ(p_miss.use_ngram, 0);
+        EXPECT_EQ(p_miss.run_mtp, 3);
+        EXPECT_EQ(p_miss.total_drafts, 3);
+
+        auto p_only_ng = ink::nemochonk_hybrid_draft_plan(3, 2, false);
+        EXPECT_EQ(p_only_ng.use_ngram, 2);
+        EXPECT_EQ(p_only_ng.run_mtp, 0);
+        EXPECT_EQ(p_only_ng.total_drafts, 2);
+
+        ink::NgramSuffixDrafter ng;
+        ng.set_vocab_size(1000);
+        std::vector<int32_t> hist = {10, 20, 30, 40, 50, 60, 10, 20};
+        ng.restore_history(hist);
+        int32_t out_d[3] = {0, 0, 0};
+        int hits = ng.try_draft(30, (int)hist.size(), 3, out_d, false);
+        EXPECT_EQ(hits, 3);
+        EXPECT_EQ(out_d[0], 40);
+        EXPECT_EQ(out_d[1], 50);
+        EXPECT_EQ(out_d[2], 60);
+
+        EXPECT_TRUE(ink::nemochonk_batch_graph_eligible(4, 8, true, false, false));
+        EXPECT_TRUE(ink::nemochonk_batch_graph_eligible(1, 8, true, false, false));
+        EXPECT_TRUE(!ink::nemochonk_batch_graph_eligible(9, 8, true, false, false));
+        EXPECT_TRUE(!ink::nemochonk_batch_graph_eligible(4, 8, false, false, false));
+        EXPECT_TRUE(!ink::nemochonk_batch_graph_eligible(4, 8, true, true, false));
+        EXPECT_TRUE(!ink::nemochonk_batch_graph_eligible(4, 8, true, false, true));
     });
     run_test("deepseek_engram_meta_fallback_to_model_dir", []() {
         namespace fs = std::filesystem;

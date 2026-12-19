@@ -477,9 +477,14 @@ public:
         close_all();
         namespace fs = std::filesystem;
         const fs::path dir_path(model_dir);
-        const fs::path index_path = dir_path / "model.safetensors.index.json";
-
+        fs::path index_path = dir_path / "model.safetensors.index.json";
         std::error_code ec;
+        if (!fs::is_regular_file(index_path, ec)) {
+            fs::path consolidated = dir_path / "consolidated.safetensors.index.json";
+            if (fs::is_regular_file(consolidated, ec)) {
+                index_path = consolidated;
+            }
+        }
         if (fs::is_regular_file(index_path, ec)) {
             try {
                 std::ifstream f(index_path);

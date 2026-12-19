@@ -223,6 +223,126 @@ private:
     std::unordered_map<int32_t, std::string> special_id_to_str_;
     std::unordered_map<int32_t, std::string> added_id_to_str_;
     bool ignore_merges_ = false;
+    bool is_tekken_ = false;
+    int32_t tekken_num_special_ = 0;
+    std::unordered_map<std::string, int32_t> tekken_bytes_to_rank_;
+    std::vector<std::string> tekken_id_to_bytes_;
+
+    static std::string base64_decode(const std::string& in) {
+        static const int8_t kDec[256] = {
+            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,
+            52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-1,-1,-1,
+            -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
+            15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+            -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
+            41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
+        };
+        std::string out;
+        out.reserve((in.size() * 3) / 4);
+        int val = 0, valb = -8;
+        for (unsigned char c : in) {
+            if (c == '=') break;
+            int8_t d = kDec[c];
+            if (d < 0) continue;
+            val = (val << 6) + d;
+            valb += 6;
+            if (valb >= 0) {
+                out.push_back((char)((val >> valb) & 0xFF));
+                valb -= 8;
+            }
+        }
+        return out;
+    }
+
+    void tekken_bpe_encode_piece(const std::string& piece, std::vector<int32_t>& out) const {
+        if (piece.empty()) return;
+        auto whole = tekken_bytes_to_rank_.find(piece);
+        if (whole != tekken_bytes_to_rank_.end()) {
+            out.push_back(tekken_num_special_ + whole->second);
+            return;
+        }
+        const size_t n = piece.size();
+        if (n == 1) {
+            out.push_back(tekken_num_special_ + (int32_t)(unsigned char)piece[0]);
+            return;
+        }
+        std::vector<size_t> pos(n + 1);
+        std::vector<int32_t> prev(n), next(n);
+        std::vector<uint32_t> ver(n, 0u);
+        std::vector<uint8_t> alive(n, 1u);
+        for (size_t i = 0; i < n; ++i) {
+            pos[i] = i;
+            prev[i] = (int32_t)i - 1;
+            next[i] = (i + 1 < n) ? (int32_t)(i + 1) : -1;
+        }
+        pos[n] = n;
+        auto span_end = [&](int32_t idx) -> size_t {
+            int32_t nx = next[idx];
+            return nx >= 0 ? pos[(size_t)nx] : n;
+        };
+        struct Cand {
+            int32_t rank;
+            int32_t left;
+            uint32_t vl;
+            uint32_t vr;
+            bool operator>(const Cand& o) const {
+                if (rank != o.rank) return rank > o.rank;
+                return left > o.left;
+            }
+        };
+        std::priority_queue<Cand, std::vector<Cand>, std::greater<Cand>> pq;
+        auto push_pair = [&](int32_t l) {
+            if (l < 0 || !alive[(size_t)l]) return;
+            int32_t r = next[(size_t)l];
+            if (r < 0 || !alive[(size_t)r]) return;
+            size_t b = pos[(size_t)l];
+            size_t e = span_end(r);
+            auto it = tekken_bytes_to_rank_.find(piece.substr(b, e - b));
+            if (it != tekken_bytes_to_rank_.end()) {
+                pq.push(Cand{it->second, l, ver[(size_t)l], ver[(size_t)r]});
+            }
+        };
+        for (size_t i = 0; i + 1 < n; ++i) push_pair((int32_t)i);
+        while (!pq.empty()) {
+            Cand c = pq.top();
+            pq.pop();
+            int32_t l = c.left;
+            if (!alive[(size_t)l] || ver[(size_t)l] != c.vl) continue;
+            int32_t r = next[(size_t)l];
+            if (r < 0 || !alive[(size_t)r] || ver[(size_t)r] != c.vr) continue;
+            ver[(size_t)l]++;
+            alive[(size_t)r] = 0u;
+            int32_t nr = next[(size_t)r];
+            next[(size_t)l] = nr;
+            if (nr >= 0) prev[(size_t)nr] = l;
+            if (prev[(size_t)l] >= 0) push_pair(prev[(size_t)l]);
+            if (nr >= 0) push_pair(l);
+        }
+        for (int32_t cur = 0; cur >= 0; cur = next[(size_t)cur]) {
+            if (!alive[(size_t)cur]) continue;
+            size_t b = pos[(size_t)cur];
+            size_t e = span_end(cur);
+            std::string tok = piece.substr(b, e - b);
+            auto it = tekken_bytes_to_rank_.find(tok);
+            if (it != tekken_bytes_to_rank_.end()) {
+                out.push_back(tekken_num_special_ + it->second);
+            } else {
+                for (unsigned char ch : tok) {
+                    out.push_back(tekken_num_special_ + (int32_t)ch);
+                }
+            }
+        }
+    }
 
     // GPT-2 ByteLevel mapping: byte [0..255] <-> UTF-8 string
     std::string byte_to_u8_[256];
@@ -284,6 +404,10 @@ private:
 
     void bpe_encode_piece(const std::string& piece, std::vector<int32_t>& out) const {
         if (piece.empty()) return;
+        if (is_tekken_) {
+            tekken_bpe_encode_piece(piece, out);
+            return;
+        }
         std::string bpe;
         if (is_spm_bpe()) {
             bpe.reserve(piece.size() * 2);
@@ -1109,7 +1233,7 @@ public:
     int32_t think_end_id = -1;
     // ChatML: Qwen2/2.5/3/3.5 (<|im_start|>...); DeepSeekR1: R1 / R1-Distill (<｜User｜>/<｜Assistant｜>);
     // Llama3: <|start_header_id|>...<|eot_id|>.
-    enum class ChatTemplate { Inkling, Qwen4, Ergo, ChatML, DeepSeekR1, Llama3, Gemma4, MuseGlimmer };
+    enum class ChatTemplate { Inkling, Qwen4, Ergo, ChatML, DeepSeekR1, Llama3, Gemma4, MuseGlimmer, Mistral5 };
     ChatTemplate chat_template = ChatTemplate::Inkling;
 
     bool is_spm_bpe() const {
@@ -1154,7 +1278,7 @@ public:
     bool uses_think_tags() const {
         return chat_template == ChatTemplate::Qwen4 || chat_template == ChatTemplate::ChatML ||
                chat_template == ChatTemplate::DeepSeekR1 || chat_template == ChatTemplate::Ergo ||
-               chat_template == ChatTemplate::Gemma4;
+               chat_template == ChatTemplate::Gemma4 || chat_template == ChatTemplate::Mistral5;
     }
 
     bool prompt_opens_thinking(const std::vector<int32_t>& ids) const {
@@ -1298,6 +1422,24 @@ public:
             muse_message_id = find_sp("<|message|>", 200023);
             muse_eom_id = find_sp("<|eom|>", 200007);
         }
+        if (tpl == ChatTemplate::Mistral5) {
+            auto find_sp = [&](const std::string& s, int32_t fallback) -> int32_t {
+                return find_special_or_vocab(s, fallback);
+            };
+            bos_text = "<s>";
+            bos_id = find_sp(bos_text, 1);
+            eos_id = find_sp("</s>", 2);
+            eos_alt_id = -1;
+            end_message_id = eos_id;
+            thinking_id = find_sp("[THINK]", -1);
+            thinking_end_id = find_sp("[/THINK]", -1);
+            content_text_id = -1;
+            invoke_tool_id = find_sp("[TOOL_CALLS]", -1);
+            tool_call_end_id = -1;
+            tool_response_id = find_sp("[TOOL_RESULTS]", -1);
+            message_model_id = -1;
+            image_token_id = find_sp("[IMG]", 10);
+        }
     }
 
     void load(const std::string& path) {
@@ -1361,6 +1503,105 @@ public:
         }
         fprintf(stderr, "[warpgrid] Loaded tokenizer: %zu vocab, %zu merges, %zu special tokens\n",
                 vocab_.size(), merges_.size(), special_tokens_.size());
+    }
+
+    void load_tekken(const std::string& path) {
+        init_byte_table();
+        vocab_.clear();
+        merges_.clear();
+        special_tokens_.clear();
+        non_special_added_tokens_.clear();
+        special_id_to_str_.clear();
+        added_id_to_str_.clear();
+        tekken_bytes_to_rank_.clear();
+        tekken_id_to_bytes_.clear();
+        is_tekken_ = true;
+
+        std::ifstream f(path, std::ios::binary);
+        if (!f) throw std::runtime_error("Cannot open tekken.json: " + path);
+        std::stringstream ss;
+        ss << f.rdbuf();
+        auto root = json::parse(ss.str());
+        if (!root.is_object()) throw std::runtime_error("tekken.json root is not an object");
+
+        const auto& cfg = root["config"];
+        tekken_num_special_ = cfg.is_object() ? cfg["default_num_special_tokens"].as_int(1000) : 1000;
+        int32_t default_vocab_size = cfg.is_object() ? cfg["default_vocab_size"].as_int(0) : 0;
+        int32_t max_rank = (default_vocab_size > tekken_num_special_) ? (default_vocab_size - tekken_num_special_) : -1;
+        int32_t max_id = tekken_num_special_ > 0 ? (tekken_num_special_ - 1) : 0;
+
+        if (root.contains("special_tokens") && root["special_tokens"].is_array()) {
+            for (const auto& sp : root["special_tokens"].arr) {
+                if (!sp.is_object()) continue;
+                int32_t rank = sp["rank"].as_int(-1);
+                if (rank < 0) continue;
+                std::string s = sp.contains("token_str") && sp["token_str"].is_string() ? sp["token_str"].as_str() : "";
+                bool is_ctrl = sp.contains("is_control") ? sp["is_control"].as_bool(true) : true;
+                if (!s.empty()) {
+                    special_tokens_.push_back({s, rank});
+                    if (is_ctrl) {
+                        special_id_to_str_[rank] = s;
+                    } else {
+                        added_id_to_str_[rank] = s;
+                        non_special_added_tokens_.push_back({s, rank});
+                    }
+                }
+                if (rank > max_id) max_id = rank;
+            }
+        }
+        std::sort(special_tokens_.begin(), special_tokens_.end(),
+                  [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
+        std::sort(non_special_added_tokens_.begin(), non_special_added_tokens_.end(),
+                  [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
+
+        if (root.contains("vocab") && root["vocab"].is_array()) {
+            const auto& v = root["vocab"].arr;
+            tekken_bytes_to_rank_.reserve(v.size() * 2);
+            for (const auto& entry : v) {
+                if (!entry.is_object()) continue;
+                int32_t rank = entry["rank"].as_int(-1);
+                if (rank < 0) continue;
+                if (max_rank > 0 && rank >= max_rank) continue;
+                std::string raw = entry.contains("token_bytes") && entry["token_bytes"].is_string()
+                    ? base64_decode(entry["token_bytes"].as_str()) : "";
+                int32_t id = tekken_num_special_ + rank;
+                if (id > max_id) max_id = id;
+                if (!raw.empty() && tekken_bytes_to_rank_.find(raw) == tekken_bytes_to_rank_.end()) {
+                    tekken_bytes_to_rank_[raw] = rank;
+                }
+                if ((size_t)id >= tekken_id_to_bytes_.size()) {
+                    tekken_id_to_bytes_.resize((size_t)id + 1);
+                }
+                tekken_id_to_bytes_[(size_t)id] = std::move(raw);
+            }
+        }
+        id_to_token_.resize((size_t)max_id + 1);
+        for (const auto& kv : special_id_to_str_) {
+            if (kv.first >= 0 && (size_t)kv.first < id_to_token_.size()) id_to_token_[(size_t)kv.first] = kv.second;
+        }
+        for (const auto& kv : added_id_to_str_) {
+            if (kv.first >= 0 && (size_t)kv.first < id_to_token_.size()) id_to_token_[(size_t)kv.first] = kv.second;
+        }
+        for (size_t id = (size_t)tekken_num_special_; id < tekken_id_to_bytes_.size(); ++id) {
+            id_to_token_[id] = tekken_id_to_bytes_[id];
+        }
+        pre_tokenizer = PreTokenizer::Legacy;
+        if (cfg.is_object() && cfg.contains("pattern") && cfg["pattern"].is_string()) {
+            const std::string& pat = cfg["pattern"].as_str();
+            if (pat.find("'s|'t") != std::string::npos) {
+                if (pat.find("\\p{N}{1,3}") == std::string::npos && pat.find("\\p{N}+") == std::string::npos &&
+                    pat.find("\\p{N}") != std::string::npos) {
+                    pre_tokenizer = PreTokenizer::Qwen2;
+                } else {
+                    pre_tokenizer = PreTokenizer::Llama3;
+                }
+            } else if (pat.find("\\p{N}{1,3}") == std::string::npos && pat.find("\\p{N}+") == std::string::npos &&
+                       pat.find("\\p{N}") != std::string::npos) {
+                pre_tokenizer = PreTokenizer::Qwen2;
+            }
+        }
+        fprintf(stderr, "[warpgrid] Loaded tekken tokenizer: %zu vocab, %zu special tokens (offset=%d)\n",
+                tekken_bytes_to_rank_.size(), special_tokens_.size(), tekken_num_special_);
     }
 
     // Byte-level BPE from GGUF metadata (tokenizer.ggml.model == "gpt2"): tokens[i] is id i,
@@ -1587,6 +1828,10 @@ public:
             return out;
         }
         if (ait != added_id_to_str_.end()) return ait->second;
+        if (is_tekken_) {
+            if ((size_t)id < tekken_id_to_bytes_.size()) return tekken_id_to_bytes_[(size_t)id];
+            return "";
+        }
         return bpe_str_to_bytes(id_to_token_[id]);
     }
 
@@ -3017,12 +3262,89 @@ public:
         return segs;
     }
 
+    static std::vector<ChatSegment> render_mistral5_chat_segments(const json::Value& req) {
+        std::vector<ChatSegment> segs;
+        auto sp = [&](const std::string& s) {
+            if (!s.empty()) segs.push_back({s, true});
+        };
+        auto lit = [&](const std::string& s) {
+            if (!s.empty()) segs.push_back({s, false});
+        };
+        sp("<s>");
+        if (req.contains("reasoning_effort") && req["reasoning_effort"].is_string()) {
+            const std::string& eff = req["reasoning_effort"].as_str();
+            if (eff == "low" || eff == "high" || eff == "max") {
+                sp("[MODEL_SETTINGS]");
+                lit("{\"reasoning_effort\":\"" + eff + "\"}");
+                sp("[/MODEL_SETTINGS]");
+            }
+        }
+        if (req.contains("tools") && req["tools"].is_array() && !req["tools"].arr.empty()) {
+            sp("[AVAILABLE_TOOLS]");
+            lit(json::dump(req["tools"]));
+            sp("[/AVAILABLE_TOOLS]");
+        }
+        if (req.contains("messages") && req["messages"].is_array()) {
+            for (const auto& m : req["messages"].arr) {
+                if (!m.is_object()) continue;
+                std::string role = m.contains("role") && m["role"].is_string() ? m["role"].as_str() : "";
+                std::string content;
+                if (m.contains("content") && m["content"].is_string()) {
+                    content = m["content"].as_str();
+                } else if (m.contains("content") && m["content"].is_array()) {
+                    for (const auto& part : m["content"].arr) {
+                        if (part.is_object() && part.contains("text") && part["text"].is_string()) {
+                            content += part["text"].as_str();
+                        }
+                    }
+                }
+                if (role == "system" || role == "developer") {
+                    sp("[SYSTEM_PROMPT]");
+                    lit(content);
+                    sp("[/SYSTEM_PROMPT]");
+                } else if (role == "user") {
+                    sp("[INST]");
+                    lit(content);
+                    sp("[/INST]");
+                } else if (role == "assistant") {
+                    if (m.contains("reasoning_content") && m["reasoning_content"].is_string() && !m["reasoning_content"].as_str().empty()) {
+                        sp("[THINK]");
+                        lit(m["reasoning_content"].as_str());
+                        sp("[/THINK]");
+                    }
+                    if (!content.empty()) lit(content);
+                    if (m.contains("tool_calls") && m["tool_calls"].is_array()) {
+                        for (const auto& tc : m["tool_calls"].arr) {
+                            if (!tc.is_object() || !tc.contains("function") || !tc["function"].is_object()) continue;
+                            const auto& fn = tc["function"];
+                            std::string name = fn.contains("name") && fn["name"].is_string() ? fn["name"].as_str() : "";
+                            std::string args = fn.contains("arguments") && fn["arguments"].is_string()
+                                ? fn["arguments"].as_str()
+                                : (fn.contains("arguments") ? json::dump(fn["arguments"]) : "{}");
+                            sp("[TOOL_CALLS]");
+                            lit(name);
+                            sp("[ARGS]");
+                            lit(args);
+                        }
+                    }
+                    sp("</s>");
+                } else if (role == "tool") {
+                    sp("[TOOL_RESULTS]");
+                    lit(content);
+                    sp("[/TOOL_RESULTS]");
+                }
+            }
+        }
+        return segs;
+    }
+
     std::vector<int32_t> encode_chat(const json::Value& req, const std::vector<int>* image_token_counts = nullptr) const {
         std::vector<int32_t> ids;
         const auto segs = (chat_template == ChatTemplate::Qwen4) ? render_qwen4_chat_segments(req, image_token_counts)
             : (chat_template == ChatTemplate::Ergo) ? render_ergo_chat_segments(req)
             : (chat_template == ChatTemplate::Gemma4) ? render_gemma4_segments(req)
             : (chat_template == ChatTemplate::MuseGlimmer) ? render_muse_glimmer_segments(req)
+            : (chat_template == ChatTemplate::Mistral5) ? render_mistral5_chat_segments(req)
             : (chat_template == ChatTemplate::ChatML) ? render_chatml_segments(req, chatml_think_mode)
             : (chat_template == ChatTemplate::DeepSeekR1) ? render_deepseek_r1_segments(req)
             : (chat_template == ChatTemplate::Llama3) ? render_llama3_segments(req)
@@ -3714,6 +4036,20 @@ inline bool Tokenizer::parse_tool_call(const std::string& raw, std::string& fnam
     if (first_non_ws == std::string::npos) return false;
     if (chat_template == ChatTemplate::Gemma4 && raw[first_non_ws] != '{') {
         return parse_gemma4_tool_call(raw, fname, fargs);
+    }
+    if (chat_template == ChatTemplate::Mistral5 && raw[first_non_ws] != '{') {
+        const std::string tag = "[ARGS]";
+        size_t pos = raw.find(tag, first_non_ws);
+        if (pos != std::string::npos) {
+            fname = raw.substr(first_non_ws, pos - first_non_ws);
+            while (!fname.empty() && (fname.back() == ' ' || fname.back() == '\t' || fname.back() == '\r' || fname.back() == '\n')) {
+                fname.pop_back();
+            }
+            fargs = raw.substr(pos + tag.size());
+            size_t a0 = fargs.find_first_not_of(" \t\r\n");
+            fargs = (a0 == std::string::npos) ? "{}" : fargs.substr(a0);
+            return !fname.empty();
+        }
     }
     const bool is_qwen4_xml = (chat_template == ChatTemplate::Qwen4) && (raw[first_non_ws] == '<');
     if (is_qwen4_xml) {

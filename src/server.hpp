@@ -1987,6 +1987,10 @@ class OpenAIServer : public HttpServerBase {
                     continue;
                 } else if (mode != ParseMode::Thinking && tid == tok_.invoke_tool_id && tok_.invoke_tool_id >= 0) {
                     client_ok = flush_pending_utf8();
+                    if (tok_.chat_template == Tokenizer::ChatTemplate::Mistral5 &&
+                        mode == ParseMode::ToolJson && !tool_buf.empty()) {
+                        finish_tool_buf();
+                    }
                     bool had_buf = !tool_buf.empty();
                     tool_buf.clear();
                     set_mode(ParseMode::ToolJson);
@@ -2116,7 +2120,8 @@ class OpenAIServer : public HttpServerBase {
                         if (stop_triggered) break;
                     }
                 } else if (mode == ParseMode::ToolJson) {
-                    tool_buf += (tok_.chat_template == Tokenizer::ChatTemplate::Gemma4)
+                    tool_buf += (tok_.chat_template == Tokenizer::ChatTemplate::Gemma4 ||
+                                 tok_.chat_template == Tokenizer::ChatTemplate::Mistral5)
                                     ? tok_.decode_token(tid, false)
                                     : piece;
                 }
