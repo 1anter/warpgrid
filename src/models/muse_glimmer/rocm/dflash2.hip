@@ -616,20 +616,12 @@ int MuseGlimmerDFlash2Rocm::draft_tokens(
     const int kv_dim = num_kv_heads * head_dim;
     const int dyn_dim = 4 * (D / group_size);
 
+    (void)sel_params;
     DFlash2SelectParams sp{};
-    if (sel_params) {
-        sp = *sel_params;
-        if (sp.softcap <= 0.0f) sp.softcap = target_logit_softcap;
-    } else {
-        sp.inv_temp = 0.0f;
-        sp.top_p = 1.0f;
-        sp.top_k = 0;
-        sp.softcap = target_logit_softcap;
-    }
-    if (target_output_mult > 0.0f && target_output_mult != 1.0f) {
-        sp.inv_temp *= target_output_mult;
-        sp.softcap /= target_output_mult;
-    }
+    sp.inv_temp = 0.0f;
+    sp.top_p = 1.0f;
+    sp.top_k = 0;
+    sp.softcap = target_logit_softcap;
 
     int32_t* d_at = d_anchor_tok + slot_id;
     int32_t* d_ap = d_anchor_pos + slot_id;

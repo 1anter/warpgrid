@@ -28,6 +28,14 @@ __device__ __forceinline__ float2 mg_bf16x2_u32_to_f32x2(uint32_t pair) {
     return make_float2(__uint_as_float(lo), __uint_as_float(hi));
 }
 
+__device__ __forceinline__ uint32_t mg_f32x2_to_bf16x2_u32(float a, float b) {
+    uint32_t ua = __float_as_uint(a);
+    uint32_t ub = __float_as_uint(b);
+    ua += 0x7FFFu + ((ua >> 16) & 1u);
+    ub += 0x7FFFu + ((ub >> 16) & 1u);
+    return (ua >> 16) | (ub & 0xFFFF0000u);
+}
+
 __device__ __forceinline__ mg_u32x4_t mg_nt_load_u4(const uint8_t* ptr) {
     return __builtin_nontemporal_load(reinterpret_cast<const mg_u32x4_t*>(ptr));
 }
@@ -938,6 +946,29 @@ __global__ void mg_swiglu_kernel(
     out[i] = mg_f2bf((g / (1.0f + expf(-g))) * u);
 }
 
+__global__ void mg_swiglu_vec8_kernel(
+    const __hip_bfloat16* __restrict__ gate,
+    const __hip_bfloat16* __restrict__ up,
+    __hip_bfloat16* __restrict__ out,
+    int n8) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n8) return;
+    const uint4 gv = reinterpret_cast<const uint4*>(gate)[idx];
+    const uint4 uv = reinterpret_cast<const uint4*>(up)[idx];
+    auto silu_mul2 = [](uint32_t g2, uint32_t u2) -> uint32_t {
+        const float2 gf = mg_bf16x2_u32_to_f32x2(g2);
+        const float2 uf = mg_bf16x2_u32_to_f32x2(u2);
+        const float r0 = (gf.x / (1.0f + expf(-gf.x))) * uf.x;
+        const float r1 = (gf.y / (1.0f + expf(-gf.y))) * uf.y;
+        return mg_f32x2_to_bf16x2_u32(r0, r1);
+    };
+    reinterpret_cast<uint4*>(out)[idx] = make_uint4(
+        silu_mul2(gv.x, uv.x),
+        silu_mul2(gv.y, uv.y),
+        silu_mul2(gv.z, uv.z),
+        silu_mul2(gv.w, uv.w));
+}
+
 __device__ __forceinline__ void mg_head_qk_norm_rope(
     float* vals,
     int HD,
@@ -1670,29 +1701,27 @@ __global__ void mg_dequant_nvfp4_to_bf16_kernel(
     const uint8_t* __restrict__ w_sc,
     float global_scale,
     __hip_bfloat16* __restrict__ dst_bf16,
-    int64_t total_pairs) {
-    const int64_t p = (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;
-    if (p >= total_pairs) return;
-    const mg_u32x4_t w16 = mg_nt_load_u4(w_fp4 + (size_t)p * 16u);
-    const uint16_t sp = mg_nt_load_u16(w_sc + (size_t)p * 2u);
-    float v0[16], v1[16];
-    mg_unpack16_e2m1_scaled(w16[0], w16[1], mg_e4m3((uint8_t)(sp & 0xFFu)) * global_scale, v0);
-    mg_unpack16_e2m1_scaled(w16[2], w16[3], mg_e4m3((uint8_t)(sp >> 8)) * global_scale, v1);
-
-    auto pack2 = [](float a, float b) -> uint32_t {
-        const __hip_bfloat16 ba = mg_f2bf(a);
-        const __hip_bfloat16 bb = mg_f2bf(b);
-        uint16_t ua, ub;
-        __builtin_memcpy(&ua, &ba, 2);
-        __builtin_memcpy(&ub, &bb, 2);
-        return (uint32_t)ua | ((uint32_t)ub << 16);
-    };
-
-    uint4* out_u4 = reinterpret_cast<uint4*>(dst_bf16 + (size_t)p * 32u);
-    out_u4[0] = make_uint4(pack2(v0[0], v0[1]), pack2(v0[2], v0[3]), pack2(v0[4], v0[5]), pack2(v0[6], v0[7]));
-    out_u4[1] = make_uint4(pack2(v0[8], v0[9]), pack2(v0[10], v0[11]), pack2(v0[12], v0[13]), pack2(v0[14], v0[15]));
-    out_u4[2] = make_uint4(pack2(v1[0], v1[1]), pack2(v1[2], v1[3]), pack2(v1[4], v1[5]), pack2(v1[6], v1[7]));
-    out_u4[3] = make_uint4(pack2(v1[8], v1[9]), pack2(v1[10], v1[11]), pack2(v1[12], v1[13]), pack2(v1[14], v1[15]));
+    int64_t total_u32) {
+    const int64_t idx = (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;
+    if (idx >= total_u32) return;
+    const uint32_t u = __builtin_nontemporal_load(reinterpret_cast<const uint32_t*>(w_fp4) + idx);
+    const uint8_t sb = __builtin_nontemporal_load(w_sc + (idx >> 1));
+    const float s = mg_e4m3(sb) * global_scale;
+    const uint32_t lo = u & 0x0F0F0F0Fu;
+    const uint32_t hi = (u >> 4) & 0x0F0F0F0Fu;
+    const float e0 = mg_e2m1(lo & 0xFu) * s;
+    const float e1 = mg_e2m1(hi & 0xFu) * s;
+    const float e2 = mg_e2m1((lo >> 8) & 0xFu) * s;
+    const float e3 = mg_e2m1((hi >> 8) & 0xFu) * s;
+    const float e4 = mg_e2m1((lo >> 16) & 0xFu) * s;
+    const float e5 = mg_e2m1((hi >> 16) & 0xFu) * s;
+    const float e6 = mg_e2m1((lo >> 24) & 0xFu) * s;
+    const float e7 = mg_e2m1((hi >> 24) & 0xFu) * s;
+    reinterpret_cast<uint4*>(dst_bf16)[idx] = make_uint4(
+        mg_f32x2_to_bf16x2_u32(e0, e1),
+        mg_f32x2_to_bf16x2_u32(e2, e3),
+        mg_f32x2_to_bf16x2_u32(e4, e5),
+        mg_f32x2_to_bf16x2_u32(e6, e7));
 }
 
 __global__ void mg_argmax_f32_kernel(
@@ -1968,6 +1997,13 @@ void launch_mg_swiglu(
     int n,
     hipStream_t stream) {
     if (n <= 0) return;
+    if ((n & 7) == 0) {
+        const int n8 = n >> 3;
+        hipLaunchKernelGGL(
+            mg_swiglu_vec8_kernel, dim3((n8 + 255) / 256), dim3(256), 0, stream,
+            gate, up, out, n8);
+        return;
+    }
     hipLaunchKernelGGL(
         mg_swiglu_kernel, dim3((n + 255) / 256), dim3(256), 0, stream,
         gate, up, out, n);
@@ -2147,12 +2183,12 @@ void launch_mg_dequant_nvfp4_to_bf16(
     int K,
     hipStream_t stream) {
     if (!w_fp4 || !w_sc || !dst_bf16 || N <= 0 || K <= 0 || (K & 31) != 0) return;
-    const int64_t total_pairs = (int64_t)N * (int64_t)(K >> 5);
+    const int64_t total_u32 = (int64_t)N * (int64_t)(K >> 3);
     const int threads = 256;
-    const int blocks = (int)((total_pairs + threads - 1) / threads);
+    const int blocks = (int)((total_u32 + threads - 1) / threads);
     hipLaunchKernelGGL(
         mg_dequant_nvfp4_to_bf16_kernel, dim3(blocks), dim3(threads), 0, stream,
-        w_fp4, w_sc, global_scale, dst_bf16, total_pairs);
+        w_fp4, w_sc, global_scale, dst_bf16, total_u32);
 }
 
 void launch_mg_argmax_f32(

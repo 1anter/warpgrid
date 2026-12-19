@@ -26,6 +26,19 @@ template <typename> struct member_fn_owner;
 template <typename C, typename R, typename... A>
 struct member_fn_owner<R (C::*)(A...)> { using type = C; };
 
+inline bool can_resume_dspark_in_place(
+    int slot_start, int slot_written, int cached_tokens, int plen, int df2_swa, int df2_cap) {
+    if (cached_tokens == 0) return true;
+    if (df2_swa > 0 && (plen - cached_tokens) >= df2_swa) return true;
+    if (slot_start < 0 || slot_written < cached_tokens) return false;
+    int need_start = (df2_swa > 0) ? std::max(0, cached_tokens - df2_swa) : 0;
+    if (slot_start > need_start) return false;
+    if (slot_written == cached_tokens) return true;
+    if (df2_swa <= 0) return true;
+    int eff_cap = std::max(df2_swa, df2_cap);
+    return slot_written <= eff_cap || (slot_written - cached_tokens) <= (eff_cap - df2_swa);
+}
+
 template <typename M>
 inline int try_draft_tokens_compat(M& model, int32_t anchor, int pos, int k, int32_t* out_drafts, int slot_id) {
     if constexpr (requires { model.try_draft_tokens(anchor, pos, k, out_drafts, slot_id); }) {
@@ -136,6 +149,7 @@ class OpenAIServer : public HttpServerBase {
         }
         std::vector<bool> slot_used(max_slots, false);
         std::vector<bool> slot_dspark_valid(max_slots, false);
+        std::vector<int> slot_dspark_start(max_slots, -1);
         std::vector<int> slot_dspark_written(max_slots, 0);
         std::vector<bool> snap_dspark_valid(std::max(0, model_.num_snapshots), false);
         std::vector<int> snap_dspark_pos(std::max(0, model_.num_snapshots), 0);
@@ -170,6 +184,7 @@ class OpenAIServer : public HttpServerBase {
                 slot_inplace_hwm[victim] = 0;
                 slot_inplace_min_swa[victim] = 0;
                 slot_dspark_valid[victim] = false;
+                slot_dspark_start[victim] = -1;
                 slot_dspark_written[victim] = 0;
                 return true;
             };
@@ -212,6 +227,7 @@ class OpenAIServer : public HttpServerBase {
                 slot_inplace_hwm[sid] = 0;
                 slot_inplace_min_swa[sid] = 0;
                 slot_dspark_valid[sid] = false;
+                slot_dspark_start[sid] = -1;
                 slot_dspark_written[sid] = 0;
             } else {
                 slot_inplace_hwm[sid] = std::max(slot_inplace_hwm[sid], (int)slot_inplace_toks[sid].size());
@@ -372,6 +388,7 @@ class OpenAIServer : public HttpServerBase {
                             slot_inplace_hwm[best_slot] = 0;
                             slot_inplace_min_swa[best_slot] = 0;
                             slot_dspark_valid[best_slot] = false;
+                            slot_dspark_start[best_slot] = -1;
                             slot_dspark_written[best_slot] = 0;
                             req->cached_tokens = 0;
                             req->in_place_hit = false;
@@ -480,6 +497,7 @@ class OpenAIServer : public HttpServerBase {
                         }
                         model_.reset_cache(r->slot_id);
                         slot_dspark_valid[r->slot_id] = false;
+                        slot_dspark_start[r->slot_id] = -1;
                         slot_dspark_written[r->slot_id] = 0;
                         r->pos = 0;
                     } else {
@@ -499,6 +517,8 @@ class OpenAIServer : public HttpServerBase {
                                   snap_dspark_valid,
                                   snap_dspark_pos);
                         slot_dspark_valid[r->slot_id] = restored_df2;
+                        const int swa_r = model_.dspark_swa_window();
+                        slot_dspark_start[r->slot_id] = restored_df2 ? ((swa_r > 0) ? std::max(0, r->cached_tokens - swa_r) : 0) : -1;
                         slot_dspark_written[r->slot_id] = restored_df2 ? r->cached_tokens : 0;
                         r->pos = r->cached_tokens;
                     }
@@ -511,6 +531,8 @@ class OpenAIServer : public HttpServerBase {
                         model_.spec_seed_history(r->slot_id, r->prompt_ids.data(), r->cached_tokens)) {
                         restored_df2 = true;
                         slot_dspark_valid[r->slot_id] = true;
+                        const int swa_s = model_.dspark_swa_window();
+                        slot_dspark_start[r->slot_id] = (swa_s > 0) ? std::max(0, r->cached_tokens - swa_s) : 0;
                         slot_dspark_written[r->slot_id] = r->cached_tokens;
                     }
                 }
@@ -533,19 +555,25 @@ class OpenAIServer : public HttpServerBase {
                 }
                 r->can_commit_ds = false;
                 if (r->slot_id < model_.max_dspark_slots() && model_.draft_k > 0) {
+                    int df2_swa = model_.dspark_swa_window();
+                    int df2_cap = df2_swa;
+                    if constexpr (requires(const ModelT& m) { m.dspark_kv_cap(); }) {
+                        df2_cap = std::max(df2_cap, model_.dspark_kv_cap());
+                    }
                     if (r->cached_tokens == 0) {
                         slot_dspark_valid[r->slot_id] = true;
+                        slot_dspark_start[r->slot_id] = -1;
                         slot_dspark_written[r->slot_id] = 0;
                         r->can_commit_ds = true;
                     } else if ((r->in_place_hit || restored_df2) && slot_dspark_valid[r->slot_id] &&
-                               slot_dspark_written[r->slot_id] >= r->cached_tokens) {
-                        int df2_swa = model_.dspark_swa_window();
-                        bool exact_match = (slot_dspark_written[r->slot_id] == r->cached_tokens);
-                        bool ring_unwrapped = (df2_swa <= 0 || slot_dspark_written[r->slot_id] <= df2_swa);
-                        if (exact_match || ring_unwrapped) {
-                            slot_dspark_written[r->slot_id] = r->cached_tokens;
-                            r->can_commit_ds = true;
-                        }
+                               can_resume_dspark_in_place(slot_dspark_start[r->slot_id], slot_dspark_written[r->slot_id], r->cached_tokens, plen, df2_swa, df2_cap)) {
+                        slot_dspark_written[r->slot_id] = r->cached_tokens;
+                        r->can_commit_ds = true;
+                    } else if (df2_swa > 0 && (plen - r->cached_tokens) >= df2_swa) {
+                        slot_dspark_valid[r->slot_id] = false;
+                        slot_dspark_start[r->slot_id] = -1;
+                        slot_dspark_written[r->slot_id] = r->cached_tokens;
+                        r->can_commit_ds = true;
                     }
                 }
                 bool unhashed_images = !r->images.empty() && r->cache_keys.empty();
@@ -660,8 +688,13 @@ class OpenAIServer : public HttpServerBase {
                             if (p + n > tail_start) {
                                 int skip = std::max(0, tail_start - p);
                                 model_.commit_dspark_context(n - skip, p + skip, r->slot_id, h_offsets[b] + skip);
+                                if (slot_dspark_start[r->slot_id] < 0) slot_dspark_start[r->slot_id] = p + skip;
                                 slot_dspark_written[r->slot_id] = p + n;
-                                r->dspark_ready = true;
+                                if (!slot_dspark_valid[r->slot_id] && df2_swa > 0 &&
+                                    (p + n - slot_dspark_start[r->slot_id]) >= std::min(p + n, df2_swa)) {
+                                    slot_dspark_valid[r->slot_id] = true;
+                                }
+                                r->dspark_ready = slot_dspark_valid[r->slot_id];
                             }
                         }
                         p += n;
@@ -807,8 +840,13 @@ class OpenAIServer : public HttpServerBase {
                     if (p + n > tail_start) {
                         int skip = std::max(0, tail_start - p);
                         model_.commit_dspark_context(n - skip, p + skip, r->slot_id, skip);
+                        if (slot_dspark_start[r->slot_id] < 0) slot_dspark_start[r->slot_id] = p + skip;
                         slot_dspark_written[r->slot_id] = p + n;
-                        r->dspark_ready = true;
+                        if (!slot_dspark_valid[r->slot_id] && df2_swa > 0 &&
+                            (p + n - slot_dspark_start[r->slot_id]) >= std::min(p + n, df2_swa)) {
+                            slot_dspark_valid[r->slot_id] = true;
+                        }
+                        r->dspark_ready = slot_dspark_valid[r->slot_id];
                     }
                 }
                 p += n;
@@ -1387,6 +1425,7 @@ class OpenAIServer : public HttpServerBase {
                     if (!keep_ds[b]) {
                         r->dspark_ready = false;
                         slot_dspark_valid[r->slot_id] = false;
+                        slot_dspark_start[r->slot_id] = -1;
                     }
                     if (r->grammar_constraining()) any_grammar = true;
                     if (r->temperature > 0.0f || r->think_tracker.end_message_bias() > 0.0f || r->dry_tracker.is_armed()) any_stochastic = true;
@@ -2037,7 +2076,11 @@ class OpenAIServer : public HttpServerBase {
                 if (!tail_piece.empty()) {
                     recent_tail += tail_piece;
                     if (recent_tail.size() > 512) {
-                        recent_tail = trim_utf8_tail(recent_tail, 256);
+                        size_t cut = recent_tail.size() - 256;
+                        while (cut < recent_tail.size() && (static_cast<unsigned char>(recent_tail[cut]) & 0xC0) == 0x80) {
+                            ++cut;
+                        }
+                        recent_tail.erase(0, cut);
                     }
                 }
                 if (mode == ParseMode::Thinking) {

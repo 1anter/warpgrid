@@ -160,6 +160,7 @@ public:
     bool supports_ragged_prefill() const { return false; }
     int max_dspark_slots() const { return (df2.loaded || (spec_ngram && draft_k > 0)) ? max_slots : 0; }
     int dspark_swa_window() const { return df2.loaded ? df2.window_size : 0; }
+    int dspark_kv_cap() const { return df2.loaded ? df2.kv_cap : 0; }
     int effective_batch_draft_k(int batch_size, int requested_k, bool = false) const {
         if (batch_size != 1 || requested_k <= 0) return 0;
         if (df2.loaded) return std::min(requested_k, df2.block_size - 1);

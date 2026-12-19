@@ -54,12 +54,58 @@ struct SlotTelemetry {
 };
 
 inline std::string trim_utf8_tail(const std::string& s, size_t max_bytes = 256) {
-    if (s.size() <= max_bytes) return s;
-    size_t start = s.size() - max_bytes;
+    size_t start = (s.size() > max_bytes) ? (s.size() - max_bytes) : 0;
     while (start < s.size() && (static_cast<unsigned char>(s[start]) & 0xC0) == 0x80) {
         ++start;
     }
-    return s.substr(start);
+    std::string out;
+    out.reserve(s.size() - start);
+    for (size_t i = start; i < s.size(); ) {
+        unsigned char b0 = static_cast<unsigned char>(s[i]);
+        if (b0 < 0x80) {
+            out.push_back(static_cast<char>(b0));
+            ++i;
+        } else if (b0 >= 0xC2 && b0 <= 0xDF) {
+            if (i + 1 >= s.size()) break;
+            unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+            if ((b1 & 0xC0) == 0x80) {
+                out.append(s, i, 2);
+                i += 2;
+            } else {
+                ++i;
+            }
+        } else if (b0 >= 0xE0 && b0 <= 0xEF) {
+            if (i + 2 >= s.size()) break;
+            unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+            unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
+            bool valid = ((b1 & 0xC0) == 0x80) && ((b2 & 0xC0) == 0x80) &&
+                         !(b0 == 0xE0 && b1 < 0xA0) &&
+                         !(b0 == 0xED && b1 >= 0xA0);
+            if (valid) {
+                out.append(s, i, 3);
+                i += 3;
+            } else {
+                ++i;
+            }
+        } else if (b0 >= 0xF0 && b0 <= 0xF4) {
+            if (i + 3 >= s.size()) break;
+            unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+            unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
+            unsigned char b3 = static_cast<unsigned char>(s[i + 3]);
+            bool valid = ((b1 & 0xC0) == 0x80) && ((b2 & 0xC0) == 0x80) && ((b3 & 0xC0) == 0x80) &&
+                         !(b0 == 0xF0 && b1 < 0x90) &&
+                         !(b0 == 0xF4 && b1 >= 0x90);
+            if (valid) {
+                out.append(s, i, 4);
+                i += 4;
+            } else {
+                ++i;
+            }
+        } else {
+            ++i;
+        }
+    }
+    return out;
 }
 
 inline std::string format_log_snippet(const std::string& s, size_t max_bytes = 160) {

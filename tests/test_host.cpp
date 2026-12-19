@@ -2066,6 +2066,20 @@ static void test_dflash2_speculative_temperature_gate() {
     EXPECT_TRUE(!ink::can_use_speculative_slot(true, 5, 0, 4, true, 0.6f));
 }
 
+static void test_dflash2_inplace_prefix_resume() {
+    EXPECT_TRUE(ink::can_resume_dspark_in_place(-1, 0, 0, 128, 2048, 10240));
+    EXPECT_TRUE(ink::can_resume_dspark_in_place(7510, 9558, 9558, 9700, 2048, 10240));
+    EXPECT_TRUE(ink::can_resume_dspark_in_place(7510, 9658, 9558, 9700, 2048, 10240));
+    EXPECT_TRUE(ink::can_resume_dspark_in_place(7510, 17750, 9558, 9700, 2048, 10240));
+    EXPECT_TRUE(!ink::can_resume_dspark_in_place(7510, 17751, 9558, 9700, 2048, 10240));
+    EXPECT_TRUE(!ink::can_resume_dspark_in_place(2952, 5000, 1000, 1050, 2048, 10240));
+    EXPECT_TRUE(ink::can_resume_dspark_in_place(0, 5000, 1000, 1050, 2048, 10240));
+    EXPECT_TRUE(ink::can_resume_dspark_in_place(-1, 0, 5000, 7048, 2048, 10240));
+    EXPECT_TRUE(!ink::can_resume_dspark_in_place(0, 4000, 5000, 5100, 2048, 10240));
+    EXPECT_TRUE(!ink::can_resume_dspark_in_place(352, 2500, 2400, 2500, 2048, 2048));
+    EXPECT_TRUE(ink::can_resume_dspark_in_place(452, 2500, 2500, 2600, 2048, 2048));
+}
+
 static void test_speculative_rejection_sampling_exact_distribution() {
     const std::vector<float> row_logits = {2.4f, 1.9f, 1.2f, -3.5f, -8.0f};
     const int V = (int)row_logits.size();
@@ -2172,6 +2186,15 @@ static void test_slot_live_stream_telemetry_and_utf8_tail() {
     std::string utf8_s = "ab\xE2\x80\x94z";
     EXPECT_EQ(ink::trim_utf8_tail(utf8_s, 3), std::string("z"));
     EXPECT_EQ(ink::trim_utf8_tail(utf8_s, 4), std::string("\xE2\x80\x94z"));
+    EXPECT_EQ(ink::trim_utf8_tail("hi\xC3", 16), std::string("hi"));
+    EXPECT_EQ(ink::trim_utf8_tail("hi\xE2", 16), std::string("hi"));
+    EXPECT_EQ(ink::trim_utf8_tail("hi\xE2\x80", 16), std::string("hi"));
+    EXPECT_EQ(ink::trim_utf8_tail("hi\xF0\x9F\x98", 16), std::string("hi"));
+    EXPECT_EQ(ink::trim_utf8_tail("\x80\xBFok", 16), std::string("ok"));
+    EXPECT_EQ(ink::trim_utf8_tail("ab\xF0\x9F\x98\x80z", 5), std::string("\xF0\x9F\x98\x80z"));
+    EXPECT_EQ(ink::trim_utf8_tail("ab\xF0\x9F\x98\x80z", 4), std::string("z"));
+    EXPECT_EQ(ink::trim_utf8_tail("prefix\xE2\x80\x94ok\xF0\x9F", 6), std::string("ok"));
+    EXPECT_EQ(ink::trim_utf8_tail(std::string("a\xFF\xFE" "b"), 16), std::string("ab"));
     EXPECT_EQ(ink::format_log_snippet("hi\nthere\t!\x01", 64), std::string("hi\\nthere\\t!?"));
 
     ink::ServerMetrics m("Inkling-2-Mini", "cuda", 2, 32768, true, false);
@@ -16850,6 +16873,7 @@ int main(int argc, char** argv) {
     run_test("test_high_concurrency_slot_and_snapshot_policy", test_high_concurrency_slot_and_snapshot_policy);
     run_test("test_sampling_defaults_and_explicit_greedy", test_sampling_defaults_and_explicit_greedy);
     run_test("test_dflash2_speculative_temperature_gate", test_dflash2_speculative_temperature_gate);
+    run_test("test_dflash2_inplace_prefix_resume", test_dflash2_inplace_prefix_resume);
     run_test("test_speculative_rejection_sampling_exact_distribution", test_speculative_rejection_sampling_exact_distribution);
     run_test("test_slot_live_stream_telemetry_and_utf8_tail", test_slot_live_stream_telemetry_and_utf8_tail);
     run_test("test_ragged_prefill_batch_planner", test_ragged_prefill_batch_planner);
