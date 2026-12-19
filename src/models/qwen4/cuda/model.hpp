@@ -532,10 +532,12 @@ public:
     // Low-mem / 3-Tier Hybrid MoE & Q3_G32 / Q2_G32 runtime state
     bool checkpoint_moe_q3 = false;
     bool checkpoint_moe_q2 = false;
+    bool checkpoint_moe_fp8 = false;
     bool checkpoint_moe_mixed_q3_q2 = false;
     int num_q3_layers = 0;
     int num_q2_layers = 0;
-    std::vector<uint8_t> layer_moe_fmt; // per-layer format: 0=NVFP4, 1=Q3_G32, 2=Q2_G32
+    int num_fp8_layers = 0;
+    std::vector<uint8_t> layer_moe_fmt;
     bool dense_nvfp4_prequant = false;
     bool any_custom_gs_dense = false;
     bool tiered_moe_q3 = false;

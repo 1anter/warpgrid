@@ -1055,6 +1055,25 @@ void Qwen4Model::run_moe_layer(int l, int T, cudaStream_t s, bool handoff_pre_ex
                                     nullptr, nullptr, cublas, handoff_pre_exported);
     } else if (tier_mgr.active()) {
         tier_mgr.forward_layer(l, d_mixed, d_topk_ids, d_topk_weights, d_moe_act, d_sub_out, T, s);
+    } else if (checkpoint_moe_fp8) {
+        if (T >= 16) {
+            launch_qwen4_moe_fp8_b128_prefill(
+                d_mixed, d_topk_ids, d_topk_weights,
+                lw.w_gate, reinterpret_cast<const float*>(lw.w_gate_sc),
+                lw.w_up,   reinterpret_cast<const float*>(lw.w_up_sc),
+                lw.w_down, reinterpret_cast<const float*>(lw.w_down_sc),
+                d_moe_exp_counts, d_moe_exp_offsets, d_moe_exp_cursors,
+                d_moe_sorted_tk, d_moe_tk_to_sorted,
+                d_moe_x_sorted, d_moe_act, d_moe_down_sorted,
+                d_sub_out, T, E, D, inter, K, s, e_start_loc, e_count_loc, fast_fp8 && has_blackwell_tc);
+        } else {
+            launch_qwen4_moe_fp8_b128(
+                d_mixed, d_topk_ids, d_topk_weights,
+                lw.w_gate, reinterpret_cast<const float*>(lw.w_gate_sc),
+                lw.w_up,   reinterpret_cast<const float*>(lw.w_up_sc),
+                lw.w_down, reinterpret_cast<const float*>(lw.w_down_sc),
+                d_moe_act, d_sub_out, T, D, inter, K, s, e_start_loc, e_count_loc);
+        }
     } else if (checkpoint_moe_q3) {
         launch_qwen4_moe_q3_resident(
             d_mixed, d_topk_ids, d_topk_weights,
@@ -1203,6 +1222,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         layer_moe_fmt.assign(cfg.num_hidden_layers, 0);
         num_q3_layers = 0;
         num_q2_layers = 0;
+        num_fp8_layers = 0;
         for (int l = 0; l < cfg.num_hidden_layers; ++l) {
             std::string ep0 = "model.language_model.layers." + std::to_string(l) + ".mlp.experts.0.gate_proj";
             if (st.has(ep0 + ".weight_q3")) {
@@ -1211,10 +1231,14 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             } else if (st.has(ep0 + ".weight_q2")) {
                 layer_moe_fmt[(size_t)l] = 2;
                 ++num_q2_layers;
+            } else if (st.has(ep0 + ".weight_scale_inv")) {
+                layer_moe_fmt[(size_t)l] = 3;
+                ++num_fp8_layers;
             }
         }
         checkpoint_moe_q3 = (num_q3_layers > 0 && num_q2_layers == 0);
         checkpoint_moe_q2 = (num_q2_layers > 0 && num_q3_layers == 0);
+        checkpoint_moe_fp8 = (num_fp8_layers > 0 && num_q3_layers == 0 && num_q2_layers == 0);
         checkpoint_moe_mixed_q3_q2 = (num_q3_layers > 0 && num_q2_layers > 0);
         std::string hc0 = "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight";
         dense_nvfp4_prequant = (st.has(hc0) && st.info(hc0).dtype == "U8");
@@ -1257,7 +1281,12 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         }
     }
 
-    const size_t expert_bytes_est = Qwen4ExpertLayout::make(checkpoint_moe_q3, cfg.hidden_size, cfg.moe_intermediate_size).off.slot_stride;
+    const size_t fp8_d_blk_est = ((size_t)cfg.hidden_size + 127u) / 128u;
+    const size_t fp8_inter_blk_est = ((size_t)cfg.moe_intermediate_size + 127u) / 128u;
+    const size_t expert_bytes_est = checkpoint_moe_fp8
+        ? (3u * (size_t)cfg.hidden_size * (size_t)cfg.moe_intermediate_size +
+           3u * fp8_d_blk_est * fp8_inter_blk_est * sizeof(float))
+        : Qwen4ExpertLayout::make(checkpoint_moe_q3, cfg.hidden_size, cfg.moe_intermediate_size).off.slot_stride;
     const double moe_total_gib = ((double)cfg.num_hidden_layers * (double)e_count_loc * (double)expert_bytes_est) / (1024.0 * 1024.0 * 1024.0);
 
     if (!stream_experts && vram_total_gib <= 16.5 && !low_mem) {
@@ -1268,6 +1297,11 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         hybrid_moe || vram_budget_gb > 0.0 || ram_budget_gb > 0.0 ||
         (moe_total_gib > vram_free_gib * 0.65));
     tiered_moe_q3 = (use_hybrid_3tier && checkpoint_moe_q3);
+
+    if (checkpoint_moe_fp8 && (use_hybrid_3tier || stream_experts)) {
+        throw std::runtime_error(
+            "Qwen4Model CUDA: FP8_B128 checkpoints require resident VRAM/UMA (disable --hybrid or increase available memory)");
+    }
 
     if (tp_size > 1 && (dense_nvfp4_prequant || use_hybrid_3tier)) {
         throw std::runtime_error(
@@ -1790,10 +1824,16 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
     const int Eloc = e_count_loc;
     const int D = cfg.hidden_size;
     const int inter = cfg.moe_intermediate_size;
-    const size_t gate_w_one  = checkpoint_moe_q3 ? ((size_t)inter * ((size_t)D / 8u * 3u)) : ((size_t)inter * ((size_t)D / 2u));
-    const size_t gate_sc_one = checkpoint_moe_q3 ? ((size_t)inter * ((size_t)D / 32u))     : ((size_t)inter * ((size_t)D / 16u));
-    const size_t down_w_one  = checkpoint_moe_q3 ? ((size_t)D * ((size_t)inter / 8u * 3u)) : ((size_t)D * ((size_t)inter / 2u));
-    const size_t down_sc_one = checkpoint_moe_q3 ? ((size_t)D * ((size_t)inter / 32u))     : ((size_t)D * ((size_t)inter / 16u));
+    const size_t fp8_d_blk = ((size_t)D + 127u) / 128u;
+    const size_t fp8_inter_blk = ((size_t)inter + 127u) / 128u;
+    const size_t gate_w_one  = checkpoint_moe_fp8 ? ((size_t)inter * (size_t)D)
+                             : (checkpoint_moe_q3 ? ((size_t)inter * ((size_t)D / 8u * 3u)) : ((size_t)inter * ((size_t)D / 2u)));
+    const size_t gate_sc_one = checkpoint_moe_fp8 ? (fp8_inter_blk * fp8_d_blk * sizeof(float))
+                             : (checkpoint_moe_q3 ? ((size_t)inter * ((size_t)D / 32u))     : ((size_t)inter * ((size_t)D / 16u)));
+    const size_t down_w_one  = checkpoint_moe_fp8 ? ((size_t)D * (size_t)inter)
+                             : (checkpoint_moe_q3 ? ((size_t)D * ((size_t)inter / 8u * 3u)) : ((size_t)D * ((size_t)inter / 2u)));
+    const size_t down_sc_one = checkpoint_moe_fp8 ? (fp8_d_blk * fp8_inter_blk * sizeof(float))
+                             : (checkpoint_moe_q3 ? ((size_t)D * ((size_t)inter / 32u))     : ((size_t)D * ((size_t)inter / 16u)));
 
     std::vector<uint8_t> h_wg, h_wg_sc, h_wu, h_wu_sc, h_wd, h_wd_sc;
     std::vector<float> h_wg_gs, h_wu_gs, h_wd_gs;
@@ -1844,7 +1884,21 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
 
             std::string ep = pp + ".ple_embedding";
             if (st.has(ep + ".ngram_embedding.weight_scale")) {
-                st.read_into(ep + ".ngram_embedding.weight_scale", &lw.ple.ngram_weight_scale, sizeof(float));
+                const auto& ws_info = st.info(ep + ".ngram_embedding.weight_scale");
+                if (ws_info.dtype == "BF16" && ws_info.nbytes == 2u) {
+                    uint16_t raw_bf = 0;
+                    st.read_into(ep + ".ngram_embedding.weight_scale", &raw_bf, sizeof(uint16_t));
+                    uint32_t bits = static_cast<uint32_t>(raw_bf) << 16;
+                    std::memcpy(&lw.ple.ngram_weight_scale, &bits, sizeof(float));
+                } else if (ws_info.dtype == "F16" && ws_info.nbytes == 2u) {
+                    uint16_t raw_f16 = 0;
+                    st.read_into(ep + ".ngram_embedding.weight_scale", &raw_f16, sizeof(uint16_t));
+                    __half_raw hr;
+                    hr.x = raw_f16;
+                    lw.ple.ngram_weight_scale = __half2float(__half(hr));
+                } else {
+                    st.read_into(ep + ".ngram_embedding.weight_scale", &lw.ple.ngram_weight_scale, sizeof(float));
+                }
             }
             if (stream_experts) {
                 st.read_into(ep + ".layer_multipliers", lw.ple.h_layer_multipliers, sizeof(lw.ple.h_layer_multipliers));
@@ -2163,22 +2217,25 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         // Resident VRAM MoE upload only when 3-Tier Hybrid MoE is NOT active
         if (!use_hybrid_3tier) {
             const std::string w_suf  = checkpoint_moe_q3 ? ".weight_q3" : ".weight";
-            const std::string sc_suf = checkpoint_moe_q3 ? ".weight_q3_scale" : ".weight_scale";
+            const std::string sc_suf = checkpoint_moe_fp8 ? ".weight_scale_inv" : (checkpoint_moe_q3 ? ".weight_q3_scale" : ".weight_scale");
             const std::string gs_suf = checkpoint_moe_q3 ? ".weight_q3_scale_2" : ".weight_scale_2";
             for (int el = 0; el < Eloc; ++el) {
                 int e = e_start_loc + el;
                 std::string ep = mp + ".experts." + std::to_string(e);
                 st.read_into(ep + ".gate_proj" + w_suf,  h_wg.data() + (size_t)el * gate_w_one, gate_w_one);
                 st.read_into(ep + ".gate_proj" + sc_suf, h_wg_sc.data() + (size_t)el * gate_sc_one, gate_sc_one);
-                st.read_into(ep + ".gate_proj" + gs_suf, &h_wg_gs[el], sizeof(float));
+                if (checkpoint_moe_fp8) h_wg_gs[el] = 1.0f;
+                else st.read_into(ep + ".gate_proj" + gs_suf, &h_wg_gs[el], sizeof(float));
 
                 st.read_into(ep + ".up_proj" + w_suf,  h_wu.data() + (size_t)el * gate_w_one, gate_w_one);
                 st.read_into(ep + ".up_proj" + sc_suf, h_wu_sc.data() + (size_t)el * gate_sc_one, gate_sc_one);
-                st.read_into(ep + ".up_proj" + gs_suf, &h_wu_gs[el], sizeof(float));
+                if (checkpoint_moe_fp8) h_wu_gs[el] = 1.0f;
+                else st.read_into(ep + ".up_proj" + gs_suf, &h_wu_gs[el], sizeof(float));
 
                 st.read_into(ep + ".down_proj" + w_suf,  h_wd.data() + (size_t)el * down_w_one, down_w_one);
                 st.read_into(ep + ".down_proj" + sc_suf, h_wd_sc.data() + (size_t)el * down_sc_one, down_sc_one);
-                st.read_into(ep + ".down_proj" + gs_suf, &h_wd_gs[el], sizeof(float));
+                if (checkpoint_moe_fp8) h_wd_gs[el] = 1.0f;
+                else st.read_into(ep + ".down_proj" + gs_suf, &h_wd_gs[el], sizeof(float));
             }
 
             lw.w_gate    = reinterpret_cast<uint8_t*>(gpu_alloc(h_wg.size()));
@@ -3848,8 +3905,9 @@ void Qwen4Model::fill_runtime_profile(RuntimeProfile& p) const {
         p.kv_bytes_per_token = bf16_bpt;
     }
     p.kv_total_mib = p.kv_bytes_per_token * (double)max_slots * (double)max_seq_len / kMiB;
-    const char* fmt_label = checkpoint_moe_mixed_q3_q2 ? "Q3+Q2_G32"
-                          : (checkpoint_moe_q2 ? "Q2_G32" : (checkpoint_moe_q3 ? "Q3_G32" : "NVFP4"));
+    const char* fmt_label = checkpoint_moe_fp8 ? "FP8_B128"
+                          : (checkpoint_moe_mixed_q3_q2 ? "Q3+Q2_G32"
+                          : (checkpoint_moe_q2 ? "Q2_G32" : (checkpoint_moe_q3 ? "Q3_G32" : "NVFP4")));
     p.weight_format = std::string(fmt_label) +
                       (dense_nvfp4_prequant ? "+NVFP4" : "+BF16") +
                       (nvme_ple_active ? "+NVMe-PLE" : (!cfg.ple_layer_ids.empty() ? "+FP8-PLE" : ""));
