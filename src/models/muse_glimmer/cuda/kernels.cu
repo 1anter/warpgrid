@@ -2,6 +2,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp4.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <cfloat>
 #include <cmath>
@@ -1112,12 +1113,14 @@ __global__ void mg_attn_gated_prefill_tiled_kernel(
     const __nv_bfloat16* __restrict__ k_cache,
     const __nv_bfloat16* __restrict__ v_cache,
     __nv_bfloat16* __restrict__ out,
-    int start_pos,
+    const int32_t* __restrict__ d_start_pos,
+    int start_pos_fallback,
     int T,
     int Hq,
     int Hkv,
     int kv_cap,
     int sliding_window) {
+    const int start_pos = d_start_pos ? *d_start_pos : start_pos_fallback;
     constexpr int HD = 128;
     constexpr int BK = 16;
     const int nwarps = blockDim.x >> 5;
@@ -2067,11 +2070,11 @@ void launch_mg_attn_gated(
             q, gate, k_cache, v_cache, out, start_pos_fallback, T, Hq, Hkv, kv_cap, sliding_window);
         return;
     }
-    if (T > 1 && HD == 128 && d_start_pos == nullptr) {
+    if (T > 1 && HD == 128) {
         const int nwarps = 8;
         dim3 grid(Hq, (T + nwarps - 1) / nwarps);
         mg_attn_gated_prefill_tiled_kernel<<<grid, dim3(nwarps * 32), 0, stream>>>(
-            q, gate, k_cache, v_cache, out, start_pos_fallback, T, Hq, Hkv, kv_cap, sliding_window);
+            q, gate, k_cache, v_cache, out, d_start_pos, start_pos_fallback, T, Hq, Hkv, kv_cap, sliding_window);
         return;
     }
     const int nwarps = 4;
@@ -2200,6 +2203,211 @@ void launch_mg_argmax_f32(
     if (B <= 0 || V <= 0) return;
     mg_argmax_f32_kernel<<<dim3(B), dim3(256), 0, stream>>>(
         logits, B, V, d_out_ids);
+}
+
+namespace {
+
+__device__ __forceinline__ size_t mg_nvfp4_swizzle_idx(int row, int col, int K_s_pad) {
+    const int tm = row >> 7;
+    const int tk = col >> 2;
+    const int m_in = row & 127;
+    const int k_in = col & 3;
+    return ((size_t)tm * (size_t)(K_s_pad >> 2) + (size_t)tk) * 512u
+         + (size_t)(m_in & 31) * 16u + (size_t)(m_in >> 5) * 4u + (size_t)k_in;
+}
+
+__global__ void mg_swizzle_nvfp4_scales_kernel(
+    const uint8_t* __restrict__ src,
+    uint8_t* __restrict__ dst,
+    int N,
+    int K_s) {
+    const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t total = (int64_t)N * (int64_t)K_s;
+    if (idx >= total) return;
+    const int row = (int)(idx / K_s);
+    const int col = (int)(idx % K_s);
+    dst[mg_nvfp4_swizzle_idx(row, col, K_s)] = src[idx];
+}
+
+__global__ void mg_quant_bf16_to_nvfp4_swiz_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    uint8_t* __restrict__ out_fp4,
+    uint8_t* __restrict__ out_sc_swiz,
+    int M,
+    int M_pad,
+    int M_s_pad,
+    int K) {
+    const int K_s = K >> 4;
+    const int m = blockIdx.y;
+    const int blk = blockIdx.x * blockDim.x + threadIdx.x;
+    if (m >= M_s_pad || blk >= K_s) return;
+
+    if (m >= M) {
+        if (m < M_pad) {
+            uint8_t* dst_u8 = out_fp4 + (size_t)m * (size_t)(K >> 1) + (size_t)blk * 8u;
+            *reinterpret_cast<uint2*>(dst_u8) = make_uint2(0u, 0u);
+        }
+        out_sc_swiz[mg_nvfp4_swizzle_idx(m, blk, K_s)] = 0u;
+        return;
+    }
+
+    const uint4* row4 = reinterpret_cast<const uint4*>(x + (size_t)m * (size_t)K + (size_t)blk * 16u);
+    const uint4 r0 = row4[0];
+    const uint4 r1 = row4[1];
+    const __nv_bfloat162* p0 = reinterpret_cast<const __nv_bfloat162*>(&r0);
+    const __nv_bfloat162* p1 = reinterpret_cast<const __nv_bfloat162*>(&r1);
+    float vals[16];
+    float bmax = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float2 f0 = __bfloat1622float2(p0[i]);
+        const float2 f1 = __bfloat1622float2(p1[i]);
+        vals[2 * i + 0] = f0.x;
+        vals[2 * i + 1] = f0.y;
+        vals[8 + 2 * i + 0] = f1.x;
+        vals[8 + 2 * i + 1] = f1.y;
+        bmax = fmaxf(bmax, fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f1.x), fabsf(f1.y))));
+    }
+    uint8_t s_u8 = 0u;
+    float inv_s = 0.0f;
+    if (bmax > 0.0f) {
+        const float sc = fminf(448.0f, bmax * (1.0f / 6.0f));
+        s_u8 = (uint8_t)__nv_cvt_float_to_fp8(sc, __NV_SATFINITE, __NV_E4M3);
+        if (s_u8 == 0u && bmax > 1e-6f) s_u8 = 1u;
+        const float s_real = mg_e4m3(s_u8);
+        if (s_real > 0.0f) inv_s = 1.0f / s_real;
+    }
+    out_sc_swiz[mg_nvfp4_swizzle_idx(m, blk, K_s)] = s_u8;
+    uint32_t w0 = 0u, w1 = 0u;
+    #pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const uint32_t b0 = (uint8_t)__nv_cvt_float2_to_fp4x2(
+            make_float2(vals[2 * p] * inv_s, vals[2 * p + 1] * inv_s), __NV_E2M1, cudaRoundNearest);
+        const uint32_t b1 = (uint8_t)__nv_cvt_float2_to_fp4x2(
+            make_float2(vals[8 + 2 * p] * inv_s, vals[8 + 2 * p + 1] * inv_s), __NV_E2M1, cudaRoundNearest);
+        w0 |= (b0 << (p * 8));
+        w1 |= (b1 << (p * 8));
+    }
+    uint8_t* dst_u8 = out_fp4 + (size_t)m * (size_t)(K >> 1) + (size_t)blk * 8u;
+    *reinterpret_cast<uint2*>(dst_u8) = make_uint2(w0, w1);
+}
+
+__global__ void mg_swiglu_quant_nvfp4_swiz_kernel(
+    const __nv_bfloat16* __restrict__ gate,
+    const __nv_bfloat16* __restrict__ up,
+    uint8_t* __restrict__ out_fp4,
+    uint8_t* __restrict__ out_sc_swiz,
+    int M,
+    int M_pad,
+    int M_s_pad,
+    int I) {
+    const int K_s = I >> 4;
+    const int m = blockIdx.y;
+    const int blk = blockIdx.x * blockDim.x + threadIdx.x;
+    if (m >= M_s_pad || blk >= K_s) return;
+
+    if (m >= M) {
+        if (m < M_pad) {
+            uint8_t* dst_u8 = out_fp4 + (size_t)m * (size_t)(I >> 1) + (size_t)blk * 8u;
+            *reinterpret_cast<uint2*>(dst_u8) = make_uint2(0u, 0u);
+        }
+        out_sc_swiz[mg_nvfp4_swizzle_idx(m, blk, K_s)] = 0u;
+        return;
+    }
+
+    const size_t off = (size_t)m * (size_t)I + (size_t)blk * 16u;
+    const uint4* g4 = reinterpret_cast<const uint4*>(gate + off);
+    const uint4* u4 = reinterpret_cast<const uint4*>(up + off);
+    const uint4 gr0 = g4[0], gr1 = g4[1];
+    const uint4 ur0 = u4[0], ur1 = u4[1];
+    const __nv_bfloat162* gp0 = reinterpret_cast<const __nv_bfloat162*>(&gr0);
+    const __nv_bfloat162* gp1 = reinterpret_cast<const __nv_bfloat162*>(&gr1);
+    const __nv_bfloat162* up0 = reinterpret_cast<const __nv_bfloat162*>(&ur0);
+    const __nv_bfloat162* up1 = reinterpret_cast<const __nv_bfloat162*>(&ur1);
+    float vals[16];
+    float bmax = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float2 gf0 = __bfloat1622float2(gp0[i]);
+        const float2 uf0 = __bfloat1622float2(up0[i]);
+        const float2 gf1 = __bfloat1622float2(gp1[i]);
+        const float2 uf1 = __bfloat1622float2(up1[i]);
+        const float y0 = (gf0.x / (1.0f + __expf(-gf0.x))) * uf0.x;
+        const float y1 = (gf0.y / (1.0f + __expf(-gf0.y))) * uf0.y;
+        const float y2 = (gf1.x / (1.0f + __expf(-gf1.x))) * uf1.x;
+        const float y3 = (gf1.y / (1.0f + __expf(-gf1.y))) * uf1.y;
+        vals[2 * i + 0] = y0;
+        vals[2 * i + 1] = y1;
+        vals[8 + 2 * i + 0] = y2;
+        vals[8 + 2 * i + 1] = y3;
+        bmax = fmaxf(bmax, fmaxf(fmaxf(fabsf(y0), fabsf(y1)), fmaxf(fabsf(y2), fabsf(y3))));
+    }
+    uint8_t s_u8 = 0u;
+    float inv_s = 0.0f;
+    if (bmax > 0.0f) {
+        const float sc = fminf(448.0f, bmax * (1.0f / 6.0f));
+        s_u8 = (uint8_t)__nv_cvt_float_to_fp8(sc, __NV_SATFINITE, __NV_E4M3);
+        if (s_u8 == 0u && bmax > 1e-6f) s_u8 = 1u;
+        const float s_real = mg_e4m3(s_u8);
+        if (s_real > 0.0f) inv_s = 1.0f / s_real;
+    }
+    out_sc_swiz[mg_nvfp4_swizzle_idx(m, blk, K_s)] = s_u8;
+    uint32_t w0 = 0u, w1 = 0u;
+    #pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const uint32_t b0 = (uint8_t)__nv_cvt_float2_to_fp4x2(
+            make_float2(vals[2 * p] * inv_s, vals[2 * p + 1] * inv_s), __NV_E2M1, cudaRoundNearest);
+        const uint32_t b1 = (uint8_t)__nv_cvt_float2_to_fp4x2(
+            make_float2(vals[8 + 2 * p] * inv_s, vals[8 + 2 * p + 1] * inv_s), __NV_E2M1, cudaRoundNearest);
+        w0 |= (b0 << (p * 8));
+        w1 |= (b1 << (p * 8));
+    }
+    uint8_t* dst_u8 = out_fp4 + (size_t)m * (size_t)(I >> 1) + (size_t)blk * 8u;
+    *reinterpret_cast<uint2*>(dst_u8) = make_uint2(w0, w1);
+}
+
+}
+
+void launch_mg_swizzle_nvfp4_scales(
+    const uint8_t* src,
+    uint8_t* dst,
+    int N,
+    int K_s,
+    cudaStream_t stream) {
+    if (N <= 0 || K_s <= 0) return;
+    const int64_t total = (int64_t)N * (int64_t)K_s;
+    mg_swizzle_nvfp4_scales_kernel<<<dim3((unsigned)((total + 255) / 256)), 256, 0, stream>>>(src, dst, N, K_s);
+}
+
+void launch_mg_quant_bf16_to_nvfp4_swiz(
+    const __nv_bfloat16* x,
+    uint8_t* out_fp4,
+    uint8_t* out_sc_swiz,
+    int M,
+    int M_pad,
+    int M_s_pad,
+    int K,
+    cudaStream_t stream) {
+    if (M <= 0 || K <= 0) return;
+    const int K_s = K >> 4;
+    mg_quant_bf16_to_nvfp4_swiz_kernel<<<dim3((unsigned)((K_s + 127) / 128), (unsigned)M_s_pad), 128, 0, stream>>>(
+        x, out_fp4, out_sc_swiz, M, M_pad, M_s_pad, K);
+}
+
+void launch_mg_swiglu_quant_nvfp4_swiz(
+    const __nv_bfloat16* gate,
+    const __nv_bfloat16* up,
+    uint8_t* out_fp4,
+    uint8_t* out_sc_swiz,
+    int M,
+    int M_pad,
+    int M_s_pad,
+    int I,
+    cudaStream_t stream) {
+    if (M <= 0 || I <= 0) return;
+    const int K_s = I >> 4;
+    mg_swiglu_quant_nvfp4_swiz_kernel<<<dim3((unsigned)((K_s + 127) / 128), (unsigned)M_s_pad), 128, 0, stream>>>(
+        gate, up, out_fp4, out_sc_swiz, M, M_pad, M_s_pad, I);
 }
 
 }

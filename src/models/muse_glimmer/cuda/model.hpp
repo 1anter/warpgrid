@@ -8,11 +8,13 @@
 #include "safetensors.hpp"
 #include "sampling.hpp"
 #include <cublas_v2.h>
+#include <cublasLt.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
 #include <random>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace ink {
@@ -20,6 +22,7 @@ namespace ink {
 struct MuseGlimmerNvfp4Weight {
     uint8_t* fp4 = nullptr;
     uint8_t* sc = nullptr;
+    uint8_t* sc_swiz = nullptr;
     int N = 0;
     int K = 0;
     float global_scale = 1.0f;
@@ -57,6 +60,22 @@ public:
     SafetensorsFile st;
     cudaStream_t stream = nullptr;
     cublasHandle_t cublas = nullptr;
+    cublasLtHandle_t cublas_lt = nullptr;
+    cublasLtMatmulDesc_t fp4_lt_desc = nullptr;
+    struct Fp4LtPlan {
+        cublasLtMatrixLayout_t layoutA = nullptr;
+        cublasLtMatrixLayout_t layoutB = nullptr;
+        cublasLtMatrixLayout_t layoutD = nullptr;
+        cublasLtMatmulAlgo_t algo{};
+    };
+    std::unordered_map<uint64_t, Fp4LtPlan> fp4_lt_plans;
+    void* d_lt_workspace = nullptr;
+    static constexpr size_t kLtWorkspaceBytes = 32ull * 1024ull * 1024ull;
+    uint8_t* d_act_fp4 = nullptr;
+    uint8_t* d_act_sc_swiz = nullptr;
+    bool has_blackwell_tc = false;
+    bool use_nvfp4_tc_prefill = false;
+    bool use_nvfp4_tc_attn = false;
 
     int max_seq_len = 32768;
     int max_batch_tokens = 1024;
@@ -102,6 +121,8 @@ public:
     bool profile_stages = false;
     std::vector<cudaGraphExec_t> decode_graphs;
     std::vector<cudaGraphExec_t> batch_decode_graphs;
+    std::vector<std::array<cudaGraphExec_t, 17>> verify_greedy_graphs;
+    std::vector<std::array<cudaGraphExec_t, 17>> verify_logits_graphs;
     std::vector<std::vector<int32_t>> slot_ngram_hist;
     std::vector<NgramGateState> slot_ngram_gate;
     std::vector<size_t> slot_ngram_pre_verify_len;
@@ -252,8 +273,9 @@ public:
 private:
     void* gpu_alloc(size_t bytes);
     __nv_bfloat16* load_bf16_tensor(const std::string& name);
-    MuseGlimmerNvfp4Weight load_nvfp4_tensor(const std::string& prefix, int N, int K);
+    MuseGlimmerNvfp4Weight load_nvfp4_tensor(const std::string& prefix, int N, int K, bool need_swiz = false);
     void linear_proj(int M, const __nv_bfloat16* A, const MuseGlimmerNvfp4Weight& W, __nv_bfloat16* C);
+    void linear_proj_nvfp4_lt(int M, const __nv_bfloat16* A, const MuseGlimmerNvfp4Weight& W, __nv_bfloat16* C, bool reuse_quant_x = false);
     void forward_tokens_gpu(int T, int start_pos, int slot_id, bool graph_t1, bool all_logits = false);
     void forward_batch_decode_kernels_gpu(int B);
     void forward_batch_decode_gpu(const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions, int B, bool do_argmax);

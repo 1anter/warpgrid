@@ -193,4 +193,32 @@ void launch_mg_argmax_f32(
     int32_t* d_out_ids,
     cudaStream_t stream);
 
+void launch_mg_swizzle_nvfp4_scales(
+    const uint8_t* src,
+    uint8_t* dst,
+    int N,
+    int K_s,
+    cudaStream_t stream);
+
+void launch_mg_quant_bf16_to_nvfp4_swiz(
+    const __nv_bfloat16* x,
+    uint8_t* out_fp4,
+    uint8_t* out_sc_swiz,
+    int M,
+    int M_pad,
+    int M_s_pad,
+    int K,
+    cudaStream_t stream);
+
+void launch_mg_swiglu_quant_nvfp4_swiz(
+    const __nv_bfloat16* gate,
+    const __nv_bfloat16* up,
+    uint8_t* out_fp4,
+    uint8_t* out_sc_swiz,
+    int M,
+    int M_pad,
+    int M_s_pad,
+    int I,
+    cudaStream_t stream);
+
 }

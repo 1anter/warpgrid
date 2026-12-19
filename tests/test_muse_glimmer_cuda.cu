@@ -1,5 +1,6 @@
 #include "models/muse_glimmer/config.hpp"
 #include "models/muse_glimmer/cuda/kernels.cuh"
+#include <cublasLt.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <cmath>
@@ -338,12 +339,172 @@ static void test_nvfp4_gemv_and_bench(cudaStream_t stream) {
     cudaFree(bx); cudaFree(by); cudaFree(bfp4); cudaFree(bsc);
 }
 
+static void test_nvfp4_cublaslt_prefill(cudaStream_t stream) {
+    cudaDeviceProp prop{};
+    cudaGetDeviceProperties(&prop, 0);
+    if (prop.major < 10) {
+        printf("SKIP mg_nvfp4_cublaslt_prefill (sm_%d%d < sm_100)\n", prop.major, prop.minor);
+        return;
+    }
+
+    std::mt19937 rng(777);
+    std::uniform_real_distribution<float> xdist(-0.5f, 0.5f);
+    std::uniform_int_distribution<int> bdist(0, 255);
+    const int M = 37;
+    const int M_pad = ((M + 15) / 16) * 16;
+    const int M_s_pad = ((M_pad + 127) / 128) * 128;
+    const int N = 256;
+    const int K = 6656;
+    const int K_s = K / 16;
+    const float gscale = 0.02f;
+
+    std::vector<__nv_bfloat16> h_x(M * K);
+    std::vector<float> hf_x(M * K);
+    for (int i = 0; i < M * K; ++i) {
+        h_x[i] = __float2bfloat16(xdist(rng));
+        hf_x[i] = __bfloat162float(h_x[i]);
+    }
+    std::vector<uint8_t> h_fp4((size_t)N * (K / 2)), h_sc((size_t)N * K_s);
+    for (auto& b : h_fp4) b = (uint8_t)bdist(rng);
+    for (auto& s : h_sc) s = f32_to_e4m3_host(0.05f + 0.2f * ((float)bdist(rng) / 255.0f));
+
+    std::vector<float> ref(M * N, 0.0f);
+    for (int m = 0; m < M; ++m) {
+        for (int n = 0; n < N; ++n) {
+            float acc = 0.0f;
+            for (int b = 0; b < K_s; ++b) {
+                float sc = e4m3_to_f32_host(h_sc[n * K_s + b]);
+                float bsum = 0.0f;
+                for (int i = 0; i < 8; ++i) {
+                    uint8_t byte = h_fp4[n * (K / 2) + b * 8 + i];
+                    bsum += hf_x[m * K + b * 16 + 2 * i] * e2m1_host(byte & 0xFu);
+                    bsum += hf_x[m * K + b * 16 + 2 * i + 1] * e2m1_host((byte >> 4) & 0xFu);
+                }
+                acc += bsum * sc;
+            }
+            ref[m * N + n] = acc * gscale;
+        }
+    }
+
+    __nv_bfloat16 *d_x = nullptr, *d_y = nullptr, *d_g = nullptr, *d_u = nullptr;
+    uint8_t *d_w_fp4 = nullptr, *d_w_sc = nullptr, *d_w_sc_swiz = nullptr;
+    uint8_t *d_x_fp4 = nullptr, *d_x_sc_swiz = nullptr;
+    void* d_ws = nullptr;
+    const size_t ws_bytes = 32ull * 1024ull * 1024ull;
+    cudaMalloc(&d_x, (size_t)M * K * 2);
+    cudaMalloc(&d_y, (size_t)M_pad * N * 2);
+    cudaMalloc(&d_g, (size_t)M * K * 2);
+    cudaMalloc(&d_u, (size_t)M * K * 2);
+    cudaMalloc(&d_w_fp4, h_fp4.size());
+    cudaMalloc(&d_w_sc, h_sc.size());
+    cudaMalloc(&d_w_sc_swiz, h_sc.size());
+    cudaMalloc(&d_x_fp4, (size_t)M_pad * (K / 2));
+    cudaMalloc(&d_x_sc_swiz, (size_t)M_s_pad * K_s);
+    cudaMalloc(&d_ws, ws_bytes);
+
+    cudaMemcpy(d_x, h_x.data(), (size_t)M * K * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_w_fp4, h_fp4.data(), h_fp4.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_w_sc, h_sc.data(), h_sc.size(), cudaMemcpyHostToDevice);
+
+    launch_mg_swizzle_nvfp4_scales(d_w_sc, d_w_sc_swiz, N, K_s, stream);
+    launch_mg_quant_bf16_to_nvfp4_swiz(d_x, d_x_fp4, d_x_sc_swiz, M, M_pad, M_s_pad, K, stream);
+
+    cublasLtHandle_t lt = nullptr;
+    cublasLtMatmulDesc_t desc = nullptr;
+    cublasLtMatrixLayout_t layA = nullptr, layB = nullptr, layD = nullptr;
+    cublasLtMatmulPreference_t pref = nullptr;
+    cublasLtCreate(&lt);
+    cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
+    cublasOperation_t transA = CUBLAS_OP_T, transB = CUBLAS_OP_N;
+    cublasLtMatmulMatrixScale_t sm = CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
+    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &transA, sizeof(transA));
+    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &transB, sizeof(transB));
+    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sm, sizeof(sm));
+    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &sm, sizeof(sm));
+    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &d_w_sc_swiz, sizeof(d_w_sc_swiz));
+    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &d_x_sc_swiz, sizeof(d_x_sc_swiz));
+    cublasLtMatrixLayoutCreate(&layA, CUDA_R_4F_E2M1, K, N, K);
+    cublasLtMatrixLayoutCreate(&layB, CUDA_R_4F_E2M1, K, M_pad, K);
+    cublasLtMatrixLayoutCreate(&layD, CUDA_R_16BF, N, M_pad, N);
+    cublasLtMatmulPreferenceCreate(&pref);
+    cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes, sizeof(ws_bytes));
+    cublasLtMatmulHeuristicResult_t heur{};
+    int returned = 0;
+    cublasLtMatmulAlgoGetHeuristic(lt, desc, layA, layB, layD, layD, pref, 1, &heur, &returned);
+    float alpha = gscale, beta = 0.0f;
+    cublasLtMatmul(lt, desc, &alpha, d_w_fp4, layA, d_x_fp4, layB, &beta, d_y, layD, d_y, layD,
+                   &heur.algo, d_ws, ws_bytes, stream);
+    cudaStreamSynchronize(stream);
+
+    std::vector<__nv_bfloat16> got(M * N);
+    cudaMemcpy(got.data(), d_y, (size_t)M * N * 2, cudaMemcpyDeviceToHost);
+    double sum_sq_err = 0.0, sum_sq_ref = 0.0;
+    for (int i = 0; i < M * N; ++i) {
+        double d = (double)__bfloat162float(got[i]) - (double)ref[i];
+        sum_sq_err += d * d;
+        sum_sq_ref += (double)ref[i] * (double)ref[i];
+    }
+    float rel_rmse = (float)std::sqrt(sum_sq_err / std::max(1e-12, sum_sq_ref));
+    check_tol("mg_nvfp4_cublaslt_M37_rel_rmse", rel_rmse, 0.12f);
+
+    std::vector<__nv_bfloat16> h_g(M * K), h_u(M * K);
+    std::vector<float> hf_act(M * K);
+    for (int i = 0; i < M * K; ++i) {
+        h_g[i] = __float2bfloat16(xdist(rng));
+        h_u[i] = __float2bfloat16(xdist(rng));
+        float g = __bfloat162float(h_g[i]);
+        float u = __bfloat162float(h_u[i]);
+        hf_act[i] = (g / (1.0f + std::exp(-g))) * u;
+    }
+    cudaMemcpy(d_g, h_g.data(), (size_t)M * K * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_u, h_u.data(), (size_t)M * K * 2, cudaMemcpyHostToDevice);
+    launch_mg_swiglu_quant_nvfp4_swiz(d_g, d_u, d_x_fp4, d_x_sc_swiz, M, M_pad, M_s_pad, K, stream);
+    cublasLtMatmul(lt, desc, &alpha, d_w_fp4, layA, d_x_fp4, layB, &beta, d_y, layD, d_y, layD,
+                   &heur.algo, d_ws, ws_bytes, stream);
+    cudaStreamSynchronize(stream);
+    cudaMemcpy(got.data(), d_y, (size_t)M * N * 2, cudaMemcpyDeviceToHost);
+    sum_sq_err = 0.0;
+    sum_sq_ref = 0.0;
+    for (int m = 0; m < M; ++m) {
+        for (int n = 0; n < N; ++n) {
+            float acc = 0.0f;
+            for (int b = 0; b < K_s; ++b) {
+                float sc = e4m3_to_f32_host(h_sc[n * K_s + b]);
+                float bsum = 0.0f;
+                for (int i = 0; i < 8; ++i) {
+                    uint8_t byte = h_fp4[n * (K / 2) + b * 8 + i];
+                    bsum += hf_act[m * K + b * 16 + 2 * i] * e2m1_host(byte & 0xFu);
+                    bsum += hf_act[m * K + b * 16 + 2 * i + 1] * e2m1_host((byte >> 4) & 0xFu);
+                }
+                acc += bsum * sc;
+            }
+            float r = acc * gscale;
+            double d = (double)__bfloat162float(got[m * N + n]) - (double)r;
+            sum_sq_err += d * d;
+            sum_sq_ref += (double)r * (double)r;
+        }
+    }
+    float swiglu_rel_rmse = (float)std::sqrt(sum_sq_err / std::max(1e-12, sum_sq_ref));
+    check_tol("mg_swiglu_quant_nvfp4_lt_M37_rel_rmse", swiglu_rel_rmse, 0.12f);
+
+    cublasLtMatmulPreferenceDestroy(pref);
+    cublasLtMatrixLayoutDestroy(layA);
+    cublasLtMatrixLayoutDestroy(layB);
+    cublasLtMatrixLayoutDestroy(layD);
+    cublasLtMatmulDescDestroy(desc);
+    cublasLtDestroy(lt);
+    cudaFree(d_x); cudaFree(d_y); cudaFree(d_g); cudaFree(d_u);
+    cudaFree(d_w_fp4); cudaFree(d_w_sc); cudaFree(d_w_sc_swiz);
+    cudaFree(d_x_fp4); cudaFree(d_x_sc_swiz); cudaFree(d_ws);
+}
+
 int main() {
     cudaStream_t stream;
     cudaStreamCreate(&stream);
     measure_bw_ceiling(stream);
     test_norms(stream);
     test_nvfp4_gemv_and_bench(stream);
+    test_nvfp4_cublaslt_prefill(stream);
     cudaStreamDestroy(stream);
     printf("=== Summary: %d PASS, %d FAIL ===\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
