@@ -394,6 +394,10 @@ void Qwen4Model::gemm_bf16(int M, int N, int K, const __nv_bfloat16* A, const __
         launch_qwen4_bf16_gemv(A, B, C, N, K, stream);
         return;
     }
+    if (M >= 2 && M <= 4 && N >= 64 && (K % 8) == 0) {
+        launch_qwen4_bf16_gemm_small_m_wide(A, B, C, M, N, K, stream);
+        return;
+    }
     if (M >= 2 && M <= (num_sms <= 64 ? 16 : 8) && N <= 256 && (K % 8) == 0) {
         launch_qwen4_bf16_gemm_small_mn(A, B, C, M, N, K, stream);
         return;
@@ -1056,7 +1060,7 @@ void Qwen4Model::run_moe_layer(int l, int T, cudaStream_t s, bool handoff_pre_ex
     } else if (tier_mgr.active()) {
         tier_mgr.forward_layer(l, d_mixed, d_topk_ids, d_topk_weights, d_moe_act, d_sub_out, T, s);
     } else if (checkpoint_moe_fp8) {
-        if (T >= 16) {
+        if (T >= 6) {
             launch_qwen4_moe_fp8_b128_prefill(
                 d_mixed, d_topk_ids, d_topk_weights,
                 lw.w_gate, reinterpret_cast<const float*>(lw.w_gate_sc),

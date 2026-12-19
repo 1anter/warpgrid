@@ -699,6 +699,10 @@ void launch_qwen4_bf16_gemm_small_mn(
     const __nv_bfloat16* x, const __nv_bfloat16* w, __nv_bfloat16* out,
     int M, int N, int K, cudaStream_t stream);
 
+void launch_qwen4_bf16_gemm_small_m_wide(
+    const __nv_bfloat16* x, const __nv_bfloat16* w, __nv_bfloat16* out,
+    int M, int N, int K, cudaStream_t stream);
+
 // Clean, zero-spill general-purpose NVFP4 W4A16 GEMM with explicit gscale for all M >= 1
 // SPEC-15A.3: optional split_row/gscale2 supports zero-copy U8 dual-gscale stacked projections.
 void launch_qwen4_nvfp4_gs_gemm(
