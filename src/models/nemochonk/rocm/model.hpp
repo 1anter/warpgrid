@@ -1,0 +1,379 @@
+#pragma once
+#include "model_backend.hpp"
+#include "models/nemochonk/config.hpp"
+#include "models/nemochonk/rocm/kernels.hpp"
+#include "models/nemochonk/rocm/dsa_kernels.hpp"
+#include "ngram_suffix_drafter.hpp"
+#include "safetensors.hpp"
+#include <hip/hip_bf16.h>
+#include <hip/hip_runtime.h>
+#include <hipblas/hipblas.h>
+#include <cstdint>
+#include <random>
+#include <string>
+#include <vector>
+
+namespace ink {
+
+struct NemoChonkLinearWeight {
+    __hip_bfloat16* bf16 = nullptr;
+    uint8_t* fp8 = nullptr;
+    float* scale_f32 = nullptr;
+    uint8_t* scale_u8 = nullptr;
+    int rows = 0;
+    int cols = 0;
+    bool is_mxfp8() const { return fp8 != nullptr && (scale_f32 != nullptr || scale_u8 != nullptr); }
+};
+
+struct NemoChonkColdLayerCache {
+    std::vector<int32_t> slot_expert;
+    std::vector<uint64_t> slot_stamp;
+    uint64_t tick = 0;
+};
+
+struct NemoChonkBlockWeights {
+    NemoChonkBlockSpec spec;
+
+    float* attn_read_logit = nullptr;
+    float* attn_write_logit = nullptr;
+    float* attn_ret_logit = nullptr;
+    __hip_bfloat16* attn_norm = nullptr;
+
+    NemoChonkLinearWeight wq;
+    NemoChonkLinearWeight wk;
+    NemoChonkLinearWeight wv;
+    NemoChonkLinearWeight wo;
+    NemoChonkLinearWeight wo_gate;
+    NemoChonkLinearWeight w_decay;
+    NemoChonkLinearWeight w_beta;
+    NemoChonkLinearWeight w_qkvg;
+    NemoChonkLinearWeight w_db;
+    NemoChonkLinearWeight w_qkv;
+    __hip_bfloat16* q_conv1d = nullptr;
+    __hip_bfloat16* k_conv1d = nullptr;
+    __hip_bfloat16* v_conv1d = nullptr;
+    float* A_log = nullptr;
+    float* dt_bias = nullptr;
+    __hip_bfloat16* o_norm = nullptr;
+
+    __hip_bfloat16* idx_q_norm_w = nullptr;
+    __hip_bfloat16* idx_q_norm_b = nullptr;
+    NemoChonkLinearWeight idx_wq_b;
+    NemoChonkLinearWeight idx_wk;
+    NemoChonkLinearWeight idx_weights_proj;
+    __hip_bfloat16* idx_k_norm_w = nullptr;
+    __hip_bfloat16* idx_k_norm_b = nullptr;
+
+    float* ffn_read_logit = nullptr;
+    float* ffn_write_logit = nullptr;
+    float* ffn_ret_logit = nullptr;
+    __hip_bfloat16* ffn_norm = nullptr;
+
+    NemoChonkLinearWeight dense_w1;
+    NemoChonkLinearWeight dense_w2;
+
+    float* sc_read_logit = nullptr;
+    __hip_bfloat16* sc_norm = nullptr;
+    __hip_bfloat16* gate_w = nullptr;
+    float* router_biases = nullptr;
+    NemoChonkLinearWeight down_proj;
+    __hip_bfloat16* routed_norm = nullptr;
+    NemoChonkLinearWeight up_proj;
+    NemoChonkLinearWeight shared_w1;
+    NemoChonkLinearWeight shared_w2;
+    uint8_t* exp_w1 = nullptr;
+    uint8_t* exp_w1_scale = nullptr;
+    uint8_t* exp_w2 = nullptr;
+    uint8_t* exp_w2_scale = nullptr;
+    NemoChonkColdLayerCache cold_cache;
+};
+
+struct NemoChonkMtpWeights {
+    bool loaded = false;
+    __hip_bfloat16* norm_e = nullptr;
+    __hip_bfloat16* norm_h = nullptr;
+    __hip_bfloat16* norm_out = nullptr;
+    NemoChonkLinearWeight mtp_linear;
+    NemoChonkBlockWeights layer;
+};
+
+struct NemoChonkSlotState {
+    std::vector<__hip_bfloat16*> gdp_q_conv;
+    std::vector<__hip_bfloat16*> gdp_k_conv;
+    std::vector<__hip_bfloat16*> gdp_v_conv;
+    std::vector<float*> gdp_ssm;
+    std::vector<__hip_bfloat16*> ckpt_q_conv;
+    std::vector<__hip_bfloat16*> ckpt_k_conv;
+    std::vector<__hip_bfloat16*> ckpt_v_conv;
+    std::vector<float*> ckpt_ssm;
+    std::vector<uint8_t*> dsa_idx_k_cache;
+    std::vector<uint8_t*> dsa_kv_cache;
+    uint8_t* mtp_idx_k_cache = nullptr;
+    uint8_t* mtp_kv_cache = nullptr;
+    __hip_bfloat16* mtp_last_hidden = nullptr;
+    bool verify_pending = false;
+    bool last_draft_skipped_mtp = false;
+    bool mtp_context_valid = true;
+    hipGraph_t decode_graph = nullptr;
+    hipGraphExec_t decode_graph_exec = nullptr;
+    bool decode_graph_captured = false;
+    hipGraph_t verify_graphs[5] = {};
+    hipGraphExec_t verify_graph_execs[5] = {};
+    bool verify_graph_captured[5] = {};
+    hipGraph_t mtp_draft_graphs[4] = {};
+    hipGraphExec_t mtp_draft_graph_execs[4] = {};
+    bool mtp_draft_graph_captured[4] = {};
+};
+
+class NemoChonkModel : public ModelBackend {
+public:
+    NemoChonkConfig cfg;
+    NemoChonkTpPlan tp_plan;
+    NemoChonkColdMoePlan cold_plan;
+    int tp_size = 1;
+    int tp_rank = 0;
+    std::string tp_master = "127.0.0.1:29500";
+    int cold_moe_pct = 0;
+    std::string moe_nvme_dir;
+    bool fast_fp8 = false;
+    bool spec_ngram = false;
+    double model_load_s = 0.0;
+    static constexpr int kMaxVerifyT = 4;
+
+    hipblasHandle_t hipblas = nullptr;
+    hipStream_t stream = nullptr;
+    int cold_fd = -1;
+    std::string cold_file_path;
+    std::vector<uint8_t> cold_stage_buf;
+
+    __hip_bfloat16* d_tok_embeddings = nullptr;
+    float* d_final_read_logit = nullptr;
+    __hip_bfloat16* d_final_norm = nullptr;
+    NemoChonkLinearWeight lm_head;
+
+    std::vector<NemoChonkBlockWeights> blocks;
+    NemoChonkMtpWeights mtp;
+    std::vector<NemoChonkSlotState> slots;
+    std::vector<NgramSuffixDrafter> ngram_drafters;
+    std::vector<__hip_bfloat16**> d_gdp_q_conv_ptrs;
+    std::vector<__hip_bfloat16**> d_gdp_k_conv_ptrs;
+    std::vector<__hip_bfloat16**> d_gdp_v_conv_ptrs;
+    std::vector<float**> d_gdp_ssm_ptrs;
+    std::vector<uint8_t**> d_dsa_idx_k_ptrs;
+    std::vector<uint8_t**> d_dsa_kv_ptrs;
+    std::vector<hipGraph_t> batch_graphs;
+    std::vector<hipGraphExec_t> batch_graph_execs;
+    std::vector<bool> batch_graph_captured;
+    std::vector<void*> owned_allocs;
+
+    int32_t* d_tok_ids = nullptr;
+    int32_t* d_decode_pos = nullptr;
+    int32_t* d_verify_pos = nullptr;
+    int32_t* d_mtp_pos = nullptr;
+    int32_t* d_batch_slots = nullptr;
+    int32_t* d_batch_pos = nullptr;
+    int32_t* d_batch_argmax = nullptr;
+    int32_t* d_argmax = nullptr;
+    __hip_bfloat16* d_streams = nullptr;
+    __hip_bfloat16* d_norm = nullptr;
+    __hip_bfloat16* d_sc_norm = nullptr;
+    __hip_bfloat16* d_mixer_out = nullptr;
+    __hip_bfloat16* d_ffn_out = nullptr;
+    __hip_bfloat16* d_shared_out = nullptr;
+
+    __hip_bfloat16* d_q = nullptr;
+    __hip_bfloat16* d_k = nullptr;
+    __hip_bfloat16* d_v = nullptr;
+    __hip_bfloat16* d_qkvg = nullptr;
+    __hip_bfloat16* d_db = nullptr;
+    __hip_bfloat16* d_q_conv = nullptr;
+    __hip_bfloat16* d_k_conv = nullptr;
+    __hip_bfloat16* d_v_conv = nullptr;
+    __hip_bfloat16* d_gate = nullptr;
+    __hip_bfloat16* d_decay = nullptr;
+    __hip_bfloat16* d_beta = nullptr;
+    __hip_bfloat16* d_attn_out = nullptr;
+    __hip_bfloat16* d_attn_normed = nullptr;
+
+    __hip_bfloat16* d_idx_qin = nullptr;
+    __hip_bfloat16* d_idx_q = nullptr;
+    __hip_bfloat16* d_idx_k = nullptr;
+    __hip_bfloat16* d_idx_w = nullptr;
+    uint8_t* d_idx_q_fp8 = nullptr;
+    float* d_idx_w_scaled = nullptr;
+    float* d_idx_scores = nullptr;
+    int32_t* d_topk_indices = nullptr;
+
+    __hip_bfloat16* d_dense_inter = nullptr;
+    float* d_router_logits = nullptr;
+    int32_t* d_moe_ids = nullptr;
+    int32_t* d_moe_slot_ids = nullptr;
+    int32_t* d_moe_exp_offsets = nullptr;
+    int32_t* d_moe_sorted_pairs = nullptr;
+    float* d_moe_wts = nullptr;
+    __hip_bfloat16* d_h_lat = nullptr;
+    __hip_bfloat16* d_moe_inter = nullptr;
+    float* d_y_lat_f32 = nullptr;
+    __hip_bfloat16* d_y_lat = nullptr;
+    __hip_bfloat16* d_y_lat_normed = nullptr;
+    float* d_logits_local = nullptr;
+    float* d_logits = nullptr;
+    __hip_bfloat16* d_verify_h = nullptr;
+    int32_t* d_verify_argmax = nullptr;
+    __hip_bfloat16* d_mtp_e = nullptr;
+    __hip_bfloat16* d_mtp_h = nullptr;
+    __hip_bfloat16* d_mtp_eh = nullptr;
+    __hip_bfloat16* d_mtp_res = nullptr;
+    __hip_bfloat16* d_fp8_dequant_bf16 = nullptr;
+    size_t fp8_dequant_cap_elems = 0;
+    int32_t* d_mtp_tok = nullptr;
+
+    int max_chunk = 512;
+
+    NemoChonkModel() = default;
+    ~NemoChonkModel() override;
+
+    std::string arch_name() const override { return "nemochonk"; }
+    void load(const std::string& model_path, int max_seq = 32768, int max_chunk = 512, int n_slots = 1) override;
+    void reset_cache(int slot_id = 0) override;
+    void run_tp_worker_loop() {}
+    void shutdown_tp_workers() {}
+    void abort_tp() {}
+
+    int32_t forward_and_greedy(const int32_t* h_tokens, int T, int start_pos, int slot_id = 0) override;
+    void forward_logits(const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits, int slot_id = 0) override;
+    void forward_batch_decode_greedy(
+        const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+        int B, int32_t* h_out_tokens) override;
+    void forward_batch_decode_logits(
+        const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+        int B, std::vector<float>& h_logits_flat);
+    void forward_batch_decode_sampled(
+        const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions, int B,
+        const float* temps, const float* top_ps, std::mt19937* const* rngs,
+        const ThinkingBudgetTracker* const* think_trackers, int32_t* h_out_tokens,
+        const int* top_ks = nullptr, const float* min_ps = nullptr,
+        const DryRepetitionTracker* const* dry_trackers = nullptr);
+
+    bool ssd_cache_enabled() const { return false; }
+    bool ssd_only_snapshots() const { return false; }
+    bool snapshots_include_dspark() const { return false; }
+    bool supports_ragged_prefill() const { return false; }
+    int inplace_prefix_max_truncate() const { return 0; }
+    int dspark_swa_window() const { return 0; }
+    int max_dspark_slots() const override { return (mtp.loaded || spec_ngram) ? max_slots : 0; }
+    int effective_batch_draft_k(int B, int requested_k, bool = false) const {
+        return ((mtp.loaded || spec_ngram) && B == 1 && requested_k > 0) ? std::min(requested_k, draft_k) : 0;
+    }
+    int forward_spec_step_greedy(int32_t anchor_tok, int anchor_pos, int k_draft, int32_t* h_out_tokens, int slot_id = 0);
+    int try_draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id = 0);
+    int draft_tokens_adaptive(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id = 0) override {
+        return try_draft_tokens(anchor_tok, anchor_pos, num_draft, h_out_drafts, slot_id);
+    }
+    void draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id = 0) override {
+        int got = try_draft_tokens(anchor_tok, anchor_pos, num_draft, h_out_drafts, slot_id);
+        for (int i = got; i < num_draft; ++i) h_out_drafts[i] = anchor_tok;
+    }
+    void draft_tokens(int32_t anchor_tok, int anchor_pos, int k, int32_t* h_out_drafts, int slot_id,
+                      const DFlash2SelectParams*, DraftTokenDist* h_out_q) {
+        draft_tokens(anchor_tok, anchor_pos, k, h_out_drafts, slot_id);
+        if (h_out_q) {
+            for (int i = 0; i < k; ++i) {
+                h_out_q[i].count = 1;
+                h_out_q[i].probs[0] = 1.0f;
+                h_out_q[i].ids[0] = h_out_drafts[i];
+                h_out_q[i].pre_conf = 0.8f;
+            }
+        }
+    }
+    void forward_verify_greedy(const int32_t* h_tokens, int T, int start_pos, int32_t* h_out_tokens) override {
+        forward_verify_greedy_slot(h_tokens, T, start_pos, h_out_tokens, 0);
+    }
+    void forward_verify_greedy_slot(const int32_t* h_tokens, int T, int start_pos, int32_t* h_out_tokens, int slot_id);
+    void rollback_conv_states(int accepted_len, int slot_id = 0) override;
+    void commit_dspark_context(int count, int start_pos, int slot_id = 0, int aux_tok_offset = 0) override;
+    int prefill_mega_chunk_size() const { return max_chunk; }
+    int vision_patch_size() const { return 14; }
+    int vision_merge_size() const { return 2; }
+    void set_common_prefix_pages(int) {}
+    void set_next_forward_is_prefill(bool) {}
+    void set_prefill_tail_remaining(int) {}
+    void spec_seed_history(int slot_id, const std::vector<int32_t>& toks) {
+        if (spec_ngram && slot_id >= 0 && slot_id < (int)ngram_drafters.size()) {
+            ngram_drafters[(size_t)slot_id].restore_history(toks);
+        }
+    }
+    using ModelBackend::draft_tokens_batch;
+    using ModelBackend::forward_batch_decode_sampled;
+    using ModelBackend::forward_verify_sampled;
+    using ModelBackend::forward_batch_verify_sampled;
+    template <typename... Args> void draft_tokens_batch(Args&&...) {}
+    void forward_batch_verify_greedy(
+        const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+        int B, int L, int32_t* h_out_tokens) override {
+        for (int b = 0; b < B; ++b) {
+            forward_verify_greedy_slot(h_tokens + b * L, L, h_positions[b], h_out_tokens + b * L, h_slots[b]);
+        }
+    }
+    SpecVerifyResult forward_verify_sampled(
+        const int32_t* h_tokens, int T, int start_pos, float temperature, float top_p,
+        std::mt19937& rng, const ThinkingBudgetTracker* think_tracker,
+        int top_k = 0, const std::vector<std::vector<std::pair<double, int32_t>>>* q_dists = nullptr,
+        float min_p = 0.0f, const DryRepetitionTracker* dry_tracker = nullptr, int slot_id = 0);
+    void forward_batch_verify_sampled(
+        const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+        int B, int L,
+        const float* temps, const float* top_ps, std::mt19937* const* rngs,
+        const ThinkingBudgetTracker* const* think_trackers, SpecVerifyResult* h_out_results,
+        const int* top_ks = nullptr,
+        const std::vector<std::vector<std::pair<double, int32_t>>>* const* q_dists = nullptr,
+        const float* min_ps = nullptr,
+        const DryRepetitionTracker* const* dry_trackers = nullptr) {
+        for (int b = 0; b < B; ++b) {
+            h_out_results[b] = forward_verify_sampled(
+                h_tokens + b * L, L, h_positions[b],
+                temps ? temps[b] : 0.0f, top_ps ? top_ps[b] : 1.0f, *rngs[b],
+                think_trackers ? think_trackers[b] : nullptr,
+                top_ks ? top_ks[b] : 0,
+                q_dists ? q_dists[b] : nullptr,
+                min_ps ? min_ps[b] : 0.0f,
+                dry_trackers ? dry_trackers[b] : nullptr,
+                h_slots[b]);
+        }
+    }
+    template <typename... Args> void prepare_slot_mrope(Args&&...) {}
+    template <typename... Args> bool export_prefix_to_ssd(Args&&...) { return false; }
+    template <typename... Args> bool import_prefix_from_ssd(Args&&...) { return false; }
+    void rollback_conv_states_batch(const int32_t* h_lens, const int32_t* h_slots, int B) {
+        for (int b = 0; b < B; ++b) {
+            rollback_conv_states(h_lens[b], h_slots[b]);
+        }
+    }
+    template <typename... Args> void forward_ragged_prefill_greedy(Args&&...) {}
+
+private:
+    void* gpu_alloc(size_t bytes);
+    float* upload_f32_from_tensor(const SafetensorsFile& st, const std::string& name, int row_start = 0, int row_count = -1);
+    __hip_bfloat16* upload_bf16_from_tensor(const SafetensorsFile& st, const std::string& name, int row_start = 0, int row_count = -1, int row_cols = 0);
+    NemoChonkLinearWeight upload_linear_rows(const SafetensorsFile& st, const std::string& base_name, int total_rows, int cols, int row_start, int local_rows, bool allow_fast_fp8 = true);
+    NemoChonkLinearWeight upload_linear_cols(const SafetensorsFile& st, const std::string& base_name, int rows, int total_cols, int col_start, int local_cols, bool allow_fast_fp8 = true);
+    NemoChonkLinearWeight concat_linear_rows(const std::vector<const NemoChonkLinearWeight*>& parts);
+    void resolve_cold_slots(NemoChonkBlockWeights& bw, int tok_offset, int T_sub);
+    void linear_proj(int T, const __hip_bfloat16* x, const NemoChonkLinearWeight& W, __hip_bfloat16* y, bool apply_clamped_relu2 = false);
+    void linear_bf16_to_f32(int T, const __hip_bfloat16* x, const __hip_bfloat16* W, float* y, int N, int K);
+    void lm_head_proj(int T, const __hip_bfloat16* x, float* y);
+    void run_forward_chunk(int T, int start_pos, const int32_t* d_pos_ptr, int slot_id, bool compute_logits, bool need_full_logits, bool save_verify_ckpts = false, bool all_t_logits = false);
+    void run_batch_decode_step(int B, bool need_full_logits);
+    void run_mtp_step(int T, int mtp_pos, const int32_t* d_toks, const __hip_bfloat16* d_prev_h, __hip_bfloat16* d_out_h, int32_t* d_out_tok, int slot_id, const int32_t* d_mtp_pos_ptr = nullptr);
+    void execute_draft_local(const int32_t* h_prefix, int n_prefix, int anchor_pos, int num_mtp, int32_t* h_out_drafts, int slot_id);
+    void execute_verify_local(const int32_t* h_tokens, int T, int start_pos, int32_t* h_out_tokens, int slot_id);
+    void execute_verify_logits_local(const int32_t* h_tokens, int T, int start_pos, std::vector<float>* h_logits_flat, int slot_id);
+    void execute_rollback_local(int accepted_len, int slot_id);
+    void execute_batch_decode_greedy_local(const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions, int B, int32_t* h_out_tokens);
+    void execute_batch_decode_logits_local(const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions, int B, std::vector<float>* h_logits_flat);
+    void execute_reset_cache_local(int slot_id);
+    int32_t execute_forward_greedy_local(const int32_t* h_tokens, int T, int start_pos, int slot_id);
+    void execute_forward_logits_local(const int32_t* h_tokens, int T, int start_pos, std::vector<float>* h_logits, int slot_id);
+};
+
+}
