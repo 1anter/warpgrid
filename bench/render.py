@@ -87,6 +87,37 @@ def format_metric(metric: str, value: float | tuple[float, float]) -> str:
     return f"{value:,.1f}"
 
 
+V0101_HIGHLIGHTS = r"""## v0.10.1 Highlights
+
+`v0.10.1` adds native **EXL3 (`mul1`, integer bpw) CUDA `sm_121a` (`TP=1` & `TP=2`)** with Dual-Rail RDMA BF16 AllReduce, grouped FP8 MoE prefill, and external MTP sidecar support for `NemoChonk-Flash-422B-A24B-Preview-EXL3-3.0bpw` (`#198`), plus native **`TensorFold/NemoChonk-Nano-95B-A7B-DFlash2`** (`1.84 GB`, 5L BF16 `DFlash2DraftModel`) across Apple Metal 4.0, AMD ROCm `gfx1151`, and NVIDIA CUDA `sm_121a` (`#199`, `#201`).
+
+> **Benchmark Transparency & Methodology:** Every table below separates **lossless `k=0` no-spec baselines** from **lossless speculative (`--dflash2`)** and **opt-in lossy (`--dense-nvfp4`)** runs, discloses exact CLI flags and sampling settings, distinguishes configured `--max-seq-len 263000` from active measured context (`16.7K–20.3K`), and scopes quality checks explicitly (`TEB --short` and `gbench --eval-limit 20` smoke suite: no observed degradation on tested cases). See [bench/README.md](bench/README.md) for benchmark harness details.
+
+### Mistral 5 `NemoChonk-Flash-422B-A24B-Preview-EXL3-3.0bpw` on 2× NVIDIA DGX Spark (`TP=2`, `sm_121a`; `#198`)
+
+Configuration: `155 GiB` weights, **100% resident across `2× DGX Spark TP=2` (`0%` Cold-MoE spill)**, Dual-Rail RDMA BF16 AllReduce, grouped FP8 MoE prefill, `--max-seq-len 263000 --max-slots 4`.
+
+| Mode & Exact Flags | Workload / Context | Measured Throughput | Notes |
+|---|---|---:|---|
+| **Lossless `k=0` (no spec)** | `c=1`, 128 tok, `temp=0.0` | **`25.40 tok/s`** | **4.3×** vs `5.92 tok/s` MXFP4 Cold-MoE |
+| **Lossless + MTP sidecar** (`--dflash2 <MTP-sidecar> --draft-k 3`) | `c=1`, 192 tok, `temp=0.0` | **`34.12`** prose / **`34.17`** code / **`44.78 tok/s`** QA | `mean_a=2.49 / 2.53 / 3.31` (**7.6×** QA vs MXFP4 Cold-MoE) |
+| **Lossless `k=0` batched** | `c=2` / `c=4`, `temp=0.0` | **`42.78 tok/s`** (`c=2`) / **`69.97 tok/s`** (`c=4`) | Resident `TP=2` continuous batching |
+| **Prefill (`k=0`, unique prompts)** | `519` / `1,025` / `2,045` / `4,085` tok | **`939.9`** / **`1,293.4`** / **`1,505.4`** / **`1,320.0 tok/s`** | **8.7×** at 2K vs `172.9 tok/s` MXFP4 Cold-MoE |
+| **Live multi-turn agentic session** | Configured `--max-seq-len 263000`; measured at `16.7K–20.2K` active ctx | `922.5 tok/s` 16.7K cold prefill (`k=0`); **`29.9–30.3 tok/s`** sustained (`MTP k=3` at `19–20K` active ctx) | `mean_a=3.13–3.17`, `3.04s` cached TTFT |
+
+> **Quality (smoke & tool-calling checks, no observed degradation on tested cases):** **`100/100` TEB** (`--short`, `15/15` PASS, `30/30` pts, `299.8s`); `gbench` smoke (`--eval-limit 20`): **`IFEVAL 20/20 (100%)`**, **`CRUXEVAL 19/20 (95%)`**, tool-calling **`5/5 (100%)`** under `--dflash2 <MTP-sidecar> --draft-k 3`.
+
+### Native `TensorFold/NemoChonk-Nano-95B-A7B-DFlash2` (`1.84 GB`, 5L BF16 `DFlash2DraftModel`) Across Metal 4.0, CUDA & ROCm (`#199`, `#201`)
+
+Dimension-generic native DFlash2 speculative decoding supporting both `NemoChonk-Nano-95B` and `NemoChonk-Flash-422B` (`TP=1` & `TP=2`).
+
+| Platform / Backend | Lossless `k=0` (No-Spec, `256 tok`, `temp=0.0`) | Lossless `--dflash2 --draft-k 3` (`256 tok`, `temp=0.0`) | Opt-In Lossy `--dense-nvfp4 --dflash2 --draft-k 3` (`256 tok`, `temp=0.0`) | Additional Verified Runs |
+|---|---:|---:|---:|---|
+| **Apple M5 Max** (`128 GB`, Metal 4.0, `#199`) | `45.7–46.0 tok/s` | **`69.23`** code / **`71.04`** math / **`47.71 tok/s`** prose (`mean_a=1.53–2.31`) | **`80.75`** code / **`89.53`** math / **`54.23 tok/s`** prose | CLI 64-tok: `81.28` lossless / `98.11 tok/s` `--dense-nvfp4`; live session (configured `263K`, `16.8–20.3K` active): `1,049 tok/s` 16.8K cold prefill, `39.73 tok/s` cached 19.3K (`mean_a=2.22`) |
+| **NVIDIA DGX Spark** (`sm_121a`, CUDA, `#201`) | `24.04–24.11 tok/s` | **`33.59`** code (`+39.7%`) / **`35.71`** math (`+48.4%`) / **`22.17 tok/s`** prose (`mean_a=1.41–2.41`) | **`45.98`** code / **`49.61`** math / **`32.17 tok/s`** prose | Stochastic (`temp=1.0, min_p=0.005`): `28.86 tok/s` (`mean_a=2.06`) |
+| **AMD Strix Halo** (`gfx1151`, ROCm 7.2, `#199`) | `22.29–22.35 tok/s` | **`26.60`** code / **`29.71`** math / **`19.00 tok/s`** prose (`mean_a=1.50–2.43`) | **`37.89`** code / **`39.51`** math / **`25.73 tok/s`** prose | CLI `--draft-k 5`: `32.47 tok/s` |"""
+
+
 V0100_HIGHLIGHTS = r"""## v0.10.0 Highlights
 
 `v0.10.0` ships four new native model families across **NVIDIA CUDA**, **AMD ROCm/HIP**, and **Apple Silicon Metal 4.0** from a single C++20 binary.
@@ -313,6 +344,7 @@ def render_benchmarks(suite: Suite, results: list[Result], include_highlights: b
         parts.append(_tier(suite, results, tier.id, f"## {number}. {tier.title}"))
     parts.append(_cross_platform(suite, results))
     if include_highlights:
+        parts.append(V0101_HIGHLIGHTS)
         parts.append(V0100_HIGHLIGHTS)
         parts.append(V090_HIGHLIGHTS)
         parts.append(V085_HIGHLIGHTS)

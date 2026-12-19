@@ -30,6 +30,20 @@ Modern LLM serving frameworks like vLLM are extraordinary pieces of software —
 
 > Always see **[GitHub Releases (latest)](https://github.com/cglab-public/warpgrid/releases/latest)** for the newest prebuilt binaries and release notes.
 
+### `v0.10.1`: Resident `NemoChonk-Flash-422B` EXL3 (`3.0 bpw`, `4.3×–8.7×`) &amp; Native `NemoChonk` DFlash2 Across Metal 4.0, CUDA, and ROCm
+- **Native EXL3 (`mul1`, integer bpw) CUDA `sm_121a` (`TP=1` &amp; `TP=2`), Dual-Rail RDMA BF16 AllReduce, Grouped FP8 MoE Prefill &amp; External MTP Sidecar (`#198`):**
+  - Serves `NemoChonk-Flash-422B-A24B-Preview-EXL3-3.0bpw` (`155 GiB`) **100% resident across `2× NVIDIA DGX Spark TP=2` (`0%` Cold-MoE spill)** with `--max-seq-len 263000 --max-slots 4`:
+    - **Lossless `k=0` no-spec (`c=1`, 128 tok, `temp=0.0`):** **`25.40 tok/s`** (**`4.3×`** vs `5.92 tok/s` MXFP4 Cold-MoE); batched **`42.78 tok/s`** (`c=2`) / **`69.97 tok/s`** (`c=4`).
+    - **Lossless + MTP sidecar (`--dflash2 <MTP-sidecar> --draft-k 3`, `c=1`, 192 tok, `temp=0.0`):** **`34.12`** prose (`mean_a=2.49`), **`34.17`** code (`mean_a=2.53`), **`44.78 tok/s`** QA (`mean_a=3.31`, **`7.6×`** vs MXFP4 Cold-MoE).
+    - **Prefill (`k=0`, unique prompts):** `939.9` (`519` tok) / `1,293.4` (`1,025` tok) / **`1,505.4 tok/s`** (`2,045` tok, **`8.7×`** vs `172.9 tok/s` MXFP4 Cold-MoE) / `1,320.0 tok/s` (`4,085` tok).
+    - **Live multi-turn agentic session** (configured `--max-seq-len 263000`, measured at `16.7K–20.2K` active context): `922.5 tok/s` 16.7K cold prefill (`k=0`); **`29.9–30.3 tok/s`** sustained `MTP k=3` decode at `19–20K` active context (`mean_a=3.13–3.17`, `3.04s` cached TTFT).
+    - **Quality (smoke &amp; tool-calling checks, no observed degradation on tested cases):** **`100/100` TEB** (`--short`, `15/15` PASS, `30/30` pts, `299.8s`); `gbench` smoke (`--eval-limit 20`): **`IFEVAL 20/20 (100%)`**, **`CRUXEVAL 19/20 (95%)`**, tool-calling `5/5 (100%)` under `MTP k=3`.
+- **Native `TensorFold/NemoChonk-Nano-95B-A7B-DFlash2` (`1.84 GB`, 5L BF16 `DFlash2DraftModel`) Across All 3 Backends (`#199`, `#201`):** *(Dimension-generic for both Nano-95B &amp; Flash-422B `TP=1`/`TP=2`; `256 tok`, `temp=0.0` unless noted.)*
+  - **Apple M5 Max (Metal 4.0):** Lossless `k=0` `45.7–46.0 tok/s` → lossless `--dflash2 --draft-k 3` **`69.23` code / `71.04` math / `47.71` prose** (`mean_a=1.53–2.31`; CLI 64-tok `81.28 tok/s`); opt-in lossy `--dense-nvfp4 --dflash2 --draft-k 3` **`80.75` code / `89.53` math / `54.23` prose** (CLI `98.11 tok/s`). Live session (configured `263K`, `16.8–20.3K` active): `1,049 tok/s` 16.8K cold prefill, `39.73 tok/s` cached 19.3K (`mean_a=2.22`).
+  - **NVIDIA DGX Spark (CUDA `sm_121a`):** Lossless `k=0` `24.04–24.11 tok/s` → lossless `--dflash2 --draft-k 3` **`33.59` code (`+39.7%`) / `35.71` math (`+48.4%`) / `22.17` prose** (`mean_a=1.41–2.41`); opt-in lossy `--dense-nvfp4 --dflash2 --draft-k 3` **`45.98` code / `49.61` math / `32.17` prose**; stochastic (`temp=1.0, min_p=0.005`) `28.86 tok/s` (`mean_a=2.06`).
+  - **AMD Strix Halo (ROCm `gfx1151`):** Lossless `k=0` `22.29–22.35 tok/s` → lossless `--dflash2 --draft-k 3` **`26.60` code / `29.71` math / `19.00` prose** (`mean_a=1.50–2.43`; CLI `--draft-k 5` `32.47 tok/s`); opt-in lossy `--dense-nvfp4 --dflash2 --draft-k 3` **`37.89` code / `39.51` math / `25.73` prose**.
+- See **[BENCHMARKS.md](BENCHMARKS.md#v0101-highlights)** and **[bench/README.md](bench/README.md)** for full tables, exact CLI flags, and measurement methodology.
+
 ### `v0.10.0`: Mistral 5 NemoChonk (Nano 95B &amp; Flash 422B), Meta Muse-Glimmer-1.5 + DFlash2 &amp; Native Qwen4-FP8 Across CUDA, ROCm, and Metal 4.0
 - **Mistral 5 `NemoChonk-Nano-95B-A7B-Preview` (`#175` CUDA, `#182` ROCm, `#188` Metal 4.0):**
   - **NVIDIA DGX Spark (`sm_121a`, `TP=1` / `TP=2`):** lossless no-spec `23.3 tok/s` (`k=0`) / `31.1 tok/s` (`MTP k=3`); opt-in `--fast-fp8` `37.3 / 51.3 tok/s` `TP=1` (`75.3` prose / `93.0 tok/s` code-edit `TP=2`, `125.4–137.5 tok/s` `c=4`), `>1,000 tok/s` prefill, **`97/100` TEB**, `100%` CRUXEVAL.
