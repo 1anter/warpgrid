@@ -97,6 +97,7 @@ public:
     std::vector<__nv_bfloat16*> h_batch_v_ptrs;
 
     bool use_cuda_graph = true;
+    bool profile_stages = false;
     std::vector<cudaGraphExec_t> decode_graphs;
 
     std::string gpu_name_;

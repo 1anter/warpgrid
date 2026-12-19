@@ -36,6 +36,19 @@ void launch_mg_centered_rmsnorm_residual_add(
     float eps,
     hipStream_t stream);
 
+void launch_mg_post_norm_res_pre_norm(
+    const __hip_bfloat16* sub_out,
+    const __hip_bfloat16* post_w,
+    __hip_bfloat16* residual,
+    const __hip_bfloat16* next_w,
+    __hip_bfloat16* next_norm_out,
+    int rows,
+    int D,
+    float post_eps,
+    float next_eps,
+    bool next_centered,
+    hipStream_t stream);
+
 void launch_mg_nvfp4_gemv(
     const __hip_bfloat16* x,
     const uint8_t* w_fp4,
@@ -150,6 +163,15 @@ void launch_mg_nvfp4_lm_head_softcap(
     float* logits_out,
     int M,
     int V,
+    int K,
+    hipStream_t stream);
+
+void launch_mg_dequant_nvfp4_to_bf16(
+    const uint8_t* w_fp4,
+    const uint8_t* w_sc,
+    float global_scale,
+    __hip_bfloat16* dst_bf16,
+    int N,
     int K,
     hipStream_t stream);
 

@@ -2396,7 +2396,9 @@ int main(int argc, char** argv) {
 #else
             mgmodel.use_cuda_graph = !no_graph;
 #endif
-            int mg_chunk = max_chunk_explicit ? max_chunk : 512;
+            mgmodel.spec_ngram = spec_ngram;
+            mgmodel.draft_k = (draft_k > 0) ? draft_k : (spec_ngram ? 5 : 0);
+            int mg_chunk = max_chunk_explicit ? max_chunk : 1024;
             mgmodel.load(model_dir, max_seq, mg_chunk, max_slots);
 
             if (bench_prefill > 0) {
@@ -2404,9 +2406,14 @@ int main(int argc, char** argv) {
                 const int vocab = std::max(2, mgmodel.cfg.vocab_size);
                 for (int i = 0; i < bench_prefill; ++i) ptoks[i] = (1000 + i % 5000) % vocab;
                 mgmodel.reset_cache(0);
+                if (profile_mode) {
+                    mgmodel.reset_profile();
+                    mgmodel.profile_stages = true;
+                }
                 auto t0 = std::chrono::steady_clock::now();
                 mgmodel.forward_and_greedy(ptoks.data(), bench_prefill, 0, 0);
                 auto t1 = std::chrono::steady_clock::now();
+                if (profile_mode) mgmodel.print_profile();
                 double s = std::chrono::duration<double>(t1 - t0).count();
                 printf("Prefill %d tokens (chunk=%d): %.3f s -> %.1f tok/s, KV %.1f MB\n",
                        bench_prefill, mgmodel.max_batch_tokens, s, bench_prefill / s,
@@ -2444,6 +2451,10 @@ int main(int argc, char** argv) {
                 std::vector<int32_t> gen_ids;
                 gen_ids.push_back(next_tok);
                 auto td0 = std::chrono::steady_clock::now();
+                if (profile_mode) {
+                    mgmodel.reset_profile();
+                    mgmodel.profile_stages = true;
+                }
                 int gen_steps = 0;
                 for (int step = 1; step < bench_tokens; ++step) {
                     if (tok.is_stop_token(next_tok)) break;
@@ -2452,6 +2463,7 @@ int main(int argc, char** argv) {
                     ++gen_steps;
                 }
                 auto td1 = std::chrono::steady_clock::now();
+                if (profile_mode) mgmodel.print_profile();
                 double ps = std::chrono::duration<double>(tp1 - tp0).count();
                 double ds = std::chrono::duration<double>(td1 - td0).count();
                 std::string text;

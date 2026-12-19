@@ -5714,6 +5714,94 @@ static void test_muse_glimmer_rocm_kernels_parity() {
         CHECK_HIP(hipFree(dlog));
     }
 
+    {
+        const int M = 1, K = 6656, Nq = 128, Nk = 64, Nv = 64, Ng = 128, inter = 128;
+        const float gs = 0.0005f;
+        std::vector<__hip_bfloat16> hx(M * K);
+        for (auto& v : hx) v = h_f2bf(dist(rng));
+        auto make_w = [&](int N, std::vector<uint8_t>& w, std::vector<uint8_t>& sc) {
+            w.resize((size_t)N * (K / 2));
+            sc.resize((size_t)N * (K / 16));
+            for (auto& b : w) b = (uint8_t)u8dist(rng);
+            for (auto& b : sc) b = (uint8_t)(0x38 + (u8dist(rng) & 0x0F));
+        };
+        auto ref_gemv = [&](const std::vector<uint8_t>& w, const std::vector<uint8_t>& sc, int N) {
+            std::vector<float> out(N, 0.0f);
+            for (int n = 0; n < N; ++n) {
+                float acc = 0.0f;
+                for (int b = 0; b < K / 16; ++b) {
+                    float s = cpu_e4m3(sc[(size_t)n * (K / 16) + b]);
+                    float bs = 0.0f;
+                    for (int i = 0; i < 8; ++i) {
+                        uint8_t byte = w[(size_t)n * (K / 2) + b * 8 + i];
+                        bs += h_bf2f(hx[b * 16 + 2 * i]) * cpu_e2m1(byte & 0xF);
+                        bs += h_bf2f(hx[b * 16 + 2 * i + 1]) * cpu_e2m1((byte >> 4) & 0xF);
+                    }
+                    acc += bs * s;
+                }
+                out[n] = acc * gs;
+            }
+            return out;
+        };
+        std::vector<uint8_t> wq, sq, wk, sk, wv, sv, wg, sg, wmg, smg, wmu, smu;
+        make_w(Nq, wq, sq); make_w(Nk, wk, sk); make_w(Nv, wv, sv); make_w(Ng, wg, sg);
+        make_w(inter, wmg, smg); make_w(inter, wmu, smu);
+        auto rq = ref_gemv(wq, sq, Nq);
+        auto rk = ref_gemv(wk, sk, Nk);
+        auto rv = ref_gemv(wv, sv, Nv);
+        auto rg = ref_gemv(wg, sg, Ng);
+        auto rmg = ref_gemv(wmg, smg, inter);
+        auto rmu = ref_gemv(wmu, smu, inter);
+        std::vector<float> rswiglu(inter);
+        for (int i = 0; i < inter; ++i) {
+            rswiglu[i] = (rmg[i] / (1.0f + std::exp(-rmg[i]))) * rmu[i];
+        }
+
+        __hip_bfloat16 *dx = nullptr, *dyq = nullptr, *dyk = nullptr, *dyv = nullptr, *dyg = nullptr, *dys = nullptr;
+        uint8_t *dwq = nullptr, *dsq = nullptr, *dwk = nullptr, *dsk = nullptr, *dwv = nullptr, *dsv = nullptr;
+        uint8_t *dwg = nullptr, *dsg = nullptr, *dwmg = nullptr, *dsmg = nullptr, *dwmu = nullptr, *dsmu = nullptr;
+        CHECK_HIP(hipMalloc(&dx, hx.size() * sizeof(__hip_bfloat16)));
+        CHECK_HIP(hipMemcpy(dx, hx.data(), hx.size() * sizeof(__hip_bfloat16), hipMemcpyHostToDevice));
+        auto up = [&](const std::vector<uint8_t>& h, uint8_t*& d) {
+            CHECK_HIP(hipMalloc(&d, h.size()));
+            CHECK_HIP(hipMemcpy(d, h.data(), h.size(), hipMemcpyHostToDevice));
+        };
+        up(wq, dwq); up(sq, dsq); up(wk, dwk); up(sk, dsk); up(wv, dwv); up(sv, dsv);
+        up(wg, dwg); up(sg, dsg); up(wmg, dwmg); up(smg, dsmg); up(wmu, dwmu); up(smu, dsmu);
+        CHECK_HIP(hipMalloc(&dyq, Nq * sizeof(__hip_bfloat16)));
+        CHECK_HIP(hipMalloc(&dyk, Nk * sizeof(__hip_bfloat16)));
+        CHECK_HIP(hipMalloc(&dyv, Nv * sizeof(__hip_bfloat16)));
+        CHECK_HIP(hipMalloc(&dyg, Ng * sizeof(__hip_bfloat16)));
+        CHECK_HIP(hipMalloc(&dys, inter * sizeof(__hip_bfloat16)));
+
+        ink::launch_mg_nvfp4_gemv_qkvg(
+            dx, dwq, dsq, gs, Nq, dyq, dwk, dsk, gs, Nk, dyk,
+            dwv, dsv, gs, Nv, dyv, dwg, dsg, gs, Ng, dyg, M, K, stream);
+        ink::launch_mg_nvfp4_gate_up_swiglu(
+            dx, dwmg, dsmg, gs, dwmu, dsmu, gs, dys, M, inter, K, stream);
+        CHECK_HIP(hipStreamSynchronize(stream));
+
+        auto read_f = [&](__hip_bfloat16* d, int n) {
+            std::vector<__hip_bfloat16> hb(n);
+            CHECK_HIP(hipMemcpy(hb.data(), d, n * sizeof(__hip_bfloat16), hipMemcpyDeviceToHost));
+            std::vector<float> out(n);
+            for (int i = 0; i < n; ++i) out[i] = h_bf2f(hb[i]);
+            return out;
+        };
+        check_close("mg_nvfp4_gemv_qkvg_q_k6656", read_f(dyq, Nq), rq, 2e-2f, 2e-2f);
+        check_close("mg_nvfp4_gemv_qkvg_k_k6656", read_f(dyk, Nk), rk, 2e-2f, 2e-2f);
+        check_close("mg_nvfp4_gemv_qkvg_v_k6656", read_f(dyv, Nv), rv, 2e-2f, 2e-2f);
+        check_close("mg_nvfp4_gemv_qkvg_g_k6656", read_f(dyg, Ng), rg, 2e-2f, 2e-2f);
+        check_close("mg_nvfp4_gate_up_swiglu_k6656", read_f(dys, inter), rswiglu, 3e-2f, 2e-2f);
+
+        CHECK_HIP(hipFree(dx)); CHECK_HIP(hipFree(dyq)); CHECK_HIP(hipFree(dyk));
+        CHECK_HIP(hipFree(dyv)); CHECK_HIP(hipFree(dyg)); CHECK_HIP(hipFree(dys));
+        CHECK_HIP(hipFree(dwq)); CHECK_HIP(hipFree(dsq)); CHECK_HIP(hipFree(dwk));
+        CHECK_HIP(hipFree(dsk)); CHECK_HIP(hipFree(dwv)); CHECK_HIP(hipFree(dsv));
+        CHECK_HIP(hipFree(dwg)); CHECK_HIP(hipFree(dsg)); CHECK_HIP(hipFree(dwmg));
+        CHECK_HIP(hipFree(dsmg)); CHECK_HIP(hipFree(dwmu)); CHECK_HIP(hipFree(dsmu));
+    }
+
     CHECK_HIP(hipStreamDestroy(stream));
 }
 

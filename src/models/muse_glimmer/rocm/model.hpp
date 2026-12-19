@@ -2,6 +2,7 @@
 #include "models/muse_glimmer/config.hpp"
 #include "models/muse_glimmer/rocm/kernels.hpp"
 #include "models/qwen4/rocm/kernels.hpp"
+#include "ngram_drafter.hpp"
 #include "prefix_cache.hpp"
 #include "runtime_profile.hpp"
 #include "safetensors.hpp"
@@ -97,7 +98,24 @@ public:
     std::vector<__hip_bfloat16*> h_batch_v_ptrs;
 
     bool use_hip_graph = true;
+    bool profile_stages = false;
     std::vector<hipGraphExec_t> decode_graphs;
+    std::vector<hipGraphExec_t> batch_decode_graphs;
+    std::vector<std::vector<int32_t>> slot_ngram_hist;
+    std::vector<NgramGateState> slot_ngram_gate;
+    std::vector<size_t> slot_ngram_pre_verify_len;
+
+    struct StageProfile {
+        double embed_ms = 0.0;
+        double norm_ms = 0.0;
+        double qkvg_ms = 0.0;
+        double attn_ms = 0.0;
+        double oproj_ms = 0.0;
+        double mlp_gu_ms = 0.0;
+        double mlp_dn_ms = 0.0;
+        double lm_head_ms = 0.0;
+        int steps = 0;
+    } prof;
 
     std::string gpu_name_;
     double vram_total_mib_ = 0.0;
@@ -135,9 +153,11 @@ public:
     bool has_vision() const { return false; }
     bool ssd_cache_enabled() const { return false; }
     bool supports_ragged_prefill() const { return false; }
-    int max_dspark_slots() const { return 0; }
+    int max_dspark_slots() const { return (spec_ngram && draft_k > 0) ? max_slots : 0; }
     int dspark_swa_window() const { return 0; }
-    int effective_batch_draft_k(int, int, bool = false) const { return 0; }
+    int effective_batch_draft_k(int batch_size, int requested_k, bool = false) const {
+        return (spec_ngram && batch_size == 1 && requested_k > 0) ? std::min(requested_k, 7) : 0;
+    }
     void set_slot_block_table(int, const int32_t*, int) {}
     void set_common_prefix_pages(int) {}
     void save_boundary_snapshot(int, int) {}
@@ -148,17 +168,62 @@ public:
     template <typename... Args> void prepare_slot_vision(Args&&...) {}
     template <typename... Args> void commit_dspark_context(Args&&...) {}
     template <typename... Args> void commit_dspark_context_batch(Args&&...) {}
-    template <typename... Args> void draft_tokens(Args&&...) {}
+    bool spec_seed_history(int slot_id, const int32_t* toks, int n, bool reset = false);
+    int try_draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id = 0);
+    void draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id = 0,
+                      const DFlash2SelectParams* = nullptr, DraftTokenDist* = nullptr) {
+        (void)try_draft_tokens(anchor_tok, anchor_pos, num_draft, h_out_drafts, slot_id);
+    }
     template <typename... Args> void draft_tokens_batch(Args&&...) {}
-    template <typename... Args> void forward_verify_greedy(Args&&...) {}
-    template <typename... Args> void forward_batch_verify_greedy(Args&&...) {}
-    template <typename... Args> SpecVerifyResult forward_verify_sampled(Args&&...) { return {}; }
-    template <typename... Args> void forward_batch_verify_sampled(Args&&...) {}
-    template <typename... Args> void rollback_conv_states(Args&&...) {}
-    template <typename... Args> void rollback_conv_states_batch(Args&&...) {}
+    void forward_verify_greedy(const int32_t* h_tokens, int L, int start_pos, int32_t* h_out_tokens, int slot_id = 0);
+    void forward_batch_verify_greedy(const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+                                     int B, int L, int32_t* h_out_tokens) {
+        for (int b = 0; b < B; ++b) {
+            forward_verify_greedy(h_tokens + (size_t)b * (size_t)L, L, h_positions[b],
+                                  h_out_tokens + (size_t)b * (size_t)L, h_slots[b]);
+        }
+    }
+    SpecVerifyResult forward_verify_sampled(
+        const int32_t* h_tokens, int L, int start_pos,
+        float temp, float top_p, std::mt19937& rng,
+        const ThinkingBudgetTracker* think_tracker = nullptr,
+        int top_k = 0,
+        const std::vector<std::vector<std::pair<double, int32_t>>>* draft_dists = nullptr,
+        float min_p = 0.0f,
+        const DryRepetitionTracker* dry_tracker = nullptr,
+        int slot_id = 0);
+    void forward_batch_verify_sampled(
+        const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+        int B, int L,
+        const float* temps, const float* top_ps,
+        std::mt19937* const* rngs,
+        const ThinkingBudgetTracker* const* think_trackers,
+        SpecVerifyResult* h_out_results,
+        const int* top_ks = nullptr,
+        const std::vector<std::vector<std::pair<double, int32_t>>>* const* draft_dists = nullptr,
+        const float* min_ps = nullptr,
+        const DryRepetitionTracker* const* dry_trackers = nullptr) {
+        for (int b = 0; b < B; ++b) {
+            h_out_results[b] = forward_verify_sampled(
+                h_tokens + (size_t)b * (size_t)L, L, h_positions[b],
+                temps[b], top_ps[b], *rngs[b],
+                think_trackers ? think_trackers[b] : nullptr,
+                top_ks ? top_ks[b] : 0,
+                draft_dists ? draft_dists[b] : nullptr,
+                min_ps ? min_ps[b] : 0.0f,
+                dry_trackers ? dry_trackers[b] : nullptr,
+                h_slots[b]);
+        }
+    }
+    void rollback_conv_states(int accepted_len, int slot_id = 0);
+    void rollback_conv_states_batch(const int32_t* h_accepted_lens, const int32_t* h_slot_ids, int B) {
+        for (int b = 0; b < B; ++b) {
+            rollback_conv_states(h_accepted_lens[b], h_slot_ids[b]);
+        }
+    }
     template <typename... Args> void forward_ragged_prefill_greedy(Args&&...) {}
-    void reset_profile() {}
-    void print_profile() {}
+    void reset_profile();
+    void print_profile();
     void print_loop_stats() const {}
     void run_tp_worker_loop() {}
     void shutdown_tp_workers() {}
@@ -168,8 +233,9 @@ private:
     __hip_bfloat16* load_bf16_tensor(const std::string& name);
     MuseGlimmerNvfp4Weight load_nvfp4_tensor(const std::string& prefix, int N, int K);
     void linear_proj(int M, const __hip_bfloat16* A, const MuseGlimmerNvfp4Weight& W, __hip_bfloat16* C);
-    void forward_tokens_gpu(int T, int start_pos, int slot_id, bool graph_t1);
-    void forward_batch_decode_gpu(const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions, int B);
+    void forward_tokens_gpu(int T, int start_pos, int slot_id, bool graph_t1, bool all_logits = false);
+    void forward_batch_decode_kernels_gpu(int B);
+    void forward_batch_decode_gpu(const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions, int B, bool do_argmax);
     void destroy_graphs();
 };
 
