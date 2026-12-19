@@ -804,7 +804,7 @@ static int q4_vram_fit_max_seq(const std::string& model_dir, int requested, int 
     const char* ple_env = std::getenv("WARPGRID_Q4_NVME_PLE");
     const bool cold_on = ink::Qwen4ColdExpertStageLayout::resolve_cold_moe_enabled(
         cm_env, ink::qwen4_rocm_supports_chunked_deltanet(), free_b);
-    const bool ple_on = ple_env ? (std::atoi(ple_env) != 0) : true;
+    const bool ple_on = ink::Qwen4ColdExpertStageLayout::resolve_nvme_ple_enabled(ple_env, free_b);
     if (!cold_on) resident_non_pool += expert_disk;
     if (!ple_on) resident_non_pool += ple_disk;
 
@@ -1723,9 +1723,11 @@ int main(int argc, char** argv) {
                             ds_ssd_cache.entry_count());
                 }
             }
+            const float ds_default_temp = default_temp_explicit ? default_temp : 1.0f;
             ink::DeepSeekOpenAIServer server(*ds, tok, served_name, port, otlp_endpoint, api_key,
                                              dashboard, dashboard_cors_origin,
-                                             ds_ssd_cache.enabled() ? &ds_ssd_cache : nullptr);
+                                             ds_ssd_cache.enabled() ? &ds_ssd_cache : nullptr,
+                                             ds_default_temp);
             server.set_bind_host(bind_host);
             ink::SignalShutdownGuard sig_guard(server);
             server.run();
@@ -1818,8 +1820,11 @@ int main(int argc, char** argv) {
             qmodel.set_think_tokens(tok.thinking_id, tok.thinking_end_id);
 #else
             if (kv_dtype_str == "fp8") {
-                fprintf(stderr, "[warpgrid] warn: --kv-dtype fp8 is currently supported on Qwen4 CUDA only; using bf16\n");
+                qmodel.kv_dtype = ink::Qwen4Model::KvDtype::FP8;
+            } else {
+                qmodel.kv_dtype = ink::Qwen4Model::KvDtype::BF16;
             }
+            qmodel.spec_ngram = spec_ngram;
             qmodel.fast_fp8 = head_nvfp4 || dense_nvfp4;
             qmodel.vram_budget_gb = vram_budget_gb;
             qmodel.ram_budget_gb = ram_budget_gb;
@@ -2160,7 +2165,7 @@ int main(int argc, char** argv) {
                 double total_draft_ms = 0.0, total_verify_ms = 0.0;
                 auto td0 = std::chrono::steady_clock::now();
                 if (profile_mode) { qmodel.reset_profile(); qmodel.profile_stages = true; }
-#if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
+#if !defined(WARPGRID_METAL)
                 if ((qmodel.df2.loaded || qmodel.spec_ngram) && qmodel.draft_k > 0) {
                     const bool is_ngram_only = !qmodel.df2.loaded;
 #else
@@ -2176,7 +2181,7 @@ int main(int argc, char** argv) {
                         if (cur_k <= 0) break;
                         auto s0 = std::chrono::steady_clock::now();
                         int n_draft = cur_k;
-#if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
+#if !defined(WARPGRID_METAL)
                         if (is_ngram_only) {
                             n_draft = qmodel.try_draft_tokens(next_tok, pos, cur_k, drafts, 0);
                         } else

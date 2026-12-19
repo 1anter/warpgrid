@@ -388,14 +388,32 @@ struct DeepSeekConfig {
     }
 #endif
 
-    bool load_engram_meta_from_dir(const std::string& dir) {
+    static std::string resolve_engram_meta_file(const std::string& dir,
+                                                const std::string& fallback_dir,
+                                                const std::string& filename) {
+        auto exists_nonempty = [](const std::string& p) -> bool {
+            std::ifstream ifs(p);
+            return static_cast<bool>(ifs);
+        };
+        if (!dir.empty()) {
+            std::string primary = dir + "/" + filename;
+            if (exists_nonempty(primary)) return primary;
+        }
+        if (!fallback_dir.empty() && fallback_dir != dir) {
+            std::string secondary = fallback_dir + "/" + filename;
+            if (exists_nonempty(secondary)) return secondary;
+        }
+        return dir.empty() ? filename : (dir + "/" + filename);
+    }
+
+    bool load_engram_meta_from_dir(const std::string& dir, const std::string& fallback_dir = "") {
         auto read_all = [](const std::string& path) -> std::string {
             std::ifstream ifs(path);
             if (!ifs) return {};
             return std::string((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
         };
-        std::string eg_text = read_all(dir + "/engram.json");
-        std::string tm_text = read_all(dir + "/dsv41_token_map.json");
+        std::string eg_text = read_all(resolve_engram_meta_file(dir, fallback_dir, "engram.json"));
+        std::string tm_text = read_all(resolve_engram_meta_file(dir, fallback_dir, "dsv41_token_map.json"));
         if (eg_text.empty() || tm_text.empty()) return false;
         auto eg = json::parse(eg_text);
         auto tm = json::parse(tm_text);

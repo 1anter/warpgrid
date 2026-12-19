@@ -231,10 +231,22 @@ struct Qwen4ColdExpertStageLayout {
     static bool resolve_cold_moe_enabled(const char* env_cold_moe,
                                          bool is_gfx950,
                                          size_t free_vram_bytes) {
+        (void)is_gfx950;
         if (env_cold_moe && *env_cold_moe) {
             return std::atoi(env_cold_moe) != 0;
         }
-        if (is_gfx950 && free_vram_bytes > (40ULL << 30)) {
+        if (free_vram_bytes > (40ULL << 30)) {
+            return false;
+        }
+        return true;
+    }
+
+    static bool resolve_nvme_ple_enabled(const char* env_nvme_ple,
+                                         size_t free_vram_bytes) {
+        if (env_nvme_ple && *env_nvme_ple) {
+            return std::atoi(env_nvme_ple) != 0;
+        }
+        if (free_vram_bytes > (56ULL << 30)) {
             return false;
         }
         return true;

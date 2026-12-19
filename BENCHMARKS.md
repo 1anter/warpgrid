@@ -39,7 +39,7 @@ Concurrency ladder: `c=1`, `c=8`, `c=32`, `c=64`. Each box runs the steps that f
 | Apple Mac Studio M4 Max 128 GB | Desktop and workstation boxes | 128 GB | 100 GB | not measured | not yet measured | — |
 | Apple Mac Studio M3 Ultra 512 GB | Desktop and workstation boxes | 512 GB | 384 GB | not measured | not yet measured | — |
 | NVIDIA DGX Spark (GB10) 128 GB | Desktop and workstation boxes | 121.69 GB | 105 GB | 222.3 GB/s | measured | v0.7.5 |
-| Beelink AMD Ryzen AI Max+ 395 128 GB | Desktop and workstation boxes | 128 GB | 96 GB | not measured | not yet measured | — |
+| Beelink AMD Ryzen AI Max+ 395 128 GB | Desktop and workstation boxes | 128 GB | 96 GB | not measured | measured | v0.9.3 |
 | 2x NVIDIA DGX Spark (TP=2, RoCE) | Desktop clusters (multi-node) | 2× 121.69 GB | 210 GB | not measured | measured | v0.7.5 |
 | 2x Apple Mac Studio M3 Ultra 512 GB (Thunderbolt 5) | Desktop clusters (multi-node) | 2× 512 GB | 768 GB | not measured | planned | — |
 | 2x Beelink AMD Ryzen AI Max+ 395 128 GB | Desktop clusters (multi-node) | 2× 128 GB | 192 GB | not measured | planned | — |
@@ -435,11 +435,22 @@ Fits: one server at 4,096 tokens for `prose`, `code`, up to 305 concurrent (ladd
 
 AMD Ryzen AI Max+ 395 (gfx1151) · ROCm · 128 GB · 96 GB usable · bandwidth not measured
 
-Not yet measured.
-
 #### Qwen4-35B-A3B NVFP4 (`qwen4-35b-a3b-nvfp4`)
 
 Fits: one server at 4,096 tokens for `prose`, `code`, up to 378 concurrent (ladder c=1, 8, 32, 64).
+
+Legacy figures `v0.9.3` (commit `7abf697`, hand-measured 2026-12-18; source: Strix Halo gfx1151 Wave-1 & Wave-2 live ROCm 7.2.4 benchmarks (PR #177 + PR #178)):
+
+| Mode | Workload | Method | c | Shape | Decode (tok/s) | Prefill (tok/s) | SSE Wall (tok/s) | Load (s) |
+|---|---|---|---:|---|---:|---:|---:|---:|
+| fast-fp8+dflash2 | prose | cli | 1 | output_tokens=256, prompt_tokens=~64 | 67.4 | — | — | — |
+| fast-fp8+dflash2 | prose | sse | 1 | output_tokens=256, prompt_tokens=~64 | 68.2 | — | — | 15.17 |
+| fast-fp8+dflash2 | code | sse | 1 | output_tokens=256, prompt_tokens=64 / 37,079 | 73.0 | 1,317.0 | — | — |
+| fast-fp8+dflash2 | code | sse | 4 | output_tokens=256, prompt_tokens=~64 | — | — | 84.2 | — |
+
+> - Beelink AMD Ryzen AI Max+ 395 (Radeon 8060S, gfx1151, 96 GiB UMA VRAM), ROCm 7.2.4, MAX_SEQ_LEN=262144, MAX_SLOTS=4, --fast-fp8 --draft-k 3 --spec-ngram (Hybrid N-gram + DFlash2).
+> - Default lossless BF16 KV: 68.2 tok/s prose (temp=0.0), 73.0 tok/s code (temp=0.0), 64.65 tok/s code (temp=1.0 sampled), 87.95 tok/s warmup QA, 84.23 tok/s c=4 aggregate, 65.09 tok/s decode + 1,317 tok/s prefill at 37K context (48.40 tok/s / 387 ms TTFT cached at temp=1.0), 15.17 s cold load.
+> - Opt-in FP8 E4M3 KV (--kv-dtype fp8): 100.52 tok/s warmup QA, 76.08 tok/s code (temp=0.0), 65.54 tok/s code (temp=1.0 sampled), 81.19 tok/s c=4 aggregate, 1.91x RadixPrefixCache capacity (12,157 vs 6,355 blocks in 8 GiB).
 
 #### Inkling-2-Mini NVFP4 (`inkling-2-mini-nvfp4`)
 
@@ -652,6 +663,21 @@ Same binary, same checkpoint (`DeepSeek-V4.1-Flash-1214-EXL3-3.07bpw`), same clu
 | **TEB `3.3.1` Safety Gate** | **`PASSED` (`0` warnings)** | `1` warning (`TC-108`) | — |
 
 > `--router-top-p` defaults to `1.0` (lossless, all 6/6 experts) because `--router-top-p 0.85` is an opt-in speed/quality tradeoff (note the `TC-108` safety-gate warning and earlier 110K long-context recall note).
+
+#### Cold-MoE Replay Elimination & Lossless Spill Comparison (`1214 EXL3 3.07 bpw`, `2× DGX Spark TP=2`)
+
+Default-ON OS-aware dynamic VRAM promotion cache (`--cold-moe-cache-mb auto`, 4 GiB OS safety floor) + stride-4 partial layer replay (`#172`, `engram=ON`, `--draft-k 5`, `--router-top-p 1.0`, `temp=0.0`, `max_tokens=256`, bit-exact parity with `COLD_MOE_PCT=0`):
+
+| Workload | `COLD_MOE_PCT=0` (100% resident) | `COLD_MOE_PCT=5` Pre-fix (`v0.9.2`) | `COLD_MOE_PCT=5` Auto Cache (`#172`) | **`COLD_MOE_PCT=2` Auto Cache (`#172`)** |
+|---|---:|---:|---:|---:|
+| `c=1 prose` (`pass 1 / warm pass 2` wall) | `~50–60 tok/s` | `14.2 tok/s` | `29.0 / 43.4 tok/s` (`45.8` pure) | **`36.1 / 45.3 tok/s`** |
+| `c=1 code` (`pass 1 / warm pass 2` wall) | `88.65 tok/s` | `30.0 tok/s` | `43.7 / 53.9 tok/s` (`56.7` pure) | **`52.1 / 57.6 tok/s`** (**`60.7` pure**) |
+| `c=4` agg (`wall / sum pure`) | `~150–160 tok/s` | `48.5 tok/s` | `73.3 / 88.8 tok/s` | **`87.2 / 105.5 tok/s`** |
+| Cold experts / layer (total / rank) | `0` (`0`) | `19` (`760`) | `19` (`760`, `211` cached) | **`7` (`280`, `7` cached)** |
+| Graph replays (`6`-prompt suite) | `0` | — | `161` | **`49`** (`3.3×` fewer) |
+| Free headroom (`CUDA / OS` post-graph) | Tight (`~3–4 GiB`) | `~7.1 GiB` | `8.04 / 5.60 GiB` | **`6.61 / 4.17 GiB`** |
+
+> Both `COLD_MOE_PCT=2` and `COLD_MOE_PCT=5` preserve exact lossless `3.07 bpw` weights (`EXACT_PARITY: True` vs `COLD_MOE_PCT=0`). Use `COLD_MOE_PCT=2` when you want higher throughput (`+19%` on `c=4` and cold `c=1`) while keeping `>4 GiB` OS headroom, or `COLD_MOE_PCT=5` when you want extra memory headroom for long-context KV cache.
 
 ### Native `Gemma-4-26B-A4B` Sparse MoE, `Gemma-4-E4B` & Mobile Vulkan
 

@@ -164,6 +164,21 @@ Same binary, same checkpoint (`DeepSeek-V4.1-Flash-1214-EXL3-3.07bpw`), same clu
 
 > `--router-top-p` defaults to `1.0` (lossless, all 6/6 experts) because `--router-top-p 0.85` is an opt-in speed/quality tradeoff (note the `TC-108` safety-gate warning and earlier 110K long-context recall note).
 
+#### Cold-MoE Replay Elimination & Lossless Spill Comparison (`1214 EXL3 3.07 bpw`, `2× DGX Spark TP=2`)
+
+Default-ON OS-aware dynamic VRAM promotion cache (`--cold-moe-cache-mb auto`, 4 GiB OS safety floor) + stride-4 partial layer replay (`#172`, `engram=ON`, `--draft-k 5`, `--router-top-p 1.0`, `temp=0.0`, `max_tokens=256`, bit-exact parity with `COLD_MOE_PCT=0`):
+
+| Workload | `COLD_MOE_PCT=0` (100% resident) | `COLD_MOE_PCT=5` Pre-fix (`v0.9.2`) | `COLD_MOE_PCT=5` Auto Cache (`#172`) | **`COLD_MOE_PCT=2` Auto Cache (`#172`)** |
+|---|---:|---:|---:|---:|
+| `c=1 prose` (`pass 1 / warm pass 2` wall) | `~50–60 tok/s` | `14.2 tok/s` | `29.0 / 43.4 tok/s` (`45.8` pure) | **`36.1 / 45.3 tok/s`** |
+| `c=1 code` (`pass 1 / warm pass 2` wall) | `88.65 tok/s` | `30.0 tok/s` | `43.7 / 53.9 tok/s` (`56.7` pure) | **`52.1 / 57.6 tok/s`** (**`60.7` pure**) |
+| `c=4` agg (`wall / sum pure`) | `~150–160 tok/s` | `48.5 tok/s` | `73.3 / 88.8 tok/s` | **`87.2 / 105.5 tok/s`** |
+| Cold experts / layer (total / rank) | `0` (`0`) | `19` (`760`) | `19` (`760`, `211` cached) | **`7` (`280`, `7` cached)** |
+| Graph replays (`6`-prompt suite) | `0` | — | `161` | **`49`** (`3.3×` fewer) |
+| Free headroom (`CUDA / OS` post-graph) | Tight (`~3–4 GiB`) | `~7.1 GiB` | `8.04 / 5.60 GiB` | **`6.61 / 4.17 GiB`** |
+
+> Both `COLD_MOE_PCT=2` and `COLD_MOE_PCT=5` preserve exact lossless `3.07 bpw` weights (`EXACT_PARITY: True` vs `COLD_MOE_PCT=0`). Use `COLD_MOE_PCT=2` when you want higher throughput (`+19%` on `c=4` and cold `c=1`) while keeping `>4 GiB` OS headroom, or `COLD_MOE_PCT=5` when you want extra memory headroom for long-context KV cache.
+
 ### Native `Gemma-4-26B-A4B` Sparse MoE, `Gemma-4-E4B` & Mobile Vulkan
 
 - **`Gemma-4-26B-A4B` Sparse MoE:** Native `GGML_Q2_K` (ARM NEON + Vulkan) and QAT `q4_0` execution with `131K` SWA Q4 KV in **`1.13 GiB`** and LFU hot-expert profiling — scoring **`97 / 100`** TEB (`Q2_K`) and **`95 / 100`** TEB (`QAT q4_0`).
