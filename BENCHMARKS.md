@@ -591,37 +591,43 @@ No suite results yet.
 
 `v0.10.0` ships four new native model families across **NVIDIA CUDA**, **AMD ROCm/HIP**, and **Apple Silicon Metal 4.0** from a single C++20 binary.
 
+> **Benchmark Transparency:** Every table below separates **lossless no-spec baselines** from **opt-in `--fast-fp8`** and **speculative (`MTP` / `--dflash2`)** runs, discloses the exact CLI flags (`--fast-fp8`, `--dflash2`, `--draft-k`, `--max-seq-len`), and labels the prompt/workload shape (synthetic `512/1024`-tok `--bench`, `256`-tok code/math, or live `21K`-ctx agentic sessions). **Cold-MoE** streams cold experts from NVMe on demand with zero experts dropped and is mathematically identical to resident execution; opt-in `--fast-fp8` is a lossy speed tier.
+
 ### Mistral 5 `NemoChonk-Nano-95B-A7B-Preview` (`#175` CUDA, `#182` ROCm, `#188` Metal 4.0)
 
-| Platform / Backend | Lossless `c=1` (`k=0` / `MTP k=3`) | `--fast-fp8` `c=1` | Concurrent `c=4` | Prefill | Quality |
-|---|---:|---:|---:|---:|---|
-| **NVIDIA DGX Spark** (`sm_121a`, `TP=1` / `TP=2`) | `23.3 / 31.1 tok/s` | `37.3 / 51.3 tok/s` (`TP=1`) · `75.3` prose / `93.0 tok/s` code-edit (`TP=2`) | `125.4–137.5 tok/s` | — | **`97/100` TEB** · `100%` CRUXEVAL |
-| **AMD Strix Halo** (`gfx1151`, ROCm 7.2) | `22.6 / 26.9 tok/s` | `32.7 / 36.8–43.7 tok/s` | `59.8 / 74.3 tok/s` | **`1,025 tok/s`** | **`97/100` TEB** |
-| **Apple M5 Max** (`128 GB`, Metal 4.0) | `46.9 / 67.1 tok/s` | `69.1 / 95.2 tok/s` | `119.6 / 131.7 tok/s` | **`1,365 tok/s`** | **`97/100` TEB** (`194.3s`) |
+| Platform / Backend | Lossless No-Spec `c=1` (`k=0`) | Lossless Spec (`MTP k=3`) | Opt-In `--fast-fp8` `c=1` (`k=0` / `MTP k=3`) | Concurrent `c=4` | Prefill | Quality |
+|---|---:|---:|---:|---:|---:|---|
+| **NVIDIA DGX Spark** (`sm_121a`, `TP=1` / `TP=2`) | `23.3 tok/s` (`TP=1`) | `31.1 tok/s` (`TP=1`) | `37.3 / 51.3 tok/s` (`TP=1`) · `75.3` prose / `93.0 tok/s` code-edit (`TP=2`) | `125.4–137.5 tok/s` | `>1,000 tok/s` | **`97/100` TEB** · `100%` CRUXEVAL |
+| **AMD Strix Halo** (`gfx1151`, ROCm 7.2) | `22.6 tok/s` | `26.9 tok/s` | `32.7 / 36.8–43.7 tok/s` | `59.8 / 74.3 tok/s` | **`1,025 tok/s`** | **`97/100` TEB** |
+| **Apple M5 Max** (`128 GB`, Metal 4.0) | `46.9 tok/s` | `67.1 tok/s` | `69.1 / 95.2 tok/s` | `119.6 / 131.7 tok/s` | **`1,365 tok/s`** | **`97/100` TEB** (`194.3s`) |
 
-### Mistral 5 `NemoChonk-Flash-422B-A24B-Preview` (`287 GB` + Cold-MoE, `263K` ctx; `#187` CUDA `TP=2`, `#190` ROCm, `#191` Metal 4.0)
+### Mistral 5 `NemoChonk-Flash-422B-A24B-Preview` (`287 GB` + Cold-MoE, `--max-seq-len 263000`; `#187` CUDA `TP=2`, `#190` ROCm, `#191` Metal 4.0)
 
-| Platform / Backend | Lossless Warm `c=1` | `--fast-fp8` Warm `c=1` | Concurrent `c=2` | Prefill / Load | Quality |
+> Cold-MoE streams cold experts from NVMe on demand (zero experts dropped — mathematically identical to resident execution). `--fast-fp8` is an opt-in lossy speed tier.
+
+| Platform / Backend | Lossless Warm `c=1` (No-Spec) | Opt-In `--fast-fp8` Warm `c=1` | Concurrent `c=2` | Prefill / Load | Quality |
 |---|---:|---:|---:|---|---|
 | **2× NVIDIA DGX Spark** (`TP=2`, Dual-Rail RDMA + Cold-MoE) | `5.92 tok/s` | **`10.83 tok/s`** | `10.23 tok/s` | `172.9 tok/s` prefill | **`100/100` TEB** · **`100%` IFEVAL & CRUXEVAL** |
 | **Apple M5 Max** (`128 GB`, Metal 4.0, zero-spill `F_NOCACHE` `pread` + `MTLResidencySet`) | `7.91 tok/s` | **`10.59 tok/s`** | `11.24 tok/s` | `11s` load | **`100/100` TEB** |
 | **AMD Strix Halo** (`96 GB`, ROCm `gfx1151`, zero-spill `io_uring` Cold-MoE) | `5.02 tok/s` | **`6.06 tok/s`** | `6.09 tok/s` | `36s` load | **`100/100` TEB** |
 
-### Meta `Muse-Glimmer-1.5-30B-NVFP4` + Native `DFlash2` (`Muse-Glimmer-1.5-30B-NVFP4-assistant`) & ATEM XML Tool Calling (`#176` CUDA & ROCm, `#181` Metal 4.0)
+### Meta `Muse-Glimmer-1.5-30B-NVFP4` + Native `--dflash2` (`Muse-Glimmer-1.5-30B-NVFP4-assistant`) & ATEM XML Tool Calling (`#176`, `#181`, `#193`, `#194`)
 
-| Platform / Backend | Lossless `c=1` | Native `DFlash2` `c=1` | Concurrent `c=4` | Prefill | Quality |
+> Includes Metal 4.0 prefill optimization (`#193`), prefix-cached `--dflash2` retention (`+67–81%` on cached turns), sampled `temp=1.0` DFlash2 acceptance fix (`2.65×–2.86×`), `/status` UTF-8 tail safety (`trim_utf8_tail`), and ROCm `gfx1151` prefill polish (`#194`).
+
+| Platform / Backend | Lossless No-Spec `c=1` | Lossless `--dflash2` `c=1` (`temp=0.0` / `temp=1.0`) | Concurrent `c=4` | Prefill | Quality |
 |---|---:|---:|---:|---:|---|
-| **Apple M5 Max** (`128 GB`, Metal 4.0) | `32.8 tok/s` (`92%` blit peak) | **`82.0`** (code) / **`95.9`** (math) / **`141.1 tok/s`** (QA) | `50.2–56+ tok/s` | `883.8 tok/s` | **`97/100` TEB** · **`100%` IFEVAL & CRUXEVAL** |
-| **NVIDIA DGX Spark** (`sm_121a`, CUDA) | `14.7 tok/s` (`93.7%` empirical BW) | **`31.3 tok/s`** | `51.5 tok/s` | **`1,110.4 tok/s`** | — |
-| **AMD Strix Halo** (`gfx1151`, ROCm 7.2) | `13.1 tok/s` (`80.7%` BW) | **`25.9–26.2 tok/s`** | `38.1 tok/s` | `614.6 tok/s` (wave32 WMMA) | **`97/100` TEB** |
+| **Apple M5 Max** (`128 GB`, Metal 4.0) | `32.8 tok/s` (`92%` blit peak) | **`82.0`** (code) / **`95.9`** (math) / **`141.1 tok/s`** (QA) | `50.2–56+ tok/s` | **`1,011.2 tok/s`** wall / **`1,077.8 tok/s`** GPU (`90%` BF16 ceiling) | **`97/100` TEB** · **`100%` IFEVAL & CRUXEVAL** |
+| **NVIDIA DGX Spark** (`sm_121a`, CUDA) | `14.7 tok/s` (`93.7%` empirical BW) | **`32.90 tok/s`** (`temp=0.0`) / **`25.07 tok/s`** (`temp=1.0`, `2.86×` fix) | `51.5 tok/s` | **`1,110.4 tok/s`** | — |
+| **AMD Strix Halo** (`gfx1151`, ROCm 7.2) | `13.1 tok/s` (`80.7%` BW) | **`25.9–26.2 tok/s`** (`temp=0.0`) / **`20.22 tok/s`** (`temp=1.0`, `2.65×` fix) | `38.1 tok/s` | **`622.6 tok/s`** (wave32 WMMA, `~90%` ceiling) | **`97/100` TEB** |
 
-### Native `Qwen/Qwen4-35B-A3B-FP8` (`FP8_B128` block-FP8, `56–57 GiB`, 100% resident on 96–128 GB; `#183` Metal 4.0, `#186` ROCm, `#189` CUDA)
+### Native `Qwen/Qwen4-35B-A3B-FP8` (`FP8_B128` block-FP8, `56–57 GiB`, 100% resident on 96–128 GB; `#183`, `#186`, `#189`, `#195`, `#196`)
 
-| Platform / Backend | `c=1` (Lossless / `--fast-fp8`) | `DFlash2` `c=1` | Concurrent `c=4` | Prefill | Quality |
-|---|---:|---:|---:|---:|---|
-| **Apple M5 Max** (Metal 4.0) | `70.8 / 98.8 tok/s` | **`182.0 tok/s`** (code) | `200+ tok/s` | **`1,735.8 tok/s`** | **`97/100` TEB** · **`100%` IFEVAL & CRUXEVAL** |
-| **NVIDIA DGX Spark** (CUDA `sm_121a`) | `39.7 / 81.0 tok/s` | **`68.6–101.1 tok/s`** (lossless) | `154.3 tok/s` | **`2,294 / 2,678 tok/s`** | **`100/100` TEB** · **`100%` IFEVAL & CRUXEVAL** |
-| **AMD Strix Halo** (ROCm `gfx1151`) | `22.4 / 44.8 tok/s` | **`48.9–61.7`** lossless / **`69.4–88.9 tok/s`** `--fast-fp8` (`102.1 tok/s` FP8 KV + N-gram) | — | **`1,356.6 tok/s`** | **`97/100` TEB** |
+| Platform / Backend | Lossless No-Spec `c=1` (`--max-seq-len 263000`) | Lossless `--dflash2` `c=1` | Opt-In `--fast-fp8` (`c=1` / `--dflash2`) | Batched & Live `263K` Ctx Dogfooding | Prefill (`1024`-tok bench) | Quality |
+|---|---:|---:|---:|---|---:|---|
+| **Apple M5 Max** (`128 GB`, Metal 4.0) | `70.8 tok/s` | **`182.0 tok/s`** (code) | `98.8 tok/s` (`c=1` no-spec) | `200+ tok/s` (`c=4`) | **`1,735.8 tok/s`** | **`97/100` TEB** · **`100%` IFEVAL & CRUXEVAL** |
+| **NVIDIA DGX Spark** (`sm_121a`, CUDA, `#195`) | **`39.59–40.05 tok/s`** (`96%` of `235 GB/s` empirical BW ceiling) | **`72.73 tok/s`** (`256`-tok code/tests, `mean_a=2.75`) · **`104.54 tok/s`** (`256`-tok math) | **`83.39 tok/s`** (`c=1` no-spec) / **`85.96 tok/s`** (`--dflash2`) | Lossless `c=2` **`65.12`**, `c=4` **`100.94 tok/s`**; `--fast-fp8` `c=4` **`159.06 tok/s`**; live `21K` ctx **`64–69 tok/s`** (`3,706 tok/s` 17K prefill) | **`2,458.2 tok/s`** lossless / **`2,556.0 tok/s`** `--fast-fp8` | **`100/100` TEB** · **`100%` IFEVAL & CRUXEVAL** |
+| **AMD Strix Halo** (`gfx1151`, ROCm 7.2, `#196`) | **`36.19 tok/s`** (`--bench --bench-prefill 512 --bench-tokens 128 --max-slots 1`; `+60.5%`, `84.5%` physical BW ceiling) | **`60.44–76.99 tok/s`** (`--draft-k 3`, `temp=0.0`, `mean_a=3.04–3.66`) | **`55.00 tok/s`** (`c=1` no-spec, `+22.8%`) / `69.4–88.9 tok/s` (`--dflash2`; `102.1` w/ `--kv-dtype fp8` + N-gram) | Live `21–22K` ctx **`42.16–44.48 tok/s`** (`1,121 tok/s` 17K prefill) | **`1,356.5 tok/s`** | **`97/100` TEB** |
 
 ## v0.9.0 Highlights
 
