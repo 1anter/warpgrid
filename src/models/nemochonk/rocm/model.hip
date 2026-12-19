@@ -98,11 +98,11 @@ NemoChonkModel::~NemoChonkModel() {
     for (auto& sl : slots) {
         if (sl.decode_graph_exec) (void)hipGraphExecDestroy(sl.decode_graph_exec);
         if (sl.decode_graph) (void)hipGraphDestroy(sl.decode_graph);
-        for (int i = 0; i < 5; ++i) {
+        for (int i = 0; i <= kMaxVerifyT; ++i) {
             if (sl.verify_graph_execs[i]) (void)hipGraphExecDestroy(sl.verify_graph_execs[i]);
             if (sl.verify_graphs[i]) (void)hipGraphDestroy(sl.verify_graphs[i]);
         }
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < kMaxVerifyT; ++i) {
             if (sl.mtp_draft_graph_execs[i]) (void)hipGraphExecDestroy(sl.mtp_draft_graph_execs[i]);
             if (sl.mtp_draft_graphs[i]) (void)hipGraphDestroy(sl.mtp_draft_graphs[i]);
         }
@@ -438,7 +438,19 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
 
     SafetensorsFile st;
     st.open(model_path);
-    const bool will_load_mtp = cfg.mtp.enabled && draft_k > 0 && st.has("mtp_linear.weight");
+    const bool will_load_df2 = !dflash2_dir.empty();
+    const bool will_load_mtp = !will_load_df2 && cfg.mtp.enabled && draft_k > 0 && st.has("mtp_linear.weight");
+    size_t df2_extra_bytes = 0;
+    if (will_load_df2) {
+        const auto dc = NemoChonkDFlash2Config::load_from_dir(dflash2_dir);
+        const size_t kv_dim = (size_t)dc.num_kv_heads * (size_t)dc.head_dim;
+        size_t kv_per_slot = 0;
+        for (int l = 0; l < dc.num_layers; ++l) {
+            const int cap = nemochonk_dflash2_kv_cap(dc.layer_window(l) > 0, dc.sliding_window, max_seq);
+            kv_per_slot += (size_t)cap * kv_dim * 4u;
+        }
+        df2_extra_bytes = (2200ull << 20) + (size_t)std::max(1, n_slots) * kv_per_slot;
+    }
 
     size_t vram_free_b = 0, vram_total_b = 0;
     (void)hipMemGetInfo(&vram_free_b, &vram_total_b);
@@ -456,7 +468,7 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
     cold_plan = nemochonk_auto_cold_moe_plan(
         cfg, tp_plan, req_cold_pct, vram_budget_b, max_seq, std::max(1, n_slots),
         fast_fp8, will_load_mtp, std::max(cfg.moe.num_experts_per_tok, env_dyn_override),
-        will_load_mtp || spec_ngram);
+        will_load_df2 || will_load_mtp || spec_ngram, kMaxVerifyT, df2_extra_bytes);
     if (env_dyn_override > 0 && cold_plan.n_cold > 0) {
         cold_plan = NemoChonkColdMoePlan::make(
             tp_plan.e_count, cold_plan.cold_pct, cfg.moe.expert_hidden_dim, cfg.moe.expert_latent_dim,
@@ -666,7 +678,27 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
         }
     }
 
-    if (cfg.mtp.enabled && draft_k > 0 && st.has("mtp_linear.weight")) {
+    if (!dflash2_dir.empty()) {
+        df2.use_hip_graph = use_cuda_graph;
+        df2.load(
+            dflash2_dir,
+            d_tok_embeddings,
+            lm_head.bf16,
+            lm_head.fp8,
+            lm_head.scale_f32,
+            lm_head.scale_u8,
+            cfg.vocab_size,
+            D,
+            max_seq_len,
+            hipblas,
+            stream,
+            max_chunk,
+            max_slots);
+        draft_k = (draft_k > 0) ? std::min(draft_k, std::min(df2.cfg.block_size - 1, kMaxVerifyT - 1))
+                                : std::min(3, std::min(df2.cfg.block_size - 1, kMaxVerifyT - 1));
+    }
+
+    if (!df2.loaded && cfg.mtp.enabled && draft_k > 0 && st.has("mtp_linear.weight")) {
         mtp.loaded = true;
         draft_k = std::min(draft_k, kMaxVerifyT - 1);
         mtp.norm_e = upload_bf16_from_tensor(st, "mtp_norm_e.weight");
@@ -758,14 +790,14 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
         }
     }
 
-    if (!mtp.loaded) {
+    if (!df2.loaded && !mtp.loaded) {
         if (spec_ngram) {
             draft_k = (draft_k > 0) ? std::min(draft_k, kMaxVerifyT - 1) : (kMaxVerifyT - 1);
         } else {
             draft_k = 0;
         }
     }
-    const bool spec_enabled = mtp.loaded || spec_ngram;
+    const bool spec_enabled = df2.loaded || mtp.loaded || spec_ngram;
     if (spec_ngram) {
         ngram_drafters.resize((size_t)max_slots);
         for (auto& nd : ngram_drafters) {
@@ -926,6 +958,12 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
         d_verify_h = reinterpret_cast<__hip_bfloat16*>(gpu_alloc((size_t)kMaxVerifyT * (size_t)D * sizeof(__hip_bfloat16)));
         d_verify_argmax = reinterpret_cast<int32_t*>(gpu_alloc((size_t)kMaxVerifyT * sizeof(int32_t)));
     }
+    if (df2.loaded) {
+        df2_aux_stride = Tmax;
+        d_aux_taps = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(
+            (size_t)df2.cfg.target_layer_ids.size() * (size_t)df2_aux_stride * (size_t)D * sizeof(__hip_bfloat16)));
+        df2_precommitted_len.assign((size_t)max_slots, 0);
+    }
     if (mtp.loaded) {
         d_mtp_e = reinterpret_cast<__hip_bfloat16*>(gpu_alloc((size_t)Tmax * (size_t)D * sizeof(__hip_bfloat16)));
         d_mtp_h = reinterpret_cast<__hip_bfloat16*>(gpu_alloc((size_t)Tmax * (size_t)D * sizeof(__hip_bfloat16)));
@@ -945,12 +983,12 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
     model_load_s = std::chrono::duration<double>(t1 - t0).count();
     size_t free_b = 0, total_b = 0;
     (void)hipMemGetInfo(&free_b, &total_b);
-    fprintf(stderr, "[nemochonk-rocm] Loaded %zu blocks (%d GDP, %d DSA, %d MoE [hot=%d cold=%d dyn=%d direct_nvme=%d], %d Dense, mtp=%d, ngram=%d, fast_fp8=%d, lm_fp8=%d, max_seq=%d) in %.2f s | VRAM used=%.2f GB, free=%.2f GB\n",
+    fprintf(stderr, "[nemochonk-rocm] Loaded %zu blocks (%d GDP, %d DSA, %d MoE [hot=%d cold=%d dyn=%d direct_nvme=%d], %d Dense, df2=%d, mtp=%d, ngram=%d, fast_fp8=%d, lm_fp8=%d, max_seq=%d) in %.2f s | VRAM used=%.2f GB, free=%.2f GB\n",
             blocks.size(), cfg.num_gdp_blocks, cfg.num_dsa_blocks, cfg.num_moe_blocks,
             cold_plan.n_hot, cold_plan.n_cold, cold_plan.n_dyn_slots,
             cold_plan.n_cold > 0 ? 1 : 0,
             cfg.num_dense_ffn_blocks,
-            mtp.loaded ? 1 : 0, spec_ngram ? 1 : 0, fast_fp8 ? 1 : 0, lm_head.is_mxfp8() ? 1 : 0,
+            df2.loaded ? 1 : 0, mtp.loaded ? 1 : 0, spec_ngram ? 1 : 0, fast_fp8 ? 1 : 0, lm_head.is_mxfp8() ? 1 : 0,
             max_seq_len, model_load_s, (double)(total_b - free_b) / (1024.0 * 1024.0 * 1024.0),
             (double)free_b / (1024.0 * 1024.0 * 1024.0));
 }
@@ -963,6 +1001,10 @@ void NemoChonkModel::execute_reset_cache_local(int slot_id) {
     sl.mtp_context_valid = true;
     if (slot_id < (int)ngram_drafters.size()) {
         ngram_drafters[(size_t)slot_id].reset();
+    }
+    if (df2.loaded) {
+        df2.reset_slot(slot_id);
+        if (slot_id < (int)df2_precommitted_len.size()) df2_precommitted_len[(size_t)slot_id] = 0;
     }
     const int conv_state_len = cfg.gdp.conv_kernel_size - 1;
     const size_t q_bytes = (size_t)(tp_plan.gdp_h_local * cfg.gdp.qk_head_dim) * conv_state_len * sizeof(__hip_bfloat16);
@@ -1544,7 +1586,7 @@ void NemoChonkModel::run_forward_chunk(
                 linear_proj(T, d_norm, bw.w_beta, d_beta);
             }
 
-            bool has_ckpts = save_verify_ckpts && (mtp.loaded || spec_ngram);
+            bool has_ckpts = save_verify_ckpts && (df2.loaded || mtp.loaded || spec_ngram);
             __hip_bfloat16* qc = has_ckpts ? sl.ckpt_q_conv[(size_t)g] : nullptr;
             __hip_bfloat16* kc = has_ckpts ? sl.ckpt_k_conv[(size_t)g] : nullptr;
             __hip_bfloat16* vc = has_ckpts ? sl.ckpt_v_conv[(size_t)g] : nullptr;
@@ -1719,9 +1761,18 @@ void NemoChonkModel::run_forward_chunk(
                 d_streams, d_ffn_out, d_shared_out, bw.ffn_write_logit, bw.ffn_ret_logit,
                 T, D, R, cfg.max_forget, stream);
         }
+        if (df2.loaded && d_aux_taps) {
+            int tap_slot = df2.cfg.tap_slot_for_block((int)b);
+            if (tap_slot >= 0) {
+                launch_nemochonk_wide_residual_read_rmsnorm(
+                    d_streams, d_final_read_logit, d_final_norm,
+                    d_aux_taps + (size_t)tap_slot * (size_t)df2_aux_stride * (size_t)D,
+                    T, D, R, eps, stream);
+            }
+        }
     }
 
-    if (all_t_logits && (mtp.loaded || spec_ngram)) {
+    if (all_t_logits && (df2.loaded || mtp.loaded || spec_ngram)) {
         launch_nemochonk_wide_residual_read_rmsnorm(d_streams, d_final_read_logit, d_final_norm, d_verify_h, T, D, R, eps, stream);
         lm_head_proj(T, d_verify_h, d_logits_local);
         if (!need_full_logits) {
@@ -2032,7 +2083,7 @@ SpecVerifyResult NemoChonkModel::forward_verify_sampled(
 }
 
 void NemoChonkModel::execute_rollback_local(int accepted_len, int slot_id) {
-    if ((!mtp.loaded && !spec_ngram) || accepted_len <= 0 || accepted_len > kMaxVerifyT) return;
+    if ((!df2.loaded && !mtp.loaded && !spec_ngram) || accepted_len <= 0 || accepted_len > kMaxVerifyT) return;
     auto& sl = slots[(size_t)slot_id];
     const int ckpt_idx = accepted_len - 1;
     const int conv_state_len = cfg.gdp.conv_kernel_size - 1;
@@ -2061,6 +2112,11 @@ void NemoChonkModel::execute_rollback_local(int accepted_len, int slot_id) {
 }
 
 int NemoChonkModel::try_draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id) {
+    if (df2.loaded) {
+        if (!h_out_drafts || num_draft <= 0 || slot_id < 0 || slot_id >= max_slots) return 0;
+        int nd = std::min(num_draft, std::min(df2.cfg.block_size - 1, kMaxVerifyT - 1));
+        return df2.draft_tokens(anchor_tok, anchor_pos, nd, h_out_drafts, slot_id, nullptr, nullptr);
+    }
     if ((!mtp.loaded && !spec_ngram) || num_draft <= 0) return 0;
     int k = std::min(num_draft, kMaxVerifyT - 1);
     auto& sl = slots[(size_t)slot_id];
@@ -2087,16 +2143,63 @@ int NemoChonkModel::try_draft_tokens(int32_t anchor_tok, int anchor_pos, int num
     return plan.total_drafts;
 }
 
+void NemoChonkModel::draft_tokens(int32_t anchor_tok, int anchor_pos, int k, int32_t* h_out_drafts, int slot_id,
+                                  const DFlash2SelectParams* sel_params, DraftTokenDist* h_out_q) {
+    if (df2.loaded) {
+        int nd = std::min(k, std::min(df2.cfg.block_size - 1, kMaxVerifyT - 1));
+        int got = df2.draft_tokens(anchor_tok, anchor_pos, nd, h_out_drafts, slot_id, sel_params, h_out_q);
+        for (int i = got; i < k; ++i) {
+            h_out_drafts[i] = anchor_tok;
+            if (h_out_q) {
+                h_out_q[i].count = 1;
+                h_out_q[i].ids[0] = anchor_tok;
+                h_out_q[i].probs[0] = 1.0f;
+                h_out_q[i].pre_conf = 0.0f;
+            }
+        }
+        return;
+    }
+    draft_tokens(anchor_tok, anchor_pos, k, h_out_drafts, slot_id);
+    if (h_out_q) {
+        for (int i = 0; i < k; ++i) {
+            h_out_q[i].count = 1;
+            h_out_q[i].probs[0] = 1.0f;
+            h_out_q[i].ids[0] = h_out_drafts[i];
+            h_out_q[i].pre_conf = 0.8f;
+        }
+    }
+}
+
 void NemoChonkModel::forward_verify_greedy_slot(const int32_t* h_tokens, int T, int start_pos, int32_t* h_out_tokens, int slot_id) {
     execute_verify_local(h_tokens, std::min(T, kMaxVerifyT), start_pos, h_out_tokens, slot_id);
 }
 
 void NemoChonkModel::rollback_conv_states(int accepted_len, int slot_id) {
-    if (!mtp.loaded && !spec_ngram) return;
+    if (!df2.loaded && !mtp.loaded && !spec_ngram) return;
     execute_rollback_local(accepted_len, slot_id);
 }
 
 void NemoChonkModel::commit_dspark_context(int count, int start_pos, int slot_id, int aux_tok_offset) {
+    if (df2.loaded) {
+        if (slot_id < 0 || slot_id >= max_slots || count <= 0 || !d_aux_taps) return;
+        auto& sl = slots[(size_t)slot_id];
+        sl.verify_pending = false;
+        sl.last_draft_skipped_mtp = false;
+        if (spec_ngram && slot_id < (int)ngram_drafters.size()) {
+            ngram_drafters[(size_t)slot_id].on_commit(start_pos, count);
+        }
+        int& pre = df2_precommitted_len[(size_t)slot_id];
+        if (pre > 0 && aux_tok_offset == 0 && count > pre) {
+            start_pos += pre;
+            count -= pre;
+            pre = 0;
+        }
+        if (aux_tok_offset < 0 || aux_tok_offset >= df2_aux_stride) return;
+        count = std::min(count, df2_aux_stride - aux_tok_offset);
+        if (count <= 0) return;
+        df2.store_context_kv(d_aux_taps + (size_t)aux_tok_offset * (size_t)cfg.dim, df2_aux_stride, count, start_pos, slot_id);
+        return;
+    }
     (void)aux_tok_offset;
     if ((!mtp.loaded && !spec_ngram) || count < 1 || count > kMaxVerifyT) return;
     auto& sl = slots[(size_t)slot_id];
@@ -2127,8 +2230,16 @@ void NemoChonkModel::commit_dspark_context(int count, int start_pos, int slot_id
         hipMemcpyDeviceToDevice, stream), "mtp_commit_h");
 }
 
+void NemoChonkModel::commit_dspark_context_batch(
+    const int32_t* counts, const int32_t* start_pos,
+    const int32_t* slot_ids, const int32_t* aux_tok_offsets, int B) {
+    for (int b = 0; b < B; ++b) {
+        commit_dspark_context(counts[b], start_pos[b], slot_ids[b], aux_tok_offsets ? aux_tok_offsets[b] : 0);
+    }
+}
+
 int NemoChonkModel::forward_spec_step_greedy(int32_t anchor_tok, int anchor_pos, int k_draft, int32_t* h_out_tokens, int slot_id) {
-    if ((!mtp.loaded && !spec_ngram) || k_draft <= 0) {
+    if ((!df2.loaded && !mtp.loaded && !spec_ngram) || k_draft <= 0) {
         h_out_tokens[0] = forward_and_greedy(&anchor_tok, 1, anchor_pos, slot_id);
         return 1;
     }
@@ -2183,12 +2294,19 @@ int32_t NemoChonkModel::execute_forward_greedy_local(const int32_t* h_tokens, in
         return out_tok;
     }
 
+    if (df2.loaded && slot_id >= 0 && slot_id < (int)df2_precommitted_len.size()) {
+        df2_precommitted_len[(size_t)slot_id] = 0;
+    }
     int offset = 0;
     while (offset < T) {
         int chunk = std::min(max_chunk, T - offset);
         bool is_last = (offset + chunk == T);
         nc_hip_check(hipMemcpyAsync(d_tok_ids, h_tokens + offset, (size_t)chunk * sizeof(int32_t), hipMemcpyHostToDevice, stream), "copy_toks");
         run_forward_chunk(chunk, start_pos + offset, nullptr, slot_id, is_last, false);
+        if (df2.loaded && !is_last) {
+            commit_dspark_context(chunk, start_pos + offset, slot_id, 0);
+            df2_precommitted_len[(size_t)slot_id] += chunk;
+        }
         offset += chunk;
     }
     int32_t out_tok = 0;
@@ -2206,12 +2324,19 @@ void NemoChonkModel::execute_forward_logits_local(const int32_t* h_tokens, int T
     if (spec_ngram && slot_id >= 0 && slot_id < (int)ngram_drafters.size()) {
         ngram_drafters[(size_t)slot_id].observe(start_pos, h_tokens, T);
     }
+    if (df2.loaded && slot_id >= 0 && slot_id < (int)df2_precommitted_len.size()) {
+        df2_precommitted_len[(size_t)slot_id] = 0;
+    }
     int offset = 0;
     while (offset < T) {
         int chunk = std::min(max_chunk, T - offset);
         bool is_last = (offset + chunk == T);
         nc_hip_check(hipMemcpyAsync(d_tok_ids, h_tokens + offset, (size_t)chunk * sizeof(int32_t), hipMemcpyHostToDevice, stream), "copy_toks");
         run_forward_chunk(chunk, start_pos + offset, nullptr, slot_id, is_last, true);
+        if (df2.loaded && !is_last) {
+            commit_dspark_context(chunk, start_pos + offset, slot_id, 0);
+            df2_precommitted_len[(size_t)slot_id] += chunk;
+        }
         offset += chunk;
     }
     if (h_logits) {
@@ -2428,6 +2553,15 @@ void NemoChonkModel::run_batch_decode_step(int B, bool need_full_logits) {
             launch_nemochonk_wide_residual_write(
                 d_streams, d_ffn_out, d_shared_out, bw.ffn_write_logit, bw.ffn_ret_logit,
                 B, D, R, cfg.max_forget, stream);
+        }
+        if (df2.loaded && d_aux_taps) {
+            int tap_slot = df2.cfg.tap_slot_for_block((int)b);
+            if (tap_slot >= 0) {
+                launch_nemochonk_wide_residual_read_rmsnorm(
+                    d_streams, d_final_read_logit, d_final_norm,
+                    d_aux_taps + (size_t)tap_slot * (size_t)df2_aux_stride * (size_t)D,
+                    B, D, R, eps, stream);
+            }
         }
     }
 

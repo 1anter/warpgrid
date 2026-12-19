@@ -145,6 +145,7 @@ public:
     uint64_t cold_hits = 0;
     uint64_t cold_misses = 0;
     static constexpr int kMaxVerifyT = 4;
+    struct { bool loaded = false; } df2;
 
     cublasHandle_t cublas = nullptr;
     cudaStream_t stream = nullptr;

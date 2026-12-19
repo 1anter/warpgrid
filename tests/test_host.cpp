@@ -27086,6 +27086,97 @@ int main(int argc, char** argv) {
 
         fs::remove_all(base, ec);
     });
+    run_test("nemochonk_dflash2_config_contract", []() {
+        const std::string cfg_js = R"({
+            "architectures": ["DFlash2DraftModel"],
+            "dflash_config": {
+                "block_size": 16,
+                "conv_group_size": 16,
+                "conv_kernel_size": 4,
+                "mask_token_id": 999,
+                "selector_rank": 256,
+                "selector_top_k": 32,
+                "tap_mode": "block_readout",
+                "target_layer_ids": [0, 10, 19, 29, 39]
+            },
+            "draft_vocab_size": 262144,
+            "head_dim": 128,
+            "hidden_size": 3072,
+            "intermediate_size": 12288,
+            "layer_types": [
+                "sliding_attention",
+                "sliding_attention",
+                "sliding_attention",
+                "sliding_attention",
+                "full_attention"
+            ],
+            "no_rope_layers": [4],
+            "num_attention_heads": 24,
+            "num_hidden_layers": 5,
+            "num_key_value_heads": 8,
+            "num_target_layers": 40,
+            "rms_norm_eps": 1e-06,
+            "rope_parameters": {"rope_theta": 10000.0, "rope_type": "default"},
+            "rope_theta": 10000.0,
+            "sliding_window": 4096,
+            "use_sliding_window": true,
+            "vocab_size": 262144
+        })";
+        auto df2 = ink::NemoChonkDFlash2Config::from_json(json::parse(cfg_js));
+        EXPECT_EQ(df2.num_layers, 5);
+        EXPECT_EQ(df2.hidden_size, 3072);
+        EXPECT_EQ(df2.num_heads, 24);
+        EXPECT_EQ(df2.num_kv_heads, 8);
+        EXPECT_EQ(df2.head_dim, 128);
+        EXPECT_EQ(df2.intermediate_size, 12288);
+        EXPECT_EQ(df2.block_size, 16);
+        EXPECT_EQ(df2.mask_token_id, 999);
+        EXPECT_EQ(df2.conv_kernel_size, 4);
+        EXPECT_EQ(df2.conv_group_size, 16);
+        EXPECT_EQ(df2.dyn_conv_dim(), 1536);
+        EXPECT_EQ(df2.selector_rank, 256);
+        EXPECT_EQ(df2.selector_top_k, 32);
+        EXPECT_EQ(df2.tap_mode, std::string("block_readout"));
+        EXPECT_EQ(df2.target_layer_ids.size(), 5u);
+        EXPECT_EQ(df2.tap_slot_for_block(0), 0);
+        EXPECT_EQ(df2.tap_slot_for_block(10), 1);
+        EXPECT_EQ(df2.tap_slot_for_block(19), 2);
+        EXPECT_EQ(df2.tap_slot_for_block(29), 3);
+        EXPECT_EQ(df2.tap_slot_for_block(39), 4);
+        EXPECT_EQ(df2.tap_slot_for_block(11), -1);
+        EXPECT_TRUE(df2.has_full_attention_layer());
+        EXPECT_EQ(df2.layer_window(0), 4096);
+        EXPECT_EQ(df2.layer_window(3), 4096);
+        EXPECT_EQ(df2.layer_window(4), 0);
+        EXPECT_TRUE(df2.layer_uses_rope(0));
+        EXPECT_TRUE(df2.layer_uses_rope(3));
+        EXPECT_TRUE(!df2.layer_uses_rope(4));
+        EXPECT_TRUE(std::fabs(df2.rope_theta - 10000.0f) < 1e-3f);
+        EXPECT_TRUE(std::fabs(df2.rms_norm_eps - 1e-6f) < 1e-9f);
+        EXPECT_EQ(ink::nemochonk_dflash2_server_swa_window(df2), 0);
+    });
+    run_test("nemochonk_dflash2_hot_vocab_and_kv_policy", []() {
+        EXPECT_EQ(ink::nemochonk_dflash2_hot_vocab_size(262144, 65536), 65536);
+        EXPECT_EQ(ink::nemochonk_dflash2_hot_vocab_size(262144, 0), 262144);
+        EXPECT_EQ(ink::nemochonk_dflash2_hot_vocab_size(32000, 65536), 32000);
+        EXPECT_EQ(ink::nemochonk_dflash2_kv_cap(true, 4096, 32768), 12288);
+        EXPECT_EQ(ink::nemochonk_dflash2_kv_cap(true, 4096, 8192), 8192);
+        EXPECT_EQ(ink::nemochonk_dflash2_kv_cap(false, 4096, 32768), 32768);
+        EXPECT_EQ(ink::nemochonk_dflash2_kv_cap(false, 4096, 131072), 65536);
+        EXPECT_EQ(ink::nemochonk_dflash2_default_draft_k(16, 0, true), 3);
+        EXPECT_EQ(ink::nemochonk_dflash2_default_draft_k(16, 0, false), 3);
+        EXPECT_EQ(ink::nemochonk_dflash2_default_draft_k(16, 9, false), 9);
+        EXPECT_EQ(ink::nemochonk_dflash2_default_draft_k(16, 20, true), 15);
+
+        const std::string nano_js = R"({"dim":3072,"n_layers":72,"head_dim":256,"hidden_dim":12288,"n_heads":16,"n_kv_heads":1,"norm_eps":1e-5,"vocab_size":262144,"hybrid_layer_pattern":"M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-","gdp":{"n_qk_heads":24,"n_v_heads":24,"qk_head_dim":128,"v_head_dim":64,"conv_kernel_size":4,"num_householder":3},"dsa":{"topk":2048,"n_heads":4,"head_dim":128},"moe":{"num_experts":512,"num_experts_per_tok":10,"expert_hidden_dim":4096,"expert_latent_dim":768,"num_shared_experts":1}})";
+        auto nano = ink::NemoChonkConfig::from_json_str(nano_js);
+        auto tp1 = ink::NemoChonkTpPlan::make(nano, 1, 0);
+        const size_t uma64 = 64ull * 1024ull * 1024ull * 1024ull;
+        auto plan_4 = ink::nemochonk_auto_cold_moe_plan(nano, tp1, 0, uma64, 8192, 16, false, false, 16, true, 4, 0);
+        auto plan_16_df2 = ink::nemochonk_auto_cold_moe_plan(nano, tp1, 0, uma64, 8192, 16, false, false, 16, true, 16, 2200ull << 20);
+        EXPECT_TRUE(plan_16_df2.n_cold >= plan_4.n_cold);
+        EXPECT_TRUE(plan_16_df2.n_hot + plan_16_df2.n_dyn_slots <= plan_4.n_hot + plan_4.n_dyn_slots);
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

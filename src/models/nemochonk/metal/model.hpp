@@ -21,6 +21,13 @@ struct NemoChonkMetalMtpView {
     bool loaded = false;
 };
 
+struct NemoChonkMetalDf2View {
+    bool loaded = false;
+    int block_size = 16;
+    int swa_window = 0;
+    int kv_cap = 0;
+};
+
 class NemoChonkModel : public ModelBackend {
 public:
     NemoChonkConfig cfg;
@@ -36,10 +43,11 @@ public:
     uint64_t cold_hits = 0;
     uint64_t cold_misses = 0;
     double model_load_s = 0.0;
-    static constexpr int kMaxVerifyT = 4;
+    static constexpr int kMaxVerifyT = 16;
 
     NemoChonkMetalLinearView lm_head;
     NemoChonkMetalMtpView mtp;
+    NemoChonkMetalDf2View df2;
     int max_chunk = 512;
 
     NemoChonkModel();
@@ -72,10 +80,11 @@ public:
     bool snapshots_include_dspark() const { return false; }
     bool supports_ragged_prefill() const { return false; }
     int inplace_prefix_max_truncate() const { return 0; }
-    int dspark_swa_window() const { return 0; }
-    int max_dspark_slots() const override { return (mtp.loaded || spec_ngram) ? max_slots : 0; }
+    int dspark_swa_window() const { return df2.loaded ? df2.swa_window : 0; }
+    int dspark_kv_capacity() const { return df2.loaded ? df2.kv_cap : 0; }
+    int max_dspark_slots() const override { return (df2.loaded || mtp.loaded || spec_ngram) ? max_slots : 0; }
     int effective_batch_draft_k(int B, int requested_k, bool = false) const {
-        return ((mtp.loaded || spec_ngram) && B == 1 && requested_k > 0) ? std::min(requested_k, draft_k) : 0;
+        return ((df2.loaded || mtp.loaded || spec_ngram) && B == 1 && requested_k > 0) ? std::min(requested_k, draft_k) : 0;
     }
 
     int forward_spec_step_greedy(int32_t anchor_tok, int anchor_pos, int k_draft, int32_t* h_out_tokens, int slot_id = 0);
@@ -88,23 +97,15 @@ public:
         for (int i = got; i < num_draft; ++i) h_out_drafts[i] = anchor_tok;
     }
     void draft_tokens(int32_t anchor_tok, int anchor_pos, int k, int32_t* h_out_drafts, int slot_id,
-                      const DFlash2SelectParams*, DraftTokenDist* h_out_q) {
-        draft_tokens(anchor_tok, anchor_pos, k, h_out_drafts, slot_id);
-        if (h_out_q) {
-            for (int i = 0; i < k; ++i) {
-                h_out_q[i].count = 1;
-                h_out_q[i].probs[0] = 1.0f;
-                h_out_q[i].ids[0] = h_out_drafts[i];
-                h_out_q[i].pre_conf = 0.8f;
-            }
-        }
-    }
+                      const DFlash2SelectParams* sel_params, DraftTokenDist* h_out_q);
     void forward_verify_greedy(const int32_t* h_tokens, int T, int start_pos, int32_t* h_out_tokens) override {
         forward_verify_greedy_slot(h_tokens, T, start_pos, h_out_tokens, 0);
     }
     void forward_verify_greedy_slot(const int32_t* h_tokens, int T, int start_pos, int32_t* h_out_tokens, int slot_id);
     void rollback_conv_states(int accepted_len, int slot_id = 0) override;
     void commit_dspark_context(int count, int start_pos, int slot_id = 0, int aux_tok_offset = 0) override;
+    void commit_dspark_context_batch(const int32_t* counts, const int32_t* start_pos,
+                                     const int32_t* slot_ids, const int32_t* aux_tok_offsets, int B) override;
     int prefill_mega_chunk_size() const { return max_chunk; }
     int vision_patch_size() const { return 14; }
     int vision_merge_size() const { return 2; }

@@ -2427,3 +2427,448 @@ kernel void nc_split_qkv(
     else if (c < p.q_dim + p.k_dim) k_out[long(t) * long(p.k_dim) + long(c - p.q_dim)] = val;
     else v_out[long(t) * long(p.v_dim) + long(c - p.q_dim - p.k_dim)] = val;
 }
+
+struct NcDf2EmbedParams {
+    uint T;
+    uint D;
+    uint vocab_size;
+};
+
+kernel void nc_df2_embed_lookup(
+    device const int* tok_ids [[buffer(0)]],
+    device const bfloat* embeddings [[buffer(1)]],
+    device bfloat* out [[buffer(2)]],
+    constant NcDf2EmbedParams& p [[buffer(3)]],
+    uint t [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]])
+{
+    if (t >= p.T) return;
+    int id = tok_ids[t];
+    uint uid = (id >= 0 && uint(id) < p.vocab_size) ? uint(id) : 0u;
+    device const bfloat* src = embeddings + long(uid) * long(p.D);
+    device bfloat* dst = out + long(t) * long(p.D);
+    for (uint d = tid; d < p.D; d += tg_size) {
+        dst[d] = src[d];
+    }
+}
+
+struct NcDf2ConcatParams {
+    uint T;
+    uint D;
+    uint stack_stride;
+    uint n_taps;
+};
+
+kernel void nc_df2_concat_taps(
+    device const bfloat* taps [[buffer(0)]],
+    device bfloat* out [[buffer(1)]],
+    constant NcDf2ConcatParams& p [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint idx = gid.x;
+    uint t = gid.y;
+    uint total = p.n_taps * p.D;
+    if (idx >= total || t >= p.T) return;
+    uint tap = idx / p.D;
+    uint d = idx % p.D;
+    out[long(t) * long(total) + long(idx)] = taps[long(tap) * long(p.stack_stride) + long(t) * long(p.D) + long(d)];
+}
+
+kernel void nc_df2_add_rmsnorm(
+    device bfloat* res [[buffer(0)]],
+    device const bfloat* add_src [[buffer(1)]],
+    device const bfloat* w [[buffer(2)]],
+    device bfloat* out [[buffer(3)]],
+    constant NcRmsNormParams& p [[buffer(4)]],
+    uint t [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]])
+{
+    if (t >= p.T) return;
+    threadgroup float smem[32];
+    device bfloat* r_row = res + long(t) * long(p.D);
+    device const bfloat* a_row = add_src + long(t) * long(p.D);
+    device bfloat* o_row = out + long(t) * long(p.D);
+    float sq = 0.0f;
+    for (uint d = tid; d < p.D; d += tg_size) {
+        float v = float(r_row[d]) + float(a_row[d]);
+        bfloat vb = bfloat(v);
+        r_row[d] = vb;
+        float vf = float(vb);
+        sq = fma(vf, vf, sq);
+    }
+    float total = nc_tg_sum(sq, smem, tid, tg_size);
+    float inv_rms = rsqrt(total / float(p.D) + p.eps);
+    for (uint d = tid; d < p.D; d += tg_size) {
+        o_row[d] = bfloat(float(r_row[d]) * inv_rms * float(w[d]));
+    }
+}
+
+struct NcDf2QkRopeParams {
+    uint start_pos;
+    uint T;
+    uint n_heads;
+    uint head_dim;
+    float rope_theta;
+    float eps;
+    uint use_rope;
+};
+
+kernel void nc_df2_qk_norm_rope(
+    device bfloat* x [[buffer(0)]],
+    device const bfloat* w [[buffer(1)]],
+    constant NcDf2QkRopeParams& p [[buffer(2)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tg_size2 [[threads_per_threadgroup]])
+{
+    uint tg_size = tg_size2.x;
+    uint h = tgid.x;
+    uint t = tgid.y;
+    if (h >= p.n_heads || t >= p.T) return;
+    threadgroup float smem[32];
+    threadgroup float buf[256];
+    device bfloat* row = x + (long(t) * long(p.n_heads) + long(h)) * long(p.head_dim);
+    float sq = 0.0f;
+    for (uint d = tid; d < p.head_dim; d += tg_size) {
+        float v = float(row[d]);
+        sq = fma(v, v, sq);
+    }
+    float inv_rms = rsqrt(nc_tg_sum(sq, smem, tid, tg_size) / float(p.head_dim) + p.eps);
+    for (uint d = tid; d < p.head_dim; d += tg_size) {
+        buf[d] = float(row[d]) * inv_rms * float(w[d]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (p.use_rope == 0u) {
+        for (uint d = tid; d < p.head_dim; d += tg_size) {
+            row[d] = bfloat(buf[d]);
+        }
+        return;
+    }
+    uint half_d = p.head_dim >> 1u;
+    float pos = float(p.start_pos + t);
+    for (uint d = tid; d < half_d; d += tg_size) {
+        float inv_freq = pow(p.rope_theta, -2.0f * float(d) / float(p.head_dim));
+        float ang = pos * inv_freq;
+        float c = cos(ang);
+        float s = sin(ang);
+        float x0 = buf[d];
+        float x1 = buf[d + half_d];
+        row[d] = bfloat(x0 * c - x1 * s);
+        row[d + half_d] = bfloat(x1 * c + x0 * s);
+    }
+}
+
+struct NcDf2RingKvParams {
+    uint T;
+    uint start_pos;
+    uint cap;
+    uint kv_dim;
+};
+
+kernel void nc_df2_store_ring_kv(
+    device const bfloat* k_in [[buffer(0)]],
+    device const bfloat* v_in [[buffer(1)]],
+    device bfloat* k_cache [[buffer(2)]],
+    device bfloat* v_cache [[buffer(3)]],
+    constant NcDf2RingKvParams& p [[buffer(4)]],
+    uint gid [[thread_position_in_grid]])
+{
+    uint total = p.T * p.kv_dim;
+    if (gid >= total) return;
+    uint t = gid / p.kv_dim;
+    uint d = gid % p.kv_dim;
+    uint pos = (p.start_pos + t) % p.cap;
+    k_cache[long(pos) * long(p.kv_dim) + long(d)] = k_in[gid];
+    v_cache[long(pos) * long(p.kv_dim) + long(d)] = v_in[gid];
+}
+
+struct NcDf2ConvParams {
+    uint T;
+    uint D;
+    uint group_size;
+    uint kernel_size;
+    uint half_idx;
+};
+
+kernel void nc_df2_grouped_dyn_conv(
+    device const bfloat* x [[buffer(0)]],
+    device const bfloat* base_k [[buffer(1)]],
+    device const bfloat* dyn_k [[buffer(2)]],
+    device bfloat* out [[buffer(3)]],
+    constant NcDf2ConvParams& p [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint d = gid.x;
+    uint t = gid.y;
+    if (t >= p.T || d >= p.D) return;
+    uint nG = p.D / p.group_size;
+    uint g = d / p.group_size;
+    uint K = p.kernel_size;
+    long d_base = long(t) * long(2u * K * nG) + long(p.half_idx * K * nG) + long(g);
+    float acc = 0.0f;
+    for (uint k = 0u; k < K; ++k) {
+        if (t >= k) {
+            float w = float(base_k[long(k) * long(p.D) + long(d)]) + float(dyn_k[d_base + long(k) * long(nG)]);
+            float xv = float(x[long(t - k) * long(p.D) + long(d)]);
+            acc = fma(w, xv, acc);
+        }
+    }
+    out[long(t) * long(p.D) + long(d)] = bfloat(acc);
+}
+
+struct NcDf2BlockAttnParams {
+    uint anchor_pos;
+    uint B;
+    uint cap;
+    uint window_size;
+    uint n_heads;
+    uint n_kv_heads;
+    uint head_dim;
+};
+
+kernel void nc_df2_block_attn(
+    device const bfloat* q_blk [[buffer(0)]],
+    device const bfloat* k_blk [[buffer(1)]],
+    device const bfloat* v_blk [[buffer(2)]],
+    device const bfloat* k_cache [[buffer(3)]],
+    device const bfloat* v_cache [[buffer(4)]],
+    device bfloat* out [[buffer(5)]],
+    constant NcDf2BlockAttnParams& p [[buffer(6)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    uint h = tgid.x;
+    uint t = tgid.y;
+    if (h >= p.n_heads || t >= p.B) return;
+
+    uint kv_h = h / (p.n_heads / p.n_kv_heads);
+    uint q_pos = p.anchor_pos + t;
+    uint c_start = (p.window_size > 0u && q_pos + 1u > p.window_size) ? (q_pos + 1u - p.window_size) : 0u;
+    if (p.anchor_pos > p.cap) {
+        c_start = max(c_start, p.anchor_pos - p.cap);
+    }
+    uint c_end = p.anchor_pos;
+    float inv_sqrt_d = rsqrt(float(p.head_dim));
+
+    device const bfloat* qp = q_blk + (long(t) * long(p.n_heads) + long(h)) * long(p.head_dim);
+    float q0 = float(qp[lane]);
+    float q1 = float(qp[lane + 32u]);
+    float q2 = float(qp[lane + 64u]);
+    float q3 = float(qp[lane + 96u]);
+
+    float m_val = -INFINITY;
+    float l_val = 0.0f;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    long kv_stride = long(p.n_kv_heads) * long(p.head_dim);
+
+    for (uint kp = c_start; kp < c_end; ++kp) {
+        uint slot = kp % p.cap;
+        device const bfloat* kp_ptr = k_cache + long(slot) * kv_stride + long(kv_h) * long(p.head_dim);
+        device const bfloat* vp_ptr = v_cache + long(slot) * kv_stride + long(kv_h) * long(p.head_dim);
+        float dot = fma(q0, float(kp_ptr[lane]), 0.0f);
+        dot = fma(q1, float(kp_ptr[lane + 32u]), dot);
+        dot = fma(q2, float(kp_ptr[lane + 64u]), dot);
+        dot = fma(q3, float(kp_ptr[lane + 96u]), dot);
+        dot = simd_sum(dot) * inv_sqrt_d;
+        float m_new = max(m_val, dot);
+        float al = (l_val > 0.0f) ? exp(m_val - m_new) : 0.0f;
+        float pr = exp(dot - m_new);
+        l_val = l_val * al + pr;
+        a0 = a0 * al + pr * float(vp_ptr[lane]);
+        a1 = a1 * al + pr * float(vp_ptr[lane + 32u]);
+        a2 = a2 * al + pr * float(vp_ptr[lane + 64u]);
+        a3 = a3 * al + pr * float(vp_ptr[lane + 96u]);
+        m_val = m_new;
+    }
+
+    for (uint j = 0u; j < p.B; ++j) {
+        device const bfloat* kp_ptr = k_blk + long(j) * kv_stride + long(kv_h) * long(p.head_dim);
+        device const bfloat* vp_ptr = v_blk + long(j) * kv_stride + long(kv_h) * long(p.head_dim);
+        float dot = fma(q0, float(kp_ptr[lane]), 0.0f);
+        dot = fma(q1, float(kp_ptr[lane + 32u]), dot);
+        dot = fma(q2, float(kp_ptr[lane + 64u]), dot);
+        dot = fma(q3, float(kp_ptr[lane + 96u]), dot);
+        dot = simd_sum(dot) * inv_sqrt_d;
+        float m_new = max(m_val, dot);
+        float al = (l_val > 0.0f) ? exp(m_val - m_new) : 0.0f;
+        float pr = exp(dot - m_new);
+        l_val = l_val * al + pr;
+        a0 = a0 * al + pr * float(vp_ptr[lane]);
+        a1 = a1 * al + pr * float(vp_ptr[lane + 32u]);
+        a2 = a2 * al + pr * float(vp_ptr[lane + 64u]);
+        a3 = a3 * al + pr * float(vp_ptr[lane + 96u]);
+        m_val = m_new;
+    }
+
+    float inv_l = 1.0f / l_val;
+    device bfloat* op = out + (long(t) * long(p.n_heads) + long(h)) * long(p.head_dim);
+    op[lane] = bfloat(a0 * inv_l);
+    op[lane + 32u] = bfloat(a1 * inv_l);
+    op[lane + 64u] = bfloat(a2 * inv_l);
+    op[lane + 96u] = bfloat(a3 * inv_l);
+}
+
+kernel void nc_df2_swiglu(
+    device const bfloat* gate [[buffer(0)]],
+    device const bfloat* up [[buffer(1)]],
+    device bfloat* out [[buffer(2)]],
+    constant uint& n_elems [[buffer(3)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid >= n_elems) return;
+    out[gid] = bfloat(nc_silu(float(gate[gid])) * float(up[gid]));
+}
+
+struct NcDf2TopKParams {
+    uint M;
+    uint V;
+    uint K;
+    uint num_splits;
+};
+
+kernel void nc_df2_topk_split(
+    device float* logits [[buffer(0)]],
+    device float* part_vals [[buffer(1)]],
+    device int* part_ids [[buffer(2)]],
+    constant NcDf2TopKParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tg_size2 [[threads_per_threadgroup]])
+{
+    uint tg_size = tg_size2.x;
+    uint s = tgid.x;
+    uint m = tgid.y;
+    if (s >= p.num_splits || m >= p.M) return;
+    uint chunk = (p.V + p.num_splits - 1u) / p.num_splits;
+    uint lo = s * chunk;
+    uint hi = min(p.V, lo + chunk);
+    device float* row = logits + long(m) * long(p.V);
+
+    threadgroup float sm_v[32];
+    threadgroup int sm_i[32];
+    uint lane = tid & 31u;
+    uint wid = tid >> 5u;
+    uint nw = (tg_size + 31u) >> 5u;
+
+    for (uint k = 0u; k < p.K; ++k) {
+        float best_v = -1e30f;
+        int best_i = 0;
+        for (uint i = lo + tid; i < hi; i += tg_size) {
+            float v = row[i];
+            if (v > best_v) {
+                best_v = v;
+                best_i = int(i);
+            }
+        }
+        for (uint off = 16u; off > 0u; off >>= 1u) {
+            float ov = simd_shuffle_down(best_v, off);
+            int oi = simd_shuffle_down(best_i, off);
+            if (ov > best_v || (ov == best_v && oi < best_i)) {
+                best_v = ov;
+                best_i = oi;
+            }
+        }
+        if (lane == 0u) {
+            sm_v[wid] = best_v;
+            sm_i[wid] = best_i;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (wid == 0u) {
+            best_v = (lane < nw) ? sm_v[lane] : -1e30f;
+            best_i = (lane < nw) ? sm_i[lane] : 0;
+            for (uint off = 16u; off > 0u; off >>= 1u) {
+                float ov = simd_shuffle_down(best_v, off);
+                int oi = simd_shuffle_down(best_i, off);
+                if (ov > best_v || (ov == best_v && oi < best_i)) {
+                    best_v = ov;
+                    best_i = oi;
+                }
+            }
+            if (lane == 0u) {
+                long out_idx = (long(m) * long(p.num_splits) + long(s)) * long(p.K) + long(k);
+                part_vals[out_idx] = best_v;
+                part_ids[out_idx] = best_i;
+                if (best_v > -1e29f) {
+                    row[best_i] = -1e30f;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+    }
+}
+
+kernel void nc_df2_topk_merge(
+    device float* part_vals [[buffer(0)]],
+    device const int* part_ids [[buffer(1)]],
+    device float* top_vals [[buffer(2)]],
+    device int* top_ids [[buffer(3)]],
+    constant NcDf2TopKParams& p [[buffer(4)]],
+    uint m [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]])
+{
+    if (m >= p.M) return;
+    uint total = p.num_splits * p.K;
+    device float* pv = part_vals + long(m) * long(total);
+    device const int* pi = part_ids + long(m) * long(total);
+
+    threadgroup float sm_v[32];
+    threadgroup int sm_i[32];
+    threadgroup uint sm_idx[32];
+    uint lane = tid & 31u;
+    uint wid = tid >> 5u;
+    uint nw = (tg_size + 31u) >> 5u;
+
+    for (uint k = 0u; k < p.K; ++k) {
+        float best_v = -1e30f;
+        int best_i = 0;
+        uint best_idx = 0u;
+        for (uint i = tid; i < total; i += tg_size) {
+            float v = pv[i];
+            if (v > best_v) {
+                best_v = v;
+                best_i = pi[i];
+                best_idx = i;
+            }
+        }
+        for (uint off = 16u; off > 0u; off >>= 1u) {
+            float ov = simd_shuffle_down(best_v, off);
+            int oi = simd_shuffle_down(best_i, off);
+            uint oidx = simd_shuffle_down(best_idx, off);
+            if (ov > best_v || (ov == best_v && oi < best_i)) {
+                best_v = ov;
+                best_i = oi;
+                best_idx = oidx;
+            }
+        }
+        if (lane == 0u) {
+            sm_v[wid] = best_v;
+            sm_i[wid] = best_i;
+            sm_idx[wid] = best_idx;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (wid == 0u) {
+            best_v = (lane < nw) ? sm_v[lane] : -1e30f;
+            best_i = (lane < nw) ? sm_i[lane] : 0;
+            best_idx = (lane < nw) ? sm_idx[lane] : 0u;
+            for (uint off = 16u; off > 0u; off >>= 1u) {
+                float ov = simd_shuffle_down(best_v, off);
+                int oi = simd_shuffle_down(best_i, off);
+                uint oidx = simd_shuffle_down(best_idx, off);
+                if (ov > best_v || (ov == best_v && oi < best_i)) {
+                    best_v = ov;
+                    best_i = oi;
+                    best_idx = oidx;
+                }
+            }
+            if (lane == 0u) {
+                top_vals[long(m) * long(p.K) + long(k)] = best_v;
+                top_ids[long(m) * long(p.K) + long(k)] = best_i;
+                pv[best_idx] = -1e30f;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+    }
+}

@@ -57,6 +57,13 @@ struct NcArgmaxParams { uint32_t T; uint32_t V; };
 struct NcEmbedRowsParams { uint32_t T; uint32_t D; };
 struct NcConcatParams { uint32_t T; uint32_t D; };
 struct NcResAddParams { uint32_t n_elems; uint32_t has_b; };
+struct NcDf2EmbedParams { uint32_t T; uint32_t D; uint32_t vocab_size; };
+struct NcDf2ConcatParams { uint32_t T; uint32_t D; uint32_t stack_stride; uint32_t n_taps; };
+struct NcDf2QkRopeParams { uint32_t start_pos; uint32_t T; uint32_t n_heads; uint32_t head_dim; float rope_theta; float eps; uint32_t use_rope; };
+struct NcDf2RingKvParams { uint32_t T; uint32_t start_pos; uint32_t cap; uint32_t kv_dim; };
+struct NcDf2ConvParams { uint32_t T; uint32_t D; uint32_t group_size; uint32_t kernel_size; uint32_t half_idx; };
+struct NcDf2BlockAttnParams { uint32_t anchor_pos; uint32_t B; uint32_t cap; uint32_t window_size; uint32_t n_heads; uint32_t n_kv_heads; uint32_t head_dim; };
+struct NcDf2TopKParams { uint32_t M; uint32_t V; uint32_t K; uint32_t num_splits; };
 
 inline std::string find_block_tensor(
     const SafetensorsFile& st,
@@ -206,6 +213,24 @@ struct MetalSlotFlags {
     bool mtp_context_valid = true;
 };
 
+struct MetalDf2Layer {
+    id<MTLBuffer> input_ln = nil;
+    id<MTLBuffer> post_ln = nil;
+    id<MTLBuffer> q_norm = nil;
+    id<MTLBuffer> k_norm = nil;
+    id<MTLBuffer> attn_conv_base = nil;
+    MetalLinearWeight attn_conv_proj;
+    id<MTLBuffer> mlp_conv_base = nil;
+    MetalLinearWeight mlp_conv_proj;
+    MetalLinearWeight q_proj;
+    MetalLinearWeight k_proj;
+    MetalLinearWeight v_proj;
+    MetalLinearWeight o_proj;
+    MetalLinearWeight gate_proj;
+    MetalLinearWeight up_proj;
+    MetalLinearWeight down_proj;
+};
+
 }
 
 struct NemoChonkModel::Impl {
@@ -244,6 +269,16 @@ struct NemoChonkModel::Impl {
     id<MTLComputePipelineState> p_embed_rows = nil;
     id<MTLComputePipelineState> p_concat_2d = nil;
     id<MTLComputePipelineState> p_res_add = nil;
+    id<MTLComputePipelineState> p_df2_embed = nil;
+    id<MTLComputePipelineState> p_df2_concat = nil;
+    id<MTLComputePipelineState> p_df2_add_rmsnorm = nil;
+    id<MTLComputePipelineState> p_df2_qk_rope = nil;
+    id<MTLComputePipelineState> p_df2_store_kv = nil;
+    id<MTLComputePipelineState> p_df2_conv = nil;
+    id<MTLComputePipelineState> p_df2_attn = nil;
+    id<MTLComputePipelineState> p_df2_swiglu = nil;
+    id<MTLComputePipelineState> p_df2_topk_split = nil;
+    id<MTLComputePipelineState> p_df2_topk_merge = nil;
 
     id<MTLBuffer> dummy_buf = nil;
     id<MTLBuffer> tok_embeddings = nil;
@@ -318,6 +353,49 @@ struct NemoChonkModel::Impl {
     id<MTLBuffer> d_mtp_eh = nil;
     id<MTLBuffer> d_mtp_res = nil;
     id<MTLBuffer> d_mtp_tok = nil;
+
+    bool df2_loaded = false;
+    NemoChonkDFlash2Config df2_cfg;
+    int df2_hot_vocab = 65536;
+    int df2_aux_stride = 0;
+    int df2_max_ctx_cap = 256;
+    std::vector<int> df2_layer_kv_cap;
+    std::vector<int> df2_precommitted_len;
+    std::vector<float> df2_sel_pv;
+    MetalLinearWeight df2_fc;
+    MetalLinearWeight df2_sel_hproj;
+    MetalLinearWeight df2_hot_lm_head;
+    id<MTLBuffer> df2_hidden_norm = nil;
+    id<MTLBuffer> df2_final_norm = nil;
+    id<MTLBuffer> df2_sel_pred_cb = nil;
+    id<MTLBuffer> df2_sel_succ_cb = nil;
+    std::vector<MetalDf2Layer> df2_layers;
+    std::vector<id<MTLBuffer>> df2_k_cache;
+    std::vector<id<MTLBuffer>> df2_v_cache;
+    id<MTLBuffer> b_aux_taps = nil;
+    id<MTLBuffer> df2_ctx_cat = nil;
+    id<MTLBuffer> df2_ctx_fc = nil;
+    id<MTLBuffer> df2_ctx_norm = nil;
+    id<MTLBuffer> df2_ctx_k = nil;
+    id<MTLBuffer> df2_ctx_v = nil;
+    id<MTLBuffer> df2_tok_ids = nil;
+    id<MTLBuffer> df2_res = nil;
+    id<MTLBuffer> df2_x = nil;
+    id<MTLBuffer> df2_xc = nil;
+    id<MTLBuffer> df2_dyn = nil;
+    id<MTLBuffer> df2_q = nil;
+    id<MTLBuffer> df2_k = nil;
+    id<MTLBuffer> df2_v = nil;
+    id<MTLBuffer> df2_attn_out = nil;
+    id<MTLBuffer> df2_proj_out = nil;
+    id<MTLBuffer> df2_mlp_g = nil;
+    id<MTLBuffer> df2_mlp_u = nil;
+    id<MTLBuffer> df2_logits_f32 = nil;
+    id<MTLBuffer> df2_h_sel = nil;
+    id<MTLBuffer> df2_part_v = nil;
+    id<MTLBuffer> df2_part_i = nil;
+    id<MTLBuffer> df2_top_v = nil;
+    id<MTLBuffer> df2_top_i = nil;
 
     size_t qkv_conv_slot_bytes = 0;
     size_t ssm_slot_bytes = 0;
@@ -436,6 +514,16 @@ struct NemoChonkModel::Impl {
         p_embed_rows = load_pso("nc_embed_rows");
         p_concat_2d = load_pso("nc_concat_2d_bf16");
         p_res_add = load_pso("nc_residual_add_bf16");
+        p_df2_embed = load_pso("nc_df2_embed_lookup");
+        p_df2_concat = load_pso("nc_df2_concat_taps");
+        p_df2_add_rmsnorm = load_pso("nc_df2_add_rmsnorm");
+        p_df2_qk_rope = load_pso("nc_df2_qk_norm_rope");
+        p_df2_store_kv = load_pso("nc_df2_store_ring_kv");
+        p_df2_conv = load_pso("nc_df2_grouped_dyn_conv");
+        p_df2_attn = load_pso("nc_df2_block_attn");
+        p_df2_swiglu = load_pso("nc_df2_swiglu");
+        p_df2_topk_split = load_pso("nc_df2_topk_split");
+        p_df2_topk_merge = load_pso("nc_df2_topk_merge");
         dummy_buf = alloc_buf(64);
     }
 
@@ -647,7 +735,7 @@ struct NemoChonkModel::Impl {
         if (W.is_mxfp8()) {
             id<MTLBuffer> sf32 = (W.scale_f32 != nil) ? W.scale_f32 : dummy_buf;
             id<MTLBuffer> su8 = (W.scale_u8 != nil) ? W.scale_u8 : dummy_buf;
-            if (T <= 8) {
+            if (T <= 4) {
                 [enc setComputePipelineState:p_fp8_small_t];
                 [enc setBuffer:x offset:x_off atIndex:0];
                 [enc setBuffer:W.fp8 offset:0 atIndex:1];
@@ -671,7 +759,7 @@ struct NemoChonkModel::Impl {
             return;
         }
 
-        if (T <= 8) {
+        if (T <= 4) {
             [enc setComputePipelineState:p_bf16_small_t];
             [enc setBuffer:x offset:x_off atIndex:0];
             [enc setBuffer:W.bf16 offset:0 atIndex:1];
@@ -1569,6 +1657,13 @@ struct NemoChonkModel::Impl {
                 run_moe_routed(cb, enc, cfg, bw, d_sc_norm, T);
                 encode_wide_write(enc, d_streams, d_ffn_out, d_shared_out, bw.ffn_write_logit, bw.ffn_ret_logit, T, D, R, cfg.max_forget);
             }
+            if (df2_loaded && b_aux_taps != nil) {
+                int tap_slot = df2_cfg.tap_slot_for_block((int)b);
+                if (tap_slot >= 0) {
+                    size_t tap_off = (size_t)tap_slot * (size_t)df2_aux_stride * (size_t)D * 2u;
+                    encode_wide_read(enc, d_streams, 0, final_read_logit, final_norm, b_aux_taps, tap_off, T, D, R, eps);
+                }
+            }
         }
 
         if (all_t_logits && spec_enabled) {
@@ -1675,6 +1770,13 @@ struct NemoChonkModel::Impl {
                 encode_linear(enc, B, d_dense_inter, 0, bw.shared_w2, d_shared_out, 0, false);
                 run_moe_routed(cb, enc, cfg, bw, d_sc_norm, B);
                 encode_wide_write(enc, d_streams, d_ffn_out, d_shared_out, bw.ffn_write_logit, bw.ffn_ret_logit, B, D, R, cfg.max_forget);
+            }
+            if (df2_loaded && b_aux_taps != nil) {
+                int tap_slot = df2_cfg.tap_slot_for_block((int)b);
+                if (tap_slot >= 0) {
+                    size_t tap_off = (size_t)tap_slot * (size_t)df2_aux_stride * (size_t)D * 2u;
+                    encode_wide_read(enc, d_streams, 0, final_read_logit, final_norm, b_aux_taps, tap_off, B, D, R, eps);
+                }
             }
         }
 
@@ -1827,7 +1929,123 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
             }
         }
 
-        if (cfg.mtp.enabled && draft_k > 0 && st.has("mtp_linear.weight")) {
+        if (!dflash2_dir.empty()) {
+            impl->df2_cfg = NemoChonkDFlash2Config::load_from_dir(dflash2_dir);
+            if (impl->df2_cfg.hidden_size != D) {
+                throw std::runtime_error("NemoChonk DFlash2 hidden_size mismatch: expected " + std::to_string(D) +
+                                         ", got " + std::to_string(impl->df2_cfg.hidden_size));
+            }
+            int req_hot = 65536;
+            if (const char* ev = std::getenv("WARPGRID_DF2_HOT_VOCAB"); ev) {
+                req_hot = std::atoi(ev);
+            }
+            impl->df2_hot_vocab = nemochonk_dflash2_hot_vocab_size(cfg.vocab_size, req_hot);
+
+            SafetensorsFile df2_st;
+            df2_st.open(dflash2_dir);
+            const auto& dc = impl->df2_cfg;
+            const int n_taps = (int)dc.target_layer_ids.size();
+            const int q_dim = dc.num_heads * dc.head_dim;
+            const int kv_dim = dc.num_kv_heads * dc.head_dim;
+            const int dyn_dim = dc.dyn_conv_dim();
+
+            auto load_df2_lin = [&](const std::string& prefix, int rows, int cols) {
+                MetalLinearWeight w;
+                w.rows = rows;
+                w.cols = cols;
+                w.bf16 = impl->upload_bf16(df2_st, prefix + ".weight");
+                return w;
+            };
+
+            impl->df2_fc = load_df2_lin("fc", D, n_taps * D);
+            impl->df2_hidden_norm = impl->upload_bf16(df2_st, "hidden_norm.weight");
+            impl->df2_final_norm = impl->upload_bf16(df2_st, "norm.weight");
+            impl->df2_sel_hproj = load_df2_lin("candidate_selector.hidden_projection", dc.selector_rank, D);
+            impl->df2_sel_pred_cb = impl->upload_bf16(df2_st, "candidate_selector.predecessor_codebook");
+            impl->df2_sel_succ_cb = impl->upload_bf16(df2_st, "candidate_selector.successor_codebook");
+            impl->df2_hot_lm_head = impl->lm_head;
+            impl->df2_hot_lm_head.rows = impl->df2_hot_vocab;
+
+            impl->df2_layers.resize((size_t)dc.num_layers);
+            for (int l = 0; l < dc.num_layers; ++l) {
+                auto& lw = impl->df2_layers[(size_t)l];
+                const std::string p = "layers." + std::to_string(l) + ".";
+                lw.input_ln = impl->upload_bf16(df2_st, p + "input_layernorm.weight");
+                lw.post_ln = impl->upload_bf16(df2_st, p + "post_attention_layernorm.weight");
+                lw.q_norm = impl->upload_bf16(df2_st, p + "self_attn.q_norm.weight");
+                lw.k_norm = impl->upload_bf16(df2_st, p + "self_attn.k_norm.weight");
+                lw.attn_conv_base = impl->upload_bf16(df2_st, p + "attention_conv.base_kernel");
+                lw.attn_conv_proj = load_df2_lin(p + "attention_conv.kernel_projection", dyn_dim, D);
+                lw.mlp_conv_base = impl->upload_bf16(df2_st, p + "mlp_conv.base_kernel");
+                lw.mlp_conv_proj = load_df2_lin(p + "mlp_conv.kernel_projection", dyn_dim, D);
+                lw.q_proj = load_df2_lin(p + "self_attn.q_proj", q_dim, D);
+                lw.k_proj = load_df2_lin(p + "self_attn.k_proj", kv_dim, D);
+                lw.v_proj = load_df2_lin(p + "self_attn.v_proj", kv_dim, D);
+                lw.o_proj = load_df2_lin(p + "self_attn.o_proj", D, q_dim);
+                lw.gate_proj = load_df2_lin(p + "mlp.gate_proj", dc.intermediate_size, D);
+                lw.up_proj = load_df2_lin(p + "mlp.up_proj", dc.intermediate_size, D);
+                lw.down_proj = load_df2_lin(p + "mlp.down_proj", D, dc.intermediate_size);
+            }
+
+            impl->df2_layer_kv_cap.resize((size_t)dc.num_layers);
+            impl->df2_k_cache.resize((size_t)dc.num_layers);
+            impl->df2_v_cache.resize((size_t)dc.num_layers);
+            int max_layer_cap = 0;
+            for (int l = 0; l < dc.num_layers; ++l) {
+                const bool is_swa = dc.layer_window(l) > 0;
+                const int cap = nemochonk_dflash2_kv_cap(is_swa, dc.sliding_window, max_seq_len);
+                impl->df2_layer_kv_cap[(size_t)l] = cap;
+                max_layer_cap = std::max(max_layer_cap, cap);
+                const size_t bytes = (size_t)max_slots * (size_t)cap * (size_t)kv_dim * 2u;
+                impl->df2_k_cache[(size_t)l] = impl->alloc_buf(bytes);
+                impl->df2_v_cache[(size_t)l] = impl->alloc_buf(bytes);
+            }
+
+            const int Tmax_df2 = std::max(max_chunk, std::max(kMaxVerifyT, max_slots));
+            impl->df2_aux_stride = Tmax_df2;
+            impl->b_aux_taps = impl->alloc_buf((size_t)n_taps * (size_t)Tmax_df2 * (size_t)D * 2u);
+            impl->df2_max_ctx_cap = std::max(64, std::min(max_chunk, 256));
+            impl->df2_ctx_cat = impl->alloc_buf((size_t)impl->df2_max_ctx_cap * (size_t)n_taps * (size_t)D * 2u);
+            impl->df2_ctx_fc = impl->alloc_buf((size_t)impl->df2_max_ctx_cap * (size_t)D * 2u);
+            impl->df2_ctx_norm = impl->alloc_buf((size_t)impl->df2_max_ctx_cap * (size_t)D * 2u);
+            impl->df2_ctx_k = impl->alloc_buf((size_t)impl->df2_max_ctx_cap * (size_t)kv_dim * 2u);
+            impl->df2_ctx_v = impl->alloc_buf((size_t)impl->df2_max_ctx_cap * (size_t)kv_dim * 2u);
+
+            const int blk = dc.block_size;
+            impl->df2_tok_ids = impl->alloc_buf((size_t)blk * sizeof(int32_t));
+            impl->df2_res = impl->alloc_buf((size_t)blk * (size_t)D * 2u);
+            impl->df2_x = impl->alloc_buf((size_t)blk * (size_t)D * 2u);
+            impl->df2_xc = impl->alloc_buf((size_t)blk * (size_t)D * 2u);
+            impl->df2_dyn = impl->alloc_buf((size_t)blk * (size_t)dyn_dim * 2u);
+            impl->df2_q = impl->alloc_buf((size_t)blk * (size_t)q_dim * 2u);
+            impl->df2_k = impl->alloc_buf((size_t)blk * (size_t)kv_dim * 2u);
+            impl->df2_v = impl->alloc_buf((size_t)blk * (size_t)kv_dim * 2u);
+            impl->df2_attn_out = impl->alloc_buf((size_t)blk * (size_t)q_dim * 2u);
+            impl->df2_proj_out = impl->alloc_buf((size_t)blk * (size_t)D * 2u);
+            impl->df2_mlp_g = impl->alloc_buf((size_t)blk * (size_t)dc.intermediate_size * 2u);
+            impl->df2_mlp_u = impl->alloc_buf((size_t)blk * (size_t)dc.intermediate_size * 2u);
+            impl->df2_logits_f32 = impl->alloc_buf((size_t)blk * (size_t)impl->df2_hot_vocab * sizeof(float));
+            impl->df2_h_sel = impl->alloc_buf((size_t)blk * (size_t)dc.selector_rank * 2u);
+            impl->df2_part_v = impl->alloc_buf((size_t)blk * 32u * (size_t)dc.selector_top_k * sizeof(float));
+            impl->df2_part_i = impl->alloc_buf((size_t)blk * 32u * (size_t)dc.selector_top_k * sizeof(int32_t));
+            impl->df2_top_v = impl->alloc_buf((size_t)blk * (size_t)dc.selector_top_k * sizeof(float));
+            impl->df2_top_i = impl->alloc_buf((size_t)blk * (size_t)dc.selector_top_k * sizeof(int32_t));
+            impl->df2_precommitted_len.assign((size_t)max_slots, 0);
+
+            impl->df2_loaded = true;
+            df2.loaded = true;
+            df2.block_size = dc.block_size;
+            df2.swa_window = nemochonk_dflash2_server_swa_window(dc);
+            df2.kv_cap = max_layer_cap;
+            draft_k = (draft_k > 0) ? std::min(draft_k, std::min(dc.block_size - 1, kMaxVerifyT - 1))
+                                    : std::min(3, std::min(dc.block_size - 1, kMaxVerifyT - 1));
+            fprintf(stderr,
+                    "[warpgrid] NemoChonk DFlash2 Metal loaded (%d layers, block=%d, mask=%d, conv_k=%d, top_k=%d, hot_vocab=%d, swa_srv=%d)\n",
+                    dc.num_layers, dc.block_size, dc.mask_token_id, dc.conv_kernel_size, dc.selector_top_k,
+                    impl->df2_hot_vocab, df2.swa_window);
+        }
+
+        if (!df2.loaded && cfg.mtp.enabled && draft_k > 0 && st.has("mtp_linear.weight")) {
             impl->mtp.loaded = true;
             mtp.loaded = true;
             draft_k = std::min(draft_k, kMaxVerifyT - 1);
@@ -1874,11 +2092,11 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
             ml.shared_w2 = impl->upload_linear(st, mp + ".shared_experts.w2", D, cfg.moe.expert_hidden_dim, fast_fp8);
         }
 
-        if (!mtp.loaded) {
+        if (!df2.loaded && !mtp.loaded) {
             if (spec_ngram) draft_k = (draft_k > 0) ? std::min(draft_k, kMaxVerifyT - 1) : (kMaxVerifyT - 1);
             else draft_k = 0;
         }
-        const bool spec_enabled = mtp.loaded || spec_ngram;
+        const bool spec_enabled = df2.loaded || mtp.loaded || spec_ngram;
         if (spec_ngram) {
             impl->ngram_drafters.resize((size_t)max_slots);
             for (auto& nd : impl->ngram_drafters) nd.set_vocab_size(cfg.vocab_size);
@@ -2112,6 +2330,15 @@ void NemoChonkModel::reset_cache(int slot_id) {
     if (slot_id < (int)impl->ngram_drafters.size()) {
         impl->ngram_drafters[(size_t)slot_id].reset();
     }
+    if (impl->df2_loaded && slot_id < (int)impl->df2_precommitted_len.size()) {
+        impl->df2_precommitted_len[(size_t)slot_id] = 0;
+        const int kv_dim = impl->df2_cfg.num_kv_heads * impl->df2_cfg.head_dim;
+        for (int l = 0; l < impl->df2_cfg.num_layers; ++l) {
+            const size_t slot_bytes = (size_t)impl->df2_layer_kv_cap[(size_t)l] * (size_t)kv_dim * 2u;
+            std::memset(reinterpret_cast<uint8_t*>(impl->df2_k_cache[(size_t)l].contents) + (size_t)slot_id * slot_bytes, 0, slot_bytes);
+            std::memset(reinterpret_cast<uint8_t*>(impl->df2_v_cache[(size_t)l].contents) + (size_t)slot_id * slot_bytes, 0, slot_bytes);
+        }
+    }
     for (int g = 0; g < cfg.num_gdp_blocks; ++g) {
         std::memset(reinterpret_cast<uint8_t*>(impl->gdp_qkv_conv[(size_t)g].contents) + (size_t)slot_id * impl->qkv_conv_slot_bytes, 0, impl->qkv_conv_slot_bytes);
         std::memset(reinterpret_cast<uint8_t*>(impl->gdp_ssm[(size_t)g].contents) + (size_t)slot_id * impl->ssm_slot_bytes, 0, impl->ssm_slot_bytes);
@@ -2130,7 +2357,10 @@ int32_t NemoChonkModel::forward_and_greedy(const int32_t* h_tokens, int T, int s
         if (spec_ngram && slot_id >= 0 && slot_id < (int)impl->ngram_drafters.size()) {
             impl->ngram_drafters[(size_t)slot_id].observe(start_pos, h_tokens, T);
         }
-        const bool spec_enabled = mtp.loaded || spec_ngram;
+        const bool spec_enabled = df2.loaded || mtp.loaded || spec_ngram;
+        if (impl->df2_loaded && slot_id >= 0 && slot_id < (int)impl->df2_precommitted_len.size()) {
+            impl->df2_precommitted_len[(size_t)slot_id] = 0;
+        }
         int offset = 0;
         while (offset < T) {
             int chunk = std::min(max_chunk, T - offset);
@@ -2139,6 +2369,10 @@ int32_t NemoChonkModel::forward_and_greedy(const int32_t* h_tokens, int T, int s
             id<MTLCommandBuffer> cb = [impl->queue commandBuffer];
             impl->encode_forward_chunk(cb, cfg, max_seq_len, spec_enabled, chunk, start_pos + offset, slot_id, is_last, false, false, false);
             impl->commit_and_wait(cb);
+            if (impl->df2_loaded && !is_last) {
+                commit_dspark_context(chunk, start_pos + offset, slot_id, 0);
+                impl->df2_precommitted_len[(size_t)slot_id] += chunk;
+            }
             offset += chunk;
         }
         return reinterpret_cast<const int32_t*>(impl->d_argmax.contents)[0];
@@ -2151,7 +2385,10 @@ void NemoChonkModel::forward_logits(const int32_t* h_tokens, int T, int start_po
         if (spec_ngram && slot_id >= 0 && slot_id < (int)impl->ngram_drafters.size()) {
             impl->ngram_drafters[(size_t)slot_id].observe(start_pos, h_tokens, T);
         }
-        const bool spec_enabled = mtp.loaded || spec_ngram;
+        const bool spec_enabled = df2.loaded || mtp.loaded || spec_ngram;
+        if (impl->df2_loaded && slot_id >= 0 && slot_id < (int)impl->df2_precommitted_len.size()) {
+            impl->df2_precommitted_len[(size_t)slot_id] = 0;
+        }
         int offset = 0;
         while (offset < T) {
             int chunk = std::min(max_chunk, T - offset);
@@ -2160,6 +2397,10 @@ void NemoChonkModel::forward_logits(const int32_t* h_tokens, int T, int start_po
             id<MTLCommandBuffer> cb = [impl->queue commandBuffer];
             impl->encode_forward_chunk(cb, cfg, max_seq_len, spec_enabled, chunk, start_pos + offset, slot_id, is_last, true, false, false);
             impl->commit_and_wait(cb);
+            if (impl->df2_loaded && !is_last) {
+                commit_dspark_context(chunk, start_pos + offset, slot_id, 0);
+                impl->df2_precommitted_len[(size_t)slot_id] += chunk;
+            }
             offset += chunk;
         }
         h_logits.resize((size_t)cfg.vocab_size);
@@ -2270,6 +2511,12 @@ void NemoChonkModel::forward_batch_decode_sampled(
 }
 
 int NemoChonkModel::try_draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id) {
+    if (impl->df2_loaded) {
+        if (!h_out_drafts || num_draft <= 0 || slot_id < 0 || slot_id >= max_slots) return 0;
+        int nd = std::min(num_draft, std::min(impl->df2_cfg.block_size - 1, kMaxVerifyT - 1));
+        draft_tokens(anchor_tok, anchor_pos, nd, h_out_drafts, slot_id, nullptr, nullptr);
+        return nd;
+    }
     if ((!mtp.loaded && !spec_ngram) || num_draft <= 0) return 0;
     @autoreleasepool {
         int k = std::min(num_draft, kMaxVerifyT - 1);
@@ -2328,6 +2575,249 @@ int NemoChonkModel::try_draft_tokens(int32_t anchor_tok, int anchor_pos, int num
     }
 }
 
+void NemoChonkModel::draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id,
+                                  const DFlash2SelectParams* sel_params, DraftTokenDist* h_out_q) {
+    (void)sel_params;
+    if (!impl->df2_loaded) {
+        draft_tokens(anchor_tok, anchor_pos, num_draft, h_out_drafts, slot_id);
+        if (h_out_q) {
+            for (int i = 0; i < num_draft; ++i) {
+                h_out_q[i].count = 1;
+                h_out_q[i].probs[0] = 1.0f;
+                h_out_q[i].ids[0] = h_out_drafts[i];
+                h_out_q[i].pre_conf = 0.8f;
+            }
+        }
+        return;
+    }
+    if (!h_out_drafts || num_draft <= 0 || slot_id < 0 || slot_id >= max_slots) return;
+    @autoreleasepool {
+        const auto& dc = impl->df2_cfg;
+        const uint32_t B = (uint32_t)std::min(num_draft + 1, std::min(dc.block_size, kMaxVerifyT));
+        const int nd = (int)B - 1;
+        if (nd <= 0) return;
+        const uint32_t D = (uint32_t)dc.hidden_size;
+        const uint32_t I = (uint32_t)dc.intermediate_size;
+        const uint32_t K_conv = (uint32_t)dc.conv_kernel_size;
+        const uint32_t kv_dim = (uint32_t)(dc.num_kv_heads * dc.head_dim);
+        const uint32_t top_k = (uint32_t)dc.selector_top_k;
+
+        int32_t* tids = reinterpret_cast<int32_t*>(impl->df2_tok_ids.contents);
+        tids[0] = anchor_tok;
+        for (uint32_t i = 1u; i < B; ++i) tids[i] = dc.mask_token_id;
+
+        id<MTLCommandBuffer> cb = [impl->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+
+        NcDf2EmbedParams ep{B, D, (uint32_t)cfg.vocab_size};
+        [enc setComputePipelineState:impl->p_df2_embed];
+        [enc setBuffer:impl->df2_tok_ids offset:0 atIndex:0];
+        [enc setBuffer:impl->tok_embeddings offset:0 atIndex:1];
+        [enc setBuffer:impl->df2_res offset:0 atIndex:2];
+        [enc setBytes:&ep length:sizeof(ep) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        NcRmsNormParams erp{B, D, dc.rms_norm_eps};
+        for (int l = 0; l < dc.num_layers; ++l) {
+            const auto& dlw = impl->df2_layers[(size_t)l];
+            const uint32_t use_rope = dc.layer_uses_rope(l) ? 1u : 0u;
+            const uint32_t l_cap = (uint32_t)impl->df2_layer_kv_cap[(size_t)l];
+            const uint32_t l_win = (uint32_t)dc.layer_window(l);
+            const size_t slot_kv_off = (size_t)slot_id * (size_t)l_cap * (size_t)kv_dim * 2u;
+
+            if (l == 0) {
+                impl->encode_rmsnorm(enc, impl->df2_res, 0, dlw.input_ln, impl->df2_x, 0, (int)B, (int)D, dc.rms_norm_eps);
+            }
+
+            impl->encode_linear(enc, (int)B, impl->df2_x, 0, dlw.attn_conv_proj, impl->df2_dyn, 0, false);
+            NcDf2ConvParams cv0{B, D, (uint32_t)dc.conv_group_size, K_conv, 0u};
+            [enc setComputePipelineState:impl->p_df2_conv];
+            [enc setBuffer:impl->df2_x offset:0 atIndex:0];
+            [enc setBuffer:dlw.attn_conv_base offset:0 atIndex:1];
+            [enc setBuffer:impl->df2_dyn offset:0 atIndex:2];
+            [enc setBuffer:impl->df2_xc offset:0 atIndex:3];
+            [enc setBytes:&cv0 length:sizeof(cv0) atIndex:4];
+            [enc dispatchThreads:MTLSizeMake(D, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            impl->encode_linear(enc, (int)B, impl->df2_xc, 0, dlw.q_proj, impl->df2_q, 0, false);
+            impl->encode_linear(enc, (int)B, impl->df2_xc, 0, dlw.k_proj, impl->df2_k, 0, false);
+            impl->encode_linear(enc, (int)B, impl->df2_xc, 0, dlw.v_proj, impl->df2_v, 0, false);
+
+            NcDf2QkRopeParams qrp_q{(uint32_t)anchor_pos, B, (uint32_t)dc.num_heads,
+                                    (uint32_t)dc.head_dim, dc.rope_theta, dc.rms_norm_eps, use_rope};
+            [enc setComputePipelineState:impl->p_df2_qk_rope];
+            [enc setBuffer:impl->df2_q offset:0 atIndex:0];
+            [enc setBuffer:dlw.q_norm offset:0 atIndex:1];
+            [enc setBytes:&qrp_q length:sizeof(qrp_q) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake((uint32_t)dc.num_heads, B, 1)
+                threadsPerThreadgroup:MTLSizeMake((uint32_t)dc.head_dim, 1, 1)];
+
+            NcDf2QkRopeParams qrp_k{(uint32_t)anchor_pos, B, (uint32_t)dc.num_kv_heads,
+                                    (uint32_t)dc.head_dim, dc.rope_theta, dc.rms_norm_eps, use_rope};
+            [enc setComputePipelineState:impl->p_df2_qk_rope];
+            [enc setBuffer:impl->df2_k offset:0 atIndex:0];
+            [enc setBuffer:dlw.k_norm offset:0 atIndex:1];
+            [enc setBytes:&qrp_k length:sizeof(qrp_k) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake((uint32_t)dc.num_kv_heads, B, 1)
+                threadsPerThreadgroup:MTLSizeMake((uint32_t)dc.head_dim, 1, 1)];
+
+            NcDf2BlockAttnParams dap{(uint32_t)anchor_pos, B, l_cap, l_win,
+                                     (uint32_t)dc.num_heads, (uint32_t)dc.num_kv_heads, (uint32_t)dc.head_dim};
+            [enc setComputePipelineState:impl->p_df2_attn];
+            [enc setBuffer:impl->df2_q offset:0 atIndex:0];
+            [enc setBuffer:impl->df2_k offset:0 atIndex:1];
+            [enc setBuffer:impl->df2_v offset:0 atIndex:2];
+            [enc setBuffer:impl->df2_k_cache[(size_t)l] offset:slot_kv_off atIndex:3];
+            [enc setBuffer:impl->df2_v_cache[(size_t)l] offset:slot_kv_off atIndex:4];
+            [enc setBuffer:impl->df2_attn_out offset:0 atIndex:5];
+            [enc setBytes:&dap length:sizeof(dap) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake((uint32_t)dc.num_heads, B, 1)
+                threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+            impl->encode_linear(enc, (int)B, impl->df2_attn_out, 0, dlw.o_proj, impl->df2_proj_out, 0, false);
+
+            NcDf2ConvParams cv1{B, D, (uint32_t)dc.conv_group_size, K_conv, 1u};
+            [enc setComputePipelineState:impl->p_df2_conv];
+            [enc setBuffer:impl->df2_proj_out offset:0 atIndex:0];
+            [enc setBuffer:dlw.attn_conv_base offset:(size_t)K_conv * (size_t)D * 2u atIndex:1];
+            [enc setBuffer:impl->df2_dyn offset:0 atIndex:2];
+            [enc setBuffer:impl->df2_xc offset:0 atIndex:3];
+            [enc setBytes:&cv1 length:sizeof(cv1) atIndex:4];
+            [enc dispatchThreads:MTLSizeMake(D, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            [enc setComputePipelineState:impl->p_df2_add_rmsnorm];
+            [enc setBuffer:impl->df2_res offset:0 atIndex:0];
+            [enc setBuffer:impl->df2_xc offset:0 atIndex:1];
+            [enc setBuffer:dlw.post_ln offset:0 atIndex:2];
+            [enc setBuffer:impl->df2_x offset:0 atIndex:3];
+            [enc setBytes:&erp length:sizeof(erp) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            impl->encode_linear(enc, (int)B, impl->df2_x, 0, dlw.mlp_conv_proj, impl->df2_dyn, 0, false);
+            [enc setComputePipelineState:impl->p_df2_conv];
+            [enc setBuffer:impl->df2_x offset:0 atIndex:0];
+            [enc setBuffer:dlw.mlp_conv_base offset:0 atIndex:1];
+            [enc setBuffer:impl->df2_dyn offset:0 atIndex:2];
+            [enc setBuffer:impl->df2_xc offset:0 atIndex:3];
+            [enc setBytes:&cv0 length:sizeof(cv0) atIndex:4];
+            [enc dispatchThreads:MTLSizeMake(D, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            impl->encode_linear(enc, (int)B, impl->df2_xc, 0, dlw.gate_proj, impl->df2_mlp_g, 0, false);
+            impl->encode_linear(enc, (int)B, impl->df2_xc, 0, dlw.up_proj, impl->df2_mlp_u, 0, false);
+            {
+                uint32_t n_sw = B * I;
+                [enc setComputePipelineState:impl->p_df2_swiglu];
+                [enc setBuffer:impl->df2_mlp_g offset:0 atIndex:0];
+                [enc setBuffer:impl->df2_mlp_u offset:0 atIndex:1];
+                [enc setBuffer:impl->df2_mlp_g offset:0 atIndex:2];
+                [enc setBytes:&n_sw length:sizeof(n_sw) atIndex:3];
+                [enc dispatchThreads:MTLSizeMake(n_sw, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+            impl->encode_linear(enc, (int)B, impl->df2_mlp_g, 0, dlw.down_proj, impl->df2_proj_out, 0, false);
+
+            [enc setComputePipelineState:impl->p_df2_conv];
+            [enc setBuffer:impl->df2_proj_out offset:0 atIndex:0];
+            [enc setBuffer:dlw.mlp_conv_base offset:(size_t)K_conv * (size_t)D * 2u atIndex:1];
+            [enc setBuffer:impl->df2_dyn offset:0 atIndex:2];
+            [enc setBuffer:impl->df2_xc offset:0 atIndex:3];
+            [enc setBytes:&cv1 length:sizeof(cv1) atIndex:4];
+            [enc dispatchThreads:MTLSizeMake(D, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            if (l + 1 < dc.num_layers) {
+                [enc setComputePipelineState:impl->p_df2_add_rmsnorm];
+                [enc setBuffer:impl->df2_res offset:0 atIndex:0];
+                [enc setBuffer:impl->df2_xc offset:0 atIndex:1];
+                [enc setBuffer:impl->df2_layers[(size_t)(l + 1)].input_ln offset:0 atIndex:2];
+                [enc setBuffer:impl->df2_x offset:0 atIndex:3];
+                [enc setBytes:&erp length:sizeof(erp) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            } else {
+                NcRmsNormParams nrp{(uint32_t)nd, D, dc.rms_norm_eps};
+                [enc setComputePipelineState:impl->p_df2_add_rmsnorm];
+                [enc setBuffer:impl->df2_res offset:(size_t)D * 2u atIndex:0];
+                [enc setBuffer:impl->df2_xc offset:(size_t)D * 2u atIndex:1];
+                [enc setBuffer:impl->df2_final_norm offset:0 atIndex:2];
+                [enc setBuffer:impl->df2_x offset:0 atIndex:3];
+                [enc setBytes:&nrp length:sizeof(nrp) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake((uint32_t)nd, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+        }
+
+        impl->encode_linear(enc, nd, impl->df2_x, 0, impl->df2_hot_lm_head, impl->df2_logits_f32, 0, true);
+        impl->encode_linear(enc, nd, impl->df2_x, 0, impl->df2_sel_hproj, impl->df2_h_sel, 0, false);
+
+        NcDf2TopKParams tkp{(uint32_t)nd, (uint32_t)impl->df2_hot_vocab, top_k, 32u};
+        [enc setComputePipelineState:impl->p_df2_topk_split];
+        [enc setBuffer:impl->df2_logits_f32 offset:0 atIndex:0];
+        [enc setBuffer:impl->df2_part_v offset:0 atIndex:1];
+        [enc setBuffer:impl->df2_part_i offset:0 atIndex:2];
+        [enc setBytes:&tkp length:sizeof(tkp) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(32u, (uint32_t)nd, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        [enc setComputePipelineState:impl->p_df2_topk_merge];
+        [enc setBuffer:impl->df2_part_v offset:0 atIndex:0];
+        [enc setBuffer:impl->df2_part_i offset:0 atIndex:1];
+        [enc setBuffer:impl->df2_top_v offset:0 atIndex:2];
+        [enc setBuffer:impl->df2_top_i offset:0 atIndex:3];
+        [enc setBytes:&tkp length:sizeof(tkp) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake((uint32_t)nd, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        [enc endEncoding];
+        impl->commit_and_wait(cb);
+
+        const float* top_v = reinterpret_cast<const float*>(impl->df2_top_v.contents);
+        const int32_t* top_i = reinterpret_cast<const int32_t*>(impl->df2_top_i.contents);
+        const uint16_t* h_sel = reinterpret_cast<const uint16_t*>(impl->df2_h_sel.contents);
+        const uint16_t* pred_cb = reinterpret_cast<const uint16_t*>(impl->df2_sel_pred_cb.contents);
+        const uint16_t* succ_cb = reinterpret_cast<const uint16_t*>(impl->df2_sel_succ_cb.contents);
+
+        const int sel_rank = dc.selector_rank;
+        const int tk = dc.selector_top_k;
+        if (impl->df2_sel_pv.size() < (size_t)sel_rank) impl->df2_sel_pv.resize((size_t)sel_rank);
+        float* pv = impl->df2_sel_pv.data();
+        float scs[64];
+        int32_t pred = anchor_tok;
+        for (int pos = 0; pos < nd; ++pos) {
+            const uint16_t* pr = pred_cb + (size_t)pred * (size_t)sel_rank;
+            const uint16_t* hr = h_sel + (size_t)pos * (size_t)sel_rank;
+            for (int r = 0; r < sel_rank; ++r) {
+                pv[r] = bf16_bits_to_f32(pr[r]) * bf16_bits_to_f32(hr[r]);
+            }
+            float best_s = -1e30f;
+            int32_t best_tok = top_i[pos * tk];
+            for (int k = 0; k < tk; ++k) {
+                int32_t cid = top_i[pos * tk + k];
+                const uint16_t* sr = succ_cb + (size_t)cid * (size_t)sel_rank;
+                float corr = 0.0f;
+                for (int r = 0; r < sel_rank; ++r) corr += pv[r] * bf16_bits_to_f32(sr[r]);
+                float sc = top_v[pos * tk + k] + corr;
+                scs[k] = sc;
+                if (sc > best_s) {
+                    best_s = sc;
+                    best_tok = cid;
+                }
+            }
+            h_out_drafts[pos] = best_tok;
+            if (h_out_q) {
+                h_out_q[pos].count = 1;
+                h_out_q[pos].ids[0] = best_tok;
+                h_out_q[pos].probs[0] = 1.0f;
+                h_out_q[pos].pre_conf = compute_topk_pre_conf(scs, tk, best_s);
+            }
+            pred = best_tok;
+        }
+        for (int pos = nd; pos < num_draft; ++pos) {
+            h_out_drafts[pos] = anchor_tok;
+            if (h_out_q) {
+                h_out_q[pos].count = 1;
+                h_out_q[pos].ids[0] = anchor_tok;
+                h_out_q[pos].probs[0] = 1.0f;
+                h_out_q[pos].pre_conf = 0.0f;
+            }
+        }
+    }
+}
+
 void NemoChonkModel::forward_verify_greedy_slot(const int32_t* h_tokens, int T, int start_pos, int32_t* h_out_tokens, int slot_id) {
     @autoreleasepool {
         int Tv = std::min(T, kMaxVerifyT);
@@ -2337,7 +2827,7 @@ void NemoChonkModel::forward_verify_greedy_slot(const int32_t* h_tokens, int T, 
         }
         std::memcpy(impl->d_tok_ids.contents, h_tokens, (size_t)Tv * sizeof(int32_t));
         id<MTLCommandBuffer> cb = [impl->queue commandBuffer];
-        impl->encode_forward_chunk(cb, cfg, max_seq_len, mtp.loaded || spec_ngram, Tv, start_pos, slot_id, true, false, true, true);
+        impl->encode_forward_chunk(cb, cfg, max_seq_len, df2.loaded || mtp.loaded || spec_ngram, Tv, start_pos, slot_id, true, false, true, true);
         impl->commit_and_wait(cb);
         std::memcpy(h_out_tokens, impl->d_argmax.contents, (size_t)Tv * sizeof(int32_t));
     }
@@ -2356,7 +2846,7 @@ SpecVerifyResult NemoChonkModel::forward_verify_sampled(
         }
         std::memcpy(impl->d_tok_ids.contents, h_tokens, (size_t)Tv * sizeof(int32_t));
         id<MTLCommandBuffer> cb = [impl->queue commandBuffer];
-        impl->encode_forward_chunk(cb, cfg, max_seq_len, mtp.loaded || spec_ngram, Tv, start_pos, slot_id, true, true, true, true);
+        impl->encode_forward_chunk(cb, cfg, max_seq_len, df2.loaded || mtp.loaded || spec_ngram, Tv, start_pos, slot_id, true, true, true, true);
         impl->commit_and_wait(cb);
         return speculative_verify_sequence(
             reinterpret_cast<const float*>(impl->d_logits.contents),
@@ -2366,7 +2856,7 @@ SpecVerifyResult NemoChonkModel::forward_verify_sampled(
 }
 
 void NemoChonkModel::rollback_conv_states(int accepted_len, int slot_id) {
-    if ((!mtp.loaded && !spec_ngram) || accepted_len <= 0 || accepted_len > kMaxVerifyT) return;
+    if ((!df2.loaded && !mtp.loaded && !spec_ngram) || accepted_len <= 0 || accepted_len > kMaxVerifyT) return;
     @autoreleasepool {
         const size_t ckpt_idx = (size_t)(accepted_len - 1);
         id<MTLCommandBuffer> cb = [impl->queue commandBuffer];
@@ -2383,6 +2873,85 @@ void NemoChonkModel::rollback_conv_states(int accepted_len, int slot_id) {
 }
 
 void NemoChonkModel::commit_dspark_context(int count, int start_pos, int slot_id, int aux_tok_offset) {
+    if (impl->df2_loaded) {
+        if (slot_id < 0 || slot_id >= max_slots || count <= 0 || !impl->b_aux_taps) return;
+        auto& sf = impl->slot_flags[(size_t)slot_id];
+        sf.verify_pending = false;
+        sf.last_draft_skipped_mtp = false;
+        if (spec_ngram && slot_id < (int)impl->ngram_drafters.size()) {
+            impl->ngram_drafters[(size_t)slot_id].on_commit(start_pos, count);
+        }
+        int& pre = impl->df2_precommitted_len[(size_t)slot_id];
+        if (pre > 0 && aux_tok_offset == 0 && count > pre) {
+            start_pos += pre;
+            count -= pre;
+            pre = 0;
+        }
+        if (aux_tok_offset < 0 || aux_tok_offset >= impl->df2_aux_stride) return;
+        count = std::min(count, impl->df2_aux_stride - aux_tok_offset);
+        if (count <= 0) return;
+
+        @autoreleasepool {
+            const auto& dc = impl->df2_cfg;
+            const uint32_t D = (uint32_t)dc.hidden_size;
+            const uint32_t n_taps = (uint32_t)dc.target_layer_ids.size();
+            const uint32_t kv_dim = (uint32_t)(dc.num_kv_heads * dc.head_dim);
+            const uint32_t stack_stride = (uint32_t)(impl->df2_aux_stride * (int)D);
+            const int chunk_cap = std::max(1, impl->df2_max_ctx_cap);
+
+            id<MTLCommandBuffer> cb = [impl->queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+
+            for (int off = 0; off < count; off += chunk_cap) {
+                const uint32_t cur_T = (uint32_t)std::min(count - off, chunk_cap);
+                const uint32_t cur_start = (uint32_t)(start_pos + off);
+                const size_t aux_byte_off = (size_t)(aux_tok_offset + off) * (size_t)D * 2u;
+
+                NcDf2ConcatParams cp{cur_T, D, stack_stride, n_taps};
+                [enc setComputePipelineState:impl->p_df2_concat];
+                [enc setBuffer:impl->b_aux_taps offset:aux_byte_off atIndex:0];
+                [enc setBuffer:impl->df2_ctx_cat offset:0 atIndex:1];
+                [enc setBytes:&cp length:sizeof(cp) atIndex:2];
+                [enc dispatchThreads:MTLSizeMake(n_taps * D, cur_T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                impl->encode_linear(enc, (int)cur_T, impl->df2_ctx_cat, 0, impl->df2_fc, impl->df2_ctx_fc, 0, false);
+                impl->encode_rmsnorm(enc, impl->df2_ctx_fc, 0, impl->df2_hidden_norm, impl->df2_ctx_norm, 0, (int)cur_T, (int)D, dc.rms_norm_eps);
+
+                for (int l = 0; l < dc.num_layers; ++l) {
+                    const auto& dlw = impl->df2_layers[(size_t)l];
+                    const uint32_t use_rope = dc.layer_uses_rope(l) ? 1u : 0u;
+                    const uint32_t l_cap = (uint32_t)impl->df2_layer_kv_cap[(size_t)l];
+                    const size_t slot_kv_off = (size_t)slot_id * (size_t)l_cap * (size_t)kv_dim * 2u;
+
+                    impl->encode_linear(enc, (int)cur_T, impl->df2_ctx_norm, 0, dlw.k_proj, impl->df2_ctx_k, 0, false);
+                    impl->encode_linear(enc, (int)cur_T, impl->df2_ctx_norm, 0, dlw.v_proj, impl->df2_ctx_v, 0, false);
+
+                    NcDf2QkRopeParams qrp{cur_start, cur_T, (uint32_t)dc.num_kv_heads,
+                                          (uint32_t)dc.head_dim, dc.rope_theta, dc.rms_norm_eps, use_rope};
+                    [enc setComputePipelineState:impl->p_df2_qk_rope];
+                    [enc setBuffer:impl->df2_ctx_k offset:0 atIndex:0];
+                    [enc setBuffer:dlw.k_norm offset:0 atIndex:1];
+                    [enc setBytes:&qrp length:sizeof(qrp) atIndex:2];
+                    [enc dispatchThreadgroups:MTLSizeMake((uint32_t)dc.num_kv_heads, cur_T, 1)
+                        threadsPerThreadgroup:MTLSizeMake((uint32_t)dc.head_dim, 1, 1)];
+
+                    NcDf2RingKvParams rkp{cur_T, cur_start, l_cap, kv_dim};
+                    const uint32_t n_kv = cur_T * kv_dim;
+                    [enc setComputePipelineState:impl->p_df2_store_kv];
+                    [enc setBuffer:impl->df2_ctx_k offset:0 atIndex:0];
+                    [enc setBuffer:impl->df2_ctx_v offset:0 atIndex:1];
+                    [enc setBuffer:impl->df2_k_cache[(size_t)l] offset:slot_kv_off atIndex:2];
+                    [enc setBuffer:impl->df2_v_cache[(size_t)l] offset:slot_kv_off atIndex:3];
+                    [enc setBytes:&rkp length:sizeof(rkp) atIndex:4];
+                    [enc dispatchThreads:MTLSizeMake(n_kv, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
+            }
+
+            [enc endEncoding];
+            impl->commit_and_wait(cb);
+        }
+        return;
+    }
     (void)aux_tok_offset;
     if ((!mtp.loaded && !spec_ngram) || count < 1 || count > kMaxVerifyT) return;
     auto& sf = impl->slot_flags[(size_t)slot_id];
@@ -2433,8 +3002,16 @@ void NemoChonkModel::commit_dspark_context(int count, int start_pos, int slot_id
     }
 }
 
+void NemoChonkModel::commit_dspark_context_batch(
+    const int32_t* counts, const int32_t* start_pos,
+    const int32_t* slot_ids, const int32_t* aux_tok_offsets, int B) {
+    for (int b = 0; b < B; ++b) {
+        commit_dspark_context(counts[b], start_pos[b], slot_ids[b], aux_tok_offsets ? aux_tok_offsets[b] : 0);
+    }
+}
+
 int NemoChonkModel::forward_spec_step_greedy(int32_t anchor_tok, int anchor_pos, int k_draft, int32_t* h_out_tokens, int slot_id) {
-    if ((!mtp.loaded && !spec_ngram) || k_draft <= 0) {
+    if ((!df2.loaded && !mtp.loaded && !spec_ngram) || k_draft <= 0) {
         h_out_tokens[0] = forward_and_greedy(&anchor_tok, 1, anchor_pos, slot_id);
         return 1;
     }
