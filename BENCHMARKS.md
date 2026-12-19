@@ -587,6 +587,42 @@ Latest suite result per box for the `prose` workload, `sse` method and each buil
 
 No suite results yet.
 
+## v0.10.0 Highlights
+
+`v0.10.0` ships four new native model families across **NVIDIA CUDA**, **AMD ROCm/HIP**, and **Apple Silicon Metal 4.0** from a single C++20 binary.
+
+### Mistral 5 `NemoChonk-Nano-95B-A7B-Preview` (`#175` CUDA, `#182` ROCm, `#188` Metal 4.0)
+
+| Platform / Backend | Lossless `c=1` (`k=0` / `MTP k=3`) | `--fast-fp8` `c=1` | Concurrent `c=4` | Prefill | Quality |
+|---|---:|---:|---:|---:|---|
+| **NVIDIA DGX Spark** (`sm_121a`, `TP=1` / `TP=2`) | `23.3 / 31.1 tok/s` | `37.3 / 51.3 tok/s` (`TP=1`) · `75.3` prose / `93.0 tok/s` code-edit (`TP=2`) | `125.4–137.5 tok/s` | — | **`97/100` TEB** · `100%` CRUXEVAL |
+| **AMD Strix Halo** (`gfx1151`, ROCm 7.2) | `22.6 / 26.9 tok/s` | `32.7 / 36.8–43.7 tok/s` | `59.8 / 74.3 tok/s` | **`1,025 tok/s`** | **`97/100` TEB** |
+| **Apple M5 Max** (`128 GB`, Metal 4.0) | `46.9 / 67.1 tok/s` | `69.1 / 95.2 tok/s` | `119.6 / 131.7 tok/s` | **`1,365 tok/s`** | **`97/100` TEB** (`194.3s`) |
+
+### Mistral 5 `NemoChonk-Flash-422B-A24B-Preview` (`287 GB` + Cold-MoE, `263K` ctx; `#187` CUDA `TP=2`, `#190` ROCm, `#191` Metal 4.0)
+
+| Platform / Backend | Lossless Warm `c=1` | `--fast-fp8` Warm `c=1` | Concurrent `c=2` | Prefill / Load | Quality |
+|---|---:|---:|---:|---|---|
+| **2× NVIDIA DGX Spark** (`TP=2`, Dual-Rail RDMA + Cold-MoE) | `5.92 tok/s` | **`10.83 tok/s`** | `10.23 tok/s` | `172.9 tok/s` prefill | **`100/100` TEB** · **`100%` IFEVAL & CRUXEVAL** |
+| **Apple M5 Max** (`128 GB`, Metal 4.0, zero-spill `F_NOCACHE` `pread` + `MTLResidencySet`) | `7.91 tok/s` | **`10.59 tok/s`** | `11.24 tok/s` | `11s` load | **`100/100` TEB** |
+| **AMD Strix Halo** (`96 GB`, ROCm `gfx1151`, zero-spill `io_uring` Cold-MoE) | `5.02 tok/s` | **`6.06 tok/s`** | `6.09 tok/s` | `36s` load | **`100/100` TEB** |
+
+### Meta `Muse-Glimmer-1.5-30B-NVFP4` + Native `DFlash2` (`Muse-Glimmer-1.5-30B-NVFP4-assistant`) & ATEM XML Tool Calling (`#176` CUDA & ROCm, `#181` Metal 4.0)
+
+| Platform / Backend | Lossless `c=1` | Native `DFlash2` `c=1` | Concurrent `c=4` | Prefill | Quality |
+|---|---:|---:|---:|---:|---|
+| **Apple M5 Max** (`128 GB`, Metal 4.0) | `32.8 tok/s` (`92%` blit peak) | **`82.0`** (code) / **`95.9`** (math) / **`141.1 tok/s`** (QA) | `50.2–56+ tok/s` | `883.8 tok/s` | **`97/100` TEB** · **`100%` IFEVAL & CRUXEVAL** |
+| **NVIDIA DGX Spark** (`sm_121a`, CUDA) | `14.7 tok/s` (`93.7%` empirical BW) | **`31.3 tok/s`** | `51.5 tok/s` | **`1,110.4 tok/s`** | — |
+| **AMD Strix Halo** (`gfx1151`, ROCm 7.2) | `13.1 tok/s` (`80.7%` BW) | **`25.9–26.2 tok/s`** | `38.1 tok/s` | `614.6 tok/s` (wave32 WMMA) | **`97/100` TEB** |
+
+### Native `Qwen/Qwen4-35B-A3B-FP8` (`FP8_B128` block-FP8, `56–57 GiB`, 100% resident on 96–128 GB; `#183` Metal 4.0, `#186` ROCm, `#189` CUDA)
+
+| Platform / Backend | `c=1` (Lossless / `--fast-fp8`) | `DFlash2` `c=1` | Concurrent `c=4` | Prefill | Quality |
+|---|---:|---:|---:|---:|---|
+| **Apple M5 Max** (Metal 4.0) | `70.8 / 98.8 tok/s` | **`182.0 tok/s`** (code) | `200+ tok/s` | **`1,735.8 tok/s`** | **`97/100` TEB** · **`100%` IFEVAL & CRUXEVAL** |
+| **NVIDIA DGX Spark** (CUDA `sm_121a`) | `39.7 / 81.0 tok/s` | **`68.6–101.1 tok/s`** (lossless) | `154.3 tok/s` | **`2,294 / 2,678 tok/s`** | **`100/100` TEB** · **`100%` IFEVAL & CRUXEVAL** |
+| **AMD Strix Halo** (ROCm `gfx1151`) | `22.4 / 44.8 tok/s` | **`48.9–61.7`** lossless / **`69.4–88.9 tok/s`** `--fast-fp8` (`102.1 tok/s` FP8 KV + N-gram) | — | **`1,356.6 tok/s`** | **`97/100` TEB** |
+
 ## v0.9.0 Highlights
 
 ### DeepSeek-V4.1-Flash (`EXL3 3.07 bpw`, 2× DGX Spark `TP=2`, `sm_121a`)

@@ -7,7 +7,7 @@
 </h3>
 
 <p align="center">
-  <strong>Native NVIDIA CUDA · AMD ROCm/HIP · Apple Metal 4 · DeepSeek-V4.1-Flash TP=2 EXL3 · Adaptive-Looped Qwen4 · Multimodal Vision · GPU-Driven Multi-Node TP=2 RoCE RDMA · 3-Tier VRAM+RAM+NVMe Hybrid MoE · Persistent SSD Prefix Cache · 64-Slot Batched DFlash 2 · 2-Tier Loop Defense · Daemon Lifecycle CLI · 300K Context</strong>
+  <strong>Native NVIDIA CUDA · AMD ROCm/HIP · Apple Metal 4 · Mistral 5 NemoChonk (Nano 95B &amp; Flash 422B) · Meta Muse-Glimmer-1.5 + DFlash2 · Native Qwen4-FP8 · DeepSeek-V4.1-Flash TP=2 EXL3 · Adaptive-Looped Qwen4 · Multimodal Vision · GPU-Driven Multi-Node TP=2 RoCE RDMA · 3-Tier VRAM+RAM+NVMe Hybrid MoE · Persistent SSD Prefix Cache · 64-Slot Batched DFlash 2 · 2-Tier Loop Defense · Daemon Lifecycle CLI · 300K Context</strong>
 </p>
 
 ---
@@ -29,6 +29,25 @@ Modern LLM serving frameworks like vLLM are extraordinary pieces of software —
 ## Recent Highlights
 
 > Always see **[GitHub Releases (latest)](https://github.com/cglab-public/warpgrid/releases/latest)** for the newest prebuilt binaries and release notes.
+
+### `v0.10.0`: Mistral 5 NemoChonk (Nano 95B &amp; Flash 422B), Meta Muse-Glimmer-1.5 + DFlash2 &amp; Native Qwen4-FP8 Across CUDA, ROCm, and Metal 4.0
+- **Mistral 5 `NemoChonk-Nano-95B-A7B-Preview` (`#175` CUDA, `#182` ROCm, `#188` Metal 4.0):**
+  - **NVIDIA DGX Spark (`sm_121a`, `TP=1` / `TP=2`):** `23.3 / 31.1 tok/s` lossless (`k=0` / `MTP k=3`), `37.3 / 51.3 tok/s` `--fast-fp8` `TP=1` (`75.3` prose / `93.0 tok/s` code-edit `TP=2`, `125.4–137.5 tok/s` `c=4`), **`97/100` TEB**, `100%` CRUXEVAL.
+  - **AMD Strix Halo (`gfx1151`, ROCm 7.2):** `22.6 / 26.9 tok/s` lossless (`32.7 / 36.8–43.7 tok/s` `--fast-fp8`), `59.8 / 74.3 tok/s` `c=4`, **`1,025 tok/s` prefill**, **`97/100` TEB**.
+  - **Apple M5 Max (`128 GB`, Metal 4.0):** `46.9 / 67.1 tok/s` lossless (`69.1 / 95.2 tok/s` `--fast-fp8`), `119.6 / 131.7 tok/s` `c=4`, **`1,365 tok/s` prefill**, **`97/100` TEB** (`194.3s`).
+- **Mistral 5 `NemoChonk-Flash-422B-A24B-Preview` (`287 GB` + Cold-MoE, `263K` ctx; `#187` CUDA `TP=2`, `#190` ROCm, `#191` Metal 4.0):**
+  - **2× NVIDIA DGX Spark (`TP=2`, Dual-Rail RDMA + Cold-MoE):** `5.92` lossless / **`10.83 tok/s`** `--fast-fp8` warm, `10.23 tok/s` `c=2`, `172.9 tok/s` prefill, **`100/100` TEB**, **`100%` IFEVAL &amp; CRUXEVAL**.
+  - **Apple M5 Max (`128 GB`, Metal 4.0, zero-spill `F_NOCACHE` `pread` + `MTLResidencySet`, `11s` load):** `7.91` lossless / **`10.59 tok/s`** `--fast-fp8` warm, `11.24 tok/s` `c=2`, **`100/100` TEB**.
+  - **AMD Strix Halo (`96 GB`, ROCm `gfx1151`, zero-spill `io_uring` Cold-MoE, `36s` load):** `5.02` lossless / **`6.06 tok/s`** `--fast-fp8` warm, `6.09 tok/s` `c=2`, **`100/100` TEB**.
+- **Meta `Muse-Glimmer-1.5-30B-NVFP4` + Native `DFlash2` (`Muse-Glimmer-1.5-30B-NVFP4-assistant`) &amp; ATEM XML Tool Calling (`#176` CUDA &amp; ROCm, `#181` Metal 4.0):**
+  - **Apple M5 Max (`128 GB`, Metal 4.0):** `32.8 tok/s` lossless (`92%` blit peak), **`82.0` (code) / `95.9` (math) / `141.1 tok/s` (QA) with DFlash2**, `50.2–56+ tok/s` `c=4`, `883.8 tok/s` prefill, **`97/100` TEB**, **`100%` IFEVAL &amp; CRUXEVAL**.
+  - **NVIDIA DGX Spark (`sm_121a`, CUDA):** `14.7 tok/s` lossless (`93.7%` empirical BW), **`31.3 tok/s` with DFlash2**, `51.5 tok/s` `c=4`, **`1,110.4 tok/s` prefill**.
+  - **AMD Strix Halo (`gfx1151`, ROCm 7.2):** `13.1 tok/s` lossless (`80.7%` BW), **`25.9–26.2 tok/s` with DFlash2**, `38.1 tok/s` `c=4`, `614.6 tok/s` wave32 WMMA prefill, **`97/100` TEB**.
+- **Native `Qwen/Qwen4-35B-A3B-FP8` (`FP8_B128` block-FP8, `56–57 GiB`, 100% resident on 96–128 GB; `#183` Metal 4.0, `#186` ROCm, `#189` CUDA):**
+  - **Apple M5 Max (Metal 4.0):** `70.8 / 98.8 tok/s` `c=1`, **`182.0 tok/s` code with DFlash2**, `200+ tok/s` `c=4`, **`1,735.8 tok/s` prefill**, **`97/100` TEB**, **`100%` IFEVAL &amp; CRUXEVAL**.
+  - **NVIDIA DGX Spark (CUDA `sm_121a`):** `39.7 / 81.0 tok/s` `c=1`, **`68.6–101.1 tok/s` lossless DFlash2**, `154.3 tok/s` `c=4`, **`2,294 / 2,678 tok/s` prefill**, **`100/100` TEB**, **`100%` IFEVAL &amp; CRUXEVAL**.
+  - **AMD Strix Halo (ROCm `gfx1151`):** `22.4 / 44.8 tok/s` `c=1`, **`48.9–61.7` lossless / `69.4–88.9 tok/s` `--fast-fp8` DFlash2** (`102.1 tok/s` FP8 KV + N-gram), **`1,356.6 tok/s` prefill**, **`97/100` TEB**.
+- See **[BENCHMARKS.md](BENCHMARKS.md#v0100-highlights)** for the full `v0.10.0` cross-backend benchmark tables.
 
 ### `v0.9.0`: `4,146 tok/s` Lossless DeepSeek-V4.1 Prefill, `94/100` TEB Hardmode &amp; Native Gemma 4 MoE
 - **Mathematically Exact Decoder Suffix Prefill + FP8 EXL3 GEMMs (`3.06×–3.37×` faster lossless prefill):** Because DeepSeek-V4.1 writes global compressed KV &amp; CSA2 indexer state only in Layers `0–20` (`kv_source_layer_ids = [2, 8, 14, 20]`) while Layers `20–39` use `128`-token local SWA, early chunks run Layers `0–19` + Layer `20` compressor and the final `4,096`-token suffix covers the exact `128 + 20 × 127 = 2,668`-token causal dependency cone across all 40 layers — **mathematically lossless (`EXACT_PARITY: True`), `0 B` extra RAM**, reaching **`4,029 / 4,097 / 4,146 / 4,062 tok/s`** server (**`3,701 / 3,867 / 3,885 / 3,890 tok/s`** E2E) across **`64K / 114K / 128K / 229K`**, `1.136 s` warm `114K` delta-TTFT, and `467.7 ms` `64K` RoCE-broadcast SSD restore on 2× DGX Spark.
@@ -187,7 +206,7 @@ Measured end-to-end on **`warpgrid`** (`make ROCM=1` / auto-detected via `hipcc`
 
 ### 1. Install (Prebuilt Binary or Build from Source)
 
-**Option A — Download the latest release** from [GitHub Releases (latest)](https://github.com/cglab-public/warpgrid/releases/latest) (`darwin-arm64`, `linux-aarch64-sm121a-cuda13.0`, `linux-aarch64-sm121a-cuda13.5` + `SHA256SUMS`) or [GitLab Releases](https://gitlab.com/opensource_cglab/warpgrid/-/releases). Prebuilt binaries from earlier releases are archived on GitHub Releases.
+**Option A — Download the latest release** from [GitHub Releases (latest)](https://github.com/cglab-public/warpgrid/releases/latest) (`darwin-arm64`, `linux-aarch64-sm121a-cuda13.0`, `linux-aarch64-sm121a-cuda13.5`, `linux-x86_64-gfx1151-rocm7.2`, `linux-x86_64-gfx950-rocm7.2`, `linux-x86_64-gfx1100-rocm7.2` + `SHA256SUMS`) or [GitLab Releases](https://gitlab.com/opensource_cglab/warpgrid/-/releases). Prebuilt binaries from earlier releases are archived on GitHub Releases.
 
 **Option B — Build from source** (auto-detects macOS/Metal, Linux/CUDA, or Linux/ROCm):
 - **macOS (Apple Silicon M3/M4/M5):** Requires Xcode Command Line Tools (`clang++`, Metal framework; optional `xcrun metal` toolchain for precompiled `.metallib` embedding).
@@ -333,7 +352,7 @@ Optional authentication: pass `--api-key <key>` or set `WARPGRID_API_KEY=<key>` 
 - ~~**Multi-Node CUDA Tensor Parallelism (`TP > 1`) & Direct RoCE RDMA:**~~ Shipped (`src/tp_comm.hpp`, dynamic NCCL + TCP bootstrap + Direct `libibverbs` RoCE RDMA AllReduce).
 - ~~**Native AMD ROCm/HIP Backend:**~~ Shipped (`src/rocm/`, CDNA 4 `gfx950` FP8 MFMA + portable RDNA 3.5 `gfx1151`).
 - ~~**Small-Box 3-Tier Hybrid MoE & Persistent NVMe Prefix Cache:**~~ Shipped across CUDA & Apple Metal (`--hybrid`, `--low-mem`, `--ssd-cache`).
-- ~~**Multi-Model Support:**~~ Shipped (`Inkling-2-Mini`, `Qwen4-35B-A3B` across CUDA/ROCm/Metal, and portable GGUF CPU/Vulkan engine for Qwen2/3, DeepSeek-R1/V2/V3 MLA, Llama 3, SmolLM3).
+- ~~**Multi-Model Support:**~~ Shipped (`Mistral 5 NemoChonk Nano 95B & Flash 422B`, `Meta Muse-Glimmer-1.5-30B-NVFP4`, `Qwen4-35B-A3B` NVFP4 & native `FP8_B128`, `DeepSeek-V4.1-Flash` EXL3, `Inkling-2-Mini` across CUDA/ROCm/Metal, and portable GGUF CPU/Vulkan engine for Gemma 4, Qwen2/3, DeepSeek-R1/V2/V3 MLA, Llama 3, SmolLM3).
 - ~~**Daemon Lifecycle & 2-Tier Loop Defense:**~~ Shipped (`start`/`stop`/`restart`/`status`/`list`/`logs`, `--version`, intra-gen 24-tok n-gram + stateless session loop analyzer).
 
 ---
