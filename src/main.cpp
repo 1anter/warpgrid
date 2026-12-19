@@ -3,6 +3,7 @@
 #if defined(WARPGRID_METAL)
 #include "models/qwen4/metal/model.hpp"
 #include "models/muse_glimmer/metal/model.hpp"
+#include "models/nemochonk/metal/model.hpp"
 #include "metal/deepseek_v41_metal.hpp"
 #include "deepseek_server.hpp"
 #elif defined(WARPGRID_ROCM)
@@ -2401,6 +2402,8 @@ int main(int argc, char** argv) {
             server.run();
             return 0;
         }
+#endif
+#if !defined(WARPGRID_ROCM)
         if (ink::NemoChonkConfig::is_nemochonk_model_dir(model_dir)) {
             if (served_name == "Inkling-2-Mini") served_name = "NemoChonk";
             ink::Tokenizer tok;
@@ -2418,7 +2421,11 @@ int main(int argc, char** argv) {
             nmodel.fast_fp8 = dense_nvfp4 || head_nvfp4;
             nmodel.spec_ngram = spec_ngram;
             nmodel.use_cuda_graph = !no_graph;
+#if defined(WARPGRID_METAL)
+            int nc_chunk = max_chunk_explicit ? max_chunk : 1024;
+#else
             int nc_chunk = max_chunk_explicit ? max_chunk : 512;
+#endif
             nmodel.load(model_dir, max_seq, nc_chunk, max_slots);
             if (tp_size > 1 && tp_rank > 0) {
                 nmodel.run_tp_worker_loop();
