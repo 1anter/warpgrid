@@ -365,6 +365,53 @@ void launch_qwen4_moe_nvfp4_prefill(
     int e_start = 0, int e_count = -1,
     int32_t* d_tile_buf = nullptr);
 
+void launch_qwen4_moe_fp8(
+    const __hip_bfloat16* x,
+    const int32_t* topk_ids, const float* topk_weights,
+    const uint8_t* w_gate, const float* w_gate_sc,
+    const uint8_t* w_up,   const float* w_up_sc,
+    const uint8_t* w_down, const float* w_down_sc,
+    __hip_bfloat16* act_buf,
+    __hip_bfloat16* out,
+    int T, int D, int inter, int K, hipStream_t stream,
+    int e_start = 0, int e_count = 256);
+
+void launch_qwen4_moe_fp8_prefill(
+    const __hip_bfloat16* x,
+    const int32_t* topk_ids, const float* topk_weights,
+    const uint8_t* w_gate, const float* w_gate_sc,
+    const uint8_t* w_up,   const float* w_up_sc,
+    const uint8_t* w_down, const float* w_down_sc,
+    int32_t* d_exp_counts,
+    int32_t* d_exp_offsets,
+    int32_t* d_exp_cursors,
+    int32_t* d_sorted_tk,
+    int32_t* d_tk_to_sorted,
+    __hip_bfloat16* d_x_sorted,
+    __hip_bfloat16* act_buf,
+    __hip_bfloat16* d_down_sorted,
+    __hip_bfloat16* out,
+    int T, int E, int D, int inter, int K, hipStream_t stream,
+    int e_start = 0, int e_count = -1,
+    int32_t* d_tile_buf = nullptr);
+
+void launch_qwen4_moe_shared_fp8(
+    const __hip_bfloat16* x,
+    const int32_t* topk_ids, const float* topk_weights,
+    const uint8_t* w_gate, const float* w_gate_sc,
+    const uint8_t* w_up,   const float* w_up_sc,
+    const uint8_t* w_down, const float* w_down_sc,
+    const __hip_bfloat16* sh_w_gate, const __hip_bfloat16* sh_w_up,
+    const __hip_bfloat16* sh_w_down, const __hip_bfloat16* sh_w_glogit,
+    __hip_bfloat16* act_buf, __hip_bfloat16* sh_act_buf, __hip_bfloat16* sh_glogit_buf,
+    __hip_bfloat16* out_or_null,
+    __hip_bfloat16* hyper_inout, const __hip_bfloat16* hc_inj_logits, int hc_count,
+    int T, int D, int inter, int sh_inter, int K, hipStream_t stream,
+    int e_start = 0, int e_count = 256,
+    const uint8_t* sh_w_gate_fp4 = nullptr, const uint8_t* sh_w_gate_sc = nullptr, float sh_w_gate_gs = 1.0f,
+    const uint8_t* sh_w_up_fp4 = nullptr, const uint8_t* sh_w_up_sc = nullptr, float sh_w_up_gs = 1.0f,
+    const uint8_t* sh_w_down_fp4 = nullptr, const uint8_t* sh_w_down_sc = nullptr, float sh_w_down_gs = 1.0f);
+
 // Pre-swizzle NVFP4 weights & scales into 100%-coalesced wave64 16x16x32 MFMA layout
 void launch_qwen4_swizzle_nvfp4_mfma(
     const uint8_t* w_in, const uint8_t* sc_in,

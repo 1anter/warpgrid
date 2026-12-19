@@ -1057,10 +1057,13 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
     const int Eloc = e_count_loc;
     const int D = cfg.hidden_size;
     const int inter = cfg.moe_intermediate_size;
-    const size_t gate_w_one = (size_t)inter * (D / 2);
-    const size_t gate_sc_one = (size_t)inter * (D / 16);
-    const size_t down_w_one = (size_t)D * (inter / 2);
-    const size_t down_sc_one = (size_t)D * (inter / 16);
+    moe_is_fp8 = st.has("model.language_model.layers.0.mlp.experts.0.gate_proj.weight_scale_inv");
+    const size_t fp8_d_blk = (size_t)((D + 127) / 128);
+    const size_t fp8_inter_blk = (size_t)((inter + 127) / 128);
+    const size_t gate_w_one = moe_is_fp8 ? ((size_t)inter * (size_t)D) : ((size_t)inter * (D / 2));
+    const size_t gate_sc_one = moe_is_fp8 ? (fp8_inter_blk * fp8_d_blk * sizeof(float)) : ((size_t)inter * (D / 16));
+    const size_t down_w_one = moe_is_fp8 ? ((size_t)D * (size_t)inter) : ((size_t)D * (inter / 2));
+    const size_t down_sc_one = moe_is_fp8 ? (fp8_d_blk * fp8_inter_blk * sizeof(float)) : ((size_t)D * (inter / 16));
 
     // Cold-MoE: skip the full host staging vectors (~128 MB/layer) entirely.
     std::vector<uint8_t> h_wg, h_wg_sc, h_wu, h_wu_sc, h_wd, h_wd_sc;
@@ -1105,7 +1108,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             lw.ple.d_head_offsets = reinterpret_cast<int64_t*>(st.load_to_gpu(ep + ".ngram_heads_offsets", scratch));
 
             if (st.has(ep + ".ngram_embedding.weight_scale")) {
-                st.read_into(ep + ".ngram_embedding.weight_scale", &lw.ple.ngram_weight_scale, sizeof(float));
+                lw.ple.ngram_weight_scale = load_global_scale(ep + ".ngram_embedding.weight_scale");
             }
 
             // PLE NVMe staging: default ON for qwen4-rocm (19 GiB of shards
@@ -1256,40 +1259,53 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             lw.shared_gu_glogit_fp8 = quantize_fp8(lw.shared_gu_glogit, n_pad, D);
         }
 
+        lw.moe_is_fp8 = moe_is_fp8;
+        const char* moe_sc_suf = lw.moe_is_fp8 ? ".weight_scale_inv" : ".weight_scale";
+        if (lw.moe_is_fp8) {
+            const std::string ep0 = mp + ".experts." + std::to_string(e_start_loc);
+            const auto& mgw = st.info(ep0 + ".gate_proj.weight");
+            const auto& mgs = st.info(ep0 + ".gate_proj.weight_scale_inv");
+            if (mgw.dtype != "F8_E4M3" || mgs.dtype != "F32" ||
+                mgw.nbytes != gate_w_one || mgs.nbytes != gate_sc_one) {
+                throw std::runtime_error("Invalid block-FP8 MoE tensor dtype or size at " + ep0);
+            }
+        }
         if (cold_moe_active) {
-            // Cold-MoE: resolve disk slices per expert; nothing enters VRAM here.
             lw.moe_cold = true;
             lw.cold_experts.resize(Eloc);
-            lw.cold_layer_base = l * cfg.num_experts;  // RAM-tier global index base
+            lw.cold_layer_base = l * cfg.num_experts;
             for (int el = 0; el < Eloc; ++el) {
                 int e = e_start_loc + el;
                 std::string ep = mp + ".experts." + std::to_string(e);
                 auto& es = lw.cold_experts[static_cast<size_t>(el)];
                 es.w_gate    = st.resolve(ep + ".gate_proj.weight");
-                es.w_gate_sc = st.resolve(ep + ".gate_proj.weight_scale");
-                es.w_gate_gs = st.resolve(ep + ".gate_proj.weight_scale_2");
+                es.w_gate_sc = st.resolve(ep + ".gate_proj" + moe_sc_suf);
+                if (!lw.moe_is_fp8) es.w_gate_gs = st.resolve(ep + ".gate_proj.weight_scale_2");
                 es.w_up      = st.resolve(ep + ".up_proj.weight");
-                es.w_up_sc   = st.resolve(ep + ".up_proj.weight_scale");
-                es.w_up_gs   = st.resolve(ep + ".up_proj.weight_scale_2");
+                es.w_up_sc   = st.resolve(ep + ".up_proj" + moe_sc_suf);
+                if (!lw.moe_is_fp8) es.w_up_gs   = st.resolve(ep + ".up_proj.weight_scale_2");
                 es.w_down    = st.resolve(ep + ".down_proj.weight");
-                es.w_down_sc = st.resolve(ep + ".down_proj.weight_scale");
-                es.w_down_gs = st.resolve(ep + ".down_proj.weight_scale_2");
+                es.w_down_sc = st.resolve(ep + ".down_proj" + moe_sc_suf);
+                if (!lw.moe_is_fp8) es.w_down_gs = st.resolve(ep + ".down_proj.weight_scale_2");
             }
         } else {
         for (int el = 0; el < Eloc; ++el) {
             int e = e_start_loc + el;
             std::string ep = mp + ".experts." + std::to_string(e);
             st.read_into(ep + ".gate_proj.weight", h_wg.data() + (size_t)el * gate_w_one, gate_w_one);
-            st.read_into(ep + ".gate_proj.weight_scale", h_wg_sc.data() + (size_t)el * gate_sc_one, gate_sc_one);
-            st.read_into(ep + ".gate_proj.weight_scale_2", &h_wg_gs[el], sizeof(float));
+            st.read_into(ep + ".gate_proj" + moe_sc_suf, h_wg_sc.data() + (size_t)el * gate_sc_one, gate_sc_one);
+            if (lw.moe_is_fp8) h_wg_gs[el] = 1.0f;
+            else st.read_into(ep + ".gate_proj.weight_scale_2", &h_wg_gs[el], sizeof(float));
 
             st.read_into(ep + ".up_proj.weight", h_wu.data() + (size_t)el * gate_w_one, gate_w_one);
-            st.read_into(ep + ".up_proj.weight_scale", h_wu_sc.data() + (size_t)el * gate_sc_one, gate_sc_one);
-            st.read_into(ep + ".up_proj.weight_scale_2", &h_wu_gs[el], sizeof(float));
+            st.read_into(ep + ".up_proj" + moe_sc_suf, h_wu_sc.data() + (size_t)el * gate_sc_one, gate_sc_one);
+            if (lw.moe_is_fp8) h_wu_gs[el] = 1.0f;
+            else st.read_into(ep + ".up_proj.weight_scale_2", &h_wu_gs[el], sizeof(float));
 
             st.read_into(ep + ".down_proj.weight", h_wd.data() + (size_t)el * down_w_one, down_w_one);
-            st.read_into(ep + ".down_proj.weight_scale", h_wd_sc.data() + (size_t)el * down_sc_one, down_sc_one);
-            st.read_into(ep + ".down_proj.weight_scale_2", &h_wd_gs[el], sizeof(float));
+            st.read_into(ep + ".down_proj" + moe_sc_suf, h_wd_sc.data() + (size_t)el * down_sc_one, down_sc_one);
+            if (lw.moe_is_fp8) h_wd_gs[el] = 1.0f;
+            else st.read_into(ep + ".down_proj.weight_scale_2", &h_wd_gs[el], sizeof(float));
         }
 
         lw.w_gate    = reinterpret_cast<uint8_t*>(gpu_alloc(h_wg.size()));
@@ -1313,7 +1329,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         Q4_HIP_CHECK(hipMemcpy(lw.w_down_gs, h_wd_gs.data(), sizeof(float) * Eloc, hipMemcpyHostToDevice));
         }
 
-        if (!cold_moe_active && qwen4_rocm_supports_chunked_deltanet() && (D % 64) == 0 && (inter % 64) == 0) {
+        if (!cold_moe_active && !lw.moe_is_fp8 && qwen4_rocm_supports_chunked_deltanet() && (D % 64) == 0 && (inter % 64) == 0) {
             size_t free_b = 0, total_b = 0;
             if (hipMemGetInfo(&free_b, &total_b) == hipSuccess && free_b > (40ULL << 30)) {
                 lw.w_gu_swz      = reinterpret_cast<uint8_t*>(gpu_alloc(h_wg.size() * 2));
@@ -2065,7 +2081,7 @@ void Qwen4Model::fill_runtime_profile(RuntimeProfile& p) const {
         ? (stage_mib + idx_mib)
         : (kv_bpt * static_cast<double>(max_slots) * static_cast<double>(max_seq_len) / kMiB + idx_mib);
     p.kv_total_mib = slot_mib + pool_mib;
-    p.weight_format = std::string("NVFP4") +
+    p.weight_format = std::string(moe_is_fp8 ? "FP8_B128" : "NVFP4") +
                       (dense_nvfp4_prequant ? "+NVFP4" : (fast_fp8 ? "+FP8" : "+BF16")) +
                       (ple_nvme_enabled ? "+NVMe-PLE" : (!cfg.ple_layer_ids.empty() ? "+FP8-PLE" : ""));
     p.model_load_s = load_time_s;
@@ -3377,77 +3393,136 @@ int Qwen4Model::forward_hidden(const int32_t* tokens, int count, int first_pos, 
         gemm_bf16(T, E, D, d_mixed, lw.moe_gate, d_router_logits);
         launch_qwen4_moe_router(d_router_logits, d_topk_ids, d_topk_weights, T, E, K, cfg.norm_topk_prob, stream);
         if (lw.moe_cold) {
-            // Cold-MoE: stage routed experts through the shared pool. The fused
-            // shared-expert path still runs (shared weights stay resident); only
-            // the routed branch reads pool slots via d_topk_pool_ids.
             stage_cold_moe(lw, l, T, d_topk_ids, d_topk_pool_ids);
             if (T <= 8 && (D % 32) == 0 && (inter % 32) == 0 && (sh_inter % 8) == 0) {
-                launch_qwen4_moe_shared_nvfp4(
-                    d_mixed, d_topk_pool_ids, d_topk_weights,
-                    pool_w_gate, pool_w_gate_sc, pool_w_gate_gs,
-                    pool_w_up,   pool_w_up_sc,   pool_w_up_gs,
-                    pool_w_down, pool_w_down_sc, pool_w_down_gs,
-                    lw.shared_gate_proj, lw.shared_up_proj, lw.shared_down_proj, lw.shared_expert_gate,
-                    d_moe_act, d_shared_gate, d_shared_glogit, nullptr,
-                    cur_hyper, cur_hc_inj, hc, T, D, inter, sh_inter, K, stream, 0, cold_pool_slots);
+                if (lw.moe_is_fp8) {
+                    launch_qwen4_moe_shared_fp8(
+                        d_mixed, d_topk_pool_ids, d_topk_weights,
+                        pool_w_gate, reinterpret_cast<const float*>(pool_w_gate_sc),
+                        pool_w_up,   reinterpret_cast<const float*>(pool_w_up_sc),
+                        pool_w_down, reinterpret_cast<const float*>(pool_w_down_sc),
+                        lw.shared_gate_proj, lw.shared_up_proj, lw.shared_down_proj, lw.shared_expert_gate,
+                        d_moe_act, d_shared_gate, d_shared_glogit, nullptr,
+                        cur_hyper, cur_hc_inj, hc, T, D, inter, sh_inter, K, stream, 0, cold_pool_slots,
+                        fast_fp8 ? lw.shared_gate_fp4.fp4 : nullptr, fast_fp8 ? lw.shared_gate_fp4.sc : nullptr, lw.shared_gate_fp4.global_scale,
+                        fast_fp8 ? lw.shared_up_fp4.fp4 : nullptr, fast_fp8 ? lw.shared_up_fp4.sc : nullptr, lw.shared_up_fp4.global_scale,
+                        fast_fp8 ? lw.shared_down_fp4.fp4 : nullptr, fast_fp8 ? lw.shared_down_fp4.sc : nullptr, lw.shared_down_fp4.global_scale);
+                } else {
+                    launch_qwen4_moe_shared_nvfp4(
+                        d_mixed, d_topk_pool_ids, d_topk_weights,
+                        pool_w_gate, pool_w_gate_sc, pool_w_gate_gs,
+                        pool_w_up,   pool_w_up_sc,   pool_w_up_gs,
+                        pool_w_down, pool_w_down_sc, pool_w_down_gs,
+                        lw.shared_gate_proj, lw.shared_up_proj, lw.shared_down_proj, lw.shared_expert_gate,
+                        d_moe_act, d_shared_gate, d_shared_glogit, nullptr,
+                        cur_hyper, cur_hc_inj, hc, T, D, inter, sh_inter, K, stream, 0, cold_pool_slots);
+                }
             } else if (T >= 32) {
-                // Pool-aware grouped prefill: the grouped path is generic over the
-                // "expert index" — feeding the pool-slot ids (d_topk_pool_ids) and
-                // the pool weight arrays, with e_count = cold_pool_slots, groups
-                // tokens by slot and reads pool_w_*[slot] (cold_*_w_one stride ==
-                // the grouped kernel's e*inter*(D/2) layout). Routes the routed
-                // experts through the WMMA/MFMA grouped GEMM instead of the
-                // per-token kernel.
-                launch_qwen4_moe_nvfp4_prefill(
-                    d_mixed, d_topk_pool_ids, d_topk_weights,
-                    pool_w_gate, pool_w_gate_sc, pool_w_gate_gs,
-                    pool_w_up,   pool_w_up_sc,   pool_w_up_gs,
-                    pool_w_down, pool_w_down_sc, pool_w_down_gs,
-                    d_moe_exp_counts, d_moe_exp_offsets, d_moe_exp_cursors,
-                    d_moe_sorted_tk, d_moe_tk_to_sorted,
-                    d_moe_x_sorted, d_moe_act, d_moe_down_sorted,
-                    d_sub_out, T, cold_pool_slots, D, inter, K, stream, 0, cold_pool_slots, d_moe_tile_buf);
+                if (lw.moe_is_fp8) {
+                    launch_qwen4_moe_fp8_prefill(
+                        d_mixed, d_topk_pool_ids, d_topk_weights,
+                        pool_w_gate, reinterpret_cast<const float*>(pool_w_gate_sc),
+                        pool_w_up,   reinterpret_cast<const float*>(pool_w_up_sc),
+                        pool_w_down, reinterpret_cast<const float*>(pool_w_down_sc),
+                        d_moe_exp_counts, d_moe_exp_offsets, d_moe_exp_cursors,
+                        d_moe_sorted_tk, d_moe_tk_to_sorted,
+                        d_moe_x_sorted, d_moe_act, d_moe_down_sorted,
+                        d_sub_out, T, cold_pool_slots, D, inter, K, stream, 0, cold_pool_slots, d_moe_tile_buf);
+                } else {
+                    launch_qwen4_moe_nvfp4_prefill(
+                        d_mixed, d_topk_pool_ids, d_topk_weights,
+                        pool_w_gate, pool_w_gate_sc, pool_w_gate_gs,
+                        pool_w_up,   pool_w_up_sc,   pool_w_up_gs,
+                        pool_w_down, pool_w_down_sc, pool_w_down_gs,
+                        d_moe_exp_counts, d_moe_exp_offsets, d_moe_exp_cursors,
+                        d_moe_sorted_tk, d_moe_tk_to_sorted,
+                        d_moe_x_sorted, d_moe_act, d_moe_down_sorted,
+                        d_sub_out, T, cold_pool_slots, D, inter, K, stream, 0, cold_pool_slots, d_moe_tile_buf);
+                }
             } else {
-                // Small-batch fallback: plain per-token kernel against the pool.
-                launch_qwen4_moe_nvfp4(
-                    d_mixed, d_topk_pool_ids, d_topk_weights,
-                    pool_w_gate, pool_w_gate_sc, pool_w_gate_gs,
-                    pool_w_up,   pool_w_up_sc,   pool_w_up_gs,
-                    pool_w_down, pool_w_down_sc, pool_w_down_gs,
-                    d_moe_act, d_sub_out, T, D, inter, K, stream, 0, cold_pool_slots);
+                if (lw.moe_is_fp8) {
+                    launch_qwen4_moe_fp8(
+                        d_mixed, d_topk_pool_ids, d_topk_weights,
+                        pool_w_gate, reinterpret_cast<const float*>(pool_w_gate_sc),
+                        pool_w_up,   reinterpret_cast<const float*>(pool_w_up_sc),
+                        pool_w_down, reinterpret_cast<const float*>(pool_w_down_sc),
+                        d_moe_act, d_sub_out, T, D, inter, K, stream, 0, cold_pool_slots);
+                } else {
+                    launch_qwen4_moe_nvfp4(
+                        d_mixed, d_topk_pool_ids, d_topk_weights,
+                        pool_w_gate, pool_w_gate_sc, pool_w_gate_gs,
+                        pool_w_up,   pool_w_up_sc,   pool_w_up_gs,
+                        pool_w_down, pool_w_down_sc, pool_w_down_gs,
+                        d_moe_act, d_sub_out, T, D, inter, K, stream, 0, cold_pool_slots);
+                }
             }
             sync_mark(prof.moe_ms, ev0, ev1);
         } else if (T <= 8 && (D % 32) == 0 && (inter % 32) == 0 && (sh_inter % 8) == 0) {
-            launch_qwen4_moe_shared_nvfp4(
-                d_mixed, d_topk_ids, d_topk_weights,
-                lw.w_gate, lw.w_gate_sc, lw.w_gate_gs,
-                lw.w_up,   lw.w_up_sc,   lw.w_up_gs,
-                lw.w_down, lw.w_down_sc, lw.w_down_gs,
-                lw.shared_gate_proj, lw.shared_up_proj, lw.shared_down_proj, lw.shared_expert_gate,
-                d_moe_act, d_shared_gate, d_shared_glogit, nullptr,
-                cur_hyper, cur_hc_inj, hc, T, D, inter, sh_inter, K, stream, e_start_loc, e_count_loc,
-                fast_fp8 ? lw.shared_gate_fp4.fp4 : nullptr, fast_fp8 ? lw.shared_gate_fp4.sc : nullptr, lw.shared_gate_fp4.global_scale,
-                fast_fp8 ? lw.shared_up_fp4.fp4 : nullptr, fast_fp8 ? lw.shared_up_fp4.sc : nullptr, lw.shared_up_fp4.global_scale,
-                fast_fp8 ? lw.shared_down_fp4.fp4 : nullptr, fast_fp8 ? lw.shared_down_fp4.sc : nullptr, lw.shared_down_fp4.global_scale);
+            if (lw.moe_is_fp8) {
+                launch_qwen4_moe_shared_fp8(
+                    d_mixed, d_topk_ids, d_topk_weights,
+                    lw.w_gate, reinterpret_cast<const float*>(lw.w_gate_sc),
+                    lw.w_up,   reinterpret_cast<const float*>(lw.w_up_sc),
+                    lw.w_down, reinterpret_cast<const float*>(lw.w_down_sc),
+                    lw.shared_gate_proj, lw.shared_up_proj, lw.shared_down_proj, lw.shared_expert_gate,
+                    d_moe_act, d_shared_gate, d_shared_glogit, nullptr,
+                    cur_hyper, cur_hc_inj, hc, T, D, inter, sh_inter, K, stream, e_start_loc, e_count_loc,
+                    fast_fp8 ? lw.shared_gate_fp4.fp4 : nullptr, fast_fp8 ? lw.shared_gate_fp4.sc : nullptr, lw.shared_gate_fp4.global_scale,
+                    fast_fp8 ? lw.shared_up_fp4.fp4 : nullptr, fast_fp8 ? lw.shared_up_fp4.sc : nullptr, lw.shared_up_fp4.global_scale,
+                    fast_fp8 ? lw.shared_down_fp4.fp4 : nullptr, fast_fp8 ? lw.shared_down_fp4.sc : nullptr, lw.shared_down_fp4.global_scale);
+            } else {
+                launch_qwen4_moe_shared_nvfp4(
+                    d_mixed, d_topk_ids, d_topk_weights,
+                    lw.w_gate, lw.w_gate_sc, lw.w_gate_gs,
+                    lw.w_up,   lw.w_up_sc,   lw.w_up_gs,
+                    lw.w_down, lw.w_down_sc, lw.w_down_gs,
+                    lw.shared_gate_proj, lw.shared_up_proj, lw.shared_down_proj, lw.shared_expert_gate,
+                    d_moe_act, d_shared_gate, d_shared_glogit, nullptr,
+                    cur_hyper, cur_hc_inj, hc, T, D, inter, sh_inter, K, stream, e_start_loc, e_count_loc,
+                    fast_fp8 ? lw.shared_gate_fp4.fp4 : nullptr, fast_fp8 ? lw.shared_gate_fp4.sc : nullptr, lw.shared_gate_fp4.global_scale,
+                    fast_fp8 ? lw.shared_up_fp4.fp4 : nullptr, fast_fp8 ? lw.shared_up_fp4.sc : nullptr, lw.shared_up_fp4.global_scale,
+                    fast_fp8 ? lw.shared_down_fp4.fp4 : nullptr, fast_fp8 ? lw.shared_down_fp4.sc : nullptr, lw.shared_down_fp4.global_scale);
+            }
             sync_mark(prof.moe_ms, ev0, ev1);
         } else {
             if (T >= 32) {
-                launch_qwen4_moe_nvfp4_prefill(
-                    d_mixed, d_topk_ids, d_topk_weights,
-                    lw.w_gate, lw.w_gate_sc, lw.w_gate_gs,
-                    lw.w_up,   lw.w_up_sc,   lw.w_up_gs,
-                    lw.w_down, lw.w_down_sc, lw.w_down_gs,
-                    d_moe_exp_counts, d_moe_exp_offsets, d_moe_exp_cursors,
-                    d_moe_sorted_tk, d_moe_tk_to_sorted,
-                    d_moe_x_sorted, d_moe_act, d_moe_down_sorted,
-                    d_sub_out, T, E, D, inter, K, stream, e_start_loc, e_count_loc, d_moe_tile_buf);
+                if (lw.moe_is_fp8) {
+                    launch_qwen4_moe_fp8_prefill(
+                        d_mixed, d_topk_ids, d_topk_weights,
+                        lw.w_gate, reinterpret_cast<const float*>(lw.w_gate_sc),
+                        lw.w_up,   reinterpret_cast<const float*>(lw.w_up_sc),
+                        lw.w_down, reinterpret_cast<const float*>(lw.w_down_sc),
+                        d_moe_exp_counts, d_moe_exp_offsets, d_moe_exp_cursors,
+                        d_moe_sorted_tk, d_moe_tk_to_sorted,
+                        d_moe_x_sorted, d_moe_act, d_moe_down_sorted,
+                        d_sub_out, T, E, D, inter, K, stream, e_start_loc, e_count_loc, d_moe_tile_buf);
+                } else {
+                    launch_qwen4_moe_nvfp4_prefill(
+                        d_mixed, d_topk_ids, d_topk_weights,
+                        lw.w_gate, lw.w_gate_sc, lw.w_gate_gs,
+                        lw.w_up,   lw.w_up_sc,   lw.w_up_gs,
+                        lw.w_down, lw.w_down_sc, lw.w_down_gs,
+                        d_moe_exp_counts, d_moe_exp_offsets, d_moe_exp_cursors,
+                        d_moe_sorted_tk, d_moe_tk_to_sorted,
+                        d_moe_x_sorted, d_moe_act, d_moe_down_sorted,
+                        d_sub_out, T, E, D, inter, K, stream, e_start_loc, e_count_loc, d_moe_tile_buf);
+                }
             } else {
-                launch_qwen4_moe_nvfp4(
-                    d_mixed, d_topk_ids, d_topk_weights,
-                    lw.w_gate, lw.w_gate_sc, lw.w_gate_gs,
-                    lw.w_up,   lw.w_up_sc,   lw.w_up_gs,
-                    lw.w_down, lw.w_down_sc, lw.w_down_gs,
-                    d_moe_act, d_sub_out, T, D, inter, K, stream, e_start_loc, e_count_loc);
+                if (lw.moe_is_fp8) {
+                    launch_qwen4_moe_fp8(
+                        d_mixed, d_topk_ids, d_topk_weights,
+                        lw.w_gate, reinterpret_cast<const float*>(lw.w_gate_sc),
+                        lw.w_up,   reinterpret_cast<const float*>(lw.w_up_sc),
+                        lw.w_down, reinterpret_cast<const float*>(lw.w_down_sc),
+                        d_moe_act, d_sub_out, T, D, inter, K, stream, e_start_loc, e_count_loc);
+                } else {
+                    launch_qwen4_moe_nvfp4(
+                        d_mixed, d_topk_ids, d_topk_weights,
+                        lw.w_gate, lw.w_gate_sc, lw.w_gate_gs,
+                        lw.w_up,   lw.w_up_sc,   lw.w_up_gs,
+                        lw.w_down, lw.w_down_sc, lw.w_down_gs,
+                        d_moe_act, d_sub_out, T, D, inter, K, stream, e_start_loc, e_count_loc);
+                }
             }
             sync_mark(prof.moe_ms, ev0, ev1);
         }
@@ -3774,24 +3849,47 @@ void Qwen4Model::forward_decode_step_gpu(int slot_id) {
         gemm_bf16(T, E, D, d_mixed, lw.moe_gate, d_router_logits);
         launch_qwen4_moe_router(d_router_logits, d_topk_ids, d_topk_weights, T, E, K, cfg.norm_topk_prob, stream);
         if ((D % 32) == 0 && (inter % 32) == 0 && (sh_inter % 8) == 0) {
-            launch_qwen4_moe_shared_nvfp4(
-                d_mixed, d_topk_ids, d_topk_weights,
-                lw.w_gate, lw.w_gate_sc, lw.w_gate_gs,
-                lw.w_up,   lw.w_up_sc,   lw.w_up_gs,
-                lw.w_down, lw.w_down_sc, lw.w_down_gs,
-                lw.shared_gate_proj, lw.shared_up_proj, lw.shared_down_proj, lw.shared_expert_gate,
-                d_moe_act, d_shared_gate, d_shared_glogit, nullptr,
-                cur_hyper, cur_hc_inj, hc, T, D, inter, sh_inter, K, stream, e_start_loc, e_count_loc,
-                fast_fp8 ? lw.shared_gate_fp4.fp4 : nullptr, fast_fp8 ? lw.shared_gate_fp4.sc : nullptr, lw.shared_gate_fp4.global_scale,
-                fast_fp8 ? lw.shared_up_fp4.fp4 : nullptr, fast_fp8 ? lw.shared_up_fp4.sc : nullptr, lw.shared_up_fp4.global_scale,
-                fast_fp8 ? lw.shared_down_fp4.fp4 : nullptr, fast_fp8 ? lw.shared_down_fp4.sc : nullptr, lw.shared_down_fp4.global_scale);
+            if (lw.moe_is_fp8) {
+                launch_qwen4_moe_shared_fp8(
+                    d_mixed, d_topk_ids, d_topk_weights,
+                    lw.w_gate, reinterpret_cast<const float*>(lw.w_gate_sc),
+                    lw.w_up,   reinterpret_cast<const float*>(lw.w_up_sc),
+                    lw.w_down, reinterpret_cast<const float*>(lw.w_down_sc),
+                    lw.shared_gate_proj, lw.shared_up_proj, lw.shared_down_proj, lw.shared_expert_gate,
+                    d_moe_act, d_shared_gate, d_shared_glogit, nullptr,
+                    cur_hyper, cur_hc_inj, hc, T, D, inter, sh_inter, K, stream, e_start_loc, e_count_loc,
+                    fast_fp8 ? lw.shared_gate_fp4.fp4 : nullptr, fast_fp8 ? lw.shared_gate_fp4.sc : nullptr, lw.shared_gate_fp4.global_scale,
+                    fast_fp8 ? lw.shared_up_fp4.fp4 : nullptr, fast_fp8 ? lw.shared_up_fp4.sc : nullptr, lw.shared_up_fp4.global_scale,
+                    fast_fp8 ? lw.shared_down_fp4.fp4 : nullptr, fast_fp8 ? lw.shared_down_fp4.sc : nullptr, lw.shared_down_fp4.global_scale);
+            } else {
+                launch_qwen4_moe_shared_nvfp4(
+                    d_mixed, d_topk_ids, d_topk_weights,
+                    lw.w_gate, lw.w_gate_sc, lw.w_gate_gs,
+                    lw.w_up,   lw.w_up_sc,   lw.w_up_gs,
+                    lw.w_down, lw.w_down_sc, lw.w_down_gs,
+                    lw.shared_gate_proj, lw.shared_up_proj, lw.shared_down_proj, lw.shared_expert_gate,
+                    d_moe_act, d_shared_gate, d_shared_glogit, nullptr,
+                    cur_hyper, cur_hc_inj, hc, T, D, inter, sh_inter, K, stream, e_start_loc, e_count_loc,
+                    fast_fp8 ? lw.shared_gate_fp4.fp4 : nullptr, fast_fp8 ? lw.shared_gate_fp4.sc : nullptr, lw.shared_gate_fp4.global_scale,
+                    fast_fp8 ? lw.shared_up_fp4.fp4 : nullptr, fast_fp8 ? lw.shared_up_fp4.sc : nullptr, lw.shared_up_fp4.global_scale,
+                    fast_fp8 ? lw.shared_down_fp4.fp4 : nullptr, fast_fp8 ? lw.shared_down_fp4.sc : nullptr, lw.shared_down_fp4.global_scale);
+            }
         } else {
-            launch_qwen4_moe_nvfp4(
-                d_mixed, d_topk_ids, d_topk_weights,
-                lw.w_gate, lw.w_gate_sc, lw.w_gate_gs,
-                lw.w_up,   lw.w_up_sc,   lw.w_up_gs,
-                lw.w_down, lw.w_down_sc, lw.w_down_gs,
-                d_moe_act, d_sub_out, T, D, inter, K, stream, e_start_loc, e_count_loc);
+            if (lw.moe_is_fp8) {
+                launch_qwen4_moe_fp8(
+                    d_mixed, d_topk_ids, d_topk_weights,
+                    lw.w_gate, reinterpret_cast<const float*>(lw.w_gate_sc),
+                    lw.w_up,   reinterpret_cast<const float*>(lw.w_up_sc),
+                    lw.w_down, reinterpret_cast<const float*>(lw.w_down_sc),
+                    d_moe_act, d_sub_out, T, D, inter, K, stream, e_start_loc, e_count_loc);
+            } else {
+                launch_qwen4_moe_nvfp4(
+                    d_mixed, d_topk_ids, d_topk_weights,
+                    lw.w_gate, lw.w_gate_sc, lw.w_gate_gs,
+                    lw.w_up,   lw.w_up_sc,   lw.w_up_gs,
+                    lw.w_down, lw.w_down_sc, lw.w_down_gs,
+                    d_moe_act, d_sub_out, T, D, inter, K, stream, e_start_loc, e_count_loc);
+            }
             linear_proj(T, sh_inter, D, d_mixed, lw.shared_gate_proj, lw.shared_gate_fp4, d_shared_gate);
             linear_proj(T, sh_inter, D, d_mixed, lw.shared_up_proj, lw.shared_up_fp4, d_shared_up);
             launch_qwen4_swiglu(d_shared_gate, d_shared_up, d_shared_gate, sh_inter, stream);
@@ -4218,24 +4316,47 @@ void Qwen4Model::forward_verify_step_gpu(int slot_id, int L) {
         gemm_bf16(T, E, D, d_mixed, lw.moe_gate, d_router_logits);
         launch_qwen4_moe_router(d_router_logits, d_topk_ids, d_topk_weights, T, E, K, cfg.norm_topk_prob, stream);
         if (T <= 8 && (D % 32) == 0 && (inter % 32) == 0 && (sh_inter % 8) == 0) {
-            launch_qwen4_moe_shared_nvfp4(
-                d_mixed, d_topk_ids, d_topk_weights,
-                lw.w_gate, lw.w_gate_sc, lw.w_gate_gs,
-                lw.w_up,   lw.w_up_sc,   lw.w_up_gs,
-                lw.w_down, lw.w_down_sc, lw.w_down_gs,
-                lw.shared_gate_proj, lw.shared_up_proj, lw.shared_down_proj, lw.shared_expert_gate,
-                d_moe_act, d_shared_gate, d_shared_glogit, nullptr,
-                cur_hyper, cur_hc_inj, hc, T, D, inter, sh_inter, K, stream, e_start_loc, e_count_loc,
-                fast_fp8 ? lw.shared_gate_fp4.fp4 : nullptr, fast_fp8 ? lw.shared_gate_fp4.sc : nullptr, lw.shared_gate_fp4.global_scale,
-                fast_fp8 ? lw.shared_up_fp4.fp4 : nullptr, fast_fp8 ? lw.shared_up_fp4.sc : nullptr, lw.shared_up_fp4.global_scale,
-                fast_fp8 ? lw.shared_down_fp4.fp4 : nullptr, fast_fp8 ? lw.shared_down_fp4.sc : nullptr, lw.shared_down_fp4.global_scale);
+            if (lw.moe_is_fp8) {
+                launch_qwen4_moe_shared_fp8(
+                    d_mixed, d_topk_ids, d_topk_weights,
+                    lw.w_gate, reinterpret_cast<const float*>(lw.w_gate_sc),
+                    lw.w_up,   reinterpret_cast<const float*>(lw.w_up_sc),
+                    lw.w_down, reinterpret_cast<const float*>(lw.w_down_sc),
+                    lw.shared_gate_proj, lw.shared_up_proj, lw.shared_down_proj, lw.shared_expert_gate,
+                    d_moe_act, d_shared_gate, d_shared_glogit, nullptr,
+                    cur_hyper, cur_hc_inj, hc, T, D, inter, sh_inter, K, stream, e_start_loc, e_count_loc,
+                    fast_fp8 ? lw.shared_gate_fp4.fp4 : nullptr, fast_fp8 ? lw.shared_gate_fp4.sc : nullptr, lw.shared_gate_fp4.global_scale,
+                    fast_fp8 ? lw.shared_up_fp4.fp4 : nullptr, fast_fp8 ? lw.shared_up_fp4.sc : nullptr, lw.shared_up_fp4.global_scale,
+                    fast_fp8 ? lw.shared_down_fp4.fp4 : nullptr, fast_fp8 ? lw.shared_down_fp4.sc : nullptr, lw.shared_down_fp4.global_scale);
+            } else {
+                launch_qwen4_moe_shared_nvfp4(
+                    d_mixed, d_topk_ids, d_topk_weights,
+                    lw.w_gate, lw.w_gate_sc, lw.w_gate_gs,
+                    lw.w_up,   lw.w_up_sc,   lw.w_up_gs,
+                    lw.w_down, lw.w_down_sc, lw.w_down_gs,
+                    lw.shared_gate_proj, lw.shared_up_proj, lw.shared_down_proj, lw.shared_expert_gate,
+                    d_moe_act, d_shared_gate, d_shared_glogit, nullptr,
+                    cur_hyper, cur_hc_inj, hc, T, D, inter, sh_inter, K, stream, e_start_loc, e_count_loc,
+                    fast_fp8 ? lw.shared_gate_fp4.fp4 : nullptr, fast_fp8 ? lw.shared_gate_fp4.sc : nullptr, lw.shared_gate_fp4.global_scale,
+                    fast_fp8 ? lw.shared_up_fp4.fp4 : nullptr, fast_fp8 ? lw.shared_up_fp4.sc : nullptr, lw.shared_up_fp4.global_scale,
+                    fast_fp8 ? lw.shared_down_fp4.fp4 : nullptr, fast_fp8 ? lw.shared_down_fp4.sc : nullptr, lw.shared_down_fp4.global_scale);
+            }
         } else {
-            launch_qwen4_moe_nvfp4(
-                d_mixed, d_topk_ids, d_topk_weights,
-                lw.w_gate, lw.w_gate_sc, lw.w_gate_gs,
-                lw.w_up,   lw.w_up_sc,   lw.w_up_gs,
-                lw.w_down, lw.w_down_sc, lw.w_down_gs,
-                d_moe_act, d_sub_out, T, D, inter, K, stream, e_start_loc, e_count_loc);
+            if (lw.moe_is_fp8) {
+                launch_qwen4_moe_fp8(
+                    d_mixed, d_topk_ids, d_topk_weights,
+                    lw.w_gate, reinterpret_cast<const float*>(lw.w_gate_sc),
+                    lw.w_up,   reinterpret_cast<const float*>(lw.w_up_sc),
+                    lw.w_down, reinterpret_cast<const float*>(lw.w_down_sc),
+                    d_moe_act, d_sub_out, T, D, inter, K, stream, e_start_loc, e_count_loc);
+            } else {
+                launch_qwen4_moe_nvfp4(
+                    d_mixed, d_topk_ids, d_topk_weights,
+                    lw.w_gate, lw.w_gate_sc, lw.w_gate_gs,
+                    lw.w_up,   lw.w_up_sc,   lw.w_up_gs,
+                    lw.w_down, lw.w_down_sc, lw.w_down_gs,
+                    d_moe_act, d_sub_out, T, D, inter, K, stream, e_start_loc, e_count_loc);
+            }
             linear_proj(T, sh_inter, D, d_mixed, lw.shared_gate_proj, lw.shared_gate_fp4, d_shared_gate);
             linear_proj(T, sh_inter, D, d_mixed, lw.shared_up_proj, lw.shared_up_fp4, d_shared_up);
             launch_qwen4_swiglu(d_shared_gate, d_shared_up, d_shared_gate, T * sh_inter, stream);
@@ -5031,67 +5152,136 @@ void Qwen4Model::forward_batch_hidden_gpu(
             gemm_bf16(T, E, D, d_mixed, lw.moe_gate, d_router_logits);
             launch_qwen4_moe_router(d_router_logits, d_topk_ids, d_topk_weights, T, E, K, cfg.norm_topk_prob, stream);
             if (lw.moe_cold) {
-                // Cold-MoE batch path: stage routed experts through the shared pool.
                 stage_cold_moe(lw, l, T, d_topk_ids, d_topk_pool_ids);
                 if (T <= 64 && (D % 32) == 0 && (inter % 32) == 0 && (sh_inter % 8) == 0) {
-                    launch_qwen4_moe_shared_nvfp4(
-                        d_mixed, d_topk_pool_ids, d_topk_weights,
-                        pool_w_gate, pool_w_gate_sc, pool_w_gate_gs,
-                        pool_w_up,   pool_w_up_sc,   pool_w_up_gs,
-                        pool_w_down, pool_w_down_sc, pool_w_down_gs,
-                        lw.shared_gate_proj, lw.shared_up_proj, lw.shared_down_proj, lw.shared_expert_gate,
-                        d_moe_act, d_shared_gate, d_shared_glogit, nullptr,
-                        cur_hyper, cur_hc_inj, hc, T, D, inter, sh_inter, K, stream, 0, cold_pool_slots);
+                    if (lw.moe_is_fp8) {
+                        launch_qwen4_moe_shared_fp8(
+                            d_mixed, d_topk_pool_ids, d_topk_weights,
+                            pool_w_gate, reinterpret_cast<const float*>(pool_w_gate_sc),
+                            pool_w_up,   reinterpret_cast<const float*>(pool_w_up_sc),
+                            pool_w_down, reinterpret_cast<const float*>(pool_w_down_sc),
+                            lw.shared_gate_proj, lw.shared_up_proj, lw.shared_down_proj, lw.shared_expert_gate,
+                            d_moe_act, d_shared_gate, d_shared_glogit, nullptr,
+                            cur_hyper, cur_hc_inj, hc, T, D, inter, sh_inter, K, stream, 0, cold_pool_slots,
+                            fast_fp8 ? lw.shared_gate_fp4.fp4 : nullptr, fast_fp8 ? lw.shared_gate_fp4.sc : nullptr, lw.shared_gate_fp4.global_scale,
+                            fast_fp8 ? lw.shared_up_fp4.fp4 : nullptr, fast_fp8 ? lw.shared_up_fp4.sc : nullptr, lw.shared_up_fp4.global_scale,
+                            fast_fp8 ? lw.shared_down_fp4.fp4 : nullptr, fast_fp8 ? lw.shared_down_fp4.sc : nullptr, lw.shared_down_fp4.global_scale);
+                    } else {
+                        launch_qwen4_moe_shared_nvfp4(
+                            d_mixed, d_topk_pool_ids, d_topk_weights,
+                            pool_w_gate, pool_w_gate_sc, pool_w_gate_gs,
+                            pool_w_up,   pool_w_up_sc,   pool_w_up_gs,
+                            pool_w_down, pool_w_down_sc, pool_w_down_gs,
+                            lw.shared_gate_proj, lw.shared_up_proj, lw.shared_down_proj, lw.shared_expert_gate,
+                            d_moe_act, d_shared_gate, d_shared_glogit, nullptr,
+                            cur_hyper, cur_hc_inj, hc, T, D, inter, sh_inter, K, stream, 0, cold_pool_slots);
+                    }
                 } else if (T >= 32) {
-                    launch_qwen4_moe_nvfp4_prefill(
-                        d_mixed, d_topk_pool_ids, d_topk_weights,
-                        pool_w_gate, pool_w_gate_sc, pool_w_gate_gs,
-                        pool_w_up,   pool_w_up_sc,   pool_w_up_gs,
-                        pool_w_down, pool_w_down_sc, pool_w_down_gs,
-                        d_moe_exp_counts, d_moe_exp_offsets, d_moe_exp_cursors,
-                        d_moe_sorted_tk, d_moe_tk_to_sorted,
-                        d_moe_x_sorted, d_moe_act, d_moe_down_sorted,
-                        d_sub_out, T, cold_pool_slots, D, inter, K, stream, 0, cold_pool_slots, d_moe_tile_buf);
+                    if (lw.moe_is_fp8) {
+                        launch_qwen4_moe_fp8_prefill(
+                            d_mixed, d_topk_pool_ids, d_topk_weights,
+                            pool_w_gate, reinterpret_cast<const float*>(pool_w_gate_sc),
+                            pool_w_up,   reinterpret_cast<const float*>(pool_w_up_sc),
+                            pool_w_down, reinterpret_cast<const float*>(pool_w_down_sc),
+                            d_moe_exp_counts, d_moe_exp_offsets, d_moe_exp_cursors,
+                            d_moe_sorted_tk, d_moe_tk_to_sorted,
+                            d_moe_x_sorted, d_moe_act, d_moe_down_sorted,
+                            d_sub_out, T, cold_pool_slots, D, inter, K, stream, 0, cold_pool_slots, d_moe_tile_buf);
+                    } else {
+                        launch_qwen4_moe_nvfp4_prefill(
+                            d_mixed, d_topk_pool_ids, d_topk_weights,
+                            pool_w_gate, pool_w_gate_sc, pool_w_gate_gs,
+                            pool_w_up,   pool_w_up_sc,   pool_w_up_gs,
+                            pool_w_down, pool_w_down_sc, pool_w_down_gs,
+                            d_moe_exp_counts, d_moe_exp_offsets, d_moe_exp_cursors,
+                            d_moe_sorted_tk, d_moe_tk_to_sorted,
+                            d_moe_x_sorted, d_moe_act, d_moe_down_sorted,
+                            d_sub_out, T, cold_pool_slots, D, inter, K, stream, 0, cold_pool_slots, d_moe_tile_buf);
+                    }
                 } else {
-                    launch_qwen4_moe_nvfp4(
-                        d_mixed, d_topk_pool_ids, d_topk_weights,
-                        pool_w_gate, pool_w_gate_sc, pool_w_gate_gs,
-                        pool_w_up,   pool_w_up_sc,   pool_w_up_gs,
-                        pool_w_down, pool_w_down_sc, pool_w_down_gs,
-                        d_moe_act, d_sub_out, T, D, inter, K, stream, 0, cold_pool_slots);
+                    if (lw.moe_is_fp8) {
+                        launch_qwen4_moe_fp8(
+                            d_mixed, d_topk_pool_ids, d_topk_weights,
+                            pool_w_gate, reinterpret_cast<const float*>(pool_w_gate_sc),
+                            pool_w_up,   reinterpret_cast<const float*>(pool_w_up_sc),
+                            pool_w_down, reinterpret_cast<const float*>(pool_w_down_sc),
+                            d_moe_act, d_sub_out, T, D, inter, K, stream, 0, cold_pool_slots);
+                    } else {
+                        launch_qwen4_moe_nvfp4(
+                            d_mixed, d_topk_pool_ids, d_topk_weights,
+                            pool_w_gate, pool_w_gate_sc, pool_w_gate_gs,
+                            pool_w_up,   pool_w_up_sc,   pool_w_up_gs,
+                            pool_w_down, pool_w_down_sc, pool_w_down_gs,
+                            d_moe_act, d_sub_out, T, D, inter, K, stream, 0, cold_pool_slots);
+                    }
                 }
                 sync_mark(prof.moe_ms, ev0, ev1);
             } else if (T <= 64 && (D % 32) == 0 && (inter % 32) == 0 && (sh_inter % 8) == 0) {
-                launch_qwen4_moe_shared_nvfp4(
-                    d_mixed, d_topk_ids, d_topk_weights,
-                    lw.w_gate, lw.w_gate_sc, lw.w_gate_gs,
-                    lw.w_up,   lw.w_up_sc,   lw.w_up_gs,
-                    lw.w_down, lw.w_down_sc, lw.w_down_gs,
-                    lw.shared_gate_proj, lw.shared_up_proj, lw.shared_down_proj, lw.shared_expert_gate,
-                    d_moe_act, d_shared_gate, d_shared_glogit, nullptr,
-                    cur_hyper, cur_hc_inj, hc, T, D, inter, sh_inter, K, stream, e_start_loc, e_count_loc,
-                fast_fp8 ? lw.shared_gate_fp4.fp4 : nullptr, fast_fp8 ? lw.shared_gate_fp4.sc : nullptr, lw.shared_gate_fp4.global_scale,
-                fast_fp8 ? lw.shared_up_fp4.fp4 : nullptr, fast_fp8 ? lw.shared_up_fp4.sc : nullptr, lw.shared_up_fp4.global_scale,
-                fast_fp8 ? lw.shared_down_fp4.fp4 : nullptr, fast_fp8 ? lw.shared_down_fp4.sc : nullptr, lw.shared_down_fp4.global_scale);
+                if (lw.moe_is_fp8) {
+                    launch_qwen4_moe_shared_fp8(
+                        d_mixed, d_topk_ids, d_topk_weights,
+                        lw.w_gate, reinterpret_cast<const float*>(lw.w_gate_sc),
+                        lw.w_up,   reinterpret_cast<const float*>(lw.w_up_sc),
+                        lw.w_down, reinterpret_cast<const float*>(lw.w_down_sc),
+                        lw.shared_gate_proj, lw.shared_up_proj, lw.shared_down_proj, lw.shared_expert_gate,
+                        d_moe_act, d_shared_gate, d_shared_glogit, nullptr,
+                        cur_hyper, cur_hc_inj, hc, T, D, inter, sh_inter, K, stream, e_start_loc, e_count_loc,
+                        fast_fp8 ? lw.shared_gate_fp4.fp4 : nullptr, fast_fp8 ? lw.shared_gate_fp4.sc : nullptr, lw.shared_gate_fp4.global_scale,
+                        fast_fp8 ? lw.shared_up_fp4.fp4 : nullptr, fast_fp8 ? lw.shared_up_fp4.sc : nullptr, lw.shared_up_fp4.global_scale,
+                        fast_fp8 ? lw.shared_down_fp4.fp4 : nullptr, fast_fp8 ? lw.shared_down_fp4.sc : nullptr, lw.shared_down_fp4.global_scale);
+                } else {
+                    launch_qwen4_moe_shared_nvfp4(
+                        d_mixed, d_topk_ids, d_topk_weights,
+                        lw.w_gate, lw.w_gate_sc, lw.w_gate_gs,
+                        lw.w_up,   lw.w_up_sc,   lw.w_up_gs,
+                        lw.w_down, lw.w_down_sc, lw.w_down_gs,
+                        lw.shared_gate_proj, lw.shared_up_proj, lw.shared_down_proj, lw.shared_expert_gate,
+                        d_moe_act, d_shared_gate, d_shared_glogit, nullptr,
+                        cur_hyper, cur_hc_inj, hc, T, D, inter, sh_inter, K, stream, e_start_loc, e_count_loc,
+                        fast_fp8 ? lw.shared_gate_fp4.fp4 : nullptr, fast_fp8 ? lw.shared_gate_fp4.sc : nullptr, lw.shared_gate_fp4.global_scale,
+                        fast_fp8 ? lw.shared_up_fp4.fp4 : nullptr, fast_fp8 ? lw.shared_up_fp4.sc : nullptr, lw.shared_up_fp4.global_scale,
+                        fast_fp8 ? lw.shared_down_fp4.fp4 : nullptr, fast_fp8 ? lw.shared_down_fp4.sc : nullptr, lw.shared_down_fp4.global_scale);
+                }
                 sync_mark(prof.moe_ms, ev0, ev1);
             } else {
                 if (T >= 32) {
-                    launch_qwen4_moe_nvfp4_prefill(
-                        d_mixed, d_topk_ids, d_topk_weights,
-                        lw.w_gate, lw.w_gate_sc, lw.w_gate_gs,
-                        lw.w_up,   lw.w_up_sc,   lw.w_up_gs,
-                        lw.w_down, lw.w_down_sc, lw.w_down_gs,
-                        d_moe_exp_counts, d_moe_exp_offsets, d_moe_exp_cursors,
-                        d_moe_sorted_tk, d_moe_tk_to_sorted,
-                        d_moe_x_sorted, d_moe_act, d_moe_down_sorted,
-                        d_sub_out, T, E, D, inter, K, stream, e_start_loc, e_count_loc, d_moe_tile_buf);
+                    if (lw.moe_is_fp8) {
+                        launch_qwen4_moe_fp8_prefill(
+                            d_mixed, d_topk_ids, d_topk_weights,
+                            lw.w_gate, reinterpret_cast<const float*>(lw.w_gate_sc),
+                            lw.w_up,   reinterpret_cast<const float*>(lw.w_up_sc),
+                            lw.w_down, reinterpret_cast<const float*>(lw.w_down_sc),
+                            d_moe_exp_counts, d_moe_exp_offsets, d_moe_exp_cursors,
+                            d_moe_sorted_tk, d_moe_tk_to_sorted,
+                            d_moe_x_sorted, d_moe_act, d_moe_down_sorted,
+                            d_sub_out, T, E, D, inter, K, stream, e_start_loc, e_count_loc, d_moe_tile_buf);
+                    } else {
+                        launch_qwen4_moe_nvfp4_prefill(
+                            d_mixed, d_topk_ids, d_topk_weights,
+                            lw.w_gate, lw.w_gate_sc, lw.w_gate_gs,
+                            lw.w_up,   lw.w_up_sc,   lw.w_up_gs,
+                            lw.w_down, lw.w_down_sc, lw.w_down_gs,
+                            d_moe_exp_counts, d_moe_exp_offsets, d_moe_exp_cursors,
+                            d_moe_sorted_tk, d_moe_tk_to_sorted,
+                            d_moe_x_sorted, d_moe_act, d_moe_down_sorted,
+                            d_sub_out, T, E, D, inter, K, stream, e_start_loc, e_count_loc, d_moe_tile_buf);
+                    }
                 } else {
-                    launch_qwen4_moe_nvfp4(
-                        d_mixed, d_topk_ids, d_topk_weights,
-                        lw.w_gate, lw.w_gate_sc, lw.w_gate_gs,
-                        lw.w_up,   lw.w_up_sc,   lw.w_up_gs,
-                        lw.w_down, lw.w_down_sc, lw.w_down_gs,
-                        d_moe_act, d_sub_out, T, D, inter, K, stream, e_start_loc, e_count_loc);
+                    if (lw.moe_is_fp8) {
+                        launch_qwen4_moe_fp8(
+                            d_mixed, d_topk_ids, d_topk_weights,
+                            lw.w_gate, reinterpret_cast<const float*>(lw.w_gate_sc),
+                            lw.w_up,   reinterpret_cast<const float*>(lw.w_up_sc),
+                            lw.w_down, reinterpret_cast<const float*>(lw.w_down_sc),
+                            d_moe_act, d_sub_out, T, D, inter, K, stream, e_start_loc, e_count_loc);
+                    } else {
+                        launch_qwen4_moe_nvfp4(
+                            d_mixed, d_topk_ids, d_topk_weights,
+                            lw.w_gate, lw.w_gate_sc, lw.w_gate_gs,
+                            lw.w_up,   lw.w_up_sc,   lw.w_up_gs,
+                            lw.w_down, lw.w_down_sc, lw.w_down_gs,
+                            d_moe_act, d_sub_out, T, D, inter, K, stream, e_start_loc, e_count_loc);
+                    }
                 }
                 sync_mark(prof.moe_ms, ev0, ev1);
             }

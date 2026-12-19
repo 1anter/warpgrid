@@ -198,6 +198,7 @@ struct Qwen4LayerWeights {
     // are NULL and routed experts stream from disk through the shared VRAM pool.
     // Mirrors lw.moe_cold / lw.cold_experts in the Metal backend.
     bool moe_cold = false;
+    bool moe_is_fp8 = false;
     std::vector<Qwen4ColdExpertSlices> cold_experts; // [E] disk slices
     int cold_layer_base = 0;  // global expert index base for the RAM tier (layer * E)
 };
@@ -397,6 +398,7 @@ public:
     // Cold-MoE expert streaming (WARPGRID_Q4_COLD_MOE=1): shared VRAM pool of
     // routed experts, LRU-managed, fed from disk slices on miss.
     bool cold_moe_active = false;
+    bool moe_is_fp8 = false;
     int cold_pool_slots = 0;
     Qwen4ColdExpertLru cold_lru;
     // Pool device buffers, contiguous [S slots] so kernels index e * stride unchanged.

@@ -427,6 +427,405 @@ __global__ __launch_bounds__(256) void qwen4_moe_packed_wmma_gfx1100_kernel(
 #endif
 }
 
+__device__ __forceinline__ short q4_fp8_e4m3_to_bf16_bits(uint8_t b) {
+    return (short)(uint16_t)(__float_as_uint(q4_fp8_e4m3_to_f32(b)) >> 16);
+}
+
+__device__ __forceinline__ q4_s16x16_t q4_unpack16_fp8_bf16(uint4 w) {
+    q4_s16x16_t out;
+    short* dst = reinterpret_cast<short*>(&out);
+    const uint32_t words[4] = {w.x, w.y, w.z, w.w};
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        uint32_t v = words[i];
+        dst[i * 4 + 0] = q4_fp8_e4m3_to_bf16_bits((uint8_t)(v & 0xFFu));
+        dst[i * 4 + 1] = q4_fp8_e4m3_to_bf16_bits((uint8_t)((v >> 8) & 0xFFu));
+        dst[i * 4 + 2] = q4_fp8_e4m3_to_bf16_bits((uint8_t)((v >> 16) & 0xFFu));
+        dst[i * 4 + 3] = q4_fp8_e4m3_to_bf16_bits((uint8_t)(v >> 24));
+    }
+    return out;
+}
+
+__device__ __forceinline__ q4_bf16x8_t q4_unpack8_fp8_bf16(uint2 w) {
+    q4_bf16x8_t out;
+    short* dst = reinterpret_cast<short*>(&out);
+    const uint32_t words[2] = {w.x, w.y};
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        uint32_t v = words[i];
+        dst[i * 4 + 0] = q4_fp8_e4m3_to_bf16_bits((uint8_t)(v & 0xFFu));
+        dst[i * 4 + 1] = q4_fp8_e4m3_to_bf16_bits((uint8_t)((v >> 8) & 0xFFu));
+        dst[i * 4 + 2] = q4_fp8_e4m3_to_bf16_bits((uint8_t)((v >> 16) & 0xFFu));
+        dst[i * 4 + 3] = q4_fp8_e4m3_to_bf16_bits((uint8_t)(v >> 24));
+    }
+    return out;
+}
+
+__device__ __forceinline__ q4_s16x16_t q4_unpack16_fp8_bf16_lut(uint4 w, const short* __restrict__ lut) {
+    q4_s16x16_t out;
+    short* dst = reinterpret_cast<short*>(&out);
+    const uint32_t words[4] = {w.x, w.y, w.z, w.w};
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        uint32_t v = words[i];
+        dst[i * 4 + 0] = lut[v & 0xFFu];
+        dst[i * 4 + 1] = lut[(v >> 8) & 0xFFu];
+        dst[i * 4 + 2] = lut[(v >> 16) & 0xFFu];
+        dst[i * 4 + 3] = lut[v >> 24];
+    }
+    return out;
+}
+
+__device__ __forceinline__ q4_bf16x8_t q4_unpack8_fp8_bf16_lut(uint2 w, const short* __restrict__ lut) {
+    q4_bf16x8_t out;
+    short* dst = reinterpret_cast<short*>(&out);
+    const uint32_t words[2] = {w.x, w.y};
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        uint32_t v = words[i];
+        dst[i * 4 + 0] = lut[v & 0xFFu];
+        dst[i * 4 + 1] = lut[(v >> 8) & 0xFFu];
+        dst[i * 4 + 2] = lut[(v >> 16) & 0xFFu];
+        dst[i * 4 + 3] = lut[v >> 24];
+    }
+    return out;
+}
+
+template<bool GateUp>
+__global__ __launch_bounds__(256) void qwen4_moe_fp8_packed_wmma_gfx1100_kernel(
+    const __hip_bfloat16* __restrict__ input, const int32_t* __restrict__ num_tiles,
+    const int32_t* __restrict__ experts, const int32_t* __restrict__ offsets,
+    const int32_t* __restrict__ lengths,
+    const uint8_t* __restrict__ w_fp8, const float* __restrict__ w_sc,
+    const uint8_t* __restrict__ up_fp8, const float* __restrict__ up_sc,
+    __hip_bfloat16* __restrict__ output, int K, int N) {
+#if Q4_IS_RDNA_WMMA
+    const int tile = blockIdx.y;
+    if (tile >= *num_tiles) return;
+    const int e = experts[tile], start = offsets[tile], len = lengths[tile];
+    const int tid = threadIdx.x, lane = tid & 31, ml = lane & 15, half = lane >> 4;
+    const int n_blk = blockIdx.x;
+    const int col = n_blk * 128 + (tid >> 5) * 16 + ml;
+    const int nb_K = K >> 7;
+    const int nb_N = N >> 7;
+    const uint4* w_row = reinterpret_cast<const uint4*>(w_fp8 + ((size_t)e * N + col) * K);
+    const uint4* u_row = GateUp ? reinterpret_cast<const uint4*>(up_fp8 + ((size_t)e * N + col) * K) : nullptr;
+    const float* w_sc_blk = w_sc + ((size_t)e * nb_N + n_blk) * nb_K;
+    const float* u_sc_blk = GateUp ? (up_sc + ((size_t)e * nb_N + n_blk) * nb_K) : nullptr;
+
+    __shared__ short s_fp8_lut[256];
+    s_fp8_lut[tid] = q4_fp8_e4m3_to_bf16_bits((uint8_t)tid);
+
+    q4_f32x8_t tot_acc[2] = {}, tot_up[2] = {};
+    __shared__ uint4 x[32][9];
+    const int src = start + q4_min(tid >> 3, len - 1);
+    const uint4* row = reinterpret_cast<const uint4*>(input + (size_t)src * K);
+
+    for (int kb = 0; kb < nb_K; ++kb) {
+        q4_f32x8_t blk_acc[2] = {}, blk_up[2] = {};
+        #pragma unroll
+        for (int sub = 0; sub < 2; ++sub) {
+            const int g = kb * 8 + sub * 4;
+            const uint4 data = row[g * 2 + (tid & 7)];
+            const uint4 wv0 = w_row[g + 0];
+            const uint4 wv1 = w_row[g + 1];
+            const uint4 wv2 = w_row[g + 2];
+            const uint4 wv3 = w_row[g + 3];
+            uint4 uv0{}, uv1{}, uv2{}, uv3{};
+            if constexpr (GateUp) {
+                uv0 = u_row[g + 0];
+                uv1 = u_row[g + 1];
+                uv2 = u_row[g + 2];
+                uv3 = u_row[g + 3];
+            }
+            __syncthreads();
+            x[tid >> 3][tid & 7] = data;
+            __syncthreads();
+
+            const uint4 wvs[4] = {wv0, wv1, wv2, wv3};
+            const uint4 uvs[4] = {uv0, uv1, uv2, uv3};
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint4 wv = wvs[j];
+                const uint4 uv = uvs[j];
+#if Q4_IS_GFX12_RDNA4
+                const uint2 wh = half ? make_uint2(wv.z, wv.w) : make_uint2(wv.x, wv.y);
+                const auto b = q4_unpack8_fp8_bf16_lut(wh, s_fp8_lut);
+                q4_bf16x8_t u;
+                if constexpr (GateUp) {
+                    const uint2 uh = half ? make_uint2(uv.z, uv.w) : make_uint2(uv.x, uv.y);
+                    u = q4_unpack8_fp8_bf16_lut(uh, s_fp8_lut);
+                }
+                #pragma unroll
+                for (int m = 0; m < 2; ++m) {
+                    const auto* r = x[ml + m * 16] + j * 2;
+                    const auto a = __builtin_bit_cast(q4_bf16x8_t, r[half]);
+                    blk_acc[m] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, blk_acc[m]);
+                    if constexpr (GateUp)
+                        blk_up[m] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, u, blk_up[m]);
+                }
+#else
+                const auto b = q4_unpack16_fp8_bf16_lut(wv, s_fp8_lut);
+                q4_s16x16_t u;
+                if constexpr (GateUp) u = q4_unpack16_fp8_bf16_lut(uv, s_fp8_lut);
+                #pragma unroll
+                for (int m = 0; m < 2; ++m) {
+                    struct Row16 { uint4 lo, hi; };
+                    const auto* r = x[ml + m * 16] + j * 2;
+                    const Row16 fragment{r[0], r[1]};
+                    const auto a = __builtin_bit_cast(q4_s16x16_t, fragment);
+                    blk_acc[m] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, blk_acc[m]);
+                    if constexpr (GateUp)
+                        blk_up[m] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, u, blk_up[m]);
+                }
+#endif
+            }
+        }
+        const float sw = w_sc_blk[kb];
+        const float su = GateUp ? u_sc_blk[kb] : 0.0f;
+        #pragma unroll
+        for (int m = 0; m < 2; ++m) {
+            tot_acc[m] += blk_acc[m] * sw;
+            if constexpr (GateUp) tot_up[m] += blk_up[m] * su;
+        }
+    }
+
+    #pragma unroll
+    for (int m = 0; m < 2; ++m) {
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+#if Q4_IS_GFX12_RDNA4
+            const int t = m * 16 + half * 8 + j;
+#else
+            const int t = m * 16 + 2 * j + half;
+#endif
+            if (t < len) {
+                float v = tot_acc[m][j];
+                if constexpr (GateUp) v = q4_silu(v) * tot_up[m][j];
+                output[(size_t)(start + t) * N + col] = __float2bfloat16(v);
+            }
+        }
+    }
+#else
+    (void)input; (void)num_tiles; (void)experts; (void)offsets; (void)lengths;
+    (void)w_fp8; (void)w_sc; (void)up_fp8; (void)up_sc; (void)output; (void)K; (void)N;
+#endif
+}
+
+__global__ void qwen4_moe_fp8_gate_up_grouped_wmma_gfx11_kernel(
+    const __hip_bfloat16* __restrict__ x_sorted,
+    const int32_t* __restrict__ d_num_tiles,
+    const int32_t* __restrict__ tile_expert,
+    const int32_t* __restrict__ tile_m_off,
+    const int32_t* __restrict__ tile_m_len,
+    const uint8_t* __restrict__ w_gate, const float* __restrict__ w_gate_sc,
+    const uint8_t* __restrict__ w_up,   const float* __restrict__ w_up_sc,
+    __hip_bfloat16* __restrict__ act_sorted,
+    int D, int inter) {
+#if Q4_IS_RDNA_WMMA
+    const int lane = threadIdx.x & 31;
+    const int wave = threadIdx.x >> 5;
+    const int NW   = blockDim.x >> 5;
+    const int ml   = lane & 15;
+    const int half = lane >> 4;
+
+    const int tile = blockIdx.y;
+    if (tile >= *d_num_tiles) return;
+    const int e         = tile_expert[tile];
+    const int row_start = tile_m_off[tile];
+    const int m_len     = tile_m_len[tile];
+
+    const int row       = blockIdx.x * (16 * NW) + wave * 16 + ml;
+    const bool row_ok   = (row < inter);
+    const int  safe_row = row_ok ? row : 0;
+
+    __shared__ __align__(32) short s_x[16][16];
+
+    const int nb_i = (inter + 127) >> 7;
+    const int nb_d = (D + 127) >> 7;
+    const uint4* wg4 = reinterpret_cast<const uint4*>(w_gate + ((size_t)e * inter + safe_row) * D);
+    const uint4* wu4 = reinterpret_cast<const uint4*>(w_up   + ((size_t)e * inter + safe_row) * D);
+    const float* wgs = w_gate_sc + ((size_t)e * nb_i + (safe_row >> 7)) * nb_d;
+    const float* wus = w_up_sc   + ((size_t)e * nb_i + (safe_row >> 7)) * nb_d;
+
+    q4_f32x8_t tot_g = {0,0,0,0,0,0,0,0}, tot_u = {0,0,0,0,0,0,0,0};
+    const int num_groups = D >> 4;
+    for (int kb = 0; kb < nb_d; ++kb) {
+        q4_f32x8_t blk_g = {0,0,0,0,0,0,0,0}, blk_u = {0,0,0,0,0,0,0,0};
+        const int g_begin = kb * 8;
+        const int g_end = (g_begin + 8 < num_groups) ? (g_begin + 8) : num_groups;
+        for (int g = g_begin; g < g_end; ++g) {
+            __syncthreads();
+            for (int job = threadIdx.x; job < 256; job += blockDim.x) {
+                const int tok = job >> 4, kk = job & 15;
+                short v = 0;
+                if (tok < m_len) {
+                    __hip_bfloat16 xb = x_sorted[(size_t)(row_start + tok) * D + g * 16 + kk];
+                    v = *reinterpret_cast<short*>(&xb);
+                }
+                s_x[tok][kk] = v;
+            }
+            __syncthreads();
+
+#if Q4_IS_GFX12_RDNA4
+            q4_bf16x8_t b_g, b_u;
+            if (row_ok) {
+                const uint4 pg = wg4[g], pu = wu4[g];
+                const uint2 gh = half ? make_uint2(pg.z, pg.w) : make_uint2(pg.x, pg.y);
+                const uint2 uh = half ? make_uint2(pu.z, pu.w) : make_uint2(pu.x, pu.y);
+                b_g = q4_unpack8_fp8_bf16(gh);
+                b_u = q4_unpack8_fp8_bf16(uh);
+            } else {
+                short* bg = reinterpret_cast<short*>(&b_g);
+                short* bu = reinterpret_cast<short*>(&b_u);
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) { bg[i] = 0; bu[i] = 0; }
+            }
+            q4_bf16x8_t a_x = *reinterpret_cast<const q4_bf16x8_t*>(&s_x[ml][half * 8]);
+            blk_g = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a_x, b_g, blk_g);
+            blk_u = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a_x, b_u, blk_u);
+#else
+            q4_s16x16_t b_g, b_u;
+            if (row_ok) {
+                b_g = q4_unpack16_fp8_bf16(wg4[g]);
+                b_u = q4_unpack16_fp8_bf16(wu4[g]);
+            } else {
+                short* bg = reinterpret_cast<short*>(&b_g);
+                short* bu = reinterpret_cast<short*>(&b_u);
+                #pragma unroll
+                for (int i = 0; i < 16; ++i) { bg[i] = 0; bu[i] = 0; }
+            }
+            q4_s16x16_t a_x = *reinterpret_cast<const q4_s16x16_t*>(&s_x[ml][0]);
+            blk_g = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a_x, b_g, blk_g);
+            blk_u = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a_x, b_u, blk_u);
+#endif
+        }
+        tot_g += blk_g * wgs[kb];
+        tot_u += blk_u * wus[kb];
+    }
+
+    if (row_ok) {
+        const float* ag = reinterpret_cast<const float*>(&tot_g);
+        const float* au = reinterpret_cast<const float*>(&tot_u);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+#if Q4_IS_GFX12_RDNA4
+            const int tok = half * 8 + j;
+#else
+            const int tok = 2 * j + half;
+#endif
+            if (tok < m_len) {
+                act_sorted[(size_t)(row_start + tok) * inter + row] = __float2bfloat16(q4_silu(ag[j]) * au[j]);
+            }
+        }
+    }
+#else
+    (void)x_sorted; (void)d_num_tiles; (void)tile_expert; (void)tile_m_off; (void)tile_m_len;
+    (void)w_gate; (void)w_gate_sc; (void)w_up; (void)w_up_sc; (void)act_sorted; (void)D; (void)inter;
+#endif
+}
+
+__global__ void qwen4_moe_fp8_down_grouped_wmma_gfx11_kernel(
+    const __hip_bfloat16* __restrict__ act_sorted,
+    const int32_t* __restrict__ d_num_tiles,
+    const int32_t* __restrict__ tile_expert,
+    const int32_t* __restrict__ tile_m_off,
+    const int32_t* __restrict__ tile_m_len,
+    const uint8_t* __restrict__ w_down, const float* __restrict__ w_down_sc,
+    __hip_bfloat16* __restrict__ down_sorted,
+    int D, int inter) {
+#if Q4_IS_RDNA_WMMA
+    const int lane = threadIdx.x & 31;
+    const int wave = threadIdx.x >> 5;
+    const int NW   = blockDim.x >> 5;
+    const int ml   = lane & 15;
+    const int half = lane >> 4;
+
+    const int tile = blockIdx.y;
+    if (tile >= *d_num_tiles) return;
+    const int e         = tile_expert[tile];
+    const int row_start = tile_m_off[tile];
+    const int m_len     = tile_m_len[tile];
+
+    const int row       = blockIdx.x * (16 * NW) + wave * 16 + ml;
+    const bool row_ok   = (row < D);
+    const int  safe_row = row_ok ? row : 0;
+
+    __shared__ __align__(32) short s_a[16][16];
+
+    const int nb_d = (D + 127) >> 7;
+    const int nb_i = (inter + 127) >> 7;
+    const uint4* wd4 = reinterpret_cast<const uint4*>(w_down + ((size_t)e * D + safe_row) * inter);
+    const float* wds = w_down_sc + ((size_t)e * nb_d + (safe_row >> 7)) * nb_i;
+
+    q4_f32x8_t tot = {0,0,0,0,0,0,0,0};
+    const int num_groups = inter >> 4;
+    for (int kb = 0; kb < nb_i; ++kb) {
+        q4_f32x8_t blk = {0,0,0,0,0,0,0,0};
+        const int g_begin = kb * 8;
+        const int g_end = (g_begin + 8 < num_groups) ? (g_begin + 8) : num_groups;
+        for (int g = g_begin; g < g_end; ++g) {
+            __syncthreads();
+            for (int job = threadIdx.x; job < 256; job += blockDim.x) {
+                const int tok = job >> 4, kk = job & 15;
+                short v = 0;
+                if (tok < m_len) {
+                    __hip_bfloat16 ab = act_sorted[(size_t)(row_start + tok) * inter + g * 16 + kk];
+                    v = *reinterpret_cast<short*>(&ab);
+                }
+                s_a[tok][kk] = v;
+            }
+            __syncthreads();
+
+#if Q4_IS_GFX12_RDNA4
+            q4_bf16x8_t b_d;
+            if (row_ok) {
+                const uint4 pd = wd4[g];
+                const uint2 dh = half ? make_uint2(pd.z, pd.w) : make_uint2(pd.x, pd.y);
+                b_d = q4_unpack8_fp8_bf16(dh);
+            } else {
+                short* bd = reinterpret_cast<short*>(&b_d);
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) bd[i] = 0;
+            }
+            q4_bf16x8_t a_x = *reinterpret_cast<const q4_bf16x8_t*>(&s_a[ml][half * 8]);
+            blk = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a_x, b_d, blk);
+#else
+            q4_s16x16_t b_d;
+            if (row_ok) {
+                b_d = q4_unpack16_fp8_bf16(wd4[g]);
+            } else {
+                short* bd = reinterpret_cast<short*>(&b_d);
+                #pragma unroll
+                for (int i = 0; i < 16; ++i) bd[i] = 0;
+            }
+            q4_s16x16_t a_x = *reinterpret_cast<const q4_s16x16_t*>(&s_a[ml][0]);
+            blk = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a_x, b_d, blk);
+#endif
+        }
+        tot += blk * wds[kb];
+    }
+
+    if (row_ok) {
+        const float* ad = reinterpret_cast<const float*>(&tot);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+#if Q4_IS_GFX12_RDNA4
+            const int tok = half * 8 + j;
+#else
+            const int tok = 2 * j + half;
+#endif
+            if (tok < m_len) {
+                down_sorted[(size_t)(row_start + tok) * D + row] = __float2bfloat16(ad[j]);
+            }
+        }
+    }
+#else
+    (void)act_sorted; (void)d_num_tiles; (void)tile_expert; (void)tile_m_off; (void)tile_m_len;
+    (void)w_down; (void)w_down_sc; (void)down_sorted; (void)D; (void)inter;
+#endif
+}
+
 #undef Q4_IS_RDNA_WMMA
 #undef Q4_IS_GFX12_RDNA4
 #undef Q4_IS_GFX11_RDNA3

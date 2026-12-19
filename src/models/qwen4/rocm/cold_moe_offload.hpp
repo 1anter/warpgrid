@@ -319,15 +319,25 @@ inline ExpertReadStats read_cold_expert_to_stage(const Qwen4ColdExpertSlices& es
         }
         batch.file(rs.fd, static_cast<uint64_t>(rs.file_offset), dest_off, size);
     };
+    auto add_gs_or_one = [&](const SafetensorsFile::ResolvedSlice& rs, size_t dest_off) {
+        if (rs.nbytes == 0) {
+            if (dest_off + sizeof(float) <= dst_capacity) {
+                float one = 1.0f;
+                std::memcpy(dst + dest_off, &one, sizeof(float));
+            }
+            return;
+        }
+        add_slice(rs, dest_off, sizeof(float));
+    };
     add_slice(es.w_gate,    lo.off_gate_w,                    lo.gate_w_bytes);
     add_slice(es.w_gate_sc, lo.off_gate_sc,                   lo.gate_sc_bytes);
-    add_slice(es.w_gate_gs, lo.off_gs,                        sizeof(float));
+    add_gs_or_one(es.w_gate_gs, lo.off_gs);
     add_slice(es.w_up,      lo.off_up_w,                      lo.gate_w_bytes);
     add_slice(es.w_up_sc,   lo.off_up_sc,                     lo.gate_sc_bytes);
-    add_slice(es.w_up_gs,   lo.off_gs + sizeof(float),        sizeof(float));
+    add_gs_or_one(es.w_up_gs,   lo.off_gs + sizeof(float));
     add_slice(es.w_down,    lo.off_down_w,                    lo.down_w_bytes);
     add_slice(es.w_down_sc, lo.off_down_sc,                   lo.down_sc_bytes);
-    add_slice(es.w_down_gs, lo.off_gs + 2u * sizeof(float),   sizeof(float));
+    add_gs_or_one(es.w_down_gs, lo.off_gs + 2u * sizeof(float));
     return batch.execute();
 }
 
