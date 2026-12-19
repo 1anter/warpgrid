@@ -30,6 +30,19 @@ Modern LLM serving frameworks like vLLM are extraordinary pieces of software —
 
 > Always see **[GitHub Releases (latest)](https://github.com/cglab-public/warpgrid/releases/latest)** for the newest prebuilt binaries and release notes.
 
+### `v0.10.2`: CUDA Half-Bit EXL3 &amp; `3.49×` `650K–1M` CSA2 Indexer, `4.37×` Muse-Glimmer `sm_121a` NVFP4 TC Prefill &amp; NemoChonk EXL3 on Metal 4.0 / ROCm
+- **Full CUDA Half-Bit EXL3 (`1.5–8.0 bpw`), Worker Exception Safety &amp; `3.49×` Faster `650K–1M` DeepSeek CSA2 Indexer (`#203`):**
+  - Full `bits_x2` (`3..16`, `1.5–8.0 bpw`, incl. `shape[2]=40 → 2.5 bpw`) across all CUDA EXL3 kernels &amp; DeepSeek / NemoChonk / Ergo loaders (with automatic rank-cache invalidation), plus `ink::run_parallel_workers` exception propagation across expert-loading threads.
+  - DeepSeek CSA2 indexer decode (`sm_121a` microbenchmark, `--max-seq-len 1048576`, 27 layers, `cp.async` double-buffered scoring + CUDA-graph-safe multi-CTA radix-12 top-k): `32K` `1.56 → 1.28 ms` (`1.21×`), `262K` `7.79 → 6.44 ms` (`1.21×`), **`650K` `23.22 → 6.75 ms` (`3.44×`, `175.6 GB/s`)**, **`1M` `39.43 → 11.29 ms` (`3.49×`, `167.9 GB/s`)**.
+- **Muse-Glimmer-1.5-30B-NVFP4 Blackwell `sm_121a` Native `cublasLt` NVFP4 TC Prefill (`3.0–4.4×`) &amp; DFlash2 Verify CUDA Graphs (`#204`, DGX Spark, CUDA 13.5):**
+  - Prefill (`chunk=2048`): `512` tok `638.2 →` **`2,513.2 tok/s`** (`3.94×`), `1,024` tok `926.8 →` **`4,051.9 tok/s`** (`4.37×`), `2,048` tok `1,122.0 →` **`3,706.3 tok/s`** (`3.30×`), `4,096` tok `1,111.0 →` **`3,342.4 tok/s`** (`3.01×`).
+  - Lossless `k=0` decode: `14.8 tok/s` (zero regression); lossless `--dflash2 --draft-k 3` (verify CUDA graphs `L=2..16`): `temp=0.0` math **`32.66–33.55 tok/s`** (`+13.8–16.9%`), code `24.29–24.43 tok/s`; `temp=1.0` math **`26.85–27.03 tok/s`** (`+17.2%`), code `23.01–24.55 tok/s`.
+  - Live multi-turn agentic session (configured `--max-seq-len 263000`, `16.5K–20.5K` active ctx, `temp=1.0`): **`2,534 tok/s`** 16.5K cold prefill (`6.5s`), **`168.5 ms`** cached TTFT at 19.3K, `spec=df2` active cold &amp; cached (`15.7–21.7 tok/s`, `mean_a=2.02–2.38`), `0` ATEM XML leaks; **`97/100` TEB** (`--short`, `14/15` PASS, `29/30` pts, no observed degradation).
+- **Native EXL3 (`1.5–8.0 bpw`) for NemoChonk on Metal 4.0 &amp; ROCm `gfx1151` (`#205`):** *(Resident + 6-span Cold-MoE NVMe streaming with zero experts dropped, HF + Mistral naming, MTP sidecar &amp; DFlash2 `lm_head` slicing on `NemoChonk-Nano-95B-EXL3-3.12bpw`.)*
+  - **AMD Strix Halo (`gfx1151`, ROCm 7.2.4):** Resident `k=0` **`33.48 tok/s`** (**`+52.5%`** vs `21.95 tok/s` MXFP4/BF16) in `37.8–40.2 GB` VRAM (`55.8 GB` free at configured `263K` ctx) and `32.7s` load (vs `102.5s`); Cold-MoE 50% `io_uring`: `21.48 tok/s` (`88.5%` hit).
+  - **Apple M5 Max (Metal 4.0):** `4.05s` load (`36.9 GB`), `14.40 tok/s` resident `k=0`, `18.20 tok/s` `--dflash2 --draft-k 5` (`mean_a=1.42`), `12.89 tok/s` Cold-MoE 50% (`89.3%` hit).
+- See **[BENCHMARKS.md](BENCHMARKS.md#v0102-highlights)** and **[bench/README.md](bench/README.md)** for full tables, exact CLI flags, and measurement methodology.
+
 ### `v0.10.1`: Resident `NemoChonk-Flash-422B` EXL3 (`3.0 bpw`, `4.3×–8.7×`) &amp; Native `NemoChonk` DFlash2 Across Metal 4.0, CUDA, and ROCm
 - **Native EXL3 (`mul1`, integer bpw) CUDA `sm_121a` (`TP=1` &amp; `TP=2`), Dual-Rail RDMA BF16 AllReduce, Grouped FP8 MoE Prefill &amp; External MTP Sidecar (`#198`):**
   - Serves `NemoChonk-Flash-422B-A24B-Preview-EXL3-3.0bpw` (`155 GiB`) **100% resident across `2× NVIDIA DGX Spark TP=2` (`0%` Cold-MoE spill)** with `--max-seq-len 263000 --max-slots 4`:

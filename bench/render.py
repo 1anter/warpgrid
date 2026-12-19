@@ -87,6 +87,52 @@ def format_metric(metric: str, value: float | tuple[float, float]) -> str:
     return f"{value:,.1f}"
 
 
+V0102_HIGHLIGHTS = r"""## v0.10.2 Highlights
+
+`v0.10.2` delivers full **CUDA half-bit EXL3 (`1.5–8.0 bpw`)**, worker-thread exception safety, and a **`3.49×` faster `650K–1M` DeepSeek CSA2 indexer** (`#203`); **Blackwell `sm_121a` native `cublasLt` NVFP4 Tensor Core prefill (`3.0–4.4×`) and DFlash2 verify CUDA graphs** for `Muse-Glimmer-1.5-30B-NVFP4` (`#204`); and **native EXL3 (`1.5–8.0 bpw`) support for NemoChonk on Apple Silicon Metal 4.0 and AMD ROCm `gfx1151`** (`#205`).
+
+> **Benchmark Transparency & Methodology:** Every table below separates **lossless `k=0` no-spec baselines** from **speculative (`--dflash2`)** runs and **microbenchmarks** from **live multi-turn sessions**, discloses exact CLI flags and sampling settings, distinguishes configured `--max-seq-len` from measured active context, and notes quality check scope (`TEB --short`, no observed degradation). Cold-MoE streams cold experts from NVMe on demand with zero experts dropped. See [bench/README.md](bench/README.md) for benchmark harness details.
+
+### CUDA Half-Bit EXL3 (`1.5–8.0 bpw`), Exception Safety & `650K–1M` DeepSeek CSA2 Indexer (`#203`)
+
+- **Full `bits_x2` (`3..16`, `1.5–8.0 bpw`, including `shape[2]=40 → 2.5 bpw`)** across all CUDA EXL3 kernels and DeepSeek / NemoChonk / Ergo loaders with automatic rank-cache invalidation, enabling reuse of existing mixed-bit EXL3 checkpoints.
+- **Worker-Thread Exception Safety:** `ink::run_parallel_workers` captures `std::exception_ptr` across `std::thread` expert-loading workers and rethrows cleanly on the main thread with tensor name and shape.
+- **DeepSeek CSA2 Indexer Decode (`sm_121a` microbenchmark, `--max-seq-len 1048576`, 27 layers, `cp.async` double-buffered scoring + CUDA-graph-safe multi-CTA parallel radix-12 top-k):**
+
+| Context Length | Previous (ms/tok) | `v0.10.2` (ms/tok) | Speedup | Notes |
+|---|---:|---:|---:|---|
+| `32K` | `1.56 ms` | **`1.28 ms`** | **`1.21×`** | — |
+| `262K` | `7.79 ms` | **`6.44 ms`** | **`1.21×`** | — |
+| **`650K`** | `23.22 ms` | **`6.75 ms`** | **`3.44×`** | `-16.47 ms/tok`, `175.6 GB/s` |
+| **`1M (1,048,576)`** | `39.43 ms` | **`11.29 ms`** | **`3.49×`** | `-28.14 ms/tok`, `167.9 GB/s` |
+
+### `Muse-Glimmer-1.5-30B-NVFP4` Blackwell `sm_121a` Native `cublasLt` NVFP4 TC Prefill & DFlash2 Verify CUDA Graphs (`#204`)
+
+Hardware: NVIDIA DGX Spark (`sm_121a`, CUDA 13.5).
+
+| Workload & Exact Flags | Previous | `v0.10.2` | Gain / Notes |
+|---|---:|---:|---|
+| **Prefill (`chunk=2048`, `512` tok)** | `638.2 tok/s` | **`2,513.2 tok/s`** | **`3.94×`** |
+| **Prefill (`chunk=2048`, `1,024` tok)** | `926.8 tok/s` | **`4,051.9 tok/s`** | **`4.37×`** |
+| **Prefill (`chunk=2048`, `2,048` tok)** | `1,122.0 tok/s` | **`3,706.3 tok/s`** | **`3.30×`** |
+| **Prefill (`chunk=2048`, `4,096` tok)** | `1,111.0 tok/s` | **`3,342.4 tok/s`** | **`3.01×`** |
+| **Lossless `k=0` decode (no spec)** | `14.7 tok/s` | **`14.8 tok/s`** | Zero regression |
+| **Lossless `--dflash2 --draft-k 3` (`temp=0.0`, CUDA graphs `L=2..16`)** | — | **`32.66–33.55`** math / `24.29–24.43` code | **`+13.8–16.9%`** on math |
+| **Lossless `--dflash2 --draft-k 3` (`temp=1.0`, CUDA graphs `L=2..16`)** | — | **`26.85–27.03`** math / `23.01–24.55` code | **`+17.2%`** on math |
+| **Live multi-turn agentic session** (configured `--max-seq-len 263000`, `16.5K–20.5K` active ctx, `temp=1.0`) | — | **`2,534 tok/s`** 16.5K cold prefill (`6.5s`); **`168.5 ms`** cached TTFT at 19.3K | `spec=df2` active cold & cached (`15.7–21.7 tok/s`, `mean_a=2.02–2.38`), `0` ATEM XML leaks |
+
+> **Quality:** **`97/100` TEB** (`--short`, `14/15` PASS, `29/30` pts, no observed degradation).
+
+### Native EXL3 (`1.5–8.0 bpw`) Support for NemoChonk on Metal 4.0 & ROCm `gfx1151` (`#205`)
+
+Full integer + half-bit EXL3 (`mul1`), resident + 6-span Cold-MoE NVMe streaming (`F_NOCACHE` / `io_uring`), HF + Mistral tensor naming, built-in/external MTP sidecar, and DFlash2 `lm_head` slicing on `NemoChonk-Nano-95B-EXL3-3.12bpw`:
+
+| Platform / Backend | Resident `k=0` (No-Spec) | Speculative (`--dflash2`) | Cold-MoE 50% (Zero Experts Dropped) | Footprint & Load |
+|---|---:|---:|---:|---|
+| **AMD Strix Halo** (`gfx1151`, ROCm 7.2.4) | **`33.48 tok/s`** (`+52.5%` vs `21.95 tok/s` MXFP4/BF16) | — | `21.48 tok/s` (`io_uring`, `88.5%` hit) | `37.8–40.2 GB` VRAM (`55.8 GB` free at configured `263K` ctx), `32.7s` load (vs `102.5s`) |
+| **Apple M5 Max** (`128 GB`, Metal 4.0) | `14.40 tok/s` | `18.20 tok/s` (`--dflash2 --draft-k 5`, `mean_a=1.42`) | `12.89 tok/s` (`F_NOCACHE`, `89.3%` hit) | `36.9 GB` resident, `4.05s` load |"""
+
+
 V0101_HIGHLIGHTS = r"""## v0.10.1 Highlights
 
 `v0.10.1` adds native **EXL3 (`mul1`, integer bpw) CUDA `sm_121a` (`TP=1` & `TP=2`)** with Dual-Rail RDMA BF16 AllReduce, grouped FP8 MoE prefill, and external MTP sidecar support for `NemoChonk-Flash-422B-A24B-Preview-EXL3-3.0bpw` (`#198`), plus native **`TensorFold/NemoChonk-Nano-95B-A7B-DFlash2`** (`1.84 GB`, 5L BF16 `DFlash2DraftModel`) across Apple Metal 4.0, AMD ROCm `gfx1151`, and NVIDIA CUDA `sm_121a` (`#199`, `#201`).
@@ -344,6 +390,7 @@ def render_benchmarks(suite: Suite, results: list[Result], include_highlights: b
         parts.append(_tier(suite, results, tier.id, f"## {number}. {tier.title}"))
     parts.append(_cross_platform(suite, results))
     if include_highlights:
+        parts.append(V0102_HIGHLIGHTS)
         parts.append(V0101_HIGHLIGHTS)
         parts.append(V0100_HIGHLIGHTS)
         parts.append(V090_HIGHLIGHTS)
