@@ -1508,7 +1508,7 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
         std::error_code ec;
         bool meta_ok = false;
         if (std::filesystem::is_directory(engram_src, ec)) {
-            meta_ok = cfg.load_engram_meta_from_dir(engram_src);
+            meta_ok = cfg.load_engram_meta_from_dir(engram_src, model_path);
             if (meta_ok) {
                 engram.open(engram_src, 8192);
                 impl_->has_engram = engram.is_open();
@@ -1518,6 +1518,11 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
             meta_ok = engram.is_open() && cfg.load_engram_meta_from_gguf(engram.gguf());
             impl_->has_engram = meta_ok;
         }
+    }
+    const uint8_t engram_flag = impl_->has_engram ? 1u : 0u;
+    fp = ds_cold_moe_fnv1a(&engram_flag, sizeof(engram_flag), fp);
+    if (impl_->has_engram && !cfg.ple_layers.empty()) {
+        fp = ds_cold_moe_fnv1a(cfg.ple_layers.data(), cfg.ple_layers.size() * sizeof(int), fp);
     }
     fp = ds_cold_moe_fnv1a(&router_top_p, sizeof(router_top_p), fp);
     fp = ds_cold_moe_fnv1a(&router_min_k, sizeof(router_min_k), fp);

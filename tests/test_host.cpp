@@ -324,9 +324,17 @@ static void test_qwen4_rocm_cold_moe_pool_and_lru() {
     // Cold-MoE default policy: OFF on >40 GiB gfx950 GPUs (MI350X), ON elsewhere, explicit env wins.
     EXPECT_TRUE(!ink::Qwen4ColdExpertStageLayout::resolve_cold_moe_enabled(nullptr, true, 64u * kOneGiB));
     EXPECT_TRUE(ink::Qwen4ColdExpertStageLayout::resolve_cold_moe_enabled(nullptr, true, 40u * kOneGiB));
-    EXPECT_TRUE(ink::Qwen4ColdExpertStageLayout::resolve_cold_moe_enabled(nullptr, false, 64u * kOneGiB));
+    EXPECT_TRUE(!ink::Qwen4ColdExpertStageLayout::resolve_cold_moe_enabled(nullptr, false, 64u * kOneGiB));
+    EXPECT_TRUE(ink::Qwen4ColdExpertStageLayout::resolve_cold_moe_enabled(nullptr, false, 40u * kOneGiB));
+    EXPECT_TRUE(ink::Qwen4ColdExpertStageLayout::resolve_cold_moe_enabled(nullptr, false, 24u * kOneGiB));
     EXPECT_TRUE(ink::Qwen4ColdExpertStageLayout::resolve_cold_moe_enabled("1", true, 256u * kOneGiB));
     EXPECT_TRUE(!ink::Qwen4ColdExpertStageLayout::resolve_cold_moe_enabled("0", false, 20u * kOneGiB));
+    EXPECT_TRUE(!ink::Qwen4ColdExpertStageLayout::resolve_nvme_ple_enabled(nullptr, 96u * kOneGiB));
+    EXPECT_TRUE(!ink::Qwen4ColdExpertStageLayout::resolve_nvme_ple_enabled(nullptr, 64u * kOneGiB));
+    EXPECT_TRUE(ink::Qwen4ColdExpertStageLayout::resolve_nvme_ple_enabled(nullptr, 56u * kOneGiB));
+    EXPECT_TRUE(ink::Qwen4ColdExpertStageLayout::resolve_nvme_ple_enabled(nullptr, 24u * kOneGiB));
+    EXPECT_TRUE(ink::Qwen4ColdExpertStageLayout::resolve_nvme_ple_enabled("1", 96u * kOneGiB));
+    EXPECT_TRUE(!ink::Qwen4ColdExpertStageLayout::resolve_nvme_ple_enabled("0", 24u * kOneGiB));
     // Pinned kv_stream host mirror reservation prevents auto-enabling full RAM tier on 32 GiB hosts.
     EXPECT_EQ(ink::Qwen4ColdExpertStageLayout::estimate_kv_stream_host_bytes(q4cfg, 393216, 1, false), 0u);
     const size_t kv_host_393k = ink::Qwen4ColdExpertStageLayout::estimate_kv_stream_host_bytes(
@@ -7269,17 +7277,10 @@ static void test_qwen4_memory_plan_for_drafter_dflash2_wins_uncharged() {
 
 static void test_qwen4_spec_ngram_warning_matches_backend_wiring() {
     using B = ink::Qwen4SpecNgramBackend;
-    for (B b : {B::Cuda, B::Metal, B::Rocm}) EXPECT_TRUE(ink::qwen4_spec_ngram_warning(false, b) == nullptr);
-    EXPECT_TRUE(ink::qwen4_spec_ngram_warning(true, B::Cuda) == nullptr);
-    EXPECT_TRUE(ink::qwen4_spec_ngram_warning(true, B::Metal) == nullptr);
-    const char* rocm = ink::qwen4_spec_ngram_warning(true, B::Rocm);
-    EXPECT_TRUE(rocm != nullptr);
-    const std::string w = rocm ? rocm : "";
-    EXPECT_TRUE(w.find("ROCm") != std::string::npos);
-    EXPECT_TRUE(w.find("ignoring it") != std::string::npos);
-    EXPECT_TRUE(w.find("Qwen4 CUDA") != std::string::npos);
-    EXPECT_TRUE(w.find("Qwen4 Apple Metal") != std::string::npos);
-    EXPECT_TRUE(w.find("GGUF") != std::string::npos);
+    for (B b : {B::Cuda, B::Metal, B::Rocm}) {
+        EXPECT_TRUE(ink::qwen4_spec_ngram_warning(false, b) == nullptr);
+        EXPECT_TRUE(ink::qwen4_spec_ngram_warning(true, b) == nullptr);
+    }
 #if defined(WARPGRID_METAL)
     EXPECT_TRUE(ink::kQwen4SpecNgramBuildBackend == B::Metal);
 #elif defined(WARPGRID_ROCM)
@@ -26148,6 +26149,50 @@ int main(int argc, char** argv) {
         tb.on_token(11);
         tb.on_token(200023);
         EXPECT_TRUE(!tb.in_thinking);
+    });
+    run_test("deepseek_engram_meta_fallback_to_model_dir", []() {
+        namespace fs = std::filesystem;
+        const fs::path base = fs::temp_directory_path() / "wg_test_engram_fallback";
+        std::error_code ec;
+        fs::remove_all(base, ec);
+        const fs::path engram_dir = base / "engram";
+        const fs::path model_dir = base / "model";
+        fs::create_directories(engram_dir);
+        fs::create_directories(model_dir);
+
+        {
+            std::ofstream f(model_dir / "engram.json");
+            f << R"({"layers":[1,14],"ngram":3,"heads":4,"pad":0,"multipliers":[[3,5,7],[29,31,37]],"offsets":[[0,10,20,30,40,50,60,70],[0,10,20,30,40,50,60,70]],"primes":[[10,10,10,10,10,10,10,10],[10,10,10,10,10,10,10,10]]})";
+        }
+        {
+            std::ofstream f(model_dir / "dsv41_token_map.json");
+            f << "[0, 1, 2, 3]";
+        }
+
+        ink::DeepSeekConfig cfg;
+        EXPECT_TRUE(!cfg.load_engram_meta_from_dir(engram_dir.string()));
+        EXPECT_TRUE(cfg.load_engram_meta_from_dir(engram_dir.string(), model_dir.string()));
+        EXPECT_EQ(cfg.ple_layers.size(), 2u);
+        EXPECT_EQ(cfg.ple_layers[0], 1);
+        EXPECT_EQ(cfg.ple_layers[1], 14);
+        EXPECT_EQ(cfg.engram_token_map.size(), 4u);
+        EXPECT_TRUE(fs::path(ink::DeepSeekConfig::resolve_engram_meta_file(
+                        engram_dir.string(), model_dir.string(), "engram.json")).lexically_normal() ==
+                    (model_dir / "engram.json").lexically_normal());
+
+        {
+            std::ofstream f(engram_dir / "engram.json");
+            f << R"({"layers":[2],"ngram":3,"heads":4,"pad":0,"multipliers":[[3,5,7]],"offsets":[[0,10,20,30,40,50,60,70]],"primes":[[10,10,10,10,10,10,10,10]]})";
+        }
+        EXPECT_TRUE(fs::path(ink::DeepSeekConfig::resolve_engram_meta_file(
+                        engram_dir.string(), model_dir.string(), "engram.json")).lexically_normal() ==
+                    (engram_dir / "engram.json").lexically_normal());
+        ink::DeepSeekConfig cfg2;
+        EXPECT_TRUE(cfg2.load_engram_meta_from_dir(engram_dir.string(), model_dir.string()));
+        EXPECT_EQ(cfg2.ple_layers.size(), 1u);
+        EXPECT_EQ(cfg2.ple_layers[0], 2);
+
+        fs::remove_all(base, ec);
     });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());

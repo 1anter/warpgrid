@@ -5338,8 +5338,8 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
             if (!engram_path.empty()) {
                 engram.open(engram_path, 131072);
                 if (engram.is_safetensors()) {
-                    if (!cfg.load_engram_meta_from_dir(engram_path)) {
-                        throw std::runtime_error("Engram safetensors dir is missing engram.json or dsv41_token_map.json: " + engram_path);
+                    if (!cfg.load_engram_meta_from_dir(engram_path, model_path)) {
+                        throw std::runtime_error("Engram safetensors dir (and model dir fallback) is missing engram.json or dsv41_token_map.json: " + engram_path);
                     }
                     for (int lid : cfg.ple_layers) {
                         if (!engram.has_layer_table(lid)) {
@@ -6987,8 +6987,8 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
             if (!engram_path.empty()) {
                 ec.clear();
                 if (std::filesystem::is_directory(engram_path, ec)) {
-                    mix_file(engram_path + "/engram.json");
-                    mix_file(engram_path + "/dsv41_token_map.json");
+                    mix_file(DeepSeekConfig::resolve_engram_meta_file(engram_path, model_path, "engram.json"));
+                    mix_file(DeepSeekConfig::resolve_engram_meta_file(engram_path, model_path, "dsv41_token_map.json"));
                     std::vector<std::string> eshards;
                     for (const auto& de : std::filesystem::directory_iterator(engram_path, ec)) {
                         if (ec) break;

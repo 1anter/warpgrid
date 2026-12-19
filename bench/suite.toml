@@ -273,7 +273,7 @@ chip = "AMD Ryzen AI Max+ 395 (gfx1151)"
 backend = "rocm"
 memory_gib = 128
 usable_gib = 96
-status = "untested"
+status = "measured"
 builds = ["qwen4-35b-a3b-nvfp4", "inkling-2-mini-nvfp4"]
 modes = { "qwen4-35b-a3b-nvfp4" = ["lossless", "fast-fp8", "dflash2"], "inkling-2-mini-nvfp4" = ["lossless", "fast-fp8", "dflash2"] }
 

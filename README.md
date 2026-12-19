@@ -62,11 +62,11 @@ Load the Apache-2.0 `rapid-mlx/Adaptive-Looped-Qwen4-35B-A3B` sidecar (`23.9 MB`
 
 ---
 
-## Reference Benchmarks — `Qwen4-35B-A3B` Across 5 Platforms (`v0.7.5+`)
+## Reference Benchmarks — `Qwen4-35B-A3B` Across 6 Platforms (`v0.7.5+`)
 
-> See **[BENCHMARKS.md](BENCHMARKS.md)** for full like-for-like concurrency ladders (`c=1/8/32/64`, lossless & `--fast-fp8`, no-spec & `DFlash 2 k=7`), exact methodology, and Apple M5 Max Metal 4 concurrent hill-climb results (**6.0×** Qwen4 / **+33%** Inkling at `c=64`).
+> See **[BENCHMARKS.md](BENCHMARKS.md)** for full like-for-like concurrency ladders (`c=1/8/32/64`, lossless & `--fast-fp8`, no-spec & `DFlash 2 k=7`), exact methodology, Apple M5 Max Metal 4 concurrent hill-climb results (**6.0×** Qwen4 / **+33%** Inkling at `c=64`), and **AMD Ryzen AI Max+ 395 (`gfx1151` Strix Halo)** live ROCm 7.2 results.
 
-Measured end-to-end on **`warpgrid v0.7.5+`** serving `RadixArk/Qwen4-35B-A3B-NVFP4` + `RadixArk/Qwen4-35B-A3B-Dflash2` (and `Q3_G32_SYM_FP8` on 16 GB Apple Silicon) across all 5 supported platforms from a single C++20 codebase — **lossless by default**, official Qwen4 sampling defaults (`temp=1.0, top_p=0.95, top_k=20, min_p=0.0, DRY=0.0`), with opt-in `--fast-fp8` / `--draft-nvfp4`:
+Measured end-to-end on **`warpgrid v0.7.5+`** serving `RadixArk/Qwen4-35B-A3B-NVFP4` + `RadixArk/Qwen4-35B-A3B-Dflash2` (and `Q3_G32_SYM_FP8` on 16 GB Apple Silicon) across all 6 supported platforms from a single C++20 codebase — **lossless by default**, official Qwen4 sampling defaults (`temp=1.0, top_p=0.95, top_k=20, min_p=0.0, DRY=0.0`), with opt-in `--fast-fp8` / `--draft-nvfp4`:
 
 | Platform | Backend / Build | Decode | Batched / Prefill | Highlights & Recipe |
 |---|---|---:|---:|---|
@@ -75,6 +75,7 @@ Measured end-to-end on **`warpgrid v0.7.5+`** serving `RadixArk/Qwen4-35B-A3B-NV
 | **1× NVIDIA DGX Spark (`TP=1`, 128 GB)** | CUDA `sm_121a` | **96.9 tok/s** Rust / **123.8 tok/s** JSON (`--fast-fp8`, DF2 `k=7`)<br>**94.4 tok/s** CLI `--fast-fp8` (`40.6` lossless) | **346.6 / 529.7** SSE/pure `c=64` lossless (**409.6 / 638.7** `--fast-fp8`)<br>**6,300.1 tok/s** (15.3K cold prefill) | W4A4 small-M TC, Split-K HC TC, L2-cached MoE, `chunk=4096/8192` · [`recipes/qwen4/dgx-spark.sh`](recipes/qwen4/dgx-spark.sh) |
 | **2× NVIDIA DGX Spark (`TP=2`, 256 GB)** | CUDA `sm_121a` | **155.0–166.6 tok/s** Rust (`17.9 ms/step`)<br>**226.7–267.3 tok/s** JSON (`--fast-fp8`, DF2 `k=7`) | **497.6 / 808.5** SSE/pure `c=64` lossless (**572.0 / 961.9** `--fast-fp8`)<br>**7,781.5 tok/s** (30K–35K cold prefill) | Multi-block fused Direct RoCE RDMA `TP=2`, W4A4 small-M TC, Split-K HC TC, L2-cached MoE · [`recipes/qwen4/dgx-spark-tp2.sh`](recipes/qwen4/dgx-spark-tp2.sh) |
 | **Apple M5 Max (128 GB)** | Apple Metal 4 | **78.7 tok/s** lossless / **106.2 tok/s** `--fast-fp8` `c=1`<br>**123.4 tok/s** DF2 `k=7` `--fast-fp8` | **241.0 / 403.9** SSE/pure `c=64` lossless (**6.0×**)<br>**276.9 / 432.5** SSE/pure `c=64` `--fast-fp8` (**4.9×**) | Single-CB batched decode, concurrent GDN + Full Attn, `dedup` MoE (`T<=64`), `--ssd-cache` · [`recipes/qwen4/m5max-128gb.sh`](recipes/qwen4/m5max-128gb.sh) |
+| **AMD Ryzen AI Max+ 395 (128 GB / 96 GB VRAM)** | ROCm / HIP `gfx1151` | **73.0 / 76.1 tok/s** code `c=1` (`--fast-fp8`, DF2 `k=3` + N-gram, `BF16` / `--kv-dtype fp8`)<br>**64.7–65.5 tok/s** sampled `temp=1.0` · **100.5 tok/s** QA | **84.2 tok/s** SSE `c=4` · **1,317 tok/s** 37K prefill<br>**65.1 tok/s** at 37K ctx (**262K** max ctx) | Wave32 WMMA chunked DeltaNet prefill, fused NVFP4 shared expert, Hybrid N-gram + DFlash 2 `k=3`, opt-in `--kv-dtype fp8` (`1.91×` RadixPrefixCache) |
 | **Apple M4 Mac mini (16 GB)** | Apple Metal (`Q3_G32`) | **13.5 tok/s** HTTP / **15.8 tok/s** pure (`Q3_G32`, **5/5 tool-call PASS**)<br>**30.3 tok/s** (`Q2_G32` 100% RAM) | **131K ctx** (`--ssd-cache`)<br>**2.90 s** cold load (`16K` ctx) | `Q3_G32_SYM_FP8` (`3.25 bpw`, `cos=0.986`, wired LRU + NVMe `--ssd-cache`, zero swap) · [`recipes/qwen4/macmini-16gb-q3.sh`](recipes/qwen4/macmini-16gb-q3.sh) |
 
 ---
@@ -142,7 +143,7 @@ Measured end-to-end on **`warpgrid`** (`make ROCM=1` / auto-detected via `hipcc`
 | **DFlash 2 `k=7` `c=1` (`T=0`)** | 291.7 tok/s (`draft=2.01 ms`) | **450.61 tok/s** *(423.9 HTTP, `draft=1.73 ms`)* | `+54.5%` vs `v0.5.0`; `BM=16` FP8 MFMA MoE + GPU-side sampled verify & sparse DRY |
 | **Concurrent `c=64` HTTP/SSE DFlash 2** | 4,081 greedy / 3,363 `T=0.6+DRY` | **5,291–5,376 tok/s** greedy / **4,622 tok/s** `T=0.6+DRY` | `+31.7%` greedy / `+37.4%` DRY vs `v0.5.0` (`64/64 ok`, `batch_verify_graphs[65][9]`, MFMA batched FA2, parallel MoE tiling) |
 | **Live Agentic Coding (`omp`, 15K–49.5K ctx)** | 182–203 (18K) · 102 (49.5K) | **182–203 tok/s** (18K) · **102 tok/s** (49.5K) | `12/12` tool calls PASS, exact Metal token-for-token parity |
-| **RDNA 3.5 Portability (`gfx1151` / AI Max+ 395)** | Compiles cleanly | Compiles cleanly (`hipcc --offload-arch=gfx1151`) | Runtime `has_gfx950()` + `has_wave64()` guards with `wave32` fallbacks |
+| **RDNA 3.5 (`gfx1151` / Ryzen AI Max+ 395)** | Compiles cleanly | **73.0–76.1 tok/s** code `c=1` (`Qwen4-35B-A3B --fast-fp8` + DFlash 2 `k=3` + N-gram) | Wave32 WMMA prefill (`1,317 tok/s`), opt-in `--kv-dtype fp8` (`1.91×` prefix cache), UMA auto-sizing (`262K` ctx) |
 
 ---
 
@@ -302,7 +303,7 @@ Optional authentication: pass `--api-key <key>` or set `WARPGRID_API_KEY=<key>` 
 | `--router-top-p <float>` | `1.0` | Opt-in DeepSeek MoE router top-p pruning (pair with `--router-min-k`, e.g. `0.85` / `3`) |
 | `--fast-fp8` | `false` | Opt-in lossy speed tier: quantize dense/HC/shared/LM-head + drafter to NVFP4 + FP8 KV |
 | `--dry-multiplier <float>` | `0.0` | Opt-in DRY repetition penalty (`0.0` = off by default for all models; auto-disabled at `temperature=0.0` unless set per-request; for creative prose only, pair with `--dry-allowed-length 8`) |
-| `--default-temp <float>` | model default | Default sampling temperature (`1.0` for Qwen4 & Inkling; `0.6` otherwise) |
+| `--default-temp <float>` | model default | Default sampling temperature (`1.0` for Qwen4, Inkling & DeepSeek-V4.1; `0.6` otherwise) |
 | `--default-top-p <float>` | model default | Default nucleus sampling `top_p` (`0.95` for Qwen4, `1.0` for Inkling) |
 | `--default-top-k <int>` | model default | Default `top_k` (`20` for Qwen4, `0` = disabled for Inkling) |
 | `--default-min-p <float>` | `0.0` | Default `min_p` threshold |
