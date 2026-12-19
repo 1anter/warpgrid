@@ -11,9 +11,7 @@
 namespace ink {
 
 inline constexpr bool exl3_is_valid_bits_x2(uint32_t bits_x2) {
-    return bits_x2 == 3u || bits_x2 == 4u || bits_x2 == 5u || bits_x2 == 6u ||
-           bits_x2 == 7u || bits_x2 == 8u || bits_x2 == 10u || bits_x2 == 12u ||
-           bits_x2 == 16u;
+    return bits_x2 >= 3u && bits_x2 <= 16u;
 }
 
 inline constexpr uint32_t exl3_bits_x2_from_trellis_shape(int64_t dim2) {

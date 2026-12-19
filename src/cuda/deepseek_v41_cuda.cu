@@ -11,6 +11,7 @@
 #include "../prefix_cache.hpp"
 #include "../models/inkling/cuda/kernels.cuh"
 #include "../safetensors.hpp"
+#include "../exl3_format.hpp"
 #include "../rank_cache.hpp"
 #include "../ssd_prefix_cache.hpp"
 #include <cuda_fp16.h>
@@ -145,7 +146,7 @@ struct CudaWeightBuf {
     bool is_exl3() const { return exl3_bits > 0; }
     size_t weight_nbytes() const {
         if (!ptr || rows == 0u || cols == 0u) return 0u;
-        if (is_exl3()) return ((size_t)rows * (size_t)cols * (size_t)exl3_bits) / 8u;
+        if (is_exl3()) return ((size_t)rows * (size_t)cols * (size_t)exl3_bits) / 16u;
         return (size_t)rows * ggml_row_nbytes(type, cols);
     }
 };
@@ -2522,7 +2523,7 @@ struct DeepSeekV41Model::Impl {
     }
 
     static void repack_trellis_n_major(std::vector<uint8_t>& buf, uint32_t tiles_k, uint32_t tiles_n, uint32_t bits) {
-        size_t tile_bytes = (size_t)bits * 32u;
+        size_t tile_bytes = (size_t)bits * 16u;
         size_t blk_bytes = 8u * tile_bytes;
         uint32_t n_blocks = tiles_n >> 3;
         std::vector<uint8_t> out(buf.size());
@@ -2546,7 +2547,7 @@ struct DeepSeekV41Model::Impl {
             if (mt.shape.size() != 3) throw std::runtime_error("Expected 3D EXL3 trellis: " + prefix);
             hdr[0] = (uint32_t)(mt.shape[1] * 16);
             hdr[1] = (uint32_t)(mt.shape[0] * 16);
-            hdr[2] = (uint32_t)(mt.shape[2] / 16);
+            hdr[2] = exl3_bits_x2_from_trellis_dim2(mt.shape[2], prefix + ".trellis");
             h_trellis.resize(mt.nbytes);
             st.read_into(prefix + ".trellis", h_trellis.data(), h_trellis.size());
             h_suh.resize((size_t)hdr[1] * sizeof(uint16_t));
@@ -2558,7 +2559,7 @@ struct DeepSeekV41Model::Impl {
             comm.ctrl.recv_bytes(hdr, sizeof(hdr));
         }
         uint32_t N = hdr[0], K = hdr[1], bits = hdr[2];
-        size_t t_bytes = (size_t)(K / 16) * (size_t)(N / 16) * (size_t)(bits * 32);
+        size_t t_bytes = (size_t)(K / 16) * (size_t)(N / 16) * (size_t)(bits * 16);
         bool use_n_major = false;
         if (use_n_major && (comm.tp_size <= 1 || comm.tp_rank == 0)) {
             repack_trellis_n_major(h_trellis, K / 16u, N / 16u, bits);
@@ -2593,9 +2594,10 @@ struct DeepSeekV41Model::Impl {
         std::vector<uint8_t> full_t, h_suh, full_svh;
         if (comm.tp_rank == 0) {
             const auto& mt = st.info(prefix + ".trellis");
+            if (mt.shape.size() != 3) throw std::runtime_error("Expected 3D EXL3 trellis: " + prefix);
             hdr[0] = (uint32_t)(mt.shape[1] * 16);
             hdr[1] = (uint32_t)(mt.shape[0] * 16);
-            hdr[2] = (uint32_t)(mt.shape[2] / 16);
+            hdr[2] = exl3_bits_x2_from_trellis_dim2(mt.shape[2], prefix + ".trellis");
             comm.ctrl.broadcast_bytes(hdr, sizeof(hdr));
             full_t.resize(mt.nbytes);
             st.read_into(prefix + ".trellis", full_t.data(), full_t.size());
@@ -2611,7 +2613,7 @@ struct DeepSeekV41Model::Impl {
         uint32_t tk_cnt = K / 16u;
         uint32_t full_tn = full_N / 16u;
         uint32_t local_tn = local_N / 16u;
-        size_t tile_bytes = (size_t)bits * 32u;
+        size_t tile_bytes = (size_t)bits * 16u;
         size_t local_t_bytes = (size_t)tk_cnt * (size_t)local_tn * tile_bytes;
 
         uint8_t* d_t = alloc_dev<uint8_t>(local_t_bytes);
@@ -2675,9 +2677,10 @@ struct DeepSeekV41Model::Impl {
         std::vector<uint8_t> full_suh, h_svh;
         if (comm.tp_rank == 0) {
             const auto& mt = st.info(prefix + ".trellis");
+            if (mt.shape.size() != 3) throw std::runtime_error("Expected 3D EXL3 trellis: " + prefix);
             hdr[0] = (uint32_t)(mt.shape[1] * 16);
             hdr[1] = (uint32_t)(mt.shape[0] * 16);
-            hdr[2] = (uint32_t)(mt.shape[2] / 16);
+            hdr[2] = exl3_bits_x2_from_trellis_dim2(mt.shape[2], prefix + ".trellis");
             comm.ctrl.broadcast_bytes(hdr, sizeof(hdr));
             full_suh.resize((size_t)hdr[1] * sizeof(uint16_t));
             st.read_into(prefix + ".suh", full_suh.data(), full_suh.size());
@@ -2688,7 +2691,7 @@ struct DeepSeekV41Model::Impl {
         }
         uint32_t N = hdr[0], full_K = hdr[1], bits = hdr[2];
         uint32_t local_K = full_K / (uint32_t)comm.tp_size;
-        size_t local_t_bytes = (size_t)(local_K / 16u) * (size_t)(N / 16u) * (size_t)(bits * 32u);
+        size_t local_t_bytes = (size_t)(local_K / 16u) * (size_t)(N / 16u) * (size_t)(bits * 16u);
 
         uint8_t* d_t = alloc_dev<uint8_t>(local_t_bytes);
         uint16_t* d_suh = alloc_dev<uint16_t>(local_K);
@@ -2822,15 +2825,16 @@ struct DeepSeekV41Model::Impl {
         if (!replicate_tp || comm.tp_size <= 1 || comm.tp_rank == 0) {
             std::string p0 = prefix_before_idx + "0" + suffix_after_idx;
             const auto& mt = st.info(p0 + ".trellis");
+            if (mt.shape.size() != 3) throw std::runtime_error("Expected 3D EXL3 trellis: " + p0);
             hdr[0] = (uint32_t)(mt.shape[1] * 16);
             hdr[1] = (uint32_t)(mt.shape[0] * 16);
-            hdr[2] = (uint32_t)(mt.shape[2] / 16);
+            hdr[2] = exl3_bits_x2_from_trellis_dim2(mt.shape[2], p0 + ".trellis");
             if (replicate_tp && comm.tp_size > 1) comm.ctrl.broadcast_bytes(hdr, sizeof(hdr));
         } else {
             comm.ctrl.recv_bytes(hdr, sizeof(hdr));
         }
         uint32_t N = hdr[0], K = hdr[1], bits = hdr[2];
-        size_t one_t_bytes = (size_t)(K / 16u) * (size_t)(N / 16u) * (size_t)(bits * 32u);
+        size_t one_t_bytes = (size_t)(K / 16u) * (size_t)(N / 16u) * (size_t)(bits * 16u);
 
         DsEpPlan plan = (shard_tp && replicate_tp) ? DsEpPlan::make((int)total_groups, comm.tp_size, comm.tp_rank)
                                                    : DsEpPlan::make((int)total_groups, 1, 0);
@@ -2839,30 +2843,26 @@ struct DeepSeekV41Model::Impl {
         uint16_t* d_suh = alloc_dev<uint16_t>((size_t)plan.e_count * K);
         uint16_t* d_svh = alloc_dev<uint16_t>((size_t)plan.e_count * N);
 
+        auto read_group_checked = [&](const std::string& tname, uint8_t* dst, size_t nbytes) {
+            try {
+                st.read_into(tname, dst, nbytes);
+            } catch (const std::exception& e) {
+                std::string shape_s = "unknown";
+                if (st.has(tname)) shape_s = exl3_format_shape_str(st.info(tname).shape);
+                throw std::runtime_error("EXL3 load failed for tensor '" + tname + "' shape=" + shape_s + ": " + e.what());
+            }
+        };
+
         auto parallel_read_range = [&](uint32_t g_start, uint32_t cnt, uint8_t* dst_t, uint8_t* dst_su, uint8_t* dst_sv) {
             uint32_t nthr = std::min<uint32_t>(4u, cnt);
-            if (nthr <= 1u) {
-                for (uint32_t j = 0; j < cnt; ++j) {
+            run_parallel_workers(nthr, [&](uint32_t ti) {
+                for (uint32_t j = ti; j < cnt; j += nthr) {
                     std::string pg = prefix_before_idx + std::to_string(g_start + j) + suffix_after_idx;
-                    st.read_into(pg + ".trellis", dst_t + (size_t)j * one_t_bytes, one_t_bytes);
-                    st.read_into(pg + ".suh", dst_su + (size_t)j * K * sizeof(uint16_t), (size_t)K * sizeof(uint16_t));
-                    st.read_into(pg + ".svh", dst_sv + (size_t)j * N * sizeof(uint16_t), (size_t)N * sizeof(uint16_t));
+                    read_group_checked(pg + ".trellis", dst_t + (size_t)j * one_t_bytes, one_t_bytes);
+                    read_group_checked(pg + ".suh", dst_su + (size_t)j * K * sizeof(uint16_t), (size_t)K * sizeof(uint16_t));
+                    read_group_checked(pg + ".svh", dst_sv + (size_t)j * N * sizeof(uint16_t), (size_t)N * sizeof(uint16_t));
                 }
-                return;
-            }
-            std::vector<std::thread> threads;
-            threads.reserve(nthr);
-            for (uint32_t ti = 0; ti < nthr; ++ti) {
-                threads.emplace_back([&, ti]() {
-                    for (uint32_t j = ti; j < cnt; j += nthr) {
-                        std::string pg = prefix_before_idx + std::to_string(g_start + j) + suffix_after_idx;
-                        st.read_into(pg + ".trellis", dst_t + (size_t)j * one_t_bytes, one_t_bytes);
-                        st.read_into(pg + ".suh", dst_su + (size_t)j * K * sizeof(uint16_t), (size_t)K * sizeof(uint16_t));
-                        st.read_into(pg + ".svh", dst_sv + (size_t)j * N * sizeof(uint16_t), (size_t)N * sizeof(uint16_t));
-                    }
-                });
-            }
-            for (auto& th : threads) th.join();
+            });
         };
 
         if (!shard_tp || !replicate_tp) {
@@ -2953,15 +2953,16 @@ struct DeepSeekV41Model::Impl {
         if (comm.tp_size <= 1 || comm.tp_rank == 0) {
             std::string p0 = prefix_before_idx + "0" + suffix_after_idx;
             const auto& mt = st.info(p0 + ".trellis");
+            if (mt.shape.size() != 3) throw std::runtime_error("Expected 3D EXL3 trellis: " + p0);
             hdr[0] = (uint32_t)(mt.shape[1] * 16);
             hdr[1] = (uint32_t)(mt.shape[0] * 16);
-            hdr[2] = (uint32_t)(mt.shape[2] / 16);
+            hdr[2] = exl3_bits_x2_from_trellis_dim2(mt.shape[2], p0 + ".trellis");
             if (comm.tp_size > 1) comm.ctrl.broadcast_bytes(hdr, sizeof(hdr));
         } else {
             comm.ctrl.recv_bytes(hdr, sizeof(hdr));
         }
         uint32_t full_N = hdr[0], full_K = hdr[1], bits = hdr[2];
-        size_t tile_bytes = (size_t)bits * 32u;
+        size_t tile_bytes = (size_t)bits * 16u;
         size_t full_tk = full_K / 16u;
         size_t full_tn = full_N / 16u;
         size_t full_t_bytes = full_tk * full_tn * tile_bytes;
@@ -3021,9 +3022,17 @@ struct DeepSeekV41Model::Impl {
                     for (uint32_t j = ti; j < cnt; j += nthr) {
                         uint32_t g = g0 + j;
                         std::string pg = prefix_before_idx + std::to_string(g) + suffix_after_idx;
-                        st.read_into(pg + ".trellis", tmp_t.data(), full_t_bytes);
-                        st.read_into(pg + ".suh", tmp_su.data(), tmp_su.size());
-                        st.read_into(pg + ".svh", tmp_sv.data(), tmp_sv.size());
+                        auto read_checked = [&](const std::string& tname, uint8_t* dst, size_t nbytes) {
+                            try {
+                                st.read_into(tname, dst, nbytes);
+                            } catch (const std::exception& e) {
+                                std::string shape_s = st.has(tname) ? exl3_format_shape_str(st.info(tname).shape) : "unknown";
+                                throw std::runtime_error("EXL3 load failed for tensor '" + tname + "' shape=" + shape_s + ": " + e.what());
+                            }
+                        };
+                        read_checked(pg + ".trellis", tmp_t.data(), full_t_bytes);
+                        read_checked(pg + ".suh", tmp_su.data(), tmp_su.size());
+                        read_checked(pg + ".svh", tmp_sv.data(), tmp_sv.size());
                         for (int r = 0; r < comm.tp_size; ++r) {
                             size_t rt_b = r_t_bytes[(size_t)r];
                             uint32_t rl_K = r_local_K[(size_t)r];
@@ -3050,14 +3059,7 @@ struct DeepSeekV41Model::Impl {
                         }
                     }
                 };
-                if (nthr <= 1u) {
-                    worker(0u);
-                } else {
-                    std::vector<std::thread> ths;
-                    ths.reserve(nthr);
-                    for (uint32_t ti = 0; ti < nthr; ++ti) ths.emplace_back(worker, ti);
-                    for (auto& th : ths) th.join();
-                }
+                run_parallel_workers(nthr, worker);
                 cuda_check(cudaMemcpy(d_t + (size_t)g0 * r_t_bytes[0], r_t_buf[0].data(), (size_t)cnt * r_t_bytes[0], cudaMemcpyHostToDevice), "exl3_tp_r0");
             }
             for (int r = 1; r < comm.tp_size; ++r) {
@@ -3102,15 +3104,16 @@ struct DeepSeekV41Model::Impl {
         if (comm.tp_rank == 0) {
             std::string p0 = prefix_before_idx + "0" + suffix_after_idx;
             const auto& mt = st.info(p0 + ".trellis");
+            if (mt.shape.size() != 3) throw std::runtime_error("Expected 3D EXL3 trellis: " + p0);
             hdr[0] = (uint32_t)(mt.shape[1] * 16);
             hdr[1] = (uint32_t)(mt.shape[0] * 16);
-            hdr[2] = (uint32_t)(mt.shape[2] / 16);
+            hdr[2] = exl3_bits_x2_from_trellis_dim2(mt.shape[2], p0 + ".trellis");
             comm.ctrl.broadcast_bytes(hdr, sizeof(hdr));
         } else {
             comm.ctrl.recv_bytes(hdr, sizeof(hdr));
         }
         uint32_t full_N = hdr[0], full_K = hdr[1], bits = hdr[2];
-        size_t tile_bytes = (size_t)bits * 32u;
+        size_t tile_bytes = (size_t)bits * 16u;
         size_t full_tk = full_K / 16u;
         size_t full_tn = full_N / 16u;
         size_t full_t_bytes = full_tk * full_tn * tile_bytes;
@@ -3190,9 +3193,17 @@ struct DeepSeekV41Model::Impl {
                         for (uint32_t par = 0u; par < 2u; ++par) {
                             uint32_t g = (e_idx << 1) | par;
                             std::string pg = prefix_before_idx + std::to_string(g) + suffix_after_idx;
-                            st.read_into(pg + ".trellis", tmp_t.data(), full_t_bytes);
-                            st.read_into(pg + ".suh", tmp_su.data(), tmp_su.size());
-                            st.read_into(pg + ".svh", tmp_sv.data(), tmp_sv.size());
+                            auto read_checked = [&](const std::string& tname, uint8_t* dst, size_t nbytes) {
+                                try {
+                                    st.read_into(tname, dst, nbytes);
+                                } catch (const std::exception& e) {
+                                    std::string shape_s = st.has(tname) ? exl3_format_shape_str(st.info(tname).shape) : "unknown";
+                                    throw std::runtime_error("EXL3 load failed for tensor '" + tname + "' shape=" + shape_s + ": " + e.what());
+                                }
+                            };
+                            read_checked(pg + ".trellis", tmp_t.data(), full_t_bytes);
+                            read_checked(pg + ".suh", tmp_su.data(), tmp_su.size());
+                            read_checked(pg + ".svh", tmp_sv.data(), tmp_sv.size());
                             for (int r = 0; r < 2; ++r) {
                                 size_t rt_b = r_t_bytes[par][r];
                                 uint32_t rl_K = r_local_K[par][r];
@@ -3222,14 +3233,7 @@ struct DeepSeekV41Model::Impl {
                         }
                     }
                 };
-                if (nthr <= 1u) {
-                    worker(0u);
-                } else {
-                    std::vector<std::thread> ths;
-                    ths.reserve(nthr);
-                    for (uint32_t ti = 0u; ti < nthr; ++ti) ths.emplace_back(worker, ti);
-                    for (auto& th : ths) th.join();
-                }
+                run_parallel_workers(nthr, worker);
                 cuda_check(cudaMemcpy(d_t_even + (size_t)p0 * r_t_bytes[0][0], r_t_buf[0][0].data(), (size_t)cnt * r_t_bytes[0][0], cudaMemcpyHostToDevice), "exl3_tp_par_e_r0");
                 cuda_check(cudaMemcpy(d_t_odd  + (size_t)p0 * r_t_bytes[1][0], r_t_buf[1][0].data(), (size_t)cnt * r_t_bytes[1][0], cudaMemcpyHostToDevice), "exl3_tp_par_o_r0");
             }
@@ -4428,10 +4432,12 @@ struct DeepSeekV41Model::Impl {
     }
 
     static bool folded_shexp_bits_supported(uint32_t rb, uint32_t sb) {
-        if (rb == 3u && (sb == 3u || sb == 4u || sb == 5u || sb == 6u)) return true;
-        if (rb == 4u && (sb == 4u || sb == 5u || sb == 6u)) return true;
-        if (rb == 2u && (sb == 4u || sb == 5u)) return true;
-        if ((rb == 5u && sb == 5u) || (rb == 6u && sb == 6u)) return true;
+        if (rb == 6u && (sb == 6u || sb == 8u || sb == 10u || sb == 12u)) return true;
+        if (rb == 8u && (sb == 8u || sb == 10u || sb == 12u)) return true;
+        if (rb == 4u && (sb == 8u || sb == 10u)) return true;
+        if ((rb == 10u && sb == 10u) || (rb == 12u && sb == 12u)) return true;
+        if (rb == 5u && (sb == 5u || sb == 6u || sb == 8u || sb == 10u)) return true;
+        if (rb == 7u && (sb == 8u || sb == 10u)) return true;
         return false;
     }
 
@@ -5576,7 +5582,7 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
     num_snapshots = 0;
 
     uint32_t rc_flags = 0u;
-    if (impl_->is_exl3) rc_flags |= kRankCacheFlagExl3;
+    if (impl_->is_exl3) rc_flags |= (kRankCacheFlagExl3 | kRankCacheFlagExl3HalfBit);
     if (impl_->attn_tp) rc_flags |= kRankCacheFlagAttnTp;
     if (impl_->shexp_tp) rc_flags |= kRankCacheFlagShexpTp;
     if (impl_->lm_head_tp) rc_flags |= kRankCacheFlagLmHeadTp;
@@ -6400,7 +6406,7 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
                     all_exl3_moe_fp8 = false;
                     break;
                 }
-                if (lw.ffn_gate_exps.exl3_bits > 4) {
+                if (lw.ffn_gate_exps.exl3_bits > 8u) {
                     all_exl3_moe_fp8 = false;
                 }
             }
@@ -6671,7 +6677,7 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
         const char* env_dq4 = std::getenv("WARPGRID_DRAFT_Q4");
         if (env_dq4 && env_dq4[0] == '1' &&
             impl_->lm_head.is_exl3() && !impl_->lm_head.exl3_n_major &&
-            impl_->lm_head.exl3_bits > 4u &&
+            impl_->lm_head.exl3_bits > 8u &&
             (impl_->lm_head.rows & 127u) == 0u && (impl_->lm_head.cols & 127u) == 0u) {
             uint32_t lm_N = impl_->lm_head.rows;
             uint32_t lm_K = impl_->lm_head.cols;

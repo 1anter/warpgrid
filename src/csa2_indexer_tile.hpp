@@ -53,6 +53,30 @@ static inline Csa2IndexerPrefillPlan plan_csa2_indexer_prefill(
     return plan;
 }
 
+struct Csa2IndexerDecodeSplitPlan {
+    uint32_t score_splits = 16u;
+    bool use_multi_cta_topk = false;
+    uint32_t topk_blocks = 1u;
+};
+
+static inline Csa2IndexerDecodeSplitPlan plan_csa2_indexer_decode_splits(
+    uint32_t T,
+    uint32_t max_comp) {
+    Csa2IndexerDecodeSplitPlan plan{};
+    if (T <= 2u) {
+        plan.score_splits = (max_comp >= 65536u) ? 128u : 64u;
+    } else if (T <= 8u) {
+        plan.score_splits = (max_comp >= 65536u) ? 64u : 32u;
+    } else {
+        plan.score_splits = (max_comp >= 131072u) ? 32u : 16u;
+    }
+    if (T <= 8u && max_comp >= 32768u) {
+        plan.use_multi_cta_topk = true;
+        plan.topk_blocks = (T <= 2u) ? 48u : ((T <= 4u) ? 32u : 16u);
+    }
+    return plan;
+}
+
 struct Csa2IndexerTpShard {
     bool active = false;
     uint32_t shard_begin = 0u;

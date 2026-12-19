@@ -3721,10 +3721,17 @@ __device__ __forceinline__ uint32_t f32_to_ordered_u32(float v) {
 
 static constexpr uint32_t kDsIndexerMultiCtaMinComp = 4096u;
 
-static inline uint32_t ds_indexer_num_splits(uint32_t T) {
-    if (T <= 2u) return 64u;
-    if (T <= 8u) return 32u;
-    return 16u;
+static inline uint32_t ds_indexer_num_splits(uint32_t T, uint32_t max_comp = 0u) {
+    return plan_csa2_indexer_decode_splits(T, max_comp).score_splits;
+}
+
+__device__ __forceinline__ void ds_idx_cp_async_16(void* dst_smem, const void* src_gmem) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(dst_smem));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" : : "r"(addr), "l"(src_gmem) : "memory");
+#else
+    *reinterpret_cast<uint4*>(dst_smem) = *reinterpret_cast<const uint4*>(src_gmem);
+#endif
 }
 
 __device__ __forceinline__ void ds_indexer_dpos_resolve_elig(
@@ -3811,31 +3818,65 @@ __device__ __forceinline__ void ds_indexer_score_tiles_mma_impl(
     float w0 = (h0 < n_idx_head) ? (wp[h0] * iw_scale) : 0.0f;
     float w1 = (h1 < n_idx_head) ? (wp[h1] * iw_scale) : 0.0f;
 
-    __shared__ alignas(16) __half k_smem[32][136];
+    __shared__ alignas(16) __half k_smem[2][32][136];
     __shared__ float s_partial[4][32];
-    bool k_aligned = ((reinterpret_cast<uintptr_t>(comp_ik) & 7u) == 0u);
+    bool k_aligned16 = ((reinterpret_cast<uintptr_t>(comp_ik) & 15u) == 0u);
     bool warp_active = (warp * 16u < n_idx_head);
 
-    for (uint32_t tile = tile_begin; tile < tile_end; ++tile) {
-        uint32_t c_base = tile << 5;
-        #pragma unroll
-        for (uint32_t idx4 = tid_all; idx4 < 1024u; idx4 += 128u) {
-            uint32_t r = idx4 >> 5;
-            uint32_t d4 = (idx4 & 31u) << 2;
-            uint32_t c = c_base + r;
-            uint2 packed = {0u, 0u};
-            if (c < n_elig) {
-                uint32_t src_blk = (tree_blks != nullptr && c >= prefix_blks) ? (uint32_t)tree_blks[c - prefix_blks] : c;
-                uint32_t phys_blk = csa2_map_paged_row(slot_bt, src_blk, epb);
-                const uint16_t* kp = comp_ik + (size_t)phys_blk * 128u + d4;
-                if (k_aligned) {
-                    packed = *reinterpret_cast<const uint2*>(kp);
+    auto load_tile_stage = [&](uint32_t tile_idx, uint32_t stage) {
+        uint32_t c_base = tile_idx << 5;
+        if (k_aligned16) {
+            #pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                uint32_t idx8 = tid_all + i * 128u;
+                uint32_t r = idx8 >> 4;
+                uint32_t d8 = (idx8 & 15u) << 3;
+                uint32_t c = c_base + r;
+                if (c < n_elig) {
+                    uint32_t src_blk = (tree_blks != nullptr && c >= prefix_blks) ? (uint32_t)tree_blks[c - prefix_blks] : c;
+                    uint32_t phys_blk = csa2_map_paged_row(slot_bt, src_blk, epb);
+                    ds_idx_cp_async_16(&k_smem[stage][r][d8], comp_ik + (size_t)phys_blk * 128u + d8);
                 } else {
+                    *reinterpret_cast<uint4*>(&k_smem[stage][r][d8]) = make_uint4(0u, 0u, 0u, 0u);
+                }
+            }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
+        } else {
+            #pragma unroll
+            for (uint32_t idx4 = tid_all; idx4 < 1024u; idx4 += 128u) {
+                uint32_t r = idx4 >> 5;
+                uint32_t d4 = (idx4 & 31u) << 2;
+                uint32_t c = c_base + r;
+                uint2 packed = {0u, 0u};
+                if (c < n_elig) {
+                    uint32_t src_blk = (tree_blks != nullptr && c >= prefix_blks) ? (uint32_t)tree_blks[c - prefix_blks] : c;
+                    uint32_t phys_blk = csa2_map_paged_row(slot_bt, src_blk, epb);
+                    const uint16_t* kp = comp_ik + (size_t)phys_blk * 128u + d4;
                     packed.x = (uint32_t)kp[0] | ((uint32_t)kp[1] << 16);
                     packed.y = (uint32_t)kp[2] | ((uint32_t)kp[3] << 16);
                 }
+                *reinterpret_cast<uint2*>(&k_smem[stage][r][d4]) = packed;
             }
-            *reinterpret_cast<uint2*>(&k_smem[r][d4]) = packed;
+        }
+    };
+
+    uint32_t cur_s = 0u;
+    load_tile_stage(tile_begin, cur_s);
+
+    for (uint32_t tile = tile_begin; tile < tile_end; ++tile) {
+        uint32_t c_base = tile << 5;
+        bool has_next = (tile + 1u < tile_end);
+        if (has_next && k_aligned16) {
+            load_tile_stage(tile + 1u, cur_s ^ 1u);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+#endif
+        } else if (k_aligned16) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+#endif
         }
         __syncthreads();
 
@@ -3852,20 +3893,20 @@ __device__ __forceinline__ void ds_indexer_score_tiles_mma_impl(
                 uint32_t qa2 = q_reg[dk_i][2];
                 uint32_t qa3 = q_reg[dk_i][3];
 
-                uint32_t b0 = *reinterpret_cast<const uint32_t*>(&k_smem[gid][d0]);
-                uint32_t b1 = *reinterpret_cast<const uint32_t*>(&k_smem[gid][d0 + 8u]);
+                uint32_t b0 = *reinterpret_cast<const uint32_t*>(&k_smem[cur_s][gid][d0]);
+                uint32_t b1 = *reinterpret_cast<const uint32_t*>(&k_smem[cur_s][gid][d0 + 8u]);
                 mqa_mma_m16n8k16(c00, c01, c02, c03, qa0, qa1, qa2, qa3, b0, b1);
 
-                b0 = *reinterpret_cast<const uint32_t*>(&k_smem[8u + gid][d0]);
-                b1 = *reinterpret_cast<const uint32_t*>(&k_smem[8u + gid][d0 + 8u]);
+                b0 = *reinterpret_cast<const uint32_t*>(&k_smem[cur_s][8u + gid][d0]);
+                b1 = *reinterpret_cast<const uint32_t*>(&k_smem[cur_s][8u + gid][d0 + 8u]);
                 mqa_mma_m16n8k16(c10, c11, c12, c13, qa0, qa1, qa2, qa3, b0, b1);
 
-                b0 = *reinterpret_cast<const uint32_t*>(&k_smem[16u + gid][d0]);
-                b1 = *reinterpret_cast<const uint32_t*>(&k_smem[16u + gid][d0 + 8u]);
+                b0 = *reinterpret_cast<const uint32_t*>(&k_smem[cur_s][16u + gid][d0]);
+                b1 = *reinterpret_cast<const uint32_t*>(&k_smem[cur_s][16u + gid][d0 + 8u]);
                 mqa_mma_m16n8k16(c20, c21, c22, c23, qa0, qa1, qa2, qa3, b0, b1);
 
-                b0 = *reinterpret_cast<const uint32_t*>(&k_smem[24u + gid][d0]);
-                b1 = *reinterpret_cast<const uint32_t*>(&k_smem[24u + gid][d0 + 8u]);
+                b0 = *reinterpret_cast<const uint32_t*>(&k_smem[cur_s][24u + gid][d0]);
+                b1 = *reinterpret_cast<const uint32_t*>(&k_smem[cur_s][24u + gid][d0 + 8u]);
                 mqa_mma_m16n8k16(c30, c31, c32, c33, qa0, qa1, qa2, qa3, b0, b1);
             }
 
@@ -3900,7 +3941,11 @@ __device__ __forceinline__ void ds_indexer_score_tiles_mma_impl(
                 score_ptr[c] = tot;
             }
         }
-        __syncthreads();
+        if (has_next && !k_aligned16) {
+            __syncthreads();
+            load_tile_stage(tile + 1u, cur_s ^ 1u);
+        }
+        cur_s ^= 1u;
     }
 }
 
@@ -4589,10 +4634,389 @@ __global__ void k_ds_indexer_topk_dpos_radix(const float* __restrict__ scratch_s
     const int32_t* slot_bt = (comp_bt && max_blocks_per_slot > 0u) ? (comp_bt + (size_t)slot * max_blocks_per_slot) : nullptr;
     uint32_t epb = (slot_bt && ratio > 0u) ? (64u / ratio) : 0u;
 
-    ds_indexer_topk_radix_impl<256u>(
+    ds_indexer_topk_radix12_impl<256u>(
         scratch_scores + (size_t)t * max_comp,
         out_topk + (size_t)t * top_k,
         n_elig, top_k, prefix_blks, tree_blks_ptr, slot_bt, epb);
+}
+
+struct DsIndexerMctaScratch {
+    uint32_t* hist = nullptr;
+    uint32_t* meta = nullptr;
+    uint32_t* top_u = nullptr;
+    int32_t* top_i = nullptr;
+    uint32_t* cand_u = nullptr;
+    int32_t* cand_i = nullptr;
+    uint32_t cap_t = 0u;
+
+    void ensure(uint32_t T) {
+        if (T <= cap_t) return;
+        if (hist) cudaFree(hist);
+        if (meta) cudaFree(meta);
+        if (top_u) cudaFree(top_u);
+        if (top_i) cudaFree(top_i);
+        if (cand_u) cudaFree(cand_u);
+        if (cand_i) cudaFree(cand_i);
+        uint32_t nt = (T < 8u) ? 8u : T;
+        cudaMalloc(&hist, (size_t)nt * 4096u * sizeof(uint32_t));
+        cudaMalloc(&meta, (size_t)nt * 8u * sizeof(uint32_t));
+        cudaMalloc(&top_u, (size_t)nt * 512u * sizeof(uint32_t));
+        cudaMalloc(&top_i, (size_t)nt * 512u * sizeof(int32_t));
+        cudaMalloc(&cand_u, (size_t)nt * 2048u * sizeof(uint32_t));
+        cudaMalloc(&cand_i, (size_t)nt * 2048u * sizeof(int32_t));
+        cap_t = nt;
+    }
+};
+
+static DsIndexerMctaScratch& ds_indexer_mcta_scratch() {
+    static std::mutex mu;
+    static std::unordered_map<int, DsIndexerMctaScratch> by_dev;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    std::lock_guard<std::mutex> lk(mu);
+    return by_dev[dev];
+}
+
+template <bool BATCHED>
+__device__ __forceinline__ uint32_t ds_idx_mcta_resolve_n_elig(
+    uint32_t t, uint32_t T, uint32_t max_comp, uint32_t ratio,
+    const int32_t* d_pos_slot, const int32_t* d_tree_pos, const uint8_t* d_tree_mask,
+    const int32_t* d_pos, int32_t* s_tree_blks,
+    uint32_t& out_slot, uint32_t& out_prefix_blks, const int32_t*& out_tree_blks) {
+    uint32_t n_elig = 0u;
+    if constexpr (BATCHED) {
+        out_slot = 0u;
+        out_prefix_blks = 0u;
+        out_tree_blks = nullptr;
+        uint32_t q_pos = (uint32_t)d_pos[t];
+        n_elig = (q_pos + 1u) / ratio;
+    } else {
+        ds_indexer_dpos_resolve_elig(
+            d_pos_slot, T, t, ratio, d_tree_pos, d_tree_mask,
+            s_tree_blks, out_slot, n_elig, out_prefix_blks, out_tree_blks);
+    }
+    if (n_elig > max_comp) n_elig = max_comp;
+    return n_elig;
+}
+
+template <bool BATCHED>
+__global__ void k_ds_indexer_topk_mcta_hist(
+    const float* __restrict__ scratch_scores, uint32_t* __restrict__ g_hist,
+    const int32_t* __restrict__ d_pos_slot, const int32_t* __restrict__ d_pos,
+    uint32_t T, uint32_t max_comp, uint32_t ratio, uint32_t top_k,
+    const int32_t* __restrict__ d_tree_pos, const uint8_t* __restrict__ d_tree_mask) {
+    uint32_t t = blockIdx.y;
+    if (t >= T) return;
+    __shared__ int32_t s_tree_blks[8];
+    uint32_t slot = 0u, prefix_blks = 0u;
+    const int32_t* tree_blks = nullptr;
+    uint32_t n_elig = ds_idx_mcta_resolve_n_elig<BATCHED>(
+        t, T, max_comp, ratio, d_pos_slot, d_tree_pos, d_tree_mask, d_pos,
+        s_tree_blks, slot, prefix_blks, tree_blks);
+    if (n_elig <= top_k) return;
+
+    __shared__ uint32_t s_hist[4096];
+    for (uint32_t b = threadIdx.x; b < 4096u; b += 256u) s_hist[b] = 0u;
+    __syncthreads();
+
+    uint32_t chunk = (n_elig + gridDim.x - 1u) / gridDim.x;
+    uint32_t c0 = blockIdx.x * chunk;
+    uint32_t c1 = c0 + chunk;
+    if (c1 > n_elig) c1 = n_elig;
+
+    const float* sc = scratch_scores + (size_t)t * max_comp;
+    if (c0 < c1) {
+        uintptr_t base_addr = reinterpret_cast<uintptr_t>(sc + c0);
+        uint32_t pre = ((base_addr & 15u) == 0u) ? 0u : ((16u - (uint32_t)(base_addr & 15u)) >> 2);
+        if (c0 + pre > c1) pre = c1 - c0;
+        for (uint32_t c = c0 + threadIdx.x; c < c0 + pre; c += 256u) {
+            atomicAdd(&s_hist[f32_to_ordered_u32(sc[c]) >> 20], 1u);
+        }
+        uint32_t v_start = c0 + pre;
+        uint32_t vec_n = (c1 - v_start) >> 2;
+        const float4* v4 = reinterpret_cast<const float4*>(sc + v_start);
+        for (uint32_t vi = threadIdx.x; vi < vec_n; vi += 256u) {
+            float4 v = v4[vi];
+            atomicAdd(&s_hist[f32_to_ordered_u32(v.x) >> 20], 1u);
+            atomicAdd(&s_hist[f32_to_ordered_u32(v.y) >> 20], 1u);
+            atomicAdd(&s_hist[f32_to_ordered_u32(v.z) >> 20], 1u);
+            atomicAdd(&s_hist[f32_to_ordered_u32(v.w) >> 20], 1u);
+        }
+        uint32_t tail = v_start + (vec_n << 2);
+        for (uint32_t c = tail + threadIdx.x; c < c1; c += 256u) {
+            atomicAdd(&s_hist[f32_to_ordered_u32(sc[c]) >> 20], 1u);
+        }
+    }
+    __syncthreads();
+
+    uint32_t* gh = g_hist + (size_t)t * 4096u;
+    for (uint32_t b = threadIdx.x; b < 4096u; b += 256u) {
+        uint32_t v = s_hist[b];
+        if (v != 0u) atomicAdd(&gh[b], v);
+    }
+}
+
+template <bool BATCHED>
+__global__ void k_ds_indexer_topk_mcta_find_bk(
+    const uint32_t* __restrict__ g_hist, uint32_t* __restrict__ g_meta,
+    const int32_t* __restrict__ d_pos_slot, const int32_t* __restrict__ d_pos,
+    uint32_t T, uint32_t max_comp, uint32_t ratio, uint32_t top_k,
+    const int32_t* __restrict__ d_tree_pos, const uint8_t* __restrict__ d_tree_mask) {
+    uint32_t t = blockIdx.x;
+    if (t >= T) return;
+    __shared__ int32_t s_tree_blks[8];
+    uint32_t slot = 0u, prefix_blks = 0u;
+    const int32_t* tree_blks = nullptr;
+    uint32_t n_elig = ds_idx_mcta_resolve_n_elig<BATCHED>(
+        t, T, max_comp, ratio, d_pos_slot, d_tree_pos, d_tree_mask, d_pos,
+        s_tree_blks, slot, prefix_blks, tree_blks);
+    uint32_t* m = g_meta + (size_t)t * 8u;
+    if (n_elig <= top_k) {
+        if (threadIdx.x == 0u) {
+            m[0] = 0u; m[1] = 0u; m[2] = 0u; m[3] = 0u; m[4] = 0u; m[5] = n_elig;
+        }
+        return;
+    }
+
+    const uint32_t* gh = g_hist + (size_t)t * 4096u;
+    __shared__ uint32_t s_chunk[256];
+    uint32_t csum = 0u;
+    uint32_t b_hi = 4095u - threadIdx.x * 16u;
+    #pragma unroll
+    for (uint32_t j = 0u; j < 16u; ++j) csum += gh[b_hi - j];
+    s_chunk[threadIdx.x] = csum;
+    __syncthreads();
+
+    if (threadIdx.x == 0u) {
+        uint32_t rem = top_k;
+        uint32_t found_bk = 0u;
+        uint32_t found_cnt = 0u;
+        for (uint32_t ch = 0u; ch < 256u; ++ch) {
+            uint32_t sc = s_chunk[ch];
+            if (sc >= rem) {
+                uint32_t start_b = 4095u - ch * 16u;
+                for (uint32_t j = 0u; j < 16u; ++j) {
+                    uint32_t b = start_b - j;
+                    uint32_t cnt = gh[b];
+                    if (cnt >= rem) {
+                        found_bk = b;
+                        found_cnt = cnt;
+                        break;
+                    }
+                    rem -= cnt;
+                }
+                break;
+            }
+            rem -= sc;
+        }
+        m[0] = found_bk;
+        m[1] = rem;
+        m[2] = found_cnt;
+        m[3] = 0u;
+        m[4] = 0u;
+        m[5] = n_elig;
+    }
+}
+
+__global__ void k_ds_indexer_topk_mcta_gather(
+    const float* __restrict__ scratch_scores, uint32_t* __restrict__ g_meta,
+    uint32_t* __restrict__ g_top_u, int32_t* __restrict__ g_top_i,
+    uint32_t* __restrict__ g_cand_u, int32_t* __restrict__ g_cand_i,
+    uint32_t T, uint32_t max_comp, uint32_t top_k) {
+    uint32_t t = blockIdx.y;
+    if (t >= T) return;
+    uint32_t* m = g_meta + (size_t)t * 8u;
+    uint32_t n_elig = m[5];
+    uint32_t cnt_bk = m[2];
+    if (n_elig <= top_k || cnt_bk > 2048u) return;
+
+    uint32_t bk = m[0];
+    uint32_t rem_bk = m[1];
+    bool exact_bk = (cnt_bk == rem_bk);
+    uint32_t* tu = g_top_u + (size_t)t * 512u;
+    int32_t* ti = g_top_i + (size_t)t * 512u;
+    uint32_t* cu = g_cand_u + (size_t)t * 2048u;
+    int32_t* ci = g_cand_i + (size_t)t * 2048u;
+
+    auto emit = [&](uint32_t c, uint32_t u) {
+        uint32_t b = u >> 20;
+        if (b > bk || (exact_bk && b == bk)) {
+            uint32_t pos = atomicAdd(&m[3], 1u);
+            if (pos < 512u) { tu[pos] = u; ti[pos] = (int32_t)c; }
+        } else if (b == bk) {
+            uint32_t pos = atomicAdd(&m[4], 1u);
+            if (pos < 2048u) { cu[pos] = u; ci[pos] = (int32_t)c; }
+        }
+    };
+
+    uint32_t chunk = (n_elig + gridDim.x - 1u) / gridDim.x;
+    uint32_t c0 = blockIdx.x * chunk;
+    uint32_t c1 = c0 + chunk;
+    if (c1 > n_elig) c1 = n_elig;
+    if (c0 >= c1) return;
+
+    const float* sc = scratch_scores + (size_t)t * max_comp;
+    uintptr_t base_addr = reinterpret_cast<uintptr_t>(sc + c0);
+    uint32_t pre = ((base_addr & 15u) == 0u) ? 0u : ((16u - (uint32_t)(base_addr & 15u)) >> 2);
+    if (c0 + pre > c1) pre = c1 - c0;
+    for (uint32_t c = c0 + threadIdx.x; c < c0 + pre; c += 256u) {
+        emit(c, f32_to_ordered_u32(sc[c]));
+    }
+    uint32_t v_start = c0 + pre;
+    uint32_t vec_n = (c1 - v_start) >> 2;
+    const float4* v4 = reinterpret_cast<const float4*>(sc + v_start);
+    for (uint32_t vi = threadIdx.x; vi < vec_n; vi += 256u) {
+        float4 v = v4[vi];
+        uint32_t base_c = v_start + (vi << 2);
+        emit(base_c + 0u, f32_to_ordered_u32(v.x));
+        emit(base_c + 1u, f32_to_ordered_u32(v.y));
+        emit(base_c + 2u, f32_to_ordered_u32(v.z));
+        emit(base_c + 3u, f32_to_ordered_u32(v.w));
+    }
+    uint32_t tail = v_start + (vec_n << 2);
+    for (uint32_t c = tail + threadIdx.x; c < c1; c += 256u) {
+        emit(c, f32_to_ordered_u32(sc[c]));
+    }
+}
+
+template <bool BATCHED>
+__global__ void k_ds_indexer_topk_mcta_finish(
+    const float* __restrict__ scratch_scores, int32_t* __restrict__ out_topk,
+    const uint32_t* __restrict__ g_meta,
+    const uint32_t* __restrict__ g_top_u, const int32_t* __restrict__ g_top_i,
+    const uint32_t* __restrict__ g_cand_u, const int32_t* __restrict__ g_cand_i,
+    const int32_t* __restrict__ d_pos_slot, const int32_t* __restrict__ d_slots, const int32_t* __restrict__ d_pos,
+    uint32_t T, uint32_t max_comp, uint32_t ratio, uint32_t top_k,
+    const int32_t* __restrict__ d_tree_pos, const uint8_t* __restrict__ d_tree_mask,
+    const int32_t* __restrict__ comp_bt, uint32_t max_blocks_per_slot) {
+    uint32_t t = blockIdx.x;
+    if (t >= T) return;
+    __shared__ int32_t s_tree_blks[8];
+    uint32_t slot = 0u, prefix_blks = 0u;
+    const int32_t* tree_blks = nullptr;
+    uint32_t n_elig = ds_idx_mcta_resolve_n_elig<BATCHED>(
+        t, T, max_comp, ratio, d_pos_slot, d_tree_pos, d_tree_mask, d_pos,
+        s_tree_blks, slot, prefix_blks, tree_blks);
+    if constexpr (BATCHED) {
+        slot = d_slots ? (uint32_t)d_slots[t] : 0u;
+    }
+    const int32_t* slot_bt = (comp_bt && max_blocks_per_slot > 0u) ? (comp_bt + (size_t)slot * max_blocks_per_slot) : nullptr;
+    uint32_t epb = (slot_bt && ratio > 0u) ? (64u / ratio) : 0u;
+    int32_t* dst = out_topk + (size_t)t * top_k;
+
+    if (n_elig <= top_k) {
+        for (uint32_t k = threadIdx.x; k < top_k; k += 256u) {
+            if (k < n_elig) {
+                int32_t logical_idx = (tree_blks != nullptr && k >= prefix_blks) ? tree_blks[k - prefix_blks] : (int32_t)k;
+                dst[k] = (logical_idx >= 0) ? (int32_t)csa2_map_paged_row(slot_bt, (uint32_t)logical_idx, epb) : -1;
+            } else {
+                dst[k] = -1;
+            }
+        }
+        return;
+    }
+
+    const uint32_t* m = g_meta + (size_t)t * 8u;
+    uint32_t rem_bk = m[1];
+    uint32_t cnt_bk = m[2];
+    if (cnt_bk > 2048u) {
+        ds_indexer_topk_radix_impl<256u>(
+            scratch_scores + (size_t)t * max_comp, dst, n_elig, top_k,
+            prefix_blks, tree_blks, slot_bt, epb);
+        return;
+    }
+
+    __shared__ uint32_t s_top_u[512];
+    __shared__ int32_t s_top_i[512];
+    __shared__ uint32_t s_cand_u[2048];
+    __shared__ int32_t s_cand_i[2048];
+
+    uint32_t out_pos = m[3];
+    const uint32_t* tu = g_top_u + (size_t)t * 512u;
+    const int32_t* ti = g_top_i + (size_t)t * 512u;
+    for (uint32_t i = threadIdx.x; i < out_pos && i < 512u; i += 256u) {
+        s_top_u[i] = tu[i];
+        s_top_i[i] = ti[i];
+    }
+
+    if (cnt_bk != rem_bk) {
+        uint32_t cand_n = m[4];
+        const uint32_t* cu = g_cand_u + (size_t)t * 2048u;
+        const int32_t* ci = g_cand_i + (size_t)t * 2048u;
+        uint32_t Pc = 1u;
+        while (Pc < cand_n) Pc <<= 1;
+        for (uint32_t i = threadIdx.x; i < Pc; i += 256u) {
+            if (i < cand_n) {
+                s_cand_u[i] = cu[i];
+                s_cand_i[i] = ci[i];
+            } else {
+                s_cand_u[i] = 0u;
+                s_cand_i[i] = 0x7fffffff;
+            }
+        }
+        __syncthreads();
+        for (uint32_t k = 2u; k <= Pc; k <<= 1) {
+            for (uint32_t j = k >> 1; j > 0u; j >>= 1) {
+                for (uint32_t i = threadIdx.x; i < Pc; i += 256u) {
+                    uint32_t ixj = i ^ j;
+                    if (ixj > i) {
+                        bool asc = ((i & k) != 0u);
+                        uint32_t ua = s_cand_u[i], ub = s_cand_u[ixj];
+                        int32_t ia = s_cand_i[i], ib = s_cand_i[ixj];
+                        bool a_before_b = (ua > ub) || (ua == ub && ia < ib);
+                        if (asc ? a_before_b : !a_before_b) {
+                            s_cand_u[i] = ub; s_cand_u[ixj] = ua;
+                            s_cand_i[i] = ib; s_cand_i[ixj] = ia;
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+        }
+        for (uint32_t i = threadIdx.x; i < rem_bk; i += 256u) {
+            uint32_t pos = out_pos + i;
+            if (pos < 512u) {
+                s_top_u[pos] = s_cand_u[i];
+                s_top_i[pos] = s_cand_i[i];
+            }
+        }
+    }
+    __syncthreads();
+
+    uint32_t P = 1u;
+    while (P < top_k) P <<= 1;
+    for (uint32_t p = top_k + threadIdx.x; p < P; p += 256u) {
+        s_top_u[p] = 0u;
+        s_top_i[p] = 0x7fffffff;
+    }
+    __syncthreads();
+
+    for (uint32_t k = 2u; k <= P; k <<= 1) {
+        for (uint32_t j = k >> 1; j > 0u; j >>= 1) {
+            for (uint32_t i = threadIdx.x; i < P; i += 256u) {
+                uint32_t ixj = i ^ j;
+                if (ixj > i) {
+                    bool asc = ((i & k) != 0u);
+                    uint32_t ua = s_top_u[i], ub = s_top_u[ixj];
+                    int32_t ia = s_top_i[i], ib = s_top_i[ixj];
+                    bool a_before_b = (ua > ub) || (ua == ub && ia < ib);
+                    if (asc ? a_before_b : !a_before_b) {
+                        s_top_u[i] = ub; s_top_u[ixj] = ua;
+                        s_top_i[i] = ib; s_top_i[ixj] = ia;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    for (uint32_t k = threadIdx.x; k < top_k; k += 256u) {
+        int32_t idx = s_top_i[k];
+        int32_t logical_idx = (tree_blks != nullptr && idx >= 0 && (uint32_t)idx >= prefix_blks)
+            ? tree_blks[(uint32_t)idx - prefix_blks]
+            : idx;
+        dst[k] = (logical_idx >= 0) ? (int32_t)csa2_map_paged_row(slot_bt, (uint32_t)logical_idx, epb) : -1;
+    }
 }
 
 __global__ void k_ds_indexer_score_batched_split_mma(const float* __restrict__ idx_q, const uint16_t* __restrict__ comp_ik_base,
@@ -4647,7 +5071,7 @@ __global__ void k_ds_indexer_topk_batched_radix(const float* __restrict__ scratc
         ? (comp_bt + (size_t)(uint32_t)d_slots[t] * max_blocks_per_slot) : nullptr;
     uint32_t epb = (slot_bt && ratio > 0u) ? (64u / ratio) : 0u;
 
-    ds_indexer_topk_radix_impl<256u>(
+    ds_indexer_topk_radix12_impl<256u>(
         scratch_scores + (size_t)t * max_comp,
         out_topk + (size_t)t * top_k,
         n_elig, top_k, 0u, nullptr, slot_bt, epb);
@@ -4765,7 +5189,7 @@ void launch_indexer_score_topk(const float* idx_q, const uint16_t* comp_ik, cons
                 return;
             }
             if (T < 32u && n_comp > kDsIndexerMultiCtaMinComp) {
-                uint32_t n_splits = ds_indexer_num_splits(T);
+                uint32_t n_splits = ds_indexer_num_splits(T, n_comp);
                 k_ds_indexer_score_split_mma<<<dim3(n_splits, T), 128, 0, stream>>>(
                     idx_q, comp_ik, idx_w, scratch_scores,
                     T, start_pos, n_comp, max_comp, n_idx_head, ratio, top_k, iw_scale, slot_bt, epb);
@@ -8153,10 +8577,26 @@ void launch_indexer_score_topk_dpos(const float* idx_q, const uint16_t* comp_ik_
     if (T == 0u || top_k == 0u || ratio == 0u) return;
     if (idx_dim == 128u && n_idx_head > 0u && n_idx_head <= 64u) {
         if (!force_single_cta && T < 32u && max_comp > kDsIndexerMultiCtaMinComp) {
-            uint32_t n_splits = ds_indexer_num_splits(T);
-            k_ds_indexer_score_dpos_split_mma<<<dim3(n_splits, T), 128, 0, stream>>>(
+            Csa2IndexerDecodeSplitPlan sp = plan_csa2_indexer_decode_splits(T, max_comp);
+            k_ds_indexer_score_dpos_split_mma<<<dim3(sp.score_splits, T), 128, 0, stream>>>(
                 idx_q, comp_ik_base, idx_w, scratch_scores, d_pos_slot, T, max_comp,
                 n_idx_head, ratio, top_k, iw_scale, d_tree_pos, d_tree_mask, comp_bt, max_blocks_per_slot);
+            if (sp.use_multi_cta_topk && top_k <= 512u) {
+                auto& sc = ds_indexer_mcta_scratch();
+                sc.ensure(T);
+                cudaMemsetAsync(sc.hist, 0, (size_t)T * 4096u * sizeof(uint32_t), stream);
+                k_ds_indexer_topk_mcta_hist<false><<<dim3(sp.topk_blocks, T), 256, 0, stream>>>(
+                    scratch_scores, sc.hist, d_pos_slot, nullptr, T, max_comp, ratio, top_k, d_tree_pos, d_tree_mask);
+                k_ds_indexer_topk_mcta_find_bk<false><<<T, 256, 0, stream>>>(
+                    sc.hist, sc.meta, d_pos_slot, nullptr, T, max_comp, ratio, top_k, d_tree_pos, d_tree_mask);
+                k_ds_indexer_topk_mcta_gather<<<dim3(sp.topk_blocks, T), 256, 0, stream>>>(
+                    scratch_scores, sc.meta, sc.top_u, sc.top_i, sc.cand_u, sc.cand_i, T, max_comp, top_k);
+                k_ds_indexer_topk_mcta_finish<false><<<T, 256, 0, stream>>>(
+                    scratch_scores, out_topk, sc.meta, sc.top_u, sc.top_i, sc.cand_u, sc.cand_i,
+                    d_pos_slot, nullptr, nullptr, T, max_comp, ratio, top_k, d_tree_pos, d_tree_mask,
+                    comp_bt, max_blocks_per_slot);
+                return;
+            }
             k_ds_indexer_topk_dpos_radix<<<T, 256, 0, stream>>>(
                 scratch_scores, out_topk, d_pos_slot, T, max_comp,
                 ratio, top_k, d_tree_pos, d_tree_mask, comp_bt, max_blocks_per_slot);
@@ -9298,10 +9738,26 @@ void launch_indexer_score_topk_batched(const float* idx_q, const uint16_t* comp_
     if (B == 0u || top_k == 0u || ratio == 0u) return;
     if (idx_dim == 128u && n_idx_head > 0u && n_idx_head <= 64u) {
         if (!force_single_cta && B < 32u && max_comp > kDsIndexerMultiCtaMinComp) {
-            uint32_t n_splits = ds_indexer_num_splits(B);
-            k_ds_indexer_score_batched_split_mma<<<dim3(n_splits, B), 128, 0, stream>>>(
+            Csa2IndexerDecodeSplitPlan sp = plan_csa2_indexer_decode_splits(B, max_comp);
+            k_ds_indexer_score_batched_split_mma<<<dim3(sp.score_splits, B), 128, 0, stream>>>(
                 idx_q, comp_ik_base, idx_w, scratch_scores, d_slots, d_pos, B,
                 max_comp, n_idx_head, ratio, top_k, iw_scale, comp_bt, max_blocks_per_slot);
+            if (sp.use_multi_cta_topk && top_k <= 512u) {
+                auto& sc = ds_indexer_mcta_scratch();
+                sc.ensure(B);
+                cudaMemsetAsync(sc.hist, 0, (size_t)B * 4096u * sizeof(uint32_t), stream);
+                k_ds_indexer_topk_mcta_hist<true><<<dim3(sp.topk_blocks, B), 256, 0, stream>>>(
+                    scratch_scores, sc.hist, nullptr, d_pos, B, max_comp, ratio, top_k, nullptr, nullptr);
+                k_ds_indexer_topk_mcta_find_bk<true><<<B, 256, 0, stream>>>(
+                    sc.hist, sc.meta, nullptr, d_pos, B, max_comp, ratio, top_k, nullptr, nullptr);
+                k_ds_indexer_topk_mcta_gather<<<dim3(sp.topk_blocks, B), 256, 0, stream>>>(
+                    scratch_scores, sc.meta, sc.top_u, sc.top_i, sc.cand_u, sc.cand_i, B, max_comp, top_k);
+                k_ds_indexer_topk_mcta_finish<true><<<B, 256, 0, stream>>>(
+                    scratch_scores, out_topk, sc.meta, sc.top_u, sc.top_i, sc.cand_u, sc.cand_i,
+                    nullptr, d_slots, d_pos, B, max_comp, ratio, top_k, nullptr, nullptr,
+                    comp_bt, max_blocks_per_slot);
+                return;
+            }
             k_ds_indexer_topk_batched_radix<<<B, 256, 0, stream>>>(
                 scratch_scores, out_topk, d_pos, B,
                 max_comp, ratio, top_k, d_slots, comp_bt, max_blocks_per_slot);

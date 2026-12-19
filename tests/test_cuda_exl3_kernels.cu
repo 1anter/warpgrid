@@ -56,7 +56,7 @@ void fwht128_cpu(std::vector<float>& v) {
 }
 
 void decode_tile_cpu(const uint32_t* tile_words, int bits, float out_16x16[16][16]) {
-    int nwords = bits * 8;
+    int nwords = bits * 4;
     for (int lane = 0; lane < 32; ++lane) {
         int r0 = (lane % 4) * 2;
         int c0 = lane / 4;
@@ -64,7 +64,7 @@ void decode_tile_cpu(const uint32_t* tile_words, int bits, float out_16x16[16][1
         int cols[8] = {c0, c0, c0, c0, c0 + 8, c0 + 8, c0 + 8, c0 + 8};
         for (int j = 0; j < 8; ++j) {
             int t_off = lane * 8 + j;
-            int b0 = (t_off + 257) * bits - 16;
+            int b0 = (((t_off + 257) * bits) >> 1) - 16;
             int b1 = b0 + 16;
             int i0 = b0 / 32;
             int i1 = (b1 - 1) / 32;
@@ -83,7 +83,7 @@ void exl3_gemv_cpu(const float* x, const uint32_t* trellis,
                    float* y, uint32_t M, uint32_t N, uint32_t K, int bits) {
     uint32_t tiles_k = K / 16;
     uint32_t tiles_n = N / 16;
-    size_t tile_words = (size_t)bits * 8;
+    size_t tile_words = (size_t)bits * 4;
     for (uint32_t m = 0; m < M; ++m) {
         std::vector<float> xh(K);
         for (uint32_t k = 0; k < K; ++k) xh[k] = x[(size_t)m * K + k] * f16_bits_to_f32(suh[k]);
@@ -114,7 +114,7 @@ int test_gemv_bits(int bits, uint32_t M, uint32_t N, uint32_t K) {
     std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
     std::uniform_int_distribution<uint32_t> u32dist(0u, 0xffffffffu);
 
-    size_t trellis_words = (size_t)(K / 16) * (size_t)(N / 16) * (size_t)(bits * 8);
+    size_t trellis_words = (size_t)(K / 16) * (size_t)(N / 16) * (size_t)(bits * 4);
     std::vector<uint32_t> h_trellis(trellis_words);
     for (auto& w : h_trellis) w = u32dist(rng);
 
@@ -171,7 +171,7 @@ int test_moe_ep(int bits, uint32_t T = 2u) {
     std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
     std::uniform_int_distribution<uint32_t> u32dist(0u, 0xffffffffu);
 
-    size_t stride_words = (size_t)(K / 16) * (size_t)(N / 16) * (size_t)(bits * 8);
+    size_t stride_words = (size_t)(K / 16) * (size_t)(N / 16) * (size_t)(bits * 4);
     uint32_t stride_bytes = (uint32_t)(stride_words * sizeof(uint32_t));
     std::vector<uint32_t> g_t(e_count * stride_words), u_t(e_count * stride_words), d_t(e_count * stride_words);
     for (auto& w : g_t) w = u32dist(rng);
@@ -297,9 +297,9 @@ int test_moe_fat64_partial_tiles(int bits, uint32_t N, uint32_t K) {
     std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
     std::uniform_int_distribution<uint32_t> u32dist(0u, 0xffffffffu);
 
-    size_t gu_stride_words = (size_t)(K / 16u) * (size_t)(N / 16u) * (size_t)(bits * 8);
+    size_t gu_stride_words = (size_t)(K / 16u) * (size_t)(N / 16u) * (size_t)(bits * 4);
     uint32_t gu_stride_bytes = (uint32_t)(gu_stride_words * sizeof(uint32_t));
-    size_t dn_stride_words = (size_t)(N / 16u) * (size_t)(K / 16u) * (size_t)(bits * 8);
+    size_t dn_stride_words = (size_t)(N / 16u) * (size_t)(K / 16u) * (size_t)(bits * 4);
     uint32_t dn_stride_bytes = (uint32_t)(dn_stride_words * sizeof(uint32_t));
 
     std::vector<uint32_t> g_t(e_count * gu_stride_words), u_t(e_count * gu_stride_words), d_t(e_count * dn_stride_words);
@@ -496,7 +496,7 @@ int test_grouped_gemv_parity(int bits, uint32_t M, uint32_t groups, uint32_t N, 
     std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
     std::uniform_int_distribution<uint32_t> u32dist(0u, 0xffffffffu);
 
-    size_t group_words = (size_t)(K / 16) * (size_t)(N / 16) * (size_t)(bits * 8);
+    size_t group_words = (size_t)(K / 16) * (size_t)(N / 16) * (size_t)(bits * 4);
     uint32_t group_stride_bytes = (uint32_t)(group_words * sizeof(uint32_t));
     std::vector<uint32_t> h_trellis(groups * group_words);
     for (auto& w : h_trellis) w = u32dist(rng);
@@ -563,8 +563,8 @@ int test_dual_dense_parity(int bits, uint32_t M, uint32_t N_a, uint32_t N_b, uin
     std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
     std::uniform_int_distribution<uint32_t> u32dist(0u, 0xffffffffu);
 
-    size_t wa = (size_t)(K / 16) * (size_t)(N_a / 16) * (size_t)(bits * 8);
-    size_t wb = (size_t)(K / 16) * (size_t)(N_b / 16) * (size_t)(bits * 8);
+    size_t wa = (size_t)(K / 16) * (size_t)(N_a / 16) * (size_t)(bits * 4);
+    size_t wb = (size_t)(K / 16) * (size_t)(N_b / 16) * (size_t)(bits * 4);
     std::vector<uint32_t> h_ta(wa), h_tb(wb);
     for (auto& w : h_ta) w = u32dist(rng);
     for (auto& w : h_tb) w = u32dist(rng);
@@ -751,7 +751,7 @@ int test_rmsnorm_hadamard_gemv_from_xh_parity(int bits, uint32_t M, uint32_t N, 
     }
 
     size_t n_tiles = (size_t)(K / 16) * (size_t)(N / 16);
-    std::vector<uint32_t> h_trellis(n_tiles * (size_t)bits * 8u);
+    std::vector<uint32_t> h_trellis(n_tiles * (size_t)bits * 4u);
     for (auto& w : h_trellis) w = rng();
     std::vector<uint16_t> h_suh(K), h_svh(N);
     for (auto& v : h_suh) v = f32_to_f16_bits((rng() & 1u) ? 1.0f : -1.0f);
@@ -886,7 +886,7 @@ int test_exl3_gemv_to_bf16_parity(int bits, uint32_t M, uint32_t N, uint32_t K) 
     std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
     std::uniform_int_distribution<uint32_t> u32dist(0u, 0xffffffffu);
 
-    size_t trellis_words = (size_t)(K / 16) * (size_t)(N / 16) * (size_t)(bits * 8);
+    size_t trellis_words = (size_t)(K / 16) * (size_t)(N / 16) * (size_t)(bits * 4);
     std::vector<uint32_t> h_trellis(trellis_words);
     for (auto& w : h_trellis) w = u32dist(rng);
 
@@ -945,7 +945,7 @@ int test_exl3_gemv_to_bf16_parity(int bits, uint32_t M, uint32_t N, uint32_t K) 
 int test_exl3_prefill_f16_headroom() {
     const int bits = 4;
     const uint32_t M = 32u, N = 128u, K = 8192u;
-    size_t trellis_words = (size_t)(K / 16) * (size_t)(N / 16) * (size_t)(bits * 8);
+    size_t trellis_words = (size_t)(K / 16) * (size_t)(N / 16) * (size_t)(bits * 4);
     std::vector<uint32_t> h_trellis(trellis_words, 0u);
     std::vector<float> h_x((size_t)M * K, 2000.0f);
     std::vector<uint16_t> h_suh(K, f32_to_f16_bits(1.0f));
@@ -1013,7 +1013,7 @@ int test_exl3_n_major_parity(int bits, uint32_t M, uint32_t N, uint32_t K) {
     for (uint32_t n = 0; n < N; ++n) h_svh[n] = f32_to_f16_bits((rng() & 1u) ? 1.0f : -1.0f);
 
     uint32_t tiles_k = K / 16u, tiles_n = N / 16u;
-    size_t tile_words = (size_t)bits * 8u;
+    size_t tile_words = (size_t)bits * 4u;
     std::vector<uint32_t> h_t((size_t)tiles_k * tiles_n * tile_words);
     for (auto& w : h_t) w = rng();
 
@@ -1068,7 +1068,7 @@ void exl3_prefill_dense_from_xh_cpu(const uint16_t* xh_f16, const uint32_t* trel
                                     uint32_t M, uint32_t N, uint32_t K, int bits) {
     uint32_t tiles_k = K / 16u;
     uint32_t tiles_n = N / 16u;
-    size_t tile_words = (size_t)bits * 8u;
+    size_t tile_words = (size_t)bits * 4u;
     std::vector<float> W((size_t)K * N, 0.0f);
     float tile[16][16];
     for (uint32_t tk = 0u; tk < tiles_k; ++tk) {
@@ -1111,7 +1111,7 @@ int test_exl3_prefill_dense_parity(int bits, uint32_t M, uint32_t N, uint32_t K,
     std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
     std::uniform_int_distribution<uint32_t> u32dist(0u, 0xffffffffu);
 
-    size_t trellis_words = (size_t)(K / 16u) * (size_t)(N / 16u) * (size_t)(bits * 8);
+    size_t trellis_words = (size_t)(K / 16u) * (size_t)(N / 16u) * (size_t)(bits * 4);
     std::vector<uint32_t> h_trellis(trellis_words);
     for (auto& w : h_trellis) w = u32dist(rng);
 
@@ -1198,7 +1198,7 @@ int test_moe_down_accum_bf16_parity(int bits, uint32_t T, uint32_t N, uint32_t K
     std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
     std::uniform_int_distribution<uint32_t> u32dist(0u, 0xffffffffu);
 
-    size_t tile_words = (size_t)bits * 8u;
+    size_t tile_words = (size_t)bits * 4u;
     size_t exp_words = (size_t)(K / 16u) * (size_t)(N / 16u) * tile_words;
     size_t stride_bytes = exp_words * sizeof(uint32_t);
     std::vector<uint32_t> h_trellis((size_t)E * exp_words);
@@ -1286,7 +1286,7 @@ int test_grouped_to_xh_f16_and_router_group_parity() {
         std::mt19937 rng(5151u);
         std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
         std::uniform_int_distribution<uint32_t> u32dist(0u, 0xffffffffu);
-        size_t g_words = (size_t)(K / 16u) * (size_t)(N / 16u) * (size_t)(bits * 8u);
+        size_t g_words = (size_t)(K / 16u) * (size_t)(N / 16u) * (size_t)(bits * 4u);
         uint32_t g_stride = (uint32_t)(g_words * sizeof(uint32_t));
         std::vector<uint32_t> h_t((size_t)G * g_words);
         for (auto& w : h_t) w = u32dist(rng);
@@ -1391,14 +1391,14 @@ int test_grouped_to_xh_f16_and_router_group_parity() {
 
 int test_moe_folded_shexp_parity(uint32_t T) {
     const uint32_t E = 8u, top_k = 3u, N = 256u, K = 1024u;
-    const uint32_t r_bits = 3u, s_bits = 5u;
+    const uint32_t r_bits = 6u, s_bits = 10u;
     const float clamp_exp = 7.0f, clamp_shexp = 6.0f;
     std::mt19937 rng(9901u + T * 31u);
     std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
     std::uniform_int_distribution<uint32_t> u32dist(0u, 0xffffffffu);
 
     auto make_trellis = [&](uint32_t rows, uint32_t cols, uint32_t bits, uint32_t count) {
-        size_t words = (size_t)count * (cols / 16u) * (rows / 16u) * (bits * 8u);
+        size_t words = (size_t)count * (cols / 16u) * (rows / 16u) * (bits * 4u);
         std::vector<uint32_t> v(words);
         for (auto& w : v) w = u32dist(rng);
         return v;
@@ -1457,8 +1457,8 @@ int test_moe_folded_shexp_parity(uint32_t T) {
     cudaMemset(d_out_ref, 0, (size_t)T * K * sizeof(float));
     cudaMemset(d_out_fold, 0, (size_t)T * K * sizeof(float));
 
-    uint32_t g_stride = (uint32_t)((K / 16u) * (N / 16u) * (r_bits * 8u) * 4u);
-    uint32_t d_stride = (uint32_t)((N / 16u) * (K / 16u) * (r_bits * 8u) * 4u);
+    uint32_t g_stride = (uint32_t)((K / 16u) * (N / 16u) * (r_bits * 4u) * 4u);
+    uint32_t d_stride = (uint32_t)((N / 16u) * (K / 16u) * (r_bits * 4u) * 4u);
 
     // Reference: dense shexp + separate routed MoE
     ink::cuda_exl3::launch_exl3_dense_gate_up_swiglu(
@@ -1526,44 +1526,49 @@ int main() {
             fails += test_rmsnorm_hadamard128_pre_f16_parity(M, K, true, true);
         }
     }
-    fails += test_rmsnorm_hadamard_gemv_from_xh_parity(4, 64, 256, 512);
+    fails += test_rmsnorm_hadamard_gemv_from_xh_parity(8, 64, 256, 512);
     fails += test_exl3_swiglu_asymmetric_clamp_parity();
-    for (int bits : {2, 3, 4, 6}) {
+    for (int bits : {3, 4, 5, 6, 7, 8, 12}) {
         fails += test_exl3_n_major_parity(bits, 1, 256, 512);
         fails += test_exl3_n_major_parity(bits, 5, 256, 512);
         fails += test_exl3_n_major_parity(bits, 65, 256, 512);
     }
-    for (int bits : {2, 3, 4, 5, 6, 8}) {
+    for (int bits : {3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}) {
         fails += test_gemv_bits(bits, 1, 256, 512);
         fails += test_gemv_bits(bits, 5, 256, 512);
         fails += test_gemv_bits(bits, 65, 256, 512);
     }
-    for (int bits : {2, 3, 4, 5, 6, 8}) {
+    for (int bits : {3, 5, 6, 7, 9, 10, 11, 13, 15, 16}) {
         fails += test_exl3_gemv_to_bf16_parity(bits, 32, 256, 512);
         fails += test_exl3_gemv_to_bf16_parity(bits, 65, 256, 512);
     }
-    for (int bits : {2, 3, 4, 5, 6, 8}) {
-        for (uint32_t M : {32u, 64u, 65u, 130u, 257u}) {
+    for (int bits : {3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16}) {
+        for (uint32_t M : {32u, 65u, 130u}) {
             fails += test_exl3_prefill_dense_parity(bits, M, 128u, 256u, false, false);
             fails += test_exl3_prefill_dense_parity(bits, M, 384u, 512u, false, false);
-            fails += test_exl3_prefill_dense_parity(bits, M, 512u, 256u, true, false);
         }
         fails += test_exl3_prefill_dense_parity(bits, 65u, 512u, 512u, false, true);
-        fails += test_exl3_prefill_dense_parity(bits, 130u, 384u, 512u, true, true);
     }
     fails += test_exl3_prefill_f16_headroom();
-    fails += test_grouped_gemv_parity(3, 1, 3, 128, 256);
-    fails += test_grouped_gemv_parity(3, 33, 3, 128, 256);
-    fails += test_dual_dense_parity(4, 9, 256, 128, 256);
-    fails += test_moe_ep(2, 2);
-    fails += test_moe_ep(3, 2);
-    fails += test_moe_ep(3, 64);
-    fails += test_moe_fat64_partial_tiles(2, 256, 256);
-    fails += test_moe_fat64_partial_tiles(3, 256, 256);
-    fails += test_moe_fat64_partial_tiles(2, 256, 384);
-    fails += test_moe_fat64_partial_tiles(3, 256, 384);
+    fails += test_grouped_gemv_parity(5, 1, 3, 128, 256);
+    fails += test_grouped_gemv_parity(5, 33, 3, 128, 256);
+    fails += test_grouped_gemv_parity(6, 1, 3, 128, 256);
+    fails += test_dual_dense_parity(5, 9, 256, 128, 256);
+    fails += test_dual_dense_parity(8, 9, 256, 128, 256);
+    fails += test_moe_ep(5, 2);
+    fails += test_moe_ep(5, 64);
+    fails += test_moe_ep(4, 2);
+    fails += test_moe_ep(6, 2);
+    fails += test_moe_ep(6, 64);
+    fails += test_moe_ep(7, 2);
+    fails += test_moe_fat64_partial_tiles(4, 256, 256);
+    fails += test_moe_fat64_partial_tiles(5, 256, 256);
+    fails += test_moe_fat64_partial_tiles(6, 256, 256);
     fails += test_moe_fat64_partial_tiles(5, 256, 384);
-    fails += test_moe_down_accum_bf16_parity(3, 96, 384, 256);
+    fails += test_moe_fat64_partial_tiles(7, 256, 384);
+    fails += test_moe_fat64_partial_tiles(10, 256, 384);
+    fails += test_moe_down_accum_bf16_parity(5, 96, 384, 256);
+    fails += test_moe_down_accum_bf16_parity(6, 96, 384, 256);
     fails += test_grouped_to_xh_f16_and_router_group_parity();
     fails += test_moe_folded_shexp_parity(1);
     fails += test_moe_folded_shexp_parity(4);

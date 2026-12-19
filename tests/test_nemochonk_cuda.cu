@@ -1090,7 +1090,7 @@ static void test_exl3_dense_and_moe_clamped_relu2_parity() {
 
     const int N = 256, K = 256;
     const uint32_t bits = 5u;
-    const size_t t_bytes = ink::nemochonk_exl3_trellis_bytes(N, K, bits);
+    const size_t t_bytes = ink::nemochonk_exl3_trellis_bytes_x2(N, K, bits);
     std::vector<uint8_t> h_t(t_bytes);
     for (auto& b : h_t) b = (uint8_t)byte_dist(rng);
     std::vector<uint16_t> h_suh(K), h_svh(N);
@@ -1136,9 +1136,9 @@ static void test_exl3_dense_and_moe_clamped_relu2_parity() {
     cudaFree(d_x_f32); cudaFree(d_xh); cudaFree(d_y_ref); cudaFree(d_y_got);
 
     const int E = 4, topk = 2, D_lat = 128, I = 256;
-    const uint32_t e_bits = 3u;
-    const size_t w1_stride = ink::nemochonk_exl3_trellis_bytes(I, D_lat, e_bits);
-    const size_t w2_stride = ink::nemochonk_exl3_trellis_bytes(D_lat, I, e_bits);
+    const uint32_t e_bits = 5u;
+    const size_t w1_stride = ink::nemochonk_exl3_trellis_bytes_x2(I, D_lat, e_bits);
+    const size_t w2_stride = ink::nemochonk_exl3_trellis_bytes_x2(D_lat, I, e_bits);
     std::vector<uint8_t> h_w1(E * w1_stride), h_w2(E * w2_stride);
     for (auto& b : h_w1) b = (uint8_t)byte_dist(rng);
     for (auto& b : h_w2) b = (uint8_t)byte_dist(rng);

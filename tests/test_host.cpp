@@ -25774,7 +25774,7 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(p_auto.find("## Tools") != std::string::npos);
     });
     run_test("exl3_bits_x2_format_and_dimensions", []() {
-        const uint32_t valid_bx2[] = {3u, 4u, 5u, 6u, 7u, 8u, 10u, 12u, 16u};
+        const uint32_t valid_bx2[] = {3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u, 13u, 14u, 15u, 16u};
         for (uint32_t bx2 : valid_bx2) {
             EXPECT_TRUE(ink::exl3_is_supported_bits_x2(bx2));
             EXPECT_EQ(ink::exl3_bits_x2_from_trellis_dim2((int64_t)bx2 * 8, "w"), bx2);
@@ -25782,7 +25782,7 @@ int main(int argc, char** argv) {
             EXPECT_EQ(ink::exl3_tile_bytes(bx2), (size_t)bx2 * 16u);
             EXPECT_EQ(ink::exl3_matrix_trellis_bytes(256u, 128u, bx2), (size_t)(128u / 16u) * (256u / 16u) * (size_t)bx2 * 16u);
         }
-        const uint32_t invalid_bx2[] = {0u, 1u, 2u, 9u, 11u, 13u, 14u, 15u, 17u, 18u};
+        const uint32_t invalid_bx2[] = {0u, 1u, 2u, 17u, 18u};
         for (uint32_t bx2 : invalid_bx2) {
             EXPECT_TRUE(!ink::exl3_is_supported_bits_x2(bx2));
             bool threw = false;
@@ -25899,8 +25899,8 @@ int main(int argc, char** argv) {
     });
 #endif
     run_test("rocm_exl3_bits_x2_unpack_and_dispatch_math", []() {
-        const uint32_t valid_rates[] = {3u, 4u, 5u, 6u, 7u, 8u, 10u, 12u, 16u};
-        const uint32_t invalid_rates[] = {0u, 1u, 2u, 9u, 11u, 13u, 14u, 15u, 17u, 32u};
+        const uint32_t valid_rates[] = {3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u, 13u, 14u, 15u, 16u};
+        const uint32_t invalid_rates[] = {0u, 1u, 2u, 17u, 32u};
         for (uint32_t bx2 : valid_rates) {
             EXPECT_TRUE(ink::exl3_is_valid_bits_x2(bx2));
             EXPECT_EQ(ink::exl3_bits_x2_from_trellis_shape((int64_t)bx2 * 8), bx2);
@@ -27301,6 +27301,138 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(!ink::NemoChonkDFlash2Config::is_dflash2_dir(mtp_d.string()));
         EXPECT_TRUE(!ink::NemoChonkDFlash2Config::is_dflash2_dir(""));
         fs::remove_all(base, ec);
+    });
+    run_test("exl3_half_bit_format_math_and_nemochonk_sharding", []() {
+        for (uint32_t bx2 = 3u; bx2 <= 16u; ++bx2) {
+            EXPECT_TRUE(ink::exl3_is_supported_bits_x2(bx2));
+            EXPECT_TRUE(ink::exl3_is_valid_bits_x2(bx2));
+            EXPECT_EQ(ink::exl3_bits_x2_from_trellis_dim2((int64_t)bx2 * 8, "layer18.w"), bx2);
+            EXPECT_EQ(ink::exl3_bits_x2_from_trellis_shape((int64_t)bx2 * 8), bx2);
+            EXPECT_EQ(ink::exl3_matrix_trellis_bytes(128u, 128u, bx2), (size_t)64u * (size_t)bx2 * 16u);
+        }
+        EXPECT_EQ(ink::exl3_bits_x2_from_trellis_dim2(40, "model.layers.18.mlp.experts.0.gate_proj.trellis"), 5u);
+        EXPECT_TRUE(!ink::exl3_is_supported_bits_x2(0u));
+        EXPECT_TRUE(!ink::exl3_is_supported_bits_x2(2u));
+        EXPECT_TRUE(!ink::exl3_is_supported_bits_x2(17u));
+        bool threw = false;
+        try {
+            (void)ink::exl3_bits_x2_from_trellis_dim2(36, "bad_tensor.trellis");
+        } catch (const std::runtime_error& e) {
+            threw = std::string(e.what()).find("bad_tensor.trellis") != std::string::npos;
+        }
+        EXPECT_TRUE(threw);
+
+        const int full_N = 256, full_K = 256;
+        for (uint32_t bx2 : {3u, 5u, 7u, 9u, 11u, 13u, 15u}) {
+            const size_t full_bytes = ink::nemochonk_exl3_trellis_bytes_x2(full_N, full_K, bx2);
+            EXPECT_EQ(full_bytes, (size_t)(full_K / 16) * (size_t)(full_N / 16) * (size_t)(bx2 * 16u));
+            std::vector<uint8_t> full_t(full_bytes);
+            for (size_t i = 0; i < full_bytes; ++i) full_t[i] = (uint8_t)((i * 29u + bx2) & 0xFFu);
+            std::vector<uint8_t> r0, r1, c0, c1;
+            ink::nemochonk_exl3_slice_trellis_rows_x2(full_t.data(), full_N, full_K, bx2, 0, 128, r0);
+            ink::nemochonk_exl3_slice_trellis_rows_x2(full_t.data(), full_N, full_K, bx2, 128, 128, r1);
+            EXPECT_EQ(r0.size(), full_bytes / 2u);
+            EXPECT_EQ(r1.size(), full_bytes / 2u);
+            ink::nemochonk_exl3_slice_trellis_cols_x2(full_t.data(), full_N, full_K, bx2, 0, 128, c0);
+            ink::nemochonk_exl3_slice_trellis_cols_x2(full_t.data(), full_N, full_K, bx2, 128, 128, c1);
+            EXPECT_EQ(c0.size(), full_bytes / 2u);
+            EXPECT_EQ(c1.size(), full_bytes / 2u);
+            EXPECT_EQ(std::memcmp(c0.data(), full_t.data(), full_bytes / 2u), 0);
+            EXPECT_EQ(std::memcmp(c1.data(), full_t.data() + full_bytes / 2u, full_bytes / 2u), 0);
+
+            std::vector<uint32_t> tw((size_t)(128 / 16) * (size_t)(128 / 16) * (size_t)(bx2 * 4u));
+            for (size_t i = 0; i < tw.size(); ++i) tw[i] = (uint32_t)(i * 2654435761u + bx2 * 97u);
+            std::vector<uint16_t> suh(128, ink::exl3_f32_to_f16_bits(1.0f));
+            std::vector<uint16_t> svh(128, ink::exl3_f32_to_f16_bits(0.5f));
+            std::vector<float> x(128, 0.25f), y(128, 0.0f);
+            ink::exl3_gemv_cpu(x.data(), tw.data(), suh.data(), svh.data(), y.data(), 1u, 128u, 128u, (int)bx2);
+            bool any_nz = false;
+            for (float v : y) {
+                EXPECT_TRUE(std::isfinite(v));
+                if (std::fabs(v) > 1e-6f) any_nz = true;
+            }
+            EXPECT_TRUE(any_nz);
+        }
+    });
+    run_test("exl3_worker_thread_exception_propagation", []() {
+        std::vector<int> out(16, 0);
+        ink::run_parallel_workers(4u, [&](uint32_t ti) {
+            for (uint32_t j = ti; j < 16u; j += 4u) out[j] = (int)(j * 3u + 1u);
+        });
+        for (int j = 0; j < 16; ++j) EXPECT_EQ(out[j], j * 3 + 1);
+
+        bool caught = false;
+        std::string msg;
+        try {
+            ink::run_parallel_workers(4u, [&](uint32_t ti) {
+                throw std::runtime_error("tensor model.layers.18.mlp.experts." + std::to_string(ti) +
+                                         ".gate_proj.trellis shape=[128,128,40] size mismatch");
+            });
+        } catch (const std::runtime_error& e) {
+            caught = true;
+            msg = e.what();
+        }
+        EXPECT_TRUE(caught);
+        EXPECT_TRUE(msg.find("model.layers.18.mlp.experts.") != std::string::npos);
+        EXPECT_TRUE(msg.find("[128,128,40]") != std::string::npos);
+    });
+    run_test("csa2_indexer_650k_1m_decode_plan_and_radix12_parity", []() {
+        auto p_small = ink::plan_csa2_indexer_decode_splits(1u, 8192u);
+        EXPECT_EQ(p_small.score_splits, 64u);
+        EXPECT_TRUE(!p_small.use_multi_cta_topk);
+
+        auto p_650k = ink::plan_csa2_indexer_decode_splits(1u, 163840u);
+        EXPECT_TRUE(p_650k.score_splits >= 128u);
+        EXPECT_TRUE(p_650k.use_multi_cta_topk);
+        EXPECT_TRUE(p_650k.topk_blocks >= 32u);
+
+        auto p_1m = ink::plan_csa2_indexer_decode_splits(1u, 262144u);
+        EXPECT_TRUE(p_1m.score_splits >= 128u);
+        EXPECT_TRUE(p_1m.use_multi_cta_topk);
+
+        auto p_batch = ink::plan_csa2_indexer_decode_splits(16u, 262144u);
+        EXPECT_TRUE(p_batch.score_splits >= 16u);
+
+        const uint32_t n_elig = 163840u;
+        const uint32_t top_k = 512u;
+        std::vector<float> scores(n_elig);
+        for (uint32_t i = 0; i < n_elig; ++i) {
+            uint32_t h = i * 2654435761u;
+            scores[i] = ((float)(h & 0xFFFFu) / 65535.0f) * 20.0f - 10.0f;
+        }
+        scores[42] = 15.0f;
+        scores[100000] = 15.0f;
+        scores[163839] = 15.0f;
+        std::vector<int32_t> idx(top_k, -1);
+        ink::csa2_radix12_select_topk_host(scores.data(), n_elig, top_k, idx.data());
+        EXPECT_EQ(idx[0], 42);
+        EXPECT_EQ(idx[1], 100000);
+        EXPECT_EQ(idx[2], 163839);
+        for (uint32_t k = 1; k < top_k; ++k) {
+            EXPECT_TRUE(scores[idx[k - 1]] > scores[idx[k]] ||
+                        (scores[idx[k - 1]] == scores[idx[k]] && idx[k - 1] < idx[k]));
+        }
+
+        ink::Csa2PoolBudgetInput bin{};
+        bin.max_slots = 2;
+        bin.max_seq_len = 1048576;
+        bin.total_vram_bytes = 128ull * 1024ull * 1024ull * 1024ull;
+        bin.free_vram_bytes = 32ull * 1024ull * 1024ull * 1024ull;
+        bin.is_unified_memory = true;
+        bin.os_avail_bytes = 32ull * 1024ull * 1024ull * 1024ull;
+        for (int l = 0; l < 27; ++l) {
+            bin.csa2_layers.push_back({4, true, 512, 128});
+        }
+        auto bres = ink::compute_csa2_paged_pool_budget(bin);
+        EXPECT_EQ(bres.max_blocks_per_slot, 16384);
+        EXPECT_TRUE(bres.num_blocks >= 16384);
+        EXPECT_TRUE(bres.active_token_capacity >= 1048576u);
+
+        ink::Csa2PagedBlockAllocator alloc;
+        alloc.init(bres.num_blocks, 2, bres.max_blocks_per_slot);
+        std::vector<int32_t> tbl;
+        EXPECT_TRUE(alloc.ensure_slot_blocks(0, 1048576, tbl));
+        EXPECT_EQ((int)tbl.size(), 16384);
     });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());

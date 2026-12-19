@@ -885,15 +885,15 @@ void ErgoModel::gemm_bf16_to_f32_nt(int M, int N, int K, const __nv_bfloat16* A,
 
 void ErgoModel::linear_proj(int M, const __nv_bfloat16* A, const ErgoLinearWeight& W, __nv_bfloat16* C) {
     if (W.is_exl3()) {
-        if (ErgoExl3Spec::is_integer_bpb(W.exl3_bpb)) {
-            const uint32_t bits = (uint32_t)(W.exl3_bpb >> 4);
-            const bool cuda_exl3_ok = (bits == 2u || bits == 3u || bits == 4u || bits == 5u || bits == 6u || bits == 8u);
+        if (ErgoExl3Spec::is_integer_bpb(W.exl3_bpb) || ErgoExl3Spec::is_half_bpb(W.exl3_bpb)) {
+            const uint32_t bits_x2 = (uint32_t)(W.exl3_bpb >> 3);
+            const bool cuda_exl3_ok = (bits_x2 >= 3u && bits_x2 <= 16u);
             if (cuda_exl3_ok) {
                 if (M == 1) {
                     ergo_bf16_to_f32(A, d_exl3_x_f32, W.cols, stream);
                     cuda_exl3::launch_exl3_gemv(
                         d_exl3_x_f32, W.exl3_trellis, W.exl3_suh, W.exl3_svh,
-                        d_exl3_xh, d_exl3_y_f32, 1u, (uint32_t)W.rows, (uint32_t)W.cols, bits, stream);
+                        d_exl3_xh, d_exl3_y_f32, 1u, (uint32_t)W.rows, (uint32_t)W.cols, bits_x2, stream);
                     ergo_f32_to_bf16(d_exl3_y_f32, C, W.rows, stream);
                     return;
                 }
@@ -903,7 +903,7 @@ void ErgoModel::linear_proj(int M, const __nv_bfloat16* A, const ErgoLinearWeigh
                         reinterpret_cast<uint16_t*>(d_exl3_xh), (uint32_t)M, (uint32_t)W.cols, stream);
                     cuda_exl3::launch_exl3_gemv_from_xh_f16(
                         reinterpret_cast<const uint16_t*>(d_exl3_xh), W.exl3_trellis, W.exl3_svh,
-                        d_exl3_y_f32, (uint32_t)M, (uint32_t)W.rows, (uint32_t)W.cols, bits, stream);
+                        d_exl3_y_f32, (uint32_t)M, (uint32_t)W.rows, (uint32_t)W.cols, bits_x2, stream);
                     ergo_f32_to_bf16(d_exl3_y_f32, C, (int64_t)M * W.rows, stream);
                     return;
                 }
@@ -912,7 +912,7 @@ void ErgoModel::linear_proj(int M, const __nv_bfloat16* A, const ErgoLinearWeigh
                     reinterpret_cast<uint16_t*>(d_exl3_xh), (uint32_t)M, (uint32_t)W.cols, stream);
                 cuda_exl3::launch_exl3_prefill_dense_f16_to_bf16(
                     reinterpret_cast<const uint16_t*>(d_exl3_xh), W.exl3_trellis, W.exl3_svh,
-                    reinterpret_cast<uint16_t*>(C), (uint32_t)M, (uint32_t)W.rows, (uint32_t)W.cols, bits, stream);
+                    reinterpret_cast<uint16_t*>(C), (uint32_t)M, (uint32_t)W.rows, (uint32_t)W.cols, bits_x2, stream);
                 return;
             }
         }

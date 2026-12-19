@@ -1,17 +1,33 @@
 #pragma once
 #include "exl3_math.hpp"
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
+#include <vector>
 
 namespace ink {
 
-inline constexpr uint32_t kExl3SupportedBitsX2[] = {3u, 4u, 5u, 6u, 7u, 8u, 10u, 12u, 16u};
+inline constexpr uint32_t kExl3SupportedBitsX2[] = {
+    3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u, 13u, 14u, 15u, 16u
+};
 
 inline constexpr bool exl3_is_supported_bits_x2(uint32_t bits_x2) noexcept {
-    return bits_x2 == 3u || bits_x2 == 4u || bits_x2 == 5u || bits_x2 == 6u ||
-           bits_x2 == 7u || bits_x2 == 8u || bits_x2 == 10u || bits_x2 == 12u || bits_x2 == 16u;
+    return bits_x2 >= 3u && bits_x2 <= 16u;
+}
+
+inline std::string exl3_format_shape_str(const std::vector<int64_t>& shape) {
+    std::string out = "[";
+    for (size_t i = 0; i < shape.size(); ++i) {
+        if (i > 0) out += ",";
+        out += std::to_string(shape[i]);
+    }
+    out += "]";
+    return out;
 }
 
 inline uint32_t exl3_bits_x2_from_trellis_dim2(int64_t dim2, const std::string& name = "") {
@@ -36,6 +52,37 @@ inline size_t exl3_matrix_trellis_bytes(uint32_t rows_n, uint32_t cols_k, uint32
 
 inline uint32_t exl3_state_bit_end(uint32_t t_off, uint32_t bits_x2) noexcept {
     return ((t_off + 257u) * bits_x2) >> 1u;
+}
+
+template <typename Fn>
+inline void run_parallel_workers(uint32_t nthr, Fn&& worker) {
+    if (nthr <= 1u) {
+        worker(0u);
+        return;
+    }
+    std::exception_ptr first_exc;
+    std::mutex exc_mu;
+    std::atomic<bool> failed{false};
+    std::vector<std::thread> threads;
+    threads.reserve(nthr);
+    for (uint32_t ti = 0u; ti < nthr; ++ti) {
+        threads.emplace_back([&, ti]() {
+            try {
+                if (failed.load(std::memory_order_relaxed)) return;
+                worker(ti);
+            } catch (...) {
+                failed.store(true, std::memory_order_relaxed);
+                std::lock_guard<std::mutex> lk(exc_mu);
+                if (!first_exc) first_exc = std::current_exception();
+            }
+        });
+    }
+    for (auto& th : threads) {
+        if (th.joinable()) th.join();
+    }
+    if (first_exc) {
+        std::rethrow_exception(first_exc);
+    }
 }
 
 }

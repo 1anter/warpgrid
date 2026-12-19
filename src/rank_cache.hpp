@@ -70,6 +70,7 @@ static constexpr uint32_t kRankCacheFlagLmHeadTp    = 1u << 3;
 static constexpr uint32_t kRankCacheFlagEngramTp    = 1u << 4;
 static constexpr uint32_t kRankCacheFlagMoeTp       = 1u << 5;
 static constexpr uint32_t kRankCacheFlagMoeTpParity = 1u << 6;
+static constexpr uint32_t kRankCacheFlagExl3HalfBit = 1u << 7;
 
 enum class RankCacheTensorKind : uint32_t {
     RawBytes  = 0u,

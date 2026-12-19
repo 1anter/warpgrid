@@ -1,4 +1,5 @@
 #include "models/nemochonk/cuda/model.hpp"
+#include "exl3_format.hpp"
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
@@ -413,7 +414,7 @@ NemoChonkLinearWeight NemoChonkModel::upload_linear_rows(
                 tp_comm.ctrl.recv_bytes(&bits, sizeof(bits));
                 if (rank_cache_w) fwrite(&bits, sizeof(bits), 1, rank_cache_w);
             }
-            size_t t_bytes = nemochonk_exl3_trellis_bytes(local_rows, cols, bits);
+            size_t t_bytes = nemochonk_exl3_trellis_bytes_x2(local_rows, cols, bits);
             std::vector<uint8_t> tr(t_bytes);
             std::vector<uint16_t> suh((size_t)cols), svh((size_t)local_rows);
             if (rank_cache_r) {
@@ -447,8 +448,8 @@ NemoChonkLinearWeight NemoChonkModel::upload_linear_rows(
         if (mt.shape.size() != 3) throw std::runtime_error("Expected 3D EXL3 trellis: " + base_name);
         int full_K = (int)(mt.shape[0] * 16);
         int full_N = (int)(mt.shape[1] * 16);
-        uint32_t bits = (uint32_t)(mt.shape[2] / 16);
-        if (full_K != cols || full_N != total_rows || bits == 0u || (mt.shape[2] % 16) != 0) {
+        uint32_t bits = exl3_bits_x2_from_trellis_dim2(mt.shape[2], base_name + ".trellis");
+        if (full_K != cols || full_N != total_rows) {
             throw std::runtime_error("NemoChonk EXL3 shape mismatch for " + base_name);
         }
         std::vector<uint8_t> full_t(mt.nbytes);
@@ -458,7 +459,7 @@ NemoChonkLinearWeight NemoChonkModel::upload_linear_rows(
         st.read_into(base_name + ".svh", full_svh.data(), full_svh.size() * sizeof(uint16_t));
 
         std::vector<uint8_t> loc_t;
-        nemochonk_exl3_slice_trellis_rows(full_t.data(), full_N, cols, bits, row_start, local_rows, loc_t);
+        nemochonk_exl3_slice_trellis_rows_x2(full_t.data(), full_N, cols, bits, row_start, local_rows, loc_t);
         std::vector<uint16_t> loc_svh(full_svh.begin() + row_start, full_svh.begin() + row_start + local_rows);
 
         uint8_t kind = 3;
@@ -478,7 +479,7 @@ NemoChonkLinearWeight NemoChonkModel::upload_linear_rows(
                 send_peer_blob(loc_svh.data(), loc_svh.size() * sizeof(uint16_t));
             } else {
                 std::vector<uint8_t> pt;
-                nemochonk_exl3_slice_trellis_rows(full_t.data(), full_N, cols, bits, peer_row_start, peer_local_rows, pt);
+                nemochonk_exl3_slice_trellis_rows_x2(full_t.data(), full_N, cols, bits, peer_row_start, peer_local_rows, pt);
                 std::vector<uint16_t> psvh(full_svh.begin() + peer_row_start, full_svh.begin() + peer_row_start + peer_local_rows);
                 send_peer_blob(pt.data(), pt.size());
                 send_peer_blob(suh.data(), suh.size() * sizeof(uint16_t));
@@ -660,7 +661,7 @@ NemoChonkLinearWeight NemoChonkModel::upload_linear_cols(
                 tp_comm.ctrl.recv_bytes(&bits, sizeof(bits));
                 if (rank_cache_w) fwrite(&bits, sizeof(bits), 1, rank_cache_w);
             }
-            size_t t_bytes = nemochonk_exl3_trellis_bytes(rows, local_cols, bits);
+            size_t t_bytes = nemochonk_exl3_trellis_bytes_x2(rows, local_cols, bits);
             std::vector<uint8_t> tr(t_bytes);
             std::vector<uint16_t> suh((size_t)local_cols), svh((size_t)rows);
             if (rank_cache_r) {
@@ -694,8 +695,8 @@ NemoChonkLinearWeight NemoChonkModel::upload_linear_cols(
         if (mt.shape.size() != 3) throw std::runtime_error("Expected 3D EXL3 trellis: " + base_name);
         int full_K = (int)(mt.shape[0] * 16);
         int full_N = (int)(mt.shape[1] * 16);
-        uint32_t bits = (uint32_t)(mt.shape[2] / 16);
-        if (full_K != total_cols || full_N != rows || bits == 0u || (mt.shape[2] % 16) != 0) {
+        uint32_t bits = exl3_bits_x2_from_trellis_dim2(mt.shape[2], base_name + ".trellis");
+        if (full_K != total_cols || full_N != rows) {
             throw std::runtime_error("NemoChonk EXL3 col shape mismatch for " + base_name);
         }
         std::vector<uint8_t> full_t(mt.nbytes);
@@ -705,7 +706,7 @@ NemoChonkLinearWeight NemoChonkModel::upload_linear_cols(
         st.read_into(base_name + ".svh", svh.data(), svh.size() * sizeof(uint16_t));
 
         std::vector<uint8_t> loc_t;
-        nemochonk_exl3_slice_trellis_cols(full_t.data(), rows, full_K, bits, col_start, local_cols, loc_t);
+        nemochonk_exl3_slice_trellis_cols_x2(full_t.data(), rows, full_K, bits, col_start, local_cols, loc_t);
         std::vector<uint16_t> loc_suh(full_suh.begin() + col_start, full_suh.begin() + col_start + local_cols);
 
         uint8_t kind = 3;
@@ -720,7 +721,7 @@ NemoChonkLinearWeight NemoChonkModel::upload_linear_cols(
             int pcs = (peer_col_start >= 0) ? peer_col_start : col_start;
             int plc = (peer_local_cols > 0) ? peer_local_cols : local_cols;
             std::vector<uint8_t> pt;
-            nemochonk_exl3_slice_trellis_cols(full_t.data(), rows, full_K, bits, pcs, plc, pt);
+            nemochonk_exl3_slice_trellis_cols_x2(full_t.data(), rows, full_K, bits, pcs, plc, pt);
             std::vector<uint16_t> psuh(full_suh.begin() + pcs, full_suh.begin() + pcs + plc);
             tp_comm.ctrl.broadcast_bytes(&kind, 1);
             tp_comm.ctrl.broadcast_bytes(&bits, sizeof(bits));
@@ -983,7 +984,7 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
         (uint64_t)cfg.dim, (uint64_t)cfg.blocks.size(), (uint64_t)cfg.vocab_size,
         (uint64_t)cfg.moe.num_experts, (uint64_t)cfg.moe.num_experts_per_tok,
         (uint64_t)tp_rank, (uint64_t)tp_size,
-        ((uint64_t)(fast_fp8 ? 1 : 0) << 16) ^ ((uint64_t)cold_moe_pct << 4) ^ (uint64_t)(draft_k > 0 ? 1 : 0)
+        ((uint64_t)(fast_fp8 ? 1 : 0) << 16) ^ ((uint64_t)cold_moe_pct << 4) ^ (uint64_t)(draft_k > 0 ? 1 : 0) ^ (1ull << 24)
     };
     uint64_t cache_cfg_hash = fnv1a_mix(model_fp, cfg_words, sizeof(cfg_words));
     char hash_hex[20];
@@ -1112,19 +1113,21 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
             } else if (recv_from_peer) {
                 tp_comm.ctrl.recv_bytes(bits_hdr, sizeof(bits_hdr));
             } else {
-                const auto& m1 = src_st.info(tname(tp_plan.e_start, "w1.trellis"));
-                const auto& m2 = src_st.info(tname(tp_plan.e_start, "w2.trellis"));
+                const std::string w1_name = tname(tp_plan.e_start, "w1.trellis");
+                const std::string w2_name = tname(tp_plan.e_start, "w2.trellis");
+                const auto& m1 = src_st.info(w1_name);
+                const auto& m2 = src_st.info(w2_name);
                 if (m1.shape.size() != 3 || m2.shape.size() != 3) throw std::runtime_error("Expected 3D EXL3 expert trellis");
-                bits_hdr[0] = (uint32_t)(m1.shape[2] / 16);
-                bits_hdr[1] = (uint32_t)(m2.shape[2] / 16);
+                bits_hdr[0] = exl3_bits_x2_from_trellis_dim2(m1.shape[2], w1_name);
+                bits_hdr[1] = exl3_bits_x2_from_trellis_dim2(m2.shape[2], w2_name);
             }
             if (rank_cache_w) std::fwrite(bits_hdr, sizeof(uint32_t), 2, rank_cache_w);
             if (stream_to_peer) tp_comm.ctrl.broadcast_bytes(bits_hdr, sizeof(bits_hdr));
 
             const uint32_t w1_bits = bits_hdr[0];
             const uint32_t w2_bits = bits_hdr[1];
-            const size_t w1_stride = nemochonk_exl3_trellis_bytes(I, D_lat, w1_bits);
-            const size_t w2_stride = nemochonk_exl3_trellis_bytes(D_lat, I, w2_bits);
+            const size_t w1_stride = nemochonk_exl3_trellis_bytes_x2(I, D_lat, w1_bits);
+            const size_t w2_stride = nemochonk_exl3_trellis_bytes_x2(D_lat, I, w2_bits);
             if (w1_stride == 0u || w2_stride == 0u) throw std::runtime_error("Invalid EXL3 expert trellis dimensions");
 
             target.exp_w1_bits = w1_bits;

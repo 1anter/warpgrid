@@ -898,9 +898,14 @@ inline uint16_t nemochonk_f32_to_bf16_bits(float f) {
     return (uint16_t)((u + 0x7FFFu + lsb) >> 16);
 }
 
+inline size_t nemochonk_exl3_trellis_bytes_x2(int rows, int cols, uint32_t bits_x2) {
+    if (rows <= 0 || cols <= 0 || (rows & 15) != 0 || (cols & 15) != 0 || bits_x2 < 3u || bits_x2 > 16u) return 0u;
+    return (size_t)(cols / 16) * (size_t)(rows / 16) * (size_t)(bits_x2 * 16u);
+}
+
 inline size_t nemochonk_exl3_trellis_bytes(int rows, int cols, uint32_t bits) {
     if (rows <= 0 || cols <= 0 || (rows & 15) != 0 || (cols & 15) != 0 || bits == 0u) return 0u;
-    return (size_t)(cols / 16) * (size_t)(rows / 16) * (size_t)(bits * 32u);
+    return nemochonk_exl3_trellis_bytes_x2(rows, cols, bits * 2u);
 }
 
 inline bool nemochonk_exl3_dims_aligned(int full_rows, int full_cols, int slice_start, int slice_count) {
@@ -909,19 +914,19 @@ inline bool nemochonk_exl3_dims_aligned(int full_rows, int full_cols, int slice_
            ((slice_start & 127) == 0) && ((slice_count & 127) == 0);
 }
 
-inline void nemochonk_exl3_slice_trellis_rows(
+inline void nemochonk_exl3_slice_trellis_rows_x2(
     const uint8_t* full_trellis,
     int full_rows,
     int cols,
-    uint32_t bits,
+    uint32_t bits_x2,
     int row_start,
     int local_rows,
     std::vector<uint8_t>& out) {
     if (!nemochonk_exl3_dims_aligned(full_rows, cols, row_start, local_rows) ||
-        row_start + local_rows > full_rows) {
+        row_start + local_rows > full_rows || bits_x2 < 3u || bits_x2 > 16u) {
         throw std::runtime_error("NemoChonk EXL3 row slice must be 128-aligned and in-bounds");
     }
-    const size_t tile_bytes = (size_t)bits * 32u;
+    const size_t tile_bytes = (size_t)bits_x2 * 16u;
     const size_t tk_cnt = (size_t)(cols / 16);
     const size_t full_row_bytes = (size_t)(full_rows / 16) * tile_bytes;
     const size_t local_row_bytes = (size_t)(local_rows / 16) * tile_bytes;
@@ -935,6 +940,38 @@ inline void nemochonk_exl3_slice_trellis_rows(
     }
 }
 
+inline void nemochonk_exl3_slice_trellis_rows(
+    const uint8_t* full_trellis,
+    int full_rows,
+    int cols,
+    uint32_t bits,
+    int row_start,
+    int local_rows,
+    std::vector<uint8_t>& out) {
+    nemochonk_exl3_slice_trellis_rows_x2(full_trellis, full_rows, cols, bits * 2u, row_start, local_rows, out);
+}
+
+inline void nemochonk_exl3_slice_trellis_cols_x2(
+    const uint8_t* full_trellis,
+    int rows,
+    int full_cols,
+    uint32_t bits_x2,
+    int col_start,
+    int local_cols,
+    std::vector<uint8_t>& out) {
+    if (!nemochonk_exl3_dims_aligned(rows, full_cols, col_start, local_cols) ||
+        col_start + local_cols > full_cols || bits_x2 < 3u || bits_x2 > 16u) {
+        throw std::runtime_error("NemoChonk EXL3 col slice must be 128-aligned and in-bounds");
+    }
+    const size_t tile_bytes = (size_t)bits_x2 * 16u;
+    const size_t full_row_bytes = (size_t)(rows / 16) * tile_bytes;
+    const size_t tk_start = (size_t)(col_start / 16);
+    const size_t tk_local = (size_t)(local_cols / 16);
+    const size_t local_bytes = tk_local * full_row_bytes;
+    out.resize(local_bytes);
+    std::memcpy(out.data(), full_trellis + tk_start * full_row_bytes, local_bytes);
+}
+
 inline void nemochonk_exl3_slice_trellis_cols(
     const uint8_t* full_trellis,
     int rows,
@@ -943,17 +980,7 @@ inline void nemochonk_exl3_slice_trellis_cols(
     int col_start,
     int local_cols,
     std::vector<uint8_t>& out) {
-    if (!nemochonk_exl3_dims_aligned(rows, full_cols, col_start, local_cols) ||
-        col_start + local_cols > full_cols) {
-        throw std::runtime_error("NemoChonk EXL3 col slice must be 128-aligned and in-bounds");
-    }
-    const size_t tile_bytes = (size_t)bits * 32u;
-    const size_t full_row_bytes = (size_t)(rows / 16) * tile_bytes;
-    const size_t tk_start = (size_t)(col_start / 16);
-    const size_t tk_local = (size_t)(local_cols / 16);
-    const size_t local_bytes = tk_local * full_row_bytes;
-    out.resize(local_bytes);
-    std::memcpy(out.data(), full_trellis + tk_start * full_row_bytes, local_bytes);
+    nemochonk_exl3_slice_trellis_cols_x2(full_trellis, rows, full_cols, bits * 2u, col_start, local_cols, out);
 }
 
 struct NemoChonkDFlash2Config {
