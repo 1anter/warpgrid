@@ -12,7 +12,11 @@
 #include <cstdint>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
+#ifdef WARPGRID_USE_IO_URING
+#include <liburing.h>
+#endif
 
 namespace ink {
 
@@ -134,9 +138,12 @@ public:
     DsTpNcclComm tp_comm;
     int cold_moe_pct = 0;
     std::string moe_nvme_dir;
+    std::string rank_cache_dir;
     bool fast_fp8 = false;
     bool spec_ngram = false;
     double model_load_s = 0.0;
+    uint64_t cold_hits = 0;
+    uint64_t cold_misses = 0;
     static constexpr int kMaxVerifyT = 4;
 
     cublasHandle_t cublas = nullptr;
@@ -144,6 +151,17 @@ public:
     int cold_fd = -1;
     std::string cold_file_path;
     std::vector<uint8_t> cold_stage_buf;
+    uint8_t* h_cold_stage_pinned = nullptr;
+    int32_t* h_cold_ids_pinned = nullptr;
+    int32_t* h_cold_slots_pinned = nullptr;
+#ifdef WARPGRID_USE_IO_URING
+    struct io_uring cold_ring{};
+    bool cold_ring_ready = false;
+#endif
+    bool stream_to_peer = false;
+    bool recv_from_peer = false;
+    FILE* rank_cache_w = nullptr;
+    FILE* rank_cache_r = nullptr;
 
     __nv_bfloat16* d_tok_embeddings = nullptr;
     float* d_final_read_logit = nullptr;
@@ -209,6 +227,10 @@ public:
     float* d_router_logits = nullptr;
     int32_t* d_moe_ids = nullptr;
     int32_t* d_moe_slot_ids = nullptr;
+    int32_t* d_moe_grp_slots = nullptr;
+    int32_t* d_moe_grp_offsets = nullptr;
+    int32_t* d_moe_grp_toks = nullptr;
+    int32_t* d_moe_grp_ks = nullptr;
     float* d_moe_wts = nullptr;
     __nv_bfloat16* d_h_lat = nullptr;
     __nv_bfloat16* d_moe_inter = nullptr;
@@ -354,11 +376,17 @@ public:
 
 private:
     void* gpu_alloc(size_t bytes);
-    float* upload_f32_from_tensor(const SafetensorsFile& st, const std::string& name, int row_start = 0, int row_count = -1);
-    __nv_bfloat16* upload_bf16_from_tensor(const SafetensorsFile& st, const std::string& name, int row_start = 0, int row_count = -1, int row_cols = 0);
-    NemoChonkLinearWeight upload_linear_rows(const SafetensorsFile& st, const std::string& base_name, int total_rows, int cols, int row_start, int local_rows, bool allow_fast_fp8 = true);
-    NemoChonkLinearWeight upload_linear_cols(const SafetensorsFile& st, const std::string& base_name, int rows, int total_cols, int col_start, int local_cols, bool allow_fast_fp8 = true);
-    void resolve_cold_slots(NemoChonkBlockWeights& bw, int tok_offset, int T_sub);
+    void send_peer_blob(const void* data, size_t bytes);
+    void recv_peer_blob(void* data, size_t bytes);
+    void cache_write_blob(const void* data, size_t bytes);
+    void cache_read_blob(void* data, size_t bytes);
+    float* upload_f32_from_tensor(const SafetensorsFile& st, const std::string& name, int row_start = 0, int row_count = -1, int peer_row_start = -1, int peer_row_count = -1);
+    __nv_bfloat16* upload_bf16_from_tensor(const SafetensorsFile& st, const std::string& name, int row_start = 0, int row_count = -1, int row_cols = 0, int peer_row_start = -1, int peer_row_count = -1);
+    NemoChonkLinearWeight upload_linear_rows(const SafetensorsFile& st, const std::string& base_name, int total_rows, int cols, int row_start, int local_rows, bool allow_fast_fp8 = true, int peer_row_start = -1, int peer_local_rows = -1);
+    NemoChonkLinearWeight upload_linear_cols(const SafetensorsFile& st, const std::string& base_name, int rows, int total_cols, int col_start, int local_cols, bool allow_fast_fp8 = true, int peer_col_start = -1, int peer_local_cols = -1);
+    void read_cold_experts_parallel(const std::vector<std::pair<off_t, uint8_t*>>& reqs);
+    bool resolve_cold_slots(NemoChonkBlockWeights& bw, int tok_offset, int T_sub);
+    void run_cold_moe_prefill(NemoChonkBlockWeights& bw, int T);
     void allreduce_bf16(__nv_bfloat16* dev_buf, size_t count);
     void linear_proj(int T, const __nv_bfloat16* x, const NemoChonkLinearWeight& W, __nv_bfloat16* y);
     void linear_bf16_to_f32(int T, const __nv_bfloat16* x, const __nv_bfloat16* W, float* y, int N, int K);

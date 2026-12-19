@@ -329,58 +329,67 @@ __global__ void nemochonk_mxfp8_linear_smem_kernel(
     int N,
     int K) {
     extern __shared__ __nv_bfloat16 s_x_mxfp8[];
-    int total_v4 = (T * K) >> 3;
-    const uint4* x4_in = reinterpret_cast<const uint4*>(x);
-    uint4* sx4 = reinterpret_cast<uint4*>(s_x_mxfp8);
-    for (int i = threadIdx.x; i < total_v4; i += blockDim.x) {
-        sx4[i] = x4_in[i];
-    }
-    __syncthreads();
-
+    constexpr int kTile = 1024;
     int n = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     int lane = threadIdx.x & 31;
-    if (n >= N) return;
-
-    const uint8_t* w_row = W_fp8 + (int64_t)n * K;
+    const uint8_t* w_row = (n < N) ? (W_fp8 + (int64_t)n * K) : nullptr;
     int n_blocks = K >> 5;
     float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 
-    for (int k_base = 0; k_base < K; k_base += 512) {
-        int k_off = k_base + (lane << 4);
-        if (k_off < K) {
-            int blk = k_off >> 5;
-            float sc = W_scale_f32
-                ? W_scale_f32[(int64_t)n * n_blocks + blk]
-                : d_e8m0_to_f32(W_scale_u8[(int64_t)n * n_blocks + blk]);
-            uint4 wv = *reinterpret_cast<const uint4*>(w_row + k_off);
-            const uint8_t* wb = reinterpret_cast<const uint8_t*>(&wv);
-            float wf[16];
-            #pragma unroll
-            for (int j = 0; j < 16; ++j) {
-                __nv_fp8_e4m3 q;
-                q.__x = wb[j];
-                wf[j] = (float)q * sc;
-            }
-            for (int t = 0; t < T; ++t) {
-                const uint4* xs = reinterpret_cast<const uint4*>(s_x_mxfp8 + (int64_t)t * K + k_off);
-                uint4 x0 = xs[0];
-                uint4 x1 = xs[1];
-                const __nv_bfloat162* b0 = reinterpret_cast<const __nv_bfloat162*>(&x0);
-                const __nv_bfloat162* b1 = reinterpret_cast<const __nv_bfloat162*>(&x1);
-                float a = 0.0f;
-                #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    float2 f0 = __bfloat1622float2(b0[j]);
-                    float2 f1 = __bfloat1622float2(b1[j]);
-                    a = fmaf(f0.x, wf[j * 2 + 0], a);
-                    a = fmaf(f0.y, wf[j * 2 + 1], a);
-                    a = fmaf(f1.x, wf[8 + j * 2 + 0], a);
-                    a = fmaf(f1.y, wf[8 + j * 2 + 1], a);
+    for (int k0 = 0; k0 < K; k0 += kTile) {
+        int k_len = (k0 + kTile <= K) ? kTile : (K - k0);
+        int tile_v4 = k_len >> 3;
+        int total_v4 = T * tile_v4;
+        uint4* sx4 = reinterpret_cast<uint4*>(s_x_mxfp8);
+        for (int i = threadIdx.x; i < total_v4; i += blockDim.x) {
+            int t = i / tile_v4;
+            int c = i - t * tile_v4;
+            sx4[i] = reinterpret_cast<const uint4*>(x + (int64_t)t * K + k0)[c];
+        }
+        __syncthreads();
+
+        if (n < N) {
+            for (int k_sub = 0; k_sub < k_len; k_sub += 512) {
+                int local_off = k_sub + (lane << 4);
+                if (local_off < k_len) {
+                    int k_off = k0 + local_off;
+                    int blk = k_off >> 5;
+                    float sc = W_scale_f32
+                        ? W_scale_f32[(int64_t)n * n_blocks + blk]
+                        : d_e8m0_to_f32(W_scale_u8[(int64_t)n * n_blocks + blk]);
+                    uint4 wv = *reinterpret_cast<const uint4*>(w_row + k_off);
+                    const uint8_t* wb = reinterpret_cast<const uint8_t*>(&wv);
+                    float wf[16];
+                    #pragma unroll
+                    for (int j = 0; j < 16; ++j) {
+                        __nv_fp8_e4m3 q;
+                        q.__x = wb[j];
+                        wf[j] = (float)q * sc;
+                    }
+                    for (int t = 0; t < T; ++t) {
+                        const uint4* xs = reinterpret_cast<const uint4*>(s_x_mxfp8 + (int64_t)t * k_len + local_off);
+                        uint4 x0 = xs[0];
+                        uint4 x1 = xs[1];
+                        const __nv_bfloat162* b0 = reinterpret_cast<const __nv_bfloat162*>(&x0);
+                        const __nv_bfloat162* b1 = reinterpret_cast<const __nv_bfloat162*>(&x1);
+                        float a = 0.0f;
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            float2 f0 = __bfloat1622float2(b0[j]);
+                            float2 f1 = __bfloat1622float2(b1[j]);
+                            a = fmaf(f0.x, wf[j * 2 + 0], a);
+                            a = fmaf(f0.y, wf[j * 2 + 1], a);
+                            a = fmaf(f1.x, wf[8 + j * 2 + 0], a);
+                            a = fmaf(f1.y, wf[8 + j * 2 + 1], a);
+                        }
+                        acc[t] += a;
+                    }
                 }
-                acc[t] += a;
             }
         }
+        __syncthreads();
     }
+    if (n >= N) return;
     for (int t = 0; t < T; ++t) {
         float sum = warp_sum(acc[t]);
         if (lane == 0) {
@@ -1191,6 +1200,178 @@ __global__ void nemochonk_mxfp4_expert_w2_splitk_kernel(
     }
 }
 
+__global__ void nemochonk_mxfp4_grouped_w1_kernel(
+    const __nv_bfloat16* __restrict__ h_lat,
+    const int32_t* __restrict__ grp_slots,
+    const int32_t* __restrict__ grp_offsets,
+    const int32_t* __restrict__ grp_toks,
+    const int32_t* __restrict__ grp_ks,
+    const uint8_t* __restrict__ w1_packed,
+    const uint8_t* __restrict__ w1_scale,
+    __nv_bfloat16* __restrict__ inter_out,
+    int topk,
+    int I,
+    int D_lat,
+    float clamp_scale) {
+    extern __shared__ __nv_bfloat16 s_x_grp[];
+    int e = blockIdx.y;
+    int sid = grp_slots[e];
+    int m0 = grp_offsets[e];
+    int m1 = grp_offsets[e + 1];
+    if (sid < 0 || m0 >= m1) return;
+
+    int sub_id = threadIdx.x >> 3;
+    int lane8 = threadIdx.x & 7;
+    int rows_per_block = blockDim.x >> 3;
+    int row = blockIdx.x * rows_per_block + sub_id;
+
+    int half_d = D_lat >> 1;
+    int n_blocks = D_lat >> 5;
+    const uint8_t* w_row = (row < I) ? (w1_packed + ((int64_t)sid * I + row) * half_d) : nullptr;
+    const uint8_t* s_row = (row < I) ? (w1_scale + ((int64_t)sid * I + row) * n_blocks) : nullptr;
+
+    for (int p0 = m0; p0 < m1; p0 += 4) {
+        int m = (p0 + 4 <= m1) ? 4 : (m1 - p0);
+        int toks[4] = {0, 0, 0, 0};
+        int ks[4] = {0, 0, 0, 0};
+        for (int u = 0; u < m; ++u) {
+            toks[u] = grp_toks[p0 + u];
+            ks[u] = grp_ks[p0 + u];
+        }
+        int row_v4 = D_lat >> 3;
+        int total_v4 = m * row_v4;
+        uint4* sx4 = reinterpret_cast<uint4*>(s_x_grp);
+        for (int i = threadIdx.x; i < total_v4; i += blockDim.x) {
+            int u = i / row_v4;
+            int c = i - u * row_v4;
+            sx4[i] = reinterpret_cast<const uint4*>(h_lat + (int64_t)toks[u] * D_lat)[c];
+        }
+        __syncthreads();
+
+        if (row < I) {
+            float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            for (int blk = lane8; blk < n_blocks; blk += 8) {
+                float sc = d_e8m0_to_f32(s_row[blk]);
+                const uint4 wv = reinterpret_cast<const uint4*>(w_row)[blk];
+                const uint8_t* wb = reinterpret_cast<const uint8_t*>(&wv);
+                float wf[32];
+                #pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    uint8_t byte = wb[j];
+                    wf[2 * j + 0] = d_mxfp4_e2m1(byte & 0x0Fu) * sc;
+                    wf[2 * j + 1] = d_mxfp4_e2m1(byte >> 4) * sc;
+                }
+                for (int u = 0; u < m; ++u) {
+                    const uint4* xv4 = reinterpret_cast<const uint4*>(s_x_grp + (int64_t)u * D_lat + (blk << 5));
+                    float blk_acc = 0.0f;
+                    #pragma unroll
+                    for (int g = 0; g < 4; ++g) {
+                        uint4 xg = xv4[g];
+                        const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xg);
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            float2 xf = __bfloat1622float2(x2[j]);
+                            blk_acc = fmaf(xf.x, wf[g * 8 + j * 2 + 0], blk_acc);
+                            blk_acc = fmaf(xf.y, wf[g * 8 + j * 2 + 1], blk_acc);
+                        }
+                    }
+                    acc[u] += blk_acc;
+                }
+            }
+            for (int u = 0; u < m; ++u) {
+                float a = acc[u];
+                a += __shfl_xor_sync(0xFFFFFFFFu, a, 4);
+                a += __shfl_xor_sync(0xFFFFFFFFu, a, 2);
+                a += __shfl_xor_sync(0xFFFFFFFFu, a, 1);
+                if (lane8 == 0) {
+                    inter_out[((int64_t)toks[u] * topk + ks[u]) * I + row] = __float2bfloat16(d_clamped_relu2(a, clamp_scale));
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void nemochonk_mxfp4_grouped_w2_kernel(
+    const __nv_bfloat16* __restrict__ inter_in,
+    const int32_t* __restrict__ grp_slots,
+    const int32_t* __restrict__ grp_offsets,
+    const int32_t* __restrict__ grp_toks,
+    const int32_t* __restrict__ grp_ks,
+    const float* __restrict__ topk_wts,
+    const uint8_t* __restrict__ w2_packed,
+    const uint8_t* __restrict__ w2_scale,
+    float* __restrict__ y_lat_f32,
+    int topk,
+    int D_lat,
+    int I) {
+    int e = blockIdx.y;
+    int sid = grp_slots[e];
+    int m0 = grp_offsets[e];
+    int m1 = grp_offsets[e + 1];
+    if (sid < 0 || m0 >= m1) return;
+
+    int warps_per_block = blockDim.x >> 5;
+    int warp_in_block = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int row = blockIdx.x * warps_per_block + warp_in_block;
+    if (row >= D_lat) return;
+
+    int half_i = I >> 1;
+    int n_blocks = I >> 5;
+    const uint8_t* w_row = w2_packed + ((int64_t)sid * D_lat + row) * half_i;
+    const uint8_t* s_row = w2_scale + ((int64_t)sid * D_lat + row) * n_blocks;
+
+    for (int p0 = m0; p0 < m1; p0 += 4) {
+        int m = (p0 + 4 <= m1) ? 4 : (m1 - p0);
+        int toks[4] = {0, 0, 0, 0};
+        int ks[4] = {0, 0, 0, 0};
+        float wts[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        const __nv_bfloat16* xs[4] = {nullptr, nullptr, nullptr, nullptr};
+        for (int u = 0; u < m; ++u) {
+            toks[u] = grp_toks[p0 + u];
+            ks[u] = grp_ks[p0 + u];
+            wts[u] = topk_wts[(int64_t)toks[u] * topk + ks[u]];
+            xs[u] = inter_in + ((int64_t)toks[u] * topk + ks[u]) * I;
+        }
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (int blk = lane; blk < n_blocks; blk += 32) {
+            float sc = d_e8m0_to_f32(s_row[blk]);
+            const uint4 wv = reinterpret_cast<const uint4*>(w_row)[blk];
+            const uint8_t* wb = reinterpret_cast<const uint8_t*>(&wv);
+            float wf[32];
+            #pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                uint8_t byte = wb[j];
+                wf[2 * j + 0] = d_mxfp4_e2m1(byte & 0x0Fu) * sc;
+                wf[2 * j + 1] = d_mxfp4_e2m1(byte >> 4) * sc;
+            }
+            for (int u = 0; u < m; ++u) {
+                const uint4* xv4 = reinterpret_cast<const uint4*>(xs[u] + (blk << 5));
+                float blk_acc = 0.0f;
+                #pragma unroll
+                for (int g = 0; g < 4; ++g) {
+                    uint4 xg = xv4[g];
+                    const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xg);
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        float2 xf = __bfloat1622float2(x2[j]);
+                        blk_acc = fmaf(xf.x, wf[g * 8 + j * 2 + 0], blk_acc);
+                        blk_acc = fmaf(xf.y, wf[g * 8 + j * 2 + 1], blk_acc);
+                    }
+                }
+                acc[u] += blk_acc;
+            }
+        }
+        for (int u = 0; u < m; ++u) {
+            float a = warp_sum(acc[u]);
+            if (lane == 0) {
+                atomicAdd(&y_lat_f32[(int64_t)toks[u] * D_lat + row], a * wts[u]);
+            }
+        }
+    }
+}
+
 __global__ void nemochonk_mxfp4_expert_w2_accum_kernel(
     const __nv_bfloat16* __restrict__ inter_in,
     const int32_t* __restrict__ slot_ids,
@@ -1607,14 +1788,10 @@ void launch_nemochonk_mxfp8_linear(
     int warps_per_block = 8;
     if (T >= 1 && T <= 8 && (K & 31) == 0) {
         int blocks = (N + warps_per_block - 1) / warps_per_block;
-        size_t smem = (size_t)T * (size_t)K * sizeof(__nv_bfloat16);
-        if (smem <= 49152u) {
-            nemochonk_mxfp8_linear_smem_kernel<__nv_bfloat16><<<blocks, warps_per_block * 32, smem, stream>>>(
-                x, W_fp8, W_scale_f32, W_scale_u8, y, T, N, K);
-        } else {
-            nemochonk_mxfp8_linear_fast_kernel<__nv_bfloat16><<<blocks, warps_per_block * 32, 0, stream>>>(
-                x, W_fp8, W_scale_f32, W_scale_u8, y, T, N, K);
-        }
+        int tile_k = (K < 1024) ? K : 1024;
+        size_t smem = (size_t)T * (size_t)tile_k * sizeof(__nv_bfloat16);
+        nemochonk_mxfp8_linear_smem_kernel<__nv_bfloat16><<<blocks, warps_per_block * 32, smem, stream>>>(
+            x, W_fp8, W_scale_f32, W_scale_u8, y, T, N, K);
         return;
     }
     dim3 grid((N + warps_per_block - 1) / warps_per_block, T);
@@ -1635,14 +1812,10 @@ void launch_nemochonk_mxfp8_linear_f32(
     int warps_per_block = 8;
     if (T >= 1 && T <= 8 && (K & 31) == 0) {
         int blocks = (N + warps_per_block - 1) / warps_per_block;
-        size_t smem = (size_t)T * (size_t)K * sizeof(__nv_bfloat16);
-        if (smem <= 49152u) {
-            nemochonk_mxfp8_linear_smem_kernel<float><<<blocks, warps_per_block * 32, smem, stream>>>(
-                x, W_fp8, W_scale_f32, W_scale_u8, y, T, N, K);
-        } else {
-            nemochonk_mxfp8_linear_fast_kernel<float><<<blocks, warps_per_block * 32, 0, stream>>>(
-                x, W_fp8, W_scale_f32, W_scale_u8, y, T, N, K);
-        }
+        int tile_k = (K < 1024) ? K : 1024;
+        size_t smem = (size_t)T * (size_t)tile_k * sizeof(__nv_bfloat16);
+        nemochonk_mxfp8_linear_smem_kernel<float><<<blocks, warps_per_block * 32, smem, stream>>>(
+            x, W_fp8, W_scale_f32, W_scale_u8, y, T, N, K);
         return;
     }
     dim3 grid((N + warps_per_block - 1) / warps_per_block, T);
@@ -1839,9 +2012,12 @@ void launch_nemochonk_mxfp4_expert_w2_accum(
     int D_lat,
     int I,
     cudaStream_t stream,
-    float* y_lat_f32) {
+    float* y_lat_f32,
+    bool accumulate) {
     if (y_lat_f32) {
-        cudaMemsetAsync(y_lat_f32, 0, (size_t)T * (size_t)D_lat * sizeof(float), stream);
+        if (!accumulate) {
+            cudaMemsetAsync(y_lat_f32, 0, (size_t)T * (size_t)D_lat * sizeof(float), stream);
+        }
         int warps_per_block = 8;
         dim3 grid((D_lat + warps_per_block - 1) / warps_per_block, topk, T);
         nemochonk_mxfp4_expert_w2_splitk_kernel<<<grid, warps_per_block * 32, 0, stream>>>(
@@ -1853,6 +2029,47 @@ void launch_nemochonk_mxfp4_expert_w2_accum(
     dim3 grid((D_lat + warps_per_block - 1) / warps_per_block, T);
     nemochonk_mxfp4_expert_w2_accum_kernel<<<grid, warps_per_block * 32, 0, stream>>>(
         inter_in, slot_ids, topk_wts, w2_packed, w2_scale, y_lat, topk, D_lat, I);
+}
+
+void launch_nemochonk_mxfp4_expert_grouped(
+    const __nv_bfloat16* h_lat,
+    const int32_t* grp_slots,
+    const int32_t* grp_offsets,
+    const int32_t* grp_toks,
+    const int32_t* grp_ks,
+    const float* topk_wts,
+    const uint8_t* w1_packed,
+    const uint8_t* w1_scale,
+    const uint8_t* w2_packed,
+    const uint8_t* w2_scale,
+    __nv_bfloat16* inter_buf,
+    float* y_lat_f32,
+    __nv_bfloat16* y_lat,
+    int T,
+    int topk,
+    int num_active_slots,
+    int I,
+    int D_lat,
+    float clamp_scale,
+    bool accumulate,
+    cudaStream_t stream) {
+    if (!accumulate) {
+        cudaMemsetAsync(y_lat_f32, 0, (size_t)T * (size_t)D_lat * sizeof(float), stream);
+    }
+    if (num_active_slots > 0) {
+        int rows_per_block = 32;
+        dim3 g1((I + rows_per_block - 1) / rows_per_block, num_active_slots);
+        size_t smem = (size_t)4 * (size_t)D_lat * sizeof(__nv_bfloat16);
+        nemochonk_mxfp4_grouped_w1_kernel<<<g1, 256, smem, stream>>>(
+            h_lat, grp_slots, grp_offsets, grp_toks, grp_ks,
+            w1_packed, w1_scale, inter_buf, topk, I, D_lat, clamp_scale);
+        int warps_per_block = 8;
+        dim3 g2((D_lat + warps_per_block - 1) / warps_per_block, num_active_slots);
+        nemochonk_mxfp4_grouped_w2_kernel<<<g2, warps_per_block * 32, 0, stream>>>(
+            inter_buf, grp_slots, grp_offsets, grp_toks, grp_ks, topk_wts,
+            w2_packed, w2_scale, y_lat_f32, topk, D_lat, I);
+    }
+    launch_nemochonk_f32_to_bf16(y_lat_f32, y_lat, T * D_lat, stream);
 }
 
 void launch_nemochonk_argmax_f32(

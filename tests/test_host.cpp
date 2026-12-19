@@ -26849,6 +26849,57 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(!ink::nemochonk_batch_graph_eligible(4, 8, true, true, false));
         EXPECT_TRUE(!ink::nemochonk_batch_graph_eligible(4, 8, true, false, true));
     });
+    run_test("nemochonk_phase5_flash_cold_moe_and_263k_budget", []() {
+        const std::string flash_js = R"({
+            "dim": 5632,
+            "n_layers": 92,
+            "head_dim": 256,
+            "hidden_dim": 22528,
+            "n_heads": 32,
+            "n_kv_heads": 1,
+            "norm_eps": 1e-5,
+            "vocab_size": 262144,
+            "max_position_embeddings": 1048576,
+            "hybrid_layer_pattern": "M-M-M*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEM-M-",
+            "gdp": {"n_qk_heads": 40, "n_v_heads": 40, "qk_head_dim": 128, "v_head_dim": 64, "conv_kernel_size": 4, "num_householder": 3, "decay": {"lower_bound": -20.0}},
+            "dsa": {"topk": 2048, "n_heads": 8, "head_dim": 128, "norm_eps": 1e-6, "fp8_indexer": true, "fp8_kv_cache": true},
+            "moe": {"num_experts": 512, "num_experts_per_tok": 10, "routed_scale": 3.16, "expert_hidden_dim": 7168, "expert_latent_dim": 1536, "router_bias_space": "logit"},
+            "mtp": {"n_layers": 1, "depth": 3, "norm_strategy": "megatron", "is_moe": true, "dsa": {"topk": 2048, "n_heads": 8, "head_dim": 128, "norm_eps": 1e-6}}
+        })";
+        auto cfg = ink::NemoChonkConfig::from_json_str(flash_js);
+        EXPECT_EQ(cfg.dim, 5632);
+        EXPECT_EQ((int)cfg.blocks.size(), 52);
+        EXPECT_EQ(cfg.num_gdp_blocks, 40);
+        EXPECT_EQ(cfg.num_dsa_blocks, 12);
+        EXPECT_EQ(cfg.num_moe_blocks, 36);
+        EXPECT_EQ(cfg.num_dense_ffn_blocks, 4);
+        EXPECT_EQ(cfg.moe.num_experts_per_tok, 10);
+        EXPECT_TRUE(cfg.moe.router_bias_space == ink::NemoChonkRouterBiasSpace::Logit);
+        EXPECT_TRUE(cfg.mtp.enabled);
+        EXPECT_EQ(cfg.mtp.depth, 3);
+        EXPECT_EQ(cfg.mtp.dsa_n_heads, 8);
+
+        auto tp0 = ink::NemoChonkTpPlan::make(cfg, 2, 0);
+        auto tp1 = ink::NemoChonkTpPlan::make(cfg, 2, 1);
+        EXPECT_EQ(tp0.gdp_h_local, 20);
+        EXPECT_EQ(tp1.gdp_h_local, 20);
+        EXPECT_EQ(tp0.dsa_h_local, 16);
+        EXPECT_EQ(tp0.e_count, 256);
+        EXPECT_EQ(tp1.e_start, 256);
+
+        auto cold = ink::NemoChonkColdMoePlan::make(tp0.e_count, 20, cfg.moe.expert_hidden_dim, cfg.moe.expert_latent_dim, cfg.moe.num_experts_per_tok);
+        EXPECT_EQ(cold.n_hot + cold.n_cold, 256);
+        EXPECT_TRUE(cold.n_dyn_slots >= 10 && cold.n_dyn_slots <= 16);
+        auto cold_hi = ink::NemoChonkColdMoePlan::make(tp0.e_count, 20, cfg.moe.expert_hidden_dim, cfg.moe.expert_latent_dim, 20);
+        EXPECT_EQ(cold_hi.n_dyn_slots, 20);
+        EXPECT_EQ(cold.aligned_expert_bytes % 4096u, 0u);
+        EXPECT_EQ(cold.raw_expert_bytes, (size_t)11698176u);
+
+        size_t kv_263k = ink::nemochonk_estimate_kv_bytes_per_slot(cfg, 262144);
+        EXPECT_TRUE(kv_263k > 1500000000u && kv_263k < 2600000000u);
+        EXPECT_TRUE(std::fabs(ink::nemochonk_cold_moe_hit_rate(90, 10) - 0.90) < 1e-6);
+        EXPECT_TRUE(std::fabs(ink::nemochonk_cold_moe_hit_rate(0, 0) - 1.0) < 1e-6);
+    });
     run_test("deepseek_engram_meta_fallback_to_model_dir", []() {
         namespace fs = std::filesystem;
         const fs::path base = fs::temp_directory_path() / "wg_test_engram_fallback";

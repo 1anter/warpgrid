@@ -529,13 +529,14 @@ struct NemoChonkColdMoePlan {
     size_t raw_expert_bytes = 0;
     size_t aligned_expert_bytes = 0;
 
-    static NemoChonkColdMoePlan make(int e_count, int cold_pct, int expert_hidden_dim, int expert_latent_dim) {
+    static NemoChonkColdMoePlan make(int e_count, int cold_pct, int expert_hidden_dim, int expert_latent_dim, int min_dyn_slots = 16) {
         NemoChonkColdMoePlan p;
         p.e_count = e_count;
         p.cold_pct = std::clamp(cold_pct, 0, 50);
         p.n_cold = (p.cold_pct > 0) ? ((e_count * p.cold_pct) / 100) : 0;
         p.n_hot = e_count - p.n_cold;
-        p.n_dyn_slots = (p.n_cold > 0) ? std::min(p.n_cold, 32) : 0;
+        int cap = std::max(16, min_dyn_slots);
+        p.n_dyn_slots = (p.n_cold > 0) ? std::min(p.n_cold, cap) : 0;
         p.w1_bytes = (size_t)expert_hidden_dim * (size_t)(expert_latent_dim / 2);
         p.w1s_bytes = (size_t)expert_hidden_dim * (size_t)(expert_latent_dim / 32);
         p.w2_bytes = (size_t)expert_latent_dim * (size_t)(expert_hidden_dim / 2);
@@ -678,6 +679,20 @@ inline bool nemochonk_batch_graph_eligible(
     bool has_cold_moe,
     bool need_full_logits) {
     return use_cuda_graph && !has_cold_moe && !need_full_logits && B >= 1 && B <= max_slots;
+}
+
+inline size_t nemochonk_estimate_kv_bytes_per_slot(const NemoChonkConfig& cfg, int max_seq_len) {
+    size_t dsa_kv = (size_t)cfg.num_dsa_blocks * (size_t)max_seq_len * 528u;
+    size_t dsa_idx = (size_t)cfg.num_dsa_indexers * (size_t)max_seq_len * 132u;
+    size_t mtp_kv = cfg.mtp.enabled ? ((size_t)max_seq_len * (528u + 132u)) : 0u;
+    size_t gdp_ssm = (size_t)cfg.num_gdp_blocks * (size_t)cfg.gdp.n_v_heads *
+                     (size_t)cfg.gdp.v_head_dim * (size_t)cfg.gdp.qk_head_dim * sizeof(float);
+    return dsa_kv + dsa_idx + mtp_kv + gdp_ssm;
+}
+
+inline double nemochonk_cold_moe_hit_rate(uint64_t hits, uint64_t misses) {
+    uint64_t tot = hits + misses;
+    return (tot == 0) ? 1.0 : ((double)hits / (double)tot);
 }
 
 }

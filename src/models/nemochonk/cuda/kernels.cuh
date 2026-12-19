@@ -218,7 +218,31 @@ void launch_nemochonk_mxfp4_expert_w2_accum(
     int D_lat,
     int I,
     cudaStream_t stream,
-    float* y_lat_f32 = nullptr);
+    float* y_lat_f32 = nullptr,
+    bool accumulate = false);
+
+void launch_nemochonk_mxfp4_expert_grouped(
+    const __nv_bfloat16* h_lat,
+    const int32_t* grp_slots,
+    const int32_t* grp_offsets,
+    const int32_t* grp_toks,
+    const int32_t* grp_ks,
+    const float* topk_wts,
+    const uint8_t* w1_packed,
+    const uint8_t* w1_scale,
+    const uint8_t* w2_packed,
+    const uint8_t* w2_scale,
+    __nv_bfloat16* inter_buf,
+    float* y_lat_f32,
+    __nv_bfloat16* y_lat,
+    int T,
+    int topk,
+    int num_active_slots,
+    int I,
+    int D_lat,
+    float clamp_scale,
+    bool accumulate,
+    cudaStream_t stream);
 
 void launch_nemochonk_argmax_f32(
     const float* logits,
