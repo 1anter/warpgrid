@@ -1,4 +1,6 @@
 #include "models/nemochonk/rocm/model.hpp"
+#include "exl3_format.hpp"
+#include "exl3_math.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -149,6 +151,10 @@ float* NemoChonkModel::upload_f32_from_tensor(
         std::vector<uint16_t> raw(total);
         st.read_into(name, raw.data(), total * sizeof(uint16_t));
         for (size_t i = 0; i < count; ++i) host[i] = bf16_bits_to_f32(raw[start + i]);
+    } else if (ti.dtype == "F16") {
+        std::vector<uint16_t> raw(total);
+        st.read_into(name, raw.data(), total * sizeof(uint16_t));
+        for (size_t i = 0; i < count; ++i) host[i] = nemochonk_f16_bits_to_f32(raw[start + i]);
     } else {
         throw std::runtime_error("Unsupported dtype for f32 upload (" + name + "): " + ti.dtype);
     }
@@ -179,6 +185,21 @@ __hip_bfloat16* NemoChonkModel::upload_bf16_from_tensor(
         }
         __hip_bfloat16* d = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(elem_count * sizeof(__hip_bfloat16)));
         nc_hip_check(hipMemcpy(d, host.data(), elem_count * sizeof(__hip_bfloat16), hipMemcpyHostToDevice), "upload_bf16");
+        return d;
+    }
+    if (ti.dtype == "F16") {
+        std::vector<uint16_t> raw(elem_count);
+        if (elem_start == 0 && elem_count == total) {
+            st.read_into(name, raw.data(), elem_count * sizeof(uint16_t));
+        } else {
+            st.read_slice(name, elem_start * sizeof(uint16_t), raw.data(), elem_count * sizeof(uint16_t));
+        }
+        std::vector<uint16_t> host(elem_count);
+        for (size_t i = 0; i < elem_count; ++i) {
+            host[i] = nemochonk_f32_to_bf16_bits(nemochonk_f16_bits_to_f32(raw[i]));
+        }
+        __hip_bfloat16* d = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(elem_count * sizeof(__hip_bfloat16)));
+        nc_hip_check(hipMemcpy(d, host.data(), elem_count * sizeof(__hip_bfloat16), hipMemcpyHostToDevice), "upload_bf16_from_f16");
         return d;
     }
     if (ti.dtype == "F32") {
@@ -214,6 +235,32 @@ NemoChonkLinearWeight NemoChonkModel::upload_linear_rows(
     NemoChonkLinearWeight w;
     w.rows = local_rows;
     w.cols = cols;
+    if (st.has(base_name + ".trellis")) {
+        if (st.has(base_name + ".mcg")) {
+            throw std::runtime_error("Unsupported EXL3 mcg codebook (mul1 required): " + base_name);
+        }
+        const auto& mt = st.info(base_name + ".trellis");
+        if (mt.shape.size() != 3) {
+            throw std::runtime_error("Expected 3D EXL3 trellis: " + base_name);
+        }
+        uint32_t bits_x2 = exl3_bits_x2_from_trellis_dim2(mt.shape[2], base_name);
+        size_t t_bytes = exl3_matrix_trellis_bytes((uint32_t)local_rows, (uint32_t)cols, bits_x2);
+        std::vector<uint8_t> h_t(t_bytes);
+        std::vector<uint16_t> h_suh((size_t)cols);
+        std::vector<uint16_t> h_svh((size_t)local_rows);
+        st.read_into(base_name + ".trellis", h_t.data(), h_t.size());
+        st.read_into(base_name + ".suh", h_suh.data(), h_suh.size() * sizeof(uint16_t));
+        st.read_into(base_name + ".svh", h_svh.data(), h_svh.size() * sizeof(uint16_t));
+        w.exl3_bits_x2 = bits_x2;
+        w.exl3_trellis = reinterpret_cast<uint8_t*>(gpu_alloc(h_t.size()));
+        w.exl3_suh = reinterpret_cast<uint16_t*>(gpu_alloc(h_suh.size() * sizeof(uint16_t)));
+        w.exl3_svh = reinterpret_cast<uint16_t*>(gpu_alloc(h_svh.size() * sizeof(uint16_t)));
+        nc_hip_check(hipMemcpy(w.exl3_trellis, h_t.data(), h_t.size(), hipMemcpyHostToDevice), "upload_exl3_t");
+        nc_hip_check(hipMemcpy(w.exl3_suh, h_suh.data(), h_suh.size() * sizeof(uint16_t), hipMemcpyHostToDevice), "upload_exl3_suh");
+        nc_hip_check(hipMemcpy(w.exl3_svh, h_svh.data(), h_svh.size() * sizeof(uint16_t), hipMemcpyHostToDevice), "upload_exl3_svh");
+        has_exl3_weights = true;
+        return w;
+    }
     std::string w_name = base_name + ".weight";
     const auto& ti = st.info(w_name);
     if (ti.dtype == "F8_E4M3") {
@@ -329,7 +376,13 @@ NemoChonkLinearWeight NemoChonkModel::upload_linear_cols(
         }
     } else {
         std::vector<uint16_t> full((size_t)rows * (size_t)total_cols);
-        if (ti.dtype == "F32") {
+        if (ti.dtype == "F16") {
+            std::vector<uint16_t> hraw((size_t)rows * (size_t)total_cols);
+            st.read_into(w_name, hraw.data(), hraw.size() * sizeof(uint16_t));
+            for (size_t i = 0; i < hraw.size(); ++i) {
+                full[i] = nemochonk_f32_to_bf16_bits(nemochonk_f16_bits_to_f32(hraw[i]));
+            }
+        } else if (ti.dtype == "F32") {
             std::vector<float> fraw((size_t)rows * (size_t)total_cols);
             st.read_into(w_name, fraw.data(), fraw.size() * sizeof(float));
             for (size_t i = 0; i < fraw.size(); ++i) {
@@ -371,7 +424,7 @@ NemoChonkLinearWeight NemoChonkModel::concat_linear_rows(const std::vector<const
     const bool has_f32 = parts[0]->scale_f32 != nullptr;
     int total_rows = 0;
     for (const auto* p : parts) {
-        if (p->cols != cols || p->is_mxfp8() != mxfp8 || (p->scale_f32 != nullptr) != has_f32) {
+        if (p->is_exl3() || p->cols != cols || p->is_mxfp8() != mxfp8 || (p->scale_f32 != nullptr) != has_f32) {
             return out;
         }
         total_rows += p->rows;
@@ -438,8 +491,17 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
 
     SafetensorsFile st;
     st.open(model_path);
-    const bool will_load_df2 = !dflash2_dir.empty();
-    const bool will_load_mtp = !will_load_df2 && cfg.mtp.enabled && draft_k > 0 && st.has("mtp_linear.weight");
+    const bool is_hf = st.has("model.language_model.layers.0.attention_norm.weight");
+    const bool will_load_df2 = !dflash2_dir.empty() && NemoChonkDFlash2Config::is_dflash2_dir(dflash2_dir);
+    SafetensorsFile ext_mtp_st;
+    const bool has_ext_mtp = !will_load_df2 && !dflash2_dir.empty();
+    if (has_ext_mtp) {
+        ext_mtp_st.open(dflash2_dir);
+    }
+    const SafetensorsFile& mst = has_ext_mtp ? ext_mtp_st : st;
+    const bool mtp_is_hf = mst.has("mtp.fc.weight") || mst.has("mtp.fc.trellis");
+    const bool will_load_mtp = !will_load_df2 && (cfg.mtp.enabled || has_ext_mtp) && draft_k > 0 &&
+                               (mtp_is_hf || mst.has("mtp_linear.weight") || mst.has("mtp_linear.trellis"));
     size_t df2_extra_bytes = 0;
     if (will_load_df2) {
         const auto dc = NemoChonkDFlash2Config::load_from_dir(dflash2_dir);
@@ -450,6 +512,27 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
             kv_per_slot += (size_t)cap * kv_dim * 4u;
         }
         df2_extra_bytes = (2200ull << 20) + (size_t)std::max(1, n_slots) * kv_per_slot;
+    }
+
+    auto first_exp_tname = [&](const char* sfx) -> std::string {
+        for (size_t b = 0; b < cfg.blocks.size(); ++b) {
+            const auto& sp = cfg.blocks[b];
+            if (sp.ffn != NemoChonkFfnType::MoE) continue;
+            if (is_hf) {
+                return "model.language_model.layers." + std::to_string(b) + ".ffn.experts.0." + sfx;
+            }
+            return find_block_tensor(st, sp.mixer_sublayer, sp.ffn_sublayer, std::string("experts.0.") + sfx);
+        }
+        return {};
+    };
+    std::string sample_w1_tr = first_exp_tname("w1.trellis");
+    const bool routed_is_exl3 = !sample_w1_tr.empty() && st.has(sample_w1_tr);
+    uint32_t sample_w1_bx2 = 0u, sample_w2_bx2 = 0u;
+    if (routed_is_exl3) {
+        std::string sample_w2_tr = first_exp_tname("w2.trellis");
+        sample_w1_bx2 = exl3_bits_x2_from_trellis_dim2(st.info(sample_w1_tr).shape[2], sample_w1_tr);
+        sample_w2_bx2 = exl3_bits_x2_from_trellis_dim2(st.info(sample_w2_tr).shape[2], sample_w2_tr);
+        has_exl3_weights = true;
     }
 
     size_t vram_free_b = 0, vram_total_b = 0;
@@ -465,14 +548,58 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
         int v = std::atoi(env_dyn);
         if (v >= 16) env_dyn_override = v;
     }
-    cold_plan = nemochonk_auto_cold_moe_plan(
-        cfg, tp_plan, req_cold_pct, vram_budget_b, max_seq, std::max(1, n_slots),
-        fast_fp8, will_load_mtp, std::max(cfg.moe.num_experts_per_tok, env_dyn_override),
-        will_load_df2 || will_load_mtp || spec_ngram, kMaxVerifyT, df2_extra_bytes);
-    if (env_dyn_override > 0 && cold_plan.n_cold > 0) {
-        cold_plan = NemoChonkColdMoePlan::make(
-            tp_plan.e_count, cold_plan.cold_pct, cfg.moe.expert_hidden_dim, cfg.moe.expert_latent_dim,
-            std::min(cold_plan.n_cold, env_dyn_override));
+    if (routed_is_exl3) {
+        const int k_min = std::max(std::max(16, env_dyn_override), cfg.moe.num_experts_per_tok);
+        auto base_exl3 = NemoChonkColdMoePlan::make_exl3(
+            tp_plan.e_count, req_cold_pct, cfg.moe.expert_hidden_dim, cfg.moe.expert_latent_dim,
+            sample_w1_bx2, sample_w2_bx2, k_min);
+        const int n_moe_layers = cfg.num_moe_blocks + (will_load_mtp ? 1 : 0);
+        const size_t non_exp = nemochonk_estimate_non_expert_bytes(cfg, tp_plan, true, will_load_mtp);
+        const size_t kv_b = (size_t)std::max(1, n_slots) * nemochonk_estimate_kv_bytes_per_slot(cfg, max_seq);
+        const size_t fixed_b = non_exp + kv_b + df2_extra_bytes + (6ull << 30);
+        const size_t full_exp_b = (size_t)n_moe_layers * (size_t)tp_plan.e_count * base_exl3.raw_expert_bytes;
+        if (req_cold_pct <= 0 && (vram_budget_b == 0 || fixed_b + full_exp_b <= vram_budget_b)) {
+            cold_plan = base_exl3;
+        } else {
+            size_t avail = (vram_budget_b > fixed_b) ? (vram_budget_b - fixed_b) : 0u;
+            size_t per_l = (n_moe_layers > 0) ? (avail / (size_t)n_moe_layers) : 0u;
+            int max_sl = (base_exl3.raw_expert_bytes > 0) ? (int)(per_l / base_exl3.raw_expert_bytes) : tp_plan.e_count;
+            max_sl = std::clamp(max_sl, std::min(tp_plan.e_count, k_min), tp_plan.e_count);
+            if (req_cold_pct <= 0) {
+                int dyn_sl = (env_dyn_override > 0) ? std::min(tp_plan.e_count, env_dyn_override) : max_sl;
+                cold_plan = NemoChonkColdMoePlan::make_exl3(
+                    tp_plan.e_count, 100, cfg.moe.expert_hidden_dim, cfg.moe.expert_latent_dim,
+                    sample_w1_bx2, sample_w2_bx2, dyn_sl);
+            } else if (base_exl3.n_hot + base_exl3.n_dyn_slots <= max_sl) {
+                int extra_dyn = std::min(base_exl3.n_cold, max_sl - base_exl3.n_hot);
+                int dyn_sl = (env_dyn_override > 0) ? std::min(base_exl3.n_cold, env_dyn_override) : std::max(k_min, extra_dyn);
+                cold_plan = NemoChonkColdMoePlan::make_exl3(
+                    tp_plan.e_count, base_exl3.cold_pct, cfg.moe.expert_hidden_dim, cfg.moe.expert_latent_dim,
+                    sample_w1_bx2, sample_w2_bx2, dyn_sl);
+            } else {
+                int target_hot = std::max(0, max_sl - k_min);
+                int target_cold = tp_plan.e_count - target_hot;
+                int eff_pct = std::clamp((target_cold * 100 + tp_plan.e_count - 1) / tp_plan.e_count, 1, 100);
+                auto upgraded = NemoChonkColdMoePlan::make_exl3(
+                    tp_plan.e_count, eff_pct, cfg.moe.expert_hidden_dim, cfg.moe.expert_latent_dim,
+                    sample_w1_bx2, sample_w2_bx2, k_min);
+                int dyn_fit = std::max(k_min, max_sl - upgraded.n_hot);
+                if (env_dyn_override > 0) dyn_fit = std::min(upgraded.n_cold, env_dyn_override);
+                cold_plan = NemoChonkColdMoePlan::make_exl3(
+                    tp_plan.e_count, eff_pct, cfg.moe.expert_hidden_dim, cfg.moe.expert_latent_dim,
+                    sample_w1_bx2, sample_w2_bx2, dyn_fit);
+            }
+        }
+    } else {
+        cold_plan = nemochonk_auto_cold_moe_plan(
+            cfg, tp_plan, req_cold_pct, vram_budget_b, max_seq, std::max(1, n_slots),
+            fast_fp8, will_load_mtp, std::max(cfg.moe.num_experts_per_tok, env_dyn_override),
+            will_load_df2 || will_load_mtp || spec_ngram, kMaxVerifyT, df2_extra_bytes);
+        if (env_dyn_override > 0 && cold_plan.n_cold > 0) {
+            cold_plan = NemoChonkColdMoePlan::make(
+                tp_plan.e_count, cold_plan.cold_pct, cfg.moe.expert_hidden_dim, cfg.moe.expert_latent_dim,
+                std::min(cold_plan.n_cold, env_dyn_override));
+        }
     }
     if (cold_plan.n_cold > 0) use_cuda_graph = false;
 
@@ -483,12 +610,23 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
     max_blocks_per_seq = (max_seq_len + 15) / 16;
     num_kv_blocks = max_blocks_per_seq * max_slots;
 
+    size_t mtp_shard_offset = 0;
     if (cold_plan.n_cold > 0) {
-        cold_shard_fds.resize(st.shard_count(), -1);
-        for (size_t si = 0; si < st.shard_count(); ++si) {
+        const size_t n_main = st.shard_count();
+        const size_t n_ext = has_ext_mtp ? ext_mtp_st.shard_count() : 0;
+        cold_shard_fds.resize(n_main + n_ext, -1);
+        for (size_t si = 0; si < n_main; ++si) {
             int fd = ::open(st.shard_path(si).c_str(), O_RDONLY);
             if (fd < 0) throw std::runtime_error("Cannot open safetensors shard for Cold-MoE: " + st.shard_path(si));
             cold_shard_fds[si] = fd;
+        }
+        if (has_ext_mtp) {
+            mtp_shard_offset = n_main;
+            for (size_t si = 0; si < n_ext; ++si) {
+                int fd = ::open(ext_mtp_st.shard_path(si).c_str(), O_RDONLY);
+                if (fd < 0) throw std::runtime_error("Cannot open MTP safetensors shard for Cold-MoE: " + ext_mtp_st.shard_path(si));
+                cold_shard_fds[n_main + si] = fd;
+            }
         }
         cold_stage_slots = std::max(1, std::min(cold_plan.n_dyn_slots, kColdStageBatch));
         nc_hip_check(
@@ -508,18 +646,51 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
 #endif
     }
 
-    std::string emb_name = st.has("tok_embeddings.weight")
-        ? "tok_embeddings.weight"
-        : "mm_embeddings.tok_embeddings.weight";
-    d_tok_embeddings = upload_bf16_from_tensor(st, emb_name);
-    d_final_read_logit = upload_f32_from_tensor(st, "wide_residual_readout.read_logit");
-    d_final_norm = upload_bf16_from_tensor(st, "norm.weight");
+    const int D = cfg.dim;
+    auto resolve_block_linear_base = [&](const SafetensorsFile& s, int ms, int fs, const std::string& base_sfx) -> std::string {
+        std::string kw = find_block_tensor(s, ms, fs, base_sfx + ".weight");
+        if (!kw.empty()) return kw.substr(0, kw.size() - std::strlen(".weight"));
+        std::string kt = find_block_tensor(s, ms, fs, base_sfx + ".trellis");
+        if (!kt.empty()) return kt.substr(0, kt.size() - std::strlen(".trellis"));
+        return {};
+    };
+
+    if (st.has("model.language_model.embed_tokens.trellis")) {
+        const auto& et = st.info("model.language_model.embed_tokens.trellis");
+        const auto& es = st.info("model.language_model.embed_tokens.signs");
+        if (et.shape.size() != 2 || es.shape.size() != 2) {
+            throw std::runtime_error("Expected 2D EXL3 embed_tokens trellis and signs");
+        }
+        const size_t n_rows = (size_t)et.shape[0];
+        const size_t row_words = (size_t)et.shape[1];
+        const size_t signs_elems = (size_t)es.shape[0] * (size_t)es.shape[1];
+        std::vector<uint16_t> h_trellis(n_rows * row_words);
+        std::vector<uint16_t> h_signs(signs_elems);
+        st.read_into("model.language_model.embed_tokens.trellis", h_trellis.data(), h_trellis.size() * sizeof(uint16_t));
+        st.read_into("model.language_model.embed_tokens.signs", h_signs.data(), h_signs.size() * sizeof(uint16_t));
+        std::vector<uint16_t> h_emb(n_rows * (size_t)D);
+        exl3_decode_embedding_rows_bf16(h_trellis.data(), h_signs.data(), n_rows, (size_t)D, row_words, h_emb.data());
+        d_tok_embeddings = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(h_emb.size() * sizeof(uint16_t)));
+        nc_hip_check(hipMemcpy(d_tok_embeddings, h_emb.data(), h_emb.size() * sizeof(uint16_t), hipMemcpyHostToDevice), "upload_exl3_embed");
+        has_exl3_weights = true;
+    } else {
+        std::string emb_name = st.has("tok_embeddings.weight")
+            ? "tok_embeddings.weight"
+            : (st.has("mm_embeddings.tok_embeddings.weight")
+                ? "mm_embeddings.tok_embeddings.weight"
+                : "model.language_model.embed_tokens.weight");
+        d_tok_embeddings = upload_bf16_from_tensor(st, emb_name);
+    }
+    d_final_read_logit = upload_f32_from_tensor(
+        st, is_hf ? "model.language_model.wide_residual_readout.read_logit" : "wide_residual_readout.read_logit");
+    d_final_norm = upload_bf16_from_tensor(
+        st, is_hf ? "model.language_model.norm.weight" : "norm.weight");
+    std::string lm_head_base = (st.has("output.weight") || st.has("output.trellis")) ? "output" : "lm_head";
     lm_head = upload_linear_rows(
-        st, "output", cfg.vocab_size, cfg.dim, tp_plan.vocab_start, tp_plan.vocab_local,
+        st, lm_head_base, cfg.vocab_size, cfg.dim, tp_plan.vocab_start, tp_plan.vocab_local,
         nemochonk_should_quantize_lm_head(fast_fp8, tp_plan.vocab_local, cfg.dim));
 
     blocks.resize(cfg.blocks.size());
-    const int D = cfg.dim;
     const int q_dim_loc = tp_plan.gdp_h_local * cfg.gdp.qk_head_dim;
     const int k_dim_loc = tp_plan.gdp_h_local * cfg.gdp.num_householder * cfg.gdp.qk_head_dim;
     const int v_dim_loc = tp_plan.gdp_h_local * cfg.gdp.num_householder * cfg.gdp.v_head_dim;
@@ -527,159 +698,278 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
     const int dsa_q_dim_loc = tp_plan.dsa_h_local * cfg.head_dim;
     const int dsa_kv_dim = cfg.n_kv_heads * cfg.head_dim;
 
+    auto load_routed_experts_rocm = [&](const SafetensorsFile& src_st, size_t shard_offset, NemoChonkBlockWeights& target, auto&& tname_fn) {
+        const int vram_slots = cold_plan.n_hot + cold_plan.n_dyn_slots;
+        const std::string probe_t = tname_fn(tp_plan.e_start, "w1.trellis");
+        if (!probe_t.empty() && src_st.has(probe_t)) {
+            const std::string k1 = tname_fn(tp_plan.e_start, "w1.trellis");
+            const std::string k2 = tname_fn(tp_plan.e_start, "w2.trellis");
+            const uint32_t w1_bx2 = exl3_bits_x2_from_trellis_dim2(src_st.info(k1).shape[2], k1);
+            const uint32_t w2_bx2 = exl3_bits_x2_from_trellis_dim2(src_st.info(k2).shape[2], k2);
+            const size_t l_w1_b = exl3_matrix_trellis_bytes((uint32_t)cfg.moe.expert_hidden_dim, (uint32_t)cfg.moe.expert_latent_dim, w1_bx2);
+            const size_t l_w2_b = exl3_matrix_trellis_bytes((uint32_t)cfg.moe.expert_latent_dim, (uint32_t)cfg.moe.expert_hidden_dim, w2_bx2);
+            if (cold_plan.n_cold > 0 && (l_w1_b != cold_plan.w1_bytes || l_w2_b != cold_plan.w2_bytes)) {
+                throw std::runtime_error("Cold-MoE EXL3 requires uniform expert bits_x2 across layers");
+            }
+            const size_t l_w1_suh_b = (size_t)cfg.moe.expert_latent_dim * sizeof(uint16_t);
+            const size_t l_w1_svh_b = (size_t)cfg.moe.expert_hidden_dim * sizeof(uint16_t);
+            const size_t l_w2_suh_b = (size_t)cfg.moe.expert_hidden_dim * sizeof(uint16_t);
+            const size_t l_w2_svh_b = (size_t)cfg.moe.expert_latent_dim * sizeof(uint16_t);
+            target.exp_w1_bits_x2 = w1_bx2;
+            target.exp_w1_stride_bytes = (uint32_t)l_w1_b;
+            target.exp_w2_bits_x2 = w2_bx2;
+            target.exp_w2_stride_bytes = (uint32_t)l_w2_b;
+            target.exp_w1_trellis = reinterpret_cast<uint8_t*>(gpu_alloc((size_t)vram_slots * l_w1_b));
+            target.exp_w1_suh = reinterpret_cast<uint16_t*>(gpu_alloc((size_t)vram_slots * l_w1_suh_b));
+            target.exp_w1_svh = reinterpret_cast<uint16_t*>(gpu_alloc((size_t)vram_slots * l_w1_svh_b));
+            target.exp_w2_trellis = reinterpret_cast<uint8_t*>(gpu_alloc((size_t)vram_slots * l_w2_b));
+            target.exp_w2_suh = reinterpret_cast<uint16_t*>(gpu_alloc((size_t)vram_slots * l_w2_suh_b));
+            target.exp_w2_svh = reinterpret_cast<uint16_t*>(gpu_alloc((size_t)vram_slots * l_w2_svh_b));
+            if (cold_plan.n_dyn_slots > 0) {
+                target.cold_cache.slot_expert.assign((size_t)cold_plan.n_dyn_slots, -1);
+                target.cold_cache.slot_stamp.assign((size_t)cold_plan.n_dyn_slots, 0u);
+                target.cold_cache.expert_to_slot.assign((size_t)cold_plan.n_cold, -1);
+            }
+            if (cold_plan.n_hot > 0) {
+                std::vector<uint8_t> h_w1((size_t)cold_plan.n_hot * l_w1_b);
+                std::vector<uint8_t> h_w1_suh((size_t)cold_plan.n_hot * l_w1_suh_b);
+                std::vector<uint8_t> h_w1_svh((size_t)cold_plan.n_hot * l_w1_svh_b);
+                std::vector<uint8_t> h_w2((size_t)cold_plan.n_hot * l_w2_b);
+                std::vector<uint8_t> h_w2_suh((size_t)cold_plan.n_hot * l_w2_suh_b);
+                std::vector<uint8_t> h_w2_svh((size_t)cold_plan.n_hot * l_w2_svh_b);
+                for (int le = 0; le < cold_plan.n_hot; ++le) {
+                    int ge = tp_plan.e_start + le;
+                    src_st.read_into(tname_fn(ge, "w1.trellis"), h_w1.data() + (size_t)le * l_w1_b, l_w1_b);
+                    src_st.read_into(tname_fn(ge, "w1.suh"), h_w1_suh.data() + (size_t)le * l_w1_suh_b, l_w1_suh_b);
+                    src_st.read_into(tname_fn(ge, "w1.svh"), h_w1_svh.data() + (size_t)le * l_w1_svh_b, l_w1_svh_b);
+                    src_st.read_into(tname_fn(ge, "w2.trellis"), h_w2.data() + (size_t)le * l_w2_b, l_w2_b);
+                    src_st.read_into(tname_fn(ge, "w2.suh"), h_w2_suh.data() + (size_t)le * l_w2_suh_b, l_w2_suh_b);
+                    src_st.read_into(tname_fn(ge, "w2.svh"), h_w2_svh.data() + (size_t)le * l_w2_svh_b, l_w2_svh_b);
+                }
+                nc_hip_check(hipMemcpy(target.exp_w1_trellis, h_w1.data(), h_w1.size(), hipMemcpyHostToDevice), "exp_exl3_w1");
+                nc_hip_check(hipMemcpy(target.exp_w1_suh, h_w1_suh.data(), h_w1_suh.size(), hipMemcpyHostToDevice), "exp_exl3_w1_suh");
+                nc_hip_check(hipMemcpy(target.exp_w1_svh, h_w1_svh.data(), h_w1_svh.size(), hipMemcpyHostToDevice), "exp_exl3_w1_svh");
+                nc_hip_check(hipMemcpy(target.exp_w2_trellis, h_w2.data(), h_w2.size(), hipMemcpyHostToDevice), "exp_exl3_w2");
+                nc_hip_check(hipMemcpy(target.exp_w2_suh, h_w2_suh.data(), h_w2_suh.size(), hipMemcpyHostToDevice), "exp_exl3_w2_suh");
+                nc_hip_check(hipMemcpy(target.exp_w2_svh, h_w2_svh.data(), h_w2_svh.size(), hipMemcpyHostToDevice), "exp_exl3_w2_svh");
+            }
+            if (cold_plan.n_cold > 0) {
+                target.cold_cache.cold_spans.resize((size_t)cold_plan.n_cold);
+                for (int c = 0; c < cold_plan.n_cold; ++c) {
+                    int ge = tp_plan.e_start + cold_plan.n_hot + c;
+                    auto s0 = src_st.tensor_file_span(tname_fn(ge, "w1.trellis"));
+                    auto s1 = src_st.tensor_file_span(tname_fn(ge, "w1.suh"));
+                    auto s2 = src_st.tensor_file_span(tname_fn(ge, "w1.svh"));
+                    auto s3 = src_st.tensor_file_span(tname_fn(ge, "w2.trellis"));
+                    auto s4 = src_st.tensor_file_span(tname_fn(ge, "w2.suh"));
+                    auto s5 = src_st.tensor_file_span(tname_fn(ge, "w2.svh"));
+                    auto& sp = target.cold_cache.cold_spans[(size_t)c];
+                    sp.shard_idx[0] = (int32_t)(s0.shard_idx + shard_offset); sp.off[0] = s0.file_offset;
+                    sp.shard_idx[1] = (int32_t)(s1.shard_idx + shard_offset); sp.off[1] = s1.file_offset;
+                    sp.shard_idx[2] = (int32_t)(s2.shard_idx + shard_offset); sp.off[2] = s2.file_offset;
+                    sp.shard_idx[3] = (int32_t)(s3.shard_idx + shard_offset); sp.off[3] = s3.file_offset;
+                    sp.shard_idx[4] = (int32_t)(s4.shard_idx + shard_offset); sp.off[4] = s4.file_offset;
+                    sp.shard_idx[5] = (int32_t)(s5.shard_idx + shard_offset); sp.off[5] = s5.file_offset;
+                }
+            }
+            has_exl3_weights = true;
+            return;
+        }
+        target.exp_w1 = reinterpret_cast<uint8_t*>(gpu_alloc((size_t)vram_slots * cold_plan.w1_bytes));
+        target.exp_w1_scale = reinterpret_cast<uint8_t*>(gpu_alloc((size_t)vram_slots * cold_plan.w1s_bytes));
+        target.exp_w2 = reinterpret_cast<uint8_t*>(gpu_alloc((size_t)vram_slots * cold_plan.w2_bytes));
+        target.exp_w2_scale = reinterpret_cast<uint8_t*>(gpu_alloc((size_t)vram_slots * cold_plan.w2s_bytes));
+        if (cold_plan.n_dyn_slots > 0) {
+            target.cold_cache.slot_expert.assign((size_t)cold_plan.n_dyn_slots, -1);
+            target.cold_cache.slot_stamp.assign((size_t)cold_plan.n_dyn_slots, 0u);
+            target.cold_cache.expert_to_slot.assign((size_t)cold_plan.n_cold, -1);
+        }
+        if (cold_plan.n_hot > 0) {
+            std::vector<uint8_t> h_w1((size_t)cold_plan.n_hot * cold_plan.w1_bytes);
+            std::vector<uint8_t> h_w1s((size_t)cold_plan.n_hot * cold_plan.w1s_bytes);
+            std::vector<uint8_t> h_w2((size_t)cold_plan.n_hot * cold_plan.w2_bytes);
+            std::vector<uint8_t> h_w2s((size_t)cold_plan.n_hot * cold_plan.w2s_bytes);
+            for (int le = 0; le < cold_plan.n_hot; ++le) {
+                int ge = tp_plan.e_start + le;
+                src_st.read_into(tname_fn(ge, "w1.weight"), h_w1.data() + (size_t)le * cold_plan.w1_bytes, cold_plan.w1_bytes);
+                src_st.read_into(tname_fn(ge, "w1.weight_scale"), h_w1s.data() + (size_t)le * cold_plan.w1s_bytes, cold_plan.w1s_bytes);
+                src_st.read_into(tname_fn(ge, "w2.weight"), h_w2.data() + (size_t)le * cold_plan.w2_bytes, cold_plan.w2_bytes);
+                src_st.read_into(tname_fn(ge, "w2.weight_scale"), h_w2s.data() + (size_t)le * cold_plan.w2s_bytes, cold_plan.w2s_bytes);
+            }
+            nc_hip_check(hipMemcpy(target.exp_w1, h_w1.data(), h_w1.size(), hipMemcpyHostToDevice), "exp_w1");
+            nc_hip_check(hipMemcpy(target.exp_w1_scale, h_w1s.data(), h_w1s.size(), hipMemcpyHostToDevice), "exp_w1s");
+            nc_hip_check(hipMemcpy(target.exp_w2, h_w2.data(), h_w2.size(), hipMemcpyHostToDevice), "exp_w2");
+            nc_hip_check(hipMemcpy(target.exp_w2_scale, h_w2s.data(), h_w2s.size(), hipMemcpyHostToDevice), "exp_w2s");
+        }
+        if (cold_plan.n_cold > 0) {
+            target.cold_cache.cold_spans.resize((size_t)cold_plan.n_cold);
+            for (int c = 0; c < cold_plan.n_cold; ++c) {
+                int ge = tp_plan.e_start + cold_plan.n_hot + c;
+                auto s0 = src_st.tensor_file_span(tname_fn(ge, "w1.weight"));
+                auto s1 = src_st.tensor_file_span(tname_fn(ge, "w1.weight_scale"));
+                auto s2 = src_st.tensor_file_span(tname_fn(ge, "w2.weight"));
+                auto s3 = src_st.tensor_file_span(tname_fn(ge, "w2.weight_scale"));
+                auto& sp = target.cold_cache.cold_spans[(size_t)c];
+                sp.shard_idx[0] = (int32_t)(s0.shard_idx + shard_offset); sp.off[0] = s0.file_offset;
+                sp.shard_idx[1] = (int32_t)(s1.shard_idx + shard_offset); sp.off[1] = s1.file_offset;
+                sp.shard_idx[2] = (int32_t)(s2.shard_idx + shard_offset); sp.off[2] = s2.file_offset;
+                sp.shard_idx[3] = (int32_t)(s3.shard_idx + shard_offset); sp.off[3] = s3.file_offset;
+            }
+        }
+    };
+
     for (size_t b = 0; b < cfg.blocks.size(); ++b) {
         auto& bw = blocks[b];
         bw.spec = cfg.blocks[b];
         int ms = bw.spec.mixer_sublayer;
         int fs = bw.spec.ffn_sublayer;
+        std::string hf_lp = "model.language_model.layers." + std::to_string(b);
 
-        bw.attn_read_logit = upload_f32_from_tensor(st, require_block_tensor(st, ms, fs, "attention_connection.reader.read_logit"));
-        bw.attn_write_logit = upload_f32_from_tensor(st, require_block_tensor(st, ms, fs, "attention_connection.writer.write_logit"));
-        bw.attn_ret_logit = upload_f32_from_tensor(st, require_block_tensor(st, ms, fs, "attention_connection.writer.discount.retention_logit"));
-        bw.attn_norm = upload_bf16_from_tensor(st, require_block_tensor(st, ms, fs, "attention_norm.weight"));
+        if (is_hf) {
+            bw.attn_read_logit = upload_f32_from_tensor(st, hf_lp + ".attention_connection.reader.read_logit");
+            bw.attn_write_logit = upload_f32_from_tensor(st, hf_lp + ".attention_connection.writer.write_logit");
+            bw.attn_ret_logit = upload_f32_from_tensor(st, hf_lp + ".attention_connection.writer.retention_logit");
+            bw.attn_norm = upload_bf16_from_tensor(st, hf_lp + ".attention_norm.weight");
+        } else {
+            bw.attn_read_logit = upload_f32_from_tensor(st, require_block_tensor(st, ms, fs, "attention_connection.reader.read_logit"));
+            bw.attn_write_logit = upload_f32_from_tensor(st, require_block_tensor(st, ms, fs, "attention_connection.writer.write_logit"));
+            bw.attn_ret_logit = upload_f32_from_tensor(st, require_block_tensor(st, ms, fs, "attention_connection.writer.discount.retention_logit"));
+            bw.attn_norm = upload_bf16_from_tensor(st, require_block_tensor(st, ms, fs, "attention_norm.weight"));
+        }
 
-        std::string attn_prefix = "layers." + std::to_string(ms) + ".attention";
+        std::string attn_prefix = is_hf ? (hf_lp + ".mixer") : ("layers." + std::to_string(ms) + ".attention");
+        std::string wq_nm = is_hf ? (attn_prefix + ".q_proj") : (attn_prefix + ".wq");
+        std::string wk_nm = is_hf ? (attn_prefix + ".k_proj") : (attn_prefix + ".wk");
+        std::string wv_nm = is_hf ? (attn_prefix + ".v_proj") : (attn_prefix + ".wv");
+        std::string wo_nm = is_hf ? (attn_prefix + ".o_proj") : (attn_prefix + ".wo");
+        std::string wog_nm = is_hf ? (attn_prefix + ".o_gate_proj") : (attn_prefix + ".wo_gate");
+        std::string wdec_nm = is_hf ? (attn_prefix + ".decay_proj") : (attn_prefix + ".w_decay");
+        std::string wbet_nm = is_hf ? (attn_prefix + ".beta_proj") : (attn_prefix + ".w_beta");
+
         if (bw.spec.mixer == NemoChonkMixerType::GDP) {
-            bw.wq = upload_linear_rows(st, attn_prefix + ".wq", cfg.gdp.q_dim(), D, 0, q_dim_loc);
-            bw.wk = upload_linear_rows(st, attn_prefix + ".wk", cfg.gdp.k_dim(), D, 0, k_dim_loc);
-            bw.wv = upload_linear_rows(st, attn_prefix + ".wv", cfg.gdp.v_dim(), D, 0, v_dim_loc);
-            bw.wo_gate = upload_linear_rows(st, attn_prefix + ".wo_gate", cfg.gdp.out_dim(), D, 0, out_dim_loc);
+            bw.wq = upload_linear_rows(st, wq_nm, cfg.gdp.q_dim(), D, 0, q_dim_loc);
+            bw.wk = upload_linear_rows(st, wk_nm, cfg.gdp.k_dim(), D, 0, k_dim_loc);
+            bw.wv = upload_linear_rows(st, wv_nm, cfg.gdp.v_dim(), D, 0, v_dim_loc);
+            bw.wo_gate = upload_linear_rows(st, wog_nm, cfg.gdp.out_dim(), D, 0, out_dim_loc);
             bw.w_qkvg = concat_linear_rows({&bw.wq, &bw.wk, &bw.wv, &bw.wo_gate});
             if (bw.w_qkvg.rows > 0) {
                 bw.wq = {}; bw.wk = {}; bw.wv = {}; bw.wo_gate = {};
             }
-            bw.wo = upload_linear_cols(st, attn_prefix + ".wo", D, cfg.gdp.out_dim(), 0, out_dim_loc);
-            bw.w_decay = upload_linear_rows(st, attn_prefix + ".w_decay", cfg.gdp.n_v_heads, D, 0, tp_plan.gdp_h_local, false);
+            bw.wo = upload_linear_cols(st, wo_nm, D, cfg.gdp.out_dim(), 0, out_dim_loc);
+            bw.w_decay = upload_linear_rows(st, wdec_nm, cfg.gdp.n_v_heads, D, 0, tp_plan.gdp_h_local, false);
             bw.w_beta = upload_linear_rows(
-                st, attn_prefix + ".w_beta", cfg.gdp.n_v_heads * cfg.gdp.num_householder, D,
+                st, wbet_nm, cfg.gdp.n_v_heads * cfg.gdp.num_householder, D,
                 0, tp_plan.gdp_h_local * cfg.gdp.num_householder, false);
             bw.w_db = concat_linear_rows({&bw.w_decay, &bw.w_beta});
             if (bw.w_db.rows > 0) {
                 bw.w_decay = {}; bw.w_beta = {};
             }
-            bw.q_conv1d = upload_bf16_from_tensor(st, attn_prefix + ".q_conv1d.weight", 0, q_dim_loc, cfg.gdp.conv_kernel_size);
-            bw.k_conv1d = upload_bf16_from_tensor(st, attn_prefix + ".k_conv1d.weight", 0, k_dim_loc, cfg.gdp.conv_kernel_size);
-            bw.v_conv1d = upload_bf16_from_tensor(st, attn_prefix + ".v_conv1d.weight", 0, v_dim_loc, cfg.gdp.conv_kernel_size);
-            bw.A_log = upload_f32_from_tensor(st, attn_prefix + ".decay.A_log", 0, tp_plan.gdp_h_local);
-            bw.dt_bias = upload_f32_from_tensor(st, attn_prefix + ".decay.dt_bias", 0, tp_plan.gdp_h_local);
+            if (st.has(attn_prefix + ".conv1d.weight")) {
+                bw.q_conv1d = upload_bf16_from_tensor(st, attn_prefix + ".conv1d.weight", 0, q_dim_loc, cfg.gdp.conv_kernel_size);
+                bw.k_conv1d = upload_bf16_from_tensor(st, attn_prefix + ".conv1d.weight", q_dim_loc, k_dim_loc, cfg.gdp.conv_kernel_size);
+                bw.v_conv1d = upload_bf16_from_tensor(st, attn_prefix + ".conv1d.weight", q_dim_loc + k_dim_loc, v_dim_loc, cfg.gdp.conv_kernel_size);
+            } else {
+                bw.q_conv1d = upload_bf16_from_tensor(st, attn_prefix + ".q_conv1d.weight", 0, q_dim_loc, cfg.gdp.conv_kernel_size);
+                bw.k_conv1d = upload_bf16_from_tensor(st, attn_prefix + ".k_conv1d.weight", 0, k_dim_loc, cfg.gdp.conv_kernel_size);
+                bw.v_conv1d = upload_bf16_from_tensor(st, attn_prefix + ".v_conv1d.weight", 0, v_dim_loc, cfg.gdp.conv_kernel_size);
+            }
+            bw.A_log = upload_f32_from_tensor(st, is_hf ? (attn_prefix + ".A_log") : (attn_prefix + ".decay.A_log"), 0, tp_plan.gdp_h_local);
+            bw.dt_bias = upload_f32_from_tensor(st, is_hf ? (attn_prefix + ".dt_bias") : (attn_prefix + ".decay.dt_bias"), 0, tp_plan.gdp_h_local);
             bw.o_norm = upload_bf16_from_tensor(st, attn_prefix + ".o_norm.weight", 0, out_dim_loc, 1);
         } else {
-            bw.wq = upload_linear_rows(st, attn_prefix + ".wq", cfg.n_heads * cfg.head_dim, D, 0, dsa_q_dim_loc);
-            bw.wk = upload_linear_rows(st, attn_prefix + ".wk", dsa_kv_dim, D, 0, dsa_kv_dim);
-            bw.wv = upload_linear_rows(st, attn_prefix + ".wv", dsa_kv_dim, D, 0, dsa_kv_dim);
+            bw.wq = upload_linear_rows(st, wq_nm, cfg.n_heads * cfg.head_dim, D, 0, dsa_q_dim_loc);
+            bw.wk = upload_linear_rows(st, wk_nm, dsa_kv_dim, D, 0, dsa_kv_dim);
+            bw.wv = upload_linear_rows(st, wv_nm, dsa_kv_dim, D, 0, dsa_kv_dim);
             bw.w_qkv = concat_linear_rows({&bw.wq, &bw.wk, &bw.wv});
             if (bw.w_qkv.rows > 0) {
                 bw.wq = {}; bw.wk = {}; bw.wv = {};
             }
-            bw.wo = upload_linear_cols(st, attn_prefix + ".wo", D, cfg.n_heads * cfg.head_dim, 0, dsa_q_dim_loc);
+            bw.wo = upload_linear_cols(st, wo_nm, D, cfg.n_heads * cfg.head_dim, 0, dsa_q_dim_loc);
             if (bw.spec.dsa_sharing == NemoChonkDsaSharing::Full) {
-                std::string ip = attn_prefix + ".indexer";
-                bw.idx_q_norm_w = upload_bf16_from_tensor(st, ip + ".q_input_norm.weight");
-                bw.idx_q_norm_b = upload_bf16_from_tensor(st, ip + ".q_input_norm.bias");
-                bw.idx_wq_b = upload_linear_rows(st, ip + ".wq_b", cfg.dsa.n_heads * cfg.dsa.head_dim, D, 0, cfg.dsa.n_heads * cfg.dsa.head_dim);
-                bw.idx_wk = upload_linear_rows(st, ip + ".wk", cfg.dsa.head_dim, D, 0, cfg.dsa.head_dim, false);
-                bw.idx_weights_proj = upload_linear_rows(st, ip + ".weights_proj", cfg.dsa.n_heads, D, 0, cfg.dsa.n_heads, false);
-                bw.idx_k_norm_w = upload_bf16_from_tensor(st, ip + ".k_norm.weight");
-                bw.idx_k_norm_b = upload_bf16_from_tensor(st, ip + ".k_norm.bias");
+                std::string ip = is_hf ? (attn_prefix + ".indexer_") : (attn_prefix + ".indexer.");
+                bw.idx_q_norm_w = upload_bf16_from_tensor(st, ip + "q_input_norm.weight");
+                bw.idx_q_norm_b = upload_bf16_from_tensor(st, ip + "q_input_norm.bias");
+                bw.idx_wq_b = upload_linear_rows(st, ip + "wq_b", cfg.dsa.n_heads * cfg.dsa.head_dim, D, 0, cfg.dsa.n_heads * cfg.dsa.head_dim);
+                bw.idx_wk = upload_linear_rows(st, ip + "wk", cfg.dsa.head_dim, D, 0, cfg.dsa.head_dim, false);
+                bw.idx_weights_proj = upload_linear_rows(st, ip + "weights_proj", cfg.dsa.n_heads, D, 0, cfg.dsa.n_heads, false);
+                bw.idx_k_norm_w = upload_bf16_from_tensor(st, ip + "k_norm.weight");
+                bw.idx_k_norm_b = upload_bf16_from_tensor(st, ip + "k_norm.bias");
             }
         }
 
         if (bw.spec.ffn != NemoChonkFfnType::None) {
-            bw.ffn_read_logit = upload_f32_from_tensor(st, require_block_tensor(st, ms, fs, "ffn_connection.reader.read_logit"));
-            bw.ffn_write_logit = upload_f32_from_tensor(st, require_block_tensor(st, ms, fs, "ffn_connection.writer.write_logit"));
-            bw.ffn_ret_logit = upload_f32_from_tensor(st, require_block_tensor(st, ms, fs, "ffn_connection.writer.discount.retention_logit"));
-            bw.ffn_norm = upload_bf16_from_tensor(st, require_block_tensor(st, ms, fs, "ffn_norm.weight"));
+            if (is_hf) {
+                bw.ffn_read_logit = upload_f32_from_tensor(st, hf_lp + ".ffn_connection.reader.read_logit");
+                bw.ffn_write_logit = upload_f32_from_tensor(st, hf_lp + ".ffn_connection.writer.write_logit");
+                bw.ffn_ret_logit = upload_f32_from_tensor(st, hf_lp + ".ffn_connection.writer.retention_logit");
+                bw.ffn_norm = upload_bf16_from_tensor(st, hf_lp + ".ffn_norm.weight");
+            } else {
+                bw.ffn_read_logit = upload_f32_from_tensor(st, require_block_tensor(st, ms, fs, "ffn_connection.reader.read_logit"));
+                bw.ffn_write_logit = upload_f32_from_tensor(st, require_block_tensor(st, ms, fs, "ffn_connection.writer.write_logit"));
+                bw.ffn_ret_logit = upload_f32_from_tensor(st, require_block_tensor(st, ms, fs, "ffn_connection.writer.discount.retention_logit"));
+                bw.ffn_norm = upload_bf16_from_tensor(st, require_block_tensor(st, ms, fs, "ffn_norm.weight"));
+            }
         }
 
         if (bw.spec.ffn == NemoChonkFfnType::Dense) {
-            std::string w1_full = find_block_tensor(st, ms, fs, "ffn.ffn.w1.weight");
-            std::string ffn_base = !w1_full.empty()
-                ? w1_full.substr(0, w1_full.size() - std::strlen(".w1.weight"))
-                : require_block_tensor(st, ms, fs, "feed_forward.w1.weight").substr(0, require_block_tensor(st, ms, fs, "feed_forward.w1.weight").size() - std::strlen(".w1.weight"));
-            bw.dense_w1 = upload_linear_rows(st, ffn_base + ".w1", cfg.hidden_dim, D, 0, tp_plan.dense_i_local);
-            bw.dense_w2 = upload_linear_cols(st, ffn_base + ".w2", D, cfg.hidden_dim, 0, tp_plan.dense_i_local);
+            if (is_hf) {
+                bw.dense_w1 = upload_linear_rows(st, hf_lp + ".ffn.w1", cfg.hidden_dim, D, 0, tp_plan.dense_i_local);
+                bw.dense_w2 = upload_linear_cols(st, hf_lp + ".ffn.w2", D, cfg.hidden_dim, 0, tp_plan.dense_i_local);
+            } else {
+                std::string w1_base = resolve_block_linear_base(st, ms, fs, "ffn.ffn.w1");
+                if (w1_base.empty()) w1_base = resolve_block_linear_base(st, ms, fs, "feed_forward.w1");
+                if (w1_base.empty()) throw std::runtime_error("Missing dense FFN w1 for block " + std::to_string(b));
+                std::string ffn_base = w1_base.substr(0, w1_base.size() - std::strlen(".w1"));
+                bw.dense_w1 = upload_linear_rows(st, ffn_base + ".w1", cfg.hidden_dim, D, 0, tp_plan.dense_i_local);
+                bw.dense_w2 = upload_linear_cols(st, ffn_base + ".w2", D, cfg.hidden_dim, 0, tp_plan.dense_i_local);
+            }
         } else if (bw.spec.ffn == NemoChonkFfnType::MoE) {
-            std::string sc_r = find_block_tensor(st, ms, fs, "shortcut_moe_reader.read_logit");
-            if (sc_r.empty()) sc_r = require_block_tensor(st, ms, fs, "shortcut_moe_connection.reader.read_logit");
-            bw.sc_read_logit = upload_f32_from_tensor(st, sc_r);
-            bw.sc_norm = upload_bf16_from_tensor(st, require_block_tensor(st, ms, fs, "shortcut_moe_pre_norm.weight"));
-            bw.gate_w = upload_bf16_from_tensor(st, require_block_tensor(st, ms, fs, "gate.weight"));
-            std::string rb = find_block_tensor(st, ms, fs, "router_biases");
-            if (!rb.empty()) bw.router_biases = upload_f32_from_tensor(st, rb);
+            if (is_hf) {
+                std::string fp = hf_lp + ".ffn";
+                bw.sc_read_logit = upload_f32_from_tensor(st, fp + ".shortcut_moe_reader.read_logit");
+                bw.sc_norm = upload_bf16_from_tensor(st, fp + ".shortcut_moe_pre_norm.weight");
+                bw.gate_w = upload_bf16_from_tensor(st, fp + ".gate.weight");
+                if (st.has(fp + ".router_biases")) bw.router_biases = upload_f32_from_tensor(st, fp + ".router_biases");
+                bw.down_proj = upload_linear_rows(st, fp + ".routed_expert_down_proj", cfg.moe.expert_latent_dim, D, 0, cfg.moe.expert_latent_dim);
+                bw.routed_norm = upload_bf16_from_tensor(st, fp + ".routed_expert_norm.weight");
+                bw.up_proj = upload_linear_rows(st, fp + ".routed_expert_up_proj", D, cfg.moe.expert_latent_dim, 0, D);
+                bw.shared_w1 = upload_linear_rows(st, fp + ".shared_w1", cfg.moe.expert_hidden_dim, D, 0, tp_plan.shared_i_local);
+                bw.shared_w2 = upload_linear_cols(st, fp + ".shared_w2", D, cfg.moe.expert_hidden_dim, 0, tp_plan.shared_i_local);
+                std::string epfx = fp + ".experts.";
+                load_routed_experts_rocm(st, 0u, bw, [&](int ge, const char* sfx) {
+                    return epfx + std::to_string(ge) + "." + sfx;
+                });
+            } else {
+                std::string sc_r = find_block_tensor(st, ms, fs, "shortcut_moe_reader.read_logit");
+                if (sc_r.empty()) sc_r = require_block_tensor(st, ms, fs, "shortcut_moe_connection.reader.read_logit");
+                bw.sc_read_logit = upload_f32_from_tensor(st, sc_r);
+                bw.sc_norm = upload_bf16_from_tensor(st, require_block_tensor(st, ms, fs, "shortcut_moe_pre_norm.weight"));
+                bw.gate_w = upload_bf16_from_tensor(st, require_block_tensor(st, ms, fs, "gate.weight"));
+                std::string rb = find_block_tensor(st, ms, fs, "router_biases");
+                if (!rb.empty()) bw.router_biases = upload_f32_from_tensor(st, rb);
 
-            std::string dp = require_block_tensor(st, ms, fs, "routed_expert_down_proj.weight");
-            bw.down_proj = upload_linear_rows(st, dp.substr(0, dp.size() - std::strlen(".weight")), cfg.moe.expert_latent_dim, D, 0, cfg.moe.expert_latent_dim);
-            bw.routed_norm = upload_bf16_from_tensor(st, require_block_tensor(st, ms, fs, "routed_expert_norm.weight"));
-            std::string up = require_block_tensor(st, ms, fs, "routed_expert_up_proj.weight");
-            bw.up_proj = upload_linear_rows(st, up.substr(0, up.size() - std::strlen(".weight")), D, cfg.moe.expert_latent_dim, 0, D);
+                std::string dp = resolve_block_linear_base(st, ms, fs, "routed_expert_down_proj");
+                if (dp.empty()) throw std::runtime_error("Missing routed_expert_down_proj for block " + std::to_string(b));
+                bw.down_proj = upload_linear_rows(st, dp, cfg.moe.expert_latent_dim, D, 0, cfg.moe.expert_latent_dim);
+                bw.routed_norm = upload_bf16_from_tensor(st, require_block_tensor(st, ms, fs, "routed_expert_norm.weight"));
+                std::string up = resolve_block_linear_base(st, ms, fs, "routed_expert_up_proj");
+                if (up.empty()) throw std::runtime_error("Missing routed_expert_up_proj for block " + std::to_string(b));
+                bw.up_proj = upload_linear_rows(st, up, D, cfg.moe.expert_latent_dim, 0, D);
 
-            std::string sw1 = require_block_tensor(st, ms, fs, "shared_experts.w1.weight");
-            std::string sw2 = require_block_tensor(st, ms, fs, "shared_experts.w2.weight");
-            bw.shared_w1 = upload_linear_rows(
-                st, sw1.substr(0, sw1.size() - std::strlen(".weight")),
-                cfg.moe.expert_hidden_dim, D, 0, tp_plan.shared_i_local);
-            bw.shared_w2 = upload_linear_cols(
-                st, sw2.substr(0, sw2.size() - std::strlen(".weight")),
-                D, cfg.moe.expert_hidden_dim, 0, tp_plan.shared_i_local);
-
-            const int vram_slots = cold_plan.n_hot + cold_plan.n_dyn_slots;
-            bw.exp_w1 = reinterpret_cast<uint8_t*>(gpu_alloc((size_t)vram_slots * cold_plan.w1_bytes));
-            bw.exp_w1_scale = reinterpret_cast<uint8_t*>(gpu_alloc((size_t)vram_slots * cold_plan.w1s_bytes));
-            bw.exp_w2 = reinterpret_cast<uint8_t*>(gpu_alloc((size_t)vram_slots * cold_plan.w2_bytes));
-            bw.exp_w2_scale = reinterpret_cast<uint8_t*>(gpu_alloc((size_t)vram_slots * cold_plan.w2s_bytes));
-
-            if (cold_plan.n_dyn_slots > 0) {
-                bw.cold_cache.slot_expert.assign((size_t)cold_plan.n_dyn_slots, -1);
-                bw.cold_cache.slot_stamp.assign((size_t)cold_plan.n_dyn_slots, 0u);
-                bw.cold_cache.expert_to_slot.assign((size_t)cold_plan.n_cold, -1);
-            }
-
-            if (cold_plan.n_hot > 0) {
-                std::vector<uint8_t> h_w1((size_t)cold_plan.n_hot * cold_plan.w1_bytes);
-                std::vector<uint8_t> h_w1s((size_t)cold_plan.n_hot * cold_plan.w1s_bytes);
-                std::vector<uint8_t> h_w2((size_t)cold_plan.n_hot * cold_plan.w2_bytes);
-                std::vector<uint8_t> h_w2s((size_t)cold_plan.n_hot * cold_plan.w2s_bytes);
-
-                for (int le = 0; le < cold_plan.n_hot; ++le) {
-                    int ge = tp_plan.e_start + le;
-                    std::string ep = "experts." + std::to_string(ge) + ".";
-                    st.read_into(require_block_tensor(st, ms, fs, ep + "w1.weight"),
-                                 h_w1.data() + (size_t)le * cold_plan.w1_bytes, cold_plan.w1_bytes);
-                    st.read_into(require_block_tensor(st, ms, fs, ep + "w1.weight_scale"),
-                                 h_w1s.data() + (size_t)le * cold_plan.w1s_bytes, cold_plan.w1s_bytes);
-                    st.read_into(require_block_tensor(st, ms, fs, ep + "w2.weight"),
-                                 h_w2.data() + (size_t)le * cold_plan.w2_bytes, cold_plan.w2_bytes);
-                    st.read_into(require_block_tensor(st, ms, fs, ep + "w2.weight_scale"),
-                                 h_w2s.data() + (size_t)le * cold_plan.w2s_bytes, cold_plan.w2s_bytes);
-                }
-                nc_hip_check(hipMemcpy(bw.exp_w1, h_w1.data(), h_w1.size(), hipMemcpyHostToDevice), "exp_w1");
-                nc_hip_check(hipMemcpy(bw.exp_w1_scale, h_w1s.data(), h_w1s.size(), hipMemcpyHostToDevice), "exp_w1s");
-                nc_hip_check(hipMemcpy(bw.exp_w2, h_w2.data(), h_w2.size(), hipMemcpyHostToDevice), "exp_w2");
-                nc_hip_check(hipMemcpy(bw.exp_w2_scale, h_w2s.data(), h_w2s.size(), hipMemcpyHostToDevice), "exp_w2s");
-            }
-
-            if (cold_plan.n_cold > 0) {
-                bw.cold_cache.cold_spans.resize((size_t)cold_plan.n_cold);
-                for (int c = 0; c < cold_plan.n_cold; ++c) {
-                    int le = cold_plan.n_hot + c;
-                    int ge = tp_plan.e_start + le;
-                    std::string ep = "experts." + std::to_string(ge) + ".";
-                    auto s0 = st.tensor_file_span(require_block_tensor(st, ms, fs, ep + "w1.weight"));
-                    auto s1 = st.tensor_file_span(require_block_tensor(st, ms, fs, ep + "w1.weight_scale"));
-                    auto s2 = st.tensor_file_span(require_block_tensor(st, ms, fs, ep + "w2.weight"));
-                    auto s3 = st.tensor_file_span(require_block_tensor(st, ms, fs, ep + "w2.weight_scale"));
-                    auto& sp = bw.cold_cache.cold_spans[(size_t)c];
-                    sp.shard_idx[0] = (int32_t)s0.shard_idx; sp.off[0] = s0.file_offset;
-                    sp.shard_idx[1] = (int32_t)s1.shard_idx; sp.off[1] = s1.file_offset;
-                    sp.shard_idx[2] = (int32_t)s2.shard_idx; sp.off[2] = s2.file_offset;
-                    sp.shard_idx[3] = (int32_t)s3.shard_idx; sp.off[3] = s3.file_offset;
-                }
+                std::string sw1 = resolve_block_linear_base(st, ms, fs, "shared_experts.w1");
+                std::string sw2 = resolve_block_linear_base(st, ms, fs, "shared_experts.w2");
+                if (sw1.empty() || sw2.empty()) throw std::runtime_error("Missing shared_experts for block " + std::to_string(b));
+                bw.shared_w1 = upload_linear_rows(st, sw1, cfg.moe.expert_hidden_dim, D, 0, tp_plan.shared_i_local);
+                bw.shared_w2 = upload_linear_cols(st, sw2, D, cfg.moe.expert_hidden_dim, 0, tp_plan.shared_i_local);
+                load_routed_experts_rocm(st, 0u, bw, [&](int ge, const char* sfx) {
+                    return find_block_tensor(st, ms, fs, "experts." + std::to_string(ge) + "." + sfx);
+                });
             }
         }
     }
 
-    if (!dflash2_dir.empty()) {
-        df2.use_hip_graph = use_cuda_graph;
+    if (will_load_df2) {
+        df2.use_hip_graph = use_cuda_graph && !lm_head.is_exl3();
         df2.load(
             dflash2_dir,
             d_tok_embeddings,
@@ -694,17 +984,40 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
             stream,
             max_chunk,
             max_slots);
+        if (lm_head.is_exl3()) {
+            const uint32_t bx2 = lm_head.exl3_bits_x2;
+            if (df2.hot_vocab < cfg.vocab_size) {
+                const size_t tile_bytes = (size_t)exl3_tile_bytes(bx2);
+                const size_t tk_cnt = (size_t)(D / 16);
+                const size_t full_row_b = (size_t)(cfg.vocab_size / 16) * tile_bytes;
+                const size_t hot_row_b = (size_t)(df2.hot_vocab / 16) * tile_bytes;
+                std::vector<uint8_t> h_full_t(tk_cnt * full_row_b);
+                nc_hip_check(hipMemcpy(h_full_t.data(), lm_head.exl3_trellis, h_full_t.size(), hipMemcpyDeviceToHost), "df2_lm_t_d2h");
+                std::vector<uint8_t> h_hot_t(tk_cnt * hot_row_b);
+                for (size_t tk = 0; tk < tk_cnt; ++tk) {
+                    std::memcpy(h_hot_t.data() + tk * hot_row_b, h_full_t.data() + tk * full_row_b, hot_row_b);
+                }
+                uint8_t* d_hot_t = reinterpret_cast<uint8_t*>(gpu_alloc(h_hot_t.size()));
+                nc_hip_check(hipMemcpy(d_hot_t, h_hot_t.data(), h_hot_t.size(), hipMemcpyHostToDevice), "df2_lm_t_h2d");
+                df2.target_lm_exl3_trellis = d_hot_t;
+            } else {
+                df2.target_lm_exl3_trellis = lm_head.exl3_trellis;
+            }
+            df2.target_lm_exl3_suh = lm_head.exl3_suh;
+            df2.target_lm_exl3_svh = lm_head.exl3_svh;
+            df2.target_lm_exl3_bits_x2 = bx2;
+        }
         draft_k = (draft_k > 0) ? std::min(draft_k, std::min(df2.cfg.block_size - 1, kMaxVerifyT - 1))
                                 : std::min(3, std::min(df2.cfg.block_size - 1, kMaxVerifyT - 1));
     }
 
-    if (!df2.loaded && cfg.mtp.enabled && draft_k > 0 && st.has("mtp_linear.weight")) {
+    if (will_load_mtp) {
         mtp.loaded = true;
         draft_k = std::min(draft_k, kMaxVerifyT - 1);
-        mtp.norm_e = upload_bf16_from_tensor(st, "mtp_norm_e.weight");
-        mtp.norm_h = upload_bf16_from_tensor(st, "mtp_norm_h.weight");
-        mtp.norm_out = upload_bf16_from_tensor(st, "mtp_norm.weight");
-        mtp.mtp_linear = upload_linear_rows(st, "mtp_linear", D, 2 * D, 0, D);
+        mtp.norm_e = upload_bf16_from_tensor(mst, mtp_is_hf ? "mtp.pre_fc_norm_embedding.weight" : "mtp_norm_e.weight");
+        mtp.norm_h = upload_bf16_from_tensor(mst, mtp_is_hf ? "mtp.pre_fc_norm_hidden.weight" : "mtp_norm_h.weight");
+        mtp.norm_out = upload_bf16_from_tensor(mst, mtp_is_hf ? "mtp.norm.weight" : "mtp_norm.weight");
+        mtp.mtp_linear = upload_linear_rows(mst, mtp_is_hf ? "mtp.fc" : "mtp_linear", D, 2 * D, 0, D);
 
         auto& ml = mtp.layer;
         ml.spec.mixer = NemoChonkMixerType::DSA;
@@ -712,82 +1025,44 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
         ml.spec.ffn = NemoChonkFfnType::MoE;
         ml.spec.moe_idx = cfg.num_moe_blocks;
 
-        std::string mp = "mtp_layers.0";
-        ml.attn_norm = upload_bf16_from_tensor(st, mp + ".attention_norm.weight");
-        std::string ap = mp + ".attention";
-        ml.wq = upload_linear_rows(st, ap + ".wq", cfg.n_heads * cfg.head_dim, D, 0, dsa_q_dim_loc);
-        ml.wk = upload_linear_rows(st, ap + ".wk", dsa_kv_dim, D, 0, dsa_kv_dim);
-        ml.wv = upload_linear_rows(st, ap + ".wv", dsa_kv_dim, D, 0, dsa_kv_dim);
-        ml.wo = upload_linear_cols(st, ap + ".wo", D, cfg.n_heads * cfg.head_dim, 0, dsa_q_dim_loc);
+        std::string mp = mtp_is_hf ? "mtp.layers.0" : "mtp_layers.0";
+        ml.attn_norm = upload_bf16_from_tensor(mst, mp + ".attention_norm.weight");
+        std::string ap = mtp_is_hf ? (mp + ".mixer") : (mp + ".attention");
+        ml.wq = upload_linear_rows(mst, mtp_is_hf ? (ap + ".q_proj") : (ap + ".wq"), cfg.n_heads * cfg.head_dim, D, 0, dsa_q_dim_loc);
+        ml.wk = upload_linear_rows(mst, mtp_is_hf ? (ap + ".k_proj") : (ap + ".wk"), dsa_kv_dim, D, 0, dsa_kv_dim);
+        ml.wv = upload_linear_rows(mst, mtp_is_hf ? (ap + ".v_proj") : (ap + ".wv"), dsa_kv_dim, D, 0, dsa_kv_dim);
+        ml.wo = upload_linear_cols(mst, mtp_is_hf ? (ap + ".o_proj") : (ap + ".wo"), D, cfg.n_heads * cfg.head_dim, 0, dsa_q_dim_loc);
 
-        std::string ip = ap + ".indexer";
-        ml.idx_q_norm_w = upload_bf16_from_tensor(st, ip + ".q_input_norm.weight");
-        ml.idx_q_norm_b = upload_bf16_from_tensor(st, ip + ".q_input_norm.bias");
-        ml.idx_wq_b = upload_linear_rows(st, ip + ".wq_b", cfg.mtp.dsa_n_heads * cfg.mtp.dsa_head_dim, D, 0, cfg.mtp.dsa_n_heads * cfg.mtp.dsa_head_dim);
-        ml.idx_wk = upload_linear_rows(st, ip + ".wk", cfg.mtp.dsa_head_dim, D, 0, cfg.mtp.dsa_head_dim, false);
-        ml.idx_weights_proj = upload_linear_rows(st, ip + ".weights_proj", cfg.mtp.dsa_n_heads, D, 0, cfg.mtp.dsa_n_heads, false);
-        ml.idx_k_norm_w = upload_bf16_from_tensor(st, ip + ".k_norm.weight");
-        ml.idx_k_norm_b = upload_bf16_from_tensor(st, ip + ".k_norm.bias");
+        std::string ip = mtp_is_hf ? (ap + ".indexer_") : (ap + ".indexer.");
+        ml.idx_q_norm_w = upload_bf16_from_tensor(mst, ip + "q_input_norm.weight");
+        ml.idx_q_norm_b = upload_bf16_from_tensor(mst, ip + "q_input_norm.bias");
+        ml.idx_wq_b = upload_linear_rows(mst, ip + "wq_b", cfg.mtp.dsa_n_heads * cfg.mtp.dsa_head_dim, D, 0, cfg.mtp.dsa_n_heads * cfg.mtp.dsa_head_dim);
+        ml.idx_wk = upload_linear_rows(mst, ip + "wk", cfg.mtp.dsa_head_dim, D, 0, cfg.mtp.dsa_head_dim, false);
+        ml.idx_weights_proj = upload_linear_rows(mst, ip + "weights_proj", cfg.mtp.dsa_n_heads, D, 0, cfg.mtp.dsa_n_heads, false);
+        ml.idx_k_norm_w = upload_bf16_from_tensor(mst, ip + "k_norm.weight");
+        ml.idx_k_norm_b = upload_bf16_from_tensor(mst, ip + "k_norm.bias");
 
-        ml.ffn_norm = upload_bf16_from_tensor(st, mp + ".ffn_norm.weight");
-        if (st.has(mp + ".shortcut_moe_pre_norm.weight")) {
-            ml.sc_norm = upload_bf16_from_tensor(st, mp + ".shortcut_moe_pre_norm.weight");
+        ml.ffn_norm = upload_bf16_from_tensor(mst, mp + ".ffn_norm.weight");
+        std::string mfp = mtp_is_hf ? (mp + ".ffn") : mp;
+        if (mst.has(mfp + ".shortcut_moe_pre_norm.weight")) {
+            ml.sc_norm = upload_bf16_from_tensor(mst, mfp + ".shortcut_moe_pre_norm.weight");
         }
-        ml.gate_w = upload_bf16_from_tensor(st, mp + ".gate.weight");
-        if (st.has(mp + ".router_biases")) {
-            ml.router_biases = upload_f32_from_tensor(st, mp + ".router_biases");
+        ml.gate_w = upload_bf16_from_tensor(mst, mfp + ".gate.weight");
+        if (mst.has(mfp + ".router_biases")) {
+            ml.router_biases = upload_f32_from_tensor(mst, mfp + ".router_biases");
         }
-        ml.down_proj = upload_linear_rows(st, mp + ".routed_expert_down_proj", cfg.moe.expert_latent_dim, D, 0, cfg.moe.expert_latent_dim);
-        ml.routed_norm = upload_bf16_from_tensor(st, mp + ".routed_expert_norm.weight");
-        ml.up_proj = upload_linear_rows(st, mp + ".routed_expert_up_proj", D, cfg.moe.expert_latent_dim, 0, D);
-        ml.shared_w1 = upload_linear_rows(st, mp + ".shared_experts.w1", cfg.moe.expert_hidden_dim, D, 0, tp_plan.shared_i_local);
-        ml.shared_w2 = upload_linear_cols(st, mp + ".shared_experts.w2", D, cfg.moe.expert_hidden_dim, 0, tp_plan.shared_i_local);
-
-        const int vram_slots = cold_plan.n_hot + cold_plan.n_dyn_slots;
-        ml.exp_w1 = reinterpret_cast<uint8_t*>(gpu_alloc((size_t)vram_slots * cold_plan.w1_bytes));
-        ml.exp_w1_scale = reinterpret_cast<uint8_t*>(gpu_alloc((size_t)vram_slots * cold_plan.w1s_bytes));
-        ml.exp_w2 = reinterpret_cast<uint8_t*>(gpu_alloc((size_t)vram_slots * cold_plan.w2_bytes));
-        ml.exp_w2_scale = reinterpret_cast<uint8_t*>(gpu_alloc((size_t)vram_slots * cold_plan.w2s_bytes));
-        if (cold_plan.n_dyn_slots > 0) {
-            ml.cold_cache.slot_expert.assign((size_t)cold_plan.n_dyn_slots, -1);
-            ml.cold_cache.slot_stamp.assign((size_t)cold_plan.n_dyn_slots, 0u);
-            ml.cold_cache.expert_to_slot.assign((size_t)cold_plan.n_cold, -1);
-        }
-        if (cold_plan.n_hot > 0) {
-            std::vector<uint8_t> h_w1((size_t)cold_plan.n_hot * cold_plan.w1_bytes);
-            std::vector<uint8_t> h_w1s((size_t)cold_plan.n_hot * cold_plan.w1s_bytes);
-            std::vector<uint8_t> h_w2((size_t)cold_plan.n_hot * cold_plan.w2_bytes);
-            std::vector<uint8_t> h_w2s((size_t)cold_plan.n_hot * cold_plan.w2s_bytes);
-            for (int le = 0; le < cold_plan.n_hot; ++le) {
-                int ge = tp_plan.e_start + le;
-                std::string ep = mp + ".experts." + std::to_string(ge) + ".";
-                st.read_into(ep + "w1.weight", h_w1.data() + (size_t)le * cold_plan.w1_bytes, cold_plan.w1_bytes);
-                st.read_into(ep + "w1.weight_scale", h_w1s.data() + (size_t)le * cold_plan.w1s_bytes, cold_plan.w1s_bytes);
-                st.read_into(ep + "w2.weight", h_w2.data() + (size_t)le * cold_plan.w2_bytes, cold_plan.w2_bytes);
-                st.read_into(ep + "w2.weight_scale", h_w2s.data() + (size_t)le * cold_plan.w2s_bytes, cold_plan.w2s_bytes);
-            }
-            nc_hip_check(hipMemcpy(ml.exp_w1, h_w1.data(), h_w1.size(), hipMemcpyHostToDevice), "mtp_exp_w1");
-            nc_hip_check(hipMemcpy(ml.exp_w1_scale, h_w1s.data(), h_w1s.size(), hipMemcpyHostToDevice), "mtp_exp_w1s");
-            nc_hip_check(hipMemcpy(ml.exp_w2, h_w2.data(), h_w2.size(), hipMemcpyHostToDevice), "mtp_exp_w2");
-            nc_hip_check(hipMemcpy(ml.exp_w2_scale, h_w2s.data(), h_w2s.size(), hipMemcpyHostToDevice), "mtp_exp_w2s");
-        }
-        if (cold_plan.n_cold > 0) {
-            ml.cold_cache.cold_spans.resize((size_t)cold_plan.n_cold);
-            for (int c = 0; c < cold_plan.n_cold; ++c) {
-                int le = cold_plan.n_hot + c;
-                int ge = tp_plan.e_start + le;
-                std::string ep = mp + ".experts." + std::to_string(ge) + ".";
-                auto s0 = st.tensor_file_span(ep + "w1.weight");
-                auto s1 = st.tensor_file_span(ep + "w1.weight_scale");
-                auto s2 = st.tensor_file_span(ep + "w2.weight");
-                auto s3 = st.tensor_file_span(ep + "w2.weight_scale");
-                auto& sp = ml.cold_cache.cold_spans[(size_t)c];
-                sp.shard_idx[0] = (int32_t)s0.shard_idx; sp.off[0] = s0.file_offset;
-                sp.shard_idx[1] = (int32_t)s1.shard_idx; sp.off[1] = s1.file_offset;
-                sp.shard_idx[2] = (int32_t)s2.shard_idx; sp.off[2] = s2.file_offset;
-                sp.shard_idx[3] = (int32_t)s3.shard_idx; sp.off[3] = s3.file_offset;
-            }
-        }
+        ml.down_proj = upload_linear_rows(mst, mfp + ".routed_expert_down_proj", cfg.moe.expert_latent_dim, D, 0, cfg.moe.expert_latent_dim);
+        ml.routed_norm = upload_bf16_from_tensor(mst, mfp + ".routed_expert_norm.weight");
+        ml.up_proj = upload_linear_rows(mst, mfp + ".routed_expert_up_proj", D, cfg.moe.expert_latent_dim, 0, D);
+        ml.shared_w1 = upload_linear_rows(mst, mtp_is_hf ? (mfp + ".shared_w1") : (mfp + ".shared_experts.w1"), cfg.moe.expert_hidden_dim, D, 0, tp_plan.shared_i_local);
+        ml.shared_w2 = upload_linear_cols(mst, mtp_is_hf ? (mfp + ".shared_w2") : (mfp + ".shared_experts.w2"), D, cfg.moe.expert_hidden_dim, 0, tp_plan.shared_i_local);
+        load_routed_experts_rocm(mst, mtp_shard_offset, ml, [&](int ge, const char* sfx) {
+            return mfp + ".experts." + std::to_string(ge) + "." + sfx;
+        });
+    }
+    if (has_ext_mtp) ext_mtp_st.close_all();
+    if (has_exl3_weights) {
+        use_cuda_graph = false;
     }
 
     if (!df2.loaded && !mtp.loaded) {
@@ -924,6 +1199,19 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
     d_beta = reinterpret_cast<__hip_bfloat16*>(gpu_alloc((size_t)Tmax * tp_plan.gdp_h_local * cfg.gdp.num_householder * sizeof(__hip_bfloat16)));
     d_attn_out = reinterpret_cast<__hip_bfloat16*>(gpu_alloc((size_t)Tmax * std::max(out_dim_loc, dsa_q_dim_loc) * sizeof(__hip_bfloat16)));
     d_attn_normed = reinterpret_cast<__hip_bfloat16*>(gpu_alloc((size_t)Tmax * out_dim_loc * sizeof(__hip_bfloat16)));
+    if (has_exl3_weights) {
+        const size_t max_lin_k = (size_t)std::max({
+            2 * D, cfg.hidden_dim, cfg.moe.expert_hidden_dim,
+            q_dim_loc, k_dim_loc, v_dim_loc, dsa_q_dim_loc
+        });
+        const size_t max_lin_n = (size_t)std::max({
+            cfg.hidden_dim, cfg.moe.expert_hidden_dim,
+            q_dim_loc, k_dim_loc, v_dim_loc, dsa_q_dim_loc
+        });
+        d_exl3_xh_f16 = reinterpret_cast<uint16_t*>(gpu_alloc((size_t)Tmax * max_lin_k * sizeof(uint16_t)));
+        d_exl3_y_f32 = reinterpret_cast<float*>(gpu_alloc((size_t)Tmax * max_lin_n * sizeof(float)));
+        d_exl3_moe_inter = reinterpret_cast<float*>(gpu_alloc((size_t)Tmax * (size_t)cfg.moe.num_experts_per_tok * (size_t)cfg.moe.expert_hidden_dim * sizeof(float)));
+    }
 
     int max_idx_h = mtp.loaded ? std::max(cfg.dsa.n_heads, cfg.mtp.dsa_n_heads) : cfg.dsa.n_heads;
     int max_idx_d = mtp.loaded ? std::max(cfg.dsa.head_dim, cfg.mtp.dsa_head_dim) : cfg.dsa.head_dim;
@@ -1026,11 +1314,26 @@ void NemoChonkModel::reset_cache(int slot_id) {
 
 void NemoChonkModel::read_cold_experts_parallel(const std::vector<std::pair<NemoChonkColdExpertSpans, uint8_t*>>& reqs) {
     if (reqs.empty()) return;
-    const size_t part_off[4] = {cold_plan.off_w1, cold_plan.off_w1s, cold_plan.off_w2, cold_plan.off_w2s};
-    const size_t part_len[4] = {cold_plan.w1_bytes, cold_plan.w1s_bytes, cold_plan.w2_bytes, cold_plan.w2s_bytes};
+    const int n_parts = cold_plan.is_exl3 ? 6 : 4;
+    const size_t part_off[6] = {
+        cold_plan.off_w1,
+        cold_plan.is_exl3 ? cold_plan.off_w1_suh : cold_plan.off_w1s,
+        cold_plan.is_exl3 ? cold_plan.off_w1_svh : cold_plan.off_w2,
+        cold_plan.is_exl3 ? cold_plan.off_w2 : cold_plan.off_w2s,
+        cold_plan.off_w2_suh,
+        cold_plan.off_w2_svh
+    };
+    const size_t part_len[6] = {
+        cold_plan.w1_bytes,
+        cold_plan.is_exl3 ? cold_plan.w1_suh_bytes : cold_plan.w1s_bytes,
+        cold_plan.is_exl3 ? cold_plan.w1_svh_bytes : cold_plan.w2_bytes,
+        cold_plan.is_exl3 ? cold_plan.w2_bytes : cold_plan.w2s_bytes,
+        cold_plan.w2_suh_bytes,
+        cold_plan.w2_svh_bytes
+    };
 #ifdef WARPGRID_USE_IO_URING
     if (cold_ring_ready) {
-        const size_t n_ops = reqs.size() * 4u;
+        const size_t n_ops = reqs.size() * (size_t)n_parts;
         size_t in_flight = 0;
         size_t queued = 0;
         bool ring_fault = false;
@@ -1049,8 +1352,8 @@ void NemoChonkModel::read_cold_experts_parallel(const std::vector<std::pair<Nemo
         for (size_t i = 0; i < reqs.size() && !ring_fault; ++i) {
             const auto& sp = reqs[i].first;
             uint8_t* dst_base = reqs[i].second;
-            for (int p = 0; p < 4 && !ring_fault; ++p) {
-                size_t op_idx = i * 4u + (size_t)p;
+            for (int p = 0; p < n_parts && !ring_fault; ++p) {
+                size_t op_idx = i * (size_t)n_parts + (size_t)p;
                 int fd = cold_shard_fds[(size_t)sp.shard_idx[p]];
                 struct io_uring_sqe* sqe = io_uring_get_sqe(&cold_ring);
                 if (!sqe) {
@@ -1081,7 +1384,7 @@ void NemoChonkModel::read_cold_experts_parallel(const std::vector<std::pair<Nemo
             size_t op_idx = (size_t)io_uring_cqe_get_data64(cqe);
             int res = cqe->res;
             io_uring_cqe_seen(&cold_ring, cqe);
-            if (op_idx < n_ops && res == (int)part_len[op_idx & 3u]) {
+            if (op_idx < n_ops && res == (int)part_len[op_idx % (size_t)n_parts]) {
                 completed[op_idx] = 1;
             }
             ++done;
@@ -1092,8 +1395,8 @@ void NemoChonkModel::read_cold_experts_parallel(const std::vector<std::pair<Nemo
         }
         for (size_t op_idx = 0; op_idx < n_ops; ++op_idx) {
             if (!completed[op_idx]) {
-                size_t i = op_idx >> 2;
-                int p = (int)(op_idx & 3u);
+                size_t i = op_idx / (size_t)n_parts;
+                int p = (int)(op_idx % (size_t)n_parts);
                 const auto& sp = reqs[i].first;
                 pread_all(cold_shard_fds[(size_t)sp.shard_idx[p]], reqs[i].second + part_off[p], part_len[p], sp.off[p]);
             }
@@ -1102,7 +1405,7 @@ void NemoChonkModel::read_cold_experts_parallel(const std::vector<std::pair<Nemo
     }
 #endif
     for (const auto& r : reqs) {
-        for (int p = 0; p < 4; ++p) {
+        for (int p = 0; p < n_parts; ++p) {
             pread_all(cold_shard_fds[(size_t)r.first.shard_idx[p]], r.second + part_off[p], part_len[p], r.first.off[p]);
         }
     }
@@ -1215,18 +1518,39 @@ bool NemoChonkModel::resolve_cold_slots(NemoChonkBlockWeights& bw, int tok_offse
         for (size_t mi = m0; mi < m1; ++mi) {
             const uint8_t* stage_ptr = h_cold_stage_pinned + (mi - m0) * cold_plan.aligned_expert_bytes;
             int dst_slot = misses[mi].dst_slot;
-            nc_hip_check(hipMemcpyAsync(
-                bw.exp_w1 + (size_t)dst_slot * cold_plan.w1_bytes,
-                stage_ptr + cold_plan.off_w1, cold_plan.w1_bytes, hipMemcpyHostToDevice, stream), "cold_w1");
-            nc_hip_check(hipMemcpyAsync(
-                bw.exp_w1_scale + (size_t)dst_slot * cold_plan.w1s_bytes,
-                stage_ptr + cold_plan.off_w1s, cold_plan.w1s_bytes, hipMemcpyHostToDevice, stream), "cold_w1s");
-            nc_hip_check(hipMemcpyAsync(
-                bw.exp_w2 + (size_t)dst_slot * cold_plan.w2_bytes,
-                stage_ptr + cold_plan.off_w2, cold_plan.w2_bytes, hipMemcpyHostToDevice, stream), "cold_w2");
-            nc_hip_check(hipMemcpyAsync(
-                bw.exp_w2_scale + (size_t)dst_slot * cold_plan.w2s_bytes,
-                stage_ptr + cold_plan.off_w2s, cold_plan.w2s_bytes, hipMemcpyHostToDevice, stream), "cold_w2s");
+            if (bw.has_exl3_experts()) {
+                nc_hip_check(hipMemcpyAsync(
+                    bw.exp_w1_trellis + (size_t)dst_slot * cold_plan.w1_bytes,
+                    stage_ptr + cold_plan.off_w1, cold_plan.w1_bytes, hipMemcpyHostToDevice, stream), "cold_exl3_w1");
+                nc_hip_check(hipMemcpyAsync(
+                    reinterpret_cast<uint8_t*>(bw.exp_w1_suh) + (size_t)dst_slot * cold_plan.w1_suh_bytes,
+                    stage_ptr + cold_plan.off_w1_suh, cold_plan.w1_suh_bytes, hipMemcpyHostToDevice, stream), "cold_exl3_w1_suh");
+                nc_hip_check(hipMemcpyAsync(
+                    reinterpret_cast<uint8_t*>(bw.exp_w1_svh) + (size_t)dst_slot * cold_plan.w1_svh_bytes,
+                    stage_ptr + cold_plan.off_w1_svh, cold_plan.w1_svh_bytes, hipMemcpyHostToDevice, stream), "cold_exl3_w1_svh");
+                nc_hip_check(hipMemcpyAsync(
+                    bw.exp_w2_trellis + (size_t)dst_slot * cold_plan.w2_bytes,
+                    stage_ptr + cold_plan.off_w2, cold_plan.w2_bytes, hipMemcpyHostToDevice, stream), "cold_exl3_w2");
+                nc_hip_check(hipMemcpyAsync(
+                    reinterpret_cast<uint8_t*>(bw.exp_w2_suh) + (size_t)dst_slot * cold_plan.w2_suh_bytes,
+                    stage_ptr + cold_plan.off_w2_suh, cold_plan.w2_suh_bytes, hipMemcpyHostToDevice, stream), "cold_exl3_w2_suh");
+                nc_hip_check(hipMemcpyAsync(
+                    reinterpret_cast<uint8_t*>(bw.exp_w2_svh) + (size_t)dst_slot * cold_plan.w2_svh_bytes,
+                    stage_ptr + cold_plan.off_w2_svh, cold_plan.w2_svh_bytes, hipMemcpyHostToDevice, stream), "cold_exl3_w2_svh");
+            } else {
+                nc_hip_check(hipMemcpyAsync(
+                    bw.exp_w1 + (size_t)dst_slot * cold_plan.w1_bytes,
+                    stage_ptr + cold_plan.off_w1, cold_plan.w1_bytes, hipMemcpyHostToDevice, stream), "cold_w1");
+                nc_hip_check(hipMemcpyAsync(
+                    bw.exp_w1_scale + (size_t)dst_slot * cold_plan.w1s_bytes,
+                    stage_ptr + cold_plan.off_w1s, cold_plan.w1s_bytes, hipMemcpyHostToDevice, stream), "cold_w1s");
+                nc_hip_check(hipMemcpyAsync(
+                    bw.exp_w2 + (size_t)dst_slot * cold_plan.w2_bytes,
+                    stage_ptr + cold_plan.off_w2, cold_plan.w2_bytes, hipMemcpyHostToDevice, stream), "cold_w2");
+                nc_hip_check(hipMemcpyAsync(
+                    bw.exp_w2_scale + (size_t)dst_slot * cold_plan.w2s_bytes,
+                    stage_ptr + cold_plan.off_w2s, cold_plan.w2s_bytes, hipMemcpyHostToDevice, stream), "cold_w2s");
+            }
         }
     }
     nc_hip_check(hipMemcpyAsync(d_moe_slot_ids + base, h_slots, (size_t)n * sizeof(int32_t), hipMemcpyHostToDevice, stream), "cold_push_slots");
@@ -1266,6 +1590,24 @@ void NemoChonkModel::run_cold_moe_prefill(NemoChonkBlockWeights& bw, int T) {
     bool first_pass = true;
     auto launch_grouped_pass = [&](bool accumulate) {
         nc_hip_check(hipMemcpyAsync(d_moe_slot_ids, h_slots, n * sizeof(int32_t), hipMemcpyHostToDevice, stream), "cold_pf_slots");
+        if (bw.has_exl3_experts()) {
+            rocm_exl3::launch_exl3_moe_w1_clamped_relu2(
+                reinterpret_cast<const uint16_t*>(d_h_lat),
+                bw.exp_w1_trellis, bw.exp_w1_suh, bw.exp_w1_svh,
+                bw.exp_w1_bits_x2, bw.exp_w1_stride_bytes,
+                d_moe_slot_ids, nullptr, d_exl3_moe_inter,
+                (uint32_t)T, (uint32_t)K_exp, (uint32_t)cfg.moe.expert_hidden_dim, (uint32_t)cfg.moe.expert_latent_dim,
+                0u, (uint32_t)total_vram_slots, cfg.clamped_relu2_scale, stream, false);
+            rocm_exl3::launch_exl3_moe_down_accum(
+                d_exl3_moe_inter,
+                bw.exp_w2_trellis, bw.exp_w2_suh, bw.exp_w2_svh,
+                bw.exp_w2_bits_x2, bw.exp_w2_stride_bytes,
+                d_moe_slot_ids, d_moe_wts, nullptr, d_y_lat_f32,
+                (uint32_t)T, (uint32_t)K_exp, (uint32_t)cfg.moe.expert_latent_dim, (uint32_t)cfg.moe.expert_hidden_dim,
+                0u, (uint32_t)total_vram_slots, stream, false, !accumulate);
+            launch_nemochonk_f32_to_bf16(d_y_lat_f32, d_y_lat, T * cfg.moe.expert_latent_dim, stream);
+            return;
+        }
         if (total_vram_slots <= 512) {
             launch_nemochonk_moe_group_tokens(
                 d_moe_slot_ids, d_moe_exp_offsets, d_moe_sorted_pairs,
@@ -1364,18 +1706,39 @@ void NemoChonkModel::run_cold_moe_prefill(NemoChonkBlockWeights& bw, int T) {
             for (size_t mi = m0; mi < m1; ++mi) {
                 const uint8_t* stage_ptr = h_cold_stage_pinned + (mi - m0) * cold_plan.aligned_expert_bytes;
                 int dst_slot = misses[mi].dst_slot;
-                nc_hip_check(hipMemcpyAsync(
-                    bw.exp_w1 + (size_t)dst_slot * cold_plan.w1_bytes,
-                    stage_ptr + cold_plan.off_w1, cold_plan.w1_bytes, hipMemcpyHostToDevice, stream), "cold_pf_w1");
-                nc_hip_check(hipMemcpyAsync(
-                    bw.exp_w1_scale + (size_t)dst_slot * cold_plan.w1s_bytes,
-                    stage_ptr + cold_plan.off_w1s, cold_plan.w1s_bytes, hipMemcpyHostToDevice, stream), "cold_pf_w1s");
-                nc_hip_check(hipMemcpyAsync(
-                    bw.exp_w2 + (size_t)dst_slot * cold_plan.w2_bytes,
-                    stage_ptr + cold_plan.off_w2, cold_plan.w2_bytes, hipMemcpyHostToDevice, stream), "cold_pf_w2");
-                nc_hip_check(hipMemcpyAsync(
-                    bw.exp_w2_scale + (size_t)dst_slot * cold_plan.w2s_bytes,
-                    stage_ptr + cold_plan.off_w2s, cold_plan.w2s_bytes, hipMemcpyHostToDevice, stream), "cold_pf_w2s");
+                if (bw.has_exl3_experts()) {
+                    nc_hip_check(hipMemcpyAsync(
+                        bw.exp_w1_trellis + (size_t)dst_slot * cold_plan.w1_bytes,
+                        stage_ptr + cold_plan.off_w1, cold_plan.w1_bytes, hipMemcpyHostToDevice, stream), "cold_pf_exl3_w1");
+                    nc_hip_check(hipMemcpyAsync(
+                        reinterpret_cast<uint8_t*>(bw.exp_w1_suh) + (size_t)dst_slot * cold_plan.w1_suh_bytes,
+                        stage_ptr + cold_plan.off_w1_suh, cold_plan.w1_suh_bytes, hipMemcpyHostToDevice, stream), "cold_pf_exl3_w1_suh");
+                    nc_hip_check(hipMemcpyAsync(
+                        reinterpret_cast<uint8_t*>(bw.exp_w1_svh) + (size_t)dst_slot * cold_plan.w1_svh_bytes,
+                        stage_ptr + cold_plan.off_w1_svh, cold_plan.w1_svh_bytes, hipMemcpyHostToDevice, stream), "cold_pf_exl3_w1_svh");
+                    nc_hip_check(hipMemcpyAsync(
+                        bw.exp_w2_trellis + (size_t)dst_slot * cold_plan.w2_bytes,
+                        stage_ptr + cold_plan.off_w2, cold_plan.w2_bytes, hipMemcpyHostToDevice, stream), "cold_pf_exl3_w2");
+                    nc_hip_check(hipMemcpyAsync(
+                        reinterpret_cast<uint8_t*>(bw.exp_w2_suh) + (size_t)dst_slot * cold_plan.w2_suh_bytes,
+                        stage_ptr + cold_plan.off_w2_suh, cold_plan.w2_suh_bytes, hipMemcpyHostToDevice, stream), "cold_pf_exl3_w2_suh");
+                    nc_hip_check(hipMemcpyAsync(
+                        reinterpret_cast<uint8_t*>(bw.exp_w2_svh) + (size_t)dst_slot * cold_plan.w2_svh_bytes,
+                        stage_ptr + cold_plan.off_w2_svh, cold_plan.w2_svh_bytes, hipMemcpyHostToDevice, stream), "cold_pf_exl3_w2_svh");
+                } else {
+                    nc_hip_check(hipMemcpyAsync(
+                        bw.exp_w1 + (size_t)dst_slot * cold_plan.w1_bytes,
+                        stage_ptr + cold_plan.off_w1, cold_plan.w1_bytes, hipMemcpyHostToDevice, stream), "cold_pf_w1");
+                    nc_hip_check(hipMemcpyAsync(
+                        bw.exp_w1_scale + (size_t)dst_slot * cold_plan.w1s_bytes,
+                        stage_ptr + cold_plan.off_w1s, cold_plan.w1s_bytes, hipMemcpyHostToDevice, stream), "cold_pf_w1s");
+                    nc_hip_check(hipMemcpyAsync(
+                        bw.exp_w2 + (size_t)dst_slot * cold_plan.w2_bytes,
+                        stage_ptr + cold_plan.off_w2, cold_plan.w2_bytes, hipMemcpyHostToDevice, stream), "cold_pf_w2");
+                    nc_hip_check(hipMemcpyAsync(
+                        bw.exp_w2_scale + (size_t)dst_slot * cold_plan.w2s_bytes,
+                        stage_ptr + cold_plan.off_w2s, cold_plan.w2s_bytes, hipMemcpyHostToDevice, stream), "cold_pf_w2s");
+                }
             }
         }
 
@@ -1396,7 +1759,89 @@ void NemoChonkModel::run_cold_moe_prefill(NemoChonkBlockWeights& bw, int T) {
     }
 }
 
+void NemoChonkModel::run_moe_routed_experts(NemoChonkBlockWeights& bw, int T, bool allow_prefill_cold) {
+    const int K_exp = cfg.moe.num_experts_per_tok;
+    const int I = cfg.moe.expert_hidden_dim;
+    const int D_lat = cfg.moe.expert_latent_dim;
+    if (bw.has_exl3_experts()) {
+        if (cold_plan.n_cold > 0) {
+            if (allow_prefill_cold && T > 4) {
+                run_cold_moe_prefill(bw, T);
+                return;
+            }
+            const int vram_slots = cold_plan.n_hot + cold_plan.n_dyn_slots;
+            int t0 = 0;
+            while (t0 < T) {
+                int t_sub = std::min(4, T - t0);
+                if (!resolve_cold_slots(bw, t0, t_sub)) {
+                    t_sub = 1;
+                    resolve_cold_slots(bw, t0, 1);
+                }
+                rocm_exl3::launch_exl3_moe_w1_clamped_relu2(
+                    reinterpret_cast<const uint16_t*>(d_h_lat + (size_t)t0 * (size_t)D_lat),
+                    bw.exp_w1_trellis, bw.exp_w1_suh, bw.exp_w1_svh,
+                    bw.exp_w1_bits_x2, bw.exp_w1_stride_bytes,
+                    d_moe_slot_ids + (size_t)t0 * (size_t)K_exp,
+                    nullptr, d_exl3_moe_inter,
+                    (uint32_t)t_sub, (uint32_t)K_exp, (uint32_t)I, (uint32_t)D_lat,
+                    0u, (uint32_t)vram_slots, cfg.clamped_relu2_scale, stream, false);
+                rocm_exl3::launch_exl3_moe_down_accum(
+                    d_exl3_moe_inter,
+                    bw.exp_w2_trellis, bw.exp_w2_suh, bw.exp_w2_svh,
+                    bw.exp_w2_bits_x2, bw.exp_w2_stride_bytes,
+                    d_moe_slot_ids + (size_t)t0 * (size_t)K_exp,
+                    d_moe_wts + (size_t)t0 * (size_t)K_exp,
+                    nullptr, d_y_lat_f32 + (size_t)t0 * (size_t)D_lat,
+                    (uint32_t)t_sub, (uint32_t)K_exp, (uint32_t)D_lat, (uint32_t)I,
+                    0u, (uint32_t)vram_slots, stream, false, true);
+                launch_nemochonk_f32_to_bf16(
+                    d_y_lat_f32 + (size_t)t0 * (size_t)D_lat,
+                    d_y_lat + (size_t)t0 * (size_t)D_lat, t_sub * D_lat, stream);
+                t0 += t_sub;
+            }
+            return;
+        }
+        rocm_exl3::launch_exl3_moe_w1_clamped_relu2(
+            reinterpret_cast<const uint16_t*>(d_h_lat),
+            bw.exp_w1_trellis, bw.exp_w1_suh, bw.exp_w1_svh,
+            bw.exp_w1_bits_x2, bw.exp_w1_stride_bytes,
+            d_moe_slot_ids, nullptr, d_exl3_moe_inter,
+            (uint32_t)T, (uint32_t)K_exp, (uint32_t)I, (uint32_t)D_lat,
+            0u, (uint32_t)tp_plan.e_count, cfg.clamped_relu2_scale, stream, false);
+        rocm_exl3::launch_exl3_moe_down_accum(
+            d_exl3_moe_inter,
+            bw.exp_w2_trellis, bw.exp_w2_suh, bw.exp_w2_svh,
+            bw.exp_w2_bits_x2, bw.exp_w2_stride_bytes,
+            d_moe_slot_ids, d_moe_wts, nullptr, d_y_lat_f32,
+            (uint32_t)T, (uint32_t)K_exp, (uint32_t)D_lat, (uint32_t)I,
+            0u, (uint32_t)tp_plan.e_count, stream, false, true);
+        launch_nemochonk_f32_to_bf16(d_y_lat_f32, d_y_lat, T * D_lat, stream);
+        return;
+    }
+}
+
 void NemoChonkModel::linear_proj(int T, const __hip_bfloat16* x, const NemoChonkLinearWeight& W, __hip_bfloat16* y, bool apply_clamped_relu2) {
+    if (W.is_exl3()) {
+        rocm_exl3::launch_hadamard128_pre_bf16_to_f16(
+            reinterpret_cast<const uint16_t*>(x), W.exl3_suh, d_exl3_xh_f16,
+            (uint32_t)T, (uint32_t)W.cols, stream);
+        if (T >= 16) {
+            rocm_exl3::launch_exl3_prefill_dense_f16_to_bf16(
+                d_exl3_xh_f16, W.exl3_trellis, W.exl3_svh, reinterpret_cast<uint16_t*>(y),
+                (uint32_t)T, (uint32_t)W.rows, (uint32_t)W.cols, W.exl3_bits_x2, stream, false, false);
+            if (apply_clamped_relu2) {
+                launch_nemochonk_clamped_relu2_bf16(y, T * W.rows, cfg.clamped_relu2_scale, stream);
+            }
+        } else {
+            rocm_exl3::launch_exl3_gemv_from_xh_f16(
+                d_exl3_xh_f16, W.exl3_trellis, W.exl3_svh, d_exl3_y_f32,
+                (uint32_t)T, (uint32_t)W.rows, (uint32_t)W.cols, W.exl3_bits_x2, stream, false, false);
+            rocm_exl3::launch_exl3_f32_to_bf16_clamped_relu2(
+                d_exl3_y_f32, reinterpret_cast<uint16_t*>(y), (uint32_t)(T * W.rows),
+                apply_clamped_relu2 ? cfg.clamped_relu2_scale : 0.0f, stream);
+        }
+        return;
+    }
     if (W.is_mxfp8()) {
         if (T > 8 && d_fp8_dequant_bf16 && (size_t)W.rows * (size_t)W.cols <= fp8_dequant_cap_elems && (W.cols & 31) == 0) {
             launch_nemochonk_mxfp8_dequant_bf16(W.fp8, W.scale_f32, W.scale_u8, d_fp8_dequant_bf16, W.rows, W.cols, stream);
@@ -1497,6 +1942,15 @@ void NemoChonkModel::linear_bf16_to_f32(int T, const __hip_bfloat16* x, const __
 }
 
 void NemoChonkModel::lm_head_proj(int T, const __hip_bfloat16* x, float* y) {
+    if (lm_head.is_exl3()) {
+        rocm_exl3::launch_hadamard128_pre_bf16_to_f16(
+            reinterpret_cast<const uint16_t*>(x), lm_head.exl3_suh, d_exl3_xh_f16,
+            (uint32_t)T, (uint32_t)lm_head.cols, stream);
+        rocm_exl3::launch_exl3_gemv_from_xh_f16(
+            d_exl3_xh_f16, lm_head.exl3_trellis, lm_head.exl3_svh, y,
+            (uint32_t)T, (uint32_t)lm_head.rows, (uint32_t)lm_head.cols, lm_head.exl3_bits_x2, stream, false, false);
+        return;
+    }
     if (lm_head.is_mxfp8()) {
         launch_nemochonk_mxfp8_linear_f32(x, lm_head.fp8, lm_head.scale_f32, lm_head.scale_u8, y, T, lm_head.rows, lm_head.cols, stream);
         return;
@@ -1688,7 +2142,9 @@ void NemoChonkModel::run_forward_chunk(
                     d_moe_slot_ids, tp_plan.e_start, tp_plan.e_count);
             }
             linear_proj(T, d_sc_norm, bw.down_proj, d_h_lat);
-            if (cold_plan.n_cold > 0) {
+            if (bw.has_exl3_experts()) {
+                run_moe_routed_experts(bw, T, true);
+            } else if (cold_plan.n_cold > 0) {
                 if (early_routed) {
                     const int K_exp = cfg.moe.num_experts_per_tok;
                     resolve_cold_slots(bw, 0, T, true);
@@ -1887,7 +2343,9 @@ void NemoChonkModel::run_mtp_step(
         cfg.moe.router_bias_space == NemoChonkRouterBiasSpace::Logit, stream,
         d_moe_slot_ids, tp_plan.e_start, tp_plan.e_count);
     linear_proj(T, moe_in, ml.down_proj, d_h_lat);
-    if (cold_plan.n_cold > 0) {
+    if (ml.has_exl3_experts()) {
+        run_moe_routed_experts(ml, T, true);
+    } else if (cold_plan.n_cold > 0) {
         if (T > 4) {
             run_cold_moe_prefill(ml, T);
         } else {
@@ -2496,7 +2954,9 @@ void NemoChonkModel::run_batch_decode_step(int B, bool need_full_logits) {
                     d_moe_slot_ids, tp_plan.e_start, tp_plan.e_count);
             }
             linear_proj(B, d_sc_norm, bw.down_proj, d_h_lat);
-            if (cold_plan.n_cold > 0) {
+            if (bw.has_exl3_experts()) {
+                run_moe_routed_experts(bw, B, true);
+            } else if (cold_plan.n_cold > 0) {
                 if (early_routed) {
                     const int K_exp = cfg.moe.num_experts_per_tok;
                     resolve_cold_slots(bw, 0, B, true);

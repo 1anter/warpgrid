@@ -4,6 +4,7 @@
 #include "models/nemochonk/rocm/dflash2.hpp"
 #include "models/nemochonk/rocm/kernels.hpp"
 #include "models/nemochonk/rocm/dsa_kernels.hpp"
+#include "rocm/kernels_exl3.hpp"
 #include "ngram_suffix_drafter.hpp"
 #include "safetensors.hpp"
 #include <hip/hip_bf16.h>
@@ -25,14 +26,19 @@ struct NemoChonkLinearWeight {
     uint8_t* fp8 = nullptr;
     float* scale_f32 = nullptr;
     uint8_t* scale_u8 = nullptr;
+    uint8_t* exl3_trellis = nullptr;
+    uint16_t* exl3_suh = nullptr;
+    uint16_t* exl3_svh = nullptr;
+    uint32_t exl3_bits_x2 = 0;
     int rows = 0;
     int cols = 0;
     bool is_mxfp8() const { return fp8 != nullptr && (scale_f32 != nullptr || scale_u8 != nullptr); }
+    bool is_exl3() const { return exl3_trellis != nullptr && exl3_bits_x2 > 0u; }
 };
 
 struct NemoChonkColdExpertSpans {
-    int32_t shard_idx[4] = {-1, -1, -1, -1};
-    off_t off[4] = {0, 0, 0, 0};
+    int32_t shard_idx[6] = {-1, -1, -1, -1, -1, -1};
+    off_t off[6] = {0, 0, 0, 0, 0, 0};
 };
 
 struct NemoChonkColdLayerCache {
@@ -97,6 +103,17 @@ struct NemoChonkBlockWeights {
     uint8_t* exp_w1_scale = nullptr;
     uint8_t* exp_w2 = nullptr;
     uint8_t* exp_w2_scale = nullptr;
+    uint8_t* exp_w1_trellis = nullptr;
+    uint16_t* exp_w1_suh = nullptr;
+    uint16_t* exp_w1_svh = nullptr;
+    uint32_t exp_w1_bits_x2 = 0;
+    uint32_t exp_w1_stride_bytes = 0;
+    uint8_t* exp_w2_trellis = nullptr;
+    uint16_t* exp_w2_suh = nullptr;
+    uint16_t* exp_w2_svh = nullptr;
+    uint32_t exp_w2_bits_x2 = 0;
+    uint32_t exp_w2_stride_bytes = 0;
+    bool has_exl3_experts() const { return exp_w1_trellis != nullptr && exp_w1_bits_x2 > 0u; }
     NemoChonkColdLayerCache cold_cache;
 };
 
@@ -252,6 +269,10 @@ public:
     __hip_bfloat16* d_mtp_res = nullptr;
     __hip_bfloat16* d_fp8_dequant_bf16 = nullptr;
     size_t fp8_dequant_cap_elems = 0;
+    bool has_exl3_weights = false;
+    uint16_t* d_exl3_xh_f16 = nullptr;
+    float* d_exl3_y_f32 = nullptr;
+    float* d_exl3_moe_inter = nullptr;
     int32_t* d_mtp_tok = nullptr;
 
     int max_chunk = 512;
@@ -380,6 +401,7 @@ private:
     void read_cold_experts_parallel(const std::vector<std::pair<NemoChonkColdExpertSpans, uint8_t*>>& reqs);
     bool resolve_cold_slots(NemoChonkBlockWeights& bw, int tok_offset, int T_sub, bool ids_already_copied = false);
     void run_cold_moe_prefill(NemoChonkBlockWeights& bw, int T);
+    void run_moe_routed_experts(NemoChonkBlockWeights& bw, int T, bool allow_prefill_cold);
     void linear_proj(int T, const __hip_bfloat16* x, const NemoChonkLinearWeight& W, __hip_bfloat16* y, bool apply_clamped_relu2 = false);
     void linear_bf16_to_f32(int T, const __hip_bfloat16* x, const __hip_bfloat16* W, float* y, int N, int K);
     void lm_head_proj(int T, const __hip_bfloat16* x, float* y);

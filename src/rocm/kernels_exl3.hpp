@@ -121,6 +121,18 @@ void launch_exl3_moe_down_accum(const float* act,
                                 uint32_t e_start, uint32_t e_count,
                                 hipStream_t stream, bool n_major = false, bool overwrite = false);
 
+void launch_exl3_moe_w1_clamped_relu2(const uint16_t* x_bf16,
+                                      const uint8_t* w1_trellis, const uint16_t* w1_suh, const uint16_t* w1_svh,
+                                      uint32_t w1_bits_x2, uint32_t w1_stride_bytes,
+                                      const int32_t* topk_ids,
+                                      float* xh_scratch, float* out_act,
+                                      uint32_t T, uint32_t top_k, uint32_t N, uint32_t K,
+                                      uint32_t e_start, uint32_t e_count, float clamp_scale,
+                                      hipStream_t stream, bool n_major = false);
+
+void launch_exl3_f32_to_bf16_clamped_relu2(const float* src, uint16_t* dst_bf16,
+                                           uint32_t n, float clamp_scale, hipStream_t stream);
+
 uint64_t get_exl3_rocm_scratch_generation();
 
 void release_exl3_rocm_scratch();

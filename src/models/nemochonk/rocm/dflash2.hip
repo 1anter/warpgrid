@@ -1,4 +1,5 @@
 #include "models/nemochonk/rocm/dflash2.hpp"
+#include "rocm/kernels_exl3.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -562,6 +563,18 @@ void NemoChonkDFlash2Rocm::bf16_linear(
 
 void NemoChonkDFlash2Rocm::lm_head_f32(const __hip_bfloat16* X, float* Y, int M) {
     const int D = cfg.hidden_size;
+    if (target_lm_exl3_trellis && target_lm_exl3_bits_x2 > 0u) {
+        if (!d_lm_exl3_xh) {
+            d_lm_exl3_xh = reinterpret_cast<uint16_t*>(gpu_alloc((size_t)cfg.block_size * (size_t)D * sizeof(uint16_t)));
+        }
+        rocm_exl3::launch_hadamard128_pre_bf16_to_f16(
+            reinterpret_cast<const uint16_t*>(X), target_lm_exl3_suh, d_lm_exl3_xh,
+            (uint32_t)M, (uint32_t)D, stream);
+        rocm_exl3::launch_exl3_gemv_from_xh_f16(
+            d_lm_exl3_xh, target_lm_exl3_trellis, target_lm_exl3_svh, Y,
+            (uint32_t)M, (uint32_t)hot_vocab, (uint32_t)D, target_lm_exl3_bits_x2, stream, false, false);
+        return;
+    }
     if (target_lm_fp8 && (target_lm_scale_f32 || target_lm_scale_u8)) {
         launch_nemochonk_mxfp8_linear_f32(
             X, target_lm_fp8, target_lm_scale_f32, target_lm_scale_u8,

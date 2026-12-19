@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace ink {
@@ -202,6 +203,111 @@ inline void exl3_repack_trellis_n_major(std::vector<uint8_t>& buf,
         }
     }
     buf.swap(out);
+}
+
+inline uint16_t exl3_f32_to_bf16_rn_bits(float v) {
+    uint32_t u = 0u;
+    std::memcpy(&u, &v, sizeof(u));
+    uint32_t lsb = (u >> 16) & 1u;
+    return (uint16_t)((u + 0x7FFFu + lsb) >> 16);
+}
+
+inline void exl3_decode_embedding_rows_bf16(
+    const uint16_t* trellis,
+    const uint16_t* signs,
+    size_t n_rows,
+    size_t hidden_dim,
+    size_t row_words,
+    uint16_t* out_bf16) {
+    if (n_rows == 0 || hidden_dim == 0) return;
+    const size_t groups = (hidden_dim + 255u) / 256u;
+    if (groups == 0 || (row_words % groups) != 0) {
+        throw std::runtime_error("Invalid EXL3 embedding trellis row_words");
+    }
+    const size_t words_per_group = row_words / groups;
+    if (words_per_group <= 1) {
+        throw std::runtime_error("Invalid EXL3 embedding trellis words_per_group");
+    }
+    const size_t n_stream = words_per_group - 1u;
+    if (((n_stream * 16u) % 256u) != 0) {
+        throw std::runtime_error("Invalid EXL3 embedding trellis ring bit width");
+    }
+    const uint32_t K = (uint32_t)((n_stream * 16u) / 256u);
+    if (K == 0u || K > 16u) {
+        throw std::runtime_error("Invalid EXL3 embedding trellis K");
+    }
+    std::vector<float> mul1_lut(65536u);
+    for (uint32_t s = 0; s < 65536u; ++s) {
+        mul1_lut[s] = exl3_decode_mul1_f32((uint16_t)s);
+    }
+    std::vector<float> signs_f32(groups * 256u);
+    for (size_t i = 0; i < groups * 256u; ++i) {
+        signs_f32[i] = exl3_f16_bits_to_f32(signs[i]) * (1.0f / 16.0f);
+    }
+    const uint32_t mask = (K == 16u) ? 0xFFFFu : ((1u << K) - 1u);
+    const uint32_t n_rolls = (15u + K) / K;
+
+    auto worker = [&](size_t r_begin, size_t r_end) {
+        uint32_t sym[256];
+        float vals[256];
+        for (size_t r = r_begin; r < r_end; ++r) {
+            const uint16_t* row_ptr = trellis + r * row_words;
+            uint16_t* dst = out_bf16 + r * hidden_dim;
+            for (size_t g = 0; g < groups; ++g) {
+                const uint16_t* ring = row_ptr + g * words_per_group;
+                const float scale = exl3_f16_bits_to_f32(ring[0]);
+                const uint16_t* stream = ring + 1;
+                for (size_t i = 0; i < 256u; ++i) {
+                    size_t bit = i * K;
+                    size_t wi = bit >> 4;
+                    size_t wnext = (wi + 1u == n_stream) ? 0u : (wi + 1u);
+                    uint32_t win = (uint32_t)stream[wi] | ((uint32_t)stream[wnext] << 16);
+                    sym[i] = (win >> (bit & 15u)) & mask;
+                }
+                for (size_t i = 0; i < 256u; ++i) {
+                    uint32_t st = 0u;
+                    for (uint32_t j = 0; j < n_rolls; ++j) {
+                        st |= sym[(i + 256u - j) & 255u] << (j * K);
+                    }
+                    vals[i] = mul1_lut[st & 0xFFFFu] * scale;
+                }
+                for (size_t len = 1; len < 256u; len <<= 1) {
+                    for (size_t i = 0; i < 256u; i += (len << 1)) {
+                        for (size_t j = 0; j < len; ++j) {
+                            float a = vals[i + j];
+                            float b = vals[i + j + len];
+                            vals[i + j] = a + b;
+                            vals[i + j + len] = a - b;
+                        }
+                    }
+                }
+                const float* sg = signs_f32.data() + g * 256u;
+                const size_t base = g * 256u;
+                const size_t lim = std::min<size_t>(256u, hidden_dim - base);
+                for (size_t i = 0; i < lim; ++i) {
+                    dst[base + i] = exl3_f32_to_bf16_rn_bits(vals[i] * sg[i]);
+                }
+            }
+        }
+    };
+
+    const size_t n_threads = std::min<size_t>(
+        std::max<size_t>(1u, std::thread::hardware_concurrency()),
+        std::max<size_t>(1u, n_rows / 1024u));
+    if (n_threads <= 1u) {
+        worker(0, n_rows);
+        return;
+    }
+    std::vector<std::thread> pool;
+    pool.reserve(n_threads);
+    const size_t chunk = (n_rows + n_threads - 1u) / n_threads;
+    for (size_t t = 0; t < n_threads; ++t) {
+        size_t s = t * chunk;
+        if (s >= n_rows) break;
+        size_t e = std::min(n_rows, s + chunk);
+        pool.emplace_back(worker, s, e);
+    }
+    for (auto& th : pool) th.join();
 }
 
 struct DeepSeekRocmEpPlan {

@@ -27302,6 +27302,169 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(!ink::NemoChonkDFlash2Config::is_dflash2_dir(""));
         fs::remove_all(base, ec);
     });
+    run_test("nemochonk_exl3_full_bpw_embedding_hf_config_and_cold_plan", []() {
+        for (uint32_t bx2 = 3u; bx2 <= 16u; ++bx2) {
+            EXPECT_TRUE(ink::exl3_is_supported_bits_x2(bx2));
+            EXPECT_TRUE(ink::exl3_is_valid_bits_x2(bx2));
+            EXPECT_EQ(ink::exl3_bits_x2_from_trellis_dim2((int64_t)(bx2 * 8u), "test"), bx2);
+        }
+        EXPECT_TRUE(!ink::exl3_is_supported_bits_x2(0u));
+        EXPECT_TRUE(!ink::exl3_is_supported_bits_x2(2u));
+        EXPECT_TRUE(!ink::exl3_is_supported_bits_x2(17u));
+
+        const size_t n_rows = 3;
+        const size_t hidden_dim = 512;
+        const size_t groups = hidden_dim / 256;
+        const uint32_t K = 6;
+        const size_t words_per_group = 1 + (256 * K) / 16;
+        const size_t row_words = groups * words_per_group;
+        std::vector<uint16_t> trellis(n_rows * row_words);
+        std::vector<uint16_t> signs(groups * 256);
+        uint32_t rng = 0x13579BDFu;
+        auto next_u16 = [&]() -> uint16_t {
+            rng = rng * 1664525u + 1013904223u;
+            return (uint16_t)(rng >> 16);
+        };
+        for (size_t i = 0; i < signs.size(); ++i) {
+            signs[i] = ink::exl3_f32_to_f16_bits((i & 1u) ? -1.0f : 1.0f);
+        }
+        for (size_t r = 0; r < n_rows; ++r) {
+            for (size_t g = 0; g < groups; ++g) {
+                uint16_t* ring = trellis.data() + r * row_words + g * words_per_group;
+                ring[0] = ink::exl3_f32_to_f16_bits(0.125f * (float)(r + g + 1));
+                for (size_t w = 1; w < words_per_group; ++w) ring[w] = next_u16();
+            }
+        }
+        std::vector<uint16_t> out_bf16(n_rows * hidden_dim, 0u);
+        ink::exl3_decode_embedding_rows_bf16(trellis.data(), signs.data(), n_rows, hidden_dim, row_words, out_bf16.data());
+        for (size_t r = 0; r < n_rows; ++r) {
+            for (size_t g = 0; g < groups; ++g) {
+                const uint16_t* ring = trellis.data() + r * row_words + g * words_per_group;
+                float scale = ink::exl3_f16_bits_to_f32(ring[0]);
+                const uint16_t* stream = ring + 1;
+                const size_t n_stream = words_per_group - 1;
+                uint32_t sym[256];
+                const uint32_t mask = (1u << K) - 1u;
+                for (size_t i = 0; i < 256; ++i) {
+                    size_t bit = i * K;
+                    size_t wi = bit >> 4;
+                    uint32_t win = (uint32_t)stream[wi] | ((uint32_t)stream[(wi + 1) % n_stream] << 16);
+                    sym[i] = (win >> (bit & 15u)) & mask;
+                }
+                float vals[256];
+                const uint32_t n_rolls = (15u + K) / K;
+                for (size_t i = 0; i < 256; ++i) {
+                    uint32_t st = 0u;
+                    for (uint32_t j = 0; j < n_rolls; ++j) {
+                        st |= sym[(i + 256u - j) & 255u] << (j * K);
+                    }
+                    vals[i] = ink::exl3_decode_mul1_f32((uint16_t)(st & 0xFFFFu)) * scale;
+                }
+                for (size_t len = 1; len < 256; len <<= 1) {
+                    for (size_t i = 0; i < 256; i += (len << 1)) {
+                        for (size_t j = 0; j < len; ++j) {
+                            float a = vals[i + j];
+                            float b = vals[i + j + len];
+                            vals[i + j] = a + b;
+                            vals[i + j + len] = a - b;
+                        }
+                    }
+                }
+                for (size_t i = 0; i < 256; ++i) {
+                    float ref = vals[i] * (1.0f / 16.0f) * ink::exl3_f16_bits_to_f32(signs[g * 256 + i]);
+                    uint16_t ref_bf16 = ink::nemochonk_f32_to_bf16_bits(ref);
+                    EXPECT_EQ(out_bf16[r * hidden_dim + g * 256 + i], ref_bf16);
+                }
+            }
+        }
+
+        const std::string hf_js = R"({
+            "model_type": "nemochonk",
+            "text_config": {
+                "model_type": "nemochonk_text",
+                "hidden_size": 3072,
+                "num_hidden_layers": 40,
+                "head_dim": 256,
+                "intermediate_size": 12288,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 1,
+                "rms_norm_eps": 1e-5,
+                "vocab_size": 262144,
+                "max_position_embeddings": 1048576,
+                "hybrid_layer_pattern": "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-",
+                "squared_relu_tanh_clamp_scale": 16.0,
+                "unemb_logits_in_fp32": true,
+                "wide_residual_num_streams": 3,
+                "wide_residual_max_forget": 0.1,
+                "gdp_n_qk_heads": 24,
+                "gdp_n_v_heads": 24,
+                "gdp_qk_head_dim": 128,
+                "gdp_v_head_dim": 64,
+                "gdp_conv_kernel_size": 4,
+                "gdp_num_householder": 3,
+                "dsa_topk": 2048,
+                "dsa_n_heads": 4,
+                "dsa_head_dim": 128,
+                "dsa_norm_eps": 1e-6,
+                "moe_num_experts": 512,
+                "moe_num_experts_per_tok": 10,
+                "moe_routed_scale": 3.16,
+                "moe_expert_hidden_dim": 4096,
+                "moe_expert_latent_dim": 768,
+                "moe_num_shared_experts": 1,
+                "moe_expert_latent_rms_norm": true,
+                "moe_shortcut_pos1": true,
+                "moe_router_bias_space": "score",
+                "mtp_num_hidden_layers": 1,
+                "mtp_depth": 3,
+                "mtp_norm_strategy": "megatron",
+                "mtp_is_moe": true,
+                "mtp_shortcut_moe": true,
+                "mtp_dsa_topk": 2048,
+                "mtp_dsa_n_heads": 4,
+                "mtp_dsa_head_dim": 128,
+                "mtp_dsa_norm_eps": 1e-6
+            }
+        })";
+        namespace fs = std::filesystem;
+        const fs::path hf_dir = fs::temp_directory_path() / "wg_test_nc_hf_cfg";
+        std::error_code ec;
+        fs::remove_all(hf_dir, ec);
+        fs::create_directories(hf_dir);
+        {
+            std::ofstream f(hf_dir / "config.json");
+            f << hf_js;
+        }
+        EXPECT_TRUE(ink::NemoChonkConfig::is_nemochonk_model_dir(hf_dir.string()));
+        auto hf_cfg = ink::NemoChonkConfig::load_from_dir(hf_dir.string());
+        EXPECT_EQ(hf_cfg.dim, 3072);
+        EXPECT_EQ(hf_cfg.n_heads, 16);
+        EXPECT_EQ(hf_cfg.n_kv_heads, 1);
+        EXPECT_EQ(hf_cfg.head_dim, 256);
+        EXPECT_EQ(hf_cfg.moe.num_experts, 512);
+        EXPECT_EQ(hf_cfg.moe.expert_hidden_dim, 4096);
+        EXPECT_EQ(hf_cfg.moe.expert_latent_dim, 768);
+        EXPECT_EQ(hf_cfg.num_gdp_blocks, 32);
+        EXPECT_EQ(hf_cfg.num_dsa_blocks, 8);
+        EXPECT_EQ(hf_cfg.num_moe_blocks, 28);
+        EXPECT_EQ(hf_cfg.num_dense_ffn_blocks, 4);
+        EXPECT_TRUE(hf_cfg.mtp.enabled);
+        fs::remove_all(hf_dir, ec);
+
+        auto cold_exl3 = ink::NemoChonkColdMoePlan::make_exl3(512, 50, 4096, 768, 6u, 7u, 64);
+        EXPECT_EQ(cold_exl3.n_hot, 256);
+        EXPECT_EQ(cold_exl3.n_cold, 256);
+        EXPECT_EQ(cold_exl3.n_dyn_slots, 64);
+        EXPECT_EQ(cold_exl3.w1_bytes, ink::exl3_trellis_bytes(768u, 4096u, 6u));
+        EXPECT_EQ(cold_exl3.w2_bytes, ink::exl3_trellis_bytes(4096u, 768u, 7u));
+        EXPECT_EQ(cold_exl3.w1_suh_bytes, (size_t)768 * 2u);
+        EXPECT_EQ(cold_exl3.w1_svh_bytes, (size_t)4096 * 2u);
+        EXPECT_EQ(cold_exl3.w2_suh_bytes, (size_t)4096 * 2u);
+        EXPECT_EQ(cold_exl3.w2_svh_bytes, (size_t)768 * 2u);
+        EXPECT_EQ(cold_exl3.expert_bytes,
+                  cold_exl3.w1_bytes + cold_exl3.w1_suh_bytes + cold_exl3.w1_svh_bytes +
+                  cold_exl3.w2_bytes + cold_exl3.w2_suh_bytes + cold_exl3.w2_svh_bytes);
+    });
     run_test("exl3_half_bit_format_math_and_nemochonk_sharding", []() {
         for (uint32_t bx2 = 3u; bx2 <= 16u; ++bx2) {
             EXPECT_TRUE(ink::exl3_is_supported_bits_x2(bx2));

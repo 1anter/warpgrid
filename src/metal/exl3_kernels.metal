@@ -678,3 +678,296 @@ kernel void exl3_moe_down_reduce_accum(
     }
     out_hidden[ulong(t) * ulong(p.N) + ulong(d)] = acc;
 }
+
+inline float exl3_clamped_relu2(float x, float scale) {
+    if (x <= 0.0f) return 0.0f;
+    if (scale <= 0.0f) return x * x;
+    float c = scale * tanh(min(x / scale, 20.0f));
+    float cb = float(bfloat(c));
+    return cb * cb;
+}
+
+struct Exl3LinearBf16Params {
+    uint M;
+    uint N;
+    uint K;
+    float clamp_scale;
+};
+
+struct Exl3HadamardPostBf16Params {
+    uint M;
+    uint K;
+    float clamp_scale;
+};
+
+kernel void exl3_hadamard128_pre_bf16_to_f16(
+    device const bfloat* x      [[buffer(0)]],
+    device const half* suh      [[buffer(1)]],
+    device half* xh             [[buffer(2)]],
+    constant Exl3HadamardParams& p [[buffer(3)]],
+    uint2 tgid                  [[threadgroup_position_in_grid]],
+    uint lane                   [[thread_index_in_simdgroup]])
+{
+    uint blk = tgid.x;
+    uint m = tgid.y;
+    uint k0 = blk * 128u + lane * 4u;
+    if (m >= p.M || k0 >= p.K) return;
+    ulong off = ulong(m) * ulong(p.K) + ulong(k0);
+    half4 sv = *reinterpret_cast<device const half4*>(suh + k0);
+    float v0 = float(x[off + 0ul]) * float(sv.x);
+    float v1 = float(x[off + 1ul]) * float(sv.y);
+    float v2 = float(x[off + 2ul]) * float(sv.z);
+    float v3 = float(x[off + 3ul]) * float(sv.w);
+    exl3_fwht128_f4(v0, v1, v2, v3, lane);
+    *reinterpret_cast<device half4*>(xh + off) = half4(half(v0), half(v1), half(v2), half(v3));
+}
+
+kernel void exl3_hadamard128_post_f32_to_bf16(
+    device const float* yh      [[buffer(0)]],
+    device const half* svh      [[buffer(1)]],
+    device bfloat* y            [[buffer(2)]],
+    constant Exl3HadamardPostBf16Params& p [[buffer(3)]],
+    uint2 tgid                  [[threadgroup_position_in_grid]],
+    uint lane                   [[thread_index_in_simdgroup]])
+{
+    uint blk = tgid.x;
+    uint m = tgid.y;
+    uint n0 = blk * 128u + lane * 4u;
+    if (m >= p.M || n0 >= p.K) return;
+    ulong off = ulong(m) * ulong(p.K) + ulong(n0);
+    float4 yv = *reinterpret_cast<device const float4*>(yh + off);
+    float v0 = yv.x;
+    float v1 = yv.y;
+    float v2 = yv.z;
+    float v3 = yv.w;
+    exl3_fwht128_f4(v0, v1, v2, v3, lane);
+    half4 sv = *reinterpret_cast<device const half4*>(svh + n0);
+    float o0 = v0 * float(sv.x);
+    float o1 = v1 * float(sv.y);
+    float o2 = v2 * float(sv.z);
+    float o3 = v3 * float(sv.w);
+    if (p.clamp_scale > 0.0f) {
+        o0 = exl3_clamped_relu2(o0, p.clamp_scale);
+        o1 = exl3_clamped_relu2(o1, p.clamp_scale);
+        o2 = exl3_clamped_relu2(o2, p.clamp_scale);
+        o3 = exl3_clamped_relu2(o3, p.clamp_scale);
+    }
+    y[off + 0ul] = bfloat(o0);
+    y[off + 1ul] = bfloat(o1);
+    y[off + 2ul] = bfloat(o2);
+    y[off + 3ul] = bfloat(o3);
+}
+
+kernel void exl3_gemv_from_xh_f16_to_bf16(
+    device const half* xh       [[buffer(0)]],
+    device const uint* trellis  [[buffer(1)]],
+    device const half* svh      [[buffer(2)]],
+    device bfloat* y            [[buffer(3)]],
+    constant Exl3LinearBf16Params& p [[buffer(4)]],
+    uint2 tgid                  [[threadgroup_position_in_grid]],
+    uint sg_id                  [[simdgroup_index_in_threadgroup]],
+    uint lane                   [[thread_index_in_simdgroup]])
+{
+    uint n_blk = tgid.x;
+    uint m = tgid.y;
+    if (m >= p.M || n_blk * 128u >= p.N) return;
+
+    uint tiles_k = p.K >> 4u;
+    uint tiles_n = p.N >> 4u;
+    uint tn = n_blk * 8u + sg_id;
+    uint nwords = kBitsX2 * 4u;
+    uint r0 = (lane & 3u) * 2u;
+    uint c0 = lane >> 2u;
+    device const half* xm = xh + ulong(m) * ulong(p.K);
+
+    float acc_lo = 0.0f;
+    float acc_hi = 0.0f;
+
+    if (tn < tiles_n) {
+        for (uint tk = 0u; tk < tiles_k; ++tk) {
+            device const uint* tptr = trellis + (ulong(tk) * ulong(tiles_n) + ulong(tn)) * ulong(nwords);
+            Exl3TileRegs tr;
+            tr.load(tptr, lane, nwords);
+            uint kbase = tk * 16u;
+            float x0 = float(xm[kbase + r0]);
+            float x1 = float(xm[kbase + r0 + 1u]);
+            float x2 = float(xm[kbase + r0 + 8u]);
+            float x3 = float(xm[kbase + r0 + 9u]);
+
+            float w0, w1, w2, w3, w4, w5, w6, w7;
+            exl3_dq4_f32(tr, lane * 8u + 0u, kBitsX2, nwords, w0, w1, w2, w3);
+            acc_lo = fma(x0, w0, fma(x1, w1, fma(x2, w2, fma(x3, w3, acc_lo))));
+            exl3_dq4_f32(tr, lane * 8u + 4u, kBitsX2, nwords, w4, w5, w6, w7);
+            acc_hi = fma(x0, w4, fma(x1, w5, fma(x2, w6, fma(x3, w7, acc_hi))));
+        }
+    }
+
+    acc_lo += simd_shuffle_xor(acc_lo, 1);
+    acc_lo += simd_shuffle_xor(acc_lo, 2);
+    acc_hi += simd_shuffle_xor(acc_hi, 1);
+    acc_hi += simd_shuffle_xor(acc_hi, 2);
+
+    threadgroup float s_yh[128];
+    if ((lane & 3u) == 0u) {
+        s_yh[sg_id * 16u + c0] = acc_lo;
+        s_yh[sg_id * 16u + c0 + 8u] = acc_hi;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg_id == 0u) {
+        uint n0 = n_blk * 128u + lane * 4u;
+        float v0 = s_yh[lane * 4u + 0u];
+        float v1 = s_yh[lane * 4u + 1u];
+        float v2 = s_yh[lane * 4u + 2u];
+        float v3 = s_yh[lane * 4u + 3u];
+        exl3_fwht128_f4(v0, v1, v2, v3, lane);
+        if (n0 < p.N) {
+            half4 sv = *reinterpret_cast<device const half4*>(svh + n0);
+            float o0 = v0 * float(sv.x);
+            float o1 = v1 * float(sv.y);
+            float o2 = v2 * float(sv.z);
+            float o3 = v3 * float(sv.w);
+            if (p.clamp_scale > 0.0f) {
+                o0 = exl3_clamped_relu2(o0, p.clamp_scale);
+                o1 = exl3_clamped_relu2(o1, p.clamp_scale);
+                o2 = exl3_clamped_relu2(o2, p.clamp_scale);
+                o3 = exl3_clamped_relu2(o3, p.clamp_scale);
+            }
+            ulong yoff = ulong(m) * ulong(p.N) + ulong(n0);
+            y[yoff + 0ul] = bfloat(o0);
+            y[yoff + 1ul] = bfloat(o1);
+            y[yoff + 2ul] = bfloat(o2);
+            y[yoff + 3ul] = bfloat(o3);
+        }
+    }
+}
+
+kernel void exl3_moe_hadamard128_pre_bf16_to_f16(
+    device const bfloat* x      [[buffer(0)]],
+    device const half* suh      [[buffer(1)]],
+    device const int* topk_ids  [[buffer(2)]],
+    device half* xh             [[buffer(3)]],
+    constant Exl3MoeParams& p   [[buffer(4)]],
+    uint2 tgid                  [[threadgroup_position_in_grid]],
+    uint lane                   [[thread_index_in_simdgroup]])
+{
+    uint blk = tgid.x;
+    uint slot = tgid.y;
+    uint total_slots = p.T * p.top_k;
+    uint k0 = blk * 128u + lane * 4u;
+    if (slot >= total_slots || k0 >= p.K) return;
+    int eid = topk_ids[slot];
+    if (eid < int(p.e_start) || eid >= int(p.e_start + p.e_count)) return;
+    uint le = uint(eid) - p.e_start;
+    uint t = slot / p.top_k;
+    ulong xoff = ulong(t) * ulong(p.K) + ulong(k0);
+    half4 sv = *reinterpret_cast<device const half4*>(suh + ulong(le) * ulong(p.K) + ulong(k0));
+    float v0 = float(x[xoff + 0ul]) * float(sv.x);
+    float v1 = float(x[xoff + 1ul]) * float(sv.y);
+    float v2 = float(x[xoff + 2ul]) * float(sv.z);
+    float v3 = float(x[xoff + 3ul]) * float(sv.w);
+    exl3_fwht128_f4(v0, v1, v2, v3, lane);
+    *reinterpret_cast<device half4*>(xh + ulong(slot) * ulong(p.K) + ulong(k0)) =
+        half4(half(v0), half(v1), half(v2), half(v3));
+}
+
+kernel void exl3_moe_gemv_from_xh_f16_clamped_relu2(
+    device const half* xh       [[buffer(0)]],
+    device const uint* trellis  [[buffer(1)]],
+    device const half* svh      [[buffer(2)]],
+    device const int* topk_ids  [[buffer(3)]],
+    device float* y             [[buffer(4)]],
+    constant Exl3MoeParams& p   [[buffer(5)]],
+    uint2 tgid                  [[threadgroup_position_in_grid]],
+    uint sg_id                  [[simdgroup_index_in_threadgroup]],
+    uint lane                   [[thread_index_in_simdgroup]])
+{
+    uint n_blk = tgid.x;
+    uint slot = tgid.y;
+    if (slot >= p.T * p.top_k || n_blk * 128u >= p.N) return;
+    int eid = topk_ids[slot];
+    if (eid < int(p.e_start) || eid >= int(p.e_start + p.e_count)) return;
+    uint le = uint(eid) - p.e_start;
+
+    uint tiles_k = p.K >> 4u;
+    uint tiles_n = p.N >> 4u;
+    uint tn = n_blk * 8u + sg_id;
+    uint nwords = kBitsX2 * 4u;
+    uint r0 = (lane & 3u) * 2u;
+    uint c0 = lane >> 2u;
+
+    device const half* xm = xh + ulong(slot) * ulong(p.K);
+    device const uint* tbase = trellis + ulong(le) * ulong(p.stride_words);
+    float acc_lo = 0.0f;
+    float acc_hi = 0.0f;
+
+    if (tn < tiles_n) {
+        for (uint tk = 0u; tk < tiles_k; ++tk) {
+            device const uint* tptr = tbase + (ulong(tk) * ulong(tiles_n) + ulong(tn)) * ulong(nwords);
+            Exl3TileRegs tr;
+            tr.load(tptr, lane, nwords);
+            uint kbase = tk * 16u;
+            float x0 = float(xm[kbase + r0]);
+            float x1 = float(xm[kbase + r0 + 1u]);
+            float x2 = float(xm[kbase + r0 + 8u]);
+            float x3 = float(xm[kbase + r0 + 9u]);
+
+            float w0, w1, w2, w3, w4, w5, w6, w7;
+            exl3_dq4_f32(tr, lane * 8u + 0u, kBitsX2, nwords, w0, w1, w2, w3);
+            acc_lo = fma(x0, w0, fma(x1, w1, fma(x2, w2, fma(x3, w3, acc_lo))));
+            exl3_dq4_f32(tr, lane * 8u + 4u, kBitsX2, nwords, w4, w5, w6, w7);
+            acc_hi = fma(x0, w4, fma(x1, w5, fma(x2, w6, fma(x3, w7, acc_hi))));
+        }
+    }
+
+    acc_lo += simd_shuffle_xor(acc_lo, 1);
+    acc_lo += simd_shuffle_xor(acc_lo, 2);
+    acc_hi += simd_shuffle_xor(acc_hi, 1);
+    acc_hi += simd_shuffle_xor(acc_hi, 2);
+
+    threadgroup float s_yh[128];
+    if ((lane & 3u) == 0u) {
+        s_yh[sg_id * 16u + c0] = acc_lo;
+        s_yh[sg_id * 16u + c0 + 8u] = acc_hi;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg_id == 0u) {
+        uint n0 = n_blk * 128u + lane * 4u;
+        float v0 = s_yh[lane * 4u + 0u];
+        float v1 = s_yh[lane * 4u + 1u];
+        float v2 = s_yh[lane * 4u + 2u];
+        float v3 = s_yh[lane * 4u + 3u];
+        exl3_fwht128_f4(v0, v1, v2, v3, lane);
+        if (n0 < p.N) {
+            half4 sv = *reinterpret_cast<device const half4*>(svh + ulong(le) * ulong(p.N) + ulong(n0));
+            *reinterpret_cast<device float4*>(y + ulong(slot) * ulong(p.N) + ulong(n0)) = float4(
+                exl3_clamped_relu2(v0 * float(sv.x), p.clamp_val),
+                exl3_clamped_relu2(v1 * float(sv.y), p.clamp_val),
+                exl3_clamped_relu2(v2 * float(sv.z), p.clamp_val),
+                exl3_clamped_relu2(v3 * float(sv.w), p.clamp_val));
+        }
+    }
+}
+
+kernel void exl3_moe_down_reduce_to_bf16(
+    device const float* slot_out [[buffer(0)]],
+    device const int* topk_ids   [[buffer(1)]],
+    device const float* topk_w   [[buffer(2)]],
+    device bfloat* out_hidden    [[buffer(3)]],
+    constant Exl3MoeParams& p    [[buffer(4)]],
+    uint2 gid                    [[thread_position_in_grid]])
+{
+    uint d = gid.x;
+    uint t = gid.y;
+    if (d >= p.N || t >= p.T) return;
+    float acc = 0.0f;
+    for (uint k = 0u; k < p.top_k; ++k) {
+        uint slot = t * p.top_k + k;
+        int eid = topk_ids[slot];
+        if (eid >= int(p.e_start) && eid < int(p.e_start + p.e_count)) {
+            acc = fma(topk_w[slot], slot_out[ulong(slot) * ulong(p.N) + ulong(d)], acc);
+        }
+    }
+    out_hidden[ulong(t) * ulong(p.N) + ulong(d)] = bfloat(acc);
+}

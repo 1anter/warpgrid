@@ -381,8 +381,13 @@ static inline void dispatch_bits_x2(uint32_t bits_x2, Fn&& fn) {
         case 6u:  fn.template operator()<6>();  break;
         case 7u:  fn.template operator()<7>();  break;
         case 8u:  fn.template operator()<8>();  break;
+        case 9u:  fn.template operator()<9>();  break;
         case 10u: fn.template operator()<10>(); break;
+        case 11u: fn.template operator()<11>(); break;
         case 12u: fn.template operator()<12>(); break;
+        case 13u: fn.template operator()<13>(); break;
+        case 14u: fn.template operator()<14>(); break;
+        case 15u: fn.template operator()<15>(); break;
         case 16u: fn.template operator()<16>(); break;
         default:
             throw std::runtime_error("Unsupported ROCm EXL3 bits_x2=" + std::to_string(bits_x2));
@@ -1949,6 +1954,166 @@ void launch_exl3_moe_down_accum(const float* act,
     uint32_t total = T * N;
     k_moe_weighted_reduce<<<(total + 255u) / 256u, 256u, 0, stream>>>(
         slot_y, topk_ids, topk_w, out_hidden, T, top_k, N, e_start, e_count, overwrite);
+}
+
+__device__ __forceinline__ float exl3_clamped_relu2_f32(float x, float scale) {
+    if (x <= 0.0f) return 0.0f;
+    if (scale <= 0.0f) return x * x;
+    float c = scale * tanhf(fminf(x / scale, 20.0f));
+    uint16_t cb_bits = f32_to_bf16_rn_bits(c);
+    float cb = __uint_as_float((uint32_t)cb_bits << 16);
+    return cb * cb;
+}
+
+__global__ void k_moe_gather_bf16_pre_f16(const uint16_t* __restrict__ x_bf16,
+                                          const uint16_t* __restrict__ suh_f16,
+                                          const int32_t* __restrict__ topk_ids,
+                                          uint16_t* __restrict__ xh_f16,
+                                          uint32_t T, uint32_t top_k, uint32_t K,
+                                          uint32_t e_start, uint32_t e_count) {
+    uint32_t sw = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t slot = blockIdx.x * (blockDim.x >> 5) + sw;
+    uint32_t blk = blockIdx.y;
+    uint32_t k0 = blk * 128u + lane * 4u;
+    if (slot >= T * top_k || k0 >= K) return;
+    int32_t e = topk_ids[slot];
+    if (e < (int32_t)e_start || e >= (int32_t)(e_start + e_count)) return;
+    uint32_t le = (uint32_t)e - e_start;
+    uint32_t t = slot / top_k;
+    float4 xv = load_bf16_4_as_f4(x_bf16 + (size_t)t * K + k0);
+    float4 sv = load_h4_as_f4(suh_f16 + (size_t)le * K + k0);
+    float v0 = xv.x * sv.x, v1 = xv.y * sv.y, v2 = xv.z * sv.z, v3 = xv.w * sv.w;
+    subwarp_fwht128_f4(v0, v1, v2, v3, (int)lane);
+    store_f4_as_h4(xh_f16 + (size_t)slot * K + k0, v0, v1, v2, v3);
+}
+
+__global__ void k_moe_gather_bf16_rows_to_f32(const uint16_t* __restrict__ x_bf16,
+                                              const uint32_t* __restrict__ slot_idx,
+                                              float* __restrict__ out,
+                                              uint32_t cnt, uint32_t K, uint32_t top_k) {
+    uint32_t r = blockIdx.y;
+    uint32_t c4 = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t k0 = c4 << 2;
+    if (r >= cnt || k0 >= K) return;
+    uint32_t t = slot_idx[r] / top_k;
+    float4 xv = load_bf16_4_as_f4(x_bf16 + (size_t)t * K + k0);
+    *reinterpret_cast<float4*>(out + (size_t)r * K + k0) = xv;
+}
+
+__global__ void k_moe_scatter_clamped_relu2_f32(const float* __restrict__ in_e,
+                                                const uint32_t* __restrict__ slot_idx,
+                                                float* __restrict__ out_act,
+                                                uint32_t cnt, uint32_t N, float clamp_scale) {
+    uint32_t r = blockIdx.y;
+    uint32_t n = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= cnt || n >= N) return;
+    uint32_t slot = slot_idx[r];
+    out_act[(size_t)slot * N + n] = exl3_clamped_relu2_f32(in_e[(size_t)r * N + n], clamp_scale);
+}
+
+__global__ void k_exl3_clamped_relu2_inplace(float* __restrict__ data, uint32_t n, float clamp_scale) {
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    data[i] = exl3_clamped_relu2_f32(data[i], clamp_scale);
+}
+
+__global__ void k_exl3_f32_to_bf16_clamped_relu2(const float* __restrict__ src,
+                                                 uint16_t* __restrict__ dst_bf16,
+                                                 uint32_t n, float clamp_scale) {
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float v = src[i];
+    if (clamp_scale > 0.0f) v = exl3_clamped_relu2_f32(v, clamp_scale);
+    dst_bf16[i] = f32_to_bf16_rn_bits(v);
+}
+
+void launch_exl3_f32_to_bf16_clamped_relu2(const float* src, uint16_t* dst_bf16,
+                                           uint32_t n, float clamp_scale, hipStream_t stream) {
+    if (n == 0u) return;
+    k_exl3_f32_to_bf16_clamped_relu2<<<(n + 255u) / 256u, 256u, 0, stream>>>(src, dst_bf16, n, clamp_scale);
+}
+
+void launch_exl3_moe_w1_clamped_relu2(const uint16_t* x_bf16,
+                                      const uint8_t* w1_trellis, const uint16_t* w1_suh, const uint16_t* w1_svh,
+                                      uint32_t w1_bits_x2, uint32_t w1_stride_bytes,
+                                      const int32_t* topk_ids,
+                                      float* xh_scratch, float* out_act,
+                                      uint32_t T, uint32_t top_k, uint32_t N, uint32_t K,
+                                      uint32_t e_start, uint32_t e_count, float clamp_scale,
+                                      hipStream_t stream, bool n_major) {
+    uint32_t slots = T * top_k;
+    if (slots == 0u || N == 0u || K == 0u || e_count == 0u) return;
+    auto& sc = get_scratch();
+    (void)xh_scratch;
+
+    if (T >= 16u) {
+        std::vector<int32_t> h_ids(slots);
+        check_hip(hipMemcpyAsync(h_ids.data(), topk_ids, (size_t)slots * sizeof(int32_t), hipMemcpyDeviceToHost, stream), "moe_w1_ids");
+        check_hip(hipStreamSynchronize(stream), "moe_w1_sync");
+        std::vector<std::vector<uint32_t>> buckets(e_count);
+        for (uint32_t s = 0; s < slots; ++s) {
+            int32_t e = h_ids[s];
+            if (e >= (int32_t)e_start && e < (int32_t)(e_start + e_count)) {
+                buckets[(uint32_t)e - e_start].push_back(s);
+            }
+        }
+        std::vector<uint32_t> flat_idx;
+        flat_idx.reserve(slots);
+        std::vector<uint32_t> offsets(e_count, 0u);
+        uint32_t max_cnt = 0u;
+        for (uint32_t le = 0; le < e_count; ++le) {
+            offsets[le] = (uint32_t)flat_idx.size();
+            uint32_t cnt = (uint32_t)buckets[le].size();
+            if (cnt > max_cnt) max_cnt = cnt;
+            flat_idx.insert(flat_idx.end(), buckets[le].begin(), buckets[le].end());
+        }
+        if (max_cnt == 0u) return;
+        uint32_t* d_idx = sc.ensure_slot_idx(flat_idx.size());
+        check_hip(hipMemcpy(d_idx, flat_idx.data(), flat_idx.size() * sizeof(uint32_t), hipMemcpyHostToDevice), "moe_w1_idx");
+        float* batch_buf = sc.ensure_moe_batch((size_t)max_cnt * (K + N));
+        float* x_e = batch_buf;
+        float* y_e = x_e + (size_t)max_cnt * K;
+        uint16_t* xh_e = sc.ensure_xh_f16((size_t)max_cnt * K);
+        for (uint32_t le = 0; le < e_count; ++le) {
+            uint32_t cnt = (uint32_t)buckets[le].size();
+            if (cnt == 0u) continue;
+            const uint32_t* idx_le = d_idx + offsets[le];
+            dim3 ggrid(((K >> 2) + 255u) / 256u, cnt);
+            k_moe_gather_bf16_rows_to_f32<<<ggrid, 256u, 0, stream>>>(x_bf16, idx_le, x_e, cnt, K, top_k);
+            const uint8_t* w_tr = w1_trellis + (size_t)le * w1_stride_bytes;
+            const uint16_t* w_su = w1_suh + (size_t)le * K;
+            const uint16_t* w_sv = w1_svh + (size_t)le * N;
+            launch_hadamard128_pre_f16(x_e, w_su, xh_e, cnt, K, stream);
+            if (cnt >= 4u) {
+                launch_exl3_prefill_dense_f16_to_f32(xh_e, w_tr, w_sv, y_e, cnt, N, K, w1_bits_x2, stream, false, n_major);
+            } else {
+                launch_exl3_gemv_from_xh_f16(xh_e, w_tr, w_sv, y_e, cnt, N, K, w1_bits_x2, stream, n_major);
+            }
+            dim3 sgrid((N + 255u) / 256u, cnt);
+            k_moe_scatter_clamped_relu2_f32<<<sgrid, 256u, 0, stream>>>(y_e, idx_le, out_act, cnt, N, clamp_scale);
+        }
+        return;
+    }
+
+    uint16_t* xh = sc.ensure_xh_f16((size_t)slots * K);
+    uint32_t sw = std::min<uint32_t>(8u, slots);
+    dim3 pre_grid((slots + sw - 1u) / sw, K >> 7);
+    k_moe_gather_bf16_pre_f16<<<pre_grid, sw * 32u, 0, stream>>>(
+        x_bf16, w1_suh, topk_ids, xh, T, top_k, K, e_start, e_count);
+
+    uint32_t n_blks = (N + 127u) >> 7;
+    uint32_t split_k = choose_split_k(n_blks * slots, K >> 4);
+    float* partial = sc.ensure_splitk((size_t)slots * split_k * N);
+    dim3 gemv_grid(n_blks, split_k, slots);
+    dim3 red_grid((slots + sw - 1u) / sw, n_blks);
+    dispatch_bits_x2(w1_bits_x2, [&]<int BX2>() {
+        k_exl3_moe_gemv_splitk_part<BX2><<<gemv_grid, 256u, 0, stream>>>(
+            xh, w1_trellis, w1_stride_bytes, topk_ids, partial, slots, N, K, split_k, e_start, e_count, n_major);
+    });
+    k_moe_splitk_reduce_fwht128_svh<<<red_grid, sw * 32u, 0, stream>>>(
+        partial, w1_svh, topk_ids, out_act, slots, N, split_k, e_start, e_count);
+    k_exl3_clamped_relu2_inplace<<<(slots * N + 255u) / 256u, 256u, 0, stream>>>(out_act, slots * N, clamp_scale);
 }
 
 uint64_t get_exl3_rocm_scratch_generation() {

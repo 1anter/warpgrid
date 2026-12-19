@@ -42,6 +42,11 @@ public:
     const uint8_t* target_lm_fp8 = nullptr;
     const float* target_lm_scale_f32 = nullptr;
     const uint8_t* target_lm_scale_u8 = nullptr;
+    const uint8_t* target_lm_exl3_trellis = nullptr;
+    const uint16_t* target_lm_exl3_suh = nullptr;
+    const uint16_t* target_lm_exl3_svh = nullptr;
+    uint32_t target_lm_exl3_bits_x2 = 0;
+    uint16_t* d_lm_exl3_xh = nullptr;
     int target_vocab_size = 262144;
 
     NemoChonkDFlash2Config cfg;

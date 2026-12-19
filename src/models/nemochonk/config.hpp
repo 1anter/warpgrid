@@ -142,16 +142,41 @@ struct NemoChonkConfig {
     static bool is_nemochonk_model_dir(const std::string& model_dir) {
         std::error_code ec;
         std::string path = model_dir + "/params.json";
-        if (!std::filesystem::is_regular_file(path, ec)) return false;
-        std::ifstream f(path, std::ios::binary);
-        if (!f) return false;
-        std::stringstream ss;
-        ss << f.rdbuf();
+        if (std::filesystem::is_regular_file(path, ec)) {
+            std::ifstream f(path, std::ios::binary);
+            if (f) {
+                std::stringstream ss;
+                ss << f.rdbuf();
+                try {
+                    auto root = json::parse(ss.str());
+                    if (root.is_object() &&
+                        root.contains("hybrid_layer_pattern") && root["hybrid_layer_pattern"].is_string() &&
+                        root.contains("gdp") && root["gdp"].is_object()) {
+                        return true;
+                    }
+                } catch (...) {
+                }
+            }
+        }
+        std::string cfg_path = model_dir + "/config.json";
+        if (!std::filesystem::is_regular_file(cfg_path, ec)) return false;
+        std::ifstream cf(cfg_path, std::ios::binary);
+        if (!cf) return false;
+        std::stringstream css;
+        css << cf.rdbuf();
         try {
-            auto root = json::parse(ss.str());
+            auto root = json::parse(css.str());
             if (!root.is_object()) return false;
-            return root.contains("hybrid_layer_pattern") && root["hybrid_layer_pattern"].is_string() &&
-                   root.contains("gdp") && root["gdp"].is_object();
+            std::string mt = root["model_type"].as_str();
+            if (mt == "nemochonk" || mt == "nemochonk_text") return true;
+            if (root.contains("text_config") && root["text_config"].is_object()) {
+                const auto& tc = root["text_config"];
+                if (tc["model_type"].as_str() == "nemochonk_text" &&
+                    tc.contains("hybrid_layer_pattern") && tc["hybrid_layer_pattern"].is_string()) {
+                    return true;
+                }
+            }
+            return false;
         } catch (...) {
             return false;
         }
@@ -292,17 +317,116 @@ struct NemoChonkConfig {
         return cfg;
     }
 
+    static NemoChonkConfig from_hf_json(const json::Value& root) {
+        if (!root.is_object()) throw std::runtime_error("NemoChonk config.json root is not an object");
+        const json::Value& tc = (root.contains("text_config") && root["text_config"].is_object()) ? root["text_config"] : root;
+        NemoChonkConfig cfg;
+        cfg.dim = tc["hidden_size"].as_int(cfg.dim);
+        cfg.n_layers = tc["num_hidden_layers"].as_int(cfg.n_layers);
+        cfg.head_dim = tc["head_dim"].as_int(cfg.head_dim);
+        cfg.hidden_dim = tc["intermediate_size"].as_int(cfg.hidden_dim);
+        cfg.n_heads = tc["num_attention_heads"].as_int(cfg.n_heads);
+        cfg.n_kv_heads = tc["num_key_value_heads"].as_int(cfg.n_kv_heads);
+        cfg.norm_eps = (float)tc["rms_norm_eps"].as_double(cfg.norm_eps);
+        cfg.vocab_size = tc["vocab_size"].as_int(cfg.vocab_size);
+        cfg.unpadded_vocab_size = cfg.vocab_size;
+        if (tc.contains("max_position_embeddings")) {
+            cfg.max_position_embeddings = tc["max_position_embeddings"].as_i64(cfg.max_position_embeddings);
+        }
+        if (tc.contains("hybrid_layer_pattern") && tc["hybrid_layer_pattern"].is_string()) {
+            cfg.hybrid_layer_pattern = tc["hybrid_layer_pattern"].as_str();
+        }
+        if (tc.contains("squared_relu_tanh_clamp_scale") && !tc["squared_relu_tanh_clamp_scale"].is_null()) {
+            cfg.clamped_relu2_scale = (float)tc["squared_relu_tanh_clamp_scale"].as_double(cfg.clamped_relu2_scale);
+        }
+        if (tc.contains("unemb_logits_in_fp32") && tc["unemb_logits_in_fp32"].is_bool()) {
+            cfg.unemb_logits_in_fp32 = tc["unemb_logits_in_fp32"].as_bool();
+        }
+        cfg.num_residuals = tc["wide_residual_num_streams"].as_int(cfg.num_residuals);
+        cfg.max_forget = (float)tc["wide_residual_max_forget"].as_double(cfg.max_forget);
+
+        cfg.gdp.n_qk_heads = tc["gdp_n_qk_heads"].as_int(cfg.gdp.n_qk_heads);
+        cfg.gdp.n_v_heads = tc["gdp_n_v_heads"].as_int(cfg.gdp.n_v_heads);
+        cfg.gdp.qk_head_dim = tc["gdp_qk_head_dim"].as_int(cfg.gdp.qk_head_dim);
+        cfg.gdp.v_head_dim = tc["gdp_v_head_dim"].as_int(cfg.gdp.v_head_dim);
+        cfg.gdp.conv_kernel_size = tc["gdp_conv_kernel_size"].as_int(cfg.gdp.conv_kernel_size);
+        cfg.gdp.num_householder = tc["gdp_num_householder"].as_int(cfg.gdp.num_householder);
+        if (tc.contains("gdp_decay_lower_bound") && !tc["gdp_decay_lower_bound"].is_null()) {
+            cfg.gdp.has_decay_lower_bound = true;
+            cfg.gdp.decay_lower_bound = (float)tc["gdp_decay_lower_bound"].as_double(0.0);
+        }
+
+        cfg.dsa.topk = tc["dsa_topk"].as_int(cfg.dsa.topk);
+        cfg.dsa.n_heads = tc["dsa_n_heads"].as_int(cfg.dsa.n_heads);
+        cfg.dsa.head_dim = tc["dsa_head_dim"].as_int(cfg.dsa.head_dim);
+        cfg.dsa.norm_eps = (float)tc["dsa_norm_eps"].as_double(cfg.dsa.norm_eps);
+        if (tc.contains("dsa_sharing") && tc["dsa_sharing"].is_string()) {
+            std::stringstream ss(tc["dsa_sharing"].as_str());
+            std::string tok;
+            while (std::getline(ss, tok, ',')) {
+                if (tok == "full") cfg.dsa.sublayer_sharing.push_back(NemoChonkDsaSharing::Full);
+                else if (tok == "shared") cfg.dsa.sublayer_sharing.push_back(NemoChonkDsaSharing::Shared);
+                else cfg.dsa.sublayer_sharing.push_back(NemoChonkDsaSharing::Off);
+            }
+        }
+
+        cfg.moe.num_experts = tc["moe_num_experts"].as_int(cfg.moe.num_experts);
+        cfg.moe.num_experts_per_tok = tc["moe_num_experts_per_tok"].as_int(cfg.moe.num_experts_per_tok);
+        cfg.moe.routed_scale = (float)tc["moe_routed_scale"].as_double(cfg.moe.routed_scale);
+        cfg.moe.expert_hidden_dim = tc["moe_expert_hidden_dim"].as_int(cfg.moe.expert_hidden_dim);
+        cfg.moe.expert_latent_dim = tc["moe_expert_latent_dim"].as_int(cfg.moe.expert_latent_dim);
+        cfg.moe.num_shared_experts = tc["moe_num_shared_experts"].as_int(cfg.moe.num_shared_experts);
+        if (tc.contains("moe_expert_latent_rms_norm") && tc["moe_expert_latent_rms_norm"].is_bool()) {
+            cfg.moe.expert_latent_rms_norm = tc["moe_expert_latent_rms_norm"].as_bool();
+        }
+        if (tc.contains("moe_shortcut_pos1") && tc["moe_shortcut_pos1"].is_bool()) {
+            cfg.moe.shortcut_moe_pos1 = tc["moe_shortcut_pos1"].as_bool();
+        }
+        if (tc.contains("moe_router_bias_space") && tc["moe_router_bias_space"].is_string()) {
+            const std::string& bs = tc["moe_router_bias_space"].as_str();
+            cfg.moe.router_bias_space = (bs == "logit") ? NemoChonkRouterBiasSpace::Logit : NemoChonkRouterBiasSpace::Score;
+        }
+
+        if (tc.contains("mtp_num_hidden_layers") && tc["mtp_num_hidden_layers"].as_int(0) > 0) {
+            cfg.mtp.enabled = true;
+            cfg.mtp.n_layers = tc["mtp_num_hidden_layers"].as_int(1);
+            cfg.mtp.depth = tc["mtp_depth"].as_int(cfg.mtp.depth);
+            if (tc.contains("mtp_norm_strategy") && tc["mtp_norm_strategy"].is_string()) {
+                cfg.mtp.norm_strategy = tc["mtp_norm_strategy"].as_str();
+            }
+            if (tc.contains("mtp_is_moe") && tc["mtp_is_moe"].is_bool()) cfg.mtp.is_moe = tc["mtp_is_moe"].as_bool();
+            if (tc.contains("mtp_shortcut_moe") && tc["mtp_shortcut_moe"].is_bool()) cfg.mtp.shortcut_moe = tc["mtp_shortcut_moe"].as_bool();
+            cfg.mtp.dsa_topk = tc["mtp_dsa_topk"].as_int(cfg.dsa.topk);
+            cfg.mtp.dsa_n_heads = tc["mtp_dsa_n_heads"].as_int(cfg.dsa.n_heads);
+            cfg.mtp.dsa_head_dim = tc["mtp_dsa_head_dim"].as_int(cfg.dsa.head_dim);
+            cfg.mtp.dsa_norm_eps = (float)tc["mtp_dsa_norm_eps"].as_double(cfg.dsa.norm_eps);
+        }
+
+        cfg.build_block_layout();
+        return cfg;
+    }
+
     static NemoChonkConfig from_json_str(const std::string& s) {
         return from_json(json::parse(s));
     }
 
     static NemoChonkConfig load_from_dir(const std::string& model_dir) {
+        std::error_code ec;
         std::string path = model_dir + "/params.json";
-        std::ifstream f(path, std::ios::binary);
-        if (!f) throw std::runtime_error("Cannot open " + path);
-        std::stringstream ss;
-        ss << f.rdbuf();
-        return from_json_str(ss.str());
+        if (std::filesystem::is_regular_file(path, ec)) {
+            std::ifstream f(path, std::ios::binary);
+            if (f) {
+                std::stringstream ss;
+                ss << f.rdbuf();
+                return from_json_str(ss.str());
+            }
+        }
+        std::string cfg_path = model_dir + "/config.json";
+        std::ifstream cf(cfg_path, std::ios::binary);
+        if (!cf) throw std::runtime_error("Cannot open " + path + " or " + cfg_path);
+        std::stringstream css;
+        css << cf.rdbuf();
+        return from_hf_json(json::parse(css.str()));
     }
 
     void build_block_layout() {
@@ -518,15 +642,25 @@ struct NemoChonkColdMoePlan {
     int n_hot = 0;
     int n_cold = 0;
     int n_dyn_slots = 0;
+    bool is_exl3 = false;
     size_t w1_bytes = 0;
     size_t w1s_bytes = 0;
     size_t w2_bytes = 0;
     size_t w2s_bytes = 0;
+    size_t w1_suh_bytes = 0;
+    size_t w1_svh_bytes = 0;
+    size_t w2_suh_bytes = 0;
+    size_t w2_svh_bytes = 0;
     size_t off_w1 = 0;
     size_t off_w1s = 0;
     size_t off_w2 = 0;
     size_t off_w2s = 0;
+    size_t off_w1_suh = 0;
+    size_t off_w1_svh = 0;
+    size_t off_w2_suh = 0;
+    size_t off_w2_svh = 0;
     size_t raw_expert_bytes = 0;
+    size_t expert_bytes = 0;
     size_t aligned_expert_bytes = 0;
 
     static NemoChonkColdMoePlan make(int e_count, int cold_pct, int expert_hidden_dim, int expert_latent_dim, int min_dyn_slots = 16) {
@@ -546,6 +680,41 @@ struct NemoChonkColdMoePlan {
         p.off_w2 = p.off_w1s + p.w1s_bytes;
         p.off_w2s = p.off_w2 + p.w2_bytes;
         p.raw_expert_bytes = p.off_w2s + p.w2s_bytes;
+        p.expert_bytes = p.raw_expert_bytes;
+        p.aligned_expert_bytes = (p.raw_expert_bytes + 4095u) & ~size_t(4095u);
+        return p;
+    }
+
+    static NemoChonkColdMoePlan make_exl3(
+        int e_count,
+        int cold_pct,
+        int expert_hidden_dim,
+        int expert_latent_dim,
+        uint32_t w1_bits_x2,
+        uint32_t w2_bits_x2,
+        int min_dyn_slots = 16) {
+        NemoChonkColdMoePlan p;
+        p.is_exl3 = true;
+        p.e_count = e_count;
+        p.cold_pct = std::clamp(cold_pct, 0, 100);
+        p.n_cold = (p.cold_pct > 0) ? ((e_count * p.cold_pct) / 100) : 0;
+        p.n_hot = e_count - p.n_cold;
+        int cap = std::max(16, min_dyn_slots);
+        p.n_dyn_slots = (p.n_cold > 0) ? std::min(p.n_cold, cap) : 0;
+        p.w1_bytes = (size_t)(expert_latent_dim / 16) * (size_t)(expert_hidden_dim / 16) * (size_t)(w1_bits_x2 * 16u);
+        p.w1_suh_bytes = (size_t)expert_latent_dim * sizeof(uint16_t);
+        p.w1_svh_bytes = (size_t)expert_hidden_dim * sizeof(uint16_t);
+        p.w2_bytes = (size_t)(expert_hidden_dim / 16) * (size_t)(expert_latent_dim / 16) * (size_t)(w2_bits_x2 * 16u);
+        p.w2_suh_bytes = (size_t)expert_hidden_dim * sizeof(uint16_t);
+        p.w2_svh_bytes = (size_t)expert_latent_dim * sizeof(uint16_t);
+        p.off_w1 = 0;
+        p.off_w1_suh = p.off_w1 + p.w1_bytes;
+        p.off_w1_svh = p.off_w1_suh + p.w1_suh_bytes;
+        p.off_w2 = p.off_w1_svh + p.w1_svh_bytes;
+        p.off_w2_suh = p.off_w2 + p.w2_bytes;
+        p.off_w2_svh = p.off_w2_suh + p.w2_suh_bytes;
+        p.raw_expert_bytes = p.off_w2_svh + p.w2_svh_bytes;
+        p.expert_bytes = p.raw_expert_bytes;
         p.aligned_expert_bytes = (p.raw_expert_bytes + 4095u) & ~size_t(4095u);
         return p;
     }

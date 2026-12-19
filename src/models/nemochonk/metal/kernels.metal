@@ -2872,3 +2872,37 @@ kernel void nc_df2_topk_merge(
         threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
     }
 }
+
+struct NcPackQkvgParams {
+    uint T;
+    uint q_dim;
+    uint k_dim;
+    uint v_dim;
+    uint g_dim;
+};
+
+kernel void nc_pack_qkvg(
+    device const bfloat* q [[buffer(0)]],
+    device const bfloat* k [[buffer(1)]],
+    device const bfloat* v [[buffer(2)]],
+    device const bfloat* g [[buffer(3)]],
+    device bfloat* out     [[buffer(4)]],
+    constant NcPackQkvgParams& p [[buffer(5)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint c = gid.x;
+    uint t = gid.y;
+    uint tot = p.q_dim + p.k_dim + p.v_dim + p.g_dim;
+    if (t >= p.T || c >= tot) return;
+    bfloat val;
+    if (c < p.q_dim) {
+        val = q[ulong(t) * ulong(p.q_dim) + ulong(c)];
+    } else if (c < p.q_dim + p.k_dim) {
+        val = k[ulong(t) * ulong(p.k_dim) + ulong(c - p.q_dim)];
+    } else if (c < p.q_dim + p.k_dim + p.v_dim) {
+        val = v[ulong(t) * ulong(p.v_dim) + ulong(c - p.q_dim - p.k_dim)];
+    } else {
+        val = g[ulong(t) * ulong(p.g_dim) + ulong(c - p.q_dim - p.k_dim - p.v_dim)];
+    }
+    out[ulong(t) * ulong(tot) + ulong(c)] = val;
+}
