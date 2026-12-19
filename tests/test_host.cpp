@@ -26139,6 +26139,84 @@ int main(int argc, char** argv) {
         EXPECT_EQ(ink::nemochonk_verify_accept_count(drafts, ver2, 3), 2);
         EXPECT_EQ(ink::nemochonk_verify_accept_count(drafts, ver3, 3), 3);
     });
+    run_test("nemochonk_phase4_fp8_lmhead_hybrid_ngram_and_batch_plan", []() {
+        EXPECT_TRUE(!ink::nemochonk_should_quantize_lm_head(false, 131072, 3072));
+        EXPECT_TRUE(ink::nemochonk_should_quantize_lm_head(true, 131072, 3072));
+        EXPECT_TRUE(!ink::nemochonk_should_quantize_lm_head(true, 131072, 3070));
+        EXPECT_TRUE(!ink::nemochonk_should_quantize_lm_head(true, 0, 3072));
+
+        const int V = 64, D = 64;
+        std::vector<uint16_t> w_bf16((size_t)V * D);
+        std::vector<float> x((size_t)D);
+        for (int c = 0; c < D; ++c) x[(size_t)c] = std::sin(0.17f * (float)(c + 1));
+        for (int r = 0; r < V; ++r) {
+            for (int c = 0; c < D; ++c) {
+                float v = (r == 42) ? (0.4f * x[(size_t)c]) : (0.15f * std::cos(0.11f * (float)(r * 7 + c)));
+                uint32_t u = 0;
+                std::memcpy(&u, &v, 4);
+                w_bf16[(size_t)r * D + c] = (uint16_t)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+            }
+        }
+        std::vector<uint8_t> w_fp8((size_t)V * D), w_su8((size_t)V * (D / 32));
+        ink::nemochonk_quantize_bf16_to_mxfp8_block32(w_bf16.data(), w_fp8.data(), w_su8.data(), V, D);
+        int best_ref = -1, best_q = -1;
+        float max_ref = -1e30f, max_q = -1e30f;
+        for (int r = 0; r < V; ++r) {
+            float acc_ref = 0.0f, acc_q = 0.0f;
+            for (int c = 0; c < D; ++c) {
+                uint32_t u = (uint32_t)w_bf16[(size_t)r * D + c] << 16;
+                float wr = 0.0f;
+                std::memcpy(&wr, &u, 4);
+                float sc = ink::nemochonk_e8m0_to_f32(w_su8[(size_t)r * (D / 32) + (c / 32)]);
+                float wq = ink::nemochonk_fp8_e4m3_to_f32(w_fp8[(size_t)r * D + c]) * sc;
+                acc_ref += x[(size_t)c] * wr;
+                acc_q += x[(size_t)c] * wq;
+            }
+            if (acc_ref > max_ref) { max_ref = acc_ref; best_ref = r; }
+            if (acc_q > max_q) { max_q = acc_q; best_q = r; }
+            EXPECT_TRUE(std::fabs(acc_ref - acc_q) < 0.08f);
+        }
+        EXPECT_EQ(best_ref, 42);
+        EXPECT_EQ(best_q, 42);
+
+        auto p_full = ink::nemochonk_hybrid_draft_plan(3, 3, true);
+        EXPECT_EQ(p_full.use_ngram, 3);
+        EXPECT_EQ(p_full.run_mtp, 0);
+        EXPECT_EQ(p_full.total_drafts, 3);
+
+        auto p_part = ink::nemochonk_hybrid_draft_plan(3, 1, true);
+        EXPECT_EQ(p_part.use_ngram, 1);
+        EXPECT_EQ(p_part.run_mtp, 2);
+        EXPECT_EQ(p_part.total_drafts, 3);
+
+        auto p_miss = ink::nemochonk_hybrid_draft_plan(3, 0, true);
+        EXPECT_EQ(p_miss.use_ngram, 0);
+        EXPECT_EQ(p_miss.run_mtp, 3);
+        EXPECT_EQ(p_miss.total_drafts, 3);
+
+        auto p_only_ng = ink::nemochonk_hybrid_draft_plan(3, 2, false);
+        EXPECT_EQ(p_only_ng.use_ngram, 2);
+        EXPECT_EQ(p_only_ng.run_mtp, 0);
+        EXPECT_EQ(p_only_ng.total_drafts, 2);
+
+        ink::NgramSuffixDrafter ng;
+        ng.set_vocab_size(1000);
+        std::vector<int32_t> hist = {10, 20, 30, 40, 50, 60, 10, 20};
+        ng.restore_history(hist);
+        int32_t out_d[3] = {0, 0, 0};
+        int hits = ng.try_draft(30, (int)hist.size(), 3, out_d, false);
+        EXPECT_EQ(hits, 3);
+        EXPECT_EQ(out_d[0], 40);
+        EXPECT_EQ(out_d[1], 50);
+        EXPECT_EQ(out_d[2], 60);
+
+        EXPECT_TRUE(ink::nemochonk_batch_graph_eligible(4, 8, true, false, false));
+        EXPECT_TRUE(ink::nemochonk_batch_graph_eligible(1, 8, true, false, false));
+        EXPECT_TRUE(!ink::nemochonk_batch_graph_eligible(9, 8, true, false, false));
+        EXPECT_TRUE(!ink::nemochonk_batch_graph_eligible(4, 8, false, false, false));
+        EXPECT_TRUE(!ink::nemochonk_batch_graph_eligible(4, 8, true, true, false));
+        EXPECT_TRUE(!ink::nemochonk_batch_graph_eligible(4, 8, true, false, true));
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

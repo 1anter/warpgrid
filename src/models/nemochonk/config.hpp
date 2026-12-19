@@ -9,6 +9,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace ink {
@@ -593,36 +594,52 @@ inline void nemochonk_quantize_bf16_to_mxfp8_block32(
     int rows,
     int cols) {
     int n_blocks = cols / 32;
-    for (int r = 0; r < rows; ++r) {
-        const uint16_t* src = bf16_in + (size_t)r * cols;
-        uint8_t* dst = fp8_out + (size_t)r * cols;
-        uint8_t* sc_dst = scale_u8_out + (size_t)r * n_blocks;
-        for (int b = 0; b < n_blocks; ++b) {
-            float vals[32];
-            float amax = 0.0f;
-            for (int i = 0; i < 32; ++i) {
-                uint32_t u = (uint32_t)src[b * 32 + i] << 16;
-                float f = 0.0f;
-                std::memcpy(&f, &u, 4);
-                vals[i] = f;
-                float af = std::fabs(f);
-                if (af > amax) amax = af;
-            }
-            if (amax == 0.0f) {
-                sc_dst[b] = 0u;
-                std::memset(dst + b * 32, 0, 32);
-                continue;
-            }
-            float sc = nemochonk_ue8m0_upward_po2_scale(amax, 1e-12f);
-            uint32_t su = 0;
-            std::memcpy(&su, &sc, 4);
-            sc_dst[b] = (uint8_t)((su >> 23) & 0xFFu);
-            float inv_sc = 1.0f / sc;
-            for (int i = 0; i < 32; ++i) {
-                dst[b * 32 + i] = nemochonk_f32_to_fp8_e4m3(vals[i] * inv_sc);
+    auto worker = [&](int r0, int r1) {
+        for (int r = r0; r < r1; ++r) {
+            const uint16_t* src = bf16_in + (size_t)r * cols;
+            uint8_t* dst = fp8_out + (size_t)r * cols;
+            uint8_t* sc_dst = scale_u8_out + (size_t)r * n_blocks;
+            for (int b = 0; b < n_blocks; ++b) {
+                float vals[32];
+                float amax = 0.0f;
+                for (int i = 0; i < 32; ++i) {
+                    uint32_t u = (uint32_t)src[b * 32 + i] << 16;
+                    float f = 0.0f;
+                    std::memcpy(&f, &u, 4);
+                    vals[i] = f;
+                    float af = std::fabs(f);
+                    if (af > amax) amax = af;
+                }
+                if (amax == 0.0f) {
+                    sc_dst[b] = 0u;
+                    std::memset(dst + b * 32, 0, 32);
+                    continue;
+                }
+                float sc = nemochonk_ue8m0_upward_po2_scale(amax, 1e-12f);
+                uint32_t su = 0;
+                std::memcpy(&su, &sc, 4);
+                sc_dst[b] = (uint8_t)((su >> 23) & 0xFFu);
+                float inv_sc = 1.0f / sc;
+                for (int i = 0; i < 32; ++i) {
+                    dst[b * 32 + i] = nemochonk_f32_to_fp8_e4m3(vals[i] * inv_sc);
+                }
             }
         }
+    };
+    int n_threads = (rows >= 512) ? (int)std::min<unsigned>(16u, std::max(1u, std::thread::hardware_concurrency())) : 1;
+    if (n_threads <= 1) {
+        worker(0, rows);
+        return;
     }
+    std::vector<std::thread> threads;
+    threads.reserve((size_t)n_threads);
+    int chunk = (rows + n_threads - 1) / n_threads;
+    for (int t = 0; t < n_threads; ++t) {
+        int r0 = t * chunk;
+        int r1 = std::min(rows, r0 + chunk);
+        if (r0 < r1) threads.emplace_back(worker, r0, r1);
+    }
+    for (auto& th : threads) th.join();
 }
 
 inline int nemochonk_verify_accept_count(const int32_t* drafts, const int32_t* verified, int draft_k) {
@@ -632,6 +649,35 @@ inline int nemochonk_verify_accept_count(const int32_t* drafts, const int32_t* v
         else break;
     }
     return acc;
+}
+
+inline bool nemochonk_should_quantize_lm_head(bool fast_fp8, int vocab_local, int dim) {
+    return fast_fp8 && vocab_local > 0 && dim > 0 && (dim % 32 == 0);
+}
+
+struct NemoChonkHybridDraftPlan {
+    int use_ngram = 0;
+    int run_mtp = 0;
+    int total_drafts = 0;
+};
+
+inline NemoChonkHybridDraftPlan nemochonk_hybrid_draft_plan(int k_req, int ngram_hits, bool mtp_loaded) {
+    NemoChonkHybridDraftPlan p{};
+    if (k_req <= 0) return p;
+    int ng = std::max(0, std::min(ngram_hits, k_req));
+    p.use_ngram = ng;
+    p.run_mtp = mtp_loaded ? (k_req - ng) : 0;
+    p.total_drafts = p.use_ngram + p.run_mtp;
+    return p;
+}
+
+inline bool nemochonk_batch_graph_eligible(
+    int B,
+    int max_slots,
+    bool use_cuda_graph,
+    bool has_cold_moe,
+    bool need_full_logits) {
+    return use_cuda_graph && !has_cold_moe && !need_full_logits && B >= 1 && B <= max_slots;
 }
 
 }

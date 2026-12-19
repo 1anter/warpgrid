@@ -140,10 +140,13 @@ __global__ void nemochonk_indexer_k_norm_cache_write_kernel(
     const int32_t* __restrict__ d_pos,
     int head_dim,
     float eps,
-    float amax_floor) {
+    float amax_floor,
+    uint8_t* const* __restrict__ k_cache_ptrs,
+    const int32_t* __restrict__ d_slots) {
     int t = blockIdx.x;
     int lane = threadIdx.x;
-    int pos = (d_pos ? d_pos[0] : start_pos) + t;
+    int pos = d_slots ? d_pos[t] : ((d_pos ? d_pos[0] : start_pos) + t);
+    uint8_t* base_cache = d_slots ? k_cache_ptrs[d_slots[t]] : k_cache;
 
     const __nv_bfloat16* src = k + (int64_t)t * head_dim;
     float vals[4];
@@ -181,7 +184,7 @@ __global__ void nemochonk_indexer_k_norm_cache_write_kernel(
     float k_scale = dsa_ue8m0_scale(amax, amax_floor);
     float inv_scale = (k_scale == 0.0f) ? 0.0f : (1.0f / k_scale);
 
-    uint8_t* dst = k_cache + (int64_t)pos * kNemoChonkIndexerRowBytes;
+    uint8_t* dst = base_cache + (int64_t)pos * kNemoChonkIndexerRowBytes;
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
         int c = lane + i * 32;
@@ -204,16 +207,19 @@ __global__ void nemochonk_indexer_score_kernel(
     int n_heads,
     int head_dim,
     int topk,
-    int max_seq_len) {
+    int max_seq_len,
+    uint8_t* const* __restrict__ k_cache_ptrs,
+    const int32_t* __restrict__ d_slots) {
     int t = blockIdx.y;
-    int pos = (d_pos ? d_pos[0] : start_pos) + t;
+    int pos = d_slots ? d_pos[t] : ((d_pos ? d_pos[0] : start_pos) + t);
     int seq_len = pos + 1;
     if (seq_len <= topk) return;
 
     int j = blockIdx.x * blockDim.x + threadIdx.x;
     if (j >= seq_len) return;
 
-    const uint8_t* k_row = k_cache + (int64_t)j * kNemoChonkIndexerRowBytes;
+    const uint8_t* base_cache = d_slots ? k_cache_ptrs[d_slots[t]] : k_cache;
+    const uint8_t* k_row = base_cache + (int64_t)j * kNemoChonkIndexerRowBytes;
     float s_k = *reinterpret_cast<const float*>(k_row + head_dim);
     float total = 0.0f;
 
@@ -237,9 +243,10 @@ __global__ void nemochonk_indexer_select_topk_kernel(
     int start_pos,
     const int32_t* __restrict__ d_pos,
     int topk,
-    int max_seq_len) {
+    int max_seq_len,
+    const int32_t* __restrict__ d_slots) {
     int t = blockIdx.x;
-    int pos = (d_pos ? d_pos[0] : start_pos) + t;
+    int pos = d_slots ? d_pos[t] : ((d_pos ? d_pos[0] : start_pos) + t);
     int seq_len = pos + 1;
     int32_t* out = topk_indices + (int64_t)t * topk;
 
@@ -351,12 +358,15 @@ __global__ void nemochonk_kv_fp8_cache_write_kernel(
     int start_pos,
     const int32_t* __restrict__ d_pos,
     int head_dim,
-    float amax_floor) {
+    float amax_floor,
+    uint8_t* const* __restrict__ kv_cache_ptrs,
+    const int32_t* __restrict__ d_slots) {
     int t = blockIdx.x;
     int lane = threadIdx.x;
-    int pos = (d_pos ? d_pos[0] : start_pos) + t;
+    int pos = d_slots ? d_pos[t] : ((d_pos ? d_pos[0] : start_pos) + t);
+    uint8_t* base_cache = d_slots ? kv_cache_ptrs[d_slots[t]] : kv_cache;
 
-    uint8_t* row = kv_cache + (int64_t)pos * kNemoChonkKvRowBytes;
+    uint8_t* row = base_cache + (int64_t)pos * kNemoChonkKvRowBytes;
     float* scales = reinterpret_cast<float*>(row + 2 * head_dim);
     constexpr int kGroup = 128;
 
@@ -396,11 +406,14 @@ __global__ void nemochonk_sparse_mqa_attn_kernel(
     int n_heads,
     int head_dim,
     int topk,
-    float scale) {
+    float scale,
+    uint8_t* const* __restrict__ kv_cache_ptrs,
+    const int32_t* __restrict__ d_slots) {
     int h = blockIdx.x;
     int t = blockIdx.y;
     int lane = threadIdx.x;
 
+    const uint8_t* base_cache = d_slots ? kv_cache_ptrs[d_slots[t]] : kv_cache;
     const __nv_bfloat16* q_row = q + ((int64_t)t * n_heads + h) * head_dim;
     const int32_t* idx_row = topk_indices + (int64_t)t * topk;
 
@@ -418,8 +431,8 @@ __global__ void nemochonk_sparse_mqa_attn_kernel(
 
     for (int step = 0; step < topk; ++step) {
         int32_t j = idx_row[step];
-        if (j < 0) continue;
-        const uint8_t* row = kv_cache + (int64_t)j * kNemoChonkKvRowBytes;
+        if (j < 0) break;
+        const uint8_t* row = base_cache + (int64_t)j * kNemoChonkKvRowBytes;
         const float* scales = reinterpret_cast<const float*>(row + 2 * head_dim);
         float sk0 = scales[0];
         float sk1 = scales[1];
@@ -502,9 +515,11 @@ void launch_nemochonk_indexer_k_norm_cache_write(
     int head_dim,
     float eps,
     float amax_floor,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    uint8_t* const* k_cache_ptrs,
+    const int32_t* d_slots) {
     nemochonk_indexer_k_norm_cache_write_kernel<<<T, 32, 0, stream>>>(
-        k, k_norm_w, k_norm_b, k_cache, start_pos, d_pos, head_dim, eps, amax_floor);
+        k, k_norm_w, k_norm_b, k_cache, start_pos, d_pos, head_dim, eps, amax_floor, k_cache_ptrs, d_slots);
 }
 
 void launch_nemochonk_indexer_score_topk(
@@ -520,15 +535,17 @@ void launch_nemochonk_indexer_score_topk(
     int head_dim,
     int topk,
     int max_seq_len,
-    cudaStream_t stream) {
-    int max_pos = d_pos ? max_seq_len : (start_pos + T);
+    cudaStream_t stream,
+    uint8_t* const* k_cache_ptrs,
+    const int32_t* d_slots) {
+    int max_pos = (d_pos || d_slots) ? max_seq_len : (start_pos + T);
     if (max_pos > topk) {
         dim3 score_grid((max_pos + 127) / 128, T);
         nemochonk_indexer_score_kernel<<<score_grid, 128, 0, stream>>>(
-            q_fp8, w_scaled, k_cache, score_scratch, start_pos, d_pos, n_heads, head_dim, topk, max_seq_len);
+            q_fp8, w_scaled, k_cache, score_scratch, start_pos, d_pos, n_heads, head_dim, topk, max_seq_len, k_cache_ptrs, d_slots);
     }
     nemochonk_indexer_select_topk_kernel<<<T, 256, 0, stream>>>(
-        score_scratch, topk_indices, start_pos, d_pos, topk, max_seq_len);
+        score_scratch, topk_indices, start_pos, d_pos, topk, max_seq_len, d_slots);
 }
 
 void launch_nemochonk_kv_fp8_cache_write(
@@ -540,9 +557,11 @@ void launch_nemochonk_kv_fp8_cache_write(
     const int32_t* d_pos,
     int head_dim,
     float amax_floor,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    uint8_t* const* kv_cache_ptrs,
+    const int32_t* d_slots) {
     nemochonk_kv_fp8_cache_write_kernel<<<T, 32, 0, stream>>>(
-        k, v, kv_cache, start_pos, d_pos, head_dim, amax_floor);
+        k, v, kv_cache, start_pos, d_pos, head_dim, amax_floor, kv_cache_ptrs, d_slots);
 }
 
 void launch_nemochonk_sparse_mqa_attn(
@@ -555,10 +574,12 @@ void launch_nemochonk_sparse_mqa_attn(
     int head_dim,
     int topk,
     float scale,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    uint8_t* const* kv_cache_ptrs,
+    const int32_t* d_slots) {
     dim3 grid(n_heads, T);
     nemochonk_sparse_mqa_attn_kernel<<<grid, 32, 0, stream>>>(
-        q, kv_cache, topk_indices, out, n_heads, head_dim, topk, scale);
+        q, kv_cache, topk_indices, out, n_heads, head_dim, topk, scale, kv_cache_ptrs, d_slots);
 }
 
 } // namespace ink

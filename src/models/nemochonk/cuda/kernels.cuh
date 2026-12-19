@@ -64,6 +64,57 @@ void launch_nemochonk_mxfp8_linear(
     int K,
     cudaStream_t stream);
 
+void launch_nemochonk_mxfp8_linear_f32(
+    const __nv_bfloat16* x,
+    const uint8_t* W_fp8,
+    const float* W_scale_f32,
+    const uint8_t* W_scale_u8,
+    float* y,
+    int T,
+    int N,
+    int K,
+    cudaStream_t stream);
+
+void launch_nemochonk_mxfp8_dequant_bf16(
+    const uint8_t* W_fp8,
+    const float* W_scale_f32,
+    const uint8_t* W_scale_u8,
+    __nv_bfloat16* out_bf16,
+    int N,
+    int K,
+    cudaStream_t stream);
+
+void launch_nemochonk_gdp_conv1d_silu_batch(
+    const __nv_bfloat16* x_in,
+    const __nv_bfloat16* w_conv,
+    __nv_bfloat16* const* conv_state_ptrs,
+    const int32_t* d_slots,
+    __nv_bfloat16* x_out,
+    int B,
+    int C,
+    int kernel_size,
+    cudaStream_t stream);
+
+void launch_nemochonk_gdp_recurrence_batch(
+    const __nv_bfloat16* q,
+    const __nv_bfloat16* k,
+    const __nv_bfloat16* v,
+    const __nv_bfloat16* decay_in,
+    const __nv_bfloat16* beta_in,
+    const float* A_log,
+    const float* dt_bias,
+    float* const* ssm_state_ptrs,
+    const int32_t* d_slots,
+    __nv_bfloat16* out,
+    int B,
+    int n_heads,
+    int d_k,
+    int d_v,
+    int num_householder,
+    bool has_lower_bound,
+    float lower_bound,
+    cudaStream_t stream);
+
 void launch_nemochonk_gdp_conv1d_silu(
     const __nv_bfloat16* x_in,
     const __nv_bfloat16* w_conv,

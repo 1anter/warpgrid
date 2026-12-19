@@ -41,7 +41,9 @@ void launch_nemochonk_indexer_k_norm_cache_write(
     int head_dim,
     float eps,
     float amax_floor,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    uint8_t* const* k_cache_ptrs = nullptr,
+    const int32_t* d_slots = nullptr);
 
 void launch_nemochonk_indexer_score_topk(
     const uint8_t* q_fp8,
@@ -56,7 +58,9 @@ void launch_nemochonk_indexer_score_topk(
     int head_dim,
     int topk,
     int max_seq_len,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    uint8_t* const* k_cache_ptrs = nullptr,
+    const int32_t* d_slots = nullptr);
 
 void launch_nemochonk_kv_fp8_cache_write(
     const __nv_bfloat16* k,
@@ -67,7 +71,9 @@ void launch_nemochonk_kv_fp8_cache_write(
     const int32_t* d_pos,
     int head_dim,
     float amax_floor,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    uint8_t* const* kv_cache_ptrs = nullptr,
+    const int32_t* d_slots = nullptr);
 
 void launch_nemochonk_sparse_mqa_attn(
     const __nv_bfloat16* q,
@@ -79,6 +85,8 @@ void launch_nemochonk_sparse_mqa_attn(
     int head_dim,
     int topk,
     float scale,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    uint8_t* const* kv_cache_ptrs = nullptr,
+    const int32_t* d_slots = nullptr);
 
 } // namespace ink
