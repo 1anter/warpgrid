@@ -951,7 +951,7 @@ class OpenAIServer : public HttpServerBase {
                     if (force_verify_k > 0) {
                         verify_k = std::min(cur_k, force_verify_k);
                     } else if (vcap_enabled && cur_k > 1) {
-                        float confs[8];
+                        float confs[kMaxDraftTokens];
                         for (int j = 0; j < cur_k; ++j) confs[j] = h_q_dists[j].pre_conf;
                         verify_k = select_vcap_verify_k(1, cur_k, rem, model_.max_batch_tokens, confs, cur_k, r->pos, model_.tp_size, &vcap_cost_tracker);
                     }
@@ -962,7 +962,7 @@ class OpenAIServer : public HttpServerBase {
                     if (force_verify_k > 0) {
                         verify_k = std::min(cur_k, force_verify_k);
                     } else if (vcap_enabled && cur_k > 1) {
-                        float confs[8];
+                        float confs[kMaxDraftTokens];
                         for (int j = 0; j < cur_k; ++j) confs[j] = h_q_dists[j].pre_conf;
                         verify_k = select_vcap_verify_k(1, cur_k, rem, model_.max_batch_tokens, confs, cur_k, r->pos, model_.tp_size, &vcap_cost_tracker);
                     }

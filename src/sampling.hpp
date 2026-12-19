@@ -374,7 +374,7 @@ struct DFlash2SelectParams {
     float top_p;
     int32_t top_k;
     float softcap;
-    float u[8];
+    float u[16];
     uint64_t keyed_seed;
     uint32_t keyed_base_pos;
     int32_t use_keyed_coupling;
