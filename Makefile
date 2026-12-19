@@ -214,14 +214,14 @@ INKLING_CUDA_SRCS := src/models/inkling/cuda/model.cu src/models/inkling/cuda/ke
 QWEN4_CUDA_SRCS := src/models/qwen4/cuda/model.cu src/models/qwen4/cuda/kernels.cu src/models/qwen4/cuda/kv_fp8_kernels.cu src/models/qwen4/cuda/dflash2.cu
 ERGO_CUDA_SRCS := src/models/ergo/cuda/model.cu src/models/ergo/cuda/kernels.cu src/models/ergo/cuda/dspark.cu
 MUSE_GLIMMER_CUDA_SRCS := src/models/muse_glimmer/cuda/model.cu src/models/muse_glimmer/cuda/kernels.cu src/models/muse_glimmer/cuda/dflash2.cu
-NEMOCHONK_CUDA_SRCS := src/models/nemochonk/cuda/model.cu src/models/nemochonk/cuda/kernels.cu src/models/nemochonk/cuda/dsa_kernels.cu
+NEMOCHONK_CUDA_SRCS := src/models/nemochonk/cuda/model.cu src/models/nemochonk/cuda/kernels.cu src/models/nemochonk/cuda/dsa_kernels.cu src/models/nemochonk/cuda/dflash2.cu
 SRCS := src/main.cpp $(INKLING_CUDA_SRCS) $(QWEN4_CUDA_SRCS) $(ERGO_CUDA_SRCS) $(MUSE_GLIMMER_CUDA_SRCS) $(NEMOCHONK_CUDA_SRCS)
 DEEPSEEK_CUDA_SRCS := src/cuda/kernels_gguf.cu src/cuda/kernels_exl3.cu src/cuda/deepseek_v41_cuda.cu
 SRCS += $(DEEPSEEK_CUDA_SRCS)
 
 CUDA_HDRS := src/metal/metal_smallbox.hpp src/models/inkling/cuda/kernels.cuh src/models/inkling/cuda/quant_q3_q2.cuh src/sealkv.cuh src/cpu_moe.hpp src/tier_manager.hpp src/async_io.hpp src/certified_lm_head.hpp src/ngram_suffix_drafter.hpp src/predictive_tier_orchestrator.hpp src/models/inkling/cuda/dspark.hpp src/models/inkling/cuda/vision.hpp src/models/qwen4/cuda/model.hpp src/models/qwen4/cuda/kernels.cuh src/models/qwen4/cuda/kv_fp8_kernels.cuh src/models/qwen4/cuda/dflash2.hpp src/models/qwen4/cuda/tier_manager.hpp src/models/qwen4/qwen4_tier_pool.hpp src/models/ergo/hot_experts.hpp src/models/ergo/cuda/model.hpp src/models/ergo/cuda/kernels.cuh src/models/ergo/cuda/tier_pool.hpp src/models/ergo/cuda/cpu_expert.hpp src/models/ergo/cuda/dspark.hpp src/models/muse_glimmer/cuda/model.hpp src/models/muse_glimmer/cuda/kernels.cuh
 DEEPSEEK_CUDA_HDRS := src/cuda/kernels_gguf.cuh src/cuda/kernels_exl3.cuh src/cuda/deepseek_v41_cuda.hpp src/cuda/deepseek_v41_vision.cuh src/cuda/ds_slot_state_io.cuh src/deepseek_config.hpp src/deepseek_profile.hpp src/deepseek_server.hpp src/ds_tp_comm.hpp src/engram.hpp src/gguf.hpp src/gguf_iq_tables.hpp src/model_backend.hpp
-NEMOCHONK_CUDA_HDRS := src/models/nemochonk/cuda/model.hpp src/models/nemochonk/cuda/kernels.cuh src/models/nemochonk/cuda/dsa_kernels.cuh
+NEMOCHONK_CUDA_HDRS := src/models/nemochonk/cuda/model.hpp src/models/nemochonk/cuda/kernels.cuh src/models/nemochonk/cuda/dsa_kernels.cuh src/models/nemochonk/cuda/dflash2.cuh
 CUDA_HDRS += $(DEEPSEEK_CUDA_HDRS) $(NEMOCHONK_CUDA_HDRS)
 
 all: $(TARGET)
@@ -238,8 +238,8 @@ tests/test_dflash2_cuda: tests/test_dflash2_cuda.cu src/models/inkling/cuda/dspa
 tests/test_cuda_gguf_kernels: tests/test_cuda_gguf_kernels.cu src/cuda/kernels_gguf.cu src/cuda/kernels_gguf.cuh src/cuda/ds_slot_state_io.cuh src/gguf.hpp src/gguf_iq_tables.hpp src/csa2_indexer_tile.hpp
 	$(NVCC) $(CXXFLAGS) $(GENCODE) tests/test_cuda_gguf_kernels.cu src/cuda/kernels_gguf.cu -o tests/test_cuda_gguf_kernels $(LDFLAGS)
 
-tests/test_nemochonk_cuda: tests/test_nemochonk_cuda.cu src/models/nemochonk/cuda/kernels.cu src/models/nemochonk/cuda/dsa_kernels.cu src/cuda/kernels_exl3.cu src/cuda/kernels_exl3.cuh $(NEMOCHONK_CUDA_HDRS) src/models/nemochonk/config.hpp
-	$(NVCC) $(CXXFLAGS) $(GENCODE) tests/test_nemochonk_cuda.cu src/models/nemochonk/cuda/kernels.cu src/models/nemochonk/cuda/dsa_kernels.cu src/cuda/kernels_exl3.cu -o tests/test_nemochonk_cuda $(LDFLAGS)
+tests/test_nemochonk_cuda: tests/test_nemochonk_cuda.cu src/models/nemochonk/cuda/kernels.cu src/models/nemochonk/cuda/dsa_kernels.cu src/models/nemochonk/cuda/dflash2.cu src/cuda/kernels_exl3.cu src/cuda/kernels_exl3.cuh $(NEMOCHONK_CUDA_HDRS) src/models/nemochonk/config.hpp
+	$(NVCC) $(CXXFLAGS) $(GENCODE) tests/test_nemochonk_cuda.cu src/models/nemochonk/cuda/kernels.cu src/models/nemochonk/cuda/dsa_kernels.cu src/models/nemochonk/cuda/dflash2.cu src/cuda/kernels_exl3.cu -o tests/test_nemochonk_cuda $(LDFLAGS)
 
 test: tests/test_host tests/test_dflash2_cuda tests/test_cuda_gguf_kernels tests/test_nemochonk_cuda
 	./tests/test_host

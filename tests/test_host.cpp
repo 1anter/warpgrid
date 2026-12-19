@@ -27224,6 +27224,84 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(plan_16_df2.n_cold >= plan_4.n_cold);
         EXPECT_TRUE(plan_16_df2.n_hot + plan_16_df2.n_dyn_slots <= plan_4.n_hot + plan_4.n_dyn_slots);
     });
+    run_test("nemochonk_dflash2_flash422b_and_tp2_hot_vocab_contract", []() {
+        const std::string flash_df2_js = R"({
+            "architectures": ["DFlash2DraftModel"],
+            "dflash_config": {
+                "block_size": 16,
+                "conv_group_size": 16,
+                "conv_kernel_size": 4,
+                "mask_token_id": 999,
+                "selector_rank": 256,
+                "selector_top_k": 32,
+                "tap_mode": "block_readout",
+                "target_layer_ids": [0, 12, 24, 36, 47]
+            },
+            "draft_vocab_size": 262144,
+            "head_dim": 128,
+            "hidden_size": 5632,
+            "intermediate_size": 22528,
+            "layer_types": [
+                "sliding_attention",
+                "sliding_attention",
+                "sliding_attention",
+                "sliding_attention",
+                "full_attention"
+            ],
+            "no_rope_layers": [4],
+            "num_attention_heads": 44,
+            "num_hidden_layers": 5,
+            "num_key_value_heads": 4,
+            "num_target_layers": 48,
+            "rms_norm_eps": 1e-06,
+            "rope_theta": 10000.0,
+            "sliding_window": 4096,
+            "use_sliding_window": true,
+            "vocab_size": 262144
+        })";
+        auto df2 = ink::NemoChonkDFlash2Config::from_json(json::parse(flash_df2_js));
+        EXPECT_EQ(df2.hidden_size, 5632);
+        EXPECT_EQ(df2.intermediate_size, 22528);
+        EXPECT_EQ(df2.num_heads, 44);
+        EXPECT_EQ(df2.num_kv_heads, 4);
+        EXPECT_EQ(df2.num_heads / df2.num_kv_heads, 11);
+        EXPECT_EQ(df2.head_dim, 128);
+        EXPECT_EQ(df2.dyn_conv_dim(), 2816);
+        EXPECT_EQ(df2.tap_slot_for_block(0), 0);
+        EXPECT_EQ(df2.tap_slot_for_block(47), 4);
+        EXPECT_EQ(df2.tap_slot_for_block(39), -1);
+        EXPECT_TRUE(df2.layer_uses_rope(3));
+        EXPECT_TRUE(!df2.layer_uses_rope(4));
+        EXPECT_EQ(df2.layer_window(0), 4096);
+        EXPECT_EQ(df2.layer_window(4), 0);
+
+        EXPECT_EQ(ink::nemochonk_dflash2_tp_hot_vocab_size(262144, 262144, 65536), 65536);
+        EXPECT_EQ(ink::nemochonk_dflash2_tp_hot_vocab_size(262144, 262144, 0), 262144);
+        EXPECT_EQ(ink::nemochonk_dflash2_tp_hot_vocab_size(262144, 131072, 65536), 65536);
+        EXPECT_EQ(ink::nemochonk_dflash2_tp_hot_vocab_size(262144, 131072, 0), 131072);
+        EXPECT_EQ(ink::nemochonk_dflash2_tp_hot_vocab_size(262144, 131072, 200000), 131072);
+
+        namespace fs = std::filesystem;
+        const fs::path base = fs::temp_directory_path() / "wg_test_nc_df2_detect";
+        std::error_code ec;
+        fs::remove_all(base, ec);
+        const fs::path df2_d = base / "df2";
+        const fs::path mtp_d = base / "mtp";
+        fs::create_directories(df2_d);
+        fs::create_directories(mtp_d);
+        {
+            std::ofstream f(df2_d / "config.json");
+            f << flash_df2_js;
+        }
+        {
+            std::ofstream f(mtp_d / "params.json");
+            f << R"({"mtp":{"depth":3}})";
+        }
+        EXPECT_TRUE(ink::NemoChonkDFlash2Config::is_dflash2_dir(df2_d.string()));
+        EXPECT_TRUE(!ink::NemoChonkDFlash2Config::is_dflash2_dir(mtp_d.string()));
+        EXPECT_TRUE(!ink::NemoChonkDFlash2Config::is_dflash2_dir(""));
+        fs::remove_all(base, ec);
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

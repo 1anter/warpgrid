@@ -1067,6 +1067,30 @@ struct NemoChonkDFlash2Config {
         return c;
     }
 
+    static bool is_dflash2_dir(const std::string& df2_dir) {
+        if (df2_dir.empty()) return false;
+        std::error_code ec;
+        const std::string path = df2_dir + "/config.json";
+        if (!std::filesystem::is_regular_file(path, ec)) return false;
+        std::ifstream f(path, std::ios::binary);
+        if (!f) return false;
+        std::stringstream ss;
+        ss << f.rdbuf();
+        try {
+            auto root = json::parse(ss.str());
+            if (!root.is_object()) return false;
+            if (root.contains("dflash_config") && root["dflash_config"].is_object()) return true;
+            if (root.contains("architectures") && root["architectures"].is_array()) {
+                for (const auto& a : root["architectures"].arr) {
+                    if (a.as_str() == "DFlash2DraftModel") return true;
+                }
+            }
+            return false;
+        } catch (...) {
+            return false;
+        }
+    }
+
     static NemoChonkDFlash2Config load_from_dir(const std::string& df2_dir) {
         std::ifstream f(df2_dir + "/config.json");
         if (!f) throw std::runtime_error("Cannot open NemoChonk DFlash2 config.json: " + df2_dir);
@@ -1078,6 +1102,12 @@ struct NemoChonkDFlash2Config {
 
 inline int nemochonk_dflash2_hot_vocab_size(int target_vocab_size, int requested_hot_vocab) {
     if (requested_hot_vocab <= 0 || requested_hot_vocab >= target_vocab_size) return target_vocab_size;
+    return requested_hot_vocab;
+}
+
+inline int nemochonk_dflash2_tp_hot_vocab_size(int target_vocab_size, int vocab_local, int requested_hot_vocab) {
+    const int cap = std::min(target_vocab_size, std::max(1, vocab_local));
+    if (requested_hot_vocab <= 0 || requested_hot_vocab >= cap) return cap;
     return requested_hot_vocab;
 }
 

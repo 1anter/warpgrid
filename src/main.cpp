@@ -2423,7 +2423,13 @@ int main(int argc, char** argv) {
 #if defined(WARPGRID_METAL) || defined(WARPGRID_ROCM)
             nmodel.dflash2_dir = dflash2_dir;
 #else
-            nmodel.mtp_model_dir = dflash2_dir;
+            if (!dflash2_dir.empty()) {
+                if (ink::NemoChonkDFlash2Config::is_dflash2_dir(dflash2_dir)) {
+                    nmodel.dflash2_dir = dflash2_dir;
+                } else {
+                    nmodel.mtp_model_dir = dflash2_dir;
+                }
+            }
 #endif
             nmodel.draft_k = (draft_k > 0) ? draft_k : (!dflash2_dir.empty() ? 3 : 0);
             nmodel.fast_fp8 = dense_nvfp4 || head_nvfp4;
@@ -2547,7 +2553,13 @@ int main(int argc, char** argv) {
 #if defined(WARPGRID_ROCM)
             nmodel.dflash2_dir = dflash2_dir;
 #else
-            nmodel.mtp_model_dir = dflash2_dir;
+            if (!dflash2_dir.empty()) {
+                if (ink::NemoChonkDFlash2Config::is_dflash2_dir(dflash2_dir)) {
+                    nmodel.dflash2_dir = dflash2_dir;
+                } else {
+                    nmodel.mtp_model_dir = dflash2_dir;
+                }
+            }
 #endif
             nmodel.draft_k = (draft_k > 0) ? draft_k : (!dflash2_dir.empty() ? 3 : 0);
             nmodel.fast_fp8 = dense_nvfp4 || head_nvfp4;
