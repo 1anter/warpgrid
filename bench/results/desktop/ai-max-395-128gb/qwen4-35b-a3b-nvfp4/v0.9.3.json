@@ -1,0 +1,75 @@
+{
+  "box": "ai-max-395-128gb",
+  "build": "qwen4-35b-a3b-nvfp4",
+  "corpus_digest": "ce76f5db98f2e215137ea44534c1cd5345d47133f9733e0c3c18869d008754d4",
+  "measured_at": "2026-12-18",
+  "notes": [
+    "Beelink AMD Ryzen AI Max+ 395 (Radeon 8060S, gfx1151, 96 GiB UMA VRAM), ROCm 7.2.4, MAX_SEQ_LEN=262144, MAX_SLOTS=4, --fast-fp8 --draft-k 3 --spec-ngram (Hybrid N-gram + DFlash2).",
+    "Default lossless BF16 KV: 68.2 tok/s prose (temp=0.0), 73.0 tok/s code (temp=0.0), 64.65 tok/s code (temp=1.0 sampled), 87.95 tok/s warmup QA, 84.23 tok/s c=4 aggregate, 65.09 tok/s decode + 1,317 tok/s prefill at 37K context (48.40 tok/s / 387 ms TTFT cached at temp=1.0), 15.17 s cold load.",
+    "Opt-in FP8 E4M3 KV (--kv-dtype fp8): 100.52 tok/s warmup QA, 76.08 tok/s code (temp=0.0), 65.54 tok/s code (temp=1.0 sampled), 81.19 tok/s c=4 aggregate, 1.91x RadixPrefixCache capacity (12,157 vs 6,355 blocks in 8 GiB)."
+  ],
+  "provenance": "legacy",
+  "runs": [
+    {
+      "concurrency": 1,
+      "method": "cli",
+      "metrics": {
+        "decode_tok_s": 67.38
+      },
+      "mode": "fast-fp8+dflash2",
+      "shape": {
+        "output_tokens": 256,
+        "prompt_tokens": "~64"
+      },
+      "workload": "prose"
+    },
+    {
+      "concurrency": 1,
+      "method": "sse",
+      "metrics": {
+        "decode_tok_s": 68.2,
+        "load_s": 15.17
+      },
+      "mode": "fast-fp8+dflash2",
+      "shape": {
+        "output_tokens": 256,
+        "prompt_tokens": "~64"
+      },
+      "workload": "prose"
+    },
+    {
+      "concurrency": 1,
+      "method": "sse",
+      "metrics": {
+        "decode_tok_s": 73.0,
+        "prefill_tok_s": 1317.0
+      },
+      "mode": "fast-fp8+dflash2",
+      "shape": {
+        "output_tokens": 256,
+        "prompt_tokens": "64 / 37,079"
+      },
+      "workload": "code"
+    },
+    {
+      "concurrency": 4,
+      "method": "sse",
+      "metrics": {
+        "sse_wall_tok_s": 84.23
+      },
+      "mode": "fast-fp8+dflash2",
+      "shape": {
+        "output_tokens": 256,
+        "prompt_tokens": "~64"
+      },
+      "workload": "code"
+    }
+  ],
+  "schema": 1,
+  "source": "Strix Halo gfx1151 Wave-1 & Wave-2 live ROCm 7.2.4 benchmarks (PR #177 + PR #178)",
+  "suite_version": 1,
+  "warpgrid": {
+    "commit": "7abf697",
+    "version": "v0.9.3"
+  }
+}
