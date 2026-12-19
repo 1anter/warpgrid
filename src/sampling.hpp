@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <random>
+#include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -261,16 +263,64 @@ struct ThinkingBudgetTracker {
     int32_t end_message_id = -1;
     bool in_thinking = false;
     int thinking_tokens = 0;
+    bool muse_mode = false;
+    int32_t muse_start_id = -1;
+    int32_t muse_message_id = -1;
+    bool muse_in_header = false;
+    std::string muse_hdr_buf;
+    std::function<std::string(int32_t)> muse_decode;
 
     void configure(int32_t think_start, int32_t think_end, int32_t end_msg, bool starts_in_thinking) {
+        muse_mode = false;
+        muse_in_header = false;
+        muse_hdr_buf.clear();
+        muse_decode = nullptr;
         thinking_id = think_start;
         end_message_id = (think_end >= 0) ? think_end : end_msg;
         in_thinking = starts_in_thinking && (thinking_id >= 0) && (end_message_id >= 0);
         thinking_tokens = 0;
     }
 
+    void configure_muse(int32_t start_id, int32_t msg_id, int32_t eom_id,
+                        std::function<std::string(int32_t)> decode_fn) {
+        muse_mode = (msg_id >= 0 && eom_id >= 0);
+        muse_start_id = start_id;
+        muse_message_id = msg_id;
+        end_message_id = eom_id;
+        thinking_id = msg_id;
+        muse_in_header = muse_mode;
+        muse_hdr_buf.clear();
+        muse_decode = std::move(decode_fn);
+        in_thinking = false;
+        thinking_tokens = 0;
+    }
+
     void on_token(int32_t tid) {
-        if (budget <= 0 || thinking_id < 0 || end_message_id < 0) return;
+        if (budget <= 0) return;
+        if (muse_mode) {
+            if ((muse_start_id >= 0 && tid == muse_start_id) || tid == end_message_id) {
+                in_thinking = false;
+                muse_in_header = true;
+                muse_hdr_buf.clear();
+                return;
+            }
+            if (tid == muse_message_id) {
+                in_thinking = (muse_hdr_buf.find("to=self") != std::string::npos);
+                if (in_thinking) thinking_tokens = 0;
+                muse_in_header = false;
+                muse_hdr_buf.clear();
+                return;
+            }
+            if (muse_in_header) {
+                if (muse_decode) muse_hdr_buf += muse_decode(tid);
+                return;
+            }
+            if (in_thinking) {
+                ++thinking_tokens;
+            }
+            return;
+        }
+        if (thinking_id < 0 || end_message_id < 0) return;
         if (tid == thinking_id) {
             in_thinking = true;
             thinking_tokens = 0;
@@ -324,7 +374,7 @@ struct DFlash2SelectParams {
     float top_p;
     int32_t top_k;
     float softcap;
-    float u[8];
+    float u[16];
     uint64_t keyed_seed;
     uint32_t keyed_base_pos;
     int32_t use_keyed_coupling;

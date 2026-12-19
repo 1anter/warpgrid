@@ -61,7 +61,7 @@ inline std::string format_health_json(bool healthy, const std::string& error = "
     return out;
 }
 
-inline constexpr int kMaxDraftTokens = 8;
+inline constexpr int kMaxDraftTokens = 16;
 
 struct RequestErrorInfo {
     std::string message;

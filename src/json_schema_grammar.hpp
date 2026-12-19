@@ -1678,6 +1678,19 @@ public:
     bool is_constraining() const { return active_ && !waiting_for_trigger_; }
     int32_t trigger_token_id() const { return trigger_token_id_; }
 
+    void configure_muse_header(int32_t start_id, int32_t msg_id, int32_t eom_id) {
+        muse_mode_ = (msg_id >= 0);
+        muse_start_id_ = start_id;
+        muse_message_id_ = msg_id;
+        muse_eom_id_ = eom_id;
+        muse_in_header_ = muse_mode_;
+        muse_hdr_buf_.clear();
+        if (muse_mode_) {
+            waiting_for_trigger_ = true;
+            trigger_token_id_ = msg_id;
+        }
+    }
+
     bool is_accepting() const {
         if (!active_) return false;
         for (const auto& t : state_.threads) {
@@ -1708,6 +1721,26 @@ public:
     void on_token(int32_t token_id) {
         if (!active_) return;
         if (waiting_for_trigger_) {
+            if (muse_mode_) {
+                if ((muse_start_id_ >= 0 && token_id == muse_start_id_) ||
+                    (muse_eom_id_ >= 0 && token_id == muse_eom_id_)) {
+                    muse_in_header_ = true;
+                    muse_hdr_buf_.clear();
+                    return;
+                }
+                if (token_id == muse_message_id_) {
+                    if (muse_hdr_buf_.find("to=self") == std::string::npos) {
+                        waiting_for_trigger_ = false;
+                    }
+                    muse_in_header_ = false;
+                    muse_hdr_buf_.clear();
+                    return;
+                }
+                if (muse_in_header_ && vocab_) {
+                    muse_hdr_buf_ += vocab_->token_bytes(token_id);
+                }
+                return;
+            }
             if (branch_ == BranchState::Choice && is_tool_opener_token(token_id)) {
                 release_to_tool_call();
                 return;
@@ -2033,6 +2066,12 @@ private:
     bool active_ = false;
     bool waiting_for_trigger_ = false;
     int32_t trigger_token_id_ = -1;
+    bool muse_mode_ = false;
+    int32_t muse_start_id_ = -1;
+    int32_t muse_message_id_ = -1;
+    int32_t muse_eom_id_ = -1;
+    bool muse_in_header_ = false;
+    std::string muse_hdr_buf_;
     BranchState branch_ = BranchState::JsonLocked;
     std::vector<int32_t> tool_opener_token_ids_;
     std::vector<std::string> tool_opener_prefixes_;
@@ -2218,9 +2257,13 @@ inline std::unique_ptr<JsonSchemaMatcher> build_request_grammar_matcher(
     if (allow_tool_call) {
         collect_tool_call_openers(tok, tool_ids, tool_prefixes);
     }
-    return std::make_unique<JsonSchemaMatcher>(
+    auto matcher = std::make_unique<JsonSchemaMatcher>(
         std::move(compiled), vocab, wait_for_trigger, trigger_id,
         std::move(tool_ids), std::move(tool_prefixes));
+    if (tok.chat_template == Tokenizer::ChatTemplate::MuseGlimmer && tok.muse_message_id >= 0) {
+        matcher->configure_muse_header(tok.muse_start_id, tok.muse_message_id, tok.muse_eom_id);
+    }
+    return matcher;
 }
 
 }
