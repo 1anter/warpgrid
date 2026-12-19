@@ -864,6 +864,98 @@ inline NemoChonkColdMoePlan nemochonk_auto_cold_moe_plan(
         tp.e_count, eff_pct, cfg.moe.expert_hidden_dim, cfg.moe.expert_latent_dim, dyn_fit);
 }
 
+inline float nemochonk_f16_bits_to_f32(uint16_t h) {
+    uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
+    uint32_t exp = (uint32_t)(h >> 10) & 0x1Fu;
+    uint32_t mant = (uint32_t)(h & 0x03FFu);
+    uint32_t u = 0;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            u = sign;
+        } else {
+            exp = 1u;
+            while ((mant & 0x0400u) == 0u) {
+                mant <<= 1;
+                --exp;
+            }
+            mant &= 0x03FFu;
+            u = sign | ((exp + 112u) << 23) | (mant << 13);
+        }
+    } else if (exp == 31u) {
+        u = sign | 0x7F800000u | (mant << 13);
+    } else {
+        u = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+inline uint16_t nemochonk_f32_to_bf16_bits(float f) {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, sizeof(u));
+    uint32_t lsb = (u >> 16) & 1u;
+    return (uint16_t)((u + 0x7FFFu + lsb) >> 16);
+}
+
+inline size_t nemochonk_exl3_trellis_bytes(int rows, int cols, uint32_t bits) {
+    if (rows <= 0 || cols <= 0 || (rows & 15) != 0 || (cols & 15) != 0 || bits == 0u) return 0u;
+    return (size_t)(cols / 16) * (size_t)(rows / 16) * (size_t)(bits * 32u);
+}
+
+inline bool nemochonk_exl3_dims_aligned(int full_rows, int full_cols, int slice_start, int slice_count) {
+    if (full_rows <= 0 || full_cols <= 0 || slice_start < 0 || slice_count <= 0) return false;
+    return ((full_rows & 127) == 0) && ((full_cols & 127) == 0) &&
+           ((slice_start & 127) == 0) && ((slice_count & 127) == 0);
+}
+
+inline void nemochonk_exl3_slice_trellis_rows(
+    const uint8_t* full_trellis,
+    int full_rows,
+    int cols,
+    uint32_t bits,
+    int row_start,
+    int local_rows,
+    std::vector<uint8_t>& out) {
+    if (!nemochonk_exl3_dims_aligned(full_rows, cols, row_start, local_rows) ||
+        row_start + local_rows > full_rows) {
+        throw std::runtime_error("NemoChonk EXL3 row slice must be 128-aligned and in-bounds");
+    }
+    const size_t tile_bytes = (size_t)bits * 32u;
+    const size_t tk_cnt = (size_t)(cols / 16);
+    const size_t full_row_bytes = (size_t)(full_rows / 16) * tile_bytes;
+    const size_t local_row_bytes = (size_t)(local_rows / 16) * tile_bytes;
+    const size_t col_off = (size_t)(row_start / 16) * tile_bytes;
+    out.resize(tk_cnt * local_row_bytes);
+    for (size_t tk = 0; tk < tk_cnt; ++tk) {
+        std::memcpy(
+            out.data() + tk * local_row_bytes,
+            full_trellis + tk * full_row_bytes + col_off,
+            local_row_bytes);
+    }
+}
+
+inline void nemochonk_exl3_slice_trellis_cols(
+    const uint8_t* full_trellis,
+    int rows,
+    int full_cols,
+    uint32_t bits,
+    int col_start,
+    int local_cols,
+    std::vector<uint8_t>& out) {
+    if (!nemochonk_exl3_dims_aligned(rows, full_cols, col_start, local_cols) ||
+        col_start + local_cols > full_cols) {
+        throw std::runtime_error("NemoChonk EXL3 col slice must be 128-aligned and in-bounds");
+    }
+    const size_t tile_bytes = (size_t)bits * 32u;
+    const size_t full_row_bytes = (size_t)(rows / 16) * tile_bytes;
+    const size_t tk_start = (size_t)(col_start / 16);
+    const size_t tk_local = (size_t)(local_cols / 16);
+    const size_t local_bytes = tk_local * full_row_bytes;
+    out.resize(local_bytes);
+    std::memcpy(out.data(), full_trellis + tk_start * full_row_bytes, local_bytes);
+}
+
 struct NemoChonkDFlash2Config {
     int num_layers = 5;
     int hidden_size = 3072;

@@ -308,4 +308,27 @@ void launch_nemochonk_residual_add_bf16(
     int n_elems,
     cudaStream_t stream);
 
+void launch_nemochonk_rdma_send_bf16_signal(
+    const uint16_t* src,
+    uint16_t* send_arena,
+    uint32_t elems,
+    uint32_t slot_elems,
+    uint32_t slot_mask,
+    uint32_t* d_seq_counter,
+    uint32_t* ctrl_elems,
+    uint32_t* ctrl_doorbell,
+    cudaStream_t stream);
+
+void launch_nemochonk_rdma_wait_add_bf16(
+    const uint16_t* send_arena,
+    const uint16_t* recv_arena,
+    uint16_t* dst,
+    uint32_t elems,
+    uint32_t slot_elems,
+    uint32_t slot_mask,
+    const uint32_t* d_seq_counter,
+    const uint32_t* ctrl_done,
+    const uint32_t* ctrl_abort,
+    cudaStream_t stream);
+
 }

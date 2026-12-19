@@ -48,6 +48,14 @@ void launch_exl3_gemv(const float* x, const uint8_t* trellis,
                       uint32_t M, uint32_t N, uint32_t K, uint32_t bits,
                       cudaStream_t stream, bool n_major = false);
 
+void launch_exl3_gemv_from_bf16(const uint16_t* x_bf16, const uint8_t* trellis,
+                                const uint16_t* suh_f16, const uint16_t* svh_f16,
+                                float* xh_scratch, float* y,
+                                uint32_t M, uint32_t N, uint32_t K, uint32_t bits,
+                                cudaStream_t stream, bool n_major = false);
+
+void preallocate_exl3_scratch(size_t splitk_elems, size_t moe_meta_elems, cudaStream_t stream);
+
 void launch_exl3_gemv_from_xh_f16(const uint16_t* xh_f16, const uint8_t* trellis,
                                   const uint16_t* svh_f16, float* y,
                                   uint32_t M, uint32_t N, uint32_t K, uint32_t bits,
@@ -183,6 +191,17 @@ void launch_exl3_moe_gate_up_swiglu(const float* x,
                                     bool x_is_bf16 = false,
                                     const Exl3FoldedShexp* folded_shexp = nullptr,
                                     const Exl3ParitySplit* parity = nullptr);
+
+void launch_exl3_moe_w1_clamped_relu2(
+    const uint16_t* x_bf16,
+    const uint8_t* w1_trellis, const uint16_t* w1_suh, const uint16_t* w1_svh,
+    uint32_t w1_bits, uint32_t w1_stride_bytes,
+    const int32_t* topk_ids,
+    float* xh_scratch, uint16_t* out_xh_f16,
+    const uint16_t* w2_suh,
+    uint32_t T, uint32_t top_k, uint32_t N, uint32_t K,
+    uint32_t e_start, uint32_t e_count, float clamp_scale,
+    cudaStream_t stream);
 
 void launch_exl3_moe_down_accum(const float* act,
                                 const uint8_t* down_trellis, const uint16_t* down_suh, const uint16_t* down_svh,

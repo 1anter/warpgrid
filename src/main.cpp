@@ -2420,7 +2420,11 @@ int main(int argc, char** argv) {
 #if !defined(WARPGRID_ROCM)
             nmodel.rank_cache_dir = rank_cache_dir;
 #endif
+#if defined(WARPGRID_METAL) || defined(WARPGRID_ROCM)
             nmodel.dflash2_dir = dflash2_dir;
+#else
+            nmodel.mtp_model_dir = dflash2_dir;
+#endif
             nmodel.draft_k = (draft_k > 0) ? draft_k : (!dflash2_dir.empty() ? 3 : 0);
             nmodel.fast_fp8 = dense_nvfp4 || head_nvfp4;
             nmodel.spec_ngram = spec_ngram;
@@ -2430,7 +2434,7 @@ int main(int argc, char** argv) {
 #elif defined(WARPGRID_ROCM)
             int nc_chunk = max_chunk_explicit ? max_chunk : 2048;
 #else
-            int nc_chunk = max_chunk_explicit ? max_chunk : 512;
+            int nc_chunk = max_chunk_explicit ? max_chunk : 2048;
 #endif
             int nc_slots = (bench_mode && !max_slots_explicit) ? 1 : max_slots;
             nmodel.load(model_dir, max_seq, nc_chunk, nc_slots);
@@ -2540,7 +2544,11 @@ int main(int argc, char** argv) {
             nmodel.tp_master = tp_master;
             nmodel.cold_moe_pct = ds_cold_moe.cold_pct;
             nmodel.moe_nvme_dir = ds_cold_moe.nvme_dir;
+#if defined(WARPGRID_ROCM)
             nmodel.dflash2_dir = dflash2_dir;
+#else
+            nmodel.mtp_model_dir = dflash2_dir;
+#endif
             nmodel.draft_k = (draft_k > 0) ? draft_k : (!dflash2_dir.empty() ? 3 : 0);
             nmodel.fast_fp8 = dense_nvfp4 || head_nvfp4;
             nmodel.spec_ngram = spec_ngram;
@@ -2548,7 +2556,7 @@ int main(int argc, char** argv) {
 #ifdef WARPGRID_ROCM
             int nc_chunk = max_chunk_explicit ? max_chunk : 2048;
 #else
-            int nc_chunk = max_chunk_explicit ? max_chunk : 512;
+            int nc_chunk = max_chunk_explicit ? max_chunk : 2048;
 #endif
             int nc_slots = (bench_mode && !max_slots_explicit) ? 1 : max_slots;
             nmodel.load(model_dir, max_seq, nc_chunk, nc_slots);

@@ -89,4 +89,12 @@ void launch_nemochonk_sparse_mqa_attn(
     uint8_t* const* kv_cache_ptrs = nullptr,
     const int32_t* d_slots = nullptr);
 
+void launch_nemochonk_causal_softmax_f32_to_bf16(
+    const float* scores,
+    __nv_bfloat16* probs,
+    int T,
+    int n_heads,
+    float scale,
+    cudaStream_t stream);
+
 } // namespace ink

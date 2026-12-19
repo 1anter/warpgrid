@@ -26873,6 +26873,53 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(!ink::nemochonk_batch_graph_eligible(4, 8, true, true, false));
         EXPECT_TRUE(!ink::nemochonk_batch_graph_eligible(4, 8, true, false, true));
     });
+    run_test("nemochonk_exl3_f16_conversion_and_tp_sharding", []() {
+        EXPECT_TRUE(std::fabs(ink::nemochonk_f16_bits_to_f32(0x0000u) - 0.0f) < 1e-7f);
+        EXPECT_TRUE(std::fabs(ink::nemochonk_f16_bits_to_f32(0x3C00u) - 1.0f) < 1e-6f);
+        EXPECT_TRUE(std::fabs(ink::nemochonk_f16_bits_to_f32(0xC100u) - (-2.5f)) < 1e-6f);
+        EXPECT_TRUE(std::fabs(ink::nemochonk_f16_bits_to_f32(0x7BFFu) - 65504.0f) < 1e-2f);
+        EXPECT_TRUE(ink::nemochonk_f16_bits_to_f32(0x0001u) > 0.0f);
+        EXPECT_TRUE(std::isinf(ink::nemochonk_f16_bits_to_f32(0x7C00u)));
+
+        uint16_t b1 = ink::nemochonk_f32_to_bf16_bits(1.5f);
+        EXPECT_EQ(b1, (uint16_t)0x3FC0u);
+
+        EXPECT_EQ(ink::nemochonk_exl3_trellis_bytes(7168, 1536, 3u), (size_t)(1536 / 16) * (7168 / 16) * 96u);
+        EXPECT_EQ(ink::nemochonk_exl3_trellis_bytes(5632, 5632, 5u), (size_t)(5632 / 16) * (5632 / 16) * 160u);
+        EXPECT_EQ(ink::nemochonk_exl3_trellis_bytes(131072, 5632, 6u), (size_t)(5632 / 16) * (131072 / 16) * 192u);
+
+        EXPECT_TRUE(ink::nemochonk_exl3_dims_aligned(256, 256, 0, 128));
+        EXPECT_TRUE(!ink::nemochonk_exl3_dims_aligned(256, 256, 64, 128));
+        EXPECT_TRUE(!ink::nemochonk_exl3_dims_aligned(200, 256, 0, 128));
+
+        const int full_N = 256, full_K = 256;
+        const uint32_t bits = 5u;
+        const size_t full_bytes = ink::nemochonk_exl3_trellis_bytes(full_N, full_K, bits);
+        std::vector<uint8_t> full_t(full_bytes);
+        for (size_t i = 0; i < full_bytes; ++i) full_t[i] = (uint8_t)((i * 37u + 11u) & 0xFFu);
+
+        std::vector<uint8_t> r0, r1;
+        ink::nemochonk_exl3_slice_trellis_rows(full_t.data(), full_N, full_K, bits, 0, 128, r0);
+        ink::nemochonk_exl3_slice_trellis_rows(full_t.data(), full_N, full_K, bits, 128, 128, r1);
+        EXPECT_EQ(r0.size(), full_bytes / 2u);
+        EXPECT_EQ(r1.size(), full_bytes / 2u);
+        const size_t tile_bytes = (size_t)bits * 32u;
+        const size_t tk_cnt = (size_t)(full_K / 16);
+        const size_t full_row_b = (size_t)(full_N / 16) * tile_bytes;
+        const size_t half_row_b = full_row_b / 2u;
+        for (size_t tk = 0; tk < tk_cnt; ++tk) {
+            EXPECT_EQ(std::memcmp(r0.data() + tk * half_row_b, full_t.data() + tk * full_row_b, half_row_b), 0);
+            EXPECT_EQ(std::memcmp(r1.data() + tk * half_row_b, full_t.data() + tk * full_row_b + half_row_b, half_row_b), 0);
+        }
+
+        std::vector<uint8_t> c0, c1;
+        ink::nemochonk_exl3_slice_trellis_cols(full_t.data(), full_N, full_K, bits, 0, 128, c0);
+        ink::nemochonk_exl3_slice_trellis_cols(full_t.data(), full_N, full_K, bits, 128, 128, c1);
+        EXPECT_EQ(c0.size(), full_bytes / 2u);
+        EXPECT_EQ(c1.size(), full_bytes / 2u);
+        EXPECT_EQ(std::memcmp(c0.data(), full_t.data(), full_bytes / 2u), 0);
+        EXPECT_EQ(std::memcmp(c1.data(), full_t.data() + full_bytes / 2u, full_bytes / 2u), 0);
+    });
     run_test("nemochonk_phase5_flash_cold_moe_and_263k_budget", []() {
         const std::string flash_js = R"({
             "dim": 5632,

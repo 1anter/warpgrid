@@ -238,8 +238,8 @@ tests/test_dflash2_cuda: tests/test_dflash2_cuda.cu src/models/inkling/cuda/dspa
 tests/test_cuda_gguf_kernels: tests/test_cuda_gguf_kernels.cu src/cuda/kernels_gguf.cu src/cuda/kernels_gguf.cuh src/cuda/ds_slot_state_io.cuh src/gguf.hpp src/gguf_iq_tables.hpp src/csa2_indexer_tile.hpp
 	$(NVCC) $(CXXFLAGS) $(GENCODE) tests/test_cuda_gguf_kernels.cu src/cuda/kernels_gguf.cu -o tests/test_cuda_gguf_kernels $(LDFLAGS)
 
-tests/test_nemochonk_cuda: tests/test_nemochonk_cuda.cu src/models/nemochonk/cuda/kernels.cu src/models/nemochonk/cuda/dsa_kernels.cu $(NEMOCHONK_CUDA_HDRS) src/models/nemochonk/config.hpp
-	$(NVCC) $(CXXFLAGS) $(GENCODE) tests/test_nemochonk_cuda.cu src/models/nemochonk/cuda/kernels.cu src/models/nemochonk/cuda/dsa_kernels.cu -o tests/test_nemochonk_cuda $(LDFLAGS)
+tests/test_nemochonk_cuda: tests/test_nemochonk_cuda.cu src/models/nemochonk/cuda/kernels.cu src/models/nemochonk/cuda/dsa_kernels.cu src/cuda/kernels_exl3.cu src/cuda/kernels_exl3.cuh $(NEMOCHONK_CUDA_HDRS) src/models/nemochonk/config.hpp
+	$(NVCC) $(CXXFLAGS) $(GENCODE) tests/test_nemochonk_cuda.cu src/models/nemochonk/cuda/kernels.cu src/models/nemochonk/cuda/dsa_kernels.cu src/cuda/kernels_exl3.cu -o tests/test_nemochonk_cuda $(LDFLAGS)
 
 test: tests/test_host tests/test_dflash2_cuda tests/test_cuda_gguf_kernels tests/test_nemochonk_cuda
 	./tests/test_host
