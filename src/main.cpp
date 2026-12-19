@@ -11,6 +11,7 @@
 #else
 #include "models/qwen4/cuda/model.hpp"
 #include "models/ergo/cuda/model.hpp"
+#include "models/nemochonk/cuda/model.hpp"
 #include "cuda/deepseek_v41_cuda.hpp"
 #include "deepseek_server.hpp"
 #endif
@@ -2378,6 +2379,110 @@ int main(int argc, char** argv) {
             server.set_prefill_scout(scout_cfg);
             ink::SignalShutdownGuard sig_guard(server);
             server.run();
+            return 0;
+        }
+        if (ink::NemoChonkConfig::is_nemochonk_model_dir(model_dir)) {
+            if (served_name == "Inkling-2-Mini") served_name = "NemoChonk";
+            ink::Tokenizer tok;
+            std::string tok_path = model_dir + "/tekken.json";
+            tok.load_tekken(tok_path);
+            tok.set_chat_template(ink::Tokenizer::ChatTemplate::Mistral5);
+
+            ink::NemoChonkModel nmodel;
+            nmodel.tp_size = tp_size;
+            nmodel.tp_rank = tp_rank;
+            nmodel.tp_master = tp_master;
+            nmodel.cold_moe_pct = ds_cold_moe.cold_pct;
+            nmodel.moe_nvme_dir = ds_cold_moe.nvme_dir;
+            nmodel.draft_k = draft_k;
+            nmodel.fast_fp8 = dense_nvfp4 || head_nvfp4;
+            nmodel.spec_ngram = spec_ngram;
+            nmodel.use_cuda_graph = !no_graph;
+            int nc_chunk = max_chunk_explicit ? max_chunk : 512;
+            nmodel.load(model_dir, max_seq, nc_chunk, max_slots);
+            if (tp_size > 1 && tp_rank > 0) {
+                nmodel.run_tp_worker_loop();
+                return 0;
+            }
+
+            if (bench_mode) {
+                std::string prompt = "<s>[INST]What is the capital of France?[/INST]";
+                auto pids = tok.encode(prompt, true);
+                nmodel.reset_cache(0);
+                auto t0 = std::chrono::steady_clock::now();
+                int32_t next_tok = nmodel.forward_and_greedy(pids.data(), (int)pids.size(), 0, 0);
+                auto t1 = std::chrono::steady_clock::now();
+                double prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+                std::vector<int32_t> gen;
+                gen.push_back(next_tok);
+                int pos = (int)pids.size();
+                auto d0 = std::chrono::steady_clock::now();
+                int total_spec_steps = 0;
+                int total_spec_accepted = 0;
+                if ((nmodel.mtp.loaded || nmodel.spec_ngram) && nmodel.draft_k > 0) {
+                    int k = std::min(nmodel.draft_k, ink::NemoChonkModel::kMaxVerifyT - 1);
+                    int32_t step_out[8];
+                    while ((int)gen.size() < bench_tokens && pos < nmodel.max_seq_len) {
+                        if (tok.is_stop_token(next_tok)) break;
+                        int rem_ctx = nmodel.max_seq_len - pos;
+                        int rem_out = bench_tokens - (int)gen.size();
+                        int k_step = std::min(k, std::min(rem_ctx - 1, rem_out - 1));
+                        int produced = 0;
+                        if (k_step > 0) {
+                            produced = nmodel.forward_spec_step_greedy(next_tok, pos, k_step, step_out, 0);
+                            ++total_spec_steps;
+                            total_spec_accepted += (produced - 1);
+                        } else {
+                            step_out[0] = nmodel.forward_and_greedy(&next_tok, 1, pos, 0);
+                            produced = 1;
+                        }
+                        for (int i = 0; i < produced && (int)gen.size() < bench_tokens; ++i) {
+                            next_tok = step_out[i];
+                            gen.push_back(next_tok);
+                            ++pos;
+                            if (tok.is_stop_token(next_tok)) break;
+                        }
+                    }
+                } else {
+                    for (int step = 1; step < bench_tokens; ++step) {
+                        if (tok.is_stop_token(next_tok)) break;
+                        next_tok = nmodel.forward_and_greedy(&next_tok, 1, pos, 0);
+                        gen.push_back(next_tok);
+                        ++pos;
+                    }
+                }
+                auto d1 = std::chrono::steady_clock::now();
+                double dec_s = std::chrono::duration<double>(d1 - d0).count();
+                int dec_n = (int)gen.size() > 1 ? (int)gen.size() - 1 : 0;
+                double mean_acc = total_spec_steps > 0 ? (double)total_spec_accepted / total_spec_steps : 0.0;
+                fprintf(stderr, "[nemochonk bench] prefill=%zu tok in %.2f ms (%.1f tok/s), decode=%d tok in %.3f s (%.2f tok/s) [mtp=%s ngram=%d mean_a=%.2f fast_fp8=%d lm_fp8=%d]\n",
+                        pids.size(), prefill_ms, prefill_ms > 0 ? pids.size() * 1000.0 / prefill_ms : 0.0,
+                        dec_n, dec_s, dec_s > 0 ? dec_n / dec_s : 0.0,
+                        (nmodel.mtp.loaded && nmodel.draft_k > 0) ? "on" : "off",
+                        nmodel.spec_ngram ? 1 : 0, mean_acc, nmodel.fast_fp8 ? 1 : 0,
+                        nmodel.lm_head.is_mxfp8() ? 1 : 0);
+                fprintf(stderr, "[nemochonk bench] output: %s\n", tok.decode(gen, false).c_str());
+                nmodel.shutdown_tp_workers();
+                return 0;
+            }
+
+            if (!default_temp_explicit) default_temp = 0.0f;
+            if (!default_top_p_explicit) default_top_p = 1.0f;
+
+            {
+                ink::OpenAIServer<ink::NemoChonkModel> server(
+                    nmodel, tok, served_name, port, otlp_endpoint, api_key,
+                    default_temp, default_top_p, verbose, loop_stop, default_thinking_budget,
+                    default_min_p, default_dry_multiplier, default_dry_base,
+                    default_dry_allowed_length, default_dry_penalty_last_n, dashboard,
+                    dashboard_cors_origin, loop_action, loop_nudge, loop_tool_threshold,
+                    default_top_k, default_reserve_answer_tokens);
+                server.set_bind_host(bind_host);
+                server.set_prefill_scout(scout_cfg);
+                ink::SignalShutdownGuard sig_guard(server);
+                server.run();
+            }
+            nmodel.shutdown_tp_workers();
             return 0;
         }
 #endif
