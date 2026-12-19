@@ -25987,6 +25987,50 @@ int main(int argc, char** argv) {
         EXPECT_EQ(ink::deepseek_v41_exact_decoder_suffix_min_rows(128, 40, 0), 0);
         EXPECT_EQ(ink::deepseek_v41_exact_decoder_suffix_min_rows(0, 40, 20), 0);
     });
+    run_test("deepseek_engram_meta_fallback_to_model_dir", []() {
+        namespace fs = std::filesystem;
+        const fs::path base = fs::temp_directory_path() / "wg_test_engram_fallback";
+        std::error_code ec;
+        fs::remove_all(base, ec);
+        const fs::path engram_dir = base / "engram";
+        const fs::path model_dir = base / "model";
+        fs::create_directories(engram_dir);
+        fs::create_directories(model_dir);
+
+        {
+            std::ofstream f(model_dir / "engram.json");
+            f << R"({"layers":[1,14],"ngram":3,"heads":4,"pad":0,"multipliers":[[3,5,7],[29,31,37]],"offsets":[[0,10,20,30,40,50,60,70],[0,10,20,30,40,50,60,70]],"primes":[[10,10,10,10,10,10,10,10],[10,10,10,10,10,10,10,10]]})";
+        }
+        {
+            std::ofstream f(model_dir / "dsv41_token_map.json");
+            f << "[0, 1, 2, 3]";
+        }
+
+        ink::DeepSeekConfig cfg;
+        EXPECT_TRUE(!cfg.load_engram_meta_from_dir(engram_dir.string()));
+        EXPECT_TRUE(cfg.load_engram_meta_from_dir(engram_dir.string(), model_dir.string()));
+        EXPECT_EQ(cfg.ple_layers.size(), 2u);
+        EXPECT_EQ(cfg.ple_layers[0], 1);
+        EXPECT_EQ(cfg.ple_layers[1], 14);
+        EXPECT_EQ(cfg.engram_token_map.size(), 4u);
+        EXPECT_TRUE(fs::path(ink::DeepSeekConfig::resolve_engram_meta_file(
+                        engram_dir.string(), model_dir.string(), "engram.json")).lexically_normal() ==
+                    (model_dir / "engram.json").lexically_normal());
+
+        {
+            std::ofstream f(engram_dir / "engram.json");
+            f << R"({"layers":[2],"ngram":3,"heads":4,"pad":0,"multipliers":[[3,5,7]],"offsets":[[0,10,20,30,40,50,60,70]],"primes":[[10,10,10,10,10,10,10,10]]})";
+        }
+        EXPECT_TRUE(fs::path(ink::DeepSeekConfig::resolve_engram_meta_file(
+                        engram_dir.string(), model_dir.string(), "engram.json")).lexically_normal() ==
+                    (engram_dir / "engram.json").lexically_normal());
+        ink::DeepSeekConfig cfg2;
+        EXPECT_TRUE(cfg2.load_engram_meta_from_dir(engram_dir.string(), model_dir.string()));
+        EXPECT_EQ(cfg2.ple_layers.size(), 1u);
+        EXPECT_EQ(cfg2.ple_layers[0], 2);
+
+        fs::remove_all(base, ec);
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

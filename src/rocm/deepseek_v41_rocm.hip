@@ -1323,7 +1323,7 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
     if (!engram_path.empty()) {
         engram.open(engram_path, 131072);
         if (engram.is_safetensors()) {
-            cfg.load_engram_meta_from_dir(engram_path);
+            cfg.load_engram_meta_from_dir(engram_path, model_path);
         } else {
             cfg.load_engram_meta_from_gguf(engram.gguf());
         }

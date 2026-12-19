@@ -72,6 +72,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
     ModelBackend& model_;
     Tokenizer& tok_;
     DeepSeekSsdSlotCache* ssd_cache_ = nullptr;
+    float default_temp_ = 1.0f;
     mutable std::once_flag json_vocab_once_;
     JsonSchemaVocabIndex json_vocab_index_;
 
@@ -2107,7 +2108,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
         }
         auto st = std::make_shared<RequestState>();
         st->max_tokens = resolve_requested_max_tokens(req, model_.max_seq_len);
-        st->temperature = req.contains("temperature") ? (float)req["temperature"].as_double(0.0) : 0.0f;
+        st->temperature = req.contains("temperature") ? (float)req["temperature"].as_double(default_temp_) : default_temp_;
         st->top_p = req.contains("top_p") ? (float)req["top_p"].as_double(1.0) : 1.0f;
         st->seed = req.contains("seed") ? (uint32_t)req["seed"].as_i64(42) : 42;
         st->rng.seed(st->seed);
@@ -2520,16 +2521,17 @@ class DeepSeekOpenAIServer : public HttpServerBase {
     }
 
     void log_listening() const override {
-        fprintf(stderr, "[warpgrid] Listening on %s:%d (version: %s, model: %s, max_slots=%d, continuous batching ON, auth=%s, dashboard=%s)\n",
+        fprintf(stderr, "[warpgrid] Listening on %s:%d (version: %s, model: %s, max_slots=%d, continuous batching ON, auth=%s, dashboard=%s, default_temp=%.2f)\n",
                 bind_host_.c_str(), port_, warpgrid_version(), served_name_.c_str(), model_.max_slots, api_key_.empty() ? "OFF" : "ON",
-                dashboard_enabled_ ? "ON (/dashboard)" : "OFF");
+                dashboard_enabled_ ? "ON (/dashboard)" : "OFF", default_temp_);
     }
 
 public:
     DeepSeekOpenAIServer(ModelBackend& m, Tokenizer& t, std::string name, int port,
                  std::string otlp_endpoint = "", std::string api_key = "",
                  bool dashboard_enabled = false, std::string dashboard_cors_origin = "",
-                 DeepSeekSsdSlotCache* ssd_cache = nullptr)
+                 DeepSeekSsdSlotCache* ssd_cache = nullptr,
+                 float default_temp = 1.0f)
         : HttpServerBase(
               std::move(name), port, std::move(otlp_endpoint), std::move(api_key),
               dashboard_enabled, std::move(dashboard_cors_origin),
@@ -2543,7 +2545,8 @@ public:
               m.max_slots, m.max_seq_len, !m.dflash2_dir.empty()),
           model_(m),
           tok_(t),
-          ssd_cache_(ssd_cache) {
+          ssd_cache_(ssd_cache),
+          default_temp_(clamp_finite_float(default_temp, 0.0f, 100.0f, 1.0f)) {
         set_keepalive_interval_ms(kDefaultDeepSeekKeepaliveMs);
     }
 
