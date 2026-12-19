@@ -26150,6 +26150,253 @@ int main(int argc, char** argv) {
         tb.on_token(200023);
         EXPECT_TRUE(!tb.in_thinking);
     });
+    run_test("muse_glimmer_atem_tool_calls", []() {
+        json::Value tools_req = json::parse(R"({
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "write_file",
+                        "description": "Write content to a file",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "path": {"type": "string"},
+                                "content": {"type": "string"},
+                                "line": {"type": "integer"},
+                                "overwrite": {"type": "boolean"},
+                                "tags": {"type": "array"}
+                            }
+                        }
+                    }
+                }
+            ],
+            "messages": [
+                {"role": "user", "content": "Create test.py"},
+                {
+                    "role": "assistant",
+                    "content": "Creating file.",
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {
+                                "name": "write_file",
+                                "arguments": "{\"path\":\"test.py\",\"line\":10,\"overwrite\":true}"
+                            }
+                        }
+                    ]
+                },
+                {"role": "tool", "tool_call_id": "call_1", "content": "ok"}
+            ]
+        })");
+        auto segs = ink::Tokenizer::render_muse_glimmer_segments(tools_req);
+        std::string flat;
+        for (const auto& s : segs) flat += s.text;
+        EXPECT_TRUE(flat.find("<atem:function_calls>") != std::string::npos);
+        EXPECT_TRUE(flat.find("\"write_file\"") != std::string::npos);
+        EXPECT_TRUE(flat.find("<|start|>assistant to=commentary<|message|>Creating file.<|eom|>") != std::string::npos);
+        EXPECT_TRUE(flat.find("<|start|>assistant to=write_file<|message|><atem:function_calls>") != std::string::npos);
+        EXPECT_TRUE(flat.find("<atem:invoke name=\"write_file\">") != std::string::npos);
+        EXPECT_TRUE(flat.find("<|start|>tool write_file<|message|><tool_output name=\"write_file\">\nok\n</tool_output><|eot|>") != std::string::npos);
+
+        const std::string single_xml =
+            "<atem:function_calls>\n"
+            "<atem:invoke name=\"write_file\">\n"
+            "<atem:parameter name=\"path\">src/app.py</atem:parameter>\n"
+            "<atem:parameter name=\"content\">  def f():\n    return 42\n</atem:parameter>\n"
+            "<atem:parameter name=\"line\">12</atem:parameter>\n"
+            "<atem:parameter name=\"overwrite\">true</atem:parameter>\n"
+            "<atem:parameter name=\"tags\">[\"a\", \"b\"]</atem:parameter>\n"
+            "</atem:invoke>\n"
+            "</atem:function_calls>";
+        auto parsed = ink::Tokenizer::parse_atem_tool_calls(single_xml, &tools_req["tools"]);
+        EXPECT_EQ(parsed.size(), 1u);
+        EXPECT_EQ(parsed[0].first, "write_file");
+        auto args = json::parse(parsed[0].second);
+        EXPECT_EQ(args["path"].as_str(), "src/app.py");
+        EXPECT_EQ(args["content"].as_str(), "  def f():\n    return 42\n");
+        EXPECT_EQ(args["line"].as_int(), 12);
+        EXPECT_TRUE(args["overwrite"].is_bool() && args["overwrite"].b);
+        EXPECT_TRUE(args["tags"].is_array() && args["tags"].arr.size() == 2u);
+
+        const std::string multi_xml =
+            "<atem:function_calls>"
+            "<atem:invoke name=\"read_file\"><atem:parameter name=\"path\">a.txt</atem:parameter></atem:invoke>"
+            "<atem:invoke name=\"read_file\"><atem:parameter name=\"path\">b.txt</atem:parameter></atem:invoke>"
+            "</atem:function_calls>";
+        auto mp = ink::Tokenizer::parse_atem_tool_calls(multi_xml, nullptr);
+        EXPECT_EQ(mp.size(), 2u);
+        EXPECT_EQ(json::parse(mp[0].second)["path"].as_str(), "a.txt");
+        EXPECT_EQ(json::parse(mp[1].second)["path"].as_str(), "b.txt");
+
+        std::string fn, fa;
+        const std::filesystem::path tmp_tok = std::filesystem::temp_directory_path() / "wg_test_muse_atem_tok.json";
+        {
+            std::ofstream tf(tmp_tok);
+            tf << R"({
+                "model": {
+                    "type": "BPE",
+                    "vocab": {
+                        "go": 0,
+                        " to=write_file": 1,
+                        " to=user": 2,
+                        "Hi ": 3,
+                        "<atem:func": 4,
+                        "tion_calls><atem:invoke name=\"write_file\"><atem:parameter name=\"path\">x.py</atem:parameter>": 5,
+                        "<atem:parameter name=\"line\">7</atem:parameter></atem:invoke></atem:function_calls>": 6,
+                        " done": 7
+                    },
+                    "merges": []
+                },
+                "added_tokens": [
+                    {"id": 8, "content": "<|begin_of_text|>", "special": true},
+                    {"id": 9, "content": "<|eom|>", "special": true},
+                    {"id": 10, "content": "<|eot|>", "special": true},
+                    {"id": 11, "content": "<|start|>", "special": true},
+                    {"id": 12, "content": "<|message|>", "special": true}
+                ]
+            })";
+        }
+        ink::Tokenizer tok;
+        tok.load(tmp_tok.string());
+        std::error_code ec;
+        std::filesystem::remove(tmp_tok, ec);
+        tok.set_chat_template(ink::Tokenizer::ChatTemplate::MuseGlimmer);
+        EXPECT_TRUE(tok.parse_tool_call(single_xml, fn, fa, &tools_req["tools"]));
+        EXPECT_EQ(fn, "write_file");
+        EXPECT_EQ(json::parse(fa)["line"].as_int(), 12);
+
+        struct ScriptedMuseModel {
+            struct Cfg {
+                int vocab_size = 16;
+                int unpadded_vocab_size = 16;
+                float final_logit_softcapping = 0.0f;
+                int sliding_window_size = 2048;
+                int rel_extent = 0;
+            } cfg;
+            int max_seq_len = 4096;
+            int max_batch_tokens = 512;
+            int max_slots = 1;
+            int num_kv_blocks = 64;
+            int num_snapshots = 0;
+            int draft_k = 0;
+            int tp_size = 1;
+            std::string dflash2_dir;
+            std::vector<int32_t> seq;
+            size_t cur = 0;
+
+            void fill_runtime_profile(ink::RuntimeProfile& p) const { p.weight_format = "NVFP4"; }
+            int prefill_mega_chunk_size() const { return 512; }
+            int max_dspark_slots() const { return 0; }
+            int dspark_swa_window() const { return 0; }
+            int effective_batch_draft_k(int, int, bool = false) const { return 0; }
+            bool has_vision() const { return false; }
+            bool ssd_cache_enabled() const { return false; }
+            bool supports_ragged_prefill() const { return false; }
+            void set_slot_block_table(int, const int32_t*, int) {}
+            void set_common_prefix_pages(int) {}
+            void save_boundary_snapshot(int, int) {}
+            void restore_boundary_snapshot(int, int) {}
+            bool export_prefix_to_ssd(int, const std::vector<int64_t>&, int, const std::vector<int32_t>&, int) { return false; }
+            bool import_prefix_from_ssd(const std::vector<int64_t>&, ink::RadixPrefixCache&, ink::PrefixMatch&) { return false; }
+            void clear_slot_vision(int) {}
+            void prepare_slot_vision(int, const std::vector<ink::PreprocessedImage>&, const std::vector<int32_t>&, int) {}
+            void commit_dspark_context(int, int, int = 0, int = 0) {}
+            void commit_dspark_context_batch(const int32_t*, const int32_t*, const int32_t*, const int32_t*, int) {}
+            bool spec_seed_history(int, const int32_t*, int, bool = false) { return false; }
+            int try_draft_tokens(int32_t, int, int, int32_t*, int = 0) { return 0; }
+            void draft_tokens(int32_t, int, int, int32_t*, int = 0, const ink::DFlash2SelectParams* = nullptr, ink::DraftTokenDist* = nullptr) {}
+            void draft_tokens_batch(const int32_t*, const int32_t*, const int32_t*, int, int, int32_t*, const ink::DFlash2SelectParams* = nullptr, ink::DraftTokenDist* = nullptr) {}
+            void forward_verify_greedy(const int32_t*, int, int, int32_t*, int = 0) {}
+            void forward_batch_verify_greedy(const int32_t*, const int32_t*, const int32_t*, int, int, int32_t*) {}
+            ink::SpecVerifyResult forward_verify_sampled(const int32_t*, int, int, float, float, std::mt19937&, const ink::ThinkingBudgetTracker* = nullptr, int = 0, const std::vector<std::vector<std::pair<double, int32_t>>>* = nullptr, float = 0.0f, const ink::DryRepetitionTracker* = nullptr, int = 0) { return {}; }
+            void forward_batch_verify_sampled(const int32_t*, const int32_t*, const int32_t*, int, int, const float*, const float*, std::mt19937* const*, const ink::ThinkingBudgetTracker* const*, ink::SpecVerifyResult*, const int* = nullptr, const std::vector<std::vector<std::pair<double, int32_t>>>* const* = nullptr, const float* = nullptr, const ink::DryRepetitionTracker* const* = nullptr) {}
+            void rollback_conv_states(int, int = 0) {}
+            void rollback_conv_states_batch(const int32_t*, const int32_t*, int) {}
+            void forward_ragged_prefill_greedy(const int32_t*, const int32_t*, const int32_t*, const int32_t*, const int32_t*, int, int, int32_t*, const float* = nullptr, const float* = nullptr, const int* = nullptr, std::mt19937* const* = nullptr, const float* = nullptr) {}
+            void reset_cache(int) {}
+            int32_t next_tok() {
+                if (cur < seq.size()) return seq[cur++];
+                return 10;
+            }
+            int32_t forward_and_greedy(const int32_t*, int, int, int) { return next_tok(); }
+            void forward_logits(const int32_t*, int, int, std::vector<float>& out, int) {
+                out.assign(cfg.vocab_size, -10.0f);
+                out[(size_t)next_tok()] = 10.0f;
+            }
+            void forward_batch_decode_greedy(const int32_t*, const int32_t*, const int32_t*, int B, int32_t* out) {
+                for (int b = 0; b < B; ++b) out[b] = next_tok();
+            }
+            void forward_batch_decode_logits(const int32_t*, const int32_t*, const int32_t*, int B, std::vector<float>& out) {
+                out.assign((size_t)B * cfg.vocab_size, -10.0f);
+                for (int b = 0; b < B; ++b) out[(size_t)b * cfg.vocab_size + (size_t)next_tok()] = 10.0f;
+            }
+            void forward_batch_decode_sampled(const int32_t*, const int32_t*, const int32_t*, int B, const float*, const float*, std::mt19937* const*, const ink::ThinkingBudgetTracker* const*, int32_t* out, const int* = nullptr, const float* = nullptr, const ink::DryRepetitionTracker* const* = nullptr) {
+                for (int b = 0; b < B; ++b) out[b] = next_tok();
+            }
+        };
+
+        auto* mdl = new ScriptedMuseModel;
+        auto* tok_heap = new ink::Tokenizer(tok);
+        const int port = e7::free_tcp_port();
+        auto* srv = new ink::OpenAIServer<ScriptedMuseModel>(
+            *mdl, *tok_heap, "muse-test", port, "", "", 0.0f, 1.0f, false, false);
+        std::thread([srv] { srv->run(); }).detach();
+
+        auto run_http_case = [&](std::vector<int32_t> tokens, bool stream) -> std::string {
+            mdl->seq = std::move(tokens);
+            mdl->cur = 0;
+            std::string body = std::string(R"({"model":"muse-test","stream":)") + (stream ? "true" : "false") +
+                               R"(,"temperature":0.0,"max_tokens":32,"tools":[{"type":"function","function":{"name":"write_file","parameters":{"type":"object","properties":{"path":{"type":"string"},"line":{"type":"integer"}}}}}],"messages":[{"role":"user","content":"go"}]})";
+            return e7::http_post(port, "/v1/chat/completions", body);
+        };
+
+        std::string non_stream_hdr = run_http_case({1, 12, 4, 5, 6, 9, 10}, false);
+        auto j1 = json::parse(non_stream_hdr);
+        const auto& c0 = j1["choices"].arr[0];
+        EXPECT_EQ(c0["finish_reason"].as_str(), "tool_calls");
+        EXPECT_TRUE(c0["message"]["tool_calls"].is_array());
+        EXPECT_EQ(c0["message"]["tool_calls"].arr.size(), 1u);
+        const auto& tc0 = c0["message"]["tool_calls"].arr[0];
+        EXPECT_EQ(tc0["function"]["name"].as_str(), "write_file");
+        auto a1 = json::parse(tc0["function"]["arguments"].as_str());
+        EXPECT_EQ(a1["path"].as_str(), "x.py");
+        EXPECT_EQ(a1["line"].as_int(), 7);
+        EXPECT_TRUE(c0["message"]["content"].is_null() || c0["message"]["content"].as_str().empty());
+
+        std::string stream_inline = run_http_case({2, 12, 3, 4, 5, 6, 7, 10}, true);
+        EXPECT_TRUE(stream_inline.find("\"tool_calls\"") != std::string::npos);
+        EXPECT_TRUE(stream_inline.find("\"write_file\"") != std::string::npos);
+        EXPECT_TRUE(stream_inline.find("\"finish_reason\":\"tool_calls\"") != std::string::npos);
+        EXPECT_TRUE(stream_inline.find("<atem:") == std::string::npos);
+
+        json::Value nullable_tools = json::parse(R"([{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"n":{"type":["integer","null"]},"b":{"anyOf":[{"type":"boolean"},{"type":"null"}]}}}}}])");
+        auto np = ink::Tokenizer::parse_atem_tool_calls(
+            "<atem:function_calls><atem:invoke name=\"f\"><atem:parameter name=\"n\">12</atem:parameter><atem:parameter name=\"b\">true</atem:parameter></atem:invoke></atem:function_calls>",
+            &nullable_tools);
+        EXPECT_EQ(np.size(), 1u);
+        auto na = json::parse(np[0].second);
+        EXPECT_EQ(na["n"].as_int(), 12);
+        EXPECT_TRUE(na["b"].is_bool() && na["b"].b);
+
+        std::string jf, ja;
+        EXPECT_TRUE(tok.parse_tool_call(R"({"name":"write_file","arguments":{"content":"<atem:invoke name=\"x\"/>"}})", jf, ja, &tools_req["tools"]));
+        EXPECT_EQ(jf, "write_file");
+        EXPECT_TRUE(ja.find("<atem:invoke") != std::string::npos);
+
+        json::Value tc_none_req = json::parse(R"({"tool_choice":"none","tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{}}}}],"messages":[{"role":"user","content":"hi"}]})");
+        std::string tc_none_flat;
+        for (const auto& s : ink::Tokenizer::render_muse_glimmer_segments(tc_none_req)) tc_none_flat += s.text;
+        EXPECT_TRUE(tc_none_flat.find("get_weather") == std::string::npos);
+
+        mdl->seq = {2, 12, 3, 4};
+        mdl->cur = 0;
+        std::string len_resp = e7::http_post(port, "/v1/chat/completions",
+            R"({"model":"muse-test","stream":false,"temperature":0.0,"max_tokens":4,"messages":[{"role":"user","content":"go"}]})");
+        auto jlen = json::parse(len_resp);
+        EXPECT_EQ(jlen["choices"].arr[0]["message"]["content"].as_str(), "Hi <atem:func");
+    });
     run_test("deepseek_engram_meta_fallback_to_model_dir", []() {
         namespace fs = std::filesystem;
         const fs::path base = fs::temp_directory_path() / "wg_test_engram_fallback";

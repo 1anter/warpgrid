@@ -392,7 +392,7 @@ void MuseGlimmerDFlash2::load(
     head_dim = cfg["head_dim"].as_int(128);
     inter_size = cfg["intermediate_size"].as_int(19968);
     window_size = cfg["sliding_window"].as_int(2048);
-    kv_cap = window_size;
+    kv_cap = window_size + 8192;
     rms_norm_eps = (float)cfg["rms_norm_eps"].as_double(1e-5);
     if (cfg.contains("rope_parameters") && cfg["rope_parameters"].is_object()) {
         rope_theta = (float)cfg["rope_parameters"]["rope_theta"].as_double(500000.0);
@@ -584,6 +584,10 @@ int MuseGlimmerDFlash2::draft_tokens(
         sp.top_p = 1.0f;
         sp.top_k = 0;
         sp.softcap = target_logit_softcap;
+    }
+    if (target_output_mult > 0.0f && target_output_mult != 1.0f) {
+        sp.inv_temp *= target_output_mult;
+        sp.softcap /= target_output_mult;
     }
 
     int32_t* d_at = d_anchor_tok + slot_id;

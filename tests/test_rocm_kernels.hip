@@ -5802,6 +5802,100 @@ static void test_muse_glimmer_rocm_kernels_parity() {
         CHECK_HIP(hipFree(dsmg)); CHECK_HIP(hipFree(dwmu)); CHECK_HIP(hipFree(dsmu));
     }
 
+    {
+        const int N = 4096;
+        std::vector<__hip_bfloat16> ha(N), hb(N);
+        std::vector<float> ref(N);
+        for (int i = 0; i < N; ++i) {
+            ha[i] = h_f2bf(dist(rng));
+            hb[i] = h_f2bf(dist(rng));
+            ref[i] = h_bf2f(ha[i]) + h_bf2f(hb[i]);
+        }
+        __hip_bfloat16 *da = nullptr, *db = nullptr;
+        CHECK_HIP(hipMalloc(&da, N * sizeof(__hip_bfloat16)));
+        CHECK_HIP(hipMalloc(&db, N * sizeof(__hip_bfloat16)));
+        CHECK_HIP(hipMemcpy(da, ha.data(), N * sizeof(__hip_bfloat16), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(db, hb.data(), N * sizeof(__hip_bfloat16), hipMemcpyHostToDevice));
+        ink::launch_mg_add_inplace(da, db, N, stream);
+        CHECK_HIP(hipStreamSynchronize(stream));
+        std::vector<__hip_bfloat16> hc(N);
+        CHECK_HIP(hipMemcpy(hc.data(), da, N * sizeof(__hip_bfloat16), hipMemcpyDeviceToHost));
+        std::vector<float> got(N);
+        for (int i = 0; i < N; ++i) got[i] = h_bf2f(hc[i]);
+        check_close("mg_add_inplace", got, ref, 2e-2f, 2e-2f);
+        CHECK_HIP(hipFree(da));
+        CHECK_HIP(hipFree(db));
+    }
+
+    {
+        const int T = 64, start_pos = 16, Hq = 8, Hkv = 2, HD = 128, kv_cap = 128;
+        const int total_k = start_pos + T;
+        std::vector<__hip_bfloat16> hq((size_t)T * Hq * HD), hg((size_t)T * Hq * HD);
+        std::vector<__hip_bfloat16> hkc((size_t)kv_cap * Hkv * HD), hvc((size_t)kv_cap * Hkv * HD);
+        for (auto& v : hq) v = h_f2bf(dist(rng) * 0.5f);
+        for (auto& v : hg) v = h_f2bf(dist(rng));
+        for (auto& v : hkc) v = h_f2bf(dist(rng) * 0.5f);
+        for (auto& v : hvc) v = h_f2bf(dist(rng) * 0.5f);
+
+        __hip_bfloat16 *dq = nullptr, *dg = nullptr, *dkc = nullptr, *dvc = nullptr, *dout = nullptr;
+        CHECK_HIP(hipMalloc(&dq, hq.size() * sizeof(__hip_bfloat16)));
+        CHECK_HIP(hipMalloc(&dg, hg.size() * sizeof(__hip_bfloat16)));
+        CHECK_HIP(hipMalloc(&dkc, hkc.size() * sizeof(__hip_bfloat16)));
+        CHECK_HIP(hipMalloc(&dvc, hvc.size() * sizeof(__hip_bfloat16)));
+        CHECK_HIP(hipMalloc(&dout, hq.size() * sizeof(__hip_bfloat16)));
+        CHECK_HIP(hipMemcpy(dq, hq.data(), hq.size() * sizeof(__hip_bfloat16), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dg, hg.data(), hg.size() * sizeof(__hip_bfloat16), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dkc, hkc.data(), hkc.size() * sizeof(__hip_bfloat16), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dvc, hvc.data(), hvc.size() * sizeof(__hip_bfloat16), hipMemcpyHostToDevice));
+
+        const float scale = 1.0f / std::sqrt((float)HD);
+        for (int sw : {0, 24}) {
+            ink::launch_mg_attn_gated(
+                dq, dg, dkc, dvc, dout, nullptr, start_pos, T, Hq, Hkv, HD, kv_cap, sw, stream);
+            CHECK_HIP(hipStreamSynchronize(stream));
+            std::vector<__hip_bfloat16> ho(hq.size());
+            CHECK_HIP(hipMemcpy(ho.data(), dout, ho.size() * sizeof(__hip_bfloat16), hipMemcpyDeviceToHost));
+            std::vector<float> got(hq.size()), ref(hq.size(), 0.0f);
+            for (size_t i = 0; i < hq.size(); ++i) got[i] = h_bf2f(ho[i]);
+            for (int t = 0; t < T; ++t) {
+                const int pos = start_pos + t;
+                const int k0 = (sw > 0 && pos >= sw) ? (pos - sw + 1) : 0;
+                for (int h = 0; h < Hq; ++h) {
+                    const int kvh = h / (Hq / Hkv);
+                    std::vector<float> sc(pos - k0 + 1);
+                    float mx = -1e30f;
+                    for (int kp = k0; kp <= pos; ++kp) {
+                        const int slot = kp % kv_cap;
+                        float dot = 0.0f;
+                        for (int d = 0; d < HD; ++d) {
+                            dot += h_bf2f(hq[((size_t)t * Hq + h) * HD + d]) *
+                                   h_bf2f(hkc[((size_t)slot * Hkv + kvh) * HD + d]);
+                        }
+                        sc[kp - k0] = dot * scale;
+                        if (sc[kp - k0] > mx) mx = sc[kp - k0];
+                    }
+                    float denom = 0.0f;
+                    for (float& s : sc) { s = std::exp(s - mx); denom += s; }
+                    for (int d = 0; d < HD; ++d) {
+                        float acc = 0.0f;
+                        for (int kp = k0; kp <= pos; ++kp) {
+                            const int slot = kp % kv_cap;
+                            acc += sc[kp - k0] * h_bf2f(hvc[((size_t)slot * Hkv + kvh) * HD + d]);
+                        }
+                        const size_t idx = ((size_t)t * Hq + h) * HD + d;
+                        const float gv = h_bf2f(hg[idx]);
+                        ref[idx] = (acc / denom) * (1.0f / (1.0f + std::exp(-gv)));
+                    }
+                }
+            }
+            check_close(sw == 0 ? "mg_attn_gated_prefill_full" : "mg_attn_gated_prefill_sliding",
+                        got, ref, 3e-2f, 3e-2f);
+        }
+        (void)total_k;
+        CHECK_HIP(hipFree(dq)); CHECK_HIP(hipFree(dg)); CHECK_HIP(hipFree(dkc));
+        CHECK_HIP(hipFree(dvc)); CHECK_HIP(hipFree(dout));
+    }
+
     CHECK_HIP(hipStreamDestroy(stream));
 }
 

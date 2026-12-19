@@ -100,8 +100,8 @@ CXXFLAGS := -O3 -std=c++20 -Isrc -I$(ROCM_PATH)/include -DWARPGRID_ROCM -DHIPBLA
 HIPFLAGS := $(CXXFLAGS) $(ROCM_OFFLOAD_FLAGS)
 LDFLAGS := -L$(ROCM_PATH)/lib -Wl,-rpath,$(ROCM_PATH)/lib -lhipblas -lhipblaslt -lamdhip64 -lpthread -ldl
 
-ROCM_HDRS := src/models/inkling/rocm/model.hpp src/models/inkling/rocm/kernels.hpp src/models/inkling/rocm/dspark.hpp src/models/qwen4/rocm/model.hpp src/models/qwen4/rocm/kernels.hpp src/models/qwen4/rocm/cold_moe_offload.hpp src/models/muse_glimmer/rocm/model.hpp src/models/muse_glimmer/rocm/kernels.hpp src/rocm/kernels_exl3.hpp src/rocm/deepseek_v41_kernels.hpp src/rocm/deepseek_v41_rocm.hpp src/deepseek_config.hpp src/deepseek_server.hpp src/engram.hpp src/gguf.hpp src/model_backend.hpp
-ROCM_OBJS := src/main_rocm.o src/models/inkling/rocm/model.o src/models/inkling/rocm/kernels.o src/models/inkling/rocm/dspark.o src/models/qwen4/rocm/model.o src/models/qwen4/rocm/kernels.o src/models/muse_glimmer/rocm/model.o src/models/muse_glimmer/rocm/kernels.o src/rocm/kernels_exl3.o src/rocm/deepseek_v41_kernels.o src/rocm/deepseek_v41_rocm.o
+ROCM_HDRS := src/models/inkling/rocm/model.hpp src/models/inkling/rocm/kernels.hpp src/models/inkling/rocm/dspark.hpp src/models/qwen4/rocm/model.hpp src/models/qwen4/rocm/kernels.hpp src/models/qwen4/rocm/cold_moe_offload.hpp src/models/muse_glimmer/rocm/model.hpp src/models/muse_glimmer/rocm/kernels.hpp src/models/muse_glimmer/rocm/dflash2.hpp src/rocm/kernels_exl3.hpp src/rocm/deepseek_v41_kernels.hpp src/rocm/deepseek_v41_rocm.hpp src/deepseek_config.hpp src/deepseek_server.hpp src/engram.hpp src/gguf.hpp src/model_backend.hpp
+ROCM_OBJS := src/main_rocm.o src/models/inkling/rocm/model.o src/models/inkling/rocm/kernels.o src/models/inkling/rocm/dspark.o src/models/qwen4/rocm/model.o src/models/qwen4/rocm/kernels.o src/models/muse_glimmer/rocm/model.o src/models/muse_glimmer/rocm/kernels.o src/models/muse_glimmer/rocm/dflash2.o src/rocm/kernels_exl3.o src/rocm/deepseek_v41_kernels.o src/rocm/deepseek_v41_rocm.o
 
 all: $(TARGET)
 
@@ -128,6 +128,9 @@ src/models/muse_glimmer/rocm/model.o: src/models/muse_glimmer/rocm/model.hip $(C
 
 src/models/muse_glimmer/rocm/kernels.o: src/models/muse_glimmer/rocm/kernels.hip src/models/muse_glimmer/rocm/kernels.hpp
 	$(HIPCC) $(HIPFLAGS) -x hip -c src/models/muse_glimmer/rocm/kernels.hip -o src/models/muse_glimmer/rocm/kernels.o
+
+src/models/muse_glimmer/rocm/dflash2.o: src/models/muse_glimmer/rocm/dflash2.hip src/models/muse_glimmer/rocm/dflash2.hpp src/models/muse_glimmer/rocm/kernels.hpp src/models/inkling/rocm/kernels.hpp src/safetensors.hpp src/sampling.hpp src/json.hpp
+	$(HIPCC) $(HIPFLAGS) -x hip -c src/models/muse_glimmer/rocm/dflash2.hip -o src/models/muse_glimmer/rocm/dflash2.o
 
 src/rocm/kernels_exl3.o: src/rocm/kernels_exl3.hip src/rocm/kernels_exl3.hpp
 	$(HIPCC) $(HIPFLAGS) -x hip -c src/rocm/kernels_exl3.hip -o src/rocm/kernels_exl3.o

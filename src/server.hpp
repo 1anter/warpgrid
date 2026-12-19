@@ -1761,6 +1761,8 @@ class OpenAIServer : public HttpServerBase {
         std::string gemma4_hdr_buf;
         bool muse_in_header = (tok_.chat_template == Tokenizer::ChatTemplate::MuseGlimmer);
         std::string muse_hdr_buf;
+        bool muse_in_atem = false;
+        std::string muse_atem_buf;
         std::string full_reasoning, full_content, tool_buf, recent_tail;
         std::string pending_reasoning_utf8, pending_content_utf8;
         std::vector<json::Value> tool_calls;
@@ -1818,9 +1820,45 @@ class OpenAIServer : public HttpServerBase {
             return ok;
         };
 
+        auto emit_content_piece = [&](const std::string& text) -> bool {
+            if (text.empty()) return true;
+            auto sr = stop_matcher.push(text);
+            bool ok = true;
+            if (!sr.emit.empty()) {
+                ok = sse.push_utf8("content", pending_content_utf8, sr.emit, full_content);
+            }
+            if (sr.matched) {
+                stop_triggered = true;
+                if (ok) {
+                    ok = sse.flush_utf8("content", pending_content_utf8, full_content);
+                }
+                finish_reason = "stop";
+            }
+            return ok;
+        };
+
         auto finish_tool_buf = [&]() {
             if (tool_buf.empty()) return;
             try {
+                size_t first_nw = tool_buf.find_first_not_of(" \t\r\n");
+                if (first_nw != std::string::npos && tool_buf[first_nw] == '<' &&
+                    tool_buf.find("<atem:invoke", first_nw) != std::string::npos) {
+                    auto calls = Tokenizer::parse_atem_tool_calls(tool_buf, req_tools);
+                    if (calls.empty()) throw std::runtime_error("invalid atem tool_call payload");
+                    for (auto& c : calls) {
+                        json::Value tc;
+                        tc["id"] = json::Value{json::Value::String, false, 0,
+                            "call_" + std::to_string(st->start_unix_ns / 1000000ULL) + "_" +
+                            std::to_string(st->req_id) + "_" + std::to_string(tool_calls.size())};
+                        tc["type"] = json::Value{json::Value::String, false, 0, "function"};
+                        tc["function"]["name"] = json::Value{json::Value::String, false, 0, c.first};
+                        tc["function"]["arguments"] = json::Value{json::Value::String, false, 0, c.second};
+                        sse.send_tool_call(tc, tool_calls.size());
+                        tool_calls.push_back(std::move(tc));
+                    }
+                    tool_buf.clear();
+                    return;
+                }
                 std::string fname, fargs;
                 if (!tok_.parse_tool_call(tool_buf, fname, fargs, req_tools)) {
                     throw std::runtime_error("invalid tool_call payload");
@@ -1838,6 +1876,20 @@ class OpenAIServer : public HttpServerBase {
                 fprintf(stderr, "[warpgrid] warn: dropped unparseable tool_call (%zu bytes)\n", tool_buf.size());
             }
             tool_buf.clear();
+        };
+
+        auto flush_muse_atem = [&]() -> bool {
+            bool ok = true;
+            if (!muse_atem_buf.empty()) {
+                std::string rem = std::move(muse_atem_buf);
+                muse_atem_buf.clear();
+                ok = emit_content_piece(rem);
+            }
+            if (muse_in_atem) {
+                muse_in_atem = false;
+                finish_tool_buf();
+            }
+            return ok;
         };
 
         auto maybe_keepalive = [&]() -> bool {
@@ -1873,7 +1925,8 @@ class OpenAIServer : public HttpServerBase {
             }
             ++completion_tokens;
             if (tok_.is_stop_token(tid)) {
-                client_ok = flush_pending_utf8();
+                client_ok = flush_muse_atem() && client_ok;
+                client_ok = flush_pending_utf8() && client_ok;
                 finish_tool_buf();
                 finish_reason = tool_calls.empty() ? "stop" : "tool_calls";
                 break;
@@ -1881,17 +1934,31 @@ class OpenAIServer : public HttpServerBase {
             if (tok_.chat_template == Tokenizer::ChatTemplate::MuseGlimmer) {
                 if ((tok_.muse_start_id >= 0 && tid == tok_.muse_start_id) ||
                     (tok_.muse_eom_id >= 0 && tid == tok_.muse_eom_id)) {
-                    client_ok = flush_pending_utf8();
+                    client_ok = flush_muse_atem() && client_ok;
+                    client_ok = flush_pending_utf8() && client_ok;
+                    if (mode == ParseMode::ToolJson) finish_tool_buf();
                     muse_in_header = true;
                     muse_hdr_buf.clear();
                     continue;
                 }
                 if (tok_.muse_message_id >= 0 && tid == tok_.muse_message_id) {
-                    client_ok = flush_pending_utf8();
-                    if (muse_hdr_buf.find("to=self") != std::string::npos) {
+                    client_ok = flush_muse_atem() && client_ok;
+                    client_ok = flush_pending_utf8() && client_ok;
+                    if (mode == ParseMode::ToolJson) finish_tool_buf();
+                    std::string recip;
+                    size_t tp = muse_hdr_buf.find("to=");
+                    if (tp != std::string::npos) {
+                        tp += 3;
+                        size_t te = muse_hdr_buf.find_first_of(" \t\r\n", tp);
+                        recip = (te == std::string::npos) ? muse_hdr_buf.substr(tp) : muse_hdr_buf.substr(tp, te - tp);
+                    }
+                    if (recip == "self") {
                         set_mode(ParseMode::Thinking);
-                    } else {
+                    } else if (recip.empty() || recip == "user" || recip == "commentary") {
                         set_mode(ParseMode::Content);
+                    } else {
+                        tool_buf.clear();
+                        set_mode(ParseMode::ToolJson);
                     }
                     muse_in_header = false;
                     muse_hdr_buf.clear();
@@ -1990,17 +2057,63 @@ class OpenAIServer : public HttpServerBase {
                         client_ok = sse.push_utf8("reasoning", pending_reasoning_utf8, piece, full_reasoning);
                     }
                 } else if (mode == ParseMode::Content || mode == ParseMode::None) {
-                    auto sr = stop_matcher.push(piece);
-                    if (!sr.emit.empty()) {
-                        client_ok = sse.push_utf8("content", pending_content_utf8, sr.emit, full_content);
-                    }
-                    if (sr.matched) {
-                        stop_triggered = true;
-                        if (client_ok) {
-                            client_ok = sse.flush_utf8("content", pending_content_utf8, full_content);
+                    if (tok_.chat_template == Tokenizer::ChatTemplate::MuseGlimmer) {
+                        static constexpr const char kAtemOpen[] = "<atem:function_calls>";
+                        static constexpr size_t kAtemOpenLen = 21;
+                        static constexpr const char kAtemClose[] = "</atem:function_calls>";
+                        static constexpr size_t kAtemCloseLen = 22;
+                        if (muse_in_atem) {
+                            tool_buf += piece;
+                        } else {
+                            muse_atem_buf += piece;
                         }
-                        finish_reason = "stop";
-                        break;
+                        while (true) {
+                            if (!muse_in_atem) {
+                                size_t op = muse_atem_buf.find(kAtemOpen);
+                                if (op != std::string::npos) {
+                                    if (op > 0) {
+                                        client_ok = emit_content_piece(muse_atem_buf.substr(0, op));
+                                        if (stop_triggered || !client_ok) break;
+                                    }
+                                    tool_buf = muse_atem_buf.substr(op);
+                                    muse_atem_buf.clear();
+                                    muse_in_atem = true;
+                                } else {
+                                    size_t hold = 0;
+                                    size_t max_k = std::min(muse_atem_buf.size(), kAtemOpenLen - 1);
+                                    for (size_t k = max_k; k > 0; --k) {
+                                        if (muse_atem_buf.compare(muse_atem_buf.size() - k, k, kAtemOpen, k) == 0) {
+                                            hold = k;
+                                            break;
+                                        }
+                                    }
+                                    if (muse_atem_buf.size() > hold) {
+                                        size_t emit_n = muse_atem_buf.size() - hold;
+                                        client_ok = emit_content_piece(muse_atem_buf.substr(0, emit_n));
+                                        muse_atem_buf.erase(0, emit_n);
+                                    }
+                                    break;
+                                }
+                            }
+                            if (muse_in_atem) {
+                                size_t cp = tool_buf.find(kAtemClose);
+                                if (cp != std::string::npos) {
+                                    std::string after = tool_buf.substr(cp + kAtemCloseLen);
+                                    tool_buf.erase(cp + kAtemCloseLen);
+                                    finish_tool_buf();
+                                    muse_in_atem = false;
+                                    if (!after.empty()) {
+                                        muse_atem_buf += after;
+                                        continue;
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                        if (stop_triggered) break;
+                    } else {
+                        client_ok = emit_content_piece(piece);
+                        if (stop_triggered) break;
                     }
                 } else if (mode == ParseMode::ToolJson) {
                     tool_buf += (tok_.chat_template == Tokenizer::ChatTemplate::Gemma4)
@@ -2076,6 +2189,7 @@ class OpenAIServer : public HttpServerBase {
                 std::unique_lock<std::mutex> lk(st->mu);
                 st->cv.wait(lk, [&]() { return st->finished || stop_worker_.load(std::memory_order_relaxed); });
             }
+            flush_muse_atem();
             flush_pending_utf8();
             tool_buf.clear();
             if (full_content.empty() && tool_calls.empty()) {
@@ -2093,6 +2207,7 @@ class OpenAIServer : public HttpServerBase {
             }
             finish_reason = "stop";
         } else {
+            flush_muse_atem();
             flush_pending_utf8();
             finish_tool_buf();
             if (finish_reason == "length" && !tool_calls.empty()) {

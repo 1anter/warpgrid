@@ -1,5 +1,6 @@
 #pragma once
 #include "models/muse_glimmer/config.hpp"
+#include "models/muse_glimmer/rocm/dflash2.hpp"
 #include "models/muse_glimmer/rocm/kernels.hpp"
 #include "models/qwen4/rocm/kernels.hpp"
 #include "ngram_drafter.hpp"
@@ -63,10 +64,14 @@ public:
     int max_slots = 4;
     int num_kv_blocks = 0;
     int num_snapshots = 0;
+    int inplace_max_trunc_ = 0;
     int tp_size = 1;
     int draft_k = 0;
     bool spec_ngram = false;
     std::string dflash2_dir;
+    MuseGlimmerDFlash2Rocm df2;
+    __hip_bfloat16* d_aux_taps = nullptr;
+    int aux_taps_stride = 0;
 
     MuseGlimmerNvfp4Weight embed_tokens;
     MuseGlimmerNvfp4Weight lm_head;
@@ -100,6 +105,7 @@ public:
     bool use_hip_graph = true;
     bool profile_stages = false;
     std::vector<hipGraphExec_t> decode_graphs;
+    std::vector<std::array<hipGraphExec_t, 17>> verify_graphs;
     std::vector<hipGraphExec_t> batch_decode_graphs;
     std::vector<std::vector<int32_t>> slot_ngram_hist;
     std::vector<NgramGateState> slot_ngram_gate;
@@ -131,6 +137,7 @@ public:
     void load(const std::string& model_dir, int max_seq = 32768, int max_chunk = 512, int n_slots = 4);
     void reset_cache(int slot_id = 0);
     int prefill_mega_chunk_size() const { return max_batch_tokens; }
+    int inplace_prefix_max_truncate() const { return inplace_max_trunc_; }
     size_t kv_bytes_allocated() const { return kv_bytes_total_; }
     void fill_runtime_profile(RuntimeProfile& p) const;
 
@@ -153,10 +160,15 @@ public:
     bool has_vision() const { return false; }
     bool ssd_cache_enabled() const { return false; }
     bool supports_ragged_prefill() const { return false; }
-    int max_dspark_slots() const { return (spec_ngram && draft_k > 0) ? max_slots : 0; }
-    int dspark_swa_window() const { return 0; }
+    int max_dspark_slots() const {
+        if (df2.loaded) return df2.max_slots;
+        return (spec_ngram && draft_k > 0) ? max_slots : 0;
+    }
+    int dspark_swa_window() const { return df2.loaded ? df2.window_size : 0; }
     int effective_batch_draft_k(int batch_size, int requested_k, bool = false) const {
-        return (spec_ngram && batch_size == 1 && requested_k > 0) ? std::min(requested_k, 7) : 0;
+        if (batch_size != 1 || requested_k <= 0) return 0;
+        if (df2.loaded) return std::min(requested_k, df2.block_size - 1);
+        return spec_ngram ? std::min(requested_k, 7) : 0;
     }
     void set_slot_block_table(int, const int32_t*, int) {}
     void set_common_prefix_pages(int) {}
@@ -166,12 +178,23 @@ public:
     bool import_prefix_from_ssd(const std::vector<int64_t>&, RadixPrefixCache&, PrefixMatch&) { return false; }
     template <typename... Args> void clear_slot_vision(Args&&...) {}
     template <typename... Args> void prepare_slot_vision(Args&&...) {}
-    template <typename... Args> void commit_dspark_context(Args&&...) {}
-    template <typename... Args> void commit_dspark_context_batch(Args&&...) {}
+    void commit_dspark_context(int accepted_len, int start_pos, int slot_id = 0, int aux_tok_offset = 0);
+    void commit_dspark_context_batch(const int32_t* counts, const int32_t* start_pos,
+                                     const int32_t* slot_ids, const int32_t* aux_tok_offsets, int B) {
+        if (!df2.loaded || B <= 0) return;
+        for (int b = 0; b < B; ++b) {
+            commit_dspark_context(counts[b], start_pos[b], slot_ids[b],
+                                  aux_tok_offsets ? aux_tok_offsets[b] : 0);
+        }
+    }
     bool spec_seed_history(int slot_id, const int32_t* toks, int n, bool reset = false);
     int try_draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id = 0);
     void draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id = 0,
-                      const DFlash2SelectParams* = nullptr, DraftTokenDist* = nullptr) {
+                      const DFlash2SelectParams* sel_params = nullptr, DraftTokenDist* h_out_q = nullptr) {
+        if (df2.loaded) {
+            (void)df2.draft_tokens(anchor_tok, anchor_pos, num_draft, h_out_drafts, slot_id, sel_params, h_out_q);
+            return;
+        }
         (void)try_draft_tokens(anchor_tok, anchor_pos, num_draft, h_out_drafts, slot_id);
     }
     template <typename... Args> void draft_tokens_batch(Args&&...) {}

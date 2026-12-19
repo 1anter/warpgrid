@@ -45,6 +45,15 @@ void MuseGlimmerModel::destroy_graphs() {
         }
     }
     decode_graphs.clear();
+    for (auto& arr : verify_graphs) {
+        for (auto& g : arr) {
+            if (g) {
+                (void)hipGraphExecDestroy(g);
+                g = nullptr;
+            }
+        }
+    }
+    verify_graphs.clear();
     for (auto& g : batch_decode_graphs) {
         if (g) {
             (void)hipGraphExecDestroy(g);
@@ -153,14 +162,15 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     const int Qdim = cfg.num_attention_heads * cfg.head_dim;
     const int KVdim = cfg.num_key_value_heads * cfg.head_dim;
 
+    const int swa_slack = 8192;
+    const int sliding_kv_cap = std::min(max_seq_len, cfg.sliding_window + std::max(max_batch_tokens, swa_slack));
+    inplace_max_trunc_ = (sliding_kv_cap >= max_seq_len) ? max_seq_len : std::max(0, sliding_kv_cap - cfg.sliding_window);
     layers.resize(cfg.num_hidden_layers);
     for (int l = 0; l < cfg.num_hidden_layers; ++l) {
         auto& lw = layers[l];
         lw.is_sliding = cfg.is_sliding(l);
         lw.rope_theta = cfg.rope_theta_for_layer(l);
-        lw.kv_cap = lw.is_sliding
-                        ? std::min(max_seq_len, cfg.sliding_window + std::max(max_batch_tokens, 8))
-                        : max_seq_len;
+        lw.kv_cap = lw.is_sliding ? sliding_kv_cap : max_seq_len;
 
         const std::string lp = lm_prefix + ".layers." + std::to_string(l);
         lw.input_layernorm = load_bf16_tensor(lp + ".input_layernorm.weight");
@@ -194,8 +204,8 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         }
     }
 
-    const int max_T = std::max(max_batch_tokens, std::max(max_slots, 8));
-    const int max_L = std::max(max_slots, 8);
+    const int max_T = std::max(max_batch_tokens, std::max(max_slots, 16));
+    const int max_L = std::max(max_slots, 16);
     d_tokens = reinterpret_cast<int32_t*>(gpu_alloc((size_t)max_T * sizeof(int32_t)));
     d_pos = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t)));
     d_out_ids = reinterpret_cast<int32_t*>(gpu_alloc((size_t)max_L * sizeof(int32_t)));
@@ -224,12 +234,28 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     h_batch_v_ptrs.resize((size_t)cfg.num_hidden_layers * (size_t)max_slots);
 
     decode_graphs.assign(max_slots, nullptr);
+    verify_graphs.assign(max_slots, {});
     batch_decode_graphs.assign(max_slots + 1, nullptr);
     slot_ngram_hist.assign(max_slots, {});
     slot_ngram_gate.assign(max_slots, {});
     slot_ngram_pre_verify_len.assign(max_slots, 0);
     if (const char* ev = std::getenv("WARPGRID_DISABLE_HIP_GRAPH"); ev && std::atoi(ev) != 0) {
         use_hip_graph = false;
+    }
+
+    if (!dflash2_dir.empty()) {
+        df2.use_hip_graph = use_hip_graph;
+        df2.load(
+            dflash2_dir,
+            embed_tokens.fp4, embed_tokens.sc, embed_tokens.global_scale,
+            lm_head.fp4, lm_head.sc, lm_head.global_scale,
+            cfg.vocab_size, cfg.output_multiplier, logit_softcap_, cfg.rms_norm_eps,
+            hipblas, stream, max_T, max_slots);
+        aux_taps_stride = max_T;
+        const size_t n_taps = df2.target_layer_ids.size();
+        d_aux_taps = reinterpret_cast<__hip_bfloat16*>(
+            gpu_alloc(n_taps * (size_t)aux_taps_stride * (size_t)D * sizeof(__hip_bfloat16)));
+        if (draft_k > df2.block_size - 1) draft_k = df2.block_size - 1;
     }
 
     MG_CHECK_HIP(hipStreamSynchronize(stream));
@@ -263,6 +289,7 @@ void MuseGlimmerModel::reset_cache(int slot_id) {
         slot_ngram_hist[slot_id].clear();
         slot_ngram_gate[slot_id] = NgramGateState{};
     }
+    if (df2.loaded) df2.reset_slot(slot_id);
     const int KVdim = cfg.num_key_value_heads * cfg.head_dim;
     for (int l = 0; l < cfg.num_hidden_layers; ++l) {
         const size_t bytes = (size_t)layers[l].kv_cap * (size_t)KVdim * sizeof(__hip_bfloat16);
@@ -409,6 +436,18 @@ void MuseGlimmerModel::forward_tokens_gpu(int T, int start_pos, int slot_id, boo
             launch_mg_rmsnorm(last_h, final_norm, d_norm, 1, D, cfg.rms_norm_eps, false, stream);
         }
         prof_stop(prof.norm_ms);
+
+        if (df2.loaded && d_aux_taps) {
+            for (size_t ti = 0; ti < df2.target_layer_ids.size(); ++ti) {
+                if (df2.target_layer_ids[ti] == l) {
+                    __hip_bfloat16* dst_tap = d_aux_taps + ti * (size_t)aux_taps_stride * (size_t)D;
+                    MG_CHECK_HIP(hipMemcpyAsync(
+                        dst_tap, d_hidden, (size_t)T * (size_t)D * sizeof(__hip_bfloat16),
+                        hipMemcpyDeviceToDevice, stream));
+                    break;
+                }
+            }
+        }
     }
 
     prof_start();
@@ -553,6 +592,17 @@ void MuseGlimmerModel::forward_batch_decode_kernels_gpu(int B) {
                 final_norm, d_norm,
                 B, D, cfg.post_norm_eps, cfg.rms_norm_eps, false, stream);
         }
+        if (df2.loaded && d_aux_taps) {
+            for (size_t ti = 0; ti < df2.target_layer_ids.size(); ++ti) {
+                if (df2.target_layer_ids[ti] == l) {
+                    __hip_bfloat16* dst_tap = d_aux_taps + ti * (size_t)aux_taps_stride * (size_t)D;
+                    MG_CHECK_HIP(hipMemcpyAsync(
+                        dst_tap, d_hidden, (size_t)B * (size_t)D * sizeof(__hip_bfloat16),
+                        hipMemcpyDeviceToDevice, stream));
+                    break;
+                }
+            }
+        }
     }
 
     launch_mg_nvfp4_lm_head_softcap(
@@ -636,8 +686,14 @@ void MuseGlimmerModel::forward_batch_decode_logits(
     MG_CHECK_HIP(hipStreamSynchronize(stream));
 }
 
+void MuseGlimmerModel::commit_dspark_context(int accepted_len, int start_pos, int slot_id, int aux_tok_offset) {
+    if (!df2.loaded || !d_aux_taps || accepted_len <= 0) return;
+    const __hip_bfloat16* base = d_aux_taps + (size_t)aux_tok_offset * (size_t)cfg.hidden_size;
+    df2.store_context_kv(base, aux_taps_stride, accepted_len, start_pos, slot_id);
+}
+
 bool MuseGlimmerModel::spec_seed_history(int slot_id, const int32_t* toks, int n, bool reset) {
-    if (slot_id < 0 || slot_id >= max_slots) return false;
+    if (df2.loaded || slot_id < 0 || slot_id >= max_slots) return false;
     auto& h = slot_ngram_hist[slot_id];
     if (reset) {
         h.clear();
@@ -646,11 +702,14 @@ bool MuseGlimmerModel::spec_seed_history(int slot_id, const int32_t* toks, int n
     if (toks && n > 0) {
         h.insert(h.end(), toks, toks + n);
     }
-    return spec_ngram && draft_k > 0;
+    return !df2.loaded && spec_ngram && draft_k > 0;
 }
 
 int MuseGlimmerModel::try_draft_tokens(
     int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id) {
+    if (df2.loaded) {
+        return df2.draft_tokens(anchor_tok, anchor_pos, num_draft, h_out_drafts, slot_id, nullptr, nullptr);
+    }
     (void)anchor_pos;
     if (!spec_ngram || !h_out_drafts || num_draft <= 0 || slot_id < 0 || slot_id >= max_slots) return 0;
     const int capped = std::min(num_draft, 7);
@@ -671,8 +730,22 @@ void MuseGlimmerModel::forward_verify_greedy(
         slot_ngram_hist[slot_id].insert(slot_ngram_hist[slot_id].end(), h_tokens, h_tokens + L);
     }
     MG_CHECK_HIP(hipMemcpyAsync(d_tokens, h_tokens, (size_t)L * sizeof(int32_t), hipMemcpyHostToDevice, stream));
-    forward_tokens_gpu(L, start_pos, slot_id, false, true);
-    launch_mg_argmax_f32(d_logits_f32, L, cfg.vocab_size, d_out_ids, stream);
+    if (use_hip_graph && !profile_stages && L >= 2 && L <= 8 && slot_id >= 0 && slot_id < max_slots) {
+        MG_CHECK_HIP(hipMemcpyAsync(d_pos, &start_pos, sizeof(int32_t), hipMemcpyHostToDevice, stream));
+        if (!verify_graphs[slot_id][L]) {
+            hipGraph_t graph = nullptr;
+            MG_CHECK_HIP(hipStreamBeginCapture(stream, hipStreamCaptureModeRelaxed));
+            forward_tokens_gpu(L, start_pos, slot_id, true, true);
+            launch_mg_argmax_f32(d_logits_f32, L, cfg.vocab_size, d_out_ids, stream);
+            MG_CHECK_HIP(hipStreamEndCapture(stream, &graph));
+            MG_CHECK_HIP(hipGraphInstantiate(&verify_graphs[slot_id][L], graph, nullptr, nullptr, 0));
+            MG_CHECK_HIP(hipGraphDestroy(graph));
+        }
+        MG_CHECK_HIP(hipGraphLaunch(verify_graphs[slot_id][L], stream));
+    } else {
+        forward_tokens_gpu(L, start_pos, slot_id, false, true);
+        launch_mg_argmax_f32(d_logits_f32, L, cfg.vocab_size, d_out_ids, stream);
+    }
     MG_CHECK_HIP(hipMemcpyAsync(h_out_tokens, d_out_ids, (size_t)L * sizeof(int32_t), hipMemcpyDeviceToHost, stream));
     MG_CHECK_HIP(hipStreamSynchronize(stream));
 }
@@ -699,7 +772,6 @@ SpecVerifyResult MuseGlimmerModel::forward_verify_sampled(
     float min_p,
     const DryRepetitionTracker* dry_tracker,
     int slot_id) {
-    (void)draft_dists;
     SpecVerifyResult res{};
     if (L <= 0 || !h_tokens) return res;
     if (spec_ngram && slot_id >= 0 && slot_id < max_slots) {
@@ -712,39 +784,10 @@ SpecVerifyResult MuseGlimmerModel::forward_verify_sampled(
     MG_CHECK_HIP(hipMemcpyAsync(
         h_logits.data(), d_logits_f32, h_logits.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
     MG_CHECK_HIP(hipStreamSynchronize(stream));
-
-    ThinkingBudgetTracker local_think = think_tracker ? *think_tracker : ThinkingBudgetTracker{};
-    const bool use_think_bias = (local_think.budget > 0 && local_think.end_message_id >= 0);
-    const bool use_dry = (dry_tracker && dry_tracker->enabled());
-    std::vector<std::pair<int32_t, float>> dry_pens;
-
-    auto sample_row = [&](int row_idx) -> int32_t {
-        const float* row = h_logits.data() + (size_t)row_idx * (size_t)cfg.vocab_size;
-        const float tb = use_think_bias ? local_think.end_message_bias() : 0.0f;
-        const int32_t btok = (tb > 0.0f) ? local_think.end_message_id : -1;
-        const std::vector<std::pair<int32_t, float>>* dp = nullptr;
-        if (use_dry) {
-            dry_tracker->compute_penalties(h_tokens + 1, row_idx, dry_pens);
-            if (!dry_pens.empty()) dp = &dry_pens;
-        }
-        return sample_token(row, cfg.vocab_size, temp, top_p, rng, 0.0f, btok, tb, top_k, min_p, dp);
-    };
-
-    int accepted = 0;
-    for (int i = 0; i < L - 1; ++i) {
-        const int32_t sampled = sample_row(i);
-        if (sampled == h_tokens[i + 1]) {
-            ++accepted;
-            if (use_think_bias) local_think.on_token(h_tokens[i + 1]);
-        } else {
-            res.accepted = accepted;
-            res.next_token = sampled;
-            return res;
-        }
-    }
-    res.accepted = L - 1;
-    res.next_token = sample_row(L - 1);
-    return res;
+    return speculative_verify_sequence(
+        h_logits.data(), L - 1, cfg.vocab_size, h_tokens + 1,
+        temp, top_p, rng, 0.0f, draft_dists,
+        think_tracker, top_k, min_p, dry_tracker);
 }
 
 void MuseGlimmerModel::forward_batch_decode_sampled(

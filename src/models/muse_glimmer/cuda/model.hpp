@@ -63,6 +63,7 @@ public:
     int max_slots = 4;
     int num_kv_blocks = 0;
     int num_snapshots = 0;
+    int inplace_max_trunc_ = 0;
     int tp_size = 1;
     int draft_k = 0;
     bool spec_ngram = false;
@@ -134,6 +135,7 @@ public:
     void load(const std::string& model_dir, int max_seq = 32768, int max_chunk = 1024, int n_slots = 4);
     void reset_cache(int slot_id = 0);
     int prefill_mega_chunk_size() const { return max_batch_tokens; }
+    int inplace_prefix_max_truncate() const { return inplace_max_trunc_; }
     size_t kv_bytes_allocated() const { return kv_bytes_total_; }
     void fill_runtime_profile(RuntimeProfile& p) const;
 

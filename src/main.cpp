@@ -2399,11 +2399,7 @@ int main(int argc, char** argv) {
             mgmodel.dflash2_dir = dflash2_dir;
             mgmodel.spec_ngram = spec_ngram;
             mgmodel.draft_k = (draft_k > 0) ? draft_k : (!dflash2_dir.empty() ? 3 : (spec_ngram ? 5 : 0));
-#if defined(WARPGRID_ROCM)
-            int mg_chunk = max_chunk_explicit ? max_chunk : 1024;
-#else
             int mg_chunk = max_chunk_explicit ? max_chunk : 2048;
-#endif
             mgmodel.load(model_dir, max_seq, mg_chunk, max_slots);
 
             if (bench_prefill > 0) {

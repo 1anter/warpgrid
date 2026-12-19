@@ -154,14 +154,15 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     const int Qdim = cfg.num_attention_heads * cfg.head_dim;
     const int KVdim = cfg.num_key_value_heads * cfg.head_dim;
 
+    const int swa_slack = 8192;
+    const int sliding_kv_cap = std::min(max_seq_len, cfg.sliding_window + std::max(max_batch_tokens, swa_slack));
+    inplace_max_trunc_ = (sliding_kv_cap >= max_seq_len) ? max_seq_len : std::max(0, sliding_kv_cap - cfg.sliding_window);
     layers.resize(cfg.num_hidden_layers);
     for (int l = 0; l < cfg.num_hidden_layers; ++l) {
         auto& lw = layers[l];
         lw.is_sliding = cfg.is_sliding(l);
         lw.rope_theta = cfg.rope_theta_for_layer(l);
-        lw.kv_cap = lw.is_sliding
-                        ? std::min(max_seq_len, cfg.sliding_window + std::max(max_batch_tokens, 16))
-                        : max_seq_len;
+        lw.kv_cap = lw.is_sliding ? sliding_kv_cap : max_seq_len;
 
         const std::string lp = lm_prefix + ".layers." + std::to_string(l);
         lw.input_layernorm = load_bf16_tensor(lp + ".input_layernorm.weight");
@@ -783,7 +784,6 @@ SpecVerifyResult MuseGlimmerModel::forward_verify_sampled(
     float min_p,
     const DryRepetitionTracker* dry_tracker,
     int slot_id) {
-    (void)draft_dists;
     SpecVerifyResult res{};
     if (L <= 0 || !h_tokens) return res;
     if (spec_ngram && slot_id >= 0 && slot_id < max_slots) {
@@ -796,39 +796,10 @@ SpecVerifyResult MuseGlimmerModel::forward_verify_sampled(
     MG_CHECK_CUDA(cudaMemcpyAsync(
         h_logits.data(), d_logits_f32, h_logits.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
     MG_CHECK_CUDA(cudaStreamSynchronize(stream));
-
-    ThinkingBudgetTracker local_think = think_tracker ? *think_tracker : ThinkingBudgetTracker{};
-    const bool use_think_bias = (local_think.budget > 0 && local_think.end_message_id >= 0);
-    const bool use_dry = (dry_tracker && dry_tracker->enabled());
-    std::vector<std::pair<int32_t, float>> dry_pens;
-
-    auto sample_row = [&](int row_idx) -> int32_t {
-        const float* row = h_logits.data() + (size_t)row_idx * (size_t)cfg.vocab_size;
-        const float tb = use_think_bias ? local_think.end_message_bias() : 0.0f;
-        const int32_t btok = (tb > 0.0f) ? local_think.end_message_id : -1;
-        const std::vector<std::pair<int32_t, float>>* dp = nullptr;
-        if (use_dry) {
-            dry_tracker->compute_penalties(h_tokens + 1, row_idx, dry_pens);
-            if (!dry_pens.empty()) dp = &dry_pens;
-        }
-        return sample_token(row, cfg.vocab_size, temp, top_p, rng, 0.0f, btok, tb, top_k, min_p, dp);
-    };
-
-    int accepted = 0;
-    for (int i = 0; i < L - 1; ++i) {
-        const int32_t sampled = sample_row(i);
-        if (sampled == h_tokens[i + 1]) {
-            ++accepted;
-            if (use_think_bias) local_think.on_token(h_tokens[i + 1]);
-        } else {
-            res.accepted = accepted;
-            res.next_token = sampled;
-            return res;
-        }
-    }
-    res.accepted = L - 1;
-    res.next_token = sample_row(L - 1);
-    return res;
+    return speculative_verify_sequence(
+        h_logits.data(), L - 1, cfg.vocab_size, h_tokens + 1,
+        temp, top_p, rng, 0.0f, draft_dists,
+        think_tracker, top_k, min_p, dry_tracker);
 }
 
 void MuseGlimmerModel::forward_batch_decode_sampled(

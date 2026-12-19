@@ -182,4 +182,10 @@ void launch_mg_argmax_f32(
     int32_t* d_out_ids,
     hipStream_t stream);
 
+void launch_mg_add_inplace(
+    __hip_bfloat16* dst,
+    const __hip_bfloat16* src,
+    int n,
+    hipStream_t stream);
+
 }
