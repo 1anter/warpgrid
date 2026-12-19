@@ -2424,6 +2424,107 @@ __global__ void bf16_gemv_mb_nt_lds_wave32_kernel(
     }
 }
 
+template <typename OutT, int BLK>
+__global__ void bf16_gemv_m1_rpb_wave32_kernel(
+    const __hip_bfloat16* __restrict__ X,
+    const __hip_bfloat16* __restrict__ W,
+    OutT* __restrict__ Y,
+    int N, int K)
+{
+    int row = blockIdx.x;
+    if (row >= N) return;
+    int K8 = K >> 3;
+    const uint4* x4 = reinterpret_cast<const uint4*>(X);
+    const u32x4_t* w8 = reinterpret_cast<const u32x4_t*>(W + (int64_t)row * K);
+    f32x2_t acc = {0.f, 0.f};
+    for (int i = threadIdx.x; i < K8; i += BLK) {
+        uint4 xv = x4[i];
+        u32x4_t wv = __builtin_nontemporal_load(w8 + i);
+        acc += bf16x2_u32_to_vec2(wv[0]) * bf16x2_u32_to_vec2(xv.x)
+             + bf16x2_u32_to_vec2(wv[1]) * bf16x2_u32_to_vec2(xv.y)
+             + bf16x2_u32_to_vec2(wv[2]) * bf16x2_u32_to_vec2(xv.z)
+             + bf16x2_u32_to_vec2(wv[3]) * bf16x2_u32_to_vec2(xv.w);
+    }
+    float v = warp_reduce_sum(acc[0] + acc[1]);
+    __shared__ float sm[BLK >> 5];
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    if (lane == 0) sm[wid] = v;
+    __syncthreads();
+    if (wid == 0) {
+        float s = (lane < (BLK >> 5)) ? sm[lane] : 0.f;
+        s = warp_reduce_sum(s);
+        if (lane == 0) {
+            if constexpr (sizeof(OutT) == 2) {
+                Y[row] = __float2bfloat16(s);
+            } else {
+                Y[row] = s;
+            }
+        }
+    }
+}
+
+template <typename OutT, int BM, int BLK>
+__global__ void bf16_gemv_mb_rpb_wave32_kernel(
+    const __hip_bfloat16* __restrict__ X,
+    const __hip_bfloat16* __restrict__ W,
+    OutT* __restrict__ Y,
+    int M, int N, int K)
+{
+    int row = blockIdx.x;
+    if (row >= N) return;
+    int K8 = K >> 3;
+    const uint4* x4 = reinterpret_cast<const uint4*>(X);
+    const u32x4_t* w8 = reinterpret_cast<const u32x4_t*>(W + (int64_t)row * K);
+    f32x2_t acc[BM];
+    #pragma unroll
+    for (int m = 0; m < BM; ++m) acc[m] = {0.f, 0.f};
+    for (int i = threadIdx.x; i < K8; i += BLK) {
+        u32x4_t wv = __builtin_nontemporal_load(w8 + i);
+        f32x2_t w0 = bf16x2_u32_to_vec2(wv[0]);
+        f32x2_t w1 = bf16x2_u32_to_vec2(wv[1]);
+        f32x2_t w2 = bf16x2_u32_to_vec2(wv[2]);
+        f32x2_t w3 = bf16x2_u32_to_vec2(wv[3]);
+        #pragma unroll
+        for (int m = 0; m < BM; ++m) {
+            if (m < M) {
+                uint4 xv = x4[(size_t)m * K8 + i];
+                acc[m] += bf16x2_u32_to_vec2(xv.x) * w0
+                        + bf16x2_u32_to_vec2(xv.y) * w1
+                        + bf16x2_u32_to_vec2(xv.z) * w2
+                        + bf16x2_u32_to_vec2(xv.w) * w3;
+            }
+        }
+    }
+    __shared__ float sm[BM][BLK >> 5];
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    #pragma unroll
+    for (int m = 0; m < BM; ++m) {
+        if (m < M) {
+            float v = warp_reduce_sum(acc[m][0] + acc[m][1]);
+            if (lane == 0) sm[m][wid] = v;
+        }
+    }
+    __syncthreads();
+    if (wid == 0) {
+        #pragma unroll
+        for (int m = 0; m < BM; ++m) {
+            if (m < M) {
+                float s = (lane < (BLK >> 5)) ? sm[m][lane] : 0.f;
+                s = warp_reduce_sum(s);
+                if (lane == 0) {
+                    if constexpr (sizeof(OutT) == 2) {
+                        Y[(int64_t)m * N + row] = __float2bfloat16(s);
+                    } else {
+                        Y[(int64_t)m * N + row] = s;
+                    }
+                }
+            }
+        }
+    }
+}
+
 void launch_bf16_gemv(
     const __hip_bfloat16* X, const __hip_bfloat16* W, __hip_bfloat16* Y,
     int M, int N, int K, hipStream_t stream,
@@ -2440,6 +2541,11 @@ void launch_bf16_gemv(
         return;
     }
     if (!has_wave64() && (K & 7) == 0 && N >= 512) {
+        if (M == 1 && K >= 1024 && !sconv_w) {
+            hipLaunchKernelGGL((bf16_gemv_m1_rpb_wave32_kernel<__hip_bfloat16, 256>),
+                               dim3(N), dim3(256), 0, stream, X, W, Y, N, K);
+            return;
+        }
         if (M == 1 && K <= 4096) {
             if (N >= 8192) {
                 hipLaunchKernelGGL((bf16_gemv_m1_nt_lds_wave32_kernel<__hip_bfloat16, 4>),
@@ -2447,6 +2553,16 @@ void launch_bf16_gemv(
             } else {
                 hipLaunchKernelGGL((bf16_gemv_m1_nt_lds_wave32_kernel<__hip_bfloat16, 2>),
                                    dim3((N + 15) >> 4), dim3(256), 0, stream, X, W, Y, N, K, sconv_w, sconv_state);
+            }
+            return;
+        }
+        if (M >= 2 && M <= 8 && K >= 1024) {
+            if (M <= 4) {
+                hipLaunchKernelGGL((bf16_gemv_mb_rpb_wave32_kernel<__hip_bfloat16, 4, 256>),
+                                   dim3(N), dim3(256), 0, stream, X, W, Y, M, N, K);
+            } else {
+                hipLaunchKernelGGL((bf16_gemv_mb_rpb_wave32_kernel<__hip_bfloat16, 8, 256>),
+                                   dim3(N), dim3(256), 0, stream, X, W, Y, M, N, K);
             }
             return;
         }
@@ -2785,6 +2901,11 @@ void launch_bf16_gemv_fp32(
         return;
     }
     if (!has_wave64() && (K & 7) == 0 && N >= 512) {
+        if (M == 1 && K >= 1024) {
+            hipLaunchKernelGGL((bf16_gemv_m1_rpb_wave32_kernel<float, 256>),
+                               dim3(N), dim3(256), 0, stream, X, W, Y, N, K);
+            return;
+        }
         if (M == 1 && K <= 4096) {
             if (N >= 8192) {
                 hipLaunchKernelGGL((bf16_gemv_m1_nt_lds_wave32_kernel<float, 4>),

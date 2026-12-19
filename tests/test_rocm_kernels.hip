@@ -6903,9 +6903,115 @@ static void test_qwen4_fp8_moe_kernels_parity() {
     };
 
     run_case("t1_full", 1, 8, 2048, 512, 512, 4, true, false);
+    run_case("t1_k8_rpb", 1, 16, 2048, 512, 512, 8, true, false);
     run_case("t4_full", 4, 8, 2048, 512, 512, 4, true, false);
     run_case("t64_packed", 64, 8, 2048, 512, 512, 4, false, true);
     run_case("t36_unaligned", 36, 8, 192, 144, 144, 4, true, true);
+
+    {
+        std::mt19937 rng(7777);
+        std::uniform_real_distribution<float> dist(-0.3f, 0.3f);
+        auto check_gemv = [&](const char* lbl, int N, int K) {
+            std::vector<__hip_bfloat16> hx(K), hw((size_t)N * K), hy(N);
+            for (auto& v : hx) v = __float2bfloat16(dist(rng));
+            for (auto& v : hw) v = __float2bfloat16(dist(rng));
+            std::vector<float> ref(N, 0.0f);
+            for (int r = 0; r < N; ++r) {
+                double s = 0.0;
+                for (int c = 0; c < K; ++c)
+                    s += static_cast<double>(__bfloat162float(hx[c])) * static_cast<double>(__bfloat162float(hw[(size_t)r * K + c]));
+                ref[r] = static_cast<float>(s);
+            }
+            __hip_bfloat16 *dx = nullptr, *dw = nullptr, *dy = nullptr;
+            CHECK_HIP(hipMalloc(&dx, (size_t)K * sizeof(__hip_bfloat16)));
+            CHECK_HIP(hipMalloc(&dw, (size_t)N * K * sizeof(__hip_bfloat16)));
+            CHECK_HIP(hipMalloc(&dy, (size_t)N * sizeof(__hip_bfloat16)));
+            CHECK_HIP(hipMemcpy(dx, hx.data(), (size_t)K * sizeof(__hip_bfloat16), hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemcpy(dw, hw.data(), (size_t)N * K * sizeof(__hip_bfloat16), hipMemcpyHostToDevice));
+            ink::launch_bf16_gemv(dx, dw, dy, 1, N, K, nullptr);
+            CHECK_HIP(hipDeviceSynchronize());
+            CHECK_HIP(hipMemcpy(hy.data(), dy, (size_t)N * sizeof(__hip_bfloat16), hipMemcpyDeviceToHost));
+            std::vector<float> got(N);
+            for (int r = 0; r < N; ++r) got[r] = __bfloat162float(hy[r]);
+            check_close(lbl, got, ref, 0.02f, 2e-2f);
+            CHECK_HIP(hipFree(dx)); CHECK_HIP(hipFree(dw)); CHECK_HIP(hipFree(dy));
+        };
+        check_gemv("qwen4_bf16_gemv_rpb_2048x4096", 2048, 4096);
+        check_gemv("qwen4_bf16_gemv_rpb_4096x2048", 4096, 2048);
+
+        {
+            const int M = 4, N = 1024, K = 2048;
+            std::vector<__hip_bfloat16> hx((size_t)M * K), hw((size_t)N * K), hy((size_t)M * N);
+            for (auto& v : hx) v = __float2bfloat16(dist(rng));
+            for (auto& v : hw) v = __float2bfloat16(dist(rng));
+            std::vector<float> ref((size_t)M * N, 0.0f);
+            for (int m = 0; m < M; ++m)
+                for (int r = 0; r < N; ++r) {
+                    double s = 0.0;
+                    for (int c = 0; c < K; ++c)
+                        s += static_cast<double>(__bfloat162float(hx[(size_t)m * K + c])) * static_cast<double>(__bfloat162float(hw[(size_t)r * K + c]));
+                    ref[(size_t)m * N + r] = static_cast<float>(s);
+                }
+            __hip_bfloat16 *dx = nullptr, *dw = nullptr, *dy = nullptr;
+            CHECK_HIP(hipMalloc(&dx, hx.size() * 2)); CHECK_HIP(hipMalloc(&dw, hw.size() * 2)); CHECK_HIP(hipMalloc(&dy, hy.size() * 2));
+            CHECK_HIP(hipMemcpy(dx, hx.data(), hx.size() * 2, hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemcpy(dw, hw.data(), hw.size() * 2, hipMemcpyHostToDevice));
+            ink::launch_bf16_gemv(dx, dw, dy, M, N, K, nullptr);
+            CHECK_HIP(hipDeviceSynchronize());
+            CHECK_HIP(hipMemcpy(hy.data(), dy, hy.size() * 2, hipMemcpyDeviceToHost));
+            std::vector<float> got(hy.size());
+            for (size_t i = 0; i < hy.size(); ++i) got[i] = __bfloat162float(hy[i]);
+            check_close("qwen4_bf16_gemv_mb4_rpb", got, ref, 0.02f, 2e-2f);
+            CHECK_HIP(hipFree(dx)); CHECK_HIP(hipFree(dw)); CHECK_HIP(hipFree(dy));
+        }
+
+        const int K = 2048, N0 = 1024, N1 = 512, N2 = 32, N3 = 32;
+        std::vector<__hip_bfloat16> hx(K), hw0((size_t)N0 * K), hw1((size_t)N1 * K), hw2((size_t)N2 * K), hw3((size_t)N3 * K);
+        for (auto& v : hx) v = __float2bfloat16(dist(rng));
+        for (auto& v : hw0) v = __float2bfloat16(dist(rng));
+        for (auto& v : hw1) v = __float2bfloat16(dist(rng));
+        for (auto& v : hw2) v = __float2bfloat16(dist(rng));
+        for (auto& v : hw3) v = __float2bfloat16(dist(rng));
+        auto cpu_mv = [&](const std::vector<__hip_bfloat16>& w, int N) {
+            std::vector<float> out(N, 0.0f);
+            for (int r = 0; r < N; ++r) {
+                double s = 0.0;
+                for (int c = 0; c < K; ++c)
+                    s += static_cast<double>(__bfloat162float(hx[c])) * static_cast<double>(__bfloat162float(w[(size_t)r * K + c]));
+                out[r] = static_cast<float>(s);
+            }
+            return out;
+        };
+        auto ref0 = cpu_mv(hw0, N0), ref1 = cpu_mv(hw1, N1), ref2 = cpu_mv(hw2, N2), ref3 = cpu_mv(hw3, N3);
+        __hip_bfloat16 *dx = nullptr, *dw0 = nullptr, *dw1 = nullptr, *dw2 = nullptr, *dw3 = nullptr;
+        __hip_bfloat16 *dy0 = nullptr, *dy1 = nullptr, *dy2 = nullptr, *dy3 = nullptr;
+        CHECK_HIP(hipMalloc(&dx, K * 2));
+        CHECK_HIP(hipMalloc(&dw0, (size_t)N0 * K * 2)); CHECK_HIP(hipMalloc(&dw1, (size_t)N1 * K * 2));
+        CHECK_HIP(hipMalloc(&dw2, (size_t)N2 * K * 2)); CHECK_HIP(hipMalloc(&dw3, (size_t)N3 * K * 2));
+        CHECK_HIP(hipMalloc(&dy0, N0 * 2)); CHECK_HIP(hipMalloc(&dy1, N1 * 2));
+        CHECK_HIP(hipMalloc(&dy2, N2 * 2)); CHECK_HIP(hipMalloc(&dy3, N3 * 2));
+        CHECK_HIP(hipMemcpy(dx, hx.data(), K * 2, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dw0, hw0.data(), (size_t)N0 * K * 2, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dw1, hw1.data(), (size_t)N1 * K * 2, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dw2, hw2.data(), (size_t)N2 * K * 2, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dw3, hw3.data(), (size_t)N3 * K * 2, hipMemcpyHostToDevice));
+        ink::launch_qwen4_bf16_gemv_4way(dx, dw0, N0, dy0, dw1, N1, dy1, dw2, N2, dy2, dw3, N3, dy3, 1, K, nullptr);
+        CHECK_HIP(hipDeviceSynchronize());
+        auto verify_y = [&](const char* lbl, __hip_bfloat16* dy, const std::vector<float>& ref) {
+            std::vector<__hip_bfloat16> hy(ref.size());
+            CHECK_HIP(hipMemcpy(hy.data(), dy, ref.size() * 2, hipMemcpyDeviceToHost));
+            std::vector<float> got(ref.size());
+            for (size_t i = 0; i < ref.size(); ++i) got[i] = __bfloat162float(hy[i]);
+            check_close(lbl, got, ref, 0.02f, 2e-2f);
+        };
+        verify_y("qwen4_bf16_gemv_4way_rpb_y0", dy0, ref0);
+        verify_y("qwen4_bf16_gemv_4way_rpb_y1", dy1, ref1);
+        verify_y("qwen4_bf16_gemv_4way_rpb_y2", dy2, ref2);
+        verify_y("qwen4_bf16_gemv_4way_rpb_y3", dy3, ref3);
+        CHECK_HIP(hipFree(dx));
+        CHECK_HIP(hipFree(dw0)); CHECK_HIP(hipFree(dw1)); CHECK_HIP(hipFree(dw2)); CHECK_HIP(hipFree(dw3));
+        CHECK_HIP(hipFree(dy0)); CHECK_HIP(hipFree(dy1)); CHECK_HIP(hipFree(dy2)); CHECK_HIP(hipFree(dy3));
+    }
 }
 
 int main() {
