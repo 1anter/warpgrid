@@ -108,9 +108,12 @@ ifeq ($(ROCM_ARCHS),)
 ROCM_ARCHS := gfx950
 endif
 ROCM_OFFLOAD_FLAGS := $(foreach arch,$(ROCM_ARCHS),--offload-arch=$(arch))
-CXXFLAGS := -O3 -std=c++20 -Isrc -I$(ROCM_PATH)/include -DWARPGRID_ROCM -DHIPBLAS_V2 -Wall -Wno-unused-function -pthread
+HAS_LIBURING := $(shell printf '#include <liburing.h>\nint main(){return 0;}\n' | g++ -x c++ - -luring -o /dev/null 2>/dev/null && echo 1 || echo 0)
+URING_CXXFLAGS := $(if $(filter 1,$(HAS_LIBURING)),-DWARPGRID_USE_IO_URING,)
+URING_LDFLAGS := $(if $(filter 1,$(HAS_LIBURING)),-luring,)
+CXXFLAGS := -O3 -std=c++20 -Isrc -I$(ROCM_PATH)/include -DWARPGRID_ROCM -DHIPBLAS_V2 -Wall -Wno-unused-function -pthread $(URING_CXXFLAGS)
 HIPFLAGS := $(CXXFLAGS) $(ROCM_OFFLOAD_FLAGS)
-LDFLAGS := -L$(ROCM_PATH)/lib -Wl,-rpath,$(ROCM_PATH)/lib -lhipblas -lhipblaslt -lamdhip64 -lpthread -ldl
+LDFLAGS := -L$(ROCM_PATH)/lib -Wl,-rpath,$(ROCM_PATH)/lib -lhipblas -lhipblaslt -lamdhip64 -lpthread -ldl $(URING_LDFLAGS)
 
 ROCM_HDRS := src/models/inkling/rocm/model.hpp src/models/inkling/rocm/kernels.hpp src/models/inkling/rocm/dspark.hpp src/models/qwen4/rocm/model.hpp src/models/qwen4/rocm/kernels.hpp src/models/qwen4/rocm/cold_moe_offload.hpp src/models/muse_glimmer/rocm/model.hpp src/models/muse_glimmer/rocm/kernels.hpp src/models/muse_glimmer/rocm/dflash2.hpp src/models/nemochonk/rocm/model.hpp src/models/nemochonk/rocm/kernels.hpp src/models/nemochonk/rocm/dsa_kernels.hpp src/rocm/kernels_exl3.hpp src/rocm/deepseek_v41_kernels.hpp src/rocm/deepseek_v41_rocm.hpp src/deepseek_config.hpp src/deepseek_server.hpp src/engram.hpp src/gguf.hpp src/model_backend.hpp
 ROCM_OBJS := src/main_rocm.o src/models/inkling/rocm/model.o src/models/inkling/rocm/kernels.o src/models/inkling/rocm/dspark.o src/models/qwen4/rocm/model.o src/models/qwen4/rocm/kernels.o src/models/muse_glimmer/rocm/model.o src/models/muse_glimmer/rocm/kernels.o src/models/muse_glimmer/rocm/dflash2.o src/models/nemochonk/rocm/model.o src/models/nemochonk/rocm/kernels.o src/models/nemochonk/rocm/dsa_kernels.o src/rocm/kernels_exl3.o src/rocm/deepseek_v41_kernels.o src/rocm/deepseek_v41_rocm.o

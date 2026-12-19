@@ -3315,9 +3315,12 @@ void launch_nemochonk_mxfp4_expert_w2_accum(
     int D_lat,
     int I,
     hipStream_t stream,
-    float* y_lat_f32) {
-    if (y_lat_f32 && T > 1) {
-        (void)hipMemsetAsync(y_lat_f32, 0, (size_t)T * (size_t)D_lat * sizeof(float), stream);
+    float* y_lat_f32,
+    bool accumulate) {
+    if (y_lat_f32 && (T > 1 || accumulate)) {
+        if (!accumulate) {
+            (void)hipMemsetAsync(y_lat_f32, 0, (size_t)T * (size_t)D_lat * sizeof(float), stream);
+        }
         int subs_per_block = 8;
         dim3 grid((D_lat + subs_per_block - 1) / subs_per_block, topk, T);
         nemochonk_mxfp4_expert_w2_splitk_kernel<<<grid, subs_per_block * 32, 0, stream>>>(
@@ -3384,8 +3387,11 @@ void launch_nemochonk_mxfp4_expert_w2_grouped(
     int topk,
     int D_lat,
     int I,
-    hipStream_t stream) {
-    (void)hipMemsetAsync(y_lat_f32, 0, (size_t)T * (size_t)D_lat * sizeof(float), stream);
+    hipStream_t stream,
+    bool accumulate) {
+    if (!accumulate) {
+        (void)hipMemsetAsync(y_lat_f32, 0, (size_t)T * (size_t)D_lat * sizeof(float), stream);
+    }
     if (nc_host_is_gfx11_wmma() && (I & 31) == 0) {
         dim3 grid((D_lat + 63) / 64, num_experts);
         nemochonk_mxfp4_expert_w2_grouped_wmma_gfx11_kernel<<<grid, 256, 0, stream>>>(

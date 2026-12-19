@@ -6478,6 +6478,31 @@ static void test_nemochonk_rocm_kernels_parity() {
         CHECK_HIP(hipMemcpy(got_ybf_g.data(), d_ylat_g, T * D_lat * 2, hipMemcpyDeviceToHost));
         std::vector<float> got_g(T * D_lat);
         for (int i = 0; i < T * D_lat; ++i) got_g[i] = h_bf2f(got_ybf_g[i]);
+
+        std::vector<int32_t> h_sids_all(T * topk);
+        CHECK_HIP(hipMemcpy(h_sids_all.data(), d_sids, T * topk * 4, hipMemcpyDeviceToHost));
+        std::vector<int32_t> h_sids_p0(T * topk, -1), h_sids_p1(T * topk, -1);
+        for (int i = 0; i < T * topk; ++i) {
+            if (h_sids_all[i] < E / 2) h_sids_p0[i] = h_sids_all[i];
+            else h_sids_p1[i] = h_sids_all[i];
+        }
+        int32_t *d_sids_p0, *d_sids_p1;
+        CHECK_HIP(hipMalloc(&d_sids_p0, T * topk * 4));
+        CHECK_HIP(hipMalloc(&d_sids_p1, T * topk * 4));
+        CHECK_HIP(hipMemcpy(d_sids_p0, h_sids_p0.data(), T * topk * 4, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_sids_p1, h_sids_p1.data(), T * topk * 4, hipMemcpyHostToDevice));
+        ink::launch_nemochonk_moe_group_tokens(d_sids_p0, d_off, d_sp, T, topk, E, 0);
+        ink::launch_nemochonk_mxfp4_expert_w1_grouped(d_hlat, d_off, d_sp, dw1, dw1s, d_inter_g, E, topk, I, D_lat, 16.0f, 0);
+        ink::launch_nemochonk_mxfp4_expert_w2_grouped(d_inter_g, d_off, d_sp, d_wts, dw2, dw2s, d_yf32, d_ylat_g, T, E, topk, D_lat, I, 0, false);
+        ink::launch_nemochonk_moe_group_tokens(d_sids_p1, d_off, d_sp, T, topk, E, 0);
+        ink::launch_nemochonk_mxfp4_expert_w1_grouped(d_hlat, d_off, d_sp, dw1, dw1s, d_inter_g, E, topk, I, D_lat, 16.0f, 0);
+        ink::launch_nemochonk_mxfp4_expert_w2_grouped(d_inter_g, d_off, d_sp, d_wts, dw2, dw2s, d_yf32, d_ylat_g, T, E, topk, D_lat, I, 0, true);
+        CHECK_HIP(hipDeviceSynchronize());
+        std::vector<__hip_bfloat16> got_ybf_g2(T * D_lat);
+        CHECK_HIP(hipMemcpy(got_ybf_g2.data(), d_ylat_g, T * D_lat * 2, hipMemcpyDeviceToHost));
+        std::vector<float> got_g2(T * D_lat);
+        for (int i = 0; i < T * D_lat; ++i) got_g2[i] = h_bf2f(got_ybf_g2[i]);
+        CHECK_HIP(hipFree(d_sids_p0)); CHECK_HIP(hipFree(d_sids_p1));
         CHECK_HIP(hipFree(d_off)); CHECK_HIP(hipFree(d_sp));
         CHECK_HIP(hipFree(d_inter_g)); CHECK_HIP(hipFree(d_ylat_g));
 
@@ -6522,6 +6547,7 @@ static void test_nemochonk_rocm_kernels_parity() {
         }
         check_close("nemochonk_mxfp4_moe_w1_w2", got, ref, 0.5f, 3e-2f);
         check_close("nemochonk_mxfp4_moe_grouped_w1_w2", got_g, got, 1e-2f, 1e-2f);
+        check_close("nemochonk_mxfp4_moe_grouped_two_pass_accum", got_g2, got_g, 1e-2f, 1e-2f);
         CHECK_HIP(hipFree(d_log)); CHECK_HIP(hipFree(d_bias)); CHECK_HIP(hipFree(d_ids));
         CHECK_HIP(hipFree(d_sids)); CHECK_HIP(hipFree(d_wts)); CHECK_HIP(hipFree(d_hlat));
         CHECK_HIP(hipFree(d_inter)); CHECK_HIP(hipFree(d_yf32)); CHECK_HIP(hipFree(d_ylat));

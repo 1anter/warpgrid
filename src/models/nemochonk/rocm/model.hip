@@ -1,11 +1,12 @@
 #include "models/nemochonk/rocm/model.hpp"
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
-#include <filesystem>
 #include <stdexcept>
 #include <unistd.h>
 
@@ -59,16 +60,6 @@ inline float bf16_bits_to_f32(uint16_t h) {
     return f;
 }
 
-inline void pwrite_all(int fd, const void* buf, size_t n, off_t off) {
-    const uint8_t* p = reinterpret_cast<const uint8_t*>(buf);
-    size_t done = 0;
-    while (done < n) {
-        ssize_t w = ::pwrite(fd, p + done, n - done, off + (off_t)done);
-        if (w <= 0) throw std::runtime_error("NemoChonk Cold-MoE pwrite failed");
-        done += (size_t)w;
-    }
-}
-
 inline void pread_all(int fd, void* buf, size_t n, off_t off) {
     uint8_t* p = reinterpret_cast<uint8_t*>(buf);
     size_t done = 0;
@@ -82,11 +73,28 @@ inline void pread_all(int fd, void* buf, size_t n, off_t off) {
 }
 
 NemoChonkModel::~NemoChonkModel() {
-    if (cold_fd >= 0) {
-        ::close(cold_fd);
-        cold_fd = -1;
-        if (!cold_file_path.empty()) ::unlink(cold_file_path.c_str());
+#ifdef WARPGRID_USE_IO_URING
+    if (cold_ring_ready) {
+        io_uring_queue_exit(&cold_ring);
+        cold_ring_ready = false;
     }
+#endif
+    if (h_cold_stage_pinned) {
+        (void)hipHostFree(h_cold_stage_pinned);
+        h_cold_stage_pinned = nullptr;
+    }
+    if (h_cold_ids_pinned) {
+        (void)hipHostFree(h_cold_ids_pinned);
+        h_cold_ids_pinned = nullptr;
+    }
+    if (h_cold_slots_pinned) {
+        (void)hipHostFree(h_cold_slots_pinned);
+        h_cold_slots_pinned = nullptr;
+    }
+    for (int fd : cold_shard_fds) {
+        if (fd >= 0) ::close(fd);
+    }
+    cold_shard_fds.clear();
     for (auto& sl : slots) {
         if (sl.decode_graph_exec) (void)hipGraphExecDestroy(sl.decode_graph_exec);
         if (sl.decode_graph) (void)hipGraphDestroy(sl.decode_graph);
@@ -110,6 +118,7 @@ NemoChonkModel::~NemoChonkModel() {
     }
     owned_allocs.clear();
     if (hipblas) (void)hipblasDestroy(hipblas);
+    if (cold_router_event) (void)hipEventDestroy(cold_router_event);
     if (stream) (void)hipStreamDestroy(stream);
 }
 
@@ -421,33 +430,71 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
     auto t0 = std::chrono::steady_clock::now();
     cfg = NemoChonkConfig::load_from_dir(model_path);
     tp_plan = NemoChonkTpPlan::make(cfg, 1, 0);
-    cold_plan = NemoChonkColdMoePlan::make(tp_plan.e_count, cold_moe_pct, cfg.moe.expert_hidden_dim, cfg.moe.expert_latent_dim);
+
+    nc_hip_check(hipStreamCreate(&stream), "hipStreamCreate");
+    nc_hip_check(hipEventCreateWithFlags(&cold_router_event, hipEventDisableTiming), "hipEventCreate");
+    nc_hipblas_check(hipblasCreate(&hipblas), "hipblasCreate");
+    nc_hipblas_check(hipblasSetStream(hipblas, stream), "hipblasSetStream");
+
+    SafetensorsFile st;
+    st.open(model_path);
+    const bool will_load_mtp = cfg.mtp.enabled && draft_k > 0 && st.has("mtp_linear.weight");
+
+    size_t vram_free_b = 0, vram_total_b = 0;
+    (void)hipMemGetInfo(&vram_free_b, &vram_total_b);
+    size_t vram_budget_b = (vram_free_b > 0) ? vram_free_b : vram_total_b;
+    int req_cold_pct = cold_moe_pct;
+    if (const char* env_pct = std::getenv("WARPGRID_NEMOCHONK_COLD_PCT")) {
+        int v = std::atoi(env_pct);
+        if (v >= 0 && v <= 100) req_cold_pct = v;
+    }
+    int env_dyn_override = 0;
+    if (const char* env_dyn = std::getenv("WARPGRID_NEMOCHONK_DYN_SLOTS")) {
+        int v = std::atoi(env_dyn);
+        if (v >= 16) env_dyn_override = v;
+    }
+    cold_plan = nemochonk_auto_cold_moe_plan(
+        cfg, tp_plan, req_cold_pct, vram_budget_b, max_seq, std::max(1, n_slots),
+        fast_fp8, will_load_mtp, std::max(cfg.moe.num_experts_per_tok, env_dyn_override),
+        will_load_mtp || spec_ngram);
+    if (env_dyn_override > 0 && cold_plan.n_cold > 0) {
+        cold_plan = NemoChonkColdMoePlan::make(
+            tp_plan.e_count, cold_plan.cold_pct, cfg.moe.expert_hidden_dim, cfg.moe.expert_latent_dim,
+            std::min(cold_plan.n_cold, env_dyn_override));
+    }
     if (cold_plan.n_cold > 0) use_cuda_graph = false;
 
     max_seq_len = max_seq;
-    max_chunk = chunk;
-    max_batch_tokens = chunk;
+    max_chunk = (cold_plan.n_cold > 0 || max_seq > 65536) ? std::min(chunk, 512) : chunk;
+    max_batch_tokens = max_chunk;
     max_slots = std::max(1, n_slots);
     max_blocks_per_seq = (max_seq_len + 15) / 16;
     num_kv_blocks = max_blocks_per_seq * max_slots;
 
-    nc_hip_check(hipStreamCreate(&stream), "hipStreamCreate");
-    nc_hipblas_check(hipblasCreate(&hipblas), "hipblasCreate");
-    nc_hipblas_check(hipblasSetStream(hipblas, stream), "hipblasSetStream");
-
     if (cold_plan.n_cold > 0) {
-        static std::atomic<uint64_t> cold_inst_seq{0};
-        uint64_t seq = cold_inst_seq.fetch_add(1, std::memory_order_relaxed);
-        std::string dir = moe_nvme_dir.empty() ? "/tmp/wg-nemochonk-cold-moe" : moe_nvme_dir;
-        std::filesystem::create_directories(dir);
-        cold_file_path = dir + "/nemochonk_cold_p" + std::to_string((long)::getpid()) + "_" + std::to_string(seq) + ".bin";
-        cold_fd = ::open(cold_file_path.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);
-        if (cold_fd < 0) throw std::runtime_error("Cannot open Cold-MoE spill file: " + cold_file_path);
-        cold_stage_buf.resize(cold_plan.aligned_expert_bytes, 0);
+        cold_shard_fds.resize(st.shard_count(), -1);
+        for (size_t si = 0; si < st.shard_count(); ++si) {
+            int fd = ::open(st.shard_path(si).c_str(), O_RDONLY);
+            if (fd < 0) throw std::runtime_error("Cannot open safetensors shard for Cold-MoE: " + st.shard_path(si));
+            cold_shard_fds[si] = fd;
+        }
+        cold_stage_slots = std::max(1, std::min(cold_plan.n_dyn_slots, kColdStageBatch));
+        nc_hip_check(
+            hipHostMalloc(reinterpret_cast<void**>(&h_cold_stage_pinned), (size_t)cold_stage_slots * cold_plan.aligned_expert_bytes),
+            "hipHostMalloc_cold_stage");
+        const int cold_tmax = std::max(max_chunk, std::max(kMaxVerifyT, max_slots));
+        nc_hip_check(
+            hipHostMalloc(reinterpret_cast<void**>(&h_cold_ids_pinned), (size_t)cold_tmax * (size_t)cfg.moe.num_experts_per_tok * sizeof(int32_t)),
+            "hipHostMalloc_cold_ids");
+        nc_hip_check(
+            hipHostMalloc(reinterpret_cast<void**>(&h_cold_slots_pinned), (size_t)cold_tmax * (size_t)cfg.moe.num_experts_per_tok * sizeof(int32_t)),
+            "hipHostMalloc_cold_slots");
+#ifdef WARPGRID_USE_IO_URING
+        if (io_uring_queue_init(256, &cold_ring, 0) == 0) {
+            cold_ring_ready = true;
+        }
+#endif
     }
-
-    SafetensorsFile st;
-    st.open(model_path);
 
     std::string emb_name = st.has("tok_embeddings.weight")
         ? "tok_embeddings.weight"
@@ -572,44 +619,49 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
             if (cold_plan.n_dyn_slots > 0) {
                 bw.cold_cache.slot_expert.assign((size_t)cold_plan.n_dyn_slots, -1);
                 bw.cold_cache.slot_stamp.assign((size_t)cold_plan.n_dyn_slots, 0u);
+                bw.cold_cache.expert_to_slot.assign((size_t)cold_plan.n_cold, -1);
             }
 
-            std::vector<uint8_t> h_w1((size_t)cold_plan.n_hot * cold_plan.w1_bytes);
-            std::vector<uint8_t> h_w1s((size_t)cold_plan.n_hot * cold_plan.w1s_bytes);
-            std::vector<uint8_t> h_w2((size_t)cold_plan.n_hot * cold_plan.w2_bytes);
-            std::vector<uint8_t> h_w2s((size_t)cold_plan.n_hot * cold_plan.w2s_bytes);
+            if (cold_plan.n_hot > 0) {
+                std::vector<uint8_t> h_w1((size_t)cold_plan.n_hot * cold_plan.w1_bytes);
+                std::vector<uint8_t> h_w1s((size_t)cold_plan.n_hot * cold_plan.w1s_bytes);
+                std::vector<uint8_t> h_w2((size_t)cold_plan.n_hot * cold_plan.w2_bytes);
+                std::vector<uint8_t> h_w2s((size_t)cold_plan.n_hot * cold_plan.w2s_bytes);
 
-            for (int le = 0; le < cold_plan.n_hot; ++le) {
-                int ge = tp_plan.e_start + le;
-                std::string ep = "experts." + std::to_string(ge) + ".";
-                st.read_into(require_block_tensor(st, ms, fs, ep + "w1.weight"),
-                             h_w1.data() + (size_t)le * cold_plan.w1_bytes, cold_plan.w1_bytes);
-                st.read_into(require_block_tensor(st, ms, fs, ep + "w1.weight_scale"),
-                             h_w1s.data() + (size_t)le * cold_plan.w1s_bytes, cold_plan.w1s_bytes);
-                st.read_into(require_block_tensor(st, ms, fs, ep + "w2.weight"),
-                             h_w2.data() + (size_t)le * cold_plan.w2_bytes, cold_plan.w2_bytes);
-                st.read_into(require_block_tensor(st, ms, fs, ep + "w2.weight_scale"),
-                             h_w2s.data() + (size_t)le * cold_plan.w2s_bytes, cold_plan.w2s_bytes);
+                for (int le = 0; le < cold_plan.n_hot; ++le) {
+                    int ge = tp_plan.e_start + le;
+                    std::string ep = "experts." + std::to_string(ge) + ".";
+                    st.read_into(require_block_tensor(st, ms, fs, ep + "w1.weight"),
+                                 h_w1.data() + (size_t)le * cold_plan.w1_bytes, cold_plan.w1_bytes);
+                    st.read_into(require_block_tensor(st, ms, fs, ep + "w1.weight_scale"),
+                                 h_w1s.data() + (size_t)le * cold_plan.w1s_bytes, cold_plan.w1s_bytes);
+                    st.read_into(require_block_tensor(st, ms, fs, ep + "w2.weight"),
+                                 h_w2.data() + (size_t)le * cold_plan.w2_bytes, cold_plan.w2_bytes);
+                    st.read_into(require_block_tensor(st, ms, fs, ep + "w2.weight_scale"),
+                                 h_w2s.data() + (size_t)le * cold_plan.w2s_bytes, cold_plan.w2s_bytes);
+                }
+                nc_hip_check(hipMemcpy(bw.exp_w1, h_w1.data(), h_w1.size(), hipMemcpyHostToDevice), "exp_w1");
+                nc_hip_check(hipMemcpy(bw.exp_w1_scale, h_w1s.data(), h_w1s.size(), hipMemcpyHostToDevice), "exp_w1s");
+                nc_hip_check(hipMemcpy(bw.exp_w2, h_w2.data(), h_w2.size(), hipMemcpyHostToDevice), "exp_w2");
+                nc_hip_check(hipMemcpy(bw.exp_w2_scale, h_w2s.data(), h_w2s.size(), hipMemcpyHostToDevice), "exp_w2s");
             }
-            nc_hip_check(hipMemcpy(bw.exp_w1, h_w1.data(), h_w1.size(), hipMemcpyHostToDevice), "exp_w1");
-            nc_hip_check(hipMemcpy(bw.exp_w1_scale, h_w1s.data(), h_w1s.size(), hipMemcpyHostToDevice), "exp_w1s");
-            nc_hip_check(hipMemcpy(bw.exp_w2, h_w2.data(), h_w2.size(), hipMemcpyHostToDevice), "exp_w2");
-            nc_hip_check(hipMemcpy(bw.exp_w2_scale, h_w2s.data(), h_w2s.size(), hipMemcpyHostToDevice), "exp_w2s");
 
-            for (int c = 0; c < cold_plan.n_cold; ++c) {
-                int le = cold_plan.n_hot + c;
-                int ge = tp_plan.e_start + le;
-                std::string ep = "experts." + std::to_string(ge) + ".";
-                st.read_into(require_block_tensor(st, ms, fs, ep + "w1.weight"),
-                             cold_stage_buf.data() + cold_plan.off_w1, cold_plan.w1_bytes);
-                st.read_into(require_block_tensor(st, ms, fs, ep + "w1.weight_scale"),
-                             cold_stage_buf.data() + cold_plan.off_w1s, cold_plan.w1s_bytes);
-                st.read_into(require_block_tensor(st, ms, fs, ep + "w2.weight"),
-                             cold_stage_buf.data() + cold_plan.off_w2, cold_plan.w2_bytes);
-                st.read_into(require_block_tensor(st, ms, fs, ep + "w2.weight_scale"),
-                             cold_stage_buf.data() + cold_plan.off_w2s, cold_plan.w2s_bytes);
-                off_t file_off = (off_t)(((size_t)bw.spec.moe_idx * (size_t)cold_plan.n_cold + (size_t)c) * cold_plan.aligned_expert_bytes);
-                pwrite_all(cold_fd, cold_stage_buf.data(), cold_plan.aligned_expert_bytes, file_off);
+            if (cold_plan.n_cold > 0) {
+                bw.cold_cache.cold_spans.resize((size_t)cold_plan.n_cold);
+                for (int c = 0; c < cold_plan.n_cold; ++c) {
+                    int le = cold_plan.n_hot + c;
+                    int ge = tp_plan.e_start + le;
+                    std::string ep = "experts." + std::to_string(ge) + ".";
+                    auto s0 = st.tensor_file_span(require_block_tensor(st, ms, fs, ep + "w1.weight"));
+                    auto s1 = st.tensor_file_span(require_block_tensor(st, ms, fs, ep + "w1.weight_scale"));
+                    auto s2 = st.tensor_file_span(require_block_tensor(st, ms, fs, ep + "w2.weight"));
+                    auto s3 = st.tensor_file_span(require_block_tensor(st, ms, fs, ep + "w2.weight_scale"));
+                    auto& sp = bw.cold_cache.cold_spans[(size_t)c];
+                    sp.shard_idx[0] = (int32_t)s0.shard_idx; sp.off[0] = s0.file_offset;
+                    sp.shard_idx[1] = (int32_t)s1.shard_idx; sp.off[1] = s1.file_offset;
+                    sp.shard_idx[2] = (int32_t)s2.shard_idx; sp.off[2] = s2.file_offset;
+                    sp.shard_idx[3] = (int32_t)s3.shard_idx; sp.off[3] = s3.file_offset;
+                }
             }
         }
     }
@@ -646,7 +698,9 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
         ml.idx_k_norm_b = upload_bf16_from_tensor(st, ip + ".k_norm.bias");
 
         ml.ffn_norm = upload_bf16_from_tensor(st, mp + ".ffn_norm.weight");
-        ml.sc_norm = upload_bf16_from_tensor(st, mp + ".shortcut_moe_pre_norm.weight");
+        if (st.has(mp + ".shortcut_moe_pre_norm.weight")) {
+            ml.sc_norm = upload_bf16_from_tensor(st, mp + ".shortcut_moe_pre_norm.weight");
+        }
         ml.gate_w = upload_bf16_from_tensor(st, mp + ".gate.weight");
         if (st.has(mp + ".router_biases")) {
             ml.router_biases = upload_f32_from_tensor(st, mp + ".router_biases");
@@ -665,33 +719,42 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
         if (cold_plan.n_dyn_slots > 0) {
             ml.cold_cache.slot_expert.assign((size_t)cold_plan.n_dyn_slots, -1);
             ml.cold_cache.slot_stamp.assign((size_t)cold_plan.n_dyn_slots, 0u);
+            ml.cold_cache.expert_to_slot.assign((size_t)cold_plan.n_cold, -1);
         }
-        std::vector<uint8_t> h_w1((size_t)cold_plan.n_hot * cold_plan.w1_bytes);
-        std::vector<uint8_t> h_w1s((size_t)cold_plan.n_hot * cold_plan.w1s_bytes);
-        std::vector<uint8_t> h_w2((size_t)cold_plan.n_hot * cold_plan.w2_bytes);
-        std::vector<uint8_t> h_w2s((size_t)cold_plan.n_hot * cold_plan.w2s_bytes);
-        for (int le = 0; le < cold_plan.n_hot; ++le) {
-            int ge = tp_plan.e_start + le;
-            std::string ep = mp + ".experts." + std::to_string(ge) + ".";
-            st.read_into(ep + "w1.weight", h_w1.data() + (size_t)le * cold_plan.w1_bytes, cold_plan.w1_bytes);
-            st.read_into(ep + "w1.weight_scale", h_w1s.data() + (size_t)le * cold_plan.w1s_bytes, cold_plan.w1s_bytes);
-            st.read_into(ep + "w2.weight", h_w2.data() + (size_t)le * cold_plan.w2_bytes, cold_plan.w2_bytes);
-            st.read_into(ep + "w2.weight_scale", h_w2s.data() + (size_t)le * cold_plan.w2s_bytes, cold_plan.w2s_bytes);
+        if (cold_plan.n_hot > 0) {
+            std::vector<uint8_t> h_w1((size_t)cold_plan.n_hot * cold_plan.w1_bytes);
+            std::vector<uint8_t> h_w1s((size_t)cold_plan.n_hot * cold_plan.w1s_bytes);
+            std::vector<uint8_t> h_w2((size_t)cold_plan.n_hot * cold_plan.w2_bytes);
+            std::vector<uint8_t> h_w2s((size_t)cold_plan.n_hot * cold_plan.w2s_bytes);
+            for (int le = 0; le < cold_plan.n_hot; ++le) {
+                int ge = tp_plan.e_start + le;
+                std::string ep = mp + ".experts." + std::to_string(ge) + ".";
+                st.read_into(ep + "w1.weight", h_w1.data() + (size_t)le * cold_plan.w1_bytes, cold_plan.w1_bytes);
+                st.read_into(ep + "w1.weight_scale", h_w1s.data() + (size_t)le * cold_plan.w1s_bytes, cold_plan.w1s_bytes);
+                st.read_into(ep + "w2.weight", h_w2.data() + (size_t)le * cold_plan.w2_bytes, cold_plan.w2_bytes);
+                st.read_into(ep + "w2.weight_scale", h_w2s.data() + (size_t)le * cold_plan.w2s_bytes, cold_plan.w2s_bytes);
+            }
+            nc_hip_check(hipMemcpy(ml.exp_w1, h_w1.data(), h_w1.size(), hipMemcpyHostToDevice), "mtp_exp_w1");
+            nc_hip_check(hipMemcpy(ml.exp_w1_scale, h_w1s.data(), h_w1s.size(), hipMemcpyHostToDevice), "mtp_exp_w1s");
+            nc_hip_check(hipMemcpy(ml.exp_w2, h_w2.data(), h_w2.size(), hipMemcpyHostToDevice), "mtp_exp_w2");
+            nc_hip_check(hipMemcpy(ml.exp_w2_scale, h_w2s.data(), h_w2s.size(), hipMemcpyHostToDevice), "mtp_exp_w2s");
         }
-        nc_hip_check(hipMemcpy(ml.exp_w1, h_w1.data(), h_w1.size(), hipMemcpyHostToDevice), "mtp_exp_w1");
-        nc_hip_check(hipMemcpy(ml.exp_w1_scale, h_w1s.data(), h_w1s.size(), hipMemcpyHostToDevice), "mtp_exp_w1s");
-        nc_hip_check(hipMemcpy(ml.exp_w2, h_w2.data(), h_w2.size(), hipMemcpyHostToDevice), "mtp_exp_w2");
-        nc_hip_check(hipMemcpy(ml.exp_w2_scale, h_w2s.data(), h_w2s.size(), hipMemcpyHostToDevice), "mtp_exp_w2s");
-        for (int c = 0; c < cold_plan.n_cold; ++c) {
-            int le = cold_plan.n_hot + c;
-            int ge = tp_plan.e_start + le;
-            std::string ep = mp + ".experts." + std::to_string(ge) + ".";
-            st.read_into(ep + "w1.weight", cold_stage_buf.data() + cold_plan.off_w1, cold_plan.w1_bytes);
-            st.read_into(ep + "w1.weight_scale", cold_stage_buf.data() + cold_plan.off_w1s, cold_plan.w1s_bytes);
-            st.read_into(ep + "w2.weight", cold_stage_buf.data() + cold_plan.off_w2, cold_plan.w2_bytes);
-            st.read_into(ep + "w2.weight_scale", cold_stage_buf.data() + cold_plan.off_w2s, cold_plan.w2s_bytes);
-            off_t file_off = (off_t)(((size_t)ml.spec.moe_idx * (size_t)cold_plan.n_cold + (size_t)c) * cold_plan.aligned_expert_bytes);
-            pwrite_all(cold_fd, cold_stage_buf.data(), cold_plan.aligned_expert_bytes, file_off);
+        if (cold_plan.n_cold > 0) {
+            ml.cold_cache.cold_spans.resize((size_t)cold_plan.n_cold);
+            for (int c = 0; c < cold_plan.n_cold; ++c) {
+                int le = cold_plan.n_hot + c;
+                int ge = tp_plan.e_start + le;
+                std::string ep = mp + ".experts." + std::to_string(ge) + ".";
+                auto s0 = st.tensor_file_span(ep + "w1.weight");
+                auto s1 = st.tensor_file_span(ep + "w1.weight_scale");
+                auto s2 = st.tensor_file_span(ep + "w2.weight");
+                auto s3 = st.tensor_file_span(ep + "w2.weight_scale");
+                auto& sp = ml.cold_cache.cold_spans[(size_t)c];
+                sp.shard_idx[0] = (int32_t)s0.shard_idx; sp.off[0] = s0.file_offset;
+                sp.shard_idx[1] = (int32_t)s1.shard_idx; sp.off[1] = s1.file_offset;
+                sp.shard_idx[2] = (int32_t)s2.shard_idx; sp.off[2] = s2.file_offset;
+                sp.shard_idx[3] = (int32_t)s3.shard_idx; sp.off[3] = s3.file_offset;
+            }
         }
     }
 
@@ -882,9 +945,11 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
     model_load_s = std::chrono::duration<double>(t1 - t0).count();
     size_t free_b = 0, total_b = 0;
     (void)hipMemGetInfo(&free_b, &total_b);
-    fprintf(stderr, "[nemochonk-rocm] Loaded %zu blocks (%d GDP, %d DSA, %d MoE [hot=%d cold=%d], %d Dense, mtp=%d, ngram=%d, fast_fp8=%d, lm_fp8=%d, max_seq=%d) in %.2f s | VRAM used=%.2f GB, free=%.2f GB\n",
+    fprintf(stderr, "[nemochonk-rocm] Loaded %zu blocks (%d GDP, %d DSA, %d MoE [hot=%d cold=%d dyn=%d direct_nvme=%d], %d Dense, mtp=%d, ngram=%d, fast_fp8=%d, lm_fp8=%d, max_seq=%d) in %.2f s | VRAM used=%.2f GB, free=%.2f GB\n",
             blocks.size(), cfg.num_gdp_blocks, cfg.num_dsa_blocks, cfg.num_moe_blocks,
-            cold_plan.n_hot, cold_plan.n_cold, cfg.num_dense_ffn_blocks,
+            cold_plan.n_hot, cold_plan.n_cold, cold_plan.n_dyn_slots,
+            cold_plan.n_cold > 0 ? 1 : 0,
+            cfg.num_dense_ffn_blocks,
             mtp.loaded ? 1 : 0, spec_ngram ? 1 : 0, fast_fp8 ? 1 : 0, lm_head.is_mxfp8() ? 1 : 0,
             max_seq_len, model_load_s, (double)(total_b - free_b) / (1024.0 * 1024.0 * 1024.0),
             (double)free_b / (1024.0 * 1024.0 * 1024.0));
@@ -917,62 +982,376 @@ void NemoChonkModel::reset_cache(int slot_id) {
     execute_reset_cache_local(slot_id);
 }
 
-void NemoChonkModel::resolve_cold_slots(NemoChonkBlockWeights& bw, int tok_offset, int T_sub) {
+void NemoChonkModel::read_cold_experts_parallel(const std::vector<std::pair<NemoChonkColdExpertSpans, uint8_t*>>& reqs) {
+    if (reqs.empty()) return;
+    const size_t part_off[4] = {cold_plan.off_w1, cold_plan.off_w1s, cold_plan.off_w2, cold_plan.off_w2s};
+    const size_t part_len[4] = {cold_plan.w1_bytes, cold_plan.w1s_bytes, cold_plan.w2_bytes, cold_plan.w2s_bytes};
+#ifdef WARPGRID_USE_IO_URING
+    if (cold_ring_ready) {
+        const size_t n_ops = reqs.size() * 4u;
+        size_t in_flight = 0;
+        size_t queued = 0;
+        bool ring_fault = false;
+        auto flush_sqes = [&]() {
+            while (queued > 0) {
+                int rc = io_uring_submit(&cold_ring);
+                if (rc == -EINTR) continue;
+                if (rc <= 0) {
+                    ring_fault = true;
+                    break;
+                }
+                in_flight += (size_t)rc;
+                queued = ((size_t)rc >= queued) ? 0u : (queued - (size_t)rc);
+            }
+        };
+        for (size_t i = 0; i < reqs.size() && !ring_fault; ++i) {
+            const auto& sp = reqs[i].first;
+            uint8_t* dst_base = reqs[i].second;
+            for (int p = 0; p < 4 && !ring_fault; ++p) {
+                size_t op_idx = i * 4u + (size_t)p;
+                int fd = cold_shard_fds[(size_t)sp.shard_idx[p]];
+                struct io_uring_sqe* sqe = io_uring_get_sqe(&cold_ring);
+                if (!sqe) {
+                    flush_sqes();
+                    if (ring_fault) break;
+                    sqe = io_uring_get_sqe(&cold_ring);
+                    if (!sqe) {
+                        ring_fault = true;
+                        break;
+                    }
+                }
+                io_uring_prep_read(sqe, fd, dst_base + part_off[p], (unsigned)part_len[p], (uint64_t)sp.off[p]);
+                io_uring_sqe_set_data64(sqe, (uint64_t)op_idx);
+                ++queued;
+            }
+        }
+        if (!ring_fault) flush_sqes();
+        std::vector<uint8_t> completed(n_ops, 0);
+        size_t done = 0;
+        while (done < in_flight) {
+            struct io_uring_cqe* cqe = nullptr;
+            int rc = io_uring_wait_cqe(&cold_ring, &cqe);
+            if (rc == -EINTR) continue;
+            if (rc < 0) {
+                ring_fault = true;
+                break;
+            }
+            size_t op_idx = (size_t)io_uring_cqe_get_data64(cqe);
+            int res = cqe->res;
+            io_uring_cqe_seen(&cold_ring, cqe);
+            if (op_idx < n_ops && res == (int)part_len[op_idx & 3u]) {
+                completed[op_idx] = 1;
+            }
+            ++done;
+        }
+        if (ring_fault) {
+            io_uring_queue_exit(&cold_ring);
+            cold_ring_ready = false;
+        }
+        for (size_t op_idx = 0; op_idx < n_ops; ++op_idx) {
+            if (!completed[op_idx]) {
+                size_t i = op_idx >> 2;
+                int p = (int)(op_idx & 3u);
+                const auto& sp = reqs[i].first;
+                pread_all(cold_shard_fds[(size_t)sp.shard_idx[p]], reqs[i].second + part_off[p], part_len[p], sp.off[p]);
+            }
+        }
+        return;
+    }
+#endif
+    for (const auto& r : reqs) {
+        for (int p = 0; p < 4; ++p) {
+            pread_all(cold_shard_fds[(size_t)r.first.shard_idx[p]], r.second + part_off[p], part_len[p], r.first.off[p]);
+        }
+    }
+}
+
+bool NemoChonkModel::resolve_cold_slots(NemoChonkBlockWeights& bw, int tok_offset, int T_sub, bool ids_already_copied) {
     const int K = cfg.moe.num_experts_per_tok;
     const int n = T_sub * K;
     const int base = tok_offset * K;
-    std::vector<int32_t> h_ids((size_t)n);
-    std::vector<int32_t> h_slots((size_t)n, -1);
-    nc_hip_check(hipMemcpyAsync(h_ids.data(), d_moe_ids + base, (size_t)n * sizeof(int32_t), hipMemcpyDeviceToHost, stream), "cold_copy_ids");
-    nc_hip_check(hipStreamSynchronize(stream), "cold_sync_ids");
+    int32_t* h_ids = h_cold_ids_pinned;
+    int32_t* h_slots = h_cold_slots_pinned;
+    if (ids_already_copied) {
+        nc_hip_check(hipEventSynchronize(cold_router_event), "cold_router_sync");
+    } else {
+        nc_hip_check(hipMemcpyAsync(h_ids, d_moe_ids + base, (size_t)n * sizeof(int32_t), hipMemcpyDeviceToHost, stream), "cold_copy_ids");
+        nc_hip_check(hipStreamSynchronize(stream), "cold_sync_ids");
+    }
+
+    if (T_sub > 1) {
+        std::vector<int32_t> uniq;
+        uniq.reserve((size_t)cold_plan.n_dyn_slots);
+        for (int i = 0; i < n; ++i) {
+            int32_t ge = h_ids[i];
+            if (ge < tp_plan.e_start || ge >= tp_plan.e_start + tp_plan.e_count) continue;
+            int32_t le = ge - tp_plan.e_start;
+            if (le < cold_plan.n_hot) continue;
+            int32_t cold_idx = le - cold_plan.n_hot;
+            bool seen = false;
+            for (int32_t u : uniq) {
+                if (u == cold_idx) { seen = true; break; }
+            }
+            if (!seen) {
+                if ((int)uniq.size() >= cold_plan.n_dyn_slots) return false;
+                uniq.push_back(cold_idx);
+            }
+        }
+    }
 
     auto& cc = bw.cold_cache;
+    std::vector<uint8_t> locked((size_t)cold_plan.n_dyn_slots, 0);
     for (int i = 0; i < n; ++i) {
-        int32_t ge = h_ids[(size_t)i];
+        int32_t ge = h_ids[i];
+        if (ge < tp_plan.e_start || ge >= tp_plan.e_start + tp_plan.e_count) continue;
+        int32_t le = ge - tp_plan.e_start;
+        if (le < cold_plan.n_hot) continue;
+        int32_t cold_idx = le - cold_plan.n_hot;
+        int32_t s = cc.expert_to_slot[(size_t)cold_idx];
+        if (s >= 0) locked[(size_t)s] = 1;
+    }
+
+    struct PendingMiss {
+        NemoChonkColdExpertSpans spans;
+        int dst_slot;
+    };
+    std::vector<PendingMiss> misses;
+    misses.reserve((size_t)n);
+
+    for (int i = 0; i < n; ++i) {
+        int32_t ge = h_ids[i];
         if (ge < tp_plan.e_start || ge >= tp_plan.e_start + tp_plan.e_count) {
-            h_slots[(size_t)i] = -1;
+            h_slots[i] = -1;
             continue;
         }
         int32_t le = ge - tp_plan.e_start;
         if (le < cold_plan.n_hot) {
-            h_slots[(size_t)i] = le;
+            h_slots[i] = le;
+            ++cold_hits;
             continue;
         }
         int32_t cold_idx = le - cold_plan.n_hot;
-        int hit = -1;
-        for (int s = 0; s < cold_plan.n_dyn_slots; ++s) {
-            if (cc.slot_expert[(size_t)s] == cold_idx) {
-                hit = s;
-                break;
-            }
-        }
+        int hit = cc.expert_to_slot[(size_t)cold_idx];
         if (hit < 0) {
-            int victim = 0;
-            for (int s = 1; s < cold_plan.n_dyn_slots; ++s) {
-                if (cc.slot_stamp[(size_t)s] < cc.slot_stamp[(size_t)victim]) victim = s;
+            ++cold_misses;
+            int victim = -1;
+            for (int s = 0; s < cold_plan.n_dyn_slots; ++s) {
+                if (locked[(size_t)s]) continue;
+                if (victim < 0 || cc.slot_stamp[(size_t)s] < cc.slot_stamp[(size_t)victim]) {
+                    victim = s;
+                }
             }
-            off_t file_off = (off_t)(((size_t)bw.spec.moe_idx * (size_t)cold_plan.n_cold + (size_t)cold_idx) * cold_plan.aligned_expert_bytes);
-            pread_all(cold_fd, cold_stage_buf.data(), cold_plan.aligned_expert_bytes, file_off);
-            int dst_slot = cold_plan.n_hot + victim;
+            if (victim < 0) victim = 0;
+            int32_t prev_exp = cc.slot_expert[(size_t)victim];
+            if (prev_exp >= 0 && prev_exp < cold_plan.n_cold) {
+                cc.expert_to_slot[(size_t)prev_exp] = -1;
+            }
+            cc.slot_expert[(size_t)victim] = cold_idx;
+            cc.expert_to_slot[(size_t)cold_idx] = victim;
+            misses.push_back({cc.cold_spans[(size_t)cold_idx], cold_plan.n_hot + victim});
+            hit = victim;
+        } else {
+            ++cold_hits;
+        }
+        locked[(size_t)hit] = 1;
+        cc.slot_stamp[(size_t)hit] = ++cc.tick;
+        h_slots[i] = cold_plan.n_hot + hit;
+    }
+
+    for (size_t m0 = 0; m0 < misses.size(); m0 += (size_t)cold_stage_slots) {
+        size_t m1 = std::min(misses.size(), m0 + (size_t)cold_stage_slots);
+        if (m0 > 0) {
+            nc_hip_check(hipStreamSynchronize(stream), "cold_stage_sync");
+        }
+        std::vector<std::pair<NemoChonkColdExpertSpans, uint8_t*>> io_reqs;
+        io_reqs.reserve(m1 - m0);
+        for (size_t mi = m0; mi < m1; ++mi) {
+            uint8_t* stage_ptr = h_cold_stage_pinned + (mi - m0) * cold_plan.aligned_expert_bytes;
+            io_reqs.push_back({misses[mi].spans, stage_ptr});
+        }
+        read_cold_experts_parallel(io_reqs);
+        for (size_t mi = m0; mi < m1; ++mi) {
+            const uint8_t* stage_ptr = h_cold_stage_pinned + (mi - m0) * cold_plan.aligned_expert_bytes;
+            int dst_slot = misses[mi].dst_slot;
             nc_hip_check(hipMemcpyAsync(
                 bw.exp_w1 + (size_t)dst_slot * cold_plan.w1_bytes,
-                cold_stage_buf.data() + cold_plan.off_w1, cold_plan.w1_bytes, hipMemcpyHostToDevice, stream), "cold_w1");
+                stage_ptr + cold_plan.off_w1, cold_plan.w1_bytes, hipMemcpyHostToDevice, stream), "cold_w1");
             nc_hip_check(hipMemcpyAsync(
                 bw.exp_w1_scale + (size_t)dst_slot * cold_plan.w1s_bytes,
-                cold_stage_buf.data() + cold_plan.off_w1s, cold_plan.w1s_bytes, hipMemcpyHostToDevice, stream), "cold_w1s");
+                stage_ptr + cold_plan.off_w1s, cold_plan.w1s_bytes, hipMemcpyHostToDevice, stream), "cold_w1s");
             nc_hip_check(hipMemcpyAsync(
                 bw.exp_w2 + (size_t)dst_slot * cold_plan.w2_bytes,
-                cold_stage_buf.data() + cold_plan.off_w2, cold_plan.w2_bytes, hipMemcpyHostToDevice, stream), "cold_w2");
+                stage_ptr + cold_plan.off_w2, cold_plan.w2_bytes, hipMemcpyHostToDevice, stream), "cold_w2");
             nc_hip_check(hipMemcpyAsync(
                 bw.exp_w2_scale + (size_t)dst_slot * cold_plan.w2s_bytes,
-                cold_stage_buf.data() + cold_plan.off_w2s, cold_plan.w2s_bytes, hipMemcpyHostToDevice, stream), "cold_w2s");
-            cc.slot_expert[(size_t)victim] = cold_idx;
-            hit = victim;
+                stage_ptr + cold_plan.off_w2s, cold_plan.w2s_bytes, hipMemcpyHostToDevice, stream), "cold_w2s");
         }
-        cc.slot_stamp[(size_t)hit] = ++cc.tick;
-        h_slots[(size_t)i] = cold_plan.n_hot + hit;
     }
-    nc_hip_check(hipMemcpyAsync(d_moe_slot_ids + base, h_slots.data(), (size_t)n * sizeof(int32_t), hipMemcpyHostToDevice, stream), "cold_push_slots");
+    nc_hip_check(hipMemcpyAsync(d_moe_slot_ids + base, h_slots, (size_t)n * sizeof(int32_t), hipMemcpyHostToDevice, stream), "cold_push_slots");
+    return true;
+}
+
+void NemoChonkModel::run_cold_moe_prefill(NemoChonkBlockWeights& bw, int T) {
+    const int K_exp = cfg.moe.num_experts_per_tok;
+    const size_t n = (size_t)T * (size_t)K_exp;
+    int32_t* h_ids = h_cold_ids_pinned;
+    int32_t* h_slots = h_cold_slots_pinned;
+    nc_hip_check(hipMemcpyAsync(h_ids, d_moe_ids, n * sizeof(int32_t), hipMemcpyDeviceToHost, stream), "cold_pf_ids");
+    nc_hip_check(hipStreamSynchronize(stream), "cold_pf_sync");
+
+    std::fill(h_slots, h_slots + n, -1);
+    std::vector<int32_t> uniq_cold;
+    std::vector<uint8_t> seen_cold((size_t)cold_plan.n_cold, 0);
+    bool any_hot = false;
+    for (size_t i = 0; i < n; ++i) {
+        int32_t ge = h_ids[i];
+        if (ge < tp_plan.e_start || ge >= tp_plan.e_start + tp_plan.e_count) continue;
+        int32_t le = ge - tp_plan.e_start;
+        if (le < cold_plan.n_hot) {
+            h_slots[i] = le;
+            any_hot = true;
+            ++cold_hits;
+        } else {
+            int32_t ci = le - cold_plan.n_hot;
+            if (ci >= 0 && ci < cold_plan.n_cold && !seen_cold[(size_t)ci]) {
+                seen_cold[(size_t)ci] = 1;
+                uniq_cold.push_back(ci);
+            }
+        }
+    }
+
+    const int total_vram_slots = cold_plan.n_hot + cold_plan.n_dyn_slots;
+    bool first_pass = true;
+    auto launch_grouped_pass = [&](bool accumulate) {
+        nc_hip_check(hipMemcpyAsync(d_moe_slot_ids, h_slots, n * sizeof(int32_t), hipMemcpyHostToDevice, stream), "cold_pf_slots");
+        if (total_vram_slots <= 512) {
+            launch_nemochonk_moe_group_tokens(
+                d_moe_slot_ids, d_moe_exp_offsets, d_moe_sorted_pairs,
+                T, K_exp, total_vram_slots, stream);
+            launch_nemochonk_mxfp4_expert_w1_grouped(
+                d_h_lat, d_moe_exp_offsets, d_moe_sorted_pairs,
+                bw.exp_w1, bw.exp_w1_scale, d_moe_inter,
+                total_vram_slots, K_exp, cfg.moe.expert_hidden_dim, cfg.moe.expert_latent_dim,
+                cfg.clamped_relu2_scale, stream);
+            launch_nemochonk_mxfp4_expert_w2_grouped(
+                d_moe_inter, d_moe_exp_offsets, d_moe_sorted_pairs, d_moe_wts,
+                bw.exp_w2, bw.exp_w2_scale, d_y_lat_f32, d_y_lat,
+                T, total_vram_slots, K_exp, cfg.moe.expert_latent_dim, cfg.moe.expert_hidden_dim,
+                stream, accumulate);
+        } else {
+            launch_nemochonk_mxfp4_expert_w1_clamped_relu2(
+                d_h_lat, d_moe_slot_ids, bw.exp_w1, bw.exp_w1_scale, d_moe_inter,
+                T, K_exp, cfg.moe.expert_hidden_dim, cfg.moe.expert_latent_dim,
+                cfg.clamped_relu2_scale, stream);
+            launch_nemochonk_mxfp4_expert_w2_accum(
+                d_moe_inter, d_moe_slot_ids, d_moe_wts, bw.exp_w2, bw.exp_w2_scale, d_y_lat,
+                T, K_exp, cfg.moe.expert_latent_dim, cfg.moe.expert_hidden_dim,
+                stream, d_y_lat_f32, accumulate);
+        }
+    };
+
+    if (any_hot) {
+        launch_grouped_pass(false);
+        first_pass = false;
+    } else if (uniq_cold.empty()) {
+        nc_hip_check(hipMemsetAsync(d_y_lat_f32, 0, (size_t)T * (size_t)cfg.moe.expert_latent_dim * sizeof(float), stream), "cold_pf_zero");
+        launch_nemochonk_f32_to_bf16(d_y_lat_f32, d_y_lat, T * cfg.moe.expert_latent_dim, stream);
+        return;
+    }
+
+    auto& cc = bw.cold_cache;
+    std::vector<int32_t> cold_to_slot((size_t)cold_plan.n_cold, -1);
+    const int wave_cap = std::max(1, cold_plan.n_dyn_slots);
+    for (size_t w0 = 0; w0 < uniq_cold.size(); w0 += (size_t)wave_cap) {
+        size_t w1 = std::min(uniq_cold.size(), w0 + (size_t)wave_cap);
+        if (!first_pass) {
+            nc_hip_check(hipStreamSynchronize(stream), "cold_pf_wave_sync");
+        }
+        std::vector<uint8_t> locked((size_t)cold_plan.n_dyn_slots, 0);
+        for (size_t wi = w0; wi < w1; ++wi) {
+            int32_t ci = uniq_cold[wi];
+            int32_t s = cc.expert_to_slot[(size_t)ci];
+            if (s >= 0) locked[(size_t)s] = 1;
+        }
+        struct PendingMiss {
+            NemoChonkColdExpertSpans spans;
+            int dst_slot;
+        };
+        std::vector<PendingMiss> misses;
+        std::fill(cold_to_slot.begin(), cold_to_slot.end(), -1);
+
+        for (size_t wi = w0; wi < w1; ++wi) {
+            int32_t ci = uniq_cold[wi];
+            int hit = cc.expert_to_slot[(size_t)ci];
+            if (hit < 0) {
+                ++cold_misses;
+                int victim = -1;
+                for (int s = 0; s < cold_plan.n_dyn_slots; ++s) {
+                    if (locked[(size_t)s]) continue;
+                    if (victim < 0 || cc.slot_stamp[(size_t)s] < cc.slot_stamp[(size_t)victim]) victim = s;
+                }
+                if (victim < 0) victim = 0;
+                int32_t prev_exp = cc.slot_expert[(size_t)victim];
+                if (prev_exp >= 0 && prev_exp < cold_plan.n_cold) {
+                    cc.expert_to_slot[(size_t)prev_exp] = -1;
+                }
+                cc.slot_expert[(size_t)victim] = ci;
+                cc.expert_to_slot[(size_t)ci] = victim;
+                misses.push_back({cc.cold_spans[(size_t)ci], cold_plan.n_hot + victim});
+                hit = victim;
+            } else {
+                ++cold_hits;
+            }
+            locked[(size_t)hit] = 1;
+            cc.slot_stamp[(size_t)hit] = ++cc.tick;
+            cold_to_slot[(size_t)ci] = cold_plan.n_hot + hit;
+        }
+
+        for (size_t m0 = 0; m0 < misses.size(); m0 += (size_t)cold_stage_slots) {
+            size_t m1 = std::min(misses.size(), m0 + (size_t)cold_stage_slots);
+            if (m0 > 0) {
+                nc_hip_check(hipStreamSynchronize(stream), "cold_pf_stage_sync");
+            }
+            std::vector<std::pair<NemoChonkColdExpertSpans, uint8_t*>> io_reqs;
+            io_reqs.reserve(m1 - m0);
+            for (size_t mi = m0; mi < m1; ++mi) {
+                uint8_t* stage_ptr = h_cold_stage_pinned + (mi - m0) * cold_plan.aligned_expert_bytes;
+                io_reqs.push_back({misses[mi].spans, stage_ptr});
+            }
+            read_cold_experts_parallel(io_reqs);
+            for (size_t mi = m0; mi < m1; ++mi) {
+                const uint8_t* stage_ptr = h_cold_stage_pinned + (mi - m0) * cold_plan.aligned_expert_bytes;
+                int dst_slot = misses[mi].dst_slot;
+                nc_hip_check(hipMemcpyAsync(
+                    bw.exp_w1 + (size_t)dst_slot * cold_plan.w1_bytes,
+                    stage_ptr + cold_plan.off_w1, cold_plan.w1_bytes, hipMemcpyHostToDevice, stream), "cold_pf_w1");
+                nc_hip_check(hipMemcpyAsync(
+                    bw.exp_w1_scale + (size_t)dst_slot * cold_plan.w1s_bytes,
+                    stage_ptr + cold_plan.off_w1s, cold_plan.w1s_bytes, hipMemcpyHostToDevice, stream), "cold_pf_w1s");
+                nc_hip_check(hipMemcpyAsync(
+                    bw.exp_w2 + (size_t)dst_slot * cold_plan.w2_bytes,
+                    stage_ptr + cold_plan.off_w2, cold_plan.w2_bytes, hipMemcpyHostToDevice, stream), "cold_pf_w2");
+                nc_hip_check(hipMemcpyAsync(
+                    bw.exp_w2_scale + (size_t)dst_slot * cold_plan.w2s_bytes,
+                    stage_ptr + cold_plan.off_w2s, cold_plan.w2s_bytes, hipMemcpyHostToDevice, stream), "cold_pf_w2s");
+            }
+        }
+
+        std::fill(h_slots, h_slots + n, -1);
+        for (size_t i = 0; i < n; ++i) {
+            int32_t ge = h_ids[i];
+            if (ge < tp_plan.e_start || ge >= tp_plan.e_start + tp_plan.e_count) continue;
+            int32_t le = ge - tp_plan.e_start;
+            if (le >= cold_plan.n_hot) {
+                int32_t ci = le - cold_plan.n_hot;
+                if (ci >= 0 && ci < cold_plan.n_cold && cold_to_slot[(size_t)ci] >= 0) {
+                    h_slots[i] = cold_to_slot[(size_t)ci];
+                }
+            }
+        }
+        launch_grouped_pass(!first_pass);
+        first_pass = false;
+    }
 }
 
 void NemoChonkModel::linear_proj(int T, const __hip_bfloat16* x, const NemoChonkLinearWeight& W, __hip_bfloat16* y, bool apply_clamped_relu2) {
@@ -1104,10 +1483,25 @@ void NemoChonkModel::run_forward_chunk(
 
     for (size_t b = 0; b < blocks.size(); ++b) {
         auto& bw = blocks[b];
+        bool early_routed = false;
         if (bw.spec.ffn == NemoChonkFfnType::MoE) {
             launch_nemochonk_wide_residual_read_rmsnorm_dual(
                 d_streams, bw.attn_read_logit, bw.attn_norm, d_norm,
                 bw.sc_read_logit, bw.sc_norm, d_sc_norm, T, D, R, eps, stream);
+            if (cold_plan.n_cold > 0 && T <= 4 && T * cfg.moe.num_experts_per_tok <= cold_plan.n_dyn_slots) {
+                linear_bf16_to_f32(T, d_sc_norm, bw.gate_w, d_router_logits, cfg.moe.num_experts, D);
+                launch_nemochonk_moe_router_topk(
+                    d_router_logits, bw.router_biases, d_moe_ids, d_moe_wts,
+                    T, cfg.moe.num_experts, cfg.moe.num_experts_per_tok, cfg.moe.routed_scale,
+                    cfg.moe.router_bias_space == NemoChonkRouterBiasSpace::Logit, stream,
+                    d_moe_slot_ids, tp_plan.e_start, tp_plan.e_count);
+                nc_hip_check(hipMemcpyAsync(
+                    h_cold_ids_pinned, d_moe_ids,
+                    (size_t)T * (size_t)cfg.moe.num_experts_per_tok * sizeof(int32_t),
+                    hipMemcpyDeviceToHost, stream), "cold_early_ids");
+                nc_hip_check(hipEventRecord(cold_router_event, stream), "cold_early_ev");
+                early_routed = true;
+            }
         } else {
             launch_nemochonk_wide_residual_read_rmsnorm(d_streams, bw.attn_read_logit, bw.attn_norm, d_norm, T, D, R, eps, stream);
         }
@@ -1243,31 +1637,54 @@ void NemoChonkModel::run_forward_chunk(
             linear_proj(T, d_norm, bw.shared_w1, d_dense_inter, true);
             linear_proj(T, d_dense_inter, bw.shared_w2, d_shared_out);
 
-            linear_bf16_to_f32(T, d_sc_norm, bw.gate_w, d_router_logits, cfg.moe.num_experts, D);
-            launch_nemochonk_moe_router_topk(
-                d_router_logits, bw.router_biases, d_moe_ids, d_moe_wts,
-                T, cfg.moe.num_experts, cfg.moe.num_experts_per_tok, cfg.moe.routed_scale,
-                cfg.moe.router_bias_space == NemoChonkRouterBiasSpace::Logit, stream,
-                d_moe_slot_ids, tp_plan.e_start, tp_plan.e_count);
+            if (!early_routed) {
+                linear_bf16_to_f32(T, d_sc_norm, bw.gate_w, d_router_logits, cfg.moe.num_experts, D);
+                launch_nemochonk_moe_router_topk(
+                    d_router_logits, bw.router_biases, d_moe_ids, d_moe_wts,
+                    T, cfg.moe.num_experts, cfg.moe.num_experts_per_tok, cfg.moe.routed_scale,
+                    cfg.moe.router_bias_space == NemoChonkRouterBiasSpace::Logit, stream,
+                    d_moe_slot_ids, tp_plan.e_start, tp_plan.e_count);
+            }
             linear_proj(T, d_sc_norm, bw.down_proj, d_h_lat);
             if (cold_plan.n_cold > 0) {
-                const int K_exp = cfg.moe.num_experts_per_tok;
-                for (int t0 = 0; t0 < T; ++t0) {
-                    resolve_cold_slots(bw, t0, 1);
+                if (early_routed) {
+                    const int K_exp = cfg.moe.num_experts_per_tok;
+                    resolve_cold_slots(bw, 0, T, true);
                     launch_nemochonk_mxfp4_expert_w1_clamped_relu2(
-                        d_h_lat + (size_t)t0 * cfg.moe.expert_latent_dim,
-                        d_moe_slot_ids + (size_t)t0 * K_exp,
-                        bw.exp_w1, bw.exp_w1_scale, d_moe_inter,
-                        1, K_exp, cfg.moe.expert_hidden_dim, cfg.moe.expert_latent_dim,
+                        d_h_lat, d_moe_slot_ids, bw.exp_w1, bw.exp_w1_scale, d_moe_inter,
+                        T, K_exp, cfg.moe.expert_hidden_dim, cfg.moe.expert_latent_dim,
                         cfg.clamped_relu2_scale, stream);
                     launch_nemochonk_mxfp4_expert_w2_accum(
-                        d_moe_inter,
-                        d_moe_slot_ids + (size_t)t0 * K_exp,
-                        d_moe_wts + (size_t)t0 * K_exp,
-                        bw.exp_w2, bw.exp_w2_scale,
-                        d_y_lat + (size_t)t0 * cfg.moe.expert_latent_dim,
-                        1, K_exp, cfg.moe.expert_latent_dim, cfg.moe.expert_hidden_dim,
+                        d_moe_inter, d_moe_slot_ids, d_moe_wts, bw.exp_w2, bw.exp_w2_scale, d_y_lat,
+                        T, K_exp, cfg.moe.expert_latent_dim, cfg.moe.expert_hidden_dim,
                         stream, d_y_lat_f32);
+                } else if (T > 4) {
+                    run_cold_moe_prefill(bw, T);
+                } else {
+                    const int K_exp = cfg.moe.num_experts_per_tok;
+                    int t0 = 0;
+                    while (t0 < T) {
+                        int t_sub = std::min(4, T - t0);
+                        if (!resolve_cold_slots(bw, t0, t_sub)) {
+                            t_sub = 1;
+                            resolve_cold_slots(bw, t0, 1);
+                        }
+                        launch_nemochonk_mxfp4_expert_w1_clamped_relu2(
+                            d_h_lat + (size_t)t0 * cfg.moe.expert_latent_dim,
+                            d_moe_slot_ids + (size_t)t0 * K_exp,
+                            bw.exp_w1, bw.exp_w1_scale, d_moe_inter,
+                            t_sub, K_exp, cfg.moe.expert_hidden_dim, cfg.moe.expert_latent_dim,
+                            cfg.clamped_relu2_scale, stream);
+                        launch_nemochonk_mxfp4_expert_w2_accum(
+                            d_moe_inter,
+                            d_moe_slot_ids + (size_t)t0 * K_exp,
+                            d_moe_wts + (size_t)t0 * K_exp,
+                            bw.exp_w2, bw.exp_w2_scale,
+                            d_y_lat + (size_t)t0 * cfg.moe.expert_latent_dim,
+                            t_sub, K_exp, cfg.moe.expert_latent_dim, cfg.moe.expert_hidden_dim,
+                            stream, d_y_lat_f32);
+                        t0 += t_sub;
+                    }
                 }
             } else if (T >= 16 && cfg.moe.num_experts <= 512) {
                 launch_nemochonk_moe_group_tokens(
@@ -1370,7 +1787,9 @@ void NemoChonkModel::run_mtp_step(
     linear_proj(T, d_mtp_eh, mtp.mtp_linear, d_mtp_res);
 
     launch_nemochonk_rmsnorm_bf16(d_mtp_res, ml.attn_norm, d_norm, T, D, eps, stream);
-    launch_nemochonk_rmsnorm_bf16(d_mtp_res, ml.sc_norm, d_sc_norm, T, D, eps, stream);
+    if (ml.sc_norm) {
+        launch_nemochonk_rmsnorm_bf16(d_mtp_res, ml.sc_norm, d_sc_norm, T, D, eps, stream);
+    }
 
     launch_nemochonk_layernorm_bf16(d_norm, ml.idx_q_norm_w, ml.idx_q_norm_b, d_idx_qin, T, D, cfg.mtp.dsa_norm_eps, stream);
     linear_proj(T, d_idx_qin, ml.idx_wq_b, d_idx_q);
@@ -1409,31 +1828,42 @@ void NemoChonkModel::run_mtp_step(
     launch_nemochonk_clamped_relu2_bf16(d_dense_inter, T * tp_plan.shared_i_local, cfg.clamped_relu2_scale, stream);
     linear_proj(T, d_dense_inter, ml.shared_w2, d_shared_out);
 
-    linear_bf16_to_f32(T, d_sc_norm, ml.gate_w, d_router_logits, cfg.moe.num_experts, D);
+    const __hip_bfloat16* moe_in = ml.sc_norm ? d_sc_norm : d_norm;
+    linear_bf16_to_f32(T, moe_in, ml.gate_w, d_router_logits, cfg.moe.num_experts, D);
     launch_nemochonk_moe_router_topk(
         d_router_logits, ml.router_biases, d_moe_ids, d_moe_wts,
         T, cfg.moe.num_experts, cfg.moe.num_experts_per_tok, cfg.moe.routed_scale,
         cfg.moe.router_bias_space == NemoChonkRouterBiasSpace::Logit, stream,
         d_moe_slot_ids, tp_plan.e_start, tp_plan.e_count);
-    linear_proj(T, d_sc_norm, ml.down_proj, d_h_lat);
+    linear_proj(T, moe_in, ml.down_proj, d_h_lat);
     if (cold_plan.n_cold > 0) {
-        const int K_exp = cfg.moe.num_experts_per_tok;
-        for (int t0 = 0; t0 < T; ++t0) {
-            resolve_cold_slots(ml, t0, 1);
-            launch_nemochonk_mxfp4_expert_w1_clamped_relu2(
-                d_h_lat + (size_t)t0 * cfg.moe.expert_latent_dim,
-                d_moe_slot_ids + (size_t)t0 * K_exp,
-                ml.exp_w1, ml.exp_w1_scale, d_moe_inter,
-                1, K_exp, cfg.moe.expert_hidden_dim, cfg.moe.expert_latent_dim,
-                cfg.clamped_relu2_scale, stream);
-            launch_nemochonk_mxfp4_expert_w2_accum(
-                d_moe_inter,
-                d_moe_slot_ids + (size_t)t0 * K_exp,
-                d_moe_wts + (size_t)t0 * K_exp,
-                ml.exp_w2, ml.exp_w2_scale,
-                d_y_lat + (size_t)t0 * cfg.moe.expert_latent_dim,
-                1, K_exp, cfg.moe.expert_latent_dim, cfg.moe.expert_hidden_dim,
-                stream, d_y_lat_f32);
+        if (T > 4) {
+            run_cold_moe_prefill(ml, T);
+        } else {
+            const int K_exp = cfg.moe.num_experts_per_tok;
+            int t0 = 0;
+            while (t0 < T) {
+                int t_sub = std::min(4, T - t0);
+                if (!resolve_cold_slots(ml, t0, t_sub)) {
+                    t_sub = 1;
+                    resolve_cold_slots(ml, t0, 1);
+                }
+                launch_nemochonk_mxfp4_expert_w1_clamped_relu2(
+                    d_h_lat + (size_t)t0 * cfg.moe.expert_latent_dim,
+                    d_moe_slot_ids + (size_t)t0 * K_exp,
+                    ml.exp_w1, ml.exp_w1_scale, d_moe_inter,
+                    t_sub, K_exp, cfg.moe.expert_hidden_dim, cfg.moe.expert_latent_dim,
+                    cfg.clamped_relu2_scale, stream);
+                launch_nemochonk_mxfp4_expert_w2_accum(
+                    d_moe_inter,
+                    d_moe_slot_ids + (size_t)t0 * K_exp,
+                    d_moe_wts + (size_t)t0 * K_exp,
+                    ml.exp_w2, ml.exp_w2_scale,
+                    d_y_lat + (size_t)t0 * cfg.moe.expert_latent_dim,
+                    t_sub, K_exp, cfg.moe.expert_latent_dim, cfg.moe.expert_hidden_dim,
+                    stream, d_y_lat_f32);
+                t0 += t_sub;
+            }
         }
     } else {
         launch_nemochonk_mxfp4_expert_w1_clamped_relu2(
@@ -1807,10 +2237,25 @@ void NemoChonkModel::run_batch_decode_step(int B, bool need_full_logits) {
 
     for (size_t b = 0; b < blocks.size(); ++b) {
         auto& bw = blocks[b];
+        bool early_routed = false;
         if (bw.spec.ffn == NemoChonkFfnType::MoE) {
             launch_nemochonk_wide_residual_read_rmsnorm_dual(
                 d_streams, bw.attn_read_logit, bw.attn_norm, d_norm,
                 bw.sc_read_logit, bw.sc_norm, d_sc_norm, B, D, R, eps, stream);
+            if (cold_plan.n_cold > 0 && B <= 4 && B * cfg.moe.num_experts_per_tok <= cold_plan.n_dyn_slots) {
+                linear_bf16_to_f32(B, d_sc_norm, bw.gate_w, d_router_logits, cfg.moe.num_experts, D);
+                launch_nemochonk_moe_router_topk(
+                    d_router_logits, bw.router_biases, d_moe_ids, d_moe_wts,
+                    B, cfg.moe.num_experts, cfg.moe.num_experts_per_tok, cfg.moe.routed_scale,
+                    cfg.moe.router_bias_space == NemoChonkRouterBiasSpace::Logit, stream,
+                    d_moe_slot_ids, tp_plan.e_start, tp_plan.e_count);
+                nc_hip_check(hipMemcpyAsync(
+                    h_cold_ids_pinned, d_moe_ids,
+                    (size_t)B * (size_t)cfg.moe.num_experts_per_tok * sizeof(int32_t),
+                    hipMemcpyDeviceToHost, stream), "cold_early_ids_b");
+                nc_hip_check(hipEventRecord(cold_router_event, stream), "cold_early_ev_b");
+                early_routed = true;
+            }
         } else {
             launch_nemochonk_wide_residual_read_rmsnorm(d_streams, bw.attn_read_logit, bw.attn_norm, d_norm, B, D, R, eps, stream);
         }
@@ -1917,31 +2362,54 @@ void NemoChonkModel::run_batch_decode_step(int B, bool need_full_logits) {
             linear_proj(B, d_norm, bw.shared_w1, d_dense_inter, true);
             linear_proj(B, d_dense_inter, bw.shared_w2, d_shared_out);
 
-            linear_bf16_to_f32(B, d_sc_norm, bw.gate_w, d_router_logits, cfg.moe.num_experts, D);
-            launch_nemochonk_moe_router_topk(
-                d_router_logits, bw.router_biases, d_moe_ids, d_moe_wts,
-                B, cfg.moe.num_experts, cfg.moe.num_experts_per_tok, cfg.moe.routed_scale,
-                cfg.moe.router_bias_space == NemoChonkRouterBiasSpace::Logit, stream,
-                d_moe_slot_ids, tp_plan.e_start, tp_plan.e_count);
+            if (!early_routed) {
+                linear_bf16_to_f32(B, d_sc_norm, bw.gate_w, d_router_logits, cfg.moe.num_experts, D);
+                launch_nemochonk_moe_router_topk(
+                    d_router_logits, bw.router_biases, d_moe_ids, d_moe_wts,
+                    B, cfg.moe.num_experts, cfg.moe.num_experts_per_tok, cfg.moe.routed_scale,
+                    cfg.moe.router_bias_space == NemoChonkRouterBiasSpace::Logit, stream,
+                    d_moe_slot_ids, tp_plan.e_start, tp_plan.e_count);
+            }
             linear_proj(B, d_sc_norm, bw.down_proj, d_h_lat);
             if (cold_plan.n_cold > 0) {
-                const int K_exp = cfg.moe.num_experts_per_tok;
-                for (int t0 = 0; t0 < B; ++t0) {
-                    resolve_cold_slots(bw, t0, 1);
+                if (early_routed) {
+                    const int K_exp = cfg.moe.num_experts_per_tok;
+                    resolve_cold_slots(bw, 0, B, true);
                     launch_nemochonk_mxfp4_expert_w1_clamped_relu2(
-                        d_h_lat + (size_t)t0 * cfg.moe.expert_latent_dim,
-                        d_moe_slot_ids + (size_t)t0 * K_exp,
-                        bw.exp_w1, bw.exp_w1_scale, d_moe_inter,
-                        1, K_exp, cfg.moe.expert_hidden_dim, cfg.moe.expert_latent_dim,
+                        d_h_lat, d_moe_slot_ids, bw.exp_w1, bw.exp_w1_scale, d_moe_inter,
+                        B, K_exp, cfg.moe.expert_hidden_dim, cfg.moe.expert_latent_dim,
                         cfg.clamped_relu2_scale, stream);
                     launch_nemochonk_mxfp4_expert_w2_accum(
-                        d_moe_inter,
-                        d_moe_slot_ids + (size_t)t0 * K_exp,
-                        d_moe_wts + (size_t)t0 * K_exp,
-                        bw.exp_w2, bw.exp_w2_scale,
-                        d_y_lat + (size_t)t0 * cfg.moe.expert_latent_dim,
-                        1, K_exp, cfg.moe.expert_latent_dim, cfg.moe.expert_hidden_dim,
+                        d_moe_inter, d_moe_slot_ids, d_moe_wts, bw.exp_w2, bw.exp_w2_scale, d_y_lat,
+                        B, K_exp, cfg.moe.expert_latent_dim, cfg.moe.expert_hidden_dim,
                         stream, d_y_lat_f32);
+                } else if (B > 4) {
+                    run_cold_moe_prefill(bw, B);
+                } else {
+                    const int K_exp = cfg.moe.num_experts_per_tok;
+                    int t0 = 0;
+                    while (t0 < B) {
+                        int t_sub = std::min(4, B - t0);
+                        if (!resolve_cold_slots(bw, t0, t_sub)) {
+                            t_sub = 1;
+                            resolve_cold_slots(bw, t0, 1);
+                        }
+                        launch_nemochonk_mxfp4_expert_w1_clamped_relu2(
+                            d_h_lat + (size_t)t0 * cfg.moe.expert_latent_dim,
+                            d_moe_slot_ids + (size_t)t0 * K_exp,
+                            bw.exp_w1, bw.exp_w1_scale, d_moe_inter,
+                            t_sub, K_exp, cfg.moe.expert_hidden_dim, cfg.moe.expert_latent_dim,
+                            cfg.clamped_relu2_scale, stream);
+                        launch_nemochonk_mxfp4_expert_w2_accum(
+                            d_moe_inter,
+                            d_moe_slot_ids + (size_t)t0 * K_exp,
+                            d_moe_wts + (size_t)t0 * K_exp,
+                            bw.exp_w2, bw.exp_w2_scale,
+                            d_y_lat + (size_t)t0 * cfg.moe.expert_latent_dim,
+                            t_sub, K_exp, cfg.moe.expert_latent_dim, cfg.moe.expert_hidden_dim,
+                            stream, d_y_lat_f32);
+                        t0 += t_sub;
+                    }
                 }
             } else {
                 launch_nemochonk_mxfp4_expert_w1_clamped_relu2(

@@ -11,7 +11,11 @@
 #include <cstdint>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
+#ifdef WARPGRID_USE_IO_URING
+#include <liburing.h>
+#endif
 
 namespace ink {
 
@@ -25,9 +29,16 @@ struct NemoChonkLinearWeight {
     bool is_mxfp8() const { return fp8 != nullptr && (scale_f32 != nullptr || scale_u8 != nullptr); }
 };
 
+struct NemoChonkColdExpertSpans {
+    int32_t shard_idx[4] = {-1, -1, -1, -1};
+    off_t off[4] = {0, 0, 0, 0};
+};
+
 struct NemoChonkColdLayerCache {
     std::vector<int32_t> slot_expert;
     std::vector<uint64_t> slot_stamp;
+    std::vector<int32_t> expert_to_slot;
+    std::vector<NemoChonkColdExpertSpans> cold_spans;
     uint64_t tick = 0;
 };
 
@@ -138,13 +149,23 @@ public:
     bool fast_fp8 = false;
     bool spec_ngram = false;
     double model_load_s = 0.0;
+    uint64_t cold_hits = 0;
+    uint64_t cold_misses = 0;
     static constexpr int kMaxVerifyT = 4;
+    static constexpr int kColdStageBatch = 40;
 
     hipblasHandle_t hipblas = nullptr;
     hipStream_t stream = nullptr;
-    int cold_fd = -1;
-    std::string cold_file_path;
-    std::vector<uint8_t> cold_stage_buf;
+    hipEvent_t cold_router_event = nullptr;
+    std::vector<int> cold_shard_fds;
+    uint8_t* h_cold_stage_pinned = nullptr;
+    int cold_stage_slots = 0;
+    int32_t* h_cold_ids_pinned = nullptr;
+    int32_t* h_cold_slots_pinned = nullptr;
+#ifdef WARPGRID_USE_IO_URING
+    struct io_uring cold_ring{};
+    bool cold_ring_ready = false;
+#endif
 
     __hip_bfloat16* d_tok_embeddings = nullptr;
     float* d_final_read_logit = nullptr;
@@ -358,7 +379,9 @@ private:
     NemoChonkLinearWeight upload_linear_rows(const SafetensorsFile& st, const std::string& base_name, int total_rows, int cols, int row_start, int local_rows, bool allow_fast_fp8 = true);
     NemoChonkLinearWeight upload_linear_cols(const SafetensorsFile& st, const std::string& base_name, int rows, int total_cols, int col_start, int local_cols, bool allow_fast_fp8 = true);
     NemoChonkLinearWeight concat_linear_rows(const std::vector<const NemoChonkLinearWeight*>& parts);
-    void resolve_cold_slots(NemoChonkBlockWeights& bw, int tok_offset, int T_sub);
+    void read_cold_experts_parallel(const std::vector<std::pair<NemoChonkColdExpertSpans, uint8_t*>>& reqs);
+    bool resolve_cold_slots(NemoChonkBlockWeights& bw, int tok_offset, int T_sub, bool ids_already_copied = false);
+    void run_cold_moe_prefill(NemoChonkBlockWeights& bw, int T);
     void linear_proj(int T, const __hip_bfloat16* x, const NemoChonkLinearWeight& W, __hip_bfloat16* y, bool apply_clamped_relu2 = false);
     void linear_bf16_to_f32(int T, const __hip_bfloat16* x, const __hip_bfloat16* W, float* y, int N, int K);
     void lm_head_proj(int T, const __hip_bfloat16* x, float* y);

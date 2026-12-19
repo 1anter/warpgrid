@@ -320,7 +320,8 @@ void launch_nemochonk_mxfp4_expert_w2_accum(
     int D_lat,
     int I,
     hipStream_t stream,
-    float* y_lat_f32 = nullptr);
+    float* y_lat_f32 = nullptr,
+    bool accumulate = false);
 
 void launch_nemochonk_moe_group_tokens(
     const int32_t* slot_ids,
@@ -359,7 +360,8 @@ void launch_nemochonk_mxfp4_expert_w2_grouped(
     int topk,
     int D_lat,
     int I,
-    hipStream_t stream);
+    hipStream_t stream,
+    bool accumulate = false);
 
 void launch_nemochonk_argmax_f32(
     const float* logits,

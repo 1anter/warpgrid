@@ -744,4 +744,122 @@ inline double nemochonk_cold_moe_hit_rate(uint64_t hits, uint64_t misses) {
     return (tot == 0) ? 1.0 : ((double)hits / (double)tot);
 }
 
+inline size_t nemochonk_estimate_non_expert_bytes(
+    const NemoChonkConfig& cfg,
+    const NemoChonkTpPlan& tp,
+    bool fast_fp8,
+    bool has_mtp) {
+    const size_t D = (size_t)cfg.dim;
+    auto lin_bytes = [&](size_t rows, size_t cols, bool allow_fp8) -> size_t {
+        if (allow_fp8 && fast_fp8 && (cols % 32 == 0) && rows >= 128) {
+            return rows * cols + rows * (cols / 32);
+        }
+        return rows * cols * 2u;
+    };
+    size_t total = (size_t)cfg.vocab_size * D * 2u;
+    bool lm_fp8 = nemochonk_should_quantize_lm_head(fast_fp8, tp.vocab_local, cfg.dim);
+    total += lin_bytes((size_t)tp.vocab_local, D, lm_fp8);
+
+    const size_t q_dim_loc = (size_t)tp.gdp_h_local * (size_t)cfg.gdp.qk_head_dim;
+    const size_t k_dim_loc = (size_t)tp.gdp_h_local * (size_t)cfg.gdp.num_householder * (size_t)cfg.gdp.qk_head_dim;
+    const size_t v_dim_loc = (size_t)tp.gdp_h_local * (size_t)cfg.gdp.num_householder * (size_t)cfg.gdp.v_head_dim;
+    const size_t out_dim_loc = (size_t)tp.gdp_h_local * (size_t)cfg.gdp.v_head_dim;
+    const size_t gdp_per = lin_bytes(q_dim_loc + k_dim_loc + v_dim_loc + out_dim_loc, D, true)
+                         + lin_bytes(D, out_dim_loc, true)
+                         + lin_bytes((size_t)tp.gdp_h_local * (size_t)(1 + cfg.gdp.num_householder), D, false);
+    total += (size_t)cfg.num_gdp_blocks * gdp_per;
+
+    const size_t dsa_q_loc = (size_t)tp.dsa_h_local * (size_t)cfg.head_dim;
+    const size_t dsa_kv = (size_t)cfg.n_kv_heads * (size_t)cfg.head_dim;
+    const size_t dsa_per = lin_bytes(dsa_q_loc + 2u * dsa_kv, D, true)
+                         + lin_bytes(D, dsa_q_loc, true);
+    total += (size_t)cfg.num_dsa_blocks * dsa_per;
+    const size_t idx_per = lin_bytes((size_t)cfg.dsa.n_heads * (size_t)cfg.dsa.head_dim, D, true)
+                         + lin_bytes((size_t)cfg.dsa.head_dim, D, false)
+                         + lin_bytes((size_t)cfg.dsa.n_heads, D, false);
+    total += (size_t)cfg.num_dsa_indexers * idx_per;
+
+    const size_t dense_per = lin_bytes((size_t)tp.dense_i_local, D, true)
+                           + lin_bytes(D, (size_t)tp.dense_i_local, true);
+    total += (size_t)cfg.num_dense_ffn_blocks * dense_per;
+
+    const int n_moe = cfg.num_moe_blocks + (has_mtp ? 1 : 0);
+    const size_t moe_non_exp = lin_bytes((size_t)cfg.moe.expert_latent_dim, D, true)
+                             + lin_bytes(D, (size_t)cfg.moe.expert_latent_dim, true)
+                             + lin_bytes((size_t)tp.shared_i_local, D, true)
+                             + lin_bytes(D, (size_t)tp.shared_i_local, true)
+                             + (size_t)cfg.moe.num_experts * D * 2u;
+    total += (size_t)n_moe * moe_non_exp;
+
+    if (has_mtp) {
+        total += lin_bytes(D, 2u * D, true) + dsa_per;
+        total += lin_bytes((size_t)cfg.mtp.dsa_n_heads * (size_t)cfg.mtp.dsa_head_dim, D, true);
+    }
+    return total;
+}
+
+inline NemoChonkColdMoePlan nemochonk_auto_cold_moe_plan(
+    const NemoChonkConfig& cfg,
+    const NemoChonkTpPlan& tp,
+    int requested_cold_pct,
+    size_t vram_budget_bytes,
+    int max_seq_len,
+    int n_slots,
+    bool fast_fp8,
+    bool has_mtp,
+    int min_dyn_slots = 16,
+    bool spec_enabled = false) {
+    const int k_min = std::max(std::max(16, min_dyn_slots), cfg.moe.num_experts_per_tok);
+    auto base = NemoChonkColdMoePlan::make(tp.e_count, requested_cold_pct, cfg.moe.expert_hidden_dim, cfg.moe.expert_latent_dim, k_min);
+    if (vram_budget_bytes == 0 || cfg.num_moe_blocks == 0 || tp.e_count <= 0) {
+        return base;
+    }
+    const int n_moe_layers = cfg.num_moe_blocks + (has_mtp ? 1 : 0);
+    const size_t non_exp = nemochonk_estimate_non_expert_bytes(cfg, tp, fast_fp8, has_mtp);
+    const size_t slots_n = (size_t)std::max(1, n_slots);
+    const size_t kv_bytes = slots_n * nemochonk_estimate_kv_bytes_per_slot(cfg, max_seq_len);
+    size_t ckpt_bytes = 0;
+    if (has_mtp || spec_enabled) {
+        const size_t conv_len = (size_t)std::max(0, cfg.gdp.conv_kernel_size - 1);
+        const size_t qkv_conv_elems = (size_t)tp.gdp_h_local * (
+            (size_t)cfg.gdp.qk_head_dim +
+            (size_t)cfg.gdp.num_householder * (size_t)(cfg.gdp.qk_head_dim + cfg.gdp.v_head_dim));
+        const size_t per_gdp_ckpt = qkv_conv_elems * conv_len * 2u +
+            (size_t)tp.gdp_h_local * (size_t)cfg.gdp.v_head_dim * (size_t)cfg.gdp.qk_head_dim * sizeof(float);
+        ckpt_bytes = slots_n * 4u * (size_t)cfg.num_gdp_blocks * per_gdp_ckpt;
+    }
+    const size_t scratch_and_headroom = 6ull * 1024ull * 1024ull * 1024ull;
+    const size_t fixed_bytes = non_exp + kv_bytes + ckpt_bytes + scratch_and_headroom;
+    const size_t full_exp_bytes = (size_t)n_moe_layers * (size_t)tp.e_count * base.raw_expert_bytes;
+
+    if (requested_cold_pct <= 0 && fixed_bytes + full_exp_bytes <= vram_budget_bytes) {
+        return base;
+    }
+
+    size_t avail_exp = (vram_budget_bytes > fixed_bytes) ? (vram_budget_bytes - fixed_bytes) : 0u;
+    size_t per_layer_bytes = (n_moe_layers > 0) ? (avail_exp / (size_t)n_moe_layers) : 0u;
+    int max_slots_per_layer = (base.raw_expert_bytes > 0) ? (int)(per_layer_bytes / base.raw_expert_bytes) : tp.e_count;
+    max_slots_per_layer = std::clamp(max_slots_per_layer, std::min(tp.e_count, k_min), tp.e_count);
+
+    if (requested_cold_pct <= 0) {
+        return NemoChonkColdMoePlan::make(
+            tp.e_count, 100, cfg.moe.expert_hidden_dim, cfg.moe.expert_latent_dim, max_slots_per_layer);
+    }
+
+    if (base.n_hot + base.n_dyn_slots <= max_slots_per_layer) {
+        int extra_dyn = std::min(base.n_cold, max_slots_per_layer - base.n_hot);
+        return NemoChonkColdMoePlan::make(
+            tp.e_count, base.cold_pct, cfg.moe.expert_hidden_dim, cfg.moe.expert_latent_dim, std::max(k_min, extra_dyn));
+    }
+
+    int target_hot = std::max(0, max_slots_per_layer - k_min);
+    int target_cold = tp.e_count - target_hot;
+    int eff_pct = std::clamp((target_cold * 100 + tp.e_count - 1) / tp.e_count, 1, 100);
+    auto upgraded = NemoChonkColdMoePlan::make(
+        tp.e_count, eff_pct, cfg.moe.expert_hidden_dim, cfg.moe.expert_latent_dim, k_min);
+    int dyn_fit = std::max(k_min, max_slots_per_layer - upgraded.n_hot);
+    return NemoChonkColdMoePlan::make(
+        tp.e_count, eff_pct, cfg.moe.expert_hidden_dim, cfg.moe.expert_latent_dim, dyn_fit);
+}
+
 }
