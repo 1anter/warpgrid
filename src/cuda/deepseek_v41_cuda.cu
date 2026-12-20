@@ -547,8 +547,14 @@ struct DeepSeekV41Model::Impl {
             }
             cuda_ds_vision::ds_vision_2d_rope_kernel<<<dim3(vision.num_heads, S), vision.head_dim >> 1, 0, stream>>>(
                 d_q.ptr, d_k.ptr, n_vit_h, n_vit_w, vision.num_heads, vision.head_dim, vision.rope_theta);
-            cuda_ds_vision::ds_vision_bidir_attn_kernel<<<dim3(vision.num_heads, S), vision.head_dim, 0, stream>>>(
-                d_q.ptr, d_k.ptr, d_v.ptr, d_attn.ptr, S, vision.num_heads, vision.head_dim);
+            if (vision.head_dim == 64) {
+                const int q_tiles = (S + 63) / 64;
+                cuda_ds_vision::ds_vision_bidir_attn_tiled_kernel<<<dim3(vision.num_heads, q_tiles), 256, 0, stream>>>(
+                    d_q.ptr, d_k.ptr, d_v.ptr, d_attn.ptr, S, vision.num_heads, vision.head_dim);
+            } else {
+                cuda_ds_vision::ds_vision_bidir_attn_kernel<<<dim3(vision.num_heads, S), vision.head_dim, 0, stream>>>(
+                    d_q.ptr, d_k.ptr, d_v.ptr, d_attn.ptr, S, vision.num_heads, vision.head_dim);
+            }
             vis_linear(blk.wo, d_attn.ptr, d_proj.ptr, (uint32_t)S);
             cuda_ds_vision::ds_vision_add_bias_residual_kernel<<<sd_blocks, 256, 0, stream>>>(
                 d_x.ptr, d_proj.ptr, blk.wo_bias, S, D);

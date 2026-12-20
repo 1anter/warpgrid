@@ -180,6 +180,114 @@ __global__ void ds_vision_bidir_attn_kernel(
     out[(int64_t)qi * D + h * head_dim + d] = acc / l_val;
 }
 
+__global__ void ds_vision_bidir_attn_tiled_kernel(
+    const float* __restrict__ Q,
+    const float* __restrict__ K,
+    const float* __restrict__ V,
+    float* __restrict__ out,
+    int S, int n_heads, int head_dim)
+{
+    constexpr int kQueryTile = 64;
+    constexpr int kKeyTile = 64;
+    constexpr int kHeadDim = 64;
+    constexpr int kQueriesPerWarp = 8;
+    if (head_dim != kHeadDim) return;
+
+    const int h = blockIdx.x;
+    if (h >= n_heads) return;
+    const int lane = (int)(threadIdx.x & 31u);
+    const int warp = (int)(threadIdx.x >> 5);
+    const bool active_warp = warp < (kQueryTile / kQueriesPerWarp);
+
+    const int D = n_heads * head_dim;
+    const int q_base = (int)blockIdx.y * kQueryTile + warp * kQueriesPerWarp;
+    const int h_off = h * kHeadDim;
+
+    __shared__ float sK[kKeyTile * kHeadDim];
+    __shared__ float sV[kKeyTile * kHeadDim];
+
+    float q0[kQueriesPerWarp], q1[kQueriesPerWarp];
+    float acc0[kQueriesPerWarp], acc1[kQueriesPerWarp];
+    float m[kQueriesPerWarp], l[kQueriesPerWarp];
+    #pragma unroll
+    for (int r = 0; r < kQueriesPerWarp; ++r) {
+        const int qi = q_base + r;
+        q0[r] = 0.0f;
+        q1[r] = 0.0f;
+        if (active_warp && qi < S) {
+            const float* qp = Q + (int64_t)qi * D + h_off;
+            q0[r] = qp[lane];
+            q1[r] = qp[lane + 32];
+        }
+        acc0[r] = 0.0f;
+        acc1[r] = 0.0f;
+        m[r] = -1e30f;
+        l[r] = 0.0f;
+    }
+
+    const float scale = rsqrtf((float)kHeadDim);
+    for (int kt = 0; kt < S; kt += kKeyTile) {
+        int rows = S - kt;
+        if (rows > kKeyTile) rows = kKeyTile;
+        constexpr int kVecsPerRow = kHeadDim / 4;
+        const int tile_vecs = rows * kVecsPerRow;
+        for (int idx = (int)threadIdx.x; idx < tile_vecs; idx += (int)blockDim.x) {
+            const int r = idx / kVecsPerRow;
+            const int d = (idx % kVecsPerRow) * 4;
+            const int64_t src = (int64_t)(kt + r) * D + h_off + d;
+            const float4 kv = *reinterpret_cast<const float4*>(K + src);
+            const float4 vv = *reinterpret_cast<const float4*>(V + src);
+            const int dst = r * kHeadDim + d;
+            sK[dst] = kv.x;
+            sK[dst + 1] = kv.y;
+            sK[dst + 2] = kv.z;
+            sK[dst + 3] = kv.w;
+            sV[dst] = vv.x;
+            sV[dst + 1] = vv.y;
+            sV[dst + 2] = vv.z;
+            sV[dst + 3] = vv.w;
+        }
+        __syncthreads();
+
+        for (int j = 0; j < rows; ++j) {
+            const int jk = j * kHeadDim;
+            const float k0 = sK[jk + lane];
+            const float k1 = sK[jk + lane + 32];
+            const float v0 = sV[jk + lane];
+            const float v1 = sV[jk + lane + 32];
+            #pragma unroll
+            for (int r = 0; r < kQueriesPerWarp; ++r) {
+                if (!active_warp || q_base + r >= S) continue;
+                float dot = q0[r] * k0 + q1[r] * k1;
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    dot += __shfl_xor_sync(0xffffffffu, dot, off);
+                }
+                dot *= scale;
+                const float m_new = fmaxf(m[r], dot);
+                const float alpha = __expf(m[r] - m_new);
+                const float p = __expf(dot - m_new);
+                acc0[r] = acc0[r] * alpha + p * v0;
+                acc1[r] = acc1[r] * alpha + p * v1;
+                l[r] = l[r] * alpha + p;
+                m[r] = m_new;
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int r = 0; r < kQueriesPerWarp; ++r) {
+        const int qi = q_base + r;
+        if (active_warp && qi < S) {
+            const float inv = 1.0f / l[r];
+            float* op = out + (int64_t)qi * D + h_off;
+            op[lane] = acc0[r] * inv;
+            op[lane + 32] = acc1[r] * inv;
+        }
+    }
+}
+
 __global__ void ds_vision_swiglu_kernel(
     const float* __restrict__ gate,
     const float* __restrict__ up,

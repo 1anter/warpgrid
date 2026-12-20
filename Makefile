@@ -251,14 +251,18 @@ tests/test_cuda_csa2_indexer: tests/test_cuda_csa2_indexer.cu src/cuda/kernels_g
 tests/test_cuda_exl3_kernels: tests/test_cuda_exl3_kernels.cu src/cuda/kernels_exl3.cu src/cuda/kernels_exl3.cuh
 	$(NVCC) $(CXXFLAGS) $(GENCODE) tests/test_cuda_exl3_kernels.cu src/cuda/kernels_exl3.cu -o tests/test_cuda_exl3_kernels $(LDFLAGS)
 
+tests/test_cuda_deepseek_vision: tests/test_cuda_deepseek_vision.cu src/cuda/deepseek_v41_vision.cuh
+	$(NVCC) $(CXXFLAGS) $(GENCODE) tests/test_cuda_deepseek_vision.cu -o tests/test_cuda_deepseek_vision $(LDFLAGS)
+
 tests/test_nemochonk_cuda: tests/test_nemochonk_cuda.cu $(DFLASH2_CUDA_SRCS) src/models/nemochonk/cuda/kernels.cu src/models/nemochonk/cuda/dsa_kernels.cu src/models/nemochonk/cuda/dflash2.cu src/models/inkling/cuda/kernels.cu src/models/inkling/cuda/kernels.cuh src/cuda/kernels_exl3.cu src/cuda/kernels_exl3.cuh $(NEMOCHONK_CUDA_HDRS) src/dflash2/cuda/kernels.cuh src/dflash2/cuda/engine.cuh src/dflash2/config.hpp src/models/nemochonk/config.hpp
 	$(NVCC) $(CXXFLAGS) $(GENCODE) tests/test_nemochonk_cuda.cu $(DFLASH2_CUDA_SRCS) src/models/nemochonk/cuda/kernels.cu src/models/nemochonk/cuda/dsa_kernels.cu src/models/nemochonk/cuda/dflash2.cu src/models/inkling/cuda/kernels.cu src/cuda/kernels_exl3.cu -o tests/test_nemochonk_cuda $(LDFLAGS)
 
-test: tests/test_host tests/test_dflash2_cuda tests/test_cuda_gguf_kernels tests/test_nemochonk_cuda
+test: tests/test_host tests/test_dflash2_cuda tests/test_cuda_gguf_kernels tests/test_nemochonk_cuda tests/test_cuda_deepseek_vision
 	./tests/test_host
 	./tests/test_dflash2_cuda
 	./tests/test_cuda_gguf_kernels
 	./tests/test_nemochonk_cuda
+	./tests/test_cuda_deepseek_vision
 
 tests/test_spec10b_qwen4_3tier: tests/test_spec10b_qwen4_3tier.cpp src/models/qwen4/cuda/kernels.cu src/models/qwen4/cuda/kernels.cuh src/models/qwen4/qwen4_tier_pool.hpp src/expert_offload.hpp src/async_io.hpp src/predictive_tier_orchestrator.hpp src/safetensors.hpp src/json.hpp
 	$(NVCC) $(CXXFLAGS) $(GENCODE) -x cu tests/test_spec10b_qwen4_3tier.cpp src/models/qwen4/cuda/kernels.cu -o tests/test_spec10b_qwen4_3tier $(LDFLAGS)
