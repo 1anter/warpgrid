@@ -25,6 +25,15 @@ void launch_nemochonk_wide_residual_read_rmsnorm(
     float eps,
     cudaStream_t stream);
 
+void launch_nemochonk_wide_residual_read(
+    const __nv_bfloat16* streams,
+    const float* read_logit,
+    __nv_bfloat16* out,
+    int T,
+    int dim,
+    int num_residuals,
+    cudaStream_t stream);
+
 void launch_nemochonk_wide_residual_write(
     __nv_bfloat16* streams,
     const __nv_bfloat16* update,

@@ -26671,6 +26671,29 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(std::fabs(ink::nemochonk_ue8m0_upward_po2_scale(448.0f, 1e-10f) - 1.0f) < 1e-6f);
         EXPECT_TRUE(std::fabs(ink::nemochonk_ue8m0_upward_po2_scale(449.0f, 1e-10f) - 2.0f) < 1e-6f);
     });
+    run_test("nemochonk_dflash2_block_readout_and_tp_sync", []() {
+        EXPECT_TRUE(!ink::nemochonk_dflash2_needs_tp_ctrl_sync(1));
+        EXPECT_TRUE(ink::nemochonk_dflash2_needs_tp_ctrl_sync(2));
+        EXPECT_TRUE(ink::nemochonk_dflash2_needs_tp_ctrl_sync(4));
+
+        float streams[6] = {
+            4.0f, -8.0f,
+            12.0f, 4.0f,
+            -4.0f, 16.0f
+        };
+        float read_logit[3] = {0.0f, 1.0f, -1.0f};
+        float out[2] = {0.0f, 0.0f};
+        ink::nemochonk_wide_residual_read_ref(streams, 2, 3, read_logit, out);
+        auto sig = [](float v) { return 1.0f / (1.0f + std::exp(-v)); };
+        float f0 = ink::nemochonk_round_bf16_f32(sig(0.0f));
+        float f1 = ink::nemochonk_round_bf16_f32(sig(1.0f));
+        float f2 = ink::nemochonk_round_bf16_f32(sig(-1.0f));
+        float exp0 = ink::nemochonk_round_bf16_f32(f0 * 4.0f + f1 * 12.0f + f2 * -4.0f);
+        float exp1 = ink::nemochonk_round_bf16_f32(f0 * -8.0f + f1 * 4.0f + f2 * 16.0f);
+        EXPECT_TRUE(std::fabs(out[0] - exp0) < 1e-5f);
+        EXPECT_TRUE(std::fabs(out[1] - exp1) < 1e-5f);
+        EXPECT_TRUE(std::fabs(out[0]) > 5.0f);
+    });
     run_test("nemochonk_tp_ep_sharding_and_cold_moe_plan", []() {
         ink::NemoChonkConfig nano;
         nano.dim = 3072;

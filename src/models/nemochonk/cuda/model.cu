@@ -905,7 +905,7 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
 #endif
     }
 
-    static constexpr uint64_t kCacheMagic = 0x4E43484B52433033ULL;
+    static constexpr uint64_t kCacheMagic = 0x4E43484B52433034ULL;
     auto fnv1a_mix = [](uint64_t h, const void* data, size_t len) -> uint64_t {
         const uint8_t* p = reinterpret_cast<const uint8_t*>(data);
         for (size_t i = 0; i < len; ++i) {
@@ -1442,7 +1442,11 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
                                 : std::min(3, std::min(df2.cfg.block_size - 1, kMaxVerifyT - 1));
         want_df2_k = (uint8_t)std::max(1, draft_k);
     }
-    const uint8_t synced_df2_k = sync_flag(want_df2_k);
+    uint8_t synced_df2_k = want_df2_k;
+    if (nemochonk_dflash2_needs_tp_ctrl_sync(tp_size)) {
+        if (tp_rank == 0) tp_comm.ctrl.broadcast_bytes(&synced_df2_k, 1);
+        else tp_comm.ctrl.recv_bytes(&synced_df2_k, 1);
+    }
     df2_cluster_enabled = (synced_df2_k != 0);
     if (df2_cluster_enabled) {
         draft_k = (int)synced_df2_k;
@@ -2644,10 +2648,10 @@ void NemoChonkModel::run_forward_chunk(
         if (df2.loaded && d_aux_taps) {
             int tap_slot = df2.cfg.tap_slot_for_block((int)b);
             if (tap_slot >= 0) {
-                launch_nemochonk_wide_residual_read_rmsnorm(
-                    d_streams, d_final_read_logit, d_final_norm,
+                launch_nemochonk_wide_residual_read(
+                    d_streams, d_final_read_logit,
                     d_aux_taps + (size_t)tap_slot * (size_t)df2_aux_stride * (size_t)D,
-                    T, D, R, eps, stream);
+                    T, D, R, stream);
             }
         }
     }
@@ -3441,10 +3445,10 @@ void NemoChonkModel::run_batch_decode_step(int B, bool need_full_logits) {
         if (df2.loaded && d_aux_taps) {
             int tap_slot = df2.cfg.tap_slot_for_block((int)b);
             if (tap_slot >= 0) {
-                launch_nemochonk_wide_residual_read_rmsnorm(
-                    d_streams, d_final_read_logit, d_final_norm,
+                launch_nemochonk_wide_residual_read(
+                    d_streams, d_final_read_logit,
                     d_aux_taps + (size_t)tap_slot * (size_t)df2_aux_stride * (size_t)D,
-                    B, D, R, eps, stream);
+                    B, D, R, stream);
             }
         }
     }

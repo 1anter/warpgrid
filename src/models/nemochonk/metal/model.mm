@@ -291,6 +291,7 @@ struct NemoChonkModel::Impl {
 
     id<MTLComputePipelineState> p_embed_broadcast = nil;
     id<MTLComputePipelineState> p_wide_read = nil;
+    id<MTLComputePipelineState> p_wide_read_raw = nil;
     id<MTLComputePipelineState> p_wide_read2 = nil;
     id<MTLComputePipelineState> p_wide_write = nil;
     id<MTLComputePipelineState> p_bf16_small_t = nil;
@@ -603,6 +604,7 @@ struct NemoChonkModel::Impl {
 
         p_embed_broadcast = load_pso("nc_embed_broadcast");
         p_wide_read = load_pso("nc_wide_residual_read_rmsnorm");
+        p_wide_read_raw = load_pso("nc_wide_residual_read");
         p_wide_read2 = load_pso("nc_wide_residual_read2_rmsnorm");
         p_wide_write = load_pso("nc_wide_residual_write");
         p_bf16_small_t = load_pso("nc_bf16_linear_small_t");
@@ -1017,6 +1019,21 @@ struct NemoChonkModel::Impl {
         lw.rows = N;
         lw.cols = K;
         encode_linear(enc, T, x, x_off, lw, y, y_off, true);
+    }
+
+    void encode_wide_read_raw(
+        id<MTLComputeCommandEncoder> enc,
+        id<MTLBuffer> streams, size_t s_off,
+        id<MTLBuffer> r_logit,
+        id<MTLBuffer> out, size_t out_off,
+        int T, int D, int R) {
+        NcWideReadParams rp{(uint32_t)T, (uint32_t)D, (uint32_t)R, 0.0f};
+        [enc setComputePipelineState:p_wide_read_raw];
+        [enc setBuffer:streams offset:s_off atIndex:0];
+        [enc setBuffer:r_logit offset:0 atIndex:1];
+        [enc setBuffer:out offset:out_off atIndex:2];
+        [enc setBytes:&rp length:sizeof(rp) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
 
     void encode_wide_read(
@@ -2151,7 +2168,7 @@ struct NemoChonkModel::Impl {
                 int tap_slot = df2_cfg.tap_slot_for_block((int)b);
                 if (tap_slot >= 0) {
                     size_t tap_off = (size_t)tap_slot * (size_t)df2_aux_stride * (size_t)D * 2u;
-                    encode_wide_read(enc, d_streams, 0, final_read_logit, final_norm, b_aux_taps, tap_off, T, D, R, eps);
+                    encode_wide_read_raw(enc, d_streams, 0, final_read_logit, b_aux_taps, tap_off, T, D, R);
                 }
             }
         }
@@ -2265,7 +2282,7 @@ struct NemoChonkModel::Impl {
                 int tap_slot = df2_cfg.tap_slot_for_block((int)b);
                 if (tap_slot >= 0) {
                     size_t tap_off = (size_t)tap_slot * (size_t)df2_aux_stride * (size_t)D * 2u;
-                    encode_wide_read(enc, d_streams, 0, final_read_logit, final_norm, b_aux_taps, tap_off, B, D, R, eps);
+                    encode_wide_read_raw(enc, d_streams, 0, final_read_logit, b_aux_taps, tap_off, B, D, R);
                 }
             }
         }

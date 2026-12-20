@@ -12208,6 +12208,44 @@ int main() {
                 }
             }
         });
+        run_test("nemochonk_wide_residual_read_raw_parity", []() {
+            auto p_rd_raw = g_ctx.pso("nc_wide_residual_read");
+            EXPECT_TRUE(p_rd_raw != nil);
+
+            const uint32_t T = 2u, D = 64u, R = 3u;
+            std::mt19937 rng(123u);
+            std::uniform_real_distribution<float> dist(-4.0f, 4.0f);
+            std::vector<uint16_t> h_streams(T * R * D);
+            for (auto& v : h_streams) v = f32_to_bf16(dist(rng));
+            std::vector<float> h_read = {-0.5f, 0.25f, 1.0f};
+
+            auto b_streams = g_ctx.buf(h_streams.size() * sizeof(uint16_t), h_streams.data());
+            auto b_rl = g_ctx.buf(h_read.size() * sizeof(float), h_read.data());
+            auto b_out = g_ctx.buf(T * D * sizeof(uint16_t));
+
+            struct RdP { uint32_t T; uint32_t D; uint32_t R; float eps; } rp{T, D, R, 0.0f};
+            id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:p_rd_raw];
+            [enc setBuffer:b_streams offset:0 atIndex:0];
+            [enc setBuffer:b_rl offset:0 atIndex:1];
+            [enc setBuffer:b_out offset:0 atIndex:2];
+            [enc setBytes:&rp length:sizeof(rp) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc endEncoding];
+            EXPECT_TRUE(g_ctx.run_cb(cb));
+
+            const uint16_t* got = (const uint16_t*)b_out.contents;
+            for (uint32_t t = 0; t < T; ++t) {
+                std::vector<float> st(R * D);
+                for (uint32_t i = 0; i < R * D; ++i) st[i] = bf16_to_f32(h_streams[t * R * D + i]);
+                std::vector<float> ref(D, 0.0f);
+                ink::nemochonk_wide_residual_read_ref(st.data(), (int)D, (int)R, h_read.data(), ref.data());
+                for (uint32_t d = 0; d < D; ++d) {
+                    EXPECT_TRUE(std::fabs(bf16_to_f32(got[t * D + d]) - ref[d]) < 2e-2f);
+                }
+            }
+        });
         run_test("nemochonk_gdp_kernels_parity", []() {
             auto p_conv = g_ctx.pso("nc_gdp_conv1d_silu");
             auto p_rec = g_ctx.pso("nc_gdp_recurrence");

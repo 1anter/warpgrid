@@ -531,6 +531,30 @@ inline void nemochonk_wide_residual_write_ref(
     }
 }
 
+inline void nemochonk_wide_residual_read_ref(
+    const float* streams,
+    int dim,
+    int num_residuals,
+    const float* read_logit,
+    float* out) {
+    auto sigmoid = [](float v) -> float { return 1.0f / (1.0f + std::exp(-v)); };
+    float factors[8] = {0.0f};
+    for (int s = 0; s < num_residuals && s < 8; ++s) {
+        factors[s] = nemochonk_round_bf16_f32(sigmoid(read_logit[s]));
+    }
+    for (int d = 0; d < dim; ++d) {
+        float acc = 0.0f;
+        for (int s = 0; s < num_residuals && s < 8; ++s) {
+            acc += factors[s] * streams[s * dim + d];
+        }
+        out[d] = nemochonk_round_bf16_f32(acc);
+    }
+}
+
+inline bool nemochonk_dflash2_needs_tp_ctrl_sync(int tp_size) {
+    return tp_size > 1;
+}
+
 inline void nemochonk_route_topk_ref(
     const float* logits,
     const float* biases,

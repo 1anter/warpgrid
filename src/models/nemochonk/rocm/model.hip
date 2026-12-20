@@ -2241,10 +2241,10 @@ void NemoChonkModel::run_forward_chunk(
         if (df2.loaded && d_aux_taps) {
             int tap_slot = df2.cfg.tap_slot_for_block((int)b);
             if (tap_slot >= 0) {
-                launch_nemochonk_wide_residual_read_rmsnorm(
-                    d_streams, d_final_read_logit, d_final_norm,
+                launch_nemochonk_wide_residual_read(
+                    d_streams, d_final_read_logit,
                     d_aux_taps + (size_t)tap_slot * (size_t)df2_aux_stride * (size_t)D,
-                    T, D, R, eps, stream);
+                    T, D, R, stream);
             }
         }
     }
@@ -3072,10 +3072,10 @@ void NemoChonkModel::run_batch_decode_step(int B, bool need_full_logits) {
         if (df2.loaded && d_aux_taps) {
             int tap_slot = df2.cfg.tap_slot_for_block((int)b);
             if (tap_slot >= 0) {
-                launch_nemochonk_wide_residual_read_rmsnorm(
-                    d_streams, d_final_read_logit, d_final_norm,
+                launch_nemochonk_wide_residual_read(
+                    d_streams, d_final_read_logit,
                     d_aux_taps + (size_t)tap_slot * (size_t)df2_aux_stride * (size_t)D,
-                    B, D, R, eps, stream);
+                    B, D, R, stream);
             }
         }
     }

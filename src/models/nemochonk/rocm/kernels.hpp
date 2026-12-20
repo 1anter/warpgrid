@@ -25,6 +25,15 @@ void launch_nemochonk_wide_residual_read_rmsnorm(
     float eps,
     hipStream_t stream);
 
+void launch_nemochonk_wide_residual_read(
+    const __hip_bfloat16* streams,
+    const float* read_logit,
+    __hip_bfloat16* out,
+    int T,
+    int dim,
+    int num_residuals,
+    hipStream_t stream);
+
 void launch_nemochonk_wide_residual_read_rmsnorm_dual(
     const __hip_bfloat16* streams,
     const float* read_logit0,

@@ -176,6 +176,34 @@ kernel void nc_embed_broadcast(
     }
 }
 
+kernel void nc_wide_residual_read(
+    device const bfloat* streams [[buffer(0)]],
+    device const float* read_logit [[buffer(1)]],
+    device bfloat* out [[buffer(2)]],
+    constant NcWideReadParams& p [[buffer(3)]],
+    uint t [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]])
+{
+    if (t >= p.T) return;
+    threadgroup float factors[8];
+    if (tid < p.R) {
+        factors[tid] = float(bfloat(nc_sigmoid(read_logit[tid])));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device const bfloat* row = streams + long(t) * long(p.R) * long(p.D);
+    device bfloat* dst = out + long(t) * long(p.D);
+
+    for (uint d = tid; d < p.D; d += tg_size) {
+        float mix = 0.0f;
+        for (uint s = 0u; s < p.R; ++s) {
+            mix = fma(factors[s], float(row[long(s) * long(p.D) + long(d)]), mix);
+        }
+        dst[d] = bfloat(mix);
+    }
+}
+
 kernel void nc_wide_residual_read_rmsnorm(
     device const bfloat* streams [[buffer(0)]],
     device const float* read_logit [[buffer(1)]],

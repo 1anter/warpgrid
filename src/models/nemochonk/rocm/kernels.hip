@@ -285,6 +285,30 @@ __global__ void nemochonk_embed_broadcast_kernel(
     }
 }
 
+__global__ void nemochonk_wide_residual_read_kernel(
+    const __hip_bfloat16* __restrict__ streams,
+    const float* __restrict__ read_logit,
+    __hip_bfloat16* __restrict__ out,
+    int dim,
+    int num_residuals) {
+    __shared__ float factors[8];
+    if (threadIdx.x < num_residuals) {
+        float f = nc_sigmoid(read_logit[threadIdx.x]);
+        factors[threadIdx.x] = __bfloat162float(__float2bfloat16(f));
+    }
+    __syncthreads();
+    int t = blockIdx.x;
+    const __hip_bfloat16* row = streams + (int64_t)t * num_residuals * dim;
+    __hip_bfloat16* dst = out + (int64_t)t * dim;
+    for (int d = threadIdx.x; d < dim; d += blockDim.x) {
+        float acc = 0.0f;
+        for (int s = 0; s < num_residuals; ++s) {
+            acc = fmaf(factors[s], __bfloat162float(row[(int64_t)s * dim + d]), acc);
+        }
+        dst[d] = __float2bfloat16(acc);
+    }
+}
+
 __global__ void nemochonk_wide_residual_read_rmsnorm_kernel(
     const __hip_bfloat16* __restrict__ streams,
     const float* __restrict__ read_logit,
@@ -3503,6 +3527,18 @@ void launch_nemochonk_wide_residual_read_rmsnorm(
     hipStream_t stream) {
     nemochonk_wide_residual_read_rmsnorm_kernel<<<T, 256, 0, stream>>>(
         streams, read_logit, norm_w, out, dim, num_residuals, eps);
+}
+
+void launch_nemochonk_wide_residual_read(
+    const __hip_bfloat16* streams,
+    const float* read_logit,
+    __hip_bfloat16* out,
+    int T,
+    int dim,
+    int num_residuals,
+    hipStream_t stream) {
+    nemochonk_wide_residual_read_kernel<<<T, 256, 0, stream>>>(
+        streams, read_logit, out, dim, num_residuals);
 }
 
 void launch_nemochonk_wide_residual_read_rmsnorm_dual(
