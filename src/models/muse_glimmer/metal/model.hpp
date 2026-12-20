@@ -66,10 +66,9 @@ public:
     int max_dspark_slots() const { return ((df2.loaded || spec_ngram) && draft_k > 0) ? max_slots : 0; }
     int dspark_swa_window() const { return df2.loaded ? df2.window : 0; }
     int effective_batch_draft_k(int batch_size, int requested_k, bool = false) const {
-        if (df2.loaded && requested_k > 0 && batch_size >= 1) {
-            return std::min(requested_k, std::max(1, df2.block_size - 1));
-        }
-        return (spec_ngram && batch_size == 1 && requested_k > 0) ? std::min(requested_k, 7) : 0;
+        if (batch_size != 1 || requested_k <= 0) return 0;
+        if (df2.loaded) return std::min(requested_k, std::max(1, df2.block_size - 1));
+        return spec_ngram ? std::min(requested_k, 7) : 0;
     }
     void set_slot_block_table(int, const int32_t*, int) {}
     void set_common_prefix_pages(int) {}

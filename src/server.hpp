@@ -206,7 +206,7 @@ class OpenAIServer : public HttpServerBase {
             return true;
         };
 
-        auto publish_slot = [&](const std::shared_ptr<RequestState>& r) {
+        auto publish_slot = [&](const std::shared_ptr<RequestState>& r, bool spec_active = false) {
             r->assigned_slot.store(r->slot_id, std::memory_order_release);
             SlotTelemetry st;
             st.slot_id = r->slot_id;
@@ -215,7 +215,7 @@ class OpenAIServer : public HttpServerBase {
             st.pos = r->pos;
             st.cached_tokens = r->cached_tokens;
             st.generated = r->generated;
-            st.dflash2_active = r->dspark_ready && !model_.dflash2_dir.empty();
+            st.dflash2_active = spec_active && r->dspark_ready && !model_.dflash2_dir.empty();
             st.temperature = r->temperature;
             metrics_.update_slot(st);
             metrics_.update_cold_moe_metrics(collect_cold_moe_metrics(model_));
@@ -941,6 +941,8 @@ class OpenAIServer : public HttpServerBase {
             bool skip_batched_spec = false;
             if (!any_prefilling && active.size() == 1 && (!has_pending || (int)active.size() >= max_slots) && active[0]->slot_id == 0 &&
                 !active[0]->grammar_constraining() &&
+                (model_.dflash2_dir.empty() ||
+                 (slot_dspark_valid[active[0]->slot_id] && slot_dspark_written[active[0]->slot_id] == active[0]->pos)) &&
                 can_use_speculative_slot(active[0]->dspark_ready, model_.draft_k, active[0]->slot_id,
                                          model_.max_dspark_slots(), false, active[0]->temperature))
             {
@@ -1089,7 +1091,7 @@ class OpenAIServer : public HttpServerBase {
                     if (tok_.is_stop_token(r->last_tok)) done = true;
                 }
                 r->pos += emitted;
-                publish_slot(r);
+                publish_slot(r, true);
                 if (done || r->generated >= r->max_tokens) {
                     r->mark_done();
                     release_slot(r->slot_id);
@@ -1110,6 +1112,8 @@ class OpenAIServer : public HttpServerBase {
                 for (int b = 0; b < B; ++b) {
                     auto& r = active[dec_indices[b]];
                     if (r->grammar_constraining() ||
+                        (!model_.dflash2_dir.empty() &&
+                         (!slot_dspark_valid[r->slot_id] || slot_dspark_written[r->slot_id] != r->pos)) ||
                         !can_use_speculative_slot(r->dspark_ready, model_.draft_k, r->slot_id,
                                                   model_.max_dspark_slots(), r->cancelled, r->temperature)) {
                         all_ds = false;
@@ -1362,7 +1366,7 @@ class OpenAIServer : public HttpServerBase {
                             if (tok_.is_stop_token(r->last_tok)) done = true;
                         }
                         r->pos += emitted;
-                        publish_slot(r);
+                        publish_slot(r, true);
                         if (done || r->generated >= r->max_tokens) {
                             r->mark_done();
                             release_slot(r->slot_id);
@@ -1524,7 +1528,7 @@ class OpenAIServer : public HttpServerBase {
                     r->pos += 1;
                     r->generated += 1;
                     r->push_token(r->last_tok);
-                    publish_slot(r);
+                    publish_slot(r, false);
                     if (tok_.is_stop_token(r->last_tok) || r->generated >= r->max_tokens) {
                         r->mark_done();
                         release_slot(r->slot_id);

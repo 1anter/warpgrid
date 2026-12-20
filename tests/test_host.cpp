@@ -27816,6 +27816,312 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(alloc.ensure_slot_blocks(0, 1048576, tbl));
         EXPECT_EQ((int)tbl.size(), 16384);
     });
+    run_test("server_batch_over_serial_spec_and_dflash2_transitions", []() {
+        struct BatchOverSerialSpecModel : cov::SpecScriptedModel {
+            std::atomic<int> spec_calls{0};
+            std::atomic<int> batch_calls{0};
+            std::atomic<int> serial_spec_calls{0};
+            std::atomic<int> max_batch_seen{0};
+            std::atomic<int> stale_df2_errors{0};
+            std::mutex df2_mu;
+            std::vector<int> df2_written = std::vector<int>(16, 0);
+
+            int max_dspark_slots() const { return 4; }
+            int effective_batch_draft_k(int B, int requested_k, bool = false) const {
+                return (B == 1 && requested_k > 0) ? requested_k : 0;
+            }
+            void reset_cache(int slot_id = 0) {
+                {
+                    std::lock_guard<std::mutex> lk(df2_mu);
+                    if (slot_id >= 0 && slot_id < (int)df2_written.size()) df2_written[(size_t)slot_id] = 0;
+                }
+                cov::SpecScriptedModel::reset_cache(slot_id);
+            }
+            void commit_dspark_context(int count, int start_pos, int slot_id = 0, int = 0) {
+                std::lock_guard<std::mutex> lk(df2_mu);
+                if (slot_id < 0 || slot_id >= (int)df2_written.size()) {
+                    ++stale_df2_errors;
+                    return;
+                }
+                if (start_pos != df2_written[(size_t)slot_id]) {
+                    ++stale_df2_errors;
+                }
+                df2_written[(size_t)slot_id] = start_pos + count;
+            }
+            void commit_dspark_context_batch(const int32_t* counts, const int32_t* starts,
+                                             const int32_t* slots, const int32_t* aux_offs, int B) {
+                for (int b = 0; b < B; ++b) {
+                    commit_dspark_context(counts[b], starts[b], slots[b], aux_offs ? aux_offs[b] : 0);
+                }
+            }
+            void draft_tokens(int32_t anchor, int anchor_pos, int k, int32_t* drafts, int slot = 0,
+                              const ink::DFlash2SelectParams* sel = nullptr, ink::DraftTokenDist* q = nullptr) {
+                {
+                    std::lock_guard<std::mutex> lk(df2_mu);
+                    if (slot < 0 || slot >= (int)df2_written.size() || df2_written[(size_t)slot] != anchor_pos) {
+                        ++stale_df2_errors;
+                    }
+                }
+                ++spec_calls;
+                cov::SpecScriptedModel::draft_tokens(anchor, anchor_pos, k, drafts, slot, sel, q);
+            }
+            void draft_tokens_batch(const int32_t* anchors, const int32_t* pos, const int32_t* slots, int B, int k,
+                                    int32_t* flat, const ink::DFlash2SelectParams* sel, ink::DraftTokenDist* q) {
+                if (B > 1) ++serial_spec_calls;
+                cov::SpecScriptedModel::draft_tokens_batch(anchors, pos, slots, B, k, flat, sel, q);
+            }
+            void forward_batch_verify_greedy(const int32_t* in, const int32_t* slots, const int32_t* h_pos, int B,
+                                             int L, int32_t* out) {
+                if (B > 1) ++serial_spec_calls;
+                else ++spec_calls;
+                cov::SpecScriptedModel::forward_batch_verify_greedy(in, slots, h_pos, B, L, out);
+            }
+            void forward_batch_verify_sampled(
+                const int32_t* in, const int32_t* slots, const int32_t* h_pos, int B, int L,
+                const float* temps, const float* top_ps, std::mt19937** rngs,
+                const ink::ThinkingBudgetTracker** thinks, ink::SpecVerifyResult* res,
+                const int* top_ks = nullptr,
+                const std::vector<std::vector<std::pair<double, int32_t>>>* const* draft_dists = nullptr,
+                const float* min_ps = nullptr,
+                const ink::DryRepetitionTracker** drys = nullptr) {
+                if (B > 1) ++serial_spec_calls;
+                else ++spec_calls;
+                cov::SpecScriptedModel::forward_batch_verify_sampled(in, slots, h_pos, B, L, temps, top_ps, rngs,
+                                                                     thinks, res, top_ks, draft_dists, min_ps, drys);
+            }
+            void forward_batch_decode_greedy(const int32_t* toks, const int32_t* slots, const int32_t* h_pos,
+                                             int B, int32_t* out) {
+                if (B > 1) {
+                    ++batch_calls;
+                    int prev = max_batch_seen.load();
+                    while (B > prev && !max_batch_seen.compare_exchange_weak(prev, B)) {}
+                }
+                cov::SpecScriptedModel::forward_batch_decode_greedy(toks, slots, h_pos, B, out);
+            }
+            void forward_batch_decode_logits(const int32_t* toks, const int32_t* slots, const int32_t* h_pos,
+                                             int B, std::vector<float>& out) {
+                if (B > 1) {
+                    ++batch_calls;
+                    int prev = max_batch_seen.load();
+                    while (B > prev && !max_batch_seen.compare_exchange_weak(prev, B)) {}
+                }
+                cov::SpecScriptedModel::forward_batch_decode_logits(toks, slots, h_pos, B, out);
+            }
+        };
+
+        auto& fx = cov::server_fixture();
+        const auto& tok = *fx.tok;
+        const std::string path = e7::tmp_path("batch_over_serial_spec.gguf");
+        e7::TinySpec spec;
+        e7::build_tiny_gguf(spec, path);
+        auto* mdl = new BatchOverSerialSpecModel;
+        mdl->quiet = true;
+        mdl->n_threads = 1;
+        mdl->load(path, 512, 128, 4);
+        std::remove(path.c_str());
+        mdl->draft_k = 4;
+        mdl->dflash2_dir = "/mock/dflash2";
+        if (mdl->cfg.sliding_window_size <= 0) mdl->cfg.sliding_window_size = 4096;
+        const int port = cov::start_server<BatchOverSerialSpecModel>([&](int p) {
+            return new ink::OpenAIServer<BatchOverSerialSpecModel>(*mdl, *fx.tok, "batch-over-spec", p, "", "", 0.0f,
+                                                                   1.0f, false, false);
+        });
+
+        auto with_eos = [&](const std::string& t) {
+            auto v = cov::byte_ids(tok, t);
+            v.push_back(tok.eos_id);
+            return v;
+        };
+
+        {
+            const std::string p1 = cov::unique_prompt();
+            const std::string t1 = "single slot speculative decoding verifies quickly without batching";
+            mdl->set_script(with_eos(t1), 0, 12);
+            mdl->set_keyed_scripts({{cov::byte_ids(tok, p1), with_eos(t1)}});
+            std::atomic<bool> saw_df2_true{false};
+            std::atomic<bool> done{false};
+            std::thread poller([&] {
+                while (!done.load()) {
+                    auto st = cov::status_json(port);
+                    if (st.contains("slots") && st["slots"].is_array()) {
+                        for (const auto& sl : st["slots"].arr) {
+                            if (sl["active"].as_bool(false) && sl["dflash2_active"].as_bool(false)) {
+                                saw_df2_true.store(true);
+                            }
+                        }
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+            });
+            auto r1 = cov::http_req(port, "POST", "/v1/chat/completions",
+                                    cov::chat_body(p1, "\"stream\":true,\"temperature\":0"));
+            done.store(true);
+            poller.join();
+            EXPECT_EQ(r1.status, 200);
+            EXPECT_EQ(cov::stream_text(r1), t1);
+            EXPECT_TRUE(mdl->spec_calls.load() > 0);
+            EXPECT_EQ(mdl->batch_calls.load(), 0);
+            EXPECT_EQ(mdl->serial_spec_calls.load(), 0);
+            EXPECT_EQ(mdl->stale_df2_errors.load(), 0);
+            EXPECT_EQ(mdl->bad_blocks.load(), 0);
+            EXPECT_TRUE(saw_df2_true.load());
+        }
+
+        {
+            mdl->spec_calls.store(0);
+            mdl->batch_calls.store(0);
+            mdl->serial_spec_calls.store(0);
+            mdl->max_batch_seen.store(0);
+            std::vector<std::string> prompts(4), texts(4);
+            std::vector<std::pair<std::vector<int32_t>, std::vector<int32_t>>> keyed;
+            for (int i = 0; i < 4; ++i) {
+                prompts[i] = cov::unique_prompt();
+                texts[i] = "concurrent slot " + std::to_string(i) + " batched decode avoids serial spec bottleneck";
+                keyed.push_back({cov::byte_ids(tok, prompts[i]), with_eos(texts[i])});
+            }
+            mdl->set_script(with_eos(texts[0]), 0, 8);
+            mdl->set_keyed_scripts(keyed);
+            mdl->hold_next_prefill = true;
+            std::atomic<bool> saw_batched_df2_false{false};
+            std::atomic<bool> saw_batched_df2_true{false};
+            std::atomic<bool> done{false};
+            std::thread poller([&] {
+                while (!done.load()) {
+                    if (mdl->batch_calls.load() >= 2) {
+                        auto st = cov::status_json(port);
+                        if (st.contains("slots") && st["slots"].is_array()) {
+                            int active_cnt = 0;
+                            int df2_true_cnt = 0;
+                            int df2_false_cnt = 0;
+                            for (const auto& sl : st["slots"].arr) {
+                                if (sl["active"].as_bool(false) && sl["generated"].as_int(0) >= 2) {
+                                    ++active_cnt;
+                                    if (sl["dflash2_active"].as_bool(false)) ++df2_true_cnt;
+                                    else ++df2_false_cnt;
+                                }
+                            }
+                            if (active_cnt >= 2) {
+                                if (df2_false_cnt == active_cnt) saw_batched_df2_false.store(true);
+                                if (df2_true_cnt > 0) saw_batched_df2_true.store(true);
+                            }
+                        }
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+            });
+            std::vector<cov::HttpResp> resps(4);
+            std::thread t0([&] {
+                resps[0] = cov::http_req(port, "POST", "/v1/chat/completions",
+                                         cov::chat_body(prompts[0], "\"stream\":true,\"temperature\":0"));
+            });
+            const bool gated = mdl->wait_in_gate();
+            std::vector<std::thread> others;
+            for (int i = 1; i < 4; ++i) {
+                others.emplace_back([&, i] {
+                    resps[i] = cov::http_req(port, "POST", "/v1/chat/completions",
+                                             cov::chat_body(prompts[i], "\"stream\":true,\"temperature\":0"));
+                });
+            }
+            const bool queued = gated && cov::wait_pending(port, 3);
+            mdl->release_gate();
+            t0.join();
+            for (auto& th : others) th.join();
+            done.store(true);
+            poller.join();
+            EXPECT_TRUE(gated && queued);
+            for (int i = 0; i < 4; ++i) {
+                EXPECT_EQ(resps[i].status, 200);
+                EXPECT_EQ(cov::stream_text(resps[i]), texts[i]);
+            }
+            EXPECT_TRUE(mdl->batch_calls.load() > 0);
+            EXPECT_TRUE(mdl->max_batch_seen.load() >= 2);
+            EXPECT_EQ(mdl->serial_spec_calls.load(), 0);
+            EXPECT_EQ(mdl->stale_df2_errors.load(), 0);
+            EXPECT_EQ(mdl->bad_blocks.load(), 0);
+            EXPECT_TRUE(saw_batched_df2_false.load());
+            EXPECT_TRUE(!saw_batched_df2_true.load());
+        }
+
+        {
+            mdl->spec_calls.store(0);
+            mdl->batch_calls.store(0);
+            mdl->serial_spec_calls.store(0);
+            const std::string pa = cov::unique_prompt();
+            const std::string pb = cov::unique_prompt();
+            const std::string ta = "request alpha runs spec first then batches with bravo then resumes clean spec to the very end";
+            const std::string tb = "bravo short";
+            mdl->set_script(with_eos(ta), 0, 15);
+            mdl->set_keyed_scripts({{cov::byte_ids(tok, pa), with_eos(ta)}, {cov::byte_ids(tok, pb), with_eos(tb)}});
+            cov::HttpResp ra, rb;
+            std::thread ta_thr([&] {
+                ra = cov::http_req(port, "POST", "/v1/chat/completions",
+                                   cov::chat_body(pa, "\"stream\":true,\"temperature\":0"));
+            });
+            for (int waited = 0; waited < 5000 && mdl->spec_calls.load() < 2; waited += 5) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            const int spec_before_b = mdl->spec_calls.load();
+            std::thread tb_thr([&] {
+                rb = cov::http_req(port, "POST", "/v1/chat/completions",
+                                   cov::chat_body(pb, "\"stream\":true,\"temperature\":0"));
+            });
+            tb_thr.join();
+            const int spec_after_b = mdl->spec_calls.load();
+            const int batch_after_b = mdl->batch_calls.load();
+            ta_thr.join();
+            const int spec_final = mdl->spec_calls.load();
+            EXPECT_EQ(ra.status, 200);
+            EXPECT_EQ(rb.status, 200);
+            EXPECT_EQ(cov::stream_text(ra), ta);
+            EXPECT_EQ(cov::stream_text(rb), tb);
+            EXPECT_TRUE(spec_before_b >= 2);
+            EXPECT_TRUE(batch_after_b > 0);
+            EXPECT_TRUE(spec_final > spec_after_b);
+            EXPECT_EQ(mdl->serial_spec_calls.load(), 0);
+            EXPECT_EQ(mdl->stale_df2_errors.load(), 0);
+            EXPECT_EQ(mdl->bad_blocks.load(), 0);
+        }
+
+        {
+            mdl->spec_calls.store(0);
+            mdl->batch_calls.store(0);
+            mdl->serial_spec_calls.store(0);
+            const std::string pa = cov::unique_prompt();
+            const std::string pb = cov::unique_prompt();
+            const std::string ta = "alpha short";
+            const std::string tb = "request bravo survives on slot one after alpha finishes and resumes clean speculative decoding";
+            mdl->set_script(with_eos(tb), 0, 12);
+            mdl->set_keyed_scripts({{cov::byte_ids(tok, pa), with_eos(ta)}, {cov::byte_ids(tok, pb), with_eos(tb)}});
+            mdl->hold_next_prefill = true;
+            cov::HttpResp ra, rb;
+            std::thread ta_thr([&] {
+                ra = cov::http_req(port, "POST", "/v1/chat/completions",
+                                   cov::chat_body(pa, "\"stream\":true,\"temperature\":0"));
+            });
+            const bool gated = mdl->wait_in_gate();
+            std::thread tb_thr([&] {
+                rb = cov::http_req(port, "POST", "/v1/chat/completions",
+                                   cov::chat_body(pb, "\"stream\":true,\"temperature\":0"));
+            });
+            const bool queued = gated && cov::wait_pending(port, 1);
+            mdl->release_gate();
+            ta_thr.join();
+            const int batch_after_a = mdl->batch_calls.load();
+            const int spec_after_a = mdl->spec_calls.load();
+            tb_thr.join();
+            const int spec_final = mdl->spec_calls.load();
+            EXPECT_TRUE(gated && queued);
+            EXPECT_EQ(ra.status, 200);
+            EXPECT_EQ(rb.status, 200);
+            EXPECT_EQ(cov::stream_text(ra), ta);
+            EXPECT_EQ(cov::stream_text(rb), tb);
+            EXPECT_TRUE(batch_after_a > 0);
+            EXPECT_TRUE(spec_final > spec_after_a);
+            EXPECT_EQ(mdl->serial_spec_calls.load(), 0);
+            EXPECT_EQ(mdl->stale_df2_errors.load(), 0);
+            EXPECT_EQ(mdl->bad_blocks.load(), 0);
+        }
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }
