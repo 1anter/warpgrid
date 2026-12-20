@@ -32,6 +32,8 @@ public:
     bool use_bf16_gemv = true;
     bool use_cuda_graph = true;
     bool profile_stages = false;
+    bool reap_profile_enabled = false;
+    std::string reap_profile_out;
 
     virtual ~ModelBackend() = default;
     virtual void fill_cold_moe_metrics(ColdMoeMetrics&) const {}
@@ -126,6 +128,11 @@ public:
     virtual int max_batch_verify_tokens() const { return 8; }
     virtual bool has_dspark_confidence() const { return false; }
     virtual bool is_router_pruned() const { return false; }
+    virtual bool supports_reap_profile() const { return false; }
+    virtual std::string dump_reap_profile_tsv(bool reset = false) {
+        (void)reset;
+        return {};
+    }
     struct SlotPrefixCacheInfo {
         bool enabled = false;
         int kv_ring_cap = 0;

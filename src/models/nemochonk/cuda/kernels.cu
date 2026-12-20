@@ -2878,4 +2878,194 @@ void launch_nemochonk_rdma_wait_add_bf16(
         send_arena, recv_arena, dst, elems, slot_elems, slot_mask, d_seq_counter, ctrl_done, ctrl_abort);
 }
 
+namespace {
+
+__device__ __forceinline__ void reap_atomic_add_f64(double* addr, double val) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 600
+    atomicAdd(addr, val);
+#else
+    unsigned long long* addr_ull = reinterpret_cast<unsigned long long*>(addr);
+    unsigned long long old = *addr_ull;
+    unsigned long long assumed;
+    do {
+        assumed = old;
+        old = atomicCAS(addr_ull, assumed, __double_as_longlong(val + __longlong_as_double(assumed)));
+    } while (assumed != old);
+#endif
+}
+
+__global__ void nemochonk_mxfp4_expert_w2_per_slot_kernel(
+    const __nv_bfloat16* __restrict__ inter_in,
+    const int32_t* __restrict__ slot_ids,
+    const uint8_t* __restrict__ w2_packed,
+    const uint8_t* __restrict__ w2_scale,
+    float* __restrict__ per_slot_out,
+    int topk,
+    int D_lat,
+    int I) {
+    int k_idx = blockIdx.y;
+    int t = blockIdx.z;
+    int64_t sl = (int64_t)t * topk + k_idx;
+    int32_t sid = slot_ids[sl];
+    if (sid < 0) return;
+
+    int warps_per_block = blockDim.x >> 5;
+    int warp_in_block = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int row = blockIdx.x * warps_per_block + warp_in_block;
+    if (row >= D_lat) return;
+
+    int half_i = I >> 1;
+    int n_blocks = I >> 5;
+    const __nv_bfloat16* x = inter_in + sl * I;
+    const uint8_t* w_row = w2_packed + ((int64_t)sid * D_lat + row) * half_i;
+    const uint8_t* s_row = w2_scale + ((int64_t)sid * D_lat + row) * n_blocks;
+
+    float acc = 0.0f;
+    for (int blk = lane; blk < n_blocks; blk += 32) {
+        float sc = d_e8m0_to_f32(s_row[blk]);
+        const uint4 wv = reinterpret_cast<const uint4*>(w_row)[blk];
+        const uint8_t* wb = reinterpret_cast<const uint8_t*>(&wv);
+        const uint4* xv4 = reinterpret_cast<const uint4*>(x + (blk << 5));
+        float blk_acc = 0.0f;
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            uint4 xg = xv4[g];
+            const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xg);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                uint8_t byte = wb[g * 4 + j];
+                float2 xf = __bfloat1622float2(x2[j]);
+                blk_acc = fmaf(xf.x, d_mxfp4_e2m1(byte & 0x0Fu), blk_acc);
+                blk_acc = fmaf(xf.y, d_mxfp4_e2m1(byte >> 4), blk_acc);
+            }
+        }
+        acc = fmaf(blk_acc, sc, acc);
+    }
+    acc = warp_sum(acc);
+    if (lane == 0) {
+        per_slot_out[sl * D_lat + row] = acc;
+    }
+}
+
+__global__ void nemochonk_reap_accum_kernel(
+    const float* __restrict__ expert_out,
+    const int32_t* __restrict__ moe_ids,
+    const float* __restrict__ moe_wts,
+    unsigned long long* __restrict__ reap_hits,
+    double* __restrict__ reap_mass_sum,
+    double* __restrict__ reap_saliency_sum,
+    int moe_layer_idx,
+    int num_experts,
+    int D_lat,
+    int e_start,
+    int e_count) {
+    int64_t sl = (int64_t)blockIdx.x;
+    int32_t e = moe_ids[sl];
+    if (e < e_start || e >= e_start + e_count || e < 0 || e >= num_experts) return;
+
+    const float* row = expert_out + sl * D_lat;
+    double sq = 0.0;
+    for (int d = (int)threadIdx.x; d < D_lat; d += (int)blockDim.x) {
+        double v = static_cast<double>(row[d]);
+        sq += v * v;
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        sq += __shfl_down_sync(0xFFFFFFFFu, sq, off);
+    }
+    __shared__ double smem[8];
+    int lane = (int)(threadIdx.x & 31u);
+    int warp = (int)(threadIdx.x >> 5);
+    if (lane == 0) smem[warp] = sq;
+    __syncthreads();
+    if (warp == 0) {
+        double total = (lane < 8) ? smem[lane] : 0.0;
+        for (int off = 4; off > 0; off >>= 1) {
+            total += __shfl_down_sync(0xFFFFFFFFu, total, off);
+        }
+        if (lane == 0) {
+            double norm2 = sqrt(total);
+            double w = static_cast<double>(moe_wts[sl]);
+            size_t idx = (size_t)moe_layer_idx * (size_t)num_experts + (size_t)e;
+            atomicAdd(&reap_hits[idx], 1ULL);
+            reap_atomic_add_f64(&reap_mass_sum[idx], w);
+            reap_atomic_add_f64(&reap_saliency_sum[idx], w * norm2);
+        }
+    }
+}
+
+__global__ void nemochonk_reap_reduce_ylat_kernel(
+    const float* __restrict__ expert_out,
+    const int32_t* __restrict__ moe_ids,
+    const float* __restrict__ moe_wts,
+    __nv_bfloat16* __restrict__ y_lat,
+    int T,
+    int topk,
+    int D_lat,
+    int e_start,
+    int e_count) {
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t total = (int64_t)T * D_lat;
+    if (idx >= total) return;
+    int t = (int)(idx / D_lat);
+    int d = (int)(idx - (int64_t)t * D_lat);
+    float acc = 0.0f;
+    int64_t base = (int64_t)t * topk;
+    for (int k = 0; k < topk; ++k) {
+        int32_t e = moe_ids[base + k];
+        if (e >= e_start && e < e_start + e_count) {
+            acc += moe_wts[base + k] * expert_out[(base + k) * D_lat + d];
+        }
+    }
+    y_lat[idx] = __float2bfloat16(acc);
+}
+
+}
+
+void launch_nemochonk_mxfp4_expert_w2_per_slot(
+    const __nv_bfloat16* inter_in,
+    const int32_t* slot_ids,
+    const uint8_t* w2_packed,
+    const uint8_t* w2_scale,
+    float* per_slot_out,
+    int T,
+    int topk,
+    int D_lat,
+    int I,
+    cudaStream_t stream) {
+    if (T <= 0 || topk <= 0 || D_lat <= 0 || I <= 0) return;
+    int warps_per_block = 8;
+    dim3 grid((D_lat + warps_per_block - 1) / warps_per_block, topk, T);
+    nemochonk_mxfp4_expert_w2_per_slot_kernel<<<grid, warps_per_block * 32, 0, stream>>>(
+        inter_in, slot_ids, w2_packed, w2_scale, per_slot_out, topk, D_lat, I);
+}
+
+void launch_nemochonk_reap_accum_and_reduce(
+    const float* expert_out,
+    const int32_t* moe_ids,
+    const float* moe_wts,
+    __nv_bfloat16* y_lat,
+    unsigned long long* reap_hits,
+    double* reap_mass_sum,
+    double* reap_saliency_sum,
+    int moe_layer_idx,
+    int num_experts,
+    int T,
+    int topk,
+    int D_lat,
+    int e_start,
+    int e_count,
+    cudaStream_t stream) {
+    if (T <= 0 || topk <= 0 || D_lat <= 0) return;
+    int slots = T * topk;
+    nemochonk_reap_accum_kernel<<<slots, 256, 0, stream>>>(
+        expert_out, moe_ids, moe_wts,
+        reap_hits, reap_mass_sum, reap_saliency_sum,
+        moe_layer_idx, num_experts, D_lat, e_start, e_count);
+    int64_t total = (int64_t)T * D_lat;
+    int blocks = (int)((total + 255) / 256);
+    nemochonk_reap_reduce_ylat_kernel<<<blocks, 256, 0, stream>>>(
+        expert_out, moe_ids, moe_wts, y_lat, T, topk, D_lat, e_start, e_count);
+}
+
 }

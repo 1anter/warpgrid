@@ -3,6 +3,7 @@
 #include "auth.hpp"
 #include "dashboard_html.hpp"
 #include "json.hpp"
+#include "reap_profile.hpp"
 #include "telemetry.hpp"
 #include "tokenizer.hpp"
 #ifndef _WIN32
@@ -880,7 +881,7 @@ protected:
         size_t header_end = std::string::npos;
         size_t content_len = 0;
         size_t expected_total = 0;
-        std::string method, path;
+        std::string method, path, query;
 
         while (true) {
             size_t to_read = sizeof(tmp);
@@ -916,6 +917,7 @@ protected:
                     std::string_view hdrs(buf.data(), header_end);
                     std::string_view req_line = hdrs.substr(0, hdrs.find("\r\n"));
                     bool valid_req_line = parse_request_line(req_line, method, path);
+                    query = valid_req_line ? parse_request_query(req_line) : std::string();
                     if (!valid_req_line) {
                         metrics_.on_request_error();
                         send_json(fd, 400,
@@ -1009,6 +1011,8 @@ protected:
             send_json(fd, 200, metrics_.format_status_json(), cors);
         } else if (method == "GET" && path == "/metrics") {
             send_text(fd, 200, "text/plain; version=0.0.4; charset=utf-8", metrics_.format_prometheus(), cors);
+        } else if (method == "GET" && path == "/reap_profile") {
+            handle_reap_profile(fd, parse_reap_reset_query(query), cors);
         } else if (method == "GET" && path == "/v1/models") {
             send_json(fd, 200,
                       "{\"object\":\"list\",\"data\":[{\"id\":" + json::escape_str(served_name_) + ",\"object\":\"model\"}]}",
@@ -1035,6 +1039,10 @@ protected:
     }
 
     virtual void handle_chat(socket_t fd, const json::Value& req) = 0;
+    virtual void handle_reap_profile(socket_t fd, bool reset, const std::string& cors) {
+        (void)reset;
+        send_json(fd, 404, "{\"error\":\"reap profiling not enabled\"}", cors);
+    }
     virtual void on_before_start() {}
     virtual void on_request_stop() {}
     virtual void log_listening() const = 0;

@@ -94,6 +94,7 @@ enum class DsTpOp : int32_t {
     DsparkDraftTree = 26,
     ForwardVerifyTree = 27,
     CommitTreePath = 28,
+    DumpReapProfile = 29,
 };
 
 struct DsTpStepCmd {
@@ -291,6 +292,18 @@ public:
 
     void recv_bytes(void* buf, size_t n) {
         recv_all(master_fd_, buf, n);
+    }
+
+    void send_to_master(const void* buf, size_t n) {
+        send_all(master_fd_, buf, n);
+    }
+
+    void recv_from_peer(size_t peer_idx, void* buf, size_t n) {
+        recv_all(peer_fds_.at(peer_idx), buf, n);
+    }
+
+    size_t peer_count() const {
+        return peer_fds_.size();
     }
 
     void exchange_peer(const void* send_buf, void* recv_buf, size_t n, int tp_rank) {

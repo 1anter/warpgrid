@@ -28,6 +28,7 @@
 #include "generic_model.hpp"
 #include "model_family.hpp"
 #include "prefill_scout.hpp"
+#include "reap_profile.hpp"
 #include "server.hpp"
 #include "storage_preflight.hpp"
 #include "tokenizer.hpp"
@@ -984,6 +985,15 @@ int main(int argc, char** argv) {
     std::string loop_mode = "auto";
     std::string dump_imatrix_path;
     std::string calib_file;
+    bool reap_profile_enabled = false;
+    std::string reap_profile_out;
+    if (const char* rp = std::getenv("WARPGRID_REAP_PROFILE"); rp && std::atoi(rp) != 0) {
+        reap_profile_enabled = true;
+    }
+    if (const char* rpo = std::getenv("WARPGRID_REAP_PROFILE_OUT"); rpo && rpo[0]) {
+        reap_profile_out = rpo;
+        reap_profile_enabled = true;
+    }
     std::string otlp_endpoint;
     std::string api_key;
     float default_temp = ink::kDefaultTemperature;
@@ -1056,6 +1066,7 @@ int main(int argc, char** argv) {
         else if (a == "--canary") canary_mode = true;
         else if (a == "--session") session_mode = true;
         else if (a == "--profile") profile_mode = true;
+        else if (a == "--reap-profile-out" && i + 1 < argc) { reap_profile_out = argv[++i]; reap_profile_enabled = true; }
         else if (a == "--bench-tokens" && i + 1 < argc) bench_tokens = std::stoi(argv[++i]);
         else if (a == "--bench-prefill" && i + 1 < argc) bench_prefill = std::stoi(argv[++i]);
         else if (a == "--draft-k" && i + 1 < argc) { draft_k = std::stoi(argv[++i]); ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::DraftK); }
@@ -2452,6 +2463,8 @@ int main(int argc, char** argv) {
 #endif
             nmodel.spec_ngram = spec_ngram;
             nmodel.use_cuda_graph = !no_graph;
+            nmodel.reap_profile_enabled = reap_profile_enabled;
+            nmodel.reap_profile_out = reap_profile_out;
 #if defined(WARPGRID_METAL)
             int nc_chunk = max_chunk_explicit ? max_chunk : 1024;
 #elif defined(WARPGRID_ROCM)
@@ -2529,6 +2542,14 @@ int main(int argc, char** argv) {
                         nmodel.lm_head.is_mxfp8() ? 1 : 0,
                         nc_cold_hit);
                 fprintf(stderr, "[nemochonk bench] output: %s\n", tok.decode(gen, false).c_str());
+                if (!reap_profile_out.empty() && nmodel.supports_reap_profile()) {
+                    std::string tsv = nmodel.dump_reap_profile_tsv(false);
+                    if (ink::write_reap_tsv_file(reap_profile_out, tsv)) {
+                        fprintf(stderr, "[warpgrid] wrote REAP profile to %s\n", reap_profile_out.c_str());
+                    } else {
+                        fprintf(stderr, "[warpgrid] warning: failed to write REAP profile to %s\n", reap_profile_out.c_str());
+                    }
+                }
                 nmodel.shutdown_tp_workers();
                 return 0;
             }
@@ -2548,6 +2569,14 @@ int main(int argc, char** argv) {
                 server.set_prefill_scout(scout_cfg);
                 ink::SignalShutdownGuard sig_guard(server);
                 server.run();
+            }
+            if (!reap_profile_out.empty() && nmodel.supports_reap_profile()) {
+                std::string tsv = nmodel.dump_reap_profile_tsv(false);
+                if (ink::write_reap_tsv_file(reap_profile_out, tsv)) {
+                    fprintf(stderr, "[warpgrid] wrote REAP profile to %s\n", reap_profile_out.c_str());
+                } else {
+                    fprintf(stderr, "[warpgrid] warning: failed to write REAP profile to %s\n", reap_profile_out.c_str());
+                }
             }
             nmodel.shutdown_tp_workers();
             return 0;
@@ -2587,6 +2616,8 @@ int main(int argc, char** argv) {
 #endif
             nmodel.spec_ngram = spec_ngram;
             nmodel.use_cuda_graph = !no_graph;
+            nmodel.reap_profile_enabled = reap_profile_enabled;
+            nmodel.reap_profile_out = reap_profile_out;
 #ifdef WARPGRID_ROCM
             int nc_chunk = max_chunk_explicit ? max_chunk : 2048;
 #else
@@ -2661,6 +2692,14 @@ int main(int argc, char** argv) {
                         nmodel.lm_head.is_mxfp8() ? 1 : 0,
                         ink::nemochonk_cold_moe_hit_rate(nmodel.cold_hits, nmodel.cold_misses) * 100.0);
                 fprintf(stderr, "[nemochonk bench] output: %s\n", tok.decode(gen, false).c_str());
+                if (!reap_profile_out.empty() && nmodel.supports_reap_profile()) {
+                    std::string tsv = nmodel.dump_reap_profile_tsv(false);
+                    if (ink::write_reap_tsv_file(reap_profile_out, tsv)) {
+                        fprintf(stderr, "[warpgrid] wrote REAP profile to %s\n", reap_profile_out.c_str());
+                    } else {
+                        fprintf(stderr, "[warpgrid] warning: failed to write REAP profile to %s\n", reap_profile_out.c_str());
+                    }
+                }
                 nmodel.shutdown_tp_workers();
                 return 0;
             }
@@ -2680,6 +2719,14 @@ int main(int argc, char** argv) {
                 server.set_prefill_scout(scout_cfg);
                 ink::SignalShutdownGuard sig_guard(server);
                 server.run();
+            }
+            if (!reap_profile_out.empty() && nmodel.supports_reap_profile()) {
+                std::string tsv = nmodel.dump_reap_profile_tsv(false);
+                if (ink::write_reap_tsv_file(reap_profile_out, tsv)) {
+                    fprintf(stderr, "[warpgrid] wrote REAP profile to %s\n", reap_profile_out.c_str());
+                } else {
+                    fprintf(stderr, "[warpgrid] warning: failed to write REAP profile to %s\n", reap_profile_out.c_str());
+                }
             }
             nmodel.shutdown_tp_workers();
             return 0;

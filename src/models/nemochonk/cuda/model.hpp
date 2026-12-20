@@ -7,6 +7,7 @@
 #include "models/nemochonk/cuda/dsa_kernels.cuh"
 #include "cuda/kernels_exl3.cuh"
 #include "ngram_suffix_drafter.hpp"
+#include "reap_profile.hpp"
 #include "safetensors.hpp"
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
@@ -291,6 +292,12 @@ public:
     float* d_exl3_xh = nullptr;
     float* d_exl3_y_f32 = nullptr;
     int32_t* d_mtp_tok = nullptr;
+    std::vector<int> reap_layer_block_idx;
+    unsigned long long* d_reap_hits = nullptr;
+    double* d_reap_mass_sum = nullptr;
+    double* d_reap_saliency_sum = nullptr;
+    float* d_reap_expert_out = nullptr;
+    float* d_reap_ones = nullptr;
 
     int max_chunk = 512;
 
@@ -298,6 +305,8 @@ public:
     ~NemoChonkModel() override;
 
     std::string arch_name() const override { return "nemochonk"; }
+    bool supports_reap_profile() const override { return reap_profile_enabled && d_reap_hits != nullptr; }
+    std::string dump_reap_profile_tsv(bool reset = false) override;
     void load(const std::string& model_path, int max_seq = 32768, int max_chunk = 512, int n_slots = 1) override;
     void reset_cache(int slot_id = 0) override;
     void run_tp_worker_loop();
@@ -433,7 +442,8 @@ private:
     void read_cold_experts_parallel(const std::vector<std::pair<off_t, uint8_t*>>& reqs);
     bool resolve_cold_slots(NemoChonkBlockWeights& bw, int tok_offset, int T_sub);
     void run_cold_moe_prefill(NemoChonkBlockWeights& bw, int T);
-    void run_moe_routed_experts(NemoChonkBlockWeights& bw, int T, bool allow_prefill_cold);
+    void run_moe_routed_experts(NemoChonkBlockWeights& bw, int T, bool allow_prefill_cold, bool record_reap = true);
+    void copy_local_reap_profile(ReapProfileBuffer& out, bool reset);
     void allreduce_bf16(__nv_bfloat16* dev_buf, size_t count);
     void check_rdma_ok() const;
     void linear_proj(int T, const __nv_bfloat16* x, const NemoChonkLinearWeight& W, __nv_bfloat16* y);

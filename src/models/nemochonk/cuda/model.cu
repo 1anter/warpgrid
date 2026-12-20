@@ -883,6 +883,10 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
 
     if (tp_size > 1) {
         tp_comm.init(tp_size, tp_rank, tp_master);
+        reap_profile_enabled = (tp_comm.ctrl.allreduce_or_u8(reap_profile_enabled ? 1u : 0u, tp_rank) != 0u);
+    }
+    if (reap_profile_enabled) {
+        use_cuda_graph = false;
     }
 
     nc_cuda_check(cudaStreamCreate(&stream), "cudaStreamCreate");
@@ -1747,6 +1751,26 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
     d_y_lat_f32 = reinterpret_cast<float*>(gpu_alloc((size_t)Tmax * cfg.moe.expert_latent_dim * sizeof(float)));
     d_y_lat = reinterpret_cast<__nv_bfloat16*>(gpu_alloc((size_t)Tmax * cfg.moe.expert_latent_dim * sizeof(__nv_bfloat16)));
     d_y_lat_normed = reinterpret_cast<__nv_bfloat16*>(gpu_alloc((size_t)Tmax * cfg.moe.expert_latent_dim * sizeof(__nv_bfloat16)));
+    if (reap_profile_enabled && cfg.num_moe_blocks > 0 && cfg.moe.num_experts > 0) {
+        reap_layer_block_idx.assign((size_t)cfg.num_moe_blocks, -1);
+        for (const auto& spec : cfg.blocks) {
+            if (spec.ffn == NemoChonkFfnType::MoE && spec.moe_idx >= 0 && spec.moe_idx < cfg.num_moe_blocks) {
+                reap_layer_block_idx[(size_t)spec.moe_idx] = spec.block_idx;
+            }
+        }
+        const size_t reap_n = (size_t)cfg.num_moe_blocks * (size_t)cfg.moe.num_experts;
+        d_reap_hits = reinterpret_cast<unsigned long long*>(gpu_alloc(reap_n * sizeof(unsigned long long)));
+        d_reap_mass_sum = reinterpret_cast<double*>(gpu_alloc(reap_n * sizeof(double)));
+        d_reap_saliency_sum = reinterpret_cast<double*>(gpu_alloc(reap_n * sizeof(double)));
+        nc_cuda_check(cudaMemsetAsync(d_reap_hits, 0, reap_n * sizeof(unsigned long long), stream), "reap_zero_hits");
+        nc_cuda_check(cudaMemsetAsync(d_reap_mass_sum, 0, reap_n * sizeof(double), stream), "reap_zero_mass");
+        nc_cuda_check(cudaMemsetAsync(d_reap_saliency_sum, 0, reap_n * sizeof(double), stream), "reap_zero_sal");
+        const size_t reap_slots = (size_t)Tmax * (size_t)cfg.moe.num_experts_per_tok;
+        d_reap_expert_out = reinterpret_cast<float*>(gpu_alloc(reap_slots * (size_t)cfg.moe.expert_latent_dim * sizeof(float)));
+        d_reap_ones = reinterpret_cast<float*>(gpu_alloc(reap_slots * sizeof(float)));
+        std::vector<float> h_ones(reap_slots, 1.0f);
+        nc_cuda_check(cudaMemcpy(d_reap_ones, h_ones.data(), reap_slots * sizeof(float), cudaMemcpyHostToDevice), "reap_ones");
+    }
     const int logits_rows = std::max(max_slots, spec_enabled ? kMaxVerifyT : 1);
     d_logits_local = reinterpret_cast<float*>(gpu_alloc((size_t)logits_rows * (size_t)tp_plan.vocab_local * sizeof(float)));
     d_logits = (tp_size > 1)
@@ -1905,6 +1929,15 @@ void NemoChonkModel::run_tp_worker_loop() {
             }
         } else if (cmd.op == DsTpOp::CommitTreePath) {
             execute_tree_commit_local(tok_buf.data(), cmd.T, cmd.start_pos, cmd.slot_id);
+        } else if (cmd.op == DsTpOp::DumpReapProfile) {
+            ReapProfileBuffer local;
+            copy_local_reap_profile(local, cmd.encoder_only != 0);
+            const size_t n = local.total_entries();
+            if (n > 0) {
+                tp_comm.ctrl.send_to_master(local.hits.data(), n * sizeof(uint64_t));
+                tp_comm.ctrl.send_to_master(local.mass_sum.data(), n * sizeof(double));
+                tp_comm.ctrl.send_to_master(local.reap_sum.data(), n * sizeof(double));
+            }
         } else if (cmd.op == DsTpOp::DsparkCommit) {
             if (df2.loaded) {
                 const int aux_off = (cmd.n_toks > 0) ? tok_buf[0] : 0;
@@ -2320,7 +2353,50 @@ void NemoChonkModel::run_cold_moe_prefill(NemoChonkBlockWeights& bw, int T) {
     }
 }
 
-void NemoChonkModel::run_moe_routed_experts(NemoChonkBlockWeights& bw, int T, bool allow_prefill_cold) {
+void NemoChonkModel::copy_local_reap_profile(ReapProfileBuffer& out, bool reset) {
+    static_assert(sizeof(unsigned long long) == sizeof(uint64_t), "uint64_t size mismatch");
+    out.init(reap_layer_block_idx, cfg.moe.num_experts);
+    const size_t n = out.total_entries();
+    if (!reap_profile_enabled || d_reap_hits == nullptr || n == 0) return;
+    nc_cuda_check(cudaStreamSynchronize(stream), "reap_dump_sync");
+    nc_cuda_check(cudaMemcpy(out.hits.data(), d_reap_hits, n * sizeof(uint64_t), cudaMemcpyDeviceToHost), "reap_d2h_hits");
+    nc_cuda_check(cudaMemcpy(out.mass_sum.data(), d_reap_mass_sum, n * sizeof(double), cudaMemcpyDeviceToHost), "reap_d2h_mass");
+    nc_cuda_check(cudaMemcpy(out.reap_sum.data(), d_reap_saliency_sum, n * sizeof(double), cudaMemcpyDeviceToHost), "reap_d2h_sal");
+    if (reset) {
+        nc_cuda_check(cudaMemsetAsync(d_reap_hits, 0, n * sizeof(unsigned long long), stream), "reap_reset_hits");
+        nc_cuda_check(cudaMemsetAsync(d_reap_mass_sum, 0, n * sizeof(double), stream), "reap_reset_mass");
+        nc_cuda_check(cudaMemsetAsync(d_reap_saliency_sum, 0, n * sizeof(double), stream), "reap_reset_sal");
+        nc_cuda_check(cudaStreamSynchronize(stream), "reap_reset_sync");
+    }
+}
+
+std::string NemoChonkModel::dump_reap_profile_tsv(bool reset) {
+    if (!reap_profile_enabled || d_reap_hits == nullptr) return {};
+    ReapProfileBuffer total;
+    copy_local_reap_profile(total, reset);
+    if (tp_size > 1 && tp_rank == 0) {
+        DsTpStepCmd cmd{};
+        cmd.op = DsTpOp::DumpReapProfile;
+        cmd.encoder_only = reset ? 1 : 0;
+        bcast_tp_cmd(cmd);
+        const size_t n = total.total_entries();
+        ReapProfileBuffer peer;
+        peer.init(reap_layer_block_idx, cfg.moe.num_experts);
+        for (size_t p = 0; p < tp_comm.ctrl.peer_count(); ++p) {
+            if (n > 0) {
+                tp_comm.ctrl.recv_from_peer(p, peer.hits.data(), n * sizeof(uint64_t));
+                tp_comm.ctrl.recv_from_peer(p, peer.mass_sum.data(), n * sizeof(double));
+                tp_comm.ctrl.recv_from_peer(p, peer.reap_sum.data(), n * sizeof(double));
+            }
+            total.merge_from(peer);
+        }
+    }
+    return total.format_tsv();
+}
+
+void NemoChonkModel::run_moe_routed_experts(NemoChonkBlockWeights& bw, int T, bool allow_prefill_cold, bool record_reap) {
+    const bool do_reap = reap_profile_enabled && record_reap && d_reap_hits != nullptr &&
+                         bw.spec.moe_idx >= 0 && bw.spec.moe_idx < cfg.num_moe_blocks;
     if (bw.has_exl3_experts()) {
         cuda_exl3::launch_exl3_moe_w1_clamped_relu2(
             reinterpret_cast<const uint16_t*>(d_h_lat),
@@ -2333,6 +2409,28 @@ void NemoChonkModel::run_moe_routed_experts(NemoChonkBlockWeights& bw, int T, bo
             (uint32_t)cfg.moe.expert_hidden_dim, (uint32_t)cfg.moe.expert_latent_dim,
             (uint32_t)tp_plan.e_start, (uint32_t)tp_plan.e_count,
             cfg.clamped_relu2_scale, stream);
+        if (do_reap) {
+            const size_t out_bytes = (size_t)T * (size_t)cfg.moe.num_experts_per_tok *
+                                     (size_t)cfg.moe.expert_latent_dim * sizeof(float);
+            nc_cuda_check(cudaMemsetAsync(d_reap_expert_out, 0, out_bytes, stream), "exl3_reap_zero_out");
+            cuda_exl3::launch_exl3_moe_down_accum(
+                reinterpret_cast<const float*>(d_moe_inter),
+                bw.exp_w2_trellis, bw.exp_w2_suh, bw.exp_w2_svh,
+                bw.exp_w2_bits, bw.exp_w2_stride_bytes,
+                d_moe_ids, d_reap_ones,
+                d_exl3_xh, d_reap_expert_out,
+                (uint32_t)T, (uint32_t)cfg.moe.num_experts_per_tok,
+                (uint32_t)cfg.moe.expert_latent_dim, (uint32_t)cfg.moe.expert_hidden_dim,
+                (uint32_t)tp_plan.e_start, (uint32_t)tp_plan.e_count,
+                stream, true, true, nullptr, nullptr, true);
+            launch_nemochonk_reap_accum_and_reduce(
+                d_reap_expert_out, d_moe_ids, d_moe_wts, d_y_lat,
+                d_reap_hits, d_reap_mass_sum, d_reap_saliency_sum,
+                bw.spec.moe_idx, cfg.moe.num_experts,
+                T, cfg.moe.num_experts_per_tok, cfg.moe.expert_latent_dim,
+                tp_plan.e_start, tp_plan.e_count, stream);
+            return;
+        }
         nc_cuda_check(cudaMemsetAsync(d_y_lat_f32, 0, (size_t)T * (size_t)cfg.moe.expert_latent_dim * sizeof(float), stream), "exl3_moe_zero_ylat");
         cuda_exl3::launch_exl3_moe_down_accum(
             reinterpret_cast<const float*>(d_moe_inter),
@@ -2348,7 +2446,7 @@ void NemoChonkModel::run_moe_routed_experts(NemoChonkBlockWeights& bw, int T, bo
         return;
     }
     if (cold_plan.n_cold > 0) {
-        if (allow_prefill_cold && T > 4) {
+        if (!do_reap && allow_prefill_cold && T > 4) {
             run_cold_moe_prefill(bw, T);
         } else {
             const int K_exp = cfg.moe.num_experts_per_tok;
@@ -2365,14 +2463,36 @@ void NemoChonkModel::run_moe_routed_experts(NemoChonkBlockWeights& bw, int T, bo
                     bw.exp_w1, bw.exp_w1_scale, d_moe_inter,
                     t_sub, K_exp, cfg.moe.expert_hidden_dim, cfg.moe.expert_latent_dim,
                     cfg.clamped_relu2_scale, stream);
-                launch_nemochonk_mxfp4_expert_w2_accum(
-                    d_moe_inter,
-                    d_moe_slot_ids + (size_t)t0 * K_exp,
-                    d_moe_wts + (size_t)t0 * K_exp,
-                    bw.exp_w2, bw.exp_w2_scale,
-                    d_y_lat + (size_t)t0 * cfg.moe.expert_latent_dim,
-                    t_sub, K_exp, cfg.moe.expert_latent_dim, cfg.moe.expert_hidden_dim,
-                    stream, d_y_lat_f32);
+                if (do_reap) {
+                    const size_t out_bytes = (size_t)t_sub * (size_t)K_exp *
+                                             (size_t)cfg.moe.expert_latent_dim * sizeof(float);
+                    nc_cuda_check(cudaMemsetAsync(d_reap_expert_out, 0, out_bytes, stream), "mxfp4_cold_reap_zero_out");
+                    launch_nemochonk_mxfp4_expert_w2_per_slot(
+                        d_moe_inter,
+                        d_moe_slot_ids + (size_t)t0 * K_exp,
+                        bw.exp_w2, bw.exp_w2_scale,
+                        d_reap_expert_out,
+                        t_sub, K_exp, cfg.moe.expert_latent_dim, cfg.moe.expert_hidden_dim,
+                        stream);
+                    launch_nemochonk_reap_accum_and_reduce(
+                        d_reap_expert_out,
+                        d_moe_ids + (size_t)t0 * K_exp,
+                        d_moe_wts + (size_t)t0 * K_exp,
+                        d_y_lat + (size_t)t0 * cfg.moe.expert_latent_dim,
+                        d_reap_hits, d_reap_mass_sum, d_reap_saliency_sum,
+                        bw.spec.moe_idx, cfg.moe.num_experts,
+                        t_sub, K_exp, cfg.moe.expert_latent_dim,
+                        tp_plan.e_start, tp_plan.e_count, stream);
+                } else {
+                    launch_nemochonk_mxfp4_expert_w2_accum(
+                        d_moe_inter,
+                        d_moe_slot_ids + (size_t)t0 * K_exp,
+                        d_moe_wts + (size_t)t0 * K_exp,
+                        bw.exp_w2, bw.exp_w2_scale,
+                        d_y_lat + (size_t)t0 * cfg.moe.expert_latent_dim,
+                        t_sub, K_exp, cfg.moe.expert_latent_dim, cfg.moe.expert_hidden_dim,
+                        stream, d_y_lat_f32);
+                }
                 t0 += t_sub;
             }
         }
@@ -2381,10 +2501,27 @@ void NemoChonkModel::run_moe_routed_experts(NemoChonkBlockWeights& bw, int T, bo
             d_h_lat, d_moe_slot_ids, bw.exp_w1, bw.exp_w1_scale, d_moe_inter,
             T, cfg.moe.num_experts_per_tok, cfg.moe.expert_hidden_dim, cfg.moe.expert_latent_dim,
             cfg.clamped_relu2_scale, stream);
-        launch_nemochonk_mxfp4_expert_w2_accum(
-            d_moe_inter, d_moe_slot_ids, d_moe_wts, bw.exp_w2, bw.exp_w2_scale, d_y_lat,
-            T, cfg.moe.num_experts_per_tok, cfg.moe.expert_latent_dim, cfg.moe.expert_hidden_dim,
-            stream, d_y_lat_f32);
+        if (do_reap) {
+            const size_t out_bytes = (size_t)T * (size_t)cfg.moe.num_experts_per_tok *
+                                     (size_t)cfg.moe.expert_latent_dim * sizeof(float);
+            nc_cuda_check(cudaMemsetAsync(d_reap_expert_out, 0, out_bytes, stream), "mxfp4_reap_zero_out");
+            launch_nemochonk_mxfp4_expert_w2_per_slot(
+                d_moe_inter, d_moe_slot_ids, bw.exp_w2, bw.exp_w2_scale,
+                d_reap_expert_out,
+                T, cfg.moe.num_experts_per_tok, cfg.moe.expert_latent_dim, cfg.moe.expert_hidden_dim,
+                stream);
+            launch_nemochonk_reap_accum_and_reduce(
+                d_reap_expert_out, d_moe_ids, d_moe_wts, d_y_lat,
+                d_reap_hits, d_reap_mass_sum, d_reap_saliency_sum,
+                bw.spec.moe_idx, cfg.moe.num_experts,
+                T, cfg.moe.num_experts_per_tok, cfg.moe.expert_latent_dim,
+                tp_plan.e_start, tp_plan.e_count, stream);
+        } else {
+            launch_nemochonk_mxfp4_expert_w2_accum(
+                d_moe_inter, d_moe_slot_ids, d_moe_wts, bw.exp_w2, bw.exp_w2_scale, d_y_lat,
+                T, cfg.moe.num_experts_per_tok, cfg.moe.expert_latent_dim, cfg.moe.expert_hidden_dim,
+                stream, d_y_lat_f32);
+        }
     }
 }
 
@@ -2889,7 +3026,7 @@ void NemoChonkModel::run_mtp_step(
         cfg.moe.router_bias_space == NemoChonkRouterBiasSpace::Logit, stream,
         d_moe_slot_ids, tp_plan.e_start, tp_plan.e_count);
     linear_proj(T, moe_in, ml.down_proj, d_h_lat);
-    run_moe_routed_experts(ml, T, true);
+    run_moe_routed_experts(ml, T, true, false);
     allreduce_bf16(d_y_lat, (size_t)T * (size_t)cfg.moe.expert_latent_dim);
     launch_nemochonk_rmsnorm_bf16(
         d_y_lat, ml.routed_norm, d_y_lat_normed, T, cfg.moe.expert_latent_dim, eps, stream);

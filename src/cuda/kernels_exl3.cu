@@ -9649,8 +9649,13 @@ void launch_exl3_moe_down_accum(const float* act,
                                 bool reuse_group_meta,
                                 bool act_is_f16_xh,
                                 const Exl3FoldedShexp* folded_shexp,
-                                const Exl3ParitySplit* parity) {
+                                const Exl3ParitySplit* parity,
+                                bool unreduced_slots) {
     if (T == 0u || top_k == 0u || N == 0u || K == 0u || e_count == 0u) return;
+    if (unreduced_slots && e_count > 512u) {
+        throw std::runtime_error("EXL3 MoE down unreduced_slots requires e_count <= 512");
+    }
+    const uint32_t out_top_k = unreduced_slots ? 1u : top_k;
     uint32_t odd_K = (parity && parity->odd_inter > 0u) ? parity->odd_inter : 0u;
     if ((N & 127u) != 0u || (K & 127u) != 0u || (odd_K & 127u) != 0u) {
         throw std::runtime_error("EXL3 MoE down requires N and K divisible by 128");
@@ -9708,41 +9713,41 @@ void launch_exl3_moe_down_accum(const float* act,
                     moe_group_scratch().last_out_act_fp8 = false;
                     const uint8_t* xh_fp8 = reinterpret_cast<const uint8_t*>(act);
                     switch (down_bits) {
-                        case 3: k_exl3_moe_down_fat128_fp8<3, false, true><<<grid128, 256, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
-                        case 4: k_exl3_moe_down_fat128_fp8<4, false, true><<<grid128, 256, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
-                        case 5: k_exl3_moe_down_fat128_fp8<5, false, true><<<grid128, 256, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
-                        case 6: k_exl3_moe_down_fat128_fp8<6, false, true><<<grid128, 256, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
-                        case 7: k_exl3_moe_down_fat128_fp8<7, false, true><<<grid128, 256, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
-                        case 8: k_exl3_moe_down_fat128_fp8<8, false, true><<<grid128, 256, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
-                        case 9: k_exl3_moe_down_fat128_fp8<9, false, true><<<grid128, 256, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
-                        case 10: k_exl3_moe_down_fat128_fp8<10, false, true><<<grid128, 256, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
-                        case 11: k_exl3_moe_down_fat128_fp8<11, false, true><<<grid128, 256, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
-                        case 12: k_exl3_moe_down_fat128_fp8<12, false, true><<<grid128, 256, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
-                        case 13: k_exl3_moe_down_fat128_fp8<13, false, true><<<grid128, 256, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
-                        case 14: k_exl3_moe_down_fat128_fp8<14, false, true><<<grid128, 256, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
-                        case 15: k_exl3_moe_down_fat128_fp8<15, false, true><<<grid128, 256, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
-                        case 16: k_exl3_moe_down_fat128_fp8<16, false, true><<<grid128, 256, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
+                        case 3: k_exl3_moe_down_fat128_fp8<3, false, true><<<grid128, 256, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
+                        case 4: k_exl3_moe_down_fat128_fp8<4, false, true><<<grid128, 256, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
+                        case 5: k_exl3_moe_down_fat128_fp8<5, false, true><<<grid128, 256, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
+                        case 6: k_exl3_moe_down_fat128_fp8<6, false, true><<<grid128, 256, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
+                        case 7: k_exl3_moe_down_fat128_fp8<7, false, true><<<grid128, 256, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
+                        case 8: k_exl3_moe_down_fat128_fp8<8, false, true><<<grid128, 256, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
+                        case 9: k_exl3_moe_down_fat128_fp8<9, false, true><<<grid128, 256, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
+                        case 10: k_exl3_moe_down_fat128_fp8<10, false, true><<<grid128, 256, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
+                        case 11: k_exl3_moe_down_fat128_fp8<11, false, true><<<grid128, 256, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
+                        case 12: k_exl3_moe_down_fat128_fp8<12, false, true><<<grid128, 256, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
+                        case 13: k_exl3_moe_down_fat128_fp8<13, false, true><<<grid128, 256, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
+                        case 14: k_exl3_moe_down_fat128_fp8<14, false, true><<<grid128, 256, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
+                        case 15: k_exl3_moe_down_fat128_fp8<15, false, true><<<grid128, 256, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
+                        case 16: k_exl3_moe_down_fat128_fp8<16, false, true><<<grid128, 256, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
                         default: throw std::runtime_error("Unsupported EXL3 MoE down fat128 FP8 bitrate: " + std::to_string(down_bits));
                     }
                 }
                 if (act_is_f16_xh) {
                     switch (down_bits) {
-                        case 3: k_exl3_moe_down_fat128<3, false, true><<<grid128, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
-                        case 4: k_exl3_moe_down_fat128<4, false, true><<<grid128, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
-                        case 5: k_exl3_moe_down_fat128<5, false, true><<<grid128, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
-                        case 6: k_exl3_moe_down_fat128<6, false, true><<<grid128, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
-                        case 7: k_exl3_moe_down_fat128<7, false, true><<<grid128, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
-                        case 8: k_exl3_moe_down_fat128<8, false, true><<<grid128, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
+                        case 3: k_exl3_moe_down_fat128<3, false, true><<<grid128, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
+                        case 4: k_exl3_moe_down_fat128<4, false, true><<<grid128, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
+                        case 5: k_exl3_moe_down_fat128<5, false, true><<<grid128, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
+                        case 6: k_exl3_moe_down_fat128<6, false, true><<<grid128, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
+                        case 7: k_exl3_moe_down_fat128<7, false, true><<<grid128, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
+                        case 8: k_exl3_moe_down_fat128<8, false, true><<<grid128, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
                         default: throw std::runtime_error("Unsupported EXL3 MoE down fat128 bitrate: " + std::to_string(down_bits));
                     }
                 }
                 switch (down_bits) {
-                    case 3: k_exl3_moe_down_fat128<3, false, false><<<grid128, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
-                    case 4: k_exl3_moe_down_fat128<4, false, false><<<grid128, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
-                    case 5: k_exl3_moe_down_fat128<5, false, false><<<grid128, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
-                    case 6: k_exl3_moe_down_fat128<6, false, false><<<grid128, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
-                    case 7: k_exl3_moe_down_fat128<7, false, false><<<grid128, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
-                    case 8: k_exl3_moe_down_fat128<8, false, false><<<grid128, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
+                    case 3: k_exl3_moe_down_fat128<3, false, false><<<grid128, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
+                    case 4: k_exl3_moe_down_fat128<4, false, false><<<grid128, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
+                    case 5: k_exl3_moe_down_fat128<5, false, false><<<grid128, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
+                    case 6: k_exl3_moe_down_fat128<6, false, false><<<grid128, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
+                    case 7: k_exl3_moe_down_fat128<7, false, false><<<grid128, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
+                    case 8: k_exl3_moe_down_fat128<8, false, false><<<grid128, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
                     default: throw std::runtime_error("Unsupported EXL3 MoE down fat128 bitrate: " + std::to_string(down_bits));
                 }
             }
@@ -9751,57 +9756,57 @@ void launch_exl3_moe_down_accum(const float* act,
                 moe_group_scratch().last_out_act_fp8 = false;
                 const uint8_t* xh_fp8 = reinterpret_cast<const uint8_t*>(act);
                 switch (down_bits) {
-                    case 3: k_exl3_moe_down_fat64_fp8<3, false, true><<<grid, 512, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
-                    case 4: k_exl3_moe_down_fat64_fp8<4, false, true><<<grid, 512, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
-                    case 5: k_exl3_moe_down_fat64_fp8<5, false, true><<<grid, 512, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
-                    case 6: k_exl3_moe_down_fat64_fp8<6, false, true><<<grid, 512, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
-                    case 7: k_exl3_moe_down_fat64_fp8<7, false, true><<<grid, 512, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
-                    case 8: k_exl3_moe_down_fat64_fp8<8, false, true><<<grid, 512, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
-                    case 9: k_exl3_moe_down_fat64_fp8<9, false, true><<<grid, 512, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
-                    case 10: k_exl3_moe_down_fat64_fp8<10, false, true><<<grid, 512, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
-                    case 11: k_exl3_moe_down_fat64_fp8<11, false, true><<<grid, 512, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
-                    case 12: k_exl3_moe_down_fat64_fp8<12, false, true><<<grid, 512, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
-                    case 13: k_exl3_moe_down_fat64_fp8<13, false, true><<<grid, 512, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
-                    case 14: k_exl3_moe_down_fat64_fp8<14, false, true><<<grid, 512, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
-                    case 15: k_exl3_moe_down_fat64_fp8<15, false, true><<<grid, 512, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
-                    case 16: k_exl3_moe_down_fat64_fp8<16, false, true><<<grid, 512, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
+                    case 3: k_exl3_moe_down_fat64_fp8<3, false, true><<<grid, 512, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
+                    case 4: k_exl3_moe_down_fat64_fp8<4, false, true><<<grid, 512, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
+                    case 5: k_exl3_moe_down_fat64_fp8<5, false, true><<<grid, 512, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
+                    case 6: k_exl3_moe_down_fat64_fp8<6, false, true><<<grid, 512, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
+                    case 7: k_exl3_moe_down_fat64_fp8<7, false, true><<<grid, 512, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
+                    case 8: k_exl3_moe_down_fat64_fp8<8, false, true><<<grid, 512, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
+                    case 9: k_exl3_moe_down_fat64_fp8<9, false, true><<<grid, 512, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
+                    case 10: k_exl3_moe_down_fat64_fp8<10, false, true><<<grid, 512, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
+                    case 11: k_exl3_moe_down_fat64_fp8<11, false, true><<<grid, 512, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
+                    case 12: k_exl3_moe_down_fat64_fp8<12, false, true><<<grid, 512, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
+                    case 13: k_exl3_moe_down_fat64_fp8<13, false, true><<<grid, 512, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
+                    case 14: k_exl3_moe_down_fat64_fp8<14, false, true><<<grid, 512, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
+                    case 15: k_exl3_moe_down_fat64_fp8<15, false, true><<<grid, 512, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
+                    case 16: k_exl3_moe_down_fat64_fp8<16, false, true><<<grid, 512, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
                     default: throw std::runtime_error("Unsupported EXL3 MoE down bitrate: " + std::to_string(down_bits));
                 }
             }
             if (act_is_f16_xh) {
                 switch (down_bits) {
-                    case 3: k_exl3_moe_down_fat64<3, false, true><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
-                    case 4: k_exl3_moe_down_fat64<4, false, true><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
-                    case 5: k_exl3_moe_down_fat64<5, false, true><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
-                    case 6: k_exl3_moe_down_fat64<6, false, true><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
-                    case 7: k_exl3_moe_down_fat64<7, false, true><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
-                    case 8: k_exl3_moe_down_fat64<8, false, true><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
-                    case 9: k_exl3_moe_down_fat64<9, false, true><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
-                    case 10: k_exl3_moe_down_fat64<10, false, true><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
-                    case 11: k_exl3_moe_down_fat64<11, false, true><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
-                    case 12: k_exl3_moe_down_fat64<12, false, true><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
-                    case 13: k_exl3_moe_down_fat64<13, false, true><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
-                    case 14: k_exl3_moe_down_fat64<14, false, true><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
-                    case 15: k_exl3_moe_down_fat64<15, false, true><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
-                    case 16: k_exl3_moe_down_fat64<16, false, true><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
+                    case 3: k_exl3_moe_down_fat64<3, false, true><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
+                    case 4: k_exl3_moe_down_fat64<4, false, true><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
+                    case 5: k_exl3_moe_down_fat64<5, false, true><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
+                    case 6: k_exl3_moe_down_fat64<6, false, true><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
+                    case 7: k_exl3_moe_down_fat64<7, false, true><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
+                    case 8: k_exl3_moe_down_fat64<8, false, true><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
+                    case 9: k_exl3_moe_down_fat64<9, false, true><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
+                    case 10: k_exl3_moe_down_fat64<10, false, true><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
+                    case 11: k_exl3_moe_down_fat64<11, false, true><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
+                    case 12: k_exl3_moe_down_fat64<12, false, true><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
+                    case 13: k_exl3_moe_down_fat64<13, false, true><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
+                    case 14: k_exl3_moe_down_fat64<14, false, true><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
+                    case 15: k_exl3_moe_down_fat64<15, false, true><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
+                    case 16: k_exl3_moe_down_fat64<16, false, true><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
                     default: throw std::runtime_error("Unsupported EXL3 MoE down bitrate: " + std::to_string(down_bits));
                 }
             }
             switch (down_bits) {
-                case 3: k_exl3_moe_down_fat64<3, false, false><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
-                case 4: k_exl3_moe_down_fat64<4, false, false><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
-                case 5: k_exl3_moe_down_fat64<5, false, false><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
-                case 6: k_exl3_moe_down_fat64<6, false, false><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
-                case 7: k_exl3_moe_down_fat64<7, false, false><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
-                case 8: k_exl3_moe_down_fat64<8, false, false><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
-                case 9: k_exl3_moe_down_fat64<9, false, false><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
-                case 10: k_exl3_moe_down_fat64<10, false, false><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
-                case 11: k_exl3_moe_down_fat64<11, false, false><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
-                case 12: k_exl3_moe_down_fat64<12, false, false><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
-                case 13: k_exl3_moe_down_fat64<13, false, false><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
-                case 14: k_exl3_moe_down_fat64<14, false, false><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
-                case 15: k_exl3_moe_down_fat64<15, false, false><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
-                case 16: k_exl3_moe_down_fat64<16, false, false><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, top_k, N, K, dbo, dsto, odd_K); return;
+                case 3: k_exl3_moe_down_fat64<3, false, false><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
+                case 4: k_exl3_moe_down_fat64<4, false, false><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
+                case 5: k_exl3_moe_down_fat64<5, false, false><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
+                case 6: k_exl3_moe_down_fat64<6, false, false><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
+                case 7: k_exl3_moe_down_fat64<7, false, false><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
+                case 8: k_exl3_moe_down_fat64<8, false, false><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
+                case 9: k_exl3_moe_down_fat64<9, false, false><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
+                case 10: k_exl3_moe_down_fat64<10, false, false><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
+                case 11: k_exl3_moe_down_fat64<11, false, false><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
+                case 12: k_exl3_moe_down_fat64<12, false, false><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
+                case 13: k_exl3_moe_down_fat64<13, false, false><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
+                case 14: k_exl3_moe_down_fat64<14, false, false><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
+                case 15: k_exl3_moe_down_fat64<15, false, false><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
+                case 16: k_exl3_moe_down_fat64<16, false, false><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
                 default: throw std::runtime_error("Unsupported EXL3 MoE down bitrate: " + std::to_string(down_bits));
             }
         }
@@ -9814,7 +9819,7 @@ void launch_exl3_moe_down_accum(const float* act,
                 #define LAUNCH_FOLDED_DOWN(RB, SB) \
                     k_exl3_moe_down_4w_ksplit<RB, SB><<<grid, 128, 0, stream>>>( \
                         xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_na, d_ae, d_off, d_sl, \
-                        out_hidden, top_k, N, K, sk, folded_shexp->down_trellis, folded_shexp->down_svh, T, slots); return
+                        out_hidden, out_top_k, N, K, sk, folded_shexp->down_trellis, folded_shexp->down_svh, T, slots); return
                 if (down_bits == 6u && sb == 10u) { LAUNCH_FOLDED_DOWN(6, 10); }
                 else if (down_bits == 6u && sb == 6u) { LAUNCH_FOLDED_DOWN(6, 6); }
                 else if (down_bits == 6u && sb == 8u) { LAUNCH_FOLDED_DOWN(6, 8); }
@@ -9838,40 +9843,40 @@ void launch_exl3_moe_down_accum(const float* act,
             const uint8_t* dbo = parity ? parity->down_trellis_odd : nullptr;
             uint32_t dsto = parity ? parity->down_stride_odd : 0u;
             switch (down_bits) {
-                case 3: k_exl3_moe_down_4w_ksplit<3><<<grid, 128, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_na, d_ae, d_off, d_sl, out_hidden, top_k, N, K, sk, nullptr, nullptr, 0u, 0u, dbo, dsto, odd_K); return;
-                case 4: k_exl3_moe_down_4w_ksplit<4><<<grid, 128, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_na, d_ae, d_off, d_sl, out_hidden, top_k, N, K, sk, nullptr, nullptr, 0u, 0u, dbo, dsto, odd_K); return;
-                case 5: k_exl3_moe_down_4w_ksplit<5><<<grid, 128, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_na, d_ae, d_off, d_sl, out_hidden, top_k, N, K, sk, nullptr, nullptr, 0u, 0u, dbo, dsto, odd_K); return;
-                case 6: k_exl3_moe_down_4w_ksplit<6><<<grid, 128, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_na, d_ae, d_off, d_sl, out_hidden, top_k, N, K, sk, nullptr, nullptr, 0u, 0u, dbo, dsto, odd_K); return;
-                case 7: k_exl3_moe_down_4w_ksplit<7><<<grid, 128, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_na, d_ae, d_off, d_sl, out_hidden, top_k, N, K, sk, nullptr, nullptr, 0u, 0u, dbo, dsto, odd_K); return;
-                case 8: k_exl3_moe_down_4w_ksplit<8><<<grid, 128, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_na, d_ae, d_off, d_sl, out_hidden, top_k, N, K, sk, nullptr, nullptr, 0u, 0u, dbo, dsto, odd_K); return;
-                case 9: k_exl3_moe_down_4w_ksplit<9><<<grid, 128, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_na, d_ae, d_off, d_sl, out_hidden, top_k, N, K, sk, nullptr, nullptr, 0u, 0u, dbo, dsto, odd_K); return;
-                case 10: k_exl3_moe_down_4w_ksplit<10><<<grid, 128, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_na, d_ae, d_off, d_sl, out_hidden, top_k, N, K, sk, nullptr, nullptr, 0u, 0u, dbo, dsto, odd_K); return;
-                case 11: k_exl3_moe_down_4w_ksplit<11><<<grid, 128, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_na, d_ae, d_off, d_sl, out_hidden, top_k, N, K, sk, nullptr, nullptr, 0u, 0u, dbo, dsto, odd_K); return;
-                case 12: k_exl3_moe_down_4w_ksplit<12><<<grid, 128, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_na, d_ae, d_off, d_sl, out_hidden, top_k, N, K, sk, nullptr, nullptr, 0u, 0u, dbo, dsto, odd_K); return;
-                case 13: k_exl3_moe_down_4w_ksplit<13><<<grid, 128, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_na, d_ae, d_off, d_sl, out_hidden, top_k, N, K, sk, nullptr, nullptr, 0u, 0u, dbo, dsto, odd_K); return;
-                case 14: k_exl3_moe_down_4w_ksplit<14><<<grid, 128, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_na, d_ae, d_off, d_sl, out_hidden, top_k, N, K, sk, nullptr, nullptr, 0u, 0u, dbo, dsto, odd_K); return;
-                case 15: k_exl3_moe_down_4w_ksplit<15><<<grid, 128, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_na, d_ae, d_off, d_sl, out_hidden, top_k, N, K, sk, nullptr, nullptr, 0u, 0u, dbo, dsto, odd_K); return;
-                case 16: k_exl3_moe_down_4w_ksplit<16><<<grid, 128, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_na, d_ae, d_off, d_sl, out_hidden, top_k, N, K, sk, nullptr, nullptr, 0u, 0u, dbo, dsto, odd_K); return;
+                case 3: k_exl3_moe_down_4w_ksplit<3><<<grid, 128, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_na, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, sk, nullptr, nullptr, 0u, 0u, dbo, dsto, odd_K); return;
+                case 4: k_exl3_moe_down_4w_ksplit<4><<<grid, 128, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_na, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, sk, nullptr, nullptr, 0u, 0u, dbo, dsto, odd_K); return;
+                case 5: k_exl3_moe_down_4w_ksplit<5><<<grid, 128, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_na, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, sk, nullptr, nullptr, 0u, 0u, dbo, dsto, odd_K); return;
+                case 6: k_exl3_moe_down_4w_ksplit<6><<<grid, 128, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_na, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, sk, nullptr, nullptr, 0u, 0u, dbo, dsto, odd_K); return;
+                case 7: k_exl3_moe_down_4w_ksplit<7><<<grid, 128, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_na, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, sk, nullptr, nullptr, 0u, 0u, dbo, dsto, odd_K); return;
+                case 8: k_exl3_moe_down_4w_ksplit<8><<<grid, 128, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_na, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, sk, nullptr, nullptr, 0u, 0u, dbo, dsto, odd_K); return;
+                case 9: k_exl3_moe_down_4w_ksplit<9><<<grid, 128, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_na, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, sk, nullptr, nullptr, 0u, 0u, dbo, dsto, odd_K); return;
+                case 10: k_exl3_moe_down_4w_ksplit<10><<<grid, 128, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_na, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, sk, nullptr, nullptr, 0u, 0u, dbo, dsto, odd_K); return;
+                case 11: k_exl3_moe_down_4w_ksplit<11><<<grid, 128, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_na, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, sk, nullptr, nullptr, 0u, 0u, dbo, dsto, odd_K); return;
+                case 12: k_exl3_moe_down_4w_ksplit<12><<<grid, 128, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_na, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, sk, nullptr, nullptr, 0u, 0u, dbo, dsto, odd_K); return;
+                case 13: k_exl3_moe_down_4w_ksplit<13><<<grid, 128, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_na, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, sk, nullptr, nullptr, 0u, 0u, dbo, dsto, odd_K); return;
+                case 14: k_exl3_moe_down_4w_ksplit<14><<<grid, 128, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_na, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, sk, nullptr, nullptr, 0u, 0u, dbo, dsto, odd_K); return;
+                case 15: k_exl3_moe_down_4w_ksplit<15><<<grid, 128, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_na, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, sk, nullptr, nullptr, 0u, 0u, dbo, dsto, odd_K); return;
+                case 16: k_exl3_moe_down_4w_ksplit<16><<<grid, 128, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_na, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, sk, nullptr, nullptr, 0u, 0u, dbo, dsto, odd_K); return;
                 default: throw std::runtime_error("Unsupported EXL3 MoE down bitrate: " + std::to_string(down_bits));
             }
         } else {
             uint32_t sk = 1u;
             dim3 grid(n_blocks, max_act, sk);
             switch (down_bits) {
-                case 3: k_exl3_moe_down_grouped_mma<3, false><<<grid, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_na, d_ae, d_off, d_sl, out_hidden, top_k, N, K, sk); return;
-                case 4: k_exl3_moe_down_grouped_mma<4, false><<<grid, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_na, d_ae, d_off, d_sl, out_hidden, top_k, N, K, sk); return;
-                case 5: k_exl3_moe_down_grouped_mma<5, false><<<grid, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_na, d_ae, d_off, d_sl, out_hidden, top_k, N, K, sk); return;
-                case 6: k_exl3_moe_down_grouped_mma<6, false><<<grid, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_na, d_ae, d_off, d_sl, out_hidden, top_k, N, K, sk); return;
-                case 7: k_exl3_moe_down_grouped_mma<7, false><<<grid, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_na, d_ae, d_off, d_sl, out_hidden, top_k, N, K, sk); return;
-                case 8: k_exl3_moe_down_grouped_mma<8, false><<<grid, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_na, d_ae, d_off, d_sl, out_hidden, top_k, N, K, sk); return;
-                case 9: k_exl3_moe_down_grouped_mma<9, false><<<grid, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_na, d_ae, d_off, d_sl, out_hidden, top_k, N, K, sk); return;
-                case 10: k_exl3_moe_down_grouped_mma<10, false><<<grid, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_na, d_ae, d_off, d_sl, out_hidden, top_k, N, K, sk); return;
-                case 11: k_exl3_moe_down_grouped_mma<11, false><<<grid, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_na, d_ae, d_off, d_sl, out_hidden, top_k, N, K, sk); return;
-                case 12: k_exl3_moe_down_grouped_mma<12, false><<<grid, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_na, d_ae, d_off, d_sl, out_hidden, top_k, N, K, sk); return;
-                case 13: k_exl3_moe_down_grouped_mma<13, false><<<grid, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_na, d_ae, d_off, d_sl, out_hidden, top_k, N, K, sk); return;
-                case 14: k_exl3_moe_down_grouped_mma<14, false><<<grid, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_na, d_ae, d_off, d_sl, out_hidden, top_k, N, K, sk); return;
-                case 15: k_exl3_moe_down_grouped_mma<15, false><<<grid, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_na, d_ae, d_off, d_sl, out_hidden, top_k, N, K, sk); return;
-                case 16: k_exl3_moe_down_grouped_mma<16, false><<<grid, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_na, d_ae, d_off, d_sl, out_hidden, top_k, N, K, sk); return;
+                case 3: k_exl3_moe_down_grouped_mma<3, false><<<grid, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_na, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, sk); return;
+                case 4: k_exl3_moe_down_grouped_mma<4, false><<<grid, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_na, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, sk); return;
+                case 5: k_exl3_moe_down_grouped_mma<5, false><<<grid, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_na, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, sk); return;
+                case 6: k_exl3_moe_down_grouped_mma<6, false><<<grid, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_na, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, sk); return;
+                case 7: k_exl3_moe_down_grouped_mma<7, false><<<grid, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_na, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, sk); return;
+                case 8: k_exl3_moe_down_grouped_mma<8, false><<<grid, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_na, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, sk); return;
+                case 9: k_exl3_moe_down_grouped_mma<9, false><<<grid, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_na, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, sk); return;
+                case 10: k_exl3_moe_down_grouped_mma<10, false><<<grid, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_na, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, sk); return;
+                case 11: k_exl3_moe_down_grouped_mma<11, false><<<grid, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_na, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, sk); return;
+                case 12: k_exl3_moe_down_grouped_mma<12, false><<<grid, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_na, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, sk); return;
+                case 13: k_exl3_moe_down_grouped_mma<13, false><<<grid, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_na, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, sk); return;
+                case 14: k_exl3_moe_down_grouped_mma<14, false><<<grid, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_na, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, sk); return;
+                case 15: k_exl3_moe_down_grouped_mma<15, false><<<grid, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_na, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, sk); return;
+                case 16: k_exl3_moe_down_grouped_mma<16, false><<<grid, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_na, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, sk); return;
                 default: throw std::runtime_error("Unsupported EXL3 MoE down bitrate: " + std::to_string(down_bits));
             }
         }

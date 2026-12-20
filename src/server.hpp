@@ -118,11 +118,35 @@ class OpenAIServer : public HttpServerBase {
         std::atomic<bool> used_dflash2{false};
     };
 
+    struct ReapDumpRequest {
+        bool reset = false;
+        std::mutex mu;
+        std::condition_variable cv;
+        bool done = false;
+        std::string tsv;
+        std::string error;
+    };
+
     std::mutex sched_mu_;
     std::condition_variable sched_cv_;
     std::deque<std::shared_ptr<RequestState>> pending_;
+    std::deque<std::shared_ptr<ReapDumpRequest>> pending_reap_;
     std::atomic<bool> stop_worker_{false};
     std::thread worker_;
+
+    void drain_pending_reap_requests(const std::string& reason) {
+        std::deque<std::shared_ptr<ReapDumpRequest>> drained;
+        {
+            std::lock_guard<std::mutex> lk(sched_mu_);
+            drained.swap(pending_reap_);
+        }
+        for (auto& rr : drained) {
+            std::lock_guard<std::mutex> rlk(rr->mu);
+            rr->error = reason;
+            rr->done = true;
+            rr->cv.notify_all();
+        }
+    }
 
     void worker_loop() {
         std::vector<std::shared_ptr<RequestState>> active;
@@ -264,6 +288,7 @@ class OpenAIServer : public HttpServerBase {
                 finish_active_at(active.size() - 1, reason, status, type, code, false);
             }
             drain_pending_requests(sched_mu_, pending_, reason, status, type, code);
+            drain_pending_reap_requests(reason);
         };
 
         auto has_active_leader = [&]() -> bool {
@@ -278,13 +303,39 @@ class OpenAIServer : public HttpServerBase {
         VcapCostTracker vcap_cost_tracker;
 
         while (!stop_worker_) {
+            {
+                std::deque<std::shared_ptr<ReapDumpRequest>> reap_batch;
+                {
+                    std::lock_guard<std::mutex> lk(sched_mu_);
+                    if (!pending_reap_.empty()) reap_batch.swap(pending_reap_);
+                }
+                for (auto& rr : reap_batch) {
+                    std::string tsv;
+                    std::string err;
+                    try {
+                        if constexpr (requires { model_.dump_reap_profile_tsv(rr->reset); }) {
+                            tsv = model_.dump_reap_profile_tsv(rr->reset);
+                        } else {
+                            err = "reap profiling not supported";
+                        }
+                    } catch (const std::exception& e) {
+                        err = e.what();
+                    }
+                    std::lock_guard<std::mutex> rlk(rr->mu);
+                    rr->tsv = std::move(tsv);
+                    rr->error = std::move(err);
+                    rr->done = true;
+                    rr->cv.notify_all();
+                }
+            }
             // 1. Admit pending requests into free slots using cross-slot paged RadixPrefixCache!
             {
                 std::unique_lock<std::mutex> lk(sched_mu_);
-                if (active.empty() && pending_.empty()) {
-                    sched_cv_.wait(lk, [&]() { return stop_worker_ || !pending_.empty(); });
+                if (active.empty() && pending_.empty() && pending_reap_.empty()) {
+                    sched_cv_.wait(lk, [&]() { return stop_worker_ || !pending_.empty() || !pending_reap_.empty(); });
                     if (stop_worker_) break;
                 }
+                if (active.empty() && pending_.empty() && !pending_reap_.empty()) continue;
                 prune_cancelled_pending_locked(pending_);
                 while (!pending_.empty() && (int)active.size() < max_slots && !has_active_leader()) {
                     int first_free = -1;
@@ -1635,7 +1686,53 @@ class OpenAIServer : public HttpServerBase {
                 }
             }
             drain_pending_requests(sched_mu_, pending_, reason, 503, "server_error", "worker_unhealthy");
+            drain_pending_reap_requests(reason);
         });
+    }
+
+    void handle_reap_profile(socket_t fd, bool reset, const std::string& cors) override {
+        bool supported = false;
+        if constexpr (requires { model_.supports_reap_profile(); }) {
+            supported = model_.supports_reap_profile();
+        }
+        if (!supported) {
+            send_json(fd, 404, "{\"error\":\"reap profiling not enabled\"}", cors);
+            return;
+        }
+        if (!is_healthy() || stop_worker_.load(std::memory_order_acquire)) {
+            send_json(fd, 503,
+                      format_openai_error_json(unhealthy_reason(), "server_error", "worker_unhealthy"),
+                      cors);
+            return;
+        }
+        auto rr = std::make_shared<ReapDumpRequest>();
+        rr->reset = reset;
+        {
+            std::lock_guard<std::mutex> lk(sched_mu_);
+            if (stop_worker_.load(std::memory_order_acquire)) {
+                send_json(fd, 503,
+                          format_openai_error_json("server shutting down", "server_error", "service_unavailable"),
+                          cors);
+                return;
+            }
+            if (!is_healthy()) {
+                send_json(fd, 503,
+                          format_openai_error_json(unhealthy_reason(), "server_error", "worker_unhealthy"),
+                          cors);
+                return;
+            }
+            pending_reap_.push_back(rr);
+        }
+        sched_cv_.notify_one();
+        {
+            std::unique_lock<std::mutex> rlk(rr->mu);
+            rr->cv.wait(rlk, [&]() { return rr->done; });
+        }
+        if (!rr->error.empty()) {
+            send_json(fd, 500, std::string("{\"error\":") + json::escape_str(rr->error) + "}", cors);
+            return;
+        }
+        send_text(fd, 200, "text/tab-separated-values; charset=utf-8", rr->tsv, cors);
     }
 
     enum class ParseMode { None, Header, Thinking, Content, ToolJson };

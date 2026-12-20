@@ -71,6 +71,20 @@ inline bool parse_request_line(std::string_view req_line, std::string& method, s
     return true;
 }
 
+inline std::string parse_request_query(std::string_view req_line) {
+    if (!req_line.empty() && req_line.back() == '\r') req_line.remove_suffix(1);
+    size_t sp1 = req_line.find(' ');
+    if (sp1 == std::string_view::npos || sp1 + 1 >= req_line.size()) return {};
+    size_t target_start = sp1 + 1;
+    size_t sp2 = req_line.find(' ', target_start);
+    std::string_view target = (sp2 == std::string_view::npos)
+        ? req_line.substr(target_start)
+        : req_line.substr(target_start, sp2 - target_start);
+    size_t q = target.find('?');
+    if (q == std::string_view::npos || q + 1 >= target.size()) return {};
+    return std::string(target.substr(q + 1));
+}
+
 // Only liveness probe GET /health is unauthenticated when an API key is configured.
 inline bool is_public_endpoint(std::string_view method, std::string_view path) {
     return method == "GET" && path == "/health";

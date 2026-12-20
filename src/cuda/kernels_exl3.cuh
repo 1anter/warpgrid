@@ -214,7 +214,8 @@ void launch_exl3_moe_down_accum(const float* act,
                                 bool reuse_group_meta = false,
                                 bool act_is_f16_xh = false,
                                 const Exl3FoldedShexp* folded_shexp = nullptr,
-                                const Exl3ParitySplit* parity = nullptr);
+                                const Exl3ParitySplit* parity = nullptr,
+                                bool unreduced_slots = false);
 
 // Prefill fast path (T > 32, e_count <= 512): accumulates weighted MoE down directly into BF16 out_hidden via BF16x2 atomicAdd.
 void launch_exl3_moe_down_accum_bf16(const float* act,

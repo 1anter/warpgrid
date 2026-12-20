@@ -137,6 +137,7 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "../src/json_schema_grammar.hpp"
 #include "../src/prefill_scout.hpp"
 #include "../src/prefix_cache.hpp"
+#include "../src/reap_profile.hpp"
 #include "../src/safetensors.hpp"
 #include "../src/sampling.hpp"
 #include "../src/dspark_sampled_chain.hpp"
@@ -29520,6 +29521,110 @@ int main(int argc, char** argv) {
             max_err = std::max(max_err, std::fabs(emp - p_target[v]));
         }
         EXPECT_TRUE(max_err < 0.008);
+    });
+    run_test("reap_profile_accumulator_math_and_tsv", []() {
+        ink::ReapProfileBuffer buf;
+        buf.init({1, 3}, 4);
+        const float out_a[3] = {3.0f, 4.0f, 0.0f};
+        const float out_b[3] = {0.0f, 5.0f, 12.0f};
+        const float out_c[3] = {1.0f, 2.0f, 2.0f};
+        buf.record_token_expert(0, 2, 0.5, out_a, 3);
+        buf.record_token_expert(0, 2, 0.25, out_b, 3);
+        buf.record_token_expert(1, 0, 1.5, out_c, 3);
+
+        EXPECT_EQ(buf.hits[0 * 4 + 2], (uint64_t)2);
+        EXPECT_TRUE(std::fabs(buf.mass_sum[0 * 4 + 2] - 0.75) < 1e-12);
+        EXPECT_TRUE(std::fabs(buf.reap_sum[0 * 4 + 2] - (0.5 * 5.0 + 0.25 * 13.0)) < 1e-12);
+
+        EXPECT_EQ(buf.hits[1 * 4 + 0], (uint64_t)1);
+        EXPECT_TRUE(std::fabs(buf.mass_sum[1 * 4 + 0] - 1.5) < 1e-12);
+        EXPECT_TRUE(std::fabs(buf.reap_sum[1 * 4 + 0] - 4.5) < 1e-12);
+
+        const std::string tsv = buf.format_tsv();
+        EXPECT_TRUE(tsv.rfind("layer_idx\tblock_idx\texpert_idx\thits\tmass_sum\treap_sum\n", 0) == 0);
+        EXPECT_TRUE(tsv.find("0\t1\t2\t2\t0.75\t5.75\n") != std::string::npos);
+        EXPECT_TRUE(tsv.find("1\t3\t0\t1\t1.5\t4.5\n") != std::string::npos);
+        EXPECT_TRUE(tsv.find("1\t3\t3\t0\t0\t0\n") != std::string::npos);
+    });
+    run_test("reap_profile_reset_behavior", []() {
+        ink::ReapProfileBuffer buf;
+        buf.init({2, 5}, 3);
+        const float v[2] = {6.0f, 8.0f};
+        buf.record_token_expert(0, 1, 0.4, v, 2);
+        buf.record_token_expert(1, 2, 0.8, v, 2);
+        EXPECT_EQ(buf.hits[1], (uint64_t)1);
+        EXPECT_EQ(buf.hits[5], (uint64_t)1);
+
+        buf.reset();
+        EXPECT_EQ(buf.num_layers, 2);
+        EXPECT_EQ(buf.num_experts, 3);
+        for (size_t i = 0; i < 6; ++i) {
+            EXPECT_EQ(buf.hits[i], (uint64_t)0);
+            EXPECT_EQ(buf.mass_sum[i], 0.0);
+            EXPECT_EQ(buf.reap_sum[i], 0.0);
+        }
+        const std::string tsv = buf.format_tsv();
+        EXPECT_TRUE(tsv.find("0\t2\t1\t0\t0\t0\n") != std::string::npos);
+        EXPECT_TRUE(tsv.find("1\t5\t2\t0\t0\t0\n") != std::string::npos);
+    });
+    run_test("reap_profile_two_rank_ep_merge_equivalence", []() {
+        const std::vector<int> block_map = {1, 2, 4};
+        const int n_exp = 8;
+        ink::ReapProfileBuffer single, rank0, rank1;
+        single.init(block_map, n_exp);
+        rank0.init(block_map, n_exp);
+        rank1.init(block_map, n_exp);
+
+        struct Event { int layer; int expert; double w; float vec[4]; };
+        const Event events[] = {
+            {0, 0, 0.35, {1.0f, -2.0f, 3.0f, 0.5f}},
+            {0, 5, 0.65, {-1.5f, 2.5f, 0.0f, 4.0f}},
+            {1, 3, 0.20, {0.25f, 0.5f, 0.75f, 1.0f}},
+            {1, 7, 0.80, {3.0f, 4.0f, 0.0f, 0.0f}},
+            {2, 2, 0.50, {2.0f, 2.0f, 2.0f, 2.0f}},
+            {2, 4, 0.50, {-3.0f, 0.0f, 4.0f, 0.0f}},
+            {0, 5, 0.40, {0.5f, 0.5f, 0.5f, 0.5f}},
+        };
+        for (const auto& ev : events) {
+            single.record_token_expert(ev.layer, ev.expert, ev.w, ev.vec, 4);
+            if (ev.expert < 4) {
+                rank0.record_token_expert(ev.layer, ev.expert, ev.w, ev.vec, 4);
+            } else {
+                rank1.record_token_expert(ev.layer, ev.expert, ev.w, ev.vec, 4);
+            }
+        }
+        rank0.merge_from(rank1);
+        for (size_t i = 0; i < single.hits.size(); ++i) {
+            EXPECT_EQ(rank0.hits[i], single.hits[i]);
+            EXPECT_TRUE(std::fabs(rank0.mass_sum[i] - single.mass_sum[i]) < 1e-12);
+            EXPECT_TRUE(std::fabs(rank0.reap_sum[i] - single.reap_sum[i]) < 1e-12);
+        }
+        EXPECT_EQ(rank0.format_tsv(), single.format_tsv());
+    });
+    run_test("reap_profile_query_parsing_and_file_write", []() {
+        EXPECT_EQ(ink::parse_request_query("GET /reap_profile HTTP/1.1\r"), std::string(""));
+        EXPECT_EQ(ink::parse_request_query("GET /reap_profile?reset=1 HTTP/1.1\r"), std::string("reset=1"));
+        EXPECT_EQ(ink::parse_request_query("GET /reap_profile?domain=code&reset=true HTTP/1.1"), std::string("domain=code&reset=true"));
+        EXPECT_TRUE(!ink::parse_reap_reset_query(""));
+        EXPECT_TRUE(ink::parse_reap_reset_query("reset=1"));
+        EXPECT_TRUE(ink::parse_reap_reset_query("reset=true"));
+        EXPECT_TRUE(!ink::parse_reap_reset_query("reset=0"));
+        EXPECT_TRUE(!ink::parse_reap_reset_query("reset=false"));
+        EXPECT_TRUE(ink::parse_reap_reset_query("domain=code&reset=1&tag=v1"));
+        EXPECT_TRUE(!ink::parse_reap_reset_query("preset=1"));
+
+        std::string path = "/tmp/wg_reap_profile_test_" + std::to_string((long long)::getpid()) + ".tsv";
+        ink::ReapProfileBuffer buf;
+        buf.init({0}, 2);
+        const float v[2] = {3.0f, 4.0f};
+        buf.record_token_expert(0, 1, 0.5, v, 2);
+        const std::string tsv = buf.format_tsv();
+        EXPECT_TRUE(ink::write_reap_tsv_file(path, tsv));
+        std::ifstream in(path, std::ios::binary);
+        std::stringstream ss;
+        ss << in.rdbuf();
+        ::unlink(path.c_str());
+        EXPECT_EQ(ss.str(), tsv);
     });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());

@@ -373,4 +373,33 @@ void launch_nemochonk_rdma_wait_add_bf16(
     const uint32_t* ctrl_abort,
     cudaStream_t stream);
 
+void launch_nemochonk_mxfp4_expert_w2_per_slot(
+    const __nv_bfloat16* inter_in,
+    const int32_t* slot_ids,
+    const uint8_t* w2_packed,
+    const uint8_t* w2_scale,
+    float* per_slot_out,
+    int T,
+    int topk,
+    int D_lat,
+    int I,
+    cudaStream_t stream);
+
+void launch_nemochonk_reap_accum_and_reduce(
+    const float* expert_out,
+    const int32_t* moe_ids,
+    const float* moe_wts,
+    __nv_bfloat16* y_lat,
+    unsigned long long* reap_hits,
+    double* reap_mass_sum,
+    double* reap_saliency_sum,
+    int moe_layer_idx,
+    int num_experts,
+    int T,
+    int topk,
+    int D_lat,
+    int e_start,
+    int e_count,
+    cudaStream_t stream);
+
 }
