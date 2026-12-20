@@ -13683,6 +13683,336 @@ int main() {
             }
             EXPECT_TRUE(max_moe_err < 0.05f);
         });
+        run_test("nemochonk_exl3_splitk_multirow_and_grouped_moe_parity", []() {
+            struct Exl3HadamardParams { uint32_t M, K; };
+            struct Exl3MoeParams { uint32_t T, top_k, N, K, e_start, e_count, stride_words; float clamp_val; };
+            struct Exl3SplitKParams { uint32_t M, N, K, split_k; float clamp_scale; };
+            struct Exl3MoeSplitKParams { uint32_t T, top_k, N, K, e_start, e_count, stride_words, split_k; float clamp_val; };
+            struct Exl3MoeGroupedParams { uint32_t T, top_k, E, N, K, stride_words; float clamp_val; };
+            struct NcMoeGroupSortParams { uint32_t T, K, E; };
+
+            auto p_pre_bf16 = g_ctx.pso("exl3_hadamard128_pre_bf16_to_f16");
+            auto p_post_sk_f32 = g_ctx.pso("exl3_hadamard128_post_splitk_f32");
+            auto p_post_sk_bf16 = g_ctx.pso("exl3_hadamard128_post_splitk_f32_to_bf16");
+            auto p_moe_pre_bf16 = g_ctx.pso("exl3_moe_hadamard128_pre_bf16_to_f16");
+            auto p_moe_slot_pre = g_ctx.pso("exl3_moe_slot_hadamard128_pre_f32_to_f16");
+            auto p_moe_down_bf16 = g_ctx.pso("exl3_moe_down_reduce_to_bf16");
+            auto p_moe_w2_post_red = g_ctx.pso("exl3_moe_w2_post_splitk_reduce_bf16");
+            auto p_sort = g_ctx.pso("nc_moe_group_sort");
+            auto p_moe_w2_sk_mix = g_ctx.pso("exl3_moe_gemv_splitk_from_xh_f16_mixed");
+            auto p_moe_w1_gs_mix = g_ctx.pso("exl3_moe_w1_grouped_small_mixed");
+            auto p_moe_w2_gs_mix = g_ctx.pso("exl3_moe_w2_grouped_small_mixed");
+            auto p_moe_w1_grp_mix = g_ctx.pso("exl3_moe_w1_grouped_mixed");
+            auto p_moe_w2_grp_mix = g_ctx.pso("exl3_moe_w2_grouped_mixed");
+            EXPECT_TRUE(p_post_sk_f32 != nil && p_post_sk_bf16 != nil && p_moe_w2_post_red != nil &&
+                        p_moe_w2_sk_mix != nil && p_moe_w1_gs_mix != nil && p_moe_w2_gs_mix != nil &&
+                        p_moe_w1_grp_mix != nil && p_moe_w2_grp_mix != nil);
+
+            auto f16_bits = [](float f) -> uint16_t { return ink::exl3_f32_to_f16_bits(f); };
+            auto clamped_relu2 = [](float x, float scale) -> float {
+                if (x <= 0.0f) return 0.0f;
+                if (scale <= 0.0f) return x * x;
+                float c = scale * std::tanh(std::min(x / scale, 20.0f));
+                float cb = bf16_to_f32(f32_to_bf16(c));
+                return cb * cb;
+            };
+
+            std::mt19937 rng(202612u);
+            std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+            std::uniform_int_distribution<uint32_t> udist(0u, 0xffffffffu);
+
+            const uint32_t test_bx2[] = {2u, 3u, 5u, 6u, 8u, 10u, 12u, 14u, 16u};
+            for (uint32_t bx2 : test_bx2) {
+                auto p_sk_m1 = g_ctx.pso_const_u32("exl3_gemv_splitk_m1_from_xh_f16", bx2);
+                auto p_sk = g_ctx.pso_const_u32("exl3_gemv_splitk_from_xh_f16", bx2);
+                EXPECT_TRUE(p_sk_m1 != nil && p_sk != nil);
+                const uint32_t N = 256u, K = 256u, sk = 4u;
+                for (uint32_t M : {1u, 4u}) {
+                    std::vector<uint16_t> h_x_bf16(M * K);
+                    std::vector<float> h_x_f32(M * K);
+                    for (size_t i = 0; i < h_x_bf16.size(); ++i) {
+                        h_x_bf16[i] = f32_to_bf16(dist(rng));
+                        h_x_f32[i] = bf16_to_f32(h_x_bf16[i]);
+                    }
+                    std::vector<uint16_t> h_suh(K), h_svh(N);
+                    for (uint32_t i = 0; i < K; ++i) h_suh[i] = f16_bits((i & 1u) ? -1.0f : 1.0f);
+                    for (uint32_t i = 0; i < N; ++i) h_svh[i] = f16_bits((i & 2u) ? -0.5f : 0.5f);
+                    size_t nwords = (size_t)(K / 16u) * (N / 16u) * bx2 * 4u;
+                    std::vector<uint32_t> h_t(nwords);
+                    for (auto& w : h_t) w = udist(rng);
+
+                    std::vector<float> h_ref(M * N, 0.0f);
+                    ink::exl3_gemv_cpu(h_x_f32.data(), h_t.data(), h_suh.data(), h_svh.data(), h_ref.data(), M, N, K, (int)bx2);
+
+                    auto b_x = g_ctx.buf(M * K * 2, h_x_bf16.data());
+                    auto b_suh = g_ctx.buf(K * 2, h_suh.data());
+                    auto b_svh = g_ctx.buf(N * 2, h_svh.data());
+                    auto b_t = g_ctx.buf(nwords * 4, h_t.data());
+                    auto b_xh = g_ctx.buf(M * K * 2);
+                    auto b_yh = g_ctx.buf((size_t)sk * M * N * 4);
+                    auto b_yf32 = g_ctx.buf(M * N * 4);
+                    auto b_ybf16 = g_ctx.buf(M * N * 2);
+
+                    id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    Exl3HadamardParams hp{M, K};
+                    [enc setComputePipelineState:p_pre_bf16];
+                    [enc setBuffer:b_x offset:0 atIndex:0];
+                    [enc setBuffer:b_suh offset:0 atIndex:1];
+                    [enc setBuffer:b_xh offset:0 atIndex:2];
+                    [enc setBytes:&hp length:sizeof(hp) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(K / 128u, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+                    Exl3SplitKParams sp{M, N, K, sk, 0.0f};
+                    [enc setComputePipelineState:(M == 1u ? p_sk_m1 : p_sk)];
+                    [enc setBuffer:b_xh offset:0 atIndex:0];
+                    [enc setBuffer:b_t offset:0 atIndex:1];
+                    [enc setBuffer:b_yh offset:0 atIndex:2];
+                    [enc setBytes:&sp length:sizeof(sp) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake((N / 16u + 3u) / 4u, 1, sk) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                    [enc setComputePipelineState:p_post_sk_f32];
+                    [enc setBuffer:b_yh offset:0 atIndex:0];
+                    [enc setBuffer:b_svh offset:0 atIndex:1];
+                    [enc setBuffer:b_yf32 offset:0 atIndex:2];
+                    [enc setBytes:&sp length:sizeof(sp) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(N / 128u, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+                    Exl3SplitKParams sp_c{M, N, K, sk, 16.0f};
+                    [enc setComputePipelineState:p_post_sk_bf16];
+                    [enc setBuffer:b_yh offset:0 atIndex:0];
+                    [enc setBuffer:b_svh offset:0 atIndex:1];
+                    [enc setBuffer:b_ybf16 offset:0 atIndex:2];
+                    [enc setBytes:&sp_c length:sizeof(sp_c) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(N / 128u, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    [enc endEncoding];
+                    EXPECT_TRUE(g_ctx.run_cb(cb));
+
+                    const float* got_f32 = (const float*)b_yf32.contents;
+                    const uint16_t* got_bf16 = (const uint16_t*)b_ybf16.contents;
+                    float max_err_f32 = 0.0f;
+                    bool bf16_ok = true;
+                    for (uint32_t i = 0; i < M * N; ++i) {
+                        max_err_f32 = std::max(max_err_f32, std::fabs(got_f32[i] - h_ref[i]));
+                        float ref_c = clamped_relu2(h_ref[i], 16.0f);
+                        float err_c = std::fabs(bf16_to_f32(got_bf16[i]) - ref_c);
+                        if (err_c > 0.05f + 0.02f * std::fabs(ref_c)) bf16_ok = false;
+                    }
+                    EXPECT_TRUE(max_err_f32 < 0.05f);
+                    EXPECT_TRUE(bf16_ok);
+                }
+            }
+
+            const uint32_t E = 4u, top_k = 2u, D_lat = 128u, I = 256u;
+            const uint8_t e_bx2[4] = {4u, 6u, 10u, 12u};
+            std::vector<uint8_t> h_w1_b, h_w2_b;
+            std::vector<uint64_t> h_w1_off(E), h_w2_off(E);
+            for (uint32_t e = 0; e < E; ++e) {
+                h_w1_off[e] = h_w1_b.size();
+                size_t w1_bytes = (size_t)(D_lat / 16u) * (I / 16u) * e_bx2[e] * 16u;
+                h_w1_b.resize(h_w1_b.size() + w1_bytes);
+                for (size_t j = 0; j < w1_bytes; j += 4u) {
+                    uint32_t v = udist(rng);
+                    std::memcpy(h_w1_b.data() + h_w1_off[e] + j, &v, 4u);
+                }
+                h_w2_off[e] = h_w2_b.size();
+                size_t w2_bytes = (size_t)(I / 16u) * (D_lat / 16u) * e_bx2[e] * 16u;
+                h_w2_b.resize(h_w2_b.size() + w2_bytes);
+                for (size_t j = 0; j < w2_bytes; j += 4u) {
+                    uint32_t v = udist(rng);
+                    std::memcpy(h_w2_b.data() + h_w2_off[e] + j, &v, 4u);
+                }
+            }
+            std::vector<uint16_t> h_w1_suh(E * D_lat), h_w1_svh(E * I), h_w2_suh(E * I), h_w2_svh(E * D_lat);
+            for (auto& v : h_w1_suh) v = f16_bits(dist(rng) > 0.0f ? 1.0f : -1.0f);
+            for (auto& v : h_w1_svh) v = f16_bits(dist(rng) > 0.0f ? 0.5f : -0.5f);
+            for (auto& v : h_w2_suh) v = f16_bits(dist(rng) > 0.0f ? 1.0f : -1.0f);
+            for (auto& v : h_w2_svh) v = f16_bits(dist(rng) > 0.0f ? 0.5f : -0.5f);
+
+            auto b_w1_b = g_ctx.buf(h_w1_b.size(), h_w1_b.data());
+            auto b_w2_b = g_ctx.buf(h_w2_b.size(), h_w2_b.data());
+            auto b_w1_suh = g_ctx.buf(h_w1_suh.size() * 2, h_w1_suh.data());
+            auto b_w1_svh = g_ctx.buf(h_w1_svh.size() * 2, h_w1_svh.data());
+            auto b_w2_suh = g_ctx.buf(h_w2_suh.size() * 2, h_w2_suh.data());
+            auto b_w2_svh = g_ctx.buf(h_w2_svh.size() * 2, h_w2_svh.data());
+            auto b_bx2 = g_ctx.buf(E, e_bx2);
+            auto b_w1_off = g_ctx.buf(E * 8, h_w1_off.data());
+            auto b_w2_off = g_ctx.buf(E * 8, h_w2_off.data());
+
+            for (uint32_t T : {1u, 4u, 16u}) {
+                std::vector<uint16_t> h_in_bf16(T * D_lat);
+                std::vector<float> h_in_f32(T * D_lat);
+                for (size_t i = 0; i < h_in_bf16.size(); ++i) {
+                    h_in_bf16[i] = f32_to_bf16(dist(rng));
+                    h_in_f32[i] = bf16_to_f32(h_in_bf16[i]);
+                }
+                std::vector<int32_t> h_ids(T * top_k);
+                std::vector<float> h_wts(T * top_k);
+                for (uint32_t t = 0; t < T; ++t) {
+                    h_ids[t * top_k + 0] = (int32_t)(t % E);
+                    h_ids[t * top_k + 1] = (int32_t)((t + 1u) % E);
+                    h_wts[t * top_k + 0] = 0.65f;
+                    h_wts[t * top_k + 1] = 0.35f;
+                }
+                std::vector<float> h_ref_out(T * D_lat, 0.0f);
+                for (uint32_t t = 0; t < T; ++t) {
+                    for (uint32_t k = 0; k < top_k; ++k) {
+                        uint32_t e = (uint32_t)h_ids[t * top_k + k];
+                        float w = h_wts[t * top_k + k];
+                        std::vector<float> inter(I), down(D_lat);
+                        ink::exl3_gemv_cpu(h_in_f32.data() + t * D_lat,
+                                           reinterpret_cast<const uint32_t*>(h_w1_b.data() + h_w1_off[e]),
+                                           h_w1_suh.data() + (size_t)e * D_lat,
+                                           h_w1_svh.data() + (size_t)e * I,
+                                           inter.data(), 1u, I, D_lat, (int)e_bx2[e]);
+                        for (float& v : inter) v = clamped_relu2(v, 16.0f);
+                        ink::exl3_gemv_cpu(inter.data(),
+                                           reinterpret_cast<const uint32_t*>(h_w2_b.data() + h_w2_off[e]),
+                                           h_w2_suh.data() + (size_t)e * I,
+                                           h_w2_svh.data() + (size_t)e * D_lat,
+                                           down.data(), 1u, D_lat, I, (int)e_bx2[e]);
+                        for (uint32_t d = 0; d < D_lat; ++d) h_ref_out[t * D_lat + d] += w * down[d];
+                    }
+                }
+
+                auto b_in = g_ctx.buf(T * D_lat * 2, h_in_bf16.data());
+                auto b_ids = g_ctx.buf(T * top_k * 4, h_ids.data());
+                auto b_wts = g_ctx.buf(T * top_k * 4, h_wts.data());
+                auto b_xh = g_ctx.buf(T * top_k * std::max(D_lat, I) * 2);
+                auto b_inter = g_ctx.buf(T * top_k * I * 4);
+                auto b_down = g_ctx.buf(T * top_k * D_lat * 4);
+                auto b_out = g_ctx.buf(T * D_lat * 2);
+                auto b_exp_off = g_ctx.buf((E + 1u) * 4);
+                auto b_sorted = g_ctx.buf(T * top_k * 4);
+                auto b_act = g_ctx.buf(E * 4);
+                auto b_act_cnt = g_ctx.buf(4);
+
+                id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                Exl3MoeParams mp1{T, top_k, I, D_lat, 0u, E, 0u, 16.0f};
+                [enc setComputePipelineState:p_moe_pre_bf16];
+                [enc setBuffer:b_in offset:0 atIndex:0];
+                [enc setBuffer:b_w1_suh offset:0 atIndex:1];
+                [enc setBuffer:b_ids offset:0 atIndex:2];
+                [enc setBuffer:b_xh offset:0 atIndex:3];
+                [enc setBytes:&mp1 length:sizeof(mp1) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(D_lat / 128u, T * top_k, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+                if (T == 1u) {
+                    auto p_w1_mix = g_ctx.pso("exl3_moe_gemv_from_xh_f16_clamped_relu2_mixed");
+                    [enc setComputePipelineState:p_w1_mix];
+                    [enc setBuffer:b_xh offset:0 atIndex:0];
+                    [enc setBuffer:b_w1_b offset:0 atIndex:1];
+                    [enc setBuffer:b_w1_svh offset:0 atIndex:2];
+                    [enc setBuffer:b_ids offset:0 atIndex:3];
+                    [enc setBuffer:b_inter offset:0 atIndex:4];
+                    [enc setBytes:&mp1 length:sizeof(mp1) atIndex:5];
+                    [enc setBuffer:b_bx2 offset:0 atIndex:6];
+                    [enc setBuffer:b_w1_off offset:0 atIndex:7];
+                    [enc dispatchThreadgroups:MTLSizeMake((I + 127u) / 128u, T * top_k, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                    Exl3MoeParams mp2{T, top_k, D_lat, I, 0u, E, 0u, 0.0f};
+                    [enc setComputePipelineState:p_moe_slot_pre];
+                    [enc setBuffer:b_inter offset:0 atIndex:0];
+                    [enc setBuffer:b_w2_suh offset:0 atIndex:1];
+                    [enc setBuffer:b_ids offset:0 atIndex:2];
+                    [enc setBuffer:b_xh offset:0 atIndex:3];
+                    [enc setBytes:&mp2 length:sizeof(mp2) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake(I / 128u, T * top_k, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+                    const uint32_t sk2 = 4u;
+                    auto b_yh2 = g_ctx.buf((size_t)sk2 * T * top_k * D_lat * 4);
+                    Exl3MoeSplitKParams msk2{T, top_k, D_lat, I, 0u, E, 0u, sk2, 0.0f};
+                    [enc setComputePipelineState:p_moe_w2_sk_mix];
+                    [enc setBuffer:b_xh offset:0 atIndex:0];
+                    [enc setBuffer:b_w2_b offset:0 atIndex:1];
+                    [enc setBuffer:b_ids offset:0 atIndex:2];
+                    [enc setBuffer:b_yh2 offset:0 atIndex:3];
+                    [enc setBytes:&msk2 length:sizeof(msk2) atIndex:4];
+                    [enc setBuffer:b_bx2 offset:0 atIndex:5];
+                    [enc setBuffer:b_w2_off offset:0 atIndex:6];
+                    [enc dispatchThreadgroups:MTLSizeMake((D_lat / 16u + 3u) / 4u, T * top_k, sk2) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                    [enc setComputePipelineState:p_moe_w2_post_red];
+                    [enc setBuffer:b_yh2 offset:0 atIndex:0];
+                    [enc setBuffer:b_w2_svh offset:0 atIndex:1];
+                    [enc setBuffer:b_ids offset:0 atIndex:2];
+                    [enc setBuffer:b_wts offset:0 atIndex:3];
+                    [enc setBuffer:b_out offset:0 atIndex:4];
+                    [enc setBytes:&msk2 length:sizeof(msk2) atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake(D_lat / 128u, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                } else {
+                    NcMoeGroupSortParams sp{T, top_k, E};
+                    [enc setComputePipelineState:p_sort];
+                    [enc setBuffer:b_ids offset:0 atIndex:0];
+                    [enc setBuffer:b_exp_off offset:0 atIndex:1];
+                    [enc setBuffer:b_sorted offset:0 atIndex:2];
+                    [enc setBuffer:b_act offset:0 atIndex:3];
+                    [enc setBuffer:b_act_cnt offset:0 atIndex:4];
+                    [enc setBytes:&sp length:sizeof(sp) atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                    const uint32_t max_act = std::min(E, T * top_k);
+                    Exl3MoeGroupedParams gp1{T, top_k, E, I, D_lat, 0u, 16.0f};
+                    id<MTLComputePipelineState> pw1 = (T >= 16u) ? p_moe_w1_grp_mix : p_moe_w1_gs_mix;
+                    [enc setComputePipelineState:pw1];
+                    [enc setBuffer:b_xh offset:0 atIndex:0];
+                    [enc setBuffer:b_exp_off offset:0 atIndex:1];
+                    [enc setBuffer:b_sorted offset:0 atIndex:2];
+                    [enc setBuffer:b_act offset:0 atIndex:3];
+                    [enc setBuffer:b_act_cnt offset:0 atIndex:4];
+                    [enc setBuffer:b_w1_b offset:0 atIndex:5];
+                    [enc setBuffer:b_w1_svh offset:0 atIndex:6];
+                    [enc setBuffer:b_inter offset:0 atIndex:7];
+                    [enc setBytes:&gp1 length:sizeof(gp1) atIndex:8];
+                    [enc setBuffer:b_bx2 offset:0 atIndex:9];
+                    [enc setBuffer:b_w1_off offset:0 atIndex:10];
+                    [enc dispatchThreadgroups:MTLSizeMake((I + 127u) / 128u, max_act, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                    Exl3MoeParams mp2{T, top_k, D_lat, I, 0u, E, 0u, 0.0f};
+                    [enc setComputePipelineState:p_moe_slot_pre];
+                    [enc setBuffer:b_inter offset:0 atIndex:0];
+                    [enc setBuffer:b_w2_suh offset:0 atIndex:1];
+                    [enc setBuffer:b_ids offset:0 atIndex:2];
+                    [enc setBuffer:b_xh offset:0 atIndex:3];
+                    [enc setBytes:&mp2 length:sizeof(mp2) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake(I / 128u, T * top_k, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+                    Exl3MoeGroupedParams gp2{T, top_k, E, D_lat, I, 0u, 0.0f};
+                    id<MTLComputePipelineState> pw2 = (T >= 16u) ? p_moe_w2_grp_mix : p_moe_w2_gs_mix;
+                    [enc setComputePipelineState:pw2];
+                    [enc setBuffer:b_xh offset:0 atIndex:0];
+                    [enc setBuffer:b_exp_off offset:0 atIndex:1];
+                    [enc setBuffer:b_sorted offset:0 atIndex:2];
+                    [enc setBuffer:b_act offset:0 atIndex:3];
+                    [enc setBuffer:b_act_cnt offset:0 atIndex:4];
+                    [enc setBuffer:b_w2_b offset:0 atIndex:5];
+                    [enc setBuffer:b_w2_svh offset:0 atIndex:6];
+                    [enc setBuffer:b_down offset:0 atIndex:7];
+                    [enc setBytes:&gp2 length:sizeof(gp2) atIndex:8];
+                    [enc setBuffer:b_bx2 offset:0 atIndex:9];
+                    [enc setBuffer:b_w2_off offset:0 atIndex:10];
+                    [enc dispatchThreadgroups:MTLSizeMake((D_lat + 127u) / 128u, max_act, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                    [enc setComputePipelineState:p_moe_down_bf16];
+                    [enc setBuffer:b_down offset:0 atIndex:0];
+                    [enc setBuffer:b_ids offset:0 atIndex:1];
+                    [enc setBuffer:b_wts offset:0 atIndex:2];
+                    [enc setBuffer:b_out offset:0 atIndex:3];
+                    [enc setBytes:&mp2 length:sizeof(mp2) atIndex:4];
+                    [enc dispatchThreads:MTLSizeMake(D_lat, T, 1) threadsPerThreadgroup:MTLSizeMake(std::min(D_lat, 256u), 1, 1)];
+                }
+                [enc endEncoding];
+                EXPECT_TRUE(g_ctx.run_cb(cb));
+
+                const uint16_t* got = (const uint16_t*)b_out.contents;
+                float max_err = 0.0f;
+                for (uint32_t i = 0; i < T * D_lat; ++i) {
+                    max_err = std::max(max_err, std::fabs(bf16_to_f32(got[i]) - h_ref_out[i]));
+                }
+                EXPECT_TRUE(max_err < 0.08f);
+            }
+        });
         run_test("nemochonk_grouped_small_moe_batch4_parity", []() {
             auto p_sort = g_ctx.pso("nc_moe_group_sort");
             auto p_w1s = g_ctx.pso("nc_mxfp4_expert_w1_grouped_small");
