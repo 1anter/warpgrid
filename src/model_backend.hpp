@@ -199,6 +199,17 @@ public:
         (void)h_verify_out; (void)h_next_drafts; (void)h_next_probs; (void)slot_id;
         return false;
     }
+    virtual bool forward_verify_commit_draft_sampled(
+        const int32_t* h_verify_in, int T, int start_pos, int next_B,
+        float temp, float top_p, int top_k, uint64_t step_seed,
+        const DraftTokenDist* h_init_q,
+        SpecVerifyResult* h_verify_out, int32_t* h_next_drafts,
+        int slot_id = 0) {
+        (void)h_verify_in; (void)T; (void)start_pos; (void)next_B;
+        (void)temp; (void)top_p; (void)top_k; (void)step_seed;
+        (void)h_init_q; (void)h_verify_out; (void)h_next_drafts; (void)slot_id;
+        return false;
+    }
     virtual bool forward_batch_verify_ragged_commit_draft(
         const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
         const int32_t* h_lens, int B, int next_L,

@@ -504,7 +504,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
             int accepted = 0;
             int sib_wins = 0;
             void reset() { *this = SpecTimingAccum{}; }
-        } c1_timing;
+        } c1_timing, c1_sampled_timing;
         const void* c1_cached_req = nullptr;
         int c1_cached_pos = -1;
         int c1_cached_B = 0;
@@ -512,6 +512,18 @@ class DeepSeekOpenAIServer : public HttpServerBase {
         float c1_cached_probs[kMaxDraftTokens] = {};
         int32_t c1_cached_sib_drafts[3][3] = {};
         float c1_cached_sib_probs[5] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f};
+        const void* c1_sampled_cached_req = nullptr;
+        int c1_sampled_cached_pos = -1;
+        int c1_sampled_cached_B = 0;
+        float c1_sampled_cached_temp = 0.0f;
+        float c1_sampled_cached_top_p = 1.0f;
+        int c1_sampled_cached_top_k = 0;
+        int32_t c1_sampled_cached_drafts[kMaxDraftTokens] = {};
+        auto invalidate_c1_sampled_cache = [&]() {
+            c1_sampled_cached_req = nullptr;
+            c1_sampled_cached_pos = -1;
+            c1_sampled_cached_B = 0;
+        };
         int batch_cached_B = 0;
         int batch_cached_L = 0;
         const void* batch_cached_reqs[kMaxBatchSlots] = {};
@@ -892,6 +904,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     c1_cached_B = 0;
                     c1_cached_req = nullptr;
                     c1_cached_pos = -1;
+                    invalidate_c1_sampled_cache();
                 }
                 r->can_commit_ds = false;
                 if (slot_pc_info.enabled) {
@@ -1215,8 +1228,10 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     continue;
                 }
                 if (r->temperature > 0.0f) {
-                    int cur_k = std::min(7, std::min(std::min(r->dyn_k, model_.draft_k), r->max_tokens - r->generated));
+                    int rem_gen = r->max_tokens - r->generated;
+                    int cur_k = std::min(7, std::min(std::min(r->dyn_k, model_.draft_k), rem_gen));
                     if (cur_k <= 0) {
+                        invalidate_c1_sampled_cache();
                         r->mark_done();
                         release_slot(r->slot_id);
                         active.clear();
@@ -1224,6 +1239,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     }
                     int need_pos = std::min(model_.max_seq_len, r->pos + cur_k + 1);
                     if (!ensure_blocks(r->slot_id, need_pos)) {
+                        invalidate_c1_sampled_cache();
                         finish_active_at(0, "KV cache block pool exhausted",
                                          503, "server_error", "kv_cache_exhausted");
                         continue;
@@ -1231,24 +1247,88 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     c1_cached_B = 0;
                     c1_cached_req = nullptr;
                     c1_cached_pos = -1;
+                    auto t_s0 = std::chrono::steady_clock::now();
                     int32_t drafts[kMaxDraftTokens] = {}, verify_in[kMaxDraftTokens] = {};
                     DraftTokenDist q_dists[kMaxDraftTokens] = {};
-                    model_.draft_tokens_sampled(r->last_tok, r->pos, cur_k, r->temperature, r->top_p, r->rng,
-                                                drafts, q_dists, nullptr, 0, r->top_k);
+                    bool can_try_chain = (r->top_k >= 1 && r->top_k <= 64);
+                    bool used_cached_sampled = (
+                        can_try_chain &&
+                        c1_sampled_cached_req == r.get() &&
+                        c1_sampled_cached_pos == r->pos &&
+                        c1_sampled_cached_B > 0 &&
+                        c1_sampled_cached_temp == r->temperature &&
+                        c1_sampled_cached_top_p == r->top_p &&
+                        c1_sampled_cached_top_k == r->top_k);
+                    if (used_cached_sampled) {
+                        cur_k = std::min(cur_k, c1_sampled_cached_B);
+                        for (int j = 0; j < cur_k; ++j) drafts[j] = c1_sampled_cached_drafts[j];
+                    } else {
+                        model_.draft_tokens_sampled(r->last_tok, r->pos, cur_k, r->temperature, r->top_p, r->rng,
+                                                    drafts, q_dists, nullptr, 0, r->top_k);
+                    }
+                    auto t_s_after_draft = std::chrono::steady_clock::now();
                     verify_in[0] = r->last_tok;
                     for (int j = 0; j < cur_k; ++j) verify_in[j + 1] = drafts[j];
-                    auto q_vec = draft_token_dists_to_vec(q_dists, cur_k);
-                    SpecVerifyResult vres = model_.forward_verify_sampled(
-                        verify_in, cur_k + 1, r->pos, r->temperature, r->top_p, r->rng, &q_vec, 0, r->top_k);
+                    int next_B = (rem_gen > 1) ? std::min(7, model_.draft_k) : 0;
+                    SpecVerifyResult vres{};
+                    bool chained_sampled = false;
+                    if (can_try_chain) {
+                        uint64_t step_seed = ((uint64_t)(uint32_t)r->rng() << 32) | (uint64_t)(uint32_t)r->rng();
+                        chained_sampled = model_.forward_verify_commit_draft_sampled(
+                            verify_in, cur_k + 1, r->pos, next_B,
+                            r->temperature, r->top_p, r->top_k, step_seed,
+                            used_cached_sampled ? nullptr : q_dists,
+                            &vres, c1_sampled_cached_drafts, 0);
+                    }
+                    if (!chained_sampled) {
+                        invalidate_c1_sampled_cache();
+                        if (used_cached_sampled) {
+                            model_.draft_tokens_sampled(r->last_tok, r->pos, cur_k, r->temperature, r->top_p, r->rng,
+                                                        drafts, q_dists, nullptr, 0, r->top_k);
+                            for (int j = 0; j < cur_k; ++j) verify_in[j + 1] = drafts[j];
+                        }
+                        auto q_vec = draft_token_dists_to_vec(q_dists, cur_k);
+                        vres = model_.forward_verify_sampled(
+                            verify_in, cur_k + 1, r->pos, r->temperature, r->top_p, r->rng, &q_vec, 0, r->top_k);
+                    }
+                    auto t_s_after_verify = std::chrono::steady_clock::now();
                     int acc = std::clamp(vres.accepted, 0, cur_k);
                     int32_t bonus_tok = vres.next_token;
                     int emitted = acc + 1;
                     r->spec_steps.fetch_add(1, std::memory_order_relaxed);
                     r->spec_drafted.fetch_add(cur_k, std::memory_order_relaxed);
                     r->spec_accepted.fetch_add(acc, std::memory_order_relaxed);
-                    if (emitted < cur_k + 1) model_.rollback_conv_states(emitted, 0);
-                    model_.commit_dspark_context(emitted, r->pos, 0);
+                    if (chained_sampled) {
+                        if (next_B > 0) {
+                            c1_sampled_cached_req = r.get();
+                            c1_sampled_cached_pos = r->pos + emitted;
+                            c1_sampled_cached_B = next_B;
+                            c1_sampled_cached_temp = r->temperature;
+                            c1_sampled_cached_top_p = r->top_p;
+                            c1_sampled_cached_top_k = r->top_k;
+                        } else {
+                            invalidate_c1_sampled_cache();
+                        }
+                    } else {
+                        if (emitted < cur_k + 1) model_.rollback_conv_states(emitted, 0);
+                        model_.commit_dspark_context(emitted, r->pos, 0);
+                    }
                     slot_dspark_written[r->slot_id] = r->pos + emitted;
+                    auto t_s_after_commit = std::chrono::steady_clock::now();
+                    if (log_spec_timing) {
+                        double d_ms = std::chrono::duration<double, std::milli>(t_s_after_draft - t_s0).count();
+                        double v_ms = std::chrono::duration<double, std::milli>(t_s_after_verify - t_s_after_draft).count();
+                        double c_ms = std::chrono::duration<double, std::milli>(t_s_after_commit - t_s_after_verify).count();
+                        c1_sampled_timing.draft_ms += d_ms;
+                        c1_sampled_timing.verify_ms += v_ms;
+                        c1_sampled_timing.commit_ms += c_ms;
+                        int vt = std::min(cur_k + 1, 8);
+                        c1_sampled_timing.verify_ms_by_t[vt] += v_ms;
+                        c1_sampled_timing.verify_cnt_by_t[vt] += 1;
+                        c1_sampled_timing.steps += 1;
+                        c1_sampled_timing.drafted += cur_k;
+                        c1_sampled_timing.accepted += acc;
+                    }
                     r->spec_ema = 0.7f * r->spec_ema + 0.3f * (float)acc;
                     if (acc >= cur_k || r->spec_ema >= 2.6f) {
                         r->dyn_k = std::min(model_.draft_k, r->dyn_k + 1);
@@ -1278,12 +1358,31 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     r->pos += emitted;
                     publish_slot(r);
                     if (done || r->generated >= r->max_tokens) {
+                        invalidate_c1_sampled_cache();
+                        if (log_spec_timing && c1_sampled_timing.steps > 0) {
+                            double st = (double)c1_sampled_timing.steps;
+                            fprintf(stderr,
+                                    "[spec_timing c=1 sampled] steps=%d mean_k=%.2f mean_a=%.2f draft=%.2fms verify=%.2fms commit=%.2fms tot=%.2fms | by_T:",
+                                    c1_sampled_timing.steps, (double)c1_sampled_timing.drafted / st, (double)c1_sampled_timing.accepted / st,
+                                    c1_sampled_timing.draft_ms / st, c1_sampled_timing.verify_ms / st, c1_sampled_timing.commit_ms / st,
+                                    (c1_sampled_timing.draft_ms + c1_sampled_timing.verify_ms + c1_sampled_timing.commit_ms) / st);
+                            for (int vt = 1; vt <= 8; ++vt) {
+                                if (c1_sampled_timing.verify_cnt_by_t[vt] > 0) {
+                                    fprintf(stderr, " T=%d:%.2fms(%d)", vt,
+                                            c1_sampled_timing.verify_ms_by_t[vt] / (double)c1_sampled_timing.verify_cnt_by_t[vt],
+                                            c1_sampled_timing.verify_cnt_by_t[vt]);
+                                }
+                            }
+                            fprintf(stderr, "\n");
+                            c1_sampled_timing.reset();
+                        }
                         r->mark_done();
                         release_slot(r->slot_id);
                         active.clear();
                     }
                     continue;
                 }
+                invalidate_c1_sampled_cache();
                 bool is_df2 = !model_.dflash2_dir.empty();
                 bool use_conf_c1 = (!is_df2 && model_.has_dspark_confidence());
                 int conf_b = model_.draft_k;

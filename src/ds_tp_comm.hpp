@@ -90,6 +90,7 @@ enum class DsTpOp : int32_t {
     SetSlotBlockTable = 22,
     SaveBoundarySnapshot = 23,
     RestoreBoundarySnapshot = 24,
+    ForwardVerifyCommitDraftSampled = 25,
 };
 
 struct DsTpStepCmd {
@@ -100,6 +101,10 @@ struct DsTpStepCmd {
     int32_t n_toks = 0;
     uint8_t encoder_only = 0;
     int32_t suffix_origin = 0;
+    uint64_t step_seed = 0;
+    float temp = 0.0f;
+    float top_p = 1.0f;
+    int32_t top_k = 0;
 };
 
 inline bool ds_parse_host_port(const std::string& spec, std::string& host, int& port) {

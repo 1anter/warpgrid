@@ -9398,6 +9398,60 @@ void launch_rdma_exchange_2_f32(const float* src0, const float* src1,
         d_seq_counter, ctrl_elems, ctrl_doorbell, ctrl_done, ctrl_abort);
 }
 
+__global__ void k_rdma_exchange_u32(const uint32_t* __restrict__ src,
+                                    uint32_t* __restrict__ dst,
+                                    uint32_t n_u32, uint32_t tp_rank,
+                                    uint16_t* __restrict__ send_arena,
+                                    const uint16_t* __restrict__ recv_arena,
+                                    uint32_t slot_elems, uint32_t slot_mask,
+                                    uint32_t* __restrict__ d_seq_counter,
+                                    uint32_t* __restrict__ ctrl_elems,
+                                    uint32_t* __restrict__ ctrl_doorbell,
+                                    const uint32_t* __restrict__ ctrl_done,
+                                    const uint32_t* __restrict__ ctrl_abort) {
+    uint32_t tid = threadIdx.x;
+    uint32_t next_seq = *d_seq_counter + 1u;
+    uint32_t slot = next_seq & slot_mask;
+    uint32_t* sbuf = reinterpret_cast<uint32_t*>(send_arena + (size_t)slot * slot_elems);
+    const uint32_t* rbuf = reinterpret_cast<const uint32_t*>(recv_arena + (size_t)slot * slot_elems);
+    uint32_t my_off = tp_rank * n_u32;
+    uint32_t peer_off = (tp_rank ^ 1u) * n_u32;
+    for (uint32_t i = tid; i < n_u32; i += blockDim.x) {
+        uint32_t v = src[i];
+        sbuf[i] = v;
+        dst[my_off + i] = v;
+    }
+    __syncthreads();
+    __shared__ uint32_t s_aborted;
+    if (tid == 0u) {
+        *d_seq_counter = next_seq;
+        *ctrl_elems = n_u32 * 2u;
+        __threadfence_system();
+        st_release_sys_u32(ctrl_doorbell, next_seq);
+        s_aborted = rdma_wait_seq_or_abort(ctrl_done, next_seq, ctrl_abort);
+    }
+    __syncthreads();
+    if (s_aborted != 0u) return;
+    for (uint32_t i = tid; i < n_u32; i += blockDim.x) {
+        uint32_t rv;
+        asm volatile("ld.global.cv.u32 %0, [%1];" : "=r"(rv) : "l"(rbuf + i) : "memory");
+        dst[peer_off + i] = rv;
+    }
+}
+
+void launch_rdma_exchange_u32(const uint32_t* src, uint32_t* dst, uint32_t n_u32, uint32_t tp_rank,
+                              uint16_t* send_arena, const uint16_t* recv_arena,
+                              uint32_t slot_elems, uint32_t slot_mask,
+                              uint32_t* d_seq_counter, uint32_t* ctrl_elems,
+                              uint32_t* ctrl_doorbell, const uint32_t* ctrl_done,
+                              const uint32_t* ctrl_abort, cudaStream_t stream) {
+    if (n_u32 == 0u) return;
+    k_rdma_exchange_u32<<<1, 128, 0, stream>>>(
+        src, dst, n_u32, tp_rank,
+        send_arena, recv_arena, slot_elems, slot_mask,
+        d_seq_counter, ctrl_elems, ctrl_doorbell, ctrl_done, ctrl_abort);
+}
+
 __global__ void k_ds_dspark_confidence_f16(const float* __restrict__ h_norm,
                                            const uint16_t* __restrict__ markov_w1_bf16,
                                            const uint16_t* __restrict__ conf_w_f16,
@@ -11453,6 +11507,248 @@ void launch_cold_moe_remap_ids(const int32_t* topk_ids, const int32_t* expert_to
         topk_ids, expert_to_slot, out_hot_ids, out_cold_flag, layer_hit_counts,
         n_slots, n_experts, out_dyn_ids, n_hot, out_dyn_hit_count, out_dyn_slot_hits,
         out_first_miss_layer, layer_idx);
+}
+
+__global__ void k_ds_markov_bias_add_i8(const float* __restrict__ base_logits,
+                                        const uint16_t* __restrict__ W1,
+                                        const int8_t* __restrict__ W2_i8,
+                                        const float* __restrict__ W2_scale,
+                                        const int32_t* __restrict__ prev_tok_buf,
+                                        float* __restrict__ out_logits,
+                                        uint32_t V, uint32_t R, uint32_t V_w1) {
+    __shared__ float s_w1[512];
+    __shared__ int32_t s_w1_i8[128];
+    __shared__ float s_w1_sc;
+    __shared__ float s_max[4];
+
+    int32_t prev = prev_tok_buf[0];
+    uint32_t pt = (prev >= 0 && (uint32_t)prev < V_w1) ? (uint32_t)prev : 0u;
+    const uint16_t* w1p = W1 + (size_t)pt * R;
+
+    uint32_t warp = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    float amax = 0.0f;
+    for (uint32_t r = threadIdx.x; r < R; r += blockDim.x) {
+        float fv = __uint_as_float((uint32_t)w1p[r] << 16);
+        s_w1[r] = fv;
+        amax = fmaxf(amax, fabsf(fv));
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+    }
+    if (lane == 0u) s_max[warp] = amax;
+    __syncthreads();
+    if (threadIdx.x == 0u) {
+        float m = fmaxf(fmaxf(s_max[0], s_max[1]), fmaxf(s_max[2], s_max[3]));
+        s_w1_sc = (m > 0.0f) ? (m / 127.0f) : 0.0f;
+    }
+    __syncthreads();
+    float inv_sc = (s_w1_sc > 0.0f) ? (1.0f / s_w1_sc) : 0.0f;
+    uint32_t r4 = R >> 2;
+    for (uint32_t i = threadIdx.x; i < r4; i += blockDim.x) {
+        uint32_t rb = i << 2;
+        int32_t q0 = max(-127, min(127, __float2int_rn(s_w1[rb + 0u] * inv_sc)));
+        int32_t q1 = max(-127, min(127, __float2int_rn(s_w1[rb + 1u] * inv_sc)));
+        int32_t q2 = max(-127, min(127, __float2int_rn(s_w1[rb + 2u] * inv_sc)));
+        int32_t q3 = max(-127, min(127, __float2int_rn(s_w1[rb + 3u] * inv_sc)));
+        s_w1_i8[i] = (int32_t)(((uint32_t)(uint8_t)(int8_t)q0) |
+                               ((uint32_t)(uint8_t)(int8_t)q1 << 8) |
+                               ((uint32_t)(uint8_t)(int8_t)q2 << 16) |
+                               ((uint32_t)(uint8_t)(int8_t)q3 << 24));
+    }
+    __syncthreads();
+
+    uint32_t sub = threadIdx.x >> 3;
+    uint32_t sl = threadIdx.x & 7u;
+    uint32_t v = blockIdx.x * 16u + sub;
+    if (v >= V) return;
+    const int32_t* w2p = reinterpret_cast<const int32_t*>(W2_i8 + (size_t)v * R);
+    int32_t acc = 0;
+    for (uint32_t i = sl; i < r4; i += 8u) {
+        acc = __dp4a(s_w1_i8[i], w2p[i], acc);
+    }
+    #pragma unroll
+    for (int off = 4; off > 0; off >>= 1) {
+        acc += __shfl_xor_sync(0xFFFFFFFFu, acc, off);
+    }
+    if (sl == 0u) {
+        out_logits[v] = base_logits[v] + (float)acc * (s_w1_sc * W2_scale[v]);
+    }
+}
+
+void launch_markov_bias_add_i8(const float* base_logits, const uint16_t* w1_bf16,
+                               const int8_t* w2_i8, const float* w2_scale,
+                               const int32_t* prev_tok_buf, float* out_logits,
+                               uint32_t vocab_size, uint32_t rank, cudaStream_t stream,
+                               uint32_t w1_vocab_size) {
+    if (vocab_size == 0u || rank == 0u) return;
+    uint32_t v_w1 = w1_vocab_size ? w1_vocab_size : vocab_size;
+    k_ds_markov_bias_add_i8<<<(vocab_size + 15u) / 16u, 128, 0, stream>>>(
+        base_logits, w1_bf16, w2_i8, w2_scale, prev_tok_buf, out_logits, vocab_size, rank, v_w1);
+}
+
+__global__ void k_ds_pack_topk_rows(const uint32_t* __restrict__ d_sums_u32,
+                                    const DsparkSampledCand* __restrict__ d_cands,
+                                    uint32_t cand_stride,
+                                    DsparkTopKShardRow* __restrict__ d_out_rows,
+                                    uint32_t M) {
+    uint32_t m = blockIdx.x;
+    if (m >= M) return;
+    uint32_t tid = threadIdx.x;
+    DsparkTopKShardRow& dst = d_out_rows[m];
+    const uint32_t* sp = d_sums_u32 + (size_t)m * 4u;
+    int32_t cnt = (int32_t)sp[3];
+    if (cnt < 0) cnt = 0;
+    if (cnt > kDsparkSampledMaxK) cnt = kDsparkSampledMaxK;
+    if (tid == 0u) {
+        dst.local_max = __uint_as_float(sp[0]);
+        dst.local_sum = __uint_as_float(sp[1]);
+        dst.u_bound = __uint_as_float(sp[2]);
+        dst.count = cnt;
+    }
+    if (tid < (uint32_t)kDsparkSampledMaxK) {
+        if ((int32_t)tid < cnt) {
+            dst.cands[tid] = d_cands[(size_t)m * cand_stride + tid];
+        } else {
+            dst.cands[tid] = {0.0f, 0};
+        }
+    }
+}
+
+void launch_dspark_pack_topk_rows(const void* d_sums, const void* d_cands, uint32_t cand_stride,
+                                  DsparkTopKShardRow* d_out_rows, uint32_t M, cudaStream_t stream) {
+    if (M == 0u) return;
+    k_ds_pack_topk_rows<<<M, 64, 0, stream>>>(
+        reinterpret_cast<const uint32_t*>(d_sums),
+        reinterpret_cast<const DsparkSampledCand*>(d_cands),
+        cand_stride, d_out_rows, M);
+}
+
+__global__ void k_ds_sampled_verify_prepare_draft(
+    const DsparkTopKShardRow* __restrict__ d_shards_ag,
+    int num_shards,
+    int T,
+    int vocab_size,
+    float temp,
+    float top_p,
+    int top_k,
+    uint64_t step_seed,
+    const DsparkDist* __restrict__ d_draft_q,
+    const int32_t* __restrict__ d_verify_in,
+    int32_t* __restrict__ d_out_emitted,
+    int32_t* __restrict__ d_pos_slot,
+    int32_t* __restrict__ d_markov_toks,
+    int32_t* __restrict__ d_embed_toks,
+    DsparkChainedSampledResult* __restrict__ d_res,
+    int32_t start_pos,
+    int32_t slot_id,
+    uint32_t next_B,
+    int32_t mask_token_id) {
+    __shared__ DsparkDist s_target_p[kDsparkSampledMaxDraft];
+    int rows = (T > kDsparkSampledMaxDraft) ? kDsparkSampledMaxDraft : T;
+    if ((int)threadIdx.x < rows) {
+        int r = (int)threadIdx.x;
+        const DsparkTopKShardRow* ptrs[2];
+        ptrs[0] = d_shards_ag + r;
+        ptrs[1] = (num_shards > 1) ? (d_shards_ag + T + r) : nullptr;
+        dspark_merge_shards_topk_topp(ptrs, num_shards, vocab_size, temp, top_p, top_k, s_target_p[r]);
+    }
+    __syncwarp();
+    if (threadIdx.x != 0u) return;
+    int cur_k = (rows > 0) ? (rows - 1) : 0;
+    DsparkVerifySampledOut vout = dspark_verify_rejection_sample(
+        s_target_p, d_draft_q, d_verify_in + 1, cur_k, step_seed);
+    int32_t emitted = vout.accepted + 1;
+    d_out_emitted[0] = emitted;
+    d_out_emitted[1] = 1;
+    d_out_emitted[2] = 0;
+    d_pos_slot[0] = start_pos + emitted;
+    d_pos_slot[1] = slot_id;
+    d_markov_toks[0] = vout.bonus_tok;
+    if (next_B > 0u) {
+        d_embed_toks[0] = vout.bonus_tok;
+        for (uint32_t i = 1u; i < next_B; ++i) {
+            d_embed_toks[i] = mask_token_id;
+        }
+    }
+    if (d_res) {
+        d_res->accepted = vout.accepted;
+        d_res->bonus_tok = vout.bonus_tok;
+        d_res->emitted = emitted;
+    }
+}
+
+void launch_dspark_sampled_verify_prepare_draft(
+    const DsparkTopKShardRow* d_shards_ag,
+    int num_shards,
+    int T,
+    int vocab_size,
+    float temp,
+    float top_p,
+    int top_k,
+    uint64_t step_seed,
+    const DsparkDist* d_draft_q,
+    const int32_t* d_verify_in,
+    int32_t* d_out_emitted,
+    int32_t* d_pos_slot,
+    int32_t* d_markov_toks,
+    int32_t* d_embed_toks,
+    DsparkChainedSampledResult* d_res,
+    int32_t start_pos,
+    int32_t slot_id,
+    uint32_t next_B,
+    int32_t mask_token_id,
+    cudaStream_t stream) {
+    k_ds_sampled_verify_prepare_draft<<<1, 32, 0, stream>>>(
+        d_shards_ag, num_shards, T, vocab_size, temp, top_p, top_k, step_seed,
+        d_draft_q, d_verify_in, d_out_emitted, d_pos_slot, d_markov_toks, d_embed_toks,
+        d_res, start_pos, slot_id, next_B, mask_token_id);
+}
+
+__global__ void k_ds_sampled_markov_step(
+    const DsparkTopKShardRow* __restrict__ d_shards_ag,
+    int num_shards,
+    int vocab_size,
+    float temp,
+    float top_p,
+    int top_k,
+    uint64_t step_seed,
+    uint32_t step_i,
+    DsparkDist* __restrict__ d_draft_q,
+    int32_t* __restrict__ d_markov_toks,
+    DsparkChainedSampledResult* __restrict__ d_res) {
+    __shared__ DsparkDist s_qi;
+    if (threadIdx.x != 0u) return;
+    const DsparkTopKShardRow* ptrs[2];
+    ptrs[0] = d_shards_ag;
+    ptrs[1] = (num_shards > 1) ? (d_shards_ag + 1) : nullptr;
+    dspark_merge_shards_topk_topp(ptrs, num_shards, vocab_size, temp, top_p, top_k, s_qi);
+    d_draft_q[step_i] = s_qi;
+    double u = dspark_rng_uniform01(step_seed, 1u, step_i);
+    int32_t tok = dspark_sample_from_dist(s_qi, u);
+    d_markov_toks[step_i + 1u] = tok;
+    if (d_res && step_i < (uint32_t)kDsparkSampledMaxDraft) {
+        d_res->next_drafts[step_i] = tok;
+    }
+}
+
+void launch_dspark_sampled_markov_step(
+    const DsparkTopKShardRow* d_shards_ag,
+    int num_shards,
+    int vocab_size,
+    float temp,
+    float top_p,
+    int top_k,
+    uint64_t step_seed,
+    uint32_t step_i,
+    DsparkDist* d_draft_q,
+    int32_t* d_markov_toks,
+    DsparkChainedSampledResult* d_res,
+    cudaStream_t stream) {
+    k_ds_sampled_markov_step<<<1, 32, 0, stream>>>(
+        d_shards_ag, num_shards, vocab_size, temp, top_p, top_k, step_seed, step_i,
+        d_draft_q, d_markov_toks, d_res);
 }
 
 }

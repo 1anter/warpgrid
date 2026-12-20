@@ -81,6 +81,12 @@ struct DeepSeekV41Model : public ModelBackend {
     bool forward_verify_commit_draft(const int32_t* h_verify_in, int T, int start_pos, int next_B,
                                      int32_t* h_verify_out, int32_t* h_next_drafts,
                                      float* h_next_probs, int slot_id = 0) override;
+    bool forward_verify_commit_draft_sampled(
+        const int32_t* h_verify_in, int T, int start_pos, int next_B,
+        float temp, float top_p, int top_k, uint64_t step_seed,
+        const DraftTokenDist* h_init_q,
+        SpecVerifyResult* h_verify_out, int32_t* h_next_drafts,
+        int slot_id = 0) override;
     bool supports_dspark_tree() const override;
     void draft_tokens_tree_candidates(int32_t anchor_tok, int anchor_pos, int B,
                                       int32_t* h_main_drafts, float* h_main_probs,

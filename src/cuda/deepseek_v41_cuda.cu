@@ -1021,6 +1021,23 @@ struct DeepSeekV41Model::Impl {
     int chained_draft_B = 0;
     int32_t* chained_next_drafts_out = nullptr;
     float* chained_next_probs_out = nullptr;
+    DsparkTopKShardRow* d_topk_local = nullptr;
+    DsparkTopKShardRow* d_topk_ag = nullptr;
+    DsparkDist* d_draft_q = nullptr;
+    DsparkChainedSampledResult* d_sampled_chain_res = nullptr;
+    DsparkChainedSampledResult* h_sampled_chain_res_pin = nullptr;
+    DsparkDist* h_init_q_pin = nullptr;
+    bool d_draft_q_valid = false;
+    int d_draft_q_slot = -1;
+    int d_draft_q_count = 0;
+    bool chained_sampled_active = false;
+    float chained_sampled_temp = 0.0f;
+    float chained_sampled_top_p = 1.0f;
+    int chained_sampled_top_k = 0;
+    uint64_t chained_sampled_seed = 0;
+    bool chained_sampled_has_init_q = false;
+    SpecVerifyResult* chained_sampled_verify_out = nullptr;
+    int32_t* chained_sampled_next_drafts_out = nullptr;
     bool workers_local_embed = false;
     int32_t* h_pos_slot_pin = nullptr;
     int32_t* h_batch_slots_pin = nullptr;
@@ -1212,6 +1229,8 @@ struct DeepSeekV41Model::Impl {
         if (h_tree_parent_pin) cudaFreeHost(h_tree_parent_pin);
         if (h_sampled_sums_pin) cudaFreeHost(h_sampled_sums_pin);
         if (h_sampled_cands_pin) cudaFreeHost(h_sampled_cands_pin);
+        if (h_sampled_chain_res_pin) cudaFreeHost(h_sampled_chain_res_pin);
+        if (h_init_q_pin) cudaFreeHost(h_init_q_pin);
         if (ev_shexp_start) cudaEventDestroy(ev_shexp_start);
         if (ev_shexp_done) cudaEventDestroy(ev_shexp_done);
         if (ev_worker_h2d_done) cudaEventDestroy(ev_worker_h2d_done);
@@ -5100,6 +5119,11 @@ struct DeepSeekV41Model::Impl {
             dspark_precommitted_pos = -1;
             dspark_precommitted_slot = -1;
         }
+        if (d_draft_q_slot == slot_id) {
+            d_draft_q_valid = false;
+            d_draft_q_slot = -1;
+            d_draft_q_count = 0;
+        }
         dspark_batch_precommitted_B = 0;
         if (dspark.loaded && dspark.n_swa > 0) {
             size_t ds_slot_elems = (size_t)dspark.n_swa * (size_t)dspark.head_dim;
@@ -6507,6 +6531,12 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
     cuda_check(cudaHostAlloc(&impl_->h_tree_mask_pin, 8 * sizeof(uint8_t), cudaHostAllocDefault), "cudaHostAlloc tree_mask");
     impl_->d_sampled_sums = impl_->alloc_dev<SampledRowSummary>(32u);
     impl_->d_sampled_cands = impl_->alloc_dev<SampledCand>(32u * (size_t)kSampledVerifyMaxCand);
+    impl_->d_topk_local = impl_->alloc_dev<DsparkTopKShardRow>((size_t)kDsparkSampledMaxDraft);
+    impl_->d_topk_ag = impl_->alloc_dev<DsparkTopKShardRow>((size_t)std::max(2, tp_size) * (size_t)kDsparkSampledMaxDraft);
+    impl_->d_draft_q = impl_->alloc_dev<DsparkDist>((size_t)kDsparkSampledMaxDraft);
+    impl_->d_sampled_chain_res = impl_->alloc_dev<DsparkChainedSampledResult>(1u);
+    cuda_check(cudaHostAlloc(&impl_->h_sampled_chain_res_pin, sizeof(DsparkChainedSampledResult), cudaHostAllocDefault), "cudaHostAlloc sampled_chain_res");
+    cuda_check(cudaHostAlloc(&impl_->h_init_q_pin, (size_t)kDsparkSampledMaxDraft * sizeof(DsparkDist), cudaHostAllocDefault), "cudaHostAlloc init_q");
     if (impl_->lm_head_tp) {
         impl_->d_sampled_sums_ag = impl_->alloc_dev<SampledRowSummary>((size_t)tp_size * 32u);
         impl_->d_sampled_cands_ag = impl_->alloc_dev<SampledCand>((size_t)tp_size * 32u * (size_t)kSampledVerifyMaxCand);
@@ -7296,6 +7326,37 @@ void DeepSeekV41Model::run_tp_worker() {
                     forward_verify_commit_draft(toks.data(), cmd.T, cmd.start_pos, next_B, nullptr, nullptr, nullptr, cmd.slot_id);
                 }
             }
+        } else if (cmd.op == DsTpOp::ForwardVerifyCommitDraftSampled) {
+            if (cmd.T >= 2 && cmd.T <= kDsparkSampledMaxDraft && toks.size() >= (size_t)(cmd.T + 1)) {
+                int next_B = toks[(size_t)cmd.T];
+                bool has_init_q = (cmd.encoder_only != 0);
+                if (has_init_q) {
+                    impl_->comm.ctrl.recv_bytes(impl_->h_init_q_pin, (size_t)(cmd.T - 1) * sizeof(DsparkDist));
+                }
+                impl_->lm_head_mode = 2;
+                impl_->chained_sampled_active = true;
+                impl_->chained_draft_B = next_B;
+                impl_->chained_sampled_temp = cmd.temp;
+                impl_->chained_sampled_top_p = cmd.top_p;
+                impl_->chained_sampled_top_k = cmd.top_k;
+                impl_->chained_sampled_seed = cmd.step_seed;
+                impl_->chained_sampled_has_init_q = has_init_q;
+                impl_->chained_sampled_verify_out = nullptr;
+                impl_->chained_sampled_next_drafts_out = nullptr;
+                try {
+                    forward_and_greedy(toks.data(), cmd.T, cmd.start_pos, cmd.slot_id);
+                } catch (...) {
+                    impl_->lm_head_mode = 0;
+                    impl_->chained_sampled_active = false;
+                    impl_->chained_draft_B = 0;
+                    impl_->chained_sampled_has_init_q = false;
+                    throw;
+                }
+                impl_->lm_head_mode = 0;
+                impl_->chained_sampled_active = false;
+                impl_->chained_draft_B = 0;
+                impl_->chained_sampled_has_init_q = false;
+            }
         } else if (cmd.op == DsTpOp::CompactTreeKv) {
             if (toks.size() >= 2u) {
                 int dst_off = (toks.size() >= 3u) ? toks[2] : 1;
@@ -7744,7 +7805,24 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
     }
     if (tp_size > 1 && tp_rank == 0 && !bp.active) {
         DsTpStepCmd cmd{};
-        if (impl_->lm_head_mode == 2 && impl_->chained_draft_B > 0) {
+        if (impl_->lm_head_mode == 2 && impl_->chained_sampled_active) {
+            cmd.op = DsTpOp::ForwardVerifyCommitDraftSampled;
+            cmd.T = T;
+            cmd.start_pos = start_pos;
+            cmd.slot_id = slot_id;
+            cmd.step_seed = impl_->chained_sampled_seed;
+            cmd.temp = impl_->chained_sampled_temp;
+            cmd.top_p = impl_->chained_sampled_top_p;
+            cmd.top_k = impl_->chained_sampled_top_k;
+            cmd.encoder_only = impl_->chained_sampled_has_init_q ? 1 : 0;
+            int32_t payload[16];
+            for (int i = 0; i < T; ++i) payload[i] = h_tokens[i];
+            payload[T] = impl_->chained_draft_B;
+            impl_->comm.ctrl.broadcast_cmd(cmd, payload, T + 1);
+            if (impl_->chained_sampled_has_init_q && T > 1) {
+                impl_->comm.ctrl.broadcast_bytes(impl_->h_init_q_pin, (size_t)(T - 1) * sizeof(DsparkDist));
+            }
+        } else if (impl_->lm_head_mode == 2 && impl_->chained_draft_B > 0) {
             cmd.op = DsTpOp::ForwardVerifyCommitDraft;
             cmd.T = T;
             cmd.start_pos = start_pos;
@@ -8523,6 +8601,157 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
                     }
                 }
             };
+            if (impl_->lm_head_mode == 2 && impl_->chained_sampled_active) {
+                static_assert(sizeof(SampledRowSummary) == 16, "SampledRowSummary must be 16 bytes");
+                static_assert(sizeof(SampledCand) == sizeof(DsparkSampledCand), "SampledCand layout mismatch");
+                auto& ds = impl_->dspark;
+                int next_B = impl_->chained_draft_B;
+                uint32_t V = (uint32_t)cfg.vocab_size;
+                int cur_k = T - 1;
+                std::memcpy(impl_->h_verify_in_pin, h_tokens, (size_t)T * sizeof(int32_t));
+                cudaMemcpyAsync(impl_->d_verify_in, impl_->h_verify_in_pin, (size_t)T * sizeof(int32_t), cudaMemcpyHostToDevice, impl_->stream);
+                if (impl_->chained_sampled_has_init_q && cur_k > 0) {
+                    cudaMemcpyAsync(impl_->d_draft_q, impl_->h_init_q_pin, (size_t)cur_k * sizeof(DsparkDist), cudaMemcpyHostToDevice, impl_->stream);
+                }
+                if (tp_size > 1 && tp_rank > 0) {
+                    cudaEventRecord(impl_->ev_worker_h2d_done, impl_->stream);
+                    impl_->worker_h2d_pending = true;
+                }
+
+                SampledVerifyExtractArgs sargs{};
+                fill_verify_row_args(sargs, 0, cur_k, nullptr, impl_->chained_sampled_temp, impl_->chained_sampled_top_p, nullptr, impl_->chained_sampled_top_k);
+                const float* verify_logits = impl_->lm_head_tp ? impl_->b_logits_local : ds.b_logits_blk;
+                int vocab_local = impl_->lm_head_tp ? (int)impl_->lm_head_local_v : cfg.vocab_size;
+                int vocab_off = impl_->lm_head_tp ? (tp_rank * (int)impl_->lm_head_local_v) : 0;
+                launch_sampled_verify_extract(
+                    verify_logits, impl_->d_sampled_sums, impl_->d_sampled_cands,
+                    T, 0, vocab_local, vocab_off, cfg.vocab_size, 0.0f, sargs, impl_->stream);
+
+                const int num_shards = impl_->lm_head_tp ? tp_size : 1;
+                DsparkTopKShardRow* verify_shards_dst = (num_shards == 1) ? impl_->d_topk_ag : impl_->d_topk_local;
+                cuda_gguf::launch_dspark_pack_topk_rows(
+                    impl_->d_sampled_sums, impl_->d_sampled_cands, (uint32_t)kSampledVerifyMaxCand,
+                    verify_shards_dst, (uint32_t)T, impl_->stream);
+                if (num_shards == 2) {
+#ifdef WARPGRID_USE_IBVERBS
+                    impl_->check_rdma_ok();
+                    uint32_t n_u32 = (uint32_t)((size_t)T * (sizeof(DsparkTopKShardRow) / sizeof(uint32_t)));
+                    cuda_gguf::launch_rdma_exchange_u32(
+                        reinterpret_cast<const uint32_t*>(impl_->d_topk_local),
+                        reinterpret_cast<uint32_t*>(impl_->d_topk_ag),
+                        n_u32, (uint32_t)tp_rank,
+                        impl_->comm.rdma.send_dev(), impl_->comm.rdma.recv_dev(),
+                        DsTpRdmaAllReduce::kSlotElems, DsTpRdmaAllReduce::kSlotMask,
+                        impl_->comm.rdma.seq_dev(), impl_->comm.rdma.ctrl_elems_dev(),
+                        impl_->comm.rdma.ctrl_doorbell_dev(), impl_->comm.rdma.ctrl_done_dev(),
+                        impl_->comm.rdma.ctrl_abort_dev(), impl_->stream);
+#endif
+                }
+
+                cuda_gguf::launch_dspark_sampled_verify_prepare_draft(
+                    impl_->d_topk_ag, num_shards, T, cfg.vocab_size,
+                    impl_->chained_sampled_temp, impl_->chained_sampled_top_p, impl_->chained_sampled_top_k,
+                    impl_->chained_sampled_seed, impl_->d_draft_q, impl_->d_verify_in,
+                    impl_->d_verify_emitted, impl_->d_pos_slot, ds.b_markov_toks, impl_->d_embed_toks,
+                    impl_->d_sampled_chain_res, start_pos, slot_id, (uint32_t)next_B, ds.mask_token_id, impl_->stream);
+
+                size_t slot_ring_off = (size_t)slot_id * (size_t)ds.n_swa * (size_t)ds.head_dim;
+                for (int il = 0; il < ds.num_layers; ++il) {
+                    const float* src_kv = ds.b_precommit_kv + (size_t)il * Impl::kPrecommitCap * (size_t)ds.head_dim;
+                    cuda_gguf::launch_dspark_kv_ring_write_dcount(
+                        src_kv, ds.kv_rings[(size_t)il] + slot_ring_off, impl_->d_verify_emitted,
+                        (uint32_t)T, (uint32_t)start_pos, (uint32_t)ds.n_swa, (uint32_t)ds.head_dim, impl_->stream);
+                }
+
+                if (next_B > 0) {
+                    cuda_gguf::launch_embed_bf16_to_f32(
+                        impl_->d_embed_bf16, impl_->d_embed_toks, impl_->b_hidden,
+                        (uint32_t)next_B, (uint32_t)D, V, impl_->stream);
+                    if (ds.tp_sharded) impl_->check_rdma_ok();
+                    cuda_check(cudaGraphLaunch(impl_->draft_graphs[next_B], impl_->stream), "chained_sampled_draft_graph_launch");
+                    if (impl_->lm_head_tp && ds.markov_tp) {
+                        impl_->run_draft_lm_head_local((uint32_t)next_B, (uint32_t)D);
+                    }
+                    const uint16_t* w1 = reinterpret_cast<const uint16_t*>(ds.markov_w1.ptr);
+                    const uint16_t* w2 = reinterpret_cast<const uint16_t*>(ds.markov_w2.ptr);
+                    const bool use_i8_markov = (ds.markov_w2_i8 != nullptr && ds.markov_w2_scale != nullptr &&
+                                                ds.markov_rank <= 512 && (ds.markov_rank & 15) == 0 &&
+                                                ((reinterpret_cast<uintptr_t>(ds.markov_w2_i8) & 15u) == 0u));
+                    const float* base_draft_logits = impl_->lm_head_tp ? impl_->b_logits_local : ds.b_logits_blk;
+                    float* markov_out_logits = impl_->lm_head_tp ? impl_->b_logits_ag : ds.b_markov_logits;
+                    SampledVerifyExtractArgs margs{};
+                    fill_verify_row_args(margs, 0, 0, nullptr, impl_->chained_sampled_temp, impl_->chained_sampled_top_p, nullptr, impl_->chained_sampled_top_k);
+                    DsparkTopKShardRow* m_shards_dst = (num_shards == 1) ? impl_->d_topk_ag : impl_->d_topk_local;
+                    for (int i = 0; i < next_B; ++i) {
+                        const float* row_base = base_draft_logits + (size_t)i * (size_t)vocab_local;
+                        if (use_i8_markov) {
+                            cuda_gguf::launch_markov_bias_add_i8(
+                                row_base, w1, ds.markov_w2_i8, ds.markov_w2_scale,
+                                ds.b_markov_toks + i, markov_out_logits,
+                                (uint32_t)vocab_local, (uint32_t)ds.markov_rank, impl_->stream, V);
+                        } else {
+                            cuda_gguf::launch_markov_bias_add_bf16(
+                                row_base, w1, w2,
+                                ds.b_markov_toks + i, markov_out_logits,
+                                (uint32_t)vocab_local, (uint32_t)ds.markov_rank, impl_->stream, V);
+                        }
+                        launch_sampled_verify_extract(
+                            markov_out_logits, impl_->d_sampled_sums, impl_->d_sampled_cands,
+                            1, 0, vocab_local, vocab_off, cfg.vocab_size, 0.0f, margs, impl_->stream);
+                        cuda_gguf::launch_dspark_pack_topk_rows(
+                            impl_->d_sampled_sums, impl_->d_sampled_cands, (uint32_t)kSampledVerifyMaxCand,
+                            m_shards_dst, 1u, impl_->stream);
+                        if (num_shards == 2) {
+#ifdef WARPGRID_USE_IBVERBS
+                            impl_->check_rdma_ok();
+                            uint32_t n_u32 = (uint32_t)(sizeof(DsparkTopKShardRow) / sizeof(uint32_t));
+                            cuda_gguf::launch_rdma_exchange_u32(
+                                reinterpret_cast<const uint32_t*>(impl_->d_topk_local),
+                                reinterpret_cast<uint32_t*>(impl_->d_topk_ag),
+                                n_u32, (uint32_t)tp_rank,
+                                impl_->comm.rdma.send_dev(), impl_->comm.rdma.recv_dev(),
+                                DsTpRdmaAllReduce::kSlotElems, DsTpRdmaAllReduce::kSlotMask,
+                                impl_->comm.rdma.seq_dev(), impl_->comm.rdma.ctrl_elems_dev(),
+                                impl_->comm.rdma.ctrl_doorbell_dev(), impl_->comm.rdma.ctrl_done_dev(),
+                                impl_->comm.rdma.ctrl_abort_dev(), impl_->stream);
+#endif
+                        }
+                        cuda_gguf::launch_dspark_sampled_markov_step(
+                            impl_->d_topk_ag, num_shards, cfg.vocab_size,
+                            impl_->chained_sampled_temp, impl_->chained_sampled_top_p, impl_->chained_sampled_top_k,
+                            impl_->chained_sampled_seed, (uint32_t)i,
+                            impl_->d_draft_q, ds.b_markov_toks, impl_->d_sampled_chain_res, impl_->stream);
+                    }
+                    impl_->d_draft_q_valid = true;
+                    impl_->d_draft_q_slot = slot_id;
+                    impl_->d_draft_q_count = next_B;
+                } else {
+                    impl_->d_draft_q_valid = false;
+                    impl_->d_draft_q_slot = -1;
+                    impl_->d_draft_q_count = 0;
+                }
+
+                if (tp_size > 1 && tp_rank > 0) {
+                    impl_->check_rdma_ok();
+                    return 0;
+                }
+                cuda_check(cudaMemcpyAsync(impl_->h_sampled_chain_res_pin, impl_->d_sampled_chain_res,
+                                           sizeof(DsparkChainedSampledResult), cudaMemcpyDeviceToHost, impl_->stream),
+                           "copy_chained_sampled_res");
+                cuda_check(cudaStreamSynchronize(impl_->stream), "forward_verify_chained_sampled_sync");
+                impl_->check_rdma_ok();
+                if (impl_->chained_sampled_verify_out) {
+                    impl_->chained_sampled_verify_out->accepted = impl_->h_sampled_chain_res_pin->accepted;
+                    impl_->chained_sampled_verify_out->next_token = impl_->h_sampled_chain_res_pin->bonus_tok;
+                }
+                if (impl_->chained_sampled_next_drafts_out && next_B > 0) {
+                    for (int i = 0; i < next_B; ++i) {
+                        impl_->chained_sampled_next_drafts_out[i] = impl_->h_sampled_chain_res_pin->next_drafts[i];
+                    }
+                }
+                impl_->maybe_flush_expert_profile(false);
+                return impl_->h_sampled_chain_res_pin->bonus_tok;
+            }
             if (impl_->lm_head_mode == 2 && impl_->chained_draft_B > 0) {
                 auto& ds = impl_->dspark;
                 int next_B = impl_->chained_draft_B;
@@ -12217,6 +12446,101 @@ bool DeepSeekV41Model::forward_verify_commit_draft(const int32_t* h_verify_in, i
     impl_->chained_draft_B = 0;
     impl_->chained_next_drafts_out = nullptr;
     impl_->chained_next_probs_out = nullptr;
+    return true;
+}
+
+bool DeepSeekV41Model::forward_verify_commit_draft_sampled(
+    const int32_t* h_verify_in, int T, int start_pos, int next_B,
+    float temp, float top_p, int top_k, uint64_t step_seed,
+    const DraftTokenDist* h_init_q,
+    SpecVerifyResult* h_verify_out, int32_t* h_next_drafts,
+    int slot_id) {
+    auto& ds = impl_->dspark;
+    if (!ds.loaded || impl_->graphs_disabled || profile_stages || cfg.head_dim != 512 ||
+        impl_->d_embed_bf16 == nullptr || ds.b_precommit_kv == nullptr) return false;
+    if (T < 2 || T > kDsparkSampledMaxDraft || next_B < 0 || next_B > ds.block_size ||
+        next_B > kDsparkSampledMaxDraft || slot_id < 0 || slot_id >= max_slots) return false;
+    if (temp <= 0.0f || top_k < 1 || top_k > kDsparkSampledMaxK) return false;
+    if (tp_size < 1 || tp_size > 2) return false;
+    if (tp_size == 1 && impl_->lm_head_tp) return false;
+    if (tp_size == 2) {
+        if (!ds.tp_sharded || !impl_->lm_head_tp || !ds.markov_tp) return false;
+#ifdef WARPGRID_USE_IBVERBS
+        if (!impl_->comm.rdma.active()) return false;
+        size_t need_elems = (size_t)T * (sizeof(DsparkTopKShardRow) / sizeof(uint16_t));
+        if (need_elems > (size_t)impl_->comm.rdma.max_elems()) return false;
+#else
+        return false;
+#endif
+    }
+    if (!ds.fc.is_exl3() || ds.fc.cols > 3u * (uint32_t)cfg.hidden_size || ds.n_swa <= 0) return false;
+    for (int il = 0; il < ds.num_layers; ++il) {
+        if (!ds.layers[(size_t)il].wkv.is_exl3()) return false;
+    }
+    uint32_t topk_cap = (uint32_t)std::max(1, cfg.index_topk);
+    bool skip_indexer = (start_pos + T <= (int)topk_cap);
+    uint32_t gkey = ((uint32_t)T * 4u + 2u) * 2u + (skip_indexer ? 1u : 0u);
+    if (impl_->fwd_graphs.find(gkey) == impl_->fwd_graphs.end()) return false;
+    if (next_B > 0 && impl_->draft_graphs.find(next_B) == impl_->draft_graphs.end()) return false;
+    int cur_k = T - 1;
+    if (h_init_q == nullptr) {
+        if (!impl_->d_draft_q_valid || impl_->d_draft_q_slot != slot_id || impl_->d_draft_q_count < cur_k) {
+            return false;
+        }
+    } else {
+        for (int i = 0; i < cur_k; ++i) {
+            DsparkDist dst{};
+            int cnt = std::clamp(h_init_q[i].count, 0, 16);
+            double sum = 0.0;
+            int out_n = 0;
+            for (int j = 0; j < cnt; ++j) {
+                if (h_init_q[i].probs[j] > 0.0f && std::isfinite(h_init_q[i].probs[j])) {
+                    dst.probs[out_n] = h_init_q[i].probs[j];
+                    dst.ids[out_n] = h_init_q[i].ids[j];
+                    sum += (double)h_init_q[i].probs[j];
+                    ++out_n;
+                }
+            }
+            if (out_n == 0 || sum <= 0.0) {
+                dst.count = 1;
+                dst.probs[0] = 1.0f;
+                dst.ids[0] = h_verify_in[i + 1];
+            } else {
+                dst.count = out_n;
+                double inv_s = 1.0 / sum;
+                for (int j = 0; j < out_n; ++j) dst.probs[j] = (float)((double)dst.probs[j] * inv_s);
+            }
+            impl_->h_init_q_pin[i] = dst;
+        }
+    }
+
+    impl_->lm_head_mode = 2;
+    impl_->chained_sampled_active = true;
+    impl_->chained_draft_B = next_B;
+    impl_->chained_sampled_temp = temp;
+    impl_->chained_sampled_top_p = top_p;
+    impl_->chained_sampled_top_k = top_k;
+    impl_->chained_sampled_seed = step_seed;
+    impl_->chained_sampled_has_init_q = (h_init_q != nullptr);
+    impl_->chained_sampled_verify_out = h_verify_out;
+    impl_->chained_sampled_next_drafts_out = h_next_drafts;
+    try {
+        forward_and_greedy(h_verify_in, T, start_pos, slot_id);
+    } catch (...) {
+        impl_->lm_head_mode = 0;
+        impl_->chained_sampled_active = false;
+        impl_->chained_draft_B = 0;
+        impl_->chained_sampled_has_init_q = false;
+        impl_->chained_sampled_verify_out = nullptr;
+        impl_->chained_sampled_next_drafts_out = nullptr;
+        throw;
+    }
+    impl_->lm_head_mode = 0;
+    impl_->chained_sampled_active = false;
+    impl_->chained_draft_B = 0;
+    impl_->chained_sampled_has_init_q = false;
+    impl_->chained_sampled_verify_out = nullptr;
+    impl_->chained_sampled_next_drafts_out = nullptr;
     return true;
 }
 

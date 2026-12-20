@@ -139,6 +139,7 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "../src/prefix_cache.hpp"
 #include "../src/safetensors.hpp"
 #include "../src/sampling.hpp"
+#include "../src/dspark_sampled_chain.hpp"
 #include "../src/ssd_prefix_cache.hpp"
 #include "../src/rank_cache.hpp"
 #include "../src/cache_reclaim.hpp"
@@ -28515,6 +28516,337 @@ int main(int argc, char** argv) {
             std::string emitted = msg["content"].as_str() + msg["reasoning_content"].as_str();
             EXPECT_EQ(emitted, "A");
         }
+    });
+    run_test("dspark_sampled_chain_merge_topk_topp_parity", []() {
+        auto make_shard = [](const std::vector<float>& logits, int vocab_offset, float temp, int top_k) {
+            ink::DsparkTopKShardRow row{};
+            float lmax = -1e38f;
+            for (float v : logits) if (v > lmax) lmax = v;
+            const double inv_t = 1.0 / (double)temp;
+            std::vector<std::pair<float, int32_t>> items;
+            items.reserve(logits.size());
+            double lsum = 0.0;
+            for (size_t i = 0; i < logits.size(); ++i) {
+                float w = std::exp((logits[i] - lmax) * (float)inv_t);
+                lsum += (double)w;
+                items.push_back({w, vocab_offset + (int32_t)i});
+            }
+            std::sort(items.begin(), items.end(), [](const auto& a, const auto& b) {
+                if (a.first != b.first) return a.first > b.first;
+                return a.second < b.second;
+            });
+            int k_loc = std::min((int)items.size(), top_k);
+            row.local_max = lmax;
+            row.local_sum = (float)lsum;
+            row.u_bound = 0.0f;
+            row.count = k_loc;
+            for (int j = 0; j < k_loc; ++j) {
+                row.cands[j] = {items[(size_t)j].first, items[(size_t)j].second};
+            }
+            return row;
+        };
+
+        std::mt19937 gen(424242u);
+        std::normal_distribution<float> nd(0.0f, 2.2f);
+        const int ks[] = {1, 20, 64};
+        const float ps[] = {1.0f, 0.95f, 0.8f, 0.0f};
+        const float temps[] = {0.6f, 1.0f};
+        for (int top_k : ks) {
+            for (float top_p : ps) {
+                for (float temp : temps) {
+                    const int V = 256;
+                    std::vector<float> s0(128), s1(128);
+                    for (int i = 0; i < 128; ++i) {
+                        s0[(size_t)i] = nd(gen);
+                        s1[(size_t)i] = nd(gen) + 0.35f;
+                    }
+                    s0[3] = 5.0f;
+                    s1[7] = 5.0f;
+                    auto r0 = make_shard(s0, 0, temp, top_k);
+                    auto r1 = make_shard(s1, 128, temp, top_k);
+
+                    const ink::DsparkTopKShardRow* ptrs2[2] = {&r0, &r1};
+                    ink::DsparkDist got{};
+                    ink::dspark_merge_shards_topk_topp(ptrs2, 2, V, temp, top_p, top_k, got);
+
+                    ink::SampledRowSummary sums[2] = {
+                        {r0.local_max, r0.local_sum, 0.0f, r0.count},
+                        {r1.local_max, r1.local_sum, 0.0f, r1.count},
+                    };
+                    ink::SampledCand c0[ink::kSampledVerifyMaxCand]{};
+                    ink::SampledCand c1[ink::kSampledVerifyMaxCand]{};
+                    for (int j = 0; j < r0.count; ++j) c0[j] = {r0.cands[j].weight, r0.cands[j].id};
+                    for (int j = 0; j < r1.count; ++j) c1[j] = {r1.cands[j].weight, r1.cands[j].id};
+                    const ink::SampledCand* cptrs[2] = {c0, c1};
+                    std::vector<std::pair<double, int32_t>> ref;
+                    bool ok = ink::build_filtered_distribution_from_shards(sums, cptrs, 2, V, temp, top_p, ref, top_k);
+                    EXPECT_TRUE(ok);
+                    EXPECT_EQ(got.count, (int32_t)ref.size());
+                    double psum = 0.0;
+                    for (int j = 0; j < got.count; ++j) {
+                        EXPECT_EQ(got.ids[j], ref[(size_t)j].second);
+                        EXPECT_TRUE(std::fabs((double)got.probs[j] - ref[(size_t)j].first) < 1e-5);
+                        psum += (double)got.probs[j];
+                    }
+                    EXPECT_TRUE(std::fabs(psum - 1.0) < 1e-5);
+
+                    const ink::DsparkTopKShardRow* ptrs1[1] = {&r0};
+                    ink::DsparkDist got1{};
+                    ink::dspark_merge_shards_topk_topp(ptrs1, 1, 128, temp, top_p, top_k, got1);
+                    std::vector<std::pair<double, int32_t>> ref1;
+                    const ink::SampledCand* cptr1[1] = {c0};
+                    EXPECT_TRUE(ink::build_filtered_distribution_from_shards(sums, cptr1, 1, 128, temp, top_p, ref1, top_k));
+                    EXPECT_EQ(got1.count, (int32_t)ref1.size());
+                    for (int j = 0; j < got1.count; ++j) {
+                        EXPECT_EQ(got1.ids[j], ref1[(size_t)j].second);
+                        EXPECT_TRUE(std::fabs((double)got1.probs[j] - ref1[(size_t)j].first) < 1e-5);
+                    }
+                }
+            }
+        }
+
+        std::vector<float> tie_logits = {2.0f, 2.0f};
+        auto tie_s0 = make_shard(std::vector<float>{2.0f}, 0, 1.0f, 2);
+        auto tie_s1 = make_shard(std::vector<float>{2.0f}, 1, 1.0f, 2);
+        const ink::DsparkTopKShardRow* tie_ptrs[2] = {&tie_s0, &tie_s1};
+        ink::DsparkDist tie_got{};
+        ink::dspark_merge_shards_topk_topp(tie_ptrs, 2, 2, 1.0f, 0.5f, 2, tie_got);
+        auto tie_ref = ink::build_filtered_distribution(tie_logits.data(), 2, 1.0f, 0.5f, 0.0f, -1, 0.0f, 2);
+        EXPECT_EQ(tie_got.count, (int32_t)tie_ref.size());
+        EXPECT_EQ(tie_got.count, 1);
+        EXPECT_EQ(tie_got.ids[0], tie_ref[0].second);
+        EXPECT_EQ(tie_got.ids[0], 0);
+    });
+    run_test("dspark_sampled_chain_rejection_invariance", []() {
+        ink::DsparkDist p{};
+        p.count = 5;
+        p.ids[0] = 10; p.probs[0] = 0.40f;
+        p.ids[1] = 20; p.probs[1] = 0.25f;
+        p.ids[2] = 30; p.probs[2] = 0.20f;
+        p.ids[3] = 40; p.probs[3] = 0.10f;
+        p.ids[4] = 50; p.probs[4] = 0.05f;
+
+        ink::DsparkDist q{};
+        q.count = 5;
+        q.ids[0] = 10; q.probs[0] = 0.20f;
+        q.ids[1] = 20; q.probs[1] = 0.45f;
+        q.ids[2] = 30; q.probs[2] = 0.15f;
+        q.ids[3] = 60; q.probs[3] = 0.15f;
+        q.ids[4] = 50; q.probs[4] = 0.05f;
+
+        double analytic_emit[70] = {};
+        double rej_mass = 0.0;
+        for (int j = 0; j < q.count; ++j) {
+            int32_t tok = q.ids[j];
+            double qv = (double)q.probs[j];
+            double pv = ink::dspark_dist_lookup_prob(p, tok);
+            double alpha = (qv > 0.0) ? std::min(1.0, pv / qv) : 0.0;
+            analytic_emit[tok] += qv * alpha;
+            rej_mass += qv * (1.0 - alpha);
+        }
+        double res_sum = 0.0;
+        for (int j = 0; j < p.count; ++j) {
+            double r = (double)p.probs[j] - ink::dspark_dist_lookup_prob(q, p.ids[j]);
+            if (r > 0.0) res_sum += r;
+        }
+        EXPECT_TRUE(std::fabs(rej_mass - res_sum) < 1e-6);
+        for (int j = 0; j < p.count; ++j) {
+            double r = (double)p.probs[j] - ink::dspark_dist_lookup_prob(q, p.ids[j]);
+            if (r > 0.0) analytic_emit[p.ids[j]] += rej_mass * (r / res_sum);
+        }
+        for (int j = 0; j < p.count; ++j) {
+            EXPECT_TRUE(std::fabs(analytic_emit[p.ids[j]] - (double)p.probs[j]) < 1e-6);
+        }
+        EXPECT_TRUE(std::fabs(analytic_emit[60]) < 1e-12);
+
+        ink::DsparkDist target_p[2] = {p, p};
+        const int N = 200000;
+        int counts[70] = {};
+        for (int n = 0; n < N; ++n) {
+            uint64_t seed = 0x9E3779B97F4A7C15ull ^ ((uint64_t)n * 0xBF58476D1CE4E5B9ull);
+            double ud = ink::dspark_rng_uniform01(seed, 7u, 0u);
+            int32_t d = ink::dspark_sample_from_dist(q, ud);
+            auto out = ink::dspark_verify_rejection_sample(target_p, &q, &d, 1, seed);
+            int32_t emitted = (out.accepted == 1) ? d : out.bonus_tok;
+            EXPECT_TRUE(emitted >= 0 && emitted < 70);
+            counts[emitted]++;
+        }
+        for (int j = 0; j < p.count; ++j) {
+            double emp = (double)counts[p.ids[j]] / (double)N;
+            EXPECT_TRUE(std::fabs(emp - (double)p.probs[j]) < 0.004);
+        }
+        EXPECT_EQ(counts[60], 0);
+
+        ink::DsparkDist seq_p[6];
+        ink::DsparkDist seq_q[5];
+        int32_t seq_d[5] = {10, 20, 30, 40, 50};
+        for (int i = 0; i < 5; ++i) {
+            seq_p[i] = p;
+            seq_q[i] = p;
+        }
+        seq_p[5] = p;
+        auto all_acc = ink::dspark_verify_rejection_sample(seq_p, seq_q, seq_d, 5, 123456789ull);
+        EXPECT_EQ(all_acc.accepted, 5);
+        EXPECT_TRUE(ink::dspark_dist_lookup_prob(p, all_acc.bonus_tok) > 0.0);
+    });
+    run_test("dspark_sampled_chain_two_rank_lockstep", []() {
+        ink::DsparkTopKShardRow sh0{};
+        sh0.local_max = 3.0f; sh0.local_sum = 4.0f; sh0.u_bound = 0.0f; sh0.count = 4;
+        sh0.cands[0] = {1.0f, 1}; sh0.cands[1] = {0.7f, 3}; sh0.cands[2] = {0.4f, 5}; sh0.cands[3] = {0.2f, 7};
+        ink::DsparkTopKShardRow sh1{};
+        sh1.local_max = 2.8f; sh1.local_sum = 3.5f; sh1.u_bound = 0.0f; sh1.count = 4;
+        sh1.cands[0] = {1.0f, 101}; sh1.cands[1] = {0.6f, 103}; sh1.cands[2] = {0.3f, 105}; sh1.cands[3] = {0.1f, 107};
+
+        auto run_rank = [&](uint64_t seed) {
+            ink::DsparkDist target_p[4];
+            ink::DsparkDist draft_q[3];
+            const ink::DsparkTopKShardRow* ptrs[2] = {&sh0, &sh1};
+            for (int r = 0; r < 4; ++r) {
+                ink::dspark_merge_shards_topk_topp(ptrs, 2, 256, 0.7f, 0.95f, 20, target_p[r]);
+            }
+            for (int i = 0; i < 3; ++i) {
+                ink::dspark_merge_shards_topk_topp(ptrs, 2, 256, 0.7f, 0.95f, 20, draft_q[i]);
+            }
+            int32_t drafts[3] = {1, 101, 3};
+            auto v = ink::dspark_verify_rejection_sample(target_p, draft_q, drafts, 3, seed);
+            ink::DsparkChainedSampledResult res{};
+            res.accepted = v.accepted;
+            res.bonus_tok = v.bonus_tok;
+            res.emitted = v.accepted + 1;
+            for (int i = 0; i < 3; ++i) {
+                ink::DsparkDist qi{};
+                ink::dspark_merge_shards_topk_topp(ptrs, 2, 256, 0.7f, 0.95f, 20, qi);
+                res.next_drafts[i] = ink::dspark_sample_from_dist(qi, ink::dspark_rng_uniform01(seed, 1u, (uint32_t)i));
+            }
+            return res;
+        };
+
+        auto r0 = run_rank(0xCAFEBABE12345678ull);
+        auto r1 = run_rank(0xCAFEBABE12345678ull);
+        EXPECT_EQ(r0.accepted, r1.accepted);
+        EXPECT_EQ(r0.bonus_tok, r1.bonus_tok);
+        EXPECT_EQ(r0.emitted, r1.emitted);
+        for (int i = 0; i < 3; ++i) EXPECT_EQ(r0.next_drafts[i], r1.next_drafts[i]);
+        double u_a = ink::dspark_rng_uniform01(1ull, 0u, 0u);
+        double u_b = ink::dspark_rng_uniform01(2ull, 0u, 0u);
+        EXPECT_TRUE(u_a >= 0.0 && u_a < 1.0 && u_b >= 0.0 && u_b < 1.0 && u_a != u_b);
+    });
+    run_test("deepseek_server_c1_sampled_chain_lifecycle", []() {
+        struct MockSampledChainBackend final : public ink::ModelBackend {
+            int32_t tok_eos = 129;
+            std::atomic<int> draft_calls{0};
+            std::atomic<int> verify_fallback_calls{0};
+            std::atomic<int> chained_calls{0};
+            std::atomic<int> chained_init_q_calls{0};
+            std::atomic<int> chained_cached_q_calls{0};
+            std::atomic<bool> allow_chain{true};
+
+            MockSampledChainBackend() {
+                max_slots = 2;
+                max_seq_len = 256;
+                max_batch_tokens = 16;
+                num_kv_blocks = 64;
+                num_snapshots = 0;
+                draft_k = 3;
+            }
+            std::string arch_name() const override { return "deepseek_v41_mock"; }
+            int max_dspark_slots() const override { return 1; }
+            bool supports_sampled_verify() const override { return true; }
+            void load(const std::string&, int, int, int) override {}
+            void reset_cache(int) override {}
+            void forward_batch_decode_greedy(const int32_t*, const int32_t*, const int32_t*, int B, int32_t* out) override {
+                for (int b = 0; b < B; ++b) out[b] = 'A';
+            }
+            void forward_logits(const int32_t*, int, int, std::vector<float>& logits, int) override {
+                logits.assign(256, -10.0f);
+                logits['A'] = 10.0f;
+            }
+            int32_t forward_and_greedy(const int32_t*, int, int, int) override { return 'A'; }
+            void draft_tokens_sampled(
+                int32_t, int, int num_draft, float, float, std::mt19937&,
+                int32_t* h_out_drafts, ink::DraftTokenDist* h_out_q, float*, int, int) override {
+                draft_calls.fetch_add(1, std::memory_order_relaxed);
+                for (int i = 0; i < num_draft; ++i) {
+                    h_out_drafts[i] = 'A';
+                    if (h_out_q) {
+                        h_out_q[i].count = 1;
+                        h_out_q[i].ids[0] = 'A';
+                        h_out_q[i].probs[0] = 1.0f;
+                    }
+                }
+            }
+            ink::SpecVerifyResult forward_verify_sampled(
+                const int32_t*, int T, int, float, float, std::mt19937&,
+                const std::vector<std::vector<std::pair<double, int32_t>>>*, int, int) override {
+                verify_fallback_calls.fetch_add(1, std::memory_order_relaxed);
+                ink::SpecVerifyResult r{};
+                r.accepted = std::max(0, T - 1);
+                r.next_token = 'A';
+                return r;
+            }
+            bool forward_verify_commit_draft_sampled(
+                const int32_t*, int T, int, int next_B,
+                float temp, float, int top_k, uint64_t,
+                const ink::DraftTokenDist* h_init_q,
+                ink::SpecVerifyResult* h_verify_out, int32_t* h_next_drafts, int) override {
+                if (!allow_chain.load(std::memory_order_relaxed) || temp <= 0.0f || top_k < 1 || top_k > 64) {
+                    return false;
+                }
+                chained_calls.fetch_add(1, std::memory_order_relaxed);
+                if (h_init_q != nullptr) chained_init_q_calls.fetch_add(1, std::memory_order_relaxed);
+                else chained_cached_q_calls.fetch_add(1, std::memory_order_relaxed);
+                if (h_verify_out) {
+                    h_verify_out->accepted = std::max(0, T - 1);
+                    h_verify_out->next_token = 'A';
+                }
+                if (h_next_drafts) {
+                    for (int i = 0; i < next_B; ++i) h_next_drafts[i] = 'A';
+                }
+                return true;
+            }
+        };
+
+        auto* tok = new ink::Tokenizer();
+        std::vector<std::string> vocab;
+        std::vector<int32_t> token_types;
+        for (int c = 0; c < 128; ++c) {
+            vocab.push_back(std::string(1, (char)c));
+            token_types.push_back(1);
+        }
+        const int32_t tok_bos = (int32_t)vocab.size();
+        vocab.push_back("<｜begin▁of▁sentence｜>"); token_types.push_back(3);
+        const int32_t tok_eos = (int32_t)vocab.size();
+        vocab.push_back("<｜end▁of▁sentence｜>"); token_types.push_back(3);
+        vocab.push_back("<｜System｜>"); token_types.push_back(3);
+        vocab.push_back("<｜User｜>"); token_types.push_back(3);
+        vocab.push_back("<｜Assistant｜>"); token_types.push_back(3);
+        tok->load_from_vectors(vocab, {}, token_types, tok_bos, tok_eos, ink::ChatFormat::DeepSeek);
+
+        auto* model = new MockSampledChainBackend();
+        model->tok_eos = tok_eos;
+        int port = cov::start_server<MockSampledChainBackend>([&](int p) {
+            return new ink::DeepSeekOpenAIServer(
+                *model, *tok, "ds-chain", p, "", "", false, "", nullptr, 0.95f, 20);
+        });
+        EXPECT_TRUE(port > 0);
+
+        auto r1 = cov::http_req(port, "POST", "/v1/chat/completions",
+                                cov::chat_body("hi", "\"temperature\":0.6,\"top_k\":20,\"max_tokens\":14"));
+        EXPECT_EQ(r1.status, 200);
+        EXPECT_EQ(model->draft_calls.load(), 1);
+        EXPECT_TRUE(model->chained_calls.load() >= 3);
+        EXPECT_EQ(model->chained_init_q_calls.load(), 1);
+        EXPECT_TRUE(model->chained_cached_q_calls.load() >= 2);
+        EXPECT_EQ(model->verify_fallback_calls.load(), 0);
+
+        model->draft_calls.store(0);
+        model->verify_fallback_calls.store(0);
+        model->chained_calls.store(0);
+        auto r2 = cov::http_req(port, "POST", "/v1/chat/completions",
+                                cov::chat_body("hi2", "\"temperature\":0.6,\"top_k\":0,\"max_tokens\":8"));
+        EXPECT_EQ(r2.status, 200);
+        EXPECT_EQ(model->chained_calls.load(), 0);
+        EXPECT_TRUE(model->verify_fallback_calls.load() >= 1);
     });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());

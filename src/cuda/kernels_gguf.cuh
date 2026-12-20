@@ -1,4 +1,5 @@
 #pragma once
+#include "../dspark_sampled_chain.hpp"
 #include "../gguf.hpp"
 #include <cuda_runtime.h>
 #include <cstdint>
@@ -179,6 +180,11 @@ void launch_markov_bias_add_bf16(const float* base_logits, const uint16_t* w1_bf
                                  const int32_t* prev_tok_buf, float* out_logits,
                                  uint32_t vocab_size, uint32_t rank, cudaStream_t stream,
                                  uint32_t w1_vocab_size = 0u);
+void launch_markov_bias_add_i8(const float* base_logits, const uint16_t* w1_bf16,
+                               const int8_t* w2_i8, const float* w2_scale,
+                               const int32_t* prev_tok_buf, float* out_logits,
+                               uint32_t vocab_size, uint32_t rank, cudaStream_t stream,
+                               uint32_t w1_vocab_size = 0u);
 void launch_markov_bias_argmax_bf16(const float* base_logits, const uint16_t* w1_bf16, const uint16_t* w2_bf16,
                                     const int32_t* prev_tok_buf, float* out_val, int32_t* out_idx,
                                     uint32_t vocab_size, uint32_t rank, uint32_t idx_offset,
@@ -346,6 +352,12 @@ void launch_rdma_exchange_2_f32(const float* src0, const float* src1,
                                 uint32_t* d_seq_counter, uint32_t* ctrl_elems,
                                 uint32_t* ctrl_doorbell, const uint32_t* ctrl_done,
                                 const uint32_t* ctrl_abort, cudaStream_t stream);
+void launch_rdma_exchange_u32(const uint32_t* src, uint32_t* dst, uint32_t n_u32, uint32_t tp_rank,
+                              uint16_t* send_arena, const uint16_t* recv_arena,
+                              uint32_t slot_elems, uint32_t slot_mask,
+                              uint32_t* d_seq_counter, uint32_t* ctrl_elems,
+                              uint32_t* ctrl_doorbell, const uint32_t* ctrl_done,
+                              const uint32_t* ctrl_abort, cudaStream_t stream);
 void launch_dspark_confidence_f16(const float* h_norm, const uint16_t* markov_w1_bf16,
                                   const uint16_t* conf_w_f16, const int32_t* markov_toks,
                                   float* out_probs, uint32_t S, uint32_t L, uint32_t D,
@@ -521,5 +533,42 @@ void launch_cold_moe_remap_ids(const int32_t* topk_ids, const int32_t* expert_to
                                uint32_t* out_dyn_slot_hits = nullptr,
                                uint32_t* out_first_miss_layer = nullptr,
                                uint32_t layer_idx = 0u);
+
+void launch_dspark_pack_topk_rows(const void* d_sums, const void* d_cands, uint32_t cand_stride,
+                                  DsparkTopKShardRow* d_out_rows, uint32_t M, cudaStream_t stream);
+void launch_dspark_sampled_verify_prepare_draft(
+    const DsparkTopKShardRow* d_shards_ag,
+    int num_shards,
+    int T,
+    int vocab_size,
+    float temp,
+    float top_p,
+    int top_k,
+    uint64_t step_seed,
+    const DsparkDist* d_draft_q,
+    const int32_t* d_verify_in,
+    int32_t* d_out_emitted,
+    int32_t* d_pos_slot,
+    int32_t* d_markov_toks,
+    int32_t* d_embed_toks,
+    DsparkChainedSampledResult* d_res,
+    int32_t start_pos,
+    int32_t slot_id,
+    uint32_t next_B,
+    int32_t mask_token_id,
+    cudaStream_t stream);
+void launch_dspark_sampled_markov_step(
+    const DsparkTopKShardRow* d_shards_ag,
+    int num_shards,
+    int vocab_size,
+    float temp,
+    float top_p,
+    int top_k,
+    uint64_t step_seed,
+    uint32_t step_i,
+    DsparkDist* d_draft_q,
+    int32_t* d_markov_toks,
+    DsparkChainedSampledResult* d_res,
+    cudaStream_t stream);
 
 }
