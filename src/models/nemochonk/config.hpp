@@ -1093,7 +1093,7 @@ inline uint16_t nemochonk_f32_to_bf16_bits(float f) {
 }
 
 inline size_t nemochonk_exl3_trellis_bytes_x2(int rows, int cols, uint32_t bits_x2) {
-    if (rows <= 0 || cols <= 0 || (rows & 15) != 0 || (cols & 15) != 0 || bits_x2 < 3u || bits_x2 > 16u) return 0u;
+    if (rows <= 0 || cols <= 0 || (rows & 15) != 0 || (cols & 15) != 0 || bits_x2 < 2u || bits_x2 > 16u) return 0u;
     return (size_t)(cols / 16) * (size_t)(rows / 16) * (size_t)(bits_x2 * 16u);
 }
 
@@ -1117,7 +1117,7 @@ inline void nemochonk_exl3_slice_trellis_rows_x2(
     int local_rows,
     std::vector<uint8_t>& out) {
     if (!nemochonk_exl3_dims_aligned(full_rows, cols, row_start, local_rows) ||
-        row_start + local_rows > full_rows || bits_x2 < 3u || bits_x2 > 16u) {
+        row_start + local_rows > full_rows || bits_x2 < 2u || bits_x2 > 16u) {
         throw std::runtime_error("NemoChonk EXL3 row slice must be 128-aligned and in-bounds");
     }
     const size_t tile_bytes = (size_t)bits_x2 * 16u;
@@ -1154,7 +1154,7 @@ inline void nemochonk_exl3_slice_trellis_cols_x2(
     int local_cols,
     std::vector<uint8_t>& out) {
     if (!nemochonk_exl3_dims_aligned(rows, full_cols, col_start, local_cols) ||
-        col_start + local_cols > full_cols || bits_x2 < 3u || bits_x2 > 16u) {
+        col_start + local_cols > full_cols || bits_x2 < 2u || bits_x2 > 16u) {
         throw std::runtime_error("NemoChonk EXL3 col slice must be 128-aligned and in-bounds");
     }
     const size_t tile_bytes = (size_t)bits_x2 * 16u;

@@ -915,7 +915,7 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
 #endif
     }
 
-    static constexpr uint64_t kCacheMagic = 0x4E43484B52433034ULL;
+    static constexpr uint64_t kCacheMagic = 0x4E43484B52433035ULL;
     auto fnv1a_mix = [](uint64_t h, const void* data, size_t len) -> uint64_t {
         const uint8_t* p = reinterpret_cast<const uint8_t*>(data);
         for (size_t i = 0; i < len; ++i) {
@@ -1117,36 +1117,46 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
             }
             const int I = cfg.moe.expert_hidden_dim;
             const int D_lat = cfg.moe.expert_latent_dim;
-            uint32_t bits_hdr[2] = {0u, 0u};
-            if (rank_cache_r) {
-                if (std::fread(bits_hdr, sizeof(uint32_t), 2, rank_cache_r) != 2) throw std::runtime_error("rank-cache exl3 exp bits");
-            } else if (recv_from_peer) {
-                tp_comm.ctrl.recv_bytes(bits_hdr, sizeof(bits_hdr));
-            } else {
-                const std::string w1_name = tname(tp_plan.e_start, "w1.trellis");
-                const std::string w2_name = tname(tp_plan.e_start, "w2.trellis");
-                const auto& m1 = src_st.info(w1_name);
-                const auto& m2 = src_st.info(w2_name);
-                if (m1.shape.size() != 3 || m2.shape.size() != 3) throw std::runtime_error("Expected 3D EXL3 expert trellis");
-                bits_hdr[0] = exl3_bits_x2_from_trellis_dim2(m1.shape[2], w1_name);
-                bits_hdr[1] = exl3_bits_x2_from_trellis_dim2(m2.shape[2], w2_name);
-            }
-            if (rank_cache_w) std::fwrite(bits_hdr, sizeof(uint32_t), 2, rank_cache_w);
-            if (stream_to_peer) tp_comm.ctrl.broadcast_bytes(bits_hdr, sizeof(bits_hdr));
-
-            const uint32_t w1_bits = bits_hdr[0];
-            const uint32_t w2_bits = bits_hdr[1];
-            const size_t w1_stride = nemochonk_exl3_trellis_bytes_x2(I, D_lat, w1_bits);
-            const size_t w2_stride = nemochonk_exl3_trellis_bytes_x2(D_lat, I, w2_bits);
-            if (w1_stride == 0u || w2_stride == 0u) throw std::runtime_error("Invalid EXL3 expert trellis dimensions");
-
-            target.exp_w1_bits = w1_bits;
-            target.exp_w1_stride_bytes = (uint32_t)w1_stride;
-            target.exp_w2_bits = w2_bits;
-            target.exp_w2_stride_bytes = (uint32_t)w2_stride;
-
             const size_t ec = (size_t)tp_plan.e_count;
-            std::vector<uint8_t> h_w1_t(ec * w1_stride), h_w2_t(ec * w2_stride);
+            std::vector<uint8_t> h_w1_bx2(ec, 0u), h_w2_bx2(ec, 0u);
+            if (rank_cache_r) {
+                cache_read_blob(h_w1_bx2.data(), ec);
+                cache_read_blob(h_w2_bx2.data(), ec);
+            } else if (recv_from_peer) {
+                recv_peer_blob(h_w1_bx2.data(), ec);
+                recv_peer_blob(h_w2_bx2.data(), ec);
+            } else {
+                for (int le = 0; le < tp_plan.e_count; ++le) {
+                    const int ge = tp_plan.e_start + le;
+                    const std::string w1_name = tname(ge, "w1.trellis");
+                    const std::string w2_name = tname(ge, "w2.trellis");
+                    const auto& m1 = src_st.info(w1_name);
+                    const auto& m2 = src_st.info(w2_name);
+                    if (m1.shape.size() != 3 || m2.shape.size() != 3) throw std::runtime_error("Expected 3D EXL3 expert trellis");
+                    h_w1_bx2[(size_t)le] = (uint8_t)exl3_bits_x2_from_trellis_dim2(m1.shape[2], w1_name);
+                    h_w2_bx2[(size_t)le] = (uint8_t)exl3_bits_x2_from_trellis_dim2(m2.shape[2], w2_name);
+                }
+            }
+            if (rank_cache_w) {
+                cache_write_blob(h_w1_bx2.data(), ec);
+                cache_write_blob(h_w2_bx2.data(), ec);
+            }
+
+            const auto w1_layout = exl3_build_mixed_expert_layout((uint32_t)I, (uint32_t)D_lat, h_w1_bx2);
+            const auto w2_layout = exl3_build_mixed_expert_layout((uint32_t)D_lat, (uint32_t)I, h_w2_bx2);
+            if (w1_layout.total_bytes == 0u || w2_layout.total_bytes == 0u) {
+                throw std::runtime_error("Invalid EXL3 expert trellis dimensions");
+            }
+
+            const bool any_mixed = !w1_layout.is_uniform || !w2_layout.is_uniform;
+            target.exp_w1_mixed = any_mixed;
+            target.exp_w2_mixed = any_mixed;
+            target.exp_w1_bits = w1_layout.uniform_bits_x2;
+            target.exp_w1_stride_bytes = w1_layout.uniform_stride_bytes;
+            target.exp_w2_bits = w2_layout.uniform_bits_x2;
+            target.exp_w2_stride_bytes = w2_layout.uniform_stride_bytes;
+
+            std::vector<uint8_t> h_w1_t((size_t)w1_layout.total_bytes), h_w2_t((size_t)w2_layout.total_bytes);
             std::vector<uint16_t> h_w1_suh(ec * (size_t)D_lat), h_w1_svh(ec * (size_t)I);
             std::vector<uint16_t> h_w2_suh(ec * (size_t)I), h_w2_svh(ec * (size_t)D_lat);
 
@@ -1167,10 +1177,12 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
             } else {
                 for (int le = 0; le < tp_plan.e_count; ++le) {
                     int ge = tp_plan.e_start + le;
-                    src_st.read_into(tname(ge, "w1.trellis"), h_w1_t.data() + (size_t)le * w1_stride, w1_stride);
+                    const size_t w1_b = nemochonk_exl3_trellis_bytes_x2(I, D_lat, h_w1_bx2[(size_t)le]);
+                    const size_t w2_b = nemochonk_exl3_trellis_bytes_x2(D_lat, I, h_w2_bx2[(size_t)le]);
+                    src_st.read_into(tname(ge, "w1.trellis"), h_w1_t.data() + (size_t)w1_layout.offsets[(size_t)le], w1_b);
                     src_st.read_into(tname(ge, "w1.suh"), h_w1_suh.data() + (size_t)le * (size_t)D_lat, (size_t)D_lat * sizeof(uint16_t));
                     src_st.read_into(tname(ge, "w1.svh"), h_w1_svh.data() + (size_t)le * (size_t)I, (size_t)I * sizeof(uint16_t));
-                    src_st.read_into(tname(ge, "w2.trellis"), h_w2_t.data() + (size_t)le * w2_stride, w2_stride);
+                    src_st.read_into(tname(ge, "w2.trellis"), h_w2_t.data() + (size_t)w2_layout.offsets[(size_t)le], w2_b);
                     src_st.read_into(tname(ge, "w2.suh"), h_w2_suh.data() + (size_t)le * (size_t)I, (size_t)I * sizeof(uint16_t));
                     src_st.read_into(tname(ge, "w2.svh"), h_w2_svh.data() + (size_t)le * (size_t)D_lat, (size_t)D_lat * sizeof(uint16_t));
                 }
@@ -1196,20 +1208,47 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
             nc_cuda_check(cudaMemcpy(target.exp_w2_suh, h_w2_suh.data(), h_w2_suh.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "exp_exl3_w2_suh");
             nc_cuda_check(cudaMemcpy(target.exp_w2_svh, h_w2_svh.data(), h_w2_svh.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "exp_exl3_w2_svh");
 
+            if (target.exp_w1_mixed) {
+                target.d_exp_w1_bits_x2 = reinterpret_cast<uint8_t*>(gpu_alloc(ec));
+                target.d_exp_w1_offsets = reinterpret_cast<uint64_t*>(gpu_alloc(ec * sizeof(uint64_t)));
+                nc_cuda_check(cudaMemcpy(target.d_exp_w1_bits_x2, h_w1_bx2.data(), ec, cudaMemcpyHostToDevice), "exp_exl3_w1_bx2");
+                nc_cuda_check(cudaMemcpy(target.d_exp_w1_offsets, w1_layout.offsets.data(), ec * sizeof(uint64_t), cudaMemcpyHostToDevice), "exp_exl3_w1_off");
+            }
+            if (target.exp_w2_mixed) {
+                target.d_exp_w2_bits_x2 = reinterpret_cast<uint8_t*>(gpu_alloc(ec));
+                target.d_exp_w2_offsets = reinterpret_cast<uint64_t*>(gpu_alloc(ec * sizeof(uint64_t)));
+                nc_cuda_check(cudaMemcpy(target.d_exp_w2_bits_x2, h_w2_bx2.data(), ec, cudaMemcpyHostToDevice), "exp_exl3_w2_bx2");
+                nc_cuda_check(cudaMemcpy(target.d_exp_w2_offsets, w2_layout.offsets.data(), ec * sizeof(uint64_t), cudaMemcpyHostToDevice), "exp_exl3_w2_off");
+            }
+
             if (stream_to_peer) {
                 const size_t pec = (size_t)tp_plan_r1.e_count;
-                std::vector<uint8_t> p_w1_t(pec * w1_stride), p_w2_t(pec * w2_stride);
+                std::vector<uint8_t> p_w1_bx2(pec, 0u), p_w2_bx2(pec, 0u);
+                for (int le = 0; le < tp_plan_r1.e_count; ++le) {
+                    const int ge = tp_plan_r1.e_start + le;
+                    const std::string w1_name = tname(ge, "w1.trellis");
+                    const std::string w2_name = tname(ge, "w2.trellis");
+                    p_w1_bx2[(size_t)le] = (uint8_t)exl3_bits_x2_from_trellis_dim2(src_st.info(w1_name).shape[2], w1_name);
+                    p_w2_bx2[(size_t)le] = (uint8_t)exl3_bits_x2_from_trellis_dim2(src_st.info(w2_name).shape[2], w2_name);
+                }
+                const auto pw1_layout = exl3_build_mixed_expert_layout((uint32_t)I, (uint32_t)D_lat, p_w1_bx2);
+                const auto pw2_layout = exl3_build_mixed_expert_layout((uint32_t)D_lat, (uint32_t)I, p_w2_bx2);
+                std::vector<uint8_t> p_w1_t((size_t)pw1_layout.total_bytes), p_w2_t((size_t)pw2_layout.total_bytes);
                 std::vector<uint16_t> p_w1_suh(pec * (size_t)D_lat), p_w1_svh(pec * (size_t)I);
                 std::vector<uint16_t> p_w2_suh(pec * (size_t)I), p_w2_svh(pec * (size_t)D_lat);
                 for (int le = 0; le < tp_plan_r1.e_count; ++le) {
                     int ge = tp_plan_r1.e_start + le;
-                    src_st.read_into(tname(ge, "w1.trellis"), p_w1_t.data() + (size_t)le * w1_stride, w1_stride);
+                    const size_t w1_b = nemochonk_exl3_trellis_bytes_x2(I, D_lat, p_w1_bx2[(size_t)le]);
+                    const size_t w2_b = nemochonk_exl3_trellis_bytes_x2(D_lat, I, p_w2_bx2[(size_t)le]);
+                    src_st.read_into(tname(ge, "w1.trellis"), p_w1_t.data() + (size_t)pw1_layout.offsets[(size_t)le], w1_b);
                     src_st.read_into(tname(ge, "w1.suh"), p_w1_suh.data() + (size_t)le * (size_t)D_lat, (size_t)D_lat * sizeof(uint16_t));
                     src_st.read_into(tname(ge, "w1.svh"), p_w1_svh.data() + (size_t)le * (size_t)I, (size_t)I * sizeof(uint16_t));
-                    src_st.read_into(tname(ge, "w2.trellis"), p_w2_t.data() + (size_t)le * w2_stride, w2_stride);
+                    src_st.read_into(tname(ge, "w2.trellis"), p_w2_t.data() + (size_t)pw2_layout.offsets[(size_t)le], w2_b);
                     src_st.read_into(tname(ge, "w2.suh"), p_w2_suh.data() + (size_t)le * (size_t)I, (size_t)I * sizeof(uint16_t));
                     src_st.read_into(tname(ge, "w2.svh"), p_w2_svh.data() + (size_t)le * (size_t)D_lat, (size_t)D_lat * sizeof(uint16_t));
                 }
+                send_peer_blob(p_w1_bx2.data(), pec);
+                send_peer_blob(p_w2_bx2.data(), pec);
                 send_peer_blob(p_w1_t.data(), p_w1_t.size());
                 send_peer_blob(p_w1_suh.data(), p_w1_suh.size() * sizeof(uint16_t));
                 send_peer_blob(p_w1_svh.data(), p_w1_svh.size() * sizeof(uint16_t));
@@ -2408,7 +2447,8 @@ void NemoChonkModel::run_moe_routed_experts(NemoChonkBlockWeights& bw, int T, bo
             (uint32_t)T, (uint32_t)cfg.moe.num_experts_per_tok,
             (uint32_t)cfg.moe.expert_hidden_dim, (uint32_t)cfg.moe.expert_latent_dim,
             (uint32_t)tp_plan.e_start, (uint32_t)tp_plan.e_count,
-            cfg.clamped_relu2_scale, stream);
+            cfg.clamped_relu2_scale, stream,
+            bw.d_exp_w1_bits_x2, bw.d_exp_w1_offsets);
         if (do_reap) {
             const size_t out_bytes = (size_t)T * (size_t)cfg.moe.num_experts_per_tok *
                                      (size_t)cfg.moe.expert_latent_dim * sizeof(float);
@@ -2422,7 +2462,8 @@ void NemoChonkModel::run_moe_routed_experts(NemoChonkBlockWeights& bw, int T, bo
                 (uint32_t)T, (uint32_t)cfg.moe.num_experts_per_tok,
                 (uint32_t)cfg.moe.expert_latent_dim, (uint32_t)cfg.moe.expert_hidden_dim,
                 (uint32_t)tp_plan.e_start, (uint32_t)tp_plan.e_count,
-                stream, true, true, nullptr, nullptr, true);
+                stream, true, true, nullptr, nullptr, true,
+                bw.d_exp_w2_bits_x2, bw.d_exp_w2_offsets);
             launch_nemochonk_reap_accum_and_reduce(
                 d_reap_expert_out, d_moe_ids, d_moe_wts, d_y_lat,
                 d_reap_hits, d_reap_mass_sum, d_reap_saliency_sum,
@@ -2441,7 +2482,8 @@ void NemoChonkModel::run_moe_routed_experts(NemoChonkBlockWeights& bw, int T, bo
             (uint32_t)T, (uint32_t)cfg.moe.num_experts_per_tok,
             (uint32_t)cfg.moe.expert_latent_dim, (uint32_t)cfg.moe.expert_hidden_dim,
             (uint32_t)tp_plan.e_start, (uint32_t)tp_plan.e_count,
-            stream, true, true);
+            stream, true, true, nullptr, nullptr, false,
+            bw.d_exp_w2_bits_x2, bw.d_exp_w2_offsets);
         launch_nemochonk_f32_to_bf16(d_y_lat_f32, d_y_lat, T * cfg.moe.expert_latent_dim, stream);
         return;
     }

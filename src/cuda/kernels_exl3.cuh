@@ -201,7 +201,8 @@ void launch_exl3_moe_w1_clamped_relu2(
     const uint16_t* w2_suh,
     uint32_t T, uint32_t top_k, uint32_t N, uint32_t K,
     uint32_t e_start, uint32_t e_count, float clamp_scale,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const uint8_t* d_exp_bits_x2 = nullptr, const uint64_t* d_exp_offsets = nullptr);
 
 void launch_exl3_moe_down_accum(const float* act,
                                 const uint8_t* down_trellis, const uint16_t* down_suh, const uint16_t* down_svh,
@@ -215,7 +216,8 @@ void launch_exl3_moe_down_accum(const float* act,
                                 bool act_is_f16_xh = false,
                                 const Exl3FoldedShexp* folded_shexp = nullptr,
                                 const Exl3ParitySplit* parity = nullptr,
-                                bool unreduced_slots = false);
+                                bool unreduced_slots = false,
+                                const uint8_t* d_exp_bits_x2 = nullptr, const uint64_t* d_exp_offsets = nullptr);
 
 // Prefill fast path (T > 32, e_count <= 512): accumulates weighted MoE down directly into BF16 out_hidden via BF16x2 atomicAdd.
 void launch_exl3_moe_down_accum_bf16(const float* act,

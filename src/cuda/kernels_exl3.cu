@@ -3721,6 +3721,7 @@ void launch_exl3_dual_dense(const float* x,
         const uint32_t* ta = reinterpret_cast<const uint32_t*>(a_trellis);
         const uint32_t* tb = reinterpret_cast<const uint32_t*>(b_trellis);
         switch (a_bits) {
+            case 2: dispatch_dual_dense_bits<2>(xh_a, xh_b, ta, tb, a_svh, b_svh, out_a, out_b, M, N_a, N_b, K, stream, n_major); return;
             case 3: dispatch_dual_dense_bits<3>(xh_a, xh_b, ta, tb, a_svh, b_svh, out_a, out_b, M, N_a, N_b, K, stream, n_major); return;
             case 4: dispatch_dual_dense_bits<4>(xh_a, xh_b, ta, tb, a_svh, b_svh, out_a, out_b, M, N_a, N_b, K, stream, n_major); return;
             case 5: dispatch_dual_dense_bits<5>(xh_a, xh_b, ta, tb, a_svh, b_svh, out_a, out_b, M, N_a, N_b, K, stream, n_major); return;
@@ -3754,6 +3755,7 @@ void launch_exl3_dual_dense_from_xh_f16(const uint16_t* xh_a_f16, const uint16_t
         const uint32_t* ta = reinterpret_cast<const uint32_t*>(a_trellis);
         const uint32_t* tb = reinterpret_cast<const uint32_t*>(b_trellis);
         switch (a_bits) {
+            case 2: dispatch_dual_dense_bits<2>(xh_a, xh_b, ta, tb, a_svh, b_svh, out_a, out_b, M, N_a, N_b, K, stream, n_major); return;
             case 3: dispatch_dual_dense_bits<3>(xh_a, xh_b, ta, tb, a_svh, b_svh, out_a, out_b, M, N_a, N_b, K, stream, n_major); return;
             case 4: dispatch_dual_dense_bits<4>(xh_a, xh_b, ta, tb, a_svh, b_svh, out_a, out_b, M, N_a, N_b, K, stream, n_major); return;
             case 5: dispatch_dual_dense_bits<5>(xh_a, xh_b, ta, tb, a_svh, b_svh, out_a, out_b, M, N_a, N_b, K, stream, n_major); return;
@@ -3797,6 +3799,7 @@ void launch_exl3_gemv(const float* x, const uint8_t* trellis,
     }
     const uint32_t* tp = reinterpret_cast<const uint32_t*>(trellis);
     switch (bits) {
+        case 2: dispatch_gemv_bits<2>(xh_scratch, tp, svh_f16, y, M, N, K, stream, n_major); break;
         case 3: dispatch_gemv_bits<3>(xh_scratch, tp, svh_f16, y, M, N, K, stream, n_major); break;
         case 4: dispatch_gemv_bits<4>(xh_scratch, tp, svh_f16, y, M, N, K, stream, n_major); break;
         case 5: dispatch_gemv_bits<5>(xh_scratch, tp, svh_f16, y, M, N, K, stream, n_major); break;
@@ -3849,6 +3852,7 @@ void launch_exl3_gemv_from_bf16(const uint16_t* x_bf16, const uint8_t* trellis,
         k_hadamard128_pre_bf16_to_f16<<<dim3((M + wpb - 1u) / wpb, K / 128u, 1u), wpb * 32u, 0, stream>>>(
             x_bf16, suh_f16, xh_f16, 1u, K);
         switch (bits) {
+            case 2: dispatch_gemv_from_bf16_m1_mma<2>(xh_f16, tp, svh_f16, y, N, K, stream, n_major); return;
             case 3: dispatch_gemv_from_bf16_m1_mma<3>(xh_f16, tp, svh_f16, y, N, K, stream, n_major); return;
             case 4: dispatch_gemv_from_bf16_m1_mma<4>(xh_f16, tp, svh_f16, y, N, K, stream, n_major); return;
             case 5: dispatch_gemv_from_bf16_m1_mma<5>(xh_f16, tp, svh_f16, y, N, K, stream, n_major); return;
@@ -3879,6 +3883,7 @@ void launch_exl3_gemv_from_bf16(const uint16_t* x_bf16, const uint8_t* trellis,
             x_bf16, suh_f16, reinterpret_cast<__half*>(xh_scratch), M, K);
     }
     switch (bits) {
+        case 2: dispatch_gemv_bits<2>(xh_scratch, tp, svh_f16, y, M, N, K, stream, n_major); break;
         case 3: dispatch_gemv_bits<3>(xh_scratch, tp, svh_f16, y, M, N, K, stream, n_major); break;
         case 4: dispatch_gemv_bits<4>(xh_scratch, tp, svh_f16, y, M, N, K, stream, n_major); break;
         case 5: dispatch_gemv_bits<5>(xh_scratch, tp, svh_f16, y, M, N, K, stream, n_major); break;
@@ -3911,6 +3916,7 @@ void launch_exl3_gemv_from_xh_f16(const uint16_t* xh_f16, const uint8_t* trellis
     const uint32_t* tp = reinterpret_cast<const uint32_t*>(trellis);
     const float* xh = reinterpret_cast<const float*>(xh_f16);
     switch (bits) {
+        case 2: dispatch_gemv_bits<2>(xh, tp, svh_f16, y, M, N, K, stream, n_major); break;
         case 3: dispatch_gemv_bits<3>(xh, tp, svh_f16, y, M, N, K, stream, n_major); break;
         case 4: dispatch_gemv_bits<4>(xh, tp, svh_f16, y, M, N, K, stream, n_major); break;
         case 5: dispatch_gemv_bits<5>(xh, tp, svh_f16, y, M, N, K, stream, n_major); break;
@@ -3972,6 +3978,7 @@ bool launch_exl3_gemv_to_rdma_bf16_signal(const float* x, const uint8_t* trellis
     float* sk_buf = splitk_scratch(stream).ensure((size_t)sk * elems);
     const uint32_t* tp = reinterpret_cast<const uint32_t*>(trellis);
     switch (bits) {
+        case 2: dispatch_gemv_to_rdma_bf16_bits<2>(xh_f16, tp, svh_f16, sk_buf, M, N, K, n_blocks, m_blocks, sk, stream, n_major); break;
         case 3: dispatch_gemv_to_rdma_bf16_bits<3>(xh_f16, tp, svh_f16, sk_buf, M, N, K, n_blocks, m_blocks, sk, stream, n_major); break;
         case 4: dispatch_gemv_to_rdma_bf16_bits<4>(xh_f16, tp, svh_f16, sk_buf, M, N, K, n_blocks, m_blocks, sk, stream, n_major); break;
         case 5: dispatch_gemv_to_rdma_bf16_bits<5>(xh_f16, tp, svh_f16, sk_buf, M, N, K, n_blocks, m_blocks, sk, stream, n_major); break;
@@ -4013,6 +4020,7 @@ void launch_exl3_gemv_to_bf16(const float* x, const uint8_t* trellis,
         x, suh_f16, xh_f16, M, K);
     const uint32_t* tp = reinterpret_cast<const uint32_t*>(trellis);
     switch (bits) {
+        case 2: dispatch_gemv_bits_bf16<2>(xh_f16, tp, svh_f16, y_f32_scratch, y_bf16, M, N, K, stream, n_major); break;
         case 3: dispatch_gemv_bits_bf16<3>(xh_f16, tp, svh_f16, y_f32_scratch, y_bf16, M, N, K, stream, n_major); break;
         case 4: dispatch_gemv_bits_bf16<4>(xh_f16, tp, svh_f16, y_f32_scratch, y_bf16, M, N, K, stream, n_major); break;
         case 5: dispatch_gemv_bits_bf16<5>(xh_f16, tp, svh_f16, y_f32_scratch, y_bf16, M, N, K, stream, n_major); break;
@@ -4043,6 +4051,7 @@ void launch_exl3_prefill_dense_f16_to_f32(const uint16_t* xh_f16, const uint8_t*
     const uint32_t* tp = reinterpret_cast<const uint32_t*>(trellis);
     if (beta_add) {
         switch (bits) {
+            case 2: dispatch_prefill_dense_bits<2, false, true>(d_x, tp, svh_f16, y, nullptr, M, N, K, stream); break;
             case 3: dispatch_prefill_dense_bits<3, false, true>(d_x, tp, svh_f16, y, nullptr, M, N, K, stream); break;
             case 4: dispatch_prefill_dense_bits<4, false, true>(d_x, tp, svh_f16, y, nullptr, M, N, K, stream); break;
             case 5: dispatch_prefill_dense_bits<5, false, true>(d_x, tp, svh_f16, y, nullptr, M, N, K, stream); break;
@@ -4061,6 +4070,7 @@ void launch_exl3_prefill_dense_f16_to_f32(const uint16_t* xh_f16, const uint8_t*
         }
     } else {
         switch (bits) {
+            case 2: dispatch_prefill_dense_bits<2, false, false>(d_x, tp, svh_f16, y, nullptr, M, N, K, stream); break;
             case 3: dispatch_prefill_dense_bits<3, false, false>(d_x, tp, svh_f16, y, nullptr, M, N, K, stream); break;
             case 4: dispatch_prefill_dense_bits<4, false, false>(d_x, tp, svh_f16, y, nullptr, M, N, K, stream); break;
             case 5: dispatch_prefill_dense_bits<5, false, false>(d_x, tp, svh_f16, y, nullptr, M, N, K, stream); break;
@@ -4092,6 +4102,7 @@ void launch_exl3_prefill_dense_f16_to_bf16(const uint16_t* xh_f16, const uint8_t
     const uint32_t* tp = reinterpret_cast<const uint32_t*>(trellis);
     if (beta_add) {
         switch (bits) {
+            case 2: dispatch_prefill_dense_bits<2, true, true>(d_x, tp, svh_f16, nullptr, y_bf16, M, N, K, stream, n_major); break;
             case 3: dispatch_prefill_dense_bits<3, true, true>(d_x, tp, svh_f16, nullptr, y_bf16, M, N, K, stream, n_major); break;
             case 4: dispatch_prefill_dense_bits<4, true, true>(d_x, tp, svh_f16, nullptr, y_bf16, M, N, K, stream, n_major); break;
             case 5: dispatch_prefill_dense_bits<5, true, true>(d_x, tp, svh_f16, nullptr, y_bf16, M, N, K, stream, n_major); break;
@@ -4110,6 +4121,7 @@ void launch_exl3_prefill_dense_f16_to_bf16(const uint16_t* xh_f16, const uint8_t
         }
     } else {
         switch (bits) {
+            case 2: dispatch_prefill_dense_bits<2, true, false>(d_x, tp, svh_f16, nullptr, y_bf16, M, N, K, stream, n_major); break;
             case 3: dispatch_prefill_dense_bits<3, true, false>(d_x, tp, svh_f16, nullptr, y_bf16, M, N, K, stream, n_major); break;
             case 4: dispatch_prefill_dense_bits<4, true, false>(d_x, tp, svh_f16, nullptr, y_bf16, M, N, K, stream, n_major); break;
             case 5: dispatch_prefill_dense_bits<5, true, false>(d_x, tp, svh_f16, nullptr, y_bf16, M, N, K, stream, n_major); break;
@@ -4176,6 +4188,7 @@ void launch_exl3_dense_gate_up_swiglu(const float* x,
         const uint32_t* tg = reinterpret_cast<const uint32_t*>(gate_trellis);
         const uint32_t* tu = reinterpret_cast<const uint32_t*>(up_trellis);
         switch (gate_bits) {
+            case 2: dispatch_dual_gemm_swiglu_bits<2>(xh_g, xh_u, tg, tu, gate_svh, up_svh, gate_tmp, up_tmp, out_act, M, N, K, clamp, stream, n_major); return;
             case 3: dispatch_dual_gemm_swiglu_bits<3>(xh_g, xh_u, tg, tu, gate_svh, up_svh, gate_tmp, up_tmp, out_act, M, N, K, clamp, stream, n_major); return;
             case 4: dispatch_dual_gemm_swiglu_bits<4>(xh_g, xh_u, tg, tu, gate_svh, up_svh, gate_tmp, up_tmp, out_act, M, N, K, clamp, stream, n_major); return;
             case 5: dispatch_dual_gemm_swiglu_bits<5>(xh_g, xh_u, tg, tu, gate_svh, up_svh, gate_tmp, up_tmp, out_act, M, N, K, clamp, stream, n_major); return;
@@ -4213,6 +4226,7 @@ void launch_exl3_dense_gate_up_swiglu_from_xh_f16(const uint16_t* xh_g_f16, cons
         const uint32_t* tg = reinterpret_cast<const uint32_t*>(gate_trellis);
         const uint32_t* tu = reinterpret_cast<const uint32_t*>(up_trellis);
         switch (gate_bits) {
+            case 2: dispatch_dual_gemm_swiglu_bits<2>(xh_g, xh_u, tg, tu, gate_svh, up_svh, gate_tmp, up_tmp, out_act, M, N, K, clamp, stream, n_major, down_suh, out_act_is_f16_xh); return;
             case 3: dispatch_dual_gemm_swiglu_bits<3>(xh_g, xh_u, tg, tu, gate_svh, up_svh, gate_tmp, up_tmp, out_act, M, N, K, clamp, stream, n_major, down_suh, out_act_is_f16_xh); return;
             case 4: dispatch_dual_gemm_swiglu_bits<4>(xh_g, xh_u, tg, tu, gate_svh, up_svh, gate_tmp, up_tmp, out_act, M, N, K, clamp, stream, n_major, down_suh, out_act_is_f16_xh); return;
             case 5: dispatch_dual_gemm_swiglu_bits<5>(xh_g, xh_u, tg, tu, gate_svh, up_svh, gate_tmp, up_tmp, out_act, M, N, K, clamp, stream, n_major, down_suh, out_act_is_f16_xh); return;
@@ -4478,6 +4492,7 @@ void launch_exl3_grouped_gemv(const float* x, const uint8_t* trellis,
         k_hadamard128_pre_grouped_f16<<<dim3((M + wpb - 1u) / wpb, K / 128u, groups), wpb * 32u, 0, stream>>>(x, suh_f16, reinterpret_cast<__half*>(xh_scratch), M, groups, K);
     }
     switch (bits) {
+        case 2: dispatch_grouped_bits<2>(xh_scratch, trellis, svh_f16, y, M, groups, N, K, group_stride_bytes, stream, next_suh, out_is_f16_xh); break;
         case 3: dispatch_grouped_bits<3>(xh_scratch, trellis, svh_f16, y, M, groups, N, K, group_stride_bytes, stream, next_suh, out_is_f16_xh); break;
         case 4: dispatch_grouped_bits<4>(xh_scratch, trellis, svh_f16, y, M, groups, N, K, group_stride_bytes, stream, next_suh, out_is_f16_xh); break;
         case 5: dispatch_grouped_bits<5>(xh_scratch, trellis, svh_f16, y, M, groups, N, K, group_stride_bytes, stream, next_suh, out_is_f16_xh); break;
@@ -4510,6 +4525,7 @@ void launch_exl3_grouped_gemv_from_xh_f16(const uint16_t* xh_f16, const uint8_t*
     }
     const float* xh_ptr = reinterpret_cast<const float*>(xh_f16);
     switch (bits) {
+        case 2: dispatch_grouped_bits<2>(xh_ptr, trellis, svh_f16, y, M, groups, N, K, group_stride_bytes, stream); break;
         case 3: dispatch_grouped_bits<3>(xh_ptr, trellis, svh_f16, y, M, groups, N, K, group_stride_bytes, stream); break;
         case 4: dispatch_grouped_bits<4>(xh_ptr, trellis, svh_f16, y, M, groups, N, K, group_stride_bytes, stream); break;
         case 5: dispatch_grouped_bits<5>(xh_ptr, trellis, svh_f16, y, M, groups, N, K, group_stride_bytes, stream); break;
@@ -4688,6 +4704,7 @@ void launch_exl3_grouped_gemv_from_xh_f16_to_xh_f16(const uint16_t* xh_f16, cons
     }
     const __half* d_x = reinterpret_cast<const __half*>(xh_f16);
     switch (bits) {
+        case 2: dispatch_grouped_prefill_to_xh_f16<2>(d_x, trellis, svh_f16, next_suh_f16, out_xh_f16, M, groups, N, K, group_stride_bytes, stream); break;
         case 3: dispatch_grouped_prefill_to_xh_f16<3>(d_x, trellis, svh_f16, next_suh_f16, out_xh_f16, M, groups, N, K, group_stride_bytes, stream); break;
         case 4: dispatch_grouped_prefill_to_xh_f16<4>(d_x, trellis, svh_f16, next_suh_f16, out_xh_f16, M, groups, N, K, group_stride_bytes, stream); break;
         case 5: dispatch_grouped_prefill_to_xh_f16<5>(d_x, trellis, svh_f16, next_suh_f16, out_xh_f16, M, groups, N, K, group_stride_bytes, stream); break;
@@ -4713,6 +4730,7 @@ struct MoeGroupScratch {
     size_t cap_ints = 0;
     uint32_t last_tile_m_step = 64u;
     bool last_out_act_fp8 = false;
+    bool last_out_act_sorted = true;
     const void* last_out_act_ptr = nullptr;
     cudaStream_t last_out_act_stream = nullptr;
     float* d_scales = nullptr;
@@ -7666,6 +7684,67 @@ __global__ __launch_bounds__(128, 4) void k_exl3_moe_down_4w_ksplit(
         top_k, n_blk, N, xh_K, w_tk0, w_tk1, sm.w_smem[warp], sm.red_smem);
 }
 
+__global__ __launch_bounds__(128, 4) void k_exl3_moe_down_4w_ksplit_mixed(
+    const __half* __restrict__ xh,
+    const uint8_t* __restrict__ d_bytes, const uint16_t* __restrict__ d_svh,
+    const uint8_t* __restrict__ exp_bits_x2, const uint64_t* __restrict__ exp_offsets_b,
+    const float* __restrict__ topk_w,
+    const int32_t* __restrict__ num_active,
+    const int32_t* __restrict__ active_exps,
+    const int32_t* __restrict__ exp_offsets,
+    const int32_t* __restrict__ sorted_slots,
+    float* __restrict__ out_hidden,
+    uint32_t top_k, uint32_t N, uint32_t K, uint32_t split_k) {
+    uint32_t n_blk = blockIdx.x;
+    uint32_t a_idx = blockIdx.y;
+    uint32_t sk_id = blockIdx.z;
+    if ((int32_t)a_idx >= num_active[0]) return;
+
+    uint32_t warp = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    __shared__ union {
+        alignas(16) uint32_t w_smem[4][8 * 16 * 4];
+        float red_smem[4][8][128];
+    } sm;
+
+    uint32_t le = (uint32_t)active_exps[a_idx];
+    uint32_t tiles_k = K >> 4;
+    uint32_t tk_per = (tiles_k + split_k - 1u) / split_k;
+    uint32_t cta_tk0 = sk_id * tk_per;
+    uint32_t cta_tk1 = min(tiles_k, cta_tk0 + tk_per);
+    if (cta_tk0 >= cta_tk1) return;
+    uint32_t cta_ntk = cta_tk1 - cta_tk0;
+    uint32_t w_per = (cta_ntk + 3u) >> 2;
+    uint32_t w_tk0 = cta_tk0 + warp * w_per;
+    uint32_t w_tk1 = min(cta_tk1, w_tk0 + w_per);
+    int32_t s_begin = exp_offsets[a_idx];
+    int32_t s_end = exp_offsets[a_idx + 1u];
+    int32_t M_e = s_end - s_begin;
+    if (M_e <= 0) return;
+
+    const uint32_t bx2 = (uint32_t)exp_bits_x2[le];
+    const uint32_t* d_ptr = reinterpret_cast<const uint32_t*>(d_bytes + (size_t)exp_offsets_b[le]);
+    const uint16_t* svh_ptr = d_svh + (size_t)le * N + n_blk * 128u + lane * 4u;
+    switch (bx2) {
+        case 2u:  moe_down_4w_ksplit_body<2>(xh, d_ptr, svh_ptr, topk_w, sorted_slots, out_hidden, false, 0u, s_begin, M_e, top_k, n_blk, N, K, w_tk0, w_tk1, sm.w_smem[warp], sm.red_smem); break;
+        case 3u:  moe_down_4w_ksplit_body<3>(xh, d_ptr, svh_ptr, topk_w, sorted_slots, out_hidden, false, 0u, s_begin, M_e, top_k, n_blk, N, K, w_tk0, w_tk1, sm.w_smem[warp], sm.red_smem); break;
+        case 4u:  moe_down_4w_ksplit_body<4>(xh, d_ptr, svh_ptr, topk_w, sorted_slots, out_hidden, false, 0u, s_begin, M_e, top_k, n_blk, N, K, w_tk0, w_tk1, sm.w_smem[warp], sm.red_smem); break;
+        case 5u:  moe_down_4w_ksplit_body<5>(xh, d_ptr, svh_ptr, topk_w, sorted_slots, out_hidden, false, 0u, s_begin, M_e, top_k, n_blk, N, K, w_tk0, w_tk1, sm.w_smem[warp], sm.red_smem); break;
+        case 6u:  moe_down_4w_ksplit_body<6>(xh, d_ptr, svh_ptr, topk_w, sorted_slots, out_hidden, false, 0u, s_begin, M_e, top_k, n_blk, N, K, w_tk0, w_tk1, sm.w_smem[warp], sm.red_smem); break;
+        case 7u:  moe_down_4w_ksplit_body<7>(xh, d_ptr, svh_ptr, topk_w, sorted_slots, out_hidden, false, 0u, s_begin, M_e, top_k, n_blk, N, K, w_tk0, w_tk1, sm.w_smem[warp], sm.red_smem); break;
+        case 8u:  moe_down_4w_ksplit_body<8>(xh, d_ptr, svh_ptr, topk_w, sorted_slots, out_hidden, false, 0u, s_begin, M_e, top_k, n_blk, N, K, w_tk0, w_tk1, sm.w_smem[warp], sm.red_smem); break;
+        case 9u:  moe_down_4w_ksplit_body<9>(xh, d_ptr, svh_ptr, topk_w, sorted_slots, out_hidden, false, 0u, s_begin, M_e, top_k, n_blk, N, K, w_tk0, w_tk1, sm.w_smem[warp], sm.red_smem); break;
+        case 10u: moe_down_4w_ksplit_body<10>(xh, d_ptr, svh_ptr, topk_w, sorted_slots, out_hidden, false, 0u, s_begin, M_e, top_k, n_blk, N, K, w_tk0, w_tk1, sm.w_smem[warp], sm.red_smem); break;
+        case 11u: moe_down_4w_ksplit_body<11>(xh, d_ptr, svh_ptr, topk_w, sorted_slots, out_hidden, false, 0u, s_begin, M_e, top_k, n_blk, N, K, w_tk0, w_tk1, sm.w_smem[warp], sm.red_smem); break;
+        case 12u: moe_down_4w_ksplit_body<12>(xh, d_ptr, svh_ptr, topk_w, sorted_slots, out_hidden, false, 0u, s_begin, M_e, top_k, n_blk, N, K, w_tk0, w_tk1, sm.w_smem[warp], sm.red_smem); break;
+        case 13u: moe_down_4w_ksplit_body<13>(xh, d_ptr, svh_ptr, topk_w, sorted_slots, out_hidden, false, 0u, s_begin, M_e, top_k, n_blk, N, K, w_tk0, w_tk1, sm.w_smem[warp], sm.red_smem); break;
+        case 14u: moe_down_4w_ksplit_body<14>(xh, d_ptr, svh_ptr, topk_w, sorted_slots, out_hidden, false, 0u, s_begin, M_e, top_k, n_blk, N, K, w_tk0, w_tk1, sm.w_smem[warp], sm.red_smem); break;
+        case 15u: moe_down_4w_ksplit_body<15>(xh, d_ptr, svh_ptr, topk_w, sorted_slots, out_hidden, false, 0u, s_begin, M_e, top_k, n_blk, N, K, w_tk0, w_tk1, sm.w_smem[warp], sm.red_smem); break;
+        case 16u: moe_down_4w_ksplit_body<16>(xh, d_ptr, svh_ptr, topk_w, sorted_slots, out_hidden, false, 0u, s_begin, M_e, top_k, n_blk, N, K, w_tk0, w_tk1, sm.w_smem[warp], sm.red_smem); break;
+        default: break;
+    }
+}
+
 template <int BITS_G, int BITS_U, bool M_LE_8 = false, bool SPLIT_K = false>
 __global__ __launch_bounds__(256, 4) void k_exl3_moe_gate_up_grouped_mma(
     const __half* __restrict__ xh_g, const __half* __restrict__ xh_u,
@@ -8185,6 +8264,7 @@ void dispatch_moe_gate_up_swiglu_fat64(
     const uint16_t* dso = (parity && FUSE_DOWN_PRE) ? parity->down_suh_odd : nullptr;
     uint32_t odd_N = parity ? parity->odd_inter : 0u;
     switch (bits) {
+        case 2: k_exl3_moe_gate_up_swiglu_fat64<2, FUSE_DOWN_PRE><<<grid, 512, 0, stream>>>(xh_g, xh_u, g_bytes, g_svh, g_stride, u_bytes, u_svh, u_stride, d_suh, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_act, N, K, clamp, gbo, gso, gsto, ubo, uso, usto, dso, odd_N); return;
         case 3: k_exl3_moe_gate_up_swiglu_fat64<3, FUSE_DOWN_PRE><<<grid, 512, 0, stream>>>(xh_g, xh_u, g_bytes, g_svh, g_stride, u_bytes, u_svh, u_stride, d_suh, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_act, N, K, clamp, gbo, gso, gsto, ubo, uso, usto, dso, odd_N); return;
         case 4: k_exl3_moe_gate_up_swiglu_fat64<4, FUSE_DOWN_PRE><<<grid, 512, 0, stream>>>(xh_g, xh_u, g_bytes, g_svh, g_stride, u_bytes, u_svh, u_stride, d_suh, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_act, N, K, clamp, gbo, gso, gsto, ubo, uso, usto, dso, odd_N); return;
         case 5: k_exl3_moe_gate_up_swiglu_fat64<5, FUSE_DOWN_PRE><<<grid, 512, 0, stream>>>(xh_g, xh_u, g_bytes, g_svh, g_stride, u_bytes, u_svh, u_stride, d_suh, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_act, N, K, clamp, gbo, gso, gsto, ubo, uso, usto, dso, odd_N); return;
@@ -8223,6 +8303,7 @@ void dispatch_moe_gate_up_swiglu_fat_fp8(
     const uint16_t* dso = (parity && FUSE_DOWN_PRE) ? parity->down_suh_odd : nullptr;
     uint32_t odd_N = parity ? parity->odd_inter : 0u;
     switch (bits) {
+        case 2: k_exl3_moe_gate_up_swiglu_fat_fp8<2, FUSE_DOWN_PRE, M_TILE, MIN_BLOCKS, OUT_FP8><<<grid, 512, 0, stream>>>(xh_g, xh_u, scale_x, g_bytes, g_svh, g_stride, u_bytes, u_svh, u_stride, d_suh, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_act, top_k, N, K, clamp, gbo, gso, gsto, ubo, uso, usto, dso, odd_N); return;
         case 3: k_exl3_moe_gate_up_swiglu_fat_fp8<3, FUSE_DOWN_PRE, M_TILE, MIN_BLOCKS, OUT_FP8><<<grid, 512, 0, stream>>>(xh_g, xh_u, scale_x, g_bytes, g_svh, g_stride, u_bytes, u_svh, u_stride, d_suh, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_act, top_k, N, K, clamp, gbo, gso, gsto, ubo, uso, usto, dso, odd_N); return;
         case 4: k_exl3_moe_gate_up_swiglu_fat_fp8<4, FUSE_DOWN_PRE, M_TILE, MIN_BLOCKS, OUT_FP8><<<grid, 512, 0, stream>>>(xh_g, xh_u, scale_x, g_bytes, g_svh, g_stride, u_bytes, u_svh, u_stride, d_suh, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_act, top_k, N, K, clamp, gbo, gso, gsto, ubo, uso, usto, dso, odd_N); return;
         case 5: k_exl3_moe_gate_up_swiglu_fat_fp8<5, FUSE_DOWN_PRE, M_TILE, MIN_BLOCKS, OUT_FP8><<<grid, 512, 0, stream>>>(xh_g, xh_u, scale_x, g_bytes, g_svh, g_stride, u_bytes, u_svh, u_stride, d_suh, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_act, top_k, N, K, clamp, gbo, gso, gsto, ubo, uso, usto, dso, odd_N); return;
@@ -8704,6 +8785,7 @@ void launch_exl3_moe_gate_up_swiglu(const float* x,
                 const uint16_t* uso = parity ? parity->up_svh_odd : nullptr;
                 uint32_t usto = parity ? parity->up_stride_odd : 0u;
                 switch (gate_bits) {
+                    case 2: k_exl3_moe_proj_4w_ksplit<2><<<grid_sk, 128, 0, stream>>>(xh_g, xh_u, gate_trellis, gate_svh, gate_stride_bytes, up_trellis, up_svh, up_stride_bytes, d_na, d_ae, d_off, d_sl, sk_g, sk_u, N, K, sk, sk_stride, nullptr, nullptr, nullptr, nullptr, 0u, 0u, gbo, gso, gsto, ubo, uso, usto, odd_N); break;
                     case 3: k_exl3_moe_proj_4w_ksplit<3><<<grid_sk, 128, 0, stream>>>(xh_g, xh_u, gate_trellis, gate_svh, gate_stride_bytes, up_trellis, up_svh, up_stride_bytes, d_na, d_ae, d_off, d_sl, sk_g, sk_u, N, K, sk, sk_stride, nullptr, nullptr, nullptr, nullptr, 0u, 0u, gbo, gso, gsto, ubo, uso, usto, odd_N); break;
                     case 4: k_exl3_moe_proj_4w_ksplit<4><<<grid_sk, 128, 0, stream>>>(xh_g, xh_u, gate_trellis, gate_svh, gate_stride_bytes, up_trellis, up_svh, up_stride_bytes, d_na, d_ae, d_off, d_sl, sk_g, sk_u, N, K, sk, sk_stride, nullptr, nullptr, nullptr, nullptr, 0u, 0u, gbo, gso, gsto, ubo, uso, usto, odd_N); break;
                     case 5: k_exl3_moe_proj_4w_ksplit<5><<<grid_sk, 128, 0, stream>>>(xh_g, xh_u, gate_trellis, gate_svh, gate_stride_bytes, up_trellis, up_svh, up_stride_bytes, d_na, d_ae, d_off, d_sl, sk_g, sk_u, N, K, sk, sk_stride, nullptr, nullptr, nullptr, nullptr, 0u, 0u, gbo, gso, gsto, ubo, uso, usto, odd_N); break;
@@ -8747,6 +8829,7 @@ void launch_exl3_moe_gate_up_swiglu(const float* x,
             const uint16_t* fused_dsuh = (down_suh != nullptr && out_act_is_f16_xh != nullptr && (N & 127u) == 0u) ? down_suh : nullptr;
             if (fused_dsuh) *out_act_is_f16_xh = true;
             switch (gate_bits) {
+                case 2: k_exl3_moe_gate_up_grouped_mma<2, 2, false, false><<<grid, 256, 0, stream>>>(xh_g, xh_u, gate_trellis, gate_svh, gate_stride_bytes, up_trellis, up_svh, up_stride_bytes, d_na, d_ae, d_off, d_sl, out_act, N, K, clamp, 1u, nullptr, nullptr, 0u, fused_dsuh); return;
                 case 3: k_exl3_moe_gate_up_grouped_mma<3, 3, false, false><<<grid, 256, 0, stream>>>(xh_g, xh_u, gate_trellis, gate_svh, gate_stride_bytes, up_trellis, up_svh, up_stride_bytes, d_na, d_ae, d_off, d_sl, out_act, N, K, clamp, 1u, nullptr, nullptr, 0u, fused_dsuh); return;
                 case 4: k_exl3_moe_gate_up_grouped_mma<4, 4, false, false><<<grid, 256, 0, stream>>>(xh_g, xh_u, gate_trellis, gate_svh, gate_stride_bytes, up_trellis, up_svh, up_stride_bytes, d_na, d_ae, d_off, d_sl, out_act, N, K, clamp, 1u, nullptr, nullptr, 0u, fused_dsuh); return;
                 case 5: k_exl3_moe_gate_up_grouped_mma<5, 5, false, false><<<grid, 256, 0, stream>>>(xh_g, xh_u, gate_trellis, gate_svh, gate_stride_bytes, up_trellis, up_svh, up_stride_bytes, d_na, d_ae, d_off, d_sl, out_act, N, K, clamp, 1u, nullptr, nullptr, 0u, fused_dsuh); return;
@@ -8782,6 +8865,7 @@ void launch_exl3_moe_gate_up_swiglu(const float* x,
         cudaMemsetAsync(up_tmp, 0, tmp_bytes, stream);
         dim3 grid(N / 128u, slots, sk);
         switch (gate_bits) {
+            case 2: k_exl3_moe_gate_up_sk_128<2, 2><<<grid, 256, 0, stream>>>(xh_g, xh_u, gate_trellis, gate_svh, gate_stride_bytes, up_trellis, up_svh, up_stride_bytes, topk_ids, gate_tmp, up_tmp, T, top_k, N, K, e_start, e_count, sk); break;
             case 3: k_exl3_moe_gate_up_sk_128<3, 3><<<grid, 256, 0, stream>>>(xh_g, xh_u, gate_trellis, gate_svh, gate_stride_bytes, up_trellis, up_svh, up_stride_bytes, topk_ids, gate_tmp, up_tmp, T, top_k, N, K, e_start, e_count, sk); break;
             case 4: k_exl3_moe_gate_up_sk_128<4, 4><<<grid, 256, 0, stream>>>(xh_g, xh_u, gate_trellis, gate_svh, gate_stride_bytes, up_trellis, up_svh, up_stride_bytes, topk_ids, gate_tmp, up_tmp, T, top_k, N, K, e_start, e_count, sk); break;
             case 5: k_exl3_moe_gate_up_sk_128<5, 5><<<grid, 256, 0, stream>>>(xh_g, xh_u, gate_trellis, gate_svh, gate_stride_bytes, up_trellis, up_svh, up_stride_bytes, topk_ids, gate_tmp, up_tmp, T, top_k, N, K, e_start, e_count, sk); break;
@@ -8806,6 +8890,7 @@ void launch_exl3_moe_gate_up_swiglu(const float* x,
     dim3 grid(N / 128u, slots, 1u);
     if (gate_bits == up_bits) {
         switch (gate_bits) {
+            case 2: k_exl3_moe_gate_up_swiglu_128<2, 2><<<grid, 256, 0, stream>>>(xh_g, xh_u, gate_trellis, gate_svh, gate_stride_bytes, up_trellis, up_svh, up_stride_bytes, topk_ids, out_act, T, top_k, N, K, e_start, e_count, clamp); return;
             case 3: k_exl3_moe_gate_up_swiglu_128<3, 3><<<grid, 256, 0, stream>>>(xh_g, xh_u, gate_trellis, gate_svh, gate_stride_bytes, up_trellis, up_svh, up_stride_bytes, topk_ids, out_act, T, top_k, N, K, e_start, e_count, clamp); return;
             case 4: k_exl3_moe_gate_up_swiglu_128<4, 4><<<grid, 256, 0, stream>>>(xh_g, xh_u, gate_trellis, gate_svh, gate_stride_bytes, up_trellis, up_svh, up_stride_bytes, topk_ids, out_act, T, top_k, N, K, e_start, e_count, clamp); return;
             case 5: k_exl3_moe_gate_up_swiglu_128<5, 5><<<grid, 256, 0, stream>>>(xh_g, xh_u, gate_trellis, gate_svh, gate_stride_bytes, up_trellis, up_svh, up_stride_bytes, topk_ids, out_act, T, top_k, N, K, e_start, e_count, clamp); return;
@@ -9052,33 +9137,16 @@ __global__ __launch_bounds__(256, 2) void k_exl3_moe_w1_clamped_relu2_fat64(
 }
 
 template <int BITS, bool TILED>
-__global__ __launch_bounds__(128, 4) void k_exl3_moe_w1_clamped_relu2_4w(
+__device__ __forceinline__ void moe_w1_clamped_relu2_4w_body(
     const __half* __restrict__ xh,
-    const uint8_t* __restrict__ w1_bytes,
-    const uint16_t* __restrict__ w1_svh,
-    uint32_t w1_stride,
-    const uint16_t* __restrict__ w2_suh,
-    const int32_t* __restrict__ num_items,
-    const int32_t* __restrict__ tile_a,
-    const int32_t* __restrict__ tile_m,
-    const int32_t* __restrict__ active_exps,
-    const int32_t* __restrict__ exp_offsets,
+    const uint32_t* __restrict__ w1_ptr,
+    const uint16_t* __restrict__ svh_ptr,
+    const uint16_t* __restrict__ dsu_ptr,
     const int32_t* __restrict__ sorted_slots,
     __half* __restrict__ out_xh_f16,
-    uint32_t N, uint32_t K, float clamp_scale) {
-    uint32_t n_blk = blockIdx.x;
-    uint32_t item_id = blockIdx.y;
-    if ((int32_t)item_id >= num_items[0]) return;
-
-    uint32_t a_idx = TILED ? (uint32_t)tile_a[item_id] : item_id;
-    int32_t s_begin = exp_offsets[a_idx];
-    int32_t s_end = exp_offsets[a_idx + 1u];
-    int32_t M_e = s_end - s_begin;
-    int32_t m_start = TILED ? tile_m[item_id] : 0;
-    int32_t m_end = TILED ? min(M_e, m_start + 64) : M_e;
-    if (m_start >= m_end) return;
-
-    uint32_t le = (uint32_t)active_exps[a_idx];
+    int32_t s_begin, int32_t m_start, int32_t m_end,
+    uint32_t n_blk, uint32_t N, uint32_t K, float clamp_scale,
+    uint32_t* my_w, float (&red_smem)[4][8][128]) {
     uint32_t warp = threadIdx.x >> 5;
     uint32_t lane = threadIdx.x & 31u;
     uint32_t gid = lane >> 2;
@@ -9096,16 +9164,6 @@ __global__ __launch_bounds__(128, 4) void k_exl3_moe_w1_clamped_relu2_4w(
     constexpr uint32_t blk_int4 = 8u * (uint32_t)BITS;
     constexpr uint32_t N_PASS = (blk_int4 + 31u) >> 5;
     size_t k_stride_int4 = ((size_t)tiles_n * tile_words) >> 2;
-
-    __shared__ union {
-        alignas(16) uint32_t w_smem[4][8 * BITS * 4];
-        float red_smem[4][8][128];
-    } sm;
-
-    const uint32_t* w1_ptr = reinterpret_cast<const uint32_t*>(w1_bytes + (size_t)le * w1_stride);
-    const uint16_t* svh_ptr = w1_svh + (size_t)le * N + n_blk * 128u + lane * 4u;
-    const uint16_t* dsu_ptr = w2_suh + (size_t)le * N + n_blk * 128u + lane * 4u;
-    uint32_t* my_w = sm.w_smem[warp];
     int4* my_w4 = reinterpret_cast<int4*>(my_w);
 
     for (int32_t m_base = m_start; m_base < m_end; m_base += 8) {
@@ -9169,10 +9227,10 @@ __global__ __launch_bounds__(128, 4) void k_exl3_moe_w1_clamped_relu2_4w(
             #pragma unroll
             for (int nt = 0; nt < 8; ++nt) {
                 uint32_t n_off = (uint32_t)nt * 16u;
-                sm.red_smem[warp][gid][n_off + tid * 2u + 0u] = c0[nt][0];
-                sm.red_smem[warp][gid][n_off + tid * 2u + 1u] = c0[nt][1];
-                sm.red_smem[warp][gid][n_off + 8u + tid * 2u + 0u] = c1[nt][0];
-                sm.red_smem[warp][gid][n_off + 8u + tid * 2u + 1u] = c1[nt][1];
+                red_smem[warp][gid][n_off + tid * 2u + 0u] = c0[nt][0];
+                red_smem[warp][gid][n_off + tid * 2u + 1u] = c0[nt][1];
+                red_smem[warp][gid][n_off + 8u + tid * 2u + 0u] = c1[nt][0];
+                red_smem[warp][gid][n_off + 8u + tid * 2u + 1u] = c1[nt][1];
             }
         }
         __syncthreads();
@@ -9181,10 +9239,10 @@ __global__ __launch_bounds__(128, 4) void k_exl3_moe_w1_clamped_relu2_4w(
         float4 sv = load_h4_as_f4(svh_ptr);
         float4 dsu = load_h4_as_f4(dsu_ptr);
         for (int32_t r = (int32_t)warp; r < chunk_m; r += 4) {
-            float v0 = (sm.red_smem[0][r][idx + 0u] + sm.red_smem[1][r][idx + 0u]) + (sm.red_smem[2][r][idx + 0u] + sm.red_smem[3][r][idx + 0u]);
-            float v1 = (sm.red_smem[0][r][idx + 1u] + sm.red_smem[1][r][idx + 1u]) + (sm.red_smem[2][r][idx + 1u] + sm.red_smem[3][r][idx + 1u]);
-            float v2 = (sm.red_smem[0][r][idx + 2u] + sm.red_smem[1][r][idx + 2u]) + (sm.red_smem[2][r][idx + 2u] + sm.red_smem[3][r][idx + 2u]);
-            float v3 = (sm.red_smem[0][r][idx + 3u] + sm.red_smem[1][r][idx + 3u]) + (sm.red_smem[2][r][idx + 3u] + sm.red_smem[3][r][idx + 3u]);
+            float v0 = (red_smem[0][r][idx + 0u] + red_smem[1][r][idx + 0u]) + (red_smem[2][r][idx + 0u] + red_smem[3][r][idx + 0u]);
+            float v1 = (red_smem[0][r][idx + 1u] + red_smem[1][r][idx + 1u]) + (red_smem[2][r][idx + 1u] + red_smem[3][r][idx + 1u]);
+            float v2 = (red_smem[0][r][idx + 2u] + red_smem[1][r][idx + 2u]) + (red_smem[2][r][idx + 2u] + red_smem[3][r][idx + 2u]);
+            float v3 = (red_smem[0][r][idx + 3u] + red_smem[1][r][idx + 3u]) + (red_smem[2][r][idx + 3u] + red_smem[3][r][idx + 3u]);
             warp_fwht128_f4(v0, v1, v2, v3, (int)lane);
             v0 = exl3_clamped_relu2_elem(v0 * sv.x, clamp_scale) * dsu.x;
             v1 = exl3_clamped_relu2_elem(v1 * sv.y, clamp_scale) * dsu.y;
@@ -9195,6 +9253,105 @@ __global__ __launch_bounds__(128, 4) void k_exl3_moe_w1_clamped_relu2_4w(
             store_f4_as_h4(out_xh_f16 + (size_t)dst_row * N + n_blk * 128u + idx, v0, v1, v2, v3);
         }
         if (m_base + 8 < m_end) __syncthreads();
+    }
+}
+
+template <int BITS, bool TILED>
+__global__ __launch_bounds__(128, 4) void k_exl3_moe_w1_clamped_relu2_4w(
+    const __half* __restrict__ xh,
+    const uint8_t* __restrict__ w1_bytes,
+    const uint16_t* __restrict__ w1_svh,
+    uint32_t w1_stride,
+    const uint16_t* __restrict__ w2_suh,
+    const int32_t* __restrict__ num_items,
+    const int32_t* __restrict__ tile_a,
+    const int32_t* __restrict__ tile_m,
+    const int32_t* __restrict__ active_exps,
+    const int32_t* __restrict__ exp_offsets,
+    const int32_t* __restrict__ sorted_slots,
+    __half* __restrict__ out_xh_f16,
+    uint32_t N, uint32_t K, float clamp_scale) {
+    uint32_t n_blk = blockIdx.x;
+    uint32_t item_id = blockIdx.y;
+    if ((int32_t)item_id >= num_items[0]) return;
+
+    uint32_t a_idx = TILED ? (uint32_t)tile_a[item_id] : item_id;
+    int32_t s_begin = exp_offsets[a_idx];
+    int32_t s_end = exp_offsets[a_idx + 1u];
+    int32_t M_e = s_end - s_begin;
+    int32_t m_start = TILED ? tile_m[item_id] : 0;
+    int32_t m_end = TILED ? min(M_e, m_start + 64) : M_e;
+    if (m_start >= m_end) return;
+
+    uint32_t le = (uint32_t)active_exps[a_idx];
+    uint32_t warp = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+
+    __shared__ union {
+        alignas(16) uint32_t w_smem[4][8 * BITS * 4];
+        float red_smem[4][8][128];
+    } sm;
+
+    const uint32_t* w1_ptr = reinterpret_cast<const uint32_t*>(w1_bytes + (size_t)le * w1_stride);
+    const uint16_t* svh_ptr = w1_svh + (size_t)le * N + n_blk * 128u + lane * 4u;
+    const uint16_t* dsu_ptr = w2_suh + (size_t)le * N + n_blk * 128u + lane * 4u;
+    moe_w1_clamped_relu2_4w_body<BITS, TILED>(
+        xh, w1_ptr, svh_ptr, dsu_ptr, sorted_slots, out_xh_f16,
+        s_begin, m_start, m_end, n_blk, N, K, clamp_scale, sm.w_smem[warp], sm.red_smem);
+}
+
+__global__ __launch_bounds__(128, 4) void k_exl3_moe_w1_clamped_relu2_4w_mixed(
+    const __half* __restrict__ xh,
+    const uint8_t* __restrict__ w1_bytes,
+    const uint16_t* __restrict__ w1_svh,
+    const uint8_t* __restrict__ exp_bits_x2,
+    const uint64_t* __restrict__ exp_offsets_b,
+    const uint16_t* __restrict__ w2_suh,
+    const int32_t* __restrict__ num_items,
+    const int32_t* __restrict__ active_exps,
+    const int32_t* __restrict__ exp_offsets,
+    const int32_t* __restrict__ sorted_slots,
+    __half* __restrict__ out_xh_f16,
+    uint32_t N, uint32_t K, float clamp_scale) {
+    uint32_t n_blk = blockIdx.x;
+    uint32_t a_idx = blockIdx.y;
+    if ((int32_t)a_idx >= num_items[0]) return;
+
+    int32_t s_begin = exp_offsets[a_idx];
+    int32_t s_end = exp_offsets[a_idx + 1u];
+    int32_t M_e = s_end - s_begin;
+    if (M_e <= 0) return;
+
+    uint32_t le = (uint32_t)active_exps[a_idx];
+    uint32_t warp = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+
+    __shared__ union {
+        alignas(16) uint32_t w_smem[4][8 * 16 * 4];
+        float red_smem[4][8][128];
+    } sm;
+
+    const uint32_t bx2 = (uint32_t)exp_bits_x2[le];
+    const uint32_t* w1_ptr = reinterpret_cast<const uint32_t*>(w1_bytes + (size_t)exp_offsets_b[le]);
+    const uint16_t* svh_ptr = w1_svh + (size_t)le * N + n_blk * 128u + lane * 4u;
+    const uint16_t* dsu_ptr = w2_suh + (size_t)le * N + n_blk * 128u + lane * 4u;
+    switch (bx2) {
+        case 2u:  moe_w1_clamped_relu2_4w_body<2, false>(xh, w1_ptr, svh_ptr, dsu_ptr, sorted_slots, out_xh_f16, s_begin, 0, M_e, n_blk, N, K, clamp_scale, sm.w_smem[warp], sm.red_smem); break;
+        case 3u:  moe_w1_clamped_relu2_4w_body<3, false>(xh, w1_ptr, svh_ptr, dsu_ptr, sorted_slots, out_xh_f16, s_begin, 0, M_e, n_blk, N, K, clamp_scale, sm.w_smem[warp], sm.red_smem); break;
+        case 4u:  moe_w1_clamped_relu2_4w_body<4, false>(xh, w1_ptr, svh_ptr, dsu_ptr, sorted_slots, out_xh_f16, s_begin, 0, M_e, n_blk, N, K, clamp_scale, sm.w_smem[warp], sm.red_smem); break;
+        case 5u:  moe_w1_clamped_relu2_4w_body<5, false>(xh, w1_ptr, svh_ptr, dsu_ptr, sorted_slots, out_xh_f16, s_begin, 0, M_e, n_blk, N, K, clamp_scale, sm.w_smem[warp], sm.red_smem); break;
+        case 6u:  moe_w1_clamped_relu2_4w_body<6, false>(xh, w1_ptr, svh_ptr, dsu_ptr, sorted_slots, out_xh_f16, s_begin, 0, M_e, n_blk, N, K, clamp_scale, sm.w_smem[warp], sm.red_smem); break;
+        case 7u:  moe_w1_clamped_relu2_4w_body<7, false>(xh, w1_ptr, svh_ptr, dsu_ptr, sorted_slots, out_xh_f16, s_begin, 0, M_e, n_blk, N, K, clamp_scale, sm.w_smem[warp], sm.red_smem); break;
+        case 8u:  moe_w1_clamped_relu2_4w_body<8, false>(xh, w1_ptr, svh_ptr, dsu_ptr, sorted_slots, out_xh_f16, s_begin, 0, M_e, n_blk, N, K, clamp_scale, sm.w_smem[warp], sm.red_smem); break;
+        case 9u:  moe_w1_clamped_relu2_4w_body<9, false>(xh, w1_ptr, svh_ptr, dsu_ptr, sorted_slots, out_xh_f16, s_begin, 0, M_e, n_blk, N, K, clamp_scale, sm.w_smem[warp], sm.red_smem); break;
+        case 10u: moe_w1_clamped_relu2_4w_body<10, false>(xh, w1_ptr, svh_ptr, dsu_ptr, sorted_slots, out_xh_f16, s_begin, 0, M_e, n_blk, N, K, clamp_scale, sm.w_smem[warp], sm.red_smem); break;
+        case 11u: moe_w1_clamped_relu2_4w_body<11, false>(xh, w1_ptr, svh_ptr, dsu_ptr, sorted_slots, out_xh_f16, s_begin, 0, M_e, n_blk, N, K, clamp_scale, sm.w_smem[warp], sm.red_smem); break;
+        case 12u: moe_w1_clamped_relu2_4w_body<12, false>(xh, w1_ptr, svh_ptr, dsu_ptr, sorted_slots, out_xh_f16, s_begin, 0, M_e, n_blk, N, K, clamp_scale, sm.w_smem[warp], sm.red_smem); break;
+        case 13u: moe_w1_clamped_relu2_4w_body<13, false>(xh, w1_ptr, svh_ptr, dsu_ptr, sorted_slots, out_xh_f16, s_begin, 0, M_e, n_blk, N, K, clamp_scale, sm.w_smem[warp], sm.red_smem); break;
+        case 14u: moe_w1_clamped_relu2_4w_body<14, false>(xh, w1_ptr, svh_ptr, dsu_ptr, sorted_slots, out_xh_f16, s_begin, 0, M_e, n_blk, N, K, clamp_scale, sm.w_smem[warp], sm.red_smem); break;
+        case 15u: moe_w1_clamped_relu2_4w_body<15, false>(xh, w1_ptr, svh_ptr, dsu_ptr, sorted_slots, out_xh_f16, s_begin, 0, M_e, n_blk, N, K, clamp_scale, sm.w_smem[warp], sm.red_smem); break;
+        case 16u: moe_w1_clamped_relu2_4w_body<16, false>(xh, w1_ptr, svh_ptr, dsu_ptr, sorted_slots, out_xh_f16, s_begin, 0, M_e, n_blk, N, K, clamp_scale, sm.w_smem[warp], sm.red_smem); break;
+        default: break;
     }
 }
 
@@ -9500,7 +9657,8 @@ void launch_exl3_moe_w1_clamped_relu2(
     const uint16_t* w2_suh,
     uint32_t T, uint32_t top_k, uint32_t N, uint32_t K,
     uint32_t e_start, uint32_t e_count, float clamp_scale,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const uint8_t* d_exp_bits_x2, const uint64_t* d_exp_offsets) {
     moe_group_scratch().last_out_act_fp8 = false;
     if (T == 0u || top_k == 0u || N == 0u || K == 0u || e_count == 0u) return;
     if ((N & 127u) != 0u || (K & 127u) != 0u) {
@@ -9509,9 +9667,13 @@ void launch_exl3_moe_w1_clamped_relu2(
     if (e_count > 512u) {
         throw std::runtime_error("EXL3 MoE w1_clamped_relu2 requires e_count <= 512");
     }
+    const bool mixed = (d_exp_bits_x2 != nullptr && d_exp_offsets != nullptr);
     uint32_t slots = T * top_k;
     uint32_t max_act = std::min<uint32_t>(slots, e_count);
-    bool want_tiles = (T > 32u);
+    bool want_tiles = (!mixed && T > 32u);
+    moe_group_scratch().last_out_act_sorted = want_tiles;
+    moe_group_scratch().last_out_act_ptr = out_xh_f16;
+    moe_group_scratch().last_out_act_stream = stream;
     bool use_fp8 = want_tiles && exl3_moe_fp8_enabled() && ((K & 31u) == 0u);
     uint32_t tile_m_step = (use_fp8 && T >= 1024u) ? 128u : 64u;
     uint32_t max_tiles = (tile_m_step == 128u) ? ((slots >> 7) + max_act + 1u) : ((slots >> 6) + max_act + 1u);
@@ -9544,6 +9706,7 @@ void launch_exl3_moe_w1_clamped_relu2(
         moe_group_scratch().last_out_act_stream = stream;
         if (tile_m_step == 128u) {
             switch (w1_bits) {
+                case 2: k_exl3_moe_w1_clamped_relu2_fat_fp8<2, 128><<<grid, 256, 0, stream>>>(xh_fp8, d_sx, w1_trellis, w1_svh, w1_stride_bytes, w2_suh, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_fp8, top_k, N, K, clamp_scale); return;
                 case 3: k_exl3_moe_w1_clamped_relu2_fat_fp8<3, 128><<<grid, 256, 0, stream>>>(xh_fp8, d_sx, w1_trellis, w1_svh, w1_stride_bytes, w2_suh, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_fp8, top_k, N, K, clamp_scale); return;
                 case 4: k_exl3_moe_w1_clamped_relu2_fat_fp8<4, 128><<<grid, 256, 0, stream>>>(xh_fp8, d_sx, w1_trellis, w1_svh, w1_stride_bytes, w2_suh, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_fp8, top_k, N, K, clamp_scale); return;
                 case 5: k_exl3_moe_w1_clamped_relu2_fat_fp8<5, 128><<<grid, 256, 0, stream>>>(xh_fp8, d_sx, w1_trellis, w1_svh, w1_stride_bytes, w2_suh, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_fp8, top_k, N, K, clamp_scale); return;
@@ -9562,6 +9725,7 @@ void launch_exl3_moe_w1_clamped_relu2(
             }
         }
         switch (w1_bits) {
+            case 2: k_exl3_moe_w1_clamped_relu2_fat_fp8<2, 64><<<grid, 256, 0, stream>>>(xh_fp8, d_sx, w1_trellis, w1_svh, w1_stride_bytes, w2_suh, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_fp8, top_k, N, K, clamp_scale); return;
             case 3: k_exl3_moe_w1_clamped_relu2_fat_fp8<3, 64><<<grid, 256, 0, stream>>>(xh_fp8, d_sx, w1_trellis, w1_svh, w1_stride_bytes, w2_suh, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_fp8, top_k, N, K, clamp_scale); return;
             case 4: k_exl3_moe_w1_clamped_relu2_fat_fp8<4, 64><<<grid, 256, 0, stream>>>(xh_fp8, d_sx, w1_trellis, w1_svh, w1_stride_bytes, w2_suh, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_fp8, top_k, N, K, clamp_scale); return;
             case 5: k_exl3_moe_w1_clamped_relu2_fat_fp8<5, 64><<<grid, 256, 0, stream>>>(xh_fp8, d_sx, w1_trellis, w1_svh, w1_stride_bytes, w2_suh, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_fp8, top_k, N, K, clamp_scale); return;
@@ -9587,6 +9751,7 @@ void launch_exl3_moe_w1_clamped_relu2(
             x_bf16, w1_suh, d_na, d_ae, d_off, d_sl, xh_f16, top_k, K);
         dim3 grid(N / 128u, max_tiles, 1u);
         switch (w1_bits) {
+            case 2: k_exl3_moe_w1_clamped_relu2_fat64<2><<<grid, 256, 0, stream>>>(xh_f16, w1_trellis, w1_svh, w1_stride_bytes, w2_suh, d_nt, d_ta, d_tm, d_ae, d_off, out_h, N, K, clamp_scale); return;
             case 3: k_exl3_moe_w1_clamped_relu2_fat64<3><<<grid, 256, 0, stream>>>(xh_f16, w1_trellis, w1_svh, w1_stride_bytes, w2_suh, d_nt, d_ta, d_tm, d_ae, d_off, out_h, N, K, clamp_scale); return;
             case 4: k_exl3_moe_w1_clamped_relu2_fat64<4><<<grid, 256, 0, stream>>>(xh_f16, w1_trellis, w1_svh, w1_stride_bytes, w2_suh, d_nt, d_ta, d_tm, d_ae, d_off, out_h, N, K, clamp_scale); return;
             case 5: k_exl3_moe_w1_clamped_relu2_fat64<5><<<grid, 256, 0, stream>>>(xh_f16, w1_trellis, w1_svh, w1_stride_bytes, w2_suh, d_nt, d_ta, d_tm, d_ae, d_off, out_h, N, K, clamp_scale); return;
@@ -9608,7 +9773,13 @@ void launch_exl3_moe_w1_clamped_relu2(
         k_hadamard128_pre_moe_bf16_to_f16<<<dim3((slots + wpb - 1u) / wpb, K / 128u, 1u), wpb * 32u, 0, stream>>>(
             x_bf16, w1_suh, topk_ids, xh_f16, T, top_k, K, e_start, e_count);
         dim3 grid(N / 128u, max_act, 1u);
+        if (mixed) {
+            k_exl3_moe_w1_clamped_relu2_4w_mixed<<<grid, 128, 0, stream>>>(
+                xh_f16, w1_trellis, w1_svh, d_exp_bits_x2, d_exp_offsets, w2_suh, d_na, d_ae, d_off, d_sl, out_h, N, K, clamp_scale);
+            return;
+        }
         switch (w1_bits) {
+            case 2: k_exl3_moe_w1_clamped_relu2_4w<2, false><<<grid, 128, 0, stream>>>(xh_f16, w1_trellis, w1_svh, w1_stride_bytes, w2_suh, d_na, nullptr, nullptr, d_ae, d_off, d_sl, out_h, N, K, clamp_scale); return;
             case 3: k_exl3_moe_w1_clamped_relu2_4w<3, false><<<grid, 128, 0, stream>>>(xh_f16, w1_trellis, w1_svh, w1_stride_bytes, w2_suh, d_na, nullptr, nullptr, d_ae, d_off, d_sl, out_h, N, K, clamp_scale); return;
             case 4: k_exl3_moe_w1_clamped_relu2_4w<4, false><<<grid, 128, 0, stream>>>(xh_f16, w1_trellis, w1_svh, w1_stride_bytes, w2_suh, d_na, nullptr, nullptr, d_ae, d_off, d_sl, out_h, N, K, clamp_scale); return;
             case 5: k_exl3_moe_w1_clamped_relu2_4w<5, false><<<grid, 128, 0, stream>>>(xh_f16, w1_trellis, w1_svh, w1_stride_bytes, w2_suh, d_na, nullptr, nullptr, d_ae, d_off, d_sl, out_h, N, K, clamp_scale); return;
@@ -9650,8 +9821,10 @@ void launch_exl3_moe_down_accum(const float* act,
                                 bool act_is_f16_xh,
                                 const Exl3FoldedShexp* folded_shexp,
                                 const Exl3ParitySplit* parity,
-                                bool unreduced_slots) {
+                                bool unreduced_slots,
+                                const uint8_t* d_exp_bits_x2, const uint64_t* d_exp_offsets) {
     if (T == 0u || top_k == 0u || N == 0u || K == 0u || e_count == 0u) return;
+    const bool mixed = (d_exp_bits_x2 != nullptr && d_exp_offsets != nullptr);
     if (unreduced_slots && e_count > 512u) {
         throw std::runtime_error("EXL3 MoE down unreduced_slots requires e_count <= 512");
     }
@@ -9696,15 +9869,27 @@ void launch_exl3_moe_down_accum(const float* act,
         int32_t* d_nt = d_sl + slots;
         int32_t* d_ta = d_nt + 1;
         int32_t* d_tm = d_ta + max_tiles_alloc;
+        const bool act_is_sorted = !(act_is_f16_xh && reuse_group_meta &&
+                                     moe_group_scratch().last_out_act_ptr == act &&
+                                     moe_group_scratch().last_out_act_stream == stream &&
+                                     !moe_group_scratch().last_out_act_sorted);
         if (!reuse_group_meta) {
             moe_group_scratch().last_tile_m_step = tile_m_step;
             k_exl3_moe_group_slots<<<1, 256, 0, stream>>>(topk_ids, slots, e_start, e_count, d_na, d_ae, d_off, d_sl,
-                                                          T > 32u ? d_nt : nullptr, T > 32u ? d_ta : nullptr, T > 32u ? d_tm : nullptr, tile_m_step);
-        } else if (rebuild_tiles_only) {
+                                                          (!mixed && T > 32u) ? d_nt : nullptr, (!mixed && T > 32u) ? d_ta : nullptr, (!mixed && T > 32u) ? d_tm : nullptr, tile_m_step);
+        } else if (rebuild_tiles_only && !mixed && act_is_sorted) {
             moe_group_scratch().last_tile_m_step = tile_m_step;
             k_exl3_moe_rebuild_tiles<<<1, 1, 0, stream>>>(d_na, d_off, d_nt, d_ta, d_tm, tile_m_step);
         }
-        if (T > 32u) {
+        if (mixed) {
+            uint32_t sk = (T <= 4u && (K >> 4) >= 16u) ? 2u : 1u;
+            dim3 grid(n_blocks, max_act, sk);
+            k_exl3_moe_down_4w_ksplit_mixed<<<grid, 128, 0, stream>>>(
+                xh_f16, down_trellis, down_svh, d_exp_bits_x2, d_exp_offsets,
+                topk_w, d_na, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, sk);
+            return;
+        }
+        if (T > 32u && act_is_sorted) {
             const uint8_t* dbo = parity ? parity->down_trellis_odd : nullptr;
             uint32_t dsto = parity ? parity->down_stride_odd : 0u;
             if (tile_m_step == 128u) {
@@ -9713,6 +9898,7 @@ void launch_exl3_moe_down_accum(const float* act,
                     moe_group_scratch().last_out_act_fp8 = false;
                     const uint8_t* xh_fp8 = reinterpret_cast<const uint8_t*>(act);
                     switch (down_bits) {
+                        case 2: k_exl3_moe_down_fat128_fp8<2, false, true><<<grid128, 256, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
                         case 3: k_exl3_moe_down_fat128_fp8<3, false, true><<<grid128, 256, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
                         case 4: k_exl3_moe_down_fat128_fp8<4, false, true><<<grid128, 256, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
                         case 5: k_exl3_moe_down_fat128_fp8<5, false, true><<<grid128, 256, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
@@ -9732,6 +9918,7 @@ void launch_exl3_moe_down_accum(const float* act,
                 }
                 if (act_is_f16_xh) {
                     switch (down_bits) {
+                        case 2: k_exl3_moe_down_fat128<2, false, true><<<grid128, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
                         case 3: k_exl3_moe_down_fat128<3, false, true><<<grid128, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
                         case 4: k_exl3_moe_down_fat128<4, false, true><<<grid128, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
                         case 5: k_exl3_moe_down_fat128<5, false, true><<<grid128, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
@@ -9742,6 +9929,7 @@ void launch_exl3_moe_down_accum(const float* act,
                     }
                 }
                 switch (down_bits) {
+                    case 2: k_exl3_moe_down_fat128<2, false, false><<<grid128, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
                     case 3: k_exl3_moe_down_fat128<3, false, false><<<grid128, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
                     case 4: k_exl3_moe_down_fat128<4, false, false><<<grid128, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
                     case 5: k_exl3_moe_down_fat128<5, false, false><<<grid128, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
@@ -9756,6 +9944,7 @@ void launch_exl3_moe_down_accum(const float* act,
                 moe_group_scratch().last_out_act_fp8 = false;
                 const uint8_t* xh_fp8 = reinterpret_cast<const uint8_t*>(act);
                 switch (down_bits) {
+                    case 2: k_exl3_moe_down_fat64_fp8<2, false, true><<<grid, 512, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
                     case 3: k_exl3_moe_down_fat64_fp8<3, false, true><<<grid, 512, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
                     case 4: k_exl3_moe_down_fat64_fp8<4, false, true><<<grid, 512, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
                     case 5: k_exl3_moe_down_fat64_fp8<5, false, true><<<grid, 512, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
@@ -9775,6 +9964,7 @@ void launch_exl3_moe_down_accum(const float* act,
             }
             if (act_is_f16_xh) {
                 switch (down_bits) {
+                    case 2: k_exl3_moe_down_fat64<2, false, true><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
                     case 3: k_exl3_moe_down_fat64<3, false, true><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
                     case 4: k_exl3_moe_down_fat64<4, false, true><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
                     case 5: k_exl3_moe_down_fat64<5, false, true><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
@@ -9793,6 +9983,7 @@ void launch_exl3_moe_down_accum(const float* act,
                 }
             }
             switch (down_bits) {
+                case 2: k_exl3_moe_down_fat64<2, false, false><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
                 case 3: k_exl3_moe_down_fat64<3, false, false><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
                 case 4: k_exl3_moe_down_fat64<4, false, false><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
                 case 5: k_exl3_moe_down_fat64<5, false, false><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, dbo, dsto, odd_K); return;
@@ -9843,6 +10034,7 @@ void launch_exl3_moe_down_accum(const float* act,
             const uint8_t* dbo = parity ? parity->down_trellis_odd : nullptr;
             uint32_t dsto = parity ? parity->down_stride_odd : 0u;
             switch (down_bits) {
+                case 2: k_exl3_moe_down_4w_ksplit<2><<<grid, 128, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_na, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, sk, nullptr, nullptr, 0u, 0u, dbo, dsto, odd_K); return;
                 case 3: k_exl3_moe_down_4w_ksplit<3><<<grid, 128, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_na, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, sk, nullptr, nullptr, 0u, 0u, dbo, dsto, odd_K); return;
                 case 4: k_exl3_moe_down_4w_ksplit<4><<<grid, 128, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_na, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, sk, nullptr, nullptr, 0u, 0u, dbo, dsto, odd_K); return;
                 case 5: k_exl3_moe_down_4w_ksplit<5><<<grid, 128, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_na, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, sk, nullptr, nullptr, 0u, 0u, dbo, dsto, odd_K); return;
@@ -9863,6 +10055,7 @@ void launch_exl3_moe_down_accum(const float* act,
             uint32_t sk = 1u;
             dim3 grid(n_blocks, max_act, sk);
             switch (down_bits) {
+                case 2: k_exl3_moe_down_grouped_mma<2, false><<<grid, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_na, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, sk); return;
                 case 3: k_exl3_moe_down_grouped_mma<3, false><<<grid, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_na, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, sk); return;
                 case 4: k_exl3_moe_down_grouped_mma<4, false><<<grid, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_na, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, sk); return;
                 case 5: k_exl3_moe_down_grouped_mma<5, false><<<grid, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_na, d_ae, d_off, d_sl, out_hidden, out_top_k, N, K, sk); return;
@@ -9886,6 +10079,7 @@ void launch_exl3_moe_down_accum(const float* act,
     uint32_t sk = (T == 1u) ? 4u : 1u;
     dim3 grid(n_blocks, slots, sk);
     switch (down_bits) {
+        case 2: k_exl3_moe_down_accum_128<2><<<grid, 256, 0, stream>>>(xh_scratch, down_trellis, down_svh, down_stride_bytes, topk_ids, topk_w, out_hidden, T, top_k, N, K, e_start, e_count, sk); break;
         case 3: k_exl3_moe_down_accum_128<3><<<grid, 256, 0, stream>>>(xh_scratch, down_trellis, down_svh, down_stride_bytes, topk_ids, topk_w, out_hidden, T, top_k, N, K, e_start, e_count, sk); break;
         case 4: k_exl3_moe_down_accum_128<4><<<grid, 256, 0, stream>>>(xh_scratch, down_trellis, down_svh, down_stride_bytes, topk_ids, topk_w, out_hidden, T, top_k, N, K, e_start, e_count, sk); break;
         case 5: k_exl3_moe_down_accum_128<5><<<grid, 256, 0, stream>>>(xh_scratch, down_trellis, down_svh, down_stride_bytes, topk_ids, topk_w, out_hidden, T, top_k, N, K, e_start, e_count, sk); break;
@@ -9970,6 +10164,7 @@ void launch_exl3_moe_down_accum_bf16(const float* act,
             moe_group_scratch().last_out_act_fp8 = false;
             const uint8_t* xh_fp8 = reinterpret_cast<const uint8_t*>(act);
             switch (down_bits) {
+                case 2: k_exl3_moe_down_fat128_fp8<2, true, true><<<grid128, 256, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden_bf16, top_k, N, K, dbo, dsto, odd_K); return;
                 case 3: k_exl3_moe_down_fat128_fp8<3, true, true><<<grid128, 256, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden_bf16, top_k, N, K, dbo, dsto, odd_K); return;
                 case 4: k_exl3_moe_down_fat128_fp8<4, true, true><<<grid128, 256, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden_bf16, top_k, N, K, dbo, dsto, odd_K); return;
                 case 5: k_exl3_moe_down_fat128_fp8<5, true, true><<<grid128, 256, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden_bf16, top_k, N, K, dbo, dsto, odd_K); return;
@@ -9989,6 +10184,7 @@ void launch_exl3_moe_down_accum_bf16(const float* act,
         }
         if (act_is_f16_xh) {
             switch (down_bits) {
+                case 2: k_exl3_moe_down_fat128<2, true, true><<<grid128, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden_bf16, top_k, N, K, dbo, dsto, odd_K); return;
                 case 3: k_exl3_moe_down_fat128<3, true, true><<<grid128, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden_bf16, top_k, N, K, dbo, dsto, odd_K); return;
                 case 4: k_exl3_moe_down_fat128<4, true, true><<<grid128, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden_bf16, top_k, N, K, dbo, dsto, odd_K); return;
                 case 5: k_exl3_moe_down_fat128<5, true, true><<<grid128, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden_bf16, top_k, N, K, dbo, dsto, odd_K); return;
@@ -9999,6 +10195,7 @@ void launch_exl3_moe_down_accum_bf16(const float* act,
             }
         }
         switch (down_bits) {
+            case 2: k_exl3_moe_down_fat128<2, true, false><<<grid128, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden_bf16, top_k, N, K, dbo, dsto, odd_K); return;
             case 3: k_exl3_moe_down_fat128<3, true, false><<<grid128, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden_bf16, top_k, N, K, dbo, dsto, odd_K); return;
             case 4: k_exl3_moe_down_fat128<4, true, false><<<grid128, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden_bf16, top_k, N, K, dbo, dsto, odd_K); return;
             case 5: k_exl3_moe_down_fat128<5, true, false><<<grid128, 256, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden_bf16, top_k, N, K, dbo, dsto, odd_K); return;
@@ -10013,6 +10210,7 @@ void launch_exl3_moe_down_accum_bf16(const float* act,
         moe_group_scratch().last_out_act_fp8 = false;
         const uint8_t* xh_fp8 = reinterpret_cast<const uint8_t*>(act);
         switch (down_bits) {
+            case 2: k_exl3_moe_down_fat64_fp8<2, true, true><<<grid, 512, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden_bf16, top_k, N, K, dbo, dsto, odd_K); return;
             case 3: k_exl3_moe_down_fat64_fp8<3, true, true><<<grid, 512, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden_bf16, top_k, N, K, dbo, dsto, odd_K); return;
             case 4: k_exl3_moe_down_fat64_fp8<4, true, true><<<grid, 512, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden_bf16, top_k, N, K, dbo, dsto, odd_K); return;
             case 5: k_exl3_moe_down_fat64_fp8<5, true, true><<<grid, 512, 0, stream>>>(xh_fp8, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden_bf16, top_k, N, K, dbo, dsto, odd_K); return;
@@ -10032,6 +10230,7 @@ void launch_exl3_moe_down_accum_bf16(const float* act,
     }
     if (act_is_f16_xh) {
         switch (down_bits) {
+            case 2: k_exl3_moe_down_fat64<2, true, true><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden_bf16, top_k, N, K, dbo, dsto, odd_K); return;
             case 3: k_exl3_moe_down_fat64<3, true, true><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden_bf16, top_k, N, K, dbo, dsto, odd_K); return;
             case 4: k_exl3_moe_down_fat64<4, true, true><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden_bf16, top_k, N, K, dbo, dsto, odd_K); return;
             case 5: k_exl3_moe_down_fat64<5, true, true><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden_bf16, top_k, N, K, dbo, dsto, odd_K); return;
@@ -10050,6 +10249,7 @@ void launch_exl3_moe_down_accum_bf16(const float* act,
         }
     }
     switch (down_bits) {
+        case 2: k_exl3_moe_down_fat64<2, true, false><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden_bf16, top_k, N, K, dbo, dsto, odd_K); return;
         case 3: k_exl3_moe_down_fat64<3, true, false><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden_bf16, top_k, N, K, dbo, dsto, odd_K); return;
         case 4: k_exl3_moe_down_fat64<4, true, false><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden_bf16, top_k, N, K, dbo, dsto, odd_K); return;
         case 5: k_exl3_moe_down_fat64<5, true, false><<<grid, 512, 0, stream>>>(xh_f16, down_trellis, down_svh, down_stride_bytes, topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_hidden_bf16, top_k, N, K, dbo, dsto, odd_K); return;
@@ -10344,6 +10544,7 @@ void launch_exl3_dequant_to_q4_128(const uint8_t* trellis, uint32_t bits,
     dim3 grid(N >> 7, K >> 7, 1u);
     const uint32_t* tp = reinterpret_cast<const uint32_t*>(trellis);
     switch (bits) {
+        case 2: k_exl3_dequant_to_q4_128<2><<<grid, 256, 0, stream>>>(tp, out_q4, out_sc_f16, N, K); break;
         case 3: k_exl3_dequant_to_q4_128<3><<<grid, 256, 0, stream>>>(tp, out_q4, out_sc_f16, N, K); break;
         case 4: k_exl3_dequant_to_q4_128<4><<<grid, 256, 0, stream>>>(tp, out_q4, out_sc_f16, N, K); break;
         case 5: k_exl3_dequant_to_q4_128<5><<<grid, 256, 0, stream>>>(tp, out_q4, out_sc_f16, N, K); break;

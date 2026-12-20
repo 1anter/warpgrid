@@ -15014,6 +15014,72 @@ static void test_ergo_exl3_mul1_tile_decode_and_half_bit_parity() {
     }
 }
 
+static void test_exl3_1bpw_and_per_expert_mixed_bit_layout() {
+    EXPECT_TRUE(ink::exl3_is_valid_bits_x2(2u));
+    EXPECT_TRUE(ink::exl3_is_supported_bits_x2(2u));
+    EXPECT_TRUE(!ink::exl3_is_valid_bits_x2(1u));
+    EXPECT_TRUE(!ink::exl3_is_supported_bits_x2(1u));
+    EXPECT_EQ(ink::exl3_bits_x2_from_trellis_shape(16), 2u);
+    EXPECT_EQ(ink::exl3_bits_x2_from_trellis_dim2(16, "test_1bpw"), 2u);
+    EXPECT_EQ(ink::exl3_tile_words(2u), 8u);
+    EXPECT_EQ(ink::exl3_tile_bytes(2u), 32u);
+    EXPECT_EQ(ink::exl3_matrix_trellis_bytes(256u, 128u, 2u), 4096u);
+    EXPECT_EQ(ink::nemochonk_exl3_trellis_bytes_x2(256, 128, 2u), 4096u);
+
+    bool threw_low = false;
+    try {
+        (void)ink::exl3_bits_x2_from_trellis_dim2(8, "too_low");
+    } catch (const std::runtime_error&) {
+        threw_low = true;
+    }
+    EXPECT_TRUE(threw_low);
+
+    uint32_t words[8];
+    uint32_t s = 0x12345678u;
+    for (int i = 0; i < 8; ++i) {
+        s = s * 1664525u + 1013904223u;
+        words[i] = s;
+    }
+    float got_1bpw[16][16];
+    float ref_1bpw[16][16];
+    ink::exl3_decode_tile_cpu(words, 2, got_1bpw);
+    ink::ErgoExl3Spec::decode_tile_host(words, 16u, ref_1bpw);
+    for (int r = 0; r < 16; ++r) {
+        for (int c = 0; c < 16; ++c) {
+            EXPECT_TRUE(std::fabs(got_1bpw[r][c] - ref_1bpw[r][c]) == 0.0f);
+        }
+    }
+
+    const std::vector<uint8_t> mixed_bits = {2u, 3u, 4u, 5u};
+    const auto layout = ink::exl3_build_mixed_expert_layout(256u, 128u, mixed_bits);
+    EXPECT_TRUE(!layout.is_uniform);
+    EXPECT_EQ(layout.uniform_bits_x2, 0u);
+    EXPECT_EQ(layout.uniform_stride_bytes, 0u);
+    EXPECT_EQ(layout.max_bits_x2, 5u);
+    EXPECT_EQ(layout.max_stride_bytes, 10240u);
+    EXPECT_EQ(layout.offsets.size(), 4u);
+    EXPECT_EQ(layout.offsets[0], 0ull);
+    EXPECT_EQ(layout.offsets[1], 4096ull);
+    EXPECT_EQ(layout.offsets[2], 4096ull + 6144ull);
+    EXPECT_EQ(layout.offsets[3], 4096ull + 6144ull + 8192ull);
+    EXPECT_EQ(layout.total_bytes, 4096ull + 6144ull + 8192ull + 10240ull);
+    EXPECT_TRUE(layout.total_bytes < 4ull * layout.max_stride_bytes);
+
+    const std::vector<uint8_t> uniform_bits = {4u, 4u, 4u, 4u};
+    const auto ulayout = ink::exl3_build_mixed_expert_layout(256u, 128u, uniform_bits);
+    EXPECT_TRUE(ulayout.is_uniform);
+    EXPECT_EQ(ulayout.uniform_bits_x2, 4u);
+    EXPECT_EQ(ulayout.uniform_stride_bytes, 8192u);
+    EXPECT_EQ(ulayout.total_bytes, 4ull * 8192ull);
+
+    const auto cold_1bpw = ink::NemoChonkColdMoePlan::make_exl3(512, 25, 256, 128, 2u, 2u, 16);
+    EXPECT_TRUE(cold_1bpw.is_exl3);
+    EXPECT_EQ(cold_1bpw.w1_bytes, 4096u);
+    EXPECT_EQ(cold_1bpw.w2_bytes, 4096u);
+    EXPECT_EQ(cold_1bpw.n_cold, 128);
+    EXPECT_EQ(cold_1bpw.n_hot, 384);
+}
+
 static void test_ergo_cold_tail_router_pruning() {
     int32_t ids[8] = {10, 20, 30, 40, 50, 60, 70, 80};
     float wts[8] = {0.30f, 0.25f, 0.15f, 0.10f, 0.08f, 0.05f, 0.04f, 0.03f};
@@ -17097,6 +17163,7 @@ int main(int argc, char** argv) {
     run_test("test_ergo_exl3_heterogeneous_bitwidth_layout_and_tp_memory_plan", test_ergo_exl3_heterogeneous_bitwidth_layout_and_tp_memory_plan);
     run_test("test_ergo_cold_moe_budget_dyn_slots_meminfo_and_metaspace_decode", test_ergo_cold_moe_budget_dyn_slots_meminfo_and_metaspace_decode);
     run_test("test_ergo_exl3_mul1_tile_decode_and_half_bit_parity", test_ergo_exl3_mul1_tile_decode_and_half_bit_parity);
+    run_test("test_exl3_1bpw_and_per_expert_mixed_bit_layout", test_exl3_1bpw_and_per_expert_mixed_bit_layout);
     run_test("test_ergo_cold_tail_router_pruning", test_ergo_cold_tail_router_pruning);
     run_test("test_reserve_answer_tokens_and_truncated_in_reasoning", test_reserve_answer_tokens_and_truncated_in_reasoning);
     run_test("test_storage_preflight_nvme_hmb_and_slave_chains", test_storage_preflight_nvme_hmb_and_slave_chains);
@@ -25777,7 +25844,7 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(p_auto.find("## Tools") != std::string::npos);
     });
     run_test("exl3_bits_x2_format_and_dimensions", []() {
-        const uint32_t valid_bx2[] = {3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u, 13u, 14u, 15u, 16u};
+        const uint32_t valid_bx2[] = {2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u, 13u, 14u, 15u, 16u};
         for (uint32_t bx2 : valid_bx2) {
             EXPECT_TRUE(ink::exl3_is_supported_bits_x2(bx2));
             EXPECT_EQ(ink::exl3_bits_x2_from_trellis_dim2((int64_t)bx2 * 8, "w"), bx2);
@@ -25785,7 +25852,7 @@ int main(int argc, char** argv) {
             EXPECT_EQ(ink::exl3_tile_bytes(bx2), (size_t)bx2 * 16u);
             EXPECT_EQ(ink::exl3_matrix_trellis_bytes(256u, 128u, bx2), (size_t)(128u / 16u) * (256u / 16u) * (size_t)bx2 * 16u);
         }
-        const uint32_t invalid_bx2[] = {0u, 1u, 2u, 17u, 18u};
+        const uint32_t invalid_bx2[] = {0u, 1u, 17u, 18u};
         for (uint32_t bx2 : invalid_bx2) {
             EXPECT_TRUE(!ink::exl3_is_supported_bits_x2(bx2));
             bool threw = false;
@@ -25902,8 +25969,8 @@ int main(int argc, char** argv) {
     });
 #endif
     run_test("rocm_exl3_bits_x2_unpack_and_dispatch_math", []() {
-        const uint32_t valid_rates[] = {3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u, 13u, 14u, 15u, 16u};
-        const uint32_t invalid_rates[] = {0u, 1u, 2u, 17u, 32u};
+        const uint32_t valid_rates[] = {2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u, 13u, 14u, 15u, 16u};
+        const uint32_t invalid_rates[] = {0u, 1u, 17u, 32u};
         for (uint32_t bx2 : valid_rates) {
             EXPECT_TRUE(ink::exl3_is_valid_bits_x2(bx2));
             EXPECT_EQ(ink::exl3_bits_x2_from_trellis_shape((int64_t)bx2 * 8), bx2);
@@ -27547,13 +27614,13 @@ int main(int argc, char** argv) {
         EXPECT_EQ(out_q_arg[1].ids[0], 6);
     });
     run_test("nemochonk_exl3_full_bpw_embedding_hf_config_and_cold_plan", []() {
-        for (uint32_t bx2 = 3u; bx2 <= 16u; ++bx2) {
+        for (uint32_t bx2 = 2u; bx2 <= 16u; ++bx2) {
             EXPECT_TRUE(ink::exl3_is_supported_bits_x2(bx2));
             EXPECT_TRUE(ink::exl3_is_valid_bits_x2(bx2));
             EXPECT_EQ(ink::exl3_bits_x2_from_trellis_dim2((int64_t)(bx2 * 8u), "test"), bx2);
         }
         EXPECT_TRUE(!ink::exl3_is_supported_bits_x2(0u));
-        EXPECT_TRUE(!ink::exl3_is_supported_bits_x2(2u));
+        EXPECT_TRUE(!ink::exl3_is_supported_bits_x2(1u));
         EXPECT_TRUE(!ink::exl3_is_supported_bits_x2(17u));
 
         const size_t n_rows = 3;
@@ -27710,7 +27777,7 @@ int main(int argc, char** argv) {
                   cold_exl3.w2_bytes + cold_exl3.w2_suh_bytes + cold_exl3.w2_svh_bytes);
     });
     run_test("exl3_half_bit_format_math_and_nemochonk_sharding", []() {
-        for (uint32_t bx2 = 3u; bx2 <= 16u; ++bx2) {
+        for (uint32_t bx2 = 2u; bx2 <= 16u; ++bx2) {
             EXPECT_TRUE(ink::exl3_is_supported_bits_x2(bx2));
             EXPECT_TRUE(ink::exl3_is_valid_bits_x2(bx2));
             EXPECT_EQ(ink::exl3_bits_x2_from_trellis_dim2((int64_t)bx2 * 8, "layer18.w"), bx2);
@@ -27719,7 +27786,7 @@ int main(int argc, char** argv) {
         }
         EXPECT_EQ(ink::exl3_bits_x2_from_trellis_dim2(40, "model.layers.18.mlp.experts.0.gate_proj.trellis"), 5u);
         EXPECT_TRUE(!ink::exl3_is_supported_bits_x2(0u));
-        EXPECT_TRUE(!ink::exl3_is_supported_bits_x2(2u));
+        EXPECT_TRUE(!ink::exl3_is_supported_bits_x2(1u));
         EXPECT_TRUE(!ink::exl3_is_supported_bits_x2(17u));
         bool threw = false;
         try {

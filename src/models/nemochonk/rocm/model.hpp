@@ -39,6 +39,9 @@ struct NemoChonkLinearWeight {
 struct NemoChonkColdExpertSpans {
     int32_t shard_idx[6] = {-1, -1, -1, -1, -1, -1};
     off_t off[6] = {0, 0, 0, 0, 0, 0};
+    uint32_t len[6] = {0, 0, 0, 0, 0, 0};
+    uint8_t w1_bits_x2 = 0u;
+    uint8_t w2_bits_x2 = 0u;
 };
 
 struct NemoChonkColdLayerCache {
@@ -113,7 +116,17 @@ struct NemoChonkBlockWeights {
     uint16_t* exp_w2_svh = nullptr;
     uint32_t exp_w2_bits_x2 = 0;
     uint32_t exp_w2_stride_bytes = 0;
-    bool has_exl3_experts() const { return exp_w1_trellis != nullptr && exp_w1_bits_x2 > 0u; }
+    uint8_t* d_exp_w1_bits_x2 = nullptr;
+    uint64_t* d_exp_w1_offsets = nullptr;
+    uint8_t* d_exp_w2_bits_x2 = nullptr;
+    uint64_t* d_exp_w2_offsets = nullptr;
+    std::vector<uint8_t> h_exp_w1_bits_x2;
+    std::vector<uint64_t> h_exp_w1_offsets;
+    std::vector<uint8_t> h_exp_w2_bits_x2;
+    std::vector<uint64_t> h_exp_w2_offsets;
+    bool exp_w1_mixed = false;
+    bool exp_w2_mixed = false;
+    bool has_exl3_experts() const { return exp_w1_trellis != nullptr && (exp_w1_bits_x2 > 0u || exp_w1_mixed); }
     NemoChonkColdLayerCache cold_cache;
 };
 

@@ -887,7 +887,7 @@ void ErgoModel::linear_proj(int M, const __nv_bfloat16* A, const ErgoLinearWeigh
     if (W.is_exl3()) {
         if (ErgoExl3Spec::is_integer_bpb(W.exl3_bpb) || ErgoExl3Spec::is_half_bpb(W.exl3_bpb)) {
             const uint32_t bits_x2 = (uint32_t)(W.exl3_bpb >> 3);
-            const bool cuda_exl3_ok = (bits_x2 >= 3u && bits_x2 <= 16u);
+            const bool cuda_exl3_ok = (bits_x2 >= 2u && bits_x2 <= 16u);
             if (cuda_exl3_ok) {
                 if (M == 1) {
                     ergo_bf16_to_f32(A, d_exl3_x_f32, W.cols, stream);

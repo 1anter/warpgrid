@@ -13,11 +13,11 @@
 namespace ink {
 
 inline constexpr uint32_t kExl3SupportedBitsX2[] = {
-    3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u, 13u, 14u, 15u, 16u
+    2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u, 13u, 14u, 15u, 16u
 };
 
 inline constexpr bool exl3_is_supported_bits_x2(uint32_t bits_x2) noexcept {
-    return bits_x2 >= 3u && bits_x2 <= 16u;
+    return bits_x2 >= 2u && bits_x2 <= 16u;
 }
 
 inline std::string exl3_format_shape_str(const std::vector<int64_t>& shape) {
@@ -52,6 +52,49 @@ inline size_t exl3_matrix_trellis_bytes(uint32_t rows_n, uint32_t cols_k, uint32
 
 inline uint32_t exl3_state_bit_end(uint32_t t_off, uint32_t bits_x2) noexcept {
     return ((t_off + 257u) * bits_x2) >> 1u;
+}
+
+struct Exl3MixedExpertLayout {
+    std::vector<uint8_t> bits_x2;
+    std::vector<uint64_t> offsets;
+    uint64_t total_bytes = 0ull;
+    uint32_t uniform_bits_x2 = 0u;
+    uint32_t uniform_stride_bytes = 0u;
+    uint32_t max_bits_x2 = 0u;
+    uint32_t max_stride_bytes = 0u;
+    bool is_uniform = true;
+};
+
+inline Exl3MixedExpertLayout exl3_build_mixed_expert_layout(
+    uint32_t rows_n, uint32_t cols_k, const std::vector<uint8_t>& per_expert_bits_x2) {
+    Exl3MixedExpertLayout out;
+    out.bits_x2 = per_expert_bits_x2;
+    out.offsets.resize(per_expert_bits_x2.size(), 0ull);
+    if (per_expert_bits_x2.empty()) {
+        return out;
+    }
+    uint32_t min_bx2 = 255u;
+    uint32_t max_bx2 = 0u;
+    uint64_t running = 0ull;
+    for (size_t i = 0; i < per_expert_bits_x2.size(); ++i) {
+        const uint32_t bx2 = static_cast<uint32_t>(per_expert_bits_x2[i]);
+        const size_t bytes = exl3_matrix_trellis_bytes(rows_n, cols_k, bx2);
+        out.offsets[i] = running;
+        running += static_cast<uint64_t>(bytes);
+        if (bx2 < min_bx2) min_bx2 = bx2;
+        if (bx2 > max_bx2) max_bx2 = bx2;
+        if (bytes > static_cast<size_t>(out.max_stride_bytes)) {
+            out.max_stride_bytes = static_cast<uint32_t>(bytes);
+        }
+    }
+    out.total_bytes = running;
+    out.max_bits_x2 = max_bx2;
+    out.is_uniform = (min_bx2 == max_bx2);
+    if (out.is_uniform) {
+        out.uniform_bits_x2 = min_bx2;
+        out.uniform_stride_bytes = out.max_stride_bytes;
+    }
+    return out;
 }
 
 template <typename Fn>
