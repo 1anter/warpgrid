@@ -589,23 +589,13 @@ No suite results yet.
 
 ## v0.10.3 Highlights
 
-`v0.10.3` unifies the `DFlash2` speculative drafting engine into `src/dflash2/` across CUDA, ROCm, and Metal (`#207`, `#214`), introduces **`cglab-org/NemoChonk-Flash-422B-A24B-Preview-DFlash2`**, eliminates **DeepSeek-V4.1-Flash 393K** mid-stream and tool-call stutters while fixing sampled `top_k` and short/medium EXL3 prefill (`#212`, `#213`), accelerates **Metal 4.0** cross-slot prefix caching and multi-slot batching (`#209`, `#210`), hill-climbs **ROCm `gfx1151` NemoChonk `c>1`** batched decode (`#211`), and adds **12 new `v0.10.x` launch recipes** (`#208`).
+`v0.10.3` unifies the `DFlash2` speculative drafting engine into `src/dflash2/` across CUDA, ROCm, and Metal (`#207`, `#214`), eliminates **DeepSeek-V4.1-Flash 393K** mid-stream and tool-call stutters while fixing sampled `top_k` and short/medium EXL3 prefill (`#212`, `#213`), accelerates **Metal 4.0** cross-slot prefix caching and multi-slot batching (`#209`, `#210`), hill-climbs **ROCm `gfx1151` NemoChonk `c>1`** batched decode (`#211`), and adds **12 new `v0.10.x` launch recipes** (`#208`).
 
-> **Benchmark Transparency & Methodology:** Every table below separates **lossless `k=0` no-spec baselines** from **speculative (`MTP` / `DSpark` / `--dflash2`)** and **opt-in lossy (`--fast-fp8`)** runs, discloses exact CLI flags and sampling settings, distinguishes configured `--max-seq-len` from active measured context, and scopes quality checks explicitly (`TEB --short`, 15 scenarios). See [bench/README.md](bench/README.md) for benchmark harness details.
+> **Benchmark Transparency & Methodology:** Every table below separates **lossless `k=0` no-spec baselines** from **speculative (`MTP` / `DSpark` / `--dflash2`)** and **opt-in lossy (`--fast-fp8`)** runs, discloses exact CLI flags and sampling settings, and distinguishes configured `--max-seq-len` from active measured context. See [bench/README.md](bench/README.md) for benchmark harness details.
 
-### Shared `src/dflash2/` Engine & `cglab-org/NemoChonk-Flash-422B-A24B-Preview-DFlash2` (`#207`, `#214`)
+### Shared `src/dflash2/` Engine & TP=2 / Tap Fixes (`#207`, `#214`)
 
 - **Shared Engine (`#207`, `#214`):** Unified `src/dflash2/` across CUDA, ROCm, and Metal (`-4,181` lines removed), fixed the `TP=2` local-NVMe sync deadlock, removed spurious RMSNorm on raw `block_readout` taps across CUDA, Metal, and ROCm, and bumped `kCacheMagic` to `NCHKRC04`.
-- **New Open Drafter:** [`cglab-org/NemoChonk-Flash-422B-A24B-Preview-DFlash2`](https://huggingface.co/cglab-org/NemoChonk-Flash-422B-A24B-Preview-DFlash2) (`2.703B` 5L BF16, `5.405 GB`, trained on a 40K on-policy corpus, `val/unary_loss=0.824`, `val/eal=3.390`).
-- **Verification on `2× NVIDIA DGX Spark TP=2`** (`Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-EXL3-3.0bpw`, `155 GiB`, 100% resident, `--max-seq-len 263000`, active benchmark scope 4 domains × 512 tok): **TEB `--short` (15 scenarios, `temp=1.0`) `15/15 (100.0%)`**, exact `2039/2039` char-for-char greedy equivalence on Code, live multi-turn streaming tool-call dogfooding (`321` spec steps, `0` errors).
-
-| Mode & Exact Flags (`2× DGX Spark TP=2`, `c=1` median across Code/Math/Prose/QA) | `temp=0.0` | `temp=1.0` | Notes |
-|---|---:|---:|---|
-| **Lossless `k=0` (no spec)** | `23.44 tok/s` | `22.75 tok/s` | Resident EXL3 `3.0 bpw` baseline |
-| **TP=2-sharded `MTP k=3`** (`--dflash2 <MTP-sidecar> --draft-k 3`) | **`33.28 tok/s`** (`38.50` Code) | **`27.62 tok/s`** | Leads on DGX Spark today |
-| **`--dflash2 --draft-k 7`** (`NemoChonk-Flash-422B-A24B-Preview-DFlash2`, BF16) | `22.66 tok/s` (`24.85` Math) | `18.88 tok/s` | Unsharded `5.405 GB` BF16 drafter on Rank 0 |
-
-> **Why `MTP k=3` leads on DGX Spark today:** On `2× DGX Spark` (`273 GB/s` LPDDR5X), the `5.405 GB` BF16 drafter currently runs unsharded on Rank 0 (`~25–35 ms/step` weight read). Quantizing the drafter (`--draft-nvfp4`) + `TP=2` drafter sharding is the next optimization; higher-bandwidth datacenter GPUs already avoid that floor.
 
 ### DeepSeek-V4.1-Flash `393K` Stutter Elimination, Sampled `top_k` & Short/Medium EXL3 Prefill (`#212`, `#213`)
 
