@@ -24,6 +24,8 @@ public:
     int draft_k = 0;
     std::string draft_vocab_file;
     std::string dflash2_dir;
+    bool dflash2_tree = false;
+    int dflash2_tree_size = 8;
     std::string dspark_path;
     std::string engram_path;
     int moe_group_thresh = 64;
@@ -268,6 +270,29 @@ public:
     }
     virtual void compact_tree_kv_and_commit_dspark(int slot_id, int anchor_pos, int src_off, int acc_len, int dst_off = 1) {
         (void)slot_id; (void)anchor_pos; (void)src_off; (void)acc_len; (void)dst_off;
+    }
+    virtual bool supports_dflash2_tree() const { return false; }
+    virtual int draft_dflash2_tree(int32_t anchor_tok, int anchor_pos, int num_draft, int tree_size,
+                                   DFlash2TreeResult* h_out_tree, int slot_id = 0,
+                                   const DFlash2SelectParams* sel_params = nullptr) {
+        (void)anchor_tok; (void)anchor_pos; (void)num_draft; (void)tree_size;
+        (void)h_out_tree; (void)slot_id; (void)sel_params;
+        return 0;
+    }
+    virtual void forward_verify_tree_greedy(const DFlash2TreeResult& tree, int start_pos,
+                                            int32_t* h_out_argmax, int slot_id = 0) {
+        (void)tree; (void)start_pos; (void)h_out_argmax; (void)slot_id;
+    }
+    virtual SpecTreeVerifyResult forward_verify_tree_sampled(
+        const DFlash2TreeResult& tree, int start_pos, float temperature, float top_p,
+        std::mt19937& rng, const ThinkingBudgetTracker* think_tracker,
+        int top_k = 0, float min_p = 0.0f, const DryRepetitionTracker* dry_tracker = nullptr, int slot_id = 0) {
+        (void)tree; (void)start_pos; (void)temperature; (void)top_p;
+        (void)rng; (void)think_tracker; (void)top_k; (void)min_p; (void)dry_tracker; (void)slot_id;
+        return {};
+    }
+    virtual void commit_dflash2_tree_path(const int32_t* path_nodes, int emitted, int anchor_pos, int slot_id = 0) {
+        (void)path_nodes; (void)emitted; (void)anchor_pos; (void)slot_id;
     }
     virtual float calibrate_dspark_prob(int pos_idx, float raw_p) const {
         (void)pos_idx;

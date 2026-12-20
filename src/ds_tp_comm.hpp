@@ -91,6 +91,9 @@ enum class DsTpOp : int32_t {
     SaveBoundarySnapshot = 23,
     RestoreBoundarySnapshot = 24,
     ForwardVerifyCommitDraftSampled = 25,
+    DsparkDraftTree = 26,
+    ForwardVerifyTree = 27,
+    CommitTreePath = 28,
 };
 
 struct DsTpStepCmd {

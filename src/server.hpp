@@ -952,6 +952,96 @@ class OpenAIServer : public HttpServerBase {
                 int cur_k = is_df2 ? std::min(model_.draft_k, ctx_rem)
                                    : std::min(std::min(r->dyn_k, model_.draft_k), std::min(rem, ctx_rem));
                 if (cur_k >= 1) {
+                if constexpr (requires(ModelT& m, DFlash2TreeResult& t, int32_t* argmax, const int32_t* path, std::mt19937& g) {
+                    { m.supports_dflash2_tree() } -> std::convertible_to<bool>;
+                    m.draft_dflash2_tree(0, 0, 1, 2, &t, 0, nullptr);
+                    m.forward_verify_tree_greedy(t, 0, argmax, 0);
+                    m.forward_verify_tree_sampled(t, 0, 1.0f, 1.0f, g, nullptr, 0, 0.0f, nullptr, 0);
+                    m.commit_dflash2_tree_path(path, 1, 0, 0);
+                    m.dflash2_tree_size;
+                }) {
+                if (is_df2 && model_.supports_dflash2_tree() && !r->grammar_active()) {
+                    const int tree_cap = std::min(std::clamp(model_.dflash2_tree_size, 2, kMaxDf2TreeNodes),
+                                                  std::max(0, model_.max_seq_len - r->pos));
+                    if (tree_cap >= 2) {
+                        if (!ensure_blocks(r->slot_id, r->pos + tree_cap)) {
+                            finish_active_at(0, "KV cache block pool exhausted",
+                                             503, "server_error", "kv_cache_exhausted", false);
+                            continue;
+                        }
+                        DFlash2SelectParams sel_p{};
+                        const DFlash2SelectParams* sel_ptr = nullptr;
+                        if (r->temperature > 0.0f) {
+                            sel_p.inv_temp = 1.0f / r->temperature;
+                            sel_p.top_p = r->top_p;
+                            sel_p.top_k = r->top_k;
+                            sel_p.softcap = model_.cfg.final_logit_softcapping;
+                            std::uniform_real_distribution<float> udist(0.0f, 1.0f);
+                            for (int j = 0; j < 16; ++j) sel_p.u[j] = udist(r->rng);
+                            sel_p.keyed_seed = (static_cast<uint64_t>(r->rng()) << 32) | static_cast<uint64_t>(r->rng());
+                            sel_ptr = &sel_p;
+                        }
+                        DFlash2TreeResult tree{};
+                        const int n_nodes = model_.draft_dflash2_tree(r->last_tok, r->pos, cur_k, tree_cap, &tree, r->slot_id, sel_ptr);
+                        if (n_nodes >= 2) {
+                            const bool need_logits = (r->temperature > 0.0f) ||
+                                                     r->think_tracker.may_trigger_within(n_nodes) ||
+                                                     r->dry_tracker.enabled();
+                            SpecTreeVerifyResult vr{};
+                            if (!need_logits) {
+                                int32_t verify_argmax[kMaxDf2TreeNodes] = {};
+                                model_.forward_verify_tree_greedy(tree, r->pos, verify_argmax, r->slot_id);
+                                vr = speculative_verify_tree_greedy(tree, verify_argmax);
+                            } else {
+                                vr = model_.forward_verify_tree_sampled(
+                                    tree, r->pos, r->temperature, r->top_p, r->rng,
+                                    &r->think_tracker, r->top_k, r->min_p, &r->dry_tracker, r->slot_id);
+                            }
+                            r->spec_steps.fetch_add(1, std::memory_order_relaxed);
+                            r->spec_drafted.fetch_add(n_nodes - 1, std::memory_order_relaxed);
+                            r->spec_accepted.fetch_add(vr.accepted, std::memory_order_relaxed);
+                            r->used_dflash2.store(true, std::memory_order_relaxed);
+
+                            const int emitted = std::min(vr.accepted + 1, std::max(1, rem));
+                            if (use_inplace_cache && (r->images.empty() || !r->cache_keys.empty())) {
+                                slot_inplace_hwm[r->slot_id] = std::max(slot_inplace_hwm[r->slot_id], r->pos + n_nodes);
+                                for (int k = 0; k < emitted; ++k) {
+                                    slot_inplace_toks[r->slot_id].push_back(tree.token_id[vr.path_nodes[k]]);
+                                }
+                            }
+                            model_.commit_dflash2_tree_path(vr.path_nodes, emitted, r->pos, r->slot_id);
+                            slot_dspark_written[r->slot_id] = r->pos + emitted;
+
+                            bool done = false;
+                            for (int j = 0; j < vr.accepted && !done && r->generated < r->max_tokens; ++j) {
+                                r->think_tracker.on_token(vr.accepted_tokens[j]);
+                                r->dry_tracker.on_token(vr.accepted_tokens[j]);
+                                if (r->grammar) r->grammar->on_token(vr.accepted_tokens[j]);
+                                r->push_token(vr.accepted_tokens[j]);
+                                r->generated++;
+                                if (tok_.is_stop_token(vr.accepted_tokens[j])) done = true;
+                            }
+                            if (!done && r->generated < r->max_tokens) {
+                                r->last_tok = vr.next_token;
+                                r->think_tracker.on_token(r->last_tok);
+                                r->dry_tracker.on_token(r->last_tok);
+                                if (r->grammar) r->grammar->on_token(r->last_tok);
+                                r->push_token(r->last_tok);
+                                r->generated++;
+                                if (tok_.is_stop_token(r->last_tok)) done = true;
+                            }
+                            r->pos += emitted;
+                            publish_slot(r, true);
+                            if (done || r->generated >= r->max_tokens) {
+                                r->mark_done();
+                                release_slot(r->slot_id);
+                                active.clear();
+                            }
+                            continue;
+                        }
+                    }
+                }
+                }
                 int32_t drafts[kMaxDraftTokens], verify_in[kMaxDraftTokens], verify_out[kMaxDraftTokens];
                 if (!ensure_blocks(r->slot_id, r->pos + cur_k + 1)) {
                     finish_active_at(0, "KV cache block pool exhausted",

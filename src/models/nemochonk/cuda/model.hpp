@@ -144,6 +144,12 @@ struct NemoChonkSlotState {
     cudaGraph_t verify_logits_graphs[17] = {};
     cudaGraphExec_t verify_logits_graph_execs[17] = {};
     bool verify_logits_graph_captured[17] = {};
+    cudaGraph_t tree_verify_graphs[17] = {};
+    cudaGraphExec_t tree_verify_graph_execs[17] = {};
+    bool tree_verify_graph_captured[17] = {};
+    cudaGraph_t tree_verify_logits_graphs[17] = {};
+    cudaGraphExec_t tree_verify_logits_graph_execs[17] = {};
+    bool tree_verify_logits_graph_captured[17] = {};
     cudaGraph_t mtp_draft_graphs[16] = {};
     cudaGraphExec_t mtp_draft_graph_execs[16] = {};
     bool mtp_draft_graph_captured[16] = {};
@@ -216,6 +222,8 @@ public:
     int32_t* d_tok_ids = nullptr;
     int32_t* d_decode_pos = nullptr;
     int32_t* d_verify_pos = nullptr;
+    int32_t* d_tree_parent = nullptr;
+    uint32_t* d_tree_ancestor_mask = nullptr;
     int32_t* d_mtp_pos = nullptr;
     int32_t* d_batch_slots = nullptr;
     int32_t* d_batch_pos = nullptr;
@@ -342,6 +350,17 @@ public:
     void commit_dspark_context(int count, int start_pos, int slot_id = 0, int aux_tok_offset = 0) override;
     void commit_dspark_context_batch(const int32_t* counts, const int32_t* start_pos,
                                      const int32_t* slot_ids, const int32_t* aux_tok_offsets, int B) override;
+    bool supports_dflash2_tree() const override { return df2.loaded && dflash2_tree; }
+    int draft_dflash2_tree(int32_t anchor_tok, int anchor_pos, int num_draft, int tree_size,
+                           DFlash2TreeResult* h_out_tree, int slot_id = 0,
+                           const DFlash2SelectParams* sel_params = nullptr) override;
+    void forward_verify_tree_greedy(const DFlash2TreeResult& tree, int start_pos,
+                                    int32_t* h_out_argmax, int slot_id = 0) override;
+    SpecTreeVerifyResult forward_verify_tree_sampled(
+        const DFlash2TreeResult& tree, int start_pos, float temperature, float top_p,
+        std::mt19937& rng, const ThinkingBudgetTracker* think_tracker,
+        int top_k = 0, float min_p = 0.0f, const DryRepetitionTracker* dry_tracker = nullptr, int slot_id = 0) override;
+    void commit_dflash2_tree_path(const int32_t* path_nodes, int emitted, int anchor_pos, int slot_id = 0) override;
     int prefill_mega_chunk_size() const { return max_chunk; }
     int vision_patch_size() const { return 14; }
     int vision_merge_size() const { return 2; }
@@ -420,12 +439,15 @@ private:
     void linear_proj(int T, const __nv_bfloat16* x, const NemoChonkLinearWeight& W, __nv_bfloat16* y);
     void linear_bf16_to_f32(int T, const __nv_bfloat16* x, const __nv_bfloat16* W, float* y, int N, int K);
     void lm_head_proj(int T, const __nv_bfloat16* x, float* y);
-    void run_forward_chunk(int T, int start_pos, const int32_t* d_pos_ptr, int slot_id, bool compute_logits, bool need_full_logits, bool save_verify_ckpts = false, bool all_t_logits = false);
+    void run_forward_chunk(int T, int start_pos, const int32_t* d_pos_ptr, int slot_id, bool compute_logits, bool need_full_logits, bool save_verify_ckpts = false, bool all_t_logits = false, const int32_t* d_tree_parent_ptr = nullptr, const uint32_t* d_tree_ancestor_mask_ptr = nullptr);
     void run_batch_decode_step(int B, bool need_full_logits);
     void run_mtp_step(int T, int mtp_pos, const int32_t* d_toks, const __nv_bfloat16* d_prev_h, __nv_bfloat16* d_out_h, int32_t* d_out_tok, int slot_id, const int32_t* d_mtp_pos_ptr = nullptr);
     void execute_draft_local(const int32_t* h_prefix, int n_prefix, int anchor_pos, int num_mtp, int32_t* h_out_drafts, int slot_id);
     void execute_verify_local(const int32_t* h_tokens, int T, int start_pos, int32_t* h_out_tokens, int slot_id);
     void execute_verify_logits_local(const int32_t* h_tokens, int T, int start_pos, std::vector<float>* h_logits_flat, int slot_id);
+    void execute_verify_tree_local(const int32_t* h_tokens, const int32_t* h_parent, const uint32_t* h_amask, int T, int start_pos, int32_t* h_out_argmax, int slot_id);
+    void execute_verify_tree_logits_local(const int32_t* h_tokens, const int32_t* h_parent, const uint32_t* h_amask, int T, int start_pos, std::vector<float>* h_logits_flat, int slot_id);
+    void execute_tree_commit_local(const int32_t* path_nodes, int emitted, int anchor_pos, int slot_id);
     void execute_rollback_local(int accepted_len, int slot_id);
     void execute_batch_decode_greedy_local(const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions, int B, int32_t* h_out_tokens);
     void execute_batch_decode_logits_local(const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions, int B, std::vector<float>* h_logits_flat);

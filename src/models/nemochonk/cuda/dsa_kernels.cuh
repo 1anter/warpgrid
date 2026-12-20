@@ -60,7 +60,8 @@ void launch_nemochonk_indexer_score_topk(
     int max_seq_len,
     cudaStream_t stream,
     uint8_t* const* k_cache_ptrs = nullptr,
-    const int32_t* d_slots = nullptr);
+    const int32_t* d_slots = nullptr,
+    const uint32_t* d_tree_ancestor_mask = nullptr);
 
 void launch_nemochonk_kv_fp8_cache_write(
     const __nv_bfloat16* k,

@@ -130,6 +130,10 @@ NemoChonkModel::~NemoChonkModel() {
             if (sl.verify_graphs[i]) cudaGraphDestroy(sl.verify_graphs[i]);
             if (sl.verify_logits_graph_execs[i]) cudaGraphExecDestroy(sl.verify_logits_graph_execs[i]);
             if (sl.verify_logits_graphs[i]) cudaGraphDestroy(sl.verify_logits_graphs[i]);
+            if (sl.tree_verify_graph_execs[i]) cudaGraphExecDestroy(sl.tree_verify_graph_execs[i]);
+            if (sl.tree_verify_graphs[i]) cudaGraphDestroy(sl.tree_verify_graphs[i]);
+            if (sl.tree_verify_logits_graph_execs[i]) cudaGraphExecDestroy(sl.tree_verify_logits_graph_execs[i]);
+            if (sl.tree_verify_logits_graphs[i]) cudaGraphDestroy(sl.tree_verify_logits_graphs[i]);
         }
         for (int i = 0; i < kMaxVerifyT; ++i) {
             if (sl.mtp_draft_graph_execs[i]) cudaGraphExecDestroy(sl.mtp_draft_graph_execs[i]);
@@ -1567,7 +1571,23 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
         }
     }
     const bool spec_enabled = df2_cluster_enabled || mtp.loaded || spec_ngram;
-    verify_cp_width = spec_enabled ? std::min(kMaxVerifyT, std::max(1, draft_k) + 1) : 0;
+    const int tree_cp_need = (dflash2_tree && df2_cluster_enabled) ? std::clamp(dflash2_tree_size, 1, kMaxVerifyT) : 0;
+    verify_cp_width = spec_enabled ? std::min(kMaxVerifyT, std::max(std::max(1, draft_k) + 1, tree_cp_need)) : 0;
+    if (tp_size > 1) {
+        int32_t synced_cp[3] = {
+            verify_cp_width,
+            dflash2_tree ? 1 : 0,
+            dflash2_tree_size
+        };
+        if (tp_rank == 0) {
+            tp_comm.ctrl.broadcast_bytes(synced_cp, sizeof(synced_cp));
+        } else {
+            tp_comm.ctrl.recv_bytes(synced_cp, sizeof(synced_cp));
+            verify_cp_width = std::clamp(static_cast<int>(synced_cp[0]), 0, kMaxVerifyT);
+            dflash2_tree = (synced_cp[1] != 0);
+            dflash2_tree_size = std::clamp(static_cast<int>(synced_cp[2]), 2, kMaxDf2TreeNodes);
+        }
+    }
     if (spec_ngram) {
         ngram_drafters.resize((size_t)max_slots);
         for (auto& nd : ngram_drafters) {
@@ -1665,6 +1685,8 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
     d_tok_ids = reinterpret_cast<int32_t*>(gpu_alloc((size_t)Tmax * sizeof(int32_t)));
     d_decode_pos = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t)));
     d_verify_pos = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t)));
+    d_tree_parent = reinterpret_cast<int32_t*>(gpu_alloc((size_t)kMaxVerifyT * sizeof(int32_t)));
+    d_tree_ancestor_mask = reinterpret_cast<uint32_t*>(gpu_alloc((size_t)kMaxVerifyT * sizeof(uint32_t)));
     d_mtp_pos = reinterpret_cast<int32_t*>(gpu_alloc((size_t)kMaxVerifyT * sizeof(int32_t)));
     d_batch_slots = reinterpret_cast<int32_t*>(gpu_alloc((size_t)max_slots * sizeof(int32_t)));
     d_batch_pos = reinterpret_cast<int32_t*>(gpu_alloc((size_t)max_slots * sizeof(int32_t)));
@@ -1857,6 +1879,32 @@ void NemoChonkModel::run_tp_worker_loop() {
             execute_verify_logits_local(tok_buf.data(), cmd.T, cmd.start_pos, nullptr, cmd.slot_id);
         } else if (cmd.op == DsTpOp::CompactTreeKv) {
             execute_rollback_local(cmd.T, cmd.slot_id);
+        } else if (cmd.op == DsTpOp::DsparkDraftTree) {
+            if (df2.loaded) {
+                DFlash2SelectParams sp{};
+                const DFlash2SelectParams* sp_ptr = nullptr;
+                if (cmd.encoder_only != 0) {
+                    tp_comm.ctrl.recv_bytes(&sp, sizeof(DFlash2SelectParams));
+                    sp_ptr = &sp;
+                }
+                const int32_t anchor = (cmd.n_toks > 0) ? tok_buf[0] : 0;
+                df2.draft_tree(anchor, cmd.start_pos, cmd.T, cmd.suffix_origin, nullptr, cmd.slot_id, sp_ptr);
+                check_rdma_ok();
+            }
+        } else if (cmd.op == DsTpOp::ForwardVerifyTree) {
+            const int Tv = cmd.T;
+            if (Tv > 0 && cmd.n_toks >= 3 * Tv) {
+                const int32_t* t_toks = tok_buf.data();
+                const int32_t* t_par = tok_buf.data() + Tv;
+                const uint32_t* t_amask = reinterpret_cast<const uint32_t*>(tok_buf.data() + 2 * Tv);
+                if (cmd.encoder_only == 0) {
+                    execute_verify_tree_local(t_toks, t_par, t_amask, Tv, cmd.start_pos, nullptr, cmd.slot_id);
+                } else {
+                    execute_verify_tree_logits_local(t_toks, t_par, t_amask, Tv, cmd.start_pos, nullptr, cmd.slot_id);
+                }
+            }
+        } else if (cmd.op == DsTpOp::CommitTreePath) {
+            execute_tree_commit_local(tok_buf.data(), cmd.T, cmd.start_pos, cmd.slot_id);
         } else if (cmd.op == DsTpOp::DsparkCommit) {
             if (df2.loaded) {
                 const int aux_off = (cmd.n_toks > 0) ? tok_buf[0] : 0;
@@ -2518,7 +2566,9 @@ void NemoChonkModel::run_forward_chunk(
     bool compute_logits,
     bool need_full_logits,
     bool save_verify_ckpts,
-    bool all_t_logits) {
+    bool all_t_logits,
+    const int32_t* d_tree_parent_ptr,
+    const uint32_t* d_tree_ancestor_mask_ptr) {
     auto& sl = slots[(size_t)slot_id];
     const int D = cfg.dim;
     const int R = cfg.num_residuals;
@@ -2551,15 +2601,27 @@ void NemoChonkModel::run_forward_chunk(
             __nv_bfloat16* vc = has_ckpts ? sl.ckpt_v_conv[(size_t)g] : nullptr;
             float* sc = has_ckpts ? sl.ckpt_ssm[(size_t)g] : nullptr;
 
-            launch_nemochonk_gdp_conv1d_silu(d_q, bw.q_conv1d, sl.gdp_q_conv[(size_t)g], d_q_conv, T, q_dim_loc, cfg.gdp.conv_kernel_size, stream, qc);
-            launch_nemochonk_gdp_conv1d_silu(d_k, bw.k_conv1d, sl.gdp_k_conv[(size_t)g], d_k_conv, T, k_dim_loc, cfg.gdp.conv_kernel_size, stream, kc);
-            launch_nemochonk_gdp_conv1d_silu(d_v, bw.v_conv1d, sl.gdp_v_conv[(size_t)g], d_v_conv, T, v_dim_loc, cfg.gdp.conv_kernel_size, stream, vc);
+            if (d_tree_parent_ptr != nullptr && has_ckpts) {
+                launch_nemochonk_gdp_conv1d_silu_tree(d_q, bw.q_conv1d, sl.gdp_q_conv[(size_t)g], d_q_conv, d_tree_parent_ptr, T, q_dim_loc, cfg.gdp.conv_kernel_size, stream, qc);
+                launch_nemochonk_gdp_conv1d_silu_tree(d_k, bw.k_conv1d, sl.gdp_k_conv[(size_t)g], d_k_conv, d_tree_parent_ptr, T, k_dim_loc, cfg.gdp.conv_kernel_size, stream, kc);
+                launch_nemochonk_gdp_conv1d_silu_tree(d_v, bw.v_conv1d, sl.gdp_v_conv[(size_t)g], d_v_conv, d_tree_parent_ptr, T, v_dim_loc, cfg.gdp.conv_kernel_size, stream, vc);
 
-            launch_nemochonk_gdp_recurrence(
-                d_q_conv, d_k_conv, d_v_conv, d_decay, d_beta,
-                bw.A_log, bw.dt_bias, sl.gdp_ssm[(size_t)g], d_attn_out,
-                T, tp_plan.gdp_h_local, cfg.gdp.qk_head_dim, cfg.gdp.v_head_dim,
-                cfg.gdp.num_householder, cfg.gdp.has_decay_lower_bound, cfg.gdp.decay_lower_bound, stream, sc);
+                launch_nemochonk_gdp_recurrence_tree(
+                    d_q_conv, d_k_conv, d_v_conv, d_decay, d_beta,
+                    bw.A_log, bw.dt_bias, sl.gdp_ssm[(size_t)g], d_attn_out, d_tree_parent_ptr,
+                    T, tp_plan.gdp_h_local, cfg.gdp.qk_head_dim, cfg.gdp.v_head_dim,
+                    cfg.gdp.num_householder, cfg.gdp.has_decay_lower_bound, cfg.gdp.decay_lower_bound, stream, sc);
+            } else {
+                launch_nemochonk_gdp_conv1d_silu(d_q, bw.q_conv1d, sl.gdp_q_conv[(size_t)g], d_q_conv, T, q_dim_loc, cfg.gdp.conv_kernel_size, stream, qc);
+                launch_nemochonk_gdp_conv1d_silu(d_k, bw.k_conv1d, sl.gdp_k_conv[(size_t)g], d_k_conv, T, k_dim_loc, cfg.gdp.conv_kernel_size, stream, kc);
+                launch_nemochonk_gdp_conv1d_silu(d_v, bw.v_conv1d, sl.gdp_v_conv[(size_t)g], d_v_conv, T, v_dim_loc, cfg.gdp.conv_kernel_size, stream, vc);
+
+                launch_nemochonk_gdp_recurrence(
+                    d_q_conv, d_k_conv, d_v_conv, d_decay, d_beta,
+                    bw.A_log, bw.dt_bias, sl.gdp_ssm[(size_t)g], d_attn_out,
+                    T, tp_plan.gdp_h_local, cfg.gdp.qk_head_dim, cfg.gdp.v_head_dim,
+                    cfg.gdp.num_householder, cfg.gdp.has_decay_lower_bound, cfg.gdp.decay_lower_bound, stream, sc);
+            }
 
             launch_nemochonk_gdp_gated_rmsnorm(
                 d_attn_out, d_gate, bw.o_norm, d_attn_normed,
@@ -2586,7 +2648,8 @@ void NemoChonkModel::run_forward_chunk(
                 launch_nemochonk_indexer_score_topk(
                     d_idx_q_fp8, d_idx_w_scaled, sl.dsa_idx_k_cache[(size_t)ix],
                     d_idx_scores, d_topk_indices,
-                    T, start_pos, d_pos_ptr, cfg.dsa.n_heads, cfg.dsa.head_dim, cfg.dsa.topk, max_seq_len, stream);
+                    T, start_pos, d_pos_ptr, cfg.dsa.n_heads, cfg.dsa.head_dim, cfg.dsa.topk, max_seq_len, stream,
+                    nullptr, nullptr, d_tree_ancestor_mask_ptr);
             }
 
             linear_proj(T, d_norm, bw.wq, d_q);
@@ -2599,7 +2662,7 @@ void NemoChonkModel::run_forward_chunk(
             float attn_scale = 1.0f / std::sqrt((float)cfg.head_dim);
             size_t dense_mqa_elems = (size_t)T * (size_t)tp_plan.dsa_h_local * (size_t)T;
             size_t idx_scores_bytes = (size_t)max_chunk * (size_t)max_seq_len * sizeof(float);
-            if (start_pos == 0 && d_pos_ptr == nullptr && T >= 32 && T <= cfg.dsa.topk &&
+            if (d_tree_ancestor_mask_ptr == nullptr && start_pos == 0 && d_pos_ptr == nullptr && T >= 32 && T <= cfg.dsa.topk &&
                 dense_mqa_elems * (sizeof(float) + sizeof(__nv_bfloat16)) <= idx_scores_bytes) {
                 float* s_f32 = d_idx_scores;
                 __nv_bfloat16* p_bf16 = reinterpret_cast<__nv_bfloat16*>(s_f32 + dense_mqa_elems);
@@ -3272,7 +3335,261 @@ void NemoChonkModel::commit_dspark_context_batch(
     }
 }
 
+void NemoChonkModel::execute_verify_tree_local(
+    const int32_t* h_tokens,
+    const int32_t* h_parent,
+    const uint32_t* h_amask,
+    int T,
+    int start_pos,
+    int32_t* h_out_argmax,
+    int slot_id) {
+    const int max_tv = (verify_cp_width > 0) ? verify_cp_width : 1;
+    int Tv = std::min(T, max_tv);
+    auto& sl = slots[(size_t)slot_id];
+    sl.verify_pending = true;
+    nc_cuda_check(cudaMemcpyAsync(d_tok_ids, h_tokens, (size_t)Tv * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "tree_ver_toks");
+    nc_cuda_check(cudaMemcpyAsync(d_tree_parent, h_parent, (size_t)Tv * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "tree_ver_par");
+    nc_cuda_check(cudaMemcpyAsync(d_tree_ancestor_mask, h_amask, (size_t)Tv * sizeof(uint32_t), cudaMemcpyHostToDevice, stream), "tree_ver_amask");
+    if (use_cuda_graph && cold_plan.n_cold == 0 && Tv >= 2 && Tv <= kMaxVerifyT) {
+        int32_t pos_val = start_pos;
+        nc_cuda_check(cudaMemcpyAsync(d_verify_pos, &pos_val, sizeof(int32_t), cudaMemcpyHostToDevice, stream), "tree_ver_g_pos");
+        if (!sl.tree_verify_graph_captured[Tv]) {
+            nc_cuda_check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "tree_ver_g_begin");
+            run_forward_chunk(Tv, 0, d_verify_pos, slot_id, true, false, true, true, d_tree_parent, d_tree_ancestor_mask);
+            nc_cuda_check(cudaStreamEndCapture(stream, &sl.tree_verify_graphs[Tv]), "tree_ver_g_end");
+            nc_cuda_check(cudaGraphInstantiate(&sl.tree_verify_graph_execs[Tv], sl.tree_verify_graphs[Tv], nullptr, nullptr, 0), "tree_ver_g_inst");
+            sl.tree_verify_graph_captured[Tv] = true;
+        }
+        nc_cuda_check(cudaGraphLaunch(sl.tree_verify_graph_execs[Tv], stream), "tree_ver_g_launch");
+    } else {
+        run_forward_chunk(Tv, start_pos, nullptr, slot_id, true, false, true, true, d_tree_parent, d_tree_ancestor_mask);
+    }
+    if (h_out_argmax) {
+        nc_cuda_check(cudaMemcpyAsync(h_out_argmax, d_verify_argmax, (size_t)Tv * sizeof(int32_t), cudaMemcpyDeviceToHost, stream), "tree_ver_out");
+        nc_cuda_check(cudaStreamSynchronize(stream), "tree_ver_sync");
+        check_rdma_ok();
+    }
+}
+
+void NemoChonkModel::execute_verify_tree_logits_local(
+    const int32_t* h_tokens,
+    const int32_t* h_parent,
+    const uint32_t* h_amask,
+    int T,
+    int start_pos,
+    std::vector<float>* h_logits_flat,
+    int slot_id) {
+    const int max_tv = (verify_cp_width > 0) ? verify_cp_width : 1;
+    int Tv = std::min(T, max_tv);
+    auto& sl = slots[(size_t)slot_id];
+    sl.verify_pending = true;
+    nc_cuda_check(cudaMemcpyAsync(d_tok_ids, h_tokens, (size_t)Tv * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "tree_vlg_toks");
+    nc_cuda_check(cudaMemcpyAsync(d_tree_parent, h_parent, (size_t)Tv * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "tree_vlg_par");
+    nc_cuda_check(cudaMemcpyAsync(d_tree_ancestor_mask, h_amask, (size_t)Tv * sizeof(uint32_t), cudaMemcpyHostToDevice, stream), "tree_vlg_amask");
+    if (use_cuda_graph && cold_plan.n_cold == 0 && Tv >= 2 && Tv <= kMaxVerifyT) {
+        int32_t pos_val = start_pos;
+        nc_cuda_check(cudaMemcpyAsync(d_verify_pos, &pos_val, sizeof(int32_t), cudaMemcpyHostToDevice, stream), "tree_vlg_g_pos");
+        if (!sl.tree_verify_logits_graph_captured[Tv]) {
+            nc_cuda_check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "tree_vlg_g_begin");
+            run_forward_chunk(Tv, 0, d_verify_pos, slot_id, true, true, true, true, d_tree_parent, d_tree_ancestor_mask);
+            nc_cuda_check(cudaStreamEndCapture(stream, &sl.tree_verify_logits_graphs[Tv]), "tree_vlg_g_end");
+            nc_cuda_check(cudaGraphInstantiate(&sl.tree_verify_logits_graph_execs[Tv], sl.tree_verify_logits_graphs[Tv], nullptr, nullptr, 0), "tree_vlg_g_inst");
+            sl.tree_verify_logits_graph_captured[Tv] = true;
+        }
+        nc_cuda_check(cudaGraphLaunch(sl.tree_verify_logits_graph_execs[Tv], stream), "tree_vlg_g_launch");
+    } else {
+        run_forward_chunk(Tv, start_pos, nullptr, slot_id, true, true, true, true, d_tree_parent, d_tree_ancestor_mask);
+    }
+    if (h_logits_flat) {
+        h_logits_flat->resize((size_t)Tv * (size_t)cfg.vocab_size);
+    }
+    if (tp_size > 1) {
+        for (int t = 0; t < Tv; ++t) {
+            tp_comm.allgather_f32(
+                d_logits_local + (size_t)t * (size_t)tp_plan.vocab_local,
+                d_logits,
+                (size_t)tp_plan.vocab_local,
+                stream);
+            if (h_logits_flat) {
+                nc_cuda_check(cudaMemcpyAsync(
+                    h_logits_flat->data() + (size_t)t * (size_t)cfg.vocab_size,
+                    d_logits,
+                    (size_t)cfg.vocab_size * sizeof(float),
+                    cudaMemcpyDeviceToHost, stream), "tree_vlg_copy_tp");
+            }
+        }
+    } else if (h_logits_flat) {
+        nc_cuda_check(cudaMemcpyAsync(
+            h_logits_flat->data(),
+            d_logits_local,
+            (size_t)Tv * (size_t)cfg.vocab_size * sizeof(float),
+            cudaMemcpyDeviceToHost, stream), "tree_vlg_copy");
+    }
+    nc_cuda_check(cudaStreamSynchronize(stream), "tree_vlg_sync");
+    check_rdma_ok();
+}
+
+void NemoChonkModel::execute_tree_commit_local(const int32_t* path_nodes, int emitted, int anchor_pos, int slot_id) {
+    if (!path_nodes || emitted <= 0 || emitted > verify_cp_width || slot_id < 0 || slot_id >= max_slots) return;
+    auto& sl = slots[(size_t)slot_id];
+    const int last_node = path_nodes[emitted - 1];
+    if (last_node < 0 || last_node >= verify_cp_width) return;
+    execute_rollback_local(last_node + 1, slot_id);
+
+    for (int k = 1; k < emitted; ++k) {
+        const int src_node = path_nodes[k];
+        if (src_node == k) continue;
+        const size_t dst_pos = (size_t)(anchor_pos + k);
+        const size_t src_pos = (size_t)(anchor_pos + src_node);
+        for (int ix = 0; ix < cfg.num_dsa_indexers; ++ix) {
+            nc_cuda_check(cudaMemcpyAsync(
+                sl.dsa_idx_k_cache[(size_t)ix] + dst_pos * kNemoChonkIndexerRowBytes,
+                sl.dsa_idx_k_cache[(size_t)ix] + src_pos * kNemoChonkIndexerRowBytes,
+                kNemoChonkIndexerRowBytes, cudaMemcpyDeviceToDevice, stream), "tree_compact_idx_k");
+        }
+        for (int d = 0; d < cfg.num_dsa_blocks; ++d) {
+            nc_cuda_check(cudaMemcpyAsync(
+                sl.dsa_kv_cache[(size_t)d] + dst_pos * kNemoChonkKvRowBytes,
+                sl.dsa_kv_cache[(size_t)d] + src_pos * kNemoChonkKvRowBytes,
+                kNemoChonkKvRowBytes, cudaMemcpyDeviceToDevice, stream), "tree_compact_kv");
+        }
+    }
+
+    if (df2.loaded && d_aux_taps) {
+        const int n_taps = (int)df2.cfg.target_layer_ids.size();
+        const size_t row_bytes = (size_t)cfg.dim * sizeof(__nv_bfloat16);
+        for (int k = 1; k < emitted; ++k) {
+            const int src_node = path_nodes[k];
+            if (src_node == k) continue;
+            for (int tap = 0; tap < n_taps; ++tap) {
+                __nv_bfloat16* tap_base = d_aux_taps + (size_t)tap * (size_t)df2_aux_stride * (size_t)cfg.dim;
+                nc_cuda_check(cudaMemcpyAsync(
+                    tap_base + (size_t)k * (size_t)cfg.dim,
+                    tap_base + (size_t)src_node * (size_t)cfg.dim,
+                    row_bytes, cudaMemcpyDeviceToDevice, stream), "tree_compact_taps");
+            }
+        }
+        execute_df2_commit_local(emitted, anchor_pos, slot_id, 0);
+    }
+}
+
+int NemoChonkModel::draft_dflash2_tree(
+    int32_t anchor_tok, int anchor_pos, int num_draft, int tree_size,
+    DFlash2TreeResult* h_out_tree, int slot_id,
+    const DFlash2SelectParams* sel_params) {
+    if (!df2.loaded || !h_out_tree || num_draft <= 0 || slot_id < 0 || slot_id >= max_slots) return 0;
+    const int nd = std::min(num_draft, df2.cfg.block_size - 1);
+    const int max_tree = std::min(verify_cp_width > 0 ? verify_cp_width : kMaxDf2TreeNodes, kMaxDf2TreeNodes);
+    const int t_sz = std::clamp(tree_size, 1, max_tree);
+    if (nd <= 0) return 0;
+    if (tp_size > 1 && tp_rank == 0) {
+        DsTpStepCmd cmd{};
+        cmd.op = DsTpOp::DsparkDraftTree;
+        cmd.T = nd;
+        cmd.start_pos = anchor_pos;
+        cmd.slot_id = slot_id;
+        cmd.suffix_origin = t_sz;
+        cmd.n_toks = 1;
+        cmd.encoder_only = (sel_params != nullptr) ? 1 : 0;
+        bcast_tp_cmd(cmd, &anchor_tok, 1);
+        if (sel_params != nullptr) {
+            tp_comm.ctrl.broadcast_bytes(sel_params, sizeof(DFlash2SelectParams));
+        }
+    }
+    int got = df2.draft_tree(anchor_tok, anchor_pos, nd, t_sz, h_out_tree, slot_id, sel_params);
+    check_rdma_ok();
+    return got;
+}
+
+void NemoChonkModel::forward_verify_tree_greedy(
+    const DFlash2TreeResult& tree, int start_pos, int32_t* h_out_argmax, int slot_id) {
+    const int max_tv = (verify_cp_width > 0) ? verify_cp_width : 1;
+    const int Tv = std::min(tree.num_nodes, max_tv);
+    if (Tv <= 0) return;
+    if (tp_size > 1 && tp_rank == 0) {
+        int32_t packed[3 * kMaxDf2TreeNodes];
+        for (int i = 0; i < Tv; ++i) {
+            packed[i] = tree.token_id[i];
+            packed[Tv + i] = tree.parent[i];
+            packed[2 * Tv + i] = static_cast<int32_t>(tree.ancestor_mask[i]);
+        }
+        DsTpStepCmd cmd{};
+        cmd.op = DsTpOp::ForwardVerifyTree;
+        cmd.T = Tv;
+        cmd.start_pos = start_pos;
+        cmd.slot_id = slot_id;
+        cmd.n_toks = 3 * Tv;
+        cmd.encoder_only = 0;
+        bcast_tp_cmd(cmd, packed, 3 * Tv);
+    }
+    execute_verify_tree_local(tree.token_id, tree.parent, tree.ancestor_mask, Tv, start_pos, h_out_argmax, slot_id);
+}
+
+SpecTreeVerifyResult NemoChonkModel::forward_verify_tree_sampled(
+    const DFlash2TreeResult& tree, int start_pos, float temperature, float top_p,
+    std::mt19937& rng, const ThinkingBudgetTracker* think_tracker,
+    int top_k, float min_p, const DryRepetitionTracker* dry_tracker, int slot_id) {
+    const int max_tv = (verify_cp_width > 0) ? verify_cp_width : 1;
+    const int Tv = std::min(tree.num_nodes, max_tv);
+    if (Tv <= 0) return {};
+    if (tp_size > 1 && tp_rank == 0) {
+        int32_t packed[3 * kMaxDf2TreeNodes];
+        for (int i = 0; i < Tv; ++i) {
+            packed[i] = tree.token_id[i];
+            packed[Tv + i] = tree.parent[i];
+            packed[2 * Tv + i] = static_cast<int32_t>(tree.ancestor_mask[i]);
+        }
+        DsTpStepCmd cmd{};
+        cmd.op = DsTpOp::ForwardVerifyTree;
+        cmd.T = Tv;
+        cmd.start_pos = start_pos;
+        cmd.slot_id = slot_id;
+        cmd.n_toks = 3 * Tv;
+        cmd.encoder_only = 1;
+        bcast_tp_cmd(cmd, packed, 3 * Tv);
+    }
+    std::vector<float> flat_logits;
+    execute_verify_tree_logits_local(tree.token_id, tree.parent, tree.ancestor_mask, Tv, start_pos, &flat_logits, slot_id);
+    DFlash2TreeResult clamped = tree;
+    clamped.num_nodes = Tv;
+    return speculative_verify_tree_sampled(
+        clamped, flat_logits.data(), cfg.vocab_size, temperature, top_p, rng,
+        0.0f, think_tracker, top_k, min_p, dry_tracker);
+}
+
+void NemoChonkModel::commit_dflash2_tree_path(const int32_t* path_nodes, int emitted, int anchor_pos, int slot_id) {
+    if (!path_nodes || emitted <= 0) return;
+    if (tp_size > 1 && tp_rank == 0) {
+        DsTpStepCmd cmd{};
+        cmd.op = DsTpOp::CommitTreePath;
+        cmd.T = emitted;
+        cmd.start_pos = anchor_pos;
+        cmd.slot_id = slot_id;
+        cmd.n_toks = emitted;
+        bcast_tp_cmd(cmd, path_nodes, emitted);
+    }
+    execute_tree_commit_local(path_nodes, emitted, anchor_pos, slot_id);
+}
+
 int NemoChonkModel::forward_spec_step_greedy(int32_t anchor_tok, int anchor_pos, int k_draft, int32_t* h_out_tokens, int slot_id) {
+    if (supports_dflash2_tree() && k_draft > 0) {
+        const int ctx_rem = std::max(0, max_seq_len - anchor_pos);
+        const int t_sz = std::min(std::clamp(dflash2_tree_size, 2, kMaxDf2TreeNodes), ctx_rem);
+        if (t_sz >= 2) {
+            DFlash2TreeResult tree{};
+            const int n_nodes = draft_dflash2_tree(anchor_tok, anchor_pos, k_draft, t_sz, &tree, slot_id, nullptr);
+            if (n_nodes >= 2) {
+                int32_t verify_argmax[kMaxDf2TreeNodes] = {};
+                forward_verify_tree_greedy(tree, anchor_pos, verify_argmax, slot_id);
+                auto vr = speculative_verify_tree_greedy(tree, verify_argmax);
+                for (int i = 0; i < vr.accepted; ++i) h_out_tokens[i] = vr.accepted_tokens[i];
+                h_out_tokens[vr.accepted] = vr.next_token;
+                const int emitted = vr.accepted + 1;
+                commit_dflash2_tree_path(vr.path_nodes, emitted, anchor_pos, slot_id);
+                return emitted;
+            }
+        }
+    }
     if ((!df2.loaded && !mtp.loaded && !spec_ngram) || k_draft <= 0) {
         h_out_tokens[0] = forward_and_greedy(&anchor_tok, 1, anchor_pos, slot_id);
         return 1;

@@ -209,14 +209,27 @@ __global__ void nemochonk_indexer_score_kernel(
     int topk,
     int max_seq_len,
     uint8_t* const* __restrict__ k_cache_ptrs,
-    const int32_t* __restrict__ d_slots) {
+    const int32_t* __restrict__ d_slots,
+    const uint32_t* __restrict__ d_tree_ancestor_mask) {
     int t = blockIdx.y;
-    int pos = d_slots ? d_pos[t] : ((d_pos ? d_pos[0] : start_pos) + t);
-    int seq_len = pos + 1;
-    if (seq_len <= topk) return;
+    int base_pos = d_pos ? d_pos[0] : start_pos;
+    int pos = d_slots ? d_pos[t] : (base_pos + t);
+    int scan_len = pos + 1;
+    uint32_t amask = 0u;
+    int vis_len = scan_len;
+    if (d_tree_ancestor_mask) {
+        amask = d_tree_ancestor_mask[t];
+        vis_len = base_pos + __popc(amask);
+    }
+    if (vis_len <= topk) return;
 
     int j = blockIdx.x * blockDim.x + threadIdx.x;
-    if (j >= seq_len) return;
+    if (j >= scan_len) return;
+
+    if (d_tree_ancestor_mask && j >= base_pos && (((amask >> (j - base_pos)) & 1u) == 0u)) {
+        score_scratch[(int64_t)t * max_seq_len + j] = -1e30f;
+        return;
+    }
 
     const uint8_t* base_cache = d_slots ? k_cache_ptrs[d_slots[t]] : k_cache;
     const uint8_t* k_row = base_cache + (int64_t)j * kNemoChonkIndexerRowBytes;
@@ -244,18 +257,53 @@ __global__ void nemochonk_indexer_select_topk_kernel(
     const int32_t* __restrict__ d_pos,
     int topk,
     int max_seq_len,
-    const int32_t* __restrict__ d_slots) {
+    const int32_t* __restrict__ d_slots,
+    const uint32_t* __restrict__ d_tree_ancestor_mask) {
     int t = blockIdx.x;
-    int pos = d_slots ? d_pos[t] : ((d_pos ? d_pos[0] : start_pos) + t);
-    int seq_len = pos + 1;
+    int base_pos = d_pos ? d_pos[0] : start_pos;
+    int pos = d_slots ? d_pos[t] : (base_pos + t);
+    int scan_len = pos + 1;
     int32_t* out = topk_indices + (int64_t)t * topk;
 
-    if (seq_len <= topk) {
+    uint32_t amask = 0u;
+    int vis_len = scan_len;
+    if (d_tree_ancestor_mask) {
+        amask = d_tree_ancestor_mask[t];
+        vis_len = base_pos + __popc(amask);
+    }
+
+    if (vis_len <= topk) {
+        if (d_tree_ancestor_mask) {
+            __shared__ int32_t s_anc[32];
+            __shared__ int s_anc_cnt;
+            if (threadIdx.x == 0) {
+                int cnt = 0;
+                for (int s = 0; s <= t && cnt < 32; ++s) {
+                    if ((amask >> s) & 1u) {
+                        s_anc[cnt++] = base_pos + s;
+                    }
+                }
+                s_anc_cnt = cnt;
+            }
+            __syncthreads();
+            int total_vis = base_pos + s_anc_cnt;
+            for (int i = threadIdx.x; i < topk; i += blockDim.x) {
+                if (i < base_pos) out[i] = i;
+                else if (i < total_vis) out[i] = s_anc[i - base_pos];
+                else out[i] = -1;
+            }
+            return;
+        }
         for (int i = threadIdx.x; i < topk; i += blockDim.x) {
-            out[i] = (i < seq_len) ? i : -1;
+            out[i] = (i < scan_len) ? i : -1;
         }
         return;
     }
+
+    auto is_vis = [&](int j) -> bool {
+        if (!d_tree_ancestor_mask || j < base_pos) return true;
+        return ((amask >> (j - base_pos)) & 1u) != 0u;
+    };
 
     const float* scores = score_scratch + (int64_t)t * max_seq_len;
     __shared__ float s_min;
@@ -266,7 +314,8 @@ __global__ void nemochonk_indexer_select_topk_kernel(
 
     float lo_v = 1e30f;
     float hi_v = -1e30f;
-    for (int j = threadIdx.x; j < seq_len; j += blockDim.x) {
+    for (int j = threadIdx.x; j < scan_len; j += blockDim.x) {
+        if (!is_vis(j)) continue;
         float v = scores[j];
         if (v < lo_v) lo_v = v;
         if (v > hi_v) hi_v = v;
@@ -303,7 +352,8 @@ __global__ void nemochonk_indexer_select_topk_kernel(
         if (threadIdx.x == 0) s_count = 0;
         __syncthreads();
         int local_cnt = 0;
-        for (int j = threadIdx.x; j < seq_len; j += blockDim.x) {
+        for (int j = threadIdx.x; j < scan_len; j += blockDim.x) {
+            if (!is_vis(j)) continue;
             if (scores[j] > mid) ++local_cnt;
         }
         if (local_cnt > 0) atomicAdd(&s_count, local_cnt);
@@ -319,7 +369,8 @@ __global__ void nemochonk_indexer_select_topk_kernel(
     __syncthreads();
 
     float thresh = s_thresh;
-    for (int j = threadIdx.x; j < seq_len; j += blockDim.x) {
+    for (int j = threadIdx.x; j < scan_len; j += blockDim.x) {
+        if (!is_vis(j)) continue;
         if (scores[j] > thresh) {
             int slot = atomicAdd(&s_write_idx, 1);
             if (slot < topk) out[slot] = j;
@@ -330,7 +381,8 @@ __global__ void nemochonk_indexer_select_topk_kernel(
     bool need_tie = (s_write_idx < topk);
     __syncthreads();
     if (need_tie) {
-        for (int j = threadIdx.x; j < seq_len; j += blockDim.x) {
+        for (int j = threadIdx.x; j < scan_len; j += blockDim.x) {
+            if (!is_vis(j)) continue;
             if (scores[j] <= thresh && scores[j] >= lo) {
                 int slot = atomicAdd(&s_write_idx, 1);
                 if (slot < topk) out[slot] = j;
@@ -342,7 +394,8 @@ __global__ void nemochonk_indexer_select_topk_kernel(
     bool need_fill = (s_write_idx < topk);
     __syncthreads();
     if (need_fill) {
-        for (int j = threadIdx.x; j < seq_len; j += blockDim.x) {
+        for (int j = threadIdx.x; j < scan_len; j += blockDim.x) {
+            if (!is_vis(j)) continue;
             if (scores[j] < lo) {
                 int slot = atomicAdd(&s_write_idx, 1);
                 if (slot < topk) out[slot] = j;
@@ -728,15 +781,16 @@ void launch_nemochonk_indexer_score_topk(
     int max_seq_len,
     cudaStream_t stream,
     uint8_t* const* k_cache_ptrs,
-    const int32_t* d_slots) {
+    const int32_t* d_slots,
+    const uint32_t* d_tree_ancestor_mask) {
     int max_pos = (d_pos || d_slots) ? max_seq_len : (start_pos + T);
     if (max_pos > topk) {
         dim3 score_grid((max_pos + 127) / 128, T);
         nemochonk_indexer_score_kernel<<<score_grid, 128, 0, stream>>>(
-            q_fp8, w_scaled, k_cache, score_scratch, start_pos, d_pos, n_heads, head_dim, topk, max_seq_len, k_cache_ptrs, d_slots);
+            q_fp8, w_scaled, k_cache, score_scratch, start_pos, d_pos, n_heads, head_dim, topk, max_seq_len, k_cache_ptrs, d_slots, d_tree_ancestor_mask);
     }
     nemochonk_indexer_select_topk_kernel<<<T, 256, 0, stream>>>(
-        score_scratch, topk_indices, start_pos, d_pos, topk, max_seq_len, d_slots);
+        score_scratch, topk_indices, start_pos, d_pos, topk, max_seq_len, d_slots, d_tree_ancestor_mask);
 }
 
 void launch_nemochonk_kv_fp8_cache_write(

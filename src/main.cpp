@@ -966,6 +966,15 @@ int main(int argc, char** argv) {
     bool spec_ngram = false;
     std::string draft_vocab_file;
     std::string dflash2_dir;
+    bool dflash2_tree = false;
+    int dflash2_tree_size = 8;
+    if (const char* dt = std::getenv("WARPGRID_DFLASH2_TREE"); dt && std::atoi(dt) != 0) {
+        dflash2_tree = true;
+    }
+    if (const char* dts = std::getenv("WARPGRID_DFLASH2_TREE_SIZE"); dts && dts[0]) {
+        int v = std::atoi(dts);
+        if (v >= 2 && v <= ink::kMaxDf2TreeNodes) dflash2_tree_size = v;
+    }
     std::string dspark_path;
     std::string engram_path;
     float router_top_p = 1.0f;
@@ -1054,6 +1063,7 @@ int main(int argc, char** argv) {
         else if (a == "--spec-ngram") spec_ngram = true;
         else if (a == "--draft-vocab-file" && i + 1 < argc) draft_vocab_file = argv[++i];
         else if (a == "--dflash2" && i + 1 < argc) { dflash2_dir = argv[++i]; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::DFlash2); }
+        else if (a == "--dflash2-tree") dflash2_tree = true;
         else if (a == "--dspark" && i + 1 < argc) { dspark_path = argv[++i]; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::DSpark); }
         else if ((a == "--engram" || a == "--ple") && i + 1 < argc) { engram_path = argv[++i]; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::EngramPath); }
         else if (a == "--router-top-p") {
@@ -1272,6 +1282,7 @@ int main(int argc, char** argv) {
                     "  --max-chunk <N>        Prefill chunk size (default: 2048 for Qwen4, 512 otherwise)\n"
                     "  --max-slots <N>        Concurrent sequence slots (default: 4)\n"
                     "  --dflash2 <dir>        DFlash2 speculative drafter directory\n"
+                    "  --dflash2-tree         Enable Tree-DFlash2 speculative verification (NemoChonk CUDA)\n"
                     "  --dspark <path>        DeepSeek-V4.1 DSpark speculative drafter path\n"
                     "  --engram <path>        DeepSeek-V4.1 Engram sidecar GGUF path\n"
                     "  --router-top-p <F>     DeepSeek-V4.1/Ergo MoE router top-p expert pruning in (0.0, 1.0] (default: 1.0 = off)\n"
@@ -2433,6 +2444,8 @@ int main(int argc, char** argv) {
             }
 #endif
             nmodel.draft_k = (draft_k > 0) ? draft_k : (!dflash2_dir.empty() ? 3 : 0);
+            nmodel.dflash2_tree = dflash2_tree;
+            nmodel.dflash2_tree_size = dflash2_tree_size;
             nmodel.fast_fp8 = dense_nvfp4 || head_nvfp4;
 #if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
             nmodel.draft_nvfp4 = draft_nvfp4;
@@ -2566,6 +2579,8 @@ int main(int argc, char** argv) {
             }
 #endif
             nmodel.draft_k = (draft_k > 0) ? draft_k : (!dflash2_dir.empty() ? 3 : 0);
+            nmodel.dflash2_tree = dflash2_tree;
+            nmodel.dflash2_tree_size = dflash2_tree_size;
             nmodel.fast_fp8 = dense_nvfp4 || head_nvfp4;
 #if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
             nmodel.draft_nvfp4 = draft_nvfp4;

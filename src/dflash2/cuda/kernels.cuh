@@ -203,6 +203,21 @@ void launch_select_path(
     cudaStream_t stream,
     const DFlash2SelectParams* d_sel_params = nullptr);
 
+void launch_select_tree(
+    const int32_t* d_anchor_tok,
+    const float* top_vals,
+    const int32_t* top_ids,
+    const __nv_bfloat16* h_sel,
+    const __nv_bfloat16* pred_cb,
+    const __nv_bfloat16* succ_cb,
+    DFlash2TreeResult* out_tree,
+    int nd,
+    int tree_size,
+    int sel_rank,
+    int top_k,
+    cudaStream_t stream,
+    const DFlash2SelectParams* d_sel_params = nullptr);
+
 void launch_gather_rows_bf16(
     const __nv_bfloat16* src,
     const int32_t* ids,

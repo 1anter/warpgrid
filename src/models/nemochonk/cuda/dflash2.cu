@@ -376,4 +376,12 @@ int NemoChonkDFlash2Cuda::draft_tokens(
     return engine.draft_tokens(anchor_tok, anchor_pos, num_draft, h_out_drafts, slot_id, sel_params, h_out_q);
 }
 
+int NemoChonkDFlash2Cuda::draft_tree(
+    int32_t anchor_tok, int anchor_pos, int num_draft, int tree_size,
+    DFlash2TreeResult* h_out_tree, int slot_id,
+    const DFlash2SelectParams* sel_params) {
+    engine.use_cuda_graph = use_cuda_graph;
+    return engine.draft_tree(anchor_tok, anchor_pos, num_draft, tree_size, h_out_tree, slot_id, sel_params);
+}
+
 }

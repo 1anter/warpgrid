@@ -145,8 +145,10 @@ public:
     int32_t* d_draft_tok = nullptr;
     DFlash2SelectParams* d_sel_params = nullptr;
     DraftTokenDist* d_q_out = nullptr;
+    DFlash2TreeResult* d_tree_out = nullptr;
 
     std::vector<std::array<cudaGraphExec_t, 17>> draft_graphs;
+    std::vector<std::array<cudaGraphExec_t, 256>> draft_tree_graphs;
     std::vector<void*> allocs;
 
     ~DFlash2CudaEngine();
@@ -168,6 +170,12 @@ public:
     void draft_tokens_batch(const int32_t* h_anchors, const int32_t* h_pos, const int32_t* h_slots,
                             int B_seq, int num_draft, int32_t* h_out_drafts_flat,
                             const DFlash2SelectParams* h_sel_params = nullptr, DraftTokenDist* h_out_q_flat = nullptr);
+    int draft_tree(int32_t anchor_tok, int anchor_pos, int num_draft, int tree_size,
+                   DFlash2TreeResult* h_out_tree, int slot_id = 0,
+                   const DFlash2SelectParams* sel_params = nullptr);
+
+private:
+    void run_draft_backbone(int B, int nd, int slot_id, const int32_t* d_at, const int32_t* d_ap);
 };
 
 }

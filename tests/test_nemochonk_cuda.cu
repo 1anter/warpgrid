@@ -1449,6 +1449,261 @@ static void test_shared_dflash2_cuda_select_and_remapped_topk() {
     ++g_pass;
 }
 
+static void test_gdp_tree_conv1d_and_recurrence_parity() {
+    const int T = 8, H = 2, dk = 128, dv = 64, P = 3, Kconv = 4;
+    const int q_dim = H * dk;
+    const int32_t h_parent[T] = {-1, 0, 0, 1, 2, 2, 3, 5};
+    std::mt19937 rng(9911);
+    std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+
+    std::vector<__nv_bfloat16> h_q(T * q_dim), h_wconv(q_dim * Kconv);
+    std::vector<__nv_bfloat16> h_k(T * H * P * dk), h_v(T * H * P * dv);
+    std::vector<__nv_bfloat16> h_dec(T * H), h_beta(T * H * P);
+    std::vector<__nv_bfloat16> h_cinit(q_dim * (Kconv - 1));
+    std::vector<float> h_sinit(H * dv * dk);
+    std::vector<float> h_A(H, -0.4f), h_dt(H, 0.15f);
+    for (auto& x : h_q) x = f32_to_bf16(dist(rng));
+    for (auto& x : h_wconv) x = f32_to_bf16(dist(rng));
+    for (auto& x : h_k) x = f32_to_bf16(dist(rng));
+    for (auto& x : h_v) x = f32_to_bf16(dist(rng));
+    for (auto& x : h_dec) x = f32_to_bf16(dist(rng));
+    for (auto& x : h_beta) x = f32_to_bf16(dist(rng));
+    for (auto& x : h_cinit) x = f32_to_bf16(dist(rng));
+    for (auto& x : h_sinit) x = dist(rng);
+
+    const size_t cbytes = (size_t)q_dim * (Kconv - 1) * sizeof(__nv_bfloat16);
+    const size_t sbytes = (size_t)H * dv * dk * sizeof(float);
+
+    __nv_bfloat16 *d_q, *d_wconv, *d_qout, *d_cstate, *d_cckpt;
+    __nv_bfloat16 *d_k, *d_v, *d_dec, *d_beta, *d_y;
+    float *d_A, *d_dt, *d_ssm, *d_sckpt;
+    int32_t* d_parent;
+    CHECK_CUDA(cudaMalloc(&d_q, h_q.size() * 2));
+    CHECK_CUDA(cudaMalloc(&d_wconv, h_wconv.size() * 2));
+    CHECK_CUDA(cudaMalloc(&d_qout, h_q.size() * 2));
+    CHECK_CUDA(cudaMalloc(&d_cstate, cbytes));
+    CHECK_CUDA(cudaMalloc(&d_cckpt, (size_t)T * cbytes));
+    CHECK_CUDA(cudaMalloc(&d_k, h_k.size() * 2));
+    CHECK_CUDA(cudaMalloc(&d_v, h_v.size() * 2));
+    CHECK_CUDA(cudaMalloc(&d_dec, h_dec.size() * 2));
+    CHECK_CUDA(cudaMalloc(&d_beta, h_beta.size() * 2));
+    CHECK_CUDA(cudaMalloc(&d_y, T * H * dv * 2));
+    CHECK_CUDA(cudaMalloc(&d_A, H * 4));
+    CHECK_CUDA(cudaMalloc(&d_dt, H * 4));
+    CHECK_CUDA(cudaMalloc(&d_ssm, sbytes));
+    CHECK_CUDA(cudaMalloc(&d_sckpt, (size_t)T * sbytes));
+    CHECK_CUDA(cudaMalloc(&d_parent, T * sizeof(int32_t)));
+
+    CHECK_CUDA(cudaMemcpy(d_q, h_q.data(), h_q.size() * 2, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_wconv, h_wconv.data(), h_wconv.size() * 2, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_k, h_k.data(), h_k.size() * 2, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_v, h_v.data(), h_v.size() * 2, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_dec, h_dec.data(), h_dec.size() * 2, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_beta, h_beta.data(), h_beta.size() * 2, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_A, h_A.data(), H * 4, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_dt, h_dt.data(), H * 4, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_cstate, h_cinit.data(), cbytes, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_ssm, h_sinit.data(), sbytes, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_parent, h_parent, T * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+    ink::launch_nemochonk_gdp_conv1d_silu_tree(d_q, d_wconv, d_cstate, d_qout, d_parent, T, q_dim, Kconv, 0, d_cckpt);
+    ink::launch_nemochonk_gdp_recurrence_tree(
+        d_qout, d_k, d_v, d_dec, d_beta, d_A, d_dt, d_ssm, d_y, d_parent,
+        T, H, dk, dv, P, false, 0.0f, 0, d_sckpt);
+    CHECK_CUDA(cudaDeviceSynchronize());
+
+    std::vector<uint16_t> c_after(h_cinit.size());
+    std::vector<float> s_after(h_sinit.size());
+    CHECK_CUDA(cudaMemcpy(c_after.data(), d_cstate, cbytes, cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(s_after.data(), d_ssm, sbytes, cudaMemcpyDeviceToHost));
+    for (size_t i = 0; i < c_after.size(); ++i) {
+        if (c_after[i] != reinterpret_cast<const uint16_t*>(h_cinit.data())[i]) {
+            fprintf(stderr, "FAIL gdp_tree: live conv_state mutated at %zu\n", i);
+            ++g_fail;
+            return;
+        }
+    }
+    for (size_t i = 0; i < s_after.size(); ++i) {
+        EXPECT_CLOSE(s_after[i], h_sinit[i], 1e-7f, "gdp_tree live ssm unchanged");
+    }
+
+    std::vector<__nv_bfloat16> tree_y(T * H * dv);
+    CHECK_CUDA(cudaMemcpy(tree_y.data(), d_y, tree_y.size() * 2, cudaMemcpyDeviceToHost));
+
+    const int path[4] = {0, 2, 5, 7};
+    const int L = 4;
+    std::vector<__nv_bfloat16> p_q(L * q_dim), p_k(L * H * P * dk), p_v(L * H * P * dv);
+    std::vector<__nv_bfloat16> p_dec(L * H), p_beta(L * H * P);
+    for (int i = 0; i < L; ++i) {
+        int n = path[i];
+        std::copy_n(&h_q[n * q_dim], q_dim, &p_q[i * q_dim]);
+        std::copy_n(&h_k[n * H * P * dk], H * P * dk, &p_k[i * H * P * dk]);
+        std::copy_n(&h_v[n * H * P * dv], H * P * dv, &p_v[i * H * P * dv]);
+        std::copy_n(&h_dec[n * H], H, &p_dec[i * H]);
+        std::copy_n(&h_beta[n * H * P], H * P, &p_beta[i * H * P]);
+    }
+
+    __nv_bfloat16 *d_pq, *d_pk, *d_pv, *d_pdec, *d_pbeta, *d_pqout, *d_py, *d_pcstate;
+    float* d_pssm;
+    CHECK_CUDA(cudaMalloc(&d_pq, p_q.size() * 2));
+    CHECK_CUDA(cudaMalloc(&d_pk, p_k.size() * 2));
+    CHECK_CUDA(cudaMalloc(&d_pv, p_v.size() * 2));
+    CHECK_CUDA(cudaMalloc(&d_pdec, p_dec.size() * 2));
+    CHECK_CUDA(cudaMalloc(&d_pbeta, p_beta.size() * 2));
+    CHECK_CUDA(cudaMalloc(&d_pqout, p_q.size() * 2));
+    CHECK_CUDA(cudaMalloc(&d_py, L * H * dv * 2));
+    CHECK_CUDA(cudaMalloc(&d_pcstate, cbytes));
+    CHECK_CUDA(cudaMalloc(&d_pssm, sbytes));
+    CHECK_CUDA(cudaMemcpy(d_pq, p_q.data(), p_q.size() * 2, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_pk, p_k.data(), p_k.size() * 2, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_pv, p_v.data(), p_v.size() * 2, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_pdec, p_dec.data(), p_dec.size() * 2, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_pbeta, p_beta.data(), p_beta.size() * 2, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_pcstate, h_cinit.data(), cbytes, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_pssm, h_sinit.data(), sbytes, cudaMemcpyHostToDevice));
+
+    ink::launch_nemochonk_gdp_conv1d_silu(d_pq, d_wconv, d_pcstate, d_pqout, L, q_dim, Kconv, 0, nullptr);
+    ink::launch_nemochonk_gdp_recurrence(
+        d_pqout, d_pk, d_pv, d_pdec, d_pbeta, d_A, d_dt, d_pssm, d_py,
+        L, H, dk, dv, P, false, 0.0f, 0, nullptr);
+    CHECK_CUDA(cudaDeviceSynchronize());
+
+    std::vector<__nv_bfloat16> ref_y(L * H * dv);
+    std::vector<uint16_t> got_c(h_cinit.size()), ref_c(h_cinit.size());
+    std::vector<float> got_s(h_sinit.size()), ref_s(h_sinit.size());
+    CHECK_CUDA(cudaMemcpy(ref_y.data(), d_py, ref_y.size() * 2, cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(got_c.data(), reinterpret_cast<const uint8_t*>(d_cckpt) + 7 * cbytes, cbytes, cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(ref_c.data(), d_pcstate, cbytes, cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(got_s.data(), reinterpret_cast<const uint8_t*>(d_sckpt) + 7 * sbytes, sbytes, cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(ref_s.data(), d_pssm, sbytes, cudaMemcpyDeviceToHost));
+
+    for (int i = 0; i < L; ++i) {
+        int n = path[i];
+        for (int j = 0; j < H * dv; ++j) {
+            EXPECT_CLOSE(bf16_to_f32(tree_y[n * H * dv + j]), bf16_to_f32(ref_y[i * H * dv + j]), 1e-4f, "gdp_tree_y");
+        }
+    }
+    for (size_t i = 0; i < got_c.size(); ++i) {
+        if (got_c[i] != ref_c[i]) {
+            fprintf(stderr, "FAIL gdp_tree conv_ckpt mismatch at %zu\n", i);
+            ++g_fail;
+            return;
+        }
+    }
+    for (size_t i = 0; i < got_s.size(); ++i) {
+        EXPECT_CLOSE(got_s[i], ref_s[i], 1e-5f, "gdp_tree_ssm_ckpt");
+    }
+
+    cudaFree(d_q); cudaFree(d_wconv); cudaFree(d_qout); cudaFree(d_cstate); cudaFree(d_cckpt);
+    cudaFree(d_k); cudaFree(d_v); cudaFree(d_dec); cudaFree(d_beta); cudaFree(d_y);
+    cudaFree(d_A); cudaFree(d_dt); cudaFree(d_ssm); cudaFree(d_sckpt); cudaFree(d_parent);
+    cudaFree(d_pq); cudaFree(d_pk); cudaFree(d_pv); cudaFree(d_pdec); cudaFree(d_pbeta);
+    cudaFree(d_pqout); cudaFree(d_py); cudaFree(d_pcstate); cudaFree(d_pssm);
+    printf("[PASS] test_gdp_tree_conv1d_and_recurrence_parity\n");
+    ++g_pass;
+}
+
+static void test_dsa_tree_indexer_masking() {
+    const int base_pos = 6, T = 8, idx_heads = 4, idx_dim = 128, max_seq = 32;
+    const uint32_t h_amask[T] = {
+        0x01u, 0x03u, 0x05u, 0x0Bu, 0x15u, 0x25u, 0x4Bu, 0xA5u
+    };
+    std::mt19937 rng(4242);
+    std::uniform_real_distribution<float> dist(-0.4f, 0.4f);
+
+    std::vector<__nv_bfloat16> h_ik_pre(base_pos * idx_dim);
+    std::vector<__nv_bfloat16> h_iq(T * idx_heads * idx_dim), h_ik(T * idx_dim), h_iw(T * idx_heads);
+    std::vector<__nv_bfloat16> h_knw(idx_dim, f32_to_bf16(1.0f)), h_knb(idx_dim, f32_to_bf16(0.0f));
+    for (auto& x : h_ik_pre) x = f32_to_bf16(dist(rng));
+    for (auto& x : h_iq) x = f32_to_bf16(dist(rng));
+    for (auto& x : h_ik) x = f32_to_bf16(dist(rng));
+    for (auto& x : h_iw) x = f32_to_bf16(1.0f);
+    for (int d = 0; d < idx_dim; ++d) {
+        h_ik[1 * idx_dim + d] = f32_to_bf16(5.0f);
+        h_iq[7 * idx_heads * idx_dim + d] = f32_to_bf16(5.0f);
+    }
+
+    __nv_bfloat16 *d_ik_pre, *d_iq, *d_ik, *d_iw, *d_knw, *d_knb;
+    uint8_t *d_iq_fp8, *d_ik_cache;
+    float *d_iw_sc, *d_scores;
+    int32_t *d_topk_fast, *d_topk_long;
+    uint32_t* d_amask;
+    const int topk_fast = 16;
+    const int topk_long = 5;
+    CHECK_CUDA(cudaMalloc(&d_ik_pre, h_ik_pre.size() * 2));
+    CHECK_CUDA(cudaMalloc(&d_iq, h_iq.size() * 2));
+    CHECK_CUDA(cudaMalloc(&d_ik, h_ik.size() * 2));
+    CHECK_CUDA(cudaMalloc(&d_iw, h_iw.size() * 2));
+    CHECK_CUDA(cudaMalloc(&d_knw, idx_dim * 2));
+    CHECK_CUDA(cudaMalloc(&d_knb, idx_dim * 2));
+    CHECK_CUDA(cudaMalloc(&d_iq_fp8, T * idx_heads * idx_dim));
+    CHECK_CUDA(cudaMalloc(&d_ik_cache, max_seq * ink::kNemoChonkIndexerRowBytes));
+    CHECK_CUDA(cudaMalloc(&d_iw_sc, T * idx_heads * 4));
+    CHECK_CUDA(cudaMalloc(&d_scores, T * max_seq * 4));
+    CHECK_CUDA(cudaMalloc(&d_topk_fast, T * topk_fast * 4));
+    CHECK_CUDA(cudaMalloc(&d_topk_long, T * topk_long * 4));
+    CHECK_CUDA(cudaMalloc(&d_amask, T * sizeof(uint32_t)));
+
+    CHECK_CUDA(cudaMemcpy(d_ik_pre, h_ik_pre.data(), h_ik_pre.size() * 2, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_iq, h_iq.data(), h_iq.size() * 2, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_ik, h_ik.data(), h_ik.size() * 2, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_iw, h_iw.data(), h_iw.size() * 2, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_knw, h_knw.data(), idx_dim * 2, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_knb, h_knb.data(), idx_dim * 2, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_amask, h_amask, T * sizeof(uint32_t), cudaMemcpyHostToDevice));
+
+    float w_sc = 1.0f / std::sqrt((float)idx_dim * (float)idx_heads);
+    ink::launch_nemochonk_indexer_k_norm_cache_write(d_ik_pre, d_knw, d_knb, d_ik_cache, base_pos, 0, nullptr, idx_dim, 1e-6f, 1e-10f, 0);
+    ink::launch_nemochonk_indexer_q_quant_scale(d_iq, d_iw, d_iq_fp8, d_iw_sc, T, idx_heads, idx_dim, w_sc, 1e-10f, 0);
+    ink::launch_nemochonk_indexer_k_norm_cache_write(d_ik, d_knw, d_knb, d_ik_cache, T, base_pos, nullptr, idx_dim, 1e-6f, 1e-10f, 0);
+
+    ink::launch_nemochonk_indexer_score_topk(
+        d_iq_fp8, d_iw_sc, d_ik_cache, d_scores, d_topk_fast,
+        T, base_pos, nullptr, idx_heads, idx_dim, topk_fast, max_seq, 0, nullptr, nullptr, d_amask);
+    ink::launch_nemochonk_indexer_score_topk(
+        d_iq_fp8, d_iw_sc, d_ik_cache, d_scores, d_topk_long,
+        T, base_pos, nullptr, idx_heads, idx_dim, topk_long, max_seq, 0, nullptr, nullptr, d_amask);
+    CHECK_CUDA(cudaDeviceSynchronize());
+
+    std::vector<int32_t> got_fast(T * topk_fast), got_long(T * topk_long);
+    CHECK_CUDA(cudaMemcpy(got_fast.data(), d_topk_fast, got_fast.size() * 4, cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(got_long.data(), d_topk_long, got_long.size() * 4, cudaMemcpyDeviceToHost));
+
+    for (int t = 0; t < T; ++t) {
+        std::vector<int32_t> expected;
+        for (int j = 0; j < base_pos; ++j) expected.push_back(j);
+        for (int s = 0; s <= t; ++s) {
+            if ((h_amask[t] >> s) & 1u) expected.push_back(base_pos + s);
+        }
+        for (int i = 0; i < topk_fast; ++i) {
+            int32_t want = (i < (int)expected.size()) ? expected[(size_t)i] : -1;
+            if (got_fast[t * topk_fast + i] != want) {
+                fprintf(stderr, "FAIL dsa_tree fast path t=%d i=%d got=%d want=%d\n",
+                        t, i, got_fast[t * topk_fast + i], want);
+                ++g_fail;
+                return;
+            }
+        }
+        for (int i = 0; i < topk_long; ++i) {
+            int32_t idx = got_long[t * topk_long + i];
+            bool ok = (idx >= 0 && idx < base_pos) ||
+                      (idx >= base_pos && idx <= base_pos + t && (((h_amask[t] >> (idx - base_pos)) & 1u) != 0u));
+            if (!ok) {
+                fprintf(stderr, "FAIL dsa_tree long path t=%d i=%d selected non-ancestor idx=%d (amask=0x%x)\n",
+                        t, i, idx, h_amask[t]);
+                ++g_fail;
+                return;
+            }
+        }
+    }
+
+    cudaFree(d_ik_pre); cudaFree(d_iq); cudaFree(d_ik); cudaFree(d_iw); cudaFree(d_knw); cudaFree(d_knb);
+    cudaFree(d_iq_fp8); cudaFree(d_ik_cache); cudaFree(d_iw_sc); cudaFree(d_scores);
+    cudaFree(d_topk_fast); cudaFree(d_topk_long); cudaFree(d_amask);
+    printf("[PASS] test_dsa_tree_indexer_masking\n");
+    ++g_pass;
+}
+
 int main() {
     test_wide_residual();
     test_gdp_kernels();
@@ -1462,6 +1717,8 @@ int main() {
     test_exl3_dense_and_moe_clamped_relu2_parity();
     test_dflash2_flash422b_kernels();
     test_shared_dflash2_cuda_select_and_remapped_topk();
+    test_gdp_tree_conv1d_and_recurrence_parity();
+    test_dsa_tree_indexer_masking();
     printf("NemoChonk CUDA kernel tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

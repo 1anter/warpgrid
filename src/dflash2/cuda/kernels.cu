@@ -1004,6 +1004,303 @@ __global__ void select_path_kernel(
     }
 }
 
+__device__ __forceinline__ float df2_tree_next_u(const DFlash2SelectParams* sel_params, int& u_cursor, uint64_t& rng_state) {
+    const int idx = u_cursor++;
+    if (sel_params && idx < 16) {
+        float u = sel_params->u[idx];
+        if (u < 0.0f) u = 0.0f;
+        if (u >= 1.0f) u = 0.99999994f;
+        return u;
+    }
+    uint64_t z = (rng_state += 0x9e3779b97f4a7c15ULL);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    z = z ^ (z >> 31);
+    return static_cast<float>((z >> 40) & 0xFFFFFFu) * (1.0f / 16777216.0f);
+}
+
+__global__ void select_tree_kernel(
+    const int32_t* __restrict__ d_anchor_tok,
+    const float* __restrict__ top_vals,
+    const int32_t* __restrict__ top_ids,
+    const __nv_bfloat16* __restrict__ h_sel,
+    const __nv_bfloat16* __restrict__ pred_cb,
+    const __nv_bfloat16* __restrict__ succ_cb,
+    DFlash2TreeResult* __restrict__ out_tree,
+    int nd,
+    int tree_size,
+    int sel_rank,
+    int top_k,
+    const DFlash2SelectParams* __restrict__ sel_params) {
+    struct TreeCand {
+        float priority;
+        float prob;
+        float cum_p;
+        int32_t tok;
+        int32_t parent;
+        int32_t depth;
+        int32_t rank_in_parent;
+        uint8_t used;
+    };
+
+    __shared__ float pv[1024];
+    __shared__ float smem[32];
+    __shared__ float scs[64];
+    __shared__ int32_t cids[64];
+    __shared__ DraftTokenDist parent_q[kMaxDf2TreeNodes];
+    __shared__ TreeCand pq[64];
+    __shared__ int sibling_popped[kMaxDf2TreeNodes];
+    __shared__ int pq_len;
+    __shared__ int cur_num_nodes;
+    __shared__ int expand_node;
+    __shared__ int expand_pos;
+    __shared__ int32_t expand_pred_tok;
+    __shared__ float expand_cum_p;
+    __shared__ int expand_max_children;
+    __shared__ int u_cursor;
+    __shared__ uint64_t rng_state;
+
+    const bool use_selector = (sel_rank > 0 && h_sel != nullptr && pred_cb != nullptr && succ_cb != nullptr);
+    const int cand_k = (top_k < 1) ? 1 : ((top_k > 64) ? 64 : top_k);
+    const int T_cap = (tree_size < 1) ? 1 : ((tree_size > kMaxDf2TreeNodes) ? kMaxDf2TreeNodes : tree_size);
+    const int max_depth = (nd < 0) ? 0 : ((nd > kMaxDf2TreeNodes - 1) ? (kMaxDf2TreeNodes - 1) : nd);
+    const float inv_temp = sel_params ? sel_params->inv_temp : 0.0f;
+    const float top_p = sel_params ? sel_params->top_p : 1.0f;
+    const int32_t sp_top_k = sel_params ? sel_params->top_k : 0;
+    const float softcap = sel_params ? sel_params->softcap : 0.0f;
+    const float inv_cap = (softcap > 0.0f) ? (1.0f / softcap) : 0.0f;
+
+    if (threadIdx.x == 0) {
+        const int32_t anchor = *d_anchor_tok;
+        out_tree->num_nodes = 1;
+        out_tree->token_id[0] = anchor;
+        out_tree->parent[0] = -1;
+        out_tree->depth[0] = 0;
+        out_tree->ancestor_mask[0] = 1u;
+        out_tree->node_score[0] = 1.0f;
+        out_tree->q_dist[0].count = 0;
+        out_tree->q_dist[0].pre_conf = 1.0f;
+        for (int i = 0; i < kMaxDf2TreeNodes; ++i) sibling_popped[i] = 0;
+        pq_len = 0;
+        cur_num_nodes = 1;
+        u_cursor = 0;
+        uint64_t seed = sel_params ? sel_params->keyed_seed : 0ULL;
+        if (sel_params) {
+            seed ^= (static_cast<uint64_t>(__float_as_uint(sel_params->u[0])) << 32) |
+                    static_cast<uint64_t>(__float_as_uint(sel_params->u[1]));
+        }
+        rng_state = seed ^ 0x517cc1b727220a95ULL;
+        if (T_cap > 1 && max_depth > 0) {
+            expand_node = 0;
+            expand_pos = 0;
+            expand_pred_tok = anchor;
+            expand_cum_p = 1.0f;
+            expand_max_children = 3;
+        } else {
+            expand_node = -1;
+        }
+    }
+    __syncthreads();
+
+    while (expand_node >= 0) {
+        const int pos = expand_pos;
+        const int32_t pred_tok = expand_pred_tok;
+
+        if (use_selector) {
+            const __nv_bfloat16* pr = pred_cb + (size_t)pred_tok * (size_t)sel_rank;
+            const __nv_bfloat16* hr = h_sel + (size_t)pos * (size_t)sel_rank;
+            for (int r = threadIdx.x; r < sel_rank; r += blockDim.x) {
+                pv[r] = __bfloat162float(pr[r]) * __bfloat162float(hr[r]);
+            }
+            __syncthreads();
+
+            for (int k = 0; k < cand_k; ++k) {
+                const int32_t cid = top_ids[(size_t)pos * (size_t)top_k + (size_t)k];
+                const __nv_bfloat16* sr = succ_cb + (size_t)cid * (size_t)sel_rank;
+                float part = 0.0f;
+                for (int r = threadIdx.x; r < sel_rank; r += blockDim.x) {
+                    part = fmaf(pv[r], __bfloat162float(sr[r]), part);
+                }
+                const float corr = df2_block_sum(part, smem);
+                if (threadIdx.x == 0) {
+                    const float raw = top_vals[(size_t)pos * (size_t)top_k + (size_t)k] + corr;
+                    scs[k] = (softcap > 0.0f) ? (tanhf(raw * inv_cap) * softcap) : raw;
+                    cids[k] = cid;
+                }
+                __syncthreads();
+            }
+        } else {
+            if (threadIdx.x < cand_k) {
+                const float raw = top_vals[(size_t)pos * (size_t)top_k + (size_t)threadIdx.x];
+                scs[threadIdx.x] = (softcap > 0.0f) ? (tanhf(raw * inv_cap) * softcap) : raw;
+                cids[threadIdx.x] = top_ids[(size_t)pos * (size_t)top_k + (size_t)threadIdx.x];
+            }
+            __syncthreads();
+        }
+
+        if (threadIdx.x == 0) {
+            for (int i = 1; i < cand_k; ++i) {
+                const float kv = scs[i];
+                const int32_t ki = cids[i];
+                int j = i - 1;
+                while (j >= 0 && (scs[j] < kv || (scs[j] == kv && cids[j] > ki))) {
+                    scs[j + 1] = scs[j];
+                    cids[j + 1] = cids[j];
+                    --j;
+                }
+                scs[j + 1] = kv;
+                cids[j + 1] = ki;
+            }
+
+            int uniq_k = 0;
+            for (int i = 0; i < cand_k; ++i) {
+                bool dup = false;
+                for (int j = 0; j < uniq_k; ++j) {
+                    if (cids[j] == cids[i]) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    scs[uniq_k] = scs[i];
+                    cids[uniq_k] = cids[i];
+                    ++uniq_k;
+                }
+            }
+
+            const float scale = (inv_temp > 0.0f) ? inv_temp : 1.0f;
+            float pre_sum = 0.0f;
+            const float pre_max = scs[0];
+            for (int k = 0; k < uniq_k; ++k) {
+                pre_sum += expf((scs[k] - pre_max) * scale);
+            }
+            const float pre_conf = (pre_sum > 0.0f) ? (1.0f / pre_sum) : 0.0f;
+
+            int keep = (uniq_k < 16) ? uniq_k : 16;
+            if (inv_temp > 0.0f && sp_top_k > 0 && sp_top_k < keep) keep = sp_top_k;
+            float probs[16];
+            float sum_w = 0.0f;
+            for (int k = 0; k < keep; ++k) {
+                probs[k] = expf((scs[k] - pre_max) * scale);
+                sum_w += probs[k];
+            }
+            if (inv_temp > 0.0f && top_p > 0.0f && top_p < 1.0f && sum_w > 0.0f) {
+                float cum = 0.0f;
+                int cut = keep;
+                for (int k = 0; k < keep; ++k) {
+                    cum += probs[k] / sum_w;
+                    if (cum >= top_p) {
+                        cut = k + 1;
+                        break;
+                    }
+                }
+                keep = cut;
+                sum_w = 0.0f;
+                for (int k = 0; k < keep; ++k) sum_w += probs[k];
+            }
+            const float inv_sum = (sum_w > 0.0f) ? (1.0f / sum_w) : 1.0f;
+            DraftTokenDist& qd = parent_q[expand_node];
+            qd.count = keep;
+            qd.pre_conf = pre_conf;
+            for (int k = 0; k < keep; ++k) {
+                probs[k] *= inv_sum;
+                qd.probs[k] = probs[k];
+                qd.ids[k] = cids[k];
+            }
+
+            const int m = (expand_max_children < keep) ? expand_max_children : keep;
+            if (inv_temp <= 0.0f) {
+                for (int c = 0; c < m && pq_len < 64; ++c) {
+                    TreeCand tc{};
+                    tc.prob = probs[c];
+                    tc.cum_p = expand_cum_p * probs[c];
+                    tc.priority = tc.cum_p;
+                    tc.tok = cids[c];
+                    tc.parent = expand_node;
+                    tc.depth = pos + 1;
+                    tc.rank_in_parent = c;
+                    tc.used = 0;
+                    pq[pq_len++] = tc;
+                }
+            } else {
+                float rem_p[16];
+                float rem_sum = 0.0f;
+                for (int k = 0; k < keep; ++k) {
+                    rem_p[k] = probs[k];
+                    rem_sum += probs[k];
+                }
+                for (int c = 0; c < m && pq_len < 64 && rem_sum > 0.0f; ++c) {
+                    const float u = df2_tree_next_u(sel_params, u_cursor, rng_state) * rem_sum;
+                    float acc = 0.0f;
+                    int pick = -1;
+                    int last_valid = -1;
+                    for (int k = 0; k < keep; ++k) {
+                        if (rem_p[k] <= 0.0f) continue;
+                        last_valid = k;
+                        acc += rem_p[k];
+                        if (u < acc) {
+                            pick = k;
+                            break;
+                        }
+                    }
+                    if (pick < 0) pick = last_valid;
+                    if (pick < 0) break;
+                    const float slot_p = probs[c];
+                    rem_sum -= rem_p[pick];
+                    rem_p[pick] = 0.0f;
+                    TreeCand tc{};
+                    tc.prob = slot_p;
+                    tc.cum_p = expand_cum_p * slot_p;
+                    tc.priority = tc.cum_p;
+                    tc.tok = cids[pick];
+                    tc.parent = expand_node;
+                    tc.depth = pos + 1;
+                    tc.rank_in_parent = c;
+                    tc.used = 0;
+                    pq[pq_len++] = tc;
+                }
+            }
+
+            expand_node = -1;
+            while (cur_num_nodes < T_cap) {
+                int best_idx = -1;
+                for (int i = 0; i < pq_len; ++i) {
+                    if (pq[i].used) continue;
+                    if (pq[i].rank_in_parent != sibling_popped[pq[i].parent]) continue;
+                    if (best_idx < 0 || pq[i].priority > pq[best_idx].priority ||
+                        (inv_temp <= 0.0f && pq[i].priority == pq[best_idx].priority && pq[i].tok < pq[best_idx].tok)) {
+                        best_idx = i;
+                    }
+                }
+                if (best_idx < 0) break;
+                TreeCand& best = pq[best_idx];
+                best.used = 1;
+                ++sibling_popped[best.parent];
+                const int nid = cur_num_nodes++;
+                out_tree->token_id[nid] = best.tok;
+                out_tree->parent[nid] = best.parent;
+                out_tree->depth[nid] = best.depth;
+                out_tree->ancestor_mask[nid] = out_tree->ancestor_mask[best.parent] | (1u << nid);
+                out_tree->node_score[nid] = best.cum_p;
+                out_tree->q_dist[nid] = parent_q[best.parent];
+                if (cur_num_nodes < T_cap && best.depth < max_depth) {
+                    expand_node = nid;
+                    expand_pos = best.depth;
+                    expand_pred_tok = best.tok;
+                    expand_cum_p = best.cum_p;
+                    expand_max_children = 2;
+                    break;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (threadIdx.x == 0) {
+        out_tree->num_nodes = cur_num_nodes;
+    }
+}
+
 __global__ void gather_rows_bf16_kernel(
     const __nv_bfloat16* __restrict__ src,
     const int32_t* __restrict__ ids,
@@ -1286,6 +1583,25 @@ void launch_select_path(
     select_path_kernel<<<1, 256, 0, stream>>>(
         d_anchor_tok, top_vals, top_ids, h_sel, pred_cb, succ_cb,
         out_drafts, out_q, nd, sel_rank, top_k, d_sel_params);
+}
+
+void launch_select_tree(
+    const int32_t* d_anchor_tok,
+    const float* top_vals,
+    const int32_t* top_ids,
+    const __nv_bfloat16* h_sel,
+    const __nv_bfloat16* pred_cb,
+    const __nv_bfloat16* succ_cb,
+    DFlash2TreeResult* out_tree,
+    int nd,
+    int tree_size,
+    int sel_rank,
+    int top_k,
+    cudaStream_t stream,
+    const DFlash2SelectParams* d_sel_params) {
+    select_tree_kernel<<<1, 256, 0, stream>>>(
+        d_anchor_tok, top_vals, top_ids, h_sel, pred_cb, succ_cb,
+        out_tree, nd, tree_size, sel_rank, top_k, d_sel_params);
 }
 
 void launch_gather_rows_bf16(

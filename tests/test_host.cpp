@@ -29151,6 +29151,376 @@ int main(int argc, char** argv) {
         EXPECT_EQ(model->chained_calls.load(), 0);
         EXPECT_TRUE(model->verify_fallback_calls.load() >= 1);
     });
+    run_test("tree_dflash2_verify_greedy", []() {
+        ink::DFlash2TreeResult tree{};
+        tree.num_nodes = 8;
+        int32_t toks[8] = {10, 20, 30, 40, 21, 31, 41, 50};
+        int32_t pars[8] = {-1, 0, 1, 2, 0, 4, 1, 3};
+        int32_t deps[8] = {0, 1, 2, 3, 1, 2, 2, 4};
+        for (int i = 0; i < 8; ++i) {
+            tree.token_id[i] = toks[i];
+            tree.parent[i] = pars[i];
+            tree.depth[i] = deps[i];
+            tree.ancestor_mask[i] = (i == 0) ? 1u : (tree.ancestor_mask[pars[i]] | (1u << i));
+        }
+
+        int32_t argmax_root_miss[8] = {99, 30, 40, 50, 31, 60, 70, 80};
+        auto r0 = ink::speculative_verify_tree_greedy(tree, argmax_root_miss);
+        EXPECT_EQ(r0.accepted, 0);
+        EXPECT_EQ(r0.next_token, 99);
+        EXPECT_EQ(r0.path_nodes[0], 0);
+
+        int32_t argmax_primary[8] = {20, 30, 99, 50, 31, 60, 70, 80};
+        auto r1 = ink::speculative_verify_tree_greedy(tree, argmax_primary);
+        EXPECT_EQ(r1.accepted, 2);
+        EXPECT_EQ(r1.accepted_tokens[0], 20);
+        EXPECT_EQ(r1.accepted_tokens[1], 30);
+        EXPECT_EQ(r1.next_token, 99);
+        EXPECT_EQ(r1.path_nodes[0], 0);
+        EXPECT_EQ(r1.path_nodes[1], 1);
+        EXPECT_EQ(r1.path_nodes[2], 2);
+
+        int32_t argmax_sib_d1[8] = {21, 30, 40, 50, 31, 77, 70, 80};
+        auto r2 = ink::speculative_verify_tree_greedy(tree, argmax_sib_d1);
+        EXPECT_EQ(r2.accepted, 2);
+        EXPECT_EQ(r2.accepted_tokens[0], 21);
+        EXPECT_EQ(r2.accepted_tokens[1], 31);
+        EXPECT_EQ(r2.next_token, 77);
+        EXPECT_EQ(r2.path_nodes[0], 0);
+        EXPECT_EQ(r2.path_nodes[1], 4);
+        EXPECT_EQ(r2.path_nodes[2], 5);
+
+        int32_t argmax_sib_d2[8] = {20, 41, 40, 50, 31, 60, 88, 80};
+        auto r3 = ink::speculative_verify_tree_greedy(tree, argmax_sib_d2);
+        EXPECT_EQ(r3.accepted, 2);
+        EXPECT_EQ(r3.accepted_tokens[0], 20);
+        EXPECT_EQ(r3.accepted_tokens[1], 41);
+        EXPECT_EQ(r3.next_token, 88);
+        EXPECT_EQ(r3.path_nodes[0], 0);
+        EXPECT_EQ(r3.path_nodes[1], 1);
+        EXPECT_EQ(r3.path_nodes[2], 6);
+
+        int32_t argmax_leaf[8] = {20, 30, 40, 50, 31, 60, 70, 123};
+        auto r4 = ink::speculative_verify_tree_greedy(tree, argmax_leaf);
+        EXPECT_EQ(r4.accepted, 4);
+        EXPECT_EQ(r4.accepted_tokens[0], 20);
+        EXPECT_EQ(r4.accepted_tokens[1], 30);
+        EXPECT_EQ(r4.accepted_tokens[2], 40);
+        EXPECT_EQ(r4.accepted_tokens[3], 50);
+        EXPECT_EQ(r4.next_token, 123);
+        EXPECT_EQ(r4.path_nodes[0], 0);
+        EXPECT_EQ(r4.path_nodes[1], 1);
+        EXPECT_EQ(r4.path_nodes[2], 2);
+        EXPECT_EQ(r4.path_nodes[3], 3);
+        EXPECT_EQ(r4.path_nodes[4], 7);
+    });
+    run_test("tree_dflash2_verify_sampled_lossless", []() {
+        const int V = 6;
+        const float p0_logits[V] = {1.2f, 0.7f, 0.4f, -0.1f, -0.5f, -0.9f};
+        const float p1_logits[V] = {0.2f, 1.5f, 0.6f, 0.1f, -0.4f, -1.0f};
+        const double q0_probs[V] = {0.35, 0.25, 0.20, 0.10, 0.06, 0.04};
+        const double q1_probs[V] = {0.15, 0.40, 0.20, 0.12, 0.08, 0.05};
+
+        std::vector<float> logits(8 * V, 0.0f);
+        for (int v = 0; v < V; ++v) logits[0 * V + v] = p0_logits[v];
+        for (int n = 1; n < 8; ++n) {
+            for (int v = 0; v < V; ++v) logits[n * V + v] = p1_logits[v];
+        }
+
+        auto p0_ref = ink::build_filtered_distribution(p0_logits, V, 1.0f, 1.0f);
+        auto p1_ref = ink::build_filtered_distribution(p1_logits, V, 1.0f, 1.0f);
+        double p0_expected[V] = {};
+        double p1_expected[V] = {};
+        for (const auto& kv : p0_ref) p0_expected[kv.second] = kv.first;
+        for (const auto& kv : p1_ref) p1_expected[kv.second] = kv.first;
+
+        auto sample_wor = [](const double* probs, int n_vocab, int k, std::mt19937& g, int32_t* out_ids) {
+            double rem[6];
+            double sum = 0.0;
+            for (int i = 0; i < n_vocab; ++i) {
+                rem[i] = probs[i];
+                sum += rem[i];
+            }
+            std::uniform_real_distribution<double> udist(0.0, 1.0);
+            for (int s = 0; s < k; ++s) {
+                double u = udist(g) * sum;
+                double acc = 0.0;
+                int pick = n_vocab - 1;
+                for (int i = 0; i < n_vocab; ++i) {
+                    if (rem[i] <= 0.0) continue;
+                    acc += rem[i];
+                    if (u < acc) {
+                        pick = i;
+                        break;
+                    }
+                }
+                out_ids[s] = pick;
+                sum -= rem[pick];
+                rem[pick] = 0.0;
+            }
+        };
+
+        auto make_qdist = [](const double* probs, int n_vocab) {
+            ink::DraftTokenDist q{};
+            q.count = n_vocab;
+            q.pre_conf = 0.5f;
+            for (int i = 0; i < n_vocab; ++i) {
+                q.ids[i] = i;
+                q.probs[i] = static_cast<float>(probs[i]);
+            }
+            return q;
+        };
+
+        const ink::DraftTokenDist q0_dist = make_qdist(q0_probs, V);
+        const ink::DraftTokenDist q1_dist = make_qdist(q1_probs, V);
+
+        std::mt19937 draft_rng(12345);
+        std::mt19937 verify_rng(67890);
+        const int kTrials = 100000;
+        int64_t c0[V] = {};
+        int64_t c1[V] = {};
+        int64_t c1_total = 0;
+
+        for (int t = 0; t < kTrials; ++t) {
+            ink::DFlash2TreeResult tree{};
+            tree.num_nodes = 8;
+            tree.token_id[0] = 0;
+            tree.parent[0] = -1;
+            tree.depth[0] = 0;
+            tree.ancestor_mask[0] = 1u;
+
+            int32_t d1[3] = {};
+            sample_wor(q0_probs, V, 3, draft_rng, d1);
+            for (int j = 0; j < 3; ++j) {
+                int nid = 1 + j;
+                tree.token_id[nid] = d1[j];
+                tree.parent[nid] = 0;
+                tree.depth[nid] = 1;
+                tree.ancestor_mask[nid] = 1u | (1u << nid);
+                tree.q_dist[nid] = q0_dist;
+            }
+            int32_t d2_a[2] = {};
+            int32_t d2_b[2] = {};
+            sample_wor(q1_probs, V, 2, draft_rng, d2_a);
+            sample_wor(q1_probs, V, 2, draft_rng, d2_b);
+            for (int j = 0; j < 2; ++j) {
+                int nid = 4 + j;
+                tree.token_id[nid] = d2_a[j];
+                tree.parent[nid] = 1;
+                tree.depth[nid] = 2;
+                tree.ancestor_mask[nid] = tree.ancestor_mask[1] | (1u << nid);
+                tree.q_dist[nid] = q1_dist;
+            }
+            for (int j = 0; j < 2; ++j) {
+                int nid = 6 + j;
+                tree.token_id[nid] = d2_b[j];
+                tree.parent[nid] = 2;
+                tree.depth[nid] = 2;
+                tree.ancestor_mask[nid] = tree.ancestor_mask[2] | (1u << nid);
+                tree.q_dist[nid] = q1_dist;
+            }
+
+            auto vr = ink::speculative_verify_tree_sampled(
+                tree, logits.data(), V, 1.0f, 1.0f, verify_rng);
+            int32_t first_tok = (vr.accepted > 0) ? vr.accepted_tokens[0] : vr.next_token;
+            ++c0[first_tok];
+            if (vr.accepted >= 1) {
+                int32_t second_tok = (vr.accepted > 1) ? vr.accepted_tokens[1] : vr.next_token;
+                ++c1[second_tok];
+                ++c1_total;
+            }
+        }
+
+        double max_err0 = 0.0;
+        for (int v = 0; v < V; ++v) {
+            double emp = static_cast<double>(c0[v]) / static_cast<double>(kTrials);
+            max_err0 = std::max(max_err0, std::fabs(emp - p0_expected[v]));
+        }
+        EXPECT_TRUE(max_err0 < 0.008);
+        EXPECT_TRUE(c1_total > 50000);
+        double max_err1 = 0.0;
+        for (int v = 0; v < V; ++v) {
+            double emp = static_cast<double>(c1[v]) / static_cast<double>(c1_total);
+            max_err1 = std::max(max_err1, std::fabs(emp - p1_expected[v]));
+        }
+        EXPECT_TRUE(max_err1 < 0.01);
+
+        ink::ThinkingBudgetTracker think;
+        think.budget = 1;
+        think.configure(0, 5, 5, true);
+        think.on_token(1);
+        ink::DryRepetitionTracker dry;
+        dry.multiplier = 20.0f;
+        dry.base = 2.0f;
+        dry.allowed_length = 2;
+        dry.penalty_last_n = 16;
+        dry.on_token(1);
+        dry.on_token(2);
+        dry.on_token(3);
+        dry.on_token(1);
+        dry.on_token(2);
+
+        ink::DFlash2TreeResult small_tree{};
+        small_tree.num_nodes = 2;
+        small_tree.token_id[0] = 2;
+        small_tree.parent[0] = -1;
+        small_tree.depth[0] = 0;
+        small_tree.ancestor_mask[0] = 1u;
+        small_tree.token_id[1] = 3;
+        small_tree.parent[1] = 0;
+        small_tree.depth[1] = 1;
+        small_tree.ancestor_mask[1] = 3u;
+        small_tree.q_dist[1].count = 1;
+        small_tree.q_dist[1].ids[0] = 3;
+        small_tree.q_dist[1].probs[0] = 1.0f;
+
+        float dry_logits[2 * V] = {
+            0.0f, 0.0f, 0.0f, 5.0f, 0.0f, 0.0f,
+            0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f
+        };
+        std::mt19937 det_rng(42);
+        auto vr_dry = ink::speculative_verify_tree_sampled(
+            small_tree, dry_logits, V, 0.0f, 1.0f, det_rng, 0.0f, &think, 0, 0.0f, &dry);
+        EXPECT_EQ(vr_dry.accepted, 0);
+        EXPECT_EQ(vr_dry.next_token, 5);
+    });
+    run_test("tree_dflash2_topology_and_compaction_invariants", []() {
+        ink::DFlash2TreeResult tree{};
+        tree.num_nodes = 8;
+        int32_t pars[8] = {-1, 0, 0, 1, 2, 2, 4, 5};
+        int32_t deps[8] = {0, 1, 1, 2, 2, 2, 3, 3};
+        for (int i = 0; i < 8; ++i) {
+            tree.token_id[i] = 100 + i;
+            tree.parent[i] = pars[i];
+            tree.depth[i] = deps[i];
+            tree.ancestor_mask[i] = (i == 0) ? 1u : (tree.ancestor_mask[pars[i]] | (1u << i));
+        }
+        for (int i = 1; i < tree.num_nodes; ++i) {
+            EXPECT_TRUE(tree.parent[i] >= 0 && tree.parent[i] < i);
+            EXPECT_EQ(tree.depth[i], tree.depth[tree.parent[i]] + 1);
+            EXPECT_EQ(tree.ancestor_mask[i], tree.ancestor_mask[tree.parent[i]] | (1u << i));
+        }
+        int32_t verify_argmax[8] = {102, 103, 105, 999, 106, 107, 999, 555};
+        auto vr = ink::speculative_verify_tree_greedy(tree, verify_argmax);
+        EXPECT_EQ(vr.accepted, 3);
+        const int emitted = vr.accepted + 1;
+        EXPECT_EQ(emitted, 4);
+        EXPECT_EQ(vr.path_nodes[0], 0);
+        EXPECT_EQ(vr.path_nodes[1], 2);
+        EXPECT_EQ(vr.path_nodes[2], 5);
+        EXPECT_EQ(vr.path_nodes[3], 7);
+        for (int k = 1; k < emitted; ++k) {
+            EXPECT_TRUE(vr.path_nodes[k] >= k);
+            EXPECT_EQ(tree.parent[vr.path_nodes[k]], vr.path_nodes[k - 1]);
+        }
+        int kv[16];
+        for (int i = 0; i < 16; ++i) kv[i] = i;
+        const int anchor_pos = 4;
+        for (int k = 1; k < emitted; ++k) {
+            if (vr.path_nodes[k] != k) {
+                kv[anchor_pos + k] = kv[anchor_pos + vr.path_nodes[k]];
+            }
+        }
+        EXPECT_EQ(kv[anchor_pos + 0], 4);
+        EXPECT_EQ(kv[anchor_pos + 1], 6);
+        EXPECT_EQ(kv[anchor_pos + 2], 9);
+        EXPECT_EQ(kv[anchor_pos + 3], 11);
+    });
+    run_test("tree_dflash2_pruned_sampled_unbiased", []() {
+        const int V = 4;
+        const double q0[V] = {0.34, 0.32, 0.29, 0.05};
+        const double p_target[V] = {0.64, 0.01, 0.01, 0.34};
+        float logits[3 * V];
+        for (int n = 0; n < 3; ++n) {
+            for (int v = 0; v < V; ++v) {
+                logits[n * V + v] = static_cast<float>(std::log(p_target[v]));
+            }
+        }
+        ink::DraftTokenDist q0_dist{};
+        q0_dist.count = V;
+        q0_dist.pre_conf = 0.34f;
+        for (int v = 0; v < V; ++v) {
+            q0_dist.ids[v] = v;
+            q0_dist.probs[v] = static_cast<float>(q0[v]);
+        }
+        ink::DraftTokenDist q1_dist{};
+        q1_dist.count = 1;
+        q1_dist.pre_conf = 1.0f;
+        q1_dist.ids[0] = 0;
+        q1_dist.probs[0] = 1.0f;
+
+        std::mt19937 draft_rng(13579);
+        std::mt19937 verify_rng(24680);
+        std::uniform_real_distribution<double> udist(0.0, 1.0);
+        const int kTrials = 100000;
+        int64_t counts[V] = {};
+
+        for (int t = 0; t < kTrials; ++t) {
+            double rem[V] = {q0[0], q0[1], q0[2], q0[3]};
+            double rsum = 1.0;
+            int32_t d1[3] = {};
+            for (int c = 0; c < 3; ++c) {
+                double u = udist(draft_rng) * rsum;
+                double acc = 0.0;
+                int pick = V - 1;
+                for (int v = 0; v < V; ++v) {
+                    if (rem[v] <= 0.0) continue;
+                    acc += rem[v];
+                    if (u < acc) {
+                        pick = v;
+                        break;
+                    }
+                }
+                d1[c] = pick;
+                rsum -= rem[pick];
+                rem[pick] = 0.0;
+            }
+
+            struct Cand { double prio; int32_t tok; int32_t par; int32_t dep; int32_t rank; bool used; };
+            std::vector<Cand> pq;
+            for (int c = 0; c < 3; ++c) {
+                pq.push_back({q0[c], d1[c], 0, 1, c, false});
+            }
+            int sib_popped[3] = {0, 0, 0};
+            ink::DFlash2TreeResult tree{};
+            tree.num_nodes = 1;
+            tree.token_id[0] = 0;
+            tree.parent[0] = -1;
+            tree.depth[0] = 0;
+            tree.ancestor_mask[0] = 1u;
+
+            while (tree.num_nodes < 3) {
+                int best = -1;
+                for (int i = 0; i < (int)pq.size(); ++i) {
+                    if (pq[(size_t)i].used) continue;
+                    if (pq[(size_t)i].rank != sib_popped[pq[(size_t)i].par]) continue;
+                    if (best < 0 || pq[(size_t)i].prio > pq[(size_t)best].prio) best = i;
+                }
+                if (best < 0) break;
+                pq[(size_t)best].used = true;
+                ++sib_popped[pq[(size_t)best].par];
+                int nid = tree.num_nodes++;
+                tree.token_id[nid] = pq[(size_t)best].tok;
+                tree.parent[nid] = pq[(size_t)best].par;
+                tree.depth[nid] = pq[(size_t)best].dep;
+                tree.ancestor_mask[nid] = tree.ancestor_mask[pq[(size_t)best].par] | (1u << nid);
+                tree.q_dist[nid] = (pq[(size_t)best].par == 0) ? q0_dist : q1_dist;
+                if (tree.num_nodes < 3 && pq[(size_t)best].dep < 2) {
+                    pq.push_back({pq[(size_t)best].prio * 1.0, 0, nid, 2, 0, false});
+                }
+            }
+
+            auto vr = ink::speculative_verify_tree_sampled(tree, logits, V, 1.0f, 1.0f, verify_rng);
+            int32_t tok0 = (vr.accepted > 0) ? vr.accepted_tokens[0] : vr.next_token;
+            ++counts[tok0];
+        }
+        double max_err = 0.0;
+        for (int v = 0; v < V; ++v) {
+            double emp = static_cast<double>(counts[v]) / static_cast<double>(kTrials);
+            max_err = std::max(max_err, std::fabs(emp - p_target[v]));
+        }
+        EXPECT_TRUE(max_err < 0.008);
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

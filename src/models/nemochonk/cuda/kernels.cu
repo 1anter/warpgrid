@@ -625,6 +625,68 @@ __global__ void nemochonk_gdp_conv1d_silu_kernel(
     st[2] = s2;
 }
 
+__global__ void nemochonk_gdp_conv1d_silu_tree_kernel(
+    const __nv_bfloat16* __restrict__ x_in,
+    const __nv_bfloat16* __restrict__ w_conv,
+    const __nv_bfloat16* __restrict__ conv_state,
+    __nv_bfloat16* __restrict__ x_out,
+    const int32_t* __restrict__ d_parent,
+    int T,
+    int C,
+    int kernel_size,
+    __nv_bfloat16* __restrict__ conv_ckpts) {
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    int state_len = kernel_size - 1;
+    const __nv_bfloat16* wc = w_conv + (int64_t)c * kernel_size;
+    const __nv_bfloat16* st = conv_state + (int64_t)c * state_len;
+
+    float w0 = __bfloat162float(wc[0]);
+    float w1 = __bfloat162float(wc[1]);
+    float w2 = __bfloat162float(wc[2]);
+    float w3 = __bfloat162float(wc[3]);
+
+    __nv_bfloat16 init0 = st[0];
+    __nv_bfloat16 init1 = st[1];
+    __nv_bfloat16 init2 = st[2];
+
+    for (int t = 0; t < T; ++t) {
+        int p1 = d_parent[t];
+        int p2 = (p1 >= 0) ? d_parent[p1] : -1;
+        int p3 = (p2 >= 0) ? d_parent[p2] : -1;
+        __nv_bfloat16 s0, s1, s2;
+        if (p1 < 0) {
+            s0 = init0;
+            s1 = init1;
+            s2 = init2;
+        } else if (p2 < 0) {
+            s0 = init1;
+            s1 = init2;
+            s2 = x_in[(int64_t)p1 * C + c];
+        } else if (p3 < 0) {
+            s0 = init2;
+            s1 = x_in[(int64_t)p2 * C + c];
+            s2 = x_in[(int64_t)p1 * C + c];
+        } else {
+            s0 = x_in[(int64_t)p3 * C + c];
+            s1 = x_in[(int64_t)p2 * C + c];
+            s2 = x_in[(int64_t)p1 * C + c];
+        }
+        __nv_bfloat16 xt = x_in[(int64_t)t * C + c];
+        float acc = __bfloat162float(s0) * w0 +
+                    __bfloat162float(s1) * w1 +
+                    __bfloat162float(s2) * w2 +
+                    __bfloat162float(xt) * w3;
+        x_out[(int64_t)t * C + c] = __float2bfloat16(d_silu(acc));
+        if (conv_ckpts) {
+            __nv_bfloat16* ck = conv_ckpts + ((int64_t)t * C + c) * state_len;
+            ck[0] = s1;
+            ck[1] = s2;
+            ck[2] = xt;
+        }
+    }
+}
+
 __global__ void nemochonk_gdp_conv1d_silu_prefill_k4_kernel(
     const __nv_bfloat16* __restrict__ x_in,
     const __nv_bfloat16* __restrict__ w_conv,
@@ -861,6 +923,171 @@ __global__ void nemochonk_gdp_recurrence_kernel(
             float4 fv = make_float4(s_reg[i][0], s_reg[i][1], s_reg[i][2], s_reg[i][3]);
             reinterpret_cast<float4*>(S_h + (int64_t)r * d_k)[lane] = fv;
         }
+    }
+}
+
+__global__ void nemochonk_gdp_recurrence_tree_kernel(
+    const __nv_bfloat16* __restrict__ q,
+    const __nv_bfloat16* __restrict__ k,
+    const __nv_bfloat16* __restrict__ v,
+    const __nv_bfloat16* __restrict__ decay_in,
+    const __nv_bfloat16* __restrict__ beta_in,
+    const float* __restrict__ A_log,
+    const float* __restrict__ dt_bias,
+    const float* __restrict__ ssm_state,
+    __nv_bfloat16* __restrict__ out,
+    const int32_t* __restrict__ d_parent,
+    int T,
+    int n_heads,
+    int d_k,
+    int d_v,
+    int num_householder,
+    bool has_lower_bound,
+    float lower_bound,
+    float* __restrict__ ssm_ckpts) {
+    int h = blockIdx.x;
+    if (h >= n_heads) return;
+
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+
+    __shared__ float s_q[128];
+    __shared__ float s_k[4][128];
+    __shared__ float s_v[4][64];
+    __shared__ float s_beta[4];
+    __shared__ float s_decay_mult;
+    __shared__ float s_red[32];
+
+    const float* S_h = ssm_state + (int64_t)h * d_v * d_k;
+    float s_reg[8][4];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        int r = warp + i * 8;
+        if (r < d_v) {
+            float4 fv = reinterpret_cast<const float4*>(S_h + (int64_t)r * d_k)[lane];
+            s_reg[i][0] = fv.x;
+            s_reg[i][1] = fv.y;
+            s_reg[i][2] = fv.z;
+            s_reg[i][3] = fv.w;
+        }
+    }
+
+    const float a_exp = expf(A_log[h]);
+    const float dt_b = dt_bias[h];
+    const float inv_sqrt_dk = rsqrtf((float)d_k);
+    int cur_state_node = -1;
+
+    for (int t = 0; t < T; ++t) {
+        const int par = d_parent[t];
+        if (par != cur_state_node) {
+            const float* src_S = (par < 0) ? S_h : (ssm_ckpts + ((int64_t)par * n_heads + h) * d_v * d_k);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                int r = warp + i * 8;
+                if (r < d_v) {
+                    float4 fv = reinterpret_cast<const float4*>(src_S + (int64_t)r * d_k)[lane];
+                    s_reg[i][0] = fv.x;
+                    s_reg[i][1] = fv.y;
+                    s_reg[i][2] = fv.z;
+                    s_reg[i][3] = fv.w;
+                }
+            }
+        }
+
+        if (threadIdx.x == 0) {
+            float dec = __bfloat162float(decay_in[(int64_t)t * n_heads + h]);
+            float g = -a_exp * d_softplus(dec + dt_b);
+            if (has_lower_bound && g < lower_bound) g = lower_bound;
+            s_decay_mult = expf(g);
+            for (int j = 0; j < num_householder; ++j) {
+                float b = __bfloat162float(beta_in[((int64_t)t * n_heads + h) * num_householder + j]);
+                s_beta[j] = d_sigmoid(b);
+            }
+        }
+        if (threadIdx.x < d_k) {
+            s_q[threadIdx.x] = __bfloat162float(q[((int64_t)t * n_heads + h) * d_k + threadIdx.x]);
+        }
+        __syncthreads();
+
+        float q_sq = (threadIdx.x < d_k) ? (s_q[threadIdx.x] * s_q[threadIdx.x]) : 0.0f;
+        float q_norm = sqrtf(block_sum(q_sq, s_red)) + 1e-6f;
+        if (threadIdx.x < d_k) s_q[threadIdx.x] /= q_norm;
+
+        for (int j = 0; j < num_householder; ++j) {
+            if (threadIdx.x < d_k) {
+                s_k[j][threadIdx.x] = __bfloat162float(
+                    k[(((int64_t)t * n_heads + h) * num_householder + j) * d_k + threadIdx.x]);
+            }
+            if (threadIdx.x < d_v) {
+                s_v[j][threadIdx.x] = __bfloat162float(
+                    v[(((int64_t)t * n_heads + h) * num_householder + j) * d_v + threadIdx.x]);
+            }
+            __syncthreads();
+            float k_sq = (threadIdx.x < d_k) ? (s_k[j][threadIdx.x] * s_k[j][threadIdx.x]) : 0.0f;
+            float k_norm = sqrtf(block_sum(k_sq, s_red)) + 1e-6f;
+            if (threadIdx.x < d_k) s_k[j][threadIdx.x] /= k_norm;
+        }
+        __syncthreads();
+
+        float dm = s_decay_mult;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            s_reg[i][0] *= dm;
+            s_reg[i][1] *= dm;
+            s_reg[i][2] *= dm;
+            s_reg[i][3] *= dm;
+        }
+
+        int c0 = lane * 4;
+        for (int j = 0; j < num_householder; ++j) {
+            float k0 = s_k[j][c0 + 0];
+            float k1 = s_k[j][c0 + 1];
+            float k2 = s_k[j][c0 + 2];
+            float k3 = s_k[j][c0 + 3];
+            float bj = s_beta[j];
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                int r = warp + i * 8;
+                if (r < d_v) {
+                    float dot = s_reg[i][0] * k0 + s_reg[i][1] * k1 + s_reg[i][2] * k2 + s_reg[i][3] * k3;
+                    dot = warp_sum(dot);
+                    float err = bj * (s_v[j][r] - dot);
+                    s_reg[i][0] = fmaf(err, k0, s_reg[i][0]);
+                    s_reg[i][1] = fmaf(err, k1, s_reg[i][1]);
+                    s_reg[i][2] = fmaf(err, k2, s_reg[i][2]);
+                    s_reg[i][3] = fmaf(err, k3, s_reg[i][3]);
+                }
+            }
+        }
+
+        float q0 = s_q[c0 + 0];
+        float q1 = s_q[c0 + 1];
+        float q2 = s_q[c0 + 2];
+        float q3 = s_q[c0 + 3];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            int r = warp + i * 8;
+            if (r < d_v) {
+                float dot = s_reg[i][0] * q0 + s_reg[i][1] * q1 + s_reg[i][2] * q2 + s_reg[i][3] * q3;
+                dot = warp_sum(dot);
+                if (lane == 0) {
+                    out[((int64_t)t * n_heads + h) * d_v + r] = __float2bfloat16(dot * inv_sqrt_dk);
+                }
+            }
+        }
+        if (ssm_ckpts) {
+            float* C_h = ssm_ckpts + ((int64_t)t * n_heads + h) * d_v * d_k;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                int r = warp + i * 8;
+                if (r < d_v) {
+                    float4 fv = make_float4(s_reg[i][0], s_reg[i][1], s_reg[i][2], s_reg[i][3]);
+                    reinterpret_cast<float4*>(C_h + (int64_t)r * d_k)[lane] = fv;
+                }
+            }
+        }
+        cur_state_node = t;
+        __syncthreads();
     }
 }
 
@@ -2193,6 +2420,47 @@ void launch_nemochonk_gdp_recurrence(
     }
     nemochonk_gdp_recurrence_kernel<<<n_heads, 256, 0, stream>>>(
         q, k, v, decay_in, beta_in, A_log, dt_bias, ssm_state, out,
+        T, n_heads, d_k, d_v, num_householder, has_lower_bound, lower_bound, ssm_ckpts);
+}
+
+void launch_nemochonk_gdp_conv1d_silu_tree(
+    const __nv_bfloat16* x_in,
+    const __nv_bfloat16* w_conv,
+    const __nv_bfloat16* conv_state,
+    __nv_bfloat16* x_out,
+    const int32_t* d_parent,
+    int T,
+    int C,
+    int kernel_size,
+    cudaStream_t stream,
+    __nv_bfloat16* conv_ckpts) {
+    int blocks = (C + 255) / 256;
+    nemochonk_gdp_conv1d_silu_tree_kernel<<<blocks, 256, 0, stream>>>(
+        x_in, w_conv, conv_state, x_out, d_parent, T, C, kernel_size, conv_ckpts);
+}
+
+void launch_nemochonk_gdp_recurrence_tree(
+    const __nv_bfloat16* q,
+    const __nv_bfloat16* k,
+    const __nv_bfloat16* v,
+    const __nv_bfloat16* decay_in,
+    const __nv_bfloat16* beta_in,
+    const float* A_log,
+    const float* dt_bias,
+    const float* ssm_state,
+    __nv_bfloat16* out,
+    const int32_t* d_parent,
+    int T,
+    int n_heads,
+    int d_k,
+    int d_v,
+    int num_householder,
+    bool has_lower_bound,
+    float lower_bound,
+    cudaStream_t stream,
+    float* ssm_ckpts) {
+    nemochonk_gdp_recurrence_tree_kernel<<<n_heads, 256, 0, stream>>>(
+        q, k, v, decay_in, beta_in, A_log, dt_bias, ssm_state, out, d_parent,
         T, n_heads, d_k, d_v, num_householder, has_lower_bound, lower_bound, ssm_ckpts);
 }
 

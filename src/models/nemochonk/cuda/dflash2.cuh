@@ -171,6 +171,9 @@ public:
     void store_context_kv(const __nv_bfloat16* aux_taps, int aux_stride, int T, int start_pos, int slot_id = 0);
     int draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id = 0,
                      const DFlash2SelectParams* sel_params = nullptr, DraftTokenDist* h_out_q = nullptr);
+    int draft_tree(int32_t anchor_tok, int anchor_pos, int num_draft, int tree_size,
+                   DFlash2TreeResult* h_out_tree, int slot_id = 0,
+                   const DFlash2SelectParams* sel_params = nullptr);
 
 private:
     NemoChonkDf2Nvfp4 quant_nvfp4(const __nv_bfloat16* w, int N, int K);

@@ -155,6 +155,39 @@ void launch_nemochonk_gdp_recurrence(
     cudaStream_t stream,
     float* ssm_ckpts = nullptr);
 
+void launch_nemochonk_gdp_conv1d_silu_tree(
+    const __nv_bfloat16* x_in,
+    const __nv_bfloat16* w_conv,
+    const __nv_bfloat16* conv_state,
+    __nv_bfloat16* x_out,
+    const int32_t* d_parent,
+    int T,
+    int C,
+    int kernel_size,
+    cudaStream_t stream,
+    __nv_bfloat16* conv_ckpts);
+
+void launch_nemochonk_gdp_recurrence_tree(
+    const __nv_bfloat16* q,
+    const __nv_bfloat16* k,
+    const __nv_bfloat16* v,
+    const __nv_bfloat16* decay_in,
+    const __nv_bfloat16* beta_in,
+    const float* A_log,
+    const float* dt_bias,
+    const float* ssm_state,
+    __nv_bfloat16* out,
+    const int32_t* d_parent,
+    int T,
+    int n_heads,
+    int d_k,
+    int d_v,
+    int num_householder,
+    bool has_lower_bound,
+    float lower_bound,
+    cudaStream_t stream,
+    float* ssm_ckpts);
+
 void launch_nemochonk_gdp_gated_rmsnorm(
     const __nv_bfloat16* y_in,
     const __nv_bfloat16* gate_in,
