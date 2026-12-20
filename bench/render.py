@@ -87,6 +87,50 @@ def format_metric(metric: str, value: float | tuple[float, float]) -> str:
     return f"{value:,.1f}"
 
 
+V0103_HIGHLIGHTS = r"""## v0.10.3 Highlights
+
+`v0.10.3` unifies the `DFlash2` speculative drafting engine into `src/dflash2/` across CUDA, ROCm, and Metal (`#207`, `#214`), introduces **`cglab-org/NemoChonk-Flash-422B-A24B-Preview-DFlash2`**, eliminates **DeepSeek-V4.1-Flash 393K** mid-stream and tool-call stutters while fixing sampled `top_k` and short/medium EXL3 prefill (`#212`, `#213`), accelerates **Metal 4.0** cross-slot prefix caching and multi-slot batching (`#209`, `#210`), hill-climbs **ROCm `gfx1151` NemoChonk `c>1`** batched decode (`#211`), and adds **12 new `v0.10.x` launch recipes** (`#208`).
+
+> **Benchmark Transparency & Methodology:** Every table below separates **lossless `k=0` no-spec baselines** from **speculative (`MTP` / `DSpark` / `--dflash2`)** and **opt-in lossy (`--fast-fp8`)** runs, discloses exact CLI flags and sampling settings, distinguishes configured `--max-seq-len` from active measured context, and scopes quality checks explicitly (`TEB --short`, 15 scenarios). See [bench/README.md](bench/README.md) for benchmark harness details.
+
+### Shared `src/dflash2/` Engine & `cglab-org/NemoChonk-Flash-422B-A24B-Preview-DFlash2` (`#207`, `#214`)
+
+- **Shared Engine (`#207`, `#214`):** Unified `src/dflash2/` across CUDA, ROCm, and Metal (`-4,181` lines removed), fixed the `TP=2` local-NVMe sync deadlock, removed spurious RMSNorm on raw `block_readout` taps across CUDA, Metal, and ROCm, and bumped `kCacheMagic` to `NCHKRC04`.
+- **New Open Drafter:** [`cglab-org/NemoChonk-Flash-422B-A24B-Preview-DFlash2`](https://huggingface.co/cglab-org/NemoChonk-Flash-422B-A24B-Preview-DFlash2) (`2.703B` 5L BF16, `5.405 GB`, trained on a 40K on-policy corpus, `val/unary_loss=0.824`, `val/eal=3.390`).
+- **Verification on `2× NVIDIA DGX Spark TP=2`** (`Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-EXL3-3.0bpw`, `155 GiB`, 100% resident, `--max-seq-len 263000`, active benchmark scope 4 domains × 512 tok): **TEB `--short` (15 scenarios, `temp=1.0`) `15/15 (100.0%)`**, exact `2039/2039` char-for-char greedy equivalence on Code, live multi-turn streaming tool-call dogfooding (`321` spec steps, `0` errors).
+
+| Mode & Exact Flags (`2× DGX Spark TP=2`, `c=1` median across Code/Math/Prose/QA) | `temp=0.0` | `temp=1.0` | Notes |
+|---|---:|---:|---|
+| **Lossless `k=0` (no spec)** | `23.44 tok/s` | `22.75 tok/s` | Resident EXL3 `3.0 bpw` baseline |
+| **TP=2-sharded `MTP k=3`** (`--dflash2 <MTP-sidecar> --draft-k 3`) | **`33.28 tok/s`** (`38.50` Code) | **`27.62 tok/s`** | Leads on DGX Spark today |
+| **`--dflash2 --draft-k 7`** (`NemoChonk-Flash-422B-A24B-Preview-DFlash2`, BF16) | `22.66 tok/s` (`24.85` Math) | `18.88 tok/s` | Unsharded `5.405 GB` BF16 drafter on Rank 0 |
+
+> **Why `MTP k=3` leads on DGX Spark today:** On `2× DGX Spark` (`273 GB/s` LPDDR5X), the `5.405 GB` BF16 drafter currently runs unsharded on Rank 0 (`~25–35 ms/step` weight read). Quantizing the drafter (`--draft-nvfp4`) + `TP=2` drafter sharding is the next optimization; higher-bandwidth datacenter GPUs already avoid that floor.
+
+### DeepSeek-V4.1-Flash `393K` Stutter Elimination, Sampled `top_k` & Short/Medium EXL3 Prefill (`#212`, `#213`)
+
+- **Zero-Stutter 393K Runtime (`#212`):** HTTP/SSE `TCP_NODELAY`, lock-free `DeepSeekSsdSlotCache::entry_count()` + out-of-lock file unlinks, 16 MiB pinned host staging + contiguous block-run coalescing in `ds_slot_state_io.cuh`, in-place DSpark resume on prefix-cached turns, and incremental `NgramSuffixDrafter::sync_history()`.
+- **Sampled `top_k` & EXL3 Prefill Dead-Zone Fixes (`#213`):** End-to-end `top_k` plumbing + exact bounded per-shard Top-`K` (`1 <= top_k <= 64`, `0%` full-vocab D2H fallback) + `WARPGRID_DRAFT_Q4` on sampled draft + 3 EXL3 prefill dead-zone fixes (`big_rdma T>=32`, `FP8 MoE T>=64`, `M=128` dense occupancy).
+- **Live `2× DGX Spark TP=2` Verified** (`DeepSeek-V4.1-Flash-1214-REAP256-7dom-EXL3-3.07bpw`, `--max-seq-len 393216`, `--draft-k 5`, `--ssd-cache` active):
+
+| Workload / Metric | Measured Result | Notes |
+|---|---|---|
+| **393K Context Cold Prefill** | **`3,787 tok/s`** (`4,080 tok/s` at 133K) | Full 393K window |
+| **393K Cached TTFT** | **`688.3 ms`** | `99.99%` prefix cache hit |
+| **393K Decode (`--draft-k 5`)** | **`44.70 tok/s`** sampled (`t=1.0, k=20`) / **`45.55 tok/s`** greedy | `0` overflow fallbacks |
+| **393K SSE Inter-Token Gap** | **`p50 / p95 / p99 / max = 0.02 / 52.42 / 57.81 / 68.20 ms`** | Zero mid-stream or tool-call stutters |
+| **393K SSD Spill Export** | **`180.7 ms`** (`753.6 MiB`, **`4.17 GB/s`**) | 16 MiB pinned staging + coalesced runs |
+| **Short/Medium Prefill (`c=1` / `c=2`)** | `~pp128 (204 tok)`: **`489.6 / 535.2`** · `~pp512`: **`1,078.5 / 1,255.9`** · `~pp2048`: **`1,724.0 / 1,833.3 tok/s`** | EXL3 prefill dead-zone fixes |
+| **Short-Ctx Sampled Decode (`t=1.0, k=20`)** | Code **`74.49 tok/s`** · Math **`61.05 tok/s`** · Reasoning **`60.94 tok/s`** | Exact bounded Top-`K`, `0` overflow fallbacks |
+
+### Apple Silicon Metal 4.0, Multi-Slot Batching & ROCm `gfx1151` Batched Decode (`#208`, `#209`, `#210`, `#211`)
+
+- **NemoChonk-Nano Metal 4.0 Prefix Cache & Small-Batch MoE (`#209`):** Cross-slot `RadixPrefixCache` boundary snapshots + register-tiled small-batch grouped MXFP4 MoE cut shared 5,335-tok coding prompt TTFT from `10.1–28.4s` to **`90–406 ms` (`51×–300×`)** and lift `c=4` from `~50` to **`115.6 tok/s` (`2.3×`)** with `spec=df2` preserved.
+- **Multi-Slot Scheduler Fix (`#210`):** `effective_batch_draft_k` now requires `batch_size == 1`, fixing serialized speculative decode at `c>=2` (lifting Muse-Glimmer `c=4` from `~20` to **`56 tok/s`**) plus `/status` `dflash2_active` fix.
+- **AMD Strix Halo (`gfx1151`, ROCm 7.2) NemoChonk `c>1` Batched Decode (`#211`):** Wave32 RPB batched `T=1..8` + compact active-expert grouped MXFP4 MoE (`244–264 GB/s`): lossless `c=4` **`63.97 tok/s`**, `c=8` **`88.51 tok/s`**; opt-in `--fast-fp8` `c=1` `35.61`, `c=4` **`83.19`**, `c=8` **`109.54 tok/s`**; DFlash2 **`+8.6–13.5%`**.
+- **12 New `v0.10.x` Launch Recipes (`#208`):** `recipes/nemochonk/`, `recipes/muse-glimmer/`, `recipes/qwen4/fp8-*`, and updated [RECIPES.md](RECIPES.md) with official model sampling defaults (`temp=1.0`, `263K` ctx, `DRAFT_K=0` no-spec toggle)."""
+
+
 V0102_HIGHLIGHTS = r"""## v0.10.2 Highlights
 
 `v0.10.2` delivers full **CUDA half-bit EXL3 (`1.5–8.0 bpw`)**, worker-thread exception safety, and a **`3.49×` faster `650K–1M` DeepSeek CSA2 indexer** (`#203`); **Blackwell `sm_121a` native `cublasLt` NVFP4 Tensor Core prefill (`3.0–4.4×`) and DFlash2 verify CUDA graphs** for `Muse-Glimmer-1.5-30B-NVFP4` (`#204`); and **native EXL3 (`1.5–8.0 bpw`) support for NemoChonk on Apple Silicon Metal 4.0 and AMD ROCm `gfx1151`** (`#205`).
@@ -390,6 +434,7 @@ def render_benchmarks(suite: Suite, results: list[Result], include_highlights: b
         parts.append(_tier(suite, results, tier.id, f"## {number}. {tier.title}"))
     parts.append(_cross_platform(suite, results))
     if include_highlights:
+        parts.append(V0103_HIGHLIGHTS)
         parts.append(V0102_HIGHLIGHTS)
         parts.append(V0101_HIGHLIGHTS)
         parts.append(V0100_HIGHLIGHTS)
