@@ -2213,6 +2213,196 @@ kernel void nc_mxfp4_expert_w2_grouped(
 #endif
 }
 
+kernel void nc_mxfp4_expert_w1_grouped_small(
+    device const bfloat* h_lat [[buffer(0)]],
+    device const int* expert_offsets [[buffer(1)]],
+    device const int* sorted_pair_idx [[buffer(2)]],
+    device const int* active_experts [[buffer(3)]],
+    device const uint* active_count [[buffer(4)]],
+    device const uchar* w1_packed [[buffer(5)]],
+    device const uchar* w1_scale [[buffer(6)]],
+    device bfloat* inter_out [[buffer(7)]],
+    constant NcMoeGroupedW1Params& p [[buffer(8)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tg_dims [[threads_per_threadgroup]])
+{
+    uint act_idx = tgid.y;
+    if (act_idx >= active_count[0]) return;
+    int eid = active_experts[act_idx];
+    uint start = uint(expert_offsets[eid]);
+    uint end = uint(expert_offsets[eid + 1]);
+    uint count = end - start;
+    if (count == 0u) return;
+
+    uint sub_id = tid >> 3u;
+    uint lane8 = tid & 7u;
+    uint rows_per_tg = tg_dims.x >> 3u;
+    uint row = tgid.x * rows_per_tg + sub_id;
+    if (row >= p.I) return;
+
+    uint half_d = p.D_lat >> 1u;
+    uint n_blocks = p.D_lat >> 5u;
+    device const uint4* w_row = reinterpret_cast<device const uint4*>(w1_packed + (long(eid) * long(p.I) + long(row)) * long(half_d));
+    device const uchar* s_row = w1_scale + (long(eid) * long(p.I) + long(row)) * long(n_blocks);
+
+    for (uint m_off = 0u; m_off < count; m_off += 4u) {
+        uint tile_m = min(4u, count - m_off);
+        int pairs[4];
+        device const bfloat4* xp[4];
+        for (uint m = 0u; m < 4u; ++m) {
+            uint idx = start + m_off + min(m, tile_m - 1u);
+            int pr = sorted_pair_idx[idx];
+            pairs[m] = pr;
+            uint tok = uint(pr) / p.K;
+            xp[m] = reinterpret_cast<device const bfloat4*>(h_lat + long(tok) * long(p.D_lat));
+        }
+
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        for (uint blk = lane8; blk < n_blocks; blk += 8u) {
+            float sc = nc_e8m0_to_f32(s_row[blk]);
+            uint4 wv = w_row[blk];
+            uint words[4] = {wv.x, wv.y, wv.z, wv.w};
+            float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+            for (uint g = 0u; g < 4u; ++g) {
+                uint w = words[g];
+                float4 wa = float4(kNcE2M1Lut[w & 0xFu], kNcE2M1Lut[(w >> 4u) & 0xFu], kNcE2M1Lut[(w >> 8u) & 0xFu], kNcE2M1Lut[(w >> 12u) & 0xFu]);
+                float4 wb = float4(kNcE2M1Lut[(w >> 16u) & 0xFu], kNcE2M1Lut[(w >> 20u) & 0xFu], kNcE2M1Lut[(w >> 24u) & 0xFu], kNcE2M1Lut[(w >> 28u) & 0xFu]);
+                uint o0 = blk * 8u + g * 2u;
+                b0 += dot(float4(xp[0][o0]), wa) + dot(float4(xp[0][o0 + 1u]), wb);
+                if (tile_m > 1u) b1 += dot(float4(xp[1][o0]), wa) + dot(float4(xp[1][o0 + 1u]), wb);
+                if (tile_m > 2u) b2 += dot(float4(xp[2][o0]), wa) + dot(float4(xp[2][o0 + 1u]), wb);
+                if (tile_m > 3u) b3 += dot(float4(xp[3][o0]), wa) + dot(float4(xp[3][o0 + 1u]), wb);
+            }
+            a0 = fma(b0, sc, a0);
+            if (tile_m > 1u) a1 = fma(b1, sc, a1);
+            if (tile_m > 2u) a2 = fma(b2, sc, a2);
+            if (tile_m > 3u) a3 = fma(b3, sc, a3);
+        }
+
+        a0 += simd_shuffle_xor(a0, ushort(4u));
+        a0 += simd_shuffle_xor(a0, ushort(2u));
+        a0 += simd_shuffle_xor(a0, ushort(1u));
+        if (tile_m > 1u) {
+            a1 += simd_shuffle_xor(a1, ushort(4u));
+            a1 += simd_shuffle_xor(a1, ushort(2u));
+            a1 += simd_shuffle_xor(a1, ushort(1u));
+        }
+        if (tile_m > 2u) {
+            a2 += simd_shuffle_xor(a2, ushort(4u));
+            a2 += simd_shuffle_xor(a2, ushort(2u));
+            a2 += simd_shuffle_xor(a2, ushort(1u));
+        }
+        if (tile_m > 3u) {
+            a3 += simd_shuffle_xor(a3, ushort(4u));
+            a3 += simd_shuffle_xor(a3, ushort(2u));
+            a3 += simd_shuffle_xor(a3, ushort(1u));
+        }
+
+        if (lane8 == 0u) {
+            inter_out[long(pairs[0]) * long(p.I) + long(row)] = bfloat(nc_clamped_relu2(a0, p.clamp_scale));
+            if (tile_m > 1u) inter_out[long(pairs[1]) * long(p.I) + long(row)] = bfloat(nc_clamped_relu2(a1, p.clamp_scale));
+            if (tile_m > 2u) inter_out[long(pairs[2]) * long(p.I) + long(row)] = bfloat(nc_clamped_relu2(a2, p.clamp_scale));
+            if (tile_m > 3u) inter_out[long(pairs[3]) * long(p.I) + long(row)] = bfloat(nc_clamped_relu2(a3, p.clamp_scale));
+        }
+    }
+}
+
+kernel void nc_mxfp4_expert_w2_grouped_small(
+    device const bfloat* inter_in [[buffer(0)]],
+    device const int* expert_offsets [[buffer(1)]],
+    device const int* sorted_pair_idx [[buffer(2)]],
+    device const int* active_experts [[buffer(3)]],
+    device const uint* active_count [[buffer(4)]],
+    device const float* topk_wts [[buffer(5)]],
+    device const uchar* w2_packed [[buffer(6)]],
+    device const uchar* w2_scale [[buffer(7)]],
+    device float* pair_out [[buffer(8)]],
+    constant NcMoeGroupedW2Params& p [[buffer(9)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tg_dims [[threads_per_threadgroup]])
+{
+    uint act_idx = tgid.y;
+    if (act_idx >= active_count[0]) return;
+    int eid = active_experts[act_idx];
+    uint start = uint(expert_offsets[eid]);
+    uint end = uint(expert_offsets[eid + 1]);
+    uint count = end - start;
+    if (count == 0u) return;
+
+    uint sub_id = tid >> 3u;
+    uint lane8 = tid & 7u;
+    uint rows_per_tg = tg_dims.x >> 3u;
+    uint row = tgid.x * rows_per_tg + sub_id;
+    if (row >= p.D_lat) return;
+
+    uint half_i = p.I >> 1u;
+    uint n_blocks = p.I >> 5u;
+    device const uint4* w_row = reinterpret_cast<device const uint4*>(w2_packed + (long(eid) * long(p.D_lat) + long(row)) * long(half_i));
+    device const uchar* s_row = w2_scale + (long(eid) * long(p.D_lat) + long(row)) * long(n_blocks);
+
+    for (uint m_off = 0u; m_off < count; m_off += 4u) {
+        uint tile_m = min(4u, count - m_off);
+        int pairs[4];
+        device const bfloat4* xp[4];
+        for (uint m = 0u; m < 4u; ++m) {
+            uint idx = start + m_off + min(m, tile_m - 1u);
+            int pr = sorted_pair_idx[idx];
+            pairs[m] = pr;
+            xp[m] = reinterpret_cast<device const bfloat4*>(inter_in + long(pr) * long(p.I));
+        }
+
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        for (uint blk = lane8; blk < n_blocks; blk += 8u) {
+            float sc = nc_e8m0_to_f32(s_row[blk]);
+            uint4 wv = w_row[blk];
+            uint words[4] = {wv.x, wv.y, wv.z, wv.w};
+            float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+            for (uint g = 0u; g < 4u; ++g) {
+                uint w = words[g];
+                float4 wa = float4(kNcE2M1Lut[w & 0xFu], kNcE2M1Lut[(w >> 4u) & 0xFu], kNcE2M1Lut[(w >> 8u) & 0xFu], kNcE2M1Lut[(w >> 12u) & 0xFu]);
+                float4 wb = float4(kNcE2M1Lut[(w >> 16u) & 0xFu], kNcE2M1Lut[(w >> 20u) & 0xFu], kNcE2M1Lut[(w >> 24u) & 0xFu], kNcE2M1Lut[(w >> 28u) & 0xFu]);
+                uint o0 = blk * 8u + g * 2u;
+                b0 += dot(float4(xp[0][o0]), wa) + dot(float4(xp[0][o0 + 1u]), wb);
+                if (tile_m > 1u) b1 += dot(float4(xp[1][o0]), wa) + dot(float4(xp[1][o0 + 1u]), wb);
+                if (tile_m > 2u) b2 += dot(float4(xp[2][o0]), wa) + dot(float4(xp[2][o0 + 1u]), wb);
+                if (tile_m > 3u) b3 += dot(float4(xp[3][o0]), wa) + dot(float4(xp[3][o0 + 1u]), wb);
+            }
+            a0 = fma(b0, sc, a0);
+            if (tile_m > 1u) a1 = fma(b1, sc, a1);
+            if (tile_m > 2u) a2 = fma(b2, sc, a2);
+            if (tile_m > 3u) a3 = fma(b3, sc, a3);
+        }
+
+        a0 += simd_shuffle_xor(a0, ushort(4u));
+        a0 += simd_shuffle_xor(a0, ushort(2u));
+        a0 += simd_shuffle_xor(a0, ushort(1u));
+        if (tile_m > 1u) {
+            a1 += simd_shuffle_xor(a1, ushort(4u));
+            a1 += simd_shuffle_xor(a1, ushort(2u));
+            a1 += simd_shuffle_xor(a1, ushort(1u));
+        }
+        if (tile_m > 2u) {
+            a2 += simd_shuffle_xor(a2, ushort(4u));
+            a2 += simd_shuffle_xor(a2, ushort(2u));
+            a2 += simd_shuffle_xor(a2, ushort(1u));
+        }
+        if (tile_m > 3u) {
+            a3 += simd_shuffle_xor(a3, ushort(4u));
+            a3 += simd_shuffle_xor(a3, ushort(2u));
+            a3 += simd_shuffle_xor(a3, ushort(1u));
+        }
+
+        if (lane8 == 0u) {
+            pair_out[long(pairs[0]) * long(p.D_lat) + long(row)] = a0 * topk_wts[pairs[0]];
+            if (tile_m > 1u) pair_out[long(pairs[1]) * long(p.D_lat) + long(row)] = a1 * topk_wts[pairs[1]];
+            if (tile_m > 2u) pair_out[long(pairs[2]) * long(p.D_lat) + long(row)] = a2 * topk_wts[pairs[2]];
+            if (tile_m > 3u) pair_out[long(pairs[3]) * long(p.D_lat) + long(row)] = a3 * topk_wts[pairs[3]];
+        }
+    }
+}
+
 kernel void nc_moe_reduce_pairs(
     device const float* pair_out [[buffer(0)]],
     device bfloat* y_lat [[buffer(1)]],

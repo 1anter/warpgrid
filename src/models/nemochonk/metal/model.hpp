@@ -77,9 +77,12 @@ public:
 
     bool ssd_cache_enabled() const { return false; }
     bool ssd_only_snapshots() const { return false; }
-    bool snapshots_include_dspark() const { return false; }
+    bool snapshots_include_dspark() const { return df2.loaded && num_snapshots > 0; }
     bool supports_ragged_prefill() const { return false; }
     int inplace_prefix_max_truncate() const { return 0; }
+    void set_slot_block_table(int slot_id, const int32_t* blocks, int num_blocks) override;
+    void save_boundary_snapshot(int slot_id, int snap_id) override;
+    void restore_boundary_snapshot(int slot_id, int snap_id) override;
     int dspark_swa_window() const { return df2.loaded ? df2.swa_window : 0; }
     int dspark_kv_capacity() const { return df2.loaded ? df2.kv_cap : 0; }
     int max_dspark_slots() const override { return (df2.loaded || mtp.loaded || spec_ngram) ? max_slots : 0; }
@@ -113,6 +116,7 @@ public:
     void set_next_forward_is_prefill(bool) {}
     void set_prefill_tail_remaining(int) {}
     void spec_seed_history(int slot_id, const std::vector<int32_t>& toks);
+    bool spec_seed_history(int slot_id, const int32_t* tokens, int n);
 
     using ModelBackend::draft_tokens_batch;
     using ModelBackend::forward_batch_decode_sampled;

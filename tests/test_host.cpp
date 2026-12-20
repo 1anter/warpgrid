@@ -26735,6 +26735,98 @@ int main(int argc, char** argv) {
         EXPECT_EQ(cold15.aligned_expert_bytes % 4096u, 0u);
         EXPECT_TRUE(cold15.aligned_expert_bytes >= cold15.raw_expert_bytes);
     });
+    run_test("nemochonk_metal_prefix_cache_plan", []() {
+        ink::NemoChonkConfig nano;
+        nano.dim = 3072;
+        nano.n_layers = 40;
+        nano.head_dim = 256;
+        nano.n_heads = 16;
+        nano.n_kv_heads = 1;
+        nano.hybrid_layer_pattern =
+            "M-M-M-M-*M-M-M-M-*M-M-M-M-*M-M-M-M-*M-M-M-M-*M-M-M-M-*M-M-M-M-*M-M-M-M-*";
+        nano.gdp.n_qk_heads = 24;
+        nano.gdp.n_v_heads = 24;
+        nano.gdp.qk_head_dim = 128;
+        nano.gdp.v_head_dim = 64;
+        nano.gdp.conv_kernel_size = 4;
+        nano.gdp.num_householder = 3;
+        nano.build_block_layout();
+
+        constexpr size_t kGiB = 1024ull * 1024ull * 1024ull;
+        const size_t df2_snap_bytes = 5ull * 2048ull * 512ull * 4ull;
+        const auto plan = ink::nemochonk_plan_metal_prefix_cache(
+            nano, 32768, 4, 16, 132u, 528u, false, df2_snap_bytes,
+            14ull * kGiB, false, -1, -1.0);
+        EXPECT_TRUE(plan.one_snap_bytes > df2_snap_bytes);
+        EXPECT_TRUE(plan.bytes_per_kv_block == (size_t)nano.num_dsa_blocks * 16u * 528u +
+                                               (size_t)nano.num_dsa_indexers * 16u * 132u);
+        EXPECT_TRUE(plan.num_snapshots >= 8);
+        EXPECT_TRUE(plan.num_kv_blocks >= 512);
+        EXPECT_TRUE(plan.include_dspark);
+
+        const auto cold_plan = ink::nemochonk_plan_metal_prefix_cache(
+            nano, 32768, 4, 16, 132u, 528u, false, df2_snap_bytes,
+            14ull * kGiB, true, -1, -1.0);
+        EXPECT_EQ(cold_plan.num_snapshots, 0);
+        EXPECT_EQ(cold_plan.num_kv_blocks, 0);
+        EXPECT_TRUE(!cold_plan.include_dspark);
+
+        const auto tight_plan = ink::nemochonk_plan_metal_prefix_cache(
+            nano, 32768, 4, 16, 132u, 528u, false, 0u,
+            128ull * 1024ull * 1024ull, false, -1, -1.0);
+        EXPECT_EQ(tight_plan.num_snapshots, 0);
+        EXPECT_EQ(tight_plan.num_kv_blocks, 0);
+
+        const auto env_off = ink::nemochonk_plan_metal_prefix_cache(
+            nano, 32768, 4, 16, 132u, 528u, false, df2_snap_bytes,
+            14ull * kGiB, false, 0, -1.0);
+        EXPECT_EQ(env_off.num_snapshots, 0);
+        EXPECT_EQ(env_off.num_kv_blocks, 0);
+
+        const auto env_custom = ink::nemochonk_plan_metal_prefix_cache(
+            nano, 32768, 4, 16, 132u, 528u, true, df2_snap_bytes,
+            14ull * kGiB, false, 12, 1.0);
+        EXPECT_EQ(env_custom.num_snapshots, 12);
+        EXPECT_TRUE(env_custom.num_kv_blocks >= 256);
+        EXPECT_TRUE(env_custom.include_dspark);
+    });
+    run_test("nemochonk_radix_cross_slot_prefix_sharing", []() {
+        ink::RadixPrefixCache pc;
+        pc.init(2048, 16);
+        std::vector<bool> snap_df2_valid(16, false);
+        std::vector<int> snap_df2_pos(16, 0);
+
+        const int sys_blocks = 320;
+        const int sys_toks = sys_blocks * ink::kKvBlockSize;
+        std::vector<int64_t> sys_prefix((size_t)sys_toks);
+        for (int i = 0; i < sys_toks; ++i) sys_prefix[(size_t)i] = 1000 + i;
+
+        std::vector<int32_t> slot0_blocks((size_t)sys_blocks);
+        for (int b = 0; b < sys_blocks; ++b) {
+            slot0_blocks[(size_t)b] = pc.alloc_block();
+            EXPECT_TRUE(slot0_blocks[(size_t)b] >= 0);
+        }
+        int32_t sid = pc.alloc_snapshot();
+        EXPECT_TRUE(sid >= 0);
+        snap_df2_valid[(size_t)sid] = true;
+        snap_df2_pos[(size_t)sid] = sys_toks;
+        int32_t attached = pc.publish_prefix(sys_prefix, sys_blocks, slot0_blocks, sid);
+        EXPECT_EQ(attached, sid);
+
+        for (int follower = 1; follower < 4; ++follower) {
+            std::vector<int64_t> prompt = sys_prefix;
+            for (int j = 0; j < 128; ++j) prompt.push_back(90000 + follower * 1000 + j);
+            ink::PrefixMatch m = pc.acquire_prefix(prompt);
+            EXPECT_EQ(m.hit_tokens, sys_toks);
+            EXPECT_EQ(m.snap_id, sid);
+            EXPECT_EQ((int)m.phys_blocks.size(), sys_blocks);
+            EXPECT_TRUE(ink::can_resume_dflash2_from_snapshot(
+                true, follower, 4, 3, m.snap_id, m.hit_tokens, snap_df2_valid, snap_df2_pos));
+            pc.release_snapshot_pin(m.snap_id);
+            pc.release_slot_blocks(m.phys_blocks);
+        }
+        pc.release_slot_blocks(slot0_blocks);
+    });
     run_test("nemochonk_mtp_config_and_online_mxfp8_quant", []() {
         const std::string js = R"({
             "dim": 3072,

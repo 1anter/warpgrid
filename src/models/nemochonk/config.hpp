@@ -1175,4 +1175,68 @@ inline int nemochonk_dflash2_default_draft_k(int block_size, int requested_k, bo
     return dflash2_default_draft_k(block_size, requested_k, bench_mode);
 }
 
+struct NemoChonkMetalPrefixCachePlan {
+    size_t one_snap_bytes = 0;
+    size_t bytes_per_kv_block = 0;
+    int num_snapshots = 0;
+    int num_kv_blocks = 0;
+    bool include_dspark = false;
+};
+
+inline NemoChonkMetalPrefixCachePlan nemochonk_plan_metal_prefix_cache(
+    const NemoChonkConfig& cfg,
+    int max_seq_len,
+    int max_slots,
+    int kv_block_size,
+    size_t idx_row_bytes,
+    size_t kv_row_bytes,
+    bool mtp_loaded,
+    size_t df2_snap_bytes,
+    size_t free_budget_bytes,
+    bool cold_moe_active,
+    int env_snapshots = -1,
+    double env_prefix_gb = -1.0) {
+    NemoChonkMetalPrefixCachePlan out{};
+    if (kv_block_size <= 0 || max_seq_len <= 0 || max_slots <= 0) return out;
+    const int conv_state_len = std::max(0, cfg.gdp.conv_kernel_size - 1);
+    const size_t conv_bytes = (size_t)cfg.gdp.conv_dim() * (size_t)conv_state_len * 2u;
+    const size_t ssm_bytes = (size_t)cfg.gdp.n_v_heads * (size_t)cfg.gdp.v_head_dim * (size_t)cfg.gdp.qk_head_dim * 4u;
+    const size_t mtp_h_bytes = mtp_loaded ? ((size_t)cfg.dim * 2u) : 0u;
+    out.one_snap_bytes = (size_t)cfg.num_gdp_blocks * (conv_bytes + ssm_bytes) + mtp_h_bytes + df2_snap_bytes;
+
+    const size_t n_dsa_idx = (size_t)cfg.num_dsa_indexers + (mtp_loaded ? 1u : 0u);
+    const size_t n_dsa_kv = (size_t)cfg.num_dsa_blocks + (mtp_loaded ? 1u : 0u);
+    out.bytes_per_kv_block = (size_t)kv_block_size * (n_dsa_idx * idx_row_bytes + n_dsa_kv * kv_row_bytes);
+
+    constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+    const double free_gib = (double)free_budget_bytes / kGiB;
+    const double one_snap_gib = (double)out.one_snap_bytes / kGiB;
+    const double prefix_budget_gib = std::max(0.0, free_gib * 0.75);
+
+    int req_snaps = 0;
+    if (env_snapshots >= 0) {
+        req_snaps = env_snapshots;
+    } else if (!cold_moe_active && free_gib >= 0.5 && one_snap_gib > 0.0 && std::isfinite(prefix_budget_gib)) {
+        const double raw = (prefix_budget_gib * 0.25) / one_snap_gib;
+        if (std::isfinite(raw) && raw >= 1.0) {
+            req_snaps = std::clamp((int)std::floor(raw), 0, 64);
+        }
+    }
+
+    if (req_snaps <= 0 || out.bytes_per_kv_block == 0u) return out;
+
+    const int blocks_per_seq = (max_seq_len + kv_block_size - 1) / kv_block_size;
+    const int desired_blocks = std::max(blocks_per_seq, max_slots * blocks_per_seq);
+    const double rem_for_pool_gib = std::max(0.0, prefix_budget_gib - (double)req_snaps * one_snap_gib);
+    double cap_gib = (env_prefix_gb > 0.0) ? std::max(0.25, env_prefix_gb) : std::min(4.0, rem_for_pool_gib);
+    const int cap_blocks = (int)((cap_gib * kGiB) / (double)out.bytes_per_kv_block);
+    const int min_blocks = std::min(256, blocks_per_seq);
+    if (cap_blocks < min_blocks) return out;
+
+    out.num_snapshots = req_snaps;
+    out.num_kv_blocks = std::max(min_blocks, std::min(desired_blocks, cap_blocks));
+    out.include_dspark = (df2_snap_bytes > 0u);
+    return out;
+}
+
 }

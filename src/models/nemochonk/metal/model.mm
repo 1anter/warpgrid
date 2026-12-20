@@ -4,6 +4,7 @@
 #include "models/nemochonk/metal/model.hpp"
 #include "exl3_format.hpp"
 #include "exl3_math.hpp"
+#include "prefix_cache.hpp"
 #include "safetensors.hpp"
 #include "sampling.hpp"
 #ifdef WARPGRID_METAL_PRECOMPILED
@@ -314,6 +315,8 @@ struct NemoChonkModel::Impl {
     id<MTLComputePipelineState> p_moe_sort = nil;
     id<MTLComputePipelineState> p_moe_w1_grp = nil;
     id<MTLComputePipelineState> p_moe_w2_grp = nil;
+    id<MTLComputePipelineState> p_moe_w1_grp_sm = nil;
+    id<MTLComputePipelineState> p_moe_w2_grp_sm = nil;
     id<MTLComputePipelineState> p_moe_reduce = nil;
     id<MTLComputePipelineState> p_argmax = nil;
     id<MTLComputePipelineState> p_embed_rows = nil;
@@ -359,6 +362,26 @@ struct NemoChonkModel::Impl {
     id<MTLBuffer> mtp_idx_k_cache = nil;
     id<MTLBuffer> mtp_kv_cache = nil;
     id<MTLBuffer> mtp_last_hidden = nil;
+
+    struct MetalBoundarySnapshot {
+        int pos = 0;
+        bool df2_valid = false;
+        bool mtp_valid = false;
+        std::vector<id<MTLBuffer>> gdp_qkv_conv;
+        std::vector<id<MTLBuffer>> gdp_ssm;
+        id<MTLBuffer> mtp_last_hidden = nil;
+        std::vector<id<MTLBuffer>> df2_k_cache;
+        std::vector<id<MTLBuffer>> df2_v_cache;
+    };
+
+    std::vector<id<MTLBuffer>> kv_pool_dsa_idx_k;
+    std::vector<id<MTLBuffer>> kv_pool_dsa_kv;
+    id<MTLBuffer> kv_pool_mtp_idx_k = nil;
+    id<MTLBuffer> kv_pool_mtp_kv = nil;
+    std::vector<MetalBoundarySnapshot> snapshots;
+    std::vector<std::vector<int32_t>> slot_block_table;
+    std::vector<int> slot_prefilled_pos;
+    std::vector<int> slot_saved_blocks;
 
     std::vector<MetalSlotFlags> slot_flags;
     std::vector<NgramSuffixDrafter> ngram_drafters;
@@ -604,6 +627,8 @@ struct NemoChonkModel::Impl {
         p_moe_sort = load_pso("nc_moe_group_sort");
         p_moe_w1_grp = load_pso("nc_mxfp4_expert_w1_grouped");
         p_moe_w2_grp = load_pso("nc_mxfp4_expert_w2_grouped");
+        p_moe_w1_grp_sm = load_pso("nc_mxfp4_expert_w1_grouped_small");
+        p_moe_w2_grp_sm = load_pso("nc_mxfp4_expert_w2_grouped_small");
         p_moe_reduce = load_pso("nc_moe_reduce_pairs");
         p_argmax = load_pso("nc_argmax_f32_batch");
         p_embed_rows = load_pso("nc_embed_rows");
@@ -1617,6 +1642,7 @@ struct NemoChonkModel::Impl {
             [enc setBytes:&mp2 length:sizeof(mp2) atIndex:4];
             [enc dispatchThreads:MTLSizeMake((uint32_t)D_lat, (uint32_t)T, 1) threadsPerThreadgroup:MTLSizeMake(std::min<uint32_t>((uint32_t)D_lat, 256u), 1, 1)];
         } else if (T >= 16) {
+            const int max_act = std::min(E, T * K);
             NcMoeGroupSortParams sp{(uint32_t)T, (uint32_t)K, (uint32_t)E};
             [enc setComputePipelineState:p_moe_sort];
             [enc setBuffer:d_moe_ids offset:0 atIndex:0];
@@ -1638,7 +1664,7 @@ struct NemoChonkModel::Impl {
             [enc setBuffer:bw.exp_w1_scale offset:0 atIndex:6];
             [enc setBuffer:d_moe_inter offset:0 atIndex:7];
             [enc setBytes:&w1p length:sizeof(w1p) atIndex:8];
-            [enc dispatchThreadgroups:MTLSizeMake((I + 63) / 64, E, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake((I + 63) / 64, max_act, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
             NcMoeGroupedW2Params w2p{(uint32_t)T, (uint32_t)K, (uint32_t)E, (uint32_t)D_lat, (uint32_t)I};
             [enc setComputePipelineState:p_moe_w2_grp];
@@ -1652,7 +1678,52 @@ struct NemoChonkModel::Impl {
             [enc setBuffer:bw.exp_w2_scale offset:0 atIndex:7];
             [enc setBuffer:d_moe_pair_out offset:0 atIndex:8];
             [enc setBytes:&w2p length:sizeof(w2p) atIndex:9];
-            [enc dispatchThreadgroups:MTLSizeMake((D_lat + 63) / 64, E, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake((D_lat + 63) / 64, max_act, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+            NcMoeW2Params rp2{(uint32_t)T, (uint32_t)K, (uint32_t)D_lat, (uint32_t)I};
+            [enc setComputePipelineState:p_moe_reduce];
+            [enc setBuffer:d_moe_pair_out offset:0 atIndex:0];
+            [enc setBuffer:d_y_lat offset:0 atIndex:1];
+            [enc setBytes:&rp2 length:sizeof(rp2) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake((D_lat + 255) / 256, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        } else if (T >= 2) {
+            const int max_act = std::min(E, T * K);
+            NcMoeGroupSortParams sp{(uint32_t)T, (uint32_t)K, (uint32_t)E};
+            [enc setComputePipelineState:p_moe_sort];
+            [enc setBuffer:d_moe_ids offset:0 atIndex:0];
+            [enc setBuffer:d_moe_exp_offsets offset:0 atIndex:1];
+            [enc setBuffer:d_moe_sorted_pairs offset:0 atIndex:2];
+            [enc setBuffer:d_moe_active_exps offset:0 atIndex:3];
+            [enc setBuffer:d_moe_active_count offset:0 atIndex:4];
+            [enc setBytes:&sp length:sizeof(sp) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            NcMoeGroupedW1Params w1p{(uint32_t)T, (uint32_t)K, (uint32_t)E, (uint32_t)I, (uint32_t)D_lat, cfg.clamped_relu2_scale};
+            [enc setComputePipelineState:p_moe_w1_grp_sm];
+            [enc setBuffer:d_h_lat offset:0 atIndex:0];
+            [enc setBuffer:d_moe_exp_offsets offset:0 atIndex:1];
+            [enc setBuffer:d_moe_sorted_pairs offset:0 atIndex:2];
+            [enc setBuffer:d_moe_active_exps offset:0 atIndex:3];
+            [enc setBuffer:d_moe_active_count offset:0 atIndex:4];
+            [enc setBuffer:bw.exp_w1 offset:0 atIndex:5];
+            [enc setBuffer:bw.exp_w1_scale offset:0 atIndex:6];
+            [enc setBuffer:d_moe_inter offset:0 atIndex:7];
+            [enc setBytes:&w1p length:sizeof(w1p) atIndex:8];
+            [enc dispatchThreadgroups:MTLSizeMake((I + 15) / 16, max_act, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+            NcMoeGroupedW2Params w2p{(uint32_t)T, (uint32_t)K, (uint32_t)E, (uint32_t)D_lat, (uint32_t)I};
+            [enc setComputePipelineState:p_moe_w2_grp_sm];
+            [enc setBuffer:d_moe_inter offset:0 atIndex:0];
+            [enc setBuffer:d_moe_exp_offsets offset:0 atIndex:1];
+            [enc setBuffer:d_moe_sorted_pairs offset:0 atIndex:2];
+            [enc setBuffer:d_moe_active_exps offset:0 atIndex:3];
+            [enc setBuffer:d_moe_active_count offset:0 atIndex:4];
+            [enc setBuffer:d_moe_wts offset:0 atIndex:5];
+            [enc setBuffer:bw.exp_w2 offset:0 atIndex:6];
+            [enc setBuffer:bw.exp_w2_scale offset:0 atIndex:7];
+            [enc setBuffer:d_moe_pair_out offset:0 atIndex:8];
+            [enc setBytes:&w2p length:sizeof(w2p) atIndex:9];
+            [enc dispatchThreadgroups:MTLSizeMake((D_lat + 15) / 16, max_act, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
             NcMoeW2Params rp2{(uint32_t)T, (uint32_t)K, (uint32_t)D_lat, (uint32_t)I};
             [enc setComputePipelineState:p_moe_reduce];
@@ -2697,6 +2768,12 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
             impl->mtp_last_hidden = impl->alloc_buf((size_t)max_slots * (size_t)D * 2u);
         }
         impl->slot_flags.resize((size_t)max_slots);
+        impl->slot_block_table.assign((size_t)max_slots, {});
+        impl->slot_prefilled_pos.assign((size_t)max_slots, 0);
+        impl->slot_saved_blocks.assign((size_t)max_slots, 0);
+        max_blocks_per_seq = (max_seq_len + kKvBlockSize - 1) / kKvBlockSize;
+        num_kv_blocks = max_slots * max_blocks_per_seq;
+        num_snapshots = 0;
         for (int s = 0; s < max_slots; ++s) reset_cache(s);
 
         const int Tmax = std::max(max_chunk, std::max(kMaxVerifyT, max_slots));
@@ -2990,6 +3067,78 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
                 impl->cold_fds[si] = fd;
             }
         }
+        {
+            size_t df2_snap_bytes = 0;
+            if (impl->df2_loaded) {
+                const size_t df2_kv_dim = (size_t)(impl->df2_cfg.num_kv_heads * impl->df2_cfg.head_dim);
+                for (int l = 0; l < impl->df2_cfg.num_layers; ++l) {
+                    df2_snap_bytes += 2u * (size_t)impl->df2_layer_kv_cap[(size_t)l] * df2_kv_dim * 2u;
+                }
+            }
+            const size_t free_budget_bytes = (safe_budget > impl->total_alloc_bytes)
+                ? (safe_budget - impl->total_alloc_bytes) : 0u;
+            int env_snaps = -1;
+            if (const char* ev = std::getenv("WARPGRID_NC_SNAPSHOTS"); ev) {
+                env_snaps = std::max(0, std::atoi(ev));
+            }
+            double env_prefix_gb = -1.0;
+            if (const char* ev = std::getenv("WARPGRID_NC_PREFIX_GB"); ev) {
+                env_prefix_gb = std::atof(ev);
+            }
+            const NemoChonkMetalPrefixCachePlan pc_plan = nemochonk_plan_metal_prefix_cache(
+                cfg, max_seq_len, max_slots, kKvBlockSize, kNcIndexerRowBytes, kNcKvRowBytes,
+                mtp.loaded, df2_snap_bytes, free_budget_bytes, impl->cold_plan.n_cold > 0,
+                env_snaps, env_prefix_gb);
+            if (pc_plan.num_snapshots > 0 && pc_plan.num_kv_blocks > 0) {
+                num_kv_blocks = pc_plan.num_kv_blocks;
+                num_snapshots = pc_plan.num_snapshots;
+                const size_t blk_idx_bytes = (size_t)kKvBlockSize * kNcIndexerRowBytes;
+                const size_t blk_kv_bytes = (size_t)kKvBlockSize * kNcKvRowBytes;
+                impl->kv_pool_dsa_idx_k.resize((size_t)cfg.num_dsa_indexers);
+                for (int ix = 0; ix < cfg.num_dsa_indexers; ++ix) {
+                    impl->kv_pool_dsa_idx_k[(size_t)ix] = impl->alloc_buf((size_t)num_kv_blocks * blk_idx_bytes);
+                }
+                impl->kv_pool_dsa_kv.resize((size_t)cfg.num_dsa_blocks);
+                for (int d = 0; d < cfg.num_dsa_blocks; ++d) {
+                    impl->kv_pool_dsa_kv[(size_t)d] = impl->alloc_buf((size_t)num_kv_blocks * blk_kv_bytes);
+                }
+                if (mtp.loaded) {
+                    impl->kv_pool_mtp_idx_k = impl->alloc_buf((size_t)num_kv_blocks * blk_idx_bytes);
+                    impl->kv_pool_mtp_kv = impl->alloc_buf((size_t)num_kv_blocks * blk_kv_bytes);
+                }
+                impl->snapshots.resize((size_t)num_snapshots);
+                for (int s = 0; s < num_snapshots; ++s) {
+                    auto& sn = impl->snapshots[(size_t)s];
+                    sn.pos = 0;
+                    sn.df2_valid = false;
+                    sn.mtp_valid = false;
+                    sn.gdp_qkv_conv.resize((size_t)cfg.num_gdp_blocks);
+                    sn.gdp_ssm.resize((size_t)cfg.num_gdp_blocks);
+                    for (int g = 0; g < cfg.num_gdp_blocks; ++g) {
+                        sn.gdp_qkv_conv[(size_t)g] = impl->alloc_buf(impl->qkv_conv_slot_bytes);
+                        sn.gdp_ssm[(size_t)g] = impl->alloc_buf(impl->ssm_slot_bytes);
+                    }
+                    if (mtp.loaded) {
+                        sn.mtp_last_hidden = impl->alloc_buf((size_t)D * 2u);
+                    }
+                    if (impl->df2_loaded) {
+                        const size_t df2_kv_dim = (size_t)(impl->df2_cfg.num_kv_heads * impl->df2_cfg.head_dim);
+                        sn.df2_k_cache.resize((size_t)impl->df2_cfg.num_layers);
+                        sn.df2_v_cache.resize((size_t)impl->df2_cfg.num_layers);
+                        for (int l = 0; l < impl->df2_cfg.num_layers; ++l) {
+                            const size_t lbytes = (size_t)impl->df2_layer_kv_cap[(size_t)l] * df2_kv_dim * 2u;
+                            sn.df2_k_cache[(size_t)l] = impl->alloc_buf(lbytes);
+                            sn.df2_v_cache[(size_t)l] = impl->alloc_buf(lbytes);
+                        }
+                    }
+                }
+                constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+                fprintf(stderr, "[nemochonk-metal] RadixPrefixCache enabled: %d KV blocks (%.2f GiB) + %d boundary snapshots (%.2f GiB, df2=%d)\n",
+                        num_kv_blocks, (double)num_kv_blocks * (double)pc_plan.bytes_per_kv_block / kGiB,
+                        num_snapshots, (double)num_snapshots * (double)pc_plan.one_snap_bytes / kGiB,
+                        pc_plan.include_dspark ? 1 : 0);
+            }
+        }
         impl->commit_residency_set();
 
         auto t1 = std::chrono::steady_clock::now();
@@ -3030,12 +3179,245 @@ void NemoChonkModel::reset_cache(int slot_id) {
         std::memset(reinterpret_cast<uint8_t*>(impl->gdp_qkv_conv[(size_t)g].contents) + (size_t)slot_id * impl->qkv_conv_slot_bytes, 0, impl->qkv_conv_slot_bytes);
         std::memset(reinterpret_cast<uint8_t*>(impl->gdp_ssm[(size_t)g].contents) + (size_t)slot_id * impl->ssm_slot_bytes, 0, impl->ssm_slot_bytes);
     }
+    if (slot_id < (int)impl->slot_prefilled_pos.size()) impl->slot_prefilled_pos[(size_t)slot_id] = 0;
+    if (slot_id < (int)impl->slot_saved_blocks.size()) impl->slot_saved_blocks[(size_t)slot_id] = 0;
+}
+
+void NemoChonkModel::set_slot_block_table(int slot_id, const int32_t* blocks, int num_blocks) {
+    if (slot_id < 0 || slot_id >= max_slots) return;
+    if (blocks && num_blocks > 0) {
+        impl->slot_block_table[(size_t)slot_id].assign(blocks, blocks + num_blocks);
+    } else {
+        impl->slot_block_table[(size_t)slot_id].clear();
+    }
+}
+
+void NemoChonkModel::save_boundary_snapshot(int slot_id, int snap_id) {
+    if (num_snapshots <= 0 || num_kv_blocks <= 0 || impl->snapshots.empty()) return;
+    if (slot_id < 0 || slot_id >= max_slots || snap_id < 0 || snap_id >= num_snapshots) return;
+
+    @autoreleasepool {
+        auto& sn = impl->snapshots[(size_t)snap_id];
+        const auto& blk_tbl = impl->slot_block_table[(size_t)slot_id];
+        const int n_blocks = std::min(impl->slot_prefilled_pos[(size_t)slot_id] / kKvBlockSize, (int)blk_tbl.size());
+        const int b_start = std::min(impl->slot_saved_blocks[(size_t)slot_id], n_blocks);
+        const size_t blk_idx_bytes = (size_t)kKvBlockSize * kNcIndexerRowBytes;
+        const size_t blk_kv_bytes = (size_t)kKvBlockSize * kNcKvRowBytes;
+        const size_t slot_idx_base = (size_t)slot_id * impl->idx_cache_slot_bytes;
+        const size_t slot_kv_base = (size_t)slot_id * impl->kv_cache_slot_bytes;
+
+        id<MTLCommandBuffer> cb = [impl->queue commandBuffer];
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        for (int b = b_start; b < n_blocks; ++b) {
+            const int32_t phys = blk_tbl[(size_t)b];
+            if (phys < 0 || phys >= num_kv_blocks) continue;
+            for (int ix = 0; ix < cfg.num_dsa_indexers; ++ix) {
+                [blit copyFromBuffer:impl->dsa_idx_k_cache[(size_t)ix]
+                        sourceOffset:slot_idx_base + (size_t)b * blk_idx_bytes
+                            toBuffer:impl->kv_pool_dsa_idx_k[(size_t)ix]
+                   destinationOffset:(size_t)phys * blk_idx_bytes
+                                size:blk_idx_bytes];
+            }
+            for (int d = 0; d < cfg.num_dsa_blocks; ++d) {
+                [blit copyFromBuffer:impl->dsa_kv_cache[(size_t)d]
+                        sourceOffset:slot_kv_base + (size_t)b * blk_kv_bytes
+                            toBuffer:impl->kv_pool_dsa_kv[(size_t)d]
+                   destinationOffset:(size_t)phys * blk_kv_bytes
+                                size:blk_kv_bytes];
+            }
+            if (mtp.loaded && impl->kv_pool_mtp_idx_k != nil && impl->kv_pool_mtp_kv != nil) {
+                [blit copyFromBuffer:impl->mtp_idx_k_cache
+                        sourceOffset:slot_idx_base + (size_t)b * blk_idx_bytes
+                            toBuffer:impl->kv_pool_mtp_idx_k
+                   destinationOffset:(size_t)phys * blk_idx_bytes
+                                size:blk_idx_bytes];
+                [blit copyFromBuffer:impl->mtp_kv_cache
+                        sourceOffset:slot_kv_base + (size_t)b * blk_kv_bytes
+                            toBuffer:impl->kv_pool_mtp_kv
+                   destinationOffset:(size_t)phys * blk_kv_bytes
+                                size:blk_kv_bytes];
+            }
+        }
+        impl->slot_saved_blocks[(size_t)slot_id] = n_blocks;
+        sn.pos = n_blocks * kKvBlockSize;
+
+        const size_t conv_off = (size_t)slot_id * impl->qkv_conv_slot_bytes;
+        const size_t ssm_off = (size_t)slot_id * impl->ssm_slot_bytes;
+        for (int g = 0; g < cfg.num_gdp_blocks; ++g) {
+            [blit copyFromBuffer:impl->gdp_qkv_conv[(size_t)g]
+                    sourceOffset:conv_off
+                        toBuffer:sn.gdp_qkv_conv[(size_t)g]
+               destinationOffset:0
+                            size:impl->qkv_conv_slot_bytes];
+            [blit copyFromBuffer:impl->gdp_ssm[(size_t)g]
+                    sourceOffset:ssm_off
+                        toBuffer:sn.gdp_ssm[(size_t)g]
+               destinationOffset:0
+                            size:impl->ssm_slot_bytes];
+        }
+        if (mtp.loaded && sn.mtp_last_hidden != nil) {
+            const size_t h_bytes = (size_t)cfg.dim * 2u;
+            [blit copyFromBuffer:impl->mtp_last_hidden
+                    sourceOffset:(size_t)slot_id * h_bytes
+                        toBuffer:sn.mtp_last_hidden
+               destinationOffset:0
+                            size:h_bytes];
+            sn.mtp_valid = impl->slot_flags[(size_t)slot_id].mtp_context_valid;
+        } else {
+            sn.mtp_valid = false;
+        }
+        if (impl->df2_loaded && !sn.df2_k_cache.empty()) {
+            const size_t df2_kv_dim = (size_t)(impl->df2_cfg.num_kv_heads * impl->df2_cfg.head_dim);
+            for (int l = 0; l < impl->df2_cfg.num_layers; ++l) {
+                const size_t l_cap = (size_t)impl->df2_layer_kv_cap[(size_t)l];
+                const size_t slot_off = (size_t)slot_id * l_cap * df2_kv_dim * 2u;
+                const size_t copy_bytes = std::min((size_t)sn.pos, l_cap) * df2_kv_dim * 2u;
+                if (copy_bytes == 0u) continue;
+                [blit copyFromBuffer:impl->df2_k_cache[(size_t)l]
+                        sourceOffset:slot_off
+                            toBuffer:sn.df2_k_cache[(size_t)l]
+                   destinationOffset:0
+                                size:copy_bytes];
+                [blit copyFromBuffer:impl->df2_v_cache[(size_t)l]
+                        sourceOffset:slot_off
+                            toBuffer:sn.df2_v_cache[(size_t)l]
+                   destinationOffset:0
+                                size:copy_bytes];
+            }
+            sn.df2_valid = true;
+        } else {
+            sn.df2_valid = false;
+        }
+        [blit endEncoding];
+        impl->commit_and_wait(cb);
+    }
+}
+
+void NemoChonkModel::restore_boundary_snapshot(int slot_id, int snap_id) {
+    if (num_snapshots <= 0 || num_kv_blocks <= 0 || impl->snapshots.empty()) return;
+    if (slot_id < 0 || slot_id >= max_slots || snap_id < 0 || snap_id >= num_snapshots) return;
+
+    auto& sf = impl->slot_flags[(size_t)slot_id];
+    sf.verify_pending = false;
+    sf.last_draft_skipped_mtp = false;
+    if (slot_id < (int)impl->ngram_drafters.size()) {
+        impl->ngram_drafters[(size_t)slot_id].reset();
+    }
+    if (impl->df2_loaded && slot_id < (int)impl->df2_precommitted_len.size()) {
+        impl->df2_precommitted_len[(size_t)slot_id] = 0;
+    }
+
+    @autoreleasepool {
+        const auto& sn = impl->snapshots[(size_t)snap_id];
+        const auto& blk_tbl = impl->slot_block_table[(size_t)slot_id];
+        const int n_blocks = std::min(sn.pos / kKvBlockSize, (int)blk_tbl.size());
+        const size_t blk_idx_bytes = (size_t)kKvBlockSize * kNcIndexerRowBytes;
+        const size_t blk_kv_bytes = (size_t)kKvBlockSize * kNcKvRowBytes;
+        const size_t slot_idx_base = (size_t)slot_id * impl->idx_cache_slot_bytes;
+        const size_t slot_kv_base = (size_t)slot_id * impl->kv_cache_slot_bytes;
+
+        id<MTLCommandBuffer> cb = [impl->queue commandBuffer];
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        for (int b = 0; b < n_blocks; ++b) {
+            const int32_t phys = blk_tbl[(size_t)b];
+            if (phys < 0 || phys >= num_kv_blocks) continue;
+            for (int ix = 0; ix < cfg.num_dsa_indexers; ++ix) {
+                [blit copyFromBuffer:impl->kv_pool_dsa_idx_k[(size_t)ix]
+                        sourceOffset:(size_t)phys * blk_idx_bytes
+                            toBuffer:impl->dsa_idx_k_cache[(size_t)ix]
+                   destinationOffset:slot_idx_base + (size_t)b * blk_idx_bytes
+                                size:blk_idx_bytes];
+            }
+            for (int d = 0; d < cfg.num_dsa_blocks; ++d) {
+                [blit copyFromBuffer:impl->kv_pool_dsa_kv[(size_t)d]
+                        sourceOffset:(size_t)phys * blk_kv_bytes
+                            toBuffer:impl->dsa_kv_cache[(size_t)d]
+                   destinationOffset:slot_kv_base + (size_t)b * blk_kv_bytes
+                                size:blk_kv_bytes];
+            }
+            if (mtp.loaded && impl->kv_pool_mtp_idx_k != nil && impl->kv_pool_mtp_kv != nil) {
+                [blit copyFromBuffer:impl->kv_pool_mtp_idx_k
+                        sourceOffset:(size_t)phys * blk_idx_bytes
+                            toBuffer:impl->mtp_idx_k_cache
+                   destinationOffset:slot_idx_base + (size_t)b * blk_idx_bytes
+                                size:blk_idx_bytes];
+                [blit copyFromBuffer:impl->kv_pool_mtp_kv
+                        sourceOffset:(size_t)phys * blk_kv_bytes
+                            toBuffer:impl->mtp_kv_cache
+                   destinationOffset:slot_kv_base + (size_t)b * blk_kv_bytes
+                                size:blk_kv_bytes];
+            }
+        }
+        impl->slot_prefilled_pos[(size_t)slot_id] = n_blocks * kKvBlockSize;
+        impl->slot_saved_blocks[(size_t)slot_id] = n_blocks;
+
+        const size_t conv_off = (size_t)slot_id * impl->qkv_conv_slot_bytes;
+        const size_t ssm_off = (size_t)slot_id * impl->ssm_slot_bytes;
+        for (int g = 0; g < cfg.num_gdp_blocks; ++g) {
+            [blit copyFromBuffer:sn.gdp_qkv_conv[(size_t)g]
+                    sourceOffset:0
+                        toBuffer:impl->gdp_qkv_conv[(size_t)g]
+               destinationOffset:conv_off
+                            size:impl->qkv_conv_slot_bytes];
+            [blit copyFromBuffer:sn.gdp_ssm[(size_t)g]
+                    sourceOffset:0
+                        toBuffer:impl->gdp_ssm[(size_t)g]
+               destinationOffset:ssm_off
+                            size:impl->ssm_slot_bytes];
+        }
+        if (mtp.loaded && sn.mtp_valid && sn.mtp_last_hidden != nil) {
+            const size_t h_bytes = (size_t)cfg.dim * 2u;
+            [blit copyFromBuffer:sn.mtp_last_hidden
+                    sourceOffset:0
+                        toBuffer:impl->mtp_last_hidden
+               destinationOffset:(size_t)slot_id * h_bytes
+                            size:h_bytes];
+            sf.mtp_context_valid = true;
+        } else {
+            sf.mtp_context_valid = false;
+        }
+        if (impl->df2_loaded && sn.df2_valid && !sn.df2_k_cache.empty()) {
+            const size_t df2_kv_dim = (size_t)(impl->df2_cfg.num_kv_heads * impl->df2_cfg.head_dim);
+            for (int l = 0; l < impl->df2_cfg.num_layers; ++l) {
+                const size_t l_cap = (size_t)impl->df2_layer_kv_cap[(size_t)l];
+                const size_t slot_off = (size_t)slot_id * l_cap * df2_kv_dim * 2u;
+                const size_t copy_bytes = std::min((size_t)sn.pos, l_cap) * df2_kv_dim * 2u;
+                if (copy_bytes == 0u) continue;
+                [blit copyFromBuffer:sn.df2_k_cache[(size_t)l]
+                        sourceOffset:0
+                            toBuffer:impl->df2_k_cache[(size_t)l]
+                   destinationOffset:slot_off
+                                size:copy_bytes];
+                [blit copyFromBuffer:sn.df2_v_cache[(size_t)l]
+                        sourceOffset:0
+                            toBuffer:impl->df2_v_cache[(size_t)l]
+                   destinationOffset:slot_off
+                                size:copy_bytes];
+            }
+        }
+        [blit endEncoding];
+        impl->commit_and_wait(cb);
+    }
 }
 
 void NemoChonkModel::spec_seed_history(int slot_id, const std::vector<int32_t>& toks) {
     if (spec_ngram && slot_id >= 0 && slot_id < (int)impl->ngram_drafters.size()) {
         impl->ngram_drafters[(size_t)slot_id].restore_history(toks);
     }
+}
+
+bool NemoChonkModel::spec_seed_history(int slot_id, const int32_t* tokens, int n) {
+    if (df2.loaded || slot_id < 0 || slot_id >= max_slots) return false;
+    bool seeded = false;
+    if (spec_ngram && tokens && n > 0 && slot_id < (int)impl->ngram_drafters.size()) {
+        std::vector<int32_t> hist(tokens, tokens + n);
+        impl->ngram_drafters[(size_t)slot_id].restore_history(hist);
+        seeded = true;
+    }
+    if (mtp.loaded && slot_id < (int)impl->slot_flags.size() && impl->slot_flags[(size_t)slot_id].mtp_context_valid) {
+        seeded = true;
+    }
+    return seeded;
 }
 
 int32_t NemoChonkModel::forward_and_greedy(const int32_t* h_tokens, int T, int start_pos, int slot_id) {
@@ -3061,6 +3443,12 @@ int32_t NemoChonkModel::forward_and_greedy(const int32_t* h_tokens, int T, int s
                 impl->df2_precommitted_len[(size_t)slot_id] += chunk;
             }
             offset += chunk;
+        }
+        if (slot_id >= 0 && slot_id < (int)impl->slot_prefilled_pos.size()) {
+            impl->slot_prefilled_pos[(size_t)slot_id] = start_pos + T;
+            if (start_pos < impl->slot_saved_blocks[(size_t)slot_id] * kKvBlockSize) {
+                impl->slot_saved_blocks[(size_t)slot_id] = start_pos / kKvBlockSize;
+            }
         }
         return reinterpret_cast<const int32_t*>(impl->d_argmax.contents)[0];
     }
@@ -3089,6 +3477,12 @@ void NemoChonkModel::forward_logits(const int32_t* h_tokens, int T, int start_po
                 impl->df2_precommitted_len[(size_t)slot_id] += chunk;
             }
             offset += chunk;
+        }
+        if (slot_id >= 0 && slot_id < (int)impl->slot_prefilled_pos.size()) {
+            impl->slot_prefilled_pos[(size_t)slot_id] = start_pos + T;
+            if (start_pos < impl->slot_saved_blocks[(size_t)slot_id] * kKvBlockSize) {
+                impl->slot_saved_blocks[(size_t)slot_id] = start_pos / kKvBlockSize;
+            }
         }
         h_logits.resize((size_t)cfg.vocab_size);
         std::memcpy(h_logits.data(), impl->d_logits.contents, (size_t)cfg.vocab_size * sizeof(float));
@@ -3119,6 +3513,12 @@ void NemoChonkModel::forward_batch_decode_greedy(
         id<MTLCommandBuffer> cb = [impl->queue commandBuffer];
         impl->encode_batch_decode_step(cb, cfg, max_seq_len, B, max_pos, false);
         impl->commit_and_wait(cb);
+        for (int b = 0; b < B; ++b) {
+            int sid = h_slots[b];
+            if (sid >= 0 && sid < (int)impl->slot_prefilled_pos.size()) {
+                impl->slot_prefilled_pos[(size_t)sid] = h_positions[b] + 1;
+            }
+        }
         std::memcpy(h_out_tokens, impl->d_argmax.contents, (size_t)B * sizeof(int32_t));
     }
 }
@@ -3147,6 +3547,12 @@ void NemoChonkModel::forward_batch_decode_logits(
         id<MTLCommandBuffer> cb = [impl->queue commandBuffer];
         impl->encode_batch_decode_step(cb, cfg, max_seq_len, B, max_pos, true);
         impl->commit_and_wait(cb);
+        for (int b = 0; b < B; ++b) {
+            int sid = h_slots[b];
+            if (sid >= 0 && sid < (int)impl->slot_prefilled_pos.size()) {
+                impl->slot_prefilled_pos[(size_t)sid] = h_positions[b] + 1;
+            }
+        }
         h_logits_flat.resize((size_t)B * (size_t)cfg.vocab_size);
         std::memcpy(h_logits_flat.data(), impl->d_logits.contents, (size_t)B * (size_t)cfg.vocab_size * sizeof(float));
     }
@@ -3660,8 +4066,115 @@ void NemoChonkModel::commit_dspark_context(int count, int start_pos, int slot_id
 void NemoChonkModel::commit_dspark_context_batch(
     const int32_t* counts, const int32_t* start_pos,
     const int32_t* slot_ids, const int32_t* aux_tok_offsets, int B) {
+    if (B <= 0) return;
+    if (!impl->df2_loaded || B == 1 || !impl->b_aux_taps) {
+        for (int b = 0; b < B; ++b) {
+            commit_dspark_context(counts[b], start_pos[b], slot_ids[b], aux_tok_offsets ? aux_tok_offsets[b] : 0);
+        }
+        return;
+    }
+
+    struct BatchItem {
+        int slot_id;
+        int start_pos;
+        int count;
+        int aux_off;
+        int row_off;
+    };
+    std::vector<BatchItem> items;
+    items.reserve((size_t)B);
+    int total_T = 0;
     for (int b = 0; b < B; ++b) {
-        commit_dspark_context(counts[b], start_pos[b], slot_ids[b], aux_tok_offsets ? aux_tok_offsets[b] : 0);
+        const int sid = slot_ids[b];
+        int c = counts[b];
+        int sp = start_pos[b];
+        int aoff = aux_tok_offsets ? aux_tok_offsets[b] : 0;
+        if (sid < 0 || sid >= max_slots || c <= 0) continue;
+        auto& sf = impl->slot_flags[(size_t)sid];
+        sf.verify_pending = false;
+        sf.last_draft_skipped_mtp = false;
+        if (spec_ngram && sid < (int)impl->ngram_drafters.size()) {
+            impl->ngram_drafters[(size_t)sid].on_commit(sp, c);
+        }
+        int& pre = impl->df2_precommitted_len[(size_t)sid];
+        if (pre > 0 && aoff == 0 && c > pre) {
+            sp += pre;
+            c -= pre;
+            pre = 0;
+        }
+        if (aoff < 0 || aoff >= impl->df2_aux_stride) continue;
+        c = std::min(c, impl->df2_aux_stride - aoff);
+        if (c <= 0) continue;
+        items.push_back(BatchItem{sid, sp, c, aoff, total_T});
+        total_T += c;
+    }
+    if (items.empty()) return;
+    if (items.size() == 1u || total_T > impl->df2_max_ctx_cap) {
+        for (const auto& it : items) {
+            commit_dspark_context(it.count, it.start_pos, it.slot_id, it.aux_off);
+        }
+        return;
+    }
+
+    @autoreleasepool {
+        const auto& dc = impl->df2_cfg;
+        const uint32_t D = (uint32_t)dc.hidden_size;
+        const uint32_t n_taps = (uint32_t)dc.target_layer_ids.size();
+        const uint32_t kv_dim = (uint32_t)(dc.num_kv_heads * dc.head_dim);
+        const uint32_t stack_stride = (uint32_t)(impl->df2_aux_stride * (int)D);
+
+        id<MTLCommandBuffer> cb = [impl->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+
+        for (const auto& it : items) {
+            const size_t aux_byte_off = (size_t)it.aux_off * (size_t)D * 2u;
+            const size_t cat_byte_off = (size_t)it.row_off * (size_t)n_taps * (size_t)D * 2u;
+            NcDf2ConcatParams cp{(uint32_t)it.count, D, stack_stride, n_taps};
+            [enc setComputePipelineState:impl->p_df2_concat];
+            [enc setBuffer:impl->b_aux_taps offset:aux_byte_off atIndex:0];
+            [enc setBuffer:impl->df2_ctx_cat offset:cat_byte_off atIndex:1];
+            [enc setBytes:&cp length:sizeof(cp) atIndex:2];
+            [enc dispatchThreads:MTLSizeMake(n_taps * D, (uint32_t)it.count, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+
+        impl->encode_linear(enc, total_T, impl->df2_ctx_cat, 0, impl->df2_fc, impl->df2_ctx_fc, 0, false);
+        impl->encode_rmsnorm(enc, impl->df2_ctx_fc, 0, impl->df2_hidden_norm, impl->df2_ctx_norm, 0, total_T, (int)D, dc.rms_norm_eps);
+
+        for (int l = 0; l < dc.num_layers; ++l) {
+            const auto& dlw = impl->df2_layers[(size_t)l];
+            const uint32_t use_rope = dc.layer_uses_rope(l) ? 1u : 0u;
+            const uint32_t l_cap = (uint32_t)impl->df2_layer_kv_cap[(size_t)l];
+
+            impl->encode_linear(enc, total_T, impl->df2_ctx_norm, 0, dlw.k_proj, impl->df2_ctx_k, 0, false);
+            impl->encode_linear(enc, total_T, impl->df2_ctx_norm, 0, dlw.v_proj, impl->df2_ctx_v, 0, false);
+
+            for (const auto& it : items) {
+                const size_t kv_row_off = (size_t)it.row_off * (size_t)kv_dim * 2u;
+                const size_t slot_kv_off = (size_t)it.slot_id * (size_t)l_cap * (size_t)kv_dim * 2u;
+
+                NcDf2QkRopeParams qrp{(uint32_t)it.start_pos, (uint32_t)it.count, (uint32_t)dc.num_kv_heads,
+                                      (uint32_t)dc.head_dim, dc.rope_theta, dc.rms_norm_eps, use_rope};
+                [enc setComputePipelineState:impl->p_df2_qk_rope];
+                [enc setBuffer:impl->df2_ctx_k offset:kv_row_off atIndex:0];
+                [enc setBuffer:dlw.k_norm offset:0 atIndex:1];
+                [enc setBytes:&qrp length:sizeof(qrp) atIndex:2];
+                [enc dispatchThreadgroups:MTLSizeMake((uint32_t)dc.num_kv_heads, (uint32_t)it.count, 1)
+                    threadsPerThreadgroup:MTLSizeMake((uint32_t)dc.head_dim, 1, 1)];
+
+                NcDf2RingKvParams rkp{(uint32_t)it.count, (uint32_t)it.start_pos, l_cap, kv_dim};
+                const uint32_t n_kv = (uint32_t)it.count * kv_dim;
+                [enc setComputePipelineState:impl->p_df2_store_kv];
+                [enc setBuffer:impl->df2_ctx_k offset:kv_row_off atIndex:0];
+                [enc setBuffer:impl->df2_ctx_v offset:kv_row_off atIndex:1];
+                [enc setBuffer:impl->df2_k_cache[(size_t)l] offset:slot_kv_off atIndex:2];
+                [enc setBuffer:impl->df2_v_cache[(size_t)l] offset:slot_kv_off atIndex:3];
+                [enc setBytes:&rkp length:sizeof(rkp) atIndex:4];
+                [enc dispatchThreads:MTLSizeMake(n_kv, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+        }
+
+        [enc endEncoding];
+        impl->commit_and_wait(cb);
     }
 }
 
