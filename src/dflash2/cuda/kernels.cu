@@ -473,126 +473,351 @@ __global__ void swiglu_inplace_kernel(
     gate_out[i] = __float2bfloat16(s * u);
 }
 
-__global__ void topk_f32_kernel(
-    float* __restrict__ logits,
+__device__ __forceinline__ bool df2_better_cand(float v1, int32_t i1, float v2, int32_t i2) {
+    return (v1 > v2) || (v1 == v2 && i1 < i2);
+}
+
+__device__ __forceinline__ void df2_minheap_push(float* hv, int32_t* hi, int K_eff, float v, int32_t idx) {
+    if (!df2_better_cand(v, idx, hv[0], hi[0])) return;
+    hv[0] = v;
+    hi[0] = idx;
+    int p = 0;
+    while (true) {
+        int l = (p << 1) + 1;
+        if (l >= K_eff) break;
+        int r = l + 1;
+        int worst = l;
+        if (r < K_eff && df2_better_cand(hv[l], hi[l], hv[r], hi[r])) {
+            worst = r;
+        }
+        if (df2_better_cand(hv[p], hi[p], hv[worst], hi[worst])) {
+            float tv = hv[p];
+            int32_t ti = hi[p];
+            hv[p] = hv[worst];
+            hi[p] = hi[worst];
+            hv[worst] = tv;
+            hi[worst] = ti;
+            p = worst;
+        } else {
+            break;
+        }
+    }
+}
+
+__device__ __forceinline__ void df2_warp_offer(
+    float v,
+    int32_t idx,
+    bool valid,
+    int lane,
+    int K_eff,
+    float* hv,
+    int32_t* hi,
+    float& min_v,
+    int32_t& min_i) {
+    const bool cand = valid && !isnan(v) && df2_better_cand(v, idx, min_v, min_i);
+    uint32_t mask = __ballot_sync(0xFFFFFFFFu, cand);
+    if (mask == 0u) return;
+    while (mask != 0u) {
+        const int src = __ffs(mask) - 1;
+        mask &= (mask - 1u);
+        const float cv = __shfl_sync(0xFFFFFFFFu, v, src);
+        const int32_t ci = __shfl_sync(0xFFFFFFFFu, idx, src);
+        if (lane == 0) {
+            df2_minheap_push(hv, hi, K_eff, cv, ci);
+        }
+    }
+    min_v = __shfl_sync(0xFFFFFFFFu, hv[0], 0);
+    min_i = __shfl_sync(0xFFFFFFFFu, hi[0], 0);
+}
+
+__device__ __forceinline__ float df2_load_logit_val(const float* p, int idx) {
+    return p[idx];
+}
+
+__device__ __forceinline__ float df2_load_logit_val(const __nv_bfloat16* p, int idx) {
+    return __bfloat162float(p[idx]);
+}
+
+template <typename LogitT>
+__global__ void topk_single_pass_kernel(
+    const LogitT* __restrict__ logits,
     float* __restrict__ top_vals,
     int32_t* __restrict__ top_ids,
     const int32_t* __restrict__ draft_to_target,
     int M,
     int V,
-    int K) {
+    int K,
+    int32_t id_offset) {
+    constexpr int kNumWarps = 8;
+    constexpr int kMaxK = 64;
+    constexpr float kNegInf = -3.402823466e38f;
+    constexpr int32_t kMaxId = 0x7FFFFFFF;
+
     const int m = blockIdx.x;
     if (m >= M) return;
-    float* row = logits + (size_t)m * (size_t)V;
-    __shared__ float sm_v[32];
-    __shared__ int32_t sm_i[32];
-    const int lane = threadIdx.x & 31;
-    const int wid = threadIdx.x >> 5;
-    const int nw = (blockDim.x + 31) >> 5;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    const int K_eff = (K < 1) ? 1 : ((K > kMaxK) ? kMaxK : K);
 
-    for (int k = 0; k < K; ++k) {
-        float bv = -1e30f;
-        int32_t bi = 0;
-        for (int i = threadIdx.x; i < V; i += blockDim.x) {
-            const float v = row[i];
-            if (v > bv) {
-                bv = v;
-                bi = i;
+    __shared__ float s_v[kNumWarps * kMaxK];
+    __shared__ int32_t s_i[kNumWarps * kMaxK];
+    __shared__ float sm_v[kNumWarps];
+    __shared__ int32_t sm_i[kNumWarps];
+    __shared__ int32_t sm_pos[kNumWarps];
+
+    float* hv = s_v + wid * K_eff;
+    int32_t* hi = s_i + wid * K_eff;
+    for (int j = lane; j < K_eff; j += 32) {
+        hv[j] = kNegInf;
+        hi[j] = kMaxId;
+    }
+    __syncwarp();
+
+    float min_v = kNegInf;
+    int32_t min_i = kMaxId;
+    const LogitT* row = logits + (size_t)m * (size_t)V;
+
+    if constexpr (sizeof(LogitT) == 4) {
+        const bool aligned4 = ((reinterpret_cast<uintptr_t>(row) & 15u) == 0u);
+        if (aligned4 && V >= 4) {
+            const int v4 = V >> 2;
+            const float4* row4 = reinterpret_cast<const float4*>(row);
+            const int iters = (v4 + blockDim.x - 1) / blockDim.x;
+            for (int it = 0; it < iters; ++it) {
+                const int idx4 = it * blockDim.x + tid;
+                const bool ok = (idx4 < v4);
+                float4 fv = ok ? row4[idx4] : make_float4(kNegInf, kNegInf, kNegInf, kNegInf);
+                const int base = idx4 << 2;
+                df2_warp_offer(fv.x, base + 0, ok, lane, K_eff, hv, hi, min_v, min_i);
+                df2_warp_offer(fv.y, base + 1, ok, lane, K_eff, hv, hi, min_v, min_i);
+                df2_warp_offer(fv.z, base + 2, ok, lane, K_eff, hv, hi, min_v, min_i);
+                df2_warp_offer(fv.w, base + 3, ok, lane, K_eff, hv, hi, min_v, min_i);
+            }
+            const int tail_start = v4 << 2;
+            if (tail_start < V) {
+                const int idx = tail_start + tid;
+                const bool ok = (idx < V);
+                const float v = ok ? row[idx] : kNegInf;
+                df2_warp_offer(v, idx, ok, lane, K_eff, hv, hi, min_v, min_i);
+            }
+        } else {
+            const int iters = (V + blockDim.x - 1) / blockDim.x;
+            for (int it = 0; it < iters; ++it) {
+                const int idx = it * blockDim.x + tid;
+                const bool ok = (idx < V);
+                const float v = ok ? row[idx] : kNegInf;
+                df2_warp_offer(v, idx, ok, lane, K_eff, hv, hi, min_v, min_i);
+            }
+        }
+    } else {
+        const bool aligned8 = ((reinterpret_cast<uintptr_t>(row) & 15u) == 0u);
+        if (aligned8 && V >= 8) {
+            const int v8 = V >> 3;
+            const uint4* row8 = reinterpret_cast<const uint4*>(row);
+            const int iters = (v8 + blockDim.x - 1) / blockDim.x;
+            for (int it = 0; it < iters; ++it) {
+                const int idx8 = it * blockDim.x + tid;
+                const bool ok = (idx8 < v8);
+                uint4 qv = ok ? row8[idx8] : make_uint4(0u, 0u, 0u, 0u);
+                const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&qv);
+                const int base = idx8 << 3;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float2 f = ok ? __bfloat1622float2(p[j]) : make_float2(kNegInf, kNegInf);
+                    df2_warp_offer(f.x, base + 2 * j, ok, lane, K_eff, hv, hi, min_v, min_i);
+                    df2_warp_offer(f.y, base + 2 * j + 1, ok, lane, K_eff, hv, hi, min_v, min_i);
+                }
+            }
+            const int tail_start = v8 << 3;
+            if (tail_start < V) {
+                const int idx = tail_start + tid;
+                const bool ok = (idx < V);
+                const float v = ok ? df2_load_logit_val(row, idx) : kNegInf;
+                df2_warp_offer(v, idx, ok, lane, K_eff, hv, hi, min_v, min_i);
+            }
+        } else {
+            const int iters = (V + blockDim.x - 1) / blockDim.x;
+            for (int it = 0; it < iters; ++it) {
+                const int idx = it * blockDim.x + tid;
+                const bool ok = (idx < V);
+                const float v = ok ? df2_load_logit_val(row, idx) : kNegInf;
+                df2_warp_offer(v, idx, ok, lane, K_eff, hv, hi, min_v, min_i);
+            }
+        }
+    }
+    __syncthreads();
+
+    const int total_cand = kNumWarps * K_eff;
+    for (int k = 0; k < K_eff; ++k) {
+        float bv = kNegInf;
+        int32_t bi = kMaxId;
+        int32_t bpos = -1;
+        for (int c = tid; c < total_cand; c += blockDim.x) {
+            const float cv = s_v[c];
+            const int32_t ci = s_i[c];
+            if (ci != kMaxId && df2_better_cand(cv, ci, bv, bi)) {
+                bv = cv;
+                bi = ci;
+                bpos = c;
             }
         }
         for (int off = 16; off > 0; off >>= 1) {
             const float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
             const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
-            if (ov > bv || (ov == bv && oi < bi)) {
+            const int32_t op = __shfl_xor_sync(0xFFFFFFFFu, bpos, off);
+            if (oi != kMaxId && df2_better_cand(ov, oi, bv, bi)) {
                 bv = ov;
                 bi = oi;
+                bpos = op;
             }
         }
         if (lane == 0) {
             sm_v[wid] = bv;
             sm_i[wid] = bi;
+            sm_pos[wid] = bpos;
         }
         __syncthreads();
         if (wid == 0) {
-            bv = (lane < nw) ? sm_v[lane] : -1e30f;
-            bi = (lane < nw) ? sm_i[lane] : 0;
+            bv = (lane < kNumWarps) ? sm_v[lane] : kNegInf;
+            bi = (lane < kNumWarps) ? sm_i[lane] : kMaxId;
+            bpos = (lane < kNumWarps) ? sm_pos[lane] : -1;
             for (int off = 16; off > 0; off >>= 1) {
                 const float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
                 const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
-                if (ov > bv || (ov == bv && oi < bi)) {
+                const int32_t op = __shfl_xor_sync(0xFFFFFFFFu, bpos, off);
+                if (oi != kMaxId && df2_better_cand(ov, oi, bv, bi)) {
                     bv = ov;
                     bi = oi;
+                    bpos = op;
                 }
             }
             if (lane == 0) {
-                top_vals[(size_t)m * (size_t)K + (size_t)k] = bv;
-                top_ids[(size_t)m * (size_t)K + (size_t)k] = draft_to_target ? draft_to_target[bi] : bi;
-                row[bi] = -1e30f;
+                if (bpos >= 0 && bi < V) {
+                    top_vals[(size_t)m * (size_t)K + (size_t)k] = bv;
+                    top_ids[(size_t)m * (size_t)K + (size_t)k] = draft_to_target ? draft_to_target[bi] : (bi + id_offset);
+                    s_v[bpos] = kNegInf;
+                    s_i[bpos] = kMaxId;
+                } else {
+                    top_vals[(size_t)m * (size_t)K + (size_t)k] = -1e30f;
+                    top_ids[(size_t)m * (size_t)K + (size_t)k] = draft_to_target ? draft_to_target[0] : id_offset;
+                }
             }
         }
         __syncthreads();
     }
 }
 
-__global__ void topk_bf16_kernel(
-    __nv_bfloat16* __restrict__ logits,
-    float* __restrict__ top_vals,
-    int32_t* __restrict__ top_ids,
-    const int32_t* __restrict__ draft_to_target,
+__global__ void pack_topk_f32_kernel(
+    const float* __restrict__ top_vals,
+    const int32_t* __restrict__ top_ids,
+    float* __restrict__ packed_out,
+    int total_items) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total_items) return;
+    packed_out[(size_t)i * 2u + 0u] = top_vals[i];
+    packed_out[(size_t)i * 2u + 1u] = __int_as_float(top_ids[i]);
+}
+
+__global__ void merge_topk_f32_kernel(
+    const float* __restrict__ all_packed,
+    float* __restrict__ out_vals,
+    int32_t* __restrict__ out_ids,
     int M,
-    int V,
-    int K) {
+    int K,
+    int tp_size) {
+    constexpr int kNumWarps = 8;
+    constexpr int kMaxCand = 512;
+    constexpr float kNegInf = -3.402823466e38f;
+    constexpr int32_t kMaxId = 0x7FFFFFFF;
+
     const int m = blockIdx.x;
     if (m >= M) return;
-    __nv_bfloat16* row = logits + (size_t)m * (size_t)V;
-    __shared__ float sm_v[32];
-    __shared__ int32_t sm_i[32];
-    const int lane = threadIdx.x & 31;
-    const int wid = threadIdx.x >> 5;
-    const int nw = (blockDim.x + 31) >> 5;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    const int total_cand = tp_size * K;
+    if (total_cand <= 0 || total_cand > kMaxCand) return;
+
+    __shared__ float s_v[kMaxCand];
+    __shared__ int32_t s_i[kMaxCand];
+    __shared__ float sm_v[kNumWarps];
+    __shared__ int32_t sm_i[kNumWarps];
+    __shared__ int32_t sm_pos[kNumWarps];
+
+    const size_t rank_stride = (size_t)2u * (size_t)M * (size_t)K;
+    for (int c = tid; c < total_cand; c += blockDim.x) {
+        const int r = c / K;
+        const int k = c % K;
+        const size_t off = (size_t)r * rank_stride + ((size_t)m * (size_t)K + (size_t)k) * 2u;
+        s_v[c] = all_packed[off + 0u];
+        s_i[c] = __float_as_int(all_packed[off + 1u]);
+    }
+    __syncthreads();
 
     for (int k = 0; k < K; ++k) {
-        float bv = -1e30f;
-        int32_t bi = 0;
-        for (int i = threadIdx.x; i < V; i += blockDim.x) {
-            const float v = __bfloat162float(row[i]);
-            if (v > bv) {
-                bv = v;
-                bi = i;
+        float bv = kNegInf;
+        int32_t bi = kMaxId;
+        int32_t bpos = -1;
+        for (int c = tid; c < total_cand; c += blockDim.x) {
+            const float cv = s_v[c];
+            const int32_t ci = s_i[c];
+            if (ci != kMaxId && df2_better_cand(cv, ci, bv, bi)) {
+                bv = cv;
+                bi = ci;
+                bpos = c;
             }
         }
         for (int off = 16; off > 0; off >>= 1) {
             const float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
             const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
-            if (ov > bv || (ov == bv && oi < bi)) {
+            const int32_t op = __shfl_xor_sync(0xFFFFFFFFu, bpos, off);
+            if (oi != kMaxId && df2_better_cand(ov, oi, bv, bi)) {
                 bv = ov;
                 bi = oi;
+                bpos = op;
             }
         }
         if (lane == 0) {
             sm_v[wid] = bv;
             sm_i[wid] = bi;
+            sm_pos[wid] = bpos;
         }
         __syncthreads();
         if (wid == 0) {
-            bv = (lane < nw) ? sm_v[lane] : -1e30f;
-            bi = (lane < nw) ? sm_i[lane] : 0;
+            bv = (lane < kNumWarps) ? sm_v[lane] : kNegInf;
+            bi = (lane < kNumWarps) ? sm_i[lane] : kMaxId;
+            bpos = (lane < kNumWarps) ? sm_pos[lane] : -1;
             for (int off = 16; off > 0; off >>= 1) {
                 const float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
                 const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
-                if (ov > bv || (ov == bv && oi < bi)) {
+                const int32_t op = __shfl_xor_sync(0xFFFFFFFFu, bpos, off);
+                if (oi != kMaxId && df2_better_cand(ov, oi, bv, bi)) {
                     bv = ov;
                     bi = oi;
+                    bpos = op;
                 }
             }
             if (lane == 0) {
-                top_vals[(size_t)m * (size_t)K + (size_t)k] = bv;
-                top_ids[(size_t)m * (size_t)K + (size_t)k] = draft_to_target ? draft_to_target[bi] : bi;
-                row[bi] = __float2bfloat16(-1e30f);
+                out_vals[(size_t)m * (size_t)K + (size_t)k] = (bpos >= 0) ? bv : -1e30f;
+                out_ids[(size_t)m * (size_t)K + (size_t)k] = (bpos >= 0) ? bi : 0;
+                if (bpos >= 0) {
+                    s_v[bpos] = kNegInf;
+                    s_i[bpos] = kMaxId;
+                }
             }
         }
         __syncthreads();
     }
+}
+
+__device__ __forceinline__ double df2_keyed_uniform01_dev(uint64_t seed, uint32_t pos, uint32_t token_id) {
+    uint64_t x = seed ^ (static_cast<uint64_t>(pos) * 0x9e3779b97f4a7c15ULL) ^
+                 (static_cast<uint64_t>(token_id) * 0xbf58476d1ce4e5b9ULL);
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    uint64_t h = x ^ (x >> 31);
+    return (static_cast<double>(h >> 11) + 0.5) * (1.0 / 9007199254740992.0);
 }
 
 __global__ void select_path_kernel(
@@ -606,13 +831,25 @@ __global__ void select_path_kernel(
     DraftTokenDist* __restrict__ out_q,
     int nd,
     int sel_rank,
-    int top_k) {
+    int top_k,
+    const DFlash2SelectParams* __restrict__ sel_params) {
     __shared__ float pv[1024];
     __shared__ float smem[32];
     __shared__ float scs[64];
+    __shared__ int32_t cids[64];
     __shared__ int32_t pred_tok;
 
     const bool use_selector = (sel_rank > 0 && h_sel != nullptr && pred_cb != nullptr && succ_cb != nullptr);
+    const int cand_k = (top_k < 1) ? 1 : ((top_k > 64) ? 64 : top_k);
+    const float inv_temp = sel_params ? sel_params->inv_temp : 0.0f;
+    const float top_p = sel_params ? sel_params->top_p : 1.0f;
+    const int32_t sp_top_k = sel_params ? sel_params->top_k : 0;
+    const float softcap = sel_params ? sel_params->softcap : 0.0f;
+    const float inv_cap = (softcap > 0.0f) ? (1.0f / softcap) : 0.0f;
+    const bool use_keyed = sel_params && (sel_params->use_keyed_coupling != 0);
+    const uint64_t keyed_seed = sel_params ? sel_params->keyed_seed : 0ULL;
+    const uint32_t keyed_base_pos = sel_params ? sel_params->keyed_base_pos : 0u;
+
     if (threadIdx.x == 0) pred_tok = *d_anchor_tok;
     __syncthreads();
 
@@ -625,7 +862,7 @@ __global__ void select_path_kernel(
             }
             __syncthreads();
 
-            for (int k = 0; k < top_k; ++k) {
+            for (int k = 0; k < cand_k; ++k) {
                 const int32_t cid = top_ids[(size_t)pos * (size_t)top_k + (size_t)k];
                 const __nv_bfloat16* sr = succ_cb + (size_t)cid * (size_t)sel_rank;
                 float part = 0.0f;
@@ -634,38 +871,134 @@ __global__ void select_path_kernel(
                 }
                 const float corr = df2_block_sum(part, smem);
                 if (threadIdx.x == 0) {
-                    scs[k] = top_vals[(size_t)pos * (size_t)top_k + (size_t)k] + corr;
+                    const float raw = top_vals[(size_t)pos * (size_t)top_k + (size_t)k] + corr;
+                    scs[k] = (softcap > 0.0f) ? (tanhf(raw * inv_cap) * softcap) : raw;
+                    cids[k] = cid;
                 }
                 __syncthreads();
             }
         } else {
-            if (threadIdx.x < top_k) {
-                scs[threadIdx.x] = top_vals[(size_t)pos * (size_t)top_k + (size_t)threadIdx.x];
+            if (threadIdx.x < cand_k) {
+                const float raw = top_vals[(size_t)pos * (size_t)top_k + (size_t)threadIdx.x];
+                scs[threadIdx.x] = (softcap > 0.0f) ? (tanhf(raw * inv_cap) * softcap) : raw;
+                cids[threadIdx.x] = top_ids[(size_t)pos * (size_t)top_k + (size_t)threadIdx.x];
             }
             __syncthreads();
         }
 
         if (threadIdx.x == 0) {
-            float best_s = scs[0];
-            int32_t best_tok = top_ids[(size_t)pos * (size_t)top_k];
-            for (int k = 1; k < top_k; ++k) {
-                if (scs[k] > best_s) {
-                    best_s = scs[k];
-                    best_tok = top_ids[(size_t)pos * (size_t)top_k + (size_t)k];
-                }
-            }
-            out_drafts[pos] = best_tok;
+            float pre_conf = 0.0f;
             if (out_q) {
-                float sum_e = 0.0f;
-                for (int k = 0; k < top_k; ++k) {
-                    sum_e += expf(scs[k] - best_s);
+                float pre_max = scs[0];
+                for (int k = 1; k < cand_k; ++k) {
+                    if (scs[k] > pre_max) pre_max = scs[k];
                 }
-                out_q[pos].count = 1;
-                out_q[pos].ids[0] = best_tok;
-                out_q[pos].probs[0] = 1.0f;
-                out_q[pos].pre_conf = (sum_e > 0.0f) ? (1.0f / sum_e) : 0.0f;
+                const float conf_scale = (inv_temp > 0.0f) ? inv_temp : 1.0f;
+                float pre_sum = 0.0f;
+                for (int k = 0; k < cand_k; ++k) {
+                    pre_sum += expf((scs[k] - pre_max) * conf_scale);
+                }
+                pre_conf = (pre_sum > 0.0f) ? (1.0f / pre_sum) : 0.0f;
             }
-            pred_tok = best_tok;
+
+            if (inv_temp <= 0.0f) {
+                float best_s = scs[0];
+                int32_t best_tok = cids[0];
+                for (int k = 1; k < cand_k; ++k) {
+                    if (scs[k] > best_s || (scs[k] == best_s && cids[k] < best_tok)) {
+                        best_s = scs[k];
+                        best_tok = cids[k];
+                    }
+                }
+                out_drafts[pos] = best_tok;
+                if (out_q) {
+                    out_q[pos].count = 1;
+                    out_q[pos].ids[0] = best_tok;
+                    out_q[pos].probs[0] = 1.0f;
+                    out_q[pos].pre_conf = pre_conf;
+                }
+                pred_tok = best_tok;
+            } else {
+                for (int i = 1; i < cand_k; ++i) {
+                    const float kv = scs[i];
+                    const int32_t ki = cids[i];
+                    int j = i - 1;
+                    while (j >= 0 && (scs[j] < kv || (scs[j] == kv && cids[j] > ki))) {
+                        scs[j + 1] = scs[j];
+                        cids[j + 1] = cids[j];
+                        --j;
+                    }
+                    scs[j + 1] = kv;
+                    cids[j + 1] = ki;
+                }
+                int keep = (cand_k < 16) ? cand_k : 16;
+                if (sp_top_k > 0 && sp_top_k < keep) keep = sp_top_k;
+                const float max_s = scs[0];
+                float sum_w = 0.0f;
+                for (int k = 0; k < keep; ++k) {
+                    scs[k] = expf((scs[k] - max_s) * inv_temp);
+                    sum_w += scs[k];
+                }
+                if (top_p > 0.0f && top_p < 1.0f && sum_w > 0.0f) {
+                    float cum = 0.0f;
+                    int cut = keep;
+                    for (int k = 0; k < keep; ++k) {
+                        cum += scs[k] / sum_w;
+                        if (cum >= top_p) {
+                            cut = k + 1;
+                            break;
+                        }
+                    }
+                    keep = cut;
+                    sum_w = 0.0f;
+                    for (int k = 0; k < keep; ++k) sum_w += scs[k];
+                }
+                const float inv_sum = (sum_w > 0.0f) ? (1.0f / sum_w) : 1.0f;
+                int32_t chosen = cids[keep - 1];
+                if (use_keyed) {
+                    double best_g = -1e300;
+                    bool found = false;
+                    for (int k = 0; k < keep; ++k) {
+                        const float p = scs[k] * inv_sum;
+                        if (out_q) {
+                            out_q[pos].probs[k] = p;
+                            out_q[pos].ids[k] = cids[k];
+                        }
+                        if (p > 0.0f) {
+                            const double uk = df2_keyed_uniform01_dev(
+                                keyed_seed, keyed_base_pos + static_cast<uint32_t>(pos), static_cast<uint32_t>(cids[k]));
+                            const double g = log(static_cast<double>(p)) - log(-log(uk));
+                            if (!found || g > best_g || (g == best_g && cids[k] < chosen)) {
+                                best_g = g;
+                                chosen = cids[k];
+                                found = true;
+                            }
+                        }
+                    }
+                } else {
+                    const float u = (pos < 16) ? sel_params->u[pos] : 0.5f;
+                    float acc = 0.0f;
+                    bool picked = false;
+                    for (int k = 0; k < keep; ++k) {
+                        const float p = scs[k] * inv_sum;
+                        if (out_q) {
+                            out_q[pos].probs[k] = p;
+                            out_q[pos].ids[k] = cids[k];
+                        }
+                        acc += p;
+                        if (!picked && u < acc) {
+                            chosen = cids[k];
+                            picked = true;
+                        }
+                    }
+                }
+                if (out_q) {
+                    out_q[pos].count = keep;
+                    out_q[pos].pre_conf = pre_conf;
+                }
+                out_drafts[pos] = chosen;
+                pred_tok = chosen;
+            }
         }
         __syncthreads();
     }
@@ -893,8 +1226,10 @@ void launch_topk_f32(
     int M,
     int V,
     int K,
-    cudaStream_t stream) {
-    topk_f32_kernel<<<M, 512, 0, stream>>>(logits, top_vals, top_ids, draft_to_target, M, V, K);
+    cudaStream_t stream,
+    int32_t id_offset) {
+    topk_single_pass_kernel<float><<<M, 256, 0, stream>>>(
+        logits, top_vals, top_ids, draft_to_target, M, V, K, id_offset);
 }
 
 void launch_topk_bf16(
@@ -905,8 +1240,33 @@ void launch_topk_bf16(
     int M,
     int V,
     int K,
+    cudaStream_t stream,
+    int32_t id_offset) {
+    topk_single_pass_kernel<__nv_bfloat16><<<M, 256, 0, stream>>>(
+        logits, top_vals, top_ids, draft_to_target, M, V, K, id_offset);
+}
+
+void launch_pack_topk_f32(
+    const float* top_vals,
+    const int32_t* top_ids,
+    float* packed_out,
+    int total_items,
     cudaStream_t stream) {
-    topk_bf16_kernel<<<M, 512, 0, stream>>>(logits, top_vals, top_ids, draft_to_target, M, V, K);
+    if (total_items <= 0) return;
+    pack_topk_f32_kernel<<<(total_items + 255) / 256, 256, 0, stream>>>(
+        top_vals, top_ids, packed_out, total_items);
+}
+
+void launch_merge_topk_f32(
+    const float* all_packed,
+    float* out_vals,
+    int32_t* out_ids,
+    int M,
+    int K,
+    int tp_size,
+    cudaStream_t stream) {
+    if (M <= 0 || K <= 0 || tp_size <= 0) return;
+    merge_topk_f32_kernel<<<M, 256, 0, stream>>>(all_packed, out_vals, out_ids, M, K, tp_size);
 }
 
 void launch_select_path(
@@ -921,10 +1281,11 @@ void launch_select_path(
     int nd,
     int sel_rank,
     int top_k,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const DFlash2SelectParams* d_sel_params) {
     select_path_kernel<<<1, 256, 0, stream>>>(
         d_anchor_tok, top_vals, top_ids, h_sel, pred_cb, succ_cb,
-        out_drafts, out_q, nd, sel_rank, top_k);
+        out_drafts, out_q, nd, sel_rank, top_k, d_sel_params);
 }
 
 void launch_gather_rows_bf16(

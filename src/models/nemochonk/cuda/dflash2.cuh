@@ -6,9 +6,35 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
+#include <functional>
 #include <string>
+#include <vector>
 
 namespace ink {
+
+struct NemoChonkDf2Nvfp4 {
+    uint8_t* fp4 = nullptr;
+    uint8_t* sc = nullptr;
+};
+
+struct NemoChonkDf2LayerWeights {
+    NemoChonkDf2Nvfp4 q_fp4;
+    NemoChonkDf2Nvfp4 k_fp4;
+    NemoChonkDf2Nvfp4 v_fp4;
+    NemoChonkDf2Nvfp4 o_fp4;
+    NemoChonkDf2Nvfp4 gate_fp4;
+    NemoChonkDf2Nvfp4 up_fp4;
+    NemoChonkDf2Nvfp4 down_fp4;
+    __nv_bfloat16* q_bf16 = nullptr;
+    __nv_bfloat16* k_bf16 = nullptr;
+    __nv_bfloat16* v_bf16 = nullptr;
+    __nv_bfloat16* o_bf16 = nullptr;
+    __nv_bfloat16* gate_bf16 = nullptr;
+    __nv_bfloat16* up_bf16 = nullptr;
+    __nv_bfloat16* down_bf16 = nullptr;
+    __nv_bfloat16* attn_conv_proj = nullptr;
+    __nv_bfloat16* mlp_conv_proj = nullptr;
+};
 
 inline void launch_ncdf_grouped_dyn_conv(
     const __nv_bfloat16* x,
@@ -87,6 +113,10 @@ public:
     bool target_lm_exl3_n_major = false;
     int target_vocab_size = 262144;
     int target_vocab_local = 262144;
+    int target_vocab_start = 0;
+    int tp_size = 1;
+    int tp_rank = 0;
+    bool use_nvfp4 = false;
 
     NemoChonkDFlash2Config cfg;
     int hot_vocab = 65536;
@@ -96,8 +126,18 @@ public:
     bool loaded = false;
     bool use_cuda_graph = true;
 
+    NemoChonkDf2Nvfp4 df2_fc_fp4;
+    __nv_bfloat16* df2_fc_bf16 = nullptr;
+    __nv_bfloat16* df2_sel_hproj = nullptr;
+    std::vector<NemoChonkDf2LayerWeights> nvfp4_layers;
+
     float* d_logits_f32 = nullptr;
     float* d_exl3_xh = nullptr;
+    float* d_local_top_v = nullptr;
+    int32_t* d_local_top_i = nullptr;
+    float* d_topk_send_f32 = nullptr;
+    float* d_topk_all_f32 = nullptr;
+    std::function<void(const float*, float*, size_t, cudaStream_t)> allgather_f32_fn;
 
     ~NemoChonkDFlash2Cuda() = default;
 
@@ -119,7 +159,13 @@ public:
               const uint16_t* lm_exl3_suh = nullptr,
               const uint16_t* lm_exl3_svh = nullptr,
               int lm_exl3_bits = 0,
-              bool lm_exl3_n_major = false);
+              bool lm_exl3_n_major = false,
+              int in_tp_size = 1,
+              int in_tp_rank = 0,
+              int vocab_start = 0,
+              bool draft_nvfp4 = false,
+              std::function<void(__nv_bfloat16*, size_t, cudaStream_t)> allreduce_bf16_fn = nullptr,
+              std::function<void(const float*, float*, size_t, cudaStream_t)> in_allgather_f32_fn = nullptr);
 
     void reset_slot(int slot_id);
     void store_context_kv(const __nv_bfloat16* aux_taps, int aux_stride, int T, int start_pos, int slot_id = 0);
@@ -127,6 +173,9 @@ public:
                      const DFlash2SelectParams* sel_params = nullptr, DraftTokenDist* h_out_q = nullptr);
 
 private:
+    NemoChonkDf2Nvfp4 quant_nvfp4(const __nv_bfloat16* w, int N, int K);
+    void linear_proj(const __nv_bfloat16* X, const __nv_bfloat16* W_bf16, const NemoChonkDf2Nvfp4& W_fp4,
+                     __nv_bfloat16* Y, int M, int N, int K, cudaStream_t st);
     void lm_head_f32(const __nv_bfloat16* X, float* Y, int M, cudaStream_t st);
 };
 

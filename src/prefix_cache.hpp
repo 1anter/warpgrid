@@ -636,12 +636,17 @@ inline double vcap_prior_round_cost_ms(int batch_size, int L, int max_seq_pos = 
 
 class VcapCostTracker {
     AdaptiveKLatencyTracker tracker_;
+    double prior_scale_ = 1.0;
 public:
     explicit VcapCostTracker(double alpha = AdaptiveKLatencyTracker::kDefaultAlpha)
         : tracker_(alpha) {}
 
     double alpha() const { return tracker_.alpha(); }
-    void reset() { tracker_.reset(); }
+    double prior_scale() const { return prior_scale_; }
+    void reset() {
+        tracker_.reset();
+        prior_scale_ = 1.0;
+    }
 
     bool has_entry(int batch_size, int L, int max_seq_pos = 0) const {
         int total_rows = std::max(1, batch_size) * std::max(1, L);
@@ -650,14 +655,21 @@ public:
 
     double cost_ms(int batch_size, int L, int max_seq_pos = 0, int tp_size = 1) const {
         int total_rows = std::max(1, batch_size) * std::max(1, L);
-        double prior = vcap_prior_round_cost_ms(batch_size, L, max_seq_pos, tp_size);
+        double prior = vcap_prior_round_cost_ms(batch_size, L, max_seq_pos, tp_size) * prior_scale_;
         return tracker_.estimate_ms(batch_size, total_rows, adaptive_k_ctx_bucket(max_seq_pos), prior);
     }
 
     double observe(int batch_size, int L, int max_seq_pos, double measured_ms, int tp_size = 1) {
         int total_rows = std::max(1, batch_size) * std::max(1, L);
-        double prior = vcap_prior_round_cost_ms(batch_size, L, max_seq_pos, tp_size);
-        return tracker_.observe(batch_size, total_rows, adaptive_k_ctx_bucket(max_seq_pos), measured_ms, prior);
+        double raw_prior = vcap_prior_round_cost_ms(batch_size, L, max_seq_pos, tp_size);
+        double prior = raw_prior * prior_scale_;
+        double est = tracker_.observe(batch_size, total_rows, adaptive_k_ctx_bucket(max_seq_pos), measured_ms, prior);
+        if (measured_ms > 0.0 && std::isfinite(measured_ms) && raw_prior > 0.0) {
+            double ratio = std::clamp(measured_ms / raw_prior, 0.1, 20.0);
+            double a = tracker_.alpha();
+            prior_scale_ = (1.0 - a) * prior_scale_ + a * ratio;
+        }
+        return est;
     }
 };
 

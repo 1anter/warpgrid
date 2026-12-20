@@ -28517,6 +28517,309 @@ int main(int argc, char** argv) {
             EXPECT_EQ(emitted, "A");
         }
     });
+    run_test("test_dflash2_tp_plan_sharding_and_validation", []() {
+        ink::DFlash2Config cfg = ink::DFlash2Config::nemochonk_defaults();
+        cfg.hidden_size = 5632;
+        cfg.num_heads = 44;
+        cfg.num_kv_heads = 4;
+        cfg.head_dim = 128;
+        cfg.intermediate_size = 22528;
+        cfg.conv_group_size = 16;
+
+        auto p1 = ink::DFlash2TpPlan::make(cfg, 1, 0);
+        EXPECT_EQ(p1.tp_size, 1);
+        EXPECT_EQ(p1.tp_rank, 0);
+        EXPECT_EQ(p1.n_q_heads_start, 0);
+        EXPECT_EQ(p1.n_q_heads_local, 44);
+        EXPECT_EQ(p1.n_kv_heads_start, 0);
+        EXPECT_EQ(p1.n_kv_heads_local, 4);
+        EXPECT_EQ(p1.q_dim_start, 0);
+        EXPECT_EQ(p1.q_dim_local, 5632);
+        EXPECT_EQ(p1.kv_dim_start, 0);
+        EXPECT_EQ(p1.kv_dim_local, 512);
+        EXPECT_EQ(p1.inter_start, 0);
+        EXPECT_EQ(p1.inter_local, 22528);
+
+        auto r0 = ink::DFlash2TpPlan::make(cfg, 2, 0);
+        EXPECT_EQ(r0.tp_size, 2);
+        EXPECT_EQ(r0.tp_rank, 0);
+        EXPECT_EQ(r0.n_q_heads_start, 0);
+        EXPECT_EQ(r0.n_q_heads_local, 22);
+        EXPECT_EQ(r0.n_kv_heads_start, 0);
+        EXPECT_EQ(r0.n_kv_heads_local, 2);
+        EXPECT_EQ(r0.q_dim_start, 0);
+        EXPECT_EQ(r0.q_dim_local, 2816);
+        EXPECT_EQ(r0.kv_dim_start, 0);
+        EXPECT_EQ(r0.kv_dim_local, 256);
+        EXPECT_EQ(r0.inter_start, 0);
+        EXPECT_EQ(r0.inter_local, 11264);
+
+        auto r1 = ink::DFlash2TpPlan::make(cfg, 2, 1);
+        EXPECT_EQ(r1.tp_size, 2);
+        EXPECT_EQ(r1.tp_rank, 1);
+        EXPECT_EQ(r1.n_q_heads_start, 22);
+        EXPECT_EQ(r1.n_q_heads_local, 22);
+        EXPECT_EQ(r1.n_kv_heads_start, 2);
+        EXPECT_EQ(r1.n_kv_heads_local, 2);
+        EXPECT_EQ(r1.q_dim_start, 2816);
+        EXPECT_EQ(r1.q_dim_local, 2816);
+        EXPECT_EQ(r1.kv_dim_start, 256);
+        EXPECT_EQ(r1.kv_dim_local, 256);
+        EXPECT_EQ(r1.inter_start, 11264);
+        EXPECT_EQ(r1.inter_local, 11264);
+
+        auto expect_throws = [](auto&& fn) {
+            bool threw = false;
+            try { fn(); } catch (const std::runtime_error&) { threw = true; }
+            EXPECT_TRUE(threw);
+        };
+        expect_throws([&]() { (void)ink::DFlash2TpPlan::make(cfg, 0, 0); });
+        expect_throws([&]() { (void)ink::DFlash2TpPlan::make(cfg, 2, -1); });
+        expect_throws([&]() { (void)ink::DFlash2TpPlan::make(cfg, 2, 2); });
+        expect_throws([&]() { (void)ink::DFlash2TpPlan::make(cfg, 3, 0); });
+        ink::DFlash2Config bad_q = cfg;
+        bad_q.num_heads = 43;
+        expect_throws([&]() { (void)ink::DFlash2TpPlan::make(bad_q, 2, 0); });
+        ink::DFlash2Config bad_kv = cfg;
+        bad_kv.num_kv_heads = 3;
+        expect_throws([&]() { (void)ink::DFlash2TpPlan::make(bad_kv, 2, 0); });
+        ink::DFlash2Config bad_inter = cfg;
+        bad_inter.intermediate_size = 22529;
+        expect_throws([&]() { (void)ink::DFlash2TpPlan::make(bad_inter, 2, 0); });
+    });
+    run_test("test_dflash2_distributed_topk32_merge_parity", []() {
+        const int V = 262144;
+        const int V_half = V / 2;
+        const int K = 32;
+        const int M = 4;
+        std::vector<float> full_logits((size_t)M * (size_t)V);
+        for (int m = 0; m < M; ++m) {
+            for (int i = 0; i < V; ++i) {
+                full_logits[(size_t)m * (size_t)V + (size_t)i] =
+                    -10.0f + 1e-5f * (float)((i * 131 + m * 997) % 10000);
+            }
+        }
+        for (int k = 0; k < K; ++k) {
+            full_logits[(size_t)0 * (size_t)V + (size_t)(V_half + 100 + k * 7)] = 20.0f - 0.1f * (float)k;
+        }
+        for (int k = 0; k < 16; ++k) {
+            full_logits[(size_t)1 * (size_t)V + (size_t)(500 + k * 13)] = 15.0f - 0.2f * (float)k;
+            full_logits[(size_t)1 * (size_t)V + (size_t)(V_half + 500 + k * 13)] = 15.0f - 0.2f * (float)k;
+        }
+        for (int k = 0; k < 40; ++k) {
+            full_logits[(size_t)2 * (size_t)V + (size_t)(k * 3)] = 12.0f;
+            full_logits[(size_t)2 * (size_t)V + (size_t)(V_half + k * 3)] = 12.0f;
+        }
+        for (int k = 0; k < K; ++k) {
+            full_logits[(size_t)3 * (size_t)V + (size_t)(V - 1 - k)] = 30.0f - 0.05f * (float)k;
+        }
+
+        auto extract_topk = [&](const float* row, int len, int id_offset, float* ov, int32_t* oi) {
+            std::vector<int32_t> ord((size_t)len);
+            for (int i = 0; i < len; ++i) ord[(size_t)i] = i;
+            std::partial_sort(ord.begin(), ord.begin() + K, ord.end(), [&](int32_t a, int32_t b) {
+                if (row[a] != row[b]) return row[a] > row[b];
+                return (a + id_offset) < (b + id_offset);
+            });
+            for (int k = 0; k < K; ++k) {
+                ov[k] = row[ord[(size_t)k]];
+                oi[k] = ord[(size_t)k] + id_offset;
+            }
+        };
+
+        std::vector<float> rank_vals((size_t)2 * (size_t)M * (size_t)K);
+        std::vector<int32_t> rank_ids((size_t)2 * (size_t)M * (size_t)K);
+        for (int r = 0; r < 2; ++r) {
+            for (int m = 0; m < M; ++m) {
+                extract_topk(
+                    full_logits.data() + (size_t)m * (size_t)V + (size_t)r * (size_t)V_half,
+                    V_half,
+                    r * V_half,
+                    rank_vals.data() + ((size_t)r * (size_t)M + (size_t)m) * (size_t)K,
+                    rank_ids.data() + ((size_t)r * (size_t)M + (size_t)m) * (size_t)K);
+            }
+        }
+
+        std::vector<float> merged_vals((size_t)M * (size_t)K);
+        std::vector<int32_t> merged_ids((size_t)M * (size_t)K);
+        ink::dflash2_merge_distributed_topk_host(
+            rank_vals.data(), rank_ids.data(), 2, M, K, merged_vals.data(), merged_ids.data());
+
+        std::vector<float> ref_vals((size_t)K);
+        std::vector<int32_t> ref_ids((size_t)K);
+        for (int m = 0; m < M; ++m) {
+            extract_topk(full_logits.data() + (size_t)m * (size_t)V, V, 0, ref_vals.data(), ref_ids.data());
+            for (int k = 0; k < K; ++k) {
+                EXPECT_EQ(merged_ids[(size_t)m * (size_t)K + (size_t)k], ref_ids[(size_t)k]);
+                EXPECT_TRUE(std::fabs(merged_vals[(size_t)m * (size_t)K + (size_t)k] - ref_vals[(size_t)k]) < 1e-6f);
+            }
+        }
+        EXPECT_TRUE(merged_ids[0] >= V_half);
+        EXPECT_EQ(merged_ids[(size_t)3 * (size_t)K], V - 1);
+    });
+    run_test("test_dflash2_select_path_stochastic_and_greedy_parity", []() {
+        const int nd = 4;
+        const int top_k = 32;
+        const int sel_rank = 16;
+        const int vocab = 64;
+        auto f32_to_bf16 = [](float f) -> uint16_t {
+            uint32_t u = 0;
+            std::memcpy(&u, &f, sizeof(float));
+            return (uint16_t)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+        };
+        std::vector<float> top_vals((size_t)nd * (size_t)top_k);
+        std::vector<int32_t> top_ids((size_t)nd * (size_t)top_k);
+        for (int p = 0; p < nd; ++p) {
+            for (int k = 0; k < top_k; ++k) {
+                top_vals[(size_t)p * (size_t)top_k + (size_t)k] = 5.0f - 0.15f * (float)k;
+                top_ids[(size_t)p * (size_t)top_k + (size_t)k] = (k + p * 3) % vocab;
+            }
+        }
+        std::vector<uint16_t> h_sel((size_t)nd * (size_t)sel_rank);
+        std::vector<uint16_t> pred_cb((size_t)vocab * (size_t)sel_rank);
+        std::vector<uint16_t> succ_cb((size_t)vocab * (size_t)sel_rank);
+        for (size_t i = 0; i < h_sel.size(); ++i) h_sel[i] = f32_to_bf16(0.1f * std::sin((float)i));
+        for (size_t i = 0; i < pred_cb.size(); ++i) {
+            pred_cb[i] = f32_to_bf16(0.1f * std::cos((float)i * 0.3f));
+            succ_cb[i] = f32_to_bf16(0.1f * std::sin((float)i * 0.2f));
+        }
+
+        int32_t greedy_null[4] = {};
+        ink::DraftTokenDist q_null[4] = {};
+        ink::dflash2_select_path_host(
+            7, top_vals.data(), top_ids.data(), h_sel.data(), pred_cb.data(), succ_cb.data(),
+            nd, sel_rank, top_k, greedy_null, q_null, nullptr, nullptr);
+
+        ink::DFlash2SelectParams sp_greedy{};
+        sp_greedy.inv_temp = 0.0f;
+        sp_greedy.top_p = 1.0f;
+        sp_greedy.top_k = 0;
+        int32_t greedy_zero[4] = {};
+        ink::DraftTokenDist q_zero[4] = {};
+        ink::dflash2_select_path_host(
+            7, top_vals.data(), top_ids.data(), h_sel.data(), pred_cb.data(), succ_cb.data(),
+            nd, sel_rank, top_k, greedy_zero, q_zero, nullptr, &sp_greedy);
+
+        for (int p = 0; p < nd; ++p) {
+            EXPECT_EQ(greedy_null[p], greedy_zero[p]);
+            EXPECT_EQ(q_null[p].count, 1);
+            EXPECT_EQ(q_null[p].ids[0], greedy_null[p]);
+            EXPECT_TRUE(std::fabs(q_null[p].probs[0] - 1.0f) < 1e-6f);
+            EXPECT_EQ(q_zero[p].count, 1);
+        }
+
+        ink::DFlash2SelectParams sp_lo{};
+        sp_lo.inv_temp = 1.0f;
+        sp_lo.top_p = 1.0f;
+        sp_lo.top_k = 0;
+        for (int p = 0; p < nd; ++p) sp_lo.u[p] = 0.01f;
+        int32_t sto_lo[4] = {};
+        ink::DraftTokenDist q_lo[4] = {};
+        ink::dflash2_select_path_host(
+            7, top_vals.data(), top_ids.data(), h_sel.data(), pred_cb.data(), succ_cb.data(),
+            nd, sel_rank, top_k, sto_lo, q_lo, nullptr, &sp_lo);
+
+        ink::DFlash2SelectParams sp_hi = sp_lo;
+        for (int p = 0; p < nd; ++p) sp_hi.u[p] = 0.95f;
+        int32_t sto_hi[4] = {};
+        ink::DraftTokenDist q_hi[4] = {};
+        ink::dflash2_select_path_host(
+            7, top_vals.data(), top_ids.data(), h_sel.data(), pred_cb.data(), succ_cb.data(),
+            nd, sel_rank, top_k, sto_hi, q_hi, nullptr, &sp_hi);
+
+        EXPECT_EQ(sto_lo[0], greedy_null[0]);
+        EXPECT_TRUE(sto_hi[0] != sto_lo[0]);
+        for (int p = 0; p < nd; ++p) {
+            EXPECT_TRUE(q_lo[p].count >= 2 && q_lo[p].count <= 16);
+            EXPECT_TRUE(q_lo[p].pre_conf > 0.0f && q_lo[p].pre_conf <= 1.0f);
+            float sum_p = 0.0f;
+            bool found_lo = false;
+            for (int k = 0; k < q_lo[p].count; ++k) {
+                EXPECT_TRUE(q_lo[p].probs[k] > 0.0f);
+                sum_p += q_lo[p].probs[k];
+                if (q_lo[p].ids[k] == sto_lo[p]) found_lo = true;
+            }
+            EXPECT_TRUE(found_lo);
+            EXPECT_TRUE(std::fabs(sum_p - 1.0f) < 1e-5f);
+        }
+
+        ink::DFlash2SelectParams sp_trunc{};
+        sp_trunc.inv_temp = 1.0f;
+        sp_trunc.top_k = 4;
+        sp_trunc.top_p = 0.7f;
+        for (int p = 0; p < nd; ++p) sp_trunc.u[p] = 0.5f;
+        int32_t sto_trunc[4] = {};
+        ink::DraftTokenDist q_trunc[4] = {};
+        ink::dflash2_select_path_host(
+            7, top_vals.data(), top_ids.data(), h_sel.data(), pred_cb.data(), succ_cb.data(),
+            nd, sel_rank, top_k, sto_trunc, q_trunc, nullptr, &sp_trunc);
+        for (int p = 0; p < nd; ++p) {
+            EXPECT_TRUE(q_trunc[p].count >= 1 && q_trunc[p].count <= 4);
+            float sum_p = 0.0f;
+            for (int k = 0; k < q_trunc[p].count; ++k) sum_p += q_trunc[p].probs[k];
+            EXPECT_TRUE(std::fabs(sum_p - 1.0f) < 1e-5f);
+        }
+
+        ink::DFlash2SelectParams sp_keyed{};
+        sp_keyed.inv_temp = 1.0f;
+        sp_keyed.top_p = 1.0f;
+        sp_keyed.top_k = 0;
+        sp_keyed.use_keyed_coupling = 1;
+        sp_keyed.keyed_seed = 0x123456789ABCDEF0ULL;
+        sp_keyed.keyed_base_pos = 42;
+        int32_t k_a[4] = {}, k_b[4] = {};
+        ink::DraftTokenDist q_ka[4] = {};
+        ink::dflash2_select_path_host(
+            7, top_vals.data(), top_ids.data(), h_sel.data(), pred_cb.data(), succ_cb.data(),
+            nd, sel_rank, top_k, k_a, q_ka, nullptr, &sp_keyed);
+        ink::dflash2_select_path_host(
+            7, top_vals.data(), top_ids.data(), h_sel.data(), pred_cb.data(), succ_cb.data(),
+            nd, sel_rank, top_k, k_b, nullptr, nullptr, &sp_keyed);
+        for (int p = 0; p < nd; ++p) {
+            EXPECT_EQ(k_a[p], k_b[p]);
+            EXPECT_TRUE(q_ka[p].count >= 1 && q_ka[p].count <= 16);
+        }
+    });
+    run_test("test_vcap_cost_tracker_prior_scale_422b_no_collapse", []() {
+        ink::VcapCostTracker tracker;
+        EXPECT_TRUE(std::fabs(tracker.prior_scale() - 1.0) < 1e-9);
+        const float confs[7] = {0.86f, 0.80f, 0.74f, 0.68f, 0.62f, 0.56f, 0.50f};
+        const int k_before = ink::select_vcap_verify_k(1, 7, 512, 2048, confs, 7, 512, 2, &tracker);
+        EXPECT_TRUE(k_before >= 4);
+
+        const double raw_l8 = ink::vcap_prior_round_cost_ms(1, 8, 512, 2);
+        const double obs1 = tracker.observe(1, 8, 512, 90.0, 2);
+        EXPECT_TRUE(std::fabs(obs1 - (0.85 * raw_l8 + 0.15 * 90.0)) < 1e-9);
+        EXPECT_TRUE(tracker.prior_scale() > 1.3);
+
+        for (int step = 0; step < 30; ++step) {
+            tracker.observe(1, 8, 512, 90.0, 2);
+        }
+        EXPECT_TRUE(tracker.prior_scale() > 3.0);
+        const double unvisited_l2 = tracker.cost_ms(1, 2, 512, 2);
+        EXPECT_TRUE(unvisited_l2 > 50.0);
+        const int k_after = ink::select_vcap_verify_k(1, 7, 512, 2048, confs, 7, 512, 2, &tracker);
+        EXPECT_TRUE(k_after >= 4);
+
+        const double scale_before_bad = tracker.prior_scale();
+        tracker.observe(1, 8, 512, 0.0, 2);
+        tracker.observe(1, 8, 512, -10.0, 2);
+        tracker.observe(1, 8, 512, std::numeric_limits<double>::quiet_NaN(), 2);
+        tracker.observe(1, 8, 512, std::numeric_limits<double>::infinity(), 2);
+        EXPECT_TRUE(std::fabs(tracker.prior_scale() - scale_before_bad) < 1e-9);
+
+        tracker.reset();
+        EXPECT_TRUE(std::fabs(tracker.prior_scale() - 1.0) < 1e-9);
+
+        const float low_confs[7] = {0.10f, 0.10f, 0.10f, 0.10f, 0.10f, 0.10f, 0.10f};
+        for (int step = 0; step < 20; ++step) {
+            int k_sel = ink::select_vcap_verify_k(1, 7, 512, 2048, low_confs, 7, 512, 2, &tracker);
+            EXPECT_EQ(k_sel, 1);
+            double fast_ms = 0.25 * ink::vcap_prior_round_cost_ms(1, k_sel + 1, 512, 2);
+            tracker.observe(1, k_sel + 1, 512, fast_ms, 2);
+        }
+        EXPECT_TRUE(tracker.prior_scale() < 0.35);
+    });
     run_test("dspark_sampled_chain_merge_topk_topp_parity", []() {
         auto make_shard = [](const std::vector<float>& logits, int vocab_offset, float temp, int top_k) {
             ink::DsparkTopKShardRow row{};

@@ -158,7 +158,8 @@ void launch_topk_f32(
     int M,
     int V,
     int K,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int32_t id_offset = 0);
 
 void launch_topk_bf16(
     __nv_bfloat16* logits,
@@ -168,6 +169,23 @@ void launch_topk_bf16(
     int M,
     int V,
     int K,
+    cudaStream_t stream,
+    int32_t id_offset = 0);
+
+void launch_pack_topk_f32(
+    const float* top_vals,
+    const int32_t* top_ids,
+    float* packed_out,
+    int total_items,
+    cudaStream_t stream);
+
+void launch_merge_topk_f32(
+    const float* all_packed,
+    float* out_vals,
+    int32_t* out_ids,
+    int M,
+    int K,
+    int tp_size,
     cudaStream_t stream);
 
 void launch_select_path(
@@ -182,7 +200,8 @@ void launch_select_path(
     int nd,
     int sel_rank,
     int top_k,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const DFlash2SelectParams* d_sel_params = nullptr);
 
 void launch_gather_rows_bf16(
     const __nv_bfloat16* src,

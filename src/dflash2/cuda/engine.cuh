@@ -51,6 +51,7 @@ struct DFlash2CudaTargetHooks {
                        const __nv_bfloat16*, const __nv_bfloat16*, int32_t*,
                        const DFlash2SelectParams*, DraftTokenDist*, int, int, int, cudaStream_t)> select_path;
     std::function<DFlash2SelectParams(const DFlash2SelectParams*)> resolve_select_params;
+    std::function<void(__nv_bfloat16*, size_t, cudaStream_t)> allreduce_bf16;
 };
 
 struct DFlash2CudaLoadOptions {
@@ -73,6 +74,8 @@ struct DFlash2CudaLoadOptions {
     const __nv_bfloat16* target_embed_bf16 = nullptr;
     const __nv_bfloat16* target_lm_bf16 = nullptr;
     int default_hot_vocab = 65536;
+    int tp_size = 1;
+    int tp_rank = 0;
 };
 
 class DFlash2CudaEngine {
@@ -81,6 +84,7 @@ public:
     cublasHandle_t cublas = nullptr;
     cudaStream_t stream = nullptr;
     DFlash2Config cfg;
+    DFlash2TpPlan tp_plan;
     DFlash2CudaTargetHooks hooks;
 
     const __nv_bfloat16* default_embed_bf16 = nullptr;
@@ -149,6 +153,8 @@ public:
 
     void* gpu_alloc(size_t bytes);
     __nv_bfloat16* load_bf16(const std::string& name);
+    __nv_bfloat16* load_bf16_rows(const std::string& name, int row_start, int row_count, int cols);
+    __nv_bfloat16* load_bf16_cols(const std::string& name, int rows, int full_cols, int col_start, int col_count);
     void bf16_linear(const __nv_bfloat16* X, const __nv_bfloat16* W, __nv_bfloat16* Y, int M, int N, int K);
 
     void load(const DFlash2CudaLoadOptions& opts, DFlash2CudaTargetHooks target_hooks);

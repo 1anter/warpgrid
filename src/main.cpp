@@ -2434,6 +2434,9 @@ int main(int argc, char** argv) {
 #endif
             nmodel.draft_k = (draft_k > 0) ? draft_k : (!dflash2_dir.empty() ? 3 : 0);
             nmodel.fast_fp8 = dense_nvfp4 || head_nvfp4;
+#if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
+            nmodel.draft_nvfp4 = draft_nvfp4;
+#endif
             nmodel.spec_ngram = spec_ngram;
             nmodel.use_cuda_graph = !no_graph;
 #if defined(WARPGRID_METAL)
@@ -2564,6 +2567,9 @@ int main(int argc, char** argv) {
 #endif
             nmodel.draft_k = (draft_k > 0) ? draft_k : (!dflash2_dir.empty() ? 3 : 0);
             nmodel.fast_fp8 = dense_nvfp4 || head_nvfp4;
+#if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
+            nmodel.draft_nvfp4 = draft_nvfp4;
+#endif
             nmodel.spec_ngram = spec_ngram;
             nmodel.use_cuda_graph = !no_graph;
 #ifdef WARPGRID_ROCM

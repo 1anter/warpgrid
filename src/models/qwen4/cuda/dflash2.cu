@@ -260,7 +260,7 @@ void Qwen4DFlash2::load(
     };
     hooks.mlp_forward = [this](int l, const __nv_bfloat16* X, __nv_bfloat16* Y, int B, cudaStream_t st) {
         const auto& lw = layers[(size_t)l];
-        if (use_nvfp4 && lw.gate_up_fp4.fp4 && B <= 8) {
+        if (use_nvfp4 && lw.gate_up_fp4.fp4 && (B <= 8 || lw.gate_proj == nullptr)) {
             linear_proj(X, lw.gate_proj, lw.gate_up_fp4, d_mlp_gu, B, 2 * inter_size, hidden_size, st);
             launch_qwen4_swiglu_stacked(d_mlp_gu, engine.d_mlp_g, B, inter_size, st);
         } else {

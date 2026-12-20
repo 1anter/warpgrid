@@ -141,6 +141,9 @@ struct NemoChonkSlotState {
     cudaGraph_t verify_graphs[17] = {};
     cudaGraphExec_t verify_graph_execs[17] = {};
     bool verify_graph_captured[17] = {};
+    cudaGraph_t verify_logits_graphs[17] = {};
+    cudaGraphExec_t verify_logits_graph_execs[17] = {};
+    bool verify_logits_graph_captured[17] = {};
     cudaGraph_t mtp_draft_graphs[16] = {};
     cudaGraphExec_t mtp_draft_graph_execs[16] = {};
     bool mtp_draft_graph_captured[16] = {};
@@ -160,6 +163,7 @@ public:
     std::string rank_cache_dir;
     std::string mtp_model_dir;
     bool fast_fp8 = false;
+    bool draft_nvfp4 = false;
     bool spec_ngram = false;
     double model_load_s = 0.0;
     uint64_t cold_hits = 0;
@@ -334,6 +338,7 @@ public:
     }
     void forward_verify_greedy_slot(const int32_t* h_tokens, int T, int start_pos, int32_t* h_out_tokens, int slot_id);
     void rollback_conv_states(int accepted_len, int slot_id = 0) override;
+    void execute_df2_commit_local(int count, int start_pos, int slot_id, int aux_tok_offset);
     void commit_dspark_context(int count, int start_pos, int slot_id = 0, int aux_tok_offset = 0) override;
     void commit_dspark_context_batch(const int32_t* counts, const int32_t* start_pos,
                                      const int32_t* slot_ids, const int32_t* aux_tok_offsets, int B) override;

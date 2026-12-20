@@ -274,6 +274,105 @@ inline std::vector<int32_t> dflash2_build_simple_hot_vocab_map(int vocab_size, i
     return ids;
 }
 
+struct DFlash2TpPlan {
+    int tp_size = 1;
+    int tp_rank = 0;
+    int n_q_heads_start = 0;
+    int n_q_heads_local = 0;
+    int n_kv_heads_start = 0;
+    int n_kv_heads_local = 0;
+    int inter_start = 0;
+    int inter_local = 0;
+    int q_dim_start = 0;
+    int q_dim_local = 0;
+    int kv_dim_start = 0;
+    int kv_dim_local = 0;
+
+    static DFlash2TpPlan make(const DFlash2Config& cfg, int tp_size, int tp_rank) {
+        if (tp_size < 1) {
+            throw std::runtime_error("DFlash2TpPlan: tp_size must be >= 1");
+        }
+        if (tp_rank < 0 || tp_rank >= tp_size) {
+            throw std::runtime_error("DFlash2TpPlan: tp_rank out of range");
+        }
+        if (cfg.num_heads <= 0 || (cfg.num_heads % tp_size) != 0) {
+            throw std::runtime_error("DFlash2TpPlan: num_heads not divisible by tp_size");
+        }
+        if (cfg.num_kv_heads <= 0 || (cfg.num_kv_heads % tp_size) != 0) {
+            throw std::runtime_error("DFlash2TpPlan: num_kv_heads not divisible by tp_size");
+        }
+        if ((cfg.num_heads % cfg.num_kv_heads) != 0) {
+            throw std::runtime_error("DFlash2TpPlan: num_heads not divisible by num_kv_heads");
+        }
+        if (cfg.intermediate_size <= 0 || (cfg.intermediate_size % tp_size) != 0) {
+            throw std::runtime_error("DFlash2TpPlan: intermediate_size not divisible by tp_size");
+        }
+        if (cfg.head_dim <= 0) {
+            throw std::runtime_error("DFlash2TpPlan: head_dim must be > 0");
+        }
+        DFlash2TpPlan p;
+        p.tp_size = tp_size;
+        p.tp_rank = tp_rank;
+        p.n_q_heads_local = cfg.num_heads / tp_size;
+        p.n_q_heads_start = tp_rank * p.n_q_heads_local;
+        p.n_kv_heads_local = cfg.num_kv_heads / tp_size;
+        p.n_kv_heads_start = tp_rank * p.n_kv_heads_local;
+        p.inter_local = cfg.intermediate_size / tp_size;
+        p.inter_start = tp_rank * p.inter_local;
+        p.q_dim_local = p.n_q_heads_local * cfg.head_dim;
+        p.q_dim_start = p.n_q_heads_start * cfg.head_dim;
+        p.kv_dim_local = p.n_kv_heads_local * cfg.head_dim;
+        p.kv_dim_start = p.n_kv_heads_start * cfg.head_dim;
+        return p;
+    }
+};
+
+inline void dflash2_merge_distributed_topk_host(
+    const float* all_rank_vals,
+    const int32_t* all_rank_ids,
+    int tp_size,
+    int M,
+    int K,
+    float* out_vals,
+    int32_t* out_ids) {
+    if (tp_size <= 0 || M <= 0 || K <= 0 || !all_rank_vals || !all_rank_ids || !out_vals || !out_ids) return;
+    struct Cand {
+        float v;
+        int32_t id;
+    };
+    std::vector<Cand> cands((size_t)tp_size * (size_t)K);
+    for (int m = 0; m < M; ++m) {
+        size_t idx = 0;
+        for (int r = 0; r < tp_size; ++r) {
+            const size_t base = ((size_t)r * (size_t)M + (size_t)m) * (size_t)K;
+            for (int k = 0; k < K; ++k) {
+                cands[idx++] = {all_rank_vals[base + (size_t)k], all_rank_ids[base + (size_t)k]};
+            }
+        }
+        std::partial_sort(
+            cands.begin(),
+            cands.begin() + K,
+            cands.end(),
+            [](const Cand& a, const Cand& b) {
+                if (a.v != b.v) return a.v > b.v;
+                return a.id < b.id;
+            });
+        for (int k = 0; k < K; ++k) {
+            out_vals[(size_t)m * (size_t)K + (size_t)k] = cands[(size_t)k].v;
+            out_ids[(size_t)m * (size_t)K + (size_t)k] = cands[(size_t)k].id;
+        }
+    }
+}
+
+inline double dflash2_keyed_uniform01_host(uint64_t seed, uint32_t pos, uint32_t token_id) {
+    uint64_t x = seed ^ (static_cast<uint64_t>(pos) * 0x9e3779b97f4a7c15ULL) ^
+                 (static_cast<uint64_t>(token_id) * 0xbf58476d1ce4e5b9ULL);
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    uint64_t h = x ^ (x >> 31);
+    return (static_cast<double>(h >> 11) + 0.5) * (1.0 / 9007199254740992.0);
+}
+
 inline void dflash2_select_path_host(
     int32_t anchor_tok,
     const float* top_vals,
@@ -286,7 +385,8 @@ inline void dflash2_select_path_host(
     int top_k,
     int32_t* out_drafts,
     DraftTokenDist* out_q,
-    std::vector<float>* scratch_pv = nullptr) {
+    std::vector<float>* scratch_pv = nullptr,
+    const DFlash2SelectParams* sel_params = nullptr) {
     auto bf16_f32 = [](uint16_t bits) -> float {
         uint32_t u = (uint32_t)bits << 16;
         float f = 0.0f;
@@ -299,50 +399,162 @@ inline void dflash2_select_path_host(
     if (use_selector && (int)pv.size() < sel_rank) {
         pv.resize((size_t)sel_rank);
     }
-    std::vector<float> scores((size_t)std::max(1, top_k), 0.0f);
+    const int cand_k = std::max(1, top_k);
+    std::vector<float> scores((size_t)cand_k, 0.0f);
+    std::vector<int32_t> cids((size_t)cand_k, 0);
+
+    const float inv_temp = sel_params ? sel_params->inv_temp : 0.0f;
+    const float top_p = sel_params ? sel_params->top_p : 1.0f;
+    const int32_t sp_top_k = sel_params ? sel_params->top_k : 0;
+    const float softcap = sel_params ? sel_params->softcap : 0.0f;
+    const float inv_cap = (softcap > 0.0f) ? (1.0f / softcap) : 0.0f;
+    const bool use_keyed = sel_params && (sel_params->use_keyed_coupling != 0);
+    const uint64_t keyed_seed = sel_params ? sel_params->keyed_seed : 0ULL;
+    const uint32_t keyed_base_pos = sel_params ? sel_params->keyed_base_pos : 0u;
+
     int32_t pred_tok = anchor_tok;
     for (int pos = 0; pos < nd; ++pos) {
-        const float* tv = top_vals + (size_t)pos * (size_t)top_k;
-        const int32_t* ti = top_ids + (size_t)pos * (size_t)top_k;
+        const float* tv = top_vals + (size_t)pos * (size_t)cand_k;
+        const int32_t* ti = top_ids + (size_t)pos * (size_t)cand_k;
         if (use_selector) {
             const uint16_t* pr = pred_cb_bf16 + (size_t)pred_tok * (size_t)sel_rank;
             const uint16_t* hr = h_sel_bf16 + (size_t)pos * (size_t)sel_rank;
             for (int r = 0; r < sel_rank; ++r) {
                 pv[(size_t)r] = bf16_f32(pr[r]) * bf16_f32(hr[r]);
             }
-            for (int k = 0; k < top_k; ++k) {
+            for (int k = 0; k < cand_k; ++k) {
                 const uint16_t* sr = succ_cb_bf16 + (size_t)ti[k] * (size_t)sel_rank;
                 float corr = 0.0f;
                 for (int r = 0; r < sel_rank; ++r) {
                     corr += pv[(size_t)r] * bf16_f32(sr[r]);
                 }
-                scores[(size_t)k] = tv[k] + corr;
+                float raw = tv[k] + corr;
+                scores[(size_t)k] = (softcap > 0.0f) ? (std::tanh(raw * inv_cap) * softcap) : raw;
+                cids[(size_t)k] = ti[k];
             }
         } else {
-            for (int k = 0; k < top_k; ++k) {
-                scores[(size_t)k] = tv[k];
+            for (int k = 0; k < cand_k; ++k) {
+                float raw = tv[k];
+                scores[(size_t)k] = (softcap > 0.0f) ? (std::tanh(raw * inv_cap) * softcap) : raw;
+                cids[(size_t)k] = ti[k];
             }
         }
-        float best_s = scores[0];
-        int32_t best_tok = ti[0];
-        for (int k = 1; k < top_k; ++k) {
-            if (scores[(size_t)k] > best_s) {
-                best_s = scores[(size_t)k];
-                best_tok = ti[k];
-            }
-        }
-        out_drafts[pos] = best_tok;
+
+        float pre_conf = 0.0f;
         if (out_q) {
-            float sum_e = 0.0f;
-            for (int k = 0; k < top_k; ++k) {
-                sum_e += std::exp(scores[(size_t)k] - best_s);
+            float pre_max = scores[0];
+            for (int k = 1; k < cand_k; ++k) {
+                if (scores[(size_t)k] > pre_max) pre_max = scores[(size_t)k];
             }
-            out_q[pos].count = 1;
-            out_q[pos].ids[0] = best_tok;
-            out_q[pos].probs[0] = 1.0f;
-            out_q[pos].pre_conf = (sum_e > 0.0f) ? (1.0f / sum_e) : 0.0f;
+            const float conf_scale = (inv_temp > 0.0f) ? inv_temp : 1.0f;
+            float pre_sum = 0.0f;
+            for (int k = 0; k < cand_k; ++k) {
+                pre_sum += std::exp((scores[(size_t)k] - pre_max) * conf_scale);
+            }
+            pre_conf = (pre_sum > 0.0f) ? (1.0f / pre_sum) : 0.0f;
         }
-        pred_tok = best_tok;
+
+        if (inv_temp <= 0.0f) {
+            float best_s = scores[0];
+            int32_t best_tok = cids[0];
+            for (int k = 1; k < cand_k; ++k) {
+                if (scores[(size_t)k] > best_s || (scores[(size_t)k] == best_s && cids[(size_t)k] < best_tok)) {
+                    best_s = scores[(size_t)k];
+                    best_tok = cids[(size_t)k];
+                }
+            }
+            out_drafts[pos] = best_tok;
+            if (out_q) {
+                out_q[pos].count = 1;
+                out_q[pos].ids[0] = best_tok;
+                out_q[pos].probs[0] = 1.0f;
+                out_q[pos].pre_conf = pre_conf;
+            }
+            pred_tok = best_tok;
+            continue;
+        }
+
+        for (int i = 1; i < cand_k; ++i) {
+            float kv = scores[(size_t)i];
+            int32_t ki = cids[(size_t)i];
+            int j = i - 1;
+            while (j >= 0 && (scores[(size_t)j] < kv || (scores[(size_t)j] == kv && cids[(size_t)j] > ki))) {
+                scores[(size_t)(j + 1)] = scores[(size_t)j];
+                cids[(size_t)(j + 1)] = cids[(size_t)j];
+                --j;
+            }
+            scores[(size_t)(j + 1)] = kv;
+            cids[(size_t)(j + 1)] = ki;
+        }
+
+        int keep = std::min(cand_k, 16);
+        if (sp_top_k > 0 && sp_top_k < keep) keep = sp_top_k;
+        const float max_s = scores[0];
+        float sum_w = 0.0f;
+        for (int k = 0; k < keep; ++k) {
+            scores[(size_t)k] = std::exp((scores[(size_t)k] - max_s) * inv_temp);
+            sum_w += scores[(size_t)k];
+        }
+        if (top_p > 0.0f && top_p < 1.0f && sum_w > 0.0f) {
+            float cum = 0.0f;
+            int cut = keep;
+            for (int k = 0; k < keep; ++k) {
+                cum += scores[(size_t)k] / sum_w;
+                if (cum >= top_p) {
+                    cut = k + 1;
+                    break;
+                }
+            }
+            keep = cut;
+            sum_w = 0.0f;
+            for (int k = 0; k < keep; ++k) sum_w += scores[(size_t)k];
+        }
+
+        const float inv_sum = (sum_w > 0.0f) ? (1.0f / sum_w) : 1.0f;
+        int32_t chosen = cids[(size_t)(keep - 1)];
+        if (use_keyed) {
+            double best_g = -1e300;
+            bool found = false;
+            for (int k = 0; k < keep; ++k) {
+                float p = scores[(size_t)k] * inv_sum;
+                if (out_q) {
+                    out_q[pos].probs[k] = p;
+                    out_q[pos].ids[k] = cids[(size_t)k];
+                }
+                if (p > 0.0f) {
+                    double uk = dflash2_keyed_uniform01_host(
+                        keyed_seed, keyed_base_pos + static_cast<uint32_t>(pos), static_cast<uint32_t>(cids[(size_t)k]));
+                    double g = std::log(static_cast<double>(p)) - std::log(-std::log(uk));
+                    if (!found || g > best_g || (g == best_g && cids[(size_t)k] < chosen)) {
+                        best_g = g;
+                        chosen = cids[(size_t)k];
+                        found = true;
+                    }
+                }
+            }
+        } else {
+            const float u = (pos < 16) ? sel_params->u[pos] : 0.5f;
+            float acc = 0.0f;
+            bool picked = false;
+            for (int k = 0; k < keep; ++k) {
+                float p = scores[(size_t)k] * inv_sum;
+                if (out_q) {
+                    out_q[pos].probs[k] = p;
+                    out_q[pos].ids[k] = cids[(size_t)k];
+                }
+                acc += p;
+                if (!picked && u < acc) {
+                    chosen = cids[(size_t)k];
+                    picked = true;
+                }
+            }
+        }
+        if (out_q) {
+            out_q[pos].count = keep;
+            out_q[pos].pre_conf = pre_conf;
+        }
+        out_drafts[pos] = chosen;
+        pred_tok = chosen;
     }
 }
 

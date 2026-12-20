@@ -54,6 +54,51 @@ __nv_bfloat16* DFlash2CudaEngine::load_bf16(const std::string& name) {
     return ptr;
 }
 
+__nv_bfloat16* DFlash2CudaEngine::load_bf16_rows(
+    const std::string& name, int row_start, int row_count, int cols) {
+    const auto& info = st.info(name);
+    if (info.dtype != "BF16") {
+        throw std::runtime_error("DFlash2CudaEngine: expected BF16 for " + name + ", got " + info.dtype);
+    }
+    const size_t row_bytes = (size_t)cols * sizeof(__nv_bfloat16);
+    const size_t byte_off = (size_t)row_start * row_bytes;
+    const size_t byte_len = (size_t)row_count * row_bytes;
+    if (byte_off + byte_len > info.nbytes) {
+        throw std::runtime_error("DFlash2CudaEngine: row slice out of bounds for " + name);
+    }
+    std::vector<uint8_t> buf(byte_len);
+    st.read_slice(name, byte_off, buf.data(), byte_len);
+    auto* ptr = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(byte_len));
+    DF2_CHECK_CUDA(cudaMemcpy(ptr, buf.data(), byte_len, cudaMemcpyHostToDevice));
+    return ptr;
+}
+
+__nv_bfloat16* DFlash2CudaEngine::load_bf16_cols(
+    const std::string& name, int rows, int full_cols, int col_start, int col_count) {
+    const auto& info = st.info(name);
+    if (info.dtype != "BF16") {
+        throw std::runtime_error("DFlash2CudaEngine: expected BF16 for " + name + ", got " + info.dtype);
+    }
+    const size_t full_row_bytes = (size_t)full_cols * sizeof(__nv_bfloat16);
+    const size_t local_row_bytes = (size_t)col_count * sizeof(__nv_bfloat16);
+    const size_t col_byte_off = (size_t)col_start * sizeof(__nv_bfloat16);
+    if ((size_t)rows * full_row_bytes > info.nbytes || col_start + col_count > full_cols) {
+        throw std::runtime_error("DFlash2CudaEngine: col slice out of bounds for " + name);
+    }
+    std::vector<uint8_t> full(info.nbytes);
+    st.read_into(name, full.data(), full.size());
+    std::vector<uint8_t> local((size_t)rows * local_row_bytes);
+    for (int r = 0; r < rows; ++r) {
+        std::memcpy(
+            local.data() + (size_t)r * local_row_bytes,
+            full.data() + (size_t)r * full_row_bytes + col_byte_off,
+            local_row_bytes);
+    }
+    auto* ptr = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(local.size()));
+    DF2_CHECK_CUDA(cudaMemcpy(ptr, local.data(), local.size(), cudaMemcpyHostToDevice));
+    return ptr;
+}
+
 void DFlash2CudaEngine::bf16_linear(
     const __nv_bfloat16* X, const __nv_bfloat16* W, __nv_bfloat16* Y, int M, int N, int K) {
     const float alpha = 1.0f;
@@ -104,10 +149,17 @@ void DFlash2CudaEngine::load(const DFlash2CudaLoadOptions& opts, DFlash2CudaTarg
         cfg.selector_rank = 0;
     }
 
+    tp_plan = DFlash2TpPlan::make(cfg, opts.tp_size, opts.tp_rank);
+    if (tp_plan.tp_size > 1 && !hooks.allreduce_bf16) {
+        throw std::runtime_error("DFlash2CudaEngine: tp_size > 1 requires hooks.allreduce_bf16");
+    }
+
     const int n_taps = (int)cfg.target_layer_ids.size();
     const int D = cfg.hidden_size;
-    const int q_dim = cfg.num_heads * cfg.head_dim;
-    const int kv_dim = cfg.num_kv_heads * cfg.head_dim;
+    const int q_dim_full = cfg.num_heads * cfg.head_dim;
+    const int q_dim = tp_plan.q_dim_local;
+    const int kv_dim = tp_plan.kv_dim_local;
+    const int inter_local = tp_plan.inter_local;
     const int dyn_dim = cfg.dyn_conv_dim();
 
     df2_hidden_norm = load_bf16("hidden_norm.weight");
@@ -140,13 +192,23 @@ void DFlash2CudaEngine::load(const DFlash2CudaLoadOptions& opts, DFlash2CudaTarg
             }
         }
         if (opts.use_bf16_default_weights) {
-            lw.q_proj = load_bf16(p + "self_attn.q_proj.weight");
-            lw.k_proj = load_bf16(p + "self_attn.k_proj.weight");
-            lw.v_proj = load_bf16(p + "self_attn.v_proj.weight");
-            lw.o_proj = load_bf16(p + "self_attn.o_proj.weight");
-            lw.gate_proj = load_bf16(p + "mlp.gate_proj.weight");
-            lw.up_proj = load_bf16(p + "mlp.up_proj.weight");
-            lw.down_proj = load_bf16(p + "mlp.down_proj.weight");
+            if (tp_plan.tp_size == 1) {
+                lw.q_proj = load_bf16(p + "self_attn.q_proj.weight");
+                lw.k_proj = load_bf16(p + "self_attn.k_proj.weight");
+                lw.v_proj = load_bf16(p + "self_attn.v_proj.weight");
+                lw.o_proj = load_bf16(p + "self_attn.o_proj.weight");
+                lw.gate_proj = load_bf16(p + "mlp.gate_proj.weight");
+                lw.up_proj = load_bf16(p + "mlp.up_proj.weight");
+                lw.down_proj = load_bf16(p + "mlp.down_proj.weight");
+            } else {
+                lw.q_proj = load_bf16_rows(p + "self_attn.q_proj.weight", tp_plan.q_dim_start, q_dim, D);
+                lw.k_proj = load_bf16_rows(p + "self_attn.k_proj.weight", tp_plan.kv_dim_start, kv_dim, D);
+                lw.v_proj = load_bf16_rows(p + "self_attn.v_proj.weight", tp_plan.kv_dim_start, kv_dim, D);
+                lw.o_proj = load_bf16_cols(p + "self_attn.o_proj.weight", D, q_dim_full, tp_plan.q_dim_start, q_dim);
+                lw.gate_proj = load_bf16_rows(p + "mlp.gate_proj.weight", tp_plan.inter_start, inter_local, D);
+                lw.up_proj = load_bf16_rows(p + "mlp.up_proj.weight", tp_plan.inter_start, inter_local, D);
+                lw.down_proj = load_bf16_cols(p + "mlp.down_proj.weight", D, cfg.intermediate_size, tp_plan.inter_start, inter_local);
+            }
         }
     }
 
@@ -201,8 +263,8 @@ void DFlash2CudaEngine::load(const DFlash2CudaLoadOptions& opts, DFlash2CudaTarg
     d_attn_out = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * (size_t)blk * (size_t)q_dim));
     d_proj_out = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * (size_t)blk * (size_t)D));
     if (opts.allocate_default_mlp_scratch) {
-        d_mlp_g = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * (size_t)blk * (size_t)cfg.intermediate_size));
-        d_mlp_u = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * (size_t)blk * (size_t)cfg.intermediate_size));
+        d_mlp_g = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * (size_t)blk * (size_t)inter_local));
+        d_mlp_u = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * (size_t)blk * (size_t)inter_local));
     }
     if (cfg.has_candidate_selector) {
         d_h_sel = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * (size_t)blk * (size_t)cfg.selector_rank));
@@ -230,7 +292,7 @@ void DFlash2CudaEngine::load(const DFlash2CudaLoadOptions& opts, DFlash2CudaTarg
 
 void DFlash2CudaEngine::reset_slot(int slot_id) {
     if (!loaded || slot_id < 0 || slot_id >= max_slots) return;
-    const int kv_dim = cfg.num_kv_heads * cfg.head_dim;
+    const int kv_dim = tp_plan.kv_dim_local;
     for (int l = 0; l < cfg.num_layers; ++l) {
         const int cap = layer_kv_cap[(size_t)l];
         const size_t bytes = sizeof(__nv_bfloat16) * (size_t)cap * (size_t)kv_dim;
@@ -244,7 +306,7 @@ void DFlash2CudaEngine::store_context_kv(
     if (!loaded || T <= 0 || slot_id < 0 || slot_id >= max_slots) return;
     const int n_taps = (int)cfg.target_layer_ids.size();
     const int D = cfg.hidden_size;
-    const int kv_dim = cfg.num_kv_heads * cfg.head_dim;
+    const int kv_dim = tp_plan.kv_dim_local;
     const int chunk_cap = std::max(1, max_ctx_cap);
     for (int off = 0; off < T; off += chunk_cap) {
         const int cur_T = std::min(T - off, chunk_cap);
@@ -269,7 +331,7 @@ void DFlash2CudaEngine::store_context_kv(
                 bf16_linear(d_ctx_norm, lw.v_proj, d_ctx_v, cur_T, kv_dim, D);
             }
             dflash2_cuda::launch_head_norm_rope(
-                d_ctx_k, lw.k_norm, cur_T, cfg.num_kv_heads, cfg.head_dim, cur_start, nullptr,
+                d_ctx_k, lw.k_norm, cur_T, tp_plan.n_kv_heads_local, cfg.head_dim, cur_start, nullptr,
                 cfg.rope_theta, cfg.rms_norm_eps, use_rope, stream);
             __nv_bfloat16* kc = k_cache[(size_t)l] + (size_t)slot_id * (size_t)cap * (size_t)kv_dim;
             __nv_bfloat16* vc = v_cache[(size_t)l] + (size_t)slot_id * (size_t)cap * (size_t)kv_dim;
@@ -319,7 +381,7 @@ void DFlash2CudaEngine::store_context_kv_batch(
     DF2_CHECK_CUDA(cudaMemcpyAsync(d_ctx_slot, h_ctx_slot.data(), sizeof(int32_t) * (size_t)total, cudaMemcpyHostToDevice, stream));
 
     const int n_taps = (int)cfg.target_layer_ids.size();
-    const int kv_dim = cfg.num_kv_heads * cfg.head_dim;
+    const int kv_dim = tp_plan.kv_dim_local;
     dflash2_cuda::launch_concat_taps_batch(aux_taps, aux_stride, d_ctx_aux_idx, d_ctx_cat, total, D, n_taps, stream);
     if (hooks.fc_proj) {
         hooks.fc_proj(d_ctx_cat, d_ctx_fc, total, stream);
@@ -339,7 +401,7 @@ void DFlash2CudaEngine::store_context_kv_batch(
             bf16_linear(d_ctx_norm, lw.v_proj, d_ctx_v, total, kv_dim, D);
         }
         dflash2_cuda::launch_head_norm_rope_batch(
-            d_ctx_k, lw.k_norm, total, cfg.num_kv_heads, cfg.head_dim, d_ctx_pos,
+            d_ctx_k, lw.k_norm, total, tp_plan.n_kv_heads_local, cfg.head_dim, d_ctx_pos,
             cfg.rope_theta, cfg.rms_norm_eps, use_rope, stream);
         dflash2_cuda::launch_store_ring_kv_batch(
             d_ctx_k, d_ctx_v, k_cache[(size_t)l], v_cache[(size_t)l], d_ctx_pos, d_ctx_slot,
@@ -368,8 +430,11 @@ void DFlash2CudaEngine::draft_tokens_batch(
     if (nd <= 0) return;
 
     const int D = cfg.hidden_size;
-    const int q_dim = cfg.num_heads * cfg.head_dim;
-    const int kv_dim = cfg.num_kv_heads * cfg.head_dim;
+    const int q_dim = tp_plan.q_dim_local;
+    const int kv_dim = tp_plan.kv_dim_local;
+    const int inter_local = tp_plan.inter_local;
+    const int n_q_heads_local = tp_plan.n_q_heads_local;
+    const int n_kv_heads_local = tp_plan.n_kv_heads_local;
     const int dyn_dim = cfg.dyn_conv_dim();
     const int K_conv = cfg.conv_kernel_size;
 
@@ -443,9 +508,9 @@ void DFlash2CudaEngine::draft_tokens_batch(
                 }
 
                 dflash2_cuda::launch_head_norm_rope(
-                    d_q, lw.q_norm, B, cfg.num_heads, cfg.head_dim, 0, d_ap, cfg.rope_theta, cfg.rms_norm_eps, use_rope, stream);
+                    d_q, lw.q_norm, B, n_q_heads_local, cfg.head_dim, 0, d_ap, cfg.rope_theta, cfg.rms_norm_eps, use_rope, stream);
                 dflash2_cuda::launch_head_norm_rope(
-                    d_k, lw.k_norm, B, cfg.num_kv_heads, cfg.head_dim, 0, d_ap, cfg.rope_theta, cfg.rms_norm_eps, use_rope, stream);
+                    d_k, lw.k_norm, B, n_kv_heads_local, cfg.head_dim, 0, d_ap, cfg.rope_theta, cfg.rms_norm_eps, use_rope, stream);
 
                 const __nv_bfloat16* kc = k_cache[(size_t)l] + (size_t)slot_id * (size_t)cap * (size_t)kv_dim;
                 const __nv_bfloat16* vc = v_cache[(size_t)l] + (size_t)slot_id * (size_t)cap * (size_t)kv_dim;
@@ -454,13 +519,16 @@ void DFlash2CudaEngine::draft_tokens_batch(
                 } else {
                     dflash2_cuda::launch_block_attn(
                         d_q, d_k, d_v, kc, vc, d_attn_out, d_ap, B, cap, win,
-                        cfg.num_heads, cfg.num_kv_heads, cfg.head_dim, stream);
+                        n_q_heads_local, n_kv_heads_local, cfg.head_dim, stream);
                 }
 
                 if (hooks.o_proj) {
                     hooks.o_proj(l, d_attn_out, d_proj_out, B, stream);
                 } else {
                     bf16_linear(d_attn_out, lw.o_proj, d_proj_out, B, D, q_dim);
+                }
+                if (hooks.allreduce_bf16) {
+                    hooks.allreduce_bf16(d_proj_out, (size_t)B * (size_t)D, stream);
                 }
 
                 const __nv_bfloat16* attn_res_add = d_proj_out;
@@ -487,10 +555,13 @@ void DFlash2CudaEngine::draft_tokens_batch(
                 if (hooks.mlp_forward) {
                     hooks.mlp_forward(l, mlp_in, d_proj_out, B, stream);
                 } else {
-                    bf16_linear(mlp_in, lw.gate_proj, d_mlp_g, B, cfg.intermediate_size, D);
-                    bf16_linear(mlp_in, lw.up_proj, d_mlp_u, B, cfg.intermediate_size, D);
-                    dflash2_cuda::launch_swiglu_inplace(d_mlp_g, d_mlp_u, B * cfg.intermediate_size, stream);
-                    bf16_linear(d_mlp_g, lw.down_proj, d_proj_out, B, D, cfg.intermediate_size);
+                    bf16_linear(mlp_in, lw.gate_proj, d_mlp_g, B, inter_local, D);
+                    bf16_linear(mlp_in, lw.up_proj, d_mlp_u, B, inter_local, D);
+                    dflash2_cuda::launch_swiglu_inplace(d_mlp_g, d_mlp_u, B * inter_local, stream);
+                    bf16_linear(d_mlp_g, lw.down_proj, d_proj_out, B, D, inter_local);
+                }
+                if (hooks.allreduce_bf16) {
+                    hooks.allreduce_bf16(d_proj_out, (size_t)B * (size_t)D, stream);
                 }
 
                 const __nv_bfloat16* mlp_res_add = d_proj_out;
@@ -541,7 +612,7 @@ void DFlash2CudaEngine::draft_tokens_batch(
             } else {
                 dflash2_cuda::launch_select_path(
                     d_at, d_top_v, d_top_i, d_h_sel, df2_sel_pred_cb, df2_sel_succ_cb,
-                    d_dt, d_qo, nd, cfg.has_candidate_selector ? cfg.selector_rank : 0, cfg.selector_top_k, stream);
+                    d_dt, d_qo, nd, cfg.has_candidate_selector ? cfg.selector_rank : 0, cfg.selector_top_k, stream, d_sp);
             }
         };
 
