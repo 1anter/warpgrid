@@ -48,6 +48,23 @@ inline int try_draft_tokens_compat(M& model, int32_t anchor, int pos, int k, int
     }
 }
 
+template <typename M>
+inline bool try_forward_verify_commit_draft_compat(
+    M& model, const int32_t* h_verify_in, int T, int start_pos, int next_B,
+    int32_t* h_verify_out, int32_t* h_next_drafts, float* h_next_probs, int slot_id) {
+    if constexpr (requires {
+        model.forward_verify_commit_draft(
+            h_verify_in, T, start_pos, next_B, h_verify_out, h_next_drafts, h_next_probs, slot_id);
+    }) {
+        return model.forward_verify_commit_draft(
+            h_verify_in, T, start_pos, next_B, h_verify_out, h_next_drafts, h_next_probs, slot_id);
+    } else {
+        (void)model; (void)h_verify_in; (void)T; (void)start_pos; (void)next_B;
+        (void)h_verify_out; (void)h_next_drafts; (void)h_next_probs; (void)slot_id;
+        return false;
+    }
+}
+
 template <typename ModelT>
 class OpenAIServer : public HttpServerBase {
     ModelT& model_;
@@ -112,6 +129,11 @@ class OpenAIServer : public HttpServerBase {
         int32_t last_tok = 0;
         bool dspark_ready = false;
         int dyn_k = 5;
+        bool chain_draft_valid = false;
+        int32_t chain_draft_anchor = 0;
+        int32_t chain_draft_pos = -1;
+        int chain_draft_k = 0;
+        int32_t chain_drafts[kMaxDraftTokens] = {};
         std::atomic<int> spec_steps{0};
         std::atomic<int> spec_drafted{0};
         std::atomic<int> spec_accepted{0};
@@ -1135,7 +1157,16 @@ class OpenAIServer : public HttpServerBase {
                         verify_k = select_vcap_verify_k(1, cur_k, rem, model_.max_batch_tokens, confs, cur_k, r->pos, model_.tp_size, &vcap_cost_tracker);
                     }
                 } else {
-                    verify_k = try_draft_tokens_compat(model_, r->last_tok, r->pos, cur_k, drafts, 0);
+                    if (!need_logits_verify && !r->grammar_active() && r->chain_draft_valid &&
+                        r->chain_draft_anchor == r->last_tok && r->chain_draft_pos == r->pos &&
+                        r->chain_draft_k >= cur_k) {
+                        for (int j = 0; j < cur_k; ++j) drafts[j] = r->chain_drafts[j];
+                        verify_k = cur_k;
+                        r->chain_draft_valid = false;
+                    } else {
+                        r->chain_draft_valid = false;
+                        verify_k = try_draft_tokens_compat(model_, r->last_tok, r->pos, cur_k, drafts, 0);
+                    }
                 }
                 if (r->grammar_active() && verify_k > 0) {
                     int32_t trig = r->grammar->trigger_token_id();
@@ -1161,8 +1192,21 @@ class OpenAIServer : public HttpServerBase {
                 }
                 int acc = 0;
                 int32_t next_tok = 0;
+                bool chained = false;
+                int chained_next_b = 0;
+                int32_t chained_next_drafts[kMaxDraftTokens] = {};
                 if (!need_logits_verify) {
-                    model_.forward_verify_greedy(verify_in, verify_k + 1, r->pos, verify_out);
+                    if (!is_df2 && rem >= verify_k + 1) {
+                        int want_next_b = (rem > verify_k + 1 && !r->grammar_active() &&
+                                           (r->pos + verify_k + cur_k <= model_.max_seq_len)) ? cur_k : 0;
+                        chained = try_forward_verify_commit_draft_compat(
+                            model_, verify_in, verify_k + 1, r->pos, want_next_b,
+                            verify_out, chained_next_drafts, nullptr, r->slot_id);
+                        if (chained) chained_next_b = want_next_b;
+                    }
+                    if (!chained) {
+                        model_.forward_verify_greedy(verify_in, verify_k + 1, r->pos, verify_out);
+                    }
                     for (int j = 0; j < verify_k; ++j) {
                         if (verify_out[j] == drafts[j]) ++acc;
                         else break;
@@ -1184,7 +1228,7 @@ class OpenAIServer : public HttpServerBase {
                     else if (acc <= verify_k - 2 && r->dyn_k > 3) r->dyn_k--;
                 }
                 int emitted = std::min(acc + 1, std::max(1, rem));
-                if (emitted < verify_k + 1) model_.rollback_conv_states(emitted);
+                if (!chained && emitted < verify_k + 1) model_.rollback_conv_states(emitted);
                 if (use_inplace_cache && (r->images.empty() || !r->cache_keys.empty())) {
                     slot_inplace_hwm[r->slot_id] = std::max(slot_inplace_hwm[r->slot_id], r->pos + verify_k + 1);
                     slot_inplace_toks[r->slot_id].insert(
@@ -1192,7 +1236,16 @@ class OpenAIServer : public HttpServerBase {
                         verify_in,
                         verify_in + emitted);
                 }
-                model_.commit_dspark_context(emitted, r->pos);
+                if (!chained) {
+                    model_.commit_dspark_context(emitted, r->pos);
+                }
+                if (chained && chained_next_b > 0 && emitted == acc + 1) {
+                    r->chain_draft_valid = true;
+                    r->chain_draft_anchor = next_tok;
+                    r->chain_draft_pos = r->pos + emitted;
+                    r->chain_draft_k = chained_next_b;
+                    for (int j = 0; j < chained_next_b; ++j) r->chain_drafts[j] = chained_next_drafts[j];
+                }
                 slot_dspark_written[r->slot_id] = r->pos + emitted;
                 if (is_df2) {
                     double round_ms = std::chrono::duration<double, std::milli>(

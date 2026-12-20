@@ -33,10 +33,13 @@ struct NemoChonkLinearWeight {
     uint16_t* exl3_svh = nullptr;
     uint32_t exl3_bits = 0;
     bool exl3_n_major = false;
+    uint8_t* nvfp4 = nullptr;
+    uint8_t* nvfp4_scale = nullptr;
     int rows = 0;
     int cols = 0;
     bool is_mxfp8() const { return fp8 != nullptr && (scale_f32 != nullptr || scale_u8 != nullptr); }
     bool is_exl3() const { return exl3_trellis != nullptr && exl3_bits > 0; }
+    bool is_nvfp4() const { return nvfp4 != nullptr && nvfp4_scale != nullptr; }
 };
 
 struct NemoChonkColdLayerCache {
@@ -118,6 +121,9 @@ struct NemoChonkBlockWeights {
 
 struct NemoChonkMtpWeights {
     bool loaded = false;
+    int num_experts = 0;
+    int e_start = 0;
+    int e_count = 0;
     __nv_bfloat16* norm_e = nullptr;
     __nv_bfloat16* norm_h = nullptr;
     __nv_bfloat16* norm_out = nullptr;
@@ -160,6 +166,22 @@ struct NemoChonkSlotState {
     cudaGraph_t mtp_draft_graphs[16] = {};
     cudaGraphExec_t mtp_draft_graph_execs[16] = {};
     bool mtp_draft_graph_captured[16] = {};
+    cudaGraph_t mtp_chain_graphs[17][16] = {};
+    cudaGraphExec_t mtp_chain_graph_execs[17][16] = {};
+    bool mtp_chain_graph_captured[17][16] = {};
+    __nv_bfloat16** d_gdp_q_arr = nullptr;
+    __nv_bfloat16** d_gdp_k_arr = nullptr;
+    __nv_bfloat16** d_gdp_v_arr = nullptr;
+    float** d_gdp_ssm_arr = nullptr;
+    __nv_bfloat16** d_ckpt_q_arr = nullptr;
+    __nv_bfloat16** d_ckpt_k_arr = nullptr;
+    __nv_bfloat16** d_ckpt_v_arr = nullptr;
+    float** d_ckpt_ssm_arr = nullptr;
+    bool chain_draft_valid = false;
+    int32_t chain_draft_anchor = 0;
+    int32_t chain_draft_pos = -1;
+    int32_t chain_draft_k = 0;
+    int32_t chain_drafts[16] = {};
 };
 
 class NemoChonkModel : public ModelBackend {
@@ -298,6 +320,10 @@ public:
     float* d_exl3_xh = nullptr;
     float* d_exl3_y_f32 = nullptr;
     int32_t* d_mtp_tok = nullptr;
+    int32_t* d_chain_acc = nullptr;
+    int32_t* d_chain_emitted = nullptr;
+    int32_t* d_chain_next_anchor = nullptr;
+    int32_t* d_chain_mtp_pos = nullptr;
     std::vector<int> reap_layer_block_idx;
     unsigned long long* d_reap_hits = nullptr;
     double* d_reap_mass_sum = nullptr;
@@ -360,6 +386,10 @@ public:
         forward_verify_greedy_slot(h_tokens, T, start_pos, h_out_tokens, 0);
     }
     void forward_verify_greedy_slot(const int32_t* h_tokens, int T, int start_pos, int32_t* h_out_tokens, int slot_id);
+    bool forward_verify_commit_draft(
+        const int32_t* h_verify_in, int T, int start_pos, int next_B,
+        int32_t* h_verify_out, int32_t* h_next_drafts,
+        float* h_next_probs, int slot_id = 0) override;
     void rollback_conv_states(int accepted_len, int slot_id = 0) override;
     void execute_df2_commit_local(int count, int start_pos, int slot_id, int aux_tok_offset);
     void commit_dspark_context(int count, int start_pos, int slot_id = 0, int aux_tok_offset = 0) override;
@@ -448,7 +478,8 @@ private:
     void read_cold_experts_parallel(const std::vector<std::pair<off_t, uint8_t*>>& reqs);
     bool resolve_cold_slots(NemoChonkBlockWeights& bw, int tok_offset, int T_sub);
     void run_cold_moe_prefill(NemoChonkBlockWeights& bw, int T);
-    void run_moe_routed_experts(NemoChonkBlockWeights& bw, int T, bool allow_prefill_cold, bool record_reap = true);
+    void run_moe_routed_experts(NemoChonkBlockWeights& bw, int T, bool allow_prefill_cold, bool record_reap = true, int e_start_override = -1, int e_count_override = -1);
+    void maybe_quantize_mtp_nvfp4(NemoChonkLinearWeight& W);
     void copy_local_reap_profile(ReapProfileBuffer& out, bool reset);
     void allreduce_bf16(__nv_bfloat16* dev_buf, size_t count);
     void check_rdma_ok() const;
@@ -458,6 +489,8 @@ private:
     void run_forward_chunk(int T, int start_pos, const int32_t* d_pos_ptr, int slot_id, bool compute_logits, bool need_full_logits, bool save_verify_ckpts = false, bool all_t_logits = false, const int32_t* d_tree_parent_ptr = nullptr, const uint32_t* d_tree_ancestor_mask_ptr = nullptr);
     void run_batch_decode_step(int B, bool need_full_logits);
     void run_mtp_step(int T, int mtp_pos, const int32_t* d_toks, const __nv_bfloat16* d_prev_h, __nv_bfloat16* d_out_h, int32_t* d_out_tok, int slot_id, const int32_t* d_mtp_pos_ptr = nullptr);
+    void run_mtp_kv_commit(int T, int mtp_pos, const int32_t* d_toks, const __nv_bfloat16* d_prev_h, int slot_id, const int32_t* d_mtp_pos_ptr = nullptr);
+    void execute_verify_commit_draft_local(const int32_t* h_verify_in, int T, int start_pos, int next_B, int32_t* h_verify_out, int32_t* h_next_drafts, int slot_id);
     void execute_draft_local(const int32_t* h_prefix, int n_prefix, int anchor_pos, int num_mtp, int32_t* h_out_drafts, int slot_id);
     void execute_verify_local(const int32_t* h_tokens, int T, int start_pos, int32_t* h_out_tokens, int slot_id);
     void execute_verify_logits_local(const int32_t* h_tokens, int T, int start_pos, std::vector<float>* h_logits_flat, int slot_id);

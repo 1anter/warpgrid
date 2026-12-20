@@ -29693,6 +29693,44 @@ int main(int argc, char** argv) {
         ::unlink(path.c_str());
         EXPECT_EQ(ss.str(), tsv);
     });
+    run_test("nemochonk_mtp_expert_plan_and_chain_plan", []() {
+        auto p1 = ink::nemochonk_mtp_expert_plan(512, 304, 1, 0);
+        EXPECT_EQ(p1.num_experts, 512);
+        EXPECT_EQ(p1.e_start, 0);
+        EXPECT_EQ(p1.e_count, 512);
+        EXPECT_EQ(p1.router_logits_width, 512);
+
+        auto p2r0 = ink::nemochonk_mtp_expert_plan(512, 304, 2, 0);
+        auto p2r1 = ink::nemochonk_mtp_expert_plan(512, 304, 2, 1);
+        EXPECT_EQ(p2r0.num_experts, 512);
+        EXPECT_EQ(p2r0.e_start, 0);
+        EXPECT_EQ(p2r0.e_count, 256);
+        EXPECT_EQ(p2r1.e_start, 256);
+        EXPECT_EQ(p2r1.e_count, 256);
+        EXPECT_EQ(p2r0.router_logits_width, 512);
+
+        auto p_inherit = ink::nemochonk_mtp_expert_plan(0, 304, 2, 1);
+        EXPECT_EQ(p_inherit.num_experts, 304);
+        EXPECT_EQ(p_inherit.e_start, 152);
+        EXPECT_EQ(p_inherit.e_count, 152);
+        EXPECT_EQ(p_inherit.router_logits_width, 304);
+
+        auto p_odd0 = ink::nemochonk_mtp_expert_plan(305, 512, 2, 0);
+        auto p_odd1 = ink::nemochonk_mtp_expert_plan(305, 512, 2, 1);
+        EXPECT_EQ(p_odd0.e_start, 0);
+        EXPECT_EQ(p_odd0.e_count, 153);
+        EXPECT_EQ(p_odd1.e_start, 153);
+        EXPECT_EQ(p_odd1.e_count, 152);
+        EXPECT_EQ(p_odd0.router_logits_width, 512);
+
+        EXPECT_EQ(ink::nemochonk_mtp_chain_next_b(100, 4, 3, 1024), 3);
+        EXPECT_EQ(ink::nemochonk_mtp_chain_next_b(1018, 4, 3, 1024), 3);
+        EXPECT_EQ(ink::nemochonk_mtp_chain_next_b(1019, 4, 3, 1024), 2);
+        EXPECT_EQ(ink::nemochonk_mtp_chain_next_b(1020, 4, 3, 1024), 1);
+        EXPECT_EQ(ink::nemochonk_mtp_chain_next_b(1021, 4, 3, 1024), 0);
+        EXPECT_EQ(ink::nemochonk_mtp_chain_next_b(100, 1, 3, 1024), 0);
+        EXPECT_EQ(ink::nemochonk_mtp_chain_next_b(100, 4, 0, 1024), 0);
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

@@ -1263,4 +1263,41 @@ inline NemoChonkMetalPrefixCachePlan nemochonk_plan_metal_prefix_cache(
     return out;
 }
 
+struct NemoChonkMtpExpertPlan {
+    int num_experts = 0;
+    int e_start = 0;
+    int e_count = 0;
+    int router_logits_width = 0;
+};
+
+inline NemoChonkMtpExpertPlan nemochonk_mtp_expert_plan(
+    int mtp_num_experts,
+    int target_num_experts,
+    int tp_size,
+    int tp_rank) {
+    NemoChonkMtpExpertPlan out{};
+    const int n_exp = (mtp_num_experts > 0) ? mtp_num_experts : std::max(0, target_num_experts);
+    const int ts = std::max(1, tp_size);
+    const int tr = std::clamp(tp_rank, 0, ts - 1);
+    const int base = n_exp / ts;
+    const int rem = n_exp % ts;
+    out.num_experts = n_exp;
+    out.e_count = base + (tr < rem ? 1 : 0);
+    out.e_start = tr * base + std::min(tr, rem);
+    out.router_logits_width = std::max(std::max(0, target_num_experts), n_exp);
+    return out;
+}
+
+inline int nemochonk_mtp_chain_next_b(
+    int start_pos,
+    int verify_t,
+    int requested_next_b,
+    int max_seq_len) {
+    if (verify_t < 2 || requested_next_b <= 0 || max_seq_len <= 0 || start_pos < 0) return 0;
+    const int k = verify_t - 1;
+    const int room = max_seq_len - (start_pos + k);
+    if (room <= 0) return 0;
+    return std::min(requested_next_b, room);
+}
+
 }

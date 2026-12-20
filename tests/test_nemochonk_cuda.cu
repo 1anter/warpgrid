@@ -1704,6 +1704,187 @@ static void test_dsa_tree_indexer_masking() {
     ++g_pass;
 }
 
+static void test_mtp_greedy_accept_setup_and_gdp_rollback() {
+    const int T = 4;
+    const int next_B = 3;
+    const int D = 64;
+    const int num_gdp = 3;
+    const int q_elems = 16;
+    const int k_elems = 24;
+    const int v_elems = 24;
+    const int ssm_elems = 32;
+
+    int32_t *d_tok_ids = nullptr, *d_verify_argmax = nullptr, *d_verify_pos = nullptr;
+    int32_t *d_acc = nullptr, *d_emitted = nullptr, *d_next_anchor = nullptr, *d_next_mtp_pos = nullptr;
+    __nv_bfloat16 *d_verify_h = nullptr, *d_last_h = nullptr;
+    CHECK_CUDA(cudaMalloc(&d_tok_ids, T * sizeof(int32_t)));
+    CHECK_CUDA(cudaMalloc(&d_verify_argmax, T * sizeof(int32_t)));
+    CHECK_CUDA(cudaMalloc(&d_verify_pos, sizeof(int32_t)));
+    CHECK_CUDA(cudaMalloc(&d_acc, sizeof(int32_t)));
+    CHECK_CUDA(cudaMalloc(&d_emitted, sizeof(int32_t)));
+    CHECK_CUDA(cudaMalloc(&d_next_anchor, sizeof(int32_t)));
+    CHECK_CUDA(cudaMalloc(&d_next_mtp_pos, next_B * sizeof(int32_t)));
+    CHECK_CUDA(cudaMalloc(&d_verify_h, T * D * sizeof(__nv_bfloat16)));
+    CHECK_CUDA(cudaMalloc(&d_last_h, D * sizeof(__nv_bfloat16)));
+
+    std::vector<__nv_bfloat16> h_vh(T * D);
+    for (int t = 0; t < T; ++t) {
+        for (int d = 0; d < D; ++d) {
+            h_vh[t * D + d] = f32_to_bf16((float)(t + 1) * 10.0f + (float)d * 0.25f);
+        }
+    }
+    CHECK_CUDA(cudaMemcpy(d_verify_h, h_vh.data(), h_vh.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+
+    std::vector<__nv_bfloat16*> gdp_q(num_gdp), gdp_k(num_gdp), gdp_v(num_gdp);
+    std::vector<__nv_bfloat16*> ckpt_q(num_gdp), ckpt_k(num_gdp), ckpt_v(num_gdp);
+    std::vector<float*> gdp_ssm(num_gdp), ckpt_ssm(num_gdp);
+    for (int g = 0; g < num_gdp; ++g) {
+        CHECK_CUDA(cudaMalloc(&gdp_q[g], q_elems * sizeof(__nv_bfloat16)));
+        CHECK_CUDA(cudaMalloc(&gdp_k[g], k_elems * sizeof(__nv_bfloat16)));
+        CHECK_CUDA(cudaMalloc(&gdp_v[g], v_elems * sizeof(__nv_bfloat16)));
+        CHECK_CUDA(cudaMalloc(&gdp_ssm[g], ssm_elems * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&ckpt_q[g], T * q_elems * sizeof(__nv_bfloat16)));
+        CHECK_CUDA(cudaMalloc(&ckpt_k[g], T * k_elems * sizeof(__nv_bfloat16)));
+        CHECK_CUDA(cudaMalloc(&ckpt_v[g], T * v_elems * sizeof(__nv_bfloat16)));
+        CHECK_CUDA(cudaMalloc(&ckpt_ssm[g], T * ssm_elems * sizeof(float)));
+
+        std::vector<__nv_bfloat16> cq(T * q_elems), ck(T * k_elems), cv(T * v_elems);
+        std::vector<float> cs(T * ssm_elems);
+        for (int t = 0; t < T; ++t) {
+            for (int i = 0; i < q_elems; ++i) cq[t * q_elems + i] = f32_to_bf16((float)(g * 100 + t * 10 + i));
+            for (int i = 0; i < k_elems; ++i) ck[t * k_elems + i] = f32_to_bf16((float)(g * 100 + t * 10 + i) + 0.5f);
+            for (int i = 0; i < v_elems; ++i) cv[t * v_elems + i] = f32_to_bf16((float)(g * 100 + t * 10 + i) - 0.5f);
+            for (int i = 0; i < ssm_elems; ++i) cs[t * ssm_elems + i] = (float)(g * 1000 + t * 100 + i) * 0.125f;
+        }
+        CHECK_CUDA(cudaMemcpy(ckpt_q[g], cq.data(), cq.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(ckpt_k[g], ck.data(), ck.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(ckpt_v[g], cv.data(), cv.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(ckpt_ssm[g], cs.data(), cs.size() * sizeof(float), cudaMemcpyHostToDevice));
+    }
+
+    __nv_bfloat16 **d_gq = nullptr, **d_gk = nullptr, **d_gv = nullptr;
+    __nv_bfloat16 **d_cq = nullptr, **d_ck = nullptr, **d_cv = nullptr;
+    float **d_gs = nullptr, **d_cs = nullptr;
+    CHECK_CUDA(cudaMalloc(&d_gq, num_gdp * sizeof(__nv_bfloat16*)));
+    CHECK_CUDA(cudaMalloc(&d_gk, num_gdp * sizeof(__nv_bfloat16*)));
+    CHECK_CUDA(cudaMalloc(&d_gv, num_gdp * sizeof(__nv_bfloat16*)));
+    CHECK_CUDA(cudaMalloc(&d_cq, num_gdp * sizeof(__nv_bfloat16*)));
+    CHECK_CUDA(cudaMalloc(&d_ck, num_gdp * sizeof(__nv_bfloat16*)));
+    CHECK_CUDA(cudaMalloc(&d_cv, num_gdp * sizeof(__nv_bfloat16*)));
+    CHECK_CUDA(cudaMalloc(&d_gs, num_gdp * sizeof(float*)));
+    CHECK_CUDA(cudaMalloc(&d_cs, num_gdp * sizeof(float*)));
+    CHECK_CUDA(cudaMemcpy(d_gq, gdp_q.data(), num_gdp * sizeof(__nv_bfloat16*), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_gk, gdp_k.data(), num_gdp * sizeof(__nv_bfloat16*), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_gv, gdp_v.data(), num_gdp * sizeof(__nv_bfloat16*), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_cq, ckpt_q.data(), num_gdp * sizeof(__nv_bfloat16*), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_ck, ckpt_k.data(), num_gdp * sizeof(__nv_bfloat16*), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_cv, ckpt_v.data(), num_gdp * sizeof(__nv_bfloat16*), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_gs, gdp_ssm.data(), num_gdp * sizeof(float*), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_cs, ckpt_ssm.data(), num_gdp * sizeof(float*), cudaMemcpyHostToDevice));
+
+    cudaStream_t st = nullptr;
+    CHECK_CUDA(cudaStreamCreate(&st));
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    CHECK_CUDA(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+    ink::launch_nemochonk_mtp_greedy_accept_and_setup(
+        d_tok_ids, d_verify_argmax, d_verify_pos, d_verify_h,
+        d_acc, d_emitted, d_next_anchor, d_next_mtp_pos, d_last_h,
+        T, next_B, D, st);
+    ink::launch_nemochonk_gdp_rollback_from_device(
+        d_acc, T, num_gdp,
+        d_gq, d_cq, q_elems,
+        d_gk, d_ck, k_elems,
+        d_gv, d_cv, v_elems,
+        d_gs, d_cs, ssm_elems, st);
+    CHECK_CUDA(cudaStreamEndCapture(st, &graph));
+    CHECK_CUDA(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+
+    for (int want_acc = 0; want_acc <= T - 1; ++want_acc) {
+        int32_t h_tok[T] = {10, 20, 30, 40};
+        int32_t h_arg[T] = {99, 98, 97, 96};
+        for (int j = 0; j < want_acc; ++j) h_arg[j] = h_tok[j + 1];
+        int32_t start_pos = 50 + want_acc * 7;
+
+        for (int g = 0; g < num_gdp; ++g) {
+            std::vector<__nv_bfloat16> zq(q_elems, f32_to_bf16(-7.0f));
+            std::vector<__nv_bfloat16> zk(k_elems, f32_to_bf16(-8.0f));
+            std::vector<__nv_bfloat16> zv(v_elems, f32_to_bf16(-9.0f));
+            std::vector<float> zs(ssm_elems, -11.0f);
+            CHECK_CUDA(cudaMemcpy(gdp_q[g], zq.data(), q_elems * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(gdp_k[g], zk.data(), k_elems * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(gdp_v[g], zv.data(), v_elems * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(gdp_ssm[g], zs.data(), ssm_elems * sizeof(float), cudaMemcpyHostToDevice));
+        }
+
+        CHECK_CUDA(cudaMemcpyAsync(d_tok_ids, h_tok, T * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+        CHECK_CUDA(cudaMemcpyAsync(d_verify_argmax, h_arg, T * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+        CHECK_CUDA(cudaMemcpyAsync(d_verify_pos, &start_pos, sizeof(int32_t), cudaMemcpyHostToDevice, st));
+        CHECK_CUDA(cudaGraphLaunch(exec, st));
+        CHECK_CUDA(cudaStreamSynchronize(st));
+
+        int32_t got_acc = -1, got_em = -1, got_anc = -1;
+        int32_t got_pos[next_B] = {};
+        std::vector<__nv_bfloat16> got_lh(D);
+        CHECK_CUDA(cudaMemcpy(&got_acc, d_acc, sizeof(int32_t), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(&got_em, d_emitted, sizeof(int32_t), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(&got_anc, d_next_anchor, sizeof(int32_t), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(got_pos, d_next_mtp_pos, next_B * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(got_lh.data(), d_last_h, D * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+
+        if (got_acc != want_acc || got_em != want_acc + 1 || got_anc != h_arg[want_acc]) {
+            fprintf(stderr, "FAIL mtp_chain_accept want_acc=%d got_acc=%d got_em=%d got_anc=%d\n",
+                    want_acc, got_acc, got_em, got_anc);
+            ++g_fail;
+            return;
+        }
+        for (int i = 0; i < next_B; ++i) {
+            int32_t exp_p = start_pos + want_acc + i;
+            if (got_pos[i] != exp_p) {
+                fprintf(stderr, "FAIL mtp_chain_pos want_acc=%d i=%d got=%d exp=%d\n",
+                        want_acc, i, got_pos[i], exp_p);
+                ++g_fail;
+                return;
+            }
+        }
+        for (int d = 0; d < D; ++d) {
+            EXPECT_CLOSE(bf16_to_f32(got_lh[d]), bf16_to_f32(h_vh[want_acc * D + d]), 1e-4f, "mtp_last_h");
+        }
+        for (int g = 0; g < num_gdp; ++g) {
+            std::vector<__nv_bfloat16> gq(q_elems), gk(k_elems), gv(v_elems);
+            std::vector<float> gs(ssm_elems);
+            CHECK_CUDA(cudaMemcpy(gq.data(), gdp_q[g], q_elems * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(gk.data(), gdp_k[g], k_elems * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(gv.data(), gdp_v[g], v_elems * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(gs.data(), gdp_ssm[g], ssm_elems * sizeof(float), cudaMemcpyDeviceToHost));
+            if (want_acc == T - 1) {
+                EXPECT_CLOSE(bf16_to_f32(gq[0]), -7.0f, 1e-4f, "rb_noop_q");
+                EXPECT_CLOSE(gs[0], -11.0f, 1e-4f, "rb_noop_s");
+            } else {
+                EXPECT_CLOSE(bf16_to_f32(gq[3]), bf16_to_f32(f32_to_bf16((float)(g * 100 + want_acc * 10 + 3))), 1e-4f, "rb_q");
+                EXPECT_CLOSE(bf16_to_f32(gk[5]), bf16_to_f32(f32_to_bf16((float)(g * 100 + want_acc * 10 + 5) + 0.5f)), 1e-4f, "rb_k");
+                EXPECT_CLOSE(bf16_to_f32(gv[7]), bf16_to_f32(f32_to_bf16((float)(g * 100 + want_acc * 10 + 7) - 0.5f)), 1e-4f, "rb_v");
+                EXPECT_CLOSE(gs[9], (float)(g * 1000 + want_acc * 100 + 9) * 0.125f, 1e-4f, "rb_s");
+            }
+        }
+    }
+
+    cudaGraphExecDestroy(exec);
+    cudaGraphDestroy(graph);
+    cudaStreamDestroy(st);
+    for (int g = 0; g < num_gdp; ++g) {
+        cudaFree(gdp_q[g]); cudaFree(gdp_k[g]); cudaFree(gdp_v[g]); cudaFree(gdp_ssm[g]);
+        cudaFree(ckpt_q[g]); cudaFree(ckpt_k[g]); cudaFree(ckpt_v[g]); cudaFree(ckpt_ssm[g]);
+    }
+    cudaFree(d_gq); cudaFree(d_gk); cudaFree(d_gv); cudaFree(d_gs);
+    cudaFree(d_cq); cudaFree(d_ck); cudaFree(d_cv); cudaFree(d_cs);
+    cudaFree(d_tok_ids); cudaFree(d_verify_argmax); cudaFree(d_verify_pos);
+    cudaFree(d_acc); cudaFree(d_emitted); cudaFree(d_next_anchor); cudaFree(d_next_mtp_pos);
+    cudaFree(d_verify_h); cudaFree(d_last_h);
+    printf("[PASS] test_mtp_greedy_accept_setup_and_gdp_rollback\n");
+    ++g_pass;
+}
+
 int main() {
     test_wide_residual();
     test_gdp_kernels();
@@ -1719,6 +1900,7 @@ int main() {
     test_shared_dflash2_cuda_select_and_remapped_topk();
     test_gdp_tree_conv1d_and_recurrence_parity();
     test_dsa_tree_indexer_masking();
+    test_mtp_greedy_accept_setup_and_gdp_rollback();
     printf("NemoChonk CUDA kernel tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

@@ -3068,4 +3068,130 @@ void launch_nemochonk_reap_accum_and_reduce(
         expert_out, moe_ids, moe_wts, y_lat, T, topk, D_lat, e_start, e_count);
 }
 
+__global__ void nemochonk_mtp_greedy_accept_and_setup_kernel(
+    const int32_t* __restrict__ d_tok_ids,
+    const int32_t* __restrict__ d_verify_argmax,
+    const int32_t* __restrict__ d_verify_pos,
+    const __nv_bfloat16* __restrict__ d_verify_h,
+    int32_t* __restrict__ d_acc,
+    int32_t* __restrict__ d_emitted,
+    int32_t* __restrict__ d_next_anchor,
+    int32_t* __restrict__ d_next_mtp_pos,
+    __nv_bfloat16* __restrict__ d_last_hidden,
+    int T,
+    int next_B,
+    int D) {
+    __shared__ int s_acc;
+    if (threadIdx.x == 0) {
+        int acc = 0;
+        const int k = T - 1;
+        while (acc < k && d_verify_argmax[acc] == d_tok_ids[acc + 1]) {
+            ++acc;
+        }
+        const int emitted = acc + 1;
+        const int32_t next_anchor = d_verify_argmax[acc];
+        const int32_t start_pos = d_verify_pos[0];
+        const int32_t next_anchor_pos = start_pos + emitted;
+        d_acc[0] = acc;
+        d_emitted[0] = emitted;
+        d_next_anchor[0] = next_anchor;
+        for (int i = 0; i < next_B; ++i) {
+            int32_t p = next_anchor_pos - 1 + i;
+            d_next_mtp_pos[i] = (p > 0) ? p : 0;
+        }
+        s_acc = acc;
+    }
+    __syncthreads();
+    const int acc = s_acc;
+    const __nv_bfloat16* src = d_verify_h + (int64_t)acc * (int64_t)D;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        d_last_hidden[d] = src[d];
+    }
+}
+
+void launch_nemochonk_mtp_greedy_accept_and_setup(
+    const int32_t* d_tok_ids,
+    const int32_t* d_verify_argmax,
+    const int32_t* d_verify_pos,
+    const __nv_bfloat16* d_verify_h,
+    int32_t* d_acc,
+    int32_t* d_emitted,
+    int32_t* d_next_anchor,
+    int32_t* d_next_mtp_pos,
+    __nv_bfloat16* d_last_hidden,
+    int T,
+    int next_B,
+    int D,
+    cudaStream_t stream) {
+    if (T <= 0 || D <= 0) return;
+    nemochonk_mtp_greedy_accept_and_setup_kernel<<<1, 256, 0, stream>>>(
+        d_tok_ids, d_verify_argmax, d_verify_pos, d_verify_h,
+        d_acc, d_emitted, d_next_anchor, d_next_mtp_pos, d_last_hidden,
+        T, next_B, D);
+}
+
+__global__ void nemochonk_gdp_rollback_from_device_kernel(
+    const int32_t* __restrict__ d_acc,
+    int T,
+    __nv_bfloat16* const* __restrict__ d_gdp_q,
+    const __nv_bfloat16* const* __restrict__ d_ckpt_q,
+    int q_elems,
+    __nv_bfloat16* const* __restrict__ d_gdp_k,
+    const __nv_bfloat16* const* __restrict__ d_ckpt_k,
+    int k_elems,
+    __nv_bfloat16* const* __restrict__ d_gdp_v,
+    const __nv_bfloat16* const* __restrict__ d_ckpt_v,
+    int v_elems,
+    float* const* __restrict__ d_gdp_ssm,
+    const float* const* __restrict__ d_ckpt_ssm,
+    int ssm_elems) {
+    const int acc = d_acc[0];
+    if (acc < 0 || acc >= T - 1) return;
+    const int g = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int bdim = blockDim.x;
+
+    __nv_bfloat16* dq = d_gdp_q[g];
+    const __nv_bfloat16* sq = d_ckpt_q[g] + (int64_t)acc * (int64_t)q_elems;
+    for (int i = tid; i < q_elems; i += bdim) dq[i] = sq[i];
+
+    __nv_bfloat16* dk = d_gdp_k[g];
+    const __nv_bfloat16* sk = d_ckpt_k[g] + (int64_t)acc * (int64_t)k_elems;
+    for (int i = tid; i < k_elems; i += bdim) dk[i] = sk[i];
+
+    __nv_bfloat16* dv = d_gdp_v[g];
+    const __nv_bfloat16* sv = d_ckpt_v[g] + (int64_t)acc * (int64_t)v_elems;
+    for (int i = tid; i < v_elems; i += bdim) dv[i] = sv[i];
+
+    float* ds = d_gdp_ssm[g];
+    const float* ss = d_ckpt_ssm[g] + (int64_t)acc * (int64_t)ssm_elems;
+    for (int i = tid; i < ssm_elems; i += bdim) ds[i] = ss[i];
+}
+
+void launch_nemochonk_gdp_rollback_from_device(
+    const int32_t* d_acc,
+    int T,
+    int num_gdp_blocks,
+    __nv_bfloat16* const* d_gdp_q,
+    const __nv_bfloat16* const* d_ckpt_q,
+    int q_elems,
+    __nv_bfloat16* const* d_gdp_k,
+    const __nv_bfloat16* const* d_ckpt_k,
+    int k_elems,
+    __nv_bfloat16* const* d_gdp_v,
+    const __nv_bfloat16* const* d_ckpt_v,
+    int v_elems,
+    float* const* d_gdp_ssm,
+    const float* const* d_ckpt_ssm,
+    int ssm_elems,
+    cudaStream_t stream) {
+    if (num_gdp_blocks <= 0 || T <= 1) return;
+    nemochonk_gdp_rollback_from_device_kernel<<<num_gdp_blocks, 256, 0, stream>>>(
+        d_acc, T,
+        d_gdp_q, d_ckpt_q, q_elems,
+        d_gdp_k, d_ckpt_k, k_elems,
+        d_gdp_v, d_ckpt_v, v_elems,
+        d_gdp_ssm, d_ckpt_ssm, ssm_elems);
+}
+
 }

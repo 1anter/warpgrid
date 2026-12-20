@@ -402,4 +402,37 @@ void launch_nemochonk_reap_accum_and_reduce(
     int e_count,
     cudaStream_t stream);
 
+void launch_nemochonk_mtp_greedy_accept_and_setup(
+    const int32_t* d_tok_ids,
+    const int32_t* d_verify_argmax,
+    const int32_t* d_verify_pos,
+    const __nv_bfloat16* d_verify_h,
+    int32_t* d_acc,
+    int32_t* d_emitted,
+    int32_t* d_next_anchor,
+    int32_t* d_next_mtp_pos,
+    __nv_bfloat16* d_last_hidden,
+    int T,
+    int next_B,
+    int D,
+    cudaStream_t stream);
+
+void launch_nemochonk_gdp_rollback_from_device(
+    const int32_t* d_acc,
+    int T,
+    int num_gdp_blocks,
+    __nv_bfloat16* const* d_gdp_q,
+    const __nv_bfloat16* const* d_ckpt_q,
+    int q_elems,
+    __nv_bfloat16* const* d_gdp_k,
+    const __nv_bfloat16* const* d_ckpt_k,
+    int k_elems,
+    __nv_bfloat16* const* d_gdp_v,
+    const __nv_bfloat16* const* d_ckpt_v,
+    int v_elems,
+    float* const* d_gdp_ssm,
+    const float* const* d_ckpt_ssm,
+    int ssm_elems,
+    cudaStream_t stream);
+
 }
