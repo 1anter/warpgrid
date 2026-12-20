@@ -1231,6 +1231,8 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
     d_moe_ids = reinterpret_cast<int32_t*>(gpu_alloc((size_t)Tmax * cfg.moe.num_experts_per_tok * sizeof(int32_t)));
     d_moe_slot_ids = reinterpret_cast<int32_t*>(gpu_alloc((size_t)Tmax * cfg.moe.num_experts_per_tok * sizeof(int32_t)));
     d_moe_exp_offsets = reinterpret_cast<int32_t*>(gpu_alloc((size_t)(cfg.moe.num_experts + 1) * sizeof(int32_t)));
+    d_moe_active_experts = reinterpret_cast<int32_t*>(gpu_alloc((size_t)cfg.moe.num_experts * sizeof(int32_t)));
+    d_moe_num_active = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t)));
     d_moe_sorted_pairs = reinterpret_cast<int32_t*>(gpu_alloc((size_t)Tmax * cfg.moe.num_experts_per_tok * sizeof(int32_t)));
     d_moe_wts = reinterpret_cast<float*>(gpu_alloc((size_t)Tmax * cfg.moe.num_experts_per_tok * sizeof(float)));
     d_h_lat = reinterpret_cast<__hip_bfloat16*>(gpu_alloc((size_t)Tmax * cfg.moe.expert_latent_dim * sizeof(__hip_bfloat16)));
@@ -2199,6 +2201,25 @@ void NemoChonkModel::run_forward_chunk(
                     bw.exp_w2, bw.exp_w2_scale, d_y_lat_f32, d_y_lat,
                     T, cfg.moe.num_experts, cfg.moe.num_experts_per_tok,
                     cfg.moe.expert_latent_dim, cfg.moe.expert_hidden_dim, stream);
+            } else if (T >= 2 && T < 16 && cfg.moe.num_experts <= 512) {
+                int max_active = std::min(T * cfg.moe.num_experts_per_tok, cfg.moe.num_experts);
+                launch_nemochonk_moe_group_tokens_compact(
+                    d_moe_slot_ids, d_moe_active_experts, d_moe_exp_offsets,
+                    d_moe_sorted_pairs, d_moe_num_active,
+                    T, cfg.moe.num_experts_per_tok, cfg.moe.num_experts, stream);
+                launch_nemochonk_mxfp4_expert_w1_grouped_small(
+                    d_h_lat, d_moe_active_experts, d_moe_exp_offsets,
+                    d_moe_sorted_pairs, d_moe_num_active,
+                    bw.exp_w1, bw.exp_w1_scale, d_moe_inter,
+                    max_active, cfg.moe.num_experts_per_tok,
+                    cfg.moe.expert_hidden_dim, cfg.moe.expert_latent_dim,
+                    cfg.clamped_relu2_scale, stream);
+                launch_nemochonk_mxfp4_expert_w2_grouped_small(
+                    d_moe_inter, d_moe_active_experts, d_moe_exp_offsets,
+                    d_moe_sorted_pairs, d_moe_num_active, d_moe_wts,
+                    bw.exp_w2, bw.exp_w2_scale, d_y_lat_f32, d_y_lat,
+                    T, max_active, cfg.moe.num_experts_per_tok,
+                    cfg.moe.expert_latent_dim, cfg.moe.expert_hidden_dim, stream);
             } else {
                 launch_nemochonk_mxfp4_expert_w1_clamped_relu2(
                     d_h_lat, d_moe_slot_ids, bw.exp_w1, bw.exp_w1_scale, d_moe_inter,
@@ -2996,6 +3017,40 @@ void NemoChonkModel::run_batch_decode_step(int B, bool need_full_logits) {
                         t0 += t_sub;
                     }
                 }
+            } else if (B >= 16 && cfg.moe.num_experts <= 512) {
+                launch_nemochonk_moe_group_tokens(
+                    d_moe_slot_ids, d_moe_exp_offsets, d_moe_sorted_pairs,
+                    B, cfg.moe.num_experts_per_tok, cfg.moe.num_experts, stream);
+                launch_nemochonk_mxfp4_expert_w1_grouped(
+                    d_h_lat, d_moe_exp_offsets, d_moe_sorted_pairs,
+                    bw.exp_w1, bw.exp_w1_scale, d_moe_inter,
+                    cfg.moe.num_experts, cfg.moe.num_experts_per_tok,
+                    cfg.moe.expert_hidden_dim, cfg.moe.expert_latent_dim,
+                    cfg.clamped_relu2_scale, stream);
+                launch_nemochonk_mxfp4_expert_w2_grouped(
+                    d_moe_inter, d_moe_exp_offsets, d_moe_sorted_pairs, d_moe_wts,
+                    bw.exp_w2, bw.exp_w2_scale, d_y_lat_f32, d_y_lat,
+                    B, cfg.moe.num_experts, cfg.moe.num_experts_per_tok,
+                    cfg.moe.expert_latent_dim, cfg.moe.expert_hidden_dim, stream);
+            } else if (B >= 2 && cfg.moe.num_experts <= 512) {
+                int max_active = std::min(B * cfg.moe.num_experts_per_tok, cfg.moe.num_experts);
+                launch_nemochonk_moe_group_tokens_compact(
+                    d_moe_slot_ids, d_moe_active_experts, d_moe_exp_offsets,
+                    d_moe_sorted_pairs, d_moe_num_active,
+                    B, cfg.moe.num_experts_per_tok, cfg.moe.num_experts, stream);
+                launch_nemochonk_mxfp4_expert_w1_grouped_small(
+                    d_h_lat, d_moe_active_experts, d_moe_exp_offsets,
+                    d_moe_sorted_pairs, d_moe_num_active,
+                    bw.exp_w1, bw.exp_w1_scale, d_moe_inter,
+                    max_active, cfg.moe.num_experts_per_tok,
+                    cfg.moe.expert_hidden_dim, cfg.moe.expert_latent_dim,
+                    cfg.clamped_relu2_scale, stream);
+                launch_nemochonk_mxfp4_expert_w2_grouped_small(
+                    d_moe_inter, d_moe_active_experts, d_moe_exp_offsets,
+                    d_moe_sorted_pairs, d_moe_num_active, d_moe_wts,
+                    bw.exp_w2, bw.exp_w2_scale, d_y_lat_f32, d_y_lat,
+                    B, max_active, cfg.moe.num_experts_per_tok,
+                    cfg.moe.expert_latent_dim, cfg.moe.expert_hidden_dim, stream);
             } else {
                 launch_nemochonk_mxfp4_expert_w1_clamped_relu2(
                     d_h_lat, d_moe_slot_ids, bw.exp_w1, bw.exp_w1_scale, d_moe_inter,

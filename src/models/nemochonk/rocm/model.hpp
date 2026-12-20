@@ -252,6 +252,8 @@ public:
     int32_t* d_moe_ids = nullptr;
     int32_t* d_moe_slot_ids = nullptr;
     int32_t* d_moe_exp_offsets = nullptr;
+    int32_t* d_moe_active_experts = nullptr;
+    int32_t* d_moe_num_active = nullptr;
     int32_t* d_moe_sorted_pairs = nullptr;
     float* d_moe_wts = nullptr;
     __hip_bfloat16* d_h_lat = nullptr;

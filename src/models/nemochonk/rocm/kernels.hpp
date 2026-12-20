@@ -332,6 +332,52 @@ void launch_nemochonk_moe_group_tokens(
     int num_experts,
     hipStream_t stream);
 
+void launch_nemochonk_moe_group_tokens_compact(
+    const int32_t* slot_ids,
+    int32_t* active_experts,
+    int32_t* active_offsets,
+    int32_t* sorted_pairs,
+    int32_t* num_active,
+    int T,
+    int topk,
+    int num_experts,
+    hipStream_t stream);
+
+void launch_nemochonk_mxfp4_expert_w1_grouped_small(
+    const __hip_bfloat16* h_lat,
+    const int32_t* active_experts,
+    const int32_t* active_offsets,
+    const int32_t* sorted_pairs,
+    const int32_t* num_active,
+    const uint8_t* w1_packed,
+    const uint8_t* w1_scale,
+    __hip_bfloat16* inter_out,
+    int max_active,
+    int topk,
+    int I,
+    int D_lat,
+    float clamp_scale,
+    hipStream_t stream);
+
+void launch_nemochonk_mxfp4_expert_w2_grouped_small(
+    const __hip_bfloat16* inter_in,
+    const int32_t* active_experts,
+    const int32_t* active_offsets,
+    const int32_t* sorted_pairs,
+    const int32_t* num_active,
+    const float* topk_wts,
+    const uint8_t* w2_packed,
+    const uint8_t* w2_scale,
+    float* y_lat_f32,
+    __hip_bfloat16* y_lat,
+    int T,
+    int max_active,
+    int topk,
+    int D_lat,
+    int I,
+    hipStream_t stream,
+    bool accumulate = false);
+
 void launch_nemochonk_mxfp4_expert_w1_grouped(
     const __hip_bfloat16* h_lat,
     const int32_t* expert_offsets,

@@ -29,6 +29,10 @@ void NemoChonkDFlash2Rocm::lm_head_f32(const __hip_bfloat16* X, float* Y, int M,
     if (!target_lm_bf16) {
         throw std::runtime_error("NemoChonk DFlash2 ROCm: target lm_head has no supported weight pointer");
     }
+    if (M >= 1 && M <= 8) {
+        launch_nemochonk_bf16_linear_f32(X, target_lm_bf16, Y, M, hot_vocab, D, st);
+        return;
+    }
     const float alpha = 1.0f;
     const float beta = 0.0f;
     hipblasStatus_t s = hipblasGemmEx(
