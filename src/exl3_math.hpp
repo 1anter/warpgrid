@@ -37,6 +37,59 @@ inline constexpr int exl3_bit_offset_x2(int t_offset, int bits_x2) {
     return (((t_offset + 257) * bits_x2) >> 1) - 16;
 }
 
+inline constexpr uint32_t exl3_choose_rocm_split_k(uint32_t base_blocks, uint32_t tiles_k, uint32_t cu_count) {
+    uint32_t target_blocks = 1024u;
+    uint32_t min_tiles = 2u;
+    uint32_t max_sk = 64u;
+    if (cu_count > 0u && cu_count <= 64u) {
+        target_blocks = cu_count * 6u;
+        min_tiles = 4u;
+        max_sk = 32u;
+    } else if (cu_count > 64u) {
+        uint32_t scaled = cu_count * 4u;
+        target_blocks = (scaled > 1024u) ? scaled : 1024u;
+    }
+    if (base_blocks == 0u || base_blocks >= target_blocks || tiles_k < min_tiles * 2u) {
+        return 1u;
+    }
+    uint32_t sk = 1u;
+    while (base_blocks * sk < target_blocks && (tiles_k / (sk * 2u)) >= min_tiles && sk < max_sk) {
+        sk <<= 1;
+    }
+    return sk;
+}
+
+inline uint16_t exl3_ext_bit_u96(uint32_t u0, uint32_t u1, uint32_t u2, uint32_t off) {
+    if (off == 0u) return (uint16_t)(u0 >> 16);
+    if (off <= 16u) return (uint16_t)((u0 >> (16u - off)) & 0xffffu);
+    if (off < 32u) return (uint16_t)(((u0 << (off - 16u)) | (u1 >> (48u - off))) & 0xffffu);
+    if (off == 32u) return (uint16_t)(u1 >> 16);
+    if (off <= 48u) return (uint16_t)((u1 >> (48u - off)) & 0xffffu);
+    if (off < 64u) return (uint16_t)(((u1 << (off - 48u)) | (u2 >> (80u - off))) & 0xffffu);
+    return (uint16_t)((u2 >> (80u - off)) & 0xffffu);
+}
+
+inline void exl3_extract_dq8_states_cpu(const uint32_t* tile_words, uint32_t lane,
+                                        uint32_t bits_x2, uint16_t out_states[8]) {
+    uint32_t nwords = bits_x2 * 4u;
+    uint32_t b0 = (((lane * 8u + 257u) * bits_x2) >> 1) - 16u;
+    uint32_t i0 = b0 >> 5;
+    uint32_t align = b0 & 31u;
+    uint32_t inv = (32u - align) & 31u;
+    uint32_t a0 = tile_words[i0 % nwords];
+    uint32_t a1 = tile_words[(i0 + 1u) % nwords];
+    uint32_t a2 = tile_words[(i0 + 2u) % nwords];
+    uint32_t a3 = (bits_x2 >= 14u) ? tile_words[(i0 + 3u) % nwords] : 0u;
+    uint32_t u0 = (align == 0u) ? a0 : ((a0 << align) | (a1 >> inv));
+    uint32_t u1 = (align == 0u) ? a1 : ((a1 << align) | (a2 >> inv));
+    uint32_t u2 = (bits_x2 >= 14u) ? ((align == 0u) ? a2 : ((a2 << align) | (a3 >> inv))) : 0u;
+    uint32_t base_off = (257u * bits_x2) >> 1;
+    for (uint32_t j = 0; j < 8u; ++j) {
+        uint32_t off = (((257u + j) * bits_x2) >> 1) - base_off;
+        out_states[j] = exl3_ext_bit_u96(u0, u1, u2, off);
+    }
+}
+
 inline float exl3_f16_bits_to_f32(uint16_t h) {
     uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
     uint32_t exp = (h >> 10) & 0x1Fu;

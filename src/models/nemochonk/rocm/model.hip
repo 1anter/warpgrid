@@ -2020,12 +2020,10 @@ void NemoChonkModel::linear_proj(int T, const __hip_bfloat16* x, const NemoChonk
                 launch_nemochonk_clamped_relu2_bf16(y, T * W.rows, cfg.clamped_relu2_scale, stream);
             }
         } else {
-            rocm_exl3::launch_exl3_gemv_from_xh_f16(
-                d_exl3_xh_f16, W.exl3_trellis, W.exl3_svh, d_exl3_y_f32,
-                (uint32_t)T, (uint32_t)W.rows, (uint32_t)W.cols, W.exl3_bits_x2, stream, false, false);
-            rocm_exl3::launch_exl3_f32_to_bf16_clamped_relu2(
-                d_exl3_y_f32, reinterpret_cast<uint16_t*>(y), (uint32_t)(T * W.rows),
-                apply_clamped_relu2 ? cfg.clamped_relu2_scale : 0.0f, stream);
+            rocm_exl3::launch_exl3_gemv_from_xh_f16_to_bf16(
+                d_exl3_xh_f16, W.exl3_trellis, W.exl3_svh, reinterpret_cast<uint16_t*>(y),
+                (uint32_t)T, (uint32_t)W.rows, (uint32_t)W.cols, W.exl3_bits_x2,
+                apply_clamped_relu2 ? cfg.clamped_relu2_scale : 0.0f, stream, false);
         }
         return;
     }

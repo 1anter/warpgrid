@@ -29731,6 +29731,41 @@ int main(int argc, char** argv) {
         EXPECT_EQ(ink::nemochonk_mtp_chain_next_b(100, 1, 3, 1024), 0);
         EXPECT_EQ(ink::nemochonk_mtp_chain_next_b(100, 4, 0, 1024), 0);
     });
+    run_test("rocm_exl3_dq8_bit_extract_all_rates_and_splitk", []() {
+        uint64_t rng = 0x9e3779b97f4a7c15ULL;
+        auto next_u32 = [&]() -> uint32_t {
+            rng ^= rng >> 12;
+            rng ^= rng << 25;
+            rng ^= rng >> 27;
+            return (uint32_t)((rng * 0x2545F4914F6CDD1DULL) >> 32);
+        };
+        for (uint32_t bx2 = 2u; bx2 <= 16u; ++bx2) {
+            uint32_t nwords = ink::exl3_tile_words(bx2);
+            std::vector<uint32_t> tile_w(nwords);
+            for (uint32_t i = 0; i < nwords; ++i) tile_w[i] = next_u32();
+            float ref_tile[16][16];
+            ink::exl3_decode_tile_cpu(tile_w.data(), (int)bx2, ref_tile);
+            for (uint32_t lane = 0; lane < 32u; ++lane) {
+                uint16_t states[8];
+                ink::exl3_extract_dq8_states_cpu(tile_w.data(), lane, bx2, states);
+                uint32_t r0 = (lane & 3u) * 2u;
+                uint32_t c0 = lane >> 2;
+                uint32_t rows[8] = {r0, r0 + 1u, r0 + 8u, r0 + 9u, r0, r0 + 1u, r0 + 8u, r0 + 9u};
+                uint32_t cols[8] = {c0, c0, c0, c0, c0 + 8u, c0 + 8u, c0 + 8u, c0 + 8u};
+                for (uint32_t j = 0; j < 8u; ++j) {
+                    float got = ink::exl3_decode_mul1_f32(states[j]);
+                    EXPECT_EQ(got, ref_tile[rows[j]][cols[j]]);
+                }
+            }
+        }
+        EXPECT_EQ(ink::exl3_choose_rocm_split_k(1024u, 192u, 40u), 1u);
+        EXPECT_EQ(ink::exl3_choose_rocm_split_k(24u, 192u, 40u), 16u);
+        EXPECT_EQ(ink::exl3_choose_rocm_split_k(16u, 192u, 40u), 16u);
+        EXPECT_EQ(ink::exl3_choose_rocm_split_k(6u, 192u, 40u), 32u);
+        EXPECT_EQ(ink::exl3_choose_rocm_split_k(80u, 48u, 40u), 4u);
+        EXPECT_EQ(ink::exl3_choose_rocm_split_k(16u, 192u, 304u), 64u);
+        EXPECT_EQ(ink::exl3_choose_rocm_split_k(16u, 4u, 40u), 1u);
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

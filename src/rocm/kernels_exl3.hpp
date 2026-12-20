@@ -66,6 +66,11 @@ void launch_exl3_gemv_from_xh_f16(const uint16_t* xh_f16, const uint8_t* trellis
                                   uint32_t M, uint32_t N, uint32_t K, uint32_t bits_x2,
                                   hipStream_t stream, bool n_major = false, bool beta_add = false);
 
+void launch_exl3_gemv_from_xh_f16_to_bf16(const uint16_t* xh_f16, const uint8_t* trellis,
+                                          const uint16_t* svh_f16, uint16_t* y_bf16,
+                                          uint32_t M, uint32_t N, uint32_t K, uint32_t bits_x2,
+                                          float clamp_scale, hipStream_t stream, bool n_major = false);
+
 void launch_exl3_gemv_to_bf16(const float* x, const uint8_t* trellis,
                               const uint16_t* suh_f16, const uint16_t* svh_f16,
                               float* xh_scratch, float* y_f32_scratch, uint16_t* y_bf16,
