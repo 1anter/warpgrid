@@ -101,6 +101,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
         bool prefill_done = false;
         bool can_commit_ds = false;
         bool reuse_dspark_cache = false;
+        bool in_place_hit = false;
         int cp_shared = 0;
         int cp_end = 0;
         int cp_ssd = 0;
@@ -177,6 +178,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
         int max_slots = model_.max_slots;
         std::vector<bool> slot_used(max_slots, false);
         std::vector<bool> slot_dspark_valid(max_slots, false);
+        std::vector<int> slot_dspark_start(max_slots, -1);
         std::vector<int> slot_dspark_written(max_slots, 0);
         std::vector<std::vector<int32_t>> slot_blocks(max_slots);
         std::vector<NgramSuffixDrafter> ngram_drafters((size_t)max_slots);
@@ -247,6 +249,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                         prefix_cache.release_slot_blocks(slot_blocks[vsid]);
                         slot_used[vsid] = false;
                         slot_dspark_valid[vsid] = false;
+                        slot_dspark_start[vsid] = -1;
                         slot_dspark_written[vsid] = 0;
                         metrics_.clear_slot(vsid);
                         victim->slot_id = -1;
@@ -356,6 +359,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
             if (sid >= 0 && sid < max_slots &&
                 (!err.empty() || slot_dspark_written[sid] != r->pos)) {
                 slot_dspark_valid[sid] = false;
+                slot_dspark_start[sid] = -1;
             }
             r->mark_done(err, status, type, code);
             if (sid >= 0 && sid < max_slots) {
@@ -515,6 +519,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
             release_slot(0);
             if (slot_pc_info.enabled) slot_pc.clear_slot(0);
             slot_dspark_valid[0] = false;
+            slot_dspark_start[0] = -1;
             slot_dspark_written[0] = 0;
             double wu_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_wu0).count();
             fprintf(stderr, "[server] warmed up & captured decode/spec CUDA graphs (T=1..%d, draft B=%d) in %.1f ms\n",
@@ -720,6 +725,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                                 restored_ssd = true;
                                 reuse_dspark = false;
                                 slot_dspark_valid[sid] = false;
+                                slot_dspark_start[sid] = -1;
                                 slot_dspark_written[sid] = 0;
                                 double imp_ms = std::chrono::duration<double, std::milli>(
                                     std::chrono::steady_clock::now() - t_imp0).count();
@@ -750,6 +756,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                         req->slot_id = sid;
                         req->cached_tokens = hit_tokens;
                         req->reuse_dspark_cache = reuse_dspark;
+                        req->in_place_hit = (hit_tokens > 0 && !restored_ssd);
                         req->hit_snap_id = -1;
                         req->shared_checkpoint_pos = 0;
                     } else {
@@ -773,6 +780,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                                 req->hit_snap_id = -1;
                                 req->shared_checkpoint_pos = (model_.num_snapshots > 0 && shared_lcp > req->cached_tokens) ? shared_lcp : 0;
                                 slot_dspark_valid[first_free] = false;
+                                slot_dspark_start[first_free] = -1;
                                 slot_dspark_written[first_free] = 0;
                                 if (model_.num_snapshots > 0 &&
                                     snap_toks.size() >= (size_t)kKvBlockSize &&
@@ -885,6 +893,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                         prefix_cache.release_slot_blocks(slot_blocks[dsid]);
                         slot_used[dsid] = false;
                         slot_dspark_valid[dsid] = false;
+                        slot_dspark_start[dsid] = -1;
                         slot_dspark_written[dsid] = 0;
                         metrics_.clear_slot(dsid);
                         r->slot_id = -1;
@@ -927,23 +936,34 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                         r->pos = r->cached_tokens;
                         if (r->slot_id < model_.max_dspark_slots() && model_.draft_k > 0 &&
                             (r->temperature <= 0.0f || model_.supports_sampled_verify())) {
-                            if (r->reuse_dspark_cache && slot_dspark_valid[r->slot_id] &&
-                                slot_dspark_written[r->slot_id] == r->cached_tokens) {
+                            int ds_swa = slot_pc_info.dspark_swa;
+                            int ds_cap = ds_swa;
+                            if ((r->reuse_dspark_cache || r->in_place_hit) && slot_dspark_valid[r->slot_id] &&
+                                can_resume_dspark_in_place(slot_dspark_start[r->slot_id], slot_dspark_written[r->slot_id],
+                                                           r->cached_tokens, plen, ds_swa, ds_cap)) {
+                                if (ds_swa > 0 && slot_dspark_written[r->slot_id] > r->cached_tokens &&
+                                    slot_dspark_written[r->slot_id] > ds_cap) {
+                                    slot_dspark_start[r->slot_id] = -1;
+                                }
+                                slot_dspark_written[r->slot_id] = r->cached_tokens;
                                 r->can_commit_ds = true;
                             } else {
                                 model_.reset_dspark_cache(r->slot_id);
                                 slot_dspark_valid[r->slot_id] = false;
+                                slot_dspark_start[r->slot_id] = -1;
                                 slot_dspark_written[r->slot_id] = r->cached_tokens;
                                 r->can_commit_ds = true;
                             }
                         } else {
                             slot_dspark_valid[r->slot_id] = false;
+                            slot_dspark_start[r->slot_id] = -1;
                             slot_dspark_written[r->slot_id] = 0;
                         }
                     } else {
                         model_.reset_cache(r->slot_id);
                         r->pos = 0;
                         slot_dspark_valid[r->slot_id] = false;
+                        slot_dspark_start[r->slot_id] = -1;
                         slot_dspark_written[r->slot_id] = 0;
                         if (r->slot_id < model_.max_dspark_slots() && model_.draft_k > 0) {
                             r->can_commit_ds = true;
@@ -957,6 +977,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                             r->hit_snap_id = -1;
                         }
                         slot_dspark_valid[r->slot_id] = false;
+                        slot_dspark_start[r->slot_id] = -1;
                         r->pos = r->cached_tokens;
                         if (r->slot_id < model_.max_dspark_slots() && model_.draft_k > 0 &&
                             (r->temperature <= 0.0f || model_.supports_sampled_verify())) {
@@ -967,9 +988,11 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     } else {
                         model_.reset_cache(r->slot_id);
                         r->pos = 0;
+                        slot_dspark_start[r->slot_id] = -1;
                     }
                     if (r->slot_id < model_.max_dspark_slots() && model_.draft_k > 0 && r->cached_tokens == 0) {
                         slot_dspark_valid[r->slot_id] = true;
+                        slot_dspark_start[r->slot_id] = -1;
                         slot_dspark_written[r->slot_id] = 0;
                         r->can_commit_ds = true;
                     }
@@ -1049,11 +1072,13 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                                 ds_pos.push_back(bp_pos[(size_t)j]);
                                 ds_slots.push_back(bp_slots[(size_t)j]);
                                 ds_offs.push_back(bp_offs[(size_t)j]);
+                                if (slot_dspark_start[r->slot_id] < 0) slot_dspark_start[r->slot_id] = bp_pos[(size_t)j];
                                 slot_dspark_written[r->slot_id] = bp_pos[(size_t)j] + bp_lens[(size_t)j];
                                 slot_dspark_valid[r->slot_id] = true;
                                 r->dspark_ready = true;
                             } else if (r->can_commit_ds && finished_on_first) {
                                 slot_dspark_valid[r->slot_id] = false;
+                                slot_dspark_start[r->slot_id] = -1;
                             }
                             if (slot_pc_info.enabled) {
                                 slot_pc.record_tokens(r->slot_id, bp_pos[(size_t)j],
@@ -1131,17 +1156,19 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     r->generated = 1;
                     r->push_token(first_tok);
                     if (hybrid_suffix_enabled && r->slot_id >= 0 && r->slot_id < max_slots) {
-                        ngram_drafters[(size_t)r->slot_id].restore_history(r->prompt_ids);
+                        ngram_drafters[(size_t)r->slot_id].sync_history(r->prompt_ids, r->cached_tokens);
                     }
                 }
                 bool finished_on_first = (last && (first_tok == tok_.eos_id || r->generated >= r->max_tokens));
                 if (r->can_commit_ds && !encoder_only && !finished_on_first) {
                     model_.commit_dspark_context(n, p, r->slot_id);
+                    if (slot_dspark_start[r->slot_id] < 0) slot_dspark_start[r->slot_id] = p;
                     slot_dspark_written[r->slot_id] = p + n;
                     slot_dspark_valid[r->slot_id] = true;
                     r->dspark_ready = true;
                 } else if (r->can_commit_ds && finished_on_first) {
                     slot_dspark_valid[r->slot_id] = false;
+                    slot_dspark_start[r->slot_id] = -1;
                 }
                 if (slot_pc_info.enabled && r->images.empty()) {
                     slot_pc.record_tokens(r->slot_id, p, r->prompt_ids.data() + p, n);
@@ -1957,6 +1984,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     if ((r->temperature > 0.0f && !can_batch_sampled) || r->grammar_constraining()) {
                         r->dspark_ready = false;
                         slot_dspark_valid[r->slot_id] = false;
+                        slot_dspark_start[r->slot_id] = -1;
                         model_.forward_logits(&all_toks[b], 1, r->pos, logits, r->slot_id);
                         if (r->grammar_constraining()) {
                             r->grammar->apply_mask(logits.data(), (int)logits.size());
@@ -1987,6 +2015,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                         if (!keep_ds_all) {
                             r->dspark_ready = false;
                             slot_dspark_valid[r->slot_id] = false;
+                            slot_dspark_start[r->slot_id] = -1;
                         }
                         h_toks[i] = all_toks[b];
                         h_slots[i] = r->slot_id;

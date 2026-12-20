@@ -28122,6 +28122,166 @@ int main(int argc, char** argv) {
             EXPECT_EQ(mdl->bad_blocks.load(), 0);
         }
     });
+
+    run_test("deepseek_ssd_cache_lockfree_entry_count_and_out_of_lock_evict", []() {
+        namespace fs = std::filesystem;
+        const auto suffix = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+        const fs::path tmpdir = fs::temp_directory_path() / ("wg_ds_ssd_evict_" + suffix);
+        std::error_code ec;
+        fs::remove_all(tmpdir, ec);
+
+        ink::DeepSeekSsdSlotCache cache;
+        cache.init(tmpdir.string(), 0x123456789ABCDEF0ULL, 1.0);
+        EXPECT_EQ(cache.entry_count(), 0u);
+
+        std::vector<int32_t> t1(64, 11);
+        std::vector<int32_t> t2(64, 22);
+        std::vector<int32_t> t3(64, 33);
+        std::vector<uint8_t> payload(4096, 0x5A);
+
+        EXPECT_TRUE(cache.save(t1, payload));
+        EXPECT_EQ(cache.entry_count(), 1u);
+        EXPECT_TRUE(cache.save(t2, payload));
+        EXPECT_EQ(cache.entry_count(), 2u);
+        EXPECT_TRUE(cache.save_async(t3, payload));
+        cache.flush();
+        EXPECT_EQ(cache.entry_count(), 3u);
+
+        const uint64_t one_entry_bytes = cache.total_bytes() / 3u;
+        std::atomic<bool> reader_started{false};
+        std::atomic<bool> stop_reader{false};
+        std::atomic<size_t> reader_iters{0};
+        std::thread reader([&] {
+            reader_started.store(true, std::memory_order_release);
+            do {
+                size_t c = cache.entry_count();
+                if (c <= 3u) reader_iters.fetch_add(1, std::memory_order_relaxed);
+            } while (!stop_reader.load(std::memory_order_relaxed));
+        });
+        while (!reader_started.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        cache.set_max_bytes(one_entry_bytes + 16u);
+        stop_reader.store(true, std::memory_order_relaxed);
+        reader.join();
+
+        EXPECT_TRUE(reader_iters.load() > 0u);
+        EXPECT_EQ(cache.entry_count(), 1u);
+        size_t files_on_disk = 0;
+        for (const auto& de : fs::directory_iterator(tmpdir, ec)) {
+            if (de.is_regular_file(ec) && de.path().extension() == ".wgds") ++files_on_disk;
+        }
+        EXPECT_EQ(files_on_disk, 1u);
+
+        for (const auto& de : fs::directory_iterator(tmpdir, ec)) {
+            if (de.is_regular_file(ec) && de.path().extension() == ".wgds") {
+                std::ofstream ofs(de.path(), std::ios::binary | std::ios::trunc);
+                ofs.write("bad", 3);
+            }
+        }
+        std::vector<int32_t> prompt = t3;
+        prompt.push_back(99);
+        std::vector<int32_t> out_toks;
+        std::vector<uint8_t> out_pay;
+        EXPECT_TRUE(!cache.load_best_match(prompt, out_toks, out_pay, 32));
+        EXPECT_EQ(cache.entry_count(), 0u);
+
+        cache.init("", 0, 1.0);
+        EXPECT_EQ(cache.entry_count(), 0u);
+        fs::remove_all(tmpdir, ec);
+    });
+
+    run_test("ngram_suffix_drafter_incremental_sync_history_equivalence", []() {
+        ink::NgramSuffixDrafter inc;
+        ink::NgramSuffixDrafter full;
+        for (ink::NgramSuffixDrafter* d : {&inc, &full}) {
+            d->set_min_order(3);
+            d->set_thinking_tokens(900, 901);
+            d->set_vocab_size(2000);
+        }
+
+        std::vector<int32_t> turn1;
+        for (int i = 0; i < 64; ++i) turn1.push_back(10 + (i % 13));
+        turn1.push_back(900);
+        for (int i = 0; i < 16; ++i) turn1.push_back(100 + (i % 5));
+        turn1.push_back(901);
+        for (int i = 0; i < 20; ++i) turn1.push_back(200 + (i % 7));
+
+        inc.sync_history(turn1, 0);
+        full.restore_history(turn1);
+        EXPECT_EQ(inc.size(), full.size());
+        EXPECT_TRUE(inc.tokens() == full.tokens());
+
+        int32_t gen1[4] = {201, 202, 203, 204};
+        inc.observe((int)turn1.size(), gen1, 4);
+
+        std::vector<int32_t> turn2 = turn1;
+        turn2.push_back(201);
+        turn2.push_back(202);
+        turn2.push_back(10);
+        turn2.push_back(11);
+        turn2.push_back(12);
+        const int cached_tokens = (int)turn1.size();
+
+        inc.sync_history(turn2, cached_tokens);
+        full.restore_history(turn2);
+        EXPECT_EQ(inc.size(), full.size());
+        EXPECT_TRUE(inc.tokens() == full.tokens());
+
+        int32_t d_inc[8] = {};
+        int32_t d_full[8] = {};
+        const int n_inc = inc.try_draft(13, (int)turn2.size(), 6, d_inc, true);
+        const int n_full = full.try_draft(13, (int)turn2.size(), 6, d_full, true);
+        EXPECT_EQ(n_inc, n_full);
+        EXPECT_TRUE(n_inc > 0);
+        for (int i = 0; i < n_inc; ++i) {
+            EXPECT_EQ(d_inc[i], d_full[i]);
+        }
+
+        std::vector<int32_t> turn3(48, 42);
+        turn3[10] = 900;
+        turn3[20] = 901;
+        inc.sync_history(turn3, 16);
+        full.restore_history(turn3);
+        EXPECT_EQ(inc.size(), full.size());
+        EXPECT_TRUE(inc.tokens() == full.tokens());
+    });
+
+    run_test("ds_coalesce_comp_block_runs", []() {
+        std::vector<ink::DsCompBlockRun> runs;
+        const int32_t table1[] = {0, 1, 2, 3, 10, 11, 5};
+        EXPECT_TRUE(ink::ds_coalesce_comp_block_runs(table1, 7, 16, 100, runs));
+        EXPECT_EQ(runs.size(), 3u);
+        EXPECT_EQ(runs[0].phys_start, 0);
+        EXPECT_EQ(runs[0].elem_count, 64u);
+        EXPECT_EQ(runs[1].phys_start, 10);
+        EXPECT_EQ(runs[1].elem_count, 32u);
+        EXPECT_EQ(runs[2].phys_start, 5);
+        EXPECT_EQ(runs[2].elem_count, 4u);
+
+        const int32_t table2[] = {4, 5, 6};
+        EXPECT_TRUE(ink::ds_coalesce_comp_block_runs(table2, 3, 16, 38, runs));
+        EXPECT_EQ(runs.size(), 1u);
+        EXPECT_EQ(runs[0].phys_start, 4);
+        EXPECT_EQ(runs[0].elem_count, 38u);
+
+        const int32_t bad_neg[] = {0, -1, 2};
+        EXPECT_TRUE(!ink::ds_coalesce_comp_block_runs(bad_neg, 3, 16, 32, runs));
+        EXPECT_TRUE(!ink::ds_coalesce_comp_block_runs(table2, 2, 16, 48, runs));
+        EXPECT_TRUE(ink::ds_coalesce_comp_block_runs(nullptr, 0, 16, 0, runs));
+        EXPECT_EQ(runs.size(), 0u);
+    });
+
+    run_test("can_resume_dspark_in_place_deepseek_matrix", []() {
+        EXPECT_TRUE(ink::can_resume_dspark_in_place(-1, 0, 0, 100, 128, 128));
+        EXPECT_TRUE(ink::can_resume_dspark_in_place(0, 390000, 390000, 390050, 128, 128));
+        EXPECT_TRUE(ink::can_resume_dspark_in_place(0, 100, 96, 110, 128, 128));
+        EXPECT_TRUE(!ink::can_resume_dspark_in_place(0, 390010, 390000, 390050, 128, 128));
+        EXPECT_TRUE(ink::can_resume_dspark_in_place(0, 390010, 390000, 390200, 128, 128));
+        EXPECT_TRUE(!ink::can_resume_dspark_in_place(-1, 390000, 390000, 390050, 128, 128));
+        EXPECT_TRUE(!ink::can_resume_dspark_in_place(389950, 390000, 390000, 390050, 128, 128));
+        EXPECT_TRUE(ink::can_resume_dspark_in_place(389872, 390000, 390000, 390050, 128, 128));
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

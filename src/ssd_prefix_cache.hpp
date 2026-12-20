@@ -1392,6 +1392,7 @@ class DeepSeekSsdSlotCache {
     std::deque<std::shared_ptr<PendingWrite>> pending_;
     std::shared_ptr<const PendingWrite> in_flight_;
     std::vector<std::filesystem::path> sync_in_flight_paths_;
+    std::vector<std::filesystem::path> pending_removals_;
     size_t active_sync_writes_ = 0;
     bool reinit_in_progress_ = false;
     bool worker_busy_ = false;
@@ -1407,6 +1408,7 @@ class DeepSeekSsdSlotCache {
     std::atomic<uint64_t> read_ns_{0};
     std::atomic<uint64_t> tmp_seq_{0};
     std::atomic<uint64_t> async_drops_{0};
+    std::atomic<size_t> entry_count_{0};
 
     static uint64_t now_ns() {
         return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -1486,9 +1488,51 @@ class DeepSeekSsdSlotCache {
         std::filesystem::last_write_time(p, std::filesystem::file_time_type::clock::now(), ec);
     }
 
-    void evict_locked(const std::filesystem::path* keep_path = nullptr) {
-        if (max_bytes_ == 0 || total_bytes_ <= max_bytes_) return;
+    static void remove_paths(const std::vector<std::filesystem::path>& paths) {
         std::error_code ec;
+        for (const auto& p : paths) {
+            std::filesystem::remove(p, ec);
+            ec.clear();
+        }
+    }
+
+    void queue_removal_locked(std::vector<std::filesystem::path>& to_remove,
+                              std::filesystem::path path) {
+        pending_removals_.push_back(path);
+        to_remove.push_back(std::move(path));
+    }
+
+    void erase_pending_removals_locked(const std::vector<std::filesystem::path>& paths) {
+        for (const auto& p : paths) {
+            for (size_t i = 0; i < pending_removals_.size(); ++i) {
+                if (pending_removals_[i] == p) {
+                    pending_removals_.erase(pending_removals_.begin() + (ptrdiff_t)i);
+                    break;
+                }
+            }
+        }
+    }
+
+    void finish_removals(const std::vector<std::filesystem::path>& paths) {
+        if (paths.empty()) return;
+        remove_paths(paths);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            erase_pending_removals_locked(paths);
+        }
+        flush_cv_.notify_all();
+    }
+
+    bool has_pending_removal_path_locked(const std::filesystem::path& dst) const {
+        for (const auto& p : pending_removals_) {
+            if (p == dst) return true;
+        }
+        return false;
+    }
+
+    void evict_locked(std::vector<std::filesystem::path>& to_remove,
+                      const std::filesystem::path* keep_path = nullptr) {
+        if (max_bytes_ == 0 || total_bytes_ <= max_bytes_) return;
         while (total_bytes_ > max_bytes_ && !entries_.empty()) {
             size_t victim = entries_.size();
             uint64_t oldest_ts = std::numeric_limits<uint64_t>::max();
@@ -1500,16 +1544,18 @@ class DeepSeekSsdSlotCache {
                 }
             }
             if (victim >= entries_.size()) break;
-            std::filesystem::remove(entries_[victim].path, ec);
+            queue_removal_locked(to_remove, std::move(entries_[victim].path));
             total_bytes_ = (total_bytes_ > entries_[victim].file_bytes)
                 ? (total_bytes_ - entries_[victim].file_bytes) : 0;
             entries_.erase(entries_.begin() + (ptrdiff_t)victim);
         }
+        entry_count_.store(entries_.size(), std::memory_order_relaxed);
     }
 
-    void scan_existing_locked() {
+    void scan_existing_locked(std::vector<std::filesystem::path>& to_remove) {
         namespace fs = std::filesystem;
         entries_.clear();
+        entry_count_.store(0, std::memory_order_relaxed);
         total_bytes_ = 0;
         struct Discovered {
             Entry e;
@@ -1569,7 +1615,8 @@ class DeepSeekSsdSlotCache {
             total_bytes_ += disc.e.file_bytes;
             entries_.push_back(std::move(disc.e));
         }
-        evict_locked();
+        entry_count_.store(entries_.size(), std::memory_order_relaxed);
+        evict_locked(to_remove);
     }
 
     int find_exact_locked(uint64_t token_hash, const std::vector<int32_t>& tokens) const {
@@ -1691,10 +1738,10 @@ class DeepSeekSsdSlotCache {
                              uint64_t token_hash,
                              const std::filesystem::path& dst,
                              uint64_t fsz,
-                             uint64_t elapsed_ns) {
+                             uint64_t elapsed_ns,
+                             std::vector<std::filesystem::path>& to_remove) {
         if (max_bytes_ > 0 && fsz > max_bytes_) {
-            std::error_code ec;
-            std::filesystem::remove(dst, ec);
+            queue_removal_locked(to_remove, dst);
             return false;
         }
         int existing = find_exact_locked(token_hash, tokens);
@@ -1708,7 +1755,8 @@ class DeepSeekSsdSlotCache {
             }
             e.path = dst;
             e.last_used_ts = ++clock_;
-            evict_locked(&dst);
+            evict_locked(to_remove, &dst);
+            entry_count_.store(entries_.size(), std::memory_order_relaxed);
             return true;
         }
         // Remove any prior entry at the same path (hash collision with same length)
@@ -1728,7 +1776,8 @@ class DeepSeekSsdSlotCache {
         e.last_used_ts = ++clock_;
         total_bytes_ += fsz;
         entries_.push_back(std::move(e));
-        evict_locked(&dst);
+        entry_count_.store(entries_.size(), std::memory_order_relaxed);
+        evict_locked(to_remove, &dst);
 
         saves_.fetch_add(1, std::memory_order_relaxed);
         bytes_written_.fetch_add(fsz, std::memory_order_relaxed);
@@ -1764,7 +1813,7 @@ class DeepSeekSsdSlotCache {
 
                 // Wait if a synchronous save is currently writing to the exact same destination path.
                 flush_cv_.wait(lk, [&]() {
-                    return stop_ || !has_sync_inflight_path_locked(job->dst);
+                    return stop_ || (!has_sync_inflight_path_locked(job->dst) && !has_pending_removal_path_locked(job->dst));
                 });
                 if (stop_) {
                     pending_bytes_ = (pending_bytes_ > job->mem_bytes) ? (pending_bytes_ - job->mem_bytes) : 0;
@@ -1806,13 +1855,13 @@ class DeepSeekSsdSlotCache {
             std::function<void(bool, double)> cb;
             bool final_ok = false;
             const double elapsed_ms = (double)res.elapsed_ns / 1e6;
+            std::vector<std::filesystem::path> to_remove;
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 if (res.ok && enabled_ && gen == generation_) {
-                    final_ok = commit_entry_locked(job->tokens, job->token_hash, res.dst, res.file_bytes, res.elapsed_ns);
+                    final_ok = commit_entry_locked(job->tokens, job->token_hash, res.dst, res.file_bytes, res.elapsed_ns, to_remove);
                 } else if (res.ok) {
-                    std::error_code ec;
-                    std::filesystem::remove(res.dst, ec);
+                    queue_removal_locked(to_remove, res.dst);
                     final_ok = false;
                 }
                 pending_bytes_ = (pending_bytes_ > job->mem_bytes) ? (pending_bytes_ - job->mem_bytes) : 0;
@@ -1820,18 +1869,24 @@ class DeepSeekSsdSlotCache {
                 if (!stop_ && job->on_done) {
                     cb = std::move(job->on_done);
                 }
-                if (!cb) {
+                if (!cb && to_remove.empty()) {
                     worker_busy_ = false;
                 }
                 flush_cv_.notify_all();
             }
-            // Release payload memory before invoking optional completion callback.
             job.reset();
+            if (!to_remove.empty()) {
+                finish_removals(to_remove);
+            }
             if (cb) {
                 cb(final_ok, elapsed_ms);
-                std::lock_guard<std::mutex> lk(mu_);
-                worker_busy_ = false;
-                if (pending_.empty() || stop_) flush_cv_.notify_all();
+            }
+            if (!to_remove.empty() || cb) {
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    worker_busy_ = false;
+                }
+                flush_cv_.notify_all();
             }
         }
     }
@@ -1907,9 +1962,15 @@ public:
     bool commit_entry_for_test(const std::vector<int32_t>& tokens, uint64_t fsz) {
         if (tokens.empty()) return false;
         const uint64_t th = compute_ds_ssd_token_hash(tokens.data(), tokens.size());
-        std::lock_guard<std::mutex> lk(mu_);
-        if (!enabled_) return false;
-        return commit_entry_locked(tokens, th, entry_path_for(th, tokens.size()), fsz, 0);
+        std::vector<std::filesystem::path> to_remove;
+        bool ok = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!enabled_) return false;
+            ok = commit_entry_locked(tokens, th, entry_path_for(th, tokens.size()), fsz, 0, to_remove);
+        }
+        finish_removals(to_remove);
+        return ok;
     }
 
     void init(const std::string& cache_dir, uint64_t model_fingerprint, double max_gb = 8.0) {
@@ -1921,12 +1982,13 @@ public:
         stop_writer();
         std::unique_lock<std::mutex> lk(mu_);
         // Wait for any in-flight synchronous save() calls to finish before mutating state or bumping generation_.
-        flush_cv_.wait(lk, [&]() { return active_sync_writes_ == 0; });
+        flush_cv_.wait(lk, [&]() { return active_sync_writes_ == 0 && pending_removals_.empty(); });
         ++generation_;
         model_fingerprint_ = model_fingerprint;
         max_bytes_ = (max_gb > 0.0) ? static_cast<uint64_t>(max_gb * 1024.0 * 1024.0 * 1024.0) : 0ULL;
         dirs_.clear();
         entries_.clear();
+        entry_count_.store(0, std::memory_order_relaxed);
         total_bytes_ = 0;
         clock_ = 0;
         enabled_ = false;
@@ -1965,19 +2027,25 @@ public:
 #endif
             dirs_.push_back(d);
         }
+        std::vector<std::filesystem::path> to_remove;
         if (!dirs_.empty()) {
             enabled_ = true;
-            scan_existing_locked();
+            scan_existing_locked(to_remove);
         }
         reinit_in_progress_ = false;
         lk.unlock();
+        finish_removals(to_remove);
         flush_cv_.notify_all();
     }
 
     void set_max_bytes(uint64_t max_bytes) {
-        std::lock_guard<std::mutex> lk(mu_);
-        max_bytes_ = max_bytes;
-        evict_locked();
+        std::vector<std::filesystem::path> to_remove;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            max_bytes_ = max_bytes;
+            evict_locked(to_remove);
+        }
+        finish_removals(to_remove);
     }
 
     bool enabled() const {
@@ -1991,8 +2059,7 @@ public:
     }
 
     size_t entry_count() const {
-        std::lock_guard<std::mutex> lk(mu_);
-        return entries_.size();
+        return entry_count_.load(std::memory_order_relaxed);
     }
 
     size_t pending_count() const {
@@ -2137,7 +2204,8 @@ public:
             // Wait if an async or sync write for the same path is queued or in-flight to avoid concurrent renames.
             flush_cv_.wait(lk, [&]() {
                 return stop_ || reinit_in_progress_ || !enabled_ ||
-                       (!has_pending_or_inflight_path_locked(dst) && !has_sync_inflight_path_locked(dst));
+                       (!has_pending_or_inflight_path_locked(dst) && !has_sync_inflight_path_locked(dst) &&
+                        !has_pending_removal_path_locked(dst));
             });
             if (!enabled_ || reinit_in_progress_) return false;
             if (max_bytes_ > 0 && fsz > max_bytes_) return false;
@@ -2173,18 +2241,19 @@ public:
         DiskWriteResult res = write_snapshot_file(dst, fp, th, tokens, payload);
 
         bool committed = false;
+        std::vector<std::filesystem::path> to_remove;
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (res.ok && enabled_ && gen == generation_) {
-                committed = commit_entry_locked(tokens, th, res.dst, res.file_bytes, res.elapsed_ns);
+                committed = commit_entry_locked(tokens, th, res.dst, res.file_bytes, res.elapsed_ns, to_remove);
             } else if (res.ok) {
-                std::error_code ec;
-                std::filesystem::remove(res.dst, ec);
+                queue_removal_locked(to_remove, res.dst);
             }
             remove_sync_inflight_path_locked(dst);
             if (active_sync_writes_ > 0) --active_sync_writes_;
             sync_guard.active = false;
         }
+        finish_removals(to_remove);
         flush_cv_.notify_all();
         return committed;
     }
@@ -2296,18 +2365,20 @@ public:
             break;
         }
 
+        std::vector<std::filesystem::path> to_remove;
         if (!bad_indices.empty()) {
-            std::error_code ec;
             std::sort(bad_indices.rbegin(), bad_indices.rend());
             for (size_t bi : bad_indices) {
-                std::filesystem::remove(entries_[bi].path, ec);
+                queue_removal_locked(to_remove, std::move(entries_[bi].path));
                 total_bytes_ = (total_bytes_ > entries_[bi].file_bytes)
                     ? (total_bytes_ - entries_[bi].file_bytes) : 0;
                 entries_.erase(entries_.begin() + (ptrdiff_t)bi);
             }
+            entry_count_.store(entries_.size(), std::memory_order_relaxed);
         }
+        lk.unlock();
+        finish_removals(to_remove);
         if (!loaded && best_mem) {
-            lk.unlock();
             out_tokens = best_mem->tokens;
             out_payload = best_mem->payload;
             loads_.fetch_add(1, std::memory_order_relaxed);

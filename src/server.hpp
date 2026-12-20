@@ -26,19 +26,6 @@ template <typename> struct member_fn_owner;
 template <typename C, typename R, typename... A>
 struct member_fn_owner<R (C::*)(A...)> { using type = C; };
 
-inline bool can_resume_dspark_in_place(
-    int slot_start, int slot_written, int cached_tokens, int plen, int df2_swa, int df2_cap) {
-    if (cached_tokens == 0) return true;
-    if (df2_swa > 0 && (plen - cached_tokens) >= df2_swa) return true;
-    if (slot_start < 0 || slot_written < cached_tokens) return false;
-    int need_start = (df2_swa > 0) ? std::max(0, cached_tokens - df2_swa) : 0;
-    if (slot_start > need_start) return false;
-    if (slot_written == cached_tokens) return true;
-    if (df2_swa <= 0) return true;
-    int eff_cap = std::max(df2_swa, df2_cap);
-    return slot_written <= eff_cap || (slot_written - cached_tokens) <= (eff_cap - df2_swa);
-}
-
 template <typename M>
 inline int try_draft_tokens_compat(M& model, int32_t anchor, int pos, int k, int32_t* out_drafts, int slot_id) {
     if constexpr (requires { model.try_draft_tokens(anchor, pos, k, out_drafts, slot_id); }) {

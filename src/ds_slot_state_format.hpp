@@ -125,6 +125,47 @@ struct DsSlotStateLayout {
     uint32_t comp_block_tokens = 64u;
 };
 
+struct DsCompBlockRun {
+    int32_t phys_start = 0;
+    size_t elem_count = 0;
+};
+
+inline bool ds_coalesce_comp_block_runs(const int32_t* block_table,
+                                        int block_table_len,
+                                        size_t epb,
+                                        size_t n_comp,
+                                        std::vector<DsCompBlockRun>& out_runs) {
+    out_runs.clear();
+    if (n_comp == 0) return true;
+    if (!block_table || block_table_len <= 0 || epb == 0) return false;
+    size_t done = 0;
+    int lb = 0;
+    while (done < n_comp) {
+        if (lb >= block_table_len) return false;
+        int32_t pb = block_table[lb];
+        if (pb < 0) return false;
+        size_t cnt = std::min(epb, n_comp - done);
+        int32_t cur_pb = pb;
+        size_t run_elems = cnt;
+        done += cnt;
+        ++lb;
+        while (done < n_comp && cnt == epb) {
+            if (lb >= block_table_len) return false;
+            int32_t next_pb = block_table[lb];
+            if (next_pb < 0) return false;
+            if (next_pb != cur_pb + 1) break;
+            size_t next_cnt = std::min(epb, n_comp - done);
+            run_elems += next_cnt;
+            cur_pb = next_pb;
+            cnt = next_cnt;
+            done += next_cnt;
+            ++lb;
+        }
+        out_runs.push_back(DsCompBlockRun{pb, run_elems});
+    }
+    return true;
+}
+
 inline void ds_slot_swa_window(const DsSlotStateLayout& layout, int valid_len,
                                uint32_t& out_start, uint32_t& out_rows) {
     if (valid_len <= 0 || layout.kv_ring_cap == 0) {

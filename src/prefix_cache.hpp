@@ -1144,6 +1144,19 @@ inline int compute_common_prefix_pages(
     return (common >= 4) ? common : 0;
 }
 
+inline bool can_resume_dspark_in_place(
+    int slot_start, int slot_written, int cached_tokens, int plen, int df2_swa, int df2_cap) {
+    if (cached_tokens == 0) return true;
+    if (df2_swa > 0 && (plen - cached_tokens) >= df2_swa) return true;
+    if (slot_start < 0 || slot_written < cached_tokens) return false;
+    int need_start = (df2_swa > 0) ? std::max(0, cached_tokens - df2_swa) : 0;
+    if (slot_start > need_start) return false;
+    if (slot_written == cached_tokens) return true;
+    if (df2_swa <= 0) return true;
+    int eff_cap = std::max(df2_swa, df2_cap);
+    return slot_written <= eff_cap || (slot_written - cached_tokens) <= (eff_cap - df2_swa);
+}
+
 struct SlotPrefixSelection {
     int slot_id = -1;
     int hit_tokens = 0;

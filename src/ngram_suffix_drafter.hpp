@@ -180,6 +180,32 @@ public:
         }
     }
 
+    void sync_history(const std::vector<int32_t>& prompt, int cached_tokens = 0) {
+        if (prompt.empty()) {
+            reset();
+            return;
+        }
+        const size_t prefix_len = (cached_tokens > 0)
+            ? std::min<size_t>(static_cast<size_t>(cached_tokens), prompt.size())
+            : 0u;
+        if (prefix_len > 0 &&
+            tokens_.size() >= prefix_len &&
+            (tokens_.size() - prefix_len) < prefix_len &&
+            std::memcmp(tokens_.data(), prompt.data(), prefix_len * sizeof(int32_t)) == 0) {
+            if (tokens_.size() > prefix_len) {
+                truncate(prefix_len);
+            }
+            reset_gate();
+            in_thinking_ = think_transitions_.empty() ? false : think_transitions_.back().second;
+            if (prefix_len < prompt.size()) {
+                observe(static_cast<int>(prefix_len), prompt.data() + prefix_len,
+                        static_cast<int>(prompt.size() - prefix_len));
+            }
+            return;
+        }
+        restore_history(prompt);
+    }
+
     // Called after a verify or normal step commits `emitted` tokens starting at `start_pos`.
     // Truncates any rejected draft tail and updates the adaptive acceptance EMA gate.
     void on_commit(int start_pos, int emitted) {
