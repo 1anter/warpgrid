@@ -126,6 +126,7 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "models/qwen4/loop_sidecar.hpp"
 #include "models/ergo/config.hpp"
 #include "models/muse_glimmer/config.hpp"
+#include "dflash2/config.hpp"
 #include "models/nemochonk/config.hpp"
 #include "models/ergo/hicache.hpp"
 #include "models/ergo/hot_experts.hpp"
@@ -27301,6 +27302,132 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(!ink::NemoChonkDFlash2Config::is_dflash2_dir(mtp_d.string()));
         EXPECT_TRUE(!ink::NemoChonkDFlash2Config::is_dflash2_dir(""));
         fs::remove_all(base, ec);
+    });
+    run_test("shared_dflash2_config_variants_and_selector_host", []() {
+        const std::string speculators_js = R"({
+            "architectures": ["DFlash2DraftModel"],
+            "num_hidden_layers": 5,
+            "hidden_size": 4096,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 8,
+            "head_dim": 128,
+            "intermediate_size": 12288,
+            "vocab_size": 151936,
+            "sliding_window": 0,
+            "use_sliding_window": false,
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 1000000.0,
+            "dflash_config": {
+                "block_size": 16,
+                "mask_token_id": 151669,
+                "conv_kernel_size": 0,
+                "selector_rank": 0,
+                "selector_top_k": 16,
+                "tap_mode": "hidden_states",
+                "target_layer_ids": [1, 9, 17, 25, 33]
+            }
+        })";
+        auto comm = ink::DFlash2Config::from_json(json::parse(speculators_js));
+        EXPECT_EQ(comm.num_layers, 5);
+        EXPECT_EQ(comm.hidden_size, 4096);
+        EXPECT_EQ(comm.num_heads, 32);
+        EXPECT_EQ(comm.num_kv_heads, 8);
+        EXPECT_EQ(comm.block_size, 16);
+        EXPECT_EQ(comm.mask_token_id, 151669);
+        EXPECT_EQ(comm.conv_kernel_size, 0);
+        EXPECT_EQ(comm.dyn_conv_dim(), 0);
+        EXPECT_EQ(comm.selector_rank, 0);
+        EXPECT_EQ(comm.selector_top_k, 16);
+        EXPECT_TRUE(!comm.has_dynamic_conv);
+        EXPECT_TRUE(!comm.has_candidate_selector);
+        EXPECT_EQ(comm.tap_mode, std::string("hidden_states"));
+        EXPECT_EQ(comm.layer_window(0), 0);
+        EXPECT_TRUE(comm.has_full_attention_layer());
+        EXPECT_EQ(ink::dflash2_server_swa_window(comm), 0);
+        EXPECT_EQ(comm.tap_slot_for_block(17), 2);
+        EXPECT_EQ(comm.tap_slot_for_block(99), -1);
+
+        const std::string qwen4_js = R"({
+            "num_hidden_layers": 5,
+            "hidden_size": 2048,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 2,
+            "head_dim": 128,
+            "intermediate_size": 6144,
+            "sliding_window": 2048,
+            "rope_theta": 10000000.0,
+            "rms_norm_eps": 1e-6,
+            "dflash_config": {
+                "block_size": 8,
+                "conv_group_size": 16,
+                "selector_rank": 256,
+                "mask_token_id": 248077,
+                "target_layer_ids": [19, 23, 27, 31, 35]
+            }
+        })";
+        auto q4 = ink::DFlash2Config::from_json(json::parse(qwen4_js), ink::DFlash2Config::qwen4_defaults());
+        EXPECT_EQ(q4.block_size, 8);
+        EXPECT_EQ(q4.conv_kernel_size, 2);
+        EXPECT_EQ(q4.dyn_conv_dim(), 512);
+        EXPECT_EQ(q4.selector_top_k, 16);
+        EXPECT_TRUE(q4.has_dynamic_conv);
+        EXPECT_TRUE(q4.has_candidate_selector);
+        EXPECT_EQ(q4.layer_window(0), 2048);
+        EXPECT_EQ(ink::dflash2_server_swa_window(q4), 2048);
+
+        EXPECT_EQ(ink::dflash2_hot_vocab_size(262144, 65536), 65536);
+        EXPECT_EQ(ink::dflash2_tp_hot_vocab_size(262144, 131072, 200000), 131072);
+        EXPECT_EQ(ink::dflash2_kv_cap(true, 4096, 32768), 12288);
+        EXPECT_EQ(ink::dflash2_kv_cap(false, 4096, 131072), 65536);
+        EXPECT_EQ(ink::dflash2_default_draft_k(16, 0, false), 3);
+        EXPECT_EQ(ink::dflash2_default_draft_k(8, 10, false), 7);
+
+        auto f32_to_bf16 = [](float v) -> uint16_t {
+            uint32_t u = 0;
+            std::memcpy(&u, &v, sizeof(u));
+            u += 0x7FFFu + ((u >> 16) & 1u);
+            return (uint16_t)(u >> 16);
+        };
+        const int nd = 2;
+        const int top_k = 4;
+        const int rank = 4;
+        const int vocab = 8;
+        std::vector<float> top_v = {
+            1.0f, 0.9f, 0.1f, -1.0f,
+            0.5f, 0.8f, 0.2f, 0.0f
+        };
+        std::vector<int32_t> top_i = {
+            1, 2, 3, 4,
+            5, 6, 7, 0
+        };
+        std::vector<uint16_t> h_sel((size_t)(nd * rank), f32_to_bf16(1.0f));
+        std::vector<uint16_t> pred_cb((size_t)(vocab * rank), f32_to_bf16(0.0f));
+        std::vector<uint16_t> succ_cb((size_t)(vocab * rank), f32_to_bf16(0.0f));
+        for (int r = 0; r < rank; ++r) {
+            pred_cb[(size_t)(0 * rank + r)] = f32_to_bf16(1.0f);
+            succ_cb[(size_t)(2 * rank + r)] = f32_to_bf16(1.0f);
+            pred_cb[(size_t)(2 * rank + r)] = f32_to_bf16(1.0f);
+            succ_cb[(size_t)(5 * rank + r)] = f32_to_bf16(1.0f);
+        }
+        std::vector<int32_t> out_tok(nd, -1);
+        std::vector<ink::DraftTokenDist> out_q(nd);
+        ink::dflash2_select_path_host(
+            0, top_v.data(), top_i.data(), h_sel.data(), pred_cb.data(), succ_cb.data(),
+            nd, rank, top_k, out_tok.data(), out_q.data());
+        EXPECT_EQ(out_tok[0], 2);
+        EXPECT_EQ(out_tok[1], 5);
+        EXPECT_EQ(out_q[0].ids[0], 2);
+        EXPECT_TRUE(out_q[0].pre_conf > 0.9f);
+
+        std::vector<int32_t> out_argmax(nd, -1);
+        std::vector<ink::DraftTokenDist> out_q_arg(nd);
+        ink::dflash2_select_path_host(
+            0, top_v.data(), top_i.data(), nullptr, nullptr, nullptr,
+            nd, 0, top_k, out_argmax.data(), out_q_arg.data());
+        EXPECT_EQ(out_argmax[0], 1);
+        EXPECT_EQ(out_argmax[1], 6);
+        EXPECT_EQ(out_q_arg[0].ids[0], 1);
+        EXPECT_EQ(out_q_arg[1].ids[0], 6);
     });
     run_test("nemochonk_exl3_full_bpw_embedding_hf_config_and_cold_plan", []() {
         for (uint32_t bx2 = 3u; bx2 <= 16u; ++bx2) {

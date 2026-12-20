@@ -1,3 +1,4 @@
+#include "dflash2/rocm/kernels.hpp"
 #include "models/inkling/rocm/kernels.hpp"
 #include "models/qwen4/rocm/kernels.hpp"
 #include "models/muse_glimmer/config.hpp"
@@ -7208,6 +7209,74 @@ int main() {
     test_nemochonk_rocm_kernels_parity();
     test_nemochonk_rocm_exl3_parity();
     test_qwen4_fp8_moe_kernels_parity();
+
+    {
+        const int nd = 2;
+        const int V = 16;
+        const int K = 4;
+        const int rank = 4;
+        std::vector<float> h_logits((size_t)(nd * V), -5.0f);
+        std::vector<int32_t> h_map((size_t)V);
+        for (int i = 0; i < V; ++i) h_map[(size_t)i] = 100 + i;
+        h_logits[0 * V + 3] = 2.0f;
+        h_logits[0 * V + 5] = 1.9f;
+        h_logits[0 * V + 1] = 0.5f;
+        h_logits[0 * V + 2] = 0.1f;
+        h_logits[1 * V + 7] = 1.2f;
+        h_logits[1 * V + 9] = 1.5f;
+        h_logits[1 * V + 0] = 0.2f;
+        h_logits[1 * V + 4] = 0.1f;
+
+        float *d_lg = nullptr, *d_tv = nullptr;
+        int32_t *d_map = nullptr, *d_ti = nullptr, *d_anc = nullptr, *d_out = nullptr;
+        ink::DraftTokenDist* d_q = nullptr;
+        CHECK_HIP(hipMalloc(&d_lg, h_logits.size() * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_map, h_map.size() * sizeof(int32_t)));
+        CHECK_HIP(hipMalloc(&d_tv, (size_t)(nd * K) * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_ti, (size_t)(nd * K) * sizeof(int32_t)));
+        CHECK_HIP(hipMalloc(&d_anc, sizeof(int32_t)));
+        CHECK_HIP(hipMalloc(&d_out, (size_t)nd * sizeof(int32_t)));
+        CHECK_HIP(hipMalloc(&d_q, (size_t)nd * sizeof(ink::DraftTokenDist)));
+        CHECK_HIP(hipMemcpy(d_lg, h_logits.data(), h_logits.size() * sizeof(float), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_map, h_map.data(), h_map.size() * sizeof(int32_t), hipMemcpyHostToDevice));
+        int32_t h_anc = 0;
+        CHECK_HIP(hipMemcpy(d_anc, &h_anc, sizeof(int32_t), hipMemcpyHostToDevice));
+
+        ink::dflash2_rocm::launch_topk_f32(d_lg, d_tv, d_ti, d_map, nd, V, K, nullptr);
+        ink::dflash2_rocm::launch_select_path(d_anc, d_tv, d_ti, nullptr, nullptr, nullptr, d_out, d_q, nd, 0, K, nullptr);
+        CHECK_HIP(hipDeviceSynchronize());
+
+        std::vector<int32_t> h_out((size_t)nd, -1);
+        CHECK_HIP(hipMemcpy(h_out.data(), d_out, (size_t)nd * sizeof(int32_t), hipMemcpyDeviceToHost));
+        check_true("shared_dflash2_rocm_argmax_fallback", h_out[0] == 103 && h_out[1] == 109);
+
+        const int vocab = 128;
+        std::vector<__hip_bfloat16> h_hsel((size_t)(nd * rank), __float2bfloat16(1.0f));
+        std::vector<__hip_bfloat16> h_pcb((size_t)(vocab * rank), __float2bfloat16(0.0f));
+        std::vector<__hip_bfloat16> h_scb((size_t)(vocab * rank), __float2bfloat16(0.0f));
+        for (int r = 0; r < rank; ++r) {
+            h_pcb[(size_t)(0 * rank + r)] = __float2bfloat16(1.0f);
+            h_scb[(size_t)(105 * rank + r)] = __float2bfloat16(1.0f);
+            h_pcb[(size_t)(105 * rank + r)] = __float2bfloat16(1.0f);
+            h_scb[(size_t)(107 * rank + r)] = __float2bfloat16(1.0f);
+        }
+        __hip_bfloat16 *d_hs = nullptr, *d_pc = nullptr, *d_sc = nullptr;
+        CHECK_HIP(hipMalloc(&d_hs, h_hsel.size() * sizeof(__hip_bfloat16)));
+        CHECK_HIP(hipMalloc(&d_pc, h_pcb.size() * sizeof(__hip_bfloat16)));
+        CHECK_HIP(hipMalloc(&d_sc, h_scb.size() * sizeof(__hip_bfloat16)));
+        CHECK_HIP(hipMemcpy(d_hs, h_hsel.data(), h_hsel.size() * sizeof(__hip_bfloat16), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_pc, h_pcb.data(), h_pcb.size() * sizeof(__hip_bfloat16), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_sc, h_scb.data(), h_scb.size() * sizeof(__hip_bfloat16), hipMemcpyHostToDevice));
+
+        ink::dflash2_rocm::launch_select_path(d_anc, d_tv, d_ti, d_hs, d_pc, d_sc, d_out, d_q, nd, rank, K, nullptr);
+        CHECK_HIP(hipDeviceSynchronize());
+        CHECK_HIP(hipMemcpy(h_out.data(), d_out, (size_t)nd * sizeof(int32_t), hipMemcpyDeviceToHost));
+        check_true("shared_dflash2_rocm_selector_path", h_out[0] == 105 && h_out[1] == 107);
+
+        CHECK_HIP(hipFree(d_hs)); CHECK_HIP(hipFree(d_pc)); CHECK_HIP(hipFree(d_sc));
+        CHECK_HIP(hipFree(d_lg)); CHECK_HIP(hipFree(d_map)); CHECK_HIP(hipFree(d_tv));
+        CHECK_HIP(hipFree(d_ti)); CHECK_HIP(hipFree(d_anc)); CHECK_HIP(hipFree(d_out)); CHECK_HIP(hipFree(d_q));
+    }
 
     printf("=== Summary: %d PASS, %d FAIL ===\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

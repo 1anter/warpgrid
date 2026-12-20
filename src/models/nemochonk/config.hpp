@@ -1,4 +1,5 @@
 #pragma once
+#include "dflash2/config.hpp"
 #include "json.hpp"
 #include <algorithm>
 #include <cmath>
@@ -1152,179 +1153,26 @@ inline void nemochonk_exl3_slice_trellis_cols(
     nemochonk_exl3_slice_trellis_cols_x2(full_trellis, rows, full_cols, bits * 2u, col_start, local_cols, out);
 }
 
-struct NemoChonkDFlash2Config {
-    int num_layers = 5;
-    int hidden_size = 3072;
-    int num_heads = 24;
-    int num_kv_heads = 8;
-    int head_dim = 128;
-    int intermediate_size = 12288;
-    int vocab_size = 262144;
-    int draft_vocab_size = 262144;
-    int block_size = 16;
-    int mask_token_id = 999;
-    int conv_kernel_size = 4;
-    int conv_group_size = 16;
-    int selector_rank = 256;
-    int selector_top_k = 32;
-    int sliding_window = 4096;
-    bool use_sliding_window = true;
-    float rms_norm_eps = 1e-6f;
-    float rope_theta = 10000.0f;
-    std::string tap_mode = "block_readout";
-    std::vector<int> target_layer_ids = {0, 10, 19, 29, 39};
-    std::vector<bool> layer_is_sliding;
-    std::vector<bool> layer_use_rope;
-
-    int dyn_conv_dim() const {
-        return 2 * conv_kernel_size * (hidden_size / std::max(1, conv_group_size));
-    }
-
-    int tap_slot_for_block(int block_idx) const {
-        for (size_t i = 0; i < target_layer_ids.size(); ++i) {
-            if (target_layer_ids[i] == block_idx) return (int)i;
-        }
-        return -1;
-    }
-
-    bool layer_uses_rope(int layer_idx) const {
-        if (layer_idx < 0 || layer_idx >= (int)layer_use_rope.size()) return true;
-        return layer_use_rope[(size_t)layer_idx];
-    }
-
-    int layer_window(int layer_idx) const {
-        if (!use_sliding_window || sliding_window <= 0) return 0;
-        if (layer_idx >= 0 && layer_idx < (int)layer_is_sliding.size()) {
-            return layer_is_sliding[(size_t)layer_idx] ? sliding_window : 0;
-        }
-        return sliding_window;
-    }
-
-    bool has_full_attention_layer() const {
-        for (int l = 0; l < num_layers; ++l) {
-            if (layer_window(l) == 0) return true;
-        }
-        return false;
-    }
-
-    static NemoChonkDFlash2Config from_json(const json::Value& root) {
-        NemoChonkDFlash2Config c;
-        c.num_layers = root["num_hidden_layers"].as_int(5);
-        c.hidden_size = root["hidden_size"].as_int(3072);
-        c.num_heads = root["num_attention_heads"].as_int(24);
-        c.num_kv_heads = root["num_key_value_heads"].as_int(8);
-        c.head_dim = root["head_dim"].as_int(128);
-        c.intermediate_size = root["intermediate_size"].as_int(12288);
-        c.vocab_size = root["vocab_size"].as_int(262144);
-        c.draft_vocab_size = root["draft_vocab_size"].as_int(c.vocab_size);
-        c.sliding_window = root["sliding_window"].as_int(4096);
-        c.use_sliding_window = root.contains("use_sliding_window") ? root["use_sliding_window"].as_bool(true) : (c.sliding_window > 0);
-        c.rms_norm_eps = (float)root["rms_norm_eps"].as_double(1e-6);
-        if (root.contains("rope_parameters") && root["rope_parameters"].is_object()) {
-            c.rope_theta = (float)root["rope_parameters"]["rope_theta"].as_double(10000.0);
-        } else {
-            c.rope_theta = (float)root["rope_theta"].as_double(10000.0);
-        }
-        if (root.contains("dflash_config") && root["dflash_config"].is_object()) {
-            const auto& dc = root["dflash_config"];
-            c.block_size = std::clamp(dc["block_size"].as_int(16), 2, 16);
-            c.mask_token_id = dc["mask_token_id"].as_int(999);
-            c.conv_kernel_size = std::clamp(dc["conv_kernel_size"].as_int(4), 1, 8);
-            c.conv_group_size = std::max(1, dc["conv_group_size"].as_int(16));
-            c.selector_rank = std::max(1, dc["selector_rank"].as_int(256));
-            c.selector_top_k = std::clamp(dc["selector_top_k"].as_int(32), 1, 64);
-            if (dc.contains("tap_mode") && dc["tap_mode"].is_string()) {
-                c.tap_mode = dc["tap_mode"].as_str();
-            }
-            if (dc.contains("target_layer_ids") && dc["target_layer_ids"].is_array() && !dc["target_layer_ids"].arr.empty()) {
-                c.target_layer_ids.clear();
-                for (const auto& v : dc["target_layer_ids"].arr) {
-                    c.target_layer_ids.push_back(v.as_int());
-                }
-            }
-        }
-        c.layer_is_sliding.assign((size_t)c.num_layers, c.use_sliding_window && c.sliding_window > 0);
-        if (root.contains("layer_types") && root["layer_types"].is_array()) {
-            for (size_t i = 0; i < root["layer_types"].arr.size() && i < c.layer_is_sliding.size(); ++i) {
-                const std::string lt = root["layer_types"].arr[i].as_str();
-                if (lt == "full_attention") c.layer_is_sliding[i] = false;
-                else if (lt == "sliding_attention") c.layer_is_sliding[i] = true;
-            }
-        }
-        c.layer_use_rope.assign((size_t)c.num_layers, true);
-        if (root.contains("no_rope_layers") && root["no_rope_layers"].is_array()) {
-            for (const auto& v : root["no_rope_layers"].arr) {
-                int idx = v.as_int(-1);
-                if (idx >= 0 && idx < c.num_layers) {
-                    c.layer_use_rope[(size_t)idx] = false;
-                }
-            }
-        }
-        return c;
-    }
-
-    static bool is_dflash2_dir(const std::string& df2_dir) {
-        if (df2_dir.empty()) return false;
-        std::error_code ec;
-        const std::string path = df2_dir + "/config.json";
-        if (!std::filesystem::is_regular_file(path, ec)) return false;
-        std::ifstream f(path, std::ios::binary);
-        if (!f) return false;
-        std::stringstream ss;
-        ss << f.rdbuf();
-        try {
-            auto root = json::parse(ss.str());
-            if (!root.is_object()) return false;
-            if (root.contains("dflash_config") && root["dflash_config"].is_object()) return true;
-            if (root.contains("architectures") && root["architectures"].is_array()) {
-                for (const auto& a : root["architectures"].arr) {
-                    if (a.as_str() == "DFlash2DraftModel") return true;
-                }
-            }
-            return false;
-        } catch (...) {
-            return false;
-        }
-    }
-
-    static NemoChonkDFlash2Config load_from_dir(const std::string& df2_dir) {
-        std::ifstream f(df2_dir + "/config.json");
-        if (!f) throw std::runtime_error("Cannot open NemoChonk DFlash2 config.json: " + df2_dir);
-        std::stringstream ss;
-        ss << f.rdbuf();
-        return from_json(json::parse(ss.str()));
-    }
-};
+using NemoChonkDFlash2Config = DFlash2Config;
 
 inline int nemochonk_dflash2_hot_vocab_size(int target_vocab_size, int requested_hot_vocab) {
-    if (requested_hot_vocab <= 0 || requested_hot_vocab >= target_vocab_size) return target_vocab_size;
-    return requested_hot_vocab;
+    return dflash2_hot_vocab_size(target_vocab_size, requested_hot_vocab);
 }
 
 inline int nemochonk_dflash2_tp_hot_vocab_size(int target_vocab_size, int vocab_local, int requested_hot_vocab) {
-    const int cap = std::min(target_vocab_size, std::max(1, vocab_local));
-    if (requested_hot_vocab <= 0 || requested_hot_vocab >= cap) return cap;
-    return requested_hot_vocab;
+    return dflash2_tp_hot_vocab_size(target_vocab_size, vocab_local, requested_hot_vocab);
 }
 
 inline int nemochonk_dflash2_kv_cap(bool is_sliding, int sliding_window, int max_seq_len) {
-    const int seq_cap = std::max(1, max_seq_len);
-    if (is_sliding && sliding_window > 0) {
-        return std::min(seq_cap, sliding_window + 8192);
-    }
-    return std::min(seq_cap, 65536);
+    return dflash2_kv_cap(is_sliding, sliding_window, max_seq_len);
 }
 
 inline int nemochonk_dflash2_server_swa_window(const NemoChonkDFlash2Config& cfg) {
-    if (cfg.has_full_attention_layer()) return 0;
-    return cfg.use_sliding_window ? cfg.sliding_window : 0;
+    return dflash2_server_swa_window(cfg);
 }
 
 inline int nemochonk_dflash2_default_draft_k(int block_size, int requested_k, bool bench_mode) {
-    (void)bench_mode;
-    const int max_k = std::max(1, block_size - 1);
-    if (requested_k > 0) return std::min(requested_k, max_k);
-    return std::min(3, max_k);
+    return dflash2_default_draft_k(block_size, requested_k, bench_mode);
 }
 
 }

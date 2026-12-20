@@ -3458,41 +3458,9 @@ void NemoChonkModel::draft_tokens(int32_t anchor_tok, int anchor_pos, int num_dr
         const uint16_t* pred_cb = reinterpret_cast<const uint16_t*>(impl->df2_sel_pred_cb.contents);
         const uint16_t* succ_cb = reinterpret_cast<const uint16_t*>(impl->df2_sel_succ_cb.contents);
 
-        const int sel_rank = dc.selector_rank;
-        const int tk = dc.selector_top_k;
-        if (impl->df2_sel_pv.size() < (size_t)sel_rank) impl->df2_sel_pv.resize((size_t)sel_rank);
-        float* pv = impl->df2_sel_pv.data();
-        float scs[64];
-        int32_t pred = anchor_tok;
-        for (int pos = 0; pos < nd; ++pos) {
-            const uint16_t* pr = pred_cb + (size_t)pred * (size_t)sel_rank;
-            const uint16_t* hr = h_sel + (size_t)pos * (size_t)sel_rank;
-            for (int r = 0; r < sel_rank; ++r) {
-                pv[r] = bf16_bits_to_f32(pr[r]) * bf16_bits_to_f32(hr[r]);
-            }
-            float best_s = -1e30f;
-            int32_t best_tok = top_i[pos * tk];
-            for (int k = 0; k < tk; ++k) {
-                int32_t cid = top_i[pos * tk + k];
-                const uint16_t* sr = succ_cb + (size_t)cid * (size_t)sel_rank;
-                float corr = 0.0f;
-                for (int r = 0; r < sel_rank; ++r) corr += pv[r] * bf16_bits_to_f32(sr[r]);
-                float sc = top_v[pos * tk + k] + corr;
-                scs[k] = sc;
-                if (sc > best_s) {
-                    best_s = sc;
-                    best_tok = cid;
-                }
-            }
-            h_out_drafts[pos] = best_tok;
-            if (h_out_q) {
-                h_out_q[pos].count = 1;
-                h_out_q[pos].ids[0] = best_tok;
-                h_out_q[pos].probs[0] = 1.0f;
-                h_out_q[pos].pre_conf = compute_topk_pre_conf(scs, tk, best_s);
-            }
-            pred = best_tok;
-        }
+        dflash2_select_path_host(
+            anchor_tok, top_v, top_i, h_sel, pred_cb, succ_cb,
+            nd, dc.selector_rank, dc.selector_top_k, h_out_drafts, h_out_q, &impl->df2_sel_pv);
         for (int pos = nd; pos < num_draft; ++pos) {
             h_out_drafts[pos] = anchor_tok;
             if (h_out_q) {

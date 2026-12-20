@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <dispatch/dispatch.h>
+#include "dflash2/config.hpp"
 #include "models/muse_glimmer/metal/model.hpp"
 #ifdef WARPGRID_METAL_PRECOMPILED
 #include "metal/kernels_metallib_embed.hpp"
@@ -1956,40 +1957,9 @@ void MuseGlimmerModel::draft_tokens(
         const uint16_t* succ_cb = reinterpret_cast<const uint16_t*>(impl_->df2_sel_succ_cb.contents);
 
         (void)sel_params;
-        const int sel_rank = impl_->df2_sel_rank;
-        if (impl_->df2_sel_pv.size() < (size_t)sel_rank) impl_->df2_sel_pv.resize((size_t)sel_rank);
-        float* pv = impl_->df2_sel_pv.data();
-        int32_t pred = anchor_tok;
-        for (int pos = 0; pos < nd; ++pos) {
-            const uint16_t* pr = pred_cb + (size_t)pred * (size_t)sel_rank;
-            const uint16_t* hr = h_sel + (size_t)pos * (size_t)sel_rank;
-            for (int r = 0; r < sel_rank; ++r) {
-                pv[r] = mg_bf16_bits_to_f32(pr[r]) * mg_bf16_bits_to_f32(hr[r]);
-            }
-            float scs[16];
-            float best_s = -1e30f;
-            int32_t best_tok = top_i[pos * 16];
-            for (int k = 0; k < 16; ++k) {
-                int32_t cid = top_i[pos * 16 + k];
-                const uint16_t* sr = succ_cb + (size_t)cid * (size_t)sel_rank;
-                float corr = 0.0f;
-                for (int r = 0; r < sel_rank; ++r) corr += pv[r] * mg_bf16_bits_to_f32(sr[r]);
-                float sc = top_v[pos * 16 + k] + corr;
-                scs[k] = sc;
-                if (sc > best_s) {
-                    best_s = sc;
-                    best_tok = cid;
-                }
-            }
-            h_out_drafts[pos] = best_tok;
-            if (h_out_q) {
-                h_out_q[pos].count = 1;
-                h_out_q[pos].ids[0] = best_tok;
-                h_out_q[pos].probs[0] = 1.0f;
-                h_out_q[pos].pre_conf = compute_topk_pre_conf(scs, 16, best_s);
-            }
-            pred = best_tok;
-        }
+        dflash2_select_path_host(
+            anchor_tok, top_v, top_i, h_sel, pred_cb, succ_cb,
+            nd, impl_->df2_sel_rank, 16, h_out_drafts, h_out_q, &impl_->df2_sel_pv);
     }
 }
 
