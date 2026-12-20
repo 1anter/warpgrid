@@ -1320,10 +1320,11 @@ inline bool build_filtered_distribution_from_shards(
     if (top_k > 0) {
         std::sort(out_dist.begin(), out_dist.end(), cmp_desc);
         size_t need = std::min((size_t)top_k, (size_t)vocab_size);
-        bool all_topk_exact = (out_dist.size() >= need) &&
-            (need == (size_t)vocab_size || out_dist[need - 1].first > u_global);
+        bool all_topk_exact =
+            (out_dist.size() >= need && (need == (size_t)vocab_size || out_dist[need - 1].first > u_global)) ||
+            (u_global <= 0.0 && !out_dist.empty());
         if (all_topk_exact) {
-            out_dist.resize(need);
+            if (out_dist.size() > need) out_dist.resize(need);
             double topk_sum = 0.0;
             for (const auto& kv : out_dist) topk_sum += kv.first;
             if (topk_sum <= 0.0) return false;

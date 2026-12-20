@@ -2081,7 +2081,7 @@ SpecVerifyResult DeepSeekV41Model::forward_verify_sampled(
     const int32_t* h_tokens, int T, int start_pos,
     float temp, float top_p, std::mt19937& rng,
     const std::vector<std::vector<std::pair<double, int32_t>>>*,
-    int slot_id) {
+    int slot_id, int top_k) {
     SpecVerifyResult res;
     impl_->run_forward_internal(*this, h_tokens, T, start_pos, slot_id, true, true);
     const float* lp = static_cast<const float*>(impl_->b_logits.contents);
@@ -2092,7 +2092,7 @@ SpecVerifyResult DeepSeekV41Model::forward_verify_sampled(
         std::memcpy(row.data(), lp + (size_t)t * (size_t)cfg.vocab_size, (size_t)cfg.vocab_size * sizeof(float));
         int32_t tok = (temp <= 0.0f)
             ? (int32_t)(std::max_element(row.begin(), row.end()) - row.begin())
-            : sample_token(row.data(), cfg.vocab_size, temp, top_p, rng);
+            : sample_token(row.data(), cfg.vocab_size, temp, top_p, rng, 0.0f, -1, 0.0f, top_k);
         next_tok = tok;
         if (t + 1 < T && tok == h_tokens[t + 1]) {
             ++acc;
@@ -2110,24 +2110,25 @@ void DeepSeekV41Model::forward_batch_verify_sampled(
     int B, int L,
     const float* temps, const float* top_ps, std::mt19937* const* rngs,
     const std::vector<std::vector<std::pair<double, int32_t>>>* const* draft_dists,
-    SpecVerifyResult* h_out_results) {
+    SpecVerifyResult* h_out_results, const int* top_ks) {
     for (int b = 0; b < B; ++b) {
         h_out_results[b] = forward_verify_sampled(
             h_tokens + (size_t)b * L, L, h_positions[b], temps[b], top_ps[b], *rngs[b],
-            draft_dists ? draft_dists[b] : nullptr, h_slots[b]);
+            draft_dists ? draft_dists[b] : nullptr, h_slots[b], top_ks ? top_ks[b] : 0);
     }
 }
 
 void DeepSeekV41Model::forward_batch_decode_sampled(
     const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
     int B, const float* temps, const float* top_ps, std::mt19937* const* rngs,
-    int32_t* h_out_tokens) {
+    int32_t* h_out_tokens, const int* top_ks) {
     std::vector<float> logits;
     for (int b = 0; b < B; ++b) {
         forward_logits(&h_tokens[b], 1, h_positions[b], logits, h_slots[b]);
+        int k = top_ks ? top_ks[b] : 0;
         h_out_tokens[b] = (temps[b] <= 0.0f)
             ? (int32_t)(std::max_element(logits.begin(), logits.end()) - logits.begin())
-            : sample_token(logits.data(), cfg.vocab_size, temps[b], top_ps[b], *rngs[b]);
+            : sample_token(logits.data(), cfg.vocab_size, temps[b], top_ps[b], *rngs[b], 0.0f, -1, 0.0f, k);
     }
 }
 

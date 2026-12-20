@@ -164,7 +164,17 @@ int test_gemv_bits(int bits, uint32_t M, uint32_t N, uint32_t K) {
     return max_err < tol ? 0 : 1;
 }
 
+struct ScopedExl3MoeFp8Mode {
+    int prev;
+    explicit ScopedExl3MoeFp8Mode(int mode)
+        : prev(ink::cuda_exl3::set_exl3_moe_fp8_override(mode)) {}
+    ~ScopedExl3MoeFp8Mode() {
+        ink::cuda_exl3::set_exl3_moe_fp8_override(prev);
+    }
+};
+
 int test_moe_ep(int bits, uint32_t T = 2u) {
+    ScopedExl3MoeFp8Mode fp8_off(0);
     const uint32_t top_k = 2, N = 256, K = 256, e_start = 2, e_count = 2;
     const float clamp = 10.0f;
     std::mt19937 rng(4242u + bits);
@@ -284,6 +294,7 @@ int test_moe_ep(int bits, uint32_t T = 2u) {
 }
 
 int test_moe_fat64_partial_tiles(int bits, uint32_t N, uint32_t K) {
+    ScopedExl3MoeFp8Mode fp8_off(0);
     const uint32_t top_k = 2;
     const uint32_t e_start = 1;
     const uint32_t e_count = 8;

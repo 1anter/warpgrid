@@ -18282,7 +18282,7 @@ int main(int argc, char** argv) {
             }
             void draft_tokens_sampled(
                 int32_t, int, int num_draft, float, float, std::mt19937& rng,
-                int32_t* h_out_drafts, ink::DraftTokenDist* h_out_q, float*, int) override {
+                int32_t* h_out_drafts, ink::DraftTokenDist* h_out_q, float*, int, int) override {
                 draft_sampled_calls.fetch_add(1, std::memory_order_relaxed);
                 std::vector<std::pair<double, int32_t>> q = {{0.6, tok_a}, {0.4, tok_b}};
                 for (int i = 0; i < num_draft; ++i) {
@@ -18292,7 +18292,7 @@ int main(int argc, char** argv) {
             void draft_tokens_batch_sampled(
                 const int32_t*, const int32_t*, const int32_t*, int S, int num_draft,
                 const float*, const float*, std::mt19937* const* rngs,
-                int32_t* h_out_drafts, ink::DraftTokenDist* h_out_q, float*) override {
+                int32_t* h_out_drafts, ink::DraftTokenDist* h_out_q, float*, const int*) override {
                 draft_batch_sampled_calls.fetch_add(1, std::memory_order_relaxed);
                 record_max(max_draft_batch_width, S);
                 std::vector<std::pair<double, int32_t>> q = {{0.6, tok_a}, {0.4, tok_b}};
@@ -18305,7 +18305,7 @@ int main(int argc, char** argv) {
             }
             ink::SpecVerifyResult forward_verify_sampled(
                 const int32_t* h_tokens, int T, int, float, float, std::mt19937& rng,
-                const std::vector<std::vector<std::pair<double, int32_t>>>*, int) override {
+                const std::vector<std::vector<std::pair<double, int32_t>>>*, int, int) override {
                 verify_sampled_calls.fetch_add(1, std::memory_order_relaxed);
                 ink::SpecVerifyResult res{};
                 std::uniform_int_distribution<int> d(0, 1);
@@ -18318,7 +18318,7 @@ int main(int argc, char** argv) {
                 const int32_t*, const int32_t*, const int32_t*, int B, int L,
                 const float*, const float*, std::mt19937* const* rngs,
                 const std::vector<std::vector<std::pair<double, int32_t>>>* const*,
-                ink::SpecVerifyResult* h_out_results) override {
+                ink::SpecVerifyResult* h_out_results, const int*) override {
                 verify_batch_sampled_calls.fetch_add(1, std::memory_order_relaxed);
                 record_max(max_verify_batch_width, B);
                 std::uniform_int_distribution<int> d(0, 1);
@@ -18330,7 +18330,7 @@ int main(int argc, char** argv) {
             void forward_batch_decode_sampled(
                 const int32_t*, const int32_t*, const int32_t*, int B,
                 const float*, const float*, std::mt19937* const* rngs,
-                int32_t* h_out_tokens) override {
+                int32_t* h_out_tokens, const int*) override {
                 batch_decode_sampled_calls.fetch_add(1, std::memory_order_relaxed);
                 record_max(max_decode_batch_width, B);
                 std::uniform_int_distribution<int> d(0, 1);
@@ -28281,6 +28281,217 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(!ink::can_resume_dspark_in_place(-1, 390000, 390000, 390050, 128, 128));
         EXPECT_TRUE(!ink::can_resume_dspark_in_place(389950, 390000, 390000, 390050, 128, 128));
         EXPECT_TRUE(ink::can_resume_dspark_in_place(389872, 390000, 390000, 390050, 128, 128));
+    });
+
+    run_test("sampled_verify_bounded_per_shard_topk_exact", []() {
+        auto extract_shard = [](const float* full_logits, int shard_off, int shard_len,
+                                float temp, int top_k,
+                                ink::SampledRowSummary& out_sum,
+                                std::vector<ink::SampledCand>& out_cands) {
+            float local_max = full_logits[shard_off];
+            for (int i = 1; i < shard_len; ++i) {
+                if (full_logits[shard_off + i] > local_max) local_max = full_logits[shard_off + i];
+            }
+            const float inv_t = 1.0f / temp;
+            double local_sum = 0.0;
+            std::vector<ink::SampledCand> all;
+            all.reserve((size_t)shard_len);
+            for (int i = 0; i < shard_len; ++i) {
+                float w = std::exp((full_logits[shard_off + i] - local_max) * inv_t);
+                local_sum += (double)w;
+                all.push_back({w, shard_off + i});
+            }
+            std::sort(all.begin(), all.end(), [](const ink::SampledCand& a, const ink::SampledCand& b) {
+                if (a.weight != b.weight) return a.weight > b.weight;
+                return a.id < b.id;
+            });
+            int k_local = std::min(top_k, shard_len);
+            out_cands.assign(all.begin(), all.begin() + k_local);
+            out_sum = {local_max, (float)local_sum, 0.0f, k_local};
+        };
+
+        auto check_case = [&](const std::vector<float>& logits, int split, float temp, float top_p, int top_k) {
+            const int vocab = (int)logits.size();
+            ink::SampledRowSummary sums[2];
+            std::vector<ink::SampledCand> c0, c1;
+            extract_shard(logits.data(), 0, split, temp, top_k, sums[0], c0);
+            extract_shard(logits.data(), split, vocab - split, temp, top_k, sums[1], c1);
+            const ink::SampledCand* ptrs[2] = {c0.data(), c1.data()};
+            std::vector<std::pair<double, int32_t>> got;
+            bool ok = ink::build_filtered_distribution_from_shards(
+                sums, ptrs, 2, vocab, temp, top_p, got, top_k);
+            EXPECT_TRUE(ok);
+            auto ref = ink::build_filtered_distribution(
+                logits.data(), vocab, temp, top_p, 0.0f, -1, 0.0f, top_k);
+            std::sort(ref.begin(), ref.end(), [](const auto& a, const auto& b) {
+                if (a.first != b.first) return a.first > b.first;
+                return a.second < b.second;
+            });
+            EXPECT_EQ(got.size(), ref.size());
+            for (size_t i = 0; i < std::min(got.size(), ref.size()); ++i) {
+                EXPECT_EQ(got[i].second, ref[i].second);
+                EXPECT_TRUE(std::fabs(got[i].first - ref[i].first) < 1e-5);
+            }
+        };
+
+        std::mt19937 rng(2026);
+        std::normal_distribution<float> nd(0.0f, 2.0f);
+        std::vector<float> logits256(256);
+        for (float& v : logits256) v = nd(rng);
+        check_case(logits256, 128, 1.0f, 1.0f, 20);
+        check_case(logits256, 128, 1.0f, 0.95f, 20);
+        check_case(logits256, 128, 0.7f, 0.9f, 1);
+
+        std::vector<float> logits512(512);
+        for (float& v : logits512) v = nd(rng);
+        check_case(logits512, 256, 1.0f, 1.0f, 64);
+        check_case(logits512, 256, 0.8f, 0.95f, 64);
+
+        std::vector<float> tied(128, 1.5f);
+        tied[10] = 3.0f;
+        tied[70] = 3.0f;
+        tied[12] = 2.0f;
+        tied[72] = 2.0f;
+        check_case(tied, 64, 1.0f, 1.0f, 20);
+
+        std::vector<float> small_shards(16);
+        for (int i = 0; i < 16; ++i) small_shards[(size_t)i] = 0.25f * (float)i;
+        check_case(small_shards, 8, 1.0f, 1.0f, 20);
+        check_case(small_shards, 8, 1.0f, 0.8f, 20);
+
+        std::vector<float> sharp(128, -50.0f);
+        sharp[5] = 10.0f;
+        sharp[9] = 9.99f;
+        sharp[70] = 9.98f;
+        check_case(sharp, 64, 0.005f, 1.0f, 20);
+    });
+
+    run_test("deepseek_server_top_k_plumbing", []() {
+        struct MockTopKBackend : public ink::ModelBackend {
+            int32_t tok_eos = 129;
+            int32_t tok_a = 'A';
+            int32_t tok_b = 'B';
+            std::atomic<int> last_draft_top_k{-1};
+            std::atomic<int> last_verify_top_k{-1};
+            std::atomic<int> last_batch_decode_top_k{-1};
+
+            MockTopKBackend() {
+                max_slots = 4;
+                max_seq_len = 512;
+                max_batch_tokens = 512;
+                num_kv_blocks = 64;
+                num_snapshots = 0;
+                draft_k = 3;
+            }
+            std::string arch_name() const override { return "deepseek_v41_mock"; }
+            void load(const std::string&, int, int, int) override {}
+            void reset_cache(int) override {}
+            bool supports_sampled_verify() const override { return true; }
+            int max_dspark_slots() const override { return max_slots; }
+            int32_t forward_and_greedy(const int32_t*, int, int, int) override { return tok_a; }
+            void forward_verify_greedy(const int32_t*, int T, int, int32_t* out) override {
+                for (int i = 0; i < T; ++i) out[i] = tok_a;
+            }
+            void forward_batch_decode_greedy(const int32_t*, const int32_t*, const int32_t*, int B, int32_t* out) override {
+                for (int b = 0; b < B; ++b) out[b] = tok_a;
+            }
+            void forward_logits(const int32_t*, int, int, std::vector<float>& logits, int) override {
+                logits.assign(160, 0.0f);
+                logits[(size_t)tok_a] = 5.0f;
+                logits[(size_t)tok_b] = 4.9f;
+            }
+            void draft_tokens_sampled(
+                int32_t, int, int num_draft, float, float, std::mt19937&,
+                int32_t* h_out_drafts, ink::DraftTokenDist* h_out_q, float*, int, int top_k) override {
+                last_draft_top_k.store(top_k, std::memory_order_relaxed);
+                for (int i = 0; i < num_draft; ++i) {
+                    h_out_drafts[i] = tok_a;
+                    if (h_out_q) {
+                        h_out_q[i].count = 1;
+                        h_out_q[i].probs[0] = 1.0f;
+                        h_out_q[i].ids[0] = tok_a;
+                        h_out_q[i].pre_conf = 1.0f;
+                    }
+                }
+            }
+            ink::SpecVerifyResult forward_verify_sampled(
+                const int32_t*, int T, int, float, float, std::mt19937&,
+                const std::vector<std::vector<std::pair<double, int32_t>>>*, int, int top_k) override {
+                last_verify_top_k.store(top_k, std::memory_order_relaxed);
+                ink::SpecVerifyResult res{};
+                res.accepted = std::max(0, T - 1);
+                res.next_token = tok_eos;
+                return res;
+            }
+            void forward_batch_decode_sampled(
+                const int32_t*, const int32_t*, const int32_t*, int B,
+                const float*, const float*, std::mt19937* const*,
+                int32_t* h_out_tokens, const int* top_ks) override {
+                last_batch_decode_top_k.store(top_ks ? top_ks[0] : -2, std::memory_order_relaxed);
+                for (int b = 0; b < B; ++b) h_out_tokens[b] = tok_eos;
+            }
+        };
+
+        auto* tok = new ink::Tokenizer();
+        std::vector<std::string> vocab;
+        std::vector<int32_t> token_types;
+        for (int c = 0; c < 128; ++c) {
+            vocab.push_back(std::string(1, (char)c));
+            token_types.push_back(1);
+        }
+        const int32_t tok_bos = (int32_t)vocab.size();
+        vocab.push_back("<｜begin▁of▁sentence｜>"); token_types.push_back(3);
+        const int32_t tok_eos = (int32_t)vocab.size();
+        vocab.push_back("<｜end▁of▁sentence｜>"); token_types.push_back(3);
+        vocab.push_back("<｜System｜>"); token_types.push_back(3);
+        vocab.push_back("<｜User｜>"); token_types.push_back(3);
+        vocab.push_back("<｜Assistant｜>"); token_types.push_back(3);
+        tok->load_from_vectors(vocab, {}, token_types, tok_bos, tok_eos, ink::ChatFormat::DeepSeek);
+
+        auto* model = new MockTopKBackend();
+        model->tok_eos = tok_eos;
+        int port = cov::start_server<MockTopKBackend>([&](int p) {
+            return new ink::DeepSeekOpenAIServer(
+                *model, *tok, "ds-topk", p, "", "", false, "", nullptr, 1.0f, 20);
+        });
+        EXPECT_TRUE(port > 0);
+
+        auto r_def = cov::http_req(port, "POST", "/v1/chat/completions",
+                                   cov::chat_body("a", "\"temperature\":1.0,\"max_tokens\":4"));
+        EXPECT_EQ(r_def.status, 200);
+        EXPECT_EQ(model->last_draft_top_k.load(), 20);
+        EXPECT_EQ(model->last_verify_top_k.load(), 20);
+
+        auto r_exp = cov::http_req(port, "POST", "/v1/chat/completions",
+                                   cov::chat_body("b", "\"temperature\":1.0,\"top_k\":7,\"max_tokens\":4"));
+        EXPECT_EQ(r_exp.status, 200);
+        EXPECT_EQ(model->last_draft_top_k.load(), 7);
+        EXPECT_EQ(model->last_verify_top_k.load(), 7);
+
+        auto r_neg = cov::http_req(port, "POST", "/v1/chat/completions",
+                                   cov::chat_body("c", "\"temperature\":1.0,\"top_k\":-5,\"max_tokens\":4"));
+        EXPECT_EQ(r_neg.status, 200);
+        EXPECT_EQ(model->last_draft_top_k.load(), 0);
+        EXPECT_EQ(model->last_verify_top_k.load(), 0);
+
+        auto r_zero = cov::http_req(port, "POST", "/v1/chat/completions",
+                                    cov::chat_body("d", "\"temperature\":1.0,\"top_k\":0,\"max_tokens\":4"));
+        EXPECT_EQ(r_zero.status, 200);
+        EXPECT_EQ(model->last_draft_top_k.load(), 0);
+        EXPECT_EQ(model->last_verify_top_k.load(), 0);
+
+        model->draft_k = 0;
+        for (int seed = 101; seed <= 105; ++seed) {
+            auto r_nonspec = cov::http_req(
+                port, "POST", "/v1/chat/completions",
+                cov::chat_body("e", "\"temperature\":1.0,\"top_k\":1,\"seed\":" + std::to_string(seed) + ",\"max_tokens\":3"));
+            EXPECT_EQ(r_nonspec.status, 200);
+            EXPECT_EQ(model->last_batch_decode_top_k.load(), 1);
+            auto j_ns = json::parse(r_nonspec.body);
+            const auto& msg = j_ns["choices"].arr.at(0)["message"];
+            std::string emitted = msg["content"].as_str() + msg["reasoning_content"].as_str();
+            EXPECT_EQ(emitted, "A");
+        }
     });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());

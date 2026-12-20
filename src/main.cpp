@@ -1745,10 +1745,11 @@ int main(int argc, char** argv) {
                 }
             }
             const float ds_default_temp = default_temp_explicit ? default_temp : 1.0f;
+            const int ds_default_top_k = default_top_k_explicit ? default_top_k : ink::kDefaultTopK;
             ink::DeepSeekOpenAIServer server(*ds, tok, served_name, port, otlp_endpoint, api_key,
                                              dashboard, dashboard_cors_origin,
                                              ds_ssd_cache.enabled() ? &ds_ssd_cache : nullptr,
-                                             ds_default_temp);
+                                             ds_default_temp, ds_default_top_k);
             server.set_bind_host(bind_host);
             ink::SignalShutdownGuard sig_guard(server);
             server.run();

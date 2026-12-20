@@ -281,8 +281,8 @@ public:
         int32_t anchor_tok, int anchor_pos, int num_draft,
         float temp, float top_p, std::mt19937& rng,
         int32_t* h_out_drafts, DraftTokenDist* h_out_q = nullptr,
-        float* h_out_probs = nullptr, int slot_id = 0) {
-        (void)temp; (void)top_p; (void)rng;
+        float* h_out_probs = nullptr, int slot_id = 0, int top_k = 0) {
+        (void)temp; (void)top_p; (void)rng; (void)top_k;
         draft_tokens(anchor_tok, anchor_pos, num_draft, h_out_drafts, slot_id);
         if (h_out_q) {
             for (int i = 0; i < num_draft; ++i) {
@@ -302,7 +302,7 @@ public:
         const int32_t* slots, int S, int num_draft,
         const float* temps, const float* top_ps, std::mt19937* const* rngs,
         int32_t* h_out_drafts, DraftTokenDist* h_out_q = nullptr,
-        float* h_out_probs = nullptr) {
+        float* h_out_probs = nullptr, const int* top_ks = nullptr) {
         for (int s = 0; s < S; ++s) {
             draft_tokens_sampled(
                 anchor_toks[s], anchor_pos[s], num_draft,
@@ -310,7 +310,7 @@ public:
                 h_out_drafts + s * num_draft,
                 h_out_q ? (h_out_q + s * num_draft) : nullptr,
                 h_out_probs ? (h_out_probs + s * num_draft) : nullptr,
-                slots[s]);
+                slots[s], top_ks ? top_ks[s] : 0);
         }
     }
 
@@ -318,19 +318,19 @@ public:
         const int32_t* h_tokens, int T, int start_pos,
         float temp, float top_p, std::mt19937& rng,
         const std::vector<std::vector<std::pair<double, int32_t>>>* draft_dists = nullptr,
-        int slot_id = 0) {
+        int slot_id = 0, int top_k = 0) {
         (void)draft_dists;
         SpecVerifyResult res{};
         if (T <= 0) return res;
         std::vector<float> logits;
         if (T == 1) {
             forward_logits(h_tokens, 1, start_pos, logits, slot_id);
-            res.next_token = (temp > 0.0f) ? sample_token(logits, temp, top_p, rng) : argmax_token(logits.data(), (int)logits.size());
+            res.next_token = (temp > 0.0f) ? sample_token(logits, temp, top_p, rng, 0.0f, -1, 0.0f, top_k) : argmax_token(logits.data(), (int)logits.size());
             return res;
         }
         for (int i = 0; i < T - 1; ++i) {
             forward_logits(h_tokens + i, 1, start_pos + i, logits, slot_id);
-            int32_t tok = (temp > 0.0f) ? sample_token(logits, temp, top_p, rng) : argmax_token(logits.data(), (int)logits.size());
+            int32_t tok = (temp > 0.0f) ? sample_token(logits, temp, top_p, rng, 0.0f, -1, 0.0f, top_k) : argmax_token(logits.data(), (int)logits.size());
             if (tok == h_tokens[i + 1]) {
                 ++res.accepted;
             } else {
@@ -339,7 +339,7 @@ public:
             }
         }
         forward_logits(h_tokens + T - 1, 1, start_pos + T - 1, logits, slot_id);
-        res.next_token = (temp > 0.0f) ? sample_token(logits, temp, top_p, rng) : argmax_token(logits.data(), (int)logits.size());
+        res.next_token = (temp > 0.0f) ? sample_token(logits, temp, top_p, rng, 0.0f, -1, 0.0f, top_k) : argmax_token(logits.data(), (int)logits.size());
         return res;
     }
 
@@ -348,25 +348,27 @@ public:
         int B, int L,
         const float* temps, const float* top_ps, std::mt19937* const* rngs,
         const std::vector<std::vector<std::pair<double, int32_t>>>* const* draft_dists,
-        SpecVerifyResult* h_out_results) {
+        SpecVerifyResult* h_out_results, const int* top_ks = nullptr) {
         for (int b = 0; b < B; ++b) {
             h_out_results[b] = forward_verify_sampled(
                 h_tokens + b * L, L, h_positions[b],
                 temps ? temps[b] : 0.0f, top_ps ? top_ps[b] : 1.0f, *rngs[b],
-                draft_dists ? draft_dists[b] : nullptr, h_slots[b]);
+                draft_dists ? draft_dists[b] : nullptr, h_slots[b],
+                top_ks ? top_ks[b] : 0);
         }
     }
 
     virtual void forward_batch_decode_sampled(
         const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
         int B, const float* temps, const float* top_ps, std::mt19937* const* rngs,
-        int32_t* h_out_tokens) {
+        int32_t* h_out_tokens, const int* top_ks = nullptr) {
         std::vector<float> logits;
         for (int b = 0; b < B; ++b) {
             forward_logits(h_tokens + b, 1, h_positions[b], logits, h_slots[b]);
             float t = temps ? temps[b] : 0.0f;
             float p = top_ps ? top_ps[b] : 1.0f;
-            h_out_tokens[b] = (t > 0.0f) ? sample_token(logits, t, p, *rngs[b])
+            int k = top_ks ? top_ks[b] : 0;
+            h_out_tokens[b] = (t > 0.0f) ? sample_token(logits, t, p, *rngs[b], 0.0f, -1, 0.0f, k)
                                          : argmax_token(logits.data(), (int)logits.size());
         }
     }

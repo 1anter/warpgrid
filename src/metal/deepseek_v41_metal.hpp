@@ -76,17 +76,17 @@ struct DeepSeekV41Model : public ModelBackend {
         const int32_t* h_tokens, int T, int start_pos,
         float temp, float top_p, std::mt19937& rng,
         const std::vector<std::vector<std::pair<double, int32_t>>>* draft_dists = nullptr,
-        int slot_id = 0) override;
+        int slot_id = 0, int top_k = 0) override;
     void forward_batch_verify_sampled(
         const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
         int B, int L,
         const float* temps, const float* top_ps, std::mt19937* const* rngs,
         const std::vector<std::vector<std::pair<double, int32_t>>>* const* draft_dists,
-        SpecVerifyResult* h_out_results) override;
+        SpecVerifyResult* h_out_results, const int* top_ks = nullptr) override;
     void forward_batch_decode_sampled(
         const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
         int B, const float* temps, const float* top_ps, std::mt19937* const* rngs,
-        int32_t* h_out_tokens) override;
+        int32_t* h_out_tokens, const int* top_ks = nullptr) override;
     int max_dspark_slots() const override;
     int max_batch_verify_tokens() const override { return 32; }
     bool is_router_pruned() const override { return router_top_p < 1.0f; }

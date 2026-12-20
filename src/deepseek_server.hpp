@@ -73,6 +73,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
     Tokenizer& tok_;
     DeepSeekSsdSlotCache* ssd_cache_ = nullptr;
     float default_temp_ = 1.0f;
+    int default_top_k_ = kDefaultTopK;
     mutable std::once_flag json_vocab_once_;
     JsonSchemaVocabIndex json_vocab_index_;
 
@@ -83,6 +84,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
         int max_tokens = 512;
         float temperature = 0.0f;
         float top_p = 1.0f;
+        int top_k = kDefaultTopK;
         uint32_t seed = 42;
         std::mt19937 rng{42};
         std::unique_ptr<JsonSchemaMatcher> grammar;
@@ -124,46 +126,8 @@ class DeepSeekOpenAIServer : public HttpServerBase {
     bool ssd_profile_dirty_ = false;
     std::thread worker_;
 
-    static int32_t sample_token(const std::vector<float>& logits, float temp, float top_p, std::mt19937& rng) {
-        if (temp <= 0.0f) {
-            int32_t best = 0;
-            float bv = logits[0];
-            for (size_t i = 1; i < logits.size(); ++i) {
-                if (logits[i] > bv) { bv = logits[i]; best = (int32_t)i; }
-            }
-            return best;
-        }
-        float inv_t = 1.0f / temp;
-        float max_l = logits[0];
-        for (float v : logits) if (v > max_l) max_l = v;
-        std::vector<std::pair<float, int32_t>> probs;
-        probs.reserve(logits.size());
-        double sum = 0.0;
-        for (size_t i = 0; i < logits.size(); ++i) {
-            float p = std::exp((logits[i] - max_l) * inv_t);
-            sum += p;
-            if (p > 1e-7f) probs.push_back({p, (int32_t)i});
-        }
-        if (top_p < 1.0f) {
-            std::sort(probs.begin(), probs.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-            double cum = 0.0;
-            size_t cut = probs.size();
-            for (size_t i = 0; i < probs.size(); ++i) {
-                cum += probs[i].first / sum;
-                if (cum >= top_p) { cut = i + 1; break; }
-            }
-            probs.resize(cut);
-            sum = 0.0;
-            for (const auto& p : probs) sum += p.first;
-        }
-        std::uniform_real_distribution<double> dist(0.0, sum);
-        double r = dist(rng);
-        double acc = 0.0;
-        for (const auto& p : probs) {
-            acc += p.first;
-            if (acc >= r) return p.second;
-        }
-        return probs.empty() ? 0 : probs.back().second;
+    static int32_t sample_token(const std::vector<float>& logits, float temp, float top_p, std::mt19937& rng, int top_k = 0) {
+        return ink::sample_token(logits, temp, top_p, rng, 0.0f, -1, 0.0f, top_k);
     }
 
     void worker_loop() {
@@ -1141,7 +1105,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     if (r->grammar_constraining()) {
                         r->grammar->apply_mask(logits.data(), (int)logits.size());
                     }
-                    first_tok = sample_token(logits, r->temperature, r->top_p, r->rng);
+                    first_tok = sample_token(logits, r->temperature, r->top_p, r->rng, r->top_k);
                 } else {
                     first_tok = model_.forward_and_greedy(r->prompt_ids.data() + p, n, p, r->slot_id);
                 }
@@ -1270,12 +1234,12 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     int32_t drafts[kMaxDraftTokens] = {}, verify_in[kMaxDraftTokens] = {};
                     DraftTokenDist q_dists[kMaxDraftTokens] = {};
                     model_.draft_tokens_sampled(r->last_tok, r->pos, cur_k, r->temperature, r->top_p, r->rng,
-                                                drafts, q_dists, nullptr, 0);
+                                                drafts, q_dists, nullptr, 0, r->top_k);
                     verify_in[0] = r->last_tok;
                     for (int j = 0; j < cur_k; ++j) verify_in[j + 1] = drafts[j];
                     auto q_vec = draft_token_dists_to_vec(q_dists, cur_k);
                     SpecVerifyResult vres = model_.forward_verify_sampled(
-                        verify_in, cur_k + 1, r->pos, r->temperature, r->top_p, r->rng, &q_vec, 0);
+                        verify_in, cur_k + 1, r->pos, r->temperature, r->top_p, r->rng, &q_vec, 0, r->top_k);
                     int acc = std::clamp(vres.accepted, 0, cur_k);
                     int32_t bonus_tok = vres.next_token;
                     int emitted = acc + 1;
@@ -1663,16 +1627,18 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                         int L = batch_k + 1;
                         total_v_used = B * L;
                         float temps[kMaxBatchSlots], top_ps[kMaxBatchSlots];
+                        int top_ks[kMaxBatchSlots];
                         std::mt19937* rngs[kMaxBatchSlots];
                         for (int b = 0; b < B; ++b) {
                             temps[b] = active[b]->temperature;
                             top_ps[b] = active[b]->top_p;
+                            top_ks[b] = active[b]->top_k;
                             rngs[b] = &active[b]->rng;
                         }
                         int32_t flat_drafts[kMaxBatchDraftTokens] = {};
                         DraftTokenDist flat_q[kMaxBatchDraftTokens] = {};
                         model_.draft_tokens_batch_sampled(
-                            h_anchors, h_pos, h_slots, B, batch_k, temps, top_ps, rngs, flat_drafts, flat_q);
+                            h_anchors, h_pos, h_slots, B, batch_k, temps, top_ps, rngs, flat_drafts, flat_q, nullptr, top_ks);
                         std::vector<std::vector<std::pair<double, int32_t>>> q_vecs[kMaxBatchSlots];
                         const std::vector<std::vector<std::pair<double, int32_t>>>* q_ptrs[kMaxBatchSlots];
                         for (int b = 0; b < B; ++b) {
@@ -1687,7 +1653,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                             q_ptrs[b] = &q_vecs[b];
                         }
                         model_.forward_batch_verify_sampled(
-                            verify_in, h_slots, h_pos, B, L, temps, top_ps, rngs, q_ptrs, sampled_res);
+                            verify_in, h_slots, h_pos, B, L, temps, top_ps, rngs, q_ptrs, sampled_res, top_ks);
                     } else if (use_conf_ragged) {
                         static const bool kBatchSpecTiming = []() {
                             const char* e = std::getenv("WARPGRID_SPEC_TIMING");
@@ -1989,7 +1955,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                         if (r->grammar_constraining()) {
                             r->grammar->apply_mask(logits.data(), (int)logits.size());
                         }
-                        all_out[b] = sample_token(logits, r->temperature, r->top_p, r->rng);
+                        all_out[b] = sample_token(logits, r->temperature, r->top_p, r->rng, r->top_k);
                     } else {
                         batched_pos_in_batch.push_back(b);
                     }
@@ -1999,6 +1965,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     int B = std::min(kMaxBatchSlots, batched_B - off);
                     int32_t h_toks[kMaxBatchSlots], h_slots[kMaxBatchSlots], h_pos[kMaxBatchSlots], h_out[kMaxBatchSlots];
                     float h_temps[kMaxBatchSlots], h_top_ps[kMaxBatchSlots];
+                    int h_top_ks[kMaxBatchSlots];
                     std::mt19937* h_rngs[kMaxBatchSlots];
                     bool any_chunk_sampled = false;
                     bool keep_ds_all = (batched_B <= kMaxBatchSlots && B >= 1 && model_.draft_k > 0);
@@ -2022,10 +1989,11 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                         h_pos[i] = all_pos[b];
                         h_temps[i] = r->temperature;
                         h_top_ps[i] = r->top_p;
+                        h_top_ks[i] = r->top_k;
                         h_rngs[i] = &r->rng;
                     }
                     if (any_chunk_sampled) {
-                        model_.forward_batch_decode_sampled(h_toks, h_slots, h_pos, B, h_temps, h_top_ps, h_rngs, h_out);
+                        model_.forward_batch_decode_sampled(h_toks, h_slots, h_pos, B, h_temps, h_top_ps, h_rngs, h_out, h_top_ks);
                         if (keep_ds_all) {
                             for (int i = 0; i < B; ++i) {
                                 model_.commit_dspark_context(1, h_pos[i], h_slots[i], i);
@@ -2139,6 +2107,10 @@ class DeepSeekOpenAIServer : public HttpServerBase {
         st->max_tokens = resolve_requested_max_tokens(req, model_.max_seq_len);
         st->temperature = req.contains("temperature") ? (float)req["temperature"].as_double(default_temp_) : default_temp_;
         st->top_p = req.contains("top_p") ? (float)req["top_p"].as_double(1.0) : 1.0f;
+        st->top_k = default_top_k_;
+        if (req.contains("top_k") && req["top_k"].is_number()) {
+            st->top_k = std::max(0, req["top_k"].as_int(st->top_k));
+        }
         st->seed = req.contains("seed") ? (uint32_t)req["seed"].as_i64(42) : 42;
         st->rng.seed(st->seed);
         st->t_start = std::chrono::steady_clock::now();
@@ -2550,9 +2522,9 @@ class DeepSeekOpenAIServer : public HttpServerBase {
     }
 
     void log_listening() const override {
-        fprintf(stderr, "[warpgrid] Listening on %s:%d (version: %s, model: %s, max_slots=%d, continuous batching ON, auth=%s, dashboard=%s, default_temp=%.2f)\n",
+        fprintf(stderr, "[warpgrid] Listening on %s:%d (version: %s, model: %s, max_slots=%d, continuous batching ON, auth=%s, dashboard=%s, default_temp=%.2f, default_top_k=%d)\n",
                 bind_host_.c_str(), port_, warpgrid_version(), served_name_.c_str(), model_.max_slots, api_key_.empty() ? "OFF" : "ON",
-                dashboard_enabled_ ? "ON (/dashboard)" : "OFF", default_temp_);
+                dashboard_enabled_ ? "ON (/dashboard)" : "OFF", default_temp_, default_top_k_);
     }
 
 public:
@@ -2560,7 +2532,8 @@ public:
                  std::string otlp_endpoint = "", std::string api_key = "",
                  bool dashboard_enabled = false, std::string dashboard_cors_origin = "",
                  DeepSeekSsdSlotCache* ssd_cache = nullptr,
-                 float default_temp = 1.0f)
+                 float default_temp = 1.0f,
+                 int default_top_k = kDefaultTopK)
         : HttpServerBase(
               std::move(name), port, std::move(otlp_endpoint), std::move(api_key),
               dashboard_enabled, std::move(dashboard_cors_origin),
@@ -2575,7 +2548,8 @@ public:
           model_(m),
           tok_(t),
           ssd_cache_(ssd_cache),
-          default_temp_(clamp_finite_float(default_temp, 0.0f, 100.0f, 1.0f)) {
+          default_temp_(clamp_finite_float(default_temp, 0.0f, 100.0f, 1.0f)),
+          default_top_k_(std::max(0, default_top_k)) {
         set_keepalive_interval_ms(kDefaultDeepSeekKeepaliveMs);
     }
 

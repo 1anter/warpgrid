@@ -244,5 +244,7 @@ void launch_exl3_q4_128_dp4a_gemv(const int32_t* x_i8_eo, const float* x_sc, con
                                   const uint8_t* w_q4, const uint16_t* w_sc_f16, const uint16_t* svh_f16,
                                   float* out, uint32_t M, uint32_t N, uint32_t K, cudaStream_t stream);
 
+int set_exl3_moe_fp8_override(int mode);
+
 }
 }

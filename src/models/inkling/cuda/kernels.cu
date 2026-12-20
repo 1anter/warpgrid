@@ -17365,6 +17365,63 @@ __device__ __forceinline__ float sv_load_logit<__nv_bfloat16>(const __nv_bfloat1
     return __bfloat162float(p[i]);
 }
 
+__device__ __forceinline__ bool sv_cand_better(float wa, int32_t ida, float wb, int32_t idb) {
+    return (wa > wb) || (wa == wb && ida < idb);
+}
+
+__device__ __forceinline__ void sv_warp_bitonic_sort32_desc(float& w, int32_t& id) {
+    const int lane = threadIdx.x & 31;
+    #pragma unroll
+    for (int size = 2; size <= 32; size <<= 1) {
+        const bool dir = (lane & size) != 0;
+        #pragma unroll
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            const float ow = __shfl_xor_sync(0xffffffffu, w, stride);
+            const int32_t oid = __shfl_xor_sync(0xffffffffu, id, stride);
+            const bool is_hi = (lane & stride) != 0;
+            const bool want_better = (is_hi == dir);
+            if (want_better ? sv_cand_better(ow, oid, w, id) : sv_cand_better(w, id, ow, oid)) {
+                w = ow;
+                id = oid;
+            }
+        }
+    }
+}
+
+__device__ __forceinline__ void sv_warp_bitonic_merge32_desc(float& w, int32_t& id) {
+    const int lane = threadIdx.x & 31;
+    #pragma unroll
+    for (int stride = 16; stride > 0; stride >>= 1) {
+        const float ow = __shfl_xor_sync(0xffffffffu, w, stride);
+        const int32_t oid = __shfl_xor_sync(0xffffffffu, id, stride);
+        const bool is_hi = (lane & stride) != 0;
+        if (is_hi ? sv_cand_better(w, id, ow, oid) : sv_cand_better(ow, oid, w, id)) {
+            w = ow;
+            id = oid;
+        }
+    }
+}
+
+__device__ __forceinline__ void sv_warp_merge32_pair_desc(
+    float& aw, int32_t& aid, float& bw, int32_t& bid, bool keep_lo) {
+    const int lane = threadIdx.x & 31;
+    const float br_w = __shfl_sync(0xffffffffu, bw, 31 - lane);
+    const int32_t br_id = __shfl_sync(0xffffffffu, bid, 31 - lane);
+    const bool b_better = sv_cand_better(br_w, br_id, aw, aid);
+    float hi_w = b_better ? br_w : aw;
+    int32_t hi_id = b_better ? br_id : aid;
+    float lo_w = b_better ? aw : br_w;
+    int32_t lo_id = b_better ? aid : br_id;
+    sv_warp_bitonic_merge32_desc(hi_w, hi_id);
+    aw = hi_w;
+    aid = hi_id;
+    if (keep_lo) {
+        sv_warp_bitonic_merge32_desc(lo_w, lo_id);
+        bw = lo_w;
+        bid = lo_id;
+    }
+}
+
 template <typename LogitT>
 __global__ void sampled_verify_extract_kernel(
     const LogitT* __restrict__ logits,
@@ -17512,6 +17569,109 @@ __global__ void sampled_verify_extract_kernel(
         if (threadIdx.x == 0) {
             out_row[0] = {1.0f, sm_i[0] + vocab_offset};
             out_summaries[gm] = {local_max, 1.0f, 0.0f, 1};
+        }
+        return;
+    }
+
+    if (top_k > 0 && top_k <= 64) {
+        const int k_local = (top_k < vocab_local) ? top_k : vocab_local;
+        float w0 = -1.0f;
+        int32_t id0 = 0x7fffffff;
+        float w1 = -1.0f;
+        int32_t id1 = 0x7fffffff;
+        double thread_sum = 0.0;
+        for (int base = 0; base < vocab_local; base += blockDim.x) {
+            const int i = base + threadIdx.x;
+            float in_w = -1.0f;
+            int32_t in_id = 0x7fffffff;
+            if (i < vocab_local) {
+                float raw = sv_load_logit(row, i);
+                float v = (softcap > 0.0f) ? (fast_tanhf(raw * inv_cap) * softcap) : raw;
+                if (i == local_bias_idx) v += bias_val;
+                if (n_dry > 0 && i >= dry_min && i <= dry_max) {
+                    for (int dk = 0; dk < n_dry; ++dk) {
+                        if (sm_dry_tok[dk] == i) {
+                            v -= sm_dry_pen[dk];
+                            break;
+                        }
+                    }
+                }
+                in_w = expf((v - local_max) * inv_temp);
+                in_id = i + vocab_offset;
+                thread_sum += (double)in_w;
+            }
+            if (k_local <= 32) {
+                const float kth_w = __shfl_sync(0xffffffffu, w0, k_local - 1);
+                const int32_t kth_id = __shfl_sync(0xffffffffu, id0, k_local - 1);
+                if (__any_sync(0xffffffffu, sv_cand_better(in_w, in_id, kth_w, kth_id))) {
+                    sv_warp_bitonic_sort32_desc(in_w, in_id);
+                    sv_warp_merge32_pair_desc(w0, id0, in_w, in_id, false);
+                }
+            } else {
+                const float kth_w = __shfl_sync(0xffffffffu, w1, k_local - 33);
+                const int32_t kth_id = __shfl_sync(0xffffffffu, id1, k_local - 33);
+                if (__any_sync(0xffffffffu, sv_cand_better(in_w, in_id, kth_w, kth_id))) {
+                    sv_warp_bitonic_sort32_desc(in_w, in_id);
+                    sv_warp_merge32_pair_desc(w1, id1, in_w, in_id, false);
+                    sv_warp_merge32_pair_desc(w0, id0, w1, id1, true);
+                }
+            }
+        }
+
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            thread_sum += __shfl_down_sync(0xffffffffu, thread_sum, off);
+        }
+        if (lane == 0) sm_sum[wid] = thread_sum;
+
+        __shared__ SampledCand sm_topk[32 * 64];
+        if (lane < k_local) {
+            sm_topk[wid * 64 + lane] = {w0, id0};
+        }
+        if (k_local > 32 && lane + 32 < k_local) {
+            sm_topk[wid * 64 + 32 + lane] = {w1, id1};
+        }
+        __syncthreads();
+
+        if (wid == 0) {
+            const int nw = blockDim.x >> 5;
+            double s = (lane < nw) ? sm_sum[lane] : 0.0;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                s += __shfl_down_sync(0xffffffffu, s, off);
+            }
+            if (lane == 0) sm_sum[0] = s;
+
+            int ptr = 0;
+            for (int k = 0; k < k_local; ++k) {
+                SampledCand cur = (lane < nw && ptr < k_local)
+                    ? sm_topk[lane * 64 + ptr]
+                    : SampledCand{-1.0f, 0x7fffffff};
+                float bw = cur.weight;
+                int32_t bid = cur.id;
+                int blane = lane;
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    const float ow = __shfl_down_sync(0xffffffffu, bw, off);
+                    const int32_t oid = __shfl_down_sync(0xffffffffu, bid, off);
+                    const int ol = __shfl_down_sync(0xffffffffu, blane, off);
+                    if (sv_cand_better(ow, oid, bw, bid)) {
+                        bw = ow;
+                        bid = oid;
+                        blane = ol;
+                    }
+                }
+                const int win_lane = __shfl_sync(0xffffffffu, blane, 0);
+                if (lane == 0) {
+                    out_row[k] = {bw, bid};
+                }
+                if (lane == win_lane) {
+                    ++ptr;
+                }
+            }
+            if (lane == 0) {
+                out_summaries[gm] = {local_max, (float)sm_sum[0], 0.0f, k_local};
+            }
         }
         return;
     }
@@ -18058,7 +18218,7 @@ __global__ void gpu_block_verify_kernel(
         __syncwarp();
         if (lane == 0) {
             if (top_k > 0) {
-                if (need < params.vocab_size && sm_p_w[r][need - 1] <= static_cast<double>(s.u_bound)) {
+                if (need < params.vocab_size && s.u_bound > 0.0f && sm_p_w[r][need - 1] <= static_cast<double>(s.u_bound)) {
                     sm_ok = 0;
                 } else {
                     double topk_sum = 0.0;

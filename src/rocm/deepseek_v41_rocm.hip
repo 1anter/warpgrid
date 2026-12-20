@@ -2271,7 +2271,7 @@ bool DeepSeekV41Model::forward_batch_verify_ragged_commit_draft(
 void DeepSeekV41Model::draft_tokens_sampled(
     int32_t anchor_tok, int anchor_pos, int num_draft,
     float, float, std::mt19937&, int32_t* h_out_drafts, DraftTokenDist*,
-    float* h_out_probs, int slot_id) {
+    float* h_out_probs, int slot_id, int) {
     draft_tokens_with_conf(anchor_tok, anchor_pos, num_draft, h_out_drafts, h_out_probs, slot_id);
 }
 
@@ -2279,14 +2279,14 @@ void DeepSeekV41Model::draft_tokens_batch_sampled(
     const int32_t* anchor_toks, const int32_t* anchor_pos,
     const int32_t* slots, int S, int num_draft,
     const float*, const float*, std::mt19937* const*,
-    int32_t* h_out_drafts, DraftTokenDist*, float* h_out_probs) {
+    int32_t* h_out_drafts, DraftTokenDist*, float* h_out_probs, const int*) {
     draft_tokens_batch_with_conf(anchor_toks, anchor_pos, slots, S, num_draft, h_out_drafts, h_out_probs);
 }
 
 SpecVerifyResult DeepSeekV41Model::forward_verify_sampled(
     const int32_t* h_tokens, int T, int start_pos,
     float temp, float top_p, std::mt19937& rng,
-    const std::vector<std::vector<std::pair<double, int32_t>>>*, int slot_id) {
+    const std::vector<std::vector<std::pair<double, int32_t>>>*, int slot_id, int top_k) {
     SpecVerifyResult res;
     impl_->prefill_encoder_only = false;
     impl_->prefill_suffix_origin = 0;
@@ -2296,7 +2296,7 @@ SpecVerifyResult DeepSeekV41Model::forward_verify_sampled(
     int acc = 0;
     for (int i = 0; i < T - 1; ++i) {
         const float* row = logits.data() + (size_t)i * (size_t)cfg.vocab_size;
-        int32_t sampled = (temp > 0.0f) ? sample_token(row, cfg.vocab_size, temp, top_p, rng)
+        int32_t sampled = (temp > 0.0f) ? sample_token(row, cfg.vocab_size, temp, top_p, rng, 0.0f, -1, 0.0f, top_k)
                                         : argmax_token(row, cfg.vocab_size);
         if (sampled == h_tokens[i + 1]) {
             ++acc;
@@ -2308,7 +2308,7 @@ SpecVerifyResult DeepSeekV41Model::forward_verify_sampled(
     }
     const float* last_row = logits.data() + (size_t)(T - 1) * (size_t)cfg.vocab_size;
     res.accepted = acc;
-    res.next_token = (temp > 0.0f) ? sample_token(last_row, cfg.vocab_size, temp, top_p, rng)
+    res.next_token = (temp > 0.0f) ? sample_token(last_row, cfg.vocab_size, temp, top_p, rng, 0.0f, -1, 0.0f, top_k)
                                    : argmax_token(last_row, cfg.vocab_size);
     return res;
 }
@@ -2317,7 +2317,7 @@ void DeepSeekV41Model::forward_batch_verify_sampled(
     const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
     int B, int L, const float* temps, const float* top_ps, std::mt19937* const* rngs,
     const std::vector<std::vector<std::pair<double, int32_t>>>* const* draft_dists,
-    SpecVerifyResult* h_out_results) {
+    SpecVerifyResult* h_out_results, const int* top_ks) {
     int N_tot = B * L;
     if (!impl_->has_engram && tp_size <= 1 && N_tot > 0 && N_tot <= impl_->max_chunk && !profile_stages) {
         std::vector<int32_t> flat_slots((size_t)N_tot);
@@ -2349,11 +2349,12 @@ void DeepSeekV41Model::forward_batch_verify_sampled(
         for (int b = 0; b < B; ++b) {
             SpecVerifyResult res{};
             const int32_t* bt = h_tokens + (size_t)b * (size_t)L;
+            int k = top_ks ? top_ks[b] : 0;
             int acc = 0;
             bool stopped = false;
             for (int i = 0; i < L - 1; ++i) {
                 const float* row = logits.data() + ((size_t)b * (size_t)L + (size_t)i) * (size_t)cfg.vocab_size;
-                int32_t sampled = (temps[b] > 0.0f) ? sample_token(row, cfg.vocab_size, temps[b], top_ps[b], *rngs[b])
+                int32_t sampled = (temps[b] > 0.0f) ? sample_token(row, cfg.vocab_size, temps[b], top_ps[b], *rngs[b], 0.0f, -1, 0.0f, k)
                                                     : argmax_token(row, cfg.vocab_size);
                 if (sampled == bt[i + 1]) {
                     ++acc;
@@ -2367,7 +2368,7 @@ void DeepSeekV41Model::forward_batch_verify_sampled(
             if (!stopped) {
                 const float* last_row = logits.data() + ((size_t)b * (size_t)L + (size_t)(L - 1)) * (size_t)cfg.vocab_size;
                 res.accepted = acc;
-                res.next_token = (temps[b] > 0.0f) ? sample_token(last_row, cfg.vocab_size, temps[b], top_ps[b], *rngs[b])
+                res.next_token = (temps[b] > 0.0f) ? sample_token(last_row, cfg.vocab_size, temps[b], top_ps[b], *rngs[b], 0.0f, -1, 0.0f, k)
                                                    : argmax_token(last_row, cfg.vocab_size);
             }
             h_out_results[b] = res;
@@ -2377,14 +2378,14 @@ void DeepSeekV41Model::forward_batch_verify_sampled(
     for (int b = 0; b < B; ++b) {
         h_out_results[b] = forward_verify_sampled(
             h_tokens + (size_t)b * L, L, h_positions[b], temps[b], top_ps[b], *rngs[b],
-            draft_dists ? draft_dists[b] : nullptr, h_slots[b]);
+            draft_dists ? draft_dists[b] : nullptr, h_slots[b], top_ks ? top_ks[b] : 0);
     }
 }
 
 void DeepSeekV41Model::forward_batch_decode_sampled(
     const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
     int B, const float* temps, const float* top_ps, std::mt19937* const* rngs,
-    int32_t* h_out_tokens) {
+    int32_t* h_out_tokens, const int* top_ks) {
     if (!impl_->has_engram && tp_size <= 1 && B > 0 && B <= impl_->max_chunk && !profile_stages) {
         std::vector<int32_t> flat_trows((size_t)B, 0);
         for (int b = 0; b < B; ++b) {
@@ -2406,8 +2407,9 @@ void DeepSeekV41Model::forward_batch_decode_sampled(
         hip_check(hipStreamSynchronize(impl_->stream), "bdsamp_sync");
         for (int b = 0; b < B; ++b) {
             const float* row = logits.data() + (size_t)b * (size_t)cfg.vocab_size;
+            int k = top_ks ? top_ks[b] : 0;
             h_out_tokens[b] = (temps[b] > 0.0f)
-                ? sample_token(row, cfg.vocab_size, temps[b], top_ps[b], *rngs[b])
+                ? sample_token(row, cfg.vocab_size, temps[b], top_ps[b], *rngs[b], 0.0f, -1, 0.0f, k)
                 : argmax_token(row, cfg.vocab_size);
         }
         return;
@@ -2415,8 +2417,9 @@ void DeepSeekV41Model::forward_batch_decode_sampled(
     std::vector<float> logits;
     for (int b = 0; b < B; ++b) {
         forward_logits(&h_tokens[b], 1, h_positions[b], logits, h_slots[b]);
+        int k = top_ks ? top_ks[b] : 0;
         h_out_tokens[b] = (temps[b] > 0.0f)
-            ? sample_token(logits.data(), cfg.vocab_size, temps[b], top_ps[b], *rngs[b])
+            ? sample_token(logits.data(), cfg.vocab_size, temps[b], top_ps[b], *rngs[b], 0.0f, -1, 0.0f, k)
             : argmax_token(logits.data(), cfg.vocab_size);
     }
 }

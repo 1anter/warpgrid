@@ -4,6 +4,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -2704,9 +2705,9 @@ void dispatch_prefill_dense_bits(const __half* xh, const uint32_t* trellis, cons
         }
     }
     uint32_t n_blocks = N >> 7;
-    if (M >= 128u) {
-        uint32_t m_blocks = (M + 127u) >> 7;
-        k_exl3_prefill_dense_mma<BITS, OUT_BF16, BETA_ADD, 8><<<m_blocks * n_blocks, 256, 0, stream>>>(
+    uint32_t m_blocks_128 = (M + 127u) >> 7;
+    if (M >= 128u && (M >= 256u || m_blocks_128 * n_blocks >= 48u)) {
+        k_exl3_prefill_dense_mma<BITS, OUT_BF16, BETA_ADD, 8><<<m_blocks_128 * n_blocks, 256, 0, stream>>>(
             xh, trellis, svh, y_f32, y_bf16, M, N, K, n_major);
     } else {
         uint32_t m_blocks = (M + 63u) >> 6;
@@ -4741,24 +4742,29 @@ MoeGroupScratch& moe_group_scratch() {
     return s;
 }
 
+std::atomic<int> g_exl3_moe_fp8_override{-1};
+
 bool exl3_moe_fp8_enabled() {
-    static int cached = -1;
-    if (cached < 0) {
-        const char* env = std::getenv("WARPGRID_EXL3_FP8_MOE");
-        if (env && env[0] == '0') {
-            cached = 0;
+    static int cc_ok = -1;
+    if (cc_ok < 0) {
+        int dev = 0, cc_major = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+            cc_major >= 9) {
+            cc_ok = 1;
         } else {
-            int dev = 0, cc_major = 0;
-            if (cudaGetDevice(&dev) == cudaSuccess &&
-                cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                cc_major >= 9) {
-                cached = 1;
-            } else {
-                cached = 0;
-            }
+            cc_ok = 0;
         }
     }
-    return cached == 1;
+    const int ov = g_exl3_moe_fp8_override.load(std::memory_order_acquire);
+    if (ov == 0) return false;
+    if (ov == 1) return cc_ok == 1;
+    static int env_ok = -1;
+    if (env_ok < 0) {
+        const char* env = std::getenv("WARPGRID_EXL3_FP8_MOE");
+        env_ok = (env && env[0] == '0') ? 0 : 1;
+    }
+    return (env_ok == 1) && (cc_ok == 1);
 }
 
 __global__ void k_exl3_moe_group_slots(const int32_t* __restrict__ topk_ids,
@@ -8525,7 +8531,7 @@ void launch_exl3_moe_gate_up_swiglu(const float* x,
         uint32_t wpb = hadamard_warps_per_block(total_slots);
         uint32_t max_act = std::min<uint32_t>(slots, e_count);
         bool want_tiles = (T > 32u);
-        bool use_fp8_moe = (T >= 256u && !use_folded && gate_bits <= 8 && exl3_moe_fp8_enabled());
+        bool use_fp8_moe = (T >= 64u && !use_folded && gate_bits <= 8 && exl3_moe_fp8_enabled());
         uint32_t tile_m_step = (use_fp8_moe && T >= 2048u) ? 128u : 64u;
         uint32_t max_tiles = (tile_m_step == 128u) ? ((slots >> 7) + max_act + 1u) : ((slots >> 6) + max_act + 1u);
         uint32_t max_tiles_alloc = (slots >> 6) + max_act + 1u;
@@ -10364,6 +10370,10 @@ void launch_exl3_q4_128_dp4a_gemv(const int32_t* x_i8_eo, const float* x_sc, con
     if (M == 0u || N == 0u || K == 0u) return;
     dim3 grid(N >> 7, (M + 7u) / 8u, 1u);
     k_exl3_q4_128_dp4a_gemv<<<grid, 128, 0, stream>>>(x_i8_eo, x_sc, x_sum, w_q4, w_sc_f16, svh_f16, out, M, N, K);
+}
+
+int set_exl3_moe_fp8_override(int mode) {
+    return g_exl3_moe_fp8_override.exchange(mode, std::memory_order_acq_rel);
 }
 
 }
