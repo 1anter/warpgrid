@@ -495,7 +495,14 @@ def start_remote_server(target: TargetConfig, config: RunConfig, *, remote_log: 
     remote_script = f"nohup {quoted_cmd} > {quoted_log} 2>&1 < /dev/null & echo $!"
     ssh_cmd = [*_build_ssh_prefix(target), remote_script]
     try:
-        proc = subprocess.run(ssh_cmd, capture_output=True, text=True, timeout=30.0, check=False)
+        proc = subprocess.run(
+            ssh_cmd,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=30.0,
+            check=False,
+        )
     except subprocess.TimeoutExpired as exc:
         raise FleetExecutionError(f"SSH launch timed out on {target.name}: {exc}") from exc
     if proc.returncode != 0:
@@ -608,14 +615,29 @@ def resolve_checks(config: RunConfig, defaults: Defaults, cli_checks: list[str] 
     return tuple(base)
 
 
+def _decode_utf8_strict(raw: bytes, context: str) -> str:
+    """Decode bytes as strict UTF-8 or raise FleetExecutionError with byte offset and hex preview."""
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        pos = exc.start
+        preview = raw[max(0, pos - 16) : pos + 16].hex()
+        raise FleetExecutionError(
+            f"{context} invalid UTF-8 at byte {pos} ({exc.reason}); hex={preview}"
+        ) from exc
+
+
 def _http_get_json(url: str, *, timeout_s: float) -> tuple[int, dict[str, Any]]:
     req = urllib.request.Request(url, method="GET")
     try:
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            body = resp.read().decode("utf-8")
+            raw = resp.read()
+            body = _decode_utf8_strict(raw, f"GET {url}")
             return int(resp.status), json.loads(body) if body.strip() else {}
     except urllib.error.HTTPError as exc:
         return int(exc.code), {}
+    except FleetExecutionError:
+        raise
     except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
         raise FleetExecutionError(f"GET {url} failed: {exc}") from exc
 
@@ -630,10 +652,13 @@ def _http_post_json(url: str, payload: dict[str, Any], *, timeout_s: float) -> t
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            body = resp.read().decode("utf-8")
+            raw = resp.read()
+            body = _decode_utf8_strict(raw, f"POST {url}")
             return int(resp.status), json.loads(body) if body.strip() else {}
     except urllib.error.HTTPError as exc:
         return int(exc.code), {}
+    except FleetExecutionError:
+        raise
     except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
         raise FleetExecutionError(f"POST {url} failed: {exc}") from exc
 
@@ -1148,7 +1173,7 @@ def _stream_chat_completion(
             if int(resp.status) != 200:
                 raise FleetExecutionError(f"streaming POST returned HTTP {resp.status}")
             for raw_line in resp:
-                line = raw_line.decode("utf-8", errors="replace").strip()
+                line = _decode_utf8_strict(raw_line, f"POST {server_url}/v1/chat/completions SSE").strip()
                 if not line or not line.startswith("data:"):
                     continue
                 body = line[5:].strip()
@@ -1425,6 +1450,7 @@ def execute_cell(
     resolved_model = target.model_id or ""
     cleanup_failed = False
 
+    remote_launch_attempted = False
     try:
         output_dir.mkdir(parents=True, exist_ok=True)
         if not effective_attach:
@@ -1432,6 +1458,7 @@ def execute_cell(
                 handle = start_local_server(target, config, local_log_path)
             else:
                 remote_log = f"/tmp/warpgrid_fleet_{slug}_{os.getpid()}.log"
+                remote_launch_attempted = True
                 handle = start_remote_server(target, config, remote_log=remote_log)
 
         ready_timeout = min(defaults.startup_timeout_s, 15.0) if effective_attach else defaults.startup_timeout_s
@@ -1445,89 +1472,100 @@ def execute_cell(
 
         health_before_ok = True
         if "health_metrics" in enabled_checks:
-            ok_pre, _, detail_pre = run_health_metrics_snapshot(server_url, timeout_s=min(defaults.request_timeout_s, 15.0))
+            try:
+                ok_pre, _, detail_pre = run_health_metrics_snapshot(
+                    server_url, timeout_s=min(defaults.request_timeout_s, 15.0)
+                )
+            except Exception as exc:
+                ok_pre, detail_pre = False, f"{type(exc).__name__}: {exc}"
             if not ok_pre:
                 health_before_ok = False
                 errors.append(f"health_metrics (pre): {detail_pre}")
 
         if "pr_check" in enabled_checks:
-            pr_check_path = _resolve_pr_check_path(defaults.pr_check)
-            pr_cmd = [
-                sys.executable,
-                str(pr_check_path),
-                "--url",
-                server_url,
-                "--profile",
-                profile,
-                "--label",
-                f"{target.name}/{config.name}",
-                "--out",
-                str(pr_out_path),
-            ]
-            if resolved_model and resolved_model != "unknown":
-                pr_cmd.extend(["--model", resolved_model])
-
-            env = os.environ.copy()
-            existing_py = env.get("PYTHONPATH", "")
-            env["PYTHONPATH"] = f"{REPO_ROOT}{os.pathsep}{existing_py}" if existing_py else str(REPO_ROOT)
-
             pr_errors: list[str] = []
             try:
-                pr_proc = subprocess.run(
-                    pr_cmd,
-                    capture_output=True,
-                    text=True,
-                    env=env,
-                    timeout=defaults.pr_check_timeout_s,
-                    check=False,
-                )
-            except subprocess.TimeoutExpired:
-                pr_errors.append(f"pr_check timed out after {defaults.pr_check_timeout_s:.0f}s")
-                pr_proc = None
+                pr_check_path = _resolve_pr_check_path(defaults.pr_check)
+                pr_cmd = [
+                    sys.executable,
+                    str(pr_check_path),
+                    "--url",
+                    server_url,
+                    "--profile",
+                    profile,
+                    "--label",
+                    f"{target.name}/{config.name}",
+                    "--out",
+                    str(pr_out_path),
+                ]
+                if resolved_model and resolved_model != "unknown":
+                    pr_cmd.extend(["--model", resolved_model])
 
-            if pr_proc is not None:
-                if pr_out_path.is_file():
-                    try:
-                        pr_report = json.loads(pr_out_path.read_text(encoding="utf-8"))
-                    except (OSError, json.JSONDecodeError) as exc:
-                        pr_errors.append(f"failed to parse pr_check JSON: {exc}")
-                        pr_report = {}
-                    if pr_report:
-                        if pr_report.get("model"):
-                            resolved_model = str(pr_report["model"])
-                        decode_c1_tps, prefill_tps, _ = _extract_pr_metrics(pr_report)
-                        if not pr_report.get("passed", False):
-                            pr_errors.append("pr_check reported passed=false")
-                else:
-                    pr_errors.append(f"pr_check did not write output JSON (rc={pr_proc.returncode})")
-                if pr_proc.returncode != 0:
-                    detail = pr_proc.stderr.strip() or pr_proc.stdout.strip()
-                    pr_errors.append(
-                        f"pr_check exited with code {pr_proc.returncode}" + (f": {detail[:200]}" if detail else "")
-                    )
+                env = os.environ.copy()
+                existing_py = env.get("PYTHONPATH", "")
+                env["PYTHONPATH"] = f"{REPO_ROOT}{os.pathsep}{existing_py}" if existing_py else str(REPO_ROOT)
 
-            if config.min_decode_tps is not None:
-                if decode_c1_tps is None:
-                    pr_errors.append(
-                        f"min_decode_tps gate failed: missing decode_c1_tps (required >= {config.min_decode_tps:.1f})"
+                try:
+                    pr_proc = subprocess.run(
+                        pr_cmd,
+                        capture_output=True,
+                        text=True,
+                        env=env,
+                        timeout=defaults.pr_check_timeout_s,
+                        check=False,
                     )
-                elif decode_c1_tps < config.min_decode_tps:
-                    pr_errors.append(
-                        f"min_decode_tps gate failed: {decode_c1_tps:.1f} < {config.min_decode_tps:.1f} tok/s"
-                    )
+                except subprocess.TimeoutExpired:
+                    pr_errors.append(f"pr_check timed out after {defaults.pr_check_timeout_s:.0f}s")
+                    pr_proc = None
+
+                if pr_proc is not None:
+                    if pr_out_path.is_file():
+                        try:
+                            pr_report = json.loads(pr_out_path.read_text(encoding="utf-8"))
+                        except (OSError, json.JSONDecodeError) as exc:
+                            pr_errors.append(f"failed to parse pr_check JSON: {exc}")
+                            pr_report = {}
+                        if pr_report:
+                            if pr_report.get("model"):
+                                resolved_model = str(pr_report["model"])
+                            decode_c1_tps, prefill_tps, _ = _extract_pr_metrics(pr_report)
+                            if not pr_report.get("passed", False):
+                                pr_errors.append("pr_check reported passed=false")
+                    else:
+                        pr_errors.append(f"pr_check did not write output JSON (rc={pr_proc.returncode})")
+                    if pr_proc.returncode != 0:
+                        detail = pr_proc.stderr.strip() or pr_proc.stdout.strip()
+                        pr_errors.append(
+                            f"pr_check exited with code {pr_proc.returncode}" + (f": {detail[:200]}" if detail else "")
+                        )
+
+                if config.min_decode_tps is not None:
+                    if decode_c1_tps is None:
+                        pr_errors.append(
+                            f"min_decode_tps gate failed: missing decode_c1_tps (required >= {config.min_decode_tps:.1f})"
+                        )
+                    elif decode_c1_tps < config.min_decode_tps:
+                        pr_errors.append(
+                            f"min_decode_tps gate failed: {decode_c1_tps:.1f} < {config.min_decode_tps:.1f} tok/s"
+                        )
+            except Exception as exc:
+                pr_errors.append(f"pr_check crashed ({type(exc).__name__}): {exc}")
 
             check_statuses["pr_check"] = "PASS" if not pr_errors else "FAIL"
             errors.extend(pr_errors)
 
         if "agentic_multiturn" in enabled_checks:
-            ok, agentic_metrics, agentic_errs = run_agentic_multiturn_probe(
-                server_url,
-                resolved_model,
-                prompt_tokens=config.agentic_prompt_tokens,
-                max_turn2_ttft_s=config.max_turn2_ttft_s,
-                min_agentic_tps=config.min_agentic_tps,
-                timeout_s=max(defaults.request_timeout_s, 300.0),
-            )
+            try:
+                ok, agentic_metrics, agentic_errs = run_agentic_multiturn_probe(
+                    server_url,
+                    resolved_model,
+                    prompt_tokens=config.agentic_prompt_tokens,
+                    max_turn2_ttft_s=config.max_turn2_ttft_s,
+                    min_agentic_tps=config.min_agentic_tps,
+                    timeout_s=max(defaults.request_timeout_s, 300.0),
+                )
+            except Exception as exc:
+                ok, agentic_metrics, agentic_errs = False, {}, [f"agentic_multiturn crashed ({type(exc).__name__}): {exc}"]
             turn1_ttft_s = agentic_metrics.get("turn1_ttft_s")
             turn1_decode_tps = agentic_metrics.get("turn1_decode_tps")
             turn2_ttft_s = agentic_metrics.get("turn2_ttft_s")
@@ -1536,42 +1574,61 @@ def execute_cell(
             errors.extend(agentic_errs)
 
         if "concurrent_mixed_load" in enabled_checks:
-            ok, detail = run_concurrent_mixed_load_probe(
-                server_url,
-                resolved_model,
-                prompt_tokens=config.agentic_prompt_tokens,
-                timeout_s=max(defaults.request_timeout_s, 300.0),
-            )
+            try:
+                ok, detail = run_concurrent_mixed_load_probe(
+                    server_url,
+                    resolved_model,
+                    prompt_tokens=config.agentic_prompt_tokens,
+                    timeout_s=max(defaults.request_timeout_s, 300.0),
+                )
+            except Exception as exc:
+                ok, detail = False, f"crashed ({type(exc).__name__}): {exc}"
             check_statuses["concurrent_mixed_load"] = "PASS" if ok else "FAIL"
             if not ok:
                 errors.append(f"concurrent_mixed_load failed: {detail}")
 
         if "tools_and_json" in enabled_checks:
-            ok, detail = run_tools_and_json_probe(server_url, resolved_model, timeout_s=defaults.request_timeout_s)
+            try:
+                ok, detail = run_tools_and_json_probe(server_url, resolved_model, timeout_s=defaults.request_timeout_s)
+            except Exception as exc:
+                ok, detail = False, f"crashed ({type(exc).__name__}): {exc}"
             check_statuses["tools_and_json"] = "PASS" if ok else "FAIL"
             if not ok:
                 errors.append(f"tools_and_json failed: {detail}")
 
         if "thinking_controls" in enabled_checks:
-            ok, detail = run_thinking_controls_probe(server_url, resolved_model, timeout_s=defaults.request_timeout_s)
+            try:
+                ok, detail = run_thinking_controls_probe(server_url, resolved_model, timeout_s=defaults.request_timeout_s)
+            except Exception as exc:
+                ok, detail = False, f"crashed ({type(exc).__name__}): {exc}"
             check_statuses["thinking_controls"] = "PASS" if ok else "FAIL"
             if not ok:
                 errors.append(f"thinking_controls failed: {detail}")
 
         if "cancel_recovery" in enabled_checks:
-            ok, detail = run_cancel_recovery_probe(server_url, resolved_model, timeout_s=defaults.request_timeout_s)
+            try:
+                ok, detail = run_cancel_recovery_probe(server_url, resolved_model, timeout_s=defaults.request_timeout_s)
+            except Exception as exc:
+                ok, detail = False, f"crashed ({type(exc).__name__}): {exc}"
             check_statuses["cancel_recovery"] = "PASS" if ok else "FAIL"
             if not ok:
                 errors.append(f"cancel_recovery failed: {detail}")
 
         if "health_metrics" in enabled_checks:
-            ok_post, _, detail_post = run_health_metrics_snapshot(server_url, timeout_s=min(defaults.request_timeout_s, 15.0))
+            try:
+                ok_post, _, detail_post = run_health_metrics_snapshot(
+                    server_url, timeout_s=min(defaults.request_timeout_s, 15.0)
+                )
+            except Exception as exc:
+                ok_post, detail_post = False, f"{type(exc).__name__}: {exc}"
             if not ok_post:
                 errors.append(f"health_metrics (post): {detail_post}")
             check_statuses["health_metrics"] = "PASS" if (health_before_ok and ok_post) else "FAIL"
 
-    except FleetExecutionError as exc:
-        errors.append(str(exc))
+    except Exception as exc:
+        if remote_launch_attempted and handle is None:
+            cleanup_failed = True
+        errors.append(str(exc) if isinstance(exc, FleetExecutionError) else f"{type(exc).__name__}: {exc}")
     finally:
         if handle is not None:
             try:

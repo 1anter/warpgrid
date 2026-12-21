@@ -47,6 +47,7 @@ class _MockOpenAIServer:
         stream_reasoning_only: bool = False,
         stream_emit_error: bool = False,
         stream_omit_terminal: bool = False,
+        invalid_utf8_on_tools: bool = False,
     ) -> None:
         self.model_id = model_id
         self.include_thinking = include_thinking
@@ -64,6 +65,7 @@ class _MockOpenAIServer:
         self.stream_reasoning_only = stream_reasoning_only
         self.stream_emit_error = stream_emit_error
         self.stream_omit_terminal = stream_omit_terminal
+        self.invalid_utf8_on_tools = invalid_utf8_on_tools
         self._stream_idx = 0
         self.active_requests = 0
         self.requests: list[dict] = []
@@ -219,6 +221,14 @@ class _MockOpenAIServer:
                     return
 
                 if payload.get("tools"):
+                    if srv.invalid_utf8_on_tools:
+                        raw_bad = b'{"choices":[{"message":{"content":"corrupt \xff\xfe bytes"}}]}'
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(raw_bad)))
+                        self.end_headers()
+                        self.wfile.write(raw_bad)
+                        return
                     if srv.include_tool_call:
                         message = {
                             "role": "assistant",
@@ -1380,6 +1390,134 @@ class TestFleetE2EComprehensiveChecks(unittest.TestCase):
         fleet_e2e.apply_spec_vs_k0_gates(cells, results)
         self.assertEqual(results[0].status, "FAIL")
         self.assertIn("missing k0 baseline", " ".join(results[0].errors))
+
+    def test_invalid_utf8_response_fails_check_cleanly_without_crashing_fleet(self) -> None:
+        with _MockOpenAIServer(model_id="bad-utf8-model", invalid_utf8_on_tools=True) as bad_srv, _MockOpenAIServer(
+            model_id="good-model"
+        ) as good_srv:
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                manifest_path = tmp_path / "utf8.toml"
+                manifest_path.write_text(
+                    textwrap.dedent(
+                        f"""\
+                        [defaults]
+                        output_dir = {str(tmp_path / "out")!r}
+                        checks = ["health_metrics", "tools_and_json", "thinking_controls"]
+
+                        [[targets]]
+                        name = "box-bad-utf8"
+                        host = "127.0.0.1"
+                        port = {bad_srv.port}
+                        attach = true
+                        [[targets.configs]]
+                        name = "k0"
+
+                        [[targets]]
+                        name = "box-good"
+                        host = "127.0.0.1"
+                        port = {good_srv.port}
+                        attach = true
+                        [[targets.configs]]
+                        name = "k0"
+                        """
+                    ),
+                    encoding="utf-8",
+                )
+                json_out = tmp_path / "report.json"
+                md_out = tmp_path / "report.md"
+
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc = fleet_e2e.main(
+                        ["--manifest", str(manifest_path), "--json-out", str(json_out), "--md-out", str(md_out)]
+                    )
+
+                self.assertEqual(rc, 1)
+                self.assertTrue(json_out.is_file())
+                self.assertTrue(md_out.is_file())
+                report = json.loads(json_out.read_text(encoding="utf-8"))
+                self.assertFalse(report["passed"])
+                self.assertEqual(len(report["results"]), 2)
+                bad_cell = report["results"][0]
+                good_cell = report["results"][1]
+                self.assertEqual(bad_cell["status"], "FAIL")
+                self.assertEqual(bad_cell["checks"]["tools_and_json"], "FAIL")
+                self.assertEqual(bad_cell["checks"]["thinking_controls"], "PASS")
+                self.assertEqual(bad_cell["checks"]["health_metrics"], "PASS")
+                err_text = " ".join(bad_cell["errors"])
+                self.assertIn("invalid UTF-8", err_text)
+                self.assertIn("fffe", err_text)
+                self.assertEqual(good_cell["status"], "PASS")
+
+    def test_unexpected_exception_in_check_fails_only_that_check_and_renders_report(self) -> None:
+        with _MockOpenAIServer(model_id="good-model") as srv:
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                manifest_path = tmp_path / "exc.toml"
+                manifest_path.write_text(
+                    textwrap.dedent(
+                        f"""\
+                        [defaults]
+                        output_dir = {str(tmp_path / "out")!r}
+                        checks = ["health_metrics", "thinking_controls"]
+
+                        [[targets]]
+                        name = "box-exc"
+                        host = "127.0.0.1"
+                        port = {srv.port}
+                        attach = true
+                        [[targets.configs]]
+                        name = "k0"
+                        """
+                    ),
+                    encoding="utf-8",
+                )
+                json_out = tmp_path / "report.json"
+                md_out = tmp_path / "report.md"
+
+                with mock.patch.object(fleet_e2e, "run_thinking_controls_probe", side_effect=RuntimeError("boom")):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        rc = fleet_e2e.main(
+                            ["--manifest", str(manifest_path), "--json-out", str(json_out), "--md-out", str(md_out)]
+                        )
+
+                self.assertEqual(rc, 1)
+                report = json.loads(json_out.read_text(encoding="utf-8"))
+                cell = report["results"][0]
+                self.assertEqual(cell["status"], "FAIL")
+                self.assertEqual(cell["checks"]["thinking_controls"], "FAIL")
+                self.assertEqual(cell["checks"]["health_metrics"], "PASS")
+                self.assertIn("boom", " ".join(cell["errors"]))
+
+    def test_unconfirmed_remote_launch_poisons_host_to_prevent_gpu_collision(self) -> None:
+        configs = (fleet_e2e.RunConfig(name="k0"), fleet_e2e.RunConfig(name="dflash2"))
+        target = fleet_e2e.TargetConfig(
+            name="spark-cuda",
+            host="spark-box",
+            ssh_host="spark-box",
+            binary="/opt/warpgrid",
+            model="/models/qwen4",
+            attach=False,
+            configs=configs,
+        )
+        cells = [fleet_e2e.Cell(index=i, target=target, config=c) for i, c in enumerate(configs)]
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(
+                fleet_e2e,
+                "start_remote_server",
+                side_effect=fleet_e2e.FleetExecutionError("SSH launch timed out"),
+            ) as mock_start:
+                results = fleet_e2e.run_fleet(
+                    cells,
+                    fleet_e2e.Defaults(checks=()),
+                    force_attach=False,
+                    output_dir=Path(tmp),
+                )
+        self.assertEqual(mock_start.call_count, 1)
+        self.assertEqual(results[0].status, "FAIL")
+        self.assertTrue(results[0].cleanup_failed)
+        self.assertEqual(results[1].status, "FAIL")
+        self.assertIn("aborted", results[1].errors[0])
 
 
 if __name__ == "__main__":
