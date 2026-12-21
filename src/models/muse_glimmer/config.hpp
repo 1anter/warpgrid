@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
@@ -275,4 +277,126 @@ inline DFlash2SelectParams muse_glimmer_dflash2_resolve_select_params(
     return sp;
 }
 
+inline constexpr int muse_glimmer_rocm_choose_split_k(int N, int K, int rows_per_block, int cu_count) {
+    if (N <= 0 || K < 256 || rows_per_block <= 0 || cu_count <= 0) return 1;
+    const int base_blocks = (N + rows_per_block - 1) / rows_per_block;
+    const int k_pairs = K >> 5;
+    int target_blocks = 1024;
+    int min_pairs_per_split = 8;
+    int max_sk = 16;
+    if (cu_count <= 64) {
+        target_blocks = cu_count * 4;
+        min_pairs_per_split = 16;
+        max_sk = 16;
+    } else {
+        const int scaled = cu_count * 3;
+        target_blocks = (scaled > 512) ? scaled : 512;
+        min_pairs_per_split = 16;
+        max_sk = 16;
+    }
+    if (base_blocks >= target_blocks || k_pairs < min_pairs_per_split * 2) return 1;
+    int sk = 1;
+    while (base_blocks * sk < target_blocks && (k_pairs / (sk * 2)) >= min_pairs_per_split && sk < max_sk) {
+        sk <<= 1;
+    }
+    return sk;
+}
+
+inline constexpr bool muse_glimmer_rocm_use_fused_nvfp4_gemv(int M) {
+    return M >= 1 && M <= 16;
+}
+
+inline constexpr bool muse_glimmer_rocm_verify_graph_eligible(
+    bool use_hip_graph, bool profile_stages, int L, int slot_id, int max_slots) {
+    return use_hip_graph && !profile_stages && L >= 2 && L <= 16 && slot_id >= 0 && slot_id < max_slots;
+}
+
+inline float muse_glimmer_e4m3_branchless(uint8_t code) {
+    const uint32_t mag = static_cast<uint32_t>(code & 0x7Fu);
+    const uint32_t sign = static_cast<uint32_t>(code & 0x80u) << 24;
+    const float sub_f = static_cast<float>(mag) * 0x1p-9f;
+    uint32_t sub_bits = 0u;
+    std::memcpy(&sub_bits, &sub_f, sizeof(uint32_t));
+    const uint32_t norm_bits = (mag << 20) + (120u << 23);
+    const uint32_t bits = (mag == 0x7Fu) ? 0u : (sign | ((mag < 8u) ? sub_bits : norm_bits));
+    float out = 0.0f;
+    std::memcpy(&out, &bits, sizeof(float));
+    return out;
+}
+
+inline constexpr int muse_glimmer_dflash2_tap_layer_index(int target_layer_id) {
+    return target_layer_id - 1;
+}
+
+inline DFlash2SelectParams muse_glimmer_resolve_dflash2_select_params(
+    const DFlash2SelectParams* in, float target_output_mult, float target_logit_softcap,
+    bool allow_stochastic = false) {
+    DFlash2SelectParams sp{};
+    if (allow_stochastic && in && in->inv_temp > 0.0f) {
+        sp = *in;
+        if (sp.softcap <= 0.0f) sp.softcap = target_logit_softcap;
+        if (target_output_mult > 0.0f && target_output_mult != 1.0f) {
+            sp.inv_temp *= target_output_mult;
+            if (sp.softcap > 0.0f) {
+                sp.softcap /= target_output_mult;
+            }
+        }
+        return sp;
+    }
+    sp.inv_temp = 0.0f;
+    sp.top_p = 1.0f;
+    sp.top_k = 0;
+    sp.min_p = 0.0f;
+    sp.softcap = target_logit_softcap;
+    return sp;
+}
+
+inline constexpr bool muse_glimmer_rocm_uma_should_spill_managed(
+    bool is_integrated,
+    size_t vram_free_b,
+    size_t alloc_bytes,
+    size_t vram_reserve_b = (1ull << 30)) {
+    if (!is_integrated) return false;
+    return vram_free_b < alloc_bytes || (vram_free_b - alloc_bytes) < vram_reserve_b;
+}
+
+inline size_t muse_glimmer_rocm_uma_vram_budget_bytes(
+    size_t vram_free_b,
+    size_t vram_total_b,
+    bool is_integrated,
+    size_t gtt_total_b,
+    size_t gtt_used_b,
+    const char* env_vram_budget_gb = nullptr,
+    size_t host_avail_b = 0u,
+    size_t gtt_os_margin_b = (2ull << 30)) {
+    if (env_vram_budget_gb && env_vram_budget_gb[0] != '\0') {
+        char* endp = nullptr;
+        double gb = std::strtod(env_vram_budget_gb, &endp);
+        if (endp != env_vram_budget_gb && gb > 0.0) {
+            return static_cast<size_t>(gb * static_cast<double>(1ull << 30));
+        }
+    }
+    size_t base = (vram_free_b > 0u) ? vram_free_b : vram_total_b;
+    if (is_integrated && gtt_total_b > gtt_used_b) {
+        size_t gtt_free = gtt_total_b - gtt_used_b;
+        size_t usable_pool = (host_avail_b > 0u) ? std::min(gtt_free, host_avail_b) : gtt_free;
+        if (usable_pool > gtt_os_margin_b) {
+            base += (usable_pool - gtt_os_margin_b);
+        }
+    }
+    return base;
+}
+static constexpr int kMgAttnMaxSplits = 32;
+static constexpr int kMgAttnSplitkMaxT = 16;
+
+inline constexpr int muse_glimmer_rocm_attn_num_splits(
+    int T, int start_pos, int sliding_window, bool has_device_pos, bool has_scratch) {
+    if (!has_scratch || T < 1 || T > kMgAttnSplitkMaxT) return 1;
+    if (sliding_window > 0) return 1;
+    if (has_device_pos) return 16;
+    const int eff_k_len = start_pos + T;
+    if (eff_k_len < 1024) return 1;
+    if (eff_k_len >= 8192) return 32;
+    return 16;
+}
 }

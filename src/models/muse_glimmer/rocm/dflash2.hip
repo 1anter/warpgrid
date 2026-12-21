@@ -1,4 +1,5 @@
 #include "models/muse_glimmer/rocm/dflash2.hpp"
+#include "models/muse_glimmer/config.hpp"
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -56,8 +57,9 @@ MuseGlimmerDf2Nvfp4Rocm MuseGlimmerDFlash2Rocm::load_nvfp4(SafetensorsFile& st, 
 
 void MuseGlimmerDFlash2Rocm::nvfp4_linear(
     const __hip_bfloat16* X, const MuseGlimmerDf2Nvfp4Rocm& W, __hip_bfloat16* Y, int M, hipStream_t st) {
-    if (M <= 8) {
-        launch_mg_nvfp4_gemv(X, W.fp4, W.sc, W.global_scale, Y, M, W.N, W.K, st);
+    if (muse_glimmer_rocm_use_fused_nvfp4_gemv(M)) {
+        launch_mg_nvfp4_gemv(X, W.fp4, W.sc, W.global_scale, Y, M, W.N, W.K, st,
+                             d_splitk_scratch, splitk_scratch_floats);
         return;
     }
     launch_mg_dequant_nvfp4_to_bf16(W.fp4, W.sc, 1.0f, d_dequant_scratch, W.N, W.K, st);
@@ -106,7 +108,7 @@ void MuseGlimmerDFlash2Rocm::load(
     opts.df2_dir = df2_dir;
     opts.defaults = DFlash2Config::muse_glimmer_defaults();
     opts.target_vocab_size = target_vocab_size;
-    opts.override_kv_cap = pre_cfg.sliding_window + 8192;
+    opts.override_kv_cap = MuseGlimmerConfig::dflash2_kv_cap_for(pre_cfg.sliding_window);
     opts.hipblas = shared_hipblas;
     opts.stream = shared_stream;
     opts.max_ctx_chunk = max_ctx_chunk;
@@ -148,7 +150,7 @@ void MuseGlimmerDFlash2Rocm::load(
         dflash2_rocm::launch_fill_block_tokens(d_anchor_tok, mid, engine.d_df2_tokens, B, st);
         launch_mg_embed_norm_nvfp4(
             engine.d_df2_tokens, target_embed_fp4, target_embed_sc, target_embed_gscale,
-            d_res, B, hidden_size, vocab_size, target_rms_eps, st);
+            d_res, B, hidden_size, vocab_size, -1.0f, st);
     };
     hooks.fc_proj = [this](const __hip_bfloat16* X, __hip_bfloat16* Y, int M, hipStream_t st) {
         nvfp4_linear(X, df2_fc, Y, M, st);
@@ -160,20 +162,42 @@ void MuseGlimmerDFlash2Rocm::load(
         engine.bf16_linear(X, layers[(size_t)l].mlp_conv_proj, Y, M, engine.cfg.dyn_conv_dim(), hidden_size);
     };
     hooks.qkv_proj = [this](int l, const __hip_bfloat16* X, __hip_bfloat16* Q, __hip_bfloat16* K, __hip_bfloat16* V, int M, hipStream_t st) {
-        nvfp4_linear(X, layers[(size_t)l].q_proj, Q, M, st);
-        nvfp4_linear(X, layers[(size_t)l].k_proj, K, M, st);
-        nvfp4_linear(X, layers[(size_t)l].v_proj, V, M, st);
+        const auto& lw = layers[(size_t)l];
+        if (muse_glimmer_rocm_use_fused_nvfp4_gemv(M)) {
+            launch_mg_nvfp4_gemv_qkvg(
+                X,
+                lw.q_proj.fp4, lw.q_proj.sc, lw.q_proj.global_scale, lw.q_proj.N, Q,
+                lw.k_proj.fp4, lw.k_proj.sc, lw.k_proj.global_scale, lw.k_proj.N, K,
+                lw.v_proj.fp4, lw.v_proj.sc, lw.v_proj.global_scale, lw.v_proj.N, V,
+                nullptr, nullptr, 0.0f, 0, nullptr,
+                M, lw.q_proj.K, st);
+            return;
+        }
+        nvfp4_linear(X, lw.q_proj, Q, M, st);
+        nvfp4_linear(X, lw.k_proj, K, M, st);
+        nvfp4_linear(X, lw.v_proj, V, M, st);
     };
     hooks.kv_proj = [this](int l, const __hip_bfloat16* X, __hip_bfloat16* K, __hip_bfloat16* V, int M, hipStream_t st) {
-        nvfp4_linear(X, layers[(size_t)l].k_proj, K, M, st);
-        nvfp4_linear(X, layers[(size_t)l].v_proj, V, M, st);
+        const auto& lw = layers[(size_t)l];
+        if (muse_glimmer_rocm_use_fused_nvfp4_gemv(M)) {
+            launch_mg_nvfp4_gemv_qkvg(
+                X,
+                lw.k_proj.fp4, lw.k_proj.sc, lw.k_proj.global_scale, lw.k_proj.N, K,
+                lw.v_proj.fp4, lw.v_proj.sc, lw.v_proj.global_scale, lw.v_proj.N, V,
+                nullptr, nullptr, 0.0f, 0, nullptr,
+                nullptr, nullptr, 0.0f, 0, nullptr,
+                M, lw.k_proj.K, st);
+            return;
+        }
+        nvfp4_linear(X, lw.k_proj, K, M, st);
+        nvfp4_linear(X, lw.v_proj, V, M, st);
     };
     hooks.o_proj = [this](int l, const __hip_bfloat16* X, __hip_bfloat16* Y, int M, hipStream_t st) {
         nvfp4_linear(X, layers[(size_t)l].o_proj, Y, M, st);
     };
     hooks.mlp_forward = [this](int l, const __hip_bfloat16* X, __hip_bfloat16* Y, int B, hipStream_t st) {
         const auto& lw = layers[(size_t)l];
-        if (B <= 8) {
+        if (muse_glimmer_rocm_use_fused_nvfp4_gemv(B)) {
             launch_mg_nvfp4_gate_up_swiglu(
                 X,
                 lw.gate_proj.fp4, lw.gate_proj.sc, lw.gate_proj.global_scale,
@@ -212,23 +236,14 @@ void MuseGlimmerDFlash2Rocm::load(
     hooks.sel_hproj = [this](const __hip_bfloat16* d_x, __hip_bfloat16* d_h_sel, int nd, hipStream_t) {
         engine.bf16_linear(d_x, df2_sel_hproj, d_h_sel, nd, sel_rank, hidden_size);
     };
-    hooks.resolve_select_params = [this](const DFlash2SelectParams*) {
-        DFlash2SelectParams sp{};
-        sp.inv_temp = 0.0f;
-        sp.top_p = 1.0f;
-        sp.top_k = 0;
-        sp.softcap = target_logit_softcap;
-        return sp;
+    hooks.resolve_select_params = [this](const DFlash2SelectParams* in) {
+        return muse_glimmer_resolve_dflash2_select_params(in, target_output_mult, target_logit_softcap);
     };
     hooks.select_path = [](const int32_t* d_at, const float* d_top_v, const int32_t* d_top_i,
                            const __hip_bfloat16* d_h_sel, const __hip_bfloat16* d_pred_cb, const __hip_bfloat16* d_succ_cb,
                            int32_t* d_dt, const DFlash2SelectParams* d_sp, DraftTokenDist* d_qo,
                            int nd, int sr, int tk, hipStream_t st) {
-        if (sr > 0 && tk == 16) {
-            launch_dflash2_select_path(d_at, d_top_v, d_top_i, d_h_sel, d_pred_cb, d_succ_cb, d_dt, nd, sr, st, d_sp, d_qo);
-        } else {
-            dflash2_rocm::launch_select_path(d_at, d_top_v, d_top_i, d_h_sel, d_pred_cb, d_succ_cb, d_dt, d_qo, nd, sr, tk, st);
-        }
+        dflash2_rocm::launch_select_path(d_at, d_top_v, d_top_i, d_h_sel, d_pred_cb, d_succ_cb, d_dt, d_qo, nd, sr, tk, st, d_sp);
     };
 
     engine.use_hip_graph = use_hip_graph;
@@ -275,6 +290,8 @@ void MuseGlimmerDFlash2Rocm::load(
     d_dequant_scratch = reinterpret_cast<__hip_bfloat16*>(engine.gpu_alloc(sizeof(__hip_bfloat16) * max_w_elems));
     d_mlp_act = reinterpret_cast<__hip_bfloat16*>(engine.gpu_alloc(sizeof(__hip_bfloat16) * (size_t)block_size * (size_t)inter_size));
     d_mlp_up = reinterpret_cast<__hip_bfloat16*>(engine.gpu_alloc(sizeof(__hip_bfloat16) * (size_t)block_size * (size_t)inter_size));
+    splitk_scratch_floats = 16u * (size_t)std::max(inter_size, D);
+    d_splitk_scratch = reinterpret_cast<float*>(engine.gpu_alloc(sizeof(float) * splitk_scratch_floats));
     d_logits_f32 = reinterpret_cast<float*>(engine.gpu_alloc(sizeof(float) * (size_t)block_size * (size_t)draft_vocab_size));
 
     MGDF_CHECK_HIP(hipStreamSynchronize(stream));

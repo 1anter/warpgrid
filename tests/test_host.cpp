@@ -31572,6 +31572,130 @@ int main(int argc, char** argv) {
         EXPECT_EQ(full_drafts[0], sampled_drafts[0]);
         EXPECT_EQ(full_q[0].count, sampled_q[0].count);
     });
+    run_test("muse_glimmer_rocm_nvfp4_splitk_and_fused_dispatch", []() {
+        EXPECT_EQ(ink::muse_glimmer_rocm_choose_split_k(0, 6656, 16, 40), 1);
+        EXPECT_EQ(ink::muse_glimmer_rocm_choose_split_k(256, 128, 16, 40), 1);
+        EXPECT_EQ(ink::muse_glimmer_rocm_choose_split_k(256, 6656, 16, 0), 1);
+
+        const int sk_kv_halo = ink::muse_glimmer_rocm_choose_split_k(256, 6656, 16, 40);
+        EXPECT_TRUE(sk_kv_halo >= 4 && sk_kv_halo <= 16);
+        EXPECT_EQ(sk_kv_halo & (sk_kv_halo - 1), 0);
+
+        const int sk_fc_halo = ink::muse_glimmer_rocm_choose_split_k(6656, 33280, 16, 40);
+        EXPECT_EQ(sk_fc_halo, 1);
+
+        const int sk_o_mi350 = ink::muse_glimmer_rocm_choose_split_k(6656, 4096, 16, 304);
+        EXPECT_TRUE(sk_o_mi350 >= 2 && sk_o_mi350 <= 8);
+        EXPECT_EQ(sk_o_mi350 & (sk_o_mi350 - 1), 0);
+
+        const int sk_lm_halo = ink::muse_glimmer_rocm_choose_split_k(202048, 6656, 16, 40);
+        EXPECT_EQ(sk_lm_halo, 1);
+
+        for (int m = 1; m <= 16; ++m) {
+            EXPECT_TRUE(ink::muse_glimmer_rocm_use_fused_nvfp4_gemv(m));
+        }
+        EXPECT_TRUE(!ink::muse_glimmer_rocm_use_fused_nvfp4_gemv(0));
+        EXPECT_TRUE(!ink::muse_glimmer_rocm_use_fused_nvfp4_gemv(17));
+        EXPECT_TRUE(!ink::muse_glimmer_rocm_use_fused_nvfp4_gemv(64));
+
+        EXPECT_TRUE(!ink::muse_glimmer_rocm_verify_graph_eligible(true, false, 1, 0, 4));
+        for (int l = 2; l <= 16; ++l) {
+            EXPECT_TRUE(ink::muse_glimmer_rocm_verify_graph_eligible(true, false, l, 0, 4));
+        }
+        EXPECT_TRUE(!ink::muse_glimmer_rocm_verify_graph_eligible(true, false, 17, 0, 4));
+        EXPECT_TRUE(!ink::muse_glimmer_rocm_verify_graph_eligible(false, false, 8, 0, 4));
+        EXPECT_TRUE(!ink::muse_glimmer_rocm_verify_graph_eligible(true, true, 8, 0, 4));
+        EXPECT_TRUE(!ink::muse_glimmer_rocm_verify_graph_eligible(true, false, 8, -1, 4));
+        EXPECT_TRUE(!ink::muse_glimmer_rocm_verify_graph_eligible(true, false, 8, 4, 4));
+
+        for (int code = 0; code < 256; ++code) {
+            const uint8_t c = static_cast<uint8_t>(code);
+            const uint32_t mag = c & 0x7Fu;
+            float ref = 0.0f;
+            if (mag != 0x7Fu) {
+                if (mag < 8u) {
+                    const float v = static_cast<float>(mag) * 0x1p-9f;
+                    ref = (c & 0x80u) ? -v : v;
+                } else {
+                    const uint32_t bits = (static_cast<uint32_t>(c & 0x80u) << 24) | ((mag << 20) + (120u << 23));
+                    std::memcpy(&ref, &bits, sizeof(float));
+                }
+            }
+            const float got = ink::muse_glimmer_e4m3_branchless(c);
+            EXPECT_TRUE(std::fabs(got - ref) <= 1e-12f);
+        }
+    });
+    run_test("muse_glimmer_rocm_dflash2_parity_and_uma_reserve", []() {
+        const int taps[5] = {1, 13, 25, 37, 49};
+        const int expected_layers[5] = {0, 12, 24, 36, 48};
+        for (int i = 0; i < 5; ++i) {
+            EXPECT_EQ(ink::muse_glimmer_dflash2_tap_layer_index(taps[i]), expected_layers[i]);
+        }
+
+        const float mult = 0.19611613513818404f;
+        const float softcap = 20.0f;
+
+        auto sp_null = ink::muse_glimmer_resolve_dflash2_select_params(nullptr, mult, softcap);
+        EXPECT_TRUE(sp_null.inv_temp == 0.0f);
+        EXPECT_TRUE(sp_null.top_p == 1.0f);
+        EXPECT_EQ(sp_null.top_k, 0);
+        EXPECT_TRUE(std::fabs(sp_null.softcap - softcap) <= 1e-5f);
+
+        ink::DFlash2SelectParams in{};
+        in.inv_temp = 1.0f / 0.8f;
+        in.top_p = 0.95f;
+        in.top_k = 12;
+        in.min_p = 0.05f;
+        in.softcap = 0.0f;
+        in.use_keyed_coupling = 1;
+        in.keyed_seed = 0x123456789ABCDEF0ULL;
+        in.keyed_base_pos = 42u;
+        for (int i = 0; i < 16; ++i) in.u[i] = 0.05f * static_cast<float>(i + 1);
+
+        auto sp_default = ink::muse_glimmer_resolve_dflash2_select_params(&in, mult, softcap);
+        EXPECT_TRUE(sp_default.inv_temp == 0.0f);
+        EXPECT_TRUE(sp_default.top_p == 1.0f);
+        EXPECT_EQ(sp_default.top_k, 0);
+        EXPECT_TRUE(std::fabs(sp_default.softcap - softcap) <= 1e-5f);
+
+        auto sp = ink::muse_glimmer_resolve_dflash2_select_params(&in, mult, softcap, true);
+        EXPECT_TRUE(std::fabs(sp.inv_temp - in.inv_temp * mult) <= 1e-6f);
+        EXPECT_TRUE(std::fabs(sp.softcap - softcap / mult) <= 1e-4f);
+        EXPECT_TRUE(std::fabs(sp.top_p - 0.95f) <= 1e-6f);
+        EXPECT_EQ(sp.top_k, 12);
+        EXPECT_TRUE(std::fabs(sp.min_p - 0.05f) <= 1e-6f);
+        EXPECT_EQ(sp.use_keyed_coupling, 1);
+        EXPECT_EQ(sp.keyed_seed, in.keyed_seed);
+        EXPECT_EQ(sp.keyed_base_pos, in.keyed_base_pos);
+        EXPECT_TRUE(std::fabs(sp.u[3] - in.u[3]) <= 1e-6f);
+
+        const float raw_z = 35.0f;
+        const float scaled_score = sp.softcap * std::tanh(raw_z / sp.softcap) * sp.inv_temp;
+        const float direct_score = softcap * std::tanh(raw_z * mult / softcap) * in.inv_temp;
+        EXPECT_TRUE(std::fabs(scaled_score - direct_score) <= 1e-5f);
+
+        constexpr size_t GiB = 1ull << 30;
+        EXPECT_TRUE(!ink::muse_glimmer_rocm_uma_should_spill_managed(false, 256ull << 20, 512ull << 20));
+        EXPECT_TRUE(!ink::muse_glimmer_rocm_uma_should_spill_managed(true, 4 * GiB, 2 * GiB));
+        EXPECT_TRUE(ink::muse_glimmer_rocm_uma_should_spill_managed(true, 2 * GiB, 1500ull << 20));
+        EXPECT_TRUE(ink::muse_glimmer_rocm_uma_should_spill_managed(true, 512ull << 20, 1 * GiB));
+
+        const size_t budget_halo = ink::muse_glimmer_rocm_uma_vram_budget_bytes(
+            16 * GiB, 16 * GiB, true, 96 * GiB, 8 * GiB, nullptr, 80 * GiB);
+        EXPECT_EQ(budget_halo, 16 * GiB + (80 * GiB - 2 * GiB));
+        const size_t budget_discrete = ink::muse_glimmer_rocm_uma_vram_budget_bytes(
+            24 * GiB, 24 * GiB, false, 96 * GiB, 8 * GiB, nullptr, 80 * GiB);
+        EXPECT_EQ(budget_discrete, 24 * GiB);
+
+        EXPECT_EQ(ink::muse_glimmer_rocm_attn_num_splits(1, 4096, 0, false, false), 1);
+        EXPECT_EQ(ink::muse_glimmer_rocm_attn_num_splits(1, 4096, 2048, false, true), 1);
+        EXPECT_EQ(ink::muse_glimmer_rocm_attn_num_splits(1, 512, 0, false, true), 1);
+        EXPECT_EQ(ink::muse_glimmer_rocm_attn_num_splits(1, 1024, 0, false, true), 16);
+        EXPECT_EQ(ink::muse_glimmer_rocm_attn_num_splits(4, 35000, 0, false, true), 32);
+        EXPECT_EQ(ink::muse_glimmer_rocm_attn_num_splits(1, 0, 0, true, true), 16);
+        EXPECT_EQ(ink::muse_glimmer_rocm_attn_num_splits(16, 40000, 0, true, true), 16);
+        EXPECT_EQ(ink::muse_glimmer_rocm_attn_num_splits(17, 40000, 0, false, true), 1);
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

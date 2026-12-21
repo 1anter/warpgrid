@@ -141,7 +141,7 @@ src/models/qwen4/rocm/kernels.o: src/models/qwen4/rocm/kernels.hip src/models/qw
 src/models/muse_glimmer/rocm/model.o: src/models/muse_glimmer/rocm/model.hip $(COMMON_HDRS) $(ROCM_HDRS)
 	$(HIPCC) $(HIPFLAGS) -x hip -c src/models/muse_glimmer/rocm/model.hip -o src/models/muse_glimmer/rocm/model.o
 
-src/models/muse_glimmer/rocm/kernels.o: src/models/muse_glimmer/rocm/kernels.hip src/models/muse_glimmer/rocm/kernels.hpp
+src/models/muse_glimmer/rocm/kernels.o: src/models/muse_glimmer/rocm/kernels.hip src/models/muse_glimmer/rocm/kernels.hpp src/models/muse_glimmer/config.hpp
 	$(HIPCC) $(HIPFLAGS) -x hip -c src/models/muse_glimmer/rocm/kernels.hip -o src/models/muse_glimmer/rocm/kernels.o
 
 src/dflash2/rocm/kernels.o: src/dflash2/rocm/kernels.hip src/dflash2/rocm/kernels.hpp src/sampling.hpp
@@ -150,7 +150,7 @@ src/dflash2/rocm/kernels.o: src/dflash2/rocm/kernels.hip src/dflash2/rocm/kernel
 src/dflash2/rocm/engine.o: src/dflash2/rocm/engine.hip src/dflash2/rocm/engine.hpp src/dflash2/rocm/kernels.hpp src/dflash2/config.hpp src/safetensors.hpp src/sampling.hpp src/json.hpp
 	$(HIPCC) $(HIPFLAGS) -x hip -c src/dflash2/rocm/engine.hip -o src/dflash2/rocm/engine.o
 
-src/models/muse_glimmer/rocm/dflash2.o: src/models/muse_glimmer/rocm/dflash2.hip src/models/muse_glimmer/rocm/dflash2.hpp src/dflash2/rocm/engine.hpp src/dflash2/rocm/kernels.hpp src/dflash2/config.hpp src/models/muse_glimmer/rocm/kernels.hpp src/models/inkling/rocm/kernels.hpp src/safetensors.hpp src/sampling.hpp src/json.hpp
+src/models/muse_glimmer/rocm/dflash2.o: src/models/muse_glimmer/rocm/dflash2.hip src/models/muse_glimmer/rocm/dflash2.hpp src/dflash2/rocm/engine.hpp src/dflash2/rocm/kernels.hpp src/dflash2/config.hpp src/models/muse_glimmer/config.hpp src/models/muse_glimmer/rocm/kernels.hpp src/models/inkling/rocm/kernels.hpp src/safetensors.hpp src/sampling.hpp src/json.hpp
 	$(HIPCC) $(HIPFLAGS) -x hip -c src/models/muse_glimmer/rocm/dflash2.hip -o src/models/muse_glimmer/rocm/dflash2.o
 
 src/models/nemochonk/rocm/model.o: src/models/nemochonk/rocm/model.hip $(COMMON_HDRS) $(ROCM_HDRS)

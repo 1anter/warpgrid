@@ -75,6 +75,8 @@ public:
     __hip_bfloat16* d_dequant_scratch = nullptr;
     __hip_bfloat16* d_mlp_act = nullptr;
     __hip_bfloat16* d_mlp_up = nullptr;
+    float* d_splitk_scratch = nullptr;
+    size_t splitk_scratch_floats = 0;
     float* d_logits_f32 = nullptr;
 
     ~MuseGlimmerDFlash2Rocm() = default;

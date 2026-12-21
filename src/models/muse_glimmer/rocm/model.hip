@@ -64,8 +64,30 @@ void MuseGlimmerModel::destroy_graphs() {
 }
 
 void* MuseGlimmerModel::gpu_alloc(size_t bytes) {
+    const size_t alloc_b = std::max<size_t>(bytes, 16u);
     void* p = nullptr;
-    MG_CHECK_HIP(hipMalloc(&p, std::max<size_t>(bytes, 16)));
+    int dev = 0;
+    int integrated = 0;
+    const bool is_integrated = unified_memory_ ||
+        (hipGetDevice(&dev) == hipSuccess &&
+         hipDeviceGetAttribute(&integrated, hipDeviceAttributeIntegrated, dev) == hipSuccess &&
+         integrated != 0);
+    if (is_integrated) {
+        size_t free_b = 0u, total_b = 0u;
+        if (hipMemGetInfo(&free_b, &total_b) == hipSuccess &&
+            muse_glimmer_rocm_uma_should_spill_managed(true, free_b, alloc_b)) {
+            if (hipMallocManaged(&p, alloc_b) == hipSuccess) {
+                owned_allocs.push_back(p);
+                return p;
+            }
+            p = nullptr;
+        }
+    }
+    hipError_t err = hipMalloc(&p, alloc_b);
+    if (err != hipSuccess && is_integrated) {
+        err = hipMallocManaged(&p, alloc_b);
+    }
+    MG_CHECK_HIP(err);
     owned_allocs.push_back(p);
     return p;
 }
@@ -162,9 +184,8 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     const int Qdim = cfg.num_attention_heads * cfg.head_dim;
     const int KVdim = cfg.num_key_value_heads * cfg.head_dim;
 
-    const int swa_slack = 8192;
-    const int sliding_kv_cap = std::min(max_seq_len, cfg.sliding_window + std::max(max_batch_tokens, swa_slack));
-    inplace_max_trunc_ = (sliding_kv_cap >= max_seq_len) ? max_seq_len : std::max(0, sliding_kv_cap - cfg.sliding_window);
+    const int sliding_kv_cap = cfg.sliding_kv_cap_for(max_seq_len, max_batch_tokens);
+    inplace_max_trunc_ = cfg.inplace_max_truncate_for(max_seq_len, max_batch_tokens);
     layers.resize(cfg.num_hidden_layers);
     for (int l = 0; l < cfg.num_hidden_layers; ++l) {
         auto& lw = layers[l];
@@ -223,6 +244,15 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
 
     const size_t max_w_elems = (size_t)std::max(I, D) * (size_t)std::max(I, D);
     d_dequant_scratch = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(max_w_elems * sizeof(__hip_bfloat16)));
+    splitk_scratch_floats = 16u * (size_t)std::max(I, D);
+    d_splitk_scratch = reinterpret_cast<float*>(gpu_alloc(splitk_scratch_floats * sizeof(float)));
+    attn_splitk.max_T = kMgAttnSplitkMaxT;
+    attn_splitk.max_Hq = cfg.num_attention_heads;
+    attn_splitk.max_splits = kMgAttnMaxSplits;
+    const size_t attn_ml_elems = (size_t)attn_splitk.max_T * (size_t)attn_splitk.max_Hq * (size_t)attn_splitk.max_splits;
+    attn_splitk.m = reinterpret_cast<float*>(gpu_alloc(attn_ml_elems * sizeof(float)));
+    attn_splitk.l = reinterpret_cast<float*>(gpu_alloc(attn_ml_elems * sizeof(float)));
+    attn_splitk.o = reinterpret_cast<float*>(gpu_alloc(attn_ml_elems * (size_t)cfg.head_dim * sizeof(float)));
     d_logits_f32 = reinterpret_cast<float*>(gpu_alloc((size_t)max_L * (size_t)cfg.vocab_size * sizeof(float)));
 
     d_batch_positions = reinterpret_cast<int32_t*>(gpu_alloc((size_t)max_slots * sizeof(int32_t)));
@@ -301,8 +331,9 @@ void MuseGlimmerModel::reset_cache(int slot_id) {
 
 void MuseGlimmerModel::linear_proj(
     int M, const __hip_bfloat16* A, const MuseGlimmerNvfp4Weight& W, __hip_bfloat16* C) {
-    if (M <= 8) {
-        launch_mg_nvfp4_gemv(A, W.fp4, W.sc, W.global_scale, C, M, W.N, W.K, stream);
+    if (muse_glimmer_rocm_use_fused_nvfp4_gemv(M)) {
+        launch_mg_nvfp4_gemv(A, W.fp4, W.sc, W.global_scale, C, M, W.N, W.K, stream,
+                             d_splitk_scratch, splitk_scratch_floats);
         return;
     }
     launch_mg_dequant_nvfp4_to_bf16(W.fp4, W.sc, W.global_scale, d_dequant_scratch, W.N, W.K, stream);
@@ -361,7 +392,7 @@ void MuseGlimmerModel::forward_tokens_gpu(int T, int start_pos, int slot_id, boo
         const auto& lw = layers[l];
 
         prof_start();
-        if (T <= 8) {
+        if (muse_glimmer_rocm_use_fused_nvfp4_gemv(T)) {
             launch_mg_nvfp4_gemv_qkvg(
                 d_norm,
                 lw.q_proj.fp4, lw.q_proj.sc, lw.q_proj.global_scale, Qdim, d_q,
@@ -386,7 +417,7 @@ void MuseGlimmerModel::forward_tokens_gpu(int T, int start_pos, int slot_id, boo
         launch_mg_attn_gated(
             d_q, d_gate, slots[slot_id].k_caches[l], slots[slot_id].v_caches[l],
             d_attn_out, pos_ptr, start_pos, T, Hq, Hkv, HD, lw.kv_cap,
-            lw.is_sliding ? cfg.sliding_window : 0, stream);
+            lw.is_sliding ? cfg.sliding_window : 0, stream, &attn_splitk);
         prof_stop(prof.attn_ms);
 
         prof_start();
@@ -401,7 +432,7 @@ void MuseGlimmerModel::forward_tokens_gpu(int T, int start_pos, int slot_id, boo
         prof_stop(prof.norm_ms);
 
         prof_start();
-        if (T <= 8) {
+        if (muse_glimmer_rocm_use_fused_nvfp4_gemv(T)) {
             launch_mg_nvfp4_gate_up_swiglu(
                 d_norm,
                 lw.mlp_gate_proj.fp4, lw.mlp_gate_proj.sc, lw.mlp_gate_proj.global_scale,
@@ -439,7 +470,7 @@ void MuseGlimmerModel::forward_tokens_gpu(int T, int start_pos, int slot_id, boo
 
         if (df2.loaded && d_aux_taps) {
             for (size_t ti = 0; ti < df2.target_layer_ids.size(); ++ti) {
-                if (df2.target_layer_ids[ti] == l) {
+                if (muse_glimmer_dflash2_tap_layer_index(df2.target_layer_ids[ti]) == l) {
                     __hip_bfloat16* dst_tap = d_aux_taps + ti * (size_t)aux_taps_stride * (size_t)D;
                     MG_CHECK_HIP(hipMemcpyAsync(
                         dst_tap, d_hidden, (size_t)T * (size_t)D * sizeof(__hip_bfloat16),
@@ -479,7 +510,7 @@ int32_t MuseGlimmerModel::forward_and_greedy(const int32_t* h_tokens, int T, int
         MG_CHECK_HIP(hipMemcpyAsync(d_pos, &start_pos, sizeof(int32_t), hipMemcpyHostToDevice, stream));
         if (!decode_graphs[slot_id]) {
             hipGraph_t graph = nullptr;
-            MG_CHECK_HIP(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal));
+            MG_CHECK_HIP(hipStreamBeginCapture(stream, hipStreamCaptureModeRelaxed));
             forward_tokens_gpu(1, start_pos, slot_id, true);
             launch_mg_argmax_f32(d_logits_f32, 1, cfg.vocab_size, d_out_ids, stream);
             MG_CHECK_HIP(hipStreamEndCapture(stream, &graph));
@@ -493,14 +524,29 @@ int32_t MuseGlimmerModel::forward_and_greedy(const int32_t* h_tokens, int T, int
         return tok;
     }
 
-    int pos = start_pos;
-    int offset = 0;
-    while (offset < T) {
-        const int n = std::min(max_batch_tokens, T - offset);
-        MG_CHECK_HIP(hipMemcpyAsync(d_tokens, h_tokens + offset, (size_t)n * sizeof(int32_t), hipMemcpyHostToDevice, stream));
-        forward_tokens_gpu(n, pos, slot_id, false);
-        pos += n;
-        offset += n;
+    if (T == 1 && use_hip_graph && !profile_stages && slot_id >= 0 && slot_id < max_slots) {
+        MG_CHECK_HIP(hipMemcpyAsync(d_tokens, h_tokens, sizeof(int32_t), hipMemcpyHostToDevice, stream));
+        MG_CHECK_HIP(hipMemcpyAsync(d_pos, &start_pos, sizeof(int32_t), hipMemcpyHostToDevice, stream));
+        if (!decode_graphs[slot_id]) {
+            hipGraph_t graph = nullptr;
+            MG_CHECK_HIP(hipStreamBeginCapture(stream, hipStreamCaptureModeRelaxed));
+            forward_tokens_gpu(1, start_pos, slot_id, true);
+            launch_mg_argmax_f32(d_logits_f32, 1, cfg.vocab_size, d_out_ids, stream);
+            MG_CHECK_HIP(hipStreamEndCapture(stream, &graph));
+            MG_CHECK_HIP(hipGraphInstantiate(&decode_graphs[slot_id], graph, nullptr, nullptr, 0));
+            MG_CHECK_HIP(hipGraphDestroy(graph));
+        }
+        MG_CHECK_HIP(hipGraphLaunch(decode_graphs[slot_id], stream));
+    } else {
+        int pos = start_pos;
+        int offset = 0;
+        while (offset < T) {
+            const int n = std::min(max_batch_tokens, T - offset);
+            MG_CHECK_HIP(hipMemcpyAsync(d_tokens, h_tokens + offset, (size_t)n * sizeof(int32_t), hipMemcpyHostToDevice, stream));
+            forward_tokens_gpu(n, pos, slot_id, false);
+            pos += n;
+            offset += n;
+        }
     }
     launch_mg_argmax_f32(d_logits_f32, 1, cfg.vocab_size, d_out_ids, stream);
     int32_t tok = 0;
@@ -519,14 +565,29 @@ void MuseGlimmerModel::forward_logits(
         }
         slot_ngram_hist[slot_id].insert(slot_ngram_hist[slot_id].end(), h_tokens, h_tokens + T);
     }
-    int pos = start_pos;
-    int offset = 0;
-    while (offset < T) {
-        const int n = std::min(max_batch_tokens, T - offset);
-        MG_CHECK_HIP(hipMemcpyAsync(d_tokens, h_tokens + offset, (size_t)n * sizeof(int32_t), hipMemcpyHostToDevice, stream));
-        forward_tokens_gpu(n, pos, slot_id, false);
-        pos += n;
-        offset += n;
+    if (T == 1 && use_hip_graph && !profile_stages && slot_id >= 0 && slot_id < max_slots) {
+        MG_CHECK_HIP(hipMemcpyAsync(d_tokens, h_tokens, sizeof(int32_t), hipMemcpyHostToDevice, stream));
+        MG_CHECK_HIP(hipMemcpyAsync(d_pos, &start_pos, sizeof(int32_t), hipMemcpyHostToDevice, stream));
+        if (!decode_graphs[slot_id]) {
+            hipGraph_t graph = nullptr;
+            MG_CHECK_HIP(hipStreamBeginCapture(stream, hipStreamCaptureModeRelaxed));
+            forward_tokens_gpu(1, start_pos, slot_id, true);
+            launch_mg_argmax_f32(d_logits_f32, 1, cfg.vocab_size, d_out_ids, stream);
+            MG_CHECK_HIP(hipStreamEndCapture(stream, &graph));
+            MG_CHECK_HIP(hipGraphInstantiate(&decode_graphs[slot_id], graph, nullptr, nullptr, 0));
+            MG_CHECK_HIP(hipGraphDestroy(graph));
+        }
+        MG_CHECK_HIP(hipGraphLaunch(decode_graphs[slot_id], stream));
+    } else {
+        int pos = start_pos;
+        int offset = 0;
+        while (offset < T) {
+            const int n = std::min(max_batch_tokens, T - offset);
+            MG_CHECK_HIP(hipMemcpyAsync(d_tokens, h_tokens + offset, (size_t)n * sizeof(int32_t), hipMemcpyHostToDevice, stream));
+            forward_tokens_gpu(n, pos, slot_id, false);
+            pos += n;
+            offset += n;
+        }
     }
     h_logits.resize(cfg.vocab_size);
     MG_CHECK_HIP(hipMemcpyAsync(
@@ -594,7 +655,7 @@ void MuseGlimmerModel::forward_batch_decode_kernels_gpu(int B) {
         }
         if (df2.loaded && d_aux_taps) {
             for (size_t ti = 0; ti < df2.target_layer_ids.size(); ++ti) {
-                if (df2.target_layer_ids[ti] == l) {
+                if (muse_glimmer_dflash2_tap_layer_index(df2.target_layer_ids[ti]) == l) {
                     __hip_bfloat16* dst_tap = d_aux_taps + ti * (size_t)aux_taps_stride * (size_t)D;
                     MG_CHECK_HIP(hipMemcpyAsync(
                         dst_tap, d_hidden, (size_t)B * (size_t)D * sizeof(__hip_bfloat16),
@@ -641,7 +702,7 @@ void MuseGlimmerModel::forward_batch_decode_gpu(
     if (use_hip_graph && B >= 2 && B <= max_slots && !profile_stages) {
         if (!batch_decode_graphs[B]) {
             hipGraph_t graph = nullptr;
-            MG_CHECK_HIP(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal));
+            MG_CHECK_HIP(hipStreamBeginCapture(stream, hipStreamCaptureModeRelaxed));
             forward_batch_decode_kernels_gpu(B);
             launch_mg_argmax_f32(d_logits_f32, B, cfg.vocab_size, d_out_ids, stream);
             MG_CHECK_HIP(hipStreamEndCapture(stream, &graph));
@@ -730,7 +791,7 @@ void MuseGlimmerModel::forward_verify_greedy(
         slot_ngram_hist[slot_id].insert(slot_ngram_hist[slot_id].end(), h_tokens, h_tokens + L);
     }
     MG_CHECK_HIP(hipMemcpyAsync(d_tokens, h_tokens, (size_t)L * sizeof(int32_t), hipMemcpyHostToDevice, stream));
-    if (use_hip_graph && !profile_stages && L >= 2 && L <= 8 && slot_id >= 0 && slot_id < max_slots) {
+    if (muse_glimmer_rocm_verify_graph_eligible(use_hip_graph, profile_stages, L, slot_id, max_slots)) {
         MG_CHECK_HIP(hipMemcpyAsync(d_pos, &start_pos, sizeof(int32_t), hipMemcpyHostToDevice, stream));
         if (!verify_graphs[slot_id][L]) {
             hipGraph_t graph = nullptr;
@@ -779,7 +840,21 @@ SpecVerifyResult MuseGlimmerModel::forward_verify_sampled(
         slot_ngram_hist[slot_id].insert(slot_ngram_hist[slot_id].end(), h_tokens, h_tokens + L);
     }
     MG_CHECK_HIP(hipMemcpyAsync(d_tokens, h_tokens, (size_t)L * sizeof(int32_t), hipMemcpyHostToDevice, stream));
-    forward_tokens_gpu(L, start_pos, slot_id, false, true);
+    if (muse_glimmer_rocm_verify_graph_eligible(use_hip_graph, profile_stages, L, slot_id, max_slots)) {
+        MG_CHECK_HIP(hipMemcpyAsync(d_pos, &start_pos, sizeof(int32_t), hipMemcpyHostToDevice, stream));
+        if (!verify_graphs[slot_id][L]) {
+            hipGraph_t graph = nullptr;
+            MG_CHECK_HIP(hipStreamBeginCapture(stream, hipStreamCaptureModeRelaxed));
+            forward_tokens_gpu(L, start_pos, slot_id, true, true);
+            launch_mg_argmax_f32(d_logits_f32, L, cfg.vocab_size, d_out_ids, stream);
+            MG_CHECK_HIP(hipStreamEndCapture(stream, &graph));
+            MG_CHECK_HIP(hipGraphInstantiate(&verify_graphs[slot_id][L], graph, nullptr, nullptr, 0));
+            MG_CHECK_HIP(hipGraphDestroy(graph));
+        }
+        MG_CHECK_HIP(hipGraphLaunch(verify_graphs[slot_id][L], stream));
+    } else {
+        forward_tokens_gpu(L, start_pos, slot_id, false, true);
+    }
     std::vector<float> h_logits((size_t)L * (size_t)cfg.vocab_size);
     MG_CHECK_HIP(hipMemcpyAsync(
         h_logits.data(), d_logits_f32, h_logits.size() * sizeof(float), hipMemcpyDeviceToHost, stream));

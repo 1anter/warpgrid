@@ -36,8 +36,31 @@ DFlash2RocmEngine::~DFlash2RocmEngine() {
 }
 
 void* DFlash2RocmEngine::gpu_alloc(size_t bytes) {
+    const size_t alloc_b = std::max<size_t>(bytes, 16u);
     void* p = nullptr;
-    DF2_CHECK_HIP(hipMalloc(&p, std::max<size_t>(bytes, 16u)));
+    int dev = 0;
+    int integrated = 0;
+    const bool is_integrated =
+        (hipGetDevice(&dev) == hipSuccess &&
+         hipDeviceGetAttribute(&integrated, hipDeviceAttributeIntegrated, dev) == hipSuccess &&
+         integrated != 0);
+    if (is_integrated) {
+        size_t free_b = 0u, total_b = 0u;
+        constexpr size_t kUmaVramReserveBytes = 1ull << 30;
+        if (hipMemGetInfo(&free_b, &total_b) == hipSuccess &&
+            (free_b < alloc_b || (free_b - alloc_b) < kUmaVramReserveBytes)) {
+            if (hipMallocManaged(&p, alloc_b) == hipSuccess) {
+                allocs.push_back(p);
+                return p;
+            }
+            p = nullptr;
+        }
+    }
+    hipError_t err = hipMalloc(&p, alloc_b);
+    if (err != hipSuccess && is_integrated) {
+        err = hipMallocManaged(&p, alloc_b);
+    }
+    DF2_CHECK_HIP(err);
     allocs.push_back(p);
     return p;
 }
