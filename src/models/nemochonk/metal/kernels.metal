@@ -3124,3 +3124,155 @@ kernel void nc_pack_qkvg(
     }
     out[ulong(t) * ulong(tot) + ulong(c)] = val;
 }
+
+struct NcMtpAcceptParams {
+    uint T;
+    uint next_B;
+    uint D;
+};
+
+kernel void nc_mtp_greedy_accept_and_setup(
+    device const int* d_tok_ids [[buffer(0)]],
+    device const int* d_verify_argmax [[buffer(1)]],
+    device const int* d_verify_pos [[buffer(2)]],
+    device const bfloat* d_verify_h [[buffer(3)]],
+    device int* d_acc [[buffer(4)]],
+    device int* d_emitted [[buffer(5)]],
+    device int* d_next_anchor [[buffer(6)]],
+    device int* d_next_mtp_pos [[buffer(7)]],
+    device bfloat* d_last_hidden [[buffer(8)]],
+    constant NcMtpAcceptParams& p [[buffer(9)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]])
+{
+    threadgroup int s_acc[1];
+    if (tid == 0u) {
+        int acc = 0;
+        int k = int(p.T) - 1;
+        while (acc < k && d_verify_argmax[acc] == d_tok_ids[acc + 1]) {
+            ++acc;
+        }
+        int emitted = acc + 1;
+        int next_anchor = d_verify_argmax[acc];
+        int start_pos = d_verify_pos[0];
+        int next_anchor_pos = start_pos + emitted;
+        d_acc[0] = acc;
+        d_emitted[0] = emitted;
+        d_next_anchor[0] = next_anchor;
+        for (uint i = 0u; i < p.next_B; ++i) {
+            int mp = next_anchor_pos - 1 + int(i);
+            d_next_mtp_pos[i] = (mp > 0) ? mp : 0;
+        }
+        s_acc[0] = acc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    int acc = s_acc[0];
+    device const bfloat* src = d_verify_h + long(acc) * long(p.D);
+    for (uint d = tid; d < p.D; d += tg_size) {
+        d_last_hidden[d] = src[d];
+    }
+}
+
+struct NcGdpRollbackParams {
+    uint T;
+    uint conv_elems;
+    uint ssm_elems;
+};
+
+kernel void nc_gdp_rollback_from_device(
+    device const int* d_acc [[buffer(0)]],
+    device bfloat* gdp_qkv_conv [[buffer(1)]],
+    device const bfloat* ckpt_qkv_conv [[buffer(2)]],
+    device float* gdp_ssm [[buffer(3)]],
+    device const float* ckpt_ssm [[buffer(4)]],
+    constant NcGdpRollbackParams& p [[buffer(5)]],
+    uint gid [[thread_position_in_grid]])
+{
+    int acc = d_acc[0];
+    if (acc < 0 || acc >= int(p.T) - 1) return;
+    if (gid < p.conv_elems) {
+        gdp_qkv_conv[gid] = ckpt_qkv_conv[long(acc) * long(p.conv_elems) + long(gid)];
+    }
+    if (gid < p.ssm_elems) {
+        gdp_ssm[gid] = ckpt_ssm[long(acc) * long(p.ssm_elems) + long(gid)];
+    }
+}
+
+kernel void nc_nvfp4_linear_tiled(
+    device const bfloat* X [[buffer(0)]],
+    device const uchar* W_nvfp4 [[buffer(1)]],
+    device const uchar* W_sc_e4m3 [[buffer(2)]],
+    device bfloat* Y_bf [[buffer(3)]],
+    device float* Y_f32 [[buffer(4)]],
+    constant NcLinearParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint sgitg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    uint n = tgid.x * 4u + sgitg;
+    if (n >= p.N) return;
+    uint m_base = tgid.y * 4u;
+    if (m_base >= p.M) return;
+    uint m_cnt = min(4u, p.M - m_base);
+
+    uint n_blocks = p.K >> 4u;
+    device const uint2* w_row = reinterpret_cast<device const uint2*>(W_nvfp4 + long(n) * long(p.K >> 1u));
+    device const uchar* s_row = W_sc_e4m3 + long(n) * long(n_blocks);
+
+    if (m_cnt == 1u) {
+        float a0 = 0.0f;
+        device const bfloat4* x0 = reinterpret_cast<device const bfloat4*>(X + long(m_base) * long(p.K));
+        for (uint blk = lane; blk < n_blocks; blk += 32u) {
+            float sc = kNcE4M3Lut[s_row[blk]];
+            uint2 raw = w_row[blk];
+            uint wx = raw.x, wy = raw.y;
+            uint b4 = blk * 4u;
+            float4 wf0 = float4(kNcE2M1Lut[wx & 0xFu], kNcE2M1Lut[(wx >> 4u) & 0xFu], kNcE2M1Lut[(wx >> 8u) & 0xFu], kNcE2M1Lut[(wx >> 12u) & 0xFu]);
+            float4 wf1 = float4(kNcE2M1Lut[(wx >> 16u) & 0xFu], kNcE2M1Lut[(wx >> 20u) & 0xFu], kNcE2M1Lut[(wx >> 24u) & 0xFu], kNcE2M1Lut[(wx >> 28u) & 0xFu]);
+            float4 wf2 = float4(kNcE2M1Lut[wy & 0xFu], kNcE2M1Lut[(wy >> 4u) & 0xFu], kNcE2M1Lut[(wy >> 8u) & 0xFu], kNcE2M1Lut[(wy >> 12u) & 0xFu]);
+            float4 wf3 = float4(kNcE2M1Lut[(wy >> 16u) & 0xFu], kNcE2M1Lut[(wy >> 20u) & 0xFu], kNcE2M1Lut[(wy >> 24u) & 0xFu], kNcE2M1Lut[(wy >> 28u) & 0xFu]);
+            float blk_acc = dot(float4(x0[b4 + 0u]), wf0) + dot(float4(x0[b4 + 1u]), wf1) +
+                            dot(float4(x0[b4 + 2u]), wf2) + dot(float4(x0[b4 + 3u]), wf3);
+            a0 = fma(blk_acc, sc, a0);
+        }
+        a0 = simd_sum(a0);
+        if (lane == 0u) {
+            a0 = nc_maybe_relu2(a0, p.clamp_relu2_scale);
+            long out_idx = long(m_base) * long(p.N) + long(n);
+            if (p.out_fp32 != 0u) Y_f32[out_idx] = a0;
+            else Y_bf[out_idx] = bfloat(a0);
+        }
+        return;
+    }
+
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    device const bfloat4* x0 = reinterpret_cast<device const bfloat4*>(X + long(m_base) * long(p.K));
+    device const bfloat4* x1 = reinterpret_cast<device const bfloat4*>(X + long(m_base + min(1u, m_cnt - 1u)) * long(p.K));
+    device const bfloat4* x2 = reinterpret_cast<device const bfloat4*>(X + long(m_base + min(2u, m_cnt - 1u)) * long(p.K));
+    device const bfloat4* x3 = reinterpret_cast<device const bfloat4*>(X + long(m_base + min(3u, m_cnt - 1u)) * long(p.K));
+
+    for (uint blk = lane; blk < n_blocks; blk += 32u) {
+        float sc = kNcE4M3Lut[s_row[blk]];
+        uint2 raw = w_row[blk];
+        uint wx = raw.x, wy = raw.y;
+        uint b4 = blk * 4u;
+        float4 wf0 = float4(kNcE2M1Lut[wx & 0xFu], kNcE2M1Lut[(wx >> 4u) & 0xFu], kNcE2M1Lut[(wx >> 8u) & 0xFu], kNcE2M1Lut[(wx >> 12u) & 0xFu]) * sc;
+        float4 wf1 = float4(kNcE2M1Lut[(wx >> 16u) & 0xFu], kNcE2M1Lut[(wx >> 20u) & 0xFu], kNcE2M1Lut[(wx >> 24u) & 0xFu], kNcE2M1Lut[(wx >> 28u) & 0xFu]) * sc;
+        float4 wf2 = float4(kNcE2M1Lut[wy & 0xFu], kNcE2M1Lut[(wy >> 4u) & 0xFu], kNcE2M1Lut[(wy >> 8u) & 0xFu], kNcE2M1Lut[(wy >> 12u) & 0xFu]) * sc;
+        float4 wf3 = float4(kNcE2M1Lut[(wy >> 16u) & 0xFu], kNcE2M1Lut[(wy >> 20u) & 0xFu], kNcE2M1Lut[(wy >> 24u) & 0xFu], kNcE2M1Lut[(wy >> 28u) & 0xFu]) * sc;
+        acc[0] += dot(float4(x0[b4 + 0u]), wf0) + dot(float4(x0[b4 + 1u]), wf1) + dot(float4(x0[b4 + 2u]), wf2) + dot(float4(x0[b4 + 3u]), wf3);
+        if (m_cnt > 1u) acc[1] += dot(float4(x1[b4 + 0u]), wf0) + dot(float4(x1[b4 + 1u]), wf1) + dot(float4(x1[b4 + 2u]), wf2) + dot(float4(x1[b4 + 3u]), wf3);
+        if (m_cnt > 2u) acc[2] += dot(float4(x2[b4 + 0u]), wf0) + dot(float4(x2[b4 + 1u]), wf1) + dot(float4(x2[b4 + 2u]), wf2) + dot(float4(x2[b4 + 3u]), wf3);
+        if (m_cnt > 3u) acc[3] += dot(float4(x3[b4 + 0u]), wf0) + dot(float4(x3[b4 + 1u]), wf1) + dot(float4(x3[b4 + 2u]), wf2) + dot(float4(x3[b4 + 3u]), wf3);
+    }
+
+    for (uint i = 0u; i < m_cnt; ++i) {
+        float v = simd_sum(acc[i]);
+        if (lane == 0u) {
+            v = nc_maybe_relu2(v, p.clamp_relu2_scale);
+            long out_idx = long(m_base + i) * long(p.N) + long(n);
+            if (p.out_fp32 != 0u) Y_f32[out_idx] = v;
+            else Y_bf[out_idx] = bfloat(v);
+        }
+    }
+}

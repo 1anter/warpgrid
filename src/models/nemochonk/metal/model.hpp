@@ -19,6 +19,7 @@ struct NemoChonkMetalLinearView {
 
 struct NemoChonkMetalMtpView {
     bool loaded = false;
+    int num_experts = 0;
 };
 
 struct NemoChonkMetalDf2View {
@@ -38,6 +39,7 @@ public:
     std::string moe_nvme_dir;
     std::string rank_cache_dir;
     bool fast_fp8 = false;
+    bool draft_nvfp4 = false;
     bool spec_ngram = false;
     bool use_cuda_graph = false;
     uint64_t cold_hits = 0;
@@ -105,6 +107,9 @@ public:
         forward_verify_greedy_slot(h_tokens, T, start_pos, h_out_tokens, 0);
     }
     void forward_verify_greedy_slot(const int32_t* h_tokens, int T, int start_pos, int32_t* h_out_tokens, int slot_id);
+    bool forward_verify_commit_draft(
+        const int32_t* h_verify_in, int T, int start_pos, int next_B,
+        int32_t* h_verify_out, int32_t* h_next_drafts, float* h_next_probs = nullptr, int slot_id = 0) override;
     void rollback_conv_states(int accepted_len, int slot_id = 0) override;
     void commit_dspark_context(int count, int start_pos, int slot_id = 0, int aux_tok_offset = 0) override;
     void commit_dspark_context_batch(const int32_t* counts, const int32_t* start_pos,

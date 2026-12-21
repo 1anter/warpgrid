@@ -29861,6 +29861,86 @@ int main(int argc, char** argv) {
         EXPECT_EQ(greedy_cands[0], 1);
         EXPECT_EQ(greedy_cands[1], 0);
     });
+    run_test("nemochonk_metal_mtp_reap_and_4bit_quant", []() {
+        auto ep = ink::nemochonk_mtp_expert_plan(512, 304, 1, 0);
+        EXPECT_EQ(ep.num_experts, 512);
+        EXPECT_EQ(ep.e_start, 0);
+        EXPECT_EQ(ep.e_count, 512);
+        EXPECT_EQ(ep.router_logits_width, 512);
+
+        auto ep_same = ink::nemochonk_mtp_expert_plan(0, 304, 1, 0);
+        EXPECT_EQ(ep_same.num_experts, 304);
+        EXPECT_EQ(ep_same.router_logits_width, 304);
+
+        EXPECT_EQ(ink::nemochonk_mtp_chain_next_b(100, 4, 3, 2048), 3);
+        EXPECT_EQ(ink::nemochonk_mtp_chain_next_b(2044, 4, 3, 2048), 1);
+        EXPECT_EQ(ink::nemochonk_mtp_chain_next_b(2045, 4, 3, 2048), 0);
+
+        const int rows = 4;
+        const int cols = 64;
+        std::vector<uint16_t> bf16((size_t)rows * (size_t)cols);
+        for (int r = 0; r < rows; ++r) {
+            for (int c = 0; c < cols; ++c) {
+                float v = std::sin((float)(r * cols + c) * 0.17f) * 2.5f;
+                uint32_t u = 0;
+                std::memcpy(&u, &v, 4);
+                bf16[(size_t)r * (size_t)cols + (size_t)c] = (uint16_t)(u >> 16);
+            }
+        }
+        std::vector<uint8_t> nv_packed((size_t)rows * (size_t)(cols / 2));
+        std::vector<uint8_t> nv_scales((size_t)rows * (size_t)(cols / 16));
+        ink::nemochonk_quantize_bf16_to_nvfp4_block16(bf16.data(), nv_packed.data(), nv_scales.data(), rows, cols);
+
+        static constexpr float kE2M1[16] = {
+            0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+            -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+        };
+        auto e4m3_to_f32 = [](uint8_t b) -> float {
+            int s = (b >> 7) & 1;
+            int e = (b >> 3) & 0xF;
+            int m = b & 0x7;
+            if (e == 0xF && m == 0x7) return 0.0f;
+            float val = (e == 0) ? (std::ldexp((float)m, -9)) : (std::ldexp(1.0f + (float)m / 8.0f, e - 7));
+            return s ? -val : val;
+        };
+        double nv_mse = 0.0;
+        for (int r = 0; r < rows; ++r) {
+            for (int c = 0; c < cols; ++c) {
+                uint8_t byte = nv_packed[(size_t)r * (size_t)(cols / 2) + (size_t)(c / 2)];
+                uint8_t nib = (c & 1) ? (byte >> 4) : (byte & 0xFu);
+                float sc = e4m3_to_f32(nv_scales[(size_t)r * (size_t)(cols / 16) + (size_t)(c / 16)]);
+                float dq = kE2M1[nib] * sc;
+                uint32_t u = (uint32_t)bf16[(size_t)r * (size_t)cols + (size_t)c] << 16;
+                float orig = 0.0f;
+                std::memcpy(&orig, &u, 4);
+                double diff = (double)dq - (double)orig;
+                nv_mse += diff * diff;
+            }
+        }
+        nv_mse /= (double)(rows * cols);
+        EXPECT_TRUE(nv_mse < 0.04);
+
+        std::vector<uint8_t> mx_packed((size_t)rows * (size_t)(cols / 2));
+        std::vector<uint8_t> mx_scales((size_t)rows * (size_t)(cols / 32));
+        ink::nemochonk_quantize_bf16_to_mxfp4_block32(bf16.data(), mx_packed.data(), mx_scales.data(), rows, cols);
+        double mx_mse = 0.0;
+        for (int r = 0; r < rows; ++r) {
+            for (int c = 0; c < cols; ++c) {
+                uint8_t byte = mx_packed[(size_t)r * (size_t)(cols / 2) + (size_t)(c / 2)];
+                uint8_t nib = (c & 1) ? (byte >> 4) : (byte & 0xFu);
+                uint8_t e8 = mx_scales[(size_t)r * (size_t)(cols / 32) + (size_t)(c / 32)];
+                float sc = std::ldexp(1.0f, (int)e8 - 127);
+                float dq = kE2M1[nib] * sc;
+                uint32_t u = (uint32_t)bf16[(size_t)r * (size_t)cols + (size_t)c] << 16;
+                float orig = 0.0f;
+                std::memcpy(&orig, &u, 4);
+                double diff = (double)dq - (double)orig;
+                mx_mse += diff * diff;
+            }
+        }
+        mx_mse /= (double)(rows * cols);
+        EXPECT_TRUE(mx_mse < 0.08);
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }
