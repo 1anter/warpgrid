@@ -206,8 +206,6 @@ struct NemoChonkCudaBoundarySnapshot {
     std::vector<__nv_bfloat16*> gdp_v_conv;
     std::vector<float*> gdp_ssm;
     __nv_bfloat16* mtp_last_hidden = nullptr;
-    std::vector<__nv_bfloat16*> df2_k_cache;
-    std::vector<__nv_bfloat16*> df2_v_cache;
 };
 
 class NemoChonkModel : public ModelBackend {
@@ -261,11 +259,15 @@ public:
     __nv_bfloat16* d_aux_taps = nullptr;
     int df2_aux_stride = 0;
     std::vector<int> df2_precommitted_len;
+    std::vector<int> df2_committed_start;
+    std::vector<int> df2_committed_end;
     std::vector<NemoChonkSlotState> slots;
     std::vector<uint8_t*> kv_pool_dsa_idx_k;
     std::vector<uint8_t*> kv_pool_dsa_kv;
     uint8_t* kv_pool_mtp_idx_k = nullptr;
     uint8_t* kv_pool_mtp_kv = nullptr;
+    std::vector<__nv_bfloat16*> kv_pool_df2_k;
+    std::vector<__nv_bfloat16*> kv_pool_df2_v;
     std::vector<NemoChonkCudaBoundarySnapshot> snapshots;
     std::vector<NgramSuffixDrafter> ngram_drafters;
     std::vector<__nv_bfloat16**> d_gdp_q_conv_ptrs;

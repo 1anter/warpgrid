@@ -1225,7 +1225,8 @@ inline NemoChonkMetalPrefixCachePlan nemochonk_plan_metal_prefix_cache(
     size_t free_budget_bytes,
     bool cold_moe_active,
     int env_snapshots = -1,
-    double env_prefix_gb = -1.0) {
+    double env_prefix_gb = -1.0,
+    size_t df2_kv_row_bytes = 0u) {
     NemoChonkMetalPrefixCachePlan out{};
     if (kv_block_size <= 0 || max_seq_len <= 0 || max_slots <= 0) return out;
     const int conv_state_len = std::max(0, cfg.gdp.conv_kernel_size - 1);
@@ -1236,7 +1237,7 @@ inline NemoChonkMetalPrefixCachePlan nemochonk_plan_metal_prefix_cache(
 
     const size_t n_dsa_idx = (size_t)cfg.num_dsa_indexers + (mtp_loaded ? 1u : 0u);
     const size_t n_dsa_kv = (size_t)cfg.num_dsa_blocks + (mtp_loaded ? 1u : 0u);
-    out.bytes_per_kv_block = (size_t)kv_block_size * (n_dsa_idx * idx_row_bytes + n_dsa_kv * kv_row_bytes);
+    out.bytes_per_kv_block = (size_t)kv_block_size * (n_dsa_idx * idx_row_bytes + n_dsa_kv * kv_row_bytes + df2_kv_row_bytes);
 
     constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
     const double free_gib = (double)free_budget_bytes / kGiB;
@@ -1260,14 +1261,15 @@ inline NemoChonkMetalPrefixCachePlan nemochonk_plan_metal_prefix_cache(
     const int blocks_per_seq = (max_seq_len + kv_block_size - 1) / kv_block_size;
     const int desired_blocks = std::max(blocks_per_seq, max_slots * blocks_per_seq);
     const double rem_for_pool_gib = std::max(0.0, prefix_budget_gib - (double)req_snaps * one_snap_gib);
-    double cap_gib = (env_prefix_gb > 0.0) ? std::max(0.25, env_prefix_gb) : std::min(4.0, rem_for_pool_gib);
+    const double seq_pool_gib = ((double)blocks_per_seq * (double)out.bytes_per_kv_block) / kGiB;
+    double cap_gib = (env_prefix_gb > 0.0) ? std::max(0.25, env_prefix_gb) : std::min(std::max(4.0, seq_pool_gib), rem_for_pool_gib);
     const int cap_blocks = (int)((cap_gib * kGiB) / (double)out.bytes_per_kv_block);
     const int min_blocks = std::min(256, blocks_per_seq);
     if (cap_blocks < min_blocks) return out;
 
     out.num_snapshots = req_snaps;
     out.num_kv_blocks = std::max(min_blocks, std::min(desired_blocks, cap_blocks));
-    out.include_dspark = (df2_snap_bytes > 0u);
+    out.include_dspark = (df2_snap_bytes > 0u || df2_kv_row_bytes > 0u);
     return out;
 }
 
@@ -1301,14 +1303,15 @@ inline NemoChonkMetalPrefixCachePlan nemochonk_plan_rocm_prefix_cache(
     bool prefix_cache_enabled = true,
     int env_prefix_cache = -1,
     int env_snapshots = -1,
-    double env_prefix_gb = -1.0) {
+    double env_prefix_gb = -1.0,
+    size_t df2_kv_row_bytes = 0u) {
     if (!prefix_cache_enabled || env_prefix_cache == 0) {
         return {};
     }
     NemoChonkMetalPrefixCachePlan plan = nemochonk_plan_metal_prefix_cache(
         cfg, max_seq_len, max_slots, kv_block_size, idx_row_bytes, kv_row_bytes,
         mtp_loaded, df2_snap_bytes, free_budget_bytes, cold_moe_active,
-        env_snapshots, env_prefix_gb);
+        env_snapshots, env_prefix_gb, df2_kv_row_bytes);
     const int blocks_per_seq = (kv_block_size > 0 && max_seq_len > 0)
         ? ((max_seq_len + kv_block_size - 1) / kv_block_size) : 0;
     if (plan.num_kv_blocks < blocks_per_seq) {
@@ -1340,7 +1343,8 @@ inline NemoChonkCudaPrefixCachePlan nemochonk_plan_cuda_prefix_cache(
     size_t free_vram_bytes,
     bool disable_prefix_cache = false,
     int env_snapshots = -1,
-    double env_prefix_gb = -1.0) {
+    double env_prefix_gb = -1.0,
+    size_t df2_kv_row_bytes = 0u) {
     NemoChonkCudaPrefixCachePlan out{};
     if (disable_prefix_cache || kv_block_size <= 0 || max_seq_len <= 0 || max_slots <= 0) return out;
     if (env_snapshots == 0) return out;
@@ -1356,7 +1360,7 @@ inline NemoChonkCudaPrefixCachePlan nemochonk_plan_cuda_prefix_cache(
 
     const size_t n_dsa_idx = (size_t)cfg.num_dsa_indexers + (mtp_loaded ? 1u : 0u);
     const size_t n_dsa_kv = (size_t)cfg.num_dsa_blocks + (mtp_loaded ? 1u : 0u);
-    out.bytes_per_kv_block = (size_t)kv_block_size * (n_dsa_idx * idx_row_bytes + n_dsa_kv * kv_row_bytes);
+    out.bytes_per_kv_block = (size_t)kv_block_size * (n_dsa_idx * idx_row_bytes + n_dsa_kv * kv_row_bytes + df2_kv_row_bytes);
     if (out.bytes_per_kv_block == 0u || out.one_snap_bytes == 0u) return out;
 
     constexpr size_t kGiB = 1024ull * 1024ull * 1024ull;
@@ -1397,7 +1401,7 @@ inline NemoChonkCudaPrefixCachePlan nemochonk_plan_cuda_prefix_cache(
     const size_t rem_for_pool_bytes = (prefix_budget_bytes > snap_total_bytes)
         ? (prefix_budget_bytes - snap_total_bytes)
         : max_pool_by_usable;
-    size_t cap_bytes = std::min((size_t)(4ull * kGiB), rem_for_pool_bytes);
+    size_t cap_bytes = std::min(std::max((size_t)(4ull * kGiB), min_pool_bytes), rem_for_pool_bytes);
     if (env_prefix_gb > 0.0 && std::isfinite(env_prefix_gb)) {
         const double req_bytes_d = std::max(0.25, env_prefix_gb) * (double)kGiB;
         const size_t req_bytes = (req_bytes_d >= (double)max_pool_by_usable)
@@ -1413,7 +1417,7 @@ inline NemoChonkCudaPrefixCachePlan nemochonk_plan_cuda_prefix_cache(
     out.num_kv_blocks = std::max(min_blocks, std::min(desired_blocks, cap_blocks));
     out.total_alloc_bytes = (size_t)out.num_snapshots * out.one_snap_bytes +
                             (size_t)out.num_kv_blocks * out.bytes_per_kv_block;
-    out.include_dspark = (df2_snap_bytes > 0u);
+    out.include_dspark = (df2_snap_bytes > 0u || df2_kv_row_bytes > 0u);
     return out;
 }
 
@@ -1446,6 +1450,93 @@ inline std::vector<NemoChonkBlockCopyRun> nemochonk_coalesce_block_runs(
         b += run;
     }
     return runs;
+}
+
+struct NemoChonkDf2RingCopySpan {
+    int ring_tok = 0;
+    int pool_tok = 0;
+    int count = 0;
+};
+
+inline void nemochonk_df2_record_commit(int& committed_start, int& committed_end, int start_pos, int count) {
+    if (count <= 0 || start_pos < 0) return;
+    if (committed_start < 0 || start_pos > committed_end) {
+        committed_start = start_pos;
+        committed_end = start_pos + count;
+    } else {
+        if (start_pos < committed_start) committed_start = start_pos;
+        if (start_pos + count > committed_end) committed_end = start_pos + count;
+    }
+}
+
+inline std::vector<NemoChonkDf2RingCopySpan> nemochonk_plan_df2_ring_block_copies(
+    const int32_t* block_table,
+    int b_start,
+    int b_end,
+    int total_blocks,
+    int kv_block_size,
+    int layer_kv_cap,
+    int layer_window,
+    int num_kv_blocks,
+    bool is_restore,
+    int committed_start = 0,
+    int committed_end = -1) {
+    std::vector<NemoChonkDf2RingCopySpan> spans;
+    if (!block_table || b_start >= b_end || total_blocks <= 0 ||
+        kv_block_size <= 0 || layer_kv_cap <= 0 || num_kv_blocks <= 0) {
+        return spans;
+    }
+    const int clamped_end = std::min(b_end, total_blocks);
+    const int total_pos = total_blocks * kv_block_size;
+    const int live_b_start = (total_pos > layer_kv_cap)
+        ? ((total_pos - layer_kv_cap + kv_block_size - 1) / kv_block_size)
+        : 0;
+    int lo = std::max({0, b_start, live_b_start});
+    int min_tok = 0;
+    if (is_restore) {
+        const int need_toks = (layer_window > 0) ? std::min(layer_kv_cap, layer_window) : layer_kv_cap;
+        const int win_b_start = (total_pos > need_toks)
+            ? ((total_pos - need_toks) / kv_block_size)
+            : 0;
+        lo = std::max(lo, win_b_start);
+    } else {
+        const int eff_end = (committed_end < 0) ? total_pos : committed_end;
+        if (committed_start < 0 || eff_end < total_pos) {
+            return spans;
+        }
+        min_tok = std::max(0, committed_start);
+        lo = std::max(lo, min_tok / kv_block_size);
+    }
+    auto emit_span = [&](int ring_tok, int pool_tok, int count) {
+        if (count <= 0) return;
+        if (!spans.empty()) {
+            auto& prev = spans.back();
+            if (prev.ring_tok + prev.count == ring_tok &&
+                prev.pool_tok + prev.count == pool_tok) {
+                prev.count += count;
+                return;
+            }
+        }
+        spans.push_back(NemoChonkDf2RingCopySpan{ring_tok, pool_tok, count});
+    };
+    for (int b = lo; b < clamped_end; ++b) {
+        const int32_t phys = block_table[b];
+        if (phys < 0 || phys >= num_kv_blocks) continue;
+        const int blk_pos0 = b * kv_block_size;
+        const int in_blk_off = (!is_restore && min_tok > blk_pos0) ? (min_tok - blk_pos0) : 0;
+        if (in_blk_off >= kv_block_size) continue;
+        int rem = kv_block_size - in_blk_off;
+        int cur_ring = (blk_pos0 + in_blk_off) % layer_kv_cap;
+        int cur_pool = phys * kv_block_size + in_blk_off;
+        while (rem > 0) {
+            const int take = std::min(rem, layer_kv_cap - cur_ring);
+            emit_span(cur_ring, cur_pool, take);
+            cur_ring = (cur_ring + take) % layer_kv_cap;
+            cur_pool += take;
+            rem -= take;
+        }
+    }
+    return spans;
 }
 
 struct NemoChonkMtpExpertPlan {

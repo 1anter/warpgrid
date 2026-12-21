@@ -1677,6 +1677,8 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
         d_aux_taps = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(
             (size_t)df2.cfg.target_layer_ids.size() * (size_t)df2_aux_stride * (size_t)D * sizeof(__hip_bfloat16)));
         df2_precommitted_len.assign((size_t)max_slots, 0);
+        df2_committed_start.assign((size_t)max_slots, -1);
+        df2_committed_end.assign((size_t)max_slots, 0);
     }
     if (mtp.loaded) {
         d_mtp_e = reinterpret_cast<__hip_bfloat16*>(gpu_alloc((size_t)Tmax * (size_t)D * sizeof(__hip_bfloat16)));
@@ -1712,12 +1714,10 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
     }
 
     {
-        size_t df2_snap_bytes = 0;
+        size_t df2_kv_row_bytes = 0u;
         if (df2.loaded) {
             const size_t df2_kv_dim = (size_t)(df2.cfg.num_kv_heads * df2.cfg.head_dim);
-            for (int l = 0; l < df2.cfg.num_layers; ++l) {
-                df2_snap_bytes += 2u * (size_t)df2.engine.layer_kv_cap[(size_t)l] * df2_kv_dim * sizeof(__hip_bfloat16);
-            }
+            df2_kv_row_bytes = (size_t)df2.cfg.num_layers * 2u * df2_kv_dim * sizeof(__hip_bfloat16);
         }
         size_t post_free_b = 0u, post_total_b = 0u;
         (void)hipMemGetInfo(&post_free_b, &post_total_b);
@@ -1739,8 +1739,8 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
         }
         const NemoChonkMetalPrefixCachePlan pc_plan = nemochonk_plan_rocm_prefix_cache(
             cfg, max_seq_len, max_slots, kKvBlockSize, kNemoChonkIndexerRowBytes, kNemoChonkKvRowBytes,
-            mtp.loaded, df2_snap_bytes, free_budget_bytes, cold_plan.n_cold > 0,
-            prefix_cache_enabled, env_prefix_cache, env_snaps, env_prefix_gb);
+            mtp.loaded, 0u, free_budget_bytes, cold_plan.n_cold > 0,
+            prefix_cache_enabled, env_prefix_cache, env_snaps, env_prefix_gb, df2_kv_row_bytes);
         if (pc_plan.num_snapshots > 0 && pc_plan.num_kv_blocks > 0) {
             num_kv_blocks = pc_plan.num_kv_blocks;
             num_snapshots = pc_plan.num_snapshots;
@@ -1757,6 +1757,16 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
             if (mtp.loaded) {
                 kv_pool_mtp_idx_k = reinterpret_cast<uint8_t*>(gpu_alloc((size_t)num_kv_blocks * blk_idx_bytes));
                 kv_pool_mtp_kv = reinterpret_cast<uint8_t*>(gpu_alloc((size_t)num_kv_blocks * blk_kv_bytes));
+            }
+            if (df2.loaded) {
+                const size_t df2_kv_dim = (size_t)(df2.cfg.num_kv_heads * df2.cfg.head_dim);
+                const size_t blk_df2_bytes = (size_t)kKvBlockSize * df2_kv_dim * sizeof(__hip_bfloat16);
+                kv_pool_df2_k.resize((size_t)df2.cfg.num_layers, nullptr);
+                kv_pool_df2_v.resize((size_t)df2.cfg.num_layers, nullptr);
+                for (int l = 0; l < df2.cfg.num_layers; ++l) {
+                    kv_pool_df2_k[(size_t)l] = reinterpret_cast<__hip_bfloat16*>(gpu_alloc((size_t)num_kv_blocks * blk_df2_bytes));
+                    kv_pool_df2_v[(size_t)l] = reinterpret_cast<__hip_bfloat16*>(gpu_alloc((size_t)num_kv_blocks * blk_df2_bytes));
+                }
             }
             const size_t qb = (size_t)q_dim_loc * (size_t)conv_state_len * sizeof(__hip_bfloat16);
             const size_t kb = (size_t)k_dim_loc * (size_t)conv_state_len * sizeof(__hip_bfloat16);
@@ -1780,16 +1790,6 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
                 }
                 if (mtp.loaded) {
                     sn.mtp_last_hidden = reinterpret_cast<__hip_bfloat16*>(gpu_alloc((size_t)D * sizeof(__hip_bfloat16)));
-                }
-                if (df2.loaded) {
-                    const size_t df2_kv_dim = (size_t)(df2.cfg.num_kv_heads * df2.cfg.head_dim);
-                    sn.df2_k_cache.resize((size_t)df2.cfg.num_layers, nullptr);
-                    sn.df2_v_cache.resize((size_t)df2.cfg.num_layers, nullptr);
-                    for (int l = 0; l < df2.cfg.num_layers; ++l) {
-                        const size_t lbytes = (size_t)df2.engine.layer_kv_cap[(size_t)l] * df2_kv_dim * sizeof(__hip_bfloat16);
-                        sn.df2_k_cache[(size_t)l] = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(lbytes));
-                        sn.df2_v_cache[(size_t)l] = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(lbytes));
-                    }
                 }
             }
             constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
@@ -1827,6 +1827,10 @@ void NemoChonkModel::execute_reset_cache_local(int slot_id) {
     if (df2.loaded) {
         df2.reset_slot(slot_id);
         if (slot_id < (int)df2_precommitted_len.size()) df2_precommitted_len[(size_t)slot_id] = 0;
+        if (slot_id < (int)df2_committed_start.size()) {
+            df2_committed_start[(size_t)slot_id] = -1;
+            df2_committed_end[(size_t)slot_id] = 0;
+        }
     }
     const int conv_state_len = cfg.gdp.conv_kernel_size - 1;
     const size_t q_bytes = (size_t)(tp_plan.gdp_h_local * cfg.gdp.qk_head_dim) * conv_state_len * sizeof(__hip_bfloat16);
@@ -1917,19 +1921,29 @@ void NemoChonkModel::save_boundary_snapshot(int slot_id, int snap_id) {
     } else {
         sn.mtp_valid = false;
     }
-    if (df2.loaded && !sn.df2_k_cache.empty()) {
+    const int c_start = (df2.loaded && slot_id < (int)df2_committed_start.size())
+        ? df2_committed_start[(size_t)slot_id] : -1;
+    const int c_end = (df2.loaded && slot_id < (int)df2_committed_end.size())
+        ? df2_committed_end[(size_t)slot_id] : 0;
+    if (df2.loaded && !kv_pool_df2_k.empty() && c_start >= 0 && c_end >= sn.pos) {
         const size_t df2_kv_dim = (size_t)(df2.cfg.num_kv_heads * df2.cfg.head_dim);
         for (int l = 0; l < df2.cfg.num_layers; ++l) {
-            const size_t l_cap = (size_t)df2.engine.layer_kv_cap[(size_t)l];
-            const size_t slot_elems = (size_t)slot_id * l_cap * df2_kv_dim;
-            const size_t copy_bytes = std::min((size_t)sn.pos, l_cap) * df2_kv_dim * sizeof(__hip_bfloat16);
-            if (copy_bytes == 0u) continue;
-            nc_hip_check(hipMemcpyAsync(
-                sn.df2_k_cache[(size_t)l], df2.engine.k_cache[(size_t)l] + slot_elems,
-                copy_bytes, hipMemcpyDeviceToDevice, stream), "pc_save_df2_k");
-            nc_hip_check(hipMemcpyAsync(
-                sn.df2_v_cache[(size_t)l], df2.engine.v_cache[(size_t)l] + slot_elems,
-                copy_bytes, hipMemcpyDeviceToDevice, stream), "pc_save_df2_v");
+            const int l_cap = df2.engine.layer_kv_cap[(size_t)l];
+            const size_t slot_elems = (size_t)slot_id * (size_t)l_cap * df2_kv_dim;
+            const auto spans = nemochonk_plan_df2_ring_block_copies(
+                blk_tbl.data(), b_start, n_blocks, n_blocks, kKvBlockSize,
+                l_cap, df2.cfg.layer_window(l), num_kv_blocks, false, c_start, c_end);
+            for (const auto& sp : spans) {
+                const size_t copy_bytes = (size_t)sp.count * df2_kv_dim * sizeof(__hip_bfloat16);
+                nc_hip_check(hipMemcpyAsync(
+                    kv_pool_df2_k[(size_t)l] + (size_t)sp.pool_tok * df2_kv_dim,
+                    df2.engine.k_cache[(size_t)l] + slot_elems + (size_t)sp.ring_tok * df2_kv_dim,
+                    copy_bytes, hipMemcpyDeviceToDevice, stream), "pc_save_df2_k");
+                nc_hip_check(hipMemcpyAsync(
+                    kv_pool_df2_v[(size_t)l] + (size_t)sp.pool_tok * df2_kv_dim,
+                    df2.engine.v_cache[(size_t)l] + slot_elems + (size_t)sp.ring_tok * df2_kv_dim,
+                    copy_bytes, hipMemcpyDeviceToDevice, stream), "pc_save_df2_v");
+            }
         }
         sn.df2_valid = true;
     } else {
@@ -2007,20 +2021,34 @@ void NemoChonkModel::restore_boundary_snapshot(int slot_id, int snap_id) {
     } else {
         sl.mtp_context_valid = false;
     }
-    if (df2.loaded && sn.df2_valid && !sn.df2_k_cache.empty()) {
+    if (df2.loaded && sn.df2_valid && !kv_pool_df2_k.empty()) {
         const size_t df2_kv_dim = (size_t)(df2.cfg.num_kv_heads * df2.cfg.head_dim);
         for (int l = 0; l < df2.cfg.num_layers; ++l) {
-            const size_t l_cap = (size_t)df2.engine.layer_kv_cap[(size_t)l];
-            const size_t slot_elems = (size_t)slot_id * l_cap * df2_kv_dim;
-            const size_t copy_bytes = std::min((size_t)sn.pos, l_cap) * df2_kv_dim * sizeof(__hip_bfloat16);
-            if (copy_bytes == 0u) continue;
-            nc_hip_check(hipMemcpyAsync(
-                df2.engine.k_cache[(size_t)l] + slot_elems, sn.df2_k_cache[(size_t)l],
-                copy_bytes, hipMemcpyDeviceToDevice, stream), "pc_rest_df2_k");
-            nc_hip_check(hipMemcpyAsync(
-                df2.engine.v_cache[(size_t)l] + slot_elems, sn.df2_v_cache[(size_t)l],
-                copy_bytes, hipMemcpyDeviceToDevice, stream), "pc_rest_df2_v");
+            const int l_cap = df2.engine.layer_kv_cap[(size_t)l];
+            const size_t slot_elems = (size_t)slot_id * (size_t)l_cap * df2_kv_dim;
+            const auto spans = nemochonk_plan_df2_ring_block_copies(
+                blk_tbl.data(), 0, n_blocks, n_blocks, kKvBlockSize,
+                l_cap, df2.cfg.layer_window(l), num_kv_blocks, true);
+            for (const auto& sp : spans) {
+                const size_t copy_bytes = (size_t)sp.count * df2_kv_dim * sizeof(__hip_bfloat16);
+                nc_hip_check(hipMemcpyAsync(
+                    df2.engine.k_cache[(size_t)l] + slot_elems + (size_t)sp.ring_tok * df2_kv_dim,
+                    kv_pool_df2_k[(size_t)l] + (size_t)sp.pool_tok * df2_kv_dim,
+                    copy_bytes, hipMemcpyDeviceToDevice, stream), "pc_rest_df2_k");
+                nc_hip_check(hipMemcpyAsync(
+                    df2.engine.v_cache[(size_t)l] + slot_elems + (size_t)sp.ring_tok * df2_kv_dim,
+                    kv_pool_df2_v[(size_t)l] + (size_t)sp.pool_tok * df2_kv_dim,
+                    copy_bytes, hipMemcpyDeviceToDevice, stream), "pc_rest_df2_v");
+            }
         }
+        if (slot_id < (int)df2_committed_start.size()) {
+            const int swa = dspark_swa_window();
+            df2_committed_start[(size_t)slot_id] = (swa > 0) ? std::max(0, sn.pos - swa) : 0;
+            df2_committed_end[(size_t)slot_id] = sn.pos;
+        }
+    } else if (df2.loaded && slot_id < (int)df2_committed_start.size()) {
+        df2_committed_start[(size_t)slot_id] = -1;
+        df2_committed_end[(size_t)slot_id] = 0;
     }
     nc_hip_check(hipStreamSynchronize(stream), "pc_rest_sync");
 }
@@ -4094,6 +4122,12 @@ void NemoChonkModel::commit_dspark_context(int count, int start_pos, int slot_id
         if (aux_tok_offset < 0 || aux_tok_offset >= df2_aux_stride) return;
         count = std::min(count, df2_aux_stride - aux_tok_offset);
         if (count <= 0) return;
+        if (slot_id < (int)df2_committed_start.size()) {
+            nemochonk_df2_record_commit(
+                df2_committed_start[(size_t)slot_id],
+                df2_committed_end[(size_t)slot_id],
+                start_pos, count);
+        }
         df2.store_context_kv(d_aux_taps + (size_t)aux_tok_offset * (size_t)cfg.dim, df2_aux_stride, count, start_pos, slot_id);
         return;
     }

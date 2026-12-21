@@ -27144,6 +27144,272 @@ int main(int argc, char** argv) {
         const auto empty_runs = ink::nemochonk_coalesce_block_runs(tbl.data(), 5, 5, 64);
         EXPECT_EQ((int)empty_runs.size(), 0);
     });
+    run_test("nemochonk_prefix_cache_paged_df2_snapshot_density", []() {
+        ink::NemoChonkConfig nano;
+        nano.dim = 3072;
+        nano.n_layers = 40;
+        nano.head_dim = 256;
+        nano.n_heads = 16;
+        nano.n_kv_heads = 1;
+        nano.hybrid_layer_pattern =
+            "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-";
+        nano.gdp.n_qk_heads = 24;
+        nano.gdp.n_v_heads = 24;
+        nano.gdp.qk_head_dim = 128;
+        nano.gdp.v_head_dim = 64;
+        nano.gdp.conv_kernel_size = 4;
+        nano.gdp.num_householder = 3;
+        nano.build_block_layout();
+
+        constexpr size_t kGiB = 1024ull * 1024ull * 1024ull;
+        constexpr size_t kMiB = 1024ull * 1024ull;
+        const size_t df2_kv_row_bytes = 5ull * 2ull * 1024ull * 2ull;
+        const size_t base_blk = (size_t)ink::kKvBlockSize *
+            ((size_t)nano.num_dsa_indexers * 132u + (size_t)nano.num_dsa_blocks * 528u);
+
+        const auto metal_plan = ink::nemochonk_plan_metal_prefix_cache(
+            nano, 131072, 4, ink::kKvBlockSize, 132u, 528u, false, 0u,
+            40ull * kGiB, false, -1, -1.0, df2_kv_row_bytes);
+        EXPECT_TRUE(metal_plan.one_snap_bytes < 40ull * kMiB);
+        EXPECT_EQ(metal_plan.num_snapshots, 64);
+        EXPECT_TRUE((size_t)metal_plan.num_snapshots * metal_plan.one_snap_bytes <= 2ull * kGiB);
+        EXPECT_EQ(metal_plan.bytes_per_kv_block, base_blk + (size_t)ink::kKvBlockSize * df2_kv_row_bytes);
+        EXPECT_TRUE(metal_plan.num_kv_blocks >= 2048);
+        EXPECT_TRUE(metal_plan.include_dspark);
+
+        const auto rocm_plan = ink::nemochonk_plan_rocm_prefix_cache(
+            nano, 131072, 4, ink::kKvBlockSize, 132u, 528u, false, 0u,
+            40ull * kGiB, false, true, -1, -1, -1.0, df2_kv_row_bytes);
+        EXPECT_EQ(rocm_plan.num_snapshots, 64);
+        EXPECT_TRUE(rocm_plan.num_kv_blocks >= 2048);
+        EXPECT_TRUE(rocm_plan.include_dspark);
+
+        const auto rocm_256k = ink::nemochonk_plan_rocm_prefix_cache(
+            nano, 262144, 2, ink::kKvBlockSize, 132u, 528u, false, 0u,
+            40ull * kGiB, false, true, -1, -1, -1.0, df2_kv_row_bytes);
+        EXPECT_EQ(rocm_256k.num_snapshots, 64);
+        EXPECT_TRUE(rocm_256k.num_kv_blocks >= 4096);
+        EXPECT_TRUE(rocm_256k.include_dspark);
+
+        const auto tp1 = ink::NemoChonkTpPlan::make(nano, 1, 0);
+        const auto tp2 = ink::NemoChonkTpPlan::make(nano, 2, 0);
+        const size_t spark_free = (size_t)(10.79 * (double)kGiB);
+        const auto cuda_tp1 = ink::nemochonk_plan_cuda_prefix_cache(
+            nano, tp1, 131072, 4, ink::kKvBlockSize, 132u, 528u, false, 0u,
+            spark_free, false, -1, -1.0, df2_kv_row_bytes);
+        EXPECT_TRUE(cuda_tp1.num_snapshots >= 48);
+        EXPECT_TRUE(cuda_tp1.num_kv_blocks >= 2048);
+        EXPECT_TRUE(cuda_tp1.include_dspark);
+        EXPECT_TRUE(cuda_tp1.total_alloc_bytes + cuda_tp1.reserve_bytes <= spark_free);
+
+        const auto cuda_tp2 = ink::nemochonk_plan_cuda_prefix_cache(
+            nano, tp2, 131072, 4, ink::kKvBlockSize, 132u, 528u, false, 0u,
+            spark_free, false, -1, -1.0, df2_kv_row_bytes / 2u);
+        EXPECT_EQ(cuda_tp2.num_snapshots, 64);
+        EXPECT_TRUE(cuda_tp2.num_kv_blocks >= 2048);
+        EXPECT_TRUE(cuda_tp2.include_dspark);
+
+        const auto cuda_256k = ink::nemochonk_plan_cuda_prefix_cache(
+            nano, tp1, 262144, 2, ink::kKvBlockSize, 132u, 528u, false, 0u,
+            40ull * kGiB, false, -1, -1.0, df2_kv_row_bytes);
+        EXPECT_EQ(cuda_256k.num_snapshots, 64);
+        EXPECT_TRUE(cuda_256k.num_kv_blocks >= 4096);
+        EXPECT_TRUE(cuda_256k.include_dspark);
+    });
+    run_test("nemochonk_df2_ring_block_copy_planning", []() {
+        std::vector<int32_t> tbl(320);
+        for (int i = 0; i < 320; ++i) tbl[(size_t)i] = i + 10;
+
+        const auto save_pre_wrap = ink::nemochonk_plan_df2_ring_block_copies(
+            tbl.data(), 0, 32, 32, 64, 12288, 4096, 1024, false);
+        EXPECT_EQ((int)save_pre_wrap.size(), 1);
+        EXPECT_EQ(save_pre_wrap[0].ring_tok, 0);
+        EXPECT_EQ(save_pre_wrap[0].pool_tok, 10 * 64);
+        EXPECT_EQ(save_pre_wrap[0].count, 2048);
+
+        const auto save_wrap = ink::nemochonk_plan_df2_ring_block_copies(
+            tbl.data(), 180, 200, 200, 64, 12288, 4096, 1024, false);
+        EXPECT_EQ((int)save_wrap.size(), 2);
+        EXPECT_EQ(save_wrap[0].ring_tok, 11520);
+        EXPECT_EQ(save_wrap[0].pool_tok, 190 * 64);
+        EXPECT_EQ(save_wrap[0].count, 768);
+        EXPECT_EQ(save_wrap[1].ring_tok, 0);
+        EXPECT_EQ(save_wrap[1].pool_tok, 202 * 64);
+        EXPECT_EQ(save_wrap[1].count, 512);
+
+        const auto save_clamped_live = ink::nemochonk_plan_df2_ring_block_copies(
+            tbl.data(), 0, 320, 320, 64, 12288, 4096, 1024, false);
+        int total_live_toks = 0;
+        for (const auto& sp : save_clamped_live) total_live_toks += sp.count;
+        EXPECT_EQ(total_live_toks, 12288);
+
+        const auto rest_swa = ink::nemochonk_plan_df2_ring_block_copies(
+            tbl.data(), 0, 320, 320, 64, 12288, 4096, 1024, true);
+        EXPECT_EQ((int)rest_swa.size(), 1);
+        EXPECT_EQ(rest_swa[0].ring_tok, 4096);
+        EXPECT_EQ(rest_swa[0].pool_tok, 266 * 64);
+        EXPECT_EQ(rest_swa[0].count, 4096);
+
+        const auto rest_full = ink::nemochonk_plan_df2_ring_block_copies(
+            tbl.data(), 0, 320, 320, 64, 65536, 0, 1024, true);
+        EXPECT_EQ((int)rest_full.size(), 1);
+        EXPECT_EQ(rest_full[0].ring_tok, 0);
+        EXPECT_EQ(rest_full[0].pool_tok, 10 * 64);
+        EXPECT_EQ(rest_full[0].count, 20480);
+
+        const std::vector<int32_t> odd_tbl = {5, 6};
+        const auto odd_cap = ink::nemochonk_plan_df2_ring_block_copies(
+            odd_tbl.data(), 0, 2, 2, 64, 100, 0, 64, false);
+        EXPECT_EQ((int)odd_cap.size(), 2);
+        EXPECT_EQ(odd_cap[0].ring_tok, 64);
+        EXPECT_EQ(odd_cap[0].pool_tok, 6 * 64);
+        EXPECT_EQ(odd_cap[0].count, 36);
+        EXPECT_EQ(odd_cap[1].ring_tok, 0);
+        EXPECT_EQ(odd_cap[1].pool_tok, 6 * 64 + 36);
+        EXPECT_EQ(odd_cap[1].count, 28);
+
+        ink::RadixPrefixCache pc;
+        const int num_pool_blocks = 512;
+        pc.init(num_pool_blocks, 16);
+        const int l_cap = 12288;
+        const int l_win = 4096;
+        std::vector<int32_t> pool_df2((size_t)num_pool_blocks * ink::kKvBlockSize, -1);
+
+        std::vector<int64_t> long_toks(20480 + 1);
+        for (size_t i = 0; i < long_toks.size(); ++i) long_toks[i] = (int64_t)(1000 + i);
+
+        std::vector<int32_t> slot_a;
+        for (int i = 0; i < 320; ++i) {
+            const int32_t b = pc.alloc_block();
+            EXPECT_TRUE(b >= 0);
+            slot_a.push_back(b);
+        }
+        std::vector<int32_t> ring_a((size_t)l_cap, -1);
+        for (int p = 0; p < 20480; ++p) ring_a[(size_t)(p % l_cap)] = p;
+        const int32_t sid_a = pc.alloc_snapshot();
+        const int32_t att_a = pc.publish_prefix(long_toks, 320, slot_a, sid_a);
+        EXPECT_EQ(att_a, sid_a);
+        for (const auto& sp : ink::nemochonk_plan_df2_ring_block_copies(
+                 slot_a.data(), 0, 320, 320, ink::kKvBlockSize, l_cap, l_win, num_pool_blocks, false)) {
+            for (int k = 0; k < sp.count; ++k) pool_df2[(size_t)(sp.pool_tok + k)] = ring_a[(size_t)(sp.ring_tok + k)];
+        }
+        pc.release_slot_blocks(slot_a);
+
+        std::vector<int64_t> short_toks(long_toks.begin(), long_toks.begin() + 4096 + 1);
+        auto hit_b = pc.acquire_prefix(short_toks);
+        EXPECT_EQ(hit_b.hit_tokens, 0);
+        std::vector<int32_t> slot_b;
+        for (int i = 0; i < 64; ++i) {
+            const int32_t b = pc.alloc_block();
+            EXPECT_TRUE(b >= 0);
+            slot_b.push_back(b);
+        }
+        std::vector<int32_t> ring_b((size_t)l_cap, -1);
+        for (int p = 0; p < 4096; ++p) ring_b[(size_t)(p % l_cap)] = p;
+        const int32_t sid_b = pc.alloc_snapshot();
+        const int32_t att_b = pc.publish_prefix(short_toks, 64, slot_b, sid_b);
+        EXPECT_EQ(att_b, sid_b);
+        for (const auto& sp : ink::nemochonk_plan_df2_ring_block_copies(
+                 slot_b.data(), 0, 64, 64, ink::kKvBlockSize, l_cap, l_win, num_pool_blocks, false)) {
+            for (int k = 0; k < sp.count; ++k) pool_df2[(size_t)(sp.pool_tok + k)] = ring_b[(size_t)(sp.ring_tok + k)];
+        }
+        pc.release_slot_blocks(slot_b);
+
+        auto hit_c = pc.acquire_prefix(short_toks);
+        EXPECT_EQ(hit_c.hit_tokens, 4096);
+        EXPECT_EQ(hit_c.snap_id, sid_b);
+        std::vector<int32_t> ring_c((size_t)l_cap, -1);
+        for (const auto& sp : ink::nemochonk_plan_df2_ring_block_copies(
+                 hit_c.phys_blocks.data(), 0, 64, 64, ink::kKvBlockSize, l_cap, l_win, num_pool_blocks, true)) {
+            for (int k = 0; k < sp.count; ++k) ring_c[(size_t)(sp.ring_tok + k)] = pool_df2[(size_t)(sp.pool_tok + k)];
+        }
+        for (int p = 0; p < 4096; ++p) {
+            EXPECT_EQ(ring_c[(size_t)(p % l_cap)], p);
+        }
+        pc.release_snapshot_pin(hit_c.snap_id);
+        pc.release_slot_blocks(hit_c.phys_blocks);
+
+        ink::RadixPrefixCache pc2;
+        pc2.init(512, 16);
+        std::vector<int32_t> pool2(512u * ink::kKvBlockSize, -1);
+        std::vector<int64_t> ov_toks(8193);
+        for (size_t i = 0; i < ov_toks.size(); ++i) ov_toks[i] = (int64_t)(5000 + i);
+
+        std::vector<int32_t> s0_blks, s1_blks;
+        for (int i = 0; i < 64; ++i) s0_blks.push_back(pc2.alloc_block());
+        for (int i = 0; i < 120; ++i) s1_blks.push_back(pc2.alloc_block());
+
+        std::vector<int32_t> ring0((size_t)l_cap, -1);
+        int c0_s = -1, c0_e = 0;
+        for (int p = 0; p < 4096; ++p) ring0[(size_t)(p % l_cap)] = p;
+        ink::nemochonk_df2_record_commit(c0_s, c0_e, 0, 4096);
+        const int32_t sid0 = pc2.alloc_snapshot();
+        const int32_t att0 = pc2.publish_prefix(ov_toks, 64, s0_blks, sid0);
+        EXPECT_EQ(att0, sid0);
+        for (const auto& sp : ink::nemochonk_plan_df2_ring_block_copies(
+                 s0_blks.data(), 0, 64, 64, ink::kKvBlockSize, l_cap, l_win, 512, false, c0_s, c0_e)) {
+            for (int k = 0; k < sp.count; ++k) pool2[(size_t)(sp.pool_tok + k)] = ring0[(size_t)(sp.ring_tok + k)];
+        }
+        pc2.release_slot_blocks(s0_blks);
+
+        std::vector<int32_t> ring1((size_t)l_cap, -1);
+        int c1_s = -1, c1_e = 0;
+        for (int p = 3584; p < 7680; ++p) ring1[(size_t)(p % l_cap)] = p;
+        ink::nemochonk_df2_record_commit(c1_s, c1_e, 3584, 4096);
+        const int32_t sid1 = pc2.alloc_snapshot();
+        const int32_t att1 = pc2.publish_prefix(ov_toks, 120, s1_blks, sid1);
+        EXPECT_EQ(att1, sid1);
+        for (const auto& sp : ink::nemochonk_plan_df2_ring_block_copies(
+                 s1_blks.data(), 0, 120, 120, ink::kKvBlockSize, l_cap, l_win, 512, false, c1_s, c1_e)) {
+            for (int k = 0; k < sp.count; ++k) pool2[(size_t)(sp.pool_tok + k)] = ring1[(size_t)(sp.ring_tok + k)];
+        }
+        pc2.release_slot_blocks(s1_blks);
+
+        std::vector<int64_t> probe0(ov_toks.begin(), ov_toks.begin() + 4097);
+        auto hit0 = pc2.acquire_prefix(probe0);
+        EXPECT_EQ(hit0.hit_tokens, 4096);
+        EXPECT_EQ(hit0.snap_id, sid0);
+        std::vector<int32_t> out0((size_t)l_cap, -1);
+        for (const auto& sp : ink::nemochonk_plan_df2_ring_block_copies(
+                 hit0.phys_blocks.data(), 0, 64, 64, ink::kKvBlockSize, l_cap, l_win, 512, true)) {
+            for (int k = 0; k < sp.count; ++k) out0[(size_t)(sp.ring_tok + k)] = pool2[(size_t)(sp.pool_tok + k)];
+        }
+        for (int p = 0; p < 4096; ++p) {
+            EXPECT_EQ(out0[(size_t)(p % l_cap)], p);
+        }
+        pc2.release_snapshot_pin(hit0.snap_id);
+        pc2.release_slot_blocks(hit0.phys_blocks);
+
+        int g_s = -1, g_e = 0;
+        ink::nemochonk_df2_record_commit(g_s, g_e, 0, 4096);
+        ink::nemochonk_df2_record_commit(g_s, g_e, 8192, 4096);
+        EXPECT_EQ(g_s, 8192);
+        EXPECT_EQ(g_e, 12288);
+
+        std::vector<int32_t> unaligned_tbl(128);
+        for (int i = 0; i < 128; ++i) unaligned_tbl[(size_t)i] = i;
+        std::vector<int32_t> unaligned_pool(128u * ink::kKvBlockSize, -1);
+        std::vector<int32_t> unaligned_ring((size_t)l_cap, -1);
+        for (int p = 4097; p < 8192; ++p) unaligned_ring[(size_t)(p % l_cap)] = p;
+        for (const auto& sp : ink::nemochonk_plan_df2_ring_block_copies(
+                 unaligned_tbl.data(), 0, 128, 128, ink::kKvBlockSize, l_cap, 4095, 128, false, 4097, 8192)) {
+            for (int k = 0; k < sp.count; ++k) {
+                unaligned_pool[(size_t)(sp.pool_tok + k)] = unaligned_ring[(size_t)(sp.ring_tok + k)];
+            }
+        }
+        EXPECT_EQ(unaligned_pool[4096], -1);
+        EXPECT_EQ(unaligned_pool[4097], 4097);
+        std::vector<int32_t> unaligned_out((size_t)l_cap, -1);
+        for (const auto& sp : ink::nemochonk_plan_df2_ring_block_copies(
+                 unaligned_tbl.data(), 0, 128, 128, ink::kKvBlockSize, l_cap, 4095, 128, true)) {
+            for (int k = 0; k < sp.count; ++k) {
+                unaligned_out[(size_t)(sp.ring_tok + k)] = unaligned_pool[(size_t)(sp.pool_tok + k)];
+            }
+        }
+        for (int p = 4097; p < 8192; ++p) {
+            EXPECT_EQ(unaligned_out[(size_t)(p % l_cap)], p);
+        }
+    });
     run_test("nemochonk_radix_cross_slot_prefix_sharing", []() {
         ink::RadixPrefixCache pc;
         pc.init(2048, 16);

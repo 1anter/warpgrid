@@ -765,7 +765,13 @@ class OpenAIServer : public HttpServerBase {
                         if (next_cp > 0 && p == next_cp) {
                             r->cp_idx++;
                             int32_t sid = prefix_cache.alloc_snapshot();
-                            if (sid >= 0) {
+                            int32_t attached_sid = prefix_cache.publish_prefix(r->cache_keys, p / kKvBlockSize,
+                                                                               slot_blocks[r->slot_id], sid);
+                            metrics_.update_kv_usage(prefix_cache.total_blocks() - prefix_cache.free_block_count(),
+                                                     prefix_cache.total_blocks());
+                            model_.set_slot_block_table(r->slot_id, slot_blocks[r->slot_id].data(),
+                                                        (int)slot_blocks[r->slot_id].size());
+                            if (sid >= 0 && attached_sid == sid) {
                                 model_.save_boundary_snapshot(r->slot_id, sid);
                                 bool model_snaps_dspark = true;
                                 if constexpr (requires(const ModelT& m) { m.snapshots_include_dspark(); }) {
@@ -777,11 +783,10 @@ class OpenAIServer : public HttpServerBase {
                                     snap_dspark_valid[sid] = df2_ok;
                                     snap_dspark_pos[sid] = df2_ok ? p : 0;
                                 }
+                            } else if (sid >= 0 && sid < (int)snap_dspark_valid.size()) {
+                                snap_dspark_valid[sid] = false;
+                                snap_dspark_pos[sid] = 0;
                             }
-                            int32_t attached_sid = prefix_cache.publish_prefix(r->cache_keys, p / kKvBlockSize,
-                                                                               slot_blocks[r->slot_id], sid);
-                            metrics_.update_kv_usage(prefix_cache.total_blocks() - prefix_cache.free_block_count(),
-                                                     prefix_cache.total_blocks());
                             if (attached_sid >= 0 && model_.ssd_cache_enabled()) {
                                 const bool exp_ok = model_.export_prefix_to_ssd(
                                     r->slot_id, r->cache_keys, p / kKvBlockSize,
@@ -792,12 +797,6 @@ class OpenAIServer : public HttpServerBase {
                                     }
                                 }
                             }
-                            if (sid >= 0 && attached_sid != sid && sid < (int)snap_dspark_valid.size()) {
-                                snap_dspark_valid[sid] = false;
-                                snap_dspark_pos[sid] = 0;
-                            }
-                            model_.set_slot_block_table(r->slot_id, slot_blocks[r->slot_id].data(),
-                                                        (int)slot_blocks[r->slot_id].size());
                         }
                         if (last) {
                             int32_t first_tok = h_out[b];
@@ -917,7 +916,13 @@ class OpenAIServer : public HttpServerBase {
                 if (next_cp > 0 && p == next_cp) {
                     r->cp_idx++;
                     int32_t sid = prefix_cache.alloc_snapshot();
-                    if (sid >= 0) {
+                    int32_t attached_sid = prefix_cache.publish_prefix(r->cache_keys, p / kKvBlockSize,
+                                                                       slot_blocks[r->slot_id], sid);
+                    metrics_.update_kv_usage(prefix_cache.total_blocks() - prefix_cache.free_block_count(),
+                                             prefix_cache.total_blocks());
+                    model_.set_slot_block_table(r->slot_id, slot_blocks[r->slot_id].data(),
+                                                (int)slot_blocks[r->slot_id].size());
+                    if (sid >= 0 && attached_sid == sid) {
                         model_.save_boundary_snapshot(r->slot_id, sid);
                         bool model_snaps_dspark = true;
                         if constexpr (requires(const ModelT& m) { m.snapshots_include_dspark(); }) {
@@ -929,11 +934,10 @@ class OpenAIServer : public HttpServerBase {
                             snap_dspark_valid[sid] = df2_ok;
                             snap_dspark_pos[sid] = df2_ok ? p : 0;
                         }
+                    } else if (sid >= 0 && sid < (int)snap_dspark_valid.size()) {
+                        snap_dspark_valid[sid] = false;
+                        snap_dspark_pos[sid] = 0;
                     }
-                    int32_t attached_sid = prefix_cache.publish_prefix(r->cache_keys, p / kKvBlockSize,
-                                                                       slot_blocks[r->slot_id], sid);
-                    metrics_.update_kv_usage(prefix_cache.total_blocks() - prefix_cache.free_block_count(),
-                                             prefix_cache.total_blocks());
                     if (attached_sid >= 0 && model_.ssd_cache_enabled()) {
                         const bool exp_ok = model_.export_prefix_to_ssd(
                             r->slot_id, r->cache_keys, p / kKvBlockSize,
@@ -944,12 +948,6 @@ class OpenAIServer : public HttpServerBase {
                             }
                         }
                     }
-                    if (sid >= 0 && attached_sid != sid && sid < (int)snap_dspark_valid.size()) {
-                        snap_dspark_valid[sid] = false;
-                        snap_dspark_pos[sid] = 0;
-                    }
-                    model_.set_slot_block_table(r->slot_id, slot_blocks[r->slot_id].data(),
-                                                (int)slot_blocks[r->slot_id].size());
                 }
                 if (!is_tiny) ++heavy_chunks_done;
 
