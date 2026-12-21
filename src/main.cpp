@@ -2470,7 +2470,7 @@ int main(int argc, char** argv) {
             nmodel.mtp_tree = mtp_tree;
             nmodel.mtp_tree_size = mtp_tree_size;
             nmodel.fast_fp8 = dense_nvfp4 || head_nvfp4;
-#if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
+#if !defined(WARPGRID_METAL)
             nmodel.draft_nvfp4 = draft_nvfp4;
 #endif
             nmodel.spec_ngram = spec_ngram;
@@ -2625,7 +2625,7 @@ int main(int argc, char** argv) {
             nmodel.mtp_tree = mtp_tree;
             nmodel.mtp_tree_size = mtp_tree_size;
             nmodel.fast_fp8 = dense_nvfp4 || head_nvfp4;
-#if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
+#if !defined(WARPGRID_METAL)
             nmodel.draft_nvfp4 = draft_nvfp4;
 #endif
             nmodel.spec_ngram = spec_ngram;

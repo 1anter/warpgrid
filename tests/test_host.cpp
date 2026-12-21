@@ -29909,6 +29909,42 @@ int main(int argc, char** argv) {
         EXPECT_EQ(greedy_cands[0], 1);
         EXPECT_EQ(greedy_cands[1], 0);
     });
+    run_test("rocm_nemochonk_mxfp4_quantize_and_eligibility", []() {
+        EXPECT_TRUE(ink::nemochonk_rocm_mtp_mxfp4_eligible(true, false, true, 5120, 10240));
+        EXPECT_TRUE(!ink::nemochonk_rocm_mtp_mxfp4_eligible(false, false, true, 5120, 10240));
+        EXPECT_TRUE(!ink::nemochonk_rocm_mtp_mxfp4_eligible(true, true, true, 5120, 10240));
+        EXPECT_TRUE(!ink::nemochonk_rocm_mtp_mxfp4_eligible(true, false, false, 5120, 10240));
+        EXPECT_TRUE(!ink::nemochonk_rocm_mtp_mxfp4_eligible(true, false, true, 5120, 48));
+        EXPECT_TRUE(!ink::nemochonk_rocm_mtp_mxfp4_eligible(true, false, true, 0, 64));
+
+        float src[32];
+        for (int i = 0; i < 32; ++i) {
+            src[i] = static_cast<float>(i - 16) * 0.25f;
+        }
+        uint8_t packed[16] = {};
+        uint8_t sc = 0;
+        ink::nemochonk_mxfp4_quantize_block32_cpu(src, packed, sc);
+        float dq[32] = {};
+        ink::nemochonk_mxfp4_dequantize_block32_cpu(packed, sc, dq);
+        double sq_err = 0.0;
+        double sq_ref = 0.0;
+        for (int i = 0; i < 32; ++i) {
+            double d = static_cast<double>(dq[i]) - static_cast<double>(src[i]);
+            sq_err += d * d;
+            sq_ref += static_cast<double>(src[i]) * static_cast<double>(src[i]);
+        }
+        EXPECT_TRUE(std::sqrt(sq_err / sq_ref) < 0.12);
+
+        float zeros[32] = {};
+        uint8_t zpack[16] = {};
+        uint8_t zsc = 0xFFu;
+        ink::nemochonk_mxfp4_quantize_block32_cpu(zeros, zpack, zsc);
+        float zdq[32] = {};
+        ink::nemochonk_mxfp4_dequantize_block32_cpu(zpack, zsc, zdq);
+        for (int i = 0; i < 32; ++i) {
+            EXPECT_EQ(zdq[i], 0.0f);
+        }
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }
