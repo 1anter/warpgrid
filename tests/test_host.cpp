@@ -29766,6 +29766,19 @@ int main(int argc, char** argv) {
         EXPECT_EQ(ink::exl3_choose_rocm_split_k(16u, 192u, 304u), 64u);
         EXPECT_EQ(ink::exl3_choose_rocm_split_k(16u, 4u, 40u), 1u);
     });
+    run_test("rocm_nemochonk_mtp_chain_graph_eligibility", []() {
+        EXPECT_TRUE(ink::nemochonk_rocm_mtp_chain_graph_eligible(true, 0, false, 4));
+        EXPECT_TRUE(ink::nemochonk_rocm_mtp_chain_graph_eligible(true, 0, false, 16));
+        EXPECT_TRUE(ink::nemochonk_rocm_mtp_chain_graph_eligible(true, 0, true, 2));
+        EXPECT_TRUE(ink::nemochonk_rocm_mtp_chain_graph_eligible(true, 0, true, 4));
+        EXPECT_TRUE(ink::nemochonk_rocm_mtp_chain_graph_eligible(true, 0, true, 15));
+        EXPECT_TRUE(!ink::nemochonk_rocm_mtp_chain_graph_eligible(true, 0, true, 16));
+        EXPECT_TRUE(!ink::nemochonk_rocm_mtp_chain_graph_eligible(false, 0, true, 4));
+        EXPECT_TRUE(!ink::nemochonk_rocm_mtp_chain_graph_eligible(true, 1, false, 4));
+        EXPECT_TRUE(!ink::nemochonk_rocm_mtp_chain_graph_eligible(true, 1, true, 4));
+        EXPECT_TRUE(!ink::nemochonk_rocm_mtp_chain_graph_eligible(true, 0, false, 1));
+        EXPECT_TRUE(!ink::nemochonk_rocm_mtp_chain_graph_eligible(true, 0, true, 0));
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

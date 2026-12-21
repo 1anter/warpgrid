@@ -1300,4 +1300,14 @@ inline int nemochonk_mtp_chain_next_b(
     return std::min(requested_next_b, room);
 }
 
+inline bool nemochonk_rocm_mtp_chain_graph_eligible(
+    bool use_graph,
+    int n_cold,
+    bool has_exl3,
+    int verify_t) {
+    if (!use_graph || n_cold > 0 || verify_t < 2) return false;
+    if (has_exl3 && verify_t >= 16) return false;
+    return true;
+}
+
 }
