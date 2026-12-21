@@ -6262,6 +6262,212 @@ static void test_dashboard_runtime_profile_cards_safe_dom() {
     EXPECT_TRUE(html.find("renderRuntimeProfile(okSnaps);") != std::string::npos);
 }
 
+static void test_sysfs_gtt_memory_parser() {
+    const std::filesystem::path root =
+        std::filesystem::temp_directory_path() /
+        ("wg_drm_gtt_" + std::to_string((int)getpid()));
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+
+    const std::filesystem::path val_file = root / "u64_test.txt";
+    std::filesystem::create_directories(root, ec);
+    auto write_text = [](const std::filesystem::path& p, const std::string& content) {
+        std::filesystem::create_directories(p.parent_path());
+        std::ofstream f(p, std::ios::trunc);
+        EXPECT_TRUE(f.good());
+        f << content;
+    };
+
+    uint64_t v = 999;
+    EXPECT_TRUE(!ink::parse_sysfs_u64_file((root / "missing").string(), v));
+    EXPECT_EQ(v, (uint64_t)0);
+
+    write_text(val_file, "25769803776\n");
+    EXPECT_TRUE(ink::parse_sysfs_u64_file(val_file.string(), v));
+    EXPECT_EQ(v, (uint64_t)25769803776ULL);
+
+    write_text(val_file, "  0 \r\n");
+    EXPECT_TRUE(ink::parse_sysfs_u64_file(val_file.string(), v));
+    EXPECT_EQ(v, (uint64_t)0);
+
+    write_text(val_file, "-1024\n");
+    EXPECT_TRUE(!ink::parse_sysfs_u64_file(val_file.string(), v));
+    EXPECT_EQ(v, (uint64_t)0);
+
+    write_text(val_file, "12345abc\n");
+    EXPECT_TRUE(!ink::parse_sysfs_u64_file(val_file.string(), v));
+    EXPECT_EQ(v, (uint64_t)0);
+
+    write_text(val_file, "99999999999999999999999999999\n");
+    EXPECT_TRUE(!ink::parse_sysfs_u64_file(val_file.string(), v));
+    EXPECT_EQ(v, (uint64_t)0);
+
+    write_text(val_file, "");
+    EXPECT_TRUE(!ink::parse_sysfs_u64_file(val_file.string(), v));
+    EXPECT_EQ(v, (uint64_t)0);
+
+    const std::filesystem::path drm = root / "drm";
+    write_text(drm / "card0-DP-1" / "device" / "mem_info_gtt_total", "999999\n");
+    write_text(drm / "renderD128" / "device" / "mem_info_gtt_total", "999999\n");
+    write_text(drm / "card0" / "device" / "mem_info_gtt_total", "8589934592\n");
+    write_text(drm / "card0" / "device" / "mem_info_gtt_used", "1073741824\n");
+    write_text(drm / "card0" / "device" / "uevent", "DRIVER=amdgpu\nPCI_SLOT_NAME=0000:01:00.0\n");
+    write_text(drm / "card1" / "device" / "mem_info_gtt_total", "25769803776\n");
+    write_text(drm / "card1" / "device" / "mem_info_gtt_used", "4294967296\n");
+    write_text(drm / "card1" / "device" / "uevent", "DRIVER=amdgpu\nPCI_SLOT_NAME=0000:c4:00.0\n");
+    write_text(drm / "card2" / "device" / "mem_info_gtt_total", "0\n");
+
+    uint64_t gtt_used = 0, gtt_total = 0;
+    EXPECT_TRUE(ink::read_drm_gtt_memory_bytes(drm.string(), "PCI_SLOT_NAME=0000:c4:00.", gtt_used, gtt_total));
+    EXPECT_EQ(gtt_total, (uint64_t)25769803776ULL);
+    EXPECT_EQ(gtt_used, (uint64_t)4294967296ULL);
+
+    EXPECT_TRUE(!ink::read_drm_gtt_memory_bytes(drm.string(), "PCI_SLOT_NAME=0000:ff:00.", gtt_used, gtt_total));
+    EXPECT_EQ(gtt_total, (uint64_t)0);
+    EXPECT_EQ(gtt_used, (uint64_t)0);
+
+    EXPECT_TRUE(ink::read_drm_gtt_memory_bytes(drm.string(), "", gtt_used, gtt_total));
+    EXPECT_EQ(gtt_total, (uint64_t)8589934592ULL);
+    EXPECT_EQ(gtt_used, (uint64_t)1073741824ULL);
+
+    EXPECT_TRUE(!ink::read_drm_gtt_memory_bytes((root / "nonexistent_drm").string(), "", gtt_used, gtt_total));
+    EXPECT_EQ(gtt_total, (uint64_t)0);
+    EXPECT_EQ(gtt_used, (uint64_t)0);
+
+    std::filesystem::remove_all(root, ec);
+}
+
+static void test_gpu_memory_metrics_serialization() {
+    ink::GpuMemoryInfo def_info;
+    bool def_ok = ink::read_gpu_memory_info(def_info);
+    EXPECT_TRUE(!def_ok);
+    EXPECT_TRUE(!def_info.available);
+    EXPECT_EQ(def_info.vram_used_bytes, (uint64_t)0);
+    EXPECT_EQ(def_info.vram_total_bytes, (uint64_t)0);
+    EXPECT_EQ(def_info.gtt_used_bytes, (uint64_t)0);
+    EXPECT_EQ(def_info.gtt_total_bytes, (uint64_t)0);
+
+    ink::ServerMetrics m_none("m", "cpu", 1, 1024, false, false);
+    auto j_none = json::parse(m_none.format_status_json());
+    EXPECT_TRUE(!j_none["gpu_memory"]["available"].as_bool());
+    EXPECT_EQ(j_none["gpu_memory"]["vram_used_bytes"].as_double(), 0.0);
+    EXPECT_EQ(j_none["gpu_memory"]["vram_total_bytes"].as_double(), 0.0);
+    EXPECT_EQ(j_none["gpu_memory"]["gtt_used_bytes"].as_double(), 0.0);
+    EXPECT_EQ(j_none["gpu_memory"]["gtt_total_bytes"].as_double(), 0.0);
+    std::string prom_none = m_none.format_prometheus();
+    EXPECT_TRUE(prom_none.find("warpgrid_gpu_mem_used_bytes 0.0000\n") != std::string::npos);
+    EXPECT_TRUE(prom_none.find("warpgrid_gpu_mem_total_bytes 0.0000\n") != std::string::npos);
+    EXPECT_TRUE(prom_none.find("warpgrid_gpu_gtt_used_bytes") == std::string::npos);
+    EXPECT_TRUE(prom_none.find("warpgrid_gpu_gtt_total_bytes") == std::string::npos);
+
+    constexpr uint64_t kGiB = 1024ULL * 1024ULL * 1024ULL;
+    ink::ServerMetrics m_uma("m", "rocm", 1, 1024, false, false);
+    m_uma.set_gpu_memory_sampler([](ink::GpuMemoryInfo& out) {
+        out.available = true;
+        out.vram_used_bytes = 64ULL * kGiB;
+        out.vram_total_bytes = 96ULL * kGiB;
+        out.gtt_used_bytes = 6ULL * kGiB;
+        out.gtt_total_bytes = 24ULL * kGiB;
+        return true;
+    });
+    auto j_uma = json::parse(m_uma.format_status_json());
+    EXPECT_TRUE(j_uma["gpu_memory"]["available"].as_bool());
+    EXPECT_TRUE(!j_uma["gpu_memory"]["process_budget"].as_bool());
+    EXPECT_EQ(j_uma["gpu_memory"]["vram_used_bytes"].as_double(), static_cast<double>(64ULL * kGiB));
+    EXPECT_EQ(j_uma["gpu_memory"]["vram_total_bytes"].as_double(), static_cast<double>(96ULL * kGiB));
+    EXPECT_EQ(j_uma["gpu_memory"]["vram_used_mib"].as_double(), 64.0 * 1024.0);
+    EXPECT_EQ(j_uma["gpu_memory"]["vram_total_mib"].as_double(), 96.0 * 1024.0);
+    EXPECT_EQ(j_uma["gpu_memory"]["gtt_used_bytes"].as_double(), static_cast<double>(6ULL * kGiB));
+    EXPECT_EQ(j_uma["gpu_memory"]["gtt_total_bytes"].as_double(), static_cast<double>(24ULL * kGiB));
+    EXPECT_EQ(j_uma["gpu_memory"]["gtt_used_mib"].as_double(), 6.0 * 1024.0);
+    EXPECT_EQ(j_uma["gpu_memory"]["gtt_total_mib"].as_double(), 24.0 * 1024.0);
+    std::string prom_uma = m_uma.format_prometheus();
+    EXPECT_TRUE(prom_uma.find("warpgrid_gpu_mem_used_bytes 68719476736.0000\n") != std::string::npos);
+    EXPECT_TRUE(prom_uma.find("warpgrid_gpu_mem_total_bytes 103079215104.0000\n") != std::string::npos);
+    EXPECT_TRUE(prom_uma.find("warpgrid_gpu_gtt_used_bytes 6442450944.0000\n") != std::string::npos);
+    EXPECT_TRUE(prom_uma.find("warpgrid_gpu_gtt_total_bytes 25769803776.0000\n") != std::string::npos);
+
+    ink::ServerMetrics m_discrete("m", "cuda", 1, 1024, false, false);
+    m_discrete.set_gpu_memory_sampler([](ink::GpuMemoryInfo& out) {
+        out.available = true;
+        out.vram_used_bytes = 18ULL * kGiB;
+        out.vram_total_bytes = 32ULL * kGiB;
+        out.gtt_used_bytes = 0;
+        out.gtt_total_bytes = 0;
+        return true;
+    });
+    std::string prom_disc = m_discrete.format_prometheus();
+    EXPECT_TRUE(prom_disc.find("warpgrid_gpu_mem_used_bytes 19327352832.0000\n") != std::string::npos);
+    EXPECT_TRUE(prom_disc.find("warpgrid_gpu_mem_total_bytes 34359738368.0000\n") != std::string::npos);
+    EXPECT_TRUE(prom_disc.find("warpgrid_gpu_gtt_used_bytes") == std::string::npos);
+    EXPECT_TRUE(prom_disc.find("warpgrid_gpu_gtt_total_bytes") == std::string::npos);
+
+    ink::ServerMetrics m_metal("m", "metal", 1, 1024, false, false);
+    m_metal.set_gpu_memory_sampler([](ink::GpuMemoryInfo& out) {
+        out.available = true;
+        out.process_budget = true;
+        out.vram_used_bytes = 20ULL * kGiB;
+        out.vram_total_bytes = 96ULL * kGiB;
+        return true;
+    });
+    auto j_metal = json::parse(m_metal.format_status_json());
+    EXPECT_TRUE(j_metal["gpu_memory"]["available"].as_bool());
+    EXPECT_TRUE(j_metal["gpu_memory"]["process_budget"].as_bool());
+}
+
+static void test_dashboard_gpu_memory_bars() {
+    std::string html(ink::kDashboardHtml);
+    for (const char* id : {"id=\"gpu-vram-wrap\"", "id=\"gpu-vram-label\"", "id=\"gpu-vram-bar\"",
+                           "id=\"gpu-gtt-wrap\"", "id=\"gpu-gtt-label\"", "id=\"gpu-gtt-bar\""}) {
+        EXPECT_TRUE(html.find(id) != std::string::npos);
+    }
+    const size_t pos_vram = html.find("id=\"gpu-vram-wrap\"");
+    const size_t pos_gtt = html.find("id=\"gpu-gtt-wrap\"");
+    const size_t pos_host = html.find("id=\"host-mem-label\"");
+    EXPECT_TRUE(pos_vram < pos_gtt && pos_gtt < pos_host);
+    EXPECT_TRUE(html.find("gpu_memory") != std::string::npos);
+    EXPECT_TRUE(html.find("vram_used_mib") != std::string::npos);
+    EXPECT_TRUE(html.find("vram_total_mib") != std::string::npos);
+    EXPECT_TRUE(html.find("gtt_used_mib") != std::string::npos);
+    EXPECT_TRUE(html.find("gtt_total_mib") != std::string::npos);
+    EXPECT_TRUE(html.find("process_budget") != std::string::npos);
+}
+
+static void test_dashboard_model_display_name_resolution() {
+    EXPECT_EQ(ink::sanitize_checkpoint_basename("/mnt/models/NemoChonk-Nano-95B-A7B-Preview-exl3-3.12bpw/"),
+              std::string("NemoChonk-Nano-95B-A7B-Preview-exl3-3.12bpw"));
+    EXPECT_EQ(ink::sanitize_checkpoint_basename("C:\\models\\Qwen4-35B-A3B.gguf\\"),
+              std::string("Qwen4-35B-A3B.gguf"));
+    EXPECT_EQ(ink::sanitize_checkpoint_basename("."), std::string(""));
+    EXPECT_EQ(ink::sanitize_checkpoint_basename(".."), std::string(""));
+    EXPECT_EQ(ink::sanitize_checkpoint_basename(""), std::string(""));
+    EXPECT_EQ(ink::sanitize_checkpoint_basename("/tmp/bad\x1bname\n"), std::string("badname"));
+
+    EXPECT_EQ(ink::resolve_dashboard_model_name(
+                  "NemoChonk", false, "/models/NemoChonk-Nano-95B-A7B-Preview-exl3-3.12bpw"),
+              std::string("NemoChonk-Nano-95B-A7B-Preview-exl3-3.12bpw"));
+    EXPECT_EQ(ink::resolve_dashboard_model_name(
+                  "custom-served-id", true, "/models/NemoChonk-Nano-95B-A7B-Preview-exl3-3.12bpw"),
+              std::string("custom-served-id"));
+    EXPECT_EQ(ink::resolve_dashboard_model_name("NemoChonk", false, "."),
+              std::string("NemoChonk"));
+
+    ink::ServerMetrics m("NemoChonk", "rocm", 1, 1024, false, false);
+    auto j_default = json::parse(m.format_status_json());
+    EXPECT_EQ(j_default["model"].as_str(), std::string("NemoChonk"));
+    EXPECT_EQ(j_default["model_display_name"].as_str(), std::string("NemoChonk"));
+
+    m.set_model_display_name("NemoChonk-Nano-95B-A7B-Preview-exl3-3.12bpw");
+    auto j_named = json::parse(m.format_status_json());
+    EXPECT_EQ(j_named["model"].as_str(), std::string("NemoChonk"));
+    EXPECT_EQ(j_named["model_display_name"].as_str(),
+              std::string("NemoChonk-Nano-95B-A7B-Preview-exl3-3.12bpw"));
+
+    std::string html(ink::kDashboardHtml);
+    EXPECT_TRUE(html.find("function modelDisplayName(") != std::string::npos);
+    EXPECT_TRUE(html.find("model_display_name") != std::string::npos);
+}
+
 static void test_dashboard_public_endpoint_policy() {
     EXPECT_TRUE(ink::is_dashboard_public_path("GET", "/dashboard", true));
     EXPECT_TRUE(ink::is_dashboard_public_path("GET", "/", true));
@@ -17048,6 +17254,10 @@ int main(int argc, char** argv) {
     run_test("test_qwen4_io_uring_registered_files_and_buffers", test_qwen4_io_uring_registered_files_and_buffers);
     run_test("test_collect_runtime_profile_requires_fallback", test_collect_runtime_profile_requires_fallback);
     run_test("test_dashboard_runtime_profile_cards_safe_dom", test_dashboard_runtime_profile_cards_safe_dom);
+    run_test("test_sysfs_gtt_memory_parser", test_sysfs_gtt_memory_parser);
+    run_test("test_gpu_memory_metrics_serialization", test_gpu_memory_metrics_serialization);
+    run_test("test_dashboard_gpu_memory_bars", test_dashboard_gpu_memory_bars);
+    run_test("test_dashboard_model_display_name_resolution", test_dashboard_model_display_name_resolution);
     run_test("test_lifecycle_paths_and_state_roundtrip", test_lifecycle_paths_and_state_roundtrip);
     run_test("test_lifecycle_read_state_missing", test_lifecycle_read_state_missing);
     run_test("test_lifecycle_wait_for_log_line_offset_and_pid_liveness", test_lifecycle_wait_for_log_line_offset_and_pid_liveness);

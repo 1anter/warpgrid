@@ -69,6 +69,7 @@ int effective_prefill_chunk(const ModelT& m) {
 struct GenericRunOptions {
     std::string model_path;
     std::string served_name;
+    bool served_name_explicit = false;
     std::string bind_host = "127.0.0.1";
     int port = 8888;
     int max_seq = 32768;
@@ -309,6 +310,8 @@ int run_generic_model(GenericRunOptions o, const ink::ModelFamilyInfo& fam) {
             o.dashboard_cors_origin, o.loop_action, o.loop_nudge, o.loop_tool_threshold,
             o.default_top_k, o.default_reserve_answer_tokens);
         server.set_bind_host(o.bind_host);
+        server.set_model_display_name(ink::resolve_dashboard_model_name(
+            o.served_name, o.served_name_explicit, o.model_path));
         ink::SignalShutdownGuard sig_guard(server);
         server.run();
     }
@@ -1787,6 +1790,8 @@ int main(int argc, char** argv) {
                                              ds_default_temp, ds_default_top_k,
                                              default_thinking_budget, default_reserve_answer_tokens);
             server.set_bind_host(bind_host);
+            server.set_model_display_name(ink::resolve_dashboard_model_name(
+                served_name, served_name_explicit, model_dir));
             ink::SignalShutdownGuard sig_guard(server);
             server.run();
             return 0;
@@ -2382,6 +2387,8 @@ int main(int argc, char** argv) {
                     dashboard_cors_origin, loop_action, loop_nudge, loop_tool_threshold,
                     default_top_k, default_reserve_answer_tokens);
                 server.set_bind_host(bind_host);
+                server.set_model_display_name(ink::resolve_dashboard_model_name(
+                    served_name, served_name_explicit, model_dir));
                 server.set_prefill_scout(scout_cfg);
                 ink::SignalShutdownGuard sig_guard(server);
                 server.run();
@@ -2434,6 +2441,8 @@ int main(int argc, char** argv) {
                 dashboard_cors_origin, loop_action, loop_nudge, loop_tool_threshold,
                 default_top_k, default_reserve_answer_tokens);
             server.set_bind_host(bind_host);
+            server.set_model_display_name(ink::resolve_dashboard_model_name(
+                served_name, served_name_explicit, model_dir));
             server.set_prefill_scout(scout_cfg);
             ink::SignalShutdownGuard sig_guard(server);
             server.run();
@@ -2581,6 +2590,8 @@ int main(int argc, char** argv) {
                     dashboard_cors_origin, loop_action, loop_nudge, loop_tool_threshold,
                     default_top_k, default_reserve_answer_tokens);
                 server.set_bind_host(bind_host);
+                server.set_model_display_name(ink::resolve_dashboard_model_name(
+                    served_name, served_name_explicit, model_dir));
                 server.set_prefill_scout(scout_cfg);
                 ink::SignalShutdownGuard sig_guard(server);
                 server.run();
@@ -2732,6 +2743,8 @@ int main(int argc, char** argv) {
                     dashboard_cors_origin, loop_action, loop_nudge, loop_tool_threshold,
                     default_top_k, default_reserve_answer_tokens);
                 server.set_bind_host(bind_host);
+                server.set_model_display_name(ink::resolve_dashboard_model_name(
+                    served_name, served_name_explicit, model_dir));
                 server.set_prefill_scout(scout_cfg);
                 ink::SignalShutdownGuard sig_guard(server);
                 server.run();
@@ -2921,6 +2934,8 @@ int main(int argc, char** argv) {
                 dashboard_cors_origin, loop_action, loop_nudge, loop_tool_threshold,
                 default_top_k, default_reserve_answer_tokens);
             server.set_bind_host(bind_host);
+            server.set_model_display_name(ink::resolve_dashboard_model_name(
+                served_name, served_name_explicit, model_dir));
             server.set_prefill_scout(scout_cfg);
             ink::SignalShutdownGuard sig_guard(server);
             server.run();
@@ -3094,6 +3109,8 @@ int main(int argc, char** argv) {
                 dashboard_cors_origin, loop_action, loop_nudge, loop_tool_threshold,
                 default_top_k, default_reserve_answer_tokens);
             server.set_bind_host(bind_host);
+            server.set_model_display_name(ink::resolve_dashboard_model_name(
+                served_name, served_name_explicit, model_dir));
             server.set_prefill_scout(scout_cfg);
             ink::SignalShutdownGuard sig_guard(server);
             server.run();
@@ -3107,6 +3124,7 @@ int main(int argc, char** argv) {
                 GenericRunOptions o;
                 o.model_path = model_dir;
                 o.served_name = served_name;
+                o.served_name_explicit = served_name_explicit;
                 o.bind_host = bind_host;
                 o.port = port;
                 o.max_seq = max_seq;
@@ -3476,6 +3494,8 @@ int main(int argc, char** argv) {
                                      dashboard_cors_origin, loop_action, loop_nudge, loop_tool_threshold,
                                      default_top_k, default_reserve_answer_tokens);
             server.set_bind_host(bind_host);
+            server.set_model_display_name(ink::resolve_dashboard_model_name(
+                served_name, served_name_explicit, model_dir));
             server.set_prefill_scout(scout_cfg);
             ink::SignalShutdownGuard sig_guard(server);
             server.run();

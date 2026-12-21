@@ -47,7 +47,7 @@ html,body{margin:0;padding:0;height:100%;background:var(--bg);color:var(--text);
 .pill.err{background:var(--danger-soft);color:#b91c1c}
 .pill.ver{background:#0f172a;color:#f8fafc;border:1px solid #0f172a;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:.01em}
 .pill.neutral{background:var(--surface-alt);color:var(--muted);border:1px solid var(--border)}
-.pill.model{background:var(--surface);color:var(--text);border:1px solid var(--border);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;max-width:360px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pill.model{background:var(--surface);color:var(--text);border:1px solid var(--border);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;max-width:480px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .dot{width:7px;height:7px;border-radius:50%;background:currentColor;display:inline-block}
 .controls{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 select,input[type=text],input[type=password],input[type=search]{background:var(--surface);border:1px solid var(--border);border-radius:9px;padding:7px 11px;font:inherit;font-size:13px;color:var(--text);outline:none}
@@ -243,6 +243,14 @@ tbody tr:hover{background:#f8fbfa}
             <span class="pill" id="kv-format-badge">KV —</span>
           </div>
           <div class="stat-list" id="compression-stats"></div>
+          <div id="gpu-vram-wrap" style="display:none">
+            <div class="kpi-sub" id="gpu-vram-label">GPU VRAM: —</div>
+            <div class="bar-track"><div class="bar-fill" id="gpu-vram-bar" style="width:0%"></div></div>
+          </div>
+          <div id="gpu-gtt-wrap" style="display:none">
+            <div class="kpi-sub" id="gpu-gtt-label">GPU GTT (UMA): —</div>
+            <div class="bar-track"><div class="bar-fill" id="gpu-gtt-bar" style="width:0%"></div></div>
+          </div>
           <div class="kpi-sub" id="host-mem-label">Host RAM available: —</div>
           <div class="bar-track"><div class="bar-fill" id="host-mem-bar" style="width:0%"></div></div>
         </div>
@@ -484,6 +492,14 @@ tbody tr:hover{background:#f8fbfa}
     const v = num(ms);
     if (v <= 0) return "—";
     return v >= 1000 ? (fmtNum(v / 1000, 2) + " s") : (fmtNum(v, 0) + " ms");
+  }
+  function modelDisplayName(d){
+    const disp = (d && typeof d.model_display_name === "string") ? d.model_display_name.trim() : "";
+    const base = (d && typeof d.model === "string") ? d.model.trim() : "";
+    if (disp && base && disp !== base) {
+      return disp.toLowerCase().includes(base.toLowerCase()) ? disp : (disp + " (" + base + ")");
+    }
+    return disp || base;
   }
 
   function rebuildNodeSelect(){
@@ -730,14 +746,26 @@ tbody tr:hover{background:#f8fbfa}
     document.getElementById("kv-format-badge").textContent = "KV " + (p.kv_format || "—");
 
     let kvMib = 0, memTot = 0, memAvail = 0, vramTot = 0, cpuThreads = 0, vramSlots = 0, totExperts = 0, maxSeq = 0;
+    let gpuVramUsedMib = 0, gpuVramTotMib = 0, gpuGttUsedMib = 0, gpuGttTotMib = 0;
+    let gpuVramBudgetOnly = true, gpuVramAny = false;
     for (const { snap } of okSnaps) {
       const sd = snap.data || {};
       const sp = sd.runtime_profile || {};
       const shm = sd.host_memory || {};
+      const sgm = sd.gpu_memory || {};
       kvMib += num(sp.kv_total_mib);
       memTot += num(shm.total_mib);
       memAvail += num(shm.available_mib);
       vramTot += num(sp.vram_total_mib);
+      const gmTot = num(sgm.vram_total_mib);
+      if (gmTot > 0) {
+        gpuVramAny = true;
+        if (sgm.process_budget !== true) gpuVramBudgetOnly = false;
+      }
+      gpuVramUsedMib += num(sgm.vram_used_mib);
+      gpuVramTotMib += gmTot;
+      gpuGttUsedMib += num(sgm.gtt_used_mib);
+      gpuGttTotMib += num(sgm.gtt_total_mib);
       cpuThreads += num(sp.cpu_threads);
       vramSlots += num(sp.vram_expert_slots);
       totExperts += num(sp.total_experts);
@@ -760,18 +788,49 @@ tbody tr:hover{background:#f8fbfa}
       ["Max Context", maxSeq > 0 ? fmtNum(maxSeq, 0) + " tok" : "—"]
     ]);
 
+    const gpuVramWrap = document.getElementById("gpu-vram-wrap");
+    if (gpuVramTotMib > 0) {
+      const vramPct = Math.min(100, 100 * gpuVramUsedMib / gpuVramTotMib);
+      const vramFreeMib = Math.max(0, gpuVramTotMib - gpuVramUsedMib);
+      gpuVramWrap.style.display = "";
+      document.getElementById("gpu-vram-label").textContent = (gpuVramAny && gpuVramBudgetOnly)
+        ? ("GPU Metal alloc: " + fmtNum(gpuVramUsedMib / 1024, 1) + " / " + fmtNum(gpuVramTotMib / 1024, 1) +
+           " GiB budget (" + fmtNum(vramPct, 0) + "%)")
+        : ("GPU VRAM: " + fmtNum(gpuVramUsedMib / 1024, 1) + " / " + fmtNum(gpuVramTotMib / 1024, 1) +
+           " GiB used (" + fmtNum(vramPct, 0) + "% · " + fmtNum(vramFreeMib / 1024, 1) + " GiB free)");
+      document.getElementById("gpu-vram-bar").style.width = vramPct.toFixed(1) + "%";
+    } else {
+      gpuVramWrap.style.display = "none";
+      document.getElementById("gpu-vram-bar").style.width = "0%";
+    }
+
+    const gpuGttWrap = document.getElementById("gpu-gtt-wrap");
+    if (gpuGttTotMib > 0) {
+      const gttPct = Math.min(100, 100 * gpuGttUsedMib / gpuGttTotMib);
+      const gttFreeMib = Math.max(0, gpuGttTotMib - gpuGttUsedMib);
+      gpuGttWrap.style.display = "";
+      document.getElementById("gpu-gtt-label").textContent =
+        "GPU GTT (UMA): " + fmtNum(gpuGttUsedMib / 1024, 1) + " / " + fmtNum(gpuGttTotMib / 1024, 1) +
+        " GiB used (" + fmtNum(gttPct, 0) + "% · " + fmtNum(gttFreeMib / 1024, 1) + " GiB free)";
+      document.getElementById("gpu-gtt-bar").style.width = gttPct.toFixed(1) + "%";
+    } else {
+      gpuGttWrap.style.display = "none";
+      document.getElementById("gpu-gtt-bar").style.width = "0%";
+    }
+
     const memPct = memTot > 0 ? Math.min(100, 100 * memAvail / memTot) : 0;
     document.getElementById("host-mem-label").textContent = memTot > 0
       ? "Host RAM available: " + fmtNum(memAvail / 1024, 1) + " / " + fmtNum(memTot / 1024, 1) + " GiB (" + fmtNum(memPct, 0) + "%)"
       : "Host RAM available: —";
     document.getElementById("host-mem-bar").style.width = memPct.toFixed(1) + "%";
 
+    const hwVramMib = vramTot > 0 ? vramTot : gpuVramTotMib;
     const hotPool = totExperts > 0
       ? fmtNum(vramSlots, 0) + " / " + fmtNum(totExperts, 0) + " experts"
       : (has ? (p.hybrid_moe ? "On" : "Off") : "—");
     renderStatList("hardware-stats", [
       ["GPU", aggregateGpuNames(okSnaps), true],
-      ["VRAM", vramTot > 0 ? fmtNum(vramTot / 1024, 1) + " GiB" + (p.low_mem ? " · low-mem" : "") : "—"],
+      ["VRAM", hwVramMib > 0 ? fmtNum(hwVramMib / 1024, 1) + " GiB" + (p.low_mem ? " · low-mem" : "") : "—"],
       ["CPU ISA / Threads", (p.cpu_isa || "—") + (cpuThreads > 0 ? " · " + fmtNum(cpuThreads, 0) + " thr" : ""), true],
       ["Hybrid MoE Hot Pool", hotPool, true],
       ["H2D per Expert", pos(p.cal_h2d_ms) ? fmtNum(p.cal_h2d_ms, 3) + " ms" : "—"],
@@ -1017,8 +1076,9 @@ tbody tr:hover{background:#f8fbfa}
       if (typeof d.version === "string" && d.version.trim() && !versions.includes(d.version.trim())) {
         versions.push(d.version.trim());
       }
-      if (typeof d.model === "string" && d.model.trim() && !models.includes(d.model.trim())) {
-        models.push(d.model.trim());
+      const mDisp = modelDisplayName(d);
+      if (mDisp && !models.includes(mDisp)) {
+        models.push(mDisp);
       }
       const lat = d.latency || {};
       const kv = d.kv_cache || {};
@@ -1144,7 +1204,7 @@ tbody tr:hover{background:#f8fbfa}
       const tps = num(lat.live_tok_per_sec);
       return '<tr><th>' + esc(n.name) + '</th>' +
         '<td class="mono">' + esc(d.version || "—") + '</td>' +
-        '<td>' + esc(d.model || "—") + '</td>' +
+        '<td>' + esc(modelDisplayName(d) || "—") + '</td>' +
         '<td class="mono">' + esc(d.backend || "—") + '</td>' +
         '<td><span class="status-tag ok"><span class="dot"></span>Active</span></td>' +
         '<td>' + fmtNum(kv.utilization_pct, 1) + '%</td>' +

@@ -17,13 +17,18 @@
 #endif
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <filesystem>
+#include <fstream>
+#include <functional>
 #include <iomanip>
 #include <mutex>
 #include <random>
@@ -35,6 +40,11 @@
 #if defined(__APPLE__)
 #include <mach/mach.h>
 #include <sys/sysctl.h>
+#endif
+#if defined(WARPGRID_ROCM) && !defined(WARPGRID_NO_CUDA)
+#include <hip/hip_runtime.h>
+#elif !defined(WARPGRID_NO_CUDA) && !defined(WARPGRID_METAL)
+#include <cuda_runtime.h>
 #endif
 
 namespace ink {
@@ -285,6 +295,189 @@ inline bool read_host_memory_mib(double& total_mib, double& avail_mib) {
 #endif
 }
 
+struct GpuMemoryInfo {
+    bool available = false;
+    bool process_budget = false;
+    uint64_t vram_used_bytes = 0;
+    uint64_t vram_total_bytes = 0;
+    uint64_t gtt_used_bytes = 0;
+    uint64_t gtt_total_bytes = 0;
+};
+
+using GpuMemoryQueryFn = bool (*)(GpuMemoryInfo&);
+
+inline std::atomic<GpuMemoryQueryFn>& gpu_memory_query_provider() {
+    static std::atomic<GpuMemoryQueryFn> fn{nullptr};
+    return fn;
+}
+
+inline void set_gpu_memory_query_provider(GpuMemoryQueryFn fn) {
+    gpu_memory_query_provider().store(fn, std::memory_order_release);
+}
+
+inline bool parse_sysfs_u64_file(const std::string& path, uint64_t& out) {
+    out = 0;
+    std::FILE* f = std::fopen(path.c_str(), "r");
+    if (!f) return false;
+    char buf[64] = {0};
+    const bool got = (std::fgets(buf, sizeof(buf), f) != nullptr);
+    std::fclose(f);
+    if (!got) return false;
+    char* p = buf;
+    while (*p == ' ' || *p == '\t') ++p;
+    if (*p < '0' || *p > '9') return false;
+    errno = 0;
+    char* end = nullptr;
+    unsigned long long val = std::strtoull(p, &end, 10);
+    if (errno == ERANGE || end == p) return false;
+    while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') ++end;
+    if (*end != '\0') return false;
+    out = static_cast<uint64_t>(val);
+    return true;
+}
+
+inline bool read_drm_gtt_memory_bytes(const std::string& drm_root,
+                                      const std::string& pci_prefix,
+                                      uint64_t& gtt_used_bytes,
+                                      uint64_t& gtt_total_bytes) {
+    gtt_used_bytes = 0;
+    gtt_total_bytes = 0;
+    std::error_code ec;
+    if (!std::filesystem::exists(drm_root, ec) || !std::filesystem::is_directory(drm_root, ec)) {
+        return false;
+    }
+    std::vector<std::string> card_names;
+    for (const auto& entry : std::filesystem::directory_iterator(drm_root, ec)) {
+        if (ec) break;
+        const std::string name = entry.path().filename().string();
+        if (name.rfind("card", 0) != 0 || name.size() <= 4) continue;
+        if (name.find('-') != std::string::npos) continue;
+        bool all_digits = true;
+        for (size_t i = 4; i < name.size(); ++i) {
+            if (name[i] < '0' || name[i] > '9') {
+                all_digits = false;
+                break;
+            }
+        }
+        if (!all_digits) continue;
+        card_names.push_back(name);
+    }
+    std::sort(card_names.begin(), card_names.end());
+    uint64_t fallback_total = 0;
+    uint64_t fallback_used = 0;
+    for (const auto& name : card_names) {
+        const std::filesystem::path dev_dir = std::filesystem::path(drm_root) / name / "device";
+        uint64_t tot = 0, used = 0;
+        if (!parse_sysfs_u64_file((dev_dir / "mem_info_gtt_total").string(), tot) || tot == 0) continue;
+        (void)parse_sysfs_u64_file((dev_dir / "mem_info_gtt_used").string(), used);
+        if (fallback_total == 0) {
+            fallback_total = tot;
+            fallback_used = used;
+        }
+        if (!pci_prefix.empty()) {
+            std::ifstream ue(dev_dir / "uevent");
+            std::string line;
+            while (std::getline(ue, line)) {
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                if (line.rfind(pci_prefix, 0) == 0) {
+                    gtt_total_bytes = tot;
+                    gtt_used_bytes = used;
+                    return true;
+                }
+            }
+        }
+    }
+    if (pci_prefix.empty() && fallback_total > 0) {
+        gtt_total_bytes = fallback_total;
+        gtt_used_bytes = fallback_used;
+        return true;
+    }
+    return false;
+}
+
+inline bool read_gpu_memory_info(GpuMemoryInfo& out) {
+    out = GpuMemoryInfo{};
+    if (auto fn = gpu_memory_query_provider().load(std::memory_order_acquire)) {
+        if (fn(out) && (out.vram_total_bytes > 0 || out.gtt_total_bytes > 0)) {
+            out.available = true;
+            return true;
+        }
+        out = GpuMemoryInfo{};
+        return false;
+    }
+#if defined(WARPGRID_ROCM) && !defined(WARPGRID_NO_CUDA)
+    size_t free_b = 0, total_b = 0;
+    if (hipMemGetInfo(&free_b, &total_b) == hipSuccess && total_b > 0) {
+        out.vram_total_bytes = static_cast<uint64_t>(total_b);
+        out.vram_used_bytes = (total_b >= free_b) ? static_cast<uint64_t>(total_b - free_b) : 0;
+        out.available = true;
+    } else {
+        (void)hipGetLastError();
+    }
+#if defined(__linux__)
+    std::string pci_prefix;
+    int dev = 0;
+    hipDeviceProp_t prop{};
+    if (hipGetDevice(&dev) == hipSuccess && hipGetDeviceProperties(&prop, dev) == hipSuccess) {
+        char buf[40];
+        std::snprintf(buf, sizeof(buf), "PCI_SLOT_NAME=%04x:%02x:%02x.",
+                      prop.pciDomainID, prop.pciBusID, prop.pciDeviceID);
+        pci_prefix = buf;
+    } else {
+        (void)hipGetLastError();
+    }
+    if (read_drm_gtt_memory_bytes("/sys/class/drm", pci_prefix, out.gtt_used_bytes, out.gtt_total_bytes) &&
+        out.gtt_total_bytes > 0) {
+        out.available = true;
+    }
+#endif
+    return out.available;
+#elif !defined(WARPGRID_NO_CUDA) && !defined(WARPGRID_METAL)
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b > 0) {
+        out.vram_total_bytes = static_cast<uint64_t>(total_b);
+        out.vram_used_bytes = (total_b >= free_b) ? static_cast<uint64_t>(total_b - free_b) : 0;
+        out.available = true;
+        return true;
+    }
+    (void)cudaGetLastError();
+    return false;
+#else
+    return false;
+#endif
+}
+
+inline std::string sanitize_checkpoint_basename(const std::string& model_path) {
+    std::string p = model_path;
+    while (!p.empty() && (p.back() == '/' || p.back() == '\\')) p.pop_back();
+    if (p.empty()) return "";
+    const size_t sep = p.find_last_of("/\\");
+    std::string base = (sep == std::string::npos) ? p : p.substr(sep + 1);
+    if (base == "." || base == "..") return "";
+    std::string out;
+    out.reserve(base.size());
+    for (unsigned char c : base) {
+        if (c < 0x20 || c == 0x7F) continue;
+        out.push_back(static_cast<char>(c));
+    }
+    while (!out.empty() && (out.front() == ' ' || out.front() == '\t')) out.erase(out.begin());
+    while (!out.empty() && (out.back() == ' ' || out.back() == '\t')) out.pop_back();
+    return out;
+}
+
+inline std::string resolve_dashboard_model_name(const std::string& served_name,
+                                                bool served_name_explicit,
+                                                const std::string& model_path) {
+    if (served_name_explicit && !served_name.empty()) {
+        return served_name;
+    }
+    const std::string ckpt = sanitize_checkpoint_basename(model_path);
+    if (!ckpt.empty()) {
+        return ckpt;
+    }
+    return served_name;
+}
+
 // Nearest-rank percentile (p in [0,1]); sorts `v` in place. 0 for an empty sample.
 inline double percentile_nearest_rank(std::vector<double>& v, double p) {
     if (v.empty()) return 0.0;
@@ -411,6 +604,24 @@ class ServerMetrics {
     bool profile_set_ = false;
     ColdMoeMetrics cold_moe_;
     CacheStorageMetrics cache_storage_;
+    std::string model_display_name_;
+    std::function<bool(GpuMemoryInfo&)> gpu_mem_sampler_;
+
+    GpuMemoryInfo sample_gpu_memory() const {
+        std::function<bool(GpuMemoryInfo&)> sampler;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            sampler = gpu_mem_sampler_;
+        }
+        GpuMemoryInfo info;
+        const bool ok = sampler ? sampler(info) : read_gpu_memory_info(info);
+        if (!ok) {
+            info = GpuMemoryInfo{};
+        } else if (info.vram_total_bytes > 0 || info.gtt_total_bytes > 0) {
+            info.available = true;
+        }
+        return info;
+    }
 
     static constexpr size_t kMaxRecentRequests = 64;
     static constexpr size_t kMaxHistorySamples = 720;
@@ -470,6 +681,7 @@ class ServerMetrics {
         bool profile_set = false;
         ColdMoeMetrics cold_moe;
         CacheStorageMetrics cache_storage;
+        std::string model_display_name;
         std::vector<SlotTelemetry> slots;
         std::vector<ThroughputSample> history;
         std::vector<RequestLogEntry> recent_requests;
@@ -501,6 +713,7 @@ class ServerMetrics {
         s.profile_set = profile_set_;
         s.cold_moe = cold_moe_;
         s.cache_storage = cache_storage_;
+        s.model_display_name = model_display_name_;
         s.slots = slots_;
         s.recent_requests.assign(recent_requests_.begin(), recent_requests_.end());
         if (with_history) s.history.assign(history_.begin(), history_.end());
@@ -721,6 +934,16 @@ public:
         vision_enabled_.store(enabled, std::memory_order_relaxed);
     }
 
+    void set_gpu_memory_sampler(std::function<bool(GpuMemoryInfo&)> fn) {
+        std::lock_guard<std::mutex> lk(mu_);
+        gpu_mem_sampler_ = std::move(fn);
+    }
+
+    void set_model_display_name(std::string display_name) {
+        std::lock_guard<std::mutex> lk(mu_);
+        model_display_name_ = std::move(display_name);
+    }
+
     void clear_slot(int slot_id) {
         std::lock_guard<std::mutex> lk(mu_);
         if (slot_id >= 0 && slot_id < max_slots_) {
@@ -732,6 +955,7 @@ public:
     std::string format_status_json() const {
         double host_total_mib = 0.0, host_avail_mib = 0.0;
         if (!read_host_memory_mib(host_total_mib, host_avail_mib)) host_total_mib = host_avail_mib = 0.0;
+        const GpuMemoryInfo gpu_mem = sample_gpu_memory();
         const Snapshot s = snapshot(/*record_sample=*/true, /*with_history=*/true); // mu_ held only here
         double ttft_p50 = 0.0, ttft_p95 = 0.0;
         ttft_percentiles(s.recent_requests, ttft_p50, ttft_p95);
@@ -750,6 +974,8 @@ public:
         json::Value root;
         root["version"] = json::Value{json::Value::String, false, 0, version_};
         root["model"] = json::Value{json::Value::String, false, 0, model_name_};
+        root["model_display_name"] = json::Value{json::Value::String, false, 0,
+            s.model_display_name.empty() ? model_name_ : s.model_display_name};
         root["backend"] = json::Value{json::Value::String, false, 0, backend_};
         root["uptime_s"] = json::Value{json::Value::Number, false, uptime_s};
         root["max_slots"] = json::Value{json::Value::Number, false, (double)max_slots_};
@@ -778,6 +1004,18 @@ public:
 
         root["host_memory"]["total_mib"] = json::Value{json::Value::Number, false, host_total_mib};
         root["host_memory"]["available_mib"] = json::Value{json::Value::Number, false, host_avail_mib};
+
+        constexpr double kMiB = 1024.0 * 1024.0;
+        root["gpu_memory"]["available"] = json::Value{json::Value::Bool, gpu_mem.available, 0};
+        root["gpu_memory"]["process_budget"] = json::Value{json::Value::Bool, gpu_mem.process_budget, 0};
+        root["gpu_memory"]["vram_used_bytes"] = json::Value{json::Value::Number, false, static_cast<double>(gpu_mem.vram_used_bytes)};
+        root["gpu_memory"]["vram_total_bytes"] = json::Value{json::Value::Number, false, static_cast<double>(gpu_mem.vram_total_bytes)};
+        root["gpu_memory"]["vram_used_mib"] = json::Value{json::Value::Number, false, static_cast<double>(gpu_mem.vram_used_bytes) / kMiB};
+        root["gpu_memory"]["vram_total_mib"] = json::Value{json::Value::Number, false, static_cast<double>(gpu_mem.vram_total_bytes) / kMiB};
+        root["gpu_memory"]["gtt_used_bytes"] = json::Value{json::Value::Number, false, static_cast<double>(gpu_mem.gtt_used_bytes)};
+        root["gpu_memory"]["gtt_total_bytes"] = json::Value{json::Value::Number, false, static_cast<double>(gpu_mem.gtt_total_bytes)};
+        root["gpu_memory"]["gtt_used_mib"] = json::Value{json::Value::Number, false, static_cast<double>(gpu_mem.gtt_used_bytes) / kMiB};
+        root["gpu_memory"]["gtt_total_mib"] = json::Value{json::Value::Number, false, static_cast<double>(gpu_mem.gtt_total_bytes) / kMiB};
 
         {
             const RuntimeProfile& p = s.profile;
@@ -913,6 +1151,7 @@ public:
     std::string format_prometheus() const {
         double host_total_mib = 0.0, host_avail_mib = 0.0;
         if (!read_host_memory_mib(host_total_mib, host_avail_mib)) host_total_mib = host_avail_mib = 0.0;
+        const GpuMemoryInfo gpu_mem = sample_gpu_memory();
         const Snapshot s = snapshot(/*record_sample=*/false, /*with_history=*/false); // mu_ held only here
         double ttft_p50 = 0.0, ttft_p95 = 0.0;
         ttft_percentiles(s.recent_requests, ttft_p50, ttft_p95);
@@ -1018,6 +1257,12 @@ public:
         gauge("warpgrid_unified_memory", "1 when the CUDA GPU is integrated and shares system memory with the CPU.", p.unified_memory ? 1.0 : 0.0);
         gauge("warpgrid_host_mem_available_bytes", "Host MemAvailable in bytes.", host_avail_mib * 1024.0 * 1024.0);
         gauge("warpgrid_host_mem_total_bytes", "Host MemTotal in bytes.", host_total_mib * 1024.0 * 1024.0);
+        gauge("warpgrid_gpu_mem_used_bytes", "GPU VRAM used in bytes.", static_cast<double>(gpu_mem.vram_used_bytes));
+        gauge("warpgrid_gpu_mem_total_bytes", "GPU VRAM total in bytes.", static_cast<double>(gpu_mem.vram_total_bytes));
+        if (gpu_mem.gtt_total_bytes > 0) {
+            gauge("warpgrid_gpu_gtt_used_bytes", "GPU UMA GTT used in bytes.", static_cast<double>(gpu_mem.gtt_used_bytes));
+            gauge("warpgrid_gpu_gtt_total_bytes", "GPU UMA GTT total in bytes.", static_cast<double>(gpu_mem.gtt_total_bytes));
+        }
         auto counter = [&o](const char* name, const char* help, uint64_t v) {
             o << "# HELP " << name << " " << help << "\n"
               << "# TYPE " << name << " counter\n"

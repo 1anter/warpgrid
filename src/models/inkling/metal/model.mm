@@ -7218,4 +7218,31 @@ void Inkling2Model::fill_runtime_profile(RuntimeProfile& p) const {
     p.ssd_cache_dirs = ssd_cache.enabled() ? static_cast<int>(ssd_cache.dirs().size()) : 0;
 }
 
+namespace {
+bool query_metal_gpu_memory_info(GpuMemoryInfo& out) {
+    out = GpuMemoryInfo{};
+    @autoreleasepool {
+        static id<MTLDevice> s_dev = nil;
+        static std::once_flag s_once;
+        std::call_once(s_once, []() { s_dev = MTLCreateSystemDefaultDevice(); });
+        if (!s_dev) return false;
+        const uint64_t total = static_cast<uint64_t>([s_dev recommendedMaxWorkingSetSize]);
+        if (total == 0) return false;
+        const uint64_t used = static_cast<uint64_t>([s_dev currentAllocatedSize]);
+        out.available = true;
+        out.process_budget = true;
+        out.vram_used_bytes = used;
+        out.vram_total_bytes = total;
+        return true;
+    }
+}
+
+struct MetalGpuMemoryRegistrar {
+    MetalGpuMemoryRegistrar() {
+        set_gpu_memory_query_provider(&query_metal_gpu_memory_info);
+    }
+};
+static const MetalGpuMemoryRegistrar g_metal_gpu_mem_registrar{};
+}
+
 }

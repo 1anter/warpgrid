@@ -301,6 +301,10 @@ public:
         bind_host_ = host.empty() ? std::string("127.0.0.1") : std::move(host);
     }
 
+    void set_model_display_name(std::string display_name) {
+        metrics_.set_model_display_name(std::move(display_name));
+    }
+
     const std::string& bind_host() const {
         return bind_host_;
     }
