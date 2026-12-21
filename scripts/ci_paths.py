@@ -17,6 +17,7 @@ from pathlib import Path
 CATEGORIES = (
     "docs_only",
     "host",
+    "python",
     "metal",
     "cuda",
     "rocm",
@@ -43,7 +44,12 @@ HOST_PATTERNS = (
     "tools/**",
     "third_party/**",
     "Makefile",
+)
+
+PYTHON_PATTERNS = (
     "bench/**",
+    "scripts/**",
+    "configs/**",
 )
 
 HOST_PLATFORM_DEPS = (
@@ -146,12 +152,19 @@ def _is_host(path: str) -> bool:
     return _matches_any(path, HOST_PATTERNS)
 
 
+def _is_python(path: str) -> bool:
+    if _matches_any(path, WORKFLOWS_PATTERNS) or _matches_any(path, DOCS_PATTERNS):
+        return False
+    return _matches_any(path, PYTHON_PATTERNS)
+
+
 def classify(paths: list[str]) -> dict[str, bool]:
     """Classify changed paths into the CI path-filter categories."""
     paths = [p for p in paths if p]
     return {
         "docs_only": bool(paths) and all(_matches_any(p, DOCS_PATTERNS) for p in paths),
         "host": any(_is_host(p) for p in paths),
+        "python": any(_is_python(p) for p in paths),
         "metal": any(_matches_any(p, METAL_PATTERNS) for p in paths),
         "cuda": any(_matches_any(p, CUDA_PATTERNS) for p in paths),
         "rocm": any(_matches_any(p, ROCM_PATTERNS) for p in paths),

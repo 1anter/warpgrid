@@ -59,10 +59,55 @@ class CiPathsClassificationTest(unittest.TestCase):
             "tools/warpgrid_tui.cpp",
             "third_party/stb_image.h",
             "Makefile",
-            "bench/tests/test_run.py",
         ):
             with self.subTest(path=path):
                 self.assertTrue(self.classify(path)["host"])
+
+    def test_python_only_paths(self):
+        combined = self.classify("scripts/fleet_e2e.py", "bench/tests/test_fleet_e2e.py")
+        self.assertTrue(combined["python"])
+        for category in ("docs_only", "host", "metal", "cuda", "rocm", "vulkan", "windows", "workflows"):
+            self.assertFalse(combined[category], f"expected {category}=False for Python-only PR")
+
+        for path in (
+            "scripts/fleet_e2e.py",
+            "scripts/e2e_hardening_suite.py",
+            "scripts/qwen4/check.py",
+            "bench/tests/test_fleet_e2e.py",
+            "bench/tests/test_run.py",
+            "bench/run.py",
+            "bench/suite.toml",
+            "configs/fleet_e2e.example.toml",
+            "configs/qwen4_00_baseline.json",
+        ):
+            with self.subTest(path=path):
+                res = self.classify(path)
+                self.assertTrue(res["python"])
+                for category in ("docs_only", "host", "metal", "cuda", "rocm", "vulkan", "windows", "workflows"):
+                    self.assertFalse(res[category], f"expected {category}=False for {path}")
+
+    def test_python_excludes_ci_paths_and_docs(self):
+        ci_paths_res = self.classify("scripts/ci_paths.py")
+        self.assertTrue(ci_paths_res["workflows"])
+        self.assertFalse(ci_paths_res["python"])
+        self.assertFalse(ci_paths_res["host"])
+        self.assertFalse(ci_paths_res["docs_only"])
+
+        bench_doc_res = self.classify("bench/README.md")
+        self.assertTrue(bench_doc_res["docs_only"])
+        self.assertFalse(bench_doc_res["python"])
+        self.assertFalse(bench_doc_res["host"])
+
+    def test_mixed_cpp_and_python_paths(self):
+        for paths in (
+            ["src/main.cpp", "scripts/fleet_e2e.py"],
+            ["src/server.hpp", "bench/tests/test_run.py", "configs/fleet_e2e.example.toml"],
+        ):
+            with self.subTest(paths=paths):
+                res = self.classify(*paths)
+                self.assertTrue(res["host"])
+                self.assertTrue(res["python"])
+                self.assertFalse(res["docs_only"])
 
     def test_host_platform_dependencies(self):
         for path in (
@@ -122,13 +167,13 @@ class CiPathsClassificationTest(unittest.TestCase):
     def test_empty_paths(self):
         result = self.classify()
         self.assertFalse(result["docs_only"])
-        for category in ("host", "metal", "cuda", "rocm", "vulkan", "windows", "workflows"):
+        for category in ("host", "python", "metal", "cuda", "rocm", "vulkan", "windows", "workflows"):
             self.assertFalse(result[category])
 
     def test_full_matrix(self):
         result = self.ci_paths.full_matrix()
         self.assertFalse(result["docs_only"])
-        for category in ("host", "metal", "cuda", "rocm", "vulkan", "windows", "workflows"):
+        for category in ("host", "python", "metal", "cuda", "rocm", "vulkan", "windows", "workflows"):
             self.assertTrue(result[category])
 
 
@@ -171,6 +216,7 @@ class CiWorkflowTest(unittest.TestCase):
         for category in (
             "docs_only",
             "host",
+            "python",
             "metal",
             "cuda",
             "rocm",
@@ -183,6 +229,7 @@ class CiWorkflowTest(unittest.TestCase):
     def test_platform_jobs_need_changes(self):
         jobs = self.workflow["jobs"]
         for name in (
+            "python-tests",
             "linux-nocuda",
             "macos-host",
             "linux-asan",
@@ -195,11 +242,21 @@ class CiWorkflowTest(unittest.TestCase):
                 self.assertIn("changes", jobs[name]["needs"])
                 self.assertIn("needs.changes.outputs", jobs[name]["if"])
 
+    def test_python_tests_job_config(self):
+        job = self.workflow["jobs"]["python-tests"]
+        self.assertIn("needs.changes.outputs.python == 'true'", job["if"])
+        self.assertIn("needs.changes.outputs.docs_only != 'true'", job["if"])
+        self.assertNotIn("needs.changes.outputs.host", job["if"])
+        run_cmds = "\n".join(step.get("run", "") for step in job["steps"])
+        self.assertIn("make bench-test", run_cmds)
+        self.assertNotIn("test-nocuda", run_cmds)
+
     def test_aggregate_gate(self):
         gate = self.workflow["jobs"]["ci-gate"]
         self.assertEqual(gate["if"], "always()")
         for name in (
             "changes",
+            "python-tests",
             "linux-nocuda",
             "macos-host",
             "linux-asan",

@@ -20,6 +20,7 @@ jobs:
     outputs:
       docs_only: ${{ steps.filter.outputs.docs_only }}
       host: ${{ steps.filter.outputs.host }}
+      python: ${{ steps.filter.outputs.python }}
       metal: ${{ steps.filter.outputs.metal }}
       cuda: ${{ steps.filter.outputs.cuda }}
       rocm: ${{ steps.filter.outputs.rocm }}
@@ -48,6 +49,19 @@ jobs:
           else
             python3 scripts/ci_paths.py --full --github-output "$GITHUB_OUTPUT"
           fi
+
+  python-tests:
+    name: Python and bench unit tests
+    needs: changes
+    if: ${{ needs.changes.outputs.docs_only != 'true' && (needs.changes.outputs.python == 'true' || needs.changes.outputs.workflows == 'true') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run benchmark and script unit tests
+        run: make bench-test
 
   linux-nocuda:
     name: Linux NO_CUDA + bench tests
@@ -171,7 +185,7 @@ jobs:
   ci-gate:
     name: CI gate
     if: always()
-    needs: [changes, linux-nocuda, macos-host, linux-asan, linux-coverage, macos-coverage, windows-mingw, linux-rocm-compile]
+    needs: [changes, python-tests, linux-nocuda, macos-host, linux-asan, linux-coverage, macos-coverage, windows-mingw, linux-rocm-compile]
     runs-on: ubuntu-latest
     steps:
       - name: Require every needed job to succeed
