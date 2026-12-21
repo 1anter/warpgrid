@@ -306,6 +306,52 @@ __global__ void qwen4_moe_nvfp4_down_grouped_wmma_gfx11_kernel(
 #endif
 }
 
+// The cold pool can be much larger than the set of experts in one layer.
+// Scan contiguous ranges in parallel, then emit tiles in physical slot
+// order. The scatter still uses the full slot domain, including empty slots.
+__global__ void qwen4_moe_plan_gfx1100_kernel(
+    const int32_t* __restrict__ counts, int32_t* __restrict__ offsets,
+    int32_t* __restrict__ cursors, int slots, int32_t* __restrict__ tile_buf, int stride, int BM) {
+    __shared__ int2 prefix[256];
+    const int tid = threadIdx.x;
+    const int chunk = (slots + 255) / 256;
+    const int begin = tid * chunk, end = q4_min(begin + chunk, slots);
+    int2 sum = {0, 0};
+    for (int e = begin; e < end; ++e) {
+        const int n = counts[e];
+        sum.x += n;
+        sum.y += (n + BM - 1) / BM;
+    }
+    prefix[tid] = sum;
+    __syncthreads();
+    for (int gap = 1; gap < 256; gap *= 2) {
+        if (tid >= gap) {
+            const int2 prev = prefix[tid - gap];
+            sum.x += prev.x;
+            sum.y += prev.y;
+        }
+        __syncthreads();
+        prefix[tid] = sum;
+        __syncthreads();
+    }
+    if (tid == 255) {
+        offsets[slots] = sum.x;
+        tile_buf[0] = sum.y;
+    }
+    const int2 base = tid ? prefix[tid - 1] : int2{0, 0};
+    int row = base.x, tile = base.y;
+    for (int e = begin; e < end; ++e) {
+        const int n = counts[e];
+        offsets[e] = cursors[e] = row;
+        for (int m = 0; m < n; m += BM, ++tile) {
+            tile_buf[1 + tile] = e;
+            tile_buf[1 + stride + tile] = row + m;
+            tile_buf[1 + 2 * stride + tile] = q4_min(BM, n - m);
+        }
+        row += n;
+    }
+}
+
 struct Q4WmmaWeights {
     const uint8_t* packed;
     const uint8_t* scales;
@@ -334,17 +380,20 @@ struct Q4WmmaWeights {
     }
 };
 
-// One block covers 32 sorted tokens by 128 columns, with no N or K tail.
-// Each wave reuses a dequantized column for two 16-row WMMA fragments.
+// One block covers 32 or 64 sorted tokens by 128 columns, with no N or K tail.
+// Each wave reuses a dequantized column for two or four 16-row WMMA fragments.
 // Keep even/odd K groups in separate FP32 accumulators just as in BM16.
 // Runs on both RDNA3 (gfx11xx, v_perm_b32 unpack16) and RDNA4 (gfx12xx, unpack8).
-template<bool GateUp>
+template<bool GateUp, int BM>
 __global__ __launch_bounds__(256) void qwen4_moe_packed_wmma_gfx1100_kernel(
     const __hip_bfloat16* __restrict__ input, const int32_t* __restrict__ num_tiles,
     const int32_t* __restrict__ experts, const int32_t* __restrict__ offsets,
     const int32_t* __restrict__ lengths, Q4WmmaWeights w, Q4WmmaWeights up,
     __hip_bfloat16* __restrict__ output, int K, int N) {
 #if Q4_IS_RDNA_WMMA
+#if !defined(__gfx1100__)
+    if constexpr (BM != 32) return;
+#endif
     const int tile = blockIdx.y;
     if (tile >= *num_tiles) return;
     const int e = experts[tile], start = offsets[tile], len = lengths[tile];
@@ -353,21 +402,27 @@ __global__ __launch_bounds__(256) void qwen4_moe_packed_wmma_gfx1100_kernel(
     const size_t base = ((size_t)e * N + col) * (K / 16);
     const float gs = w.global_scale[e];
     const float us = GateUp ? up.global_scale[e] : 0.f;
-    q4_f32x8_t acc[2][2] = {}, acc_up[2][2] = {};
+    static_assert(BM == 32 || BM == 64);
+    constexpr int fragments = BM / 16;
+    q4_f32x8_t acc[fragments][2] = {}, acc_up[fragments][2] = {};
 
-    // 256 lanes load one uint4 each, staging four consecutive K groups in
+    // 256 lanes load one or two uint4s each, staging four consecutive K groups in
     // two barriers. One padding vector avoids a 128-byte LDS row stride.
     // Replicate the last valid input for padding. Its outputs are discarded.
-    __shared__ uint4 x[32][9];
-    const int src = start + q4_min(tid >> 3, len - 1);
-    const uint4* row = reinterpret_cast<const uint4*>(input + (size_t)src * K);
+    __shared__ uint4 x[BM][9];
+    const uint4* row = reinterpret_cast<const uint4*>(input + (size_t)start * K);
     for (int g = 0; g < K / 16; g += 4) {
-        const uint4 data = row[g * 2 + (tid & 7)];
+        uint4 data[BM / 32];
+        #pragma unroll
+        for (int i = 0; i < BM / 32; ++i)
+            data[i] = row[q4_min(i * 32 + (tid >> 3), len - 1) * (K / 8) + g * 2 + (tid & 7)];
         const auto weights = w.load(base + g);
         Q4WmmaWeights::K64 weights_up;
         if constexpr (GateUp) weights_up = up.load(base + g);
         __syncthreads();
-        x[tid >> 3][tid & 7] = data;
+        #pragma unroll
+        for (int i = 0; i < BM / 32; ++i)
+            x[i * 32 + (tid >> 3)][tid & 7] = data[i];
         __syncthreads();
 
         #pragma unroll
@@ -390,7 +445,7 @@ __global__ __launch_bounds__(256) void qwen4_moe_packed_wmma_gfx1100_kernel(
             q4_s16x16_t u;
             if constexpr (GateUp) u = weights_up.fragment(j);
             #pragma unroll
-            for (int m = 0; m < 2; ++m) {
+            for (int m = 0; m < fragments; ++m) {
                 struct Row16 { uint4 lo, hi; };
                 const auto* r = x[ml + m * 16] + j * 2;
                 const Row16 fragment{r[0], r[1]};
@@ -404,7 +459,7 @@ __global__ __launch_bounds__(256) void qwen4_moe_packed_wmma_gfx1100_kernel(
     }
 
     #pragma unroll
-    for (int m = 0; m < 2; ++m) {
+    for (int m = 0; m < fragments; ++m) {
         const auto sum = acc[m][0] + acc[m][1];
         const auto sum_up = acc_up[m][0] + acc_up[m][1];
         #pragma unroll

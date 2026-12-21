@@ -5040,29 +5040,32 @@ struct PrefillBuffers {
 };
 
 template<class Run>
-static void check_prefill_variants(const char* option, const char* name, Run run) {
+static void check_prefill_variants(const char* option, const char* name, Run run, const char* candidate = "1") {
     const char* old = std::getenv(option);
     const bool had_value = old != nullptr;
     const std::string saved = old ? old : "";
     setenv(option, "0", 1);
     const auto ref = run(0x5a);
-    setenv(option, "1", 1);
+    if (candidate) setenv(option, candidate, 1);
+    else unsetenv(option);
     const auto got = run(0xa5);
     if (had_value) setenv(option, saved.c_str(), 1);
     else unsetenv(option);
     check_true(name, !ref.empty() && got == ref);
 }
 
-static void test_gfx1100_moe_prefill() {
-    // Real Qwen4 K and N, holes in the pool, expert loads of 1,15,17,32,65.
-    constexpr int T = 65, K = 2, TK = T * K, D = 2048, I = 512, E = 11;
+template<int D, int I, int E, int T = 65>
+static void test_gfx1100_moe_prefill(const char* name, int active_experts,
+                                     const char* option = "WARPGRID_Q4_WMMA_FAST", int default_bm = 0) {
+    // Holes in the pool, expert loads of 1, 15, 17, T-33 and T, including the last slot.
+    constexpr int K = 2, TK = T * K;
     PrefillBuffers b;
     std::mt19937 rng(145);
     std::vector<int32_t> ids(TK);
     std::vector<__hip_bfloat16> x(T * D);
     for (int t = 0; t < T; ++t) {
-        ids[2*t] = 9;
-        ids[2*t+1] = t < 17 ? 2 : t == 17 ? 5 : t < 33 ? 6 : 10;
+        ids[2*t] = E - 2;
+        ids[2*t+1] = t < 17 ? 2 : t == 17 ? E/2 : t < 33 ? E/2 + 1 : E - 1;
     }
     for (auto& value : x) value = h_f2bf((int(rng() % 257) - 128) / 256.f);
     auto bytes = [&](int n, int range) {
@@ -5081,12 +5084,27 @@ static void test_gfx1100_moe_prefill() {
     auto* tiles = b.alloc<int>(1 + 3 * ((TK+15)/16 + E));
     auto *xs = b.alloc<__hip_bfloat16>(TK*D), *act = b.alloc<__hip_bfloat16>(TK*I);
     auto *down = b.alloc<__hip_bfloat16>(TK*D), *out = b.alloc<__hip_bfloat16>(T*D);
-    check_prefill_variants("WARPGRID_Q4_WMMA_FAST", "gfx1100_nvfp4_prefill_bm32_exact", [&](int fill) {
+    check_prefill_variants(option, name, [&](int fill) {
         CHECK_HIP(hipMemset(act, fill, TK*I*2));
         CHECK_HIP(hipMemset(down, fill, TK*D*2));
         ink::launch_qwen4_moe_nvfp4_prefill(dx, dids, weights, wg, sg, gs, wu, su, gs, wd, sd, gs,
-            counts, off, cur, sorted, inv, xs, act, down, out, T, E, D, I, K, nullptr, 0, E, tiles);
+            counts, off, cur, sorted, inv, xs, act, down, out, T, E, D, I, K, nullptr, 0, E, tiles, active_experts);
         CHECK_HIP(hipDeviceSynchronize());
+        const auto offsets = b.read(off, E + 1);
+        const auto ends = b.read(cur, E);
+        std::vector<int> expected(E + 1);
+        for (int e : ids) ++expected[e + 1];
+        // Check the actual plan as well as the output so a silent fallback fails.
+        if (default_bm && !std::getenv(option)) {
+            int blocks = 0;
+            for (int count : expected) blocks += (count + default_bm - 1) / default_bm;
+            if (b.read(tiles, 1)[0] != blocks) return std::vector<uint16_t>{};
+        }
+        for (int e = 0; e < E; ++e) {
+            expected[e + 1] += expected[e];
+            if (ends[e] != expected[e + 1]) return std::vector<uint16_t>{};
+        }
+        if (offsets != expected) return std::vector<uint16_t>{};
         // The scatter uses atomics. Compare in original token/expert order.
         const auto index = b.read(inv, TK);
         auto result = b.read(reinterpret_cast<uint16_t*>(out), T*D);
@@ -5098,7 +5116,7 @@ static void test_gfx1100_moe_prefill() {
             }
         }
         return result;
-    });
+    }, default_bm ? nullptr : "1");
 }
 
 static void test_gfx1100_decode_experts() {
@@ -5148,6 +5166,153 @@ static void test_gfx1100_decode_experts() {
     }
     CHECK_HIP(hipHostFree(host));
     check_true("gfx1100_decode_expert_gather_exact", ok);
+}
+
+static void test_gfx1100_projected_conv() {
+    constexpr int T = 65, C = 8192, Z = 4096, H = 32;
+    PrefillBuffers b;
+    std::mt19937 rng(82);
+    auto input = [&](int n) {
+        std::vector<__hip_bfloat16> data(n);
+        for (auto& v : data) v = h_f2bf((int(rng() % 257) - 128) / 256.f);
+        return b.upload(data);
+    };
+    auto *packed = input(T*(C+Z+2*H)), *w = input(C*4), *initial = input(3*C);
+    auto *state = b.alloc<__hip_bfloat16>(3*C), *qkv = b.alloc<__hip_bfloat16>(T*C);
+    auto *dst = b.alloc<__hip_bfloat16>(T*(C+Z+2*H));
+    auto *z = dst+T*C, *a = z+T*Z, *beta = a+T*H;
+    check_prefill_variants("WARPGRID_Q4_PROJECTED_CONV", "gfx1100_projected_conv_state_exact", [&](int fill) {
+        CHECK_HIP(hipMemcpy(state, initial, 3*C*2, hipMemcpyDeviceToDevice));
+        CHECK_HIP(hipMemset(dst, fill, T*(C+Z+2*H)*2));
+        if (!ink::try_qwen4_projected_conv_gfx1100(packed, w, state, dst, z, a, beta, T, nullptr)) {
+            ink::launch_qwen4_split_4way(packed, qkv, C, z, Z, a, H, beta, H, T, nullptr);
+            ink::launch_qwen4_causal_conv1d_silu(qkv, w, state, dst, T, C, 4, nullptr);
+        }
+        auto result = b.read(reinterpret_cast<uint16_t*>(dst), T*(C+Z+2*H));
+        const auto memory = b.read(reinterpret_cast<uint16_t*>(state), 3*C);
+        result.insert(result.end(), memory.begin(), memory.end());
+        return result;
+    });
+}
+
+static void test_gfx1100_delta_prefill() {
+    constexpr int N = 2049, S = 32 * 128 * 128;
+    PrefillBuffers b;
+    std::mt19937 rng(391);
+    auto input = [&](int n) {
+        std::vector<__hip_bfloat16> data(n);
+        for (auto& v : data) v = h_f2bf((int(rng() % 257) - 128) / 256.f);
+        return b.upload(data);
+    };
+    auto *qkv = input(N*8192), *a = input(N*32), *beta = input(N*32), *al = input(32), *dt = input(32);
+    auto *out = b.alloc<__hip_bfloat16>(N*4096), *scratch = b.alloc<__hip_bfloat16>(N*12352);
+    std::vector<float> initial(S);
+    for (auto& v : initial) v = (int(rng() % 257) - 128) / 256.f;
+    auto *state = b.alloc<float>(S);
+    std::vector<__hip_bfloat16> full_tiles;
+    for (int t : {15, 16, 17, 2047, 2048, 2049}) {
+        auto run = [&](std::span<__hip_bfloat16> workspace) {
+            CHECK_HIP(hipMemset(out, workspace.empty() ? 0 : 0xff, t*4096*2));
+            CHECK_HIP(hipMemcpy(state, initial.data(), S*sizeof(float), hipMemcpyHostToDevice));
+            ink::launch_qwen4_gated_delta_rule(qkv, a, beta, al, dt, state, out, t, 16, 32, 128,
+                                                nullptr, nullptr, workspace);
+        };
+        run({});
+        const auto ref = b.read(out, t*4096);
+        const auto memory = b.read(state, S);
+        CHECK_HIP(hipMemset(scratch, 0xff, t*12352*2));
+        run({scratch, size_t(t)*12352});
+        const auto got = b.read(out, t*4096);
+        const auto updated = b.read(state, S);
+        // Appending one token selects the guarded scan for the same prefix.
+        if (t == 2048) full_tiles = got;
+        if (t == 2049)
+            check_true("gfx1100_delta_full_tiles_exact",
+                       !std::memcmp(full_tiles.data(), got.data(), 2048*4096*2));
+        // 15 tokens cannot fill a tile. At 17 tokens the second tile cannot fit.
+        if (t == 15 || t == 17) {
+            check_true("gfx1100_delta_fallback_exact", memory == updated &&
+                       !std::memcmp(ref.data(), got.data(), t*4096*2));
+            continue;
+        }
+        auto close = [](const auto& x, const auto& y) {
+            double err = 0, energy = 0;
+            for (size_t i = 0; i < x.size(); ++i) {
+                double a = float(x[i]), diff = a - float(y[i]);
+                err += diff * diff;
+                energy += a * a;
+            }
+            return energy > 0 && err > 0 && err < 1e-4 * energy;
+        };
+        check_true("gfx1100_delta_wmma_relative_error_below_1pct",
+                   close(ref, got) && close(memory, updated));
+    }
+}
+
+static void test_gfx1100_qsa_wmma() {
+    // Adjacent queries straddle complete groups. The last query has no partner.
+    constexpr int T = 257, start = 4096, groups = (start + T) / 4;
+    PrefillBuffers b;
+    std::mt19937 rng(251);
+    auto input = [&](int n) {
+        std::vector<__hip_bfloat16> data(n);
+        for (auto& v : data) v = h_f2bf((int(rng() % 257) - 128) / 256.f);
+        return b.upload(data);
+    };
+    auto *q = input(T*4096), *gate = input(T*4096), *k = input((start+T)*512), *v = input((start+T)*512);
+    auto *iq = input(T*512), *ck = input(groups*128);
+    auto *out = b.alloc<__hip_bfloat16>(T*4096);
+    auto *scores = b.alloc<float>(T*groups);
+    auto *sel = b.alloc<int>(T*512);
+    // Splitting the same causal rows into short batches selects the scalar
+    // reference. A smaller budget exercises full-group DPP on the long batch.
+    auto run = [&](bool split, int budget = 2048) {
+        CHECK_HIP(hipMemset(out, split ? 0 : 0xff, T*4096*2));
+        const int step = split ? 129 : T;
+        for (int i = 0; i < T; i += step) {
+            ink::launch_qwen4_sparse_attn(q + i*4096, gate + i*4096, k, v, iq + i*512, ck, scores,
+                                          sel, out + i*4096, std::min(step, T-i), start+i,
+                                          16, 2, 256, 4, 128, 4, budget, nullptr);
+        }
+        return b.read(out, T*4096);
+    };
+    const auto short_ref = run(true, 1024);
+    const auto full_tiles = run(false, 1024);
+    check_true("gfx1100_qsa_full_tiles_exact",
+               !std::memcmp(short_ref.data(), full_tiles.data(), T*4096*2));
+    for (bool ties : {false, true}) {
+        if (ties) CHECK_HIP(hipMemset(iq, 0, T*512*2));
+        const auto ref = run(true);
+        const auto got = run(false);
+        bool ok = std::memcmp(ref.data(), got.data(), T*4096*2) != 0;
+        for (int t = 0; t < T; ++t) {
+            double err = 0, norm = 0;
+            for (int i = t*4096; i < (t+1)*4096; ++i) {
+                double a = h_bf2f(ref[i]), d = h_bf2f(got[i]) - a;
+                err += d*d;
+                norm += a*a;
+            }
+            ok &= std::isfinite(err) && err < 0.003 * 0.003 * norm;
+        }
+        check_true(ties ? "gfx1100_qsa_wmma_ties" : "gfx1100_qsa_wmma_odd", ok);
+    }
+    // Changing K or V at the second query must affect only that query.
+    // Probe the second 32 features of K, which both half-waves must load.
+    const auto before = run(false);
+    std::vector<__hip_bfloat16> row(512, h_f2bf(16.f));
+    auto* key = k + (start+1)*512 + 32;
+    const auto saved = b.read(key, 32);
+    CHECK_HIP(hipMemcpy(key, row.data(), 32*2, hipMemcpyHostToDevice));
+    const auto changed_key = run(false);
+    check_true("gfx1100_qsa_wmma_key_causal",
+               !std::memcmp(before.data(), changed_key.data(), 4096*2) &&
+               std::memcmp(before.data()+4096, changed_key.data()+4096, 4096*2));
+    CHECK_HIP(hipMemcpy(key, saved.data(), 32*2, hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemcpy(v + (start+1)*512, row.data(), 512*2, hipMemcpyHostToDevice));
+    const auto after = run(false);
+    check_true("gfx1100_qsa_wmma_causal",
+               !std::memcmp(before.data(), after.data(), 4096*2) &&
+               std::memcmp(before.data()+4096, after.data()+4096, 4096*2));
 }
 
 static void test_gfx1100_long_qsa() {
@@ -8045,9 +8210,18 @@ int main() {
     test_wave4_fused_kernels();
     test_qwen4_rocm_kernels_parity();
     if (prop.warpSize == 32 && std::strncmp(prop.gcnArchName, "gfx1100", 7) == 0) {
-        test_gfx1100_moe_prefill();
+        test_gfx1100_moe_prefill<2048, 512, 11>("gfx1100_nvfp4_prefill_bm32_exact", 0);
+        test_gfx1100_moe_prefill<2048, 512, 11, 193>("gfx1100_nvfp4_prefill_bm64_exact", 5, "WARPGRID_Q4_MOE_BM64");
+        test_gfx1100_moe_prefill<2048, 512, 11, 193>("gfx1100_nvfp4_prefill_bm96_exact", 5, "WARPGRID_Q4_MOE_BM64", 96);
+        // Two routes per token, five active slots. Cross the 64-row average at T=160.
+        test_gfx1100_moe_prefill<128, 128, 3329, 159>("gfx1100_moe_below_threshold", 5, "WARPGRID_Q4_MOE_BM64", 32);
+        test_gfx1100_moe_prefill<128, 128, 3329, 160>("gfx1100_moe_at_threshold", 5, "WARPGRID_Q4_MOE_BM64", 96);
+        test_gfx1100_moe_prefill<128, 128, 3329>("gfx1100_nvfp4_prefill_sparse_pool_exact", 5);
         test_gfx1100_decode_experts();
         test_gfx1100_long_qsa();
+        test_gfx1100_qsa_wmma();
+        test_gfx1100_delta_prefill();
+        test_gfx1100_projected_conv();
         test_gfx1100_decode_kv();
     }
     test_qwen4_rocm_wave5_fused_parity();

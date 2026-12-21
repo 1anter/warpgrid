@@ -360,9 +360,9 @@ static bool q4_gfx1100_enabled(const char* option) {
     return !env || std::atoi(env) != 0;
 }
 
-// Keep the single-query selector scoped to the validated wave32 target.
+// Keep the specialized kernels scoped to the validated wave32 target.
 // The WMMA prefill allowlist includes other RDNA3 and RDNA4 devices.
-static bool q4_decode_radix_enabled() {
+static bool q4_host_is_gfx1100() {
     static const bool gfx1100 = [] {
         int dev = 0;
         hipDeviceProp_t prop{};
@@ -370,8 +370,12 @@ static bool q4_decode_radix_enabled() {
                prop.warpSize == 32 && strncmp(prop.gcnArchName, "gfx1100", 7) == 0 &&
                (!prop.gcnArchName[7] || prop.gcnArchName[7] == ':');
     }();
+    return gfx1100;
+}
+
+static bool q4_decode_radix_enabled() {
     const char* setting = std::getenv("WARPGRID_Q4_QSA_DECODE_RADIX");
-    return gfx1100 && (!setting || std::atoi(setting) != 0);
+    return q4_host_is_gfx1100() && (!setting || std::atoi(setting) != 0);
 }
 
 static bool q4_rocm_force_scalar_moe() {
@@ -2036,7 +2040,7 @@ __global__ void qwen4_causal_conv1d_silu_tiled_kernel(
     const __hip_bfloat16* __restrict__ conv_w,
     const __hip_bfloat16* __restrict__ conv_state,
     __hip_bfloat16* __restrict__ out,
-    int T, int C) {
+    int T, int C, int stride) {
     int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
     int t_start = blockIdx.y * 32;
@@ -2049,20 +2053,57 @@ __global__ void qwen4_causal_conv1d_silu_tiled_kernel(
 
     auto load_x = [&](int t_idx) -> float {
         if (t_idx < 0) return __bfloat162float(conv_state[(size_t)(t_idx + 3) * C + c]);
-        return __bfloat162float(x[(size_t)t_idx * C + c]);
+        return __bfloat162float(x[(size_t)t_idx * stride + c]);
     };
 
     float s0 = load_x(t_start - 3);
     float s1 = load_x(t_start - 2);
     float s2 = load_x(t_start - 1);
     for (int t = t_start; t < t_end; ++t) {
-        float cur = __bfloat162float(x[(size_t)t * C + c]);
+        float cur = __bfloat162float(x[(size_t)t * stride + c]);
         float acc = w0 * s0 + w1 * s1 + w2 * s2 + w3 * cur;
         out[(size_t)t * C + c] = __float2bfloat16(q4_silu(acc));
         s0 = s1;
         s1 = s2;
         s2 = cur;
     }
+}
+
+// Consume QKV directly in the tiled convolution. Only the final three rows
+// survive in convolution state. This launch follows *all* readers of old state.
+__global__ void qwen4_unpack_linear_gfx1100_kernel(
+    const uint4* __restrict__ packed, uint4* __restrict__ state,
+    uint4* __restrict__ z, uint4* __restrict__ a, uint4* __restrict__ b, int T) {
+    constexpr int C = 8192 / 8, Z = 4096 / 8, H = 32 / 8;
+    constexpr int tail = Z + 2 * H, stride = C + tail;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < 3 * C) {
+        state[idx] = packed[(size_t)(T - 3 + idx / C) * stride + idx % C];
+        return;
+    }
+    idx -= 3 * C;
+    if (idx >= T * tail) return;
+    const int row = idx / tail, col = idx % tail;
+    const uint4 v = packed[(size_t)row * stride + C + col];
+    if (col < Z) z[row * Z + col] = v;
+    else if (col < Z + H) a[row * H + col - Z] = v;
+    else b[row * H + col - Z - H] = v;
+}
+
+bool try_qwen4_projected_conv_gfx1100(
+    const __hip_bfloat16* packed, const __hip_bfloat16* weights, __hip_bfloat16* state,
+    __hip_bfloat16* out, __hip_bfloat16* z, __hip_bfloat16* a, __hip_bfloat16* b,
+    int T, hipStream_t stream) {
+    if (T < 32 || !q4_host_is_gfx1100() || !q4_gfx1100_enabled("WARPGRID_Q4_PROJECTED_CONV"))
+        return false;
+    constexpr int C = 8192, tail = 4096 + 2 * 32;
+    hipLaunchKernelGGL(qwen4_causal_conv1d_silu_tiled_kernel, dim3(C / 256, (T + 31) / 32), 256, 0, stream,
+                       packed, weights, state, out, T, C, C + tail);
+    const int n = (T * tail + 3 * C) / 8;
+    hipLaunchKernelGGL(qwen4_unpack_linear_gfx1100_kernel, dim3((n + 255) / 256), 256, 0, stream,
+                       reinterpret_cast<const uint4*>(packed), reinterpret_cast<uint4*>(state),
+                       reinterpret_cast<uint4*>(z), reinterpret_cast<uint4*>(a), reinterpret_cast<uint4*>(b), T);
+    return true;
 }
 
 __global__ void qwen4_causal_conv1d_state_update_kernel(
@@ -2086,7 +2127,7 @@ void launch_qwen4_causal_conv1d_silu(
     if (snap_states == nullptr && K == 4 && T >= 32) {
         dim3 grid((C + threads - 1) / threads, (T + 31) / 32);
         hipLaunchKernelGGL(qwen4_causal_conv1d_silu_tiled_kernel, grid, dim3(threads), 0, stream,
-                           x, conv_w, conv_state, out, T, C);
+                           x, conv_w, conv_state, out, T, C, C);
         hipLaunchKernelGGL(qwen4_causal_conv1d_state_update_kernel, dim3((C + threads - 1) / threads), dim3(threads), 0, stream,
                            x, conv_state, T, C);
         return;
@@ -2211,13 +2252,21 @@ __global__ void qwen4_gated_delta_rule_kernel(
     }
 }
 
+#include "delta_prefill_gfx1100.hiph"
+
 void launch_qwen4_gated_delta_rule(
     const __hip_bfloat16* qkv_conv, const __hip_bfloat16* a, const __hip_bfloat16* b,
     const __hip_bfloat16* A_log, const __hip_bfloat16* dt_bias,
     float* state, __hip_bfloat16* out,
     int T, int num_k_heads, int num_v_heads, int head_dim, hipStream_t stream,
-    float* snap_states) {
+    float* snap_states, std::span<__hip_bfloat16> scratch) {
     if (T <= 0 || num_v_heads <= 0) return;
+    if (!snap_states && T >= 16 && num_k_heads == 16 && num_v_heads == 32 && head_dim == 128 &&
+        scratch.size_bytes() >= sizeof(gfx1100_gdn::Tile) * 16 * ((T + 15) / 16) &&
+        reinterpret_cast<uintptr_t>(scratch.data()) % alignof(gfx1100_gdn::Tile) == 0 && q4_host_is_gfx1100()) {
+        gfx1100_gdn::launch(qkv_conv, a, b, A_log, dt_bias, state, out, T, scratch.data(), stream);
+        return;
+    }
     hipLaunchKernelGGL(qwen4_gated_delta_rule_kernel, dim3(num_v_heads, 8), dim3(128), 0, stream,
                        qkv_conv, a, b, A_log, dt_bias, state, out, T, num_k_heads, num_v_heads, head_dim, snap_states);
 }
@@ -3609,6 +3658,7 @@ __global__ void qwen4_qsa_topk_groups_kernel(
 // GQA-8 Warp-Vectorized Sparse Attention (head_dim=256, compress_ratio=4, Hq == Hkv * 8)
 // Grid: (T, Hkv), Block: 256 threads (8 sub-warps of 32 lanes = 8 Q heads sharing 1 KV head via 4 KB LDS)
 // Portable across wave32 (RDNA) and wave64 (CDNA) via 32-lane __shfl_xor(..., 32).
+template<bool FullTiles>
 __global__ void qwen4_sparse_attn_gqa8_kernel(
     const __hip_bfloat16* __restrict__ q,
     const __hip_bfloat16* __restrict__ gate,
@@ -3644,22 +3694,22 @@ __global__ void qwen4_sparse_attn_gqa8_kernel(
     float l_i = 0.0f;
     float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
-    auto process_group = [&](int base_p, int valid_cnt) {
+    auto process_group = [&]<bool Full = false>(int base_p, int valid_cnt) {
         if (wid < 4) {
-            if (wid < valid_cnt) {
+            if (Full || wid < valid_cnt) {
                 size_t kv_base = ((size_t)(base_p + wid) * Hkv + hkv) * 256 + lane * 8;
                 s_K[wid][lane] = *reinterpret_cast<const uint4*>(k_cache + kv_base);
             }
         } else {
             int r = wid - 4;
-            if (r < valid_cnt) {
+            if (Full || r < valid_cnt) {
                 size_t kv_base = ((size_t)(base_p + r) * Hkv + hkv) * 256 + lane * 8;
                 s_V[r][lane] = *reinterpret_cast<const uint4*>(v_cache + kv_base);
             }
         }
         __syncthreads();
 
-        for (int r = 0; r < valid_cnt; ++r) {
+        for (int r = 0; r < (Full ? 4 : valid_cnt); ++r) {
             uint4 kv = s_K[r][lane];
             float2 k0 = q4_bf16x2_u32_to_f32x2(kv.x);
             float2 k1 = q4_bf16x2_u32_to_f32x2(kv.y);
@@ -3670,6 +3720,20 @@ __global__ void qwen4_sparse_attn_gqa8_kernel(
             dot = fmaf(qr[2], k1.x, dot); dot = fmaf(qr[3], k1.y, dot);
             dot = fmaf(qr[4], k2.x, dot); dot = fmaf(qr[5], k2.y, dot);
             dot = fmaf(qr[6], k3.x, dot); dot = fmaf(qr[7], k3.y, dot);
+#if defined(__gfx1100__)
+            if constexpr (FullTiles) {
+                // XOR 8 rotates each 16-lane row. XOR 2 and 1 are quad
+                // permutes. Keep the original FP32 butterfly order.
+                dot += __shfl_xor(dot, 16, 32);
+                dot += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(
+                    __builtin_bit_cast(int, dot), 0x128, 15, 15, false));
+                dot += __shfl_xor(dot, 4, 32);
+                dot += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(
+                    __builtin_bit_cast(int, dot), 0x4e, 15, 15, false));
+                dot += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(
+                    __builtin_bit_cast(int, dot), 0xb1, 15, 15, false));
+            } else
+#endif
             #pragma unroll
             for (int off = 16; off > 0; off >>= 1) {
                 dot += __shfl_xor(dot, off, 32);
@@ -3706,6 +3770,12 @@ __global__ void qwen4_sparse_attn_gqa8_kernel(
             if (g < 0) continue;
             int base_p = g * compress_ratio;
             int valid_cnt = q4_min(4, pos + 1 - base_p);
+            if constexpr (FullTiles) {
+                if (valid_cnt == 4) {
+                    process_group.template operator()<true>(base_p, 4);
+                    continue;
+                }
+            }
             if (valid_cnt > 0) process_group(base_p, valid_cnt);
         }
         int complete_groups = (pos + 1) / compress_ratio;
@@ -4136,6 +4206,8 @@ __global__ void qwen4_gather_kv_gfx1100_kernel(
     stage_v[j] = v;
 }
 
+#include "qsa_wmma_gfx1100.hiph"
+
 void launch_qwen4_sparse_attn(
     const __hip_bfloat16* q, const __hip_bfloat16* gate,
     __hip_bfloat16* k_cache, __hip_bfloat16* v_cache,
@@ -4191,14 +4263,29 @@ void launch_qwen4_sparse_attn(
                            reinterpret_cast<const uint4*>(history->k), reinterpret_cast<const uint4*>(history->v),
                            reinterpret_cast<uint4*>(k_cache), reinterpret_cast<uint4*>(v_cache));
     }
+    // A packed map entry uses nine bits for the list index and 22 for
+    // the group id. Keep dense, decode and verification on their own paths.
+    if (T >= 256 && start_pos >= budget && max_pos < (1 << 24) && sel_ptr && !history &&
+        Hq == 16 && Hkv == 2 && head_dim == 256 && compress_ratio == 4 && budget == 2048 &&
+        q4_host_is_gfx1100()) {
+        hipLaunchKernelGGL(gfx1100_qsa::paired, dim3((T + 1) / 2, 2), dim3(128), 0, stream,
+                           q, gate, k_cache, v_cache, sel_ptr, out, T, start_pos);
+        return;
+    }
     if (head_dim == 256 && compress_ratio == 4 && Hq == Hkv * 8 && q4_host_is_gfx950() && T >= 16) {
         hipLaunchKernelGGL(qwen4_sparse_attn_gqa8_gfx950_kernel, dim3(T, Hkv), dim3(256), 0, stream,
                            q, gate, k_cache, v_cache, sel_ptr, out,
                            start_pos, Hq, Hkv, compress_ratio, group_budget);
     } else if (head_dim == 256 && compress_ratio == 4 && Hq == Hkv * 8) {
-        hipLaunchKernelGGL(qwen4_sparse_attn_gqa8_kernel, dim3(T, Hkv), dim3(256), 0, stream,
-                           q, gate, k_cache, v_cache, sel_ptr, out,
-                           start_pos, Hq, Hkv, compress_ratio, group_budget);
+        auto launch = [&]<bool FullTiles>() {
+            hipLaunchKernelGGL(qwen4_sparse_attn_gqa8_kernel<FullTiles>, dim3(T, Hkv), dim3(256), 0, stream,
+                               q, gate, k_cache, v_cache, sel_ptr, out,
+                               start_pos, Hq, Hkv, compress_ratio, group_budget);
+        };
+        if (T >= 256 && start_pos >= budget && q4_host_is_gfx1100())
+            launch.template operator()<true>();
+        else
+            launch.template operator()<false>();
     } else {
         hipLaunchKernelGGL(qwen4_sparse_attn_kernel, dim3(T, Hq), dim3(head_dim), 0, stream,
                            q, gate, k_cache, v_cache, sel_ptr, out, T, start_pos, Hq, Hkv, head_dim, compress_ratio, group_budget);
@@ -5364,8 +5451,8 @@ __global__ void qwen4_moe_router_kernel(
     }
 }
 
-// One grid for all misses in a single decode layer. Each projection has the
-// same packed size even though the down projection is transposed in shape.
+// One grid per batch of up to eight missing experts, including warm prefill.
+// The down projection is transposed but has the same packed size.
 __global__ void qwen4_expert_gather_gfx1100_kernel(
     Qwen4ExpertBatch batch, Qwen4ExpertPool pool, int weights, int scales) {
     const auto entry = batch.entries[blockIdx.z];
@@ -6733,6 +6820,7 @@ __global__ void qwen4_moe_nvfp4_down_gfx950_kernel(
 // on gfx11/gfx12, dispatched when q4_host_is_gfx11_wmma()). Included here so the
 // __global__ symbols are visible to the host launch pass below.
 #include "moe_wmma_gfx11.hiph"
+#include "moe_prefill_gfx1100.hiph"
 
 void launch_qwen4_moe_nvfp4_prefill(
     const __hip_bfloat16* x,
@@ -6744,15 +6832,30 @@ void launch_qwen4_moe_nvfp4_prefill(
     int32_t* d_sorted_tk, int32_t* d_tk_to_sorted,
     __hip_bfloat16* d_x_sorted, __hip_bfloat16* act_buf, __hip_bfloat16* d_down_sorted,
     __hip_bfloat16* out, int T, int E, int D, int inter, int K, hipStream_t stream,
-    int e_start, int e_count, int32_t* d_tile_buf) {
+    int e_start, int e_count, int32_t* d_tile_buf, int active_experts) {
     if (T <= 0) return;
     if (e_count < 0) e_count = E;
     int TK = T * K;
+    const bool packed = d_tile_buf && D % 128 == 0 && inter % 128 == 0 &&
+                        q4_gfx1100_enabled("WARPGRID_Q4_WMMA_FAST") && !q4_rocm_force_scalar_moe();
+    const bool cold_plan = packed && active_experts > 0 && q4_host_is_gfx1100();
+    // Keep small batches on BM32 and honor explicit BM32/BM64 comparisons.
+    int bm = packed ? 32 : 16;
+    if (cold_plan && TK >= active_experts * 64) {
+        const char* bm64 = std::getenv("WARPGRID_Q4_MOE_BM64");
+        bm = bm64 ? (std::atoi(bm64) ? 64 : 32) : gfx1100_moe::prefill_rows;
+    }
+    const int max_tiles = (TK + bm - 1) / bm + e_count;
     (void)hipMemsetAsync(d_exp_counts, 0, sizeof(int32_t) * e_count, stream);
     hipLaunchKernelGGL(qwen4_moe_count_experts_kernel, dim3((TK + 255) / 256), dim3(256), 0, stream,
                        topk_ids, TK, e_start, e_count, d_exp_counts);
-    hipLaunchKernelGGL(qwen4_moe_prefix_sum_kernel, dim3(1), dim3(1), 0, stream,
-                       d_exp_counts, d_exp_offsets, d_exp_cursors, e_count);
+    if (cold_plan) {
+        hipLaunchKernelGGL(qwen4_moe_plan_gfx1100_kernel, dim3(1), dim3(256), 0, stream,
+                           d_exp_counts, d_exp_offsets, d_exp_cursors, e_count, d_tile_buf, max_tiles, bm);
+    } else {
+        hipLaunchKernelGGL(qwen4_moe_prefix_sum_kernel, dim3(1), dim3(1), 0, stream,
+                           d_exp_counts, d_exp_offsets, d_exp_cursors, e_count);
+    }
     hipLaunchKernelGGL(qwen4_moe_scatter_route_kernel, dim3((TK + 255) / 256), dim3(256), 0, stream,
                        topk_ids, TK, e_start, e_count, d_exp_cursors, d_sorted_tk, d_tk_to_sorted);
     hipLaunchKernelGGL(qwen4_moe_gather_x_kernel, dim3(TK), dim3(256), 0, stream,
@@ -6789,28 +6892,43 @@ void launch_qwen4_moe_nvfp4_prefill(
                            act_buf, d_exp_offsets, w_down, w_down_sc, w_down_gs, d_down_sorted, D, inter);
     } else if (d_tile_buf && q4_host_is_gfx11_wmma() && !q4_rocm_force_scalar_moe() && (D & 15) == 0 && (inter & 15) == 0) {
         // RDNA3/4 wave32 WMMA path: gate+up and down via WMMA 16x16x16, NW=8 waves/block.
-        const bool packed = D % 128 == 0 && inter % 128 == 0 && q4_gfx1100_enabled("WARPGRID_Q4_WMMA_FAST");
         constexpr int kNW = 8;
-        const int bm = packed ? 32 : 16;
-        const int max_tiles = (TK + bm - 1) / bm + e_count;
         int32_t* d_num_tiles = d_tile_buf;
         int32_t* tile_expert = d_tile_buf + 1;
         int32_t* tile_m_off  = d_tile_buf + 1 + max_tiles;
         int32_t* tile_m_len  = d_tile_buf + 1 + 2 * max_tiles;
-        hipLaunchKernelGGL(qwen4_moe_build_tiles_kernel, dim3(1), dim3(1), 0, stream,
-                           d_exp_offsets, e_count, bm, d_num_tiles, tile_expert, tile_m_off, tile_m_len);
+        if (!cold_plan)
+            hipLaunchKernelGGL(qwen4_moe_build_tiles_kernel, dim3(1), dim3(1), 0, stream,
+                               d_exp_offsets, e_count, bm, d_num_tiles, tile_expert, tile_m_off, tile_m_len);
         if (packed) {
+            // Each nonempty slot can add at most one partial tile. Keep the
+            // full buffer stride so high slot IDs and scratch sizing are unchanged.
+            const int grid_y = cold_plan ? (TK + bm - 1) / bm + active_experts - 1 : max_tiles;
             const Q4WmmaWeights gate{w_gate, w_gate_sc, w_gate_gs};
             const Q4WmmaWeights up{w_up, w_up_sc, w_up_gs};
             const Q4WmmaWeights down{w_down, w_down_sc, w_down_gs};
-            hipLaunchKernelGGL(qwen4_moe_packed_wmma_gfx1100_kernel<true>,
-                               dim3(inter / 128, max_tiles), dim3(256), 0, stream,
-                               d_x_sorted, d_num_tiles, tile_expert, tile_m_off, tile_m_len,
-                               gate, up, act_buf, D, inter);
-            hipLaunchKernelGGL(qwen4_moe_packed_wmma_gfx1100_kernel<false>,
-                               dim3(D / 128, max_tiles), dim3(256), 0, stream,
-                               act_buf, d_num_tiles, tile_expert, tile_m_off, tile_m_len,
-                               down, Q4WmmaWeights{}, d_down_sorted, inter, D);
+            auto run = [&]<int BM>() {
+                hipLaunchKernelGGL((qwen4_moe_packed_wmma_gfx1100_kernel<true, BM>),
+                                   dim3(inter / 128, grid_y), dim3(256), 0, stream,
+                                   d_x_sorted, d_num_tiles, tile_expert, tile_m_off, tile_m_len,
+                                   gate, up, act_buf, D, inter);
+                hipLaunchKernelGGL((qwen4_moe_packed_wmma_gfx1100_kernel<false, BM>),
+                                   dim3(D / 128, grid_y), dim3(256), 0, stream,
+                                   act_buf, d_num_tiles, tile_expert, tile_m_off, tile_m_len,
+                                   down, Q4WmmaWeights{}, d_down_sorted, inter, D);
+            };
+            if (bm == gfx1100_moe::prefill_rows) {
+                hipLaunchKernelGGL(gfx1100_moe::prefill<true>, dim3(inter / 64, grid_y), dim3(256), 0, stream,
+                                   d_x_sorted, d_num_tiles, tile_expert, tile_m_off, tile_m_len,
+                                   gate, up, act_buf, D, inter);
+                hipLaunchKernelGGL(gfx1100_moe::prefill<false>, dim3(D / 128, grid_y), dim3(256), 0, stream,
+                                   act_buf, d_num_tiles, tile_expert, tile_m_off, tile_m_len,
+                                   down, Q4WmmaWeights{}, d_down_sorted, inter, D);
+            } else if (bm == 64) {
+                run.template operator()<64>();
+            } else {
+                run.template operator()<32>();
+            }
         } else {
             hipLaunchKernelGGL(qwen4_moe_nvfp4_gate_up_grouped_wmma_gfx11_kernel,
                                dim3((inter + 16 * kNW - 1) / (16 * kNW), max_tiles), dim3(32 * kNW), 0, stream,

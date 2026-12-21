@@ -863,9 +863,9 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
     hipDeviceProp_t prop{};
     Q4_HIP_CHECK(hipGetDeviceProperties(&prop, 0));
     const char* gather = std::getenv("WARPGRID_Q4_KV_GATHER");
-    const bool mapped_gfx1100 = max_slots == 1 && prop.canMapHostMemory && prop.warpSize == 32 &&
-        std::strncmp(prop.gcnArchName, "gfx1100", 7) == 0 &&
+    const bool gfx1100 = prop.warpSize == 32 && std::strncmp(prop.gcnArchName, "gfx1100", 7) == 0 &&
         (!prop.gcnArchName[7] || prop.gcnArchName[7] == ':');
+    const bool mapped_gfx1100 = max_slots == 1 && prop.canMapHostMemory && gfx1100;
     kv_gather = kv_stream && mapped_gfx1100 &&
         cfg.head_dim == 256 && kv_heads_loc == 2 && cfg.indexer_compress_ratio == 4 &&
         cfg.indexer_budget > 0 && cfg.indexer_budget % 4 == 0 &&
@@ -1948,6 +1948,11 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             Sha256Hasher sha;
             const char tag[] = "WG-QWEN4-ROCM-HICACHE-V1";
             sha.update(tag, sizeof(tag) - 1);
+            if (gfx1100) {
+                // WMMA prefill changes both recurrent state and cached KV rows.
+                const char prefill_tag[] = "GFX1100-WMMA-PREFILL-V1";
+                sha.update(prefill_tag, sizeof(prefill_tag) - 1);
+            }
             auto hash_i32 = [&](int32_t v) { sha.update(&v, sizeof(v)); };
             hash_i32(cfg.num_hidden_layers);
             hash_i32(cfg.hidden_size);
@@ -3154,6 +3159,7 @@ int Qwen4Model::forward_hidden(const int32_t* tokens, int count, int first_pos, 
 
         if (lw.is_linear) {
             mark_start();
+            bool projected_conv = false;
             const int gemv_max_t = rocm_is_wave64() ? 4 : 8;
             if (T <= gemv_max_t && !fast_fp8 && (D % 8) == 0) {
                 launch_qwen4_bf16_gemv_4way(
@@ -3175,8 +3181,15 @@ int Qwen4Model::forward_hidden(const int32_t* tokens, int count, int first_pos, 
             } else if (lw.lin_in_proj_qkvzab) {
                 int n_tot = lin_conv_dim + val_dim + 2 * lin_vh_loc;
                 gemm_bf16(T, n_tot, D, d_mixed, lw.lin_in_proj_qkvzab, d_lin_qkvzab);
-                launch_qwen4_split_4way(d_lin_qkvzab, d_lin_qkv, lin_conv_dim, d_lin_z, val_dim,
-                                        d_lin_a, lin_vh_loc, d_lin_b, lin_vh_loc, T, stream);
+                if (!save_verify_snaps && lin_conv_dim == 8192 && val_dim == 4096 && lin_vh_loc == 32 &&
+                    cfg.linear_conv_kernel_dim == 4) {
+                    projected_conv = try_qwen4_projected_conv_gfx1100(
+                        d_lin_qkvzab, lw.lin_conv1d_w, sl.lin_conv_state[lw.linear_idx],
+                        d_lin_qkv_conv, d_lin_z, d_lin_a, d_lin_b, T, stream);
+                }
+                if (!projected_conv)
+                    launch_qwen4_split_4way(d_lin_qkvzab, d_lin_qkv, lin_conv_dim, d_lin_z, val_dim,
+                                            d_lin_a, lin_vh_loc, d_lin_b, lin_vh_loc, T, stream);
             } else {
                 linear_proj(T, lin_conv_dim, D, d_mixed, lw.lin_in_proj_qkv, lw.lin_qkv_fp4, d_lin_qkv);
                 linear_proj(T, val_dim, D, d_mixed, lw.lin_in_proj_z, lw.lin_z_fp4, d_lin_z);
@@ -3186,10 +3199,11 @@ int Qwen4Model::forward_hidden(const int32_t* tokens, int count, int first_pos, 
             sync_mark(prof.lin_proj_ms, ev0, ev1);
 
             mark_start();
-            launch_qwen4_causal_conv1d_silu(
-                d_lin_qkv, lw.lin_conv1d_w, sl.lin_conv_state[lw.linear_idx], d_lin_qkv_conv,
-                T, lin_conv_dim, cfg.linear_conv_kernel_dim, stream,
-                save_verify_snaps ? sl.verify_conv_snaps[lw.linear_idx] : nullptr);
+            if (!projected_conv)
+                launch_qwen4_causal_conv1d_silu(
+                    d_lin_qkv, lw.lin_conv1d_w, sl.lin_conv_state[lw.linear_idx], d_lin_qkv_conv,
+                    T, lin_conv_dim, cfg.linear_conv_kernel_dim, stream,
+                    save_verify_snaps ? sl.verify_conv_snaps[lw.linear_idx] : nullptr);
             bool use_sig = (cfg.output_gate_type == "sigmoid");
             if (!save_verify_snaps && T >= 64 && cfg.linear_value_head_dim == 128 && qwen4_rocm_supports_chunked_deltanet_prefill()) {
                 constexpr int C = 64;
@@ -3279,7 +3293,8 @@ int Qwen4Model::forward_hidden(const int32_t* tokens, int count, int first_pos, 
                     d_lin_qkv_conv, d_lin_a, d_lin_b, lw.lin_A_log, lw.lin_dt_bias,
                     sl.lin_ssm_state[lw.linear_idx], d_lin_out,
                     T, lin_kh_loc, lin_vh_loc, cfg.linear_value_head_dim, stream,
-                    save_verify_snaps ? sl.verify_ssm_snaps[lw.linear_idx] : nullptr);
+                    save_verify_snaps ? sl.verify_ssm_snaps[lw.linear_idx] : nullptr,
+                    {d_lin_qkvzab, size_t(T) * (lin_conv_dim + val_dim + 2 * lin_vh_loc)});
                 launch_qwen4_rmsnorm_gated(
                     d_lin_out, d_lin_z, lw.lin_norm_w, d_lin_out,
                     T * lin_vh_loc, cfg.linear_value_head_dim, cfg.rms_norm_eps, use_sig, stream);
@@ -3437,7 +3452,8 @@ int Qwen4Model::forward_hidden(const int32_t* tokens, int count, int first_pos, 
                         d_moe_exp_counts, d_moe_exp_offsets, d_moe_exp_cursors,
                         d_moe_sorted_tk, d_moe_tk_to_sorted,
                         d_moe_x_sorted, d_moe_act, d_moe_down_sorted,
-                        d_sub_out, T, cold_pool_slots, D, inter, K, stream, 0, cold_pool_slots, d_moe_tile_buf);
+                        d_sub_out, T, cold_pool_slots, D, inter, K, stream, 0, cold_pool_slots, d_moe_tile_buf,
+                        static_cast<int>(cold_unique.size()));
                 }
             } else {
                 if (lw.moe_is_fp8) {
@@ -5196,7 +5212,8 @@ void Qwen4Model::forward_batch_hidden_gpu(
                             d_moe_exp_counts, d_moe_exp_offsets, d_moe_exp_cursors,
                             d_moe_sorted_tk, d_moe_tk_to_sorted,
                             d_moe_x_sorted, d_moe_act, d_moe_down_sorted,
-                            d_sub_out, T, cold_pool_slots, D, inter, K, stream, 0, cold_pool_slots, d_moe_tile_buf);
+                            d_sub_out, T, cold_pool_slots, D, inter, K, stream, 0, cold_pool_slots, d_moe_tile_buf,
+                            static_cast<int>(cold_unique.size()));
                     }
                 } else {
                     if (lw.moe_is_fp8) {

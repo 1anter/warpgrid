@@ -135,7 +135,7 @@ src/models/inkling/rocm/dspark.o: src/models/inkling/rocm/dspark.hip $(COMMON_HD
 src/models/qwen4/rocm/model.o: src/models/qwen4/rocm/model.hip $(COMMON_HDRS) $(ROCM_HDRS)
 	$(HIPCC) $(HIPFLAGS) -x hip -c src/models/qwen4/rocm/model.hip -o src/models/qwen4/rocm/model.o
 
-src/models/qwen4/rocm/kernels.o: src/models/qwen4/rocm/kernels.hip src/models/qwen4/rocm/kernels.hpp src/models/qwen4/rocm/moe_wmma_gfx11.hiph src/models/qwen4/rocm/nvfp4_gfx11.hpp src/models/qwen4/rocm/kv_fp8_kernels.hiph
+src/models/qwen4/rocm/kernels.o: src/models/qwen4/rocm/kernels.hip src/models/qwen4/rocm/kernels.hpp src/models/qwen4/rocm/moe_wmma_gfx11.hiph src/models/qwen4/rocm/nvfp4_gfx11.hpp src/models/qwen4/rocm/kv_fp8_kernels.hiph src/models/qwen4/rocm/moe_prefill_gfx1100.hiph src/models/qwen4/rocm/delta_prefill_gfx1100.hiph src/models/qwen4/rocm/qsa_wmma_gfx1100.hiph
 	$(HIPCC) $(HIPFLAGS) -x hip -c src/models/qwen4/rocm/kernels.hip -o src/models/qwen4/rocm/kernels.o
 
 src/models/muse_glimmer/rocm/model.o: src/models/muse_glimmer/rocm/model.hip $(COMMON_HDRS) $(ROCM_HDRS)

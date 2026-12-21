@@ -74,13 +74,17 @@ int main(int argc, char** argv) {
     const auto copy_stream = model.kv_copy_stream;
     model.kv_copy_stream = nullptr;
     model.kv_gather = false;
-    setenv("WARPGRID_Q4_WMMA_FAST", "0", 1);
-    setenv("WARPGRID_Q4_QSA_TILED", "0", 1);
+    auto configure = [](const char* mode) {
+        for (const char* key : {"WARPGRID_Q4_WMMA_FAST", "WARPGRID_Q4_QSA_TILED",
+                                "WARPGRID_Q4_PROJECTED_CONV"})
+            setenv(key, mode, 1);
+    };
+    unsetenv("WARPGRID_Q4_MOE_BM64");
+    configure("0");
     const auto ref = run(chunk);
     model.kv_copy_stream = copy_stream;
     model.kv_gather = true;
-    setenv("WARPGRID_Q4_WMMA_FAST", "1", 1);
-    setenv("WARPGRID_Q4_QSA_TILED", "1", 1);
+    configure("1");
     const auto got = run(model.prefill_mega_chunk_size());
     if (got.size() != 3u * model.cfg.vocab_size || got.size() != ref.size()) return 1;
     for (size_t i = 0; i < got.size(); ++i) {

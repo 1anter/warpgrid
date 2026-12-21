@@ -1,0 +1,107 @@
+// Included inside namespace ink after moe_wmma_gfx11.hiph.
+namespace gfx1100_moe {
+constexpr int prefill_rows = 96;
+
+struct Fragment16 { uint4 lo, hi; };
+
+__device__ __forceinline__ q4_s16x16_t read_fragment(const uint4* p) {
+    return __builtin_bit_cast(q4_s16x16_t, Fragment16{p[0], p[1]});
+}
+
+// Two threads expand a 64-element weight row once for the entire workgroup.
+// Both halves of a wave and both groups of token rows read the same BF16 data.
+__device__ __forceinline__ void stage_weights(uint4* dst, uint4 bits, uint16_t scales) {
+    const auto a = __builtin_bit_cast(Fragment16, gfx11::unpack(bits.x, bits.y, uint8_t(scales)));
+    const auto b = __builtin_bit_cast(Fragment16, gfx11::unpack(bits.z, bits.w, uint8_t(scales >> 8)));
+    dst[0] = a.lo;
+    dst[1] = a.hi;
+    dst[2] = b.lo;
+    dst[3] = b.hi;
+}
+
+// Eight waves in a 2 x 4 grid, each computing 48 tokens x 32 weight rows.
+// Gate/up uses 64 rows from each matrix. Down uses 128 consecutive rows.
+template<bool GateUp>
+__global__ __launch_bounds__(256) void prefill(
+    const __hip_bfloat16* __restrict__ input, const int32_t* __restrict__ num_tiles,
+    const int32_t* __restrict__ experts, const int32_t* __restrict__ offsets,
+    const int32_t* __restrict__ lengths, Q4WmmaWeights w, Q4WmmaWeights up,
+    __hip_bfloat16* __restrict__ output, int K, int N) {
+#if defined(__gfx1100__)
+    const int tile = blockIdx.y;
+    if (tile >= *num_tiles) return;
+    const int e = experts[tile], start = offsets[tile], len = lengths[tile];
+    const int tid = threadIdx.x, lane = tid & 15, half = (tid >> 4) & 1, wave = tid / 32;
+    const int tok = (wave / 4) * 48, col = (wave % 4) * 16 + lane;
+    constexpr int width = GateUp ? 64 : 128;
+    const int n0 = blockIdx.x * width, wr = tid / 2;
+    const size_t row = size_t(e) * N + n0 + wr % width;
+    const auto& mat = GateUp && wr >= 64 ? up : w;
+    const size_t pair = row * (K / 32) + tid % 2;
+    const auto* packed = reinterpret_cast<const uint4*>(mat.packed) + pair;
+    const auto* scales = reinterpret_cast<const uint16_t*>(mat.scales) + pair;
+    const auto* src = reinterpret_cast<const uint4*>(input) + size_t(start) * (K / 8) + tid % 8;
+    const float gs = w.global_scale[e], us = GateUp ? up.global_scale[e] : 0.f;
+
+    // 31.5 KiB including one padding vector per row. Named registers keep
+    // the next stage out of scratch while the waves consume the current one.
+    __shared__ uint4 data[128 + prefill_rows][9];
+    q4_f32x8_t acc[3][2][2] = {};
+    uint4 bits, x0, x1, x2;
+    uint16_t sc;
+    auto load = [&](int k) {
+        bits = packed[k * 2];
+        sc = scales[k * 2];
+        auto load_x = [&](int i) { return src[q4_min(tid / 8 + i, len - 1) * (K / 8) + k * 8]; };
+        x0 = load_x(0);
+        x1 = load_x(32);
+        x2 = load_x(64);
+    };
+    load(0);
+#pragma unroll 1
+    for (int k = 0; k < K / 64; ++k) {
+        __syncthreads();
+        stage_weights(data[wr] + 4 * (tid % 2), bits, sc);
+        data[128 + tid / 8][tid % 8] = x0;
+        data[160 + tid / 8][tid % 8] = x1;
+        data[192 + tid / 8][tid % 8] = x2;
+        __syncthreads();
+        if (k + 1 < K / 64) load(k + 1);
+        if (tok >= len) continue;
+        // Preserve the BM32 order of even and odd K groups. Skip whole
+        // 16-row fragments on tails without diverging inside a wave.
+#pragma unroll 2
+        for (int p = 0; p < 4; ++p) {
+            const auto a = read_fragment(data[col] + p * 2);
+            const auto b = read_fragment(data[64 + col] + p * 2);
+#pragma unroll
+            for (int i = 0; i < 3; ++i) {
+                if (tok + 16 * i >= len) continue;
+                const auto x = read_fragment(data[128 + tok + lane + 16 * i] + p * 2);
+                auto& lo = acc[i][0][p % 2];
+                auto& hi = acc[i][1][p % 2];
+                lo = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(x, a, lo);
+                hi = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(x, b, hi);
+            }
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 3; ++i) {
+        const auto a = acc[i][0][0] + acc[i][0][1];
+        const auto b = acc[i][1][0] + acc[i][1][1];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int r = tok + 16 * i + 2 * j + half;
+            if (r >= len) continue;
+            auto* dst = output + size_t(start + r) * N + n0 + col;
+            if constexpr (GateUp) {
+                dst[0] = __float2bfloat16(q4_silu(a[j] * gs) * (b[j] * us));
+            } else {
+                dst[0] = __float2bfloat16(a[j] * gs);
+                dst[64] = __float2bfloat16(b[j] * gs);
+            }
+        }
+    }
+#endif
+}
+} // namespace gfx1100_moe

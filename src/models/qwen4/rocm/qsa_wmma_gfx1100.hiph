@@ -1,0 +1,166 @@
+// gfx1100, a workgroup handles two queries that share one KV head.
+namespace gfx1100_qsa {
+using B16 = short __attribute__((ext_vector_type(16)));
+using Acc = float __attribute__((ext_vector_type(8)));
+using BF = __hip_bfloat16;
+__device__ __forceinline__ Acc mm(B16 a, B16 b, Acc c) {
+#if defined(__gfx1100__)
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
+#else
+    return c;
+#endif
+}
+
+// Each group holds its index and the two visible row counts (bits 0..2,
+// 3..5). Keep list A in place, mark shared groups, then append B-only
+// groups in list order. No constraint on the selector's ordering.
+__device__ __forceinline__ int combine(const int* a, const int* b, int end_a,
+                                       int end_b, int* groups, int* map) {
+    int tid = threadIdx.x, lane = tid & 31, w = tid / 32;
+    for (int i = tid; i < 1024; i += 128) map[i] = -1;
+    __syncthreads();
+    for (int i = tid; i < 512; i += 128) {
+        int g = a[i];
+        groups[i] = g < 0 ? 0 : ((g << 6) | 4);
+        if (g < 0) continue;
+        int j = g & 1023;
+        while (atomicCAS(map + j, -1, (g << 9) | i) != -1) j = (j + 1) & 1023;
+    }
+    __syncthreads();
+    __shared__ int offsets[4];
+    int next = 512;
+    for (int i = tid; i < 512; i += 128) {
+        int g = b[i], j = g & 1023;
+        while (map[j] >= 0 && (map[j] >> 9) != g) j = (j + 1) & 1023;
+        if (g >= 0 && map[j] >= 0) groups[map[j] & 511] |= 4 << 3;
+        const bool append = g >= 0 && map[j] < 0;
+        const unsigned hits = __ballot(append);
+        if (!lane) offsets[w] = __popc(hits);
+        __syncthreads();
+        int dst = next + __popc(hits & ((1u << lane) - 1u));
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            if (w > l) dst += offsets[l];
+            next += offsets[l];
+        }
+        if (append) groups[dst] = (g << 6) | (4 << 3);
+        __syncthreads();
+    }
+    // An incomplete group can already be complete for the second query.
+    if (end_a & 3) {
+        if (!tid) groups[next] = ((end_a >> 2) << 6) | (end_a & 3);
+        ++next;
+    }
+    if (end_b & 3) {
+        if (!tid) groups[next] = ((end_b >> 2) << 6) | ((end_b & 3) << 3);
+        ++next;
+    }
+    if (tid < 4) groups[next + tid] = 0;
+    __syncthreads();
+    return next;
+}
+
+__global__ void paired(const BF* __restrict__ q, const BF* __restrict__ gate,
+                       const BF* __restrict__ k, const BF* __restrict__ v,
+                       const int* __restrict__ sel, BF* __restrict__ out, int T, int start) {
+#if defined(__gfx1100__)
+    // Four waves each own 64 features. A column is one query head, the
+    // first eight from x, the others from y. Repeat x for an odd tail but
+    // only store it once. K, Q, and V retain their original BF16 values.
+    int x = blockIdx.x * 2, y = min(x + 1, T - 1), kv = blockIdx.y;
+    int tid = threadIdx.x, w = tid / 32, lane = tid % 32, c = lane & 15, h = lane >> 4;
+    // Up to 2 * 512 selected groups, two causal tails and four padding slots.
+    __shared__ int groups[1030];
+    __shared__ union {
+        int map[1024];
+        float part[4][8][32];
+    } scratch;
+    int n = combine(sel + x * 512, sel + y * 512, start + x + 1, start + y + 1, groups, scratch.map);
+    size_t off = (size_t(c < 8 ? x : y) * 16 + kv * 8 + (c & 7)) * 256 + w * 64;
+    B16 query[4];
+    Acc acc[4] = {};
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+        query[i] = reinterpret_cast<const B16*>(q + off)[i];
+    float peak = -FLT_MAX, sum = 0;
+    __shared__ uint4 sv[4][16][9];
+    for (int base = 0; base < n; base += 4) {
+        const int tag = groups[base + (c >> 2)];
+        const int a = tag & 7, b = (tag >> 3) & 7;
+        const int row = (c & 3) < max(a, b) ? (tag >> 6) * 4 + (c & 3) : 0;
+        const size_t idx = (size_t(row) * 2 + kv) * 256 + w * 64;
+        uint4 val[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+            val[i] = reinterpret_cast<const uint4*>(v + idx + h * 32)[i];
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+            sv[w][c][4 * h + i] = val[i];
+        __syncthreads();
+        // Both half-waves need the same K row in WMMA order. Only V needs
+        // a transpose through LDS for the second matrix product.
+        Acc score = {};
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+            score = mm(reinterpret_cast<const B16*>(k + idx)[i], query[i], score);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) scratch.part[w][i][lane] = score[i];
+        __syncthreads();
+        float hi = peak;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int meta = groups[base + i / 2];
+            const int count = (meta >> (c < 8 ? 0 : 3)) & 7;
+            float z = 0;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) z += scratch.part[j][i][lane];
+            score[i] = (2 * (i & 1) + h < count) ? z * 0.0625f : -FLT_MAX;
+            hi = fmaxf(hi, score[i]);
+        }
+        // The two half-waves own alternating key rows for the same head.
+        hi = fmaxf(hi, __shfl_xor(hi, 16, 32));
+        const float rescale = expf(peak - hi);
+        float s = 0;
+        // Softmax is FP32. Multiply V by both the rounded probability
+        // and the BF16 residual to limit error in the second product.
+        B16 prob, tail;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            float p = score[i] == -FLT_MAX ? 0.f : expf(score[i] - hi);
+            s += p;
+            float peer = __shfl_xor(p, 16, 32);
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                float f = r == h ? p : peer;
+                auto b16 = __float2bfloat16(f);
+                prob[2*i+r] = __builtin_bit_cast(short, b16);
+                tail[2*i+r] = __builtin_bit_cast(short, __float2bfloat16(f - float(b16)));
+            }
+        }
+        sum = sum * rescale + (s + __shfl_xor(s, 16, 32));
+        peak = hi;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            B16 vt;
+#pragma unroll
+            for (int r = 0; r < 16; ++r)
+                vt[r] = reinterpret_cast<const short*>(sv[w][r])[16*i+c];
+            acc[i] = mm(vt, prob, acc[i] * rescale);
+            acc[i] = mm(vt, tail, acc[i]);
+        }
+        __syncthreads();
+    }
+    if (c >= 8 && x == y) return;
+    float inv = 1.f / sum;
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            size_t id = off + 16*i + 2*j + h;
+            out[id] = __float2bfloat16(acc[i][j] * inv * q4_sigmoid(float(gate[id])));
+        }
+#else
+    (void)q; (void)gate; (void)k; (void)v; (void)sel; (void)out; (void)T; (void)start;
+#endif
+}
+} // namespace gfx1100_qsa

@@ -2,6 +2,7 @@
 #include <hip/hip_bf16.h>
 #include <hip/hip_runtime.h>
 #include <cstdint>
+#include <span>
 
 namespace ink {
 
@@ -150,6 +151,13 @@ void launch_qwen4_causal_conv1d_silu(
     __hip_bfloat16* out, int T, int C, int K, hipStream_t stream,
     __hip_bfloat16* snap_states = nullptr);
 
+// Packed BF16 [T, 8192 + 4096 + 32 + 32], four-tap convolution, no verification snapshots.
+bool try_qwen4_projected_conv_gfx1100(
+    const __hip_bfloat16* packed, const __hip_bfloat16* weights, __hip_bfloat16* state,
+    __hip_bfloat16* out, __hip_bfloat16* z, __hip_bfloat16* a, __hip_bfloat16* b,
+    int T, hipStream_t stream);
+
+// Optional scratch reuses the consumed packed input projection on gfx1100.
 // Linear Attention: Gated DeltaNet recurrent step (handles both T=1 decode and T>1 prefill)
 // Optional snap_states [T-1, 32, 128, 128] FP32 saves per-token post-step state for t < T-1
 void launch_qwen4_gated_delta_rule(
@@ -157,7 +165,7 @@ void launch_qwen4_gated_delta_rule(
     const __hip_bfloat16* A_log, const __hip_bfloat16* dt_bias,
     float* state, __hip_bfloat16* out,
     int T, int num_k_heads, int num_v_heads, int head_dim, hipStream_t stream,
-    float* snap_states = nullptr);
+    float* snap_states = nullptr, std::span<__hip_bfloat16> scratch = {});
 
 // Chunked WY-representation Gated DeltaNet Prefill (C=64, head_dim=128, CDNA 4 gfx950 MFMA)
 bool qwen4_rocm_supports_chunked_deltanet();
@@ -346,6 +354,7 @@ void launch_qwen4_moe_nvfp4(
     int e_start = 0, int e_count = 256);
 
 // Grouped NVFP4 MoE for prefill (T >= 16): sorts tokens by expert and reuses expert weights across tiles
+// For cold pools, active_experts is the number of distinct valid routed slots.
 void launch_qwen4_moe_nvfp4_prefill(
     const __hip_bfloat16* x,
     const int32_t* topk_ids, const float* topk_weights,
@@ -363,7 +372,7 @@ void launch_qwen4_moe_nvfp4_prefill(
     __hip_bfloat16* out,
     int T, int E, int D, int inter, int K, hipStream_t stream,
     int e_start = 0, int e_count = -1,
-    int32_t* d_tile_buf = nullptr);
+    int32_t* d_tile_buf = nullptr, int active_experts = 0);
 
 void launch_qwen4_moe_fp8(
     const __hip_bfloat16* x,

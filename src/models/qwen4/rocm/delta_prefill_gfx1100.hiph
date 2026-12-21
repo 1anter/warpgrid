@@ -1,0 +1,179 @@
+// FP16-input WMMA path. For each 16-token chunk let G[i,j]
+// be the product of decays in (j,i]. Solve the strictly causal system
+// d[i] = beta[i] (v[i] - G[i,-1] k[i] S - sum(j<i) G[i,j] kk[i,j] d[j]).
+// The same d updates the outputs and the FP32 state at the chunk boundary.
+// Padded tokens have beta = 0 and decay = 1 and cannot affect the next chunk.
+namespace gfx1100_gdn {
+using F16 = _Float16 __attribute__((ext_vector_type(16)));
+using F32 = float __attribute__((ext_vector_type(8)));
+struct Tile {
+    F16 q[8][16], k[8][16], kt[8][16];
+    F16 p[2][16], inv[2][16];
+    float4 factor[2][16]; // prefix decay, suffix decay, beta, unused
+};
+__device__ __forceinline__ F32 mm(F16 a, F16 b, F32 c) {
+#if defined(__gfx1100__)
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+#else
+    return c;
+#endif
+}
+// Two lanes hold the even and odd elements of one column in an accumulator.
+// WMMA reads that column as two identical 16-element input fragments.
+__device__ __forceinline__ F16 column(F32 x) {
+    F16 v;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const float other = __shfl_xor(x[i], 16, 32);
+        v[2 * i] = _Float16(threadIdx.x < 16 ? x[i] : other);
+        v[2 * i + 1] = _Float16(threadIdx.x < 16 ? other : x[i]);
+    }
+    return v;
+}
+
+// One K head serves two independent value heads. Build their two causal
+// triangular systems from the same normalized Q and K.
+__global__ void prepare(const __hip_bfloat16* x, const __hip_bfloat16* a, const __hip_bfloat16* b,
+                        const __hip_bfloat16* al, const __hip_bfloat16* dt, Tile* tiles, int T) {
+    const int tid = threadIdx.x, row = tid >> 4, c = tid & 15, tk = blockIdx.x * 16 + row;
+    const int hk = blockIdx.y, offset = min(T - 1, tk) * 8192 + hk * 128;
+    Tile& z = tiles[blockIdx.x * 16 + hk];
+    __shared__ F16 q[8][16], k[8][16];
+    __shared__ float QK[16][16], KK[16][16], A[2][16][16];
+    __shared__ float decay[2][16], beta[2][16];
+    float qv[8], kv[8], sq = 0, sk = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        qv[i] = float(x[offset + 16 * i + c]);
+        kv[i] = float(x[offset + 2048 + 16 * i + c]);
+        sq += qv[i] * qv[i];
+        sk += kv[i] * kv[i];
+    }
+    for (int j = 8; j > 0; j /= 2) {
+        sq += __shfl_xor(sq, j, 16);
+        sk += __shfl_xor(sk, j, 16);
+    }
+    const float qnorm = rsqrtf(sq + 1e-6f) * rsqrtf(128.f), knorm = rsqrtf(sk + 1e-6f);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        reinterpret_cast<_Float16*>(&q[i][row])[c] = _Float16(qv[i] * qnorm);
+        reinterpret_cast<_Float16*>(&k[i][row])[c] = _Float16(kv[i] * knorm);
+        reinterpret_cast<_Float16*>(&z.kt[i][c])[row] = _Float16(kv[i] * knorm);
+    }
+    if (c < 2) {
+        const int h = hk * 2 + c;
+        decay[c][row] =
+            tk < T ? expf(-expf(float(al[h])) * q4_softplus(float(a[tk * 32 + h]) + float(dt[h]))) : 1.f;
+        beta[c][row] = tk < T ? q4_sigmoid(float(b[tk * 32 + h])) : 0.f;
+    }
+    __syncthreads();
+    if (tid < 128) {
+        z.q[row][c] = q[row][c];
+        z.k[row][c] = k[row][c];
+    }
+    if (tid < 32) {
+        F32 pk = {}, ak = {};
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            pk = mm(q[i][c], k[i][c], pk);
+            ak = mm(k[i][c], k[i][c], ak);
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            QK[i * 2 + row][c] = pk[i];
+            KK[i * 2 + row][c] = ak[i];
+        }
+    }
+    __syncthreads();
+// Products over intervals keep very small decays stable without division.
+#pragma unroll
+    for (int v = 0; v < 2; ++v) {
+        float r = 1, forward = 1, back = 1;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            float d = decay[v][i];
+            if (i > c && i <= row) r *= d;
+            if (i <= row)
+                forward *= d;
+            else
+                back *= d;
+        }
+        if (!c) z.factor[v][row] = make_float4(forward, back, beta[v][row], 0.f);
+        reinterpret_cast<_Float16*>(&z.p[v][row])[c] = _Float16(row >= c ? r * QK[row][c] : 0.f);
+        A[v][row][c] = row > c ? -beta[v][row] * r * KK[row][c] : 0.f;
+    }
+    __syncthreads();
+    if (tid < 32) {
+        float inv[16];
+#pragma unroll
+        for (int t = 0; t < 16; ++t) {
+            float y = t == c ? 1.f : 0.f;
+#pragma unroll
+            for (int i = 0; i < t; ++i)
+                y = fmaf(A[row][t][i], inv[i], y);
+            inv[t] = y;
+            reinterpret_cast<_Float16*>(&z.inv[row][t])[c] = _Float16(y);
+        }
+    }
+}
+
+template<bool FullTiles>
+__global__ void scan(const __hip_bfloat16* x, const Tile* tiles, float* state, __hip_bfloat16* out, int T) {
+    const int lane = threadIdx.x, c = lane & 15, half = lane >> 4, h = blockIdx.y;
+    const int col = blockIdx.x * 16 + c, v = h & 1;
+    float* s = state + h * 16384 + col;
+    F32 reg[8];
+#pragma unroll
+    for (int k = 0; k < 8; ++k)
+        for (int i = 0; i < 8; ++i)
+            reg[k][i] = s[(k * 16 + 2 * i + half) * 128];
+    for (int base = 0; base < T; base += 16) {
+        const Tile& z = tiles[base + h / 2];
+        F32 ks = {}, qs = {};
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const F16 b = column(reg[k]);
+            ks = mm(z.k[k][c], b, ks);
+            qs = mm(z.q[k][c], b, qs);
+        }
+        float4 f[8];
+        F32 rhs;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            int r = 2 * i + half;
+            f[i] = z.factor[v][r];
+            float val = (FullTiles || base + r < T) ? float(x[(base + r) * 8192 + 4096 + h * 128 + col]) : 0.f;
+            rhs[i] = (val - ks[i] * f[i].x) * f[i].z;
+            qs[i] *= f[i].x;
+        }
+        F32 d = mm(z.inv[v][c], column(rhs), F32{});
+        F32 y = mm(z.p[v][c], column(d), qs);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            int t = base + 2 * i + half;
+            if (FullTiles || t < T) out[t * 4096 + h * 128 + col] = __float2bfloat16(y[i]);
+            d[i] *= f[i].y;
+        }
+        F16 update = column(d);
+        float decay = z.factor[v][15].x;
+#pragma unroll
+        for (int k = 0; k < 8; ++k)
+            reg[k] = mm(z.kt[k][c], update, reg[k] * decay);
+    }
+#pragma unroll
+    for (int k = 0; k < 8; ++k)
+        for (int i = 0; i < 8; ++i)
+            s[(k * 16 + 2 * i + half) * 128] = reg[k][i];
+}
+
+inline void launch(const __hip_bfloat16* x, const __hip_bfloat16* a, const __hip_bfloat16* b,
+                   const __hip_bfloat16* al, const __hip_bfloat16* dt, float* state, __hip_bfloat16* out,
+                   int T, void* scratch, hipStream_t stream) {
+    auto* tiles = static_cast<Tile*>(scratch);
+    hipLaunchKernelGGL(prepare, dim3((T + 15) / 16, 16), 256, 0, stream, x, a, b, al, dt, tiles, T);
+    if (T % 16 == 0)
+        hipLaunchKernelGGL(scan<true>, dim3(8, 32), 32, 0, stream, x, tiles, state, out, T);
+    else
+        hipLaunchKernelGGL(scan<false>, dim3(8, 32), 32, 0, stream, x, tiles, state, out, T);
+}
+} // namespace gfx1100_gdn
