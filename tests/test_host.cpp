@@ -31169,6 +31169,87 @@ int main(int argc, char** argv) {
         EXPECT_EQ(mg_cfg.inplace_max_truncate_for(32768, 16384), 16384);
         EXPECT_EQ(ink::MuseGlimmerConfig::dflash2_kv_cap_for(2048), 10240);
     });
+    run_test("dflash2_select_path_hot_host_remaps_and_samples", []() {
+        auto f32_to_bf16 = [](float f) -> uint16_t {
+            uint32_t u = 0;
+            std::memcpy(&u, &f, sizeof(float));
+            return static_cast<uint16_t>(u >> 16);
+        };
+        const int nd = 2;
+        const int num_draft = 3;
+        const int top_k = 4;
+        const int rank = 4;
+        const int full_vocab = 20;
+        const int32_t hot_map[6] = {10, 11, 12, 13, 14, 15};
+        const float top_vals[nd * top_k] = {
+            5.0f, 4.5f, 1.0f, 0.0f,
+            6.0f, 5.5f, 1.0f, 0.0f
+        };
+        const int32_t top_hot_ids[nd * top_k] = {
+            0, 1, 2, 3,
+            4, 5, 0, 99
+        };
+        std::vector<uint16_t> h_sel((size_t)(nd * rank), f32_to_bf16(1.0f));
+        std::vector<uint16_t> pred_cb((size_t)(full_vocab * rank), 0);
+        std::vector<uint16_t> succ_cb((size_t)(full_vocab * rank), 0);
+        for (int r = 0; r < rank; ++r) {
+            pred_cb[(size_t)(3 * rank + r)] = f32_to_bf16(1.0f);
+            succ_cb[(size_t)(11 * rank + r)] = f32_to_bf16(0.5f);
+            pred_cb[(size_t)(11 * rank + r)] = f32_to_bf16(1.0f);
+            succ_cb[(size_t)(15 * rank + r)] = f32_to_bf16(0.5f);
+        }
+
+        int32_t greedy_drafts[num_draft] = {};
+        ink::DraftTokenDist greedy_q[num_draft] = {};
+        ink::dflash2_select_path_hot_host(
+            3, top_vals, top_hot_ids, hot_map, 6,
+            h_sel.data(), pred_cb.data(), succ_cb.data(),
+            nd, num_draft, rank, top_k, greedy_drafts, greedy_q, nullptr, nullptr);
+        EXPECT_EQ(greedy_drafts[0], 11);
+        EXPECT_EQ(greedy_drafts[1], 15);
+        EXPECT_EQ(greedy_drafts[2], 3);
+        EXPECT_EQ(greedy_q[0].count, 1);
+        EXPECT_EQ(greedy_q[0].ids[0], 11);
+        EXPECT_EQ(greedy_q[2].count, 1);
+        EXPECT_EQ(greedy_q[2].ids[0], 3);
+
+        ink::DFlash2SelectParams sp{};
+        sp.inv_temp = 1.0f;
+        sp.top_p = 1.0f;
+        sp.top_k = 0;
+        sp.min_p = 0.0f;
+        sp.softcap = 0.0f;
+        sp.u[0] = 0.85f;
+        sp.u[1] = 0.85f;
+        int32_t sampled_drafts[num_draft] = {};
+        ink::DraftTokenDist sampled_q[num_draft] = {};
+        ink::dflash2_select_path_hot_host(
+            3, top_vals, top_hot_ids, hot_map, 6,
+            h_sel.data(), pred_cb.data(), succ_cb.data(),
+            nd, num_draft, rank, top_k, sampled_drafts, sampled_q, nullptr, &sp);
+        EXPECT_EQ(sampled_q[0].count, 4);
+        EXPECT_EQ(sampled_q[0].ids[0], 11);
+        EXPECT_EQ(sampled_q[0].ids[1], 10);
+        EXPECT_TRUE(sampled_q[0].probs[0] < 1.0f && sampled_q[0].probs[0] > 0.5f);
+        EXPECT_EQ(sampled_drafts[0], 10);
+        float sum0 = 0.0f;
+        for (int k = 0; k < sampled_q[0].count; ++k) sum0 += sampled_q[0].probs[k];
+        EXPECT_TRUE(std::fabs(sum0 - 1.0f) < 1e-5f);
+        EXPECT_EQ(sampled_drafts[2], 3);
+
+        int32_t full_drafts[nd] = {};
+        ink::DraftTokenDist full_q[nd] = {};
+        const int32_t full_ids[nd * top_k] = {
+            10, 11, 12, 13,
+            14, 15, 10, 11
+        };
+        ink::dflash2_select_path_hot_host(
+            3, top_vals, full_ids, nullptr, 0,
+            h_sel.data(), pred_cb.data(), succ_cb.data(),
+            nd, nd, rank, top_k, full_drafts, full_q, nullptr, &sp);
+        EXPECT_EQ(full_drafts[0], sampled_drafts[0]);
+        EXPECT_EQ(full_q[0].count, sampled_q[0].count);
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

@@ -570,4 +570,51 @@ inline void dflash2_select_path_host(
     }
 }
 
+inline void dflash2_select_path_hot_host(
+    int32_t anchor_tok,
+    const float* top_vals,
+    const int32_t* top_ids,
+    const int32_t* hot_vocab_map,
+    int hot_vocab_size,
+    const uint16_t* h_sel_bf16,
+    const uint16_t* pred_cb_bf16,
+    const uint16_t* succ_cb_bf16,
+    int nd,
+    int num_draft,
+    int sel_rank,
+    int top_k,
+    int32_t* out_drafts,
+    DraftTokenDist* out_q,
+    std::vector<float>* scratch_pv = nullptr,
+    const DFlash2SelectParams* sel_params = nullptr) {
+    const int eff_nd = std::max(0, std::min(nd, num_draft));
+    const int cand_k = std::max(1, top_k);
+    if (eff_nd > 0) {
+        if (hot_vocab_map != nullptr && hot_vocab_size > 0) {
+            const size_t total = static_cast<size_t>(eff_nd) * static_cast<size_t>(cand_k);
+            std::vector<int32_t> mapped_ids(total, 0);
+            for (size_t i = 0; i < total; ++i) {
+                const int32_t raw_id = top_ids[i];
+                mapped_ids[i] = (raw_id >= 0 && raw_id < hot_vocab_size) ? hot_vocab_map[raw_id] : 0;
+            }
+            dflash2_select_path_host(
+                anchor_tok, top_vals, mapped_ids.data(), h_sel_bf16, pred_cb_bf16, succ_cb_bf16,
+                eff_nd, sel_rank, cand_k, out_drafts, out_q, scratch_pv, sel_params);
+        } else {
+            dflash2_select_path_host(
+                anchor_tok, top_vals, top_ids, h_sel_bf16, pred_cb_bf16, succ_cb_bf16,
+                eff_nd, sel_rank, cand_k, out_drafts, out_q, scratch_pv, sel_params);
+        }
+    }
+    for (int pos = eff_nd; pos < num_draft; ++pos) {
+        out_drafts[pos] = anchor_tok;
+        if (out_q) {
+            out_q[pos].count = 1;
+            out_q[pos].ids[0] = anchor_tok;
+            out_q[pos].probs[0] = 1.0f;
+            out_q[pos].pre_conf = 0.0f;
+        }
+    }
+}
+
 }
