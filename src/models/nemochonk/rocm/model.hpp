@@ -6,6 +6,7 @@
 #include "models/nemochonk/rocm/dsa_kernels.hpp"
 #include "rocm/kernels_exl3.hpp"
 #include "ngram_suffix_drafter.hpp"
+#include "prefix_cache.hpp"
 #include "safetensors.hpp"
 #include <hip/hip_bf16.h>
 #include <hip/hip_runtime.h>
@@ -13,6 +14,7 @@
 #include <cstdint>
 #include <random>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 #ifdef WARPGRID_USE_IO_URING
@@ -213,6 +215,19 @@ struct NemoChonkSlotState {
     int32_t chain_drafts[16] = {};
 };
 
+struct NemoChonkRocmBoundarySnapshot {
+    int pos = 0;
+    bool df2_valid = false;
+    bool mtp_valid = false;
+    std::vector<__hip_bfloat16*> gdp_q_conv;
+    std::vector<__hip_bfloat16*> gdp_k_conv;
+    std::vector<__hip_bfloat16*> gdp_v_conv;
+    std::vector<float*> gdp_ssm;
+    __hip_bfloat16* mtp_last_hidden = nullptr;
+    std::vector<__hip_bfloat16*> df2_k_cache;
+    std::vector<__hip_bfloat16*> df2_v_cache;
+};
+
 class NemoChonkModel : public ModelBackend {
 public:
     NemoChonkConfig cfg;
@@ -270,6 +285,17 @@ public:
     std::vector<bool> batch_graph_warmed;
     uint64_t hip_graph_exl3_gen = 0ull;
     std::vector<void*> owned_allocs;
+    std::unordered_map<void*, size_t> alloc_sizes;
+    size_t total_gpu_alloc_bytes = 0;
+
+    std::vector<uint8_t*> kv_pool_dsa_idx_k;
+    std::vector<uint8_t*> kv_pool_dsa_kv;
+    uint8_t* kv_pool_mtp_idx_k = nullptr;
+    uint8_t* kv_pool_mtp_kv = nullptr;
+    std::vector<NemoChonkRocmBoundarySnapshot> snapshots;
+    std::vector<std::vector<int32_t>> slot_block_table;
+    std::vector<int> slot_prefilled_pos;
+    std::vector<int> slot_saved_blocks;
 
     int32_t* d_tok_ids = nullptr;
     int32_t* d_decode_pos = nullptr;
@@ -387,9 +413,12 @@ public:
 
     bool ssd_cache_enabled() const { return false; }
     bool ssd_only_snapshots() const { return false; }
-    bool snapshots_include_dspark() const { return false; }
+    bool snapshots_include_dspark() const { return df2.loaded && num_snapshots > 0; }
     bool supports_ragged_prefill() const { return false; }
     int inplace_prefix_max_truncate() const { return 0; }
+    void set_slot_block_table(int slot_id, const int32_t* blocks, int num_blocks) override;
+    void save_boundary_snapshot(int slot_id, int snap_id) override;
+    void restore_boundary_snapshot(int slot_id, int snap_id) override;
     int dspark_swa_window() const { return df2.loaded ? df2.swa_window : 0; }
     int dspark_kv_capacity() const { return df2.loaded ? df2.max_kv_cap : 0; }
     int max_dspark_slots() const override { return (df2.loaded || mtp.loaded || spec_ngram) ? max_slots : 0; }
@@ -449,6 +478,7 @@ public:
             ngram_drafters[(size_t)slot_id].restore_history(toks);
         }
     }
+    bool spec_seed_history(int slot_id, const int32_t* tokens, int n);
     using ModelBackend::draft_tokens_batch;
     using ModelBackend::forward_batch_decode_sampled;
     using ModelBackend::forward_verify_sampled;

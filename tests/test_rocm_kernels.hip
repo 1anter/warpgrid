@@ -9,6 +9,7 @@
 #include "models/nemochonk/config.hpp"
 #include "models/nemochonk/rocm/kernels.hpp"
 #include "models/nemochonk/rocm/dsa_kernels.hpp"
+#include "prefix_cache.hpp"
 #include "../src/sampling.hpp"
 #include <hip/hip_bf16.h>
 #include <hip/hip_fp16.h>
@@ -8125,6 +8126,118 @@ int main() {
 
         CHECK_HIP(hipFree(d_x)); CHECK_HIP(hipFree(d_w)); CHECK_HIP(hipFree(d_y));
         CHECK_HIP(hipFree(d_q)); CHECK_HIP(hipFree(d_sc));
+    }
+
+    {
+        const size_t blk_idx_bytes = (size_t)ink::kKvBlockSize * ink::kNemoChonkIndexerRowBytes;
+        const size_t blk_kv_bytes = (size_t)ink::kKvBlockSize * ink::kNemoChonkKvRowBytes;
+        const int n_blocks = 2;
+        const int pool_blocks = 4;
+        const size_t slot_idx_bytes = (size_t)n_blocks * blk_idx_bytes;
+        const size_t slot_kv_bytes = (size_t)n_blocks * blk_kv_bytes;
+        const size_t gdp_ssm_bytes = 256u * sizeof(float);
+        const size_t mtp_h_bytes = 128u * sizeof(__hip_bfloat16);
+
+        ink::RadixPrefixCache pc;
+        pc.init(pool_blocks, 2);
+        std::vector<int64_t> prompt((size_t)(n_blocks * ink::kKvBlockSize + 8));
+        for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = 500 + (int64_t)i;
+
+        std::vector<int32_t> slot0_blks;
+        for (int b = 0; b < n_blocks; ++b) slot0_blks.push_back(pc.alloc_block());
+        int32_t sid = pc.alloc_snapshot();
+
+        std::vector<uint8_t> h_idx_src(slot_idx_bytes);
+        std::vector<uint8_t> h_kv_src(slot_kv_bytes);
+        std::vector<float> h_ssm_src(256u);
+        std::vector<uint16_t> h_mtp_src(128u);
+        for (size_t i = 0; i < h_idx_src.size(); ++i) h_idx_src[i] = (uint8_t)((i * 31u + 7u) & 0xffu);
+        for (size_t i = 0; i < h_kv_src.size(); ++i) h_kv_src[i] = (uint8_t)((i * 17u + 3u) & 0xffu);
+        for (size_t i = 0; i < h_ssm_src.size(); ++i) h_ssm_src[i] = 0.25f * (float)((int)i - 64);
+        for (size_t i = 0; i < h_mtp_src.size(); ++i) h_mtp_src[i] = (uint16_t)(0x3c00u + (i & 0x3fu));
+
+        uint8_t *d_s0_idx = nullptr, *d_s1_idx = nullptr, *d_pool_idx = nullptr;
+        uint8_t *d_s0_kv = nullptr, *d_s1_kv = nullptr, *d_pool_kv = nullptr;
+        float *d_s0_ssm = nullptr, *d_s1_ssm = nullptr, *d_snap_ssm = nullptr;
+        uint16_t *d_s0_mtp = nullptr, *d_s1_mtp = nullptr, *d_snap_mtp = nullptr;
+        CHECK_HIP(hipMalloc(&d_s0_idx, slot_idx_bytes));
+        CHECK_HIP(hipMalloc(&d_s1_idx, slot_idx_bytes));
+        CHECK_HIP(hipMalloc(&d_pool_idx, (size_t)pool_blocks * blk_idx_bytes));
+        CHECK_HIP(hipMalloc(&d_s0_kv, slot_kv_bytes));
+        CHECK_HIP(hipMalloc(&d_s1_kv, slot_kv_bytes));
+        CHECK_HIP(hipMalloc(&d_pool_kv, (size_t)pool_blocks * blk_kv_bytes));
+        CHECK_HIP(hipMalloc(&d_s0_ssm, gdp_ssm_bytes));
+        CHECK_HIP(hipMalloc(&d_s1_ssm, gdp_ssm_bytes));
+        CHECK_HIP(hipMalloc(&d_snap_ssm, gdp_ssm_bytes));
+        CHECK_HIP(hipMalloc(&d_s0_mtp, mtp_h_bytes));
+        CHECK_HIP(hipMalloc(&d_s1_mtp, mtp_h_bytes));
+        CHECK_HIP(hipMalloc(&d_snap_mtp, mtp_h_bytes));
+
+        CHECK_HIP(hipMemcpy(d_s0_idx, h_idx_src.data(), slot_idx_bytes, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_s0_kv, h_kv_src.data(), slot_kv_bytes, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_s0_ssm, h_ssm_src.data(), gdp_ssm_bytes, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_s0_mtp, h_mtp_src.data(), mtp_h_bytes, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemset(d_s1_idx, 0, slot_idx_bytes));
+        CHECK_HIP(hipMemset(d_s1_kv, 0, slot_kv_bytes));
+        CHECK_HIP(hipMemset(d_s1_ssm, 0, gdp_ssm_bytes));
+        CHECK_HIP(hipMemset(d_s1_mtp, 0, mtp_h_bytes));
+
+        hipStream_t st = nullptr;
+        CHECK_HIP(hipStreamCreate(&st));
+        for (int b = 0; b < n_blocks; ++b) {
+            int32_t phys = slot0_blks[(size_t)b];
+            CHECK_HIP(hipMemcpyAsync(d_pool_idx + (size_t)phys * blk_idx_bytes,
+                                     d_s0_idx + (size_t)b * blk_idx_bytes,
+                                     blk_idx_bytes, hipMemcpyDeviceToDevice, st));
+            CHECK_HIP(hipMemcpyAsync(d_pool_kv + (size_t)phys * blk_kv_bytes,
+                                     d_s0_kv + (size_t)b * blk_kv_bytes,
+                                     blk_kv_bytes, hipMemcpyDeviceToDevice, st));
+        }
+        CHECK_HIP(hipMemcpyAsync(d_snap_ssm, d_s0_ssm, gdp_ssm_bytes, hipMemcpyDeviceToDevice, st));
+        CHECK_HIP(hipMemcpyAsync(d_snap_mtp, d_s0_mtp, mtp_h_bytes, hipMemcpyDeviceToDevice, st));
+        CHECK_HIP(hipStreamSynchronize(st));
+
+        int32_t pub_sid = pc.publish_prefix(prompt, n_blocks, slot0_blks, sid);
+        ink::PrefixMatch m = pc.acquire_prefix(prompt);
+        bool match_ok = (pub_sid == sid) && (m.hit_tokens == n_blocks * ink::kKvBlockSize) &&
+                        (m.snap_id == sid) && ((int)m.phys_blocks.size() == n_blocks);
+        if (match_ok) {
+            for (int b = 0; b < n_blocks; ++b) {
+                int32_t phys = m.phys_blocks[(size_t)b];
+                CHECK_HIP(hipMemcpyAsync(d_s1_idx + (size_t)b * blk_idx_bytes,
+                                         d_pool_idx + (size_t)phys * blk_idx_bytes,
+                                         blk_idx_bytes, hipMemcpyDeviceToDevice, st));
+                CHECK_HIP(hipMemcpyAsync(d_s1_kv + (size_t)b * blk_kv_bytes,
+                                         d_pool_kv + (size_t)phys * blk_kv_bytes,
+                                         blk_kv_bytes, hipMemcpyDeviceToDevice, st));
+            }
+            CHECK_HIP(hipMemcpyAsync(d_s1_ssm, d_snap_ssm, gdp_ssm_bytes, hipMemcpyDeviceToDevice, st));
+            CHECK_HIP(hipMemcpyAsync(d_s1_mtp, d_snap_mtp, mtp_h_bytes, hipMemcpyDeviceToDevice, st));
+            CHECK_HIP(hipStreamSynchronize(st));
+        }
+        pc.release_snapshot_pin(m.snap_id);
+
+        std::vector<uint8_t> h_idx_dst(slot_idx_bytes);
+        std::vector<uint8_t> h_kv_dst(slot_kv_bytes);
+        std::vector<float> h_ssm_dst(256u);
+        std::vector<uint16_t> h_mtp_dst(128u);
+        CHECK_HIP(hipMemcpy(h_idx_dst.data(), d_s1_idx, slot_idx_bytes, hipMemcpyDeviceToHost));
+        CHECK_HIP(hipMemcpy(h_kv_dst.data(), d_s1_kv, slot_kv_bytes, hipMemcpyDeviceToHost));
+        CHECK_HIP(hipMemcpy(h_ssm_dst.data(), d_s1_ssm, gdp_ssm_bytes, hipMemcpyDeviceToHost));
+        CHECK_HIP(hipMemcpy(h_mtp_dst.data(), d_s1_mtp, mtp_h_bytes, hipMemcpyDeviceToHost));
+
+        bool roundtrip_ok = match_ok &&
+                            (h_idx_dst == h_idx_src) &&
+                            (h_kv_dst == h_kv_src) &&
+                            (h_ssm_dst == h_ssm_src) &&
+                            (h_mtp_dst == h_mtp_src);
+        check_true("nemochonk_rocm_radix_prefix_snapshot_roundtrip", roundtrip_ok);
+
+        CHECK_HIP(hipStreamDestroy(st));
+        CHECK_HIP(hipFree(d_s0_idx)); CHECK_HIP(hipFree(d_s1_idx)); CHECK_HIP(hipFree(d_pool_idx));
+        CHECK_HIP(hipFree(d_s0_kv)); CHECK_HIP(hipFree(d_s1_kv)); CHECK_HIP(hipFree(d_pool_kv));
+        CHECK_HIP(hipFree(d_s0_ssm)); CHECK_HIP(hipFree(d_s1_ssm)); CHECK_HIP(hipFree(d_snap_ssm));
+        CHECK_HIP(hipFree(d_s0_mtp)); CHECK_HIP(hipFree(d_s1_mtp)); CHECK_HIP(hipFree(d_snap_mtp));
     }
 
     printf("=== Summary: %d PASS, %d FAIL ===\n", g_pass, g_fail);

@@ -1264,6 +1264,52 @@ inline NemoChonkMetalPrefixCachePlan nemochonk_plan_metal_prefix_cache(
     return out;
 }
 
+inline size_t nemochonk_rocm_free_budget_bytes(
+    size_t vram_budget_b,
+    size_t accounted_alloc_b,
+    bool is_integrated,
+    size_t post_vram_free_b,
+    bool has_env_budget_override) {
+    const size_t budget_rem = (vram_budget_b > accounted_alloc_b) ? (vram_budget_b - accounted_alloc_b) : 0u;
+    if (is_integrated) {
+        return budget_rem;
+    }
+    if (has_env_budget_override) {
+        return std::min(post_vram_free_b, budget_rem);
+    }
+    return post_vram_free_b;
+}
+
+inline NemoChonkMetalPrefixCachePlan nemochonk_plan_rocm_prefix_cache(
+    const NemoChonkConfig& cfg,
+    int max_seq_len,
+    int max_slots,
+    int kv_block_size,
+    size_t idx_row_bytes,
+    size_t kv_row_bytes,
+    bool mtp_loaded,
+    size_t df2_snap_bytes,
+    size_t free_budget_bytes,
+    bool cold_moe_active,
+    bool prefix_cache_enabled = true,
+    int env_prefix_cache = -1,
+    int env_snapshots = -1,
+    double env_prefix_gb = -1.0) {
+    if (!prefix_cache_enabled || env_prefix_cache == 0) {
+        return {};
+    }
+    NemoChonkMetalPrefixCachePlan plan = nemochonk_plan_metal_prefix_cache(
+        cfg, max_seq_len, max_slots, kv_block_size, idx_row_bytes, kv_row_bytes,
+        mtp_loaded, df2_snap_bytes, free_budget_bytes, cold_moe_active,
+        env_snapshots, env_prefix_gb);
+    const int blocks_per_seq = (kv_block_size > 0 && max_seq_len > 0)
+        ? ((max_seq_len + kv_block_size - 1) / kv_block_size) : 0;
+    if (plan.num_kv_blocks < blocks_per_seq) {
+        return {};
+    }
+    return plan;
+}
+
 struct NemoChonkMtpExpertPlan {
     int num_experts = 0;
     int e_start = 0;

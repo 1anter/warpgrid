@@ -922,6 +922,7 @@ int main(int argc, char** argv) {
     bool profile_mode = false;
     bool no_gemv = false;
     bool no_graph = false;
+    bool no_prefix_cache = false;
     bool head_nvfp4 = false;
     [[maybe_unused]] bool head_screen = false;
     [[maybe_unused]] bool head_screen_offload = false;
@@ -1188,6 +1189,7 @@ int main(int argc, char** argv) {
         else if (a == "--prompt" && i + 1 < argc) bench_prompt = argv[++i];
         else if (a == "--no-gemv") no_gemv = true;
         else if (a == "--no-graph") no_graph = true;
+        else if (a == "--no-prefix-cache") no_prefix_cache = true;
         else if (a == "--kv-budget-gb" && i + 1 < argc) kv_budget_gb = std::stod(argv[++i]);
         else if (a == "--dspark-conf" && i + 1 < argc) {
             std::string v = argv[++i];
@@ -2474,6 +2476,7 @@ int main(int argc, char** argv) {
             nmodel.draft_nvfp4 = draft_nvfp4;
             nmodel.spec_ngram = spec_ngram;
             nmodel.use_cuda_graph = !no_graph;
+            nmodel.prefix_cache_enabled = !no_prefix_cache;
             nmodel.reap_profile_enabled = reap_profile_enabled;
             nmodel.reap_profile_out = reap_profile_out;
 #if defined(WARPGRID_METAL)
@@ -2627,6 +2630,7 @@ int main(int argc, char** argv) {
             nmodel.draft_nvfp4 = draft_nvfp4;
             nmodel.spec_ngram = spec_ngram;
             nmodel.use_cuda_graph = !no_graph;
+            nmodel.prefix_cache_enabled = !no_prefix_cache;
             nmodel.reap_profile_enabled = reap_profile_enabled;
             nmodel.reap_profile_out = reap_profile_out;
 #ifdef WARPGRID_ROCM
@@ -3162,7 +3166,7 @@ int main(int argc, char** argv) {
             }
 #if defined(WARPGRID_NO_CUDA)
             (void)served_name; (void)port; (void)max_chunk_explicit; (void)max_slots_explicit; (void)no_gemv;
-            (void)no_graph; (void)head_nvfp4; (void)draft_nvfp4; (void)dense_nvfp4; (void)moe_nvfp4;
+            (void)no_graph; (void)no_prefix_cache; (void)head_nvfp4; (void)draft_nvfp4; (void)dense_nvfp4; (void)moe_nvfp4;
             (void)local_kv_fp8; (void)low_mem; (void)disable_vision; (void)hybrid_moe; (void)no_hybrid_moe;
             (void)vram_budget_gb; (void)ram_budget_gb; (void)hicache_ram_gb; (void)cpu_moe_max_m; (void)ssd_cache_dir; (void)ssd_cache_gb;
             (void)kv_budget_gb; (void)draft_vocab_file; (void)dflash2_dir; (void)dump_imatrix_path; (void)calib_file;

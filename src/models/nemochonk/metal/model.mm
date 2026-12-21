@@ -3754,9 +3754,11 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
             }
             const size_t free_budget_bytes = (safe_budget > impl->total_alloc_bytes)
                 ? (safe_budget - impl->total_alloc_bytes) : 0u;
-            int env_snaps = -1;
-            if (const char* ev = std::getenv("WARPGRID_NC_SNAPSHOTS"); ev) {
-                env_snaps = std::max(0, std::atoi(ev));
+            int env_snaps = prefix_cache_enabled ? -1 : 0;
+            if (prefix_cache_enabled) {
+                if (const char* ev = std::getenv("WARPGRID_NC_SNAPSHOTS"); ev) {
+                    env_snaps = std::max(0, std::atoi(ev));
+                }
             }
             double env_prefix_gb = -1.0;
             if (const char* ev = std::getenv("WARPGRID_NC_PREFIX_GB"); ev) {

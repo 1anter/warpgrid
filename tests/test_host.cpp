@@ -30437,6 +30437,85 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(model->forward_logits_decode_calls.load() > 0);
         EXPECT_TRUE(model->verify_after_close_calls.load() > 0);
     });
+    run_test("nemochonk_rocm_free_budget_and_prefix_cache_plan", []() {
+        constexpr size_t kGiB = 1024ull * 1024ull * 1024ull;
+
+        const size_t strix_budget = 117ull * kGiB + 655ull * 1024ull * 1024ull;
+        const size_t strix_alloc = 95ull * kGiB;
+        const size_t strix_free = ink::nemochonk_rocm_free_budget_bytes(
+            strix_budget, strix_alloc, true, 1ull * kGiB, false);
+        EXPECT_EQ(strix_free, strix_budget - strix_alloc);
+
+        EXPECT_EQ(ink::nemochonk_rocm_free_budget_bytes(
+            strix_budget, strix_budget + kGiB, true, 1ull * kGiB, false), 0u);
+
+        const size_t mi350x_free = ink::nemochonk_rocm_free_budget_bytes(
+            288ull * kGiB, 140ull * kGiB, false, 146ull * kGiB, false);
+        EXPECT_EQ(mi350x_free, 146ull * kGiB);
+
+        const size_t mi350x_ovr = ink::nemochonk_rocm_free_budget_bytes(
+            180ull * kGiB, 140ull * kGiB, false, 146ull * kGiB, true);
+        EXPECT_EQ(mi350x_ovr, 40ull * kGiB);
+
+        ink::NemoChonkConfig nc;
+        nc.dim = 3072;
+        nc.head_dim = 256;
+        nc.n_heads = 16;
+        nc.n_kv_heads = 1;
+        nc.hybrid_layer_pattern =
+            "M-M-M-M-*M-M-M-M-*M-M-M-M-*M-M-M-M-*M-M-M-M-*M-M-M-M-*M-M-M-M-*M-M-M-M-*";
+        nc.gdp.n_qk_heads = 24;
+        nc.gdp.n_v_heads = 24;
+        nc.gdp.qk_head_dim = 128;
+        nc.gdp.v_head_dim = 64;
+        nc.gdp.conv_kernel_size = 4;
+        nc.gdp.num_householder = 3;
+        nc.build_block_layout();
+
+        const size_t df2_snap_bytes = 5ull * 2048ull * 512ull * 4ull;
+        const auto plan = ink::nemochonk_plan_rocm_prefix_cache(
+            nc, 65536, 4, ink::kKvBlockSize, 132u, 520u, true, df2_snap_bytes,
+            strix_free, false, true, -1, -1, -1.0);
+        EXPECT_TRUE(plan.one_snap_bytes > df2_snap_bytes);
+        EXPECT_EQ(plan.bytes_per_kv_block,
+                  (size_t)ink::kKvBlockSize * (((size_t)nc.num_dsa_indexers + 1u) * 132u +
+                                               ((size_t)nc.num_dsa_blocks + 1u) * 520u));
+        EXPECT_TRUE(plan.num_snapshots >= 8);
+        EXPECT_TRUE(plan.num_kv_blocks >= 512);
+        EXPECT_TRUE(plan.include_dspark);
+
+        const auto disabled_flag = ink::nemochonk_plan_rocm_prefix_cache(
+            nc, 65536, 4, ink::kKvBlockSize, 132u, 520u, true, df2_snap_bytes,
+            strix_free, false, false, -1, -1, -1.0);
+        EXPECT_EQ(disabled_flag.num_snapshots, 0);
+        EXPECT_EQ(disabled_flag.num_kv_blocks, 0);
+        EXPECT_TRUE(!disabled_flag.include_dspark);
+
+        const auto disabled_env = ink::nemochonk_plan_rocm_prefix_cache(
+            nc, 65536, 4, ink::kKvBlockSize, 132u, 520u, true, df2_snap_bytes,
+            strix_free, false, true, 0, -1, -1.0);
+        EXPECT_EQ(disabled_env.num_snapshots, 0);
+        EXPECT_EQ(disabled_env.num_kv_blocks, 0);
+
+        const auto disabled_snaps = ink::nemochonk_plan_rocm_prefix_cache(
+            nc, 65536, 4, ink::kKvBlockSize, 132u, 520u, true, df2_snap_bytes,
+            strix_free, false, true, -1, 0, -1.0);
+        EXPECT_EQ(disabled_snaps.num_snapshots, 0);
+        EXPECT_EQ(disabled_snaps.num_kv_blocks, 0);
+
+        const auto custom_plan = ink::nemochonk_plan_rocm_prefix_cache(
+            nc, 65536, 4, ink::kKvBlockSize, 132u, 520u, false, 0u,
+            strix_free, false, true, 1, 10, 2.0);
+        EXPECT_EQ(custom_plan.num_snapshots, 10);
+        EXPECT_TRUE(custom_plan.num_kv_blocks >= 1024);
+        EXPECT_TRUE(!custom_plan.include_dspark);
+
+        const auto tight_seq_plan = ink::nemochonk_plan_rocm_prefix_cache(
+            nc, 65536, 8, ink::kKvBlockSize, 132u, 520u, false, 0u,
+            512ull * 1024ull * 1024ull, false, true, -1, -1, -1.0);
+        EXPECT_EQ(tight_seq_plan.num_snapshots, 0);
+        EXPECT_EQ(tight_seq_plan.num_kv_blocks, 0);
+    });
     run_test("dflash2_select_path_host_stochastic_and_min_p", []() {
         const int nd = 2;
         const int top_k = 4;
