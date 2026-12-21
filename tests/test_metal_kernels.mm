@@ -14360,6 +14360,239 @@ int main() {
             EXPECT_TRUE(std::memcmp((const uint8_t*)b_df2_v_cache.contents,
                                     (const uint8_t*)b_df2_v_cache.contents + df2_slot_b, df2_slot_b) == 0);
         });
+        run_test("nemochonk_mtp_chain_accept_rollback_and_nvfp4", []() {
+            id<MTLComputePipelineState> p_accept = g_ctx.pso("nc_mtp_greedy_accept_and_setup");
+            id<MTLComputePipelineState> p_rb = g_ctx.pso("nc_gdp_rollback_from_device");
+            id<MTLComputePipelineState> p_nvfp4 = g_ctx.pso("nc_nvfp4_linear_tiled");
+            EXPECT_TRUE(p_accept != nil);
+            EXPECT_TRUE(p_rb != nil);
+            EXPECT_TRUE(p_nvfp4 != nil);
+            if (!p_accept || !p_rb || !p_nvfp4) return;
+
+            struct AcceptP { uint32_t T; uint32_t next_B; uint32_t D; };
+            struct RbP { uint32_t T; uint32_t conv_elems; uint32_t ssm_elems; };
+            struct LinP { uint32_t M; uint32_t N; uint32_t K; uint32_t out_fp32; uint32_t use_f32_scale; float clamp_relu2_scale; };
+
+            const uint32_t T = 4u, next_B = 3u, D = 64u;
+            id<MTLBuffer> b_tok = g_ctx.buf(T * 4u);
+            id<MTLBuffer> b_arg = g_ctx.buf(T * 4u);
+            id<MTLBuffer> b_pos = g_ctx.buf(4u);
+            id<MTLBuffer> b_vh = g_ctx.buf(T * D * 2u);
+            id<MTLBuffer> b_acc = g_ctx.buf(4u);
+            id<MTLBuffer> b_emit = g_ctx.buf(4u);
+            id<MTLBuffer> b_anc = g_ctx.buf(4u);
+            id<MTLBuffer> b_mpos = g_ctx.buf(next_B * 4u);
+            id<MTLBuffer> b_lh = g_ctx.buf(D * 2u);
+
+            int32_t* tok = (int32_t*)b_tok.contents;
+            int32_t* arg = (int32_t*)b_arg.contents;
+            tok[0] = 10; tok[1] = 20; tok[2] = 30; tok[3] = 40;
+            arg[0] = 20; arg[1] = 99; arg[2] = 77; arg[3] = 88;
+            ((int32_t*)b_pos.contents)[0] = 100;
+            uint16_t* vh = (uint16_t*)b_vh.contents;
+            for (uint32_t t = 0; t < T; ++t) {
+                for (uint32_t d = 0; d < D; ++d) {
+                    vh[t * D + d] = (uint16_t)(0x3F80u + t * 100u + d);
+                }
+            }
+
+            const uint32_t conv_elems = 32u, ssm_elems = 48u;
+            id<MTLBuffer> b_live_c = g_ctx.buf(conv_elems * 2u);
+            id<MTLBuffer> b_ckpt_c = g_ctx.buf(T * conv_elems * 2u);
+            id<MTLBuffer> b_live_s = g_ctx.buf(ssm_elems * 4u);
+            id<MTLBuffer> b_ckpt_s = g_ctx.buf(T * ssm_elems * 4u);
+            for (uint32_t i = 0; i < conv_elems; ++i) ((uint16_t*)b_live_c.contents)[i] = 0xBEEFu;
+            for (uint32_t i = 0; i < ssm_elems; ++i) ((float*)b_live_s.contents)[i] = -999.0f;
+            for (uint32_t t = 0; t < T; ++t) {
+                for (uint32_t i = 0; i < conv_elems; ++i) ((uint16_t*)b_ckpt_c.contents)[t * conv_elems + i] = (uint16_t)(0x1000u + t * 64u + i);
+                for (uint32_t i = 0; i < ssm_elems; ++i) ((float*)b_ckpt_s.contents)[t * ssm_elems + i] = (float)(t * 100u + i);
+            }
+
+            id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            AcceptP ap{T, next_B, D};
+            [enc setComputePipelineState:p_accept];
+            [enc setBuffer:b_tok offset:0 atIndex:0];
+            [enc setBuffer:b_arg offset:0 atIndex:1];
+            [enc setBuffer:b_pos offset:0 atIndex:2];
+            [enc setBuffer:b_vh offset:0 atIndex:3];
+            [enc setBuffer:b_acc offset:0 atIndex:4];
+            [enc setBuffer:b_emit offset:0 atIndex:5];
+            [enc setBuffer:b_anc offset:0 atIndex:6];
+            [enc setBuffer:b_mpos offset:0 atIndex:7];
+            [enc setBuffer:b_lh offset:0 atIndex:8];
+            [enc setBytes:&ap length:sizeof(ap) atIndex:9];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            RbP rp{T, conv_elems, ssm_elems};
+            [enc setComputePipelineState:p_rb];
+            [enc setBuffer:b_acc offset:0 atIndex:0];
+            [enc setBuffer:b_live_c offset:0 atIndex:1];
+            [enc setBuffer:b_ckpt_c offset:0 atIndex:2];
+            [enc setBuffer:b_live_s offset:0 atIndex:3];
+            [enc setBuffer:b_ckpt_s offset:0 atIndex:4];
+            [enc setBytes:&rp length:sizeof(rp) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake((std::max(conv_elems, ssm_elems) + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc endEncoding];
+            EXPECT_TRUE(g_ctx.run_cb(cb));
+
+            EXPECT_TRUE(((int32_t*)b_acc.contents)[0] == 1);
+            EXPECT_TRUE(((int32_t*)b_emit.contents)[0] == 2);
+            EXPECT_TRUE(((int32_t*)b_anc.contents)[0] == 99);
+            EXPECT_TRUE(((int32_t*)b_mpos.contents)[0] == 101);
+            EXPECT_TRUE(((int32_t*)b_mpos.contents)[1] == 102);
+            EXPECT_TRUE(((int32_t*)b_mpos.contents)[2] == 103);
+            for (uint32_t d = 0; d < D; ++d) {
+                EXPECT_TRUE(((uint16_t*)b_lh.contents)[d] == vh[1u * D + d]);
+            }
+            for (uint32_t i = 0; i < conv_elems; ++i) {
+                EXPECT_TRUE(((uint16_t*)b_live_c.contents)[i] == (uint16_t)(0x1000u + 64u + i));
+            }
+            for (uint32_t i = 0; i < ssm_elems; ++i) {
+                EXPECT_TRUE(std::fabs(((float*)b_live_s.contents)[i] - (float)(100u + i)) < 1e-6f);
+            }
+
+            arg[0] = 20; arg[1] = 30; arg[2] = 40; arg[3] = 55;
+            for (uint32_t i = 0; i < conv_elems; ++i) ((uint16_t*)b_live_c.contents)[i] = 0xCAFEu;
+            for (uint32_t i = 0; i < ssm_elems; ++i) ((float*)b_live_s.contents)[i] = 777.0f;
+            cb = [g_ctx.q commandBuffer];
+            enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:p_accept];
+            [enc setBuffer:b_tok offset:0 atIndex:0];
+            [enc setBuffer:b_arg offset:0 atIndex:1];
+            [enc setBuffer:b_pos offset:0 atIndex:2];
+            [enc setBuffer:b_vh offset:0 atIndex:3];
+            [enc setBuffer:b_acc offset:0 atIndex:4];
+            [enc setBuffer:b_emit offset:0 atIndex:5];
+            [enc setBuffer:b_anc offset:0 atIndex:6];
+            [enc setBuffer:b_mpos offset:0 atIndex:7];
+            [enc setBuffer:b_lh offset:0 atIndex:8];
+            [enc setBytes:&ap length:sizeof(ap) atIndex:9];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc setComputePipelineState:p_rb];
+            [enc setBuffer:b_acc offset:0 atIndex:0];
+            [enc setBuffer:b_live_c offset:0 atIndex:1];
+            [enc setBuffer:b_ckpt_c offset:0 atIndex:2];
+            [enc setBuffer:b_live_s offset:0 atIndex:3];
+            [enc setBuffer:b_ckpt_s offset:0 atIndex:4];
+            [enc setBytes:&rp length:sizeof(rp) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake((std::max(conv_elems, ssm_elems) + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc endEncoding];
+            EXPECT_TRUE(g_ctx.run_cb(cb));
+            EXPECT_TRUE(((int32_t*)b_acc.contents)[0] == 3);
+            EXPECT_TRUE(((int32_t*)b_emit.contents)[0] == 4);
+            EXPECT_TRUE(((int32_t*)b_anc.contents)[0] == 55);
+            EXPECT_TRUE(((uint16_t*)b_live_c.contents)[0] == 0xCAFEu);
+            EXPECT_TRUE(std::fabs(((float*)b_live_s.contents)[0] - 777.0f) < 1e-6f);
+
+            const uint32_t M = 5u, N = 16u, K = 64u;
+            id<MTLBuffer> b_x = g_ctx.buf(M * K * 2u);
+            id<MTLBuffer> b_wp = g_ctx.buf(N * (K / 2u));
+            id<MTLBuffer> b_ws = g_ctx.buf(N * (K / 16u));
+            id<MTLBuffer> b_ybf = g_ctx.buf(M * N * 2u);
+            id<MTLBuffer> b_yf32 = g_ctx.buf(M * N * 4u);
+            std::vector<float> xf(M * K), wf(N * K);
+            std::vector<uint16_t> xbf(M * K), wbf(N * K);
+            for (uint32_t i = 0; i < M * K; ++i) {
+                xf[i] = std::cos((float)i * 0.13f);
+                uint32_t u = 0; std::memcpy(&u, &xf[i], 4);
+                xbf[i] = (uint16_t)(u >> 16);
+                u = (uint32_t)xbf[i] << 16; std::memcpy(&xf[i], &u, 4);
+            }
+            for (uint32_t i = 0; i < N * K; ++i) {
+                wf[i] = std::sin((float)i * 0.07f) * 1.5f;
+                uint32_t u = 0; std::memcpy(&u, &wf[i], 4);
+                wbf[i] = (uint16_t)(u >> 16);
+                u = (uint32_t)wbf[i] << 16; std::memcpy(&wf[i], &u, 4);
+            }
+            std::memcpy(b_x.contents, xbf.data(), M * K * 2u);
+            static constexpr float kE2M1[16] = {
+                0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+                -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+            };
+            uint8_t* wp = (uint8_t*)b_wp.contents;
+            uint8_t* ws = (uint8_t*)b_ws.contents;
+            for (uint32_t n = 0; n < N; ++n) {
+                for (uint32_t blk = 0; blk < K / 16u; ++blk) {
+                    float amax = 0.0f;
+                    for (uint32_t j = 0; j < 16u; ++j) amax = std::max(amax, std::fabs(wf[n * K + blk * 16u + j]));
+                    float sc = (amax > 0.0f) ? (amax / 6.0f) : 0.0f;
+                    uint8_t sb = 0u;
+                    if (sc > 0.0f) {
+                        int exp = 0;
+                        float mant = std::frexp(sc, &exp);
+                        float m = mant * 2.0f;
+                        int e = exp - 1 + 7;
+                        if (e <= 0) {
+                            int qm = (int)std::lround(sc * 512.0f);
+                            sb = (uint8_t)std::clamp(qm, 1, 7);
+                        } else if (e >= 15) {
+                            sb = 0x7Eu;
+                        } else {
+                            int qm = (int)std::lround((m - 1.0f) * 8.0f);
+                            if (qm >= 8) { qm = 0; ++e; }
+                            sb = (e >= 15) ? 0x7Eu : (uint8_t)((e << 3) | (qm & 7));
+                        }
+                    }
+                    ws[n * (K / 16u) + blk] = sb;
+                    int e = (sb >> 3) & 0xF;
+                    int m = sb & 0x7;
+                    float sc_q = (e == 0) ? std::ldexp((float)m, -9) : std::ldexp(1.0f + (float)m / 8.0f, e - 7);
+                    float inv_sc = (sc_q > 0.0f) ? (1.0f / sc_q) : 0.0f;
+                    for (uint32_t j = 0; j < 16u; j += 2u) {
+                        auto q_nib = [&](float val) -> uint8_t {
+                            float s = val * inv_sc;
+                            uint8_t sign = (s < 0.0f) ? 8u : 0u;
+                            float a = std::fabs(s);
+                            uint8_t mag = 0u;
+                            if (a >= 5.0f) mag = 7u;
+                            else if (a >= 3.5f) mag = 6u;
+                            else if (a >= 2.5f) mag = 5u;
+                            else if (a >= 1.75f) mag = 4u;
+                            else if (a >= 1.25f) mag = 3u;
+                            else if (a >= 0.75f) mag = 2u;
+                            else if (a >= 0.25f) mag = 1u;
+                            return (uint8_t)(sign | mag);
+                        };
+                        uint8_t lo = q_nib(wf[n * K + blk * 16u + j]);
+                        uint8_t hi = q_nib(wf[n * K + blk * 16u + j + 1u]);
+                        wp[n * (K / 2u) + blk * 8u + (j >> 1u)] = (uint8_t)(lo | (hi << 4));
+                    }
+                }
+            }
+            cb = [g_ctx.q commandBuffer];
+            enc = [cb computeCommandEncoder];
+            LinP lp{M, N, K, 1u, 0u, 0.0f};
+            [enc setComputePipelineState:p_nvfp4];
+            [enc setBuffer:b_x offset:0 atIndex:0];
+            [enc setBuffer:b_wp offset:0 atIndex:1];
+            [enc setBuffer:b_ws offset:0 atIndex:2];
+            [enc setBuffer:b_ybf offset:0 atIndex:3];
+            [enc setBuffer:b_yf32 offset:0 atIndex:4];
+            [enc setBytes:&lp length:sizeof(lp) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake((N + 3u) / 4u, (M + 3u) / 4u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc endEncoding];
+            EXPECT_TRUE(g_ctx.run_cb(cb));
+
+            const float* yf = (const float*)b_yf32.contents;
+            for (uint32_t m = 0; m < M; ++m) {
+                for (uint32_t n = 0; n < N; ++n) {
+                    float ref = 0.0f;
+                    for (uint32_t blk = 0; blk < K / 16u; ++blk) {
+                        uint8_t sb = ws[n * (K / 16u) + blk];
+                        int e = (sb >> 3) & 0xF;
+                        int mb = sb & 0x7;
+                        float sc = (e == 0) ? std::ldexp((float)mb, -9) : std::ldexp(1.0f + (float)mb / 8.0f, e - 7);
+                        for (uint32_t j = 0; j < 16u; ++j) {
+                            uint8_t byte = wp[n * (K / 2u) + blk * 8u + (j >> 1u)];
+                            uint8_t nib = (j & 1u) ? (byte >> 4) : (byte & 0xFu);
+                            ref += xf[m * K + blk * 16u + j] * (kE2M1[nib] * sc);
+                        }
+                    }
+                    EXPECT_TRUE(std::fabs(yf[m * N + n] - ref) < 1e-3f);
+                }
+            }
+        });
         printf("Metal kernel tests: %d passed, %d failed\n", g_passed, g_failed);
         return g_failed == 0 ? 0 : 1;
     }

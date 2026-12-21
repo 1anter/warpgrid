@@ -1443,4 +1443,125 @@ inline int nemochonk_mtp_tree_commit_plan(
     return acc;
 }
 
+inline uint8_t nemochonk_f32_to_e2m1_nibble(float v) {
+    uint8_t sign = (v < 0.0f) ? 8u : 0u;
+    float a = std::fabs(v);
+    uint8_t mag = 0u;
+    if (a >= 5.0f) mag = 7u;
+    else if (a >= 3.5f) mag = 6u;
+    else if (a >= 2.5f) mag = 5u;
+    else if (a >= 1.75f) mag = 4u;
+    else if (a >= 1.25f) mag = 3u;
+    else if (a >= 0.75f) mag = 2u;
+    else if (a >= 0.25f) mag = 1u;
+    return (uint8_t)(sign | mag);
+}
+
+inline void nemochonk_quantize_bf16_to_nvfp4_block16(
+    const uint16_t* bf16_in,
+    uint8_t* packed_out,
+    uint8_t* scale_e4m3_out,
+    int rows,
+    int cols) {
+    if (!bf16_in || !packed_out || !scale_e4m3_out || rows <= 0 || cols <= 0 || (cols % 16) != 0) return;
+    const int n_blk = cols / 16;
+    const int half_c = cols / 2;
+    for (int r = 0; r < rows; ++r) {
+        const uint16_t* src = bf16_in + (size_t)r * (size_t)cols;
+        uint8_t* dst = packed_out + (size_t)r * (size_t)half_c;
+        uint8_t* sc_row = scale_e4m3_out + (size_t)r * (size_t)n_blk;
+        for (int b = 0; b < n_blk; ++b) {
+            float vals[16];
+            float amax = 0.0f;
+            for (int j = 0; j < 16; ++j) {
+                uint32_t u = (uint32_t)src[b * 16 + j] << 16;
+                float f = 0.0f;
+                std::memcpy(&f, &u, sizeof(f));
+                vals[j] = f;
+                float af = std::fabs(f);
+                if (af > amax) amax = af;
+            }
+            uint8_t sb = nemochonk_f32_to_fp8_e4m3(amax / 6.0f);
+            sc_row[b] = sb;
+            float sc_q = nemochonk_fp8_e4m3_to_f32(sb);
+            float inv_sc = (sc_q > 0.0f) ? (1.0f / sc_q) : 0.0f;
+            for (int j = 0; j < 16; j += 2) {
+                uint8_t lo = nemochonk_f32_to_e2m1_nibble(vals[j] * inv_sc);
+                uint8_t hi = nemochonk_f32_to_e2m1_nibble(vals[j + 1] * inv_sc);
+                dst[b * 8 + (j >> 1)] = (uint8_t)(lo | (hi << 4));
+            }
+        }
+    }
+}
+
+inline void nemochonk_quantize_bf16_to_mxfp4_block32(
+    const uint16_t* bf16_in,
+    uint8_t* packed_out,
+    uint8_t* scale_e8m0_out,
+    int rows,
+    int cols) {
+    if (!bf16_in || !packed_out || !scale_e8m0_out || rows <= 0 || cols <= 0 || (cols % 32) != 0) return;
+    const int n_blk = cols / 32;
+    const int half_c = cols / 2;
+    for (int r = 0; r < rows; ++r) {
+        const uint16_t* src = bf16_in + (size_t)r * (size_t)cols;
+        uint8_t* dst = packed_out + (size_t)r * (size_t)half_c;
+        uint8_t* sc_row = scale_e8m0_out + (size_t)r * (size_t)n_blk;
+        for (int b = 0; b < n_blk; ++b) {
+            float vals[32];
+            float amax = 0.0f;
+            for (int j = 0; j < 32; ++j) {
+                uint32_t u = (uint32_t)src[b * 32 + j] << 16;
+                float f = 0.0f;
+                std::memcpy(&f, &u, sizeof(f));
+                vals[j] = f;
+                float af = std::fabs(f);
+                if (af > amax) amax = af;
+            }
+            uint8_t e8 = 0u;
+            float inv_sc = 0.0f;
+            if (amax > 0.0f) {
+                int exp_ceil = (int)std::ceil(std::log2(amax / 6.0f));
+                exp_ceil = std::clamp(exp_ceil, -127, 127);
+                e8 = (uint8_t)(exp_ceil + 127);
+                float sc = std::ldexp(1.0f, exp_ceil);
+                inv_sc = 1.0f / sc;
+            }
+            sc_row[b] = e8;
+            for (int j = 0; j < 32; j += 2) {
+                uint8_t lo = nemochonk_f32_to_e2m1_nibble(vals[j] * inv_sc);
+                uint8_t hi = nemochonk_f32_to_e2m1_nibble(vals[j + 1] * inv_sc);
+                dst[b * 16 + (j >> 1)] = (uint8_t)(lo | (hi << 4));
+            }
+        }
+    }
+}
+
+inline void nemochonk_dequant_mxfp8_to_bf16(
+    const uint8_t* fp8_in,
+    const uint8_t* scale_u8,
+    const float* scale_f32,
+    uint16_t* bf16_out,
+    int rows,
+    int cols) {
+    if (!fp8_in || (!scale_u8 && !scale_f32) || !bf16_out || rows <= 0 || cols <= 0 || (cols % 32) != 0) return;
+    const int n_blk = cols / 32;
+    for (int r = 0; r < rows; ++r) {
+        const uint8_t* src = fp8_in + (size_t)r * (size_t)cols;
+        uint16_t* dst = bf16_out + (size_t)r * (size_t)cols;
+        for (int b = 0; b < n_blk; ++b) {
+            float sc = scale_f32
+                ? scale_f32[(size_t)r * (size_t)n_blk + (size_t)b]
+                : std::ldexp(1.0f, (int)scale_u8[(size_t)r * (size_t)n_blk + (size_t)b] - 127);
+            for (int j = 0; j < 32; ++j) {
+                float f = nemochonk_fp8_e4m3_to_f32(src[b * 32 + j]) * sc;
+                uint32_t u = 0;
+                std::memcpy(&u, &f, sizeof(u));
+                u += 0x7FFFu + ((u >> 16) & 1u);
+                dst[b * 32 + j] = (uint16_t)(u >> 16);
+            }
+        }
+    }
+}
+
 }
