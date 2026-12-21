@@ -413,7 +413,7 @@ public:
     void forward_verify_greedy_slot(const int32_t* h_tokens, int T, int start_pos, int32_t* h_out_tokens, int slot_id);
     bool forward_verify_commit_draft(
         const int32_t* h_verify_in, int T, int start_pos, int next_B,
-        int32_t* h_verify_out, int32_t* h_next_drafts, float* h_next_probs = nullptr, int slot_id = 0);
+        int32_t* h_verify_out, int32_t* h_next_drafts, float* h_next_probs = nullptr, int slot_id = 0) override;
     void rollback_conv_states(int accepted_len, int slot_id = 0) override;
     void commit_dspark_context(int count, int start_pos, int slot_id = 0, int aux_tok_offset = 0) override;
     void commit_dspark_context_batch(const int32_t* counts, const int32_t* start_pos,

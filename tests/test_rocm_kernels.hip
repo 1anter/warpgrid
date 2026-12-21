@@ -7570,11 +7570,7 @@ static void test_rocm_exl3_high_throughput_batched_and_grouped_moe() {
         std::vector<uint16_t> h_in(T * D_lat);
         std::vector<float> h_in_f32(T * D_lat);
         for (size_t i = 0; i < h_in.size(); ++i) {
-<<<<<<< HEAD
-            uint16_t b = ink::exl3_f32_to_bf16_rn_bits(next_f());
-=======
             uint16_t b = ink::exl3_f32_to_bf16_rn_bits(next_f() * 0.5f);
->>>>>>> origin/main
             h_in[i] = b;
             uint32_t u = (uint32_t)b << 16;
             std::memcpy(&h_in_f32[i], &u, 4);
@@ -7621,20 +7617,13 @@ static void test_rocm_exl3_high_throughput_batched_and_grouped_moe() {
         }
         uint16_t* d_in = nullptr;
         int32_t* d_ids = nullptr;
-<<<<<<< HEAD
-        float *d_wts = nullptr, *d_inter = nullptr, *d_out = nullptr;
-=======
         float *d_wts = nullptr, *d_inter = nullptr, *d_out = nullptr, *d_out_t1 = nullptr;
->>>>>>> origin/main
         CHECK_HIP(hipMalloc(&d_in, T * D_lat * 2u));
         CHECK_HIP(hipMalloc(&d_ids, T * top_k * 4u));
         CHECK_HIP(hipMalloc(&d_wts, T * top_k * 4u));
         CHECK_HIP(hipMalloc(&d_inter, T * top_k * I * 4u));
         CHECK_HIP(hipMalloc(&d_out, T * D_lat * 4u));
-<<<<<<< HEAD
-=======
         CHECK_HIP(hipMalloc(&d_out_t1, T * D_lat * 4u));
->>>>>>> origin/main
         CHECK_HIP(hipMemcpy(d_in, h_in.data(), T * D_lat * 2u, hipMemcpyHostToDevice));
         CHECK_HIP(hipMemcpy(d_ids, h_ids.data(), T * top_k * 4u, hipMemcpyHostToDevice));
         CHECK_HIP(hipMemcpy(d_wts, h_wts.data(), T * top_k * 4u, hipMemcpyHostToDevice));
