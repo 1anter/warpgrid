@@ -51,6 +51,7 @@ struct NcIdxScoreParams { uint32_t T; uint32_t start_pos; uint32_t use_dpos; uin
 struct NcIdxTopkParams { uint32_t T; uint32_t start_pos; uint32_t use_dpos; uint32_t is_batch; uint32_t topk; uint32_t max_seq; };
 struct NcKvWriteParams { uint32_t T; uint32_t start_pos; uint32_t use_dpos; uint32_t is_batch; uint32_t head_dim; uint32_t slot_stride; float amax_floor; };
 struct NcSparseMqaParams { uint32_t T; uint32_t n_heads; uint32_t head_dim; uint32_t topk; uint32_t is_batch; uint32_t slot_stride; float scale; };
+struct NcSparseMqaSplitParams { uint32_t T; uint32_t n_heads; uint32_t head_dim; uint32_t topk; uint32_t is_batch; uint32_t slot_stride; float scale; uint32_t num_splits; };
 struct NcRouterParams { uint32_t T; uint32_t E; uint32_t K; float routed_scale; uint32_t has_bias; uint32_t bias_on_logits; };
 struct NcMoeW1Params { uint32_t T; uint32_t K; uint32_t I; uint32_t D_lat; float clamp_scale; };
 struct NcMoeW2Params { uint32_t T; uint32_t K; uint32_t D_lat; uint32_t I; };
@@ -67,6 +68,7 @@ struct NcDf2QkRopeParams { uint32_t start_pos; uint32_t T; uint32_t n_heads; uin
 struct NcDf2RingKvParams { uint32_t T; uint32_t start_pos; uint32_t cap; uint32_t kv_dim; };
 struct NcDf2ConvParams { uint32_t T; uint32_t D; uint32_t group_size; uint32_t kernel_size; uint32_t half_idx; };
 struct NcDf2BlockAttnParams { uint32_t anchor_pos; uint32_t B; uint32_t cap; uint32_t window_size; uint32_t n_heads; uint32_t n_kv_heads; uint32_t head_dim; };
+struct NcDf2BlockAttnSplitParams { uint32_t anchor_pos; uint32_t B; uint32_t cap; uint32_t window_size; uint32_t n_heads; uint32_t n_kv_heads; uint32_t head_dim; uint32_t num_splits; };
 struct NcDf2TopKParams { uint32_t M; uint32_t V; uint32_t K; uint32_t num_splits; };
 struct NcPackQkvgParams { uint32_t T; uint32_t q_dim; uint32_t k_dim; uint32_t v_dim; uint32_t g_dim; };
 struct NcMtpAcceptParams { uint32_t T; uint32_t next_B; uint32_t D; };
@@ -386,6 +388,10 @@ struct NemoChonkModel::Impl {
     id<MTLComputePipelineState> p_df2_store_kv = nil;
     id<MTLComputePipelineState> p_df2_conv = nil;
     id<MTLComputePipelineState> p_df2_attn = nil;
+    id<MTLComputePipelineState> p_df2_attn_sk = nil;
+    id<MTLComputePipelineState> p_df2_attn_red = nil;
+    id<MTLComputePipelineState> p_sparse_mqa_sk = nil;
+    id<MTLComputePipelineState> p_sparse_mqa_red = nil;
     id<MTLComputePipelineState> p_df2_swiglu = nil;
     id<MTLComputePipelineState> p_df2_topk_split = nil;
     id<MTLComputePipelineState> p_df2_topk_merge = nil;
@@ -478,6 +484,8 @@ struct NemoChonkModel::Impl {
     id<MTLBuffer> d_decay = nil;
     id<MTLBuffer> d_beta = nil;
     id<MTLBuffer> d_attn_out = nil;
+    id<MTLBuffer> d_mqa_part_o = nil;
+    id<MTLBuffer> d_mqa_part_ml = nil;
     id<MTLBuffer> d_attn_normed = nil;
     id<MTLBuffer> d_idx_qin = nil;
     id<MTLBuffer> d_idx_q = nil;
@@ -547,6 +555,8 @@ struct NemoChonkModel::Impl {
     id<MTLBuffer> df2_k = nil;
     id<MTLBuffer> df2_v = nil;
     id<MTLBuffer> df2_attn_out = nil;
+    id<MTLBuffer> df2_attn_part_o = nil;
+    id<MTLBuffer> df2_attn_part_ml = nil;
     id<MTLBuffer> df2_proj_out = nil;
     id<MTLBuffer> df2_mlp_g = nil;
     id<MTLBuffer> df2_mlp_u = nil;
@@ -704,6 +714,8 @@ struct NemoChonkModel::Impl {
         p_idx_topk = load_pso("nc_indexer_select_topk");
         p_kv_write = load_pso("nc_kv_fp8_cache_write");
         p_sparse_mqa = load_pso("nc_sparse_mqa_attn");
+        p_sparse_mqa_sk = load_pso("nc_sparse_mqa_attn_splitk");
+        p_sparse_mqa_red = load_pso("nc_sparse_mqa_attn_reduce");
         p_router = load_pso("nc_moe_router_topk");
         p_moe_w1 = load_pso("nc_mxfp4_expert_w1_clamped_relu2");
         p_moe_w2 = load_pso("nc_mxfp4_expert_w2_accum");
@@ -724,6 +736,8 @@ struct NemoChonkModel::Impl {
         p_df2_store_kv = load_pso("nc_df2_store_ring_kv");
         p_df2_conv = load_pso("nc_df2_grouped_dyn_conv");
         p_df2_attn = load_pso("nc_df2_block_attn");
+        p_df2_attn_sk = load_pso("nc_df2_block_attn_splitk");
+        p_df2_attn_red = load_pso("nc_df2_block_attn_reduce");
         p_df2_swiglu = load_pso("nc_df2_swiglu");
         p_df2_topk_split = load_pso("nc_df2_topk_split");
         p_df2_topk_merge = load_pso("nc_df2_topk_merge");
@@ -2183,18 +2197,45 @@ struct NemoChonkModel::Impl {
         [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
         float attn_scale = 1.0f / std::sqrt((float)cfg.head_dim);
-        NcSparseMqaParams atp{
-            (uint32_t)T, (uint32_t)cfg.n_heads, (uint32_t)cfg.head_dim, (uint32_t)idx_topk,
-            is_batch ? 1u : 0u, (uint32_t)kv_cache_slot_bytes, attn_scale
-        };
-        [enc setComputePipelineState:p_sparse_mqa];
-        [enc setBuffer:q_buf offset:q_off atIndex:0];
-        [enc setBuffer:kv_cache offset:kv_off atIndex:1];
-        [enc setBuffer:d_topk_indices offset:0 atIndex:2];
-        [enc setBuffer:d_attn_out offset:0 atIndex:3];
-        [enc setBuffer:(is_batch ? d_batch_slots : dummy_buf) offset:0 atIndex:4];
-        [enc setBytes:&atp length:sizeof(atp) atIndex:5];
-        [enc dispatchThreadgroups:MTLSizeMake(cfg.n_heads, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        if (T <= kMaxVerifyT && idx_topk >= 512 && cfg.head_dim == 256 &&
+            p_sparse_mqa_sk != nil && p_sparse_mqa_red != nil && d_mqa_part_o != nil && d_mqa_part_ml != nil) {
+            const uint32_t mqa_splits = 8u;
+            NcSparseMqaSplitParams atp{
+                (uint32_t)T, (uint32_t)cfg.n_heads, (uint32_t)cfg.head_dim, (uint32_t)idx_topk,
+                is_batch ? 1u : 0u, (uint32_t)kv_cache_slot_bytes, attn_scale, mqa_splits
+            };
+            [enc setComputePipelineState:p_sparse_mqa_sk];
+            [enc setBuffer:q_buf offset:q_off atIndex:0];
+            [enc setBuffer:kv_cache offset:kv_off atIndex:1];
+            [enc setBuffer:d_topk_indices offset:0 atIndex:2];
+            [enc setBuffer:d_mqa_part_o offset:0 atIndex:3];
+            [enc setBuffer:d_mqa_part_ml offset:0 atIndex:4];
+            [enc setBuffer:(is_batch ? d_batch_slots : dummy_buf) offset:0 atIndex:5];
+            [enc setBytes:&atp length:sizeof(atp) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(mqa_splits, (uint32_t)T, ((uint32_t)cfg.n_heads + 15u) / 16u)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+            [enc setComputePipelineState:p_sparse_mqa_red];
+            [enc setBuffer:d_mqa_part_o offset:0 atIndex:0];
+            [enc setBuffer:d_mqa_part_ml offset:0 atIndex:1];
+            [enc setBuffer:d_attn_out offset:0 atIndex:2];
+            [enc setBytes:&atp length:sizeof(atp) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake((uint32_t)cfg.n_heads, (uint32_t)T, 1)
+                threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        } else {
+            NcSparseMqaParams atp{
+                (uint32_t)T, (uint32_t)cfg.n_heads, (uint32_t)cfg.head_dim, (uint32_t)idx_topk,
+                is_batch ? 1u : 0u, (uint32_t)kv_cache_slot_bytes, attn_scale
+            };
+            [enc setComputePipelineState:p_sparse_mqa];
+            [enc setBuffer:q_buf offset:q_off atIndex:0];
+            [enc setBuffer:kv_cache offset:kv_off atIndex:1];
+            [enc setBuffer:d_topk_indices offset:0 atIndex:2];
+            [enc setBuffer:d_attn_out offset:0 atIndex:3];
+            [enc setBuffer:(is_batch ? d_batch_slots : dummy_buf) offset:0 atIndex:4];
+            [enc setBytes:&atp length:sizeof(atp) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(cfg.n_heads, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        }
 
         encode_linear(enc, T, d_attn_out, 0, bw.wo, d_mixer_out, 0, false);
     }
@@ -3038,6 +3079,8 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
             impl->df2_k = impl->alloc_buf((size_t)blk * (size_t)kv_dim * 2u);
             impl->df2_v = impl->alloc_buf((size_t)blk * (size_t)kv_dim * 2u);
             impl->df2_attn_out = impl->alloc_buf((size_t)blk * (size_t)q_dim * 2u);
+            impl->df2_attn_part_o = impl->alloc_buf(32u * (size_t)blk * (size_t)q_dim * sizeof(float));
+            impl->df2_attn_part_ml = impl->alloc_buf(32u * (size_t)blk * (size_t)dc.num_heads * 2u * sizeof(float));
             impl->df2_proj_out = impl->alloc_buf((size_t)blk * (size_t)D * 2u);
             impl->df2_mlp_g = impl->alloc_buf((size_t)blk * (size_t)dc.intermediate_size * 2u);
             impl->df2_mlp_u = impl->alloc_buf((size_t)blk * (size_t)dc.intermediate_size * 2u);
@@ -3213,6 +3256,8 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
         impl->d_decay = impl->alloc_buf((size_t)Tmax * (size_t)cfg.gdp.n_v_heads * 2u);
         impl->d_beta = impl->alloc_buf((size_t)Tmax * (size_t)cfg.gdp.n_v_heads * (size_t)cfg.gdp.num_householder * 2u);
         impl->d_attn_out = impl->alloc_buf((size_t)Tmax * (size_t)std::max(cfg.gdp.out_dim(), cfg.n_heads * cfg.head_dim) * 2u);
+        impl->d_mqa_part_o = impl->alloc_buf(8u * (size_t)kMaxVerifyT * (size_t)cfg.n_heads * (size_t)cfg.head_dim * sizeof(float));
+        impl->d_mqa_part_ml = impl->alloc_buf(8u * (size_t)kMaxVerifyT * (size_t)cfg.n_heads * 2u * sizeof(float));
         impl->d_attn_normed = impl->alloc_buf((size_t)Tmax * (size_t)cfg.gdp.out_dim() * 2u);
 
         int max_idx_h = mtp.loaded ? std::max(cfg.dsa.n_heads, cfg.mtp.dsa_n_heads) : cfg.dsa.n_heads;
@@ -4316,7 +4361,6 @@ int NemoChonkModel::try_draft_tokens(int32_t anchor_tok, int anchor_pos, int num
 
 void NemoChonkModel::draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id,
                                   const DFlash2SelectParams* sel_params, DraftTokenDist* h_out_q) {
-    (void)sel_params;
     if (!impl->df2_loaded) {
         draft_tokens(anchor_tok, anchor_pos, num_draft, h_out_drafts, slot_id);
         if (h_out_q) {
@@ -4400,18 +4444,49 @@ void NemoChonkModel::draft_tokens(int32_t anchor_tok, int anchor_pos, int num_dr
             [enc dispatchThreadgroups:MTLSizeMake((uint32_t)dc.num_kv_heads, B, 1)
                 threadsPerThreadgroup:MTLSizeMake((uint32_t)dc.head_dim, 1, 1)];
 
-            NcDf2BlockAttnParams dap{(uint32_t)anchor_pos, B, l_cap, l_win,
-                                     (uint32_t)dc.num_heads, (uint32_t)dc.num_kv_heads, (uint32_t)dc.head_dim};
-            [enc setComputePipelineState:impl->p_df2_attn];
-            [enc setBuffer:impl->df2_q offset:0 atIndex:0];
-            [enc setBuffer:impl->df2_k offset:0 atIndex:1];
-            [enc setBuffer:impl->df2_v offset:0 atIndex:2];
-            [enc setBuffer:impl->df2_k_cache[(size_t)l] offset:slot_kv_off atIndex:3];
-            [enc setBuffer:impl->df2_v_cache[(size_t)l] offset:slot_kv_off atIndex:4];
-            [enc setBuffer:impl->df2_attn_out offset:0 atIndex:5];
-            [enc setBytes:&dap length:sizeof(dap) atIndex:6];
-            [enc dispatchThreadgroups:MTLSizeMake((uint32_t)dc.num_heads, B, 1)
-                threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            const uint32_t ctx_len = (l_win > 0u) ? std::min((uint32_t)anchor_pos, l_win) : std::min((uint32_t)anchor_pos, l_cap);
+            const uint32_t num_splits = (ctx_len >= 512u && dc.head_dim == 128 &&
+                                         impl->p_df2_attn_sk != nil && impl->p_df2_attn_red != nil &&
+                                         impl->df2_attn_part_o != nil && impl->df2_attn_part_ml != nil)
+                ? std::min<uint32_t>(32u, (ctx_len + 255u) / 256u)
+                : 1u;
+            if (num_splits > 1u) {
+                NcDf2BlockAttnSplitParams dap{(uint32_t)anchor_pos, B, l_cap, l_win,
+                                              (uint32_t)dc.num_heads, (uint32_t)dc.num_kv_heads, (uint32_t)dc.head_dim, num_splits};
+                [enc setComputePipelineState:impl->p_df2_attn_sk];
+                [enc setBuffer:impl->df2_q offset:0 atIndex:0];
+                [enc setBuffer:impl->df2_k_cache[(size_t)l] offset:slot_kv_off atIndex:1];
+                [enc setBuffer:impl->df2_v_cache[(size_t)l] offset:slot_kv_off atIndex:2];
+                [enc setBuffer:impl->df2_attn_part_o offset:0 atIndex:3];
+                [enc setBuffer:impl->df2_attn_part_ml offset:0 atIndex:4];
+                [enc setBytes:&dap length:sizeof(dap) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake((uint32_t)dc.num_kv_heads, num_splits, (B + 3u) / 4u)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                [enc setComputePipelineState:impl->p_df2_attn_red];
+                [enc setBuffer:impl->df2_q offset:0 atIndex:0];
+                [enc setBuffer:impl->df2_k offset:0 atIndex:1];
+                [enc setBuffer:impl->df2_v offset:0 atIndex:2];
+                [enc setBuffer:impl->df2_attn_part_o offset:0 atIndex:3];
+                [enc setBuffer:impl->df2_attn_part_ml offset:0 atIndex:4];
+                [enc setBuffer:impl->df2_attn_out offset:0 atIndex:5];
+                [enc setBytes:&dap length:sizeof(dap) atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake((uint32_t)dc.num_heads, B, 1)
+                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            } else {
+                NcDf2BlockAttnParams dap{(uint32_t)anchor_pos, B, l_cap, l_win,
+                                         (uint32_t)dc.num_heads, (uint32_t)dc.num_kv_heads, (uint32_t)dc.head_dim};
+                [enc setComputePipelineState:impl->p_df2_attn];
+                [enc setBuffer:impl->df2_q offset:0 atIndex:0];
+                [enc setBuffer:impl->df2_k offset:0 atIndex:1];
+                [enc setBuffer:impl->df2_v offset:0 atIndex:2];
+                [enc setBuffer:impl->df2_k_cache[(size_t)l] offset:slot_kv_off atIndex:3];
+                [enc setBuffer:impl->df2_v_cache[(size_t)l] offset:slot_kv_off atIndex:4];
+                [enc setBuffer:impl->df2_attn_out offset:0 atIndex:5];
+                [enc setBytes:&dap length:sizeof(dap) atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake((uint32_t)dc.num_heads, B, 1)
+                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            }
 
             impl->encode_linear(enc, (int)B, impl->df2_attn_out, 0, dlw.o_proj, impl->df2_proj_out, 0, false);
 
@@ -4512,7 +4587,7 @@ void NemoChonkModel::draft_tokens(int32_t anchor_tok, int anchor_pos, int num_dr
 
         dflash2_select_path_host(
             anchor_tok, top_v, top_i, h_sel, pred_cb, succ_cb,
-            nd, dc.selector_rank, dc.selector_top_k, h_out_drafts, h_out_q, &impl->df2_sel_pv);
+            nd, dc.selector_rank, dc.selector_top_k, h_out_drafts, h_out_q, &impl->df2_sel_pv, sel_params);
         for (int pos = nd; pos < num_draft; ++pos) {
             h_out_drafts[pos] = anchor_tok;
             if (h_out_q) {

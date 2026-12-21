@@ -983,6 +983,10 @@ inline std::vector<std::pair<double, int32_t>> build_filtered_distribution(
     }
 
     const double prune_eps = (vocab_size > 1024 && top_k <= 0 && min_p <= 0.0f) ? 1e-9 : 0.0;
+    const bool use_min_p_floor = (min_p > 0.0f) && !(has_bias && bias_val < 0.0f);
+    const float min_p_logit_floor = use_min_p_floor
+        ? (max_l + temp * (static_cast<float>(std::log(std::min(1.0, static_cast<double>(min_p)))) - 1e-4f))
+        : -std::numeric_limits<float>::infinity();
     probs.reserve(vocab_size > 1024 ? 1024 : (size_t)vocab_size);
     double sum = 0.0;
     size_t dp_idx = 0;
@@ -994,6 +998,7 @@ inline std::vector<std::pair<double, int32_t>> build_filtered_distribution(
             v -= dp[dp_idx].second;
             ++dp_idx;
         }
+        if (use_min_p_floor && v < min_p_logit_floor) continue;
         double w = std::exp((double)(v - max_l) * (double)inv_t);
         sum += w;
         if (w > prune_eps) {

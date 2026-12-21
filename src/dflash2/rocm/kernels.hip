@@ -440,6 +440,15 @@ __global__ void topk_f32_kernel(
     }
 }
 
+__device__ __forceinline__ double df2_keyed_uniform01(uint64_t seed, uint32_t pos, uint32_t token_id) {
+    uint64_t x = seed ^ (static_cast<uint64_t>(pos) * 0x9e3779b97f4a7c15ULL) ^
+                 (static_cast<uint64_t>(token_id) * 0xbf58476d1ce4e5b9ULL);
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    uint64_t h = x ^ (x >> 31);
+    return (static_cast<double>(h >> 11) + 0.5) * (1.0 / 9007199254740992.0);
+}
+
 __global__ void select_path_kernel(
     const int32_t* __restrict__ d_anchor_tok,
     const float* __restrict__ top_vals,
@@ -451,13 +460,26 @@ __global__ void select_path_kernel(
     DraftTokenDist* __restrict__ out_q,
     int nd,
     int sel_rank,
-    int top_k) {
+    int top_k,
+    const DFlash2SelectParams* __restrict__ sel_params) {
     __shared__ float pv[1024];
     __shared__ float smem[32];
     __shared__ float scs[64];
+    __shared__ int32_t cids[64];
     __shared__ int32_t pred_tok;
 
     const bool use_selector = (sel_rank > 0 && h_sel != nullptr && pred_cb != nullptr && succ_cb != nullptr);
+    const int cand_k = (top_k < 1) ? 1 : ((top_k > 64) ? 64 : top_k);
+    const float inv_temp = sel_params ? sel_params->inv_temp : 0.0f;
+    const float top_p = sel_params ? sel_params->top_p : 1.0f;
+    const int32_t sp_top_k = sel_params ? sel_params->top_k : 0;
+    const float min_p = sel_params ? sel_params->min_p : 0.0f;
+    const float softcap = sel_params ? sel_params->softcap : 0.0f;
+    const float inv_cap = (softcap > 0.0f) ? (1.0f / softcap) : 0.0f;
+    const bool use_keyed = sel_params && (sel_params->use_keyed_coupling != 0);
+    const uint64_t keyed_seed = sel_params ? sel_params->keyed_seed : 0ULL;
+    const uint32_t keyed_base_pos = sel_params ? sel_params->keyed_base_pos : 0u;
+
     if (threadIdx.x == 0) pred_tok = *d_anchor_tok;
     __syncthreads();
 
@@ -470,7 +492,7 @@ __global__ void select_path_kernel(
             }
             __syncthreads();
 
-            for (int k = 0; k < top_k; ++k) {
+            for (int k = 0; k < cand_k; ++k) {
                 const int32_t cid = top_ids[(size_t)pos * (size_t)top_k + (size_t)k];
                 const __hip_bfloat16* sr = succ_cb + (size_t)cid * (size_t)sel_rank;
                 float part = 0.0f;
@@ -479,38 +501,145 @@ __global__ void select_path_kernel(
                 }
                 const float corr = df2_block_sum(part, smem);
                 if (threadIdx.x == 0) {
-                    scs[k] = top_vals[(size_t)pos * (size_t)top_k + (size_t)k] + corr;
+                    const float raw = top_vals[(size_t)pos * (size_t)top_k + (size_t)k] + corr;
+                    scs[k] = (softcap > 0.0f) ? (tanhf(raw * inv_cap) * softcap) : raw;
+                    cids[k] = cid;
                 }
                 __syncthreads();
             }
         } else {
-            if (threadIdx.x < top_k) {
-                scs[threadIdx.x] = top_vals[(size_t)pos * (size_t)top_k + (size_t)threadIdx.x];
+            if (threadIdx.x < cand_k) {
+                const float raw = top_vals[(size_t)pos * (size_t)top_k + (size_t)threadIdx.x];
+                scs[threadIdx.x] = (softcap > 0.0f) ? (tanhf(raw * inv_cap) * softcap) : raw;
+                cids[threadIdx.x] = top_ids[(size_t)pos * (size_t)top_k + (size_t)threadIdx.x];
             }
             __syncthreads();
         }
 
         if (threadIdx.x == 0) {
-            float best_s = scs[0];
-            int32_t best_tok = top_ids[(size_t)pos * (size_t)top_k];
-            for (int k = 1; k < top_k; ++k) {
-                if (scs[k] > best_s) {
-                    best_s = scs[k];
-                    best_tok = top_ids[(size_t)pos * (size_t)top_k + (size_t)k];
-                }
-            }
-            out_drafts[pos] = best_tok;
+            float pre_conf = 0.0f;
             if (out_q) {
-                float sum_e = 0.0f;
-                for (int k = 0; k < top_k; ++k) {
-                    sum_e += expf(scs[k] - best_s);
+                float pre_max = scs[0];
+                for (int k = 1; k < cand_k; ++k) {
+                    if (scs[k] > pre_max) pre_max = scs[k];
                 }
-                out_q[pos].count = 1;
-                out_q[pos].ids[0] = best_tok;
-                out_q[pos].probs[0] = 1.0f;
-                out_q[pos].pre_conf = (sum_e > 0.0f) ? (1.0f / sum_e) : 0.0f;
+                const float conf_scale = (inv_temp > 0.0f) ? inv_temp : 1.0f;
+                float pre_sum = 0.0f;
+                for (int k = 0; k < cand_k; ++k) {
+                    pre_sum += expf((scs[k] - pre_max) * conf_scale);
+                }
+                pre_conf = (pre_sum > 0.0f) ? (1.0f / pre_sum) : 0.0f;
             }
-            pred_tok = best_tok;
+
+            if (inv_temp <= 0.0f) {
+                float best_s = scs[0];
+                int32_t best_tok = cids[0];
+                for (int k = 1; k < cand_k; ++k) {
+                    if (scs[k] > best_s || (scs[k] == best_s && cids[k] < best_tok)) {
+                        best_s = scs[k];
+                        best_tok = cids[k];
+                    }
+                }
+                out_drafts[pos] = best_tok;
+                if (out_q) {
+                    out_q[pos].count = 1;
+                    out_q[pos].ids[0] = best_tok;
+                    out_q[pos].probs[0] = 1.0f;
+                    out_q[pos].pre_conf = pre_conf;
+                }
+                pred_tok = best_tok;
+            } else {
+                for (int i = 1; i < cand_k; ++i) {
+                    const float kv = scs[i];
+                    const int32_t ki = cids[i];
+                    int j = i - 1;
+                    while (j >= 0 && (scs[j] < kv || (scs[j] == kv && cids[j] > ki))) {
+                        scs[j + 1] = scs[j];
+                        cids[j + 1] = cids[j];
+                        --j;
+                    }
+                    scs[j + 1] = kv;
+                    cids[j + 1] = ki;
+                }
+                int keep = (cand_k < 16) ? cand_k : 16;
+                if (sp_top_k > 0 && sp_top_k < keep) keep = sp_top_k;
+                const float max_s = scs[0];
+                float sum_w = 0.0f;
+                for (int k = 0; k < keep; ++k) {
+                    scs[k] = expf((scs[k] - max_s) * inv_temp);
+                    sum_w += scs[k];
+                }
+                if (min_p > 0.0f && keep > 1) {
+                    const float thresh = fminf(1.0f, min_p) * scs[0];
+                    int cut = 1;
+                    for (int k = 1; k < keep; ++k) {
+                        if (scs[k] >= thresh) cut = k + 1;
+                        else break;
+                    }
+                    keep = cut;
+                    sum_w = 0.0f;
+                    for (int k = 0; k < keep; ++k) sum_w += scs[k];
+                }
+                if (top_p > 0.0f && top_p < 1.0f && sum_w > 0.0f) {
+                    float cum = 0.0f;
+                    int cut = keep;
+                    for (int k = 0; k < keep; ++k) {
+                        cum += scs[k] / sum_w;
+                        if (cum >= top_p) {
+                            cut = k + 1;
+                            break;
+                        }
+                    }
+                    keep = cut;
+                    sum_w = 0.0f;
+                    for (int k = 0; k < keep; ++k) sum_w += scs[k];
+                }
+                const float inv_sum = (sum_w > 0.0f) ? (1.0f / sum_w) : 1.0f;
+                int32_t chosen = cids[keep - 1];
+                if (use_keyed) {
+                    double best_g = -1e300;
+                    bool found = false;
+                    for (int k = 0; k < keep; ++k) {
+                        const float p = scs[k] * inv_sum;
+                        if (out_q) {
+                            out_q[pos].probs[k] = p;
+                            out_q[pos].ids[k] = cids[k];
+                        }
+                        if (p > 0.0f) {
+                            const double uk = df2_keyed_uniform01(
+                                keyed_seed, keyed_base_pos + static_cast<uint32_t>(pos), static_cast<uint32_t>(cids[k]));
+                            const double g = log(static_cast<double>(p)) - log(-log(uk));
+                            if (!found || g > best_g || (g == best_g && cids[k] < chosen)) {
+                                best_g = g;
+                                chosen = cids[k];
+                                found = true;
+                            }
+                        }
+                    }
+                } else {
+                    const float u = (pos < 16) ? sel_params->u[pos] : 0.5f;
+                    float acc = 0.0f;
+                    bool picked = false;
+                    for (int k = 0; k < keep; ++k) {
+                        const float p = scs[k] * inv_sum;
+                        if (out_q) {
+                            out_q[pos].probs[k] = p;
+                            out_q[pos].ids[k] = cids[k];
+                        }
+                        acc += p;
+                        if (!picked && u < acc) {
+                            chosen = cids[k];
+                            picked = true;
+                        }
+                    }
+                }
+                if (out_q) {
+                    out_q[pos].count = keep;
+                    out_q[pos].pre_conf = pre_conf;
+                }
+                out_drafts[pos] = chosen;
+                pred_tok = chosen;
+            }
         }
         __syncthreads();
     }
@@ -690,10 +819,11 @@ void launch_select_path(
     int nd,
     int sel_rank,
     int top_k,
-    hipStream_t stream) {
+    hipStream_t stream,
+    const DFlash2SelectParams* d_sel_params) {
     hipLaunchKernelGGL(
         select_path_kernel, dim3(1), dim3(256), 0, stream,
-        d_anchor_tok, top_vals, top_ids, h_sel, pred_cb, succ_cb, out_drafts, out_q, nd, sel_rank, top_k);
+        d_anchor_tok, top_vals, top_ids, h_sel, pred_cb, succ_cb, out_drafts, out_q, nd, sel_rank, top_k, d_sel_params);
 }
 
 void launch_gather_rows_u8(

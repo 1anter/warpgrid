@@ -1136,6 +1136,7 @@ class OpenAIServer : public HttpServerBase {
                             sel_p.inv_temp = 1.0f / r->temperature;
                             sel_p.top_p = r->top_p;
                             sel_p.top_k = r->top_k;
+                            sel_p.min_p = r->min_p;
                             sel_p.softcap = model_.cfg.final_logit_softcapping;
                             std::uniform_real_distribution<float> udist(0.0f, 1.0f);
                             for (int j = 0; j < 16; ++j) sel_p.u[j] = udist(r->rng);
@@ -1222,27 +1223,34 @@ class OpenAIServer : public HttpServerBase {
                     sel_p.inv_temp = 1.0f / r->temperature;
                     sel_p.top_p = r->top_p;
                     sel_p.top_k = r->top_k;
+                    sel_p.min_p = r->min_p;
                     sel_p.softcap = model_.cfg.final_logit_softcapping;
                     std::uniform_real_distribution<float> udist(0.0f, 1.0f);
                     for (int j = 0; j < cur_k; ++j) sel_p.u[j] = udist(r->rng);
                     model_.draft_tokens(r->last_tok, r->pos, cur_k, drafts, 0, &sel_p, h_q_dists);
+                    double draft_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t_vcap0).count();
                     if (force_verify_k > 0) {
                         verify_k = std::min(cur_k, force_verify_k);
                     } else if (vcap_enabled && cur_k > 1) {
                         float confs[kMaxDraftTokens];
                         for (int j = 0; j < cur_k; ++j) confs[j] = h_q_dists[j].pre_conf;
-                        verify_k = select_vcap_verify_k(1, cur_k, rem, model_.max_batch_tokens, confs, cur_k, r->pos, model_.tp_size, &vcap_cost_tracker);
+                        verify_k = select_vcap_verify_k(1, cur_k, rem, model_.max_batch_tokens, confs, cur_k, r->pos, model_.tp_size, &vcap_cost_tracker, true, draft_ms);
                     }
-                    q_vec = draft_token_dists_to_vec(h_q_dists, verify_k);
-                    q_ptr = &q_vec;
+                    if (verify_k > 0) {
+                        q_vec = draft_token_dists_to_vec(h_q_dists, verify_k);
+                        q_ptr = &q_vec;
+                    }
                 } else if (is_df2) {
                     model_.draft_tokens(r->last_tok, r->pos, cur_k, drafts, 0, nullptr, h_q_dists);
+                    double draft_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t_vcap0).count();
                     if (force_verify_k > 0) {
                         verify_k = std::min(cur_k, force_verify_k);
                     } else if (vcap_enabled && cur_k > 1) {
                         float confs[kMaxDraftTokens];
                         for (int j = 0; j < cur_k; ++j) confs[j] = h_q_dists[j].pre_conf;
-                        verify_k = select_vcap_verify_k(1, cur_k, rem, model_.max_batch_tokens, confs, cur_k, r->pos, model_.tp_size, &vcap_cost_tracker);
+                        verify_k = select_vcap_verify_k(1, cur_k, rem, model_.max_batch_tokens, confs, cur_k, r->pos, model_.tp_size, &vcap_cost_tracker, true, draft_ms);
                     }
                 } else {
                     if (!need_logits_verify && !r->grammar_active() && r->chain_draft_valid &&
@@ -1453,6 +1461,7 @@ class OpenAIServer : public HttpServerBase {
                             h_sel_params[b].inv_temp = 1.0f / r->temperature;
                             h_sel_params[b].top_p = r->top_p;
                             h_sel_params[b].top_k = r->top_k;
+                            h_sel_params[b].min_p = r->min_p;
                             std::uniform_real_distribution<float> udist(0.0f, 1.0f);
                             for (int j = 0; j < batch_k; ++j) h_sel_params[b].u[j] = udist(r->rng);
                         } else {
@@ -1758,6 +1767,7 @@ class OpenAIServer : public HttpServerBase {
                                                 btok, tb, r->top_k, r->min_p, dp);
                     }
                 };
+                auto t_plain0 = std::chrono::steady_clock::now();
                 if (!any_stochastic && !any_grammar) {
                     model_.forward_batch_decode_greedy(h_toks.data(), h_slots.data(), h_pos.data(), B, h_out.data());
                 } else if constexpr (requires(ModelT& m,
@@ -1799,6 +1809,11 @@ class OpenAIServer : public HttpServerBase {
                         model_.commit_dspark_context(1, h_pos[b], h_slots[b], b);
                         slot_dspark_written[h_slots[b]] = h_pos[b] + 1;
                     }
+                }
+                if (B == 1 && !model_.dflash2_dir.empty()) {
+                    double plain_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t_plain0).count();
+                    vcap_cost_tracker.observe(1, 1, h_pos[0], plain_ms, model_.tp_size);
                 }
 
                 for (int b = B - 1; b >= 0; --b) {

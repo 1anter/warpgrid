@@ -844,6 +844,7 @@ __global__ void select_path_kernel(
     const float inv_temp = sel_params ? sel_params->inv_temp : 0.0f;
     const float top_p = sel_params ? sel_params->top_p : 1.0f;
     const int32_t sp_top_k = sel_params ? sel_params->top_k : 0;
+    const float min_p = sel_params ? sel_params->min_p : 0.0f;
     const float softcap = sel_params ? sel_params->softcap : 0.0f;
     const float inv_cap = (softcap > 0.0f) ? (1.0f / softcap) : 0.0f;
     const bool use_keyed = sel_params && (sel_params->use_keyed_coupling != 0);
@@ -938,6 +939,17 @@ __global__ void select_path_kernel(
                 for (int k = 0; k < keep; ++k) {
                     scs[k] = expf((scs[k] - max_s) * inv_temp);
                     sum_w += scs[k];
+                }
+                if (min_p > 0.0f && keep > 1) {
+                    const float thresh = fminf(1.0f, min_p) * scs[0];
+                    int cut = 1;
+                    for (int k = 1; k < keep; ++k) {
+                        if (scs[k] >= thresh) cut = k + 1;
+                        else break;
+                    }
+                    keep = cut;
+                    sum_w = 0.0f;
+                    for (int k = 0; k < keep; ++k) sum_w += scs[k];
                 }
                 if (top_p > 0.0f && top_p < 1.0f && sum_w > 0.0f) {
                     float cum = 0.0f;
@@ -1067,6 +1079,7 @@ __global__ void select_tree_kernel(
     const float inv_temp = sel_params ? sel_params->inv_temp : 0.0f;
     const float top_p = sel_params ? sel_params->top_p : 1.0f;
     const int32_t sp_top_k = sel_params ? sel_params->top_k : 0;
+    const float min_p = sel_params ? sel_params->min_p : 0.0f;
     const float softcap = sel_params ? sel_params->softcap : 0.0f;
     const float inv_cap = (softcap > 0.0f) ? (1.0f / softcap) : 0.0f;
 
@@ -1183,6 +1196,17 @@ __global__ void select_tree_kernel(
             for (int k = 0; k < keep; ++k) {
                 probs[k] = expf((scs[k] - pre_max) * scale);
                 sum_w += probs[k];
+            }
+            if (inv_temp > 0.0f && min_p > 0.0f && keep > 1) {
+                const float thresh = fminf(1.0f, min_p) * probs[0];
+                int cut = 1;
+                for (int k = 1; k < keep; ++k) {
+                    if (probs[k] >= thresh) cut = k + 1;
+                    else break;
+                }
+                keep = cut;
+                sum_w = 0.0f;
+                for (int k = 0; k < keep; ++k) sum_w += probs[k];
             }
             if (inv_temp > 0.0f && top_p > 0.0f && top_p < 1.0f && sum_w > 0.0f) {
                 float cum = 0.0f;

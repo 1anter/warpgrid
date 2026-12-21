@@ -1507,6 +1507,12 @@ kernel void nc_indexer_score(
     score_scratch[long(t) * long(p.max_seq) + long(j)] = total;
 }
 
+inline uint nc_f32_to_sortable_u32(float v) {
+    if (isnan(v)) return 0u;
+    uint bits = as_type<uint>(v);
+    return (bits & 0x80000000u) ? (~bits) : (bits | 0x80000000u);
+}
+
 kernel void nc_indexer_select_topk(
     device const float* score_scratch [[buffer(0)]],
     device int* topk_indices [[buffer(1)]],
@@ -1529,71 +1535,165 @@ kernel void nc_indexer_select_topk(
     }
 
     device const float* scores = score_scratch + long(t) * long(p.max_seq);
-    threadgroup float s_bounds[3];
-    threadgroup atomic_uint s_count;
+    threadgroup atomic_uint s_hist[2048];
+    threadgroup uint s_block_sum[8];
+    threadgroup uint s_meta[4];
     threadgroup atomic_uint s_write_idx;
-    threadgroup float s_red[32];
 
-    float lo_v = 1e30f;
-    float hi_v = -1e30f;
+    const uint lane = tid & 31u;
+    const uint sg = tid >> 5u;
+
+    for (uint b = tid; b < 2048u; b += tg_size) {
+        atomic_store_explicit(&s_hist[b], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
     for (uint j = tid; j < seq_len; j += tg_size) {
-        float v = scores[j];
-        lo_v = min(lo_v, v);
-        hi_v = max(hi_v, v);
-    }
-
-    uint lane = tid & 31u;
-    uint sg = tid >> 5u;
-    uint n_sg = (tg_size + 31u) >> 5u;
-
-    float w_hi = simd_max(hi_v);
-    if (lane == 0u) s_red[sg] = w_hi;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0u) {
-        float x = (lane < n_sg) ? s_red[lane] : -1e30f;
-        x = simd_max(x);
-        if (lane == 0u) s_bounds[1] = x;
+        uint key = nc_f32_to_sortable_u32(scores[j]);
+        atomic_fetch_add_explicit(&s_hist[key >> 21u], 1u, memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    float w_lo = simd_min(lo_v);
-    if (lane == 0u) s_red[sg] = w_lo;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0u) {
-        float x = (lane < n_sg) ? s_red[lane] : 1e30f;
-        x = simd_min(x);
-        if (lane == 0u) s_bounds[0] = x;
+    uint sg_sum = 0u;
+    uint b_base = sg * 256u;
+    for (uint i = lane; i < 256u; i += 32u) {
+        sg_sum += atomic_load_explicit(&s_hist[b_base + i], memory_order_relaxed);
     }
+    sg_sum = simd_sum(sg_sum);
+    if (lane == 0u) s_block_sum[sg] = sg_sum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    float lo = s_bounds[0];
-    float hi = s_bounds[1];
-    for (uint iter = 0u; iter < 32u; ++iter) {
-        float mid = 0.5f * (lo + hi);
-        if (tid == 0u) atomic_store_explicit(&s_count, 0u, memory_order_relaxed);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        uint local_cnt = 0u;
-        for (uint j = tid; j < seq_len; j += tg_size) {
-            if (scores[j] > mid) ++local_cnt;
-        }
-        uint sg_cnt = simd_sum(local_cnt);
-        if (lane == 0u && sg_cnt > 0u) atomic_fetch_add_explicit(&s_count, sg_cnt, memory_order_relaxed);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        uint total_cnt = atomic_load_explicit(&s_count, memory_order_relaxed);
-        if (total_cnt > p.topk) lo = mid;
-        else hi = mid;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
 
     if (tid == 0u) {
-        s_bounds[2] = hi;
+        uint cum = 0u;
+        int blk = 0;
+        for (int b = 7; b >= 0; --b) {
+            uint cnt = s_block_sum[b];
+            if (cum + cnt >= p.topk) {
+                blk = b;
+                break;
+            }
+            cum += cnt;
+        }
+        uint b1 = uint(blk) * 256u;
+        for (int i = 255; i >= 0; --i) {
+            uint idx = uint(blk) * 256u + uint(i);
+            uint cnt = atomic_load_explicit(&s_hist[idx], memory_order_relaxed);
+            if (cum + cnt >= p.topk) {
+                b1 = idx;
+                break;
+            }
+            cum += cnt;
+        }
+        s_meta[0] = b1;
+        s_meta[1] = cum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint b1 = s_meta[0];
+    const uint above1 = s_meta[1];
+
+    for (uint b = tid; b < 2048u; b += tg_size) {
+        atomic_store_explicit(&s_hist[b], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint j = tid; j < seq_len; j += tg_size) {
+        uint key = nc_f32_to_sortable_u32(scores[j]);
+        if ((key >> 21u) == b1) {
+            atomic_fetch_add_explicit(&s_hist[(key >> 10u) & 2047u], 1u, memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    sg_sum = 0u;
+    for (uint i = lane; i < 256u; i += 32u) {
+        sg_sum += atomic_load_explicit(&s_hist[b_base + i], memory_order_relaxed);
+    }
+    sg_sum = simd_sum(sg_sum);
+    if (lane == 0u) s_block_sum[sg] = sg_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        uint cum = above1;
+        int blk = 0;
+        for (int b = 7; b >= 0; --b) {
+            uint cnt = s_block_sum[b];
+            if (cum + cnt >= p.topk) {
+                blk = b;
+                break;
+            }
+            cum += cnt;
+        }
+        uint b2 = uint(blk) * 256u;
+        for (int i = 255; i >= 0; --i) {
+            uint idx = uint(blk) * 256u + uint(i);
+            uint cnt = atomic_load_explicit(&s_hist[idx], memory_order_relaxed);
+            if (cum + cnt >= p.topk) {
+                b2 = idx;
+                break;
+            }
+            cum += cnt;
+        }
+        s_meta[2] = (b1 << 11u) | b2;
+        s_meta[3] = cum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint thresh_hi = s_meta[2];
+    const uint above2 = s_meta[3];
+
+    for (uint b = tid; b < 1024u; b += tg_size) {
+        atomic_store_explicit(&s_hist[b], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint j = tid; j < seq_len; j += tg_size) {
+        uint key = nc_f32_to_sortable_u32(scores[j]);
+        if ((key >> 10u) == thresh_hi) {
+            atomic_fetch_add_explicit(&s_hist[key & 1023u], 1u, memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    sg_sum = 0u;
+    uint b3_base = sg * 128u;
+    for (uint i = lane; i < 128u; i += 32u) {
+        sg_sum += atomic_load_explicit(&s_hist[b3_base + i], memory_order_relaxed);
+    }
+    sg_sum = simd_sum(sg_sum);
+    if (lane == 0u) s_block_sum[sg] = sg_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        uint cum = above2;
+        int blk = 0;
+        for (int b = 7; b >= 0; --b) {
+            uint cnt = s_block_sum[b];
+            if (cum + cnt >= p.topk) {
+                blk = b;
+                break;
+            }
+            cum += cnt;
+        }
+        uint b3 = uint(blk) * 128u;
+        for (int i = 127; i >= 0; --i) {
+            uint idx = uint(blk) * 128u + uint(i);
+            uint cnt = atomic_load_explicit(&s_hist[idx], memory_order_relaxed);
+            if (cum + cnt >= p.topk) {
+                b3 = idx;
+                break;
+            }
+            cum += cnt;
+        }
+        s_meta[2] = (thresh_hi << 10u) | b3;
         atomic_store_explicit(&s_write_idx, 0u, memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    float thresh = s_bounds[2];
+    const uint thresh_full = s_meta[2];
     for (uint j = tid; j < seq_len; j += tg_size) {
-        if (scores[j] > thresh) {
+        uint key = nc_f32_to_sortable_u32(scores[j]);
+        if (key > thresh_full) {
             uint slot = atomic_fetch_add_explicit(&s_write_idx, 1u, memory_order_relaxed);
             if (slot < p.topk) out[slot] = int(j);
         }
@@ -1602,17 +1702,8 @@ kernel void nc_indexer_select_topk(
 
     if (atomic_load_explicit(&s_write_idx, memory_order_relaxed) < p.topk) {
         for (uint j = tid; j < seq_len; j += tg_size) {
-            if (scores[j] <= thresh && scores[j] >= lo) {
-                uint slot = atomic_fetch_add_explicit(&s_write_idx, 1u, memory_order_relaxed);
-                if (slot < p.topk) out[slot] = int(j);
-            }
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (atomic_load_explicit(&s_write_idx, memory_order_relaxed) < p.topk) {
-        for (uint j = tid; j < seq_len; j += tg_size) {
-            if (scores[j] < lo) {
+            uint key = nc_f32_to_sortable_u32(scores[j]);
+            if (key == thresh_full) {
                 uint slot = atomic_fetch_add_explicit(&s_write_idx, 1u, memory_order_relaxed);
                 if (slot < p.topk) out[slot] = int(j);
             }
@@ -1725,6 +1816,159 @@ kernel void nc_sparse_mqa_attn(
     }
 
     float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+    device bfloat* dst = out + (long(t) * long(p.n_heads) + long(h)) * long(p.head_dim);
+    for (uint i = 0u; i < 8u; ++i) {
+        dst[lane + i * 32u] = bfloat(acc[i] * inv_l);
+    }
+}
+
+struct NcSparseMqaSplitParams {
+    uint T;
+    uint n_heads;
+    uint head_dim;
+    uint topk;
+    uint is_batch;
+    uint slot_stride;
+    float scale;
+    uint num_splits;
+};
+
+kernel void nc_sparse_mqa_attn_splitk(
+    device const bfloat* q [[buffer(0)]],
+    device const uchar* kv_cache [[buffer(1)]],
+    device const int* topk_indices [[buffer(2)]],
+    device float* part_o [[buffer(3)]],
+    device float* part_ml [[buffer(4)]],
+    device const int* d_slots [[buffer(5)]],
+    constant NcSparseMqaSplitParams& p [[buffer(6)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    const uint sp = tgid.x;
+    const uint t = tgid.y;
+    const uint h_base = tgid.z * 16u;
+    if (sp >= p.num_splits || t >= p.T || h_base >= p.n_heads) return;
+
+    const uint sg = tid >> 5u;
+    const uint lane = tid & 31u;
+    const uint h0 = h_base + sg * 4u;
+    const long cache_off = (p.is_batch != 0u) ? (long(d_slots[t]) * long(p.slot_stride)) : 0L;
+    device const int* idx_row = topk_indices + long(t) * long(p.topk);
+
+    float q_reg[4][8];
+    float acc[4][8];
+    float m_i[4];
+    float l_i[4];
+    for (uint g = 0u; g < 4u; ++g) {
+        uint h = h0 + g;
+        m_i[g] = -INFINITY;
+        l_i[g] = 0.0f;
+        if (h < p.n_heads) {
+            device const bfloat* q_row = q + (long(t) * long(p.n_heads) + long(h)) * long(p.head_dim);
+            for (uint i = 0u; i < 8u; ++i) {
+                q_reg[g][i] = float(q_row[lane + i * 32u]);
+                acc[g][i] = 0.0f;
+            }
+        } else {
+            for (uint i = 0u; i < 8u; ++i) {
+                q_reg[g][i] = 0.0f;
+                acc[g][i] = 0.0f;
+            }
+        }
+    }
+
+    const uint chunk = (p.topk + p.num_splits - 1u) / p.num_splits;
+    const uint s_beg = sp * chunk;
+    const uint s_end = min(p.topk, s_beg + chunk);
+
+    threadgroup float s_k[256];
+    threadgroup float s_v[256];
+
+    for (uint step = s_beg; step < s_end; ++step) {
+        int j = idx_row[step];
+        if (j < 0) break;
+        device const uchar* row = kv_cache + cache_off + long(j) * 528L;
+        device const float* scales = reinterpret_cast<device const float*>(row + 512u);
+        s_k[tid] = kNcE4M3Lut[row[tid]] * scales[0];
+        s_k[tid + 128u] = kNcE4M3Lut[row[tid + 128u]] * scales[1];
+        s_v[tid] = kNcE4M3Lut[row[256u + tid]] * scales[2];
+        s_v[tid + 128u] = kNcE4M3Lut[row[384u + tid]] * scales[3];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float kv[8];
+        float vv[8];
+        for (uint i = 0u; i < 8u; ++i) {
+            kv[i] = s_k[lane + i * 32u];
+            vv[i] = s_v[lane + i * 32u];
+        }
+        for (uint g = 0u; g < 4u; ++g) {
+            if (h0 + g >= p.n_heads) break;
+            float dot = 0.0f;
+            for (uint i = 0u; i < 8u; ++i) {
+                dot = fma(q_reg[g][i], kv[i], dot);
+            }
+            float qk = simd_sum(dot) * p.scale;
+            float m_new = max(m_i[g], qk);
+            float alpha = (l_i[g] > 0.0f) ? exp(m_i[g] - m_new) : 0.0f;
+            float pv = exp(qk - m_new);
+            l_i[g] = l_i[g] * alpha + pv;
+            m_i[g] = m_new;
+            for (uint i = 0u; i < 8u; ++i) {
+                acc[g][i] = fma(pv, vv[i], acc[g][i] * alpha);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    for (uint g = 0u; g < 4u; ++g) {
+        uint h = h0 + g;
+        if (h >= p.n_heads) break;
+        long base = (long(sp) * long(p.T) + long(t)) * long(p.n_heads) + long(h);
+        device float* po = part_o + base * long(p.head_dim);
+        for (uint i = 0u; i < 8u; ++i) {
+            po[lane + i * 32u] = acc[g][i];
+        }
+        if (lane == 0u) {
+            part_ml[base * 2L] = m_i[g];
+            part_ml[base * 2L + 1L] = l_i[g];
+        }
+    }
+}
+
+kernel void nc_sparse_mqa_attn_reduce(
+    device const float* part_o [[buffer(0)]],
+    device const float* part_ml [[buffer(1)]],
+    device bfloat* out [[buffer(2)]],
+    constant NcSparseMqaSplitParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint h = tgid.x;
+    const uint t = tgid.y;
+    if (h >= p.n_heads || t >= p.T) return;
+
+    float m_tot = -INFINITY;
+    float l_tot = 0.0f;
+    float acc[8];
+    for (uint i = 0u; i < 8u; ++i) acc[i] = 0.0f;
+
+    for (uint sp = 0u; sp < p.num_splits; ++sp) {
+        long base = (long(sp) * long(p.T) + long(t)) * long(p.n_heads) + long(h);
+        float m_s = part_ml[base * 2L];
+        float l_s = part_ml[base * 2L + 1L];
+        if (l_s <= 0.0f) continue;
+        float m_new = max(m_tot, m_s);
+        float a_old = (l_tot > 0.0f) ? exp(m_tot - m_new) : 0.0f;
+        float a_new = exp(m_s - m_new);
+        l_tot = l_tot * a_old + l_s * a_new;
+        m_tot = m_new;
+        device const float* po = part_o + base * long(p.head_dim);
+        for (uint i = 0u; i < 8u; ++i) {
+            acc[i] = acc[i] * a_old + po[lane + i * 32u] * a_new;
+        }
+    }
+
+    float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
     device bfloat* dst = out + (long(t) * long(p.n_heads) + long(h)) * long(p.head_dim);
     for (uint i = 0u; i < 8u; ++i) {
         dst[lane + i * 32u] = bfloat(acc[i] * inv_l);
@@ -2917,6 +3161,225 @@ kernel void nc_df2_block_attn(
         a1 = a1 * al + pr * float(vp_ptr[lane + 32u]);
         a2 = a2 * al + pr * float(vp_ptr[lane + 64u]);
         a3 = a3 * al + pr * float(vp_ptr[lane + 96u]);
+        m_val = m_new;
+    }
+
+    float inv_l = 1.0f / l_val;
+    device bfloat* op = out + (long(t) * long(p.n_heads) + long(h)) * long(p.head_dim);
+    op[lane] = bfloat(a0 * inv_l);
+    op[lane + 32u] = bfloat(a1 * inv_l);
+    op[lane + 64u] = bfloat(a2 * inv_l);
+    op[lane + 96u] = bfloat(a3 * inv_l);
+}
+
+struct NcDf2BlockAttnSplitParams {
+    uint anchor_pos;
+    uint B;
+    uint cap;
+    uint window_size;
+    uint n_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    uint num_splits;
+};
+
+kernel void nc_df2_block_attn_splitk(
+    device const bfloat* q_blk [[buffer(0)]],
+    device const bfloat* k_cache [[buffer(1)]],
+    device const bfloat* v_cache [[buffer(2)]],
+    device float* part_o [[buffer(3)]],
+    device float* part_ml [[buffer(4)]],
+    constant NcDf2BlockAttnSplitParams& p [[buffer(5)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    const uint kv_h = tgid.x;
+    const uint sp = tgid.y;
+    const uint t_base = tgid.z * 4u;
+    if (kv_h >= p.n_kv_heads || sp >= p.num_splits || t_base >= p.B) return;
+
+    const uint sg = tid >> 5u;
+    const uint lane = tid & 31u;
+    const uint t = t_base + sg;
+    const uint G = p.n_heads / p.n_kv_heads;
+    const float inv_sqrt_d = rsqrt(float(p.head_dim));
+    const long kv_stride = long(p.n_kv_heads) * long(p.head_dim);
+
+    const uint q_pos_min = p.anchor_pos + t_base;
+    uint c_min = (p.window_size > 0u && q_pos_min + 1u > p.window_size) ? (q_pos_min + 1u - p.window_size) : 0u;
+    if (p.anchor_pos > p.cap) c_min = max(c_min, p.anchor_pos - p.cap);
+    const uint c_end = p.anchor_pos;
+    const uint total_ctx = (c_end > c_min) ? (c_end - c_min) : 0u;
+    const uint chunk = (total_ctx + p.num_splits - 1u) / p.num_splits;
+    const uint s_beg = c_min + sp * chunk;
+    const uint s_end = min(c_end, s_beg + chunk);
+
+    uint c_start_t = c_min;
+    if (t < p.B) {
+        uint q_pos_t = p.anchor_pos + t;
+        c_start_t = (p.window_size > 0u && q_pos_t + 1u > p.window_size) ? (q_pos_t + 1u - p.window_size) : 0u;
+        if (p.anchor_pos > p.cap) c_start_t = max(c_start_t, p.anchor_pos - p.cap);
+    }
+
+    threadgroup bfloat s_k[4 * 128];
+    threadgroup bfloat s_v[4 * 128];
+
+    for (uint g_base = 0u; g_base < G; g_base += 4u) {
+        const uint g_cnt = min(4u, G - g_base);
+        float q0[4], q1[4], q2[4], q3[4];
+        float a0[4], a1[4], a2[4], a3[4];
+        float mv[4], lv[4];
+        for (uint g = 0u; g < 4u; ++g) {
+            mv[g] = -INFINITY;
+            lv[g] = 0.0f;
+            a0[g] = 0.0f; a1[g] = 0.0f; a2[g] = 0.0f; a3[g] = 0.0f;
+            if (t < p.B && g < g_cnt) {
+                uint h = kv_h * G + g_base + g;
+                device const bfloat* qp = q_blk + (long(t) * long(p.n_heads) + long(h)) * long(p.head_dim);
+                q0[g] = float(qp[lane]);
+                q1[g] = float(qp[lane + 32u]);
+                q2[g] = float(qp[lane + 64u]);
+                q3[g] = float(qp[lane + 96u]);
+            } else {
+                q0[g] = 0.0f; q1[g] = 0.0f; q2[g] = 0.0f; q3[g] = 0.0f;
+            }
+        }
+
+        uint slot = (s_beg < s_end) ? (s_beg % p.cap) : 0u;
+        for (uint kp_tile = s_beg; kp_tile < s_end; kp_tile += 4u) {
+            const uint n_tile = min(4u, s_end - kp_tile);
+            if (sg < n_tile) {
+                uint r_slot = slot + sg;
+                if (r_slot >= p.cap) r_slot -= p.cap;
+                device const bfloat* kp_ptr = k_cache + long(r_slot) * kv_stride + long(kv_h) * long(p.head_dim);
+                device const bfloat* vp_ptr = v_cache + long(r_slot) * kv_stride + long(kv_h) * long(p.head_dim);
+                uint off = sg * 128u;
+                s_k[off + lane] = kp_ptr[lane];
+                s_k[off + lane + 32u] = kp_ptr[lane + 32u];
+                s_k[off + lane + 64u] = kp_ptr[lane + 64u];
+                s_k[off + lane + 96u] = kp_ptr[lane + 96u];
+                s_v[off + lane] = vp_ptr[lane];
+                s_v[off + lane + 32u] = vp_ptr[lane + 32u];
+                s_v[off + lane + 64u] = vp_ptr[lane + 64u];
+                s_v[off + lane + 96u] = vp_ptr[lane + 96u];
+            }
+            slot += n_tile;
+            if (slot >= p.cap) slot -= p.cap;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (t < p.B) {
+                for (uint u = 0u; u < n_tile; ++u) {
+                    if (kp_tile + u < c_start_t) continue;
+                    uint off = u * 128u;
+                    float k0 = float(s_k[off + lane]);
+                    float k1 = float(s_k[off + lane + 32u]);
+                    float k2 = float(s_k[off + lane + 64u]);
+                    float k3 = float(s_k[off + lane + 96u]);
+                    float v0 = float(s_v[off + lane]);
+                    float v1 = float(s_v[off + lane + 32u]);
+                    float v2 = float(s_v[off + lane + 64u]);
+                    float v3 = float(s_v[off + lane + 96u]);
+                    for (uint g = 0u; g < g_cnt; ++g) {
+                        float dot = fma(q0[g], k0, 0.0f);
+                        dot = fma(q1[g], k1, dot);
+                        dot = fma(q2[g], k2, dot);
+                        dot = fma(q3[g], k3, dot);
+                        dot = simd_sum(dot) * inv_sqrt_d;
+                        float mn = max(mv[g], dot);
+                        float al = (lv[g] > 0.0f) ? exp(mv[g] - mn) : 0.0f;
+                        float pr = exp(dot - mn);
+                        lv[g] = lv[g] * al + pr;
+                        a0[g] = fma(pr, v0, a0[g] * al);
+                        a1[g] = fma(pr, v1, a1[g] * al);
+                        a2[g] = fma(pr, v2, a2[g] * al);
+                        a3[g] = fma(pr, v3, a3[g] * al);
+                        mv[g] = mn;
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        if (t < p.B) {
+            for (uint g = 0u; g < g_cnt; ++g) {
+                uint h = kv_h * G + g_base + g;
+                long base = (long(sp) * long(p.B) + long(t)) * long(p.n_heads) + long(h);
+                device float* po = part_o + base * long(p.head_dim);
+                po[lane] = a0[g];
+                po[lane + 32u] = a1[g];
+                po[lane + 64u] = a2[g];
+                po[lane + 96u] = a3[g];
+                if (lane == 0u) {
+                    part_ml[base * 2L] = mv[g];
+                    part_ml[base * 2L + 1L] = lv[g];
+                }
+            }
+        }
+    }
+}
+
+kernel void nc_df2_block_attn_reduce(
+    device const bfloat* q_blk [[buffer(0)]],
+    device const bfloat* k_blk [[buffer(1)]],
+    device const bfloat* v_blk [[buffer(2)]],
+    device const float* part_o [[buffer(3)]],
+    device const float* part_ml [[buffer(4)]],
+    device bfloat* out [[buffer(5)]],
+    constant NcDf2BlockAttnSplitParams& p [[buffer(6)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint h = tgid.x;
+    const uint t = tgid.y;
+    if (h >= p.n_heads || t >= p.B) return;
+
+    const uint kv_h = h / (p.n_heads / p.n_kv_heads);
+    const float inv_sqrt_d = rsqrt(float(p.head_dim));
+    const long kv_stride = long(p.n_kv_heads) * long(p.head_dim);
+
+    float m_val = -INFINITY;
+    float l_val = 0.0f;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+
+    for (uint sp = 0u; sp < p.num_splits; ++sp) {
+        long base = (long(sp) * long(p.B) + long(t)) * long(p.n_heads) + long(h);
+        float m_s = part_ml[base * 2L];
+        float l_s = part_ml[base * 2L + 1L];
+        if (l_s <= 0.0f) continue;
+        float m_new = max(m_val, m_s);
+        float a_old = (l_val > 0.0f) ? exp(m_val - m_new) : 0.0f;
+        float a_new = exp(m_s - m_new);
+        l_val = l_val * a_old + l_s * a_new;
+        m_val = m_new;
+        device const float* po = part_o + base * long(p.head_dim);
+        a0 = a0 * a_old + po[lane] * a_new;
+        a1 = a1 * a_old + po[lane + 32u] * a_new;
+        a2 = a2 * a_old + po[lane + 64u] * a_new;
+        a3 = a3 * a_old + po[lane + 96u] * a_new;
+    }
+
+    device const bfloat* qp = q_blk + (long(t) * long(p.n_heads) + long(h)) * long(p.head_dim);
+    float q0 = float(qp[lane]);
+    float q1 = float(qp[lane + 32u]);
+    float q2 = float(qp[lane + 64u]);
+    float q3 = float(qp[lane + 96u]);
+
+    for (uint j = 0u; j < p.B; ++j) {
+        device const bfloat* kp_ptr = k_blk + long(j) * kv_stride + long(kv_h) * long(p.head_dim);
+        device const bfloat* vp_ptr = v_blk + long(j) * kv_stride + long(kv_h) * long(p.head_dim);
+        float dot = fma(q0, float(kp_ptr[lane]), 0.0f);
+        dot = fma(q1, float(kp_ptr[lane + 32u]), dot);
+        dot = fma(q2, float(kp_ptr[lane + 64u]), dot);
+        dot = fma(q3, float(kp_ptr[lane + 96u]), dot);
+        dot = simd_sum(dot) * inv_sqrt_d;
+        float m_new = max(m_val, dot);
+        float al = (l_val > 0.0f) ? exp(m_val - m_new) : 0.0f;
+        float pr = exp(dot - m_new);
+        l_val = l_val * al + pr;
+        a0 = fma(pr, float(vp_ptr[lane]), a0 * al);
+        a1 = fma(pr, float(vp_ptr[lane + 32u]), a1 * al);
+        a2 = fma(pr, float(vp_ptr[lane + 64u]), a2 * al);
+        a3 = fma(pr, float(vp_ptr[lane + 96u]), a3 * al);
         m_val = m_new;
     }
 

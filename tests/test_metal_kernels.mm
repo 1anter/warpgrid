@@ -14593,6 +14593,202 @@ int main() {
                 }
             }
         });
+        run_test("nemochonk_df2_block_attn_splitk_and_swa_wrap_parity", []() {
+            auto p_ref = g_ctx.pso("nc_df2_block_attn");
+            auto p_sk = g_ctx.pso("nc_df2_block_attn_splitk");
+            auto p_red = g_ctx.pso("nc_df2_block_attn_reduce");
+            struct RefP { uint32_t anchor_pos, B, cap, window_size, n_heads, n_kv_heads, head_dim; };
+            struct SkP { uint32_t anchor_pos, B, cap, window_size, n_heads, n_kv_heads, head_dim, num_splits; };
+
+            const uint32_t n_heads = 24u, n_kv = 8u, hd = 128u;
+            const uint32_t kv_dim = n_kv * hd;
+            const uint32_t q_dim = n_heads * hd;
+            const uint32_t max_B = 16u, max_cap = 8192u, max_S = 16u;
+
+            id<MTLBuffer> b_q = [g_ctx.dev newBufferWithLength:(size_t)max_B * q_dim * 2u options:MTLResourceStorageModeShared];
+            id<MTLBuffer> b_kb = [g_ctx.dev newBufferWithLength:(size_t)max_B * kv_dim * 2u options:MTLResourceStorageModeShared];
+            id<MTLBuffer> b_vb = [g_ctx.dev newBufferWithLength:(size_t)max_B * kv_dim * 2u options:MTLResourceStorageModeShared];
+            id<MTLBuffer> b_kc = [g_ctx.dev newBufferWithLength:(size_t)max_cap * kv_dim * 2u options:MTLResourceStorageModeShared];
+            id<MTLBuffer> b_vc = [g_ctx.dev newBufferWithLength:(size_t)max_cap * kv_dim * 2u options:MTLResourceStorageModeShared];
+            id<MTLBuffer> b_out_ref = [g_ctx.dev newBufferWithLength:(size_t)max_B * q_dim * 2u options:MTLResourceStorageModeShared];
+            id<MTLBuffer> b_out_sk = [g_ctx.dev newBufferWithLength:(size_t)max_B * q_dim * 2u options:MTLResourceStorageModeShared];
+            id<MTLBuffer> b_po = [g_ctx.dev newBufferWithLength:(size_t)max_S * max_B * q_dim * sizeof(float) options:MTLResourceStorageModeShared];
+            id<MTLBuffer> b_pml = [g_ctx.dev newBufferWithLength:(size_t)max_S * max_B * n_heads * 2u * sizeof(float) options:MTLResourceStorageModeShared];
+
+            auto fill_bf = [](id<MTLBuffer> buf, size_t n, uint32_t seed) {
+                uint16_t* p = (uint16_t*)buf.contents;
+                for (size_t i = 0; i < n; ++i) {
+                    seed = seed * 1664525u + 1013904223u;
+                    float v = ((float)(seed >> 8) / 16777216.0f - 0.5f) * 0.4f;
+                    p[i] = f32_to_bf16(v);
+                }
+            };
+            fill_bf(b_q, (size_t)max_B * q_dim, 11u);
+            fill_bf(b_kb, (size_t)max_B * kv_dim, 22u);
+            fill_bf(b_vb, (size_t)max_B * kv_dim, 33u);
+            fill_bf(b_kc, (size_t)max_cap * kv_dim, 44u);
+            fill_bf(b_vc, (size_t)max_cap * kv_dim, 55u);
+
+            struct Case { uint32_t apos, B, cap, win, S; };
+            Case cases[3] = {
+                {5000u, 4u, 4096u, 4096u, 8u},
+                {8192u, 4u, 8192u, 0u, 16u},
+                {6000u, 16u, 8192u, 0u, 12u}
+            };
+            for (const auto& c : cases) {
+                id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                RefP rp{c.apos, c.B, c.cap, c.win, n_heads, n_kv, hd};
+                [enc setComputePipelineState:p_ref];
+                [enc setBuffer:b_q offset:0 atIndex:0];
+                [enc setBuffer:b_kb offset:0 atIndex:1];
+                [enc setBuffer:b_vb offset:0 atIndex:2];
+                [enc setBuffer:b_kc offset:0 atIndex:3];
+                [enc setBuffer:b_vc offset:0 atIndex:4];
+                [enc setBuffer:b_out_ref offset:0 atIndex:5];
+                [enc setBytes:&rp length:sizeof(rp) atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake(n_heads, c.B, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+                SkP sp{c.apos, c.B, c.cap, c.win, n_heads, n_kv, hd, c.S};
+                [enc setComputePipelineState:p_sk];
+                [enc setBuffer:b_q offset:0 atIndex:0];
+                [enc setBuffer:b_kc offset:0 atIndex:1];
+                [enc setBuffer:b_vc offset:0 atIndex:2];
+                [enc setBuffer:b_po offset:0 atIndex:3];
+                [enc setBuffer:b_pml offset:0 atIndex:4];
+                [enc setBytes:&sp length:sizeof(sp) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(n_kv, c.S, (c.B + 3u) / 4u) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                [enc setComputePipelineState:p_red];
+                [enc setBuffer:b_q offset:0 atIndex:0];
+                [enc setBuffer:b_kb offset:0 atIndex:1];
+                [enc setBuffer:b_vb offset:0 atIndex:2];
+                [enc setBuffer:b_po offset:0 atIndex:3];
+                [enc setBuffer:b_pml offset:0 atIndex:4];
+                [enc setBuffer:b_out_sk offset:0 atIndex:5];
+                [enc setBytes:&sp length:sizeof(sp) atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake(n_heads, c.B, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                [enc endEncoding];
+                EXPECT_TRUE(g_ctx.run_cb(cb));
+
+                const uint16_t* o_ref = (const uint16_t*)b_out_ref.contents;
+                const uint16_t* o_sk = (const uint16_t*)b_out_sk.contents;
+                float max_err = 0.0f;
+                for (size_t i = 0; i < (size_t)c.B * q_dim; ++i) {
+                    max_err = std::max(max_err, std::fabs(bf16_to_f32(o_ref[i]) - bf16_to_f32(o_sk[i])));
+                }
+                EXPECT_TRUE(max_err < 2e-3f);
+            }
+        });
+        run_test("nemochonk_sparse_mqa_splitk_and_radix_topk_parity", []() {
+            auto p_mqa_ref = g_ctx.pso("nc_sparse_mqa_attn");
+            auto p_mqa_sk = g_ctx.pso("nc_sparse_mqa_attn_splitk");
+            auto p_mqa_red = g_ctx.pso("nc_sparse_mqa_attn_reduce");
+            auto p_topk = g_ctx.pso("nc_indexer_select_topk");
+
+            struct MqaRefP { uint32_t T, n_heads, head_dim, topk, is_batch, slot_stride; float scale; };
+            struct MqaSkP { uint32_t T, n_heads, head_dim, topk, is_batch, slot_stride; float scale; uint32_t num_splits; };
+            struct TopkP { uint32_t T, start_pos, use_dpos, is_batch, topk, max_seq; };
+
+            const uint32_t T = 4u, n_heads = 16u, hd = 256u, topk = 2048u, seq_len = 8192u, S = 8u;
+            id<MTLBuffer> b_q = [g_ctx.dev newBufferWithLength:(size_t)T * n_heads * hd * 2u options:MTLResourceStorageModeShared];
+            id<MTLBuffer> b_kv = [g_ctx.dev newBufferWithLength:(size_t)seq_len * 528u options:MTLResourceStorageModeShared];
+            id<MTLBuffer> b_idx = [g_ctx.dev newBufferWithLength:(size_t)T * topk * 4u options:MTLResourceStorageModeShared];
+            id<MTLBuffer> b_o_ref = [g_ctx.dev newBufferWithLength:(size_t)T * n_heads * hd * 2u options:MTLResourceStorageModeShared];
+            id<MTLBuffer> b_o_sk = [g_ctx.dev newBufferWithLength:(size_t)T * n_heads * hd * 2u options:MTLResourceStorageModeShared];
+            id<MTLBuffer> b_po = [g_ctx.dev newBufferWithLength:(size_t)S * T * n_heads * hd * 4u options:MTLResourceStorageModeShared];
+            id<MTLBuffer> b_pml = [g_ctx.dev newBufferWithLength:(size_t)S * T * n_heads * 2u * 4u options:MTLResourceStorageModeShared];
+            id<MTLBuffer> b_dummy = [g_ctx.dev newBufferWithLength:64u options:MTLResourceStorageModeShared];
+            id<MTLBuffer> b_sc = [g_ctx.dev newBufferWithLength:(size_t)T * seq_len * 4u options:MTLResourceStorageModeShared];
+
+            uint32_t seed = 777u;
+            uint16_t* qp = (uint16_t*)b_q.contents;
+            for (size_t i = 0; i < (size_t)T * n_heads * hd; ++i) {
+                seed = seed * 1664525u + 1013904223u;
+                qp[i] = f32_to_bf16(((float)(seed >> 8) / 16777216.0f - 0.5f) * 0.5f);
+            }
+            uint8_t* kvp = (uint8_t*)b_kv.contents;
+            for (uint32_t r = 0; r < seq_len; ++r) {
+                uint8_t* row = kvp + (size_t)r * 528u;
+                for (uint32_t j = 0; j < 512u; ++j) {
+                    seed = seed * 1664525u + 1013904223u;
+                    row[j] = (uint8_t)((seed >> 24) & 0x3Eu);
+                }
+                float* sc = (float*)(row + 512u);
+                sc[0] = 0.02f; sc[1] = 0.02f; sc[2] = 0.02f; sc[3] = 0.02f;
+            }
+            float* scp = (float*)b_sc.contents;
+            for (uint32_t t = 0; t < T; ++t) {
+                for (uint32_t j = 0; j < seq_len; ++j) {
+                    seed = seed * 1664525u + 1013904223u;
+                    scp[(size_t)t * seq_len + j] = ((float)(seed >> 8) / 16777216.0f - 0.5f) * 20.0f;
+                }
+            }
+
+            id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            TopkP tkp{T, seq_len - T, 0u, 0u, topk, seq_len};
+            [enc setComputePipelineState:p_topk];
+            [enc setBuffer:b_sc offset:0 atIndex:0];
+            [enc setBuffer:b_idx offset:0 atIndex:1];
+            [enc setBuffer:b_dummy offset:0 atIndex:2];
+            [enc setBytes:&tkp length:sizeof(tkp) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            MqaRefP mrp{T, n_heads, hd, topk, 0u, seq_len * 528u, 0.0625f};
+            [enc setComputePipelineState:p_mqa_ref];
+            [enc setBuffer:b_q offset:0 atIndex:0];
+            [enc setBuffer:b_kv offset:0 atIndex:1];
+            [enc setBuffer:b_idx offset:0 atIndex:2];
+            [enc setBuffer:b_o_ref offset:0 atIndex:3];
+            [enc setBuffer:b_dummy offset:0 atIndex:4];
+            [enc setBytes:&mrp length:sizeof(mrp) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(n_heads, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+            MqaSkP msp{T, n_heads, hd, topk, 0u, seq_len * 528u, 0.0625f, S};
+            [enc setComputePipelineState:p_mqa_sk];
+            [enc setBuffer:b_q offset:0 atIndex:0];
+            [enc setBuffer:b_kv offset:0 atIndex:1];
+            [enc setBuffer:b_idx offset:0 atIndex:2];
+            [enc setBuffer:b_po offset:0 atIndex:3];
+            [enc setBuffer:b_pml offset:0 atIndex:4];
+            [enc setBuffer:b_dummy offset:0 atIndex:5];
+            [enc setBytes:&msp length:sizeof(msp) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(S, T, (n_heads + 15u) / 16u) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+            [enc setComputePipelineState:p_mqa_red];
+            [enc setBuffer:b_po offset:0 atIndex:0];
+            [enc setBuffer:b_pml offset:0 atIndex:1];
+            [enc setBuffer:b_o_sk offset:0 atIndex:2];
+            [enc setBytes:&msp length:sizeof(msp) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(n_heads, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            [enc endEncoding];
+            EXPECT_TRUE(g_ctx.run_cb(cb));
+
+            const int* idxp = (const int*)b_idx.contents;
+            for (uint32_t t = 0; t < T; ++t) {
+                const uint32_t sl = (seq_len - T) + t + 1u;
+                std::vector<float> sorted_sc(scp + (size_t)t * seq_len, scp + (size_t)t * seq_len + sl);
+                std::nth_element(sorted_sc.begin(), sorted_sc.begin() + topk - 1, sorted_sc.end(), std::greater<float>());
+                const float kth = sorted_sc[topk - 1];
+                std::vector<uint8_t> seen(sl, 0);
+                for (uint32_t k = 0; k < topk; ++k) {
+                    int id = idxp[(size_t)t * topk + k];
+                    EXPECT_TRUE(id >= 0 && (uint32_t)id < sl);
+                    EXPECT_TRUE(seen[(size_t)id] == 0);
+                    seen[(size_t)id] = 1;
+                    EXPECT_TRUE(scp[(size_t)t * seq_len + (size_t)id] >= kth);
+                }
+            }
+
+            const uint16_t* o_ref = (const uint16_t*)b_o_ref.contents;
+            const uint16_t* o_sk = (const uint16_t*)b_o_sk.contents;
+            float max_err = 0.0f;
+            for (size_t i = 0; i < (size_t)T * n_heads * hd; ++i) {
+                max_err = std::max(max_err, std::fabs(bf16_to_f32(o_ref[i]) - bf16_to_f32(o_sk[i])));
+            }
+            EXPECT_TRUE(max_err < 2e-3f);
+        });
         printf("Metal kernel tests: %d passed, %d failed\n", g_passed, g_failed);
         return g_failed == 0 ? 0 : 1;
     }

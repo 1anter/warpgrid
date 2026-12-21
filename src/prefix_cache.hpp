@@ -682,7 +682,9 @@ inline int select_vcap_verify_k(
     int conf_stride,
     int max_seq_pos = 0,
     int tp_size = 1,
-    const VcapCostTracker* cost_tracker = nullptr) {
+    const VcapCostTracker* cost_tracker = nullptr,
+    bool allow_bypass = false,
+    double bypass_overhead_ms = 0.0) {
     if (batch_size <= 0 || max_draft_k <= 0 || min_rem <= 0) return 0;
     int max_fit_l = max_batch_tokens / batch_size;
     if (max_fit_l < 2) return 0;
@@ -691,6 +693,14 @@ inline int select_vcap_verify_k(
 
     double best_rate = -1.0;
     int best_k = 1;
+    if (allow_bypass && batch_size == 1 && cost_tracker != nullptr &&
+        cost_tracker->has_entry(1, 1, max_seq_pos)) {
+        double t1_cost = cost_tracker->cost_ms(1, 1, max_seq_pos, tp_size) + std::max(0.0, bypass_overhead_ms);
+        if (t1_cost > 0.0) {
+            best_rate = 1.0 / t1_cost;
+            best_k = 0;
+        }
+    }
     for (int k = 1; k <= limit; ++k) {
         double expected_toks = 0.0;
         for (int b = 0; b < batch_size; ++b) {

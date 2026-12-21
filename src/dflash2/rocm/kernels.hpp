@@ -130,7 +130,8 @@ void launch_select_path(
     int nd,
     int sel_rank,
     int top_k,
-    hipStream_t stream);
+    hipStream_t stream,
+    const DFlash2SelectParams* d_sel_params = nullptr);
 
 void launch_gather_rows_u8(
     const uint8_t* src,

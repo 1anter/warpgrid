@@ -441,7 +441,7 @@ int DFlash2RocmEngine::draft_tokens(
         } else {
             dflash2_rocm::launch_select_path(
                 d_at, d_top_v, d_top_i, d_h_sel, df2_sel_pred_cb, df2_sel_succ_cb,
-                d_dt, d_qo, nd, cfg.has_candidate_selector ? cfg.selector_rank : 0, cfg.selector_top_k, stream);
+                d_dt, d_qo, nd, cfg.has_candidate_selector ? cfg.selector_rank : 0, cfg.selector_top_k, stream, d_sp);
         }
     };
 

@@ -406,6 +406,7 @@ inline void dflash2_select_path_host(
     const float inv_temp = sel_params ? sel_params->inv_temp : 0.0f;
     const float top_p = sel_params ? sel_params->top_p : 1.0f;
     const int32_t sp_top_k = sel_params ? sel_params->top_k : 0;
+    const float min_p = sel_params ? sel_params->min_p : 0.0f;
     const float softcap = sel_params ? sel_params->softcap : 0.0f;
     const float inv_cap = (softcap > 0.0f) ? (1.0f / softcap) : 0.0f;
     const bool use_keyed = sel_params && (sel_params->use_keyed_coupling != 0);
@@ -494,6 +495,17 @@ inline void dflash2_select_path_host(
         for (int k = 0; k < keep; ++k) {
             scores[(size_t)k] = std::exp((scores[(size_t)k] - max_s) * inv_temp);
             sum_w += scores[(size_t)k];
+        }
+        if (min_p > 0.0f && keep > 1) {
+            const float thresh = std::min(1.0f, min_p) * scores[0];
+            int cut = 1;
+            for (int k = 1; k < keep; ++k) {
+                if (scores[(size_t)k] >= thresh) cut = k + 1;
+                else break;
+            }
+            keep = cut;
+            sum_w = 0.0f;
+            for (int k = 0; k < keep; ++k) sum_w += scores[(size_t)k];
         }
         if (top_p > 0.0f && top_p < 1.0f && sum_w > 0.0f) {
             float cum = 0.0f;

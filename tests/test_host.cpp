@@ -30437,6 +30437,95 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(model->forward_logits_decode_calls.load() > 0);
         EXPECT_TRUE(model->verify_after_close_calls.load() > 0);
     });
+    run_test("dflash2_select_path_host_stochastic_and_min_p", []() {
+        const int nd = 2;
+        const int top_k = 4;
+        const float top_vals[nd * top_k] = {
+            10.0f, 9.0f, 4.0f, 1.0f,
+            8.0f, 7.5f, 2.0f, 0.0f
+        };
+        const int32_t top_ids[nd * top_k] = {
+            100, 101, 102, 103,
+            200, 201, 202, 203
+        };
+        ink::DFlash2SelectParams sp{};
+        sp.inv_temp = 1.0f;
+        sp.top_p = 1.0f;
+        sp.top_k = 0;
+        sp.min_p = 0.05f;
+        sp.softcap = 0.0f;
+        sp.u[0] = 0.99f;
+        sp.u[1] = 0.01f;
+        int32_t drafts[nd] = {};
+        ink::DraftTokenDist q[nd] = {};
+        ink::dflash2_select_path_host(
+            1, top_vals, top_ids, nullptr, nullptr, nullptr,
+            nd, 0, top_k, drafts, q, nullptr, &sp);
+        EXPECT_EQ(q[0].count, 2);
+        EXPECT_EQ(q[0].ids[0], 100);
+        EXPECT_EQ(q[0].ids[1], 101);
+        EXPECT_TRUE(std::fabs(q[0].probs[0] + q[0].probs[1] - 1.0f) < 1e-5f);
+        EXPECT_EQ(drafts[0], 101);
+        EXPECT_EQ(q[1].count, 2);
+        EXPECT_EQ(drafts[1], 200);
+    });
+    run_test("build_filtered_distribution_min_p_prefilter_parity", []() {
+        const int V = 16384;
+        std::vector<float> logits(V, -20.0f);
+        logits[17] = 10.0f;
+        logits[42] = 9.0f;
+        logits[99] = 5.5f;
+        logits[1234] = 4.6f;
+        logits[9999] = 4.71f;
+        auto dist = ink::build_filtered_distribution(
+            logits.data(), V, 1.0f, 1.0f, 0.0f, -1, 0.0f, 0, 0.005f, nullptr);
+        EXPECT_EQ((int)dist.size(), 4);
+        double sum_p = 0.0;
+        bool has_17 = false, has_42 = false, has_99 = false, has_9999 = false, has_1234 = false;
+        for (const auto& kv : dist) {
+            sum_p += kv.first;
+            if (kv.second == 17) has_17 = true;
+            if (kv.second == 42) has_42 = true;
+            if (kv.second == 99) has_99 = true;
+            if (kv.second == 9999) has_9999 = true;
+            if (kv.second == 1234) has_1234 = true;
+        }
+        EXPECT_TRUE(std::fabs(sum_p - 1.0) < 1e-9);
+        EXPECT_TRUE(has_17 && has_42 && has_99 && has_9999 && !has_1234);
+
+        const float neg_logits[3] = {10.0f, 4.0f, 3.0f};
+        auto neg_dist = ink::build_filtered_distribution(
+            neg_logits, 3, 1.0f, 1.0f, 0.0f, 0, -10.0f, 0, 0.1f, nullptr);
+        EXPECT_EQ((int)neg_dist.size(), 2);
+        bool neg_has_1 = false, neg_has_2 = false;
+        for (const auto& kv : neg_dist) {
+            if (kv.second == 1) neg_has_1 = true;
+            if (kv.second == 2) neg_has_2 = true;
+        }
+        EXPECT_TRUE(neg_has_1 && neg_has_2);
+    });
+    run_test("vcap_select_verify_k_optional_bypass", []() {
+        ink::VcapCostTracker tracker;
+        const int pos = 32768;
+        for (int i = 0; i < 40; ++i) {
+            tracker.observe(1, 1, pos, 20.0, 1);
+            tracker.observe(1, 2, pos, 45.0, 1);
+            tracker.observe(1, 3, pos, 55.0, 1);
+            tracker.observe(1, 4, pos, 65.0, 1);
+        }
+        const float low_confs[3] = {0.20f, 0.15f, 0.10f};
+        EXPECT_EQ(ink::select_vcap_verify_k(1, 3, 128, 2048, low_confs, 3, pos, 1, &tracker, false), 1);
+        EXPECT_EQ(ink::select_vcap_verify_k(1, 3, 128, 2048, low_confs, 3, pos, 1, &tracker, true, 0.0), 0);
+        const float high_confs[3] = {0.95f, 0.90f, 0.85f};
+        EXPECT_TRUE(ink::select_vcap_verify_k(1, 3, 128, 2048, high_confs, 3, pos, 1, &tracker, true, 0.0) >= 2);
+
+        ink::VcapCostTracker ov_tracker(1.0);
+        ov_tracker.observe(1, 1, pos, 20.0, 1);
+        ov_tracker.observe(1, 2, pos, 33.0, 1);
+        ov_tracker.observe(1, 3, pos, 44.0, 1);
+        ov_tracker.observe(1, 4, pos, 55.0, 1);
+        EXPECT_EQ(ink::select_vcap_verify_k(1, 3, 128, 2048, low_confs, 3, pos, 1, &ov_tracker, true, 10.0), 1);
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }
