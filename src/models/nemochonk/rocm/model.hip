@@ -9,7 +9,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dirent.h>
 #include <fcntl.h>
+#include <fstream>
 #include <stdexcept>
 #include <unistd.h>
 
@@ -27,6 +29,75 @@ inline void nc_hipblas_check(hipblasStatus_t st, const char* what) {
     if (st != HIPBLAS_STATUS_SUCCESS) {
         throw std::runtime_error(std::string("NemoChonk hipBLAS error (") + what + "): " + std::to_string((int)st));
     }
+}
+
+inline bool read_sysfs_u64(const std::string& path, size_t& out) {
+    std::ifstream f(path);
+    if (!f.is_open()) return false;
+    unsigned long long v = 0ull;
+    if (!(f >> v)) return false;
+    out = (size_t)v;
+    return true;
+}
+
+inline size_t read_host_mem_available_bytes() {
+    std::ifstream f("/proc/meminfo");
+    if (!f.is_open()) return 0u;
+    std::string line;
+    while (std::getline(f, line)) {
+        if (line.rfind("MemAvailable:", 0) == 0) {
+            unsigned long long kb = 0ull;
+            if (std::sscanf(line.c_str(), "MemAvailable: %llu", &kb) == 1) {
+                return (size_t)kb * 1024u;
+            }
+            break;
+        }
+    }
+    return 0u;
+}
+
+inline void read_rocm_gtt_info(const hipDeviceProp_t& prop, size_t& gtt_total_b, size_t& gtt_used_b) {
+    gtt_total_b = 0u;
+    gtt_used_b = 0u;
+    DIR* dir = opendir("/sys/class/drm");
+    if (!dir) return;
+    char pci_prefix[32];
+    std::snprintf(pci_prefix, sizeof(pci_prefix), "PCI_SLOT_NAME=%04x:%02x:%02x.",
+                  prop.pciDomainID, prop.pciBusID, prop.pciDeviceID);
+    size_t fallback_total = 0u;
+    size_t fallback_used = 0u;
+    struct dirent* ent = nullptr;
+    while ((ent = readdir(dir)) != nullptr) {
+        const char* name = ent->d_name;
+        if (std::strncmp(name, "card", 4) != 0) continue;
+        if (std::strchr(name, '-') != nullptr) continue;
+        std::string dev_dir = std::string("/sys/class/drm/") + name + "/device/";
+        size_t tot = 0u, used = 0u;
+        if (!read_sysfs_u64(dev_dir + "mem_info_gtt_total", tot) || tot == 0u) continue;
+        (void)read_sysfs_u64(dev_dir + "mem_info_gtt_used", used);
+        if (fallback_total == 0u) {
+            fallback_total = tot;
+            fallback_used = used;
+        }
+        std::ifstream ue(dev_dir + "uevent");
+        std::string line;
+        bool matched = false;
+        while (std::getline(ue, line)) {
+            if (line.rfind(pci_prefix, 0) == 0) {
+                matched = true;
+                break;
+            }
+        }
+        if (matched) {
+            gtt_total_b = tot;
+            gtt_used_b = used;
+            closedir(dir);
+            return;
+        }
+    }
+    closedir(dir);
+    gtt_total_b = fallback_total;
+    gtt_used_b = fallback_used;
 }
 
 inline std::string find_block_tensor(
@@ -150,7 +221,27 @@ NemoChonkModel::~NemoChonkModel() {
 void* NemoChonkModel::gpu_alloc(size_t bytes) {
     if (bytes == 0) return nullptr;
     void* p = nullptr;
-    nc_hip_check(hipMalloc(&p, bytes), "hipMalloc");
+    int dev = 0;
+    int integrated = 0;
+    bool is_integrated = (hipGetDevice(&dev) == hipSuccess &&
+                          hipDeviceGetAttribute(&integrated, hipDeviceAttributeIntegrated, dev) == hipSuccess &&
+                          integrated != 0);
+    if (is_integrated) {
+        size_t free_b = 0u, total_b = 0u;
+        if (hipMemGetInfo(&free_b, &total_b) == hipSuccess &&
+            nemochonk_rocm_uma_should_spill_managed(true, free_b, bytes)) {
+            if (hipMallocManaged(&p, bytes) == hipSuccess) {
+                owned_allocs.push_back(p);
+                return p;
+            }
+            p = nullptr;
+        }
+    }
+    hipError_t err = hipMalloc(&p, bytes);
+    if (err != hipSuccess && is_integrated) {
+        err = hipMallocManaged(&p, bytes);
+    }
+    nc_hip_check(err, "hipMalloc");
     owned_allocs.push_back(p);
     return p;
 }
@@ -631,7 +722,30 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
 
     size_t vram_free_b = 0, vram_total_b = 0;
     (void)hipMemGetInfo(&vram_free_b, &vram_total_b);
-    size_t vram_budget_b = (vram_free_b > 0) ? vram_free_b : vram_total_b;
+    int cur_dev = 0;
+    hipDeviceProp_t cur_prop{};
+    bool is_integrated = false;
+    size_t gtt_total_b = 0u, gtt_used_b = 0u;
+    if (hipGetDevice(&cur_dev) == hipSuccess && hipGetDeviceProperties(&cur_prop, cur_dev) == hipSuccess) {
+        is_integrated = (cur_prop.integrated != 0);
+        if (is_integrated) {
+            read_rocm_gtt_info(cur_prop, gtt_total_b, gtt_used_b);
+        }
+    }
+    size_t host_avail_b = is_integrated ? read_host_mem_available_bytes() : 0u;
+    const char* env_vram_gb = std::getenv("WARPGRID_VRAM_BUDGET_GB");
+    size_t vram_budget_b = nemochonk_rocm_uma_vram_budget_bytes(
+        vram_free_b, vram_total_b, is_integrated, gtt_total_b, gtt_used_b, env_vram_gb, host_avail_b);
+    if (is_integrated && gtt_total_b > gtt_used_b && !(env_vram_gb && env_vram_gb[0] != '\0')) {
+        const size_t base_vram = (vram_free_b > 0u) ? vram_free_b : vram_total_b;
+        if (vram_budget_b > base_vram) {
+            std::fprintf(stderr,
+                         "[nemochonk-rocm] UMA APU: vram_free=%.2f GiB + gtt_headroom=%.2f GiB -> budget=%.2f GiB\n",
+                         (double)base_vram / (double)(1ull << 30),
+                         (double)(vram_budget_b - base_vram) / (double)(1ull << 30),
+                         (double)vram_budget_b / (double)(1ull << 30));
+        }
+    }
     int req_cold_pct = cold_moe_pct;
     if (const char* env_pct = std::getenv("WARPGRID_NEMOCHONK_COLD_PCT")) {
         int v = std::atoi(env_pct);

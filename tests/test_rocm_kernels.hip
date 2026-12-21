@@ -7570,7 +7570,11 @@ static void test_rocm_exl3_high_throughput_batched_and_grouped_moe() {
         std::vector<uint16_t> h_in(T * D_lat);
         std::vector<float> h_in_f32(T * D_lat);
         for (size_t i = 0; i < h_in.size(); ++i) {
+<<<<<<< HEAD
             uint16_t b = ink::exl3_f32_to_bf16_rn_bits(next_f());
+=======
+            uint16_t b = ink::exl3_f32_to_bf16_rn_bits(next_f() * 0.5f);
+>>>>>>> origin/main
             h_in[i] = b;
             uint32_t u = (uint32_t)b << 16;
             std::memcpy(&h_in_f32[i], &u, 4);
@@ -7617,12 +7621,20 @@ static void test_rocm_exl3_high_throughput_batched_and_grouped_moe() {
         }
         uint16_t* d_in = nullptr;
         int32_t* d_ids = nullptr;
+<<<<<<< HEAD
         float *d_wts = nullptr, *d_inter = nullptr, *d_out = nullptr;
+=======
+        float *d_wts = nullptr, *d_inter = nullptr, *d_out = nullptr, *d_out_t1 = nullptr;
+>>>>>>> origin/main
         CHECK_HIP(hipMalloc(&d_in, T * D_lat * 2u));
         CHECK_HIP(hipMalloc(&d_ids, T * top_k * 4u));
         CHECK_HIP(hipMalloc(&d_wts, T * top_k * 4u));
         CHECK_HIP(hipMalloc(&d_inter, T * top_k * I * 4u));
         CHECK_HIP(hipMalloc(&d_out, T * D_lat * 4u));
+<<<<<<< HEAD
+=======
+        CHECK_HIP(hipMalloc(&d_out_t1, T * D_lat * 4u));
+>>>>>>> origin/main
         CHECK_HIP(hipMemcpy(d_in, h_in.data(), T * D_lat * 2u, hipMemcpyHostToDevice));
         CHECK_HIP(hipMemcpy(d_ids, h_ids.data(), T * top_k * 4u, hipMemcpyHostToDevice));
         CHECK_HIP(hipMemcpy(d_wts, h_wts.data(), T * top_k * 4u, hipMemcpyHostToDevice));
@@ -7635,16 +7647,35 @@ static void test_rocm_exl3_high_throughput_batched_and_grouped_moe() {
             d_inter, d_w2_t, d_w2_su, d_w2_sv, 0u, 0u,
             d_ids, d_wts, nullptr, d_out, T, top_k, D_lat, I, 0u, E, 0, false, true,
             d_w2_bx, d_w2_o, h_w2_bx2, h_w2_off.data());
+        if (T > 1u) {
+            for (uint32_t t = 0; t < T; ++t) {
+                ink::rocm_exl3::launch_exl3_moe_w1_clamped_relu2(
+                    d_in + (size_t)t * D_lat, d_w1_t, d_w1_su, d_w1_sv, 0u, 0u,
+                    d_ids + (size_t)t * top_k, nullptr, d_inter, 1u, top_k, I, D_lat, 0u, E, 16.0f, 0, false,
+                    d_w1_bx, d_w1_o, h_w1_bx2, h_w1_off.data());
+                ink::rocm_exl3::launch_exl3_moe_down_accum(
+                    d_inter, d_w2_t, d_w2_su, d_w2_sv, 0u, 0u,
+                    d_ids + (size_t)t * top_k, d_wts + (size_t)t * top_k, nullptr, d_out_t1 + (size_t)t * D_lat,
+                    1u, top_k, D_lat, I, 0u, E, 0, false, true,
+                    d_w2_bx, d_w2_o, h_w2_bx2, h_w2_off.data());
+            }
+        }
         CHECK_HIP(hipDeviceSynchronize());
 
         std::vector<float> h_got(T * D_lat);
         CHECK_HIP(hipMemcpy(h_got.data(), d_out, T * D_lat * 4u, hipMemcpyDeviceToHost));
         char lbl[96];
         std::snprintf(lbl, sizeof(lbl), "rocm_exl3_grouped_mixed_moe_T%u", T);
-        check_close(lbl, h_got, h_ref, 0.08f, 0.08f);
+        check_close(lbl, h_got, h_ref, 0.15f, 5e-2f);
+        if (T > 1u) {
+            std::vector<float> h_got_t1(T * D_lat);
+            CHECK_HIP(hipMemcpy(h_got_t1.data(), d_out_t1, T * D_lat * 4u, hipMemcpyDeviceToHost));
+            std::snprintf(lbl, sizeof(lbl), "rocm_exl3_grouped_vs_t1_mixed_moe_T%u", T);
+            check_close(lbl, h_got, h_got_t1, 1e-3f, 1e-3f);
+        }
 
         CHECK_HIP(hipFree(d_in)); CHECK_HIP(hipFree(d_ids)); CHECK_HIP(hipFree(d_wts));
-        CHECK_HIP(hipFree(d_inter)); CHECK_HIP(hipFree(d_out));
+        CHECK_HIP(hipFree(d_inter)); CHECK_HIP(hipFree(d_out)); CHECK_HIP(hipFree(d_out_t1));
     }
 
     CHECK_HIP(hipFree(d_w1_t)); CHECK_HIP(hipFree(d_w2_t));

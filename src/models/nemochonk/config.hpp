@@ -1311,6 +1311,42 @@ inline bool nemochonk_rocm_mtp_chain_graph_eligible(
     return true;
 }
 
+inline size_t nemochonk_rocm_uma_vram_budget_bytes(
+    size_t vram_free_b,
+    size_t vram_total_b,
+    bool is_integrated,
+    size_t gtt_total_b,
+    size_t gtt_used_b,
+    const char* env_vram_budget_gb = nullptr,
+    size_t host_avail_b = 0u,
+    size_t gtt_os_margin_b = (2ull << 30)) {
+    if (env_vram_budget_gb && env_vram_budget_gb[0] != '\0') {
+        char* endp = nullptr;
+        double gb = std::strtod(env_vram_budget_gb, &endp);
+        if (endp != env_vram_budget_gb && gb > 0.0) {
+            return (size_t)(gb * (double)(1ull << 30));
+        }
+    }
+    size_t base = (vram_free_b > 0u) ? vram_free_b : vram_total_b;
+    if (is_integrated && gtt_total_b > gtt_used_b) {
+        size_t gtt_free = gtt_total_b - gtt_used_b;
+        size_t usable_pool = (host_avail_b > 0u) ? std::min(gtt_free, host_avail_b) : gtt_free;
+        if (usable_pool > gtt_os_margin_b) {
+            base += (usable_pool - gtt_os_margin_b);
+        }
+    }
+    return base;
+}
+
+inline constexpr bool nemochonk_rocm_uma_should_spill_managed(
+    bool is_integrated,
+    size_t vram_free_b,
+    size_t alloc_bytes,
+    size_t vram_reserve_b = (1ull << 30)) {
+    if (!is_integrated) return false;
+    return vram_free_b < alloc_bytes || (vram_free_b - alloc_bytes) < vram_reserve_b;
+}
+
 struct NemoChonkMtpTreeTopology {
     int num_nodes = 0;
     int num_mtp_steps = 0;

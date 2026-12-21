@@ -33,6 +33,29 @@ static inline void check_hipblas(hipblasStatus_t s, const char* ctx) {
     }
 }
 
+static inline void exl3_hip_alloc(void** ptr, size_t bytes, const char* ctx) {
+    int dev = 0;
+    int integrated = 0;
+    bool is_integrated = (hipGetDevice(&dev) == hipSuccess &&
+                          hipDeviceGetAttribute(&integrated, hipDeviceAttributeIntegrated, dev) == hipSuccess &&
+                          integrated != 0);
+    if (is_integrated) {
+        size_t free_b = 0u, total_b = 0u;
+        if (hipMemGetInfo(&free_b, &total_b) == hipSuccess &&
+            (free_b < bytes || (free_b - bytes) < (1ull << 30))) {
+            if (hipMallocManaged(ptr, bytes) == hipSuccess) {
+                return;
+            }
+            *ptr = nullptr;
+        }
+    }
+    hipError_t e = hipMalloc(ptr, bytes);
+    if (e != hipSuccess && is_integrated) {
+        e = hipMallocManaged(ptr, bytes);
+    }
+    check_hip(e, ctx);
+}
+
 struct Exl3Scratch {
     hipblasHandle_t blas = nullptr;
     uint16_t* w_f16 = nullptr;
@@ -66,7 +89,7 @@ struct Exl3Scratch {
     uint16_t* ensure_w_f16(size_t elems) {
         if (elems > w_f16_elems) {
             if (w_f16) (void)hipFree(w_f16);
-            check_hip(hipMalloc(&w_f16, elems * sizeof(uint16_t)), "exl3_w_f16");
+            exl3_hip_alloc(reinterpret_cast<void**>(&w_f16), elems * sizeof(uint16_t), "exl3_w_f16");
             w_f16_elems = elems;
             ++generation;
         }
@@ -76,7 +99,7 @@ struct Exl3Scratch {
     float* ensure_yh_f32(size_t elems) {
         if (elems > yh_f32_elems) {
             if (yh_f32) (void)hipFree(yh_f32);
-            check_hip(hipMalloc(&yh_f32, elems * sizeof(float)), "exl3_yh_f32");
+            exl3_hip_alloc(reinterpret_cast<void**>(&yh_f32), elems * sizeof(float), "exl3_yh_f32");
             yh_f32_elems = elems;
             ++generation;
         }
@@ -86,7 +109,7 @@ struct Exl3Scratch {
     uint16_t* ensure_xh_f16(size_t elems) {
         if (elems > xh_f16_elems) {
             if (xh_f16) (void)hipFree(xh_f16);
-            check_hip(hipMalloc(&xh_f16, elems * sizeof(uint16_t)), "exl3_xh_f16");
+            exl3_hip_alloc(reinterpret_cast<void**>(&xh_f16), elems * sizeof(uint16_t), "exl3_xh_f16");
             xh_f16_elems = elems;
             ++generation;
         }
@@ -96,7 +119,7 @@ struct Exl3Scratch {
     float* ensure_moe_tmp(size_t elems) {
         if (elems > moe_tmp_elems) {
             if (moe_tmp) (void)hipFree(moe_tmp);
-            check_hip(hipMalloc(&moe_tmp, elems * sizeof(float)), "exl3_moe_tmp");
+            exl3_hip_alloc(reinterpret_cast<void**>(&moe_tmp), elems * sizeof(float), "exl3_moe_tmp");
             moe_tmp_elems = elems;
             ++generation;
         }
@@ -106,7 +129,7 @@ struct Exl3Scratch {
     float* ensure_splitk(size_t elems) {
         if (elems > splitk_elems) {
             if (splitk_buf) (void)hipFree(splitk_buf);
-            check_hip(hipMalloc(&splitk_buf, elems * sizeof(float)), "exl3_splitk");
+            exl3_hip_alloc(reinterpret_cast<void**>(&splitk_buf), elems * sizeof(float), "exl3_splitk");
             splitk_elems = elems;
             ++generation;
         }
@@ -116,7 +139,7 @@ struct Exl3Scratch {
     uint32_t* ensure_slot_idx(size_t elems) {
         if (elems > slot_idx_elems) {
             if (slot_idx_buf) (void)hipFree(slot_idx_buf);
-            check_hip(hipMalloc(&slot_idx_buf, elems * sizeof(uint32_t)), "exl3_slot_idx");
+            exl3_hip_alloc(reinterpret_cast<void**>(&slot_idx_buf), elems * sizeof(uint32_t), "exl3_slot_idx");
             slot_idx_elems = elems;
             ++generation;
         }
@@ -126,7 +149,7 @@ struct Exl3Scratch {
     float* ensure_moe_batch(size_t elems) {
         if (elems > moe_batch_elems) {
             if (moe_batch_buf) (void)hipFree(moe_batch_buf);
-            check_hip(hipMalloc(&moe_batch_buf, elems * sizeof(float)), "exl3_moe_batch");
+            exl3_hip_alloc(reinterpret_cast<void**>(&moe_batch_buf), elems * sizeof(float), "exl3_moe_batch");
             moe_batch_elems = elems;
             ++generation;
         }
@@ -136,24 +159,24 @@ struct Exl3Scratch {
     void ensure_moe_compact(size_t e_count, size_t slots) {
         if (e_count > moe_active_experts_elems) {
             if (moe_active_experts) (void)hipFree(moe_active_experts);
-            check_hip(hipMalloc(&moe_active_experts, e_count * sizeof(int32_t)), "exl3_moe_active_experts");
+            exl3_hip_alloc(reinterpret_cast<void**>(&moe_active_experts), e_count * sizeof(int32_t), "exl3_moe_active_experts");
             moe_active_experts_elems = e_count;
             ++generation;
         }
         if (e_count + 1u > moe_active_offsets_elems) {
             if (moe_active_offsets) (void)hipFree(moe_active_offsets);
-            check_hip(hipMalloc(&moe_active_offsets, (e_count + 1u) * sizeof(int32_t)), "exl3_moe_active_offsets");
+            exl3_hip_alloc(reinterpret_cast<void**>(&moe_active_offsets), (e_count + 1u) * sizeof(int32_t), "exl3_moe_active_offsets");
             moe_active_offsets_elems = e_count + 1u;
             ++generation;
         }
         if (slots > moe_sorted_slots_elems) {
             if (moe_sorted_slots) (void)hipFree(moe_sorted_slots);
-            check_hip(hipMalloc(&moe_sorted_slots, slots * sizeof(int32_t)), "exl3_moe_sorted_slots");
+            exl3_hip_alloc(reinterpret_cast<void**>(&moe_sorted_slots), slots * sizeof(int32_t), "exl3_moe_sorted_slots");
             moe_sorted_slots_elems = slots;
             ++generation;
         }
         if (!moe_num_active) {
-            check_hip(hipMalloc(&moe_num_active, sizeof(int32_t)), "exl3_moe_num_active");
+            exl3_hip_alloc(reinterpret_cast<void**>(&moe_num_active), sizeof(int32_t), "exl3_moe_num_active");
             ++generation;
         }
     }
@@ -296,9 +319,8 @@ struct Dq8Plan {
         w3i = (i0 + 3u) % kNWords;
     }
 
-    __device__ __forceinline__ void decode_h2(const uint32_t* __restrict__ ptr, uint32_t lane,
-                                              __half2& h01, __half2& h23,
-                                              __half2& h45, __half2& h67) const {
+    __device__ __forceinline__ void load_aligned_u96(const uint32_t* __restrict__ ptr, uint32_t lane,
+                                                     uint32_t& u0, uint32_t& u1, uint32_t& u2) const {
         uint32_t a0, a1, a2, a3;
         if constexpr (BITS_X2 <= 8) {
             uint32_t rw0 = (lane < kNWords) ? ptr[lane] : 0u;
@@ -335,16 +357,43 @@ struct Dq8Plan {
             a2 = (w2i < 32u) ? lo2 : hi2;
             a3 = (w3i < 32u) ? lo3 : hi3;
         }
-        uint32_t u0 = (align == 0u) ? a0 : ((a0 << align) | (a1 >> inv));
-        uint32_t u1 = (align == 0u) ? a1 : ((a1 << align) | (a2 >> inv));
-        uint32_t u2 = 0u;
+        u0 = (align == 0u) ? a0 : ((a0 << align) | (a1 >> inv));
+        u1 = (align == 0u) ? a1 : ((a1 << align) | (a2 >> inv));
+        u2 = 0u;
         if constexpr (BITS_X2 >= 14) {
             u2 = (align == 0u) ? a2 : ((a2 << align) | (a3 >> inv));
         }
+    }
+
+    __device__ __forceinline__ void decode_h2(const uint32_t* __restrict__ ptr, uint32_t lane,
+                                              __half2& h01, __half2& h23,
+                                              __half2& h45, __half2& h67) const {
+        uint32_t u0, u1, u2;
+        load_aligned_u96(ptr, lane, u0, u1, u2);
         h01 = decode_mul1_pair(u0 >> 16, exl3_ext_const_bit<kO1>(u0, u1, u2));
         h23 = decode_mul1_pair(exl3_ext_const_bit<kO2>(u0, u1, u2), exl3_ext_const_bit<kO3>(u0, u1, u2));
         h45 = decode_mul1_pair(exl3_ext_const_bit<kO4>(u0, u1, u2), exl3_ext_const_bit<kO5>(u0, u1, u2));
         h67 = decode_mul1_pair(exl3_ext_const_bit<kO6>(u0, u1, u2), exl3_ext_const_bit<kO7>(u0, u1, u2));
+    }
+
+    __device__ __forceinline__ void decode_dot_f4(const uint32_t* __restrict__ ptr, uint32_t lane,
+                                                  float2 x01, float2 x23,
+                                                  float& acc0, float& acc1) const {
+        uint32_t u0, u1, u2;
+        load_aligned_u96(ptr, lane, u0, u1, u2);
+        float2 f01 = __half22float2(decode_mul1_pair(u0 >> 16, exl3_ext_const_bit<kO1>(u0, u1, u2)));
+        float2 f23 = __half22float2(decode_mul1_pair(exl3_ext_const_bit<kO2>(u0, u1, u2), exl3_ext_const_bit<kO3>(u0, u1, u2)));
+        acc0 = fmaf(x01.x, f01.x, acc0);
+        acc0 = fmaf(x01.y, f01.y, acc0);
+        acc0 = fmaf(x23.x, f23.x, acc0);
+        acc0 = fmaf(x23.y, f23.y, acc0);
+
+        f01 = __half22float2(decode_mul1_pair(exl3_ext_const_bit<kO4>(u0, u1, u2), exl3_ext_const_bit<kO5>(u0, u1, u2)));
+        f23 = __half22float2(decode_mul1_pair(exl3_ext_const_bit<kO6>(u0, u1, u2), exl3_ext_const_bit<kO7>(u0, u1, u2)));
+        acc1 = fmaf(x01.x, f01.x, acc1);
+        acc1 = fmaf(x01.y, f01.y, acc1);
+        acc1 = fmaf(x23.x, f23.x, acc1);
+        acc1 = fmaf(x23.y, f23.y, acc1);
     }
 
     __device__ __forceinline__ void decode_f4(const uint32_t* __restrict__ ptr, uint32_t lane,
@@ -653,24 +702,12 @@ __global__ void k_exl3_gemv_from_xh_f16(const uint16_t* __restrict__ xh_f16,
             size_t tidx = n_major
                 ? (((size_t)n_blk * tiles_k + tk) * 8u + sw)
                 : ((size_t)tk * tiles_n + tn);
-            float d0, d1, d2, d3, e0, e1, e2, e3;
-            plan.decode_f4(trellis + tidx * tile_words, lane, d0, d1, d2, d3, e0, e1, e2, e3);
-
             uint32_t k0 = tk * 16u + r0;
             uint32_t raw_lo = *reinterpret_cast<const uint32_t*>(xm + k0);
             uint32_t raw_hi = *reinterpret_cast<const uint32_t*>(xm + k0 + 8u);
             float2 x01 = __half22float2(*reinterpret_cast<const __half2*>(&raw_lo));
             float2 x23 = __half22float2(*reinterpret_cast<const __half2*>(&raw_hi));
-
-            acc0 = fmaf(x01.x, d0, acc0);
-            acc0 = fmaf(x01.y, d1, acc0);
-            acc0 = fmaf(x23.x, d2, acc0);
-            acc0 = fmaf(x23.y, d3, acc0);
-
-            acc1 = fmaf(x01.x, e0, acc1);
-            acc1 = fmaf(x01.y, e1, acc1);
-            acc1 = fmaf(x23.x, e2, acc1);
-            acc1 = fmaf(x23.y, e3, acc1);
+            plan.decode_dot_f4(trellis + tidx * tile_words, lane, x01, x23, acc0, acc1);
         }
     }
 
@@ -989,24 +1026,12 @@ __global__ void k_exl3_gemv_splitk_part(const uint16_t* __restrict__ xh_f16,
             size_t tidx = n_major
                 ? (((size_t)n_blk * tiles_k + tk) * 8u + sw)
                 : ((size_t)tk * tiles_n + tn);
-            float d0, d1, d2, d3, e0, e1, e2, e3;
-            plan.decode_f4(trellis + tidx * tile_words, lane, d0, d1, d2, d3, e0, e1, e2, e3);
-
             uint32_t k0 = tk * 16u + r0;
             uint32_t raw_lo = *reinterpret_cast<const uint32_t*>(xm + k0);
             uint32_t raw_hi = *reinterpret_cast<const uint32_t*>(xm + k0 + 8u);
             float2 x01 = __half22float2(*reinterpret_cast<const __half2*>(&raw_lo));
             float2 x23 = __half22float2(*reinterpret_cast<const __half2*>(&raw_hi));
-
-            acc0 = fmaf(x01.x, d0, acc0);
-            acc0 = fmaf(x01.y, d1, acc0);
-            acc0 = fmaf(x23.x, d2, acc0);
-            acc0 = fmaf(x23.y, d3, acc0);
-
-            acc1 = fmaf(x01.x, e0, acc1);
-            acc1 = fmaf(x01.y, e1, acc1);
-            acc1 = fmaf(x23.x, e2, acc1);
-            acc1 = fmaf(x23.y, e3, acc1);
+            plan.decode_dot_f4(trellis + tidx * tile_words, lane, x01, x23, acc0, acc1);
         }
     }
 
@@ -1234,21 +1259,12 @@ __global__ void k_exl3_grouped_gemv_splitk_part(const uint16_t* __restrict__ xh_
             size_t tidx = n_major
                 ? (((size_t)n_blk * tiles_k + tk) * 8u + sw)
                 : ((size_t)tk * tiles_n + tn);
-            float d0, d1, d2, d3, e0, e1, e2, e3;
-            plan.decode_f4(trellis + tidx * tile_words, lane, d0, d1, d2, d3, e0, e1, e2, e3);
             uint32_t k0 = tk * 16u + r0;
             uint32_t raw_lo = *reinterpret_cast<const uint32_t*>(xm + k0);
             uint32_t raw_hi = *reinterpret_cast<const uint32_t*>(xm + k0 + 8u);
             float2 x01 = __half22float2(*reinterpret_cast<const __half2*>(&raw_lo));
             float2 x23 = __half22float2(*reinterpret_cast<const __half2*>(&raw_hi));
-            acc0 = fmaf(x01.x, d0, acc0);
-            acc0 = fmaf(x01.y, d1, acc0);
-            acc0 = fmaf(x23.x, d2, acc0);
-            acc0 = fmaf(x23.y, d3, acc0);
-            acc1 = fmaf(x01.x, e0, acc1);
-            acc1 = fmaf(x01.y, e1, acc1);
-            acc1 = fmaf(x23.x, e2, acc1);
-            acc1 = fmaf(x23.y, e3, acc1);
+            plan.decode_dot_f4(trellis + tidx * tile_words, lane, x01, x23, acc0, acc1);
         }
     }
     acc0 += __shfl_xor(acc0, 1, 32);
@@ -1432,21 +1448,12 @@ __device__ __forceinline__ void moe_gemv_splitk_body(const uint16_t* __restrict_
             size_t tidx = n_major
                 ? (((size_t)n_blk * tiles_k + tk) * 8u + sw)
                 : ((size_t)tk * tiles_n + tn);
-            float d0, d1, d2, d3, e0, e1, e2, e3;
-            plan.decode_f4(trellis + tidx * tile_words, lane, d0, d1, d2, d3, e0, e1, e2, e3);
             uint32_t k0 = tk * 16u + r0;
             uint32_t raw_lo = *reinterpret_cast<const uint32_t*>(xm + k0);
             uint32_t raw_hi = *reinterpret_cast<const uint32_t*>(xm + k0 + 8u);
             float2 x01 = __half22float2(*reinterpret_cast<const __half2*>(&raw_lo));
             float2 x23 = __half22float2(*reinterpret_cast<const __half2*>(&raw_hi));
-            acc0 = fmaf(x01.x, d0, acc0);
-            acc0 = fmaf(x01.y, d1, acc0);
-            acc0 = fmaf(x23.x, d2, acc0);
-            acc0 = fmaf(x23.y, d3, acc0);
-            acc1 = fmaf(x01.x, e0, acc1);
-            acc1 = fmaf(x01.y, e1, acc1);
-            acc1 = fmaf(x23.x, e2, acc1);
-            acc1 = fmaf(x23.y, e3, acc1);
+            plan.decode_dot_f4(trellis + tidx * tile_words, lane, x01, x23, acc0, acc1);
         }
     }
     acc0 += __shfl_xor(acc0, 1, 32);
@@ -1486,21 +1493,12 @@ __device__ __forceinline__ void moe_gemv_fused_body(const uint16_t* __restrict__
             size_t tidx = n_major
                 ? (((size_t)n_blk * tiles_k + tk) * 8u + sw)
                 : ((size_t)tk * tiles_n + tn);
-            float d0, d1, d2, d3, e0, e1, e2, e3;
-            plan.decode_f4(trellis + tidx * tile_words, lane, d0, d1, d2, d3, e0, e1, e2, e3);
             uint32_t k0 = tk * 16u + r0;
             uint32_t raw_lo = *reinterpret_cast<const uint32_t*>(xm + k0);
             uint32_t raw_hi = *reinterpret_cast<const uint32_t*>(xm + k0 + 8u);
             float2 x01 = __half22float2(*reinterpret_cast<const __half2*>(&raw_lo));
             float2 x23 = __half22float2(*reinterpret_cast<const __half2*>(&raw_hi));
-            acc0 = fmaf(x01.x, d0, acc0);
-            acc0 = fmaf(x01.y, d1, acc0);
-            acc0 = fmaf(x23.x, d2, acc0);
-            acc0 = fmaf(x23.y, d3, acc0);
-            acc1 = fmaf(x01.x, e0, acc1);
-            acc1 = fmaf(x01.y, e1, acc1);
-            acc1 = fmaf(x23.x, e2, acc1);
-            acc1 = fmaf(x23.y, e3, acc1);
+            plan.decode_dot_f4(trellis + tidx * tile_words, lane, x01, x23, acc0, acc1);
         }
     }
     acc0 += __shfl_xor(acc0, 1, 32);

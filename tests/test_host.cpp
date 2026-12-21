@@ -29779,6 +29779,40 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(!ink::nemochonk_rocm_mtp_chain_graph_eligible(true, 0, false, 1));
         EXPECT_TRUE(!ink::nemochonk_rocm_mtp_chain_graph_eligible(true, 0, true, 0));
     });
+    run_test("rocm_uma_gtt_vram_budget_calculation", []() {
+        const size_t GiB = 1ull << 30;
+        const size_t MiB = 1ull << 20;
+        size_t uma = ink::nemochonk_rocm_uma_vram_budget_bytes(
+            95u * GiB, 96u * GiB, true, 24u * GiB, 25u * MiB, nullptr);
+        EXPECT_EQ(uma, 95u * GiB + (24u * GiB - 25u * MiB - 2u * GiB));
+
+        size_t dgpu = ink::nemochonk_rocm_uma_vram_budget_bytes(
+            95u * GiB, 96u * GiB, false, 24u * GiB, 25u * MiB, nullptr);
+        EXPECT_EQ(dgpu, 95u * GiB);
+
+        size_t tight_gtt = ink::nemochonk_rocm_uma_vram_budget_bytes(
+            95u * GiB, 96u * GiB, true, 2u * GiB, 512u * MiB, nullptr);
+        EXPECT_EQ(tight_gtt, 95u * GiB);
+
+        size_t ovr = ink::nemochonk_rocm_uma_vram_budget_bytes(
+            95u * GiB, 96u * GiB, true, 24u * GiB, 0u, "116");
+        EXPECT_EQ(ovr, 116u * GiB);
+
+        size_t bad_ovr = ink::nemochonk_rocm_uma_vram_budget_bytes(
+            95u * GiB, 96u * GiB, true, 24u * GiB, 0u, "-5");
+        EXPECT_EQ(bad_ovr, 117u * GiB);
+
+        size_t ram_capped = ink::nemochonk_rocm_uma_vram_budget_bytes(
+            95u * GiB, 96u * GiB, true, 24u * GiB, 0u, nullptr, 10u * GiB);
+        EXPECT_EQ(ram_capped, 95u * GiB + 8u * GiB);
+
+        EXPECT_TRUE(!ink::nemochonk_rocm_uma_should_spill_managed(false, 512u * MiB, 256u * MiB));
+        EXPECT_TRUE(!ink::nemochonk_rocm_uma_should_spill_managed(true, 4u * GiB, 2u * GiB));
+        EXPECT_TRUE(!ink::nemochonk_rocm_uma_should_spill_managed(true, 3u * GiB, 2u * GiB));
+        EXPECT_TRUE(ink::nemochonk_rocm_uma_should_spill_managed(true, 2u * GiB, 1500u * MiB));
+        EXPECT_TRUE(ink::nemochonk_rocm_uma_should_spill_managed(true, 1u * GiB, 64u * MiB));
+        EXPECT_TRUE(ink::nemochonk_rocm_uma_should_spill_managed(true, 10u * GiB, SIZE_MAX));
+    });
     run_test("nemochonk_mtp_tree_topology_and_commit_invariants", []() {
         for (int sz = 2; sz <= 8; ++sz) {
             auto topo = ink::nemochonk_mtp_tree_topology(sz);
