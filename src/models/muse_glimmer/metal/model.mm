@@ -124,6 +124,19 @@ struct MgAttnParams {
     uint64_t slot_stride;
 };
 
+struct MgAttnSplitKParams {
+    uint32_t T;
+    uint32_t start_pos;
+    uint32_t Hq;
+    uint32_t Hkv;
+    uint32_t HD;
+    uint32_t kv_cap;
+    uint32_t sliding_window;
+    uint32_t slot_id;
+    uint64_t slot_stride;
+    uint32_t num_splits;
+};
+
 struct MgLmHeadParams {
     uint32_t M;
     uint32_t V;
@@ -220,6 +233,8 @@ struct MuseGlimmerModel::Impl {
     id<MTLComputePipelineState> p_qk = nil;
     id<MTLComputePipelineState> p_qk_b = nil;
     id<MTLComputePipelineState> p_attn_d = nil;
+    id<MTLComputePipelineState> p_attn_d_sk = nil;
+    id<MTLComputePipelineState> p_attn_d_sk_red = nil;
     id<MTLComputePipelineState> p_attn_b = nil;
     id<MTLComputePipelineState> p_attn_p = nil;
     id<MTLComputePipelineState> p_lm1 = nil;
@@ -260,6 +275,10 @@ struct MuseGlimmerModel::Impl {
     id<MTLBuffer> d_v = nil;
     id<MTLBuffer> d_gate = nil;
     id<MTLBuffer> d_attn_out = nil;
+    id<MTLBuffer> d_attn_sk_m = nil;
+    id<MTLBuffer> d_attn_sk_l = nil;
+    id<MTLBuffer> d_attn_sk_o = nil;
+    static constexpr uint32_t kAttnMaxSplits = 16u;
     id<MTLBuffer> d_sub_out = nil;
     id<MTLBuffer> d_mlp_gate = nil;
     id<MTLBuffer> d_mlp_up = nil;
@@ -450,14 +469,14 @@ struct MuseGlimmerModel::Impl {
             [enc setBytes:&gp length:sizeof(gp) atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake((W.N + 7u) / 8u, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        } else if (M <= 3u) {
+        } else if (M <= 4u) {
             [enc setComputePipelineState:p_gemvm[M]];
             [enc setBuffer:A offset:0 atIndex:0];
             [enc setBuffer:W.fp4 offset:0 atIndex:1];
             [enc setBuffer:W.sc offset:0 atIndex:2];
             [enc setBuffer:C offset:0 atIndex:3];
             [enc setBytes:&gp length:sizeof(gp) atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake((W.N + 3u) / 4u, 1, 1)
+            [enc dispatchThreadgroups:MTLSizeMake((W.N + 15u) / 16u, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         } else if (M <= 32u && p_gemm16 != nil) {
             if (W.K >= 16384u && W.N <= 8192u && p_gemm16_splitk != nil && p_splitk4_reduce != nil) {
@@ -535,102 +554,130 @@ struct MuseGlimmerModel::Impl {
         }
     }
 
-    void encode_qkvg(id<MTLComputeCommandEncoder> enc, uint32_t M,
-                     const MetalLayerWeights& lw, uint32_t Qdim, uint32_t KVdim, uint32_t D) {
-        if (M <= 3u) {
+    void encode_qkvg_buf(id<MTLComputeCommandEncoder> enc, uint32_t M,
+                         id<MTLBuffer> x_buf,
+                         const MetalNvfp4Weight& wq, id<MTLBuffer> yq,
+                         const MetalNvfp4Weight& wk, id<MTLBuffer> yk,
+                         const MetalNvfp4Weight& wv, id<MTLBuffer> yv,
+                         const MetalNvfp4Weight* wg, id<MTLBuffer> yg) {
+        const uint32_t D = wq.K;
+        const uint32_t Nq = wq.N;
+        const uint32_t Nk = wk.N;
+        const uint32_t Nv = wv.N;
+        const uint32_t Ng = wg ? wg->N : 0u;
+        const uint32_t total_N = Nq + Nk + Nv + Ng;
+        id<MTLBuffer> g_fp4 = wg ? wg->fp4 : wq.fp4;
+        id<MTLBuffer> g_sc = wg ? wg->sc : wq.sc;
+        id<MTLBuffer> g_y = wg ? yg : yq;
+        const float gsg = wg ? wg->gscale : 1.0f;
+        if (M <= 4u) {
             MgNvfp4QkvgParams qp{
-                M, D, Qdim, KVdim, KVdim, Qdim,
-                lw.q_proj.gscale, lw.k_proj.gscale, lw.v_proj.gscale, lw.gate_proj.gscale
+                M, D, Nq, Nk, Nv, Ng,
+                wq.gscale, wk.gscale, wv.gscale, gsg
             };
-            uint32_t total_N = Qdim + KVdim + KVdim + Qdim;
             [enc setComputePipelineState:(M == 1u ? p_qkvg1 : p_qkvgm[M])];
-            [enc setBuffer:d_norm offset:0 atIndex:0];
-            [enc setBuffer:lw.q_proj.fp4 offset:0 atIndex:1];
-            [enc setBuffer:lw.q_proj.sc offset:0 atIndex:2];
-            [enc setBuffer:d_q offset:0 atIndex:3];
-            [enc setBuffer:lw.k_proj.fp4 offset:0 atIndex:4];
-            [enc setBuffer:lw.k_proj.sc offset:0 atIndex:5];
-            [enc setBuffer:d_k offset:0 atIndex:6];
-            [enc setBuffer:lw.v_proj.fp4 offset:0 atIndex:7];
-            [enc setBuffer:lw.v_proj.sc offset:0 atIndex:8];
-            [enc setBuffer:d_v offset:0 atIndex:9];
-            [enc setBuffer:lw.gate_proj.fp4 offset:0 atIndex:10];
-            [enc setBuffer:lw.gate_proj.sc offset:0 atIndex:11];
-            [enc setBuffer:d_gate offset:0 atIndex:12];
+            [enc setBuffer:x_buf offset:0 atIndex:0];
+            [enc setBuffer:wq.fp4 offset:0 atIndex:1];
+            [enc setBuffer:wq.sc offset:0 atIndex:2];
+            [enc setBuffer:yq offset:0 atIndex:3];
+            [enc setBuffer:wk.fp4 offset:0 atIndex:4];
+            [enc setBuffer:wk.sc offset:0 atIndex:5];
+            [enc setBuffer:yk offset:0 atIndex:6];
+            [enc setBuffer:wv.fp4 offset:0 atIndex:7];
+            [enc setBuffer:wv.sc offset:0 atIndex:8];
+            [enc setBuffer:yv offset:0 atIndex:9];
+            [enc setBuffer:g_fp4 offset:0 atIndex:10];
+            [enc setBuffer:g_sc offset:0 atIndex:11];
+            [enc setBuffer:g_y offset:0 atIndex:12];
             [enc setBytes:&qp length:sizeof(qp) atIndex:13];
-            uint32_t tg_x = (M == 1u) ? ((total_N + 7u) / 8u) : ((total_N + 3u) / 4u);
+            uint32_t tg_x = (M == 1u) ? ((total_N + 7u) / 8u) : ((total_N + 15u) / 16u);
             [enc dispatchThreadgroups:MTLSizeMake(tg_x, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         } else if (M <= 32u && p_qkvg16 != nil) {
             MgNvfp4QkvgParams qp{
-                M, D, Qdim, KVdim, KVdim, Qdim,
-                lw.q_proj.gscale, lw.k_proj.gscale, lw.v_proj.gscale, lw.gate_proj.gscale
+                M, D, Nq, Nk, Nv, Ng,
+                wq.gscale, wk.gscale, wv.gscale, gsg
             };
-            uint32_t total_N = Qdim + KVdim + KVdim + Qdim;
             [enc setComputePipelineState:p_qkvg16];
-            [enc setBuffer:d_norm offset:0 atIndex:0];
-            [enc setBuffer:lw.q_proj.fp4 offset:0 atIndex:1];
-            [enc setBuffer:lw.q_proj.sc offset:0 atIndex:2];
-            [enc setBuffer:lw.k_proj.fp4 offset:0 atIndex:3];
-            [enc setBuffer:lw.k_proj.sc offset:0 atIndex:4];
-            [enc setBuffer:lw.v_proj.fp4 offset:0 atIndex:5];
-            [enc setBuffer:lw.v_proj.sc offset:0 atIndex:6];
-            [enc setBuffer:lw.gate_proj.fp4 offset:0 atIndex:7];
-            [enc setBuffer:lw.gate_proj.sc offset:0 atIndex:8];
-            [enc setBuffer:d_q offset:0 atIndex:9];
-            [enc setBuffer:d_k offset:0 atIndex:10];
-            [enc setBuffer:d_v offset:0 atIndex:11];
-            [enc setBuffer:d_gate offset:0 atIndex:12];
+            [enc setBuffer:x_buf offset:0 atIndex:0];
+            [enc setBuffer:wq.fp4 offset:0 atIndex:1];
+            [enc setBuffer:wq.sc offset:0 atIndex:2];
+            [enc setBuffer:wk.fp4 offset:0 atIndex:3];
+            [enc setBuffer:wk.sc offset:0 atIndex:4];
+            [enc setBuffer:wv.fp4 offset:0 atIndex:5];
+            [enc setBuffer:wv.sc offset:0 atIndex:6];
+            [enc setBuffer:g_fp4 offset:0 atIndex:7];
+            [enc setBuffer:g_sc offset:0 atIndex:8];
+            [enc setBuffer:yq offset:0 atIndex:9];
+            [enc setBuffer:yk offset:0 atIndex:10];
+            [enc setBuffer:yv offset:0 atIndex:11];
+            [enc setBuffer:g_y offset:0 atIndex:12];
             [enc setBytes:&qp length:sizeof(qp) atIndex:13];
             [enc dispatchThreadgroups:MTLSizeMake((total_N + 31u) / 32u, (M + 15u) / 16u, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         } else {
-            encode_linear(enc, M, d_norm, lw.q_proj, d_q);
-            encode_linear(enc, M, d_norm, lw.k_proj, d_k);
-            encode_linear(enc, M, d_norm, lw.v_proj, d_v);
-            encode_linear(enc, M, d_norm, lw.gate_proj, d_gate);
+            encode_linear(enc, M, x_buf, wq, yq);
+            encode_linear(enc, M, x_buf, wk, yk);
+            encode_linear(enc, M, x_buf, wv, yv);
+            if (wg) encode_linear(enc, M, x_buf, *wg, yg);
         }
     }
 
-    void encode_gate_up(id<MTLComputeCommandEncoder> enc, uint32_t M,
-                        const MetalLayerWeights& lw, uint32_t I, uint32_t D) {
-        if (M <= 3u) {
-            MgNvfp4GateUpParams gup{M, I, D, lw.mlp_gate_proj.gscale, lw.mlp_up_proj.gscale};
+    void encode_qkvg(id<MTLComputeCommandEncoder> enc, uint32_t M,
+                     const MetalLayerWeights& lw, uint32_t, uint32_t, uint32_t) {
+        encode_qkvg_buf(enc, M, d_norm, lw.q_proj, d_q, lw.k_proj, d_k,
+                        lw.v_proj, d_v, &lw.gate_proj, d_gate);
+    }
+
+    void encode_gate_up_buf(id<MTLComputeCommandEncoder> enc, uint32_t M,
+                            id<MTLBuffer> x_buf,
+                            const MetalNvfp4Weight& wg, const MetalNvfp4Weight& wu,
+                            id<MTLBuffer> out_buf, id<MTLBuffer> tmp_g, id<MTLBuffer> tmp_u) {
+        const uint32_t I = wg.N;
+        const uint32_t D = wg.K;
+        if (M <= 4u) {
+            MgNvfp4GateUpParams gup{M, I, D, wg.gscale, wu.gscale};
             [enc setComputePipelineState:(M == 1u ? p_gu1 : p_gum[M])];
-            [enc setBuffer:d_norm offset:0 atIndex:0];
-            [enc setBuffer:lw.mlp_gate_proj.fp4 offset:0 atIndex:1];
-            [enc setBuffer:lw.mlp_gate_proj.sc offset:0 atIndex:2];
-            [enc setBuffer:lw.mlp_up_proj.fp4 offset:0 atIndex:3];
-            [enc setBuffer:lw.mlp_up_proj.sc offset:0 atIndex:4];
-            [enc setBuffer:d_mlp_act offset:0 atIndex:5];
+            [enc setBuffer:x_buf offset:0 atIndex:0];
+            [enc setBuffer:wg.fp4 offset:0 atIndex:1];
+            [enc setBuffer:wg.sc offset:0 atIndex:2];
+            [enc setBuffer:wu.fp4 offset:0 atIndex:3];
+            [enc setBuffer:wu.sc offset:0 atIndex:4];
+            [enc setBuffer:out_buf offset:0 atIndex:5];
             [enc setBytes:&gup length:sizeof(gup) atIndex:6];
-            [enc dispatchThreadgroups:MTLSizeMake((I + 3u) / 4u, 1, 1)
+            [enc dispatchThreadgroups:MTLSizeMake((I + 7u) / 8u, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         } else if (M <= 32u && p_gate_up16 != nil) {
-            MgNvfp4GateUpParams gup{M, I, D, lw.mlp_gate_proj.gscale, lw.mlp_up_proj.gscale};
+            MgNvfp4GateUpParams gup{M, I, D, wg.gscale, wu.gscale};
             [enc setComputePipelineState:p_gate_up16];
-            [enc setBuffer:d_norm offset:0 atIndex:0];
-            [enc setBuffer:lw.mlp_gate_proj.fp4 offset:0 atIndex:1];
-            [enc setBuffer:lw.mlp_gate_proj.sc offset:0 atIndex:2];
-            [enc setBuffer:lw.mlp_up_proj.fp4 offset:0 atIndex:3];
-            [enc setBuffer:lw.mlp_up_proj.sc offset:0 atIndex:4];
-            [enc setBuffer:d_mlp_act offset:0 atIndex:5];
+            [enc setBuffer:x_buf offset:0 atIndex:0];
+            [enc setBuffer:wg.fp4 offset:0 atIndex:1];
+            [enc setBuffer:wg.sc offset:0 atIndex:2];
+            [enc setBuffer:wu.fp4 offset:0 atIndex:3];
+            [enc setBuffer:wu.sc offset:0 atIndex:4];
+            [enc setBuffer:out_buf offset:0 atIndex:5];
             [enc setBytes:&gup length:sizeof(gup) atIndex:6];
             [enc dispatchThreadgroups:MTLSizeMake((I + 31u) / 32u, (M + 15u) / 16u, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         } else {
-            encode_linear(enc, M, d_norm, lw.mlp_gate_proj, d_mlp_gate);
-            encode_linear(enc, M, d_norm, lw.mlp_up_proj, d_mlp_up);
+            encode_linear(enc, M, x_buf, wg, tmp_g);
+            encode_linear(enc, M, x_buf, wu, tmp_u);
             MgSwigluParams sp{M * I};
             [enc setComputePipelineState:p_swiglu];
-            [enc setBuffer:d_mlp_gate offset:0 atIndex:0];
-            [enc setBuffer:d_mlp_up offset:0 atIndex:1];
-            [enc setBuffer:d_mlp_act offset:0 atIndex:2];
+            [enc setBuffer:tmp_g offset:0 atIndex:0];
+            [enc setBuffer:tmp_u offset:0 atIndex:1];
+            [enc setBuffer:out_buf offset:0 atIndex:2];
             [enc setBytes:&sp length:sizeof(sp) atIndex:3];
             uint32_t n4 = (M * I + 3u) / 4u;
             [enc dispatchThreadgroups:MTLSizeMake((n4 + 255u) / 256u, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         }
+    }
+
+    void encode_gate_up(id<MTLComputeCommandEncoder> enc, uint32_t M,
+                        const MetalLayerWeights& lw, uint32_t, uint32_t) {
+        encode_gate_up_buf(enc, M, d_norm, lw.mlp_gate_proj, lw.mlp_up_proj,
+                           d_mlp_act, d_mlp_gate, d_mlp_up);
     }
 
     void encode_bf16_linear(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> X,
@@ -663,7 +710,7 @@ struct MuseGlimmerModel::Impl {
         const uint32_t D = (uint32_t)cfg.hidden_size;
         const float om = (out_mult_override >= 0.0f) ? out_mult_override : cfg.output_multiplier;
         const float sc = (softcap_override >= 0.0f) ? softcap_override : logit_softcap;
-        if (n_logits >= 4u) {
+        if (n_logits >= 5u) {
             MgLmHeadParams lp{n_logits, V, D, lm_head.gscale, om, sc};
             [enc setComputePipelineState:p_lm_mpp32];
             [enc setBuffer:x_buf offset:0 atIndex:0];
@@ -675,21 +722,15 @@ struct MuseGlimmerModel::Impl {
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             return;
         }
-        uint32_t off = 0u;
-        while (off < n_logits) {
-            uint32_t bm = std::min<uint32_t>(8u, n_logits - off);
-            MgLmHeadParams lp{bm, V, D, lm_head.gscale, om, sc};
-            [enc setComputePipelineState:(bm == 1u ? p_lm1 : p_lmm[bm])];
-            [enc setBuffer:x_buf offset:(size_t)off * (size_t)D * 2u atIndex:0];
-            [enc setBuffer:lm_head.fp4 offset:0 atIndex:1];
-            [enc setBuffer:lm_head.sc offset:0 atIndex:2];
-            [enc setBuffer:logits_buf offset:(size_t)off * (size_t)V * sizeof(float) atIndex:3];
-            [enc setBytes:&lp length:sizeof(lp) atIndex:4];
-            uint32_t tg_x = (bm == 1u) ? ((V + 15u) / 16u) : ((V + 3u) / 4u);
-            [enc dispatchThreadgroups:MTLSizeMake(tg_x, 1, 1)
-                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-            off += bm;
-        }
+        MgLmHeadParams lp{n_logits, V, D, lm_head.gscale, om, sc};
+        [enc setComputePipelineState:(n_logits == 1u ? p_lm1 : p_lmm[n_logits])];
+        [enc setBuffer:x_buf offset:0 atIndex:0];
+        [enc setBuffer:lm_head.fp4 offset:0 atIndex:1];
+        [enc setBuffer:lm_head.sc offset:0 atIndex:2];
+        [enc setBuffer:logits_buf offset:0 atIndex:3];
+        [enc setBytes:&lp length:sizeof(lp) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake((V + 15u) / 16u, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
 
     void encode_lm_head(id<MTLComputeCommandEncoder> enc, uint32_t n_logits,
@@ -705,6 +746,61 @@ struct MuseGlimmerModel::Impl {
         [enc setBytes:&ap length:sizeof(ap) atIndex:2];
         [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+
+    void encode_single_slot_attn(id<MTLComputeCommandEncoder> enc, const MuseGlimmerConfig& cfg,
+                                 const MetalLayerWeights& lw, uint32_t T, uint32_t start_pos,
+                                 uint32_t slot_id, uint32_t Hq, uint32_t Hkv, uint32_t HD) {
+        const uint32_t sw = lw.is_sliding ? (uint32_t)cfg.sliding_window : 0u;
+        MgAttnParams attnp{T, start_pos, Hq, Hkv, HD, lw.kv_cap, sw, slot_id, lw.slot_stride};
+        if (T >= 16u && HD == 128u) {
+            [enc setComputePipelineState:p_attn_p];
+            [enc setBuffer:d_q offset:0 atIndex:0];
+            [enc setBuffer:d_gate offset:0 atIndex:1];
+            [enc setBuffer:lw.k_cache offset:0 atIndex:2];
+            [enc setBuffer:lw.v_cache offset:0 atIndex:3];
+            [enc setBuffer:d_attn_out offset:0 atIndex:4];
+            [enc setBytes:&attnp length:sizeof(attnp) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(Hq, (T + 31u) / 32u, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            return;
+        }
+        const uint32_t max_pos = start_pos + T - 1u;
+        const uint32_t eff_k_len = (sw > 0u) ? std::min<uint32_t>(max_pos + 1u, sw) : (max_pos + 1u);
+        if (eff_k_len >= 1024u && HD == 128u && p_attn_d_sk != nil && p_attn_d_sk_red != nil) {
+            uint32_t n_splits = std::min<uint32_t>(kAttnMaxSplits, std::max<uint32_t>(2u, (eff_k_len + 511u) / 512u));
+            MgAttnSplitKParams skp{T, start_pos, Hq, Hkv, HD, lw.kv_cap, sw, slot_id, lw.slot_stride, n_splits};
+            [enc setComputePipelineState:p_attn_d_sk];
+            [enc setBuffer:d_q offset:0 atIndex:0];
+            [enc setBuffer:lw.k_cache offset:0 atIndex:1];
+            [enc setBuffer:lw.v_cache offset:0 atIndex:2];
+            [enc setBuffer:d_attn_sk_m offset:0 atIndex:3];
+            [enc setBuffer:d_attn_sk_l offset:0 atIndex:4];
+            [enc setBuffer:d_attn_sk_o offset:0 atIndex:5];
+            [enc setBytes:&skp length:sizeof(skp) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(Hq, T, n_splits)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+            [enc setComputePipelineState:p_attn_d_sk_red];
+            [enc setBuffer:d_gate offset:0 atIndex:0];
+            [enc setBuffer:d_attn_sk_m offset:0 atIndex:1];
+            [enc setBuffer:d_attn_sk_l offset:0 atIndex:2];
+            [enc setBuffer:d_attn_sk_o offset:0 atIndex:3];
+            [enc setBuffer:d_attn_out offset:0 atIndex:4];
+            [enc setBytes:&skp length:sizeof(skp) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(Hq, T, 1)
+                threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            return;
+        }
+        [enc setComputePipelineState:p_attn_d];
+        [enc setBuffer:d_q offset:0 atIndex:0];
+        [enc setBuffer:d_gate offset:0 atIndex:1];
+        [enc setBuffer:lw.k_cache offset:0 atIndex:2];
+        [enc setBuffer:lw.v_cache offset:0 atIndex:3];
+        [enc setBuffer:d_attn_out offset:0 atIndex:4];
+        [enc setBytes:&attnp length:sizeof(attnp) atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake(Hq, T, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
 
     void run_forward_single_slot(const MuseGlimmerConfig& cfg, uint32_t T, uint32_t start_pos,
@@ -758,32 +854,7 @@ struct MuseGlimmerModel::Impl {
                     [enc setBytes:&qkp length:sizeof(qkp) atIndex:5];
                     [enc dispatchThreadgroups:MTLSizeMake(Hq + Hkv, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
-                    MgAttnParams attnp{
-                        T, start_pos, Hq, Hkv, HD, lw.kv_cap,
-                        lw.is_sliding ? (uint32_t)cfg.sliding_window : 0u,
-                        slot_id, lw.slot_stride
-                    };
-                    if (T >= 16u && HD == 128u) {
-                        [enc setComputePipelineState:p_attn_p];
-                        [enc setBuffer:d_q offset:0 atIndex:0];
-                        [enc setBuffer:d_gate offset:0 atIndex:1];
-                        [enc setBuffer:lw.k_cache offset:0 atIndex:2];
-                        [enc setBuffer:lw.v_cache offset:0 atIndex:3];
-                        [enc setBuffer:d_attn_out offset:0 atIndex:4];
-                        [enc setBytes:&attnp length:sizeof(attnp) atIndex:5];
-                        [enc dispatchThreadgroups:MTLSizeMake(Hq, (T + 31u) / 32u, 1)
-                            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                    } else {
-                        [enc setComputePipelineState:p_attn_d];
-                        [enc setBuffer:d_q offset:0 atIndex:0];
-                        [enc setBuffer:d_gate offset:0 atIndex:1];
-                        [enc setBuffer:lw.k_cache offset:0 atIndex:2];
-                        [enc setBuffer:lw.v_cache offset:0 atIndex:3];
-                        [enc setBuffer:d_attn_out offset:0 atIndex:4];
-                        [enc setBytes:&attnp length:sizeof(attnp) atIndex:5];
-                        [enc dispatchThreadgroups:MTLSizeMake(Hq, T, 1)
-                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                    }
+                    encode_single_slot_attn(enc, cfg, lw, T, start_pos, slot_id, Hq, Hkv, HD);
 
                     encode_linear(enc, T, d_attn_out, lw.o_proj, d_sub_out);
 
@@ -795,7 +866,7 @@ struct MuseGlimmerModel::Impl {
                     [enc setBuffer:lw.pre_feedforward_layernorm offset:0 atIndex:3];
                     [enc setBuffer:d_norm offset:0 atIndex:4];
                     [enc setBytes:&pnp1 length:sizeof(pnp1) atIndex:5];
-                    [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
 
                     encode_gate_up(enc, T, lw, I, D);
                     encode_linear(enc, T, d_mlp_act, lw.mlp_down_proj, d_sub_out);
@@ -809,7 +880,7 @@ struct MuseGlimmerModel::Impl {
                         [enc setBuffer:layers[(size_t)(l + 1)].input_layernorm offset:0 atIndex:3];
                         [enc setBuffer:d_norm offset:0 atIndex:4];
                         [enc setBytes:&pnp2 length:sizeof(pnp2) atIndex:5];
-                        [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
                     } else if (all_logits) {
                         MgPostNormResParams pnp2{T, D, cfg.post_norm_eps, cfg.rms_norm_eps, 0u};
                         [enc setComputePipelineState:p_post_pre];
@@ -819,7 +890,7 @@ struct MuseGlimmerModel::Impl {
                         [enc setBuffer:final_norm offset:0 atIndex:3];
                         [enc setBuffer:d_norm offset:0 atIndex:4];
                         [enc setBytes:&pnp2 length:sizeof(pnp2) atIndex:5];
-                        [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
                     } else {
                         MgPostNormResParams pnp2{T, D, cfg.post_norm_eps, cfg.rms_norm_eps, 0u};
                         [enc setComputePipelineState:p_post_res];
@@ -925,32 +996,7 @@ struct MuseGlimmerModel::Impl {
                 [enc setBytes:&qkp length:sizeof(qkp) atIndex:5];
                 [enc dispatchThreadgroups:MTLSizeMake(Hq + Hkv, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
-                MgAttnParams attnp{
-                    T, start_pos, Hq, Hkv, HD, lw.kv_cap,
-                    lw.is_sliding ? (uint32_t)cfg.sliding_window : 0u,
-                    slot_id, lw.slot_stride
-                };
-                if (T >= 16u && HD == 128u) {
-                    [enc setComputePipelineState:p_attn_p];
-                    [enc setBuffer:d_q offset:0 atIndex:0];
-                    [enc setBuffer:d_gate offset:0 atIndex:1];
-                    [enc setBuffer:lw.k_cache offset:0 atIndex:2];
-                    [enc setBuffer:lw.v_cache offset:0 atIndex:3];
-                    [enc setBuffer:d_attn_out offset:0 atIndex:4];
-                    [enc setBytes:&attnp length:sizeof(attnp) atIndex:5];
-                    [enc dispatchThreadgroups:MTLSizeMake(Hq, (T + 31u) / 32u, 1)
-                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                } else {
-                    [enc setComputePipelineState:p_attn_d];
-                    [enc setBuffer:d_q offset:0 atIndex:0];
-                    [enc setBuffer:d_gate offset:0 atIndex:1];
-                    [enc setBuffer:lw.k_cache offset:0 atIndex:2];
-                    [enc setBuffer:lw.v_cache offset:0 atIndex:3];
-                    [enc setBuffer:d_attn_out offset:0 atIndex:4];
-                    [enc setBytes:&attnp length:sizeof(attnp) atIndex:5];
-                    [enc dispatchThreadgroups:MTLSizeMake(Hq, T, 1)
-                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                }
+                encode_single_slot_attn(enc, cfg, lw, T, start_pos, slot_id, Hq, Hkv, HD);
             });
             run_timed(prof.oproj_ms, [&](id<MTLComputeCommandEncoder> enc) {
                 encode_linear(enc, T, d_attn_out, lw.o_proj, d_sub_out);
@@ -964,7 +1010,7 @@ struct MuseGlimmerModel::Impl {
                 [enc setBuffer:lw.pre_feedforward_layernorm offset:0 atIndex:3];
                 [enc setBuffer:d_norm offset:0 atIndex:4];
                 [enc setBytes:&pnp1 length:sizeof(pnp1) atIndex:5];
-                [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
             });
             run_timed(prof.mlp_gu_ms, [&](id<MTLComputeCommandEncoder> enc) {
                 encode_gate_up(enc, T, lw, I, D);
@@ -982,7 +1028,7 @@ struct MuseGlimmerModel::Impl {
                     [enc setBuffer:layers[(size_t)(l + 1)].input_layernorm offset:0 atIndex:3];
                     [enc setBuffer:d_norm offset:0 atIndex:4];
                     [enc setBytes:&pnp2 length:sizeof(pnp2) atIndex:5];
-                    [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
                 } else if (all_logits) {
                     MgPostNormResParams pnp2{T, D, cfg.post_norm_eps, cfg.rms_norm_eps, 0u};
                     [enc setComputePipelineState:p_post_pre];
@@ -992,7 +1038,7 @@ struct MuseGlimmerModel::Impl {
                     [enc setBuffer:final_norm offset:0 atIndex:3];
                     [enc setBuffer:d_norm offset:0 atIndex:4];
                     [enc setBytes:&pnp2 length:sizeof(pnp2) atIndex:5];
-                    [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
                 } else {
                     MgPostNormResParams pnp2{T, D, cfg.post_norm_eps, cfg.rms_norm_eps, 0u};
                     [enc setComputePipelineState:p_post_res];
@@ -1112,7 +1158,7 @@ struct MuseGlimmerModel::Impl {
                 [enc setBuffer:lw.pre_feedforward_layernorm offset:0 atIndex:3];
                 [enc setBuffer:d_norm offset:0 atIndex:4];
                 [enc setBytes:&pnp1 length:sizeof(pnp1) atIndex:5];
-                [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
 
                 encode_gate_up(enc, B, lw, I, D);
                 encode_linear(enc, B, d_mlp_act, lw.mlp_down_proj, d_sub_out);
@@ -1126,7 +1172,7 @@ struct MuseGlimmerModel::Impl {
                     [enc setBuffer:layers[(size_t)(l + 1)].input_layernorm offset:0 atIndex:3];
                     [enc setBuffer:d_norm offset:0 atIndex:4];
                     [enc setBytes:&pnp2 length:sizeof(pnp2) atIndex:5];
-                    [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
                 } else {
                     MgPostNormResParams pnp2{B, D, cfg.post_norm_eps, cfg.rms_norm_eps, 0u};
                     [enc setComputePipelineState:p_post_pre];
@@ -1136,7 +1182,7 @@ struct MuseGlimmerModel::Impl {
                     [enc setBuffer:final_norm offset:0 atIndex:3];
                     [enc setBuffer:d_norm offset:0 atIndex:4];
                     [enc setBytes:&pnp2 length:sizeof(pnp2) atIndex:5];
-                    [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
                 }
 
                 if (df2_loaded && b_aux_taps != nil) {
@@ -1214,9 +1260,15 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     impl_->p_post_pre = impl_->make_pso("mg_post_norm_res_pre_norm");
     impl_->p_gemv1 = impl_->make_pso("mg_nvfp4_gemv_t1");
     impl_->p_qkvg1 = impl_->make_pso("mg_nvfp4_gemv_qkvg_t1");
-    impl_->p_gu1 = impl_->make_pso("mg_nvfp4_gate_up_swiglu_t1");
+    impl_->p_gu1 = impl_->make_pso("mg_nvfp4_gate_up_swiglu_t1_2r");
     impl_->p_lm1 = impl_->make_pso("mg_nvfp4_lm_head_softcap_t1");
-    for (uint32_t m = 2u; m <= 8u; ++m) {
+    for (uint32_t m = 2u; m <= 4u; ++m) {
+        impl_->p_gemvm[m] = impl_->make_pso_u32("mg_nvfp4_gemv_m4_h4", m);
+        impl_->p_qkvgm[m] = impl_->make_pso_u32("mg_nvfp4_gemv_qkvg_m4_h4", m);
+        impl_->p_gum[m] = impl_->make_pso_u32("mg_nvfp4_gate_up_swiglu_m4_h4", m);
+        impl_->p_lmm[m] = impl_->make_pso_u32("mg_nvfp4_lm_head_m4_h4", m);
+    }
+    for (uint32_t m = 5u; m <= 8u; ++m) {
         impl_->p_gemvm[m] = impl_->make_pso_u32("mg_nvfp4_gemv_multi_m", m);
         impl_->p_qkvgm[m] = impl_->make_pso_u32("mg_nvfp4_gemv_qkvg_multi_m", m);
         impl_->p_gum[m] = impl_->make_pso_u32("mg_nvfp4_gate_up_swiglu_multi_m", m);
@@ -1236,6 +1288,8 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     impl_->p_qk = impl_->make_pso("mg_qk_norm_rope_kv_write");
     impl_->p_qk_b = impl_->make_pso("mg_qk_norm_rope_kv_write_batch");
     impl_->p_attn_d = impl_->make_pso("mg_attn_gated_decode");
+    impl_->p_attn_d_sk = impl_->make_pso("mg_attn_gated_decode_splitk");
+    impl_->p_attn_d_sk_red = impl_->make_pso("mg_attn_gated_splitk_reduce");
     impl_->p_attn_b = impl_->make_pso("mg_attn_gated_batch");
     impl_->p_attn_p = impl_->make_pso("mg_attn_gated_prefill");
     impl_->p_lm_mpp32 = impl_->make_pso("mg_nvfp4_lm_head_mpp32");
@@ -1303,6 +1357,10 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     impl_->d_v = impl_->alloc_private(max_T * (size_t)KVdim * 2u);
     impl_->d_gate = impl_->alloc_private(max_T * (size_t)Qdim * 2u);
     impl_->d_attn_out = impl_->alloc_private(max_T * (size_t)Qdim * 2u);
+    const size_t sk_slots = (size_t)16u * (size_t)cfg.num_attention_heads * (size_t)Impl::kAttnMaxSplits;
+    impl_->d_attn_sk_m = impl_->alloc_private(sk_slots * sizeof(float));
+    impl_->d_attn_sk_l = impl_->alloc_private(sk_slots * sizeof(float));
+    impl_->d_attn_sk_o = impl_->alloc_private(sk_slots * (size_t)cfg.head_dim * sizeof(float));
     impl_->d_sub_out = impl_->alloc_private(max_T * (size_t)D * 2u);
     impl_->d_mlp_gate = impl_->alloc_private(max_T * (size_t)I * 2u);
     impl_->d_mlp_up = impl_->alloc_private(max_T * (size_t)I * 2u);
@@ -1781,7 +1839,6 @@ void MuseGlimmerModel::draft_tokens(
         const uint32_t B = (uint32_t)std::min(num_draft + 1, impl_->df2_block);
         const int nd = (int)B - 1;
         const uint32_t D = (uint32_t)impl_->df2_hidden;
-        const uint32_t I = (uint32_t)impl_->df2_inter;
         const uint32_t kv_dim = (uint32_t)(impl_->df2_kv_heads * impl_->df2_head_dim);
         const uint32_t dyn_dim = 4u * (D / (uint32_t)impl_->df2_group_size);
         const size_t slot_kv_off = (size_t)slot_id * (size_t)impl_->df2_kv_cap * (size_t)kv_dim * 2u;
@@ -1823,9 +1880,11 @@ void MuseGlimmerModel::draft_tokens(
             [enc setBytes:&cv0 length:sizeof(cv0) atIndex:4];
             [enc dispatchThreads:MTLSizeMake(D, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-            impl_->encode_linear(enc, B, impl_->df2_xc, dlw.q_proj, impl_->df2_q);
-            impl_->encode_linear(enc, B, impl_->df2_xc, dlw.k_proj, impl_->df2_k);
-            impl_->encode_linear(enc, B, impl_->df2_xc, dlw.v_proj, impl_->df2_v);
+            impl_->encode_qkvg_buf(enc, B, impl_->df2_xc,
+                                   dlw.q_proj, impl_->df2_q,
+                                   dlw.k_proj, impl_->df2_k,
+                                   dlw.v_proj, impl_->df2_v,
+                                   nullptr, nil);
 
             Df2QkRopeParams qrp_q{(uint32_t)anchor_pos, B, (uint32_t)impl_->df2_heads,
                                   (uint32_t)impl_->df2_head_dim, impl_->df2_rope_theta, impl_->df2_eps};
@@ -1887,19 +1946,9 @@ void MuseGlimmerModel::draft_tokens(
             [enc setBytes:&cv0 length:sizeof(cv0) atIndex:4];
             [enc dispatchThreads:MTLSizeMake(D, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-            impl_->encode_linear(enc, B, impl_->df2_xc, dlw.gate_proj, impl_->df2_mlp_g);
-            impl_->encode_linear(enc, B, impl_->df2_xc, dlw.up_proj, impl_->df2_mlp_u);
-            {
-                MgSwigluParams sp{B * I};
-                uint32_t n4 = (B * I + 3u) / 4u;
-                [enc setComputePipelineState:impl_->p_swiglu];
-                [enc setBuffer:impl_->df2_mlp_g offset:0 atIndex:0];
-                [enc setBuffer:impl_->df2_mlp_u offset:0 atIndex:1];
-                [enc setBuffer:impl_->df2_mlp_g offset:0 atIndex:2];
-                [enc setBytes:&sp length:sizeof(sp) atIndex:3];
-                [enc dispatchThreadgroups:MTLSizeMake((n4 + 255u) / 256u, 1, 1)
-                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            }
+            impl_->encode_gate_up_buf(enc, B, impl_->df2_xc,
+                                      dlw.gate_proj, dlw.up_proj,
+                                      impl_->df2_mlp_g, impl_->df2_mlp_g, impl_->df2_mlp_u);
             impl_->encode_linear(enc, B, impl_->df2_mlp_g, dlw.down_proj, impl_->df2_proj_out);
 
             [enc setComputePipelineState:impl_->p_df2_conv];

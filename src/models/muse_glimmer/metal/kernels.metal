@@ -10,6 +10,11 @@ constant float kMgE2M1Lut[16] = {
     -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
 };
 
+constant half kMgE2M1LutH[16] = {
+     0.0h,  0.5h,  1.0h,  1.5h,  2.0h,  3.0h,  4.0h,  6.0h,
+    -0.0h, -0.5h, -1.0h, -1.5h, -2.0h, -3.0h, -4.0h, -6.0h
+};
+
 constant float kMgE4M3Lut[256] = {
     0.0f, 0.001953125f, 0.00390625f, 0.005859375f, 0.0078125f, 0.009765625f, 0.01171875f, 0.013671875f,
     0.015625f, 0.017578125f, 0.01953125f, 0.021484375f, 0.0234375f, 0.025390625f, 0.02734375f, 0.029296875f,
@@ -127,6 +132,19 @@ struct MgAttnParams {
     uint64_t slot_stride;
 };
 
+struct MgAttnSplitKParams {
+    uint32_t T;
+    uint32_t start_pos;
+    uint32_t Hq;
+    uint32_t Hkv;
+    uint32_t HD;
+    uint32_t kv_cap;
+    uint32_t sliding_window;
+    uint32_t slot_id;
+    uint64_t slot_stride;
+    uint32_t num_splits;
+};
+
 struct MgLmHeadParams {
     uint32_t M;
     uint32_t V;
@@ -167,6 +185,19 @@ inline float mg_dot16(uint w0, uint w1, float4 x0, float4 x1, float4 x2, float4 
     float4 f3 = float4(kMgE2M1Lut[(w1 >> 16u) & 0xFu], kMgE2M1Lut[(w1 >> 20u) & 0xFu],
                        kMgE2M1Lut[(w1 >> 24u) & 0xFu], kMgE2M1Lut[(w1 >> 28u) & 0xFu]);
     return dot(f0, x0) + dot(f1, x1) + dot(f2, x2) + dot(f3, x3);
+}
+
+inline void mg_unpack16_h(uint w0, uint w1,
+                          thread half4& f0, thread half4& f1,
+                          thread half4& f2, thread half4& f3) {
+    f0 = half4(kMgE2M1LutH[w0 & 0xFu],         kMgE2M1LutH[(w0 >> 4u) & 0xFu],
+               kMgE2M1LutH[(w0 >> 8u) & 0xFu],  kMgE2M1LutH[(w0 >> 12u) & 0xFu]);
+    f1 = half4(kMgE2M1LutH[(w0 >> 16u) & 0xFu], kMgE2M1LutH[(w0 >> 20u) & 0xFu],
+               kMgE2M1LutH[(w0 >> 24u) & 0xFu], kMgE2M1LutH[(w0 >> 28u) & 0xFu]);
+    f2 = half4(kMgE2M1LutH[w1 & 0xFu],         kMgE2M1LutH[(w1 >> 4u) & 0xFu],
+               kMgE2M1LutH[(w1 >> 8u) & 0xFu],  kMgE2M1LutH[(w1 >> 12u) & 0xFu]);
+    f3 = half4(kMgE2M1LutH[(w1 >> 16u) & 0xFu], kMgE2M1LutH[(w1 >> 20u) & 0xFu],
+               kMgE2M1LutH[(w1 >> 24u) & 0xFu], kMgE2M1LutH[(w1 >> 28u) & 0xFu]);
 }
 
 inline void mg_unpack16_scaled(uint w0, uint w1, float sc,
@@ -321,13 +352,49 @@ kernel void mg_post_norm_res_pre_norm(
     device bfloat4* r4 = reinterpret_cast<device bfloat4*>(residual + ulong(tgid) * ulong(p.D));
     device bfloat4* n4_out = reinterpret_cast<device bfloat4*>(next_norm_out + ulong(tgid) * ulong(p.D));
     uint n4 = p.D >> 2u;
+    threadgroup float smem[32];
+
+    if (n4 <= 4u * tpg) {
+        float4 sv_reg[4];
+        float ss1 = 0.0f;
+        uint c = 0u;
+        for (uint i = tid; i < n4; i += tpg) {
+            float4 sv = float4(s4[i]);
+            sv_reg[c++] = sv;
+            ss1 += dot(sv, sv);
+        }
+        float total_ss1 = mg_tg_sum(ss1, smem, sg_id, lane, tpg >> 5u);
+        float inv_rms1 = rsqrt(total_ss1 / float(p.D) + p.post_eps);
+
+        float4 uf_reg[4];
+        float ss2 = 0.0f;
+        c = 0u;
+        for (uint i = tid; i < n4; i += tpg) {
+            float4 pw = float4(pw4[i]) + 1.0f;
+            float4 rv = float4(r4[i]);
+            bfloat4 updated = bfloat4(rv + sv_reg[c] * inv_rms1 * pw);
+            r4[i] = updated;
+            float4 uf = float4(updated);
+            uf_reg[c++] = uf;
+            ss2 += dot(uf, uf);
+        }
+        float total_ss2 = mg_tg_sum(ss2, smem, sg_id, lane, tpg >> 5u);
+        float inv_rms2 = rsqrt(total_ss2 / float(p.D) + p.next_eps);
+        float bias = (p.next_centered != 0u) ? 1.0f : 0.0f;
+
+        c = 0u;
+        for (uint i = tid; i < n4; i += tpg) {
+            float4 nw = float4(nw4[i]) + bias;
+            n4_out[i] = bfloat4(uf_reg[c++] * inv_rms2 * nw);
+        }
+        return;
+    }
 
     float ss1 = 0.0f;
     for (uint i = tid; i < n4; i += tpg) {
         float4 sv = float4(s4[i]);
         ss1 += dot(sv, sv);
     }
-    threadgroup float smem[32];
     float total_ss1 = mg_tg_sum(ss1, smem, sg_id, lane, tpg >> 5u);
     float inv_rms1 = rsqrt(total_ss1 / float(p.D) + p.post_eps);
 
@@ -748,6 +815,561 @@ kernel void mg_nvfp4_gate_up_swiglu_multi_m(
     if (kMgMultiM > 5u) { g5 = simd_sum(g5) * p.gsg; u5 = simd_sum(u5) * p.gsu; if (lane == 0u) out[5u * I_u + row] = bfloat((g5 / (1.0f + exp(-g5))) * u5); }
     if (kMgMultiM > 6u) { g6 = simd_sum(g6) * p.gsg; u6 = simd_sum(u6) * p.gsu; if (lane == 0u) out[6u * I_u + row] = bfloat((g6 / (1.0f + exp(-g6))) * u6); }
     if (kMgMultiM > 7u) { g7 = simd_sum(g7) * p.gsg; u7 = simd_sum(u7) * p.gsu; if (lane == 0u) out[7u * I_u + row] = bfloat((g7 / (1.0f + exp(-g7))) * u7); }
+}
+
+kernel void mg_nvfp4_gemv_t1_4r(
+    device const bfloat* x           [[buffer(0)]],
+    device const uchar* w_fp4        [[buffer(1)]],
+    device const uchar* w_sc         [[buffer(2)]],
+    device bfloat* y                 [[buffer(3)]],
+    constant MgNvfp4GemvParams& p    [[buffer(4)]],
+    uint tgid                        [[threadgroup_position_in_grid]],
+    uint sg_id                       [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]])
+{
+    uint row0 = (tgid * 4u + sg_id) * 4u;
+    if (row0 >= p.N) return;
+
+    ulong w_stride = ulong(p.K >> 1u);
+    ulong sc_stride = ulong(p.K >> 4u);
+    bool ok1 = (row0 + 1u) < p.N;
+    bool ok2 = (row0 + 2u) < p.N;
+    bool ok3 = (row0 + 3u) < p.N;
+
+    device const uint4* w0 = reinterpret_cast<device const uint4*>(w_fp4 + ulong(row0) * w_stride);
+    device const ushort* s0 = reinterpret_cast<device const ushort*>(w_sc + ulong(row0) * sc_stride);
+    device const uint4* w1 = ok1 ? reinterpret_cast<device const uint4*>(w_fp4 + ulong(row0 + 1u) * w_stride) : w0;
+    device const ushort* s1 = ok1 ? reinterpret_cast<device const ushort*>(w_sc + ulong(row0 + 1u) * sc_stride) : s0;
+    device const uint4* w2 = ok2 ? reinterpret_cast<device const uint4*>(w_fp4 + ulong(row0 + 2u) * w_stride) : w0;
+    device const ushort* s2 = ok2 ? reinterpret_cast<device const ushort*>(w_sc + ulong(row0 + 2u) * sc_stride) : s0;
+    device const uint4* w3 = ok3 ? reinterpret_cast<device const uint4*>(w_fp4 + ulong(row0 + 3u) * w_stride) : w0;
+    device const ushort* s3 = ok3 ? reinterpret_cast<device const ushort*>(w_sc + ulong(row0 + 3u) * sc_stride) : s0;
+    device const bfloat4* x4 = reinterpret_cast<device const bfloat4*>(x);
+
+    uint n_pairs = p.K >> 5u;
+    float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f, sum3 = 0.0f;
+    for (uint pr = lane; pr < n_pairs; pr += 32u) {
+        uint xb = pr * 8u;
+        float4 xv0 = float4(x4[xb + 0u]);
+        float4 xv1 = float4(x4[xb + 1u]);
+        float4 xv2 = float4(x4[xb + 2u]);
+        float4 xv3 = float4(x4[xb + 3u]);
+        float4 xv4 = float4(x4[xb + 4u]);
+        float4 xv5 = float4(x4[xb + 5u]);
+        float4 xv6 = float4(x4[xb + 6u]);
+        float4 xv7 = float4(x4[xb + 7u]);
+
+        uint4 q0 = w0[pr]; ushort sc0 = s0[pr];
+        sum0 = fma(mg_dot16(q0.x, q0.y, xv0, xv1, xv2, xv3), kMgE4M3Lut[sc0 & 0xFFu], sum0);
+        sum0 = fma(mg_dot16(q0.z, q0.w, xv4, xv5, xv6, xv7), kMgE4M3Lut[sc0 >> 8u], sum0);
+
+        if (ok1) {
+            uint4 q1 = w1[pr]; ushort sc1 = s1[pr];
+            sum1 = fma(mg_dot16(q1.x, q1.y, xv0, xv1, xv2, xv3), kMgE4M3Lut[sc1 & 0xFFu], sum1);
+            sum1 = fma(mg_dot16(q1.z, q1.w, xv4, xv5, xv6, xv7), kMgE4M3Lut[sc1 >> 8u], sum1);
+        }
+        if (ok2) {
+            uint4 q2 = w2[pr]; ushort sc2 = s2[pr];
+            sum2 = fma(mg_dot16(q2.x, q2.y, xv0, xv1, xv2, xv3), kMgE4M3Lut[sc2 & 0xFFu], sum2);
+            sum2 = fma(mg_dot16(q2.z, q2.w, xv4, xv5, xv6, xv7), kMgE4M3Lut[sc2 >> 8u], sum2);
+        }
+        if (ok3) {
+            uint4 q3 = w3[pr]; ushort sc3 = s3[pr];
+            sum3 = fma(mg_dot16(q3.x, q3.y, xv0, xv1, xv2, xv3), kMgE4M3Lut[sc3 & 0xFFu], sum3);
+            sum3 = fma(mg_dot16(q3.z, q3.w, xv4, xv5, xv6, xv7), kMgE4M3Lut[sc3 >> 8u], sum3);
+        }
+    }
+
+    sum0 = simd_sum(sum0) * p.gscale;
+    if (lane == 0u) y[row0] = bfloat(sum0);
+    if (ok1) { sum1 = simd_sum(sum1) * p.gscale; if (lane == 0u) y[row0 + 1u] = bfloat(sum1); }
+    if (ok2) { sum2 = simd_sum(sum2) * p.gscale; if (lane == 0u) y[row0 + 2u] = bfloat(sum2); }
+    if (ok3) { sum3 = simd_sum(sum3) * p.gscale; if (lane == 0u) y[row0 + 3u] = bfloat(sum3); }
+}
+
+inline void mg_qkvg_resolve_row(
+    uint gr, constant MgNvfp4QkvgParams& p,
+    device const uchar* wq_fp4, device const uchar* wq_sc, device bfloat* yq,
+    device const uchar* wk_fp4, device const uchar* wk_sc, device bfloat* yk,
+    device const uchar* wv_fp4, device const uchar* wv_sc, device bfloat* yv,
+    device const uchar* wg_fp4, device const uchar* wg_sc, device bfloat* yg,
+    thread device const uchar*& wf, thread device const uchar*& ws,
+    thread device bfloat*& yd, thread float& gs, thread uint& lr, thread uint& lN)
+{
+    if (gr < p.Nq) {
+        wf = wq_fp4; ws = wq_sc; yd = yq; gs = p.gsq; lr = gr; lN = p.Nq;
+    } else if (gr < p.Nq + p.Nk) {
+        wf = wk_fp4; ws = wk_sc; yd = yk; gs = p.gsk; lr = gr - p.Nq; lN = p.Nk;
+    } else if (gr < p.Nq + p.Nk + p.Nv) {
+        wf = wv_fp4; ws = wv_sc; yd = yv; gs = p.gsv; lr = gr - p.Nq - p.Nk; lN = p.Nv;
+    } else {
+        wf = wg_fp4; ws = wg_sc; yd = yg; gs = p.gsg; lr = gr - p.Nq - p.Nk - p.Nv; lN = p.Ng;
+    }
+}
+
+kernel void mg_nvfp4_gemv_qkvg_t1_4r(
+    device const bfloat* x           [[buffer(0)]],
+    device const uchar* wq_fp4       [[buffer(1)]],
+    device const uchar* wq_sc        [[buffer(2)]],
+    device bfloat* yq                [[buffer(3)]],
+    device const uchar* wk_fp4       [[buffer(4)]],
+    device const uchar* wk_sc        [[buffer(5)]],
+    device bfloat* yk                [[buffer(6)]],
+    device const uchar* wv_fp4       [[buffer(7)]],
+    device const uchar* wv_sc        [[buffer(8)]],
+    device bfloat* yv                [[buffer(9)]],
+    device const uchar* wg_fp4       [[buffer(10)]],
+    device const uchar* wg_sc        [[buffer(11)]],
+    device bfloat* yg                [[buffer(12)]],
+    constant MgNvfp4QkvgParams& p    [[buffer(13)]],
+    uint tgid                        [[threadgroup_position_in_grid]],
+    uint sg_id                       [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]])
+{
+    uint total_N = p.Nq + p.Nk + p.Nv + p.Ng;
+    uint gr0 = (tgid * 4u + sg_id) * 4u;
+    if (gr0 >= total_N) return;
+
+    device const uchar* wf[4]; device const uchar* ws[4];
+    device bfloat* yd[4]; float gs[4]; uint lr[4]; uint lN[4];
+    bool ok[4];
+    for (uint r = 0u; r < 4u; ++r) {
+        ok[r] = (gr0 + r) < total_N;
+        uint gr = ok[r] ? (gr0 + r) : gr0;
+        mg_qkvg_resolve_row(gr, p, wq_fp4, wq_sc, yq, wk_fp4, wk_sc, yk,
+                            wv_fp4, wv_sc, yv, wg_fp4, wg_sc, yg,
+                            wf[r], ws[r], yd[r], gs[r], lr[r], lN[r]);
+    }
+
+    ulong w_stride = ulong(p.K >> 1u);
+    ulong sc_stride = ulong(p.K >> 4u);
+    device const uint4* w0 = reinterpret_cast<device const uint4*>(wf[0] + ulong(lr[0]) * w_stride);
+    device const ushort* s0 = reinterpret_cast<device const ushort*>(ws[0] + ulong(lr[0]) * sc_stride);
+    device const uint4* w1 = reinterpret_cast<device const uint4*>(wf[1] + ulong(lr[1]) * w_stride);
+    device const ushort* s1 = reinterpret_cast<device const ushort*>(ws[1] + ulong(lr[1]) * sc_stride);
+    device const uint4* w2 = reinterpret_cast<device const uint4*>(wf[2] + ulong(lr[2]) * w_stride);
+    device const ushort* s2 = reinterpret_cast<device const ushort*>(ws[2] + ulong(lr[2]) * sc_stride);
+    device const uint4* w3 = reinterpret_cast<device const uint4*>(wf[3] + ulong(lr[3]) * w_stride);
+    device const ushort* s3 = reinterpret_cast<device const ushort*>(ws[3] + ulong(lr[3]) * sc_stride);
+    device const bfloat4* x4 = reinterpret_cast<device const bfloat4*>(x);
+
+    uint n_pairs = p.K >> 5u;
+    float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f, sum3 = 0.0f;
+    for (uint pr = lane; pr < n_pairs; pr += 32u) {
+        uint xb = pr * 8u;
+        float4 xv0 = float4(x4[xb + 0u]); float4 xv1 = float4(x4[xb + 1u]);
+        float4 xv2 = float4(x4[xb + 2u]); float4 xv3 = float4(x4[xb + 3u]);
+        float4 xv4 = float4(x4[xb + 4u]); float4 xv5 = float4(x4[xb + 5u]);
+        float4 xv6 = float4(x4[xb + 6u]); float4 xv7 = float4(x4[xb + 7u]);
+
+        uint4 q0 = w0[pr]; ushort sc0 = s0[pr];
+        sum0 = fma(mg_dot16(q0.x, q0.y, xv0, xv1, xv2, xv3), kMgE4M3Lut[sc0 & 0xFFu], sum0);
+        sum0 = fma(mg_dot16(q0.z, q0.w, xv4, xv5, xv6, xv7), kMgE4M3Lut[sc0 >> 8u], sum0);
+
+        if (ok[1]) {
+            uint4 q1 = w1[pr]; ushort sc1 = s1[pr];
+            sum1 = fma(mg_dot16(q1.x, q1.y, xv0, xv1, xv2, xv3), kMgE4M3Lut[sc1 & 0xFFu], sum1);
+            sum1 = fma(mg_dot16(q1.z, q1.w, xv4, xv5, xv6, xv7), kMgE4M3Lut[sc1 >> 8u], sum1);
+        }
+        if (ok[2]) {
+            uint4 q2 = w2[pr]; ushort sc2 = s2[pr];
+            sum2 = fma(mg_dot16(q2.x, q2.y, xv0, xv1, xv2, xv3), kMgE4M3Lut[sc2 & 0xFFu], sum2);
+            sum2 = fma(mg_dot16(q2.z, q2.w, xv4, xv5, xv6, xv7), kMgE4M3Lut[sc2 >> 8u], sum2);
+        }
+        if (ok[3]) {
+            uint4 q3 = w3[pr]; ushort sc3 = s3[pr];
+            sum3 = fma(mg_dot16(q3.x, q3.y, xv0, xv1, xv2, xv3), kMgE4M3Lut[sc3 & 0xFFu], sum3);
+            sum3 = fma(mg_dot16(q3.z, q3.w, xv4, xv5, xv6, xv7), kMgE4M3Lut[sc3 >> 8u], sum3);
+        }
+    }
+
+    sum0 = simd_sum(sum0) * gs[0]; if (lane == 0u) yd[0][lr[0]] = bfloat(sum0);
+    if (ok[1]) { sum1 = simd_sum(sum1) * gs[1]; if (lane == 0u) yd[1][lr[1]] = bfloat(sum1); }
+    if (ok[2]) { sum2 = simd_sum(sum2) * gs[2]; if (lane == 0u) yd[2][lr[2]] = bfloat(sum2); }
+    if (ok[3]) { sum3 = simd_sum(sum3) * gs[3]; if (lane == 0u) yd[3][lr[3]] = bfloat(sum3); }
+}
+
+kernel void mg_nvfp4_gate_up_swiglu_t1_2r(
+    device const bfloat* x           [[buffer(0)]],
+    device const uchar* wg_fp4       [[buffer(1)]],
+    device const uchar* wg_sc        [[buffer(2)]],
+    device const uchar* wu_fp4       [[buffer(3)]],
+    device const uchar* wu_sc        [[buffer(4)]],
+    device bfloat* out               [[buffer(5)]],
+    constant MgNvfp4GateUpParams& p  [[buffer(6)]],
+    uint tgid                        [[threadgroup_position_in_grid]],
+    uint sg_id                       [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]])
+{
+    uint row0 = (tgid * 4u + sg_id) * 2u;
+    if (row0 >= p.inter) return;
+    bool ok1 = (row0 + 1u) < p.inter;
+
+    ulong w_stride = ulong(p.K >> 1u);
+    ulong sc_stride = ulong(p.K >> 4u);
+    device const uint4* wgr0 = reinterpret_cast<device const uint4*>(wg_fp4 + ulong(row0) * w_stride);
+    device const ushort* sgr0 = reinterpret_cast<device const ushort*>(wg_sc + ulong(row0) * sc_stride);
+    device const uint4* wur0 = reinterpret_cast<device const uint4*>(wu_fp4 + ulong(row0) * w_stride);
+    device const ushort* sur0 = reinterpret_cast<device const ushort*>(wu_sc + ulong(row0) * sc_stride);
+    device const uint4* wgr1 = ok1 ? reinterpret_cast<device const uint4*>(wg_fp4 + ulong(row0 + 1u) * w_stride) : wgr0;
+    device const ushort* sgr1 = ok1 ? reinterpret_cast<device const ushort*>(wg_sc + ulong(row0 + 1u) * sc_stride) : sgr0;
+    device const uint4* wur1 = ok1 ? reinterpret_cast<device const uint4*>(wu_fp4 + ulong(row0 + 1u) * w_stride) : wur0;
+    device const ushort* sur1 = ok1 ? reinterpret_cast<device const ushort*>(wu_sc + ulong(row0 + 1u) * sc_stride) : sur0;
+    device const bfloat4* x4 = reinterpret_cast<device const bfloat4*>(x);
+
+    uint n_pairs = p.K >> 5u;
+    float g0 = 0.0f, u0 = 0.0f, g1 = 0.0f, u1 = 0.0f;
+    for (uint pr = lane; pr < n_pairs; pr += 32u) {
+        uint xb = pr * 8u;
+        float4 xv0 = float4(x4[xb + 0u]); float4 xv1 = float4(x4[xb + 1u]);
+        float4 xv2 = float4(x4[xb + 2u]); float4 xv3 = float4(x4[xb + 3u]);
+        float4 xv4 = float4(x4[xb + 4u]); float4 xv5 = float4(x4[xb + 5u]);
+        float4 xv6 = float4(x4[xb + 6u]); float4 xv7 = float4(x4[xb + 7u]);
+
+        uint4 qg0 = wgr0[pr]; ushort sg0 = sgr0[pr];
+        uint4 qu0 = wur0[pr]; ushort su0 = sur0[pr];
+        g0 = fma(mg_dot16(qg0.x, qg0.y, xv0, xv1, xv2, xv3), kMgE4M3Lut[sg0 & 0xFFu], g0);
+        u0 = fma(mg_dot16(qu0.x, qu0.y, xv0, xv1, xv2, xv3), kMgE4M3Lut[su0 & 0xFFu], u0);
+        g0 = fma(mg_dot16(qg0.z, qg0.w, xv4, xv5, xv6, xv7), kMgE4M3Lut[sg0 >> 8u], g0);
+        u0 = fma(mg_dot16(qu0.z, qu0.w, xv4, xv5, xv6, xv7), kMgE4M3Lut[su0 >> 8u], u0);
+
+        if (ok1) {
+            uint4 qg1 = wgr1[pr]; ushort sg1 = sgr1[pr];
+            uint4 qu1 = wur1[pr]; ushort su1 = sur1[pr];
+            g1 = fma(mg_dot16(qg1.x, qg1.y, xv0, xv1, xv2, xv3), kMgE4M3Lut[sg1 & 0xFFu], g1);
+            u1 = fma(mg_dot16(qu1.x, qu1.y, xv0, xv1, xv2, xv3), kMgE4M3Lut[su1 & 0xFFu], u1);
+            g1 = fma(mg_dot16(qg1.z, qg1.w, xv4, xv5, xv6, xv7), kMgE4M3Lut[sg1 >> 8u], g1);
+            u1 = fma(mg_dot16(qu1.z, qu1.w, xv4, xv5, xv6, xv7), kMgE4M3Lut[su1 >> 8u], u1);
+        }
+    }
+
+    g0 = simd_sum(g0) * p.gsg;
+    u0 = simd_sum(u0) * p.gsu;
+    if (lane == 0u) out[row0] = bfloat((g0 / (1.0f + exp(-g0))) * u0);
+    if (ok1) {
+        g1 = simd_sum(g1) * p.gsg;
+        u1 = simd_sum(u1) * p.gsu;
+        if (lane == 0u) out[row0 + 1u] = bfloat((g1 / (1.0f + exp(-g1))) * u1);
+    }
+}
+
+kernel void mg_nvfp4_gemv_m4_h4(
+    device const bfloat* x           [[buffer(0)]],
+    device const uchar* w_fp4        [[buffer(1)]],
+    device const uchar* w_sc         [[buffer(2)]],
+    device bfloat* y                 [[buffer(3)]],
+    constant MgNvfp4GemvParams& p    [[buffer(4)]],
+    uint tgid                        [[threadgroup_position_in_grid]],
+    uint sg_id                       [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]])
+{
+    uint row0 = (tgid * 4u + sg_id) * 4u;
+    if (row0 >= p.N) return;
+    bool ok1 = (row0 + 1u) < p.N;
+    bool ok2 = (row0 + 2u) < p.N;
+    bool ok3 = (row0 + 3u) < p.N;
+
+    ulong ws = ulong(p.K >> 1u), ss = ulong(p.K >> 4u);
+    device const uint4* w0 = reinterpret_cast<device const uint4*>(w_fp4 + ulong(row0) * ws);
+    device const ushort* s0 = reinterpret_cast<device const ushort*>(w_sc + ulong(row0) * ss);
+    device const uint4* w1 = ok1 ? reinterpret_cast<device const uint4*>(w_fp4 + ulong(row0 + 1u) * ws) : w0;
+    device const ushort* s1 = ok1 ? reinterpret_cast<device const ushort*>(w_sc + ulong(row0 + 1u) * ss) : s0;
+    device const uint4* w2 = ok2 ? reinterpret_cast<device const uint4*>(w_fp4 + ulong(row0 + 2u) * ws) : w0;
+    device const ushort* s2 = ok2 ? reinterpret_cast<device const ushort*>(w_sc + ulong(row0 + 2u) * ss) : s0;
+    device const uint4* w3 = ok3 ? reinterpret_cast<device const uint4*>(w_fp4 + ulong(row0 + 3u) * ws) : w0;
+    device const ushort* s3 = ok3 ? reinterpret_cast<device const ushort*>(w_sc + ulong(row0 + 3u) * ss) : s0;
+
+    float a[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float b[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    ulong K_u = ulong(p.K);
+    uint n_pairs = p.K >> 5u;
+    for (uint pr = lane; pr < n_pairs; pr += 32u) {
+        ulong off = ulong(pr) * 32u;
+        uint4 q0 = w0[pr]; ushort sc0 = s0[pr];
+        uint4 q1 = ok1 ? w1[pr] : uint4(0u); ushort sc1 = ok1 ? s1[pr] : 0u;
+        uint4 q2 = ok2 ? w2[pr] : uint4(0u); ushort sc2 = ok2 ? s2[pr] : 0u;
+        uint4 q3 = ok3 ? w3[pr] : uint4(0u); ushort sc3 = ok3 ? s3[pr] : 0u;
+        for (uint h = 0u; h < 2u; ++h) {
+            half4 p0, p1, p2, p3, r0, r1, r2, r3, t0, t1, t2, t3, u0, u1, u2, u3;
+            mg_unpack16_h(h == 0u ? q0.x : q0.z, h == 0u ? q0.y : q0.w, p0, p1, p2, p3);
+            if (ok1) mg_unpack16_h(h == 0u ? q1.x : q1.z, h == 0u ? q1.y : q1.w, r0, r1, r2, r3);
+            if (ok2) mg_unpack16_h(h == 0u ? q2.x : q2.z, h == 0u ? q2.y : q2.w, t0, t1, t2, t3);
+            if (ok3) mg_unpack16_h(h == 0u ? q3.x : q3.z, h == 0u ? q3.y : q3.w, u0, u1, u2, u3);
+            float f0 = kMgE4M3Lut[h == 0u ? (sc0 & 0xFFu) : (sc0 >> 8u)];
+            float f1 = kMgE4M3Lut[h == 0u ? (sc1 & 0xFFu) : (sc1 >> 8u)];
+            float f2 = kMgE4M3Lut[h == 0u ? (sc2 & 0xFFu) : (sc2 >> 8u)];
+            float f3 = kMgE4M3Lut[h == 0u ? (sc3 & 0xFFu) : (sc3 >> 8u)];
+            ulong o = off + h * 16u;
+            for (uint m = 0u; m < kMgMultiM; ++m) {
+                device const bfloat4* xm = reinterpret_cast<device const bfloat4*>(x + ulong(m) * K_u + o);
+                float4 v0 = float4(xm[0]), v1 = float4(xm[1]), v2 = float4(xm[2]), v3 = float4(xm[3]);
+                a[m] = fma(dot(float4(p0), v0) + dot(float4(p1), v1) + dot(float4(p2), v2) + dot(float4(p3), v3), f0, a[m]);
+                if (ok1) b[m] = fma(dot(float4(r0), v0) + dot(float4(r1), v1) + dot(float4(r2), v2) + dot(float4(r3), v3), f1, b[m]);
+                if (ok2) c[m] = fma(dot(float4(t0), v0) + dot(float4(t1), v1) + dot(float4(t2), v2) + dot(float4(t3), v3), f2, c[m]);
+                if (ok3) d[m] = fma(dot(float4(u0), v0) + dot(float4(u1), v1) + dot(float4(u2), v2) + dot(float4(u3), v3), f3, d[m]);
+            }
+        }
+    }
+
+    ulong N_u = ulong(p.N);
+    for (uint m = 0u; m < kMgMultiM; ++m) {
+        float va = simd_sum(a[m]) * p.gscale;
+        if (lane == 0u) y[ulong(m) * N_u + row0] = bfloat(va);
+        if (ok1) { float vb = simd_sum(b[m]) * p.gscale; if (lane == 0u) y[ulong(m) * N_u + row0 + 1u] = bfloat(vb); }
+        if (ok2) { float vc = simd_sum(c[m]) * p.gscale; if (lane == 0u) y[ulong(m) * N_u + row0 + 2u] = bfloat(vc); }
+        if (ok3) { float vd = simd_sum(d[m]) * p.gscale; if (lane == 0u) y[ulong(m) * N_u + row0 + 3u] = bfloat(vd); }
+    }
+}
+
+kernel void mg_nvfp4_gemv_qkvg_m4_h4(
+    device const bfloat* x           [[buffer(0)]],
+    device const uchar* wq_fp4       [[buffer(1)]],
+    device const uchar* wq_sc        [[buffer(2)]],
+    device bfloat* yq                [[buffer(3)]],
+    device const uchar* wk_fp4       [[buffer(4)]],
+    device const uchar* wk_sc        [[buffer(5)]],
+    device bfloat* yk                [[buffer(6)]],
+    device const uchar* wv_fp4       [[buffer(7)]],
+    device const uchar* wv_sc        [[buffer(8)]],
+    device bfloat* yv                [[buffer(9)]],
+    device const uchar* wg_fp4       [[buffer(10)]],
+    device const uchar* wg_sc        [[buffer(11)]],
+    device bfloat* yg                [[buffer(12)]],
+    constant MgNvfp4QkvgParams& p    [[buffer(13)]],
+    uint tgid                        [[threadgroup_position_in_grid]],
+    uint sg_id                       [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]])
+{
+    uint total_N = p.Nq + p.Nk + p.Nv + p.Ng;
+    uint gr0 = (tgid * 4u + sg_id) * 4u;
+    if (gr0 >= total_N) return;
+
+    device const uchar* wf[4]; device const uchar* ws[4];
+    device bfloat* yd[4]; float gs[4]; uint lr[4]; uint lN[4];
+    bool ok[4];
+    for (uint r = 0u; r < 4u; ++r) {
+        ok[r] = (gr0 + r) < total_N;
+        uint gr = ok[r] ? (gr0 + r) : gr0;
+        mg_qkvg_resolve_row(gr, p, wq_fp4, wq_sc, yq, wk_fp4, wk_sc, yk,
+                            wv_fp4, wv_sc, yv, wg_fp4, wg_sc, yg,
+                            wf[r], ws[r], yd[r], gs[r], lr[r], lN[r]);
+    }
+
+    ulong w_stride = ulong(p.K >> 1u), sc_stride = ulong(p.K >> 4u);
+    device const uint4* w0 = reinterpret_cast<device const uint4*>(wf[0] + ulong(lr[0]) * w_stride);
+    device const ushort* s0 = reinterpret_cast<device const ushort*>(ws[0] + ulong(lr[0]) * sc_stride);
+    device const uint4* w1 = reinterpret_cast<device const uint4*>(wf[1] + ulong(lr[1]) * w_stride);
+    device const ushort* s1 = reinterpret_cast<device const ushort*>(ws[1] + ulong(lr[1]) * sc_stride);
+    device const uint4* w2 = reinterpret_cast<device const uint4*>(wf[2] + ulong(lr[2]) * w_stride);
+    device const ushort* s2 = reinterpret_cast<device const ushort*>(ws[2] + ulong(lr[2]) * sc_stride);
+    device const uint4* w3 = reinterpret_cast<device const uint4*>(wf[3] + ulong(lr[3]) * w_stride);
+    device const ushort* s3 = reinterpret_cast<device const ushort*>(ws[3] + ulong(lr[3]) * sc_stride);
+
+    float a[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float b[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    ulong K_u = ulong(p.K);
+    uint n_pairs = p.K >> 5u;
+    for (uint pr = lane; pr < n_pairs; pr += 32u) {
+        ulong off = ulong(pr) * 32u;
+        uint4 q0 = w0[pr]; ushort sc0 = s0[pr];
+        uint4 q1 = ok[1] ? w1[pr] : uint4(0u); ushort sc1 = ok[1] ? s1[pr] : 0u;
+        uint4 q2 = ok[2] ? w2[pr] : uint4(0u); ushort sc2 = ok[2] ? s2[pr] : 0u;
+        uint4 q3 = ok[3] ? w3[pr] : uint4(0u); ushort sc3 = ok[3] ? s3[pr] : 0u;
+        for (uint h = 0u; h < 2u; ++h) {
+            half4 p0, p1, p2, p3, r0, r1, r2, r3, t0, t1, t2, t3, u0, u1, u2, u3;
+            mg_unpack16_h(h == 0u ? q0.x : q0.z, h == 0u ? q0.y : q0.w, p0, p1, p2, p3);
+            if (ok[1]) mg_unpack16_h(h == 0u ? q1.x : q1.z, h == 0u ? q1.y : q1.w, r0, r1, r2, r3);
+            if (ok[2]) mg_unpack16_h(h == 0u ? q2.x : q2.z, h == 0u ? q2.y : q2.w, t0, t1, t2, t3);
+            if (ok[3]) mg_unpack16_h(h == 0u ? q3.x : q3.z, h == 0u ? q3.y : q3.w, u0, u1, u2, u3);
+            float f0 = kMgE4M3Lut[h == 0u ? (sc0 & 0xFFu) : (sc0 >> 8u)];
+            float f1 = kMgE4M3Lut[h == 0u ? (sc1 & 0xFFu) : (sc1 >> 8u)];
+            float f2 = kMgE4M3Lut[h == 0u ? (sc2 & 0xFFu) : (sc2 >> 8u)];
+            float f3 = kMgE4M3Lut[h == 0u ? (sc3 & 0xFFu) : (sc3 >> 8u)];
+            ulong o = off + h * 16u;
+            for (uint m = 0u; m < kMgMultiM; ++m) {
+                device const bfloat4* xm = reinterpret_cast<device const bfloat4*>(x + ulong(m) * K_u + o);
+                float4 v0 = float4(xm[0]), v1 = float4(xm[1]), v2 = float4(xm[2]), v3 = float4(xm[3]);
+                a[m] = fma(dot(float4(p0), v0) + dot(float4(p1), v1) + dot(float4(p2), v2) + dot(float4(p3), v3), f0, a[m]);
+                if (ok[1]) b[m] = fma(dot(float4(r0), v0) + dot(float4(r1), v1) + dot(float4(r2), v2) + dot(float4(r3), v3), f1, b[m]);
+                if (ok[2]) c[m] = fma(dot(float4(t0), v0) + dot(float4(t1), v1) + dot(float4(t2), v2) + dot(float4(t3), v3), f2, c[m]);
+                if (ok[3]) d[m] = fma(dot(float4(u0), v0) + dot(float4(u1), v1) + dot(float4(u2), v2) + dot(float4(u3), v3), f3, d[m]);
+            }
+        }
+    }
+
+    for (uint m = 0u; m < kMgMultiM; ++m) {
+        float va = simd_sum(a[m]) * gs[0];
+        if (lane == 0u) yd[0][ulong(m) * ulong(lN[0]) + lr[0]] = bfloat(va);
+        if (ok[1]) { float vb = simd_sum(b[m]) * gs[1]; if (lane == 0u) yd[1][ulong(m) * ulong(lN[1]) + lr[1]] = bfloat(vb); }
+        if (ok[2]) { float vc = simd_sum(c[m]) * gs[2]; if (lane == 0u) yd[2][ulong(m) * ulong(lN[2]) + lr[2]] = bfloat(vc); }
+        if (ok[3]) { float vd = simd_sum(d[m]) * gs[3]; if (lane == 0u) yd[3][ulong(m) * ulong(lN[3]) + lr[3]] = bfloat(vd); }
+    }
+}
+
+kernel void mg_nvfp4_gate_up_swiglu_m4_h4(
+    device const bfloat* x           [[buffer(0)]],
+    device const uchar* wg_fp4       [[buffer(1)]],
+    device const uchar* wg_sc        [[buffer(2)]],
+    device const uchar* wu_fp4       [[buffer(3)]],
+    device const uchar* wu_sc        [[buffer(4)]],
+    device bfloat* out               [[buffer(5)]],
+    constant MgNvfp4GateUpParams& p  [[buffer(6)]],
+    uint tgid                        [[threadgroup_position_in_grid]],
+    uint sg_id                       [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]])
+{
+    uint row0 = (tgid * 4u + sg_id) * 2u;
+    if (row0 >= p.inter) return;
+    bool ok1 = (row0 + 1u) < p.inter;
+
+    ulong ws = ulong(p.K >> 1u), ss = ulong(p.K >> 4u);
+    device const uint4* wgr0 = reinterpret_cast<device const uint4*>(wg_fp4 + ulong(row0) * ws);
+    device const ushort* sgr0 = reinterpret_cast<device const ushort*>(wg_sc + ulong(row0) * ss);
+    device const uint4* wur0 = reinterpret_cast<device const uint4*>(wu_fp4 + ulong(row0) * ws);
+    device const ushort* sur0 = reinterpret_cast<device const ushort*>(wu_sc + ulong(row0) * ss);
+    device const uint4* wgr1 = ok1 ? reinterpret_cast<device const uint4*>(wg_fp4 + ulong(row0 + 1u) * ws) : wgr0;
+    device const ushort* sgr1 = ok1 ? reinterpret_cast<device const ushort*>(wg_sc + ulong(row0 + 1u) * ss) : sgr0;
+    device const uint4* wur1 = ok1 ? reinterpret_cast<device const uint4*>(wu_fp4 + ulong(row0 + 1u) * ws) : wur0;
+    device const ushort* sur1 = ok1 ? reinterpret_cast<device const ushort*>(wu_sc + ulong(row0 + 1u) * ss) : sur0;
+
+    float g0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float u0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float g1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float u1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    ulong K_u = ulong(p.K);
+    uint n_pairs = p.K >> 5u;
+    for (uint pr = lane; pr < n_pairs; pr += 32u) {
+        ulong off = ulong(pr) * 32u;
+        uint4 qg0 = wgr0[pr]; ushort sg0 = sgr0[pr];
+        uint4 qu0 = wur0[pr]; ushort su0 = sur0[pr];
+        uint4 qg1 = ok1 ? wgr1[pr] : uint4(0u); ushort sg1 = ok1 ? sgr1[pr] : 0u;
+        uint4 qu1 = ok1 ? wur1[pr] : uint4(0u); ushort su1 = ok1 ? sur1[pr] : 0u;
+        for (uint h = 0u; h < 2u; ++h) {
+            half4 pg0, pg1, pg2, pg3, pu0, pu1, pu2, pu3;
+            half4 rg0, rg1, rg2, rg3, ru0, ru1, ru2, ru3;
+            mg_unpack16_h(h == 0u ? qg0.x : qg0.z, h == 0u ? qg0.y : qg0.w, pg0, pg1, pg2, pg3);
+            mg_unpack16_h(h == 0u ? qu0.x : qu0.z, h == 0u ? qu0.y : qu0.w, pu0, pu1, pu2, pu3);
+            if (ok1) {
+                mg_unpack16_h(h == 0u ? qg1.x : qg1.z, h == 0u ? qg1.y : qg1.w, rg0, rg1, rg2, rg3);
+                mg_unpack16_h(h == 0u ? qu1.x : qu1.z, h == 0u ? qu1.y : qu1.w, ru0, ru1, ru2, ru3);
+            }
+            float fg0 = kMgE4M3Lut[h == 0u ? (sg0 & 0xFFu) : (sg0 >> 8u)];
+            float fu0 = kMgE4M3Lut[h == 0u ? (su0 & 0xFFu) : (su0 >> 8u)];
+            float fg1 = kMgE4M3Lut[h == 0u ? (sg1 & 0xFFu) : (sg1 >> 8u)];
+            float fu1 = kMgE4M3Lut[h == 0u ? (su1 & 0xFFu) : (su1 >> 8u)];
+            ulong o = off + h * 16u;
+            for (uint m = 0u; m < kMgMultiM; ++m) {
+                device const bfloat4* xm = reinterpret_cast<device const bfloat4*>(x + ulong(m) * K_u + o);
+                float4 v0 = float4(xm[0]), v1 = float4(xm[1]), v2 = float4(xm[2]), v3 = float4(xm[3]);
+                g0[m] = fma(dot(float4(pg0), v0) + dot(float4(pg1), v1) + dot(float4(pg2), v2) + dot(float4(pg3), v3), fg0, g0[m]);
+                u0[m] = fma(dot(float4(pu0), v0) + dot(float4(pu1), v1) + dot(float4(pu2), v2) + dot(float4(pu3), v3), fu0, u0[m]);
+                if (ok1) {
+                    g1[m] = fma(dot(float4(rg0), v0) + dot(float4(rg1), v1) + dot(float4(rg2), v2) + dot(float4(rg3), v3), fg1, g1[m]);
+                    u1[m] = fma(dot(float4(ru0), v0) + dot(float4(ru1), v1) + dot(float4(ru2), v2) + dot(float4(ru3), v3), fu1, u1[m]);
+                }
+            }
+        }
+    }
+
+    ulong I_u = ulong(p.inter);
+    for (uint m = 0u; m < kMgMultiM; ++m) {
+        float vg0 = simd_sum(g0[m]) * p.gsg;
+        float vu0 = simd_sum(u0[m]) * p.gsu;
+        if (lane == 0u) out[ulong(m) * I_u + row0] = bfloat((vg0 / (1.0f + exp(-vg0))) * vu0);
+        if (ok1) {
+            float vg1 = simd_sum(g1[m]) * p.gsg;
+            float vu1 = simd_sum(u1[m]) * p.gsu;
+            if (lane == 0u) out[ulong(m) * I_u + row0 + 1u] = bfloat((vg1 / (1.0f + exp(-vg1))) * vu1);
+        }
+    }
+}
+
+kernel void mg_nvfp4_lm_head_m4_h4(
+    device const bfloat* x           [[buffer(0)]],
+    device const uchar* w_fp4        [[buffer(1)]],
+    device const uchar* w_sc         [[buffer(2)]],
+    device float* logits_out         [[buffer(3)]],
+    constant MgLmHeadParams& p       [[buffer(4)]],
+    uint tgid                        [[threadgroup_position_in_grid]],
+    uint sg_id                       [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]])
+{
+    uint row0 = (tgid * 4u + sg_id) * 4u;
+    if (row0 >= p.V) return;
+    bool ok1 = (row0 + 1u) < p.V;
+    bool ok2 = (row0 + 2u) < p.V;
+    bool ok3 = (row0 + 3u) < p.V;
+
+    ulong ws = ulong(p.K >> 1u), ss = ulong(p.K >> 4u);
+    device const uint4* w0 = reinterpret_cast<device const uint4*>(w_fp4 + ulong(row0) * ws);
+    device const ushort* s0 = reinterpret_cast<device const ushort*>(w_sc + ulong(row0) * ss);
+    device const uint4* w1 = ok1 ? reinterpret_cast<device const uint4*>(w_fp4 + ulong(row0 + 1u) * ws) : w0;
+    device const ushort* s1 = ok1 ? reinterpret_cast<device const ushort*>(w_sc + ulong(row0 + 1u) * ss) : s0;
+    device const uint4* w2 = ok2 ? reinterpret_cast<device const uint4*>(w_fp4 + ulong(row0 + 2u) * ws) : w0;
+    device const ushort* s2 = ok2 ? reinterpret_cast<device const ushort*>(w_sc + ulong(row0 + 2u) * ss) : s0;
+    device const uint4* w3 = ok3 ? reinterpret_cast<device const uint4*>(w_fp4 + ulong(row0 + 3u) * ws) : w0;
+    device const ushort* s3 = ok3 ? reinterpret_cast<device const ushort*>(w_sc + ulong(row0 + 3u) * ss) : s0;
+
+    float a[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float b[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    ulong K_u = ulong(p.K);
+    uint n_pairs = p.K >> 5u;
+    for (uint pr = lane; pr < n_pairs; pr += 32u) {
+        ulong off = ulong(pr) * 32u;
+        uint4 q0 = w0[pr]; ushort sc0 = s0[pr];
+        uint4 q1 = ok1 ? w1[pr] : uint4(0u); ushort sc1 = ok1 ? s1[pr] : 0u;
+        uint4 q2 = ok2 ? w2[pr] : uint4(0u); ushort sc2 = ok2 ? s2[pr] : 0u;
+        uint4 q3 = ok3 ? w3[pr] : uint4(0u); ushort sc3 = ok3 ? s3[pr] : 0u;
+        for (uint h = 0u; h < 2u; ++h) {
+            half4 p0, p1, p2, p3, r0, r1, r2, r3, t0, t1, t2, t3, u0, u1, u2, u3;
+            mg_unpack16_h(h == 0u ? q0.x : q0.z, h == 0u ? q0.y : q0.w, p0, p1, p2, p3);
+            if (ok1) mg_unpack16_h(h == 0u ? q1.x : q1.z, h == 0u ? q1.y : q1.w, r0, r1, r2, r3);
+            if (ok2) mg_unpack16_h(h == 0u ? q2.x : q2.z, h == 0u ? q2.y : q2.w, t0, t1, t2, t3);
+            if (ok3) mg_unpack16_h(h == 0u ? q3.x : q3.z, h == 0u ? q3.y : q3.w, u0, u1, u2, u3);
+            float f0 = kMgE4M3Lut[h == 0u ? (sc0 & 0xFFu) : (sc0 >> 8u)];
+            float f1 = kMgE4M3Lut[h == 0u ? (sc1 & 0xFFu) : (sc1 >> 8u)];
+            float f2 = kMgE4M3Lut[h == 0u ? (sc2 & 0xFFu) : (sc2 >> 8u)];
+            float f3 = kMgE4M3Lut[h == 0u ? (sc3 & 0xFFu) : (sc3 >> 8u)];
+            ulong o = off + h * 16u;
+            for (uint m = 0u; m < kMgMultiM; ++m) {
+                device const bfloat4* xm = reinterpret_cast<device const bfloat4*>(x + ulong(m) * K_u + o);
+                float4 v0 = float4(xm[0]), v1 = float4(xm[1]), v2 = float4(xm[2]), v3 = float4(xm[3]);
+                a[m] = fma(dot(float4(p0), v0) + dot(float4(p1), v1) + dot(float4(p2), v2) + dot(float4(p3), v3), f0, a[m]);
+                if (ok1) b[m] = fma(dot(float4(r0), v0) + dot(float4(r1), v1) + dot(float4(r2), v2) + dot(float4(r3), v3), f1, b[m]);
+                if (ok2) c[m] = fma(dot(float4(t0), v0) + dot(float4(t1), v1) + dot(float4(t2), v2) + dot(float4(t3), v3), f2, c[m]);
+                if (ok3) d[m] = fma(dot(float4(u0), v0) + dot(float4(u1), v1) + dot(float4(u2), v2) + dot(float4(u3), v3), f3, d[m]);
+            }
+        }
+    }
+
+    ulong V_u = ulong(p.V);
+    float inv_sc = (p.softcap > 0.0f) ? (p.out_mult / p.softcap) : p.out_mult;
+    for (uint m = 0u; m < kMgMultiM; ++m) {
+        float va = simd_sum(a[m]) * p.gscale;
+        if (lane == 0u) logits_out[ulong(m) * V_u + row0] = (p.softcap > 0.0f) ? (p.softcap * tanh(va * inv_sc)) : (va * inv_sc);
+        if (ok1) {
+            float vb = simd_sum(b[m]) * p.gscale;
+            if (lane == 0u) logits_out[ulong(m) * V_u + row0 + 1u] = (p.softcap > 0.0f) ? (p.softcap * tanh(vb * inv_sc)) : (vb * inv_sc);
+        }
+        if (ok2) {
+            float vc = simd_sum(c[m]) * p.gscale;
+            if (lane == 0u) logits_out[ulong(m) * V_u + row0 + 2u] = (p.softcap > 0.0f) ? (p.softcap * tanh(vc * inv_sc)) : (vc * inv_sc);
+        }
+        if (ok3) {
+            float vd = simd_sum(d[m]) * p.gscale;
+            if (lane == 0u) logits_out[ulong(m) * V_u + row0 + 3u] = (p.softcap > 0.0f) ? (p.softcap * tanh(vd * inv_sc)) : (vd * inv_sc);
+        }
+    }
 }
 
 kernel void mg_copy_bf16(
@@ -1516,9 +2138,10 @@ inline void mg_head_qk_norm_rope_reg128(
     v1 *= inv_rms;
 
     if (rope_theta > 0.0f) {
-        float f0 = float(pos) / pow(rope_theta, float(2u * d0) / 128.0f);
+        float neg_log2_theta = -log2(rope_theta) * (1.0f / 64.0f);
+        float f0 = float(pos) * exp2(neg_log2_theta * float(d0));
         float c0 = cos(f0), s0 = sin(f0);
-        float f1 = float(pos) / pow(rope_theta, float(2u * (d0 + 1u)) / 128.0f);
+        float f1 = float(pos) * exp2(neg_log2_theta * float(d0 + 1u));
         float c1 = cos(f1), s1 = sin(f1);
         float2 r0 = float2(v0.x * c0 - v1.x * s0, v0.y * c1 - v1.y * s1);
         float2 r1 = float2(v1.x * c0 + v0.x * s0, v1.y * c1 + v0.y * s1);
@@ -1617,26 +2240,29 @@ inline void mg_attn_head_impl(
 {
     uint k_start = (sliding_window > 0u && pos >= sliding_window) ? (pos - sliding_window + 1u) : 0u;
     uint k_end = pos + 1u;
-    float scale = rsqrt(float(HD));
+    float scale2 = rsqrt(float(HD)) * 1.4426950408889634f;
     uint n_sgs = tpg >> 5u;
 
-    float4 q_reg = float4(reinterpret_cast<device const bfloat4*>(q_head)[lane]);
+    float4 q_reg = float4(reinterpret_cast<device const bfloat4*>(q_head)[lane]) * scale2;
     float m_w = -FLT_MAX;
     float l_w = 0.0f;
     float4 o_reg = float4(0.0f);
 
-    for (uint k = k_start + sg_id; k < k_end; k += n_sgs) {
-        uint slot_k = k % kv_cap;
+    uint k0 = k_start + sg_id;
+    uint slot_k = (sliding_window > 0u) ? (k0 % kv_cap) : k0;
+    for (uint k = k0; k < k_end; k += n_sgs) {
         ulong off = (ulong(slot_k) * ulong(Hkv) + ulong(kv_head)) * ulong(HD);
         float4 kv = float4(reinterpret_cast<device const bfloat4*>(k_cache + off)[lane]);
-        float dot_v = simd_sum(dot(q_reg, kv)) * scale;
+        float dot_v = simd_sum(dot(q_reg, kv));
         float m_new = max(m_w, dot_v);
-        float alpha = exp(m_w - m_new);
-        float pv = exp(dot_v - m_new);
+        float alpha = (m_w > -1e30f) ? exp2(m_w - m_new) : 0.0f;
+        float pv = exp2(dot_v - m_new);
         l_w = l_w * alpha + pv;
         float4 vv = float4(reinterpret_cast<device const bfloat4*>(v_cache + off)[lane]);
         o_reg = fma(float4(pv), vv, o_reg * alpha);
         m_w = m_new;
+        slot_k += n_sgs;
+        while (slot_k >= kv_cap) slot_k -= kv_cap;
     }
 
     if (lane == 0u) {
@@ -1653,7 +2279,7 @@ inline void mg_attn_head_impl(
         float4 o_all = float4(0.0f);
         for (uint w = 0u; w < n_sgs; ++w) {
             if (sh_l[w] > 0.0f) {
-                float fac = exp(sh_m[w] - m_all);
+                float fac = exp2(sh_m[w] - m_all);
                 l_all += sh_l[w] * fac;
                 o_all = fma(float4(fac), reinterpret_cast<threadgroup float4*>(sh_o)[w * 32u + lane], o_all);
             }
@@ -1692,6 +2318,138 @@ kernel void mg_attn_gated_decode(
         q + q_off, gate + q_off, k_cache + base_slot, v_cache + base_slot, out + q_off,
         sh_m, sh_l, sh_o,
         pos, kv_head, p.Hkv, p.HD, p.kv_cap, p.sliding_window, tid, sg_id, lane, tpg2.x);
+}
+
+kernel void mg_attn_gated_decode_splitk(
+    device const bfloat* q           [[buffer(0)]],
+    device const bfloat* k_cache     [[buffer(1)]],
+    device const bfloat* v_cache     [[buffer(2)]],
+    device float* sk_m               [[buffer(3)]],
+    device float* sk_l               [[buffer(4)]],
+    device float* sk_o               [[buffer(5)]],
+    constant MgAttnSplitKParams& p   [[buffer(6)]],
+    uint3 tgid                       [[threadgroup_position_in_grid]],
+    uint sg_id                       [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]],
+    uint3 tpg3                       [[threads_per_threadgroup]])
+{
+    uint h = tgid.x;
+    uint t = tgid.y;
+    uint s = tgid.z;
+    if (h >= p.Hq || t >= p.T || s >= p.num_splits) return;
+
+    uint pos = p.start_pos + t;
+    uint k_start = (p.sliding_window > 0u && pos >= p.sliding_window) ? (pos - p.sliding_window + 1u) : 0u;
+    uint k_end = pos + 1u;
+    uint k_len = k_end - k_start;
+    uint chunk = (k_len + p.num_splits - 1u) / p.num_splits;
+    uint c_start = k_start + s * chunk;
+    uint c_end = min(k_end, c_start + chunk);
+
+    ulong out_idx = (ulong(t) * ulong(p.Hq) + ulong(h)) * ulong(p.num_splits) + ulong(s);
+    if (c_start >= c_end) {
+        if (sg_id == 0u && lane == 0u) {
+            sk_m[out_idx] = -FLT_MAX;
+            sk_l[out_idx] = 0.0f;
+        }
+        return;
+    }
+
+    uint kv_head = h / (p.Hq / p.Hkv);
+    ulong q_off = (ulong(t) * ulong(p.Hq) + ulong(h)) * ulong(p.HD);
+    ulong base_slot = ulong(p.slot_id) * p.slot_stride;
+    device const bfloat* kc = k_cache + base_slot;
+    device const bfloat* vc = v_cache + base_slot;
+
+    float scale2 = rsqrt(float(p.HD)) * 1.4426950408889634f;
+    uint n_sgs = tpg3.x >> 5u;
+    float4 q_reg = float4(reinterpret_cast<device const bfloat4*>(q + q_off)[lane]) * scale2;
+    float m_w = -FLT_MAX;
+    float l_w = 0.0f;
+    float4 o_reg = float4(0.0f);
+
+    uint k0 = c_start + sg_id;
+    uint slot_k = (p.sliding_window > 0u) ? (k0 % p.kv_cap) : k0;
+    for (uint k = k0; k < c_end; k += n_sgs) {
+        ulong off = (ulong(slot_k) * ulong(p.Hkv) + ulong(kv_head)) * ulong(p.HD);
+        float4 kv = float4(reinterpret_cast<device const bfloat4*>(kc + off)[lane]);
+        float dot_v = simd_sum(dot(q_reg, kv));
+        float m_new = max(m_w, dot_v);
+        float alpha = (m_w > -1e30f) ? exp2(m_w - m_new) : 0.0f;
+        float pv = exp2(dot_v - m_new);
+        l_w = l_w * alpha + pv;
+        float4 vv = float4(reinterpret_cast<device const bfloat4*>(vc + off)[lane]);
+        o_reg = fma(float4(pv), vv, o_reg * alpha);
+        m_w = m_new;
+        slot_k += n_sgs;
+        while (slot_k >= p.kv_cap) slot_k -= p.kv_cap;
+    }
+
+    threadgroup float sh_m[4];
+    threadgroup float sh_l[4];
+    threadgroup float sh_o[4 * 128];
+    if (lane == 0u) {
+        sh_m[sg_id] = m_w;
+        sh_l[sg_id] = l_w;
+    }
+    reinterpret_cast<threadgroup float4*>(sh_o)[sg_id * 32u + lane] = o_reg;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg_id == 0u) {
+        float m_all = -FLT_MAX;
+        for (uint w = 0u; w < n_sgs; ++w) m_all = max(m_all, sh_m[w]);
+        float l_all = 0.0f;
+        float4 o_all = float4(0.0f);
+        for (uint w = 0u; w < n_sgs; ++w) {
+            if (sh_l[w] > 0.0f) {
+                float fac = exp2(sh_m[w] - m_all);
+                l_all += sh_l[w] * fac;
+                o_all = fma(float4(fac), reinterpret_cast<threadgroup float4*>(sh_o)[w * 32u + lane], o_all);
+            }
+        }
+        if (lane == 0u) {
+            sk_m[out_idx] = m_all;
+            sk_l[out_idx] = l_all;
+        }
+        reinterpret_cast<device float4*>(sk_o + out_idx * ulong(p.HD))[lane] = o_all;
+    }
+}
+
+kernel void mg_attn_gated_splitk_reduce(
+    device const bfloat* gate        [[buffer(0)]],
+    device const float* sk_m         [[buffer(1)]],
+    device const float* sk_l         [[buffer(2)]],
+    device const float* sk_o         [[buffer(3)]],
+    device bfloat* out               [[buffer(4)]],
+    constant MgAttnSplitKParams& p   [[buffer(5)]],
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint lane                        [[thread_index_in_simdgroup]])
+{
+    uint h = tgid.x;
+    uint t = tgid.y;
+    if (h >= p.Hq || t >= p.T) return;
+
+    ulong base = (ulong(t) * ulong(p.Hq) + ulong(h)) * ulong(p.num_splits);
+    float m_all = -FLT_MAX;
+    for (uint s = 0u; s < p.num_splits; ++s) {
+        m_all = max(m_all, sk_m[base + ulong(s)]);
+    }
+    float l_all = 0.0f;
+    float4 o_all = float4(0.0f);
+    for (uint s = 0u; s < p.num_splits; ++s) {
+        float ls = sk_l[base + ulong(s)];
+        if (ls > 0.0f) {
+            float fac = exp2(sk_m[base + ulong(s)] - m_all);
+            l_all += ls * fac;
+            float4 ov = reinterpret_cast<device const float4*>(sk_o + (base + ulong(s)) * ulong(p.HD))[lane];
+            o_all = fma(float4(fac), ov, o_all);
+        }
+    }
+    float inv_l = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
+    ulong q_off = (ulong(t) * ulong(p.Hq) + ulong(h)) * ulong(p.HD);
+    float4 gv = float4(reinterpret_cast<device const bfloat4*>(gate + q_off)[lane]);
+    float4 sig = 1.0f / (1.0f + exp(-gv));
+    reinterpret_cast<device bfloat4*>(out + q_off)[lane] = bfloat4((o_all * inv_l) * sig);
 }
 
 kernel void mg_attn_gated_batch(
@@ -1804,11 +2562,13 @@ kernel void mg_attn_gated_prefill(
 
     for (uint kp0 = k_begin; kp0 < k_limit; kp0 += 64u) {
         uint n_kv = min(64u, k_limit - kp0);
+        uint base_sk = (p.sliding_window > 0u) ? (kp0 % p.kv_cap) : kp0;
         for (uint p2 = 0u; p2 < 2u; ++p2) {
             uint rr = r_load + p2 * 32u;
             threadgroup bfloat4* kv_dst4 = reinterpret_cast<threadgroup bfloat4*>(sKV + rr * 128u + c_load);
             if (rr < n_kv) {
-                uint slot_k = (kp0 + rr) % p.kv_cap;
+                uint slot_k = base_sk + rr;
+                while (slot_k >= p.kv_cap) slot_k -= p.kv_cap;
                 ulong off = base_slot + (ulong(slot_k) * ulong(p.Hkv) + ulong(kv_head)) * ulong(HD) + ulong(c_load);
                 device const bfloat4* kp4 = reinterpret_cast<device const bfloat4*>(k_cache + off);
                 kv_dst4[0] = kp4[0];
@@ -1901,7 +2661,8 @@ kernel void mg_attn_gated_prefill(
             uint rr = r_load + p2 * 32u;
             threadgroup bfloat4* kv_dst4 = reinterpret_cast<threadgroup bfloat4*>(sKV + rr * 128u + c_load);
             if (rr < n_kv) {
-                uint slot_k = (kp0 + rr) % p.kv_cap;
+                uint slot_k = base_sk + rr;
+                while (slot_k >= p.kv_cap) slot_k -= p.kv_cap;
                 ulong off = base_slot + (ulong(slot_k) * ulong(p.Hkv) + ulong(kv_head)) * ulong(HD) + ulong(c_load);
                 device const bfloat4* vp4 = reinterpret_cast<device const bfloat4*>(v_cache + off);
                 kv_dst4[0] = vp4[0];
