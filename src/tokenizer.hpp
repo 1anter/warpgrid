@@ -1283,6 +1283,7 @@ public:
 
     bool prompt_opens_thinking(const std::vector<int32_t>& ids) const {
         if (ids.empty() || thinking_id < 0) return false;
+        if (thinking_end_id >= 0 && ids.back() == thinking_end_id) return false;
         if (ids.back() == thinking_id) return true;
         if (chat_template == ChatTemplate::Qwen4) return false;
         if (chat_template == ChatTemplate::Gemma4) {
@@ -3271,13 +3272,43 @@ public:
             if (!s.empty()) segs.push_back({s, false});
         };
         sp("<s>");
-        if (req.contains("reasoning_effort") && req["reasoning_effort"].is_string()) {
-            const std::string& eff = req["reasoning_effort"].as_str();
-            if (eff == "low" || eff == "high" || eff == "max") {
-                sp("[MODEL_SETTINGS]");
-                lit("{\"reasoning_effort\":\"" + eff + "\"}");
-                sp("[/MODEL_SETTINGS]");
+        bool thinking_enabled = true;
+        std::string eff;
+        auto apply_effort = [&](const std::string& re) {
+            if (re == "none" || re == "off") {
+                thinking_enabled = false;
+                eff.clear();
+            } else if (re == "low" || re == "high" || re == "max") {
+                thinking_enabled = true;
+                eff = re;
+            } else if (re == "minimal") {
+                thinking_enabled = true;
+                eff = "low";
+            } else if (re == "medium") {
+                thinking_enabled = true;
+                eff = "high";
+            } else if (re == "xhigh") {
+                thinking_enabled = true;
+                eff = "max";
             }
+        };
+        if (req.contains("reasoning_effort") && req["reasoning_effort"].is_string()) {
+            apply_effort(req["reasoning_effort"].as_str());
+        }
+        if (req.contains("chat_template_kwargs") && req["chat_template_kwargs"].is_object()) {
+            const auto& ctk = req["chat_template_kwargs"];
+            if (ctk.contains("reasoning_effort") && ctk["reasoning_effort"].is_string()) {
+                apply_effort(ctk["reasoning_effort"].as_str());
+            }
+            if (ctk.contains("enable_thinking") && !ctk["enable_thinking"].as_bool(true)) {
+                thinking_enabled = false;
+                eff.clear();
+            }
+        }
+        if (thinking_enabled && !eff.empty()) {
+            sp("[MODEL_SETTINGS]");
+            lit("{\"reasoning_effort\":\"" + eff + "\"}");
+            sp("[/MODEL_SETTINGS]");
         }
         if (req.contains("tools") && req["tools"].is_array() && !req["tools"].arr.empty()) {
             sp("[AVAILABLE_TOOLS]");
@@ -3334,6 +3365,10 @@ public:
                     sp("[/TOOL_RESULTS]");
                 }
             }
+        }
+        if (!thinking_enabled) {
+            sp("[THINK]");
+            sp("[/THINK]");
         }
         return segs;
     }

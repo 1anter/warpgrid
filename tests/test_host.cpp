@@ -30717,6 +30717,182 @@ int main(int argc, char** argv) {
         ov_tracker.observe(1, 4, pos, 55.0, 1);
         EXPECT_EQ(ink::select_vcap_verify_k(1, 3, 128, 2048, low_confs, 3, pos, 1, &ov_tracker, true, 10.0), 1);
     });
+    run_test("nemochonk_enable_thinking_controls", []() {
+        namespace fs = std::filesystem;
+        const fs::path tmp = fs::temp_directory_path() / "wg_nemochonk_think_ctrl_test";
+        fs::remove_all(tmp);
+        fs::create_directories(tmp);
+        auto b64_enc = [](const std::string& in) -> std::string {
+            static const char kB64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            std::string out;
+            int val = 0, valb = -6;
+            for (unsigned char c : in) {
+                val = (val << 8) + c;
+                valb += 8;
+                while (valb >= 0) {
+                    out.push_back(kB64[(val >> valb) & 0x3F]);
+                    valb -= 6;
+                }
+            }
+            if (valb > -6) out.push_back(kB64[((val << 8) >> (valb + 8)) & 0x3F]);
+            while (out.size() % 4) out.push_back('=');
+            return out;
+        };
+        std::ostringstream js;
+        js << "{\"config\":{\"default_num_special_tokens\":100,\"num_vocab_tokens\":360},\"special_tokens\":[";
+        js << "{\"rank\":0,\"token_str\":\"<unk>\",\"is_control\":true},";
+        js << "{\"rank\":1,\"token_str\":\"<s>\",\"is_control\":true},";
+        js << "{\"rank\":2,\"token_str\":\"</s>\",\"is_control\":true},";
+        js << "{\"rank\":3,\"token_str\":\"[INST]\",\"is_control\":true},";
+        js << "{\"rank\":4,\"token_str\":\"[/INST]\",\"is_control\":true},";
+        js << "{\"rank\":9,\"token_str\":\"[TOOL_CALLS]\",\"is_control\":true},";
+        js << "{\"rank\":17,\"token_str\":\"[SYSTEM_PROMPT]\",\"is_control\":true},";
+        js << "{\"rank\":18,\"token_str\":\"[/SYSTEM_PROMPT]\",\"is_control\":true},";
+        js << "{\"rank\":32,\"token_str\":\"[ARGS]\",\"is_control\":true},";
+        js << "{\"rank\":34,\"token_str\":\"[THINK]\",\"is_control\":false},";
+        js << "{\"rank\":35,\"token_str\":\"[/THINK]\",\"is_control\":false},";
+        js << "{\"rank\":36,\"token_str\":\"[MODEL_SETTINGS]\",\"is_control\":true},";
+        js << "{\"rank\":37,\"token_str\":\"[/MODEL_SETTINGS]\",\"is_control\":true}";
+        js << "],\"vocab\":[";
+        for (int b = 0; b < 256; ++b) {
+            std::string s(1, (char)b);
+            if (b > 0) js << ",";
+            js << "{\"rank\":" << b << ",\"token_bytes\":\"" << b64_enc(s) << "\"}";
+        }
+        js << "]}";
+        const std::string tok_path = (tmp / "tekken.json").string();
+        {
+            std::ofstream ofs(tok_path);
+            ofs << js.str();
+        }
+        auto* tok = new ink::Tokenizer();
+        tok->load_tekken(tok_path);
+        tok->set_chat_template(ink::Tokenizer::ChatTemplate::Mistral5);
+        fs::remove_all(tmp);
+
+        auto has_tok = [](const std::vector<int32_t>& ids, int32_t target) {
+            return std::find(ids.begin(), ids.end(), target) != ids.end();
+        };
+
+        auto ids_off = tok->encode_chat(json::parse(
+            R"({"messages":[{"role":"user","content":"ready"}],"chat_template_kwargs":{"enable_thinking":false}})"));
+        EXPECT_TRUE(ids_off.size() >= 3);
+        EXPECT_EQ(ids_off[ids_off.size() - 3], 4);
+        EXPECT_EQ(ids_off[ids_off.size() - 2], 34);
+        EXPECT_EQ(ids_off[ids_off.size() - 1], 35);
+        EXPECT_TRUE(!has_tok(ids_off, 36));
+        EXPECT_TRUE(!tok->prompt_opens_thinking(ids_off));
+
+        auto ids_none = tok->encode_chat(json::parse(
+            R"({"messages":[{"role":"user","content":"ready"}],"reasoning_effort":"none"})"));
+        EXPECT_TRUE(ids_none.size() >= 3);
+        EXPECT_EQ(ids_none[ids_none.size() - 2], 34);
+        EXPECT_EQ(ids_none[ids_none.size() - 1], 35);
+        EXPECT_TRUE(!has_tok(ids_none, 36));
+        EXPECT_TRUE(!tok->prompt_opens_thinking(ids_none));
+
+        auto ids_ctk_off = tok->encode_chat(json::parse(
+            R"({"messages":[{"role":"user","content":"ready"}],"chat_template_kwargs":{"reasoning_effort":"off"}})"));
+        EXPECT_TRUE(ids_ctk_off.size() >= 3);
+        EXPECT_EQ(ids_ctk_off[ids_ctk_off.size() - 2], 34);
+        EXPECT_EQ(ids_ctk_off[ids_ctk_off.size() - 1], 35);
+        EXPECT_TRUE(!has_tok(ids_ctk_off, 36));
+
+        auto ids_override = tok->encode_chat(json::parse(
+            R"({"messages":[{"role":"user","content":"ready"}],"reasoning_effort":"high","chat_template_kwargs":{"enable_thinking":false}})"));
+        EXPECT_TRUE(ids_override.size() >= 3);
+        EXPECT_EQ(ids_override[ids_override.size() - 2], 34);
+        EXPECT_EQ(ids_override[ids_override.size() - 1], 35);
+        EXPECT_TRUE(!has_tok(ids_override, 36));
+
+        auto ids_on = tok->encode_chat(json::parse(
+            R"({"messages":[{"role":"user","content":"17*23"}],"chat_template_kwargs":{"enable_thinking":true}})"));
+        EXPECT_TRUE(!ids_on.empty());
+        EXPECT_EQ(ids_on.back(), 4);
+        EXPECT_TRUE(!has_tok(ids_on, 34));
+        EXPECT_TRUE(!has_tok(ids_on, 35));
+        EXPECT_TRUE(!tok->prompt_opens_thinking(ids_on));
+
+        auto ids_low = tok->encode_chat(json::parse(
+            R"({"messages":[{"role":"user","content":"17*23"}],"reasoning_effort":"low"})"));
+        EXPECT_TRUE(has_tok(ids_low, 36));
+        EXPECT_TRUE(has_tok(ids_low, 37));
+        EXPECT_EQ(ids_low.back(), 4);
+        EXPECT_TRUE(tok->decode(ids_low, false).find("{\"reasoning_effort\":\"low\"}") != std::string::npos);
+
+        auto ids_med = tok->encode_chat(json::parse(
+            R"({"messages":[{"role":"user","content":"17*23"}],"chat_template_kwargs":{"reasoning_effort":"medium"}})"));
+        EXPECT_TRUE(has_tok(ids_med, 36));
+        EXPECT_EQ(ids_med.back(), 4);
+        EXPECT_TRUE(tok->decode(ids_med, false).find("{\"reasoning_effort\":\"high\"}") != std::string::npos);
+
+        const std::string gguf_path = e7::tmp_path("nemochonk_think_ctrl.gguf");
+        e7::TinySpec spec;
+        e7::build_tiny_gguf(spec, gguf_path);
+        auto* model = new cov::ScriptedModel();
+        model->quiet = true;
+        model->n_threads = 1;
+        model->load(gguf_path, 256, 64, 2);
+        std::remove(gguf_path.c_str());
+        model->cfg.vocab_size = 512;
+
+        std::vector<int32_t> off_script = tok->encode("ready", false);
+        off_script.push_back(tok->eos_id);
+        std::vector<int32_t> on_script;
+        on_script.push_back(tok->thinking_id);
+        auto step_ids = tok->encode("step", false);
+        on_script.insert(on_script.end(), step_ids.begin(), step_ids.end());
+        on_script.push_back(tok->thinking_end_id);
+        auto ans_ids = tok->encode("391", false);
+        on_script.insert(on_script.end(), ans_ids.begin(), ans_ids.end());
+        on_script.push_back(tok->eos_id);
+
+        model->set_script(on_script);
+        model->set_keyed_scripts({{{tok->thinking_id, tok->thinking_end_id}, off_script}});
+
+        const int port = cov::start_server<cov::ScriptedModel>([&](int p) {
+            return new ink::OpenAIServer<cov::ScriptedModel>(
+                *model, *tok, "nemochonk-test", p, "", "", 0.0f, 1.0f, false, false);
+        });
+        EXPECT_TRUE(port > 0);
+
+        auto get_reasoning = [](const json::Value& msg) -> std::string {
+            if (msg.contains("reasoning_content") && msg["reasoning_content"].is_string()) {
+                return msg["reasoning_content"].as_str();
+            }
+            if (msg.contains("reasoning") && msg["reasoning"].is_string()) {
+                return msg["reasoning"].as_str();
+            }
+            return "";
+        };
+
+        auto r_off = cov::http_req(
+            port, "POST", "/v1/chat/completions",
+            cov::chat_body("Reply with ready", "\"temperature\":0.0,\"max_tokens\":32,\"chat_template_kwargs\":{\"enable_thinking\":false}"));
+        EXPECT_EQ(r_off.status, 200);
+        auto j_off = json::parse(r_off.body);
+        EXPECT_EQ(j_off["choices"].arr.at(0)["finish_reason"].as_str(), std::string("stop"));
+        EXPECT_EQ(get_reasoning(j_off["choices"].arr.at(0)["message"]), std::string(""));
+        EXPECT_EQ(j_off["choices"].arr.at(0)["message"]["content"].as_str(), std::string("ready"));
+
+        auto r_none = cov::http_req(
+            port, "POST", "/v1/chat/completions",
+            cov::chat_body("Reply with ready", "\"temperature\":0.0,\"max_tokens\":32,\"reasoning_effort\":\"none\""));
+        EXPECT_EQ(r_none.status, 200);
+        auto j_none = json::parse(r_none.body);
+        EXPECT_EQ(j_none["choices"].arr.at(0)["finish_reason"].as_str(), std::string("stop"));
+        EXPECT_EQ(get_reasoning(j_none["choices"].arr.at(0)["message"]), std::string(""));
+        EXPECT_EQ(j_none["choices"].arr.at(0)["message"]["content"].as_str(), std::string("ready"));
+
+        auto r_on = cov::http_req(
+            port, "POST", "/v1/chat/completions",
+            cov::chat_body("What is 17*23?", "\"temperature\":0.0,\"max_tokens\":32,\"chat_template_kwargs\":{\"enable_thinking\":true}"));
+        EXPECT_EQ(r_on.status, 200);
+        auto j_on = json::parse(r_on.body);
+        EXPECT_EQ(j_on["choices"].arr.at(0)["finish_reason"].as_str(), std::string("stop"));
+        EXPECT_EQ(get_reasoning(j_on["choices"].arr.at(0)["message"]), std::string("step"));
+        EXPECT_EQ(j_on["choices"].arr.at(0)["message"]["content"].as_str(), std::string("391"));
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }
