@@ -1301,6 +1301,16 @@ inline int nemochonk_mtp_chain_next_b(
     return std::min(requested_next_b, room);
 }
 
+inline bool nemochonk_rocm_mtp_chain_graph_eligible(
+    bool use_graph,
+    int n_cold,
+    bool has_exl3,
+    int verify_t) {
+    if (!use_graph || n_cold > 0 || verify_t < 2) return false;
+    if (has_exl3 && verify_t >= 16) return false;
+    return true;
+}
+
 inline size_t nemochonk_rocm_uma_vram_budget_bytes(
     size_t vram_free_b,
     size_t vram_total_b,
@@ -1441,6 +1451,69 @@ inline int nemochonk_mtp_tree_commit_plan(
     }
     out_last_h_node = path_nodes[acc];
     return acc;
+}
+
+inline bool nemochonk_rocm_mtp_mxfp4_eligible(
+    bool draft_nvfp4,
+    bool is_exl3,
+    bool has_bf16_or_mxfp8,
+    int rows,
+    int cols) {
+    return draft_nvfp4 && !is_exl3 && has_bf16_or_mxfp8 && rows > 0 && cols > 0 && (cols % 32) == 0;
+}
+
+inline void nemochonk_mxfp4_quantize_block32_cpu(
+    const float* src32,
+    uint8_t* dst16,
+    uint8_t& out_scale_e8m0) {
+    float amax = 0.0f;
+    for (int i = 0; i < 32; ++i) {
+        float a = std::fabs(src32[i]);
+        if (a > amax) amax = a;
+    }
+    if (!(amax > 0.0f)) {
+        out_scale_e8m0 = 0u;
+        for (int i = 0; i < 16; ++i) dst16[i] = 0u;
+        return;
+    }
+    int exp_unbiased = static_cast<int>(std::ceil(std::log2(amax / 6.0f)));
+    if (exp_unbiased < -126) exp_unbiased = -126;
+    if (exp_unbiased > 127) exp_unbiased = 127;
+    out_scale_e8m0 = static_cast<uint8_t>(exp_unbiased + 127);
+    const float inv_scale = std::ldexp(1.0f, -exp_unbiased);
+    auto quant_nib = [&](float x) -> uint8_t {
+        uint8_t sign = (x < 0.0f) ? 8u : 0u;
+        float v = std::fabs(x) * inv_scale;
+        uint8_t mag = 7u;
+        if (v < 0.25f) mag = 0u;
+        else if (v < 0.75f) mag = 1u;
+        else if (v < 1.25f) mag = 2u;
+        else if (v < 1.75f) mag = 3u;
+        else if (v < 2.5f) mag = 4u;
+        else if (v < 3.5f) mag = 5u;
+        else if (v < 5.0f) mag = 6u;
+        return static_cast<uint8_t>(sign | mag);
+    };
+    for (int i = 0; i < 16; ++i) {
+        uint8_t lo = quant_nib(src32[2 * i]);
+        uint8_t hi = quant_nib(src32[2 * i + 1]);
+        dst16[i] = static_cast<uint8_t>((lo & 0x0Fu) | ((hi & 0x0Fu) << 4));
+    }
+}
+
+inline void nemochonk_mxfp4_dequantize_block32_cpu(
+    const uint8_t* src16,
+    uint8_t scale_e8m0,
+    float* dst32) {
+    static constexpr float kLut[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+    const float scale = (scale_e8m0 == 0u) ? 0.0f : std::ldexp(1.0f, static_cast<int>(scale_e8m0) - 127);
+    for (int i = 0; i < 16; ++i) {
+        uint8_t b = src16[i];
+        uint8_t lo = b & 0x0Fu;
+        uint8_t hi = (b >> 4) & 0x0Fu;
+        dst32[2 * i] = ((lo & 8u) ? -kLut[lo & 7u] : kLut[lo & 7u]) * scale;
+        dst32[2 * i + 1] = ((hi & 8u) ? -kLut[hi & 7u] : kLut[hi & 7u]) * scale;
+    }
 }
 
 inline uint8_t nemochonk_f32_to_e2m1_nibble(float v) {

@@ -29766,6 +29766,19 @@ int main(int argc, char** argv) {
         EXPECT_EQ(ink::exl3_choose_rocm_split_k(16u, 192u, 304u), 64u);
         EXPECT_EQ(ink::exl3_choose_rocm_split_k(16u, 4u, 40u), 1u);
     });
+    run_test("rocm_nemochonk_mtp_chain_graph_eligibility", []() {
+        EXPECT_TRUE(ink::nemochonk_rocm_mtp_chain_graph_eligible(true, 0, false, 4));
+        EXPECT_TRUE(ink::nemochonk_rocm_mtp_chain_graph_eligible(true, 0, false, 16));
+        EXPECT_TRUE(ink::nemochonk_rocm_mtp_chain_graph_eligible(true, 0, true, 2));
+        EXPECT_TRUE(ink::nemochonk_rocm_mtp_chain_graph_eligible(true, 0, true, 4));
+        EXPECT_TRUE(ink::nemochonk_rocm_mtp_chain_graph_eligible(true, 0, true, 15));
+        EXPECT_TRUE(!ink::nemochonk_rocm_mtp_chain_graph_eligible(true, 0, true, 16));
+        EXPECT_TRUE(!ink::nemochonk_rocm_mtp_chain_graph_eligible(false, 0, true, 4));
+        EXPECT_TRUE(!ink::nemochonk_rocm_mtp_chain_graph_eligible(true, 1, false, 4));
+        EXPECT_TRUE(!ink::nemochonk_rocm_mtp_chain_graph_eligible(true, 1, true, 4));
+        EXPECT_TRUE(!ink::nemochonk_rocm_mtp_chain_graph_eligible(true, 0, false, 1));
+        EXPECT_TRUE(!ink::nemochonk_rocm_mtp_chain_graph_eligible(true, 0, true, 0));
+    });
     run_test("rocm_uma_gtt_vram_budget_calculation", []() {
         const size_t GiB = 1ull << 30;
         const size_t MiB = 1ull << 20;
@@ -29929,6 +29942,42 @@ int main(int argc, char** argv) {
         ink::mtp_select_wor_from_topk(draft_vals, draft_ids, V, 2, 0.0f, 1.0f, 0, 0.0f, 77ULL, greedy_cands, &greedy_q);
         EXPECT_EQ(greedy_cands[0], 1);
         EXPECT_EQ(greedy_cands[1], 0);
+    });
+    run_test("rocm_nemochonk_mxfp4_quantize_and_eligibility", []() {
+        EXPECT_TRUE(ink::nemochonk_rocm_mtp_mxfp4_eligible(true, false, true, 5120, 10240));
+        EXPECT_TRUE(!ink::nemochonk_rocm_mtp_mxfp4_eligible(false, false, true, 5120, 10240));
+        EXPECT_TRUE(!ink::nemochonk_rocm_mtp_mxfp4_eligible(true, true, true, 5120, 10240));
+        EXPECT_TRUE(!ink::nemochonk_rocm_mtp_mxfp4_eligible(true, false, false, 5120, 10240));
+        EXPECT_TRUE(!ink::nemochonk_rocm_mtp_mxfp4_eligible(true, false, true, 5120, 48));
+        EXPECT_TRUE(!ink::nemochonk_rocm_mtp_mxfp4_eligible(true, false, true, 0, 64));
+
+        float src[32];
+        for (int i = 0; i < 32; ++i) {
+            src[i] = static_cast<float>(i - 16) * 0.25f;
+        }
+        uint8_t packed[16] = {};
+        uint8_t sc = 0;
+        ink::nemochonk_mxfp4_quantize_block32_cpu(src, packed, sc);
+        float dq[32] = {};
+        ink::nemochonk_mxfp4_dequantize_block32_cpu(packed, sc, dq);
+        double sq_err = 0.0;
+        double sq_ref = 0.0;
+        for (int i = 0; i < 32; ++i) {
+            double d = static_cast<double>(dq[i]) - static_cast<double>(src[i]);
+            sq_err += d * d;
+            sq_ref += static_cast<double>(src[i]) * static_cast<double>(src[i]);
+        }
+        EXPECT_TRUE(std::sqrt(sq_err / sq_ref) < 0.12);
+
+        float zeros[32] = {};
+        uint8_t zpack[16] = {};
+        uint8_t zsc = 0xFFu;
+        ink::nemochonk_mxfp4_quantize_block32_cpu(zeros, zpack, zsc);
+        float zdq[32] = {};
+        ink::nemochonk_mxfp4_dequantize_block32_cpu(zpack, zsc, zdq);
+        for (int i = 0; i < 32; ++i) {
+            EXPECT_EQ(zdq[i], 0.0f);
+        }
     });
     run_test("nemochonk_metal_mtp_reap_and_4bit_quant", []() {
         auto ep = ink::nemochonk_mtp_expert_plan(512, 304, 1, 0);

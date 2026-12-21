@@ -1,4 +1,5 @@
 #pragma once
+#include "sampling.hpp"
 #include <hip/hip_bf16.h>
 #include <hip/hip_runtime.h>
 #include <cstdint>
@@ -453,5 +454,144 @@ void launch_nemochonk_residual_add_bf16(
     const __hip_bfloat16* b,
     int n_elems,
     hipStream_t stream);
+
+void launch_nemochonk_mtp_greedy_accept_and_setup(
+    const int32_t* d_tok_ids,
+    const int32_t* d_verify_argmax,
+    const int32_t* d_verify_pos,
+    const __hip_bfloat16* d_verify_h,
+    int32_t* d_acc,
+    int32_t* d_emitted,
+    int32_t* d_next_anchor,
+    int32_t* d_next_mtp_pos,
+    __hip_bfloat16* d_last_hidden,
+    int T,
+    int next_B,
+    int D,
+    hipStream_t stream);
+
+void launch_nemochonk_gdp_rollback_from_device(
+    const int32_t* d_acc,
+    int T,
+    int num_gdp_blocks,
+    __hip_bfloat16* const* d_gdp_q,
+    const __hip_bfloat16* const* d_ckpt_q,
+    int q_elems,
+    __hip_bfloat16* const* d_gdp_k,
+    const __hip_bfloat16* const* d_ckpt_k,
+    int k_elems,
+    __hip_bfloat16* const* d_gdp_v,
+    const __hip_bfloat16* const* d_ckpt_v,
+    int v_elems,
+    float* const* d_gdp_ssm,
+    const float* const* d_ckpt_ssm,
+    int ssm_elems,
+    hipStream_t stream);
+
+void launch_nemochonk_gdp_conv1d_silu_tree(
+    const __hip_bfloat16* x_in,
+    const __hip_bfloat16* w_conv,
+    const __hip_bfloat16* conv_state,
+    __hip_bfloat16* x_out,
+    const int32_t* d_parent,
+    int T,
+    int C,
+    int kernel_size,
+    hipStream_t stream,
+    __hip_bfloat16* conv_ckpts);
+
+void launch_nemochonk_gdp_recurrence_tree(
+    const __hip_bfloat16* q,
+    const __hip_bfloat16* k,
+    const __hip_bfloat16* v,
+    const __hip_bfloat16* decay_in,
+    const __hip_bfloat16* beta_in,
+    const float* A_log,
+    const float* dt_bias,
+    const float* ssm_state,
+    __hip_bfloat16* out,
+    const int32_t* d_parent,
+    int T,
+    int n_heads,
+    int d_k,
+    int d_v,
+    int num_householder,
+    bool has_lower_bound,
+    float lower_bound,
+    hipStream_t stream,
+    float* ssm_ckpts);
+
+void launch_nemochonk_mtp_tree_select_step0(
+    const int32_t* d_anchor_tok,
+    const float* d_top_vals,
+    const int32_t* d_top_ids,
+    const __hip_bfloat16* d_h0,
+    int32_t* d_step1_toks,
+    __hip_bfloat16* d_step1_h,
+    DFlash2TreeResult* d_tree,
+    const DFlash2SelectParams* d_sel,
+    int tree_size,
+    int top_k_in,
+    int D,
+    hipStream_t stream);
+
+void launch_nemochonk_mtp_tree_select_step1(
+    const float* d_top_vals,
+    const int32_t* d_top_ids,
+    int32_t* d_step2_tok,
+    DFlash2TreeResult* d_tree,
+    const DFlash2SelectParams* d_sel,
+    int tree_size,
+    int top_k_in,
+    hipStream_t stream);
+
+void launch_nemochonk_mtp_tree_select_step2(
+    const float* d_top_vals,
+    const int32_t* d_top_ids,
+    DFlash2TreeResult* d_tree,
+    const DFlash2SelectParams* d_sel,
+    int tree_size,
+    int top_k_in,
+    hipStream_t stream);
+
+void launch_nemochonk_mtp_sample_step(
+    const float* d_top_vals,
+    const int32_t* d_top_ids,
+    int32_t* d_out_tok,
+    DraftTokenDist* d_out_q,
+    const DFlash2SelectParams* d_sel,
+    int step_idx,
+    int top_k_in,
+    hipStream_t stream);
+
+void launch_nemochonk_quantize_bf16_to_mxfp4(
+    const __hip_bfloat16* w_bf16,
+    uint8_t* w_mxfp4,
+    uint8_t* w_scale_e8m0,
+    int N,
+    int K,
+    hipStream_t stream);
+
+void launch_nemochonk_quantize_mxfp8_to_mxfp4(
+    const uint8_t* w_fp8,
+    const float* w_scale_f32,
+    const uint8_t* w_scale_u8,
+    uint8_t* w_mxfp4,
+    uint8_t* w_scale_e8m0,
+    int N,
+    int K,
+    hipStream_t stream);
+
+void launch_nemochonk_mxfp4_linear(
+    const __hip_bfloat16* x,
+    const uint8_t* w_mxfp4,
+    const uint8_t* w_scale_e8m0,
+    __hip_bfloat16* y,
+    int T,
+    int N,
+    int K,
+    hipStream_t stream,
+    bool apply_clamped_relu2 = false,
+    float clamp_scale = 0.0f);
 
 }
