@@ -3194,4 +3194,386 @@ void launch_nemochonk_gdp_rollback_from_device(
         d_gdp_ssm, d_ckpt_ssm, ssm_elems);
 }
 
+__device__ __forceinline__ uint64_t nemochonk_dev_splitmix64(uint64_t& x) {
+    uint64_t z = (x += 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+__device__ void nemochonk_dev_select_wor_from_topk(
+    const float* top_vals,
+    const int32_t* top_ids,
+    int top_k_in,
+    int want_n,
+    const DFlash2SelectParams* sel,
+    uint64_t seed,
+    int32_t* out_toks,
+    DraftTokenDist* out_q) {
+    const int k_cap = (top_k_in < 0) ? 0 : ((top_k_in > 16) ? 16 : top_k_in);
+    if (k_cap == 0 || want_n <= 0) {
+        if (out_q) {
+            out_q->count = 0;
+            out_q->pre_conf = 0.0f;
+        }
+        return;
+    }
+    int order[16];
+    for (int i = 0; i < k_cap; ++i) order[i] = i;
+    for (int i = 0; i < k_cap; ++i) {
+        int best = i;
+        for (int j = i + 1; j < k_cap; ++j) {
+            const float vj = top_vals[order[j]];
+            const float vb = top_vals[order[best]];
+            if (vj > vb || (vj == vb && top_ids[order[j]] < top_ids[order[best]])) {
+                best = j;
+            }
+        }
+        int tmp = order[i];
+        order[i] = order[best];
+        order[best] = tmp;
+    }
+
+    const float inv_temp = sel ? sel->inv_temp : 0.0f;
+    if (!(inv_temp > 0.0f)) {
+        for (int r = 0; r < want_n; ++r) {
+            const int idx = (r < k_cap) ? r : (k_cap - 1);
+            out_toks[r] = top_ids[order[idx]];
+        }
+        if (out_q) {
+            out_q->count = 1;
+            out_q->ids[0] = top_ids[order[0]];
+            out_q->probs[0] = 1.0f;
+            out_q->pre_conf = 1.0f;
+        }
+        return;
+    }
+
+    const float top_p = sel->top_p;
+    const int top_k_filter = sel->top_k;
+    const float min_p = sel->min_p;
+    int eff_k = k_cap;
+    if (top_k_filter > 0 && top_k_filter < eff_k) eff_k = top_k_filter;
+
+    float probs[16];
+    int32_t ids[16];
+    const float max_v = top_vals[order[0]] * inv_temp;
+    float sum = 0.0f;
+    for (int i = 0; i < eff_k; ++i) {
+        const float d = top_vals[order[i]] * inv_temp - max_v;
+        const float p = (d > -80.0f) ? expf(d) : 0.0f;
+        probs[i] = p;
+        ids[i] = top_ids[order[i]];
+        sum += p;
+    }
+    if (sum > 0.0f) {
+        const float inv_s = 1.0f / sum;
+        for (int i = 0; i < eff_k; ++i) probs[i] *= inv_s;
+    } else {
+        probs[0] = 1.0f;
+        eff_k = 1;
+    }
+
+    int kept = eff_k;
+    if (min_p > 0.0f) {
+        const float thresh = probs[0] * min_p;
+        int n_keep = 1;
+        for (int i = 1; i < kept; ++i) {
+            if (probs[i] >= thresh) n_keep = i + 1;
+            else break;
+        }
+        kept = n_keep;
+    }
+    if (top_p > 0.0f && top_p < 1.0f) {
+        float cum = 0.0f;
+        int n_keep = kept;
+        for (int i = 0; i < kept; ++i) {
+            cum += probs[i];
+            if (cum >= top_p) {
+                n_keep = i + 1;
+                break;
+            }
+        }
+        kept = (n_keep < 1) ? 1 : n_keep;
+    }
+
+    float norm_s = 0.0f;
+    for (int i = 0; i < kept; ++i) norm_s += probs[i];
+    if (norm_s > 0.0f) {
+        const float inv_n = 1.0f / norm_s;
+        for (int i = 0; i < kept; ++i) probs[i] *= inv_n;
+    } else {
+        probs[0] = 1.0f;
+        kept = 1;
+    }
+
+    if (out_q) {
+        out_q->count = kept;
+        for (int i = 0; i < kept; ++i) {
+            out_q->ids[i] = ids[i];
+            out_q->probs[i] = probs[i];
+        }
+        out_q->pre_conf = probs[0];
+    }
+
+    bool used[16];
+    for (int i = 0; i < 16; ++i) used[i] = false;
+    uint64_t rng_st = seed;
+    for (int r = 0; r < want_n; ++r) {
+        float rem_sum = 0.0f;
+        for (int i = 0; i < kept; ++i) {
+            if (!used[i]) rem_sum += probs[i];
+        }
+        int pick = -1;
+        if (rem_sum > 0.0f) {
+            const double u = static_cast<double>(nemochonk_dev_splitmix64(rng_st) >> 11) * (1.0 / 9007199254740992.0);
+            const float target = static_cast<float>(u) * rem_sum;
+            float acc = 0.0f;
+            for (int i = 0; i < kept; ++i) {
+                if (used[i]) continue;
+                acc += probs[i];
+                pick = i;
+                if (acc >= target) break;
+            }
+        }
+        if (pick >= 0) {
+            used[pick] = true;
+            out_toks[r] = ids[pick];
+        } else {
+            int32_t fallback = top_ids[order[0]];
+            for (int i = 0; i < k_cap; ++i) {
+                const int32_t cand = top_ids[order[i]];
+                bool dup = false;
+                for (int prev = 0; prev < r; ++prev) {
+                    if (out_toks[prev] == cand) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    fallback = cand;
+                    break;
+                }
+            }
+            out_toks[r] = fallback;
+        }
+    }
+}
+
+__global__ void nemochonk_mtp_tree_select_step0_kernel(
+    const int32_t* __restrict__ d_anchor_tok,
+    const float* __restrict__ d_top_vals,
+    const int32_t* __restrict__ d_top_ids,
+    const __nv_bfloat16* __restrict__ d_h0,
+    int32_t* __restrict__ d_step1_toks,
+    __nv_bfloat16* __restrict__ d_step1_h,
+    DFlash2TreeResult* __restrict__ d_tree,
+    const DFlash2SelectParams* __restrict__ d_sel,
+    int tree_size,
+    int top_k_in,
+    int D) {
+    for (int i = threadIdx.x; i < D; i += blockDim.x) {
+        const __nv_bfloat16 v = d_h0[i];
+        d_step1_h[i] = v;
+        if (tree_size >= 5) {
+            d_step1_h[D + i] = v;
+        }
+    }
+    if (threadIdx.x != 0) return;
+
+    const int sz = (tree_size < 2) ? 2 : ((tree_size > 8) ? 8 : tree_size);
+    d_tree->num_nodes = sz;
+    d_tree->token_id[0] = d_anchor_tok[0];
+    d_tree->parent[0] = -1;
+    d_tree->depth[0] = 0;
+    d_tree->ancestor_mask[0] = 1u;
+    d_tree->node_score[0] = 0.0f;
+
+    int32_t cands[2] = {0, 0};
+    DraftTokenDist q0{};
+    const uint64_t seed0 = d_sel ? d_sel->keyed_seed : 0ULL;
+    const int want = (sz >= 3) ? 2 : 1;
+    nemochonk_dev_select_wor_from_topk(d_top_vals, d_top_ids, top_k_in, want, d_sel, seed0, cands, &q0);
+
+    d_tree->token_id[1] = cands[0];
+    d_tree->parent[1] = 0;
+    d_tree->depth[1] = 1;
+    d_tree->ancestor_mask[1] = 3u;
+    d_tree->q_dist[1] = q0;
+    d_step1_toks[0] = cands[0];
+
+    if (sz >= 3) {
+        d_tree->token_id[2] = cands[1];
+        d_tree->parent[2] = 0;
+        d_tree->depth[2] = 1;
+        d_tree->ancestor_mask[2] = 5u;
+        d_tree->q_dist[2] = q0;
+        d_step1_toks[1] = cands[1];
+    }
+}
+
+__global__ void nemochonk_mtp_tree_select_step1_kernel(
+    const float* __restrict__ d_top_vals,
+    const int32_t* __restrict__ d_top_ids,
+    int32_t* __restrict__ d_step2_tok,
+    DFlash2TreeResult* __restrict__ d_tree,
+    const DFlash2SelectParams* __restrict__ d_sel,
+    int tree_size,
+    int top_k_in) {
+    if (threadIdx.x != 0) return;
+    const int sz = (tree_size < 4) ? 4 : ((tree_size > 8) ? 8 : tree_size);
+    const uint64_t base_seed = d_sel ? d_sel->keyed_seed : 0ULL;
+
+    int32_t c1_kids[2] = {0, 0};
+    DraftTokenDist q_c1{};
+    const int want_c1 = (sz >= 7) ? 2 : 1;
+    nemochonk_dev_select_wor_from_topk(
+        d_top_vals, d_top_ids, top_k_in, want_c1, d_sel,
+        base_seed + 1ULL * 0x9E3779B97F4A7C15ULL, c1_kids, &q_c1);
+
+    d_tree->token_id[3] = c1_kids[0];
+    d_tree->parent[3] = 1;
+    d_tree->depth[3] = 2;
+    d_tree->ancestor_mask[3] = d_tree->ancestor_mask[1] | (1u << 3);
+    d_tree->q_dist[3] = q_c1;
+    d_step2_tok[0] = c1_kids[0];
+
+    if (sz == 5 || sz == 6) {
+        int32_t c2_kid = 0;
+        DraftTokenDist q_c2{};
+        nemochonk_dev_select_wor_from_topk(
+            d_top_vals + top_k_in, d_top_ids + top_k_in, top_k_in, 1, d_sel,
+            base_seed + 2ULL * 0x9E3779B97F4A7C15ULL, &c2_kid, &q_c2);
+        d_tree->token_id[4] = c2_kid;
+        d_tree->parent[4] = 2;
+        d_tree->depth[4] = 2;
+        d_tree->ancestor_mask[4] = d_tree->ancestor_mask[2] | (1u << 4);
+        d_tree->q_dist[4] = q_c2;
+    } else if (sz >= 7) {
+        d_tree->token_id[4] = c1_kids[1];
+        d_tree->parent[4] = 1;
+        d_tree->depth[4] = 2;
+        d_tree->ancestor_mask[4] = d_tree->ancestor_mask[1] | (1u << 4);
+        d_tree->q_dist[4] = q_c1;
+
+        int32_t c2_kid = 0;
+        DraftTokenDist q_c2{};
+        nemochonk_dev_select_wor_from_topk(
+            d_top_vals + top_k_in, d_top_ids + top_k_in, top_k_in, 1, d_sel,
+            base_seed + 2ULL * 0x9E3779B97F4A7C15ULL, &c2_kid, &q_c2);
+        d_tree->token_id[5] = c2_kid;
+        d_tree->parent[5] = 2;
+        d_tree->depth[5] = 2;
+        d_tree->ancestor_mask[5] = d_tree->ancestor_mask[2] | (1u << 5);
+        d_tree->q_dist[5] = q_c2;
+    }
+}
+
+__global__ void nemochonk_mtp_tree_select_step2_kernel(
+    const float* __restrict__ d_top_vals,
+    const int32_t* __restrict__ d_top_ids,
+    DFlash2TreeResult* __restrict__ d_tree,
+    const DFlash2SelectParams* __restrict__ d_sel,
+    int tree_size,
+    int top_k_in) {
+    if (threadIdx.x != 0) return;
+    if (tree_size < 6) return;
+    const uint64_t base_seed = d_sel ? d_sel->keyed_seed : 0ULL;
+    const int want = (tree_size >= 8) ? 2 : 1;
+    int32_t kids[2] = {0, 0};
+    DraftTokenDist q{};
+    nemochonk_dev_select_wor_from_topk(
+        d_top_vals, d_top_ids, top_k_in, want, d_sel,
+        base_seed + 3ULL * 0x9E3779B97F4A7C15ULL, kids, &q);
+
+    const int idx0 = (tree_size == 6) ? 5 : 6;
+    d_tree->token_id[idx0] = kids[0];
+    d_tree->parent[idx0] = 3;
+    d_tree->depth[idx0] = 3;
+    d_tree->ancestor_mask[idx0] = d_tree->ancestor_mask[3] | (1u << idx0);
+    d_tree->q_dist[idx0] = q;
+
+    if (tree_size >= 8) {
+        d_tree->token_id[7] = kids[1];
+        d_tree->parent[7] = 3;
+        d_tree->depth[7] = 3;
+        d_tree->ancestor_mask[7] = d_tree->ancestor_mask[3] | (1u << 7);
+        d_tree->q_dist[7] = q;
+    }
+}
+
+__global__ void nemochonk_mtp_sample_step_kernel(
+    const float* __restrict__ d_top_vals,
+    const int32_t* __restrict__ d_top_ids,
+    int32_t* __restrict__ d_out_tok,
+    DraftTokenDist* __restrict__ d_out_q,
+    const DFlash2SelectParams* __restrict__ d_sel,
+    int step_idx,
+    int top_k_in) {
+    if (threadIdx.x != 0) return;
+    const uint64_t base_seed = d_sel ? d_sel->keyed_seed : 0ULL;
+    const uint64_t seed = base_seed + static_cast<uint64_t>(step_idx) * 0x9E3779B97F4A7C15ULL;
+    int32_t tok = 0;
+    DraftTokenDist q{};
+    nemochonk_dev_select_wor_from_topk(d_top_vals, d_top_ids, top_k_in, 1, d_sel, seed, &tok, &q);
+    d_out_tok[0] = tok;
+    if (d_out_q) *d_out_q = q;
+}
+
+void launch_nemochonk_mtp_tree_select_step0(
+    const int32_t* d_anchor_tok,
+    const float* d_top_vals,
+    const int32_t* d_top_ids,
+    const __nv_bfloat16* d_h0,
+    int32_t* d_step1_toks,
+    __nv_bfloat16* d_step1_h,
+    DFlash2TreeResult* d_tree,
+    const DFlash2SelectParams* d_sel,
+    int tree_size,
+    int top_k_in,
+    int D,
+    cudaStream_t stream) {
+    nemochonk_mtp_tree_select_step0_kernel<<<1, 256, 0, stream>>>(
+        d_anchor_tok, d_top_vals, d_top_ids, d_h0, d_step1_toks, d_step1_h,
+        d_tree, d_sel, tree_size, top_k_in, D);
+}
+
+void launch_nemochonk_mtp_tree_select_step1(
+    const float* d_top_vals,
+    const int32_t* d_top_ids,
+    int32_t* d_step2_tok,
+    DFlash2TreeResult* d_tree,
+    const DFlash2SelectParams* d_sel,
+    int tree_size,
+    int top_k_in,
+    cudaStream_t stream) {
+    nemochonk_mtp_tree_select_step1_kernel<<<1, 1, 0, stream>>>(
+        d_top_vals, d_top_ids, d_step2_tok, d_tree, d_sel, tree_size, top_k_in);
+}
+
+void launch_nemochonk_mtp_tree_select_step2(
+    const float* d_top_vals,
+    const int32_t* d_top_ids,
+    DFlash2TreeResult* d_tree,
+    const DFlash2SelectParams* d_sel,
+    int tree_size,
+    int top_k_in,
+    cudaStream_t stream) {
+    nemochonk_mtp_tree_select_step2_kernel<<<1, 1, 0, stream>>>(
+        d_top_vals, d_top_ids, d_tree, d_sel, tree_size, top_k_in);
+}
+
+void launch_nemochonk_mtp_sample_step(
+    const float* d_top_vals,
+    const int32_t* d_top_ids,
+    int32_t* d_out_tok,
+    DraftTokenDist* d_out_q,
+    const DFlash2SelectParams* d_sel,
+    int step_idx,
+    int top_k_in,
+    cudaStream_t stream) {
+    nemochonk_mtp_sample_step_kernel<<<1, 1, 0, stream>>>(
+        d_top_vals, d_top_ids, d_out_tok, d_out_q, d_sel, step_idx, top_k_in);
+}
+
 }

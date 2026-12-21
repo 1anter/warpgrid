@@ -1,4 +1,5 @@
 #pragma once
+#include "sampling.hpp"
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
@@ -433,6 +434,49 @@ void launch_nemochonk_gdp_rollback_from_device(
     float* const* d_gdp_ssm,
     const float* const* d_ckpt_ssm,
     int ssm_elems,
+    cudaStream_t stream);
+
+void launch_nemochonk_mtp_tree_select_step0(
+    const int32_t* d_anchor_tok,
+    const float* d_top_vals,
+    const int32_t* d_top_ids,
+    const __nv_bfloat16* d_h0,
+    int32_t* d_step1_toks,
+    __nv_bfloat16* d_step1_h,
+    DFlash2TreeResult* d_tree,
+    const DFlash2SelectParams* d_sel,
+    int tree_size,
+    int top_k_in,
+    int D,
+    cudaStream_t stream);
+
+void launch_nemochonk_mtp_tree_select_step1(
+    const float* d_top_vals,
+    const int32_t* d_top_ids,
+    int32_t* d_step2_tok,
+    DFlash2TreeResult* d_tree,
+    const DFlash2SelectParams* d_sel,
+    int tree_size,
+    int top_k_in,
+    cudaStream_t stream);
+
+void launch_nemochonk_mtp_tree_select_step2(
+    const float* d_top_vals,
+    const int32_t* d_top_ids,
+    DFlash2TreeResult* d_tree,
+    const DFlash2SelectParams* d_sel,
+    int tree_size,
+    int top_k_in,
+    cudaStream_t stream);
+
+void launch_nemochonk_mtp_sample_step(
+    const float* d_top_vals,
+    const int32_t* d_top_ids,
+    int32_t* d_out_tok,
+    DraftTokenDist* d_out_q,
+    const DFlash2SelectParams* d_sel,
+    int step_idx,
+    int top_k_in,
     cudaStream_t stream);
 
 }

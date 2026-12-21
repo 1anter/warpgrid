@@ -1885,6 +1885,170 @@ static void test_mtp_greedy_accept_setup_and_gdp_rollback() {
     ++g_pass;
 }
 
+static void test_mtp_tree_select_and_sampled_draft_kernels() {
+    using namespace ink;
+    cudaStream_t st = nullptr;
+    CHECK_CUDA(cudaStreamCreate(&st));
+    const int K = 16;
+    const int D = 32;
+    float* d_v0 = nullptr;
+    int32_t* d_i0 = nullptr;
+    float* d_v1 = nullptr;
+    int32_t* d_i1 = nullptr;
+    float* d_v2 = nullptr;
+    int32_t* d_i2 = nullptr;
+    int32_t* d_anchor = nullptr;
+    int32_t* d_s1_toks = nullptr;
+    int32_t* d_s2_tok = nullptr;
+    __nv_bfloat16* d_h0 = nullptr;
+    __nv_bfloat16* d_s1_h = nullptr;
+    DFlash2TreeResult* d_tree = nullptr;
+    DFlash2SelectParams* d_sel = nullptr;
+    int32_t* d_lin_tok = nullptr;
+    DraftTokenDist* d_lin_q = nullptr;
+
+    CHECK_CUDA(cudaMalloc(&d_v0, K * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_i0, K * sizeof(int32_t)));
+    CHECK_CUDA(cudaMalloc(&d_v1, 2 * K * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_i1, 2 * K * sizeof(int32_t)));
+    CHECK_CUDA(cudaMalloc(&d_v2, K * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_i2, K * sizeof(int32_t)));
+    CHECK_CUDA(cudaMalloc(&d_anchor, sizeof(int32_t)));
+    CHECK_CUDA(cudaMalloc(&d_s1_toks, 2 * sizeof(int32_t)));
+    CHECK_CUDA(cudaMalloc(&d_s2_tok, sizeof(int32_t)));
+    CHECK_CUDA(cudaMalloc(&d_h0, D * sizeof(__nv_bfloat16)));
+    CHECK_CUDA(cudaMalloc(&d_s1_h, 2 * D * sizeof(__nv_bfloat16)));
+    CHECK_CUDA(cudaMalloc(&d_tree, sizeof(DFlash2TreeResult)));
+    CHECK_CUDA(cudaMalloc(&d_sel, sizeof(DFlash2SelectParams)));
+    CHECK_CUDA(cudaMalloc(&d_lin_tok, sizeof(int32_t)));
+    CHECK_CUDA(cudaMalloc(&d_lin_q, sizeof(DraftTokenDist)));
+
+    float h_v0[K], h_v1[2 * K], h_v2[K];
+    int32_t h_i0[K], h_i1[2 * K], h_i2[K];
+    for (int k = 0; k < K; ++k) {
+        h_v0[k] = 5.0f - 0.35f * k;
+        h_i0[k] = 100 + k;
+        h_v1[k] = 4.0f - 0.3f * k;
+        h_i1[k] = 200 + k;
+        h_v1[K + k] = 3.5f - 0.25f * k;
+        h_i1[K + k] = 300 + k;
+        h_v2[k] = 4.5f - 0.4f * k;
+        h_i2[k] = 400 + k;
+    }
+    std::vector<__nv_bfloat16> h_h0(D);
+    for (int d = 0; d < D; ++d) h_h0[d] = f32_to_bf16((float)(d + 1) * 0.25f);
+    int32_t anchor = 77;
+    CHECK_CUDA(cudaMemcpy(d_v0, h_v0, sizeof(h_v0), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_i0, h_i0, sizeof(h_i0), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_v1, h_v1, sizeof(h_v1), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_i1, h_i1, sizeof(h_i1), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_v2, h_v2, sizeof(h_v2), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_i2, h_i2, sizeof(h_i2), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_anchor, &anchor, sizeof(int32_t), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_h0, h_h0.data(), D * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+
+    for (int tree_size : {5, 6, 7, 8}) {
+        DFlash2SelectParams sp{};
+        sp.inv_temp = 0.0f;
+        sp.top_p = 1.0f;
+        sp.top_k = 0;
+        sp.min_p = 0.0f;
+        sp.keyed_seed = 0x123456789ABCDEF0ULL;
+        CHECK_CUDA(cudaMemcpy(d_sel, &sp, sizeof(sp), cudaMemcpyHostToDevice));
+
+        cudaGraph_t g = nullptr;
+        cudaGraphExec_t ge = nullptr;
+        CHECK_CUDA(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+        launch_nemochonk_mtp_tree_select_step0(d_anchor, d_v0, d_i0, d_h0, d_s1_toks, d_s1_h, d_tree, d_sel, tree_size, K, D, st);
+        launch_nemochonk_mtp_tree_select_step1(d_v1, d_i1, d_s2_tok, d_tree, d_sel, tree_size, K, st);
+        if (tree_size >= 6) {
+            launch_nemochonk_mtp_tree_select_step2(d_v2, d_i2, d_tree, d_sel, tree_size, K, st);
+        }
+        CHECK_CUDA(cudaStreamEndCapture(st, &g));
+        CHECK_CUDA(cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0));
+
+        CHECK_CUDA(cudaGraphLaunch(ge, st));
+        DFlash2TreeResult got{};
+        CHECK_CUDA(cudaMemcpyAsync(&got, d_tree, sizeof(got), cudaMemcpyDeviceToHost, st));
+        CHECK_CUDA(cudaStreamSynchronize(st));
+
+        auto topo = nemochonk_mtp_tree_topology(tree_size);
+        if (got.num_nodes != tree_size || got.token_id[0] != anchor || got.token_id[1] != 100 || got.token_id[2] != 101) {
+            fprintf(stderr, "[FAIL] mtp_tree greedy sz=%d header mismatch\n", tree_size);
+            ++g_fail;
+            return;
+        }
+        for (int i = 0; i < tree_size; ++i) {
+            if (got.parent[i] != topo.parent[i] || got.depth[i] != topo.depth[i] || got.ancestor_mask[i] != topo.ancestor_mask[i]) {
+                fprintf(stderr, "[FAIL] mtp_tree greedy sz=%d node=%d topo mismatch\n", tree_size, i);
+                ++g_fail;
+                return;
+            }
+        }
+
+        sp.inv_temp = 1.0f;
+        sp.min_p = 0.005f;
+        CHECK_CUDA(cudaMemcpy(d_sel, &sp, sizeof(sp), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaGraphLaunch(ge, st));
+        CHECK_CUDA(cudaMemcpyAsync(&got, d_tree, sizeof(got), cudaMemcpyDeviceToHost, st));
+        CHECK_CUDA(cudaStreamSynchronize(st));
+
+        if (got.token_id[1] == got.token_id[2]) {
+            fprintf(stderr, "[FAIL] mtp_tree sampled sz=%d duplicate root siblings\n", tree_size);
+            ++g_fail;
+            return;
+        }
+        if (got.q_dist[1].count < 2) {
+            fprintf(stderr, "[FAIL] mtp_tree sampled sz=%d empty q_dist\n", tree_size);
+            ++g_fail;
+            return;
+        }
+        int32_t host_c0[2] = {};
+        DraftTokenDist host_q0{};
+        mtp_select_wor_from_topk(h_v0, h_i0, K, 2, sp.inv_temp, sp.top_p, sp.top_k, sp.min_p, sp.keyed_seed, host_c0, &host_q0);
+        if (got.token_id[1] != host_c0[0] || got.token_id[2] != host_c0[1]) {
+            fprintf(stderr, "[FAIL] mtp_tree sampled sz=%d host/gpu step0 mismatch (%d,%d vs %d,%d)\n",
+                    tree_size, got.token_id[1], got.token_id[2], host_c0[0], host_c0[1]);
+            ++g_fail;
+            return;
+        }
+
+        cudaGraphExecDestroy(ge);
+        cudaGraphDestroy(g);
+    }
+
+    DFlash2SelectParams sp_lin{};
+    sp_lin.inv_temp = 1.0f;
+    sp_lin.top_p = 1.0f;
+    sp_lin.top_k = 0;
+    sp_lin.min_p = 0.005f;
+    sp_lin.keyed_seed = 0xCAFEBABE12345678ULL;
+    CHECK_CUDA(cudaMemcpy(d_sel, &sp_lin, sizeof(sp_lin), cudaMemcpyHostToDevice));
+    launch_nemochonk_mtp_sample_step(d_v0, d_i0, d_lin_tok, d_lin_q, d_sel, 2, K, st);
+    int32_t got_lin_tok = -1;
+    DraftTokenDist got_lin_q{};
+    CHECK_CUDA(cudaMemcpyAsync(&got_lin_tok, d_lin_tok, sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+    CHECK_CUDA(cudaMemcpyAsync(&got_lin_q, d_lin_q, sizeof(DraftTokenDist), cudaMemcpyDeviceToHost, st));
+    CHECK_CUDA(cudaStreamSynchronize(st));
+    int32_t ref_lin_tok = -1;
+    DraftTokenDist ref_lin_q{};
+    mtp_select_wor_from_topk(h_v0, h_i0, K, 1, sp_lin.inv_temp, sp_lin.top_p, sp_lin.top_k, sp_lin.min_p,
+                             sp_lin.keyed_seed + 2ULL * 0x9E3779B97F4A7C15ULL, &ref_lin_tok, &ref_lin_q);
+    if (got_lin_tok != ref_lin_tok || got_lin_q.count != ref_lin_q.count) {
+        fprintf(stderr, "[FAIL] mtp_sample_step mismatch (%d vs %d)\n", got_lin_tok, ref_lin_tok);
+        ++g_fail;
+        return;
+    }
+
+    cudaStreamDestroy(st);
+    cudaFree(d_v0); cudaFree(d_i0); cudaFree(d_v1); cudaFree(d_i1); cudaFree(d_v2); cudaFree(d_i2);
+    cudaFree(d_anchor); cudaFree(d_s1_toks); cudaFree(d_s2_tok);
+    cudaFree(d_h0); cudaFree(d_s1_h); cudaFree(d_tree); cudaFree(d_sel);
+    cudaFree(d_lin_tok); cudaFree(d_lin_q);
+    printf("[PASS] test_mtp_tree_select_and_sampled_draft_kernels\n");
+    ++g_pass;
+}
+
 int main() {
     test_wide_residual();
     test_gdp_kernels();
@@ -1901,6 +2065,7 @@ int main() {
     test_gdp_tree_conv1d_and_recurrence_parity();
     test_dsa_tree_indexer_masking();
     test_mtp_greedy_accept_setup_and_gdp_rollback();
+    test_mtp_tree_select_and_sampled_draft_kernels();
     printf("NemoChonk CUDA kernel tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

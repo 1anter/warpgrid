@@ -976,6 +976,15 @@ int main(int argc, char** argv) {
         int v = std::atoi(dts);
         if (v >= 2 && v <= ink::kMaxDf2TreeNodes) dflash2_tree_size = v;
     }
+    bool mtp_tree = false;
+    int mtp_tree_size = 6;
+    if (const char* mt = std::getenv("WARPGRID_MTP_TREE"); mt && std::atoi(mt) != 0) {
+        mtp_tree = true;
+    }
+    if (const char* mts = std::getenv("WARPGRID_MTP_TREE_SIZE"); mts && mts[0]) {
+        int v = std::atoi(mts);
+        if (v >= 2 && v <= ink::kMaxMtpTreeNodes) mtp_tree_size = v;
+    }
     std::string dspark_path;
     std::string engram_path;
     float router_top_p = 1.0f;
@@ -1075,6 +1084,7 @@ int main(int argc, char** argv) {
         else if (a == "--draft-vocab-file" && i + 1 < argc) draft_vocab_file = argv[++i];
         else if (a == "--dflash2" && i + 1 < argc) { dflash2_dir = argv[++i]; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::DFlash2); }
         else if (a == "--dflash2-tree") dflash2_tree = true;
+        else if (a == "--mtp-tree") mtp_tree = true;
         else if (a == "--dspark" && i + 1 < argc) { dspark_path = argv[++i]; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::DSpark); }
         else if ((a == "--engram" || a == "--ple") && i + 1 < argc) { engram_path = argv[++i]; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::EngramPath); }
         else if (a == "--router-top-p") {
@@ -2454,9 +2464,11 @@ int main(int argc, char** argv) {
                 }
             }
 #endif
-            nmodel.draft_k = (draft_k > 0) ? draft_k : (!dflash2_dir.empty() ? 3 : 0);
+            nmodel.draft_k = (draft_k > 0) ? draft_k : ((!dflash2_dir.empty() || mtp_tree) ? 3 : 0);
             nmodel.dflash2_tree = dflash2_tree;
             nmodel.dflash2_tree_size = dflash2_tree_size;
+            nmodel.mtp_tree = mtp_tree;
+            nmodel.mtp_tree_size = mtp_tree_size;
             nmodel.fast_fp8 = dense_nvfp4 || head_nvfp4;
 #if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
             nmodel.draft_nvfp4 = draft_nvfp4;
@@ -2607,9 +2619,11 @@ int main(int argc, char** argv) {
                 }
             }
 #endif
-            nmodel.draft_k = (draft_k > 0) ? draft_k : (!dflash2_dir.empty() ? 3 : 0);
+            nmodel.draft_k = (draft_k > 0) ? draft_k : ((!dflash2_dir.empty() || mtp_tree) ? 3 : 0);
             nmodel.dflash2_tree = dflash2_tree;
             nmodel.dflash2_tree_size = dflash2_tree_size;
+            nmodel.mtp_tree = mtp_tree;
+            nmodel.mtp_tree_size = mtp_tree_size;
             nmodel.fast_fp8 = dense_nvfp4 || head_nvfp4;
 #if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
             nmodel.draft_nvfp4 = draft_nvfp4;
