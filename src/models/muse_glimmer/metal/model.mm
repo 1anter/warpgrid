@@ -1256,15 +1256,15 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     impl_->lm_head = impl_->load_nvfp4(st, "lm_head", (uint32_t)cfg.vocab_size, D);
     impl_->final_norm = impl_->load_bf16(st, lm_prefix + ".norm.weight");
 
+    const int sliding_kv_cap = cfg.sliding_kv_cap_for(max_seq_len, max_batch_tokens);
+    inplace_max_trunc_ = cfg.inplace_max_truncate_for(max_seq_len, max_batch_tokens);
     impl_->layers.resize((size_t)cfg.num_hidden_layers);
     impl_->kv_bytes_total = 0;
     for (int l = 0; l < cfg.num_hidden_layers; ++l) {
         auto& lw = impl_->layers[(size_t)l];
         lw.is_sliding = cfg.is_sliding(l);
         lw.rope_theta = cfg.rope_theta_for_layer(l);
-        lw.kv_cap = lw.is_sliding
-                        ? (uint32_t)std::min(max_seq_len, cfg.sliding_window + std::max(max_batch_tokens, 16))
-                        : (uint32_t)max_seq_len;
+        lw.kv_cap = lw.is_sliding ? (uint32_t)sliding_kv_cap : (uint32_t)max_seq_len;
         lw.slot_stride = (uint64_t)lw.kv_cap * (uint64_t)KVdim;
 
         const std::string lp = lm_prefix + ".layers." + std::to_string(l);
@@ -1328,7 +1328,7 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         impl_->df2_inter = jc["intermediate_size"].as_int(cfg.intermediate_size);
         impl_->df2_eps = (float)jc["rms_norm_eps"].as_double(1e-5);
         impl_->df2_window = jc["sliding_window"].as_int(2048);
-        impl_->df2_kv_cap = std::max(impl_->df2_window, 2048);
+        impl_->df2_kv_cap = MuseGlimmerConfig::dflash2_kv_cap_for(impl_->df2_window);
         if (jc.contains("rope_parameters") && jc["rope_parameters"].is_object()) {
             impl_->df2_rope_theta = (float)jc["rope_parameters"]["rope_theta"].as_double(500000.0);
         } else if (jc.contains("rope_theta")) {
@@ -1438,6 +1438,7 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         df2.loaded = true;
         df2.block_size = impl_->df2_block;
         df2.window = impl_->df2_window;
+        df2.kv_cap = impl_->df2_kv_cap;
         if (draft_k <= 0) draft_k = std::max(1, impl_->df2_block - 1);
         fprintf(stderr,
                 "[warpgrid] MuseGlimmer DFlash2 loaded: %d layers, block=%d, mask=%d, taps=%u, window=%d, draft_k=%d\n",
@@ -1745,7 +1746,7 @@ bool MuseGlimmerModel::spec_seed_history(int slot_id, const int32_t* toks, int n
     if (toks && n > 0) {
         h.insert(h.end(), toks, toks + n);
     }
-    return (impl_->df2_loaded || spec_ngram) && draft_k > 0;
+    return !impl_->df2_loaded && spec_ngram && draft_k > 0;
 }
 
 int MuseGlimmerModel::try_draft_tokens(

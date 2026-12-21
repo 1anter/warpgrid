@@ -23,6 +23,7 @@ public:
     int max_slots = 4;
     int num_kv_blocks = 0;
     int num_snapshots = 0;
+    int inplace_max_trunc_ = 0;
     int tp_size = 1;
     int draft_k = 0;
     bool spec_ngram = false;
@@ -33,6 +34,7 @@ public:
         bool loaded = false;
         int block_size = 16;
         int window = 2048;
+        int kv_cap = 2048;
     } df2;
 
     MuseGlimmerModel();
@@ -41,6 +43,7 @@ public:
     void load(const std::string& model_dir, int max_seq = 32768, int max_chunk = 512, int n_slots = 4);
     void reset_cache(int slot_id = 0);
     int prefill_mega_chunk_size() const { return max_batch_tokens; }
+    int inplace_prefix_max_truncate() const { return inplace_max_trunc_; }
     size_t kv_bytes_allocated() const;
     void fill_runtime_profile(RuntimeProfile& p) const;
 
@@ -65,6 +68,7 @@ public:
     bool supports_ragged_prefill() const { return false; }
     int max_dspark_slots() const { return ((df2.loaded || spec_ngram) && draft_k > 0) ? max_slots : 0; }
     int dspark_swa_window() const { return df2.loaded ? df2.window : 0; }
+    int dspark_kv_cap() const { return df2.loaded ? df2.kv_cap : 0; }
     int effective_batch_draft_k(int batch_size, int requested_k, bool = false) const {
         if (batch_size != 1 || requested_k <= 0) return 0;
         if (df2.loaded) return std::min(requested_k, std::max(1, df2.block_size - 1));

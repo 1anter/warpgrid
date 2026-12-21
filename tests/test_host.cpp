@@ -126,6 +126,9 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "models/qwen4/loop_sidecar.hpp"
 #include "models/ergo/config.hpp"
 #include "models/muse_glimmer/config.hpp"
+#if defined(WARPGRID_METAL)
+#include "models/muse_glimmer/metal/model.hpp"
+#endif
 #include "dflash2/config.hpp"
 #include "models/nemochonk/config.hpp"
 #include "models/ergo/hicache.hpp"
@@ -31071,6 +31074,100 @@ int main(int argc, char** argv) {
         guard.observe_spec_round(3, 50.0, 28.0);
         EXPECT_TRUE(!guard.should_skip_spec());
         EXPECT_EQ(guard.consecutive_slow(), 0);
+    });
+    run_test("muse_glimmer_metal_inplace_prefix_cache_contract", []() {
+#if defined(WARPGRID_METAL)
+        auto check_traits = []<typename M>() {
+            constexpr bool has_inplace_trunc = requires(const M& m) {
+                { m.inplace_prefix_max_truncate() } -> std::convertible_to<int>;
+            };
+            constexpr bool has_dspark_cap = requires(const M& m) {
+                { m.dspark_kv_cap() } -> std::convertible_to<int>;
+            };
+            EXPECT_TRUE(has_inplace_trunc);
+            EXPECT_TRUE(has_dspark_cap);
+        };
+        check_traits.template operator()<ink::MuseGlimmerModel>();
+#endif
+        struct MuseInplaceServerModel : cov::ScriptedModel {
+            std::vector<int> first_prefill_starts;
+            std::vector<bool> dspark_committed;
+            int max_trunc = 8192;
+            int df2_cap = 10240;
+            bool next_req_new = true;
+            bool saw_commit = false;
+
+            int inplace_prefix_max_truncate() const { return max_trunc; }
+            int max_dspark_slots() const { return max_slots; }
+            int dspark_swa_window() const { return 2048; }
+            int dspark_kv_cap() const { return df2_cap; }
+            void set_slot_block_table(int, const int32_t*, int) {}
+            void commit_dspark_context(int, int, int = 0, int = 0) { saw_commit = true; }
+
+            int32_t forward_and_greedy(const int32_t* h_tokens, int T, int start_pos, int slot_id = 0) {
+                (void)h_tokens;
+                (void)T;
+                (void)slot_id;
+                if (next_req_new) {
+                    first_prefill_starts.push_back(start_pos);
+                    next_req_new = false;
+                }
+                return 7;
+            }
+
+            void draft_tokens(int32_t, int, int k, int32_t* h_out_drafts, int = 0,
+                              const ink::DFlash2SelectParams* = nullptr, ink::DraftTokenDist* = nullptr) {
+                for (int i = 0; i < k; ++i) h_out_drafts[i] = 7;
+            }
+
+            void forward_verify_greedy(const int32_t*, int T, int, int32_t* h_out_tokens, int = 0) {
+                for (int i = 0; i < T; ++i) h_out_tokens[i] = (i == T - 1) ? 2 : 7;
+                dspark_committed.push_back(saw_commit);
+                saw_commit = false;
+                next_req_new = true;
+            }
+        };
+
+        auto& fx = cov::server_fixture();
+        auto* mm = new MuseInplaceServerModel();
+        mm->cfg = fx.model->cfg;
+        mm->cfg.sliding_window_size = 2048;
+        mm->max_slots = 4;
+        mm->num_snapshots = 0;
+        mm->max_seq_len = 32768;
+        mm->num_kv_blocks = std::max(1, ((mm->max_seq_len + ink::kKvBlockSize - 1) / ink::kKvBlockSize) * mm->max_slots);
+        mm->max_batch_tokens = 512;
+        mm->draft_k = 4;
+
+        const int port = cov::start_server<MuseInplaceServerModel>([&](int p) {
+            return new ink::OpenAIServer<MuseInplaceServerModel>(*mm, *fx.tok, "muse-glimmer-test", p);
+        });
+        EXPECT_TRUE(port > 0);
+
+        std::string shared_doc(800, 'x');
+        std::string body1 = R"({"model":"muse-glimmer-test","max_tokens":6,"temperature":0,"messages":[{"role":"user","content":")" + shared_doc + R"( turn1"}]})";
+        std::string body2 = R"({"model":"muse-glimmer-test","max_tokens":6,"temperature":0,"messages":[{"role":"user","content":")" + shared_doc + R"( turn1"},{"role":"assistant","content":"short reply"},{"role":"user","content":"turn2 question"}]})";
+
+        auto r1 = cov::http_req(port, "POST", "/v1/chat/completions", body1);
+        EXPECT_EQ(r1.status, 200);
+        auto r2 = cov::http_req(port, "POST", "/v1/chat/completions", body2);
+        EXPECT_EQ(r2.status, 200);
+
+        EXPECT_EQ((int)mm->first_prefill_starts.size(), 2);
+        EXPECT_EQ(mm->first_prefill_starts[0], 0);
+        EXPECT_TRUE(mm->first_prefill_starts[1] > 500);
+        EXPECT_TRUE(ink::can_resume_dspark_in_place(0, 23237, 23109, 23221, 2048, 10240));
+        EXPECT_TRUE(!ink::can_resume_dspark_in_place(0, 23237, 23109, 23221, 2048, 2048));
+
+        ink::MuseGlimmerConfig mg_cfg;
+        mg_cfg.sliding_window = 2048;
+        EXPECT_EQ(mg_cfg.sliding_kv_cap_for(32768, 512), 10240);
+        EXPECT_EQ(mg_cfg.inplace_max_truncate_for(32768, 512), 8192);
+        EXPECT_EQ(mg_cfg.sliding_kv_cap_for(4096, 512), 4096);
+        EXPECT_EQ(mg_cfg.inplace_max_truncate_for(4096, 512), 4096);
+        EXPECT_EQ(mg_cfg.sliding_kv_cap_for(32768, 16384), 18432);
+        EXPECT_EQ(mg_cfg.inplace_max_truncate_for(32768, 16384), 16384);
+        EXPECT_EQ(ink::MuseGlimmerConfig::dflash2_kv_cap_for(2048), 10240);
     });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());

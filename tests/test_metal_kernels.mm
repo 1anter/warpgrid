@@ -12112,6 +12112,118 @@ int main() {
                 }
             }
         });
+        run_test("muse_glimmer_metal_swa_inplace_truncation_reuse", []() {
+            auto p_qk = g_ctx.pso("mg_qk_norm_rope_kv_write");
+            auto p_attn = g_ctx.pso("mg_attn_gated_decode");
+            auto p_attn_p = g_ctx.pso("mg_attn_gated_prefill");
+            EXPECT_TRUE(p_qk != nil && p_attn != nil && p_attn_p != nil);
+
+            const uint32_t Hq = 4u, Hkv = 2u, HD = 128u;
+            const uint32_t W = 16u;
+            const uint32_t slack = 16u;
+            const uint32_t kv_cap = W + slack;
+            const uint32_t prefix_len = 24u;
+            const uint32_t turn1_gen = 8u;
+            const uint32_t turn2_suffix = 6u;
+            const uint32_t turn2_total = prefix_len + turn2_suffix;
+            const uint64_t slot_stride = (uint64_t)kv_cap * Hkv * HD;
+
+            std::mt19937 rng(777u);
+            std::uniform_real_distribution<float> fdist(-0.5f, 0.5f);
+            auto make_bufs = [&](uint32_t T) {
+                std::vector<uint16_t> q(T * Hq * HD), g(T * Hq * HD), k(T * Hkv * HD), v(T * Hkv * HD);
+                for (auto& x : q) x = f32_to_bf16(fdist(rng));
+                for (auto& x : g) x = f32_to_bf16(fdist(rng));
+                for (auto& x : k) x = f32_to_bf16(fdist(rng));
+                for (auto& x : v) x = f32_to_bf16(fdist(rng));
+                return std::make_tuple(std::move(q), std::move(g), std::move(k), std::move(v));
+            };
+            auto [q_pref, g_pref, k_pref, v_pref] = make_bufs(prefix_len);
+            auto [q_gen1, g_gen1, k_gen1, v_gen1] = make_bufs(turn1_gen);
+            auto [q_suf2, g_suf2, k_suf2, v_suf2] = make_bufs(turn2_suffix);
+            auto [q_dec, g_dec, k_dec, v_dec] = make_bufs(1u);
+
+            std::vector<uint16_t> q_full(turn2_total * Hq * HD), g_full(turn2_total * Hq * HD);
+            std::vector<uint16_t> k_full(turn2_total * Hkv * HD), v_full(turn2_total * Hkv * HD);
+            std::copy(q_pref.begin(), q_pref.end(), q_full.begin());
+            std::copy(q_suf2.begin(), q_suf2.end(), q_full.begin() + q_pref.size());
+            std::copy(g_pref.begin(), g_pref.end(), g_full.begin());
+            std::copy(g_suf2.begin(), g_suf2.end(), g_full.begin() + g_pref.size());
+            std::copy(k_pref.begin(), k_pref.end(), k_full.begin());
+            std::copy(k_suf2.begin(), k_suf2.end(), k_full.begin() + k_pref.size());
+            std::copy(v_pref.begin(), v_pref.end(), v_full.begin());
+            std::copy(v_suf2.begin(), v_suf2.end(), v_full.begin() + v_pref.size());
+
+            auto bkc = g_ctx.buf(2u * slot_stride * 2u);
+            auto bvc = g_ctx.buf(2u * slot_stride * 2u);
+            struct MgQkRopeParams {
+                uint32_t T; uint32_t start_pos; uint32_t Hq; uint32_t Hkv; uint32_t HD;
+                uint32_t kv_cap; uint32_t slot_id; uint64_t slot_stride;
+                float rope_theta; float eps; float qk_scale;
+            };
+            struct MgAttnParams {
+                uint32_t T; uint32_t start_pos; uint32_t Hq; uint32_t Hkv; uint32_t HD;
+                uint32_t kv_cap; uint32_t sliding_window; uint32_t slot_id; uint64_t slot_stride;
+            };
+            auto run_step = [&](const std::vector<uint16_t>& hq, const std::vector<uint16_t>& hg,
+                                const std::vector<uint16_t>& hk, const std::vector<uint16_t>& hv,
+                                uint32_t T, uint32_t start_pos, uint32_t slot_id, bool use_prefill,
+                                std::vector<uint16_t>& out) {
+                auto bq = g_ctx.buf(hq.size() * 2u, hq.data());
+                auto bg = g_ctx.buf(hg.size() * 2u, hg.data());
+                auto bk = g_ctx.buf(hk.size() * 2u, hk.data());
+                auto bv = g_ctx.buf(hv.size() * 2u, hv.data());
+                auto bout = g_ctx.buf(hq.size() * 2u);
+                MgQkRopeParams qkp{T, start_pos, Hq, Hkv, HD, kv_cap, slot_id, slot_stride, 500000.0f, 1e-5f, 3.87f};
+                MgAttnParams attnp{T, start_pos, Hq, Hkv, HD, kv_cap, W, slot_id, slot_stride};
+                id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:p_qk];
+                [enc setBuffer:bq offset:0 atIndex:0];
+                [enc setBuffer:bk offset:0 atIndex:1];
+                [enc setBuffer:bv offset:0 atIndex:2];
+                [enc setBuffer:bkc offset:0 atIndex:3];
+                [enc setBuffer:bvc offset:0 atIndex:4];
+                [enc setBytes:&qkp length:sizeof(qkp) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(Hq + Hkv, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                [enc setComputePipelineState:(use_prefill ? p_attn_p : p_attn)];
+                [enc setBuffer:bq offset:0 atIndex:0];
+                [enc setBuffer:bg offset:0 atIndex:1];
+                [enc setBuffer:bkc offset:0 atIndex:2];
+                [enc setBuffer:bvc offset:0 atIndex:3];
+                [enc setBuffer:bout offset:0 atIndex:4];
+                [enc setBytes:&attnp length:sizeof(attnp) atIndex:5];
+                if (use_prefill) {
+                    [enc dispatchThreadgroups:MTLSizeMake(Hq, (T + 31u) / 32u, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                } else {
+                    [enc dispatchThreadgroups:MTLSizeMake(Hq, T, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                }
+                [enc endEncoding];
+                EXPECT_TRUE(g_ctx.run_cb(cb));
+                out.resize(hq.size());
+                std::memcpy(out.data(), bout.contents, out.size() * 2u);
+            };
+
+            std::vector<uint16_t> unused, out_reuse_suf, out_reuse_dec, out_fresh_all, out_fresh_dec;
+            run_step(q_pref, g_pref, k_pref, v_pref, prefix_len, 0u, 0u, true, unused);
+            run_step(q_gen1, g_gen1, k_gen1, v_gen1, turn1_gen, prefix_len, 0u, false, unused);
+            run_step(q_suf2, g_suf2, k_suf2, v_suf2, turn2_suffix, prefix_len, 0u, true, out_reuse_suf);
+            run_step(q_dec, g_dec, k_dec, v_dec, 1u, turn2_total, 0u, false, out_reuse_dec);
+
+            run_step(q_full, g_full, k_full, v_full, turn2_total, 0u, 1u, true, out_fresh_all);
+            run_step(q_dec, g_dec, k_dec, v_dec, 1u, turn2_total, 1u, false, out_fresh_dec);
+
+            for (size_t i = 0; i < out_reuse_suf.size(); ++i) {
+                float got = bf16_to_f32(out_reuse_suf[i]);
+                float ref = bf16_to_f32(out_fresh_all[q_pref.size() + i]);
+                EXPECT_TRUE(std::fabs(got - ref) < 2e-2f);
+            }
+            for (size_t i = 0; i < out_reuse_dec.size(); ++i) {
+                float got = bf16_to_f32(out_reuse_dec[i]);
+                float ref = bf16_to_f32(out_fresh_dec[i]);
+                EXPECT_TRUE(std::fabs(got - ref) < 2e-2f);
+            }
+        });
         run_test("nemochonk_wide_residual_parity", []() {
             auto p_emb = g_ctx.pso("nc_embed_broadcast");
             auto p_wr = g_ctx.pso("nc_wide_residual_write");

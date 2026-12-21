@@ -1,5 +1,6 @@
 #pragma once
 #include "json.hpp"
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <fstream>
@@ -65,6 +66,21 @@ struct MuseGlimmerConfig {
 
     int num_full_layers() const {
         return num_hidden_layers - num_sliding_layers();
+    }
+
+    static constexpr int kDefaultSwaSlack = 8192;
+
+    int sliding_kv_cap_for(int max_seq_len, int max_batch_tokens) const {
+        return std::min(max_seq_len, sliding_window + std::max(max_batch_tokens, kDefaultSwaSlack));
+    }
+
+    int inplace_max_truncate_for(int max_seq_len, int max_batch_tokens) const {
+        const int cap = sliding_kv_cap_for(max_seq_len, max_batch_tokens);
+        return (cap >= max_seq_len) ? max_seq_len : std::max(0, cap - sliding_window);
+    }
+
+    static int dflash2_kv_cap_for(int df2_window) {
+        return std::max(df2_window, 2048) + kDefaultSwaSlack;
     }
 
     static bool is_muse_glimmer_model_dir(const std::string& model_dir) {
