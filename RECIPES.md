@@ -86,7 +86,7 @@ To benchmark a recipe with the standard suite (it launches these scripts with `M
 >
 > **Speculative vs No-Spec Toggle (`DRAFT_K=0`) & Official Sampling Defaults:** All `v0.10.x` recipes enable speculative drafting by default whenever `DFLASH2_DIR` is present and `DRAFT_K > 0`. To run pure no-spec decoding (disabling both `--dflash2` and any built-in MTP head), pass `DRAFT_K=0` (e.g., `DRAFT_K=0 ./recipes/nemochonk/nano-m5max-128gb.sh`), which explicitly forwards `--draft-k 0`. Each family defaults to its official recommended live sampling parameters and `263K` context (`MAX_SEQ_LEN=263000`):
 > - **Mistral 5 NemoChonk (`Nano-95B` & `Flash-422B`):** `DEFAULT_TEMP=1.0`, `DEFAULT_TOP_P=1.0`, `DEFAULT_MIN_P=0.005`
-> - **Meta Muse-Glimmer-1.5:** `DEFAULT_TEMP=1.0`, `DEFAULT_TOP_P=0.95`, `DEFAULT_TOP_K=64`
+> - **Meta Muse-Glimmer-1.5:** `DEFAULT_TEMP=1.0`, `DEFAULT_TOP_P=0.95`, `DEFAULT_TOP_K=64` (`DRAFT_K=15` default on Metal & CUDA, `DRAFT_K=3` on ROCm)
 > - **Qwen4-35B-A3B (`NVFP4` & `FP8`):** `DEFAULT_TEMP=1.0`, `DEFAULT_TOP_P=0.95`, `DEFAULT_TOP_K=20`, `DEFAULT_MIN_P=0.0`
 
 ---
@@ -178,14 +178,14 @@ MODE=dense-nvfp4 ./recipes/nemochonk/nano-dgx-spark.sh
 #### `Muse-Glimmer-1.5-30B-NVFP4` (`1× DGX Spark`)
 
 ```bash
-# Lossless NVFP4 Blackwell cublasLt TC prefill + DFlash2 verify CUDA graphs (L=2..16, --draft-k 3)
+# Lossless NVFP4 Blackwell cublasLt TC prefill + DFlash2 verify CUDA graphs (L=2..16, default --draft-k 15)
 ./recipes/muse-glimmer/dgx-spark.sh
 ```
 
-| Mode & Exact Flags (`sm_121a`) | `c=1` Decode (`temp=0.0` / `temp=1.0`) | Concurrent `c=4` | Prefill (`NVFP4 TC`) |
-|---|---:|---:|---:|
-| **Lossless `k=0` (no spec)** | `14.8 tok/s` | `51.5 tok/s` | **`1,110.4 tok/s`** (`3.0–4.4×` TC prefill) |
-| **Lossless `--dflash2 --draft-k 3`** | **`32.66–33.55 tok/s`** math · `24.29–24.43 tok/s` code / **`26.85–27.03 tok/s`** math (`temp=1.0`) | — | — |
+| Mode & Exact Flags (`v0.10.4`, `sm_121a`) | `c=1` Decode | Live / Concurrent | Prefill (`NVFP4 TC`) |
+|---|---:|---|---:|
+| **Lossless `k=0` (no spec)** | **`14.2 tok/s`** | `c=4` **`51.5 tok/s`** | **`1,110.4 tok/s`** (`3.0–4.4×` TC prefill) |
+| **Lossless `--dflash2 --draft-k 15`** *(default)* | **`33.8 tok/s`** | Live code+thinking **`43.4–49.2 tok/s`** | — |
 
 #### `Inkling-2-Mini` (`1× DGX Spark`)
 
@@ -362,6 +362,8 @@ MODEL_DIR=./NemoChonk-Nano-95B-EXL3-3.12bpw ./recipes/nemochonk/nano-strix-halo-
 | **MXFP4/BF16** (`256 tok`) | `22.29–22.35 tok/s` | **`26.60`** code / **`29.71`** math / **`19.00 tok/s`** prose | **`37.89`** code / **`39.51`** math / **`25.73 tok/s`** prose |
 | **EXL3 `3.12 bpw`** (`37.8–40.2 GB` VRAM) | **`33.48 tok/s`** (`+52.5%` vs MXFP4) | — | — |
 
+**EXL3 `3.12 bpw` Wave32 WMMA Prefill & Context Decode (`v0.10.4`, `gfx1151`, ROCm 7.2):** `pp512` **`592.9 tok/s`**, `pp2048` **`690.8 tok/s`**, `pp16k` **`471.5 tok/s`**; decode **`27.4`** / **`21.3`** / **`18.0 tok/s`** (`512` / `2K` / `16K` ctx).
+
 ### `NemoChonk-Flash-422B` (`Strix Halo`, Zero-Spill `io_uring` Cold-MoE)
 
 Streams cold experts from NVMe via `io_uring` with zero experts dropped (mathematically identical to resident execution) and automatic hot-pool sizing for 96–128 GB unified memory:
@@ -375,11 +377,11 @@ MODE=fast-fp8 ./recipes/nemochonk/flash-422b-strix-halo-cold-moe.sh
 ### `Muse-Glimmer-1.5-30B-NVFP4` (`Strix Halo`)
 
 ```bash
-# Lossless NVFP4 + wave32 WMMA prefill (622.6 tok/s) + DFlash2 (--draft-k 3):
+# Lossless NVFP4 + wave32 WMMA prefill (622.6 tok/s) + DFlash2 (default --draft-k 3 on ROCm):
 ./recipes/muse-glimmer/strix-halo-rocm.sh
 ```
 
-**Measured (`gfx1151`, ROCm 7.2):** **`13.1 tok/s`** lossless `k=0`, **`25.9–26.2 tok/s`** (`temp=0.0`) / **`20.22 tok/s`** (`temp=1.0`) lossless `--dflash2 --draft-k 3`, **`38.1 tok/s`** (`c=4`), **`622.6 tok/s`** prefill.
+**Measured (`v0.10.4`, `gfx1151`, ROCm 7.2):** **`13.11 tok/s`** lossless `k=0`, **`19.07 tok/s`** lossless `--dflash2 --draft-k 3` (default on ROCm), **`12.9–14.9 tok/s`** at `20K–35K` context (Split-K), **`38.1 tok/s`** (`c=4`), **`622.6 tok/s`** prefill.
 
 ---
 
@@ -468,11 +470,11 @@ MODE=fast-fp8 ./recipes/nemochonk/flash-422b-m5max-cold-moe.sh
 ### `Muse-Glimmer-1.5-30B-NVFP4` (`M5 Max 128 GB`)
 
 ```bash
-# 100% resident lossless NVFP4 + DFlash2 (--draft-k 3):
+# 100% resident lossless NVFP4 + DFlash2 (default --draft-k 15 on Metal):
 ./recipes/muse-glimmer/m5max-128gb.sh
 ```
 
-**Measured (`M5 Max 128 GB`, Metal 4.0):** **`32.8 tok/s`** lossless `k=0`, **`82.0`** (code) / **`95.9`** (math) / **`141.1 tok/s`** (QA) lossless `--dflash2 --draft-k 3`, **`50.2–56+ tok/s`** (`c=4`), **`1,011.2 tok/s`** wall / **`1,077.8 tok/s`** GPU prefill.
+**Measured (`v0.10.4`, `M5 Max 128 GB`, Metal 4.0):** **`33.1 tok/s`** lossless `k=0` (**`21.7 tok/s`** at `16K` ctx), **`68.4 tok/s`** lossless `--dflash2 --draft-k 3`, **`79.7 tok/s`** lossless `--dflash2 --draft-k 15` (default), **`1,008.7 tok/s`** `pp2048` prefill.
 
 ### `Inkling-2-Mini` (`M5 Max 128 GB`)
 

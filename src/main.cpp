@@ -2956,10 +2956,11 @@ int main(int argc, char** argv) {
 #endif
             mgmodel.dflash2_dir = dflash2_dir;
             mgmodel.spec_ngram = spec_ngram;
-            const int default_mg_k = !dflash2_dir.empty() ? (bench_mode ? 15 : 7) : (spec_ngram ? 5 : 0);
+            const int max_mg_server_k = !dflash2_dir.empty() ? (ink::kMaxDraftTokens - 1) : 7;
+            const int default_mg_k = !dflash2_dir.empty() ? (bench_mode ? 15 : max_mg_server_k) : (spec_ngram ? 5 : 0);
             mgmodel.draft_k = (draft_k > 0) ? draft_k : default_mg_k;
-            if (!bench_mode && bench_prefill == 0 && mgmodel.draft_k > 7) {
-                mgmodel.draft_k = 7;
+            if (!bench_mode && bench_prefill == 0 && mgmodel.draft_k > max_mg_server_k) {
+                mgmodel.draft_k = max_mg_server_k;
             }
 #if defined(WARPGRID_METAL)
             int mg_chunk = max_chunk_explicit ? max_chunk : 2048;

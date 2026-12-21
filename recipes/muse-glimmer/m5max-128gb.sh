@@ -4,7 +4,7 @@ set -euo pipefail
 WARPGRID_BIN="${WARPGRID_BIN:-./warpgrid}"
 MODEL_DIR="${MODEL_DIR:-./Muse-Glimmer-1.5-30B-NVFP4}"
 DFLASH2_DIR="${DFLASH2_DIR:-./Muse-Glimmer-1.5-30B-NVFP4-assistant}"
-DRAFT_K="${DRAFT_K:-3}"
+DRAFT_K="${DRAFT_K:-15}"
 PORT="${PORT:-8888}"
 MAX_SLOTS="${MAX_SLOTS:-4}"
 MAX_SEQ_LEN="${MAX_SEQ_LEN:-263000}"
