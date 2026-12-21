@@ -1519,6 +1519,50 @@ class TestFleetE2EComprehensiveChecks(unittest.TestCase):
         self.assertEqual(results[1].status, "FAIL")
         self.assertIn("aborted", results[1].errors[0])
 
+    def test_probes_send_thinking_safe_max_tokens_and_budgets(self) -> None:
+        with _MockOpenAIServer(model_id="qwen4-thinking", stream_tokens=8) as srv:
+            url = f"http://127.0.0.1:{srv.port}"
+            ok_tools, detail_tools = fleet_e2e.run_tools_and_json_probe(url, "qwen4-thinking", timeout_s=10.0)
+            self.assertTrue(ok_tools, detail_tools)
+            ok_think, detail_think = fleet_e2e.run_thinking_controls_probe(url, "qwen4-thinking", timeout_s=10.0)
+            self.assertTrue(ok_think, detail_think)
+            ok_conc, detail_conc = fleet_e2e.run_concurrent_mixed_load_probe(
+                url, "qwen4-thinking", prompt_tokens=128, timeout_s=10.0
+            )
+            self.assertTrue(ok_conc, detail_conc)
+            ok_cancel, detail_cancel = fleet_e2e.run_cancel_recovery_probe(
+                url, "qwen4-thinking", timeout_s=10.0, recovery_wait_s=1.0
+            )
+            self.assertTrue(ok_cancel, detail_cancel)
+
+            non_stream_reqs = [r for r in srv.requests if not r.get("stream")]
+            checked_512 = 0
+            for req in non_stream_reqs:
+                chat_kwargs = req.get("chat_template_kwargs") or {}
+                if chat_kwargs.get("enable_thinking") is False:
+                    continue
+                if req.get("thinking_budget") == 32:
+                    continue
+                self.assertGreaterEqual(req.get("max_tokens", 0), 512, f"Expected max_tokens>=512 in {req}")
+                self.assertEqual(req.get("thinking_budget"), 128, f"Expected thinking_budget=128 in {req}")
+                self.assertEqual(req.get("reasoning_effort"), "low", f"Expected reasoning_effort='low' in {req}")
+                checked_512 += 1
+            self.assertGreaterEqual(checked_512, 7)
+
+    def test_concurrent_mixed_load_handles_reasoning_only_long_stream(self) -> None:
+        with _MockOpenAIServer(
+            model_id="qwen4-thinking",
+            stream_reasoning_only=True,
+            stream_tokens=8,
+        ) as srv:
+            ok, detail = fleet_e2e.run_concurrent_mixed_load_probe(
+                f"http://127.0.0.1:{srv.port}",
+                "qwen4-thinking",
+                prompt_tokens=128,
+                timeout_s=10.0,
+            )
+            self.assertTrue(ok, detail)
+
 
 if __name__ == "__main__":
     unittest.main()

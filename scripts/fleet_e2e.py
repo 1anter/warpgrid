@@ -37,6 +37,9 @@ ALL_CHECKS = (
     "thinking_controls",
     "cancel_recovery",
 )
+PROBE_MAX_TOKENS = 512
+PROBE_THINKING_BUDGET = 128
+PROBE_REASONING_EFFORT = "low"
 
 
 class ManifestError(ValueError):
@@ -748,7 +751,9 @@ def run_tools_and_json_probe(server_url: str, model_id: str, *, timeout_s: float
         "messages": [{"role": "user", "content": "Call get_weather for Melbourne right now."}],
         "tools": tools,
         "tool_choice": "auto",
-        "max_tokens": 128,
+        "max_tokens": PROBE_MAX_TOKENS,
+        "thinking_budget": PROBE_THINKING_BUDGET,
+        "reasoning_effort": PROBE_REASONING_EFFORT,
         "temperature": 0.0,
     }
     try:
@@ -792,7 +797,9 @@ def run_tools_and_json_probe(server_url: str, model_id: str, *, timeout_s: float
             },
         ],
         "tools": tools,
-        "max_tokens": 64,
+        "max_tokens": PROBE_MAX_TOKENS,
+        "thinking_budget": PROBE_THINKING_BUDGET,
+        "reasoning_effort": PROBE_REASONING_EFFORT,
         "temperature": 0.0,
     }
     try:
@@ -830,7 +837,9 @@ def run_tools_and_json_probe(server_url: str, model_id: str, *, timeout_s: float
                 },
             },
         },
-        "max_tokens": 64,
+        "max_tokens": PROBE_MAX_TOKENS,
+        "thinking_budget": PROBE_THINKING_BUDGET,
+        "reasoning_effort": PROBE_REASONING_EFFORT,
         "temperature": 0.0,
     }
     try:
@@ -867,7 +876,9 @@ def run_thinking_controls_probe(server_url: str, model_id: str, *, timeout_s: fl
                 "content": "What is 17 * 23? Think step by step and give the final integer answer.",
             }
         ],
-        "max_tokens": 256,
+        "max_tokens": PROBE_MAX_TOKENS,
+        "thinking_budget": PROBE_THINKING_BUDGET,
+        "reasoning_effort": PROBE_REASONING_EFFORT,
         "temperature": 0.0,
         "chat_template_kwargs": {"enable_thinking": True},
     }
@@ -883,8 +894,12 @@ def run_thinking_controls_probe(server_url: str, model_id: str, *, timeout_s: fl
         return False, "thinking_on missing message"
     content_on = str(m_on.get("content") or "").strip()
     reasoning_on = str(m_on.get("reasoning_content") or m_on.get("reasoning") or "").strip()
-    if not (reasoning_on or ("<think>" in content_on and "</think>" in content_on)):
-        return False, "thinking_on missing reasoning_content or <think> block"
+    has_inline_think = (
+        ("<think>" in content_on and "</think>" in content_on)
+        or ("[THINK]" in content_on and "[/THINK]" in content_on)
+    )
+    if not (reasoning_on or has_inline_think):
+        return False, "thinking_on missing reasoning_content or <think>/[THINK] block"
     if not content_on:
         return False, "thinking_on empty visible content"
 
@@ -907,7 +922,7 @@ def run_thinking_controls_probe(server_url: str, model_id: str, *, timeout_s: fl
         return False, "thinking_off missing message"
     content_off = str(m_off.get("content") or "").strip()
     reasoning_off = str(m_off.get("reasoning_content") or m_off.get("reasoning") or "").strip()
-    if reasoning_off or "<think>" in content_off:
+    if reasoning_off or "<think>" in content_off or "[THINK]" in content_off:
         return False, "thinking_off unexpectedly emitted reasoning"
     if not content_off:
         return False, "thinking_off empty content"
@@ -915,7 +930,7 @@ def run_thinking_controls_probe(server_url: str, model_id: str, *, timeout_s: fl
     budget_payload = {
         "model": model_id,
         "messages": [{"role": "user", "content": "Compute 29 * 31 and state the answer briefly."}],
-        "max_tokens": 96,
+        "max_tokens": 256,
         "thinking_budget": 32,
         "temperature": 0.0,
         "chat_template_kwargs": {"enable_thinking": True},
@@ -961,19 +976,23 @@ def run_concurrent_mixed_load_probe(
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": long_context},
             ],
-            "max_tokens": 64,
+            "max_tokens": 256,
+            "thinking_budget": PROBE_THINKING_BUDGET,
+            "reasoning_effort": PROBE_REASONING_EFFORT,
             "temperature": 1.0,
             "stream": True,
             "stream_options": {"include_usage": True},
         }
-        _, _, text, _ = _stream_chat_completion(server_url, payload, timeout_s=timeout_s)
-        return "long", text
+        _, _, text, completion_tokens = _stream_chat_completion(server_url, payload, timeout_s=timeout_s)
+        return "long", text.strip() or (f"tokens:{completion_tokens}" if completion_tokens > 0 else "")
 
     def _run_short(label: str, prompt: str) -> tuple[str, str]:
         payload = {
             "model": model_id,
             "messages": [{"role": "user", "content": prompt}],
-            "max_tokens": 32,
+            "max_tokens": PROBE_MAX_TOKENS,
+            "thinking_budget": PROBE_THINKING_BUDGET,
+            "reasoning_effort": PROBE_REASONING_EFFORT,
             "temperature": 0.0,
         }
         code, body = _http_post_json(f"{server_url}/v1/chat/completions", payload, timeout_s=timeout_s)
@@ -1087,7 +1106,9 @@ def run_cancel_recovery_probe(
     followup_payload = {
         "model": model_id,
         "messages": [{"role": "user", "content": "Reply with OK."}],
-        "max_tokens": 32,
+        "max_tokens": PROBE_MAX_TOKENS,
+        "thinking_budget": PROBE_THINKING_BUDGET,
+        "reasoning_effort": PROBE_REASONING_EFFORT,
         "temperature": 0.0,
     }
     try:
