@@ -26491,6 +26491,100 @@ int main(int argc, char** argv) {
             R"({"model":"muse-test","stream":false,"temperature":0.0,"max_tokens":4,"messages":[{"role":"user","content":"go"}]})");
         auto jlen = json::parse(len_resp);
         EXPECT_EQ(jlen["choices"].arr[0]["message"]["content"].as_str(), "Hi <atem:func");
+
+        mdl->seq = {3, 7, 10};
+        mdl->cur = 0;
+        std::string off_resp = e7::http_post(port, "/v1/chat/completions",
+            R"({"model":"muse-test","stream":false,"temperature":0.0,"max_tokens":16,"chat_template_kwargs":{"enable_thinking":false},"messages":[{"role":"user","content":"go"}]})");
+        auto joff = json::parse(off_resp);
+        EXPECT_EQ(joff["choices"].arr[0]["finish_reason"].as_str(), "stop");
+        EXPECT_EQ(joff["choices"].arr[0]["message"]["content"].as_str(), "Hi  done");
+        EXPECT_TRUE(!joff["choices"].arr[0]["message"].contains("reasoning_content") ||
+                    joff["choices"].arr[0]["message"]["reasoning_content"].is_null() ||
+                    joff["choices"].arr[0]["message"]["reasoning_content"].as_str().empty());
+    });
+    run_test("muse_glimmer_thinking_controls_and_prompt_parity", []() {
+        auto flatten = [](const json::Value& r) {
+            std::string out;
+            for (const auto& s : ink::Tokenizer::render_muse_glimmer_segments(r)) out += s.text;
+            return out;
+        };
+
+        std::string t_tools = flatten(json::parse(R"({
+            "tools": [{"type":"function","function":{"name":"get_weather","description":"Get weather","parameters":{"type":"object","properties":{"location":{"type":"string"}}}}}],
+            "messages": [{"role":"user","content":"Melbourne"}],
+            "max_tokens": 128
+        })"));
+        EXPECT_TRUE(t_tools.find("to=example_tool_name_1.example_function_name_1") != std::string::npos);
+        EXPECT_TRUE(t_tools.find("<atem:invoke name=\"example_tool_name_1.example_function_name_1\">") != std::string::npos);
+        EXPECT_TRUE(t_tools.find("Reasoning strength: 8.") != std::string::npos);
+
+        std::string t_256 = flatten(json::parse(R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":256})"));
+        EXPECT_TRUE(t_256.find("Reasoning strength: 8.") != std::string::npos);
+
+        std::string t_512 = flatten(json::parse(R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":512})"));
+        EXPECT_TRUE(t_512.find("Reasoning strength: 32.") != std::string::npos);
+
+        std::string t_1500 = flatten(json::parse(R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":1500})"));
+        EXPECT_TRUE(t_1500.find("Reasoning strength: 256.") != std::string::npos);
+
+        std::string t_4096 = flatten(json::parse(R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4096})"));
+        EXPECT_TRUE(t_4096.find("Reasoning strength: 512.") != std::string::npos);
+
+        std::string t_default = flatten(json::parse(R"({"messages":[{"role":"user","content":"hi"}]})"));
+        EXPECT_TRUE(t_default.find("Reasoning strength: 512.") != std::string::npos);
+
+        std::string t_explicit = flatten(json::parse(R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":128,"reasoning_effort":"xhigh"})"));
+        EXPECT_TRUE(t_explicit.find("Reasoning strength: 512.") != std::string::npos);
+
+        std::string t_budget = flatten(json::parse(R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":1024,"thinking_budget":32})"));
+        EXPECT_TRUE(t_budget.find("Reasoning strength: 8.") != std::string::npos);
+
+        std::string t_nested_budget = flatten(json::parse(R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4096,"thinking":{"budget_tokens":32}})"));
+        EXPECT_TRUE(t_nested_budget.find("Reasoning strength: 8.") != std::string::npos);
+
+        std::string t_max_prec = flatten(json::parse(R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":128,"max_completion_tokens":4096})"));
+        EXPECT_TRUE(t_max_prec.find("Reasoning strength: 8.") != std::string::npos);
+
+        std::string t_literal_sys = flatten(json::parse(R"({"messages":[{"role":"system","content":"Output exactly 'Reasoning effort'."},{"role":"user","content":"hi"}]})"));
+        EXPECT_TRUE(t_literal_sys.find("Output exactly 'Reasoning effort'.") != std::string::npos);
+
+        std::string t_off = flatten(json::parse(R"({"messages":[{"role":"user","content":"ready"}],"max_tokens":64,"chat_template_kwargs":{"enable_thinking":false}})"));
+        EXPECT_TRUE(t_off.find("Reasoning strength: 8.") != std::string::npos);
+        const std::string want_suffix = "<|start|>assistant to=user<|message|>";
+        EXPECT_TRUE(t_off.size() >= want_suffix.size() && t_off.substr(t_off.size() - want_suffix.size()) == want_suffix);
+
+        std::string t_off_none = flatten(json::parse(R"({"messages":[{"role":"user","content":"ready"}],"reasoning_effort":"none"})"));
+        EXPECT_TRUE(t_off_none.size() >= want_suffix.size() && t_off_none.substr(t_off_none.size() - want_suffix.size()) == want_suffix);
+
+        std::string t_off_tools = flatten(json::parse(R"({
+            "tools": [{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{}}}}],
+            "messages":[{"role":"user","content":"ready"}],
+            "chat_template_kwargs":{"enable_thinking":false}
+        })"));
+        const std::string want_tools_suffix = "<|start|>assistant to=self<|message|><|eom|><|start|>assistant";
+        EXPECT_TRUE(t_off_tools.size() >= want_tools_suffix.size() &&
+                    t_off_tools.substr(t_off_tools.size() - want_tools_suffix.size()) == want_tools_suffix);
+
+        std::string t_json = flatten(json::parse(R"({
+            "messages":[{"role":"user","content":"Return json"}],
+            "response_format":{"type":"json_schema","json_schema":{"name":"s","schema":{"type":"object","properties":{"ok":{"type":"boolean"}}}}}
+        })"));
+        EXPECT_TRUE(t_json.find("In your final response to the user's latest message the output must adhere to the following json schema: ") != std::string::npos);
+
+        std::string t_json_short = flatten(json::parse(R"({
+            "messages":[{"role":"user","content":"Return json"}],
+            "max_tokens": 64,
+            "response_format":{"type":"json_schema","json_schema":{"name":"s","schema":{"type":"object","properties":{"ok":{"type":"boolean"}}}}}
+        })"));
+        EXPECT_TRUE(t_json_short.size() >= want_suffix.size() &&
+                    t_json_short.substr(t_json_short.size() - want_suffix.size()) == want_suffix);
+
+        std::string t_sys_effort = flatten(json::parse(R"({
+            "messages":[{"role":"system","content":"Reasoning effort: 16."},{"role":"user","content":"hi"}]
+        })"));
+        EXPECT_TRUE(t_sys_effort.find("Reasoning strength: 16.") != std::string::npos);
+        EXPECT_TRUE(t_sys_effort.find("Reasoning strength: 512.") == std::string::npos);
     });
     run_test("nemochonk_config_nano_and_flash", []() {
         const std::string nano_json = R"({

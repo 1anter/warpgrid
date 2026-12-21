@@ -282,13 +282,14 @@ struct ThinkingBudgetTracker {
     }
 
     void configure_muse(int32_t start_id, int32_t msg_id, int32_t eom_id,
-                        std::function<std::string(int32_t)> decode_fn) {
+                        std::function<std::string(int32_t)> decode_fn,
+                        bool starts_in_content = false) {
         muse_mode = (msg_id >= 0 && eom_id >= 0);
         muse_start_id = start_id;
         muse_message_id = msg_id;
         end_message_id = eom_id;
         thinking_id = msg_id;
-        muse_in_header = muse_mode;
+        muse_in_header = muse_mode && !starts_in_content;
         muse_hdr_buf.clear();
         muse_decode = std::move(decode_fn);
         in_thinking = false;

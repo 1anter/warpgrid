@@ -1281,6 +1281,11 @@ public:
                chat_template == ChatTemplate::Gemma4 || chat_template == ChatTemplate::Mistral5;
     }
 
+    bool prompt_opens_muse_content(const std::vector<int32_t>& ids) const {
+        return chat_template == ChatTemplate::MuseGlimmer &&
+               muse_message_id >= 0 && !ids.empty() && ids.back() == muse_message_id;
+    }
+
     bool prompt_opens_thinking(const std::vector<int32_t>& ids) const {
         if (ids.empty() || thinking_id < 0) return false;
         if (thinking_end_id >= 0 && ids.back() == thinking_end_id) return false;
@@ -3053,19 +3058,75 @@ public:
         auto sp = [&](const std::string& s) { segs.push_back({s, true}); };
         auto lit = [&](const std::string& s) { if (!s.empty()) segs.push_back({s, false}); };
 
+        bool enable_thinking = chat_thinking_enabled(req);
+        bool explicit_thinking = false;
+        if (req.contains("chat_template_kwargs") && req["chat_template_kwargs"].is_object() &&
+            req["chat_template_kwargs"].contains("enable_thinking")) {
+            explicit_thinking = true;
+        }
+        bool explicit_effort = false;
         std::string effort = "xhigh";
         if (req.contains("reasoning_effort") && req["reasoning_effort"].is_string()) {
             effort = req["reasoning_effort"].as_str();
+            if (effort == "none" || effort == "off") {
+                enable_thinking = false;
+            } else {
+                explicit_effort = true;
+            }
         } else if (req.contains("chat_template_kwargs") && req["chat_template_kwargs"].is_object()) {
             const auto& ctk = req["chat_template_kwargs"];
             if (ctk.contains("reasoning_effort") && ctk["reasoning_effort"].is_string()) {
                 effort = ctk["reasoning_effort"].as_str();
+                if (effort == "none" || effort == "off") {
+                    enable_thinking = false;
+                } else {
+                    explicit_effort = true;
+                }
             }
         }
+        int think_budget = 0;
+        if (req.contains("thinking_budget") && req["thinking_budget"].is_number()) {
+            think_budget = std::max(0, static_cast<int>(req["thinking_budget"].as_int()));
+        } else if (req.contains("thinking") && req["thinking"].is_object() &&
+                   req["thinking"].contains("budget_tokens") && req["thinking"]["budget_tokens"].is_number()) {
+            think_budget = std::max(0, static_cast<int>(req["thinking"]["budget_tokens"].as_int()));
+        }
+        int max_tok = 0;
+        if (req.contains("max_tokens") && req["max_tokens"].is_number()) {
+            max_tok = static_cast<int>(req["max_tokens"].as_int());
+        } else if (req.contains("max_completion_tokens") && req["max_completion_tokens"].is_number()) {
+            max_tok = static_cast<int>(req["max_completion_tokens"].as_int());
+        }
+        const bool has_json_rf = req.contains("response_format") && req["response_format"].is_object() &&
+                                 req["response_format"].contains("type") && req["response_format"]["type"].is_string() &&
+                                 (req["response_format"]["type"].as_str() == "json_schema" ||
+                                  req["response_format"]["type"].as_str() == "json_object");
+        if (has_json_rf && !explicit_thinking && !explicit_effort && think_budget <= 0 &&
+            max_tok > 0 && max_tok <= 128) {
+            enable_thinking = false;
+        }
         int strength = 512;
-        if (effort == "low") strength = 8;
-        else if (effort == "medium") strength = 32;
-        else if (effort == "high") strength = 256;
+        if (!enable_thinking) {
+            effort = "low";
+            strength = 8;
+        } else if (explicit_effort) {
+            if (effort == "low") strength = 8;
+            else if (effort == "medium") strength = 32;
+            else if (effort == "high") strength = 256;
+            else strength = 512;
+        } else {
+            if (think_budget > 0) {
+                if (think_budget <= 32) strength = 8;
+                else if (think_budget <= 128) strength = 32;
+                else if (think_budget <= 512) strength = 256;
+                else strength = 512;
+            } else if (max_tok > 0) {
+                if (max_tok <= 256) strength = 8;
+                else if (max_tok <= 1024) strength = 32;
+                else if (max_tok <= 2048) strength = 256;
+                else strength = 512;
+            }
+        }
 
         std::string instructions;
         std::vector<const json::Value*> rest;
@@ -3085,7 +3146,21 @@ public:
                     }
                 }
                 if (i == 0 && (role == "system" || role == "developer")) {
-                    if (m.contains("content")) instructions = muse_glimmer_escape(chat_extract_text(m["content"]));
+                    if (m.contains("content")) {
+                        auto replace_all = [](std::string s, const std::string& from, const std::string& to) {
+                            size_t p = 0;
+                            while ((p = s.find(from, p)) != std::string::npos) {
+                                s.replace(p, from.size(), to);
+                                p += to.size();
+                            }
+                            return s;
+                        };
+                        instructions = muse_glimmer_escape(chat_extract_text(m["content"]));
+                        instructions = replace_all(std::move(instructions), "Reasoning effort:", "Reasoning strength:");
+                        instructions = replace_all(std::move(instructions), "Reasoning Effort:", "Reasoning Strength:");
+                        instructions = replace_all(std::move(instructions), "reasoning effort:", "reasoning strength:");
+                        instructions = replace_all(std::move(instructions), "REASONING EFFORT:", "REASONING STRENGTH:");
+                    }
                 } else {
                     rest.push_back(&m);
                 }
@@ -3132,12 +3207,38 @@ public:
                       ", \"description\": " + muse_glimmer_escape(json::escape_str(fdesc)) +
                       ", \"parameters\": " + muse_glimmer_escape(json::dump(schema_obj)) + "}";
             }
-            td += "\n\nTool Use Constraints:\n"
+            td += "\n\nHere are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its own message (one tool call per message) in consecutive messages, as shown below:\n"
+                  "(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)\n\n"
+                  "to=example_tool_name_1.example_function_name_1\n\n"
+                  "<atem:function_calls>\n<atem:invoke name=\"example_tool_name_1.example_function_name_1\">\n"
+                  "<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n"
+                  "</atem:invoke>\n</atem:function_calls>\n\n"
+                  "to=example_tool_name_2.example_function_name_2\n\n"
+                  "<atem:function_calls>\n<atem:invoke name=\"example_tool_name_2.example_function_name_2\">\n"
+                  "<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\nthat can span\n\"multiple\" lines\n</atem:parameter>\n"
+                  "<atem:parameter name=\"example_parameter_3\">value_3</atem:parameter>\n"
+                  "</atem:invoke>\n</atem:function_calls>\n\n"
+                  "Tool Use Constraints:\n"
                   "You can only invoke one tool call in a single message. To invoke multiple tools in parallel, "
                   "emit them across separate messages in the same assistant turn, one per message.";
             sys_body += "\n\n" + td;
         }
-        sys_body += "\n\nReasoning strength: " + std::to_string(strength) + ".";
+        if (req.contains("response_format") && req["response_format"].is_object()) {
+            const auto& rf = req["response_format"];
+            if (rf.contains("type") && rf["type"].is_string() && rf["type"].as_str() == "json_schema" &&
+                rf.contains("json_schema") && rf["json_schema"].is_object() &&
+                rf["json_schema"].contains("schema") && rf["json_schema"]["schema"].is_object()) {
+                sys_body += "\n\nIn your final response to the user's latest message the output must adhere to the following json schema: " +
+                            muse_glimmer_escape(json::dump(rf["json_schema"]["schema"]));
+            }
+        }
+        std::string lower_instr = instructions;
+        for (char& c : lower_instr) {
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        }
+        if (lower_instr.find("reasoning strength:") == std::string::npos) {
+            sys_body += "\n\nReasoning strength: " + std::to_string(strength) + ".";
+        }
         std::string recips = "\"self\", \"commentary\"";
         sys_body += "\n\nUse the appropriate recipient for each message:\n\n"
                     "- \"self\": private reasoning and tool planning.\n"
@@ -3258,8 +3359,23 @@ public:
             }
         }
 
-        sp("<|start|>");
-        lit("assistant");
+        if (!enable_thinking) {
+            if (has_tools) {
+                sp("<|start|>");
+                lit("assistant to=self");
+                sp("<|message|>");
+                sp("<|eom|>");
+                sp("<|start|>");
+                lit("assistant");
+            } else {
+                sp("<|start|>");
+                lit("assistant to=user");
+                sp("<|message|>");
+            }
+        } else {
+            sp("<|start|>");
+            lit("assistant");
+        }
         return segs;
     }
 

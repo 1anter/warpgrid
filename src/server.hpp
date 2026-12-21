@@ -1993,7 +1993,8 @@ class OpenAIServer : public HttpServerBase {
         if (tok_.chat_template == Tokenizer::ChatTemplate::MuseGlimmer) {
             st->think_tracker.configure_muse(
                 tok_.muse_start_id, tok_.muse_message_id, tok_.muse_eom_id,
-                [this](int32_t id) { return tok_.decode_token(id, false); });
+                [this](int32_t id) { return tok_.decode_token(id, false); },
+                tok_.prompt_opens_muse_content(st->prompt_ids));
         }
         if (rf_cfg.type != ResponseFormatType::Text) {
             const ToolGrammarMode tg_mode = resolve_tool_grammar_mode(req);
@@ -2152,10 +2153,11 @@ class OpenAIServer : public HttpServerBase {
             return;
         }
 
-        ParseMode mode = ParseMode::None;
+        const bool muse_prefilled_content = tok_.prompt_opens_muse_content(st->prompt_ids);
+        ParseMode mode = muse_prefilled_content ? ParseMode::Content : ParseMode::None;
         bool gemma4_channel_hdr = false;
         std::string gemma4_hdr_buf;
-        bool muse_in_header = (tok_.chat_template == Tokenizer::ChatTemplate::MuseGlimmer);
+        bool muse_in_header = (tok_.chat_template == Tokenizer::ChatTemplate::MuseGlimmer) && !muse_prefilled_content;
         std::string muse_hdr_buf;
         bool muse_in_atem = false;
         std::string muse_atem_buf;

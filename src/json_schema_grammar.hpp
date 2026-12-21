@@ -2260,7 +2260,8 @@ inline std::unique_ptr<JsonSchemaMatcher> build_request_grammar_matcher(
     auto matcher = std::make_unique<JsonSchemaMatcher>(
         std::move(compiled), vocab, wait_for_trigger, trigger_id,
         std::move(tool_ids), std::move(tool_prefixes));
-    if (tok.chat_template == Tokenizer::ChatTemplate::MuseGlimmer && tok.muse_message_id >= 0) {
+    if (tok.chat_template == Tokenizer::ChatTemplate::MuseGlimmer && tok.muse_message_id >= 0 &&
+        !tok.prompt_opens_muse_content(prompt_ids)) {
         matcher->configure_muse_header(tok.muse_start_id, tok.muse_message_id, tok.muse_eom_id);
     }
     return matcher;
