@@ -26,6 +26,8 @@ public:
     std::string dflash2_dir;
     bool dflash2_tree = false;
     int dflash2_tree_size = 8;
+    bool mtp_tree = false;
+    int mtp_tree_size = 6;
     std::string dspark_path;
     std::string engram_path;
     int moe_group_thresh = 64;
@@ -279,6 +281,18 @@ public:
         (void)slot_id; (void)anchor_pos; (void)src_off; (void)acc_len; (void)dst_off;
     }
     virtual bool supports_dflash2_tree() const { return false; }
+    virtual bool supports_mtp_tree() const { return false; }
+    virtual bool supports_mtp_sampled_draft() const { return false; }
+    virtual int draft_mtp_tree(int32_t anchor_tok, int anchor_pos, int tree_size,
+                               DFlash2TreeResult* h_out_tree, int slot_id = 0,
+                               const DFlash2SelectParams* sel_params = nullptr) {
+        (void)anchor_tok; (void)anchor_pos; (void)tree_size;
+        (void)h_out_tree; (void)slot_id; (void)sel_params;
+        return 0;
+    }
+    virtual void commit_mtp_tree_path(const int32_t* path_nodes, int emitted, int anchor_pos, int slot_id = 0) {
+        commit_dflash2_tree_path(path_nodes, emitted, anchor_pos, slot_id);
+    }
     virtual int draft_dflash2_tree(int32_t anchor_tok, int anchor_pos, int num_draft, int tree_size,
                                    DFlash2TreeResult* h_out_tree, int slot_id = 0,
                                    const DFlash2SelectParams* sel_params = nullptr) {

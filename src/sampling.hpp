@@ -357,6 +357,7 @@ struct DraftTokenDist {
 };
 
 static constexpr int kMaxDf2TreeNodes = 16;
+static constexpr int kMaxMtpTreeNodes = 8;
 
 struct DFlash2TreeResult {
     int32_t num_nodes = 0;
@@ -397,7 +398,171 @@ struct DFlash2SelectParams {
     uint64_t keyed_seed;
     uint32_t keyed_base_pos;
     int32_t use_keyed_coupling;
+    float min_p = 0.0f;
 };
+
+inline uint64_t mtp_splitmix64(uint64_t& x) {
+    uint64_t z = (x += 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+inline void mtp_select_wor_from_topk(
+    const float* top_vals,
+    const int32_t* top_ids,
+    int top_k_in,
+    int want_n,
+    float inv_temp,
+    float top_p,
+    int top_k_filter,
+    float min_p,
+    uint64_t seed,
+    int32_t* out_toks,
+    DraftTokenDist* out_q) {
+    const int k_cap = std::min(16, std::max(0, top_k_in));
+    if (k_cap == 0 || want_n <= 0) {
+        if (out_q) {
+            out_q->count = 0;
+            out_q->pre_conf = 0.0f;
+        }
+        return;
+    }
+    int order[16];
+    for (int i = 0; i < k_cap; ++i) order[i] = i;
+    for (int i = 0; i < k_cap; ++i) {
+        int best = i;
+        for (int j = i + 1; j < k_cap; ++j) {
+            const float vj = top_vals[order[j]];
+            const float vb = top_vals[order[best]];
+            if (vj > vb || (vj == vb && top_ids[order[j]] < top_ids[order[best]])) {
+                best = j;
+            }
+        }
+        int tmp = order[i];
+        order[i] = order[best];
+        order[best] = tmp;
+    }
+
+    if (!(inv_temp > 0.0f)) {
+        for (int r = 0; r < want_n; ++r) {
+            out_toks[r] = top_ids[order[std::min(r, k_cap - 1)]];
+        }
+        if (out_q) {
+            out_q->count = 1;
+            out_q->ids[0] = top_ids[order[0]];
+            out_q->probs[0] = 1.0f;
+            out_q->pre_conf = 1.0f;
+        }
+        return;
+    }
+
+    int eff_k = k_cap;
+    if (top_k_filter > 0 && top_k_filter < eff_k) eff_k = top_k_filter;
+
+    float probs[16] = {};
+    int32_t ids[16] = {};
+    const float max_v = top_vals[order[0]] * inv_temp;
+    float sum = 0.0f;
+    for (int i = 0; i < eff_k; ++i) {
+        const float d = top_vals[order[i]] * inv_temp - max_v;
+        const float p = (d > -80.0f) ? std::exp(d) : 0.0f;
+        probs[i] = p;
+        ids[i] = top_ids[order[i]];
+        sum += p;
+    }
+    if (sum > 0.0f) {
+        const float inv_s = 1.0f / sum;
+        for (int i = 0; i < eff_k; ++i) probs[i] *= inv_s;
+    } else {
+        probs[0] = 1.0f;
+        eff_k = 1;
+    }
+
+    int kept = eff_k;
+    if (min_p > 0.0f) {
+        const float thresh = probs[0] * min_p;
+        int n_keep = 1;
+        for (int i = 1; i < kept; ++i) {
+            if (probs[i] >= thresh) n_keep = i + 1;
+            else break;
+        }
+        kept = n_keep;
+    }
+    if (top_p > 0.0f && top_p < 1.0f) {
+        float cum = 0.0f;
+        int n_keep = kept;
+        for (int i = 0; i < kept; ++i) {
+            cum += probs[i];
+            if (cum >= top_p) {
+                n_keep = i + 1;
+                break;
+            }
+        }
+        kept = std::max(1, n_keep);
+    }
+
+    float norm_s = 0.0f;
+    for (int i = 0; i < kept; ++i) norm_s += probs[i];
+    if (norm_s > 0.0f) {
+        const float inv_n = 1.0f / norm_s;
+        for (int i = 0; i < kept; ++i) probs[i] *= inv_n;
+    } else {
+        probs[0] = 1.0f;
+        kept = 1;
+    }
+
+    if (out_q) {
+        out_q->count = kept;
+        for (int i = 0; i < kept; ++i) {
+            out_q->ids[i] = ids[i];
+            out_q->probs[i] = probs[i];
+        }
+        out_q->pre_conf = probs[0];
+    }
+
+    bool used[16] = {};
+    uint64_t rng_st = seed;
+    for (int r = 0; r < want_n; ++r) {
+        float rem_sum = 0.0f;
+        for (int i = 0; i < kept; ++i) {
+            if (!used[i]) rem_sum += probs[i];
+        }
+        int pick = -1;
+        if (rem_sum > 0.0f) {
+            const double u = static_cast<double>(mtp_splitmix64(rng_st) >> 11) * (1.0 / 9007199254740992.0);
+            float target = static_cast<float>(u) * rem_sum;
+            float acc = 0.0f;
+            for (int i = 0; i < kept; ++i) {
+                if (used[i]) continue;
+                acc += probs[i];
+                pick = i;
+                if (acc >= target) break;
+            }
+        }
+        if (pick >= 0) {
+            used[pick] = true;
+            out_toks[r] = ids[pick];
+        } else {
+            int32_t fallback = top_ids[order[0]];
+            for (int i = 0; i < k_cap; ++i) {
+                const int32_t cand = top_ids[order[i]];
+                bool dup = false;
+                for (int prev = 0; prev < r; ++prev) {
+                    if (out_toks[prev] == cand) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    fallback = cand;
+                    break;
+                }
+            }
+            out_toks[r] = fallback;
+        }
+    }
+}
 
 inline std::vector<std::vector<std::pair<double, int32_t>>> draft_token_dists_to_vec(
     const DraftTokenDist* src, int num_draft) {

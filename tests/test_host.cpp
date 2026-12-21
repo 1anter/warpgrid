@@ -29731,6 +29731,136 @@ int main(int argc, char** argv) {
         EXPECT_EQ(ink::nemochonk_mtp_chain_next_b(100, 1, 3, 1024), 0);
         EXPECT_EQ(ink::nemochonk_mtp_chain_next_b(100, 4, 0, 1024), 0);
     });
+    run_test("nemochonk_mtp_tree_topology_and_commit_invariants", []() {
+        for (int sz = 2; sz <= 8; ++sz) {
+            auto topo = ink::nemochonk_mtp_tree_topology(sz);
+            EXPECT_EQ(topo.num_nodes, sz);
+            EXPECT_EQ(topo.parent[0], -1);
+            EXPECT_EQ(topo.depth[0], 0);
+            EXPECT_EQ(topo.ancestor_mask[0], 1u);
+            for (int i = 1; i < topo.num_nodes; ++i) {
+                EXPECT_TRUE(topo.parent[i] >= 0 && topo.parent[i] < i);
+                EXPECT_EQ(topo.depth[i], topo.depth[topo.parent[i]] + 1);
+                EXPECT_EQ(topo.ancestor_mask[i], topo.ancestor_mask[topo.parent[i]] | (1u << i));
+            }
+            if (sz <= 3) {
+                EXPECT_EQ(topo.num_mtp_steps, 1);
+                EXPECT_EQ(topo.step1_batch, 0);
+            } else if (sz == 4) {
+                EXPECT_EQ(topo.num_mtp_steps, 2);
+                EXPECT_EQ(topo.step1_batch, 1);
+            } else if (sz == 5) {
+                EXPECT_EQ(topo.num_mtp_steps, 2);
+                EXPECT_EQ(topo.step1_batch, 2);
+            } else {
+                EXPECT_EQ(topo.num_mtp_steps, 3);
+                EXPECT_EQ(topo.step1_batch, 2);
+            }
+            EXPECT_EQ(topo.step1_amask[0], 1u);
+            EXPECT_EQ(topo.step1_amask[1], 2u);
+        }
+
+        auto t6 = ink::nemochonk_mtp_tree_topology(6);
+        EXPECT_EQ(t6.parent[1], 0);
+        EXPECT_EQ(t6.parent[2], 0);
+        EXPECT_EQ(t6.parent[3], 1);
+        EXPECT_EQ(t6.parent[4], 2);
+        EXPECT_EQ(t6.parent[5], 3);
+        EXPECT_EQ(t6.ancestor_mask[5], 0b101011u);
+
+        auto t7 = ink::nemochonk_mtp_tree_topology(7);
+        EXPECT_EQ(t7.parent[3], 1);
+        EXPECT_EQ(t7.parent[4], 1);
+        EXPECT_EQ(t7.parent[5], 2);
+        EXPECT_EQ(t7.parent[6], 3);
+
+        EXPECT_TRUE(ink::nemochonk_mtp_tree_can_draft(1, 6, 1024));
+        EXPECT_TRUE(!ink::nemochonk_mtp_tree_can_draft(0, 6, 1024));
+        EXPECT_TRUE(!ink::nemochonk_mtp_tree_can_draft(1019, 6, 1024));
+        EXPECT_TRUE(ink::nemochonk_mtp_tree_can_draft(1018, 6, 1024));
+
+        int32_t path_c2a[3] = {0, 2, 4};
+        int32_t kv_pos[8] = {};
+        int32_t tok_src[8] = {};
+        int32_t h_src[8] = {};
+        int32_t last_h = -1;
+        int acc = ink::nemochonk_mtp_tree_commit_plan(path_c2a, 3, 50, kv_pos, tok_src, h_src, last_h);
+        EXPECT_EQ(acc, 2);
+        EXPECT_EQ(kv_pos[0], 50);
+        EXPECT_EQ(kv_pos[1], 51);
+        EXPECT_EQ(tok_src[0], 2);
+        EXPECT_EQ(tok_src[1], 4);
+        EXPECT_EQ(h_src[0], 0);
+        EXPECT_EQ(h_src[1], 2);
+        EXPECT_EQ(last_h, 4);
+
+        int32_t path_root[1] = {0};
+        int acc0 = ink::nemochonk_mtp_tree_commit_plan(path_root, 1, 50, kv_pos, tok_src, h_src, last_h);
+        EXPECT_EQ(acc0, 0);
+        EXPECT_EQ(last_h, 0);
+    });
+    run_test("nemochonk_mtp_tree_wor_sampling_lossless_parity", []() {
+        const int V = 6;
+        const float target_logits[V] = {2.1f, 1.8f, 1.2f, 0.4f, -0.5f, -1.2f};
+        const float draft_vals[V] = {1.9f, 1.7f, 1.4f, 0.1f, -0.3f, -1.5f};
+        const int32_t draft_ids[V] = {1, 0, 2, 3, 4, 5};
+        const float temp = 1.0f;
+        const float top_p = 1.0f;
+        const float min_p = 0.005f;
+
+        auto exact_p = ink::build_filtered_distribution(target_logits, V, temp, top_p, 0.0f, -1, 0.0f, 0, min_p, nullptr);
+        double p_ref[V] = {};
+        for (const auto& kv : exact_p) p_ref[kv.second] = kv.first;
+
+        const int trials = 24000;
+        int counts[V] = {};
+        std::mt19937 rng(424242u);
+        for (int t = 0; t < trials; ++t) {
+            int32_t cands[2] = {};
+            ink::DraftTokenDist q{};
+            ink::mtp_select_wor_from_topk(
+                draft_vals, draft_ids, V, 2, 1.0f / temp, top_p, 0, min_p,
+                static_cast<uint64_t>(t) * 0x9E3779B97F4A7C15ULL + 12345ULL, cands, &q);
+            EXPECT_TRUE(cands[0] != cands[1]);
+            ink::DFlash2TreeResult tree{};
+            tree.num_nodes = 3;
+            tree.token_id[0] = 0;
+            tree.parent[0] = -1;
+            tree.depth[0] = 0;
+            tree.ancestor_mask[0] = 1u;
+            tree.token_id[1] = cands[0];
+            tree.parent[1] = 0;
+            tree.depth[1] = 1;
+            tree.ancestor_mask[1] = 3u;
+            tree.q_dist[1] = q;
+            tree.token_id[2] = cands[1];
+            tree.parent[2] = 0;
+            tree.depth[2] = 1;
+            tree.ancestor_mask[2] = 5u;
+            tree.q_dist[2] = q;
+
+            std::vector<float> flat_logits(3 * V, 0.0f);
+            for (int j = 0; j < V; ++j) flat_logits[j] = target_logits[j];
+            auto vr = ink::speculative_verify_tree_sampled(
+                tree, flat_logits.data(), V, temp, top_p, rng, 0.0f, nullptr, 0, min_p, nullptr);
+            int32_t tok = (vr.accepted > 0) ? vr.accepted_tokens[0] : vr.next_token;
+            EXPECT_TRUE(tok >= 0 && tok < V);
+            counts[tok]++;
+        }
+        double tv = 0.0;
+        for (int j = 0; j < V; ++j) {
+            double emp = static_cast<double>(counts[j]) / static_cast<double>(trials);
+            tv += std::fabs(emp - p_ref[j]);
+        }
+        tv *= 0.5;
+        EXPECT_TRUE(tv < 0.015);
+
+        int32_t greedy_cands[2] = {};
+        ink::DraftTokenDist greedy_q{};
+        ink::mtp_select_wor_from_topk(draft_vals, draft_ids, V, 2, 0.0f, 1.0f, 0, 0.0f, 77ULL, greedy_cands, &greedy_q);
+        EXPECT_EQ(greedy_cands[0], 1);
+        EXPECT_EQ(greedy_cands[1], 0);
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

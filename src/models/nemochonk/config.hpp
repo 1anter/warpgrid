@@ -1,6 +1,7 @@
 #pragma once
 #include "dflash2/config.hpp"
 #include "json.hpp"
+#include "sampling.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -1298,6 +1299,112 @@ inline int nemochonk_mtp_chain_next_b(
     const int room = max_seq_len - (start_pos + k);
     if (room <= 0) return 0;
     return std::min(requested_next_b, room);
+}
+
+struct NemoChonkMtpTreeTopology {
+    int num_nodes = 0;
+    int num_mtp_steps = 0;
+    int step1_batch = 0;
+    int32_t parent[kMaxMtpTreeNodes] = {};
+    int32_t depth[kMaxMtpTreeNodes] = {};
+    uint32_t ancestor_mask[kMaxMtpTreeNodes] = {};
+    uint32_t step1_amask[2] = {1u, 2u};
+};
+
+inline NemoChonkMtpTreeTopology nemochonk_mtp_tree_topology(int tree_size) {
+    NemoChonkMtpTreeTopology t{};
+    const int sz = std::clamp(tree_size, 2, kMaxMtpTreeNodes);
+    t.num_nodes = sz;
+    t.parent[0] = -1;
+    t.depth[0] = 0;
+    t.ancestor_mask[0] = 1u;
+
+    if (sz == 2) {
+        t.num_mtp_steps = 1;
+        t.step1_batch = 0;
+        t.parent[1] = 0;
+    } else if (sz == 3) {
+        t.num_mtp_steps = 1;
+        t.step1_batch = 0;
+        t.parent[1] = 0;
+        t.parent[2] = 0;
+    } else if (sz == 4) {
+        t.num_mtp_steps = 2;
+        t.step1_batch = 1;
+        t.parent[1] = 0;
+        t.parent[2] = 0;
+        t.parent[3] = 1;
+    } else if (sz == 5) {
+        t.num_mtp_steps = 2;
+        t.step1_batch = 2;
+        t.parent[1] = 0;
+        t.parent[2] = 0;
+        t.parent[3] = 1;
+        t.parent[4] = 2;
+    } else if (sz == 6) {
+        t.num_mtp_steps = 3;
+        t.step1_batch = 2;
+        t.parent[1] = 0;
+        t.parent[2] = 0;
+        t.parent[3] = 1;
+        t.parent[4] = 2;
+        t.parent[5] = 3;
+    } else if (sz == 7) {
+        t.num_mtp_steps = 3;
+        t.step1_batch = 2;
+        t.parent[1] = 0;
+        t.parent[2] = 0;
+        t.parent[3] = 1;
+        t.parent[4] = 1;
+        t.parent[5] = 2;
+        t.parent[6] = 3;
+    } else {
+        t.num_mtp_steps = 3;
+        t.step1_batch = 2;
+        t.parent[1] = 0;
+        t.parent[2] = 0;
+        t.parent[3] = 1;
+        t.parent[4] = 1;
+        t.parent[5] = 2;
+        t.parent[6] = 3;
+        t.parent[7] = 3;
+    }
+
+    for (int i = 1; i < sz; ++i) {
+        const int p = t.parent[i];
+        t.depth[i] = t.depth[p] + 1;
+        t.ancestor_mask[i] = t.ancestor_mask[p] | (1u << i);
+    }
+    t.step1_amask[0] = 1u;
+    t.step1_amask[1] = 2u;
+    return t;
+}
+
+inline bool nemochonk_mtp_tree_can_draft(int anchor_pos, int tree_size, int max_seq_len) {
+    if (anchor_pos < 1 || tree_size < 2 || tree_size > kMaxMtpTreeNodes || max_seq_len <= 0) return false;
+    return (anchor_pos + tree_size) <= max_seq_len;
+}
+
+inline int nemochonk_mtp_tree_commit_plan(
+    const int32_t* path_nodes,
+    int emitted,
+    int anchor_pos,
+    int32_t* out_kv_positions,
+    int32_t* out_tok_src_nodes,
+    int32_t* out_h_src_nodes,
+    int32_t& out_last_h_node) {
+    if (!path_nodes || emitted <= 0) {
+        out_last_h_node = 0;
+        return 0;
+    }
+    const int acc = emitted - 1;
+    for (int j = 0; j < acc; ++j) {
+        if (out_kv_positions) out_kv_positions[j] = anchor_pos + j;
+        if (out_tok_src_nodes) out_tok_src_nodes[j] = path_nodes[j + 1];
+        if (out_h_src_nodes) out_h_src_nodes[j] = path_nodes[j];
+    }
+    out_last_h_node = path_nodes[acc];
+    return acc;
 }
 
 }
