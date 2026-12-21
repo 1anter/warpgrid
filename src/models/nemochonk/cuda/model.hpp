@@ -152,6 +152,9 @@ struct NemoChonkSlotState {
     cudaGraph_t decode_graph = nullptr;
     cudaGraphExec_t decode_graph_exec = nullptr;
     bool decode_graph_captured = false;
+    cudaGraph_t decode_logits_graph = nullptr;
+    cudaGraphExec_t decode_logits_graph_exec = nullptr;
+    bool decode_logits_graph_captured = false;
     cudaGraph_t verify_graphs[17] = {};
     cudaGraphExec_t verify_graph_execs[17] = {};
     bool verify_graph_captured[17] = {};
@@ -317,6 +320,10 @@ public:
     float* d_idx_w_scaled = nullptr;
     float* d_idx_scores = nullptr;
     int32_t* d_topk_indices = nullptr;
+    float* d_dsa_splitk_out = nullptr;
+    float* d_dsa_splitk_ml = nullptr;
+    static constexpr int kDsaSplitkMaxT = 8;
+    static constexpr int kDsaSplitkN = 8;
 
     __nv_bfloat16* d_dense_inter = nullptr;
     float* d_router_logits = nullptr;

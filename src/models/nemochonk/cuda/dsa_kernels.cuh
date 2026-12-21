@@ -88,7 +88,10 @@ void launch_nemochonk_sparse_mqa_attn(
     float scale,
     cudaStream_t stream,
     uint8_t* const* kv_cache_ptrs = nullptr,
-    const int32_t* d_slots = nullptr);
+    const int32_t* d_slots = nullptr,
+    float* d_splitk_out = nullptr,
+    float* d_splitk_ml = nullptr,
+    int max_splitk_t = 0);
 
 void launch_nemochonk_causal_softmax_f32_to_bf16(
     const float* scores,

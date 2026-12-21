@@ -128,6 +128,8 @@ NemoChonkModel::~NemoChonkModel() {
     for (auto& sl : slots) {
         if (sl.decode_graph_exec) cudaGraphExecDestroy(sl.decode_graph_exec);
         if (sl.decode_graph) cudaGraphDestroy(sl.decode_graph);
+        if (sl.decode_logits_graph_exec) cudaGraphExecDestroy(sl.decode_logits_graph_exec);
+        if (sl.decode_logits_graph) cudaGraphDestroy(sl.decode_logits_graph);
         for (int i = 0; i <= kMaxVerifyT; ++i) {
             if (sl.verify_graph_execs[i]) cudaGraphExecDestroy(sl.verify_graph_execs[i]);
             if (sl.verify_graphs[i]) cudaGraphDestroy(sl.verify_graphs[i]);
@@ -1851,6 +1853,12 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
     d_idx_w_scaled = reinterpret_cast<float*>(gpu_alloc((size_t)Tmax * max_idx_h * sizeof(float)));
     d_idx_scores = reinterpret_cast<float*>(gpu_alloc((size_t)Tmax * (size_t)max_seq_len * sizeof(float)));
     d_topk_indices = reinterpret_cast<int32_t*>(gpu_alloc((size_t)Tmax * (size_t)max_idx_topk * sizeof(int32_t)));
+    if (cfg.head_dim == 256 && (tp_plan.dsa_h_local & 7) == 0 && tp_plan.dsa_h_local > 0) {
+        d_dsa_splitk_out = reinterpret_cast<float*>(gpu_alloc(
+            (size_t)kDsaSplitkMaxT * (size_t)tp_plan.dsa_h_local * (size_t)kDsaSplitkN * 256u * sizeof(float)));
+        d_dsa_splitk_ml = reinterpret_cast<float*>(gpu_alloc(
+            (size_t)kDsaSplitkMaxT * (size_t)tp_plan.dsa_h_local * (size_t)kDsaSplitkN * 2u * sizeof(float)));
+    }
 
     int max_inter = std::max(tp_plan.dense_i_local, tp_plan.shared_i_local);
     d_dense_inter = reinterpret_cast<__nv_bfloat16*>(gpu_alloc((size_t)Tmax * max_inter * sizeof(__nv_bfloat16)));
@@ -3368,7 +3376,8 @@ void NemoChonkModel::run_forward_chunk(
             } else {
                 launch_nemochonk_sparse_mqa_attn(
                     d_q, sl.dsa_kv_cache[(size_t)d_idx], d_topk_indices, d_attn_out,
-                    T, tp_plan.dsa_h_local, cfg.head_dim, cfg.dsa.topk, attn_scale, stream);
+                    T, tp_plan.dsa_h_local, cfg.head_dim, cfg.dsa.topk, attn_scale, stream,
+                    nullptr, nullptr, d_dsa_splitk_out, d_dsa_splitk_ml, kDsaSplitkMaxT);
             }
 
             linear_proj(T, d_attn_out, bw.wo, d_mixer_out);
@@ -3576,7 +3585,8 @@ void NemoChonkModel::run_mtp_step(
     float attn_scale = 1.0f / std::sqrt((float)cfg.head_dim);
     launch_nemochonk_sparse_mqa_attn(
         d_q, sl.mtp_kv_cache, d_topk_indices, d_attn_out,
-        T, tp_plan.dsa_h_local, cfg.head_dim, cfg.mtp.dsa_topk, attn_scale, stream);
+        T, tp_plan.dsa_h_local, cfg.head_dim, cfg.mtp.dsa_topk, attn_scale, stream,
+        nullptr, nullptr, d_dsa_splitk_out, d_dsa_splitk_ml, kDsaSplitkMaxT);
 
     linear_proj(T, d_attn_out, ml.wo, d_mixer_out);
     allreduce_bf16(d_mixer_out, (size_t)T * (size_t)D);
@@ -4803,11 +4813,48 @@ int32_t NemoChonkModel::forward_and_greedy(const int32_t* h_tokens, int T, int s
 
 void NemoChonkModel::execute_forward_logits_local(const int32_t* h_tokens, int T, int start_pos, std::vector<float>* h_logits, int slot_id) {
     if (T <= 0) return;
+    const bool valid_slot = (slot_id >= 0 && slot_id < (int)slots.size());
+    if (valid_slot) {
+        slots[(size_t)slot_id].chain_draft_valid = false;
+    }
     if (spec_ngram && slot_id >= 0 && slot_id < (int)ngram_drafters.size()) {
         ngram_drafters[(size_t)slot_id].observe(start_pos, h_tokens, T);
     }
     if (df2.loaded && slot_id >= 0 && slot_id < (int)df2_precommitted_len.size()) {
         df2_precommitted_len[(size_t)slot_id] = 0;
+    }
+    if (T == 1 && valid_slot && use_cuda_graph && !mtp.loaded && cold_plan.n_cold == 0) {
+        auto& sl = slots[(size_t)slot_id];
+        nc_cuda_check(cudaMemcpyAsync(d_tok_ids, h_tokens, sizeof(int32_t), cudaMemcpyHostToDevice, stream), "copy_tok_1l");
+        int32_t pos_val = start_pos;
+        nc_cuda_check(cudaMemcpyAsync(d_decode_pos, &pos_val, sizeof(int32_t), cudaMemcpyHostToDevice, stream), "copy_pos_1l");
+        if (!sl.decode_logits_graph_captured) {
+            nc_cuda_check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "begin_capture_l");
+            run_forward_chunk(1, 0, d_decode_pos, slot_id, true, true);
+            nc_cuda_check(cudaStreamEndCapture(stream, &sl.decode_logits_graph), "end_capture_l");
+            nc_cuda_check(cudaGraphInstantiate(&sl.decode_logits_graph_exec, sl.decode_logits_graph, nullptr, nullptr, 0), "graph_inst_l");
+            sl.decode_logits_graph_captured = true;
+        }
+        nc_cuda_check(cudaGraphLaunch(sl.decode_logits_graph_exec, stream), "graph_launch_l");
+        if (h_logits) {
+            h_logits->resize((size_t)cfg.vocab_size);
+            if (h_verify_logits_pinned) {
+                nc_cuda_check(cudaMemcpyAsync(h_verify_logits_pinned, d_logits, (size_t)cfg.vocab_size * sizeof(float), cudaMemcpyDeviceToHost, stream), "copy_logits_p");
+                nc_cuda_check(cudaStreamSynchronize(stream), "logits_sync_l");
+                std::memcpy(h_logits->data(), h_verify_logits_pinned, (size_t)cfg.vocab_size * sizeof(float));
+            } else {
+                nc_cuda_check(cudaMemcpyAsync(h_logits->data(), d_logits, (size_t)cfg.vocab_size * sizeof(float), cudaMemcpyDeviceToHost, stream), "copy_logits_l");
+                nc_cuda_check(cudaStreamSynchronize(stream), "logits_sync_l");
+            }
+        } else {
+            nc_cuda_check(cudaStreamSynchronize(stream), "logits_sync_l");
+        }
+        check_rdma_ok();
+        sl.prefilled_pos = start_pos + 1;
+        if (start_pos < sl.saved_blocks * kKvBlockSize) {
+            sl.saved_blocks = start_pos / kKvBlockSize;
+        }
+        return;
     }
     int offset = 0;
     while (offset < T) {
@@ -4927,7 +4974,8 @@ void NemoChonkModel::run_batch_decode_step(int B, bool need_full_logits) {
             launch_nemochonk_sparse_mqa_attn(
                 d_q, nullptr, d_topk_indices, d_attn_out,
                 B, tp_plan.dsa_h_local, cfg.head_dim, cfg.dsa.topk, attn_scale, stream,
-                d_dsa_kv_ptrs[(size_t)d_idx], d_batch_slots);
+                d_dsa_kv_ptrs[(size_t)d_idx], d_batch_slots,
+                d_dsa_splitk_out, d_dsa_splitk_ml, kDsaSplitkMaxT);
 
             linear_proj(B, d_attn_out, bw.wo, d_mixer_out);
             allreduce_bf16(d_mixer_out, (size_t)B * (size_t)D);

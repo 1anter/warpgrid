@@ -271,7 +271,7 @@ void DFlash2CudaEngine::load(const DFlash2CudaLoadOptions& opts, DFlash2CudaTarg
     d_v = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * (size_t)blk * (size_t)kv_dim));
     d_attn_out = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * (size_t)blk * (size_t)q_dim));
     d_attn_part_o = reinterpret_cast<float*>(gpu_alloc(sizeof(float) * 16u * (size_t)blk * (size_t)q_dim));
-    d_attn_part_ml = reinterpret_cast<float*>(gpu_alloc(sizeof(float) * 16u * (size_t)blk * (size_t)n_q_heads_local * 2u));
+    d_attn_part_ml = reinterpret_cast<float*>(gpu_alloc(sizeof(float) * 16u * (size_t)blk * (size_t)tp_plan.n_q_heads_local * 2u));
     d_proj_out = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * (size_t)blk * (size_t)D));
     if (opts.allocate_default_mlp_scratch) {
         d_mlp_g = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * (size_t)blk * (size_t)inter_local));
