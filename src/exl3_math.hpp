@@ -59,6 +59,19 @@ inline constexpr uint32_t exl3_choose_rocm_split_k(uint32_t base_blocks, uint32_
     return sk;
 }
 
+inline constexpr bool exl3_rocm_moe_use_gfx11_wmma(
+    bool is_gfx11_wmma, uint32_t T, uint32_t N, uint32_t K, uint32_t e_count) {
+    return is_gfx11_wmma && T >= 16u && e_count > 0u && e_count <= 512u &&
+           N > 0u && K > 0u && (N & 127u) == 0u && (K & 127u) == 0u;
+}
+
+inline constexpr uint32_t exl3_rocm_moe_wmma_max_tiles(
+    uint32_t slots, uint32_t e_count, uint32_t tile_m) {
+    if (slots == 0u || e_count == 0u || tile_m == 0u) return 0u;
+    if (slots <= e_count) return slots;
+    return (slots / tile_m) + e_count;
+}
+
 inline uint16_t exl3_ext_bit_u96(uint32_t u0, uint32_t u1, uint32_t u2, uint32_t off) {
     if (off == 0u) return (uint16_t)(u0 >> 16);
     if (off <= 16u) return (uint16_t)((u0 >> (16u - off)) & 0xffffu);

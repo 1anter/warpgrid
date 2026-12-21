@@ -291,6 +291,52 @@ __global__ void nemochonk_indexer_score_kernel(
     int j_stride = gridDim.x * blockDim.x;
     const uint8_t* base_cache = d_slots ? k_cache_ptrs[d_slots[t]] : k_cache;
 
+    if (head_dim == 128 && n_heads == 4) {
+        __shared__ float s_q[4][128];
+        __shared__ float s_w[4];
+        const uint8_t* q_base = q_fp8 + (int64_t)t * 4 * 128;
+        for (int idx = threadIdx.x; idx < 512; idx += blockDim.x) {
+            s_q[idx >> 7][idx & 127] = dsa_fp8_e4m3_to_f32(q_base[idx]);
+        }
+        if (threadIdx.x < 4) {
+            s_w[threadIdx.x] = w_scaled[(int64_t)t * 4 + threadIdx.x];
+        }
+        __syncthreads();
+
+        const float w0 = s_w[0], w1 = s_w[1], w2 = s_w[2], w3 = s_w[3];
+        for (int j = j_start; j < scan_len; j += j_stride) {
+            if (d_tree_ancestor_mask && j >= base_pos && (((amask >> (j - base_pos)) & 1u) == 0u)) {
+                score_scratch[(int64_t)t * max_seq_len + j] = -1e30f;
+                continue;
+            }
+            const uint8_t* k_row = base_cache + (int64_t)j * kNemoChonkIndexerRowBytes;
+            float s_k = *reinterpret_cast<const float*>(k_row + 128);
+            float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+            const uint32_t* k32 = reinterpret_cast<const uint32_t*>(k_row);
+            #pragma unroll
+            for (int g = 0; g < 32; ++g) {
+                uint32_t kv = k32[g];
+                int c0 = g * 4;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    float kf = dsa_fp8_e4m3_to_f32((uint8_t)((kv >> (i * 8)) & 0xFFu));
+                    int c = c0 + i;
+                    d0 = fmaf(s_q[0][c], kf, d0);
+                    d1 = fmaf(s_q[1][c], kf, d1);
+                    d2 = fmaf(s_q[2][c], kf, d2);
+                    d3 = fmaf(s_q[3][c], kf, d3);
+                }
+            }
+            float total = 0.0f;
+            float v0 = d0 * s_k; if (v0 > 0.0f) total = fmaf(w0, v0, total);
+            float v1 = d1 * s_k; if (v1 > 0.0f) total = fmaf(w1, v1, total);
+            float v2 = d2 * s_k; if (v2 > 0.0f) total = fmaf(w2, v2, total);
+            float v3 = d3 * s_k; if (v3 > 0.0f) total = fmaf(w3, v3, total);
+            score_scratch[(int64_t)t * max_seq_len + j] = total;
+        }
+        return;
+    }
+
     for (int j = j_start; j < scan_len; j += j_stride) {
         if (d_tree_ancestor_mask && j >= base_pos && (((amask >> (j - base_pos)) & 1u) == 0u)) {
             score_scratch[(int64_t)t * max_seq_len + j] = -1e30f;

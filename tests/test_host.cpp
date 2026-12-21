@@ -30560,6 +30560,21 @@ int main(int argc, char** argv) {
         EXPECT_EQ(ink::exl3_choose_rocm_split_k(16u, 192u, 304u), 64u);
         EXPECT_EQ(ink::exl3_choose_rocm_split_k(16u, 4u, 40u), 1u);
     });
+    run_test("rocm_exl3_moe_wmma_prefill_dispatch_and_tiling", []() {
+        EXPECT_TRUE(ink::exl3_rocm_moe_use_gfx11_wmma(true, 16u, 4096u, 768u, 512u));
+        EXPECT_TRUE(ink::exl3_rocm_moe_use_gfx11_wmma(true, 512u, 768u, 4096u, 512u));
+        EXPECT_TRUE(!ink::exl3_rocm_moe_use_gfx11_wmma(false, 512u, 4096u, 768u, 512u));
+        EXPECT_TRUE(!ink::exl3_rocm_moe_use_gfx11_wmma(true, 1u, 4096u, 768u, 512u));
+        EXPECT_TRUE(!ink::exl3_rocm_moe_use_gfx11_wmma(true, 15u, 4096u, 768u, 512u));
+        EXPECT_TRUE(!ink::exl3_rocm_moe_use_gfx11_wmma(true, 64u, 4096u, 768u, 513u));
+        EXPECT_TRUE(!ink::exl3_rocm_moe_use_gfx11_wmma(true, 64u, 4096u, 768u, 0u));
+        EXPECT_TRUE(!ink::exl3_rocm_moe_use_gfx11_wmma(true, 64u, 192u, 768u, 512u));
+        EXPECT_TRUE(!ink::exl3_rocm_moe_use_gfx11_wmma(true, 64u, 4096u, 192u, 512u));
+        EXPECT_EQ(ink::exl3_rocm_moe_wmma_max_tiles(0u, 512u, 32u), 0u);
+        EXPECT_EQ(ink::exl3_rocm_moe_wmma_max_tiles(5120u, 512u, 32u), 672u);
+        EXPECT_EQ(ink::exl3_rocm_moe_wmma_max_tiles(256u, 8u, 32u), 16u);
+        EXPECT_EQ(ink::exl3_rocm_moe_wmma_max_tiles(10u, 512u, 32u), 10u);
+    });
     run_test("rocm_nemochonk_mtp_chain_graph_eligibility", []() {
         EXPECT_TRUE(ink::nemochonk_rocm_mtp_chain_graph_eligible(true, 0, false, 4));
         EXPECT_TRUE(ink::nemochonk_rocm_mtp_chain_graph_eligible(true, 0, false, 16));
