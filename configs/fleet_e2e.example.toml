@@ -1,0 +1,104 @@
+[defaults]
+profile = "quick"
+startup_timeout_s = 180
+pr_check = "bench/pr_check.py"
+output_dir = "bench/fleet_e2e_results"
+checks = [
+  "health_metrics",
+  "pr_check",
+  "agentic_multiturn",
+  "concurrent_mixed_load",
+  "tools_and_json",
+  "thinking_controls",
+  "cancel_recovery",
+]
+
+[[targets]]
+name = "m5max-metal"
+host = "127.0.0.1"
+port = 8080
+binary = "/path/to/warpgrid"
+model = "/path/to/models/qwen4"
+attach = false
+
+[[targets.configs]]
+name = "k0"
+args = ["--max-seq-len", "32768", "--draft-k", "0"]
+thinking = true
+tool_check = true
+min_decode_tps = 40.0
+agentic_check = true
+agentic_prompt_tokens = 16384
+max_turn2_ttft_s = 3.0
+
+[[targets.configs]]
+name = "mtp-k3"
+args = ["--max-seq-len", "32768", "--draft-k", "3"]
+thinking = true
+tool_check = true
+min_decode_tps = 60.0
+agentic_check = true
+agentic_prompt_tokens = 16384
+max_turn2_ttft_s = 3.0
+min_spec_vs_k0_ratio = 1.0
+
+[[targets]]
+name = "spark-cuda"
+host = "<spark-host>"
+port = 8080
+ssh_host = "<spark-host>"
+ssh_user = "<ssh-user>"
+ssh_key = "/path/to/id_ed25519"
+binary = "/path/to/warpgrid"
+model = "/path/to/models/qwen4"
+attach = false
+
+[[targets.configs]]
+name = "k0"
+args = ["--max-seq-len", "32768", "--draft-k", "0"]
+min_decode_tps = 50.0
+agentic_check = true
+agentic_prompt_tokens = 16384
+max_turn2_ttft_s = 3.0
+
+[[targets.configs]]
+name = "dflash2"
+args = ["--max-seq-len", "32768", "--dflash2", "/path/to/models/dflash2-drafter"]
+thinking = true
+tool_check = true
+min_decode_tps = 80.0
+agentic_check = true
+agentic_prompt_tokens = 16384
+max_turn2_ttft_s = 3.0
+min_spec_vs_k0_ratio = 1.0
+
+[[targets]]
+name = "strix-rocm"
+host = "<strix-host>"
+port = 8080
+ssh_host = "<strix-host>"
+ssh_user = "<ssh-user>"
+ssh_key = "/path/to/id_ed25519"
+binary = "/path/to/warpgrid"
+model = "/path/to/models/nemochonk"
+attach = false
+
+[[targets.configs]]
+name = "k0"
+args = ["--max-seq-len", "32768", "--draft-k", "0"]
+min_decode_tps = 35.0
+agentic_check = true
+agentic_prompt_tokens = 16384
+max_turn2_ttft_s = 3.0
+
+[[targets.configs]]
+name = "mtp-tree"
+args = ["--max-seq-len", "32768", "--mtp-tree"]
+profile = "quick"
+thinking = true
+tool_check = true
+min_decode_tps = 50.0
+agentic_check = true
+agentic_prompt_tokens = 16384
+max_turn2_ttft_s = 3.0
+min_spec_vs_k0_ratio = 1.0
