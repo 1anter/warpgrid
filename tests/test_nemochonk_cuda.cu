@@ -2,6 +2,7 @@
 #include "models/nemochonk/cuda/dflash2.cuh"
 #include "models/nemochonk/cuda/kernels.cuh"
 #include "models/nemochonk/cuda/dsa_kernels.cuh"
+#include "models/inkling/cuda/kernels.cuh"
 #include "cuda/kernels_exl3.cuh"
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -2049,6 +2050,188 @@ static void test_mtp_tree_select_and_sampled_draft_kernels() {
     ++g_pass;
 }
 
+static void test_mtp_moe_nvfp4_and_bf16_experts_and_lm_head() {
+    using namespace ink;
+    const int E = 6;
+    const int I = 256;
+    const int D_lat = 128;
+    const int T = 2;
+    const int topk = 4;
+    const int V = 1024;
+    const float clamp_scale = 16.0f;
+
+    std::mt19937 rng(20261221u);
+    std::uniform_real_distribution<float> wdist(-0.35f, 0.35f);
+    std::uniform_real_distribution<float> xdist(-0.8f, 0.8f);
+
+    std::vector<__nv_bfloat16> h_w1((size_t)E * I * D_lat);
+    std::vector<__nv_bfloat16> h_w2((size_t)E * D_lat * I);
+    std::vector<__nv_bfloat16> h_x((size_t)T * D_lat);
+    std::vector<__nv_bfloat16> h_lm((size_t)V * D_lat);
+    for (auto& v : h_w1) v = f32_to_bf16(wdist(rng));
+    for (auto& v : h_w2) v = f32_to_bf16(wdist(rng));
+    for (auto& v : h_x) v = f32_to_bf16(xdist(rng));
+    for (auto& v : h_lm) v = f32_to_bf16(wdist(rng));
+
+    std::vector<int32_t> h_slots = {0, -1, 3, 5, -1, 2, 4, -1};
+    std::vector<float> h_wts = {0.4f, 0.25f, 0.2f, 0.15f, 0.3f, 0.35f, 0.25f, 0.1f};
+
+    std::vector<float> ref_y((size_t)T * D_lat, 0.0f);
+    for (int t = 0; t < T; ++t) {
+        for (int k = 0; k < topk; ++k) {
+            int sid = h_slots[t * topk + k];
+            if (sid < 0) continue;
+            float wt = h_wts[t * topk + k];
+            std::vector<float> inter(I, 0.0f);
+            for (int r = 0; r < I; ++r) {
+                float acc = 0.0f;
+                for (int c = 0; c < D_lat; ++c) {
+                    acc += bf16_to_f32(h_x[t * D_lat + c]) * bf16_to_f32(h_w1[(sid * I + r) * D_lat + c]);
+                }
+                float cl = clamp_scale * std::tanh(acc / clamp_scale);
+                float cb = bf16_to_f32(f32_to_bf16(cl));
+                float rl = cb > 0.0f ? cb : 0.0f;
+                inter[r] = bf16_to_f32(f32_to_bf16(rl * rl));
+            }
+            for (int r = 0; r < D_lat; ++r) {
+                float acc = 0.0f;
+                for (int c = 0; c < I; ++c) {
+                    acc += inter[c] * bf16_to_f32(h_w2[(sid * D_lat + r) * I + c]);
+                }
+                ref_y[t * D_lat + r] += acc * wt;
+            }
+        }
+    }
+
+    std::vector<float> ref_logits((size_t)T * V, 0.0f);
+    for (int t = 0; t < T; ++t) {
+        for (int v = 0; v < V; ++v) {
+            float acc = 0.0f;
+            for (int c = 0; c < D_lat; ++c) {
+                acc += bf16_to_f32(h_x[t * D_lat + c]) * bf16_to_f32(h_lm[v * D_lat + c]);
+            }
+            ref_logits[t * V + v] = acc;
+        }
+    }
+
+    __nv_bfloat16 *d_w1_bf16 = nullptr, *d_w2_bf16 = nullptr, *d_x = nullptr, *d_lm_bf16 = nullptr;
+    __nv_bfloat16 *d_inter = nullptr, *d_y_bf16 = nullptr, *d_y_nvfp4 = nullptr, *d_y_nvfp4_nosplit = nullptr, *d_y_graph = nullptr;
+    uint8_t *d_w1_fp4 = nullptr, *d_w1_sc = nullptr, *d_w2_fp4 = nullptr, *d_w2_sc = nullptr;
+    uint8_t *d_lm_fp4 = nullptr, *d_lm_sc = nullptr;
+    int32_t* d_slots = nullptr;
+    float *d_wts = nullptr, *d_y_f32 = nullptr, *d_logits_eager = nullptr, *d_logits_graph = nullptr;
+
+    CHECK_CUDA(cudaMalloc(&d_w1_bf16, h_w1.size() * sizeof(__nv_bfloat16)));
+    CHECK_CUDA(cudaMalloc(&d_w2_bf16, h_w2.size() * sizeof(__nv_bfloat16)));
+    CHECK_CUDA(cudaMalloc(&d_x, h_x.size() * sizeof(__nv_bfloat16)));
+    CHECK_CUDA(cudaMalloc(&d_lm_bf16, h_lm.size() * sizeof(__nv_bfloat16)));
+    CHECK_CUDA(cudaMalloc(&d_inter, (size_t)T * topk * I * sizeof(__nv_bfloat16)));
+    CHECK_CUDA(cudaMalloc(&d_y_bf16, (size_t)T * D_lat * sizeof(__nv_bfloat16)));
+    CHECK_CUDA(cudaMalloc(&d_y_nvfp4, (size_t)T * D_lat * sizeof(__nv_bfloat16)));
+    CHECK_CUDA(cudaMalloc(&d_y_nvfp4_nosplit, (size_t)T * D_lat * sizeof(__nv_bfloat16)));
+    CHECK_CUDA(cudaMalloc(&d_y_graph, (size_t)T * D_lat * sizeof(__nv_bfloat16)));
+    CHECK_CUDA(cudaMalloc(&d_w1_fp4, (size_t)E * I * (D_lat / 2)));
+    CHECK_CUDA(cudaMalloc(&d_w1_sc, (size_t)E * I * (D_lat / 16)));
+    CHECK_CUDA(cudaMalloc(&d_w2_fp4, (size_t)E * D_lat * (I / 2)));
+    CHECK_CUDA(cudaMalloc(&d_w2_sc, (size_t)E * D_lat * (I / 16)));
+    CHECK_CUDA(cudaMalloc(&d_lm_fp4, (size_t)V * (D_lat / 2)));
+    CHECK_CUDA(cudaMalloc(&d_lm_sc, (size_t)V * (D_lat / 16)));
+    CHECK_CUDA(cudaMalloc(&d_slots, h_slots.size() * sizeof(int32_t)));
+    CHECK_CUDA(cudaMalloc(&d_wts, h_wts.size() * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_y_f32, (size_t)T * D_lat * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_logits_eager, (size_t)T * V * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_logits_graph, (size_t)T * V * sizeof(float)));
+
+    CHECK_CUDA(cudaMemcpy(d_w1_bf16, h_w1.data(), h_w1.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_w2_bf16, h_w2.data(), h_w2.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_lm_bf16, h_lm.data(), h_lm.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_slots, h_slots.data(), h_slots.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_wts, h_wts.data(), h_wts.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+    cudaStream_t st = nullptr;
+    CHECK_CUDA(cudaStreamCreate(&st));
+
+    launch_quantize_bf16_to_nvfp4(d_w1_bf16, d_w1_fp4, d_w1_sc, E * I, D_lat, st);
+    launch_quantize_bf16_to_nvfp4(d_w2_bf16, d_w2_fp4, d_w2_sc, E * D_lat, I, st);
+    launch_quantize_bf16_to_nvfp4(d_lm_bf16, d_lm_fp4, d_lm_sc, V, D_lat, st);
+
+    launch_nemochonk_bf16_expert_w1_clamped_relu2(d_x, d_slots, d_w1_bf16, d_inter, T, topk, I, D_lat, clamp_scale, st);
+    launch_nemochonk_bf16_expert_w2_accum(d_inter, d_slots, d_wts, d_w2_bf16, d_y_bf16, T, topk, D_lat, I, st, d_y_f32);
+
+    launch_nemochonk_nvfp4_expert_w1_clamped_relu2(d_x, d_slots, d_w1_fp4, d_w1_sc, d_inter, T, topk, I, D_lat, clamp_scale, st);
+    launch_nemochonk_nvfp4_expert_w2_accum(d_inter, d_slots, d_wts, d_w2_fp4, d_w2_sc, d_y_nvfp4, T, topk, D_lat, I, st, d_y_f32);
+    launch_nemochonk_nvfp4_expert_w2_accum(d_inter, d_slots, d_wts, d_w2_fp4, d_w2_sc, d_y_nvfp4_nosplit, T, topk, D_lat, I, st, nullptr);
+    launch_nvfp4_w4a16_gemm(d_x, d_lm_fp4, d_lm_sc, nullptr, d_logits_eager, T, V, D_lat, st);
+
+    cudaGraph_t g = nullptr;
+    cudaGraphExec_t ge = nullptr;
+    CHECK_CUDA(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+    launch_nemochonk_nvfp4_expert_w1_clamped_relu2(d_x, d_slots, d_w1_fp4, d_w1_sc, d_inter, T, topk, I, D_lat, clamp_scale, st);
+    launch_nemochonk_nvfp4_expert_w2_accum(d_inter, d_slots, d_wts, d_w2_fp4, d_w2_sc, d_y_graph, T, topk, D_lat, I, st, d_y_f32);
+    launch_nvfp4_w4a16_gemm(d_x, d_lm_fp4, d_lm_sc, nullptr, d_logits_graph, T, V, D_lat, st);
+    CHECK_CUDA(cudaStreamEndCapture(st, &g));
+    CHECK_CUDA(cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0));
+    CHECK_CUDA(cudaGraphLaunch(ge, st));
+    CHECK_CUDA(cudaStreamSynchronize(st));
+
+    std::vector<__nv_bfloat16> got_bf16((size_t)T * D_lat);
+    std::vector<__nv_bfloat16> got_nvfp4((size_t)T * D_lat);
+    std::vector<__nv_bfloat16> got_nosplit((size_t)T * D_lat);
+    std::vector<__nv_bfloat16> got_graph((size_t)T * D_lat);
+    std::vector<float> got_le((size_t)T * V), got_lg((size_t)T * V);
+    CHECK_CUDA(cudaMemcpy(got_bf16.data(), d_y_bf16, got_bf16.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(got_nvfp4.data(), d_y_nvfp4, got_nvfp4.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(got_nosplit.data(), d_y_nvfp4_nosplit, got_nosplit.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(got_graph.data(), d_y_graph, got_graph.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(got_le.data(), d_logits_eager, got_le.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(got_lg.data(), d_logits_graph, got_lg.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+    double dot_moe = 0.0, n_ref = 0.0, n_got = 0.0;
+    for (size_t i = 0; i < ref_y.size(); ++i) {
+        float rb = bf16_to_f32(got_bf16[i]);
+        float rn = bf16_to_f32(got_nvfp4[i]);
+        float rs = bf16_to_f32(got_nosplit[i]);
+        float rg = bf16_to_f32(got_graph[i]);
+        EXPECT_CLOSE(rb, ref_y[i], 3e-2f, "bf16_expert_parity");
+        EXPECT_CLOSE(rn, rs, 2e-2f, "nvfp4_splitk_vs_nosplit");
+        EXPECT_CLOSE(rn, rg, 2e-2f, "nvfp4_graph_vs_eager");
+        dot_moe += (double)ref_y[i] * (double)rn;
+        n_ref += (double)ref_y[i] * (double)ref_y[i];
+        n_got += (double)rn * (double)rn;
+    }
+    double cos_moe = dot_moe / std::sqrt(std::max(1e-12, n_ref * n_got));
+    if (cos_moe < 0.96) {
+        fprintf(stderr, "[FAIL] nvfp4_expert cosine similarity too low: %.6f\n", cos_moe);
+        ++g_fail;
+    }
+
+    double dot_lm = 0.0, lm_ref = 0.0, lm_got = 0.0;
+    for (size_t i = 0; i < ref_logits.size(); ++i) {
+        EXPECT_CLOSE(got_le[i], got_lg[i], 1e-5f, "nvfp4_lm_head_graph_vs_eager");
+        dot_lm += (double)ref_logits[i] * (double)got_le[i];
+        lm_ref += (double)ref_logits[i] * (double)ref_logits[i];
+        lm_got += (double)got_le[i] * (double)got_le[i];
+    }
+    double cos_lm = dot_lm / std::sqrt(std::max(1e-12, lm_ref * lm_got));
+    if (cos_lm < 0.97) {
+        fprintf(stderr, "[FAIL] nvfp4_lm_head cosine similarity too low: %.6f\n", cos_lm);
+        ++g_fail;
+    }
+
+    cudaGraphExecDestroy(ge);
+    cudaGraphDestroy(g);
+    cudaStreamDestroy(st);
+    cudaFree(d_w1_bf16); cudaFree(d_w2_bf16); cudaFree(d_x); cudaFree(d_lm_bf16);
+    cudaFree(d_inter); cudaFree(d_y_bf16); cudaFree(d_y_nvfp4); cudaFree(d_y_nvfp4_nosplit); cudaFree(d_y_graph);
+    cudaFree(d_w1_fp4); cudaFree(d_w1_sc); cudaFree(d_w2_fp4); cudaFree(d_w2_sc);
+    cudaFree(d_lm_fp4); cudaFree(d_lm_sc);
+    cudaFree(d_slots); cudaFree(d_wts); cudaFree(d_y_f32);
+    cudaFree(d_logits_eager); cudaFree(d_logits_graph);
+    printf("[PASS] test_mtp_moe_nvfp4_and_bf16_experts_and_lm_head (cos_moe=%.4f cos_lm=%.4f)\n", cos_moe, cos_lm);
+    ++g_pass;
+}
+
 int main() {
     test_wide_residual();
     test_gdp_kernels();
@@ -2066,6 +2249,7 @@ int main() {
     test_dsa_tree_indexer_masking();
     test_mtp_greedy_accept_setup_and_gdp_rollback();
     test_mtp_tree_select_and_sampled_draft_kernels();
+    test_mtp_moe_nvfp4_and_bf16_experts_and_lm_head();
     printf("NemoChonk CUDA kernel tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

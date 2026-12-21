@@ -1407,4 +1407,66 @@ inline int nemochonk_mtp_tree_commit_plan(
     return acc;
 }
 
+enum class NemoChonkExpertFormat : uint8_t {
+    Mxfp4 = 0,
+    Exl3 = 1,
+    Bf16 = 2,
+    Nvfp4 = 3,
+};
+
+inline NemoChonkExpertFormat nemochonk_select_expert_format(
+    bool has_trellis,
+    const std::string& w1_dtype,
+    bool has_w1_scale,
+    bool want_nvfp4,
+    int I,
+    int D_lat) {
+    if (has_trellis) return NemoChonkExpertFormat::Exl3;
+    if (w1_dtype == "BF16" || w1_dtype == "F16" || w1_dtype == "F32") {
+        if (want_nvfp4 && I > 0 && D_lat > 0 && (I % 16) == 0 && (D_lat % 16) == 0) {
+            return NemoChonkExpertFormat::Nvfp4;
+        }
+        return NemoChonkExpertFormat::Bf16;
+    }
+    if (w1_dtype == "F8_E4M3" && has_w1_scale) {
+        if (want_nvfp4 && I > 0 && D_lat > 0 && (I % 32) == 0 && (D_lat % 32) == 0) {
+            return NemoChonkExpertFormat::Nvfp4;
+        }
+        return NemoChonkExpertFormat::Bf16;
+    }
+    return NemoChonkExpertFormat::Mxfp4;
+}
+
+struct NemoChonkNvfp4ExpertBytes {
+    size_t w1_bytes = 0;
+    size_t w1s_bytes = 0;
+    size_t w2_bytes = 0;
+    size_t w2s_bytes = 0;
+    size_t total_per_expert = 0;
+};
+
+inline NemoChonkNvfp4ExpertBytes nemochonk_nvfp4_expert_bytes(int I, int D_lat) {
+    NemoChonkNvfp4ExpertBytes b{};
+    if (I <= 0 || D_lat <= 0 || (I % 16) != 0 || (D_lat % 16) != 0) return b;
+    b.w1_bytes = (size_t)I * (size_t)(D_lat / 2);
+    b.w1s_bytes = (size_t)I * (size_t)(D_lat / 16);
+    b.w2_bytes = (size_t)D_lat * (size_t)(I / 2);
+    b.w2s_bytes = (size_t)D_lat * (size_t)(I / 16);
+    b.total_per_expert = b.w1_bytes + b.w1s_bytes + b.w2_bytes + b.w2s_bytes;
+    return b;
+}
+
+inline bool nemochonk_should_quantize_mtp_lm_head_nvfp4(
+    bool draft_nvfp4,
+    bool is_exl3,
+    bool has_bf16,
+    bool is_mxfp8,
+    int rows,
+    int cols) {
+    if (!draft_nvfp4 || is_exl3 || rows <= 0 || cols <= 0) return false;
+    if (has_bf16) return (cols % 16) == 0;
+    if (is_mxfp8) return (cols % 32) == 0;
+    return false;
+}
+
 }

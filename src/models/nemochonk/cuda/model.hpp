@@ -99,6 +99,9 @@ struct NemoChonkBlockWeights {
     uint8_t* exp_w1_scale = nullptr;
     uint8_t* exp_w2 = nullptr;
     uint8_t* exp_w2_scale = nullptr;
+    __nv_bfloat16* exp_w1_bf16 = nullptr;
+    __nv_bfloat16* exp_w2_bf16 = nullptr;
+    bool exp_is_nvfp4 = false;
     uint8_t* exp_w1_trellis = nullptr;
     uint16_t* exp_w1_suh = nullptr;
     uint16_t* exp_w1_svh = nullptr;
@@ -116,6 +119,7 @@ struct NemoChonkBlockWeights {
     bool exp_w1_mixed = false;
     bool exp_w2_mixed = false;
     bool has_exl3_experts() const { return exp_w1_trellis != nullptr && (exp_w1_bits > 0 || exp_w1_mixed); }
+    bool has_bf16_experts() const { return exp_w1_bf16 != nullptr && exp_w2_bf16 != nullptr; }
     NemoChonkColdLayerCache cold_cache;
 };
 
@@ -128,6 +132,7 @@ struct NemoChonkMtpWeights {
     __nv_bfloat16* norm_h = nullptr;
     __nv_bfloat16* norm_out = nullptr;
     NemoChonkLinearWeight mtp_linear;
+    NemoChonkLinearWeight draft_lm_head;
     NemoChonkBlockWeights layer;
 };
 
@@ -497,6 +502,7 @@ public:
 
 private:
     void* gpu_alloc(size_t bytes);
+    void gpu_free(void* ptr);
     void send_peer_blob(const void* data, size_t bytes);
     void recv_peer_blob(void* data, size_t bytes);
     void cache_write_blob(const void* data, size_t bytes);
@@ -510,12 +516,14 @@ private:
     void run_cold_moe_prefill(NemoChonkBlockWeights& bw, int T);
     void run_moe_routed_experts(NemoChonkBlockWeights& bw, int T, bool allow_prefill_cold, bool record_reap = true, int e_start_override = -1, int e_count_override = -1);
     void maybe_quantize_mtp_nvfp4(NemoChonkLinearWeight& W);
+    void maybe_quantize_mtp_lm_head_nvfp4();
     void copy_local_reap_profile(ReapProfileBuffer& out, bool reset);
     void allreduce_bf16(__nv_bfloat16* dev_buf, size_t count);
     void check_rdma_ok() const;
     void linear_proj(int T, const __nv_bfloat16* x, const NemoChonkLinearWeight& W, __nv_bfloat16* y);
     void linear_bf16_to_f32(int T, const __nv_bfloat16* x, const __nv_bfloat16* W, float* y, int N, int K);
     void lm_head_proj(int T, const __nv_bfloat16* x, float* y);
+    void mtp_lm_head_proj(int T, const __nv_bfloat16* x, float* y);
     void run_forward_chunk(int T, int start_pos, const int32_t* d_pos_ptr, int slot_id, bool compute_logits, bool need_full_logits, bool save_verify_ckpts = false, bool all_t_logits = false, const int32_t* d_tree_parent_ptr = nullptr, const uint32_t* d_tree_ancestor_mask_ptr = nullptr);
     void run_batch_decode_step(int B, bool need_full_logits);
     void run_mtp_step(int T, int mtp_pos, const int32_t* d_toks, const __nv_bfloat16* d_prev_h, __nv_bfloat16* d_out_h, int32_t* d_out_tok, int slot_id, const int32_t* d_mtp_pos_ptr = nullptr, const uint32_t* d_tree_ancestor_mask_ptr = nullptr);

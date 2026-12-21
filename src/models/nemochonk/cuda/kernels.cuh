@@ -264,6 +264,60 @@ void launch_nemochonk_mxfp4_expert_w2_accum(
     float* y_lat_f32 = nullptr,
     bool accumulate = false);
 
+void launch_nemochonk_nvfp4_expert_w1_clamped_relu2(
+    const __nv_bfloat16* h_lat,
+    const int32_t* slot_ids,
+    const uint8_t* w1_packed,
+    const uint8_t* w1_scale,
+    __nv_bfloat16* inter_out,
+    int T,
+    int topk,
+    int I,
+    int D_lat,
+    float clamp_scale,
+    cudaStream_t stream);
+
+void launch_nemochonk_nvfp4_expert_w2_accum(
+    const __nv_bfloat16* inter_in,
+    const int32_t* slot_ids,
+    const float* topk_wts,
+    const uint8_t* w2_packed,
+    const uint8_t* w2_scale,
+    __nv_bfloat16* y_lat,
+    int T,
+    int topk,
+    int D_lat,
+    int I,
+    cudaStream_t stream,
+    float* y_lat_f32 = nullptr,
+    bool accumulate = false);
+
+void launch_nemochonk_bf16_expert_w1_clamped_relu2(
+    const __nv_bfloat16* h_lat,
+    const int32_t* slot_ids,
+    const __nv_bfloat16* w1_bf16,
+    __nv_bfloat16* inter_out,
+    int T,
+    int topk,
+    int I,
+    int D_lat,
+    float clamp_scale,
+    cudaStream_t stream);
+
+void launch_nemochonk_bf16_expert_w2_accum(
+    const __nv_bfloat16* inter_in,
+    const int32_t* slot_ids,
+    const float* topk_wts,
+    const __nv_bfloat16* w2_bf16,
+    __nv_bfloat16* y_lat,
+    int T,
+    int topk,
+    int D_lat,
+    int I,
+    cudaStream_t stream,
+    float* y_lat_f32 = nullptr,
+    bool accumulate = false);
+
 void launch_nemochonk_mxfp4_expert_grouped(
     const __nv_bfloat16* h_lat,
     const int32_t* grp_slots,

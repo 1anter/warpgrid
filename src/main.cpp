@@ -1311,7 +1311,7 @@ int main(int argc, char** argv) {
                     "  --loop-sidecar <path>  Qwen4 Adaptive-Loop sidecar (.safetensors or directory)\n"
                     "  --loop-mode <M>        Qwen4 loop mode: auto (default), t1, t2, t3\n"
                     "  --draft-k <N>          Speculative draft width (default: 5..7)\n"
-                    "  --draft-nvfp4          Opt-in: quantize DFlash2 drafter + draft LM head to NVFP4 (keeps target lossless)\n"
+                    "  --draft-nvfp4          Opt-in: quantize DFlash2/MTP drafter (dense + MoE experts + draft LM head) to NVFP4 (keeps target lossless)\n"
                     "  --fast-fp8             Opt-in: quantize dense/HC/shared/LM-head + drafter to NVFP4 + FP8 KV\n"
                     "  --dry-multiplier <F>   Opt-in DRY repetition penalty (default: 0.0 = off; disabled at temp=0)\n"
                     "  --dry-allowed-length N Minimum repeated n-gram length before DRY triggers (default: 3; use 8 for prose)\n"

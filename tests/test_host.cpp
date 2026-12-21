@@ -29861,6 +29861,56 @@ int main(int argc, char** argv) {
         EXPECT_EQ(greedy_cands[0], 1);
         EXPECT_EQ(greedy_cands[1], 0);
     });
+    run_test("nemochonk_mtp_moe_nvfp4_selection_and_sizing", []() {
+        using ink::NemoChonkExpertFormat;
+        EXPECT_EQ(
+            (int)ink::nemochonk_select_expert_format(true, "U8", false, true, 4096, 768),
+            (int)NemoChonkExpertFormat::Exl3);
+        EXPECT_EQ(
+            (int)ink::nemochonk_select_expert_format(false, "BF16", false, true, 4096, 768),
+            (int)NemoChonkExpertFormat::Nvfp4);
+        EXPECT_EQ(
+            (int)ink::nemochonk_select_expert_format(false, "F16", false, true, 4096, 768),
+            (int)NemoChonkExpertFormat::Nvfp4);
+        EXPECT_EQ(
+            (int)ink::nemochonk_select_expert_format(false, "F32", false, true, 4096, 768),
+            (int)NemoChonkExpertFormat::Nvfp4);
+        EXPECT_EQ(
+            (int)ink::nemochonk_select_expert_format(false, "BF16", false, false, 4096, 768),
+            (int)NemoChonkExpertFormat::Bf16);
+        EXPECT_EQ(
+            (int)ink::nemochonk_select_expert_format(false, "BF16", false, true, 4096, 770),
+            (int)NemoChonkExpertFormat::Bf16);
+        EXPECT_EQ(
+            (int)ink::nemochonk_select_expert_format(false, "F8_E4M3", true, true, 4096, 768),
+            (int)NemoChonkExpertFormat::Nvfp4);
+        EXPECT_EQ(
+            (int)ink::nemochonk_select_expert_format(false, "F8_E4M3", true, false, 4096, 768),
+            (int)NemoChonkExpertFormat::Bf16);
+        EXPECT_EQ(
+            (int)ink::nemochonk_select_expert_format(false, "U8", true, true, 4096, 768),
+            (int)NemoChonkExpertFormat::Mxfp4);
+
+        auto sz = ink::nemochonk_nvfp4_expert_bytes(4096, 768);
+        EXPECT_EQ(sz.w1_bytes, (size_t)4096 * 384u);
+        EXPECT_EQ(sz.w1s_bytes, (size_t)4096 * 48u);
+        EXPECT_EQ(sz.w2_bytes, (size_t)768 * 2048u);
+        EXPECT_EQ(sz.w2s_bytes, (size_t)768 * 256u);
+        EXPECT_EQ(sz.total_per_expert, sz.w1_bytes + sz.w1s_bytes + sz.w2_bytes + sz.w2s_bytes);
+        const size_t bf16_512 = (size_t)512 * 2u * 4096u * 768u * 2u;
+        const size_t nvfp4_512 = (size_t)512 * sz.total_per_expert;
+        EXPECT_TRUE(bf16_512 > 6000000000ULL);
+        EXPECT_TRUE(nvfp4_512 < 1900000000ULL);
+        EXPECT_EQ(ink::nemochonk_nvfp4_expert_bytes(4096, 770).total_per_expert, 0u);
+        EXPECT_EQ(ink::nemochonk_nvfp4_expert_bytes(0, 768).total_per_expert, 0u);
+
+        EXPECT_TRUE(ink::nemochonk_should_quantize_mtp_lm_head_nvfp4(true, false, true, false, 262144, 3072));
+        EXPECT_TRUE(ink::nemochonk_should_quantize_mtp_lm_head_nvfp4(true, false, false, true, 131072, 3072));
+        EXPECT_TRUE(!ink::nemochonk_should_quantize_mtp_lm_head_nvfp4(false, false, true, false, 262144, 3072));
+        EXPECT_TRUE(!ink::nemochonk_should_quantize_mtp_lm_head_nvfp4(true, true, false, false, 262144, 3072));
+        EXPECT_TRUE(!ink::nemochonk_should_quantize_mtp_lm_head_nvfp4(true, false, true, false, 262144, 3070));
+        EXPECT_TRUE(!ink::nemochonk_should_quantize_mtp_lm_head_nvfp4(true, false, false, true, 262144, 3056));
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }
