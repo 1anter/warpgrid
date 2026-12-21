@@ -1200,6 +1200,11 @@ inline int nemochonk_dflash2_default_draft_k(int block_size, int requested_k, bo
     return dflash2_default_draft_k(block_size, requested_k, bench_mode);
 }
 
+inline int nemochonk_metal_verify_cp_width(bool spec_enabled, int draft_k, int max_verify_t) {
+    if (!spec_enabled || max_verify_t <= 0) return 0;
+    return std::clamp(std::max(1, draft_k) + 1, 1, max_verify_t);
+}
+
 struct NemoChonkMetalPrefixCachePlan {
     size_t one_snap_bytes = 0;
     size_t bytes_per_kv_block = 0;
@@ -1242,7 +1247,9 @@ inline NemoChonkMetalPrefixCachePlan nemochonk_plan_metal_prefix_cache(
     if (env_snapshots >= 0) {
         req_snaps = env_snapshots;
     } else if (!cold_moe_active && free_gib >= 0.5 && one_snap_gib > 0.0 && std::isfinite(prefix_budget_gib)) {
-        const double raw = (prefix_budget_gib * 0.25) / one_snap_gib;
+        constexpr double kDefaultSnapshotCapGiB = 2.0;
+        const double snap_budget_gib = std::min(kDefaultSnapshotCapGiB, prefix_budget_gib * 0.25);
+        const double raw = snap_budget_gib / one_snap_gib;
         if (std::isfinite(raw) && raw >= 1.0) {
             req_snaps = std::clamp((int)std::floor(raw), 0, 64);
         }

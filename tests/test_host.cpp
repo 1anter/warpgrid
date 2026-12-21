@@ -26882,6 +26882,59 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(env_custom.num_kv_blocks >= 256);
         EXPECT_TRUE(env_custom.include_dspark);
     });
+    run_test("nemochonk_metal_prefix_cache_caps_large_df2_snapshots", []() {
+        ink::NemoChonkConfig nano;
+        nano.dim = 3072;
+        nano.n_layers = 40;
+        nano.head_dim = 256;
+        nano.n_heads = 16;
+        nano.n_kv_heads = 1;
+        nano.hybrid_layer_pattern =
+            "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-";
+        nano.gdp.n_qk_heads = 24;
+        nano.gdp.n_v_heads = 24;
+        nano.gdp.qk_head_dim = 128;
+        nano.gdp.v_head_dim = 64;
+        nano.gdp.conv_kernel_size = 4;
+        nano.gdp.num_householder = 3;
+        nano.build_block_layout();
+
+        constexpr size_t kGiB = 1024ull * 1024ull * 1024ull;
+        const size_t df2_snap_bytes = 2ull * (4ull * 12288ull + 32768ull) * 1024ull * 2ull;
+        const auto plan = ink::nemochonk_plan_metal_prefix_cache(
+            nano, 32768, 8, 64, 132u, 528u, false, df2_snap_bytes,
+            40ull * kGiB, false, -1, -1.0);
+        EXPECT_TRUE(plan.num_snapshots >= 2);
+        EXPECT_TRUE(plan.num_snapshots <= 8);
+        EXPECT_TRUE((size_t)plan.num_snapshots * plan.one_snap_bytes <= 2ull * kGiB);
+        EXPECT_TRUE(plan.num_kv_blocks >= 512);
+        EXPECT_TRUE(plan.include_dspark);
+
+        const auto no_df2 = ink::nemochonk_plan_metal_prefix_cache(
+            nano, 32768, 8, 64, 132u, 528u, false, 0u,
+            40ull * kGiB, false, -1, -1.0);
+        EXPECT_EQ(no_df2.num_snapshots, 64);
+        EXPECT_TRUE((size_t)no_df2.num_snapshots * no_df2.one_snap_bytes <= 2ull * kGiB);
+
+        const auto env_override = ink::nemochonk_plan_metal_prefix_cache(
+            nano, 32768, 8, 64, 132u, 528u, false, df2_snap_bytes,
+            40ull * kGiB, false, 12, -1.0);
+        EXPECT_EQ(env_override.num_snapshots, 12);
+
+        const auto cold_plan = ink::nemochonk_plan_metal_prefix_cache(
+            nano, 32768, 8, 64, 132u, 528u, false, df2_snap_bytes,
+            40ull * kGiB, true, -1, -1.0);
+        EXPECT_EQ(cold_plan.num_snapshots, 0);
+        EXPECT_EQ(cold_plan.num_kv_blocks, 0);
+    });
+    run_test("nemochonk_metal_verify_cp_width_sizing", []() {
+        EXPECT_EQ(ink::nemochonk_metal_verify_cp_width(false, 3, 16), 0);
+        EXPECT_EQ(ink::nemochonk_metal_verify_cp_width(true, 3, 16), 4);
+        EXPECT_EQ(ink::nemochonk_metal_verify_cp_width(true, 0, 16), 2);
+        EXPECT_EQ(ink::nemochonk_metal_verify_cp_width(true, 15, 16), 16);
+        EXPECT_EQ(ink::nemochonk_metal_verify_cp_width(true, 32, 16), 16);
+        EXPECT_EQ(ink::nemochonk_metal_verify_cp_width(true, 3, 0), 0);
+    });
     run_test("nemochonk_cuda_prefix_cache_plan_tp1_and_tp2", []() {
         ink::NemoChonkConfig nano;
         nano.dim = 3072;
