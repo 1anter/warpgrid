@@ -1471,15 +1471,32 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         cold_unique.reserve(cfg.num_experts);
         cold_e_to_slot.assign(cfg.num_experts, -1);
         cold_pool_ids.assign((size_t)max_batch_tokens * cfg.num_experts_per_tok, 0);
-        Q4_HIP_CHECK(hipHostAlloc(reinterpret_cast<void**>(&d_h_pool_ids_pinned),
-                                  sizeof(int32_t) * (size_t)max_batch_tokens * cfg.num_experts_per_tok,
-                                  hipHostMallocDefault));
+        const size_t route_bytes = cold_pool_ids.size() * sizeof(int32_t);
+        const char* map_route = std::getenv("WARPGRID_Q4_MAPPED_ROUTER");
+        if (mapped_gfx1100 && cfg.num_experts_per_tok == 8 && (!map_route || std::atoi(map_route))) {
+            void* host = nullptr;
+            void* device = nullptr;
+            hipError_t status = hipHostMalloc(&host, route_bytes, hipHostMallocMapped);
+            if (status == hipSuccess) status = hipHostGetDevicePointer(&device, host, 0);
+            if (status == hipSuccess) {
+                d_h_pool_ids_pinned = static_cast<int32_t*>(host);
+                d_mapped_route = static_cast<int32_t*>(device);
+            } else {
+                if (host) (void)hipHostFree(host);
+                fprintf(stderr, "[warpgrid-qwen4-rocm] Router mapping failed (%s), using copies\n",
+                        hipGetErrorString(status));
+                (void)hipGetLastError();
+            }
+        }
+        if (!d_h_pool_ids_pinned)
+            Q4_HIP_CHECK(hipHostAlloc(reinterpret_cast<void**>(&d_h_pool_ids_pinned),
+                                      route_bytes, hipHostMallocDefault));
         fprintf(stderr,
                 "[warpgrid-qwen4-rocm] Cold-MoE ENABLED: %d pool slots (%.2f GiB), "
-                "routed experts stream via shared expert_offload.hpp + %d-slot pinned DMA ring.\n",
+                "routed experts stream via shared expert_offload.hpp + %d-slot pinned DMA ring, mapped router=%d.\n",
                 cold_pool_slots,
                 (double)(S * cold_stage_layout.raw_bytes) / (1024.0 * 1024.0 * 1024.0),
-                kColdPinRing);
+                kColdPinRing, int(d_mapped_route != nullptr));
     }
 
     int n_lin = cfg.num_linear_layers();
@@ -2741,7 +2758,7 @@ void Qwen4Model::upload_cold_stage_to_pool(int slot, const uint8_t* stage, hipSt
 }
 
 // Stage routed experts for one MoE layer forward:
-//   1. D2H the router output (d_topk_ids_in, produced on this stream) and sync.
+//   1. Wait for the router, copying its output only for device-only IDs.
 //   2. Reserve pool slots via Qwen4ColdExpertLru (ink::expert_victim) and pin.
 //   3. Pipeline misses through Qwen4ColdDmaRing (ink::ExpertReadQueue +
 //      ink::ExpertReadBatch + ink::replace_expert_slot) into the 32-slot pinned
@@ -2758,38 +2775,43 @@ int Qwen4Model::stage_cold_moe(const Qwen4LayerWeights& lw, int layer_id, int T,
         throw std::logic_error("Cold-MoE pinned DMA ring not initialized");
     }
 
-    // 1. Router output back to host. Same-stream ordering observes the router
-    //    kernel launched immediately before.
+    // For one token the router can write eight expert IDs directly into the
+    // pinned buffer. Wait before the CPU reads them or changes any pool slot.
+    const bool mapped = d_mapped_route && d_topk_ids_in == d_mapped_route;
+    const int32_t* topk = mapped ? d_h_pool_ids_pinned : h_topk.data();
     static const bool cold_trace = (getenv("WARPGRID_Q4_COLD_TRACE") != nullptr);
     auto t_trace0 = std::chrono::steady_clock::now();
     // Trace-only event: elapsed(e_before_sync, e_after_copy) isolates the D2H
     // transfer itself; wall(sync) - transfer = producer wait (previous kernels).
     hipEvent_t ev_copy0 = nullptr, ev_copy1 = nullptr;
-    if (cold_trace) {
+    if (cold_trace && !mapped) {
         Q4_HIP_CHECK(hipEventCreate(&ev_copy0));
         Q4_HIP_CHECK(hipEventCreate(&ev_copy1));
         Q4_HIP_CHECK(hipEventRecord(ev_copy0, stream));
     }
-    Q4_HIP_CHECK(hipMemcpyAsync(h_topk.data(), d_topk_ids_in,
-                                sizeof(int32_t) * (size_t)tk_total, hipMemcpyDeviceToHost, stream));
-    if (cold_trace) Q4_HIP_CHECK(hipEventRecord(ev_copy1, stream));
+    if (!mapped) {
+        Q4_HIP_CHECK(hipMemcpyAsync(h_topk.data(), d_topk_ids_in,
+                                    sizeof(int32_t) * (size_t)tk_total, hipMemcpyDeviceToHost, stream));
+        if (cold_trace) Q4_HIP_CHECK(hipEventRecord(ev_copy1, stream));
+    }
     Q4_HIP_CHECK(hipStreamSynchronize(stream));
     auto t_trace1 = std::chrono::steady_clock::now();
     double d2h_transfer_ms = 0.0, d2h_wait_ms = 0.0;
-    if (cold_trace) {
+    if (cold_trace && !mapped) {
         float ev_ms = 0.0f;
         Q4_HIP_CHECK(hipEventElapsedTime(&ev_ms, ev_copy0, ev_copy1));
         (void)hipEventDestroy(ev_copy0);
         (void)hipEventDestroy(ev_copy1);
         d2h_transfer_ms = ev_ms;
-        d2h_wait_ms = std::chrono::duration<double, std::milli>(t_trace1 - t_trace0).count() - ev_ms;
     }
+    if (cold_trace)
+        d2h_wait_ms = std::chrono::duration<double, std::milli>(t_trace1 - t_trace0).count() - d2h_transfer_ms;
 
     // 2. Deduplicate routed experts for this layer.
     std::fill(cold_seen.begin(), cold_seen.end(), 0u);
     cold_unique.clear();
     for (int i = 0; i < tk_total; ++i) {
-        int32_t eid = h_topk[static_cast<size_t>(i)];
+        int32_t eid = topk[static_cast<size_t>(i)];
         if (eid >= 0 && static_cast<uint32_t>(eid) < (uint32_t)E && !cold_seen[static_cast<size_t>(eid)]) {
             cold_seen[static_cast<size_t>(eid)] = 1u;
             cold_unique.push_back(eid);
@@ -2910,17 +2932,19 @@ int Qwen4Model::stage_cold_moe(const Qwen4LayerWeights& lw, int layer_id, int T,
         cold_e_to_slot[static_cast<size_t>(cold_unique[i])] = cold_wave_slots[i];
     }
     for (int i = 0; i < tk_total; ++i) {
-        int32_t eid = h_topk[static_cast<size_t>(i)];
+        int32_t eid = topk[static_cast<size_t>(i)];
         cold_pool_ids[static_cast<size_t>(i)] =
             (eid >= 0 && static_cast<uint32_t>(eid) < (uint32_t)E)
                 ? cold_e_to_slot[static_cast<size_t>(eid)] : -1;
     }
     auto t_h2d0 = std::chrono::steady_clock::now();
-    // Pinned staging: hipMemcpyAsync from pageable memory can silently
-    // synchronize; pinned host memory makes the copy truly asynchronous.
+    // All expert IDs have been consumed. The CPU can reuse the same buffer
+    // for slot IDs. The next router writes it only after this layer's MoE
+    // kernels have finished reading it on the same stream.
     std::memcpy(d_h_pool_ids_pinned, cold_pool_ids.data(), sizeof(int32_t) * (size_t)tk_total);
-    Q4_HIP_CHECK(hipMemcpyAsync(d_topk_pool_ids_out, d_h_pool_ids_pinned,
-                                sizeof(int32_t) * (size_t)tk_total, hipMemcpyHostToDevice, stream));
+    if (d_topk_pool_ids_out != d_mapped_route)
+        Q4_HIP_CHECK(hipMemcpyAsync(d_topk_pool_ids_out, d_h_pool_ids_pinned,
+                                    sizeof(int32_t) * (size_t)tk_total, hipMemcpyHostToDevice, stream));
     auto t_h2d1 = std::chrono::steady_clock::now();
     if (cold_trace) {
         auto t_trace2 = std::chrono::steady_clock::now();
@@ -3001,6 +3025,10 @@ int Qwen4Model::forward_hidden(const int32_t* tokens, int count, int first_pos, 
     const bool prefetch = kv_copy_stream && count > 1 && first_pos > 0;
     const bool gather_history = kv_gather && count == 1 && first_pos >= cfg.indexer_budget &&
                                 !save_verify_snaps && !df2.loaded;
+    // The graph and batch paths that normally use d_attn_split are idle here.
+    std::span<float> decode_scratch;
+    if (count == 1 && !save_verify_snaps && !df2.loaded && d_attn_split)
+        decode_scratch = {d_attn_split, (size_t)attn_split_cap_ts * q_heads_loc * 258};
     auto load_history = [&](int fi, hipStream_t dst_stream) {
         const size_t bytes = sizeof(__hip_bfloat16) * (size_t)first_pos * kv_dim;
         Q4_HIP_CHECK(hipMemcpyAsync(d_k_stage, sl.k_mirror[fi], bytes, hipMemcpyHostToDevice, dst_stream));
@@ -3392,7 +3420,7 @@ int Qwen4Model::forward_hidden(const int32_t* tokens, int count, int first_pos, 
                     d_idx_q, sl.idx_comp_k[lw.full_idx], d_qsa_scores, d_qsa_sel, d_attn_out,
                     T, start_pos, q_heads_loc, kv_heads_loc, cfg.head_dim,
                     cfg.indexer_n_heads, cfg.indexer_head_dim, cfg.indexer_compress_ratio, cfg.indexer_budget,
-                    stream, gather_history ? &sl.mapped_kv[lw.full_idx] : nullptr);
+                    stream, gather_history ? &sl.mapped_kv[lw.full_idx] : nullptr, decode_scratch);
             }
             if (start_pos + T == first_pos + count) prefetch_history(lw.full_idx + 1);
             sync_mark(prof.full_attn_ms, ev0, ev1);
@@ -3406,13 +3434,16 @@ int Qwen4Model::forward_hidden(const int32_t* tokens, int count, int first_pos, 
 
         mark_start();
         gemm_bf16(T, E, D, d_mixed, lw.moe_gate, d_router_logits);
-        launch_qwen4_moe_router(d_router_logits, d_topk_ids, d_topk_weights, T, E, K, cfg.norm_topk_prob, stream);
+        const bool mapped = T == 1 && lw.moe_cold && !lw.moe_is_fp8 && d_mapped_route && !save_verify_snaps && !df2.loaded;
+        auto* route_ids = mapped ? d_mapped_route : d_topk_ids;
+        launch_qwen4_moe_router(d_router_logits, route_ids, d_topk_weights, T, E, K, cfg.norm_topk_prob, stream);
         if (lw.moe_cold) {
-            stage_cold_moe(lw, l, T, d_topk_ids, d_topk_pool_ids);
+            auto* pool_ids = mapped ? d_mapped_route : d_topk_pool_ids;
+            stage_cold_moe(lw, l, T, route_ids, pool_ids);
             if (T <= 8 && (D % 32) == 0 && (inter % 32) == 0 && (sh_inter % 8) == 0) {
                 if (lw.moe_is_fp8) {
                     launch_qwen4_moe_shared_fp8(
-                        d_mixed, d_topk_pool_ids, d_topk_weights,
+                        d_mixed, pool_ids, d_topk_weights,
                         pool_w_gate, reinterpret_cast<const float*>(pool_w_gate_sc),
                         pool_w_up,   reinterpret_cast<const float*>(pool_w_up_sc),
                         pool_w_down, reinterpret_cast<const float*>(pool_w_down_sc),
@@ -3424,7 +3455,7 @@ int Qwen4Model::forward_hidden(const int32_t* tokens, int count, int first_pos, 
                         fast_fp8 ? lw.shared_down_fp4.fp4 : nullptr, fast_fp8 ? lw.shared_down_fp4.sc : nullptr, lw.shared_down_fp4.global_scale);
                 } else {
                     launch_qwen4_moe_shared_nvfp4(
-                        d_mixed, d_topk_pool_ids, d_topk_weights,
+                        d_mixed, pool_ids, d_topk_weights,
                         pool_w_gate, pool_w_gate_sc, pool_w_gate_gs,
                         pool_w_up,   pool_w_up_sc,   pool_w_up_gs,
                         pool_w_down, pool_w_down_sc, pool_w_down_gs,
@@ -3435,7 +3466,7 @@ int Qwen4Model::forward_hidden(const int32_t* tokens, int count, int first_pos, 
             } else if (T >= 32) {
                 if (lw.moe_is_fp8) {
                     launch_qwen4_moe_fp8_prefill(
-                        d_mixed, d_topk_pool_ids, d_topk_weights,
+                        d_mixed, pool_ids, d_topk_weights,
                         pool_w_gate, reinterpret_cast<const float*>(pool_w_gate_sc),
                         pool_w_up,   reinterpret_cast<const float*>(pool_w_up_sc),
                         pool_w_down, reinterpret_cast<const float*>(pool_w_down_sc),
@@ -3445,7 +3476,7 @@ int Qwen4Model::forward_hidden(const int32_t* tokens, int count, int first_pos, 
                         d_sub_out, T, cold_pool_slots, D, inter, K, stream, 0, cold_pool_slots, d_moe_tile_buf);
                 } else {
                     launch_qwen4_moe_nvfp4_prefill(
-                        d_mixed, d_topk_pool_ids, d_topk_weights,
+                        d_mixed, pool_ids, d_topk_weights,
                         pool_w_gate, pool_w_gate_sc, pool_w_gate_gs,
                         pool_w_up,   pool_w_up_sc,   pool_w_up_gs,
                         pool_w_down, pool_w_down_sc, pool_w_down_gs,
@@ -3458,14 +3489,14 @@ int Qwen4Model::forward_hidden(const int32_t* tokens, int count, int first_pos, 
             } else {
                 if (lw.moe_is_fp8) {
                     launch_qwen4_moe_fp8(
-                        d_mixed, d_topk_pool_ids, d_topk_weights,
+                        d_mixed, pool_ids, d_topk_weights,
                         pool_w_gate, reinterpret_cast<const float*>(pool_w_gate_sc),
                         pool_w_up,   reinterpret_cast<const float*>(pool_w_up_sc),
                         pool_w_down, reinterpret_cast<const float*>(pool_w_down_sc),
                         d_moe_act, d_sub_out, T, D, inter, K, stream, 0, cold_pool_slots);
                 } else {
                     launch_qwen4_moe_nvfp4(
-                        d_mixed, d_topk_pool_ids, d_topk_weights,
+                        d_mixed, pool_ids, d_topk_weights,
                         pool_w_gate, pool_w_gate_sc, pool_w_gate_gs,
                         pool_w_up,   pool_w_up_sc,   pool_w_up_gs,
                         pool_w_down, pool_w_down_sc, pool_w_down_gs,

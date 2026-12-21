@@ -4186,6 +4186,8 @@ __global__ void qwen4_sparse_attn_gqa8_gfx950_kernel(
 #endif
 }
 
+#include "attn_decode_gfx1100.hiph"
+
 // One block per selected four-token group. Fetch both BF16 planes directly
 // from mapped RAM, keeping the absolute offsets expected by sparse attention.
 // The last group can include the token just written by QK prep. Never read
@@ -4216,7 +4218,7 @@ void launch_qwen4_sparse_attn(
     __hip_bfloat16* out,
     int T, int start_pos, int Hq, int Hkv, int head_dim,
     int idx_heads, int idx_dim, int compress_ratio, int budget,
-    hipStream_t stream, const Qwen4MappedKV* history) {
+    hipStream_t stream, const Qwen4MappedKV* history, std::span<float> decode_scratch) {
     if (T <= 0) return;
     int max_pos = start_pos + T - 1;
     int group_budget = budget / compress_ratio;
@@ -4276,6 +4278,13 @@ void launch_qwen4_sparse_attn(
         hipLaunchKernelGGL(qwen4_sparse_attn_gqa8_gfx950_kernel, dim3(T, Hkv), dim3(256), 0, stream,
                            q, gate, k_cache, v_cache, sel_ptr, out,
                            start_pos, Hq, Hkv, compress_ratio, group_budget);
+    } else if (T == 1 && start_pos >= 31 && Hq == gfx1100_attn::heads && Hkv == gfx1100_attn::kv_heads &&
+               head_dim == gfx1100_attn::dim && compress_ratio == 4 && budget == gfx1100_attn::budget &&
+               decode_scratch.size() >= gfx1100_attn::scratch_floats &&
+               reinterpret_cast<uintptr_t>(decode_scratch.data()) % alignof(uint4) == 0 &&
+               q4_host_is_gfx1100() && q4_gfx1100_enabled("WARPGRID_Q4_ATTN_DECODE")) {
+        gfx1100_attn::launch(q, gate, k_cache, v_cache, sel_ptr, out,
+                             start_pos + 1, decode_scratch.data(), stream);
     } else if (head_dim == 256 && compress_ratio == 4 && Hq == Hkv * 8) {
         auto launch = [&]<bool FullTiles>() {
             hipLaunchKernelGGL(qwen4_sparse_attn_gqa8_kernel<FullTiles>, dim3(T, Hkv), dim3(256), 0, stream,
@@ -5716,6 +5725,16 @@ __global__ void qwen4_moe_nvfp4_down_kernel(
     }
 }
 
+// Keep the common V_PERM unpack and even/odd FP32 accumulators. Only
+// specialize dimensions and the number of rows assigned to a wave.
+namespace gfx1100_moe {
+constexpr int hidden = 2048;
+constexpr int intermediate = 512;
+constexpr int top_k = 8;
+constexpr int hc_count = 4;
+} // namespace gfx1100_moe
+
+template<bool Packed>
 __global__ void qwen4_moe_shared_gate_up_kernel(
     const __hip_bfloat16* __restrict__ x,
     const int32_t* __restrict__ topk_ids,
@@ -5730,6 +5749,14 @@ __global__ void qwen4_moe_shared_gate_up_kernel(
     int T, int D, int inter, int sh_inter, int K, int e_start, int e_count,
     const uint8_t* __restrict__ sh_w_gate_fp4, const uint8_t* __restrict__ sh_w_gate_sc, float sh_w_gate_gs,
     const uint8_t* __restrict__ sh_w_up_fp4, const uint8_t* __restrict__ sh_w_up_sc, float sh_w_up_gs) {
+    if constexpr (Packed) {
+        T = 1;
+        D = gfx1100_moe::hidden;
+        inter = sh_inter = gfx1100_moe::intermediate;
+        K = gfx1100_moe::top_k;
+        e_start = 0;
+    }
+    constexpr int rows_per_wave = Packed ? 1 : 2;
     int wid = threadIdx.x / warpSize;
     int lane = threadIdx.x & (warpSize - 1);
     int nwarps = blockDim.x / warpSize;
@@ -5757,10 +5784,10 @@ __global__ void qwen4_moe_shared_gate_up_kernel(
             gl = q4_warp_sum(gl);
             if (lane == 0) sh_glogit_buf[t] = __float2bfloat16(gl);
         }
-        int row0 = (blockIdx.y * nwarps + wid) * 2;
+        int row0 = (blockIdx.y * nwarps + wid) * rows_per_wave;
         if (row0 >= sh_inter) return;
         int row1 = row0 + 1;
-        bool has1 = (row1 < sh_inter);
+        bool has1 = !Packed && (row1 < sh_inter);
         if (sh_w_gate_fp4 && sh_w_up_fp4 && (D & 31) == 0) {
             float lut = q4_init_e2m1_lut();
             size_t w_stride_row = (size_t)D >> 1;
@@ -5836,10 +5863,10 @@ __global__ void qwen4_moe_shared_gate_up_kernel(
 
     int e = topk_ids[tk] - e_start;
     if (e < 0 || e >= e_count) return;
-    int row0 = (blockIdx.y * nwarps + wid) * 2;
+    int row0 = (blockIdx.y * nwarps + wid) * rows_per_wave;
     if (row0 >= inter) return;
     int row1 = row0 + 1;
-    bool has1 = (row1 < inter);
+    bool has1 = !Packed && (row1 < inter);
 
     float lut = q4_init_e2m1_lut();
     size_t w_stride_row = (size_t)D / 2;
@@ -5900,6 +5927,7 @@ __global__ void qwen4_moe_shared_gate_up_kernel(
     }
 }
 
+template<bool Packed>
 __global__ void qwen4_moe_shared_down_hc_inject_kernel(
     const __hip_bfloat16* __restrict__ act_buf,
     const int32_t* __restrict__ topk_ids,
@@ -5913,7 +5941,14 @@ __global__ void qwen4_moe_shared_down_hc_inject_kernel(
     const __hip_bfloat16* __restrict__ hc_inj_logits,
     int hc_count, int D, int inter, int sh_inter, int K, int e_start, int e_count,
     const uint8_t* __restrict__ sh_w_down_fp4, const uint8_t* __restrict__ sh_w_down_sc, float sh_w_down_gs) {
-    int t = blockIdx.x;
+    if constexpr (Packed) {
+        hc_count = gfx1100_moe::hc_count;
+        D = gfx1100_moe::hidden;
+        inter = sh_inter = gfx1100_moe::intermediate;
+        K = gfx1100_moe::top_k;
+        e_start = 0;
+    }
+    int t = Packed ? 0 : blockIdx.x;
     int wid = threadIdx.x / warpSize;
     int lane = threadIdx.x & (warpSize - 1);
     int nwarps = blockDim.x / warpSize;
@@ -6015,21 +6050,30 @@ void launch_qwen4_moe_shared_nvfp4(
     if (T <= 0) return;
     int ws = q4_host_warp_size();
     int nwarps = 256 / ws;
-    int rows_per_blk = nwarps * 2;
-    int max_inter = (inter > sh_inter) ? inter : sh_inter;
-    hipLaunchKernelGGL(qwen4_moe_shared_gate_up_kernel,
-                       dim3(T * (K + 1), (max_inter + rows_per_blk - 1) / rows_per_blk), dim3(256), 0, stream,
-                       x, topk_ids, w_gate, w_gate_sc, w_gate_gs, w_up, w_up_sc, w_up_gs,
-                       sh_w_gate, sh_w_up, sh_w_glogit, act_buf, sh_act_buf, sh_glogit_buf,
-                       T, D, inter, sh_inter, K, e_start, e_count,
-                       sh_w_gate_fp4, sh_w_gate_sc, sh_w_gate_gs,
-                       sh_w_up_fp4, sh_w_up_sc, sh_w_up_gs);
-    hipLaunchKernelGGL(qwen4_moe_shared_down_hc_inject_kernel,
-                       dim3(T, (D + nwarps - 1) / nwarps), dim3(256), 0, stream,
-                       act_buf, topk_ids, topk_weights, w_down, w_down_sc, w_down_gs,
-                       sh_act_buf, sh_w_down, sh_glogit_buf, out_or_null,
-                       hyper_inout, hc_inj_logits, hc_count, D, inter, sh_inter, K, e_start, e_count,
-                       sh_w_down_fp4, sh_w_down_sc, sh_w_down_gs);
+    const auto launch = [&]<bool Packed>() {
+        int rows_per_blk = nwarps * (Packed ? 1 : 2);
+        int max_inter = (inter > sh_inter) ? inter : sh_inter;
+        hipLaunchKernelGGL((qwen4_moe_shared_gate_up_kernel<Packed>),
+                           dim3(T * (K + 1), (max_inter + rows_per_blk - 1) / rows_per_blk), dim3(256), 0, stream,
+                           x, topk_ids, w_gate, w_gate_sc, w_gate_gs, w_up, w_up_sc, w_up_gs,
+                           sh_w_gate, sh_w_up, sh_w_glogit, act_buf, sh_act_buf, sh_glogit_buf,
+                           T, D, inter, sh_inter, K, e_start, e_count,
+                           sh_w_gate_fp4, sh_w_gate_sc, sh_w_gate_gs,
+                           sh_w_up_fp4, sh_w_up_sc, sh_w_up_gs);
+        hipLaunchKernelGGL((qwen4_moe_shared_down_hc_inject_kernel<Packed>),
+                           dim3(T, (D + nwarps - 1) / nwarps), dim3(256), 0, stream,
+                           act_buf, topk_ids, topk_weights, w_down, w_down_sc, w_down_gs,
+                           sh_act_buf, sh_w_down, sh_glogit_buf, out_or_null,
+                           hyper_inout, hc_inj_logits, hc_count, D, inter, sh_inter, K, e_start, e_count,
+                           sh_w_down_fp4, sh_w_down_sc, sh_w_down_gs);
+    };
+    if (T == 1 && D == gfx1100_moe::hidden && inter == gfx1100_moe::intermediate &&
+        sh_inter == inter && K == gfx1100_moe::top_k && hc_count == gfx1100_moe::hc_count &&
+        !sh_w_gate_fp4 && !sh_w_up_fp4 && !sh_w_down_fp4 && e_start == 0 && q4_host_is_gfx1100()) {
+        const char* setting = std::getenv("WARPGRID_Q4_MOE_DECODE_PACKED");
+        if (!setting || std::atoi(setting) != 0) return launch.template operator()<true>();
+    }
+    launch.template operator()<false>();
 }
 
 void launch_qwen4_moe_nvfp4(

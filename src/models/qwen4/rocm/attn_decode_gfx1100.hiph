@@ -1,0 +1,139 @@
+// Included inside namespace ink. Single-query Qwen4 GQA on gfx1100.
+// Parallelize independent QK products, then visit V in the original order.
+// Merging partial softmax sums across splits would change FP32 rounding.
+namespace gfx1100_attn {
+constexpr int heads = 16;
+constexpr int kv_heads = 2;
+constexpr int dim = 256;
+constexpr int budget = 2048;
+constexpr int stride = budget + 4;  // partial final group, padded to a uint4
+constexpr int score_floats = heads * stride;
+constexpr int value_floats = kv_heads * stride * dim / 2;  // two BF16 per float
+constexpr int scratch_floats = score_floats + value_floats + 2 * score_floats;
+
+// Each wave computes one head's score for one selected key. The eight waves
+// share a KV head and the first wave compacts V for the ordered pass.
+__global__ void scores_kernel(
+    const uint4* __restrict__ q, const uint4* __restrict__ k, const uint4* __restrict__ v,
+    const int32_t* __restrict__ selected, float* __restrict__ scores,
+    uint4* __restrict__ values, int length) {
+#if defined(__gfx1100__)
+    const int i = blockIdx.x, kv = blockIdx.y;
+    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+    const int head = kv * 8 + wave;
+    // Dense positions are consecutive. Sparse positions follow selection
+    // order, plus any tail after the last complete four-token group.
+    const int group = !selected ? i / 4 : (i < budget ? selected[i / 4] : length / 4);
+    const int dst = (kv * stride + i) * 32 + lane;
+    if (group < 0) {
+        if (wave == 0) values[dst] = make_uint4(0, 0, 0, 0);
+        if (lane == 0) scores[head * stride + i] = -INFINITY;
+        return;
+    }
+    const int row = group * 4 + i % 4;
+    const size_t src = ((size_t)row * kv_heads + kv) * 32 + lane;
+    if (wave == 0) values[dst] = v[src];
+    const uint4 qv = q[head * 32 + lane], key = k[src];
+    const uint32_t qpair[] = {qv.x, qv.y, qv.z, qv.w};
+    const uint32_t kpair[] = {key.x, key.y, key.z, key.w};
+    float dot = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float2 x = q4_bf16x2_u32_to_f32x2(qpair[j]);
+        const float2 y = q4_bf16x2_u32_to_f32x2(kpair[j]);
+        dot = j == 0 ? (x.x * 0.0625f) * y.x : fmaf(x.x * 0.0625f, y.x, dot);
+        dot = fmaf(x.y * 0.0625f, y.y, dot);
+    }
+    #pragma unroll
+    for (int d = 16; d > 0; d >>= 1) dot += __shfl_xor(dot, d, 32);
+    if (lane == 0) scores[head * stride + i] = dot;
+#endif
+}
+
+// Prefix maxima are independent of the two running sums. A parallel max
+// scan gives the same previous and current maxima as the sequential loop.
+// Compute both expf factors once per (head, position), shared by 256 outputs.
+__global__ void factors_kernel(
+    const float* __restrict__ scores, float2* __restrict__ factors, int count) {
+#if defined(__gfx1100__)
+    const int base = blockIdx.x * stride;
+    const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
+    constexpr int per_thread = budget / 256;
+    const int first = tid * per_thread;
+    float block[per_thread], mx = -FLT_MAX;
+    #pragma unroll
+    for (int j = 0; j < per_thread; ++j) {
+        block[j] = first + j < count ? scores[base + first + j] : -FLT_MAX;
+        mx = fmaxf(mx, block[j]);
+    }
+    #pragma unroll
+    for (int d = 1; d < 32; d <<= 1) {
+        const float prev = __shfl_up(mx, d, 32);
+        if (lane >= d) mx = fmaxf(mx, prev);
+    }
+    __shared__ float maxima[8];
+    if (lane == 31) maxima[wave] = mx;
+    __syncthreads();
+    float prior = __shfl_up(mx, 1, 32);
+    if (!lane) prior = -FLT_MAX;
+    #pragma unroll
+    for (int w = 0; w < 7; ++w)
+        if (w < wave) prior = fmaxf(prior, maxima[w]);
+
+    auto emit = [&](int i, float score) {
+        const float next = fmaxf(prior, score);
+        const float alpha = prior > -1e30f ? expf(prior - next) : 0.0f;
+        factors[base + i] = make_float2(alpha, expf(score - next));
+        prior = next;
+    };
+    #pragma unroll
+    for (int j = 0; j < per_thread; ++j)
+        if (first + j < count) emit(first + j, block[j]);
+    // Only the last thread has the running maximum through all 2,048 keys.
+    if (tid == 255)
+        for (int i = budget; i < count; ++i) emit(i, scores[base + i]);
+#endif
+}
+
+// Each of 128 independent waves owns 32 output channels. Unroll the
+// streaming loads while keeping both running sums sequential.
+__global__ void apply_kernel(
+    const __hip_bfloat16* __restrict__ gate, const __hip_bfloat16* __restrict__ values,
+    const float2* __restrict__ factors, __hip_bfloat16* __restrict__ out, int count) {
+#if defined(__gfx1100__)
+    const int head = blockIdx.y, d = blockIdx.x * 32 + threadIdx.x;
+    const auto* v = values + (head / 8) * stride * dim + d;
+    float denom = 0.0f, acc = 0.0f;
+    auto step = [&](int i) {
+        const float2 f = factors[head * stride + i];
+        denom = denom * f.x + f.y;
+        acc = fmaf(f.y, __bfloat162float(v[i * dim]), acc * f.x);
+    };
+    int i = 0;
+    constexpr int tile = 32;
+    for (; i + tile <= count; i += tile) {
+        #pragma unroll
+        for (int j = 0; j < tile; ++j) step(i + j);
+    }
+    for (; i < count; ++i) step(i);
+    const float inv = denom > 0.0f ? 1.0f / denom : 0.0f;
+    const int dst = head * dim + d;
+    out[dst] = __float2bfloat16(acc * inv * q4_sigmoid(__bfloat162float(gate[dst])));
+#endif
+}
+
+static void launch(const __hip_bfloat16* q, const __hip_bfloat16* gate,
+                   const __hip_bfloat16* k, const __hip_bfloat16* v,
+                   const int32_t* selected, __hip_bfloat16* out,
+                   int length, float* scratch, hipStream_t stream) {
+    const int count = selected ? budget + length % 4 : length;
+    auto* values = reinterpret_cast<uint4*>(scratch + score_floats);
+    auto* factors = reinterpret_cast<float2*>(scratch + score_floats + value_floats);
+    hipLaunchKernelGGL(scores_kernel, dim3(count, kv_heads), dim3(256), 0, stream,
+                       reinterpret_cast<const uint4*>(q), reinterpret_cast<const uint4*>(k),
+                       reinterpret_cast<const uint4*>(v), selected, scratch, values, length);
+    hipLaunchKernelGGL(factors_kernel, dim3(heads), dim3(256), 0, stream, scratch, factors, count);
+    hipLaunchKernelGGL(apply_kernel, dim3(dim / 32, heads), dim3(32), 0, stream,
+                       gate, reinterpret_cast<const __hip_bfloat16*>(values), factors, out, count);
+}
+} // namespace gfx1100_attn

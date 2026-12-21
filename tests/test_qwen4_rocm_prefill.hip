@@ -72,7 +72,11 @@ int main(int argc, char** argv) {
         return 1;
     }
     const auto copy_stream = model.kv_copy_stream;
+    auto* mapped_route = model.d_mapped_route;
     model.kv_copy_stream = nullptr;
+    model.d_mapped_route = nullptr;
+    setenv("WARPGRID_Q4_MOE_DECODE_PACKED", "0", 1);
+    setenv("WARPGRID_Q4_ATTN_DECODE", "0", 1);
     model.kv_gather = false;
     auto configure = [](const char* mode) {
         for (const char* key : {"WARPGRID_Q4_WMMA_FAST", "WARPGRID_Q4_QSA_TILED",
@@ -83,6 +87,9 @@ int main(int argc, char** argv) {
     configure("0");
     const auto ref = run(chunk);
     model.kv_copy_stream = copy_stream;
+    model.d_mapped_route = mapped_route;
+    setenv("WARPGRID_Q4_MOE_DECODE_PACKED", "1", 1);
+    setenv("WARPGRID_Q4_ATTN_DECODE", "1", 1);
     model.kv_gather = true;
     configure("1");
     const auto got = run(model.prefill_mega_chunk_size());

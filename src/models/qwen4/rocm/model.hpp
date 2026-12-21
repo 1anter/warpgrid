@@ -430,7 +430,8 @@ public:
     const uint8_t* d_cold_ram = nullptr;    // device alias of the same allocation
     bool expert_gather = false;
     std::vector<int32_t> cold_pool_ids;   // [max_batch_tokens * K] (pageable scratch)
-    int32_t* d_h_pool_ids_pinned = nullptr; // pinned H2D staging (true async)
+    int32_t* d_h_pool_ids_pinned = nullptr; // host staging for pool IDs
+    int32_t* d_mapped_route = nullptr;      // optional device alias, same allocation
     // Pinned async DMA ring + ink::ExpertReadQueue for Cold-MoE expert misses
     // (eliminates pageable ROCm bounce copies and per-miss GPU stream syncs).
     static constexpr int kColdPinRing = 32;

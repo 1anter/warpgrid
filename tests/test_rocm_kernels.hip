@@ -5119,6 +5119,55 @@ static void test_gfx1100_moe_prefill(const char* name, int active_experts,
     }, default_bm ? nullptr : "1");
 }
 
+static void test_gfx1100_moe_decode() {
+    // Non-contiguous slots, all FP4 nibbles and all E4M3 scale codes.
+    constexpr int D = 2048, I = 512, K = 8, E = 11, HC = 4;
+    using B = __hip_bfloat16;
+    PrefillBuffers b;
+    std::mt19937 rng(317);
+    auto bf = [&](int n) {
+        std::vector<B> v(n);
+        for (auto& x : v) x = h_f2bf((int(rng() % 257) - 128) / 1024.f);
+        return b.upload(v);
+    };
+    auto bytes = [&](int n) {
+        std::vector<uint8_t> v(n);
+        for (auto& x : v) x = uint8_t(rng());
+        return b.upload(v);
+    };
+    // Mix exponents so an accidental scalar reduction cannot pass just
+    // because all inputs are exact multiples of the same power of two.
+    std::vector<B> input(D);
+    for (B& v : input)
+        v = h_f2bf(std::ldexp(float(int(rng() % 257) - 128), -9 - int(rng() % 18)));
+    auto* x = b.upload(input);
+    auto* ids = b.upload(std::vector<int32_t>{10, 2, 8, 0, 3, 6, 9, 5});
+    auto* weights = b.upload(std::vector<float>{.21f, .19f, .16f, .15f, .12f, .08f, .06f, .03f});
+    auto* gs = b.upload(std::vector<float>(E, 0.001f));
+    auto *wg = bytes(E*I*D/2), *wu = bytes(E*I*D/2), *wd = bytes(E*I*D/2);
+    auto *sg = bytes(E*I*D/16), *su = bytes(E*I*D/16), *sd = bytes(E*I*D/16);
+    auto *shg = bf(I*D), *shu = bf(I*D), *shd = bf(I*D), *gl = bf(D);
+    auto *act = b.alloc<B>(K*I), *sh_act = b.alloc<B>(I), *logit = b.alloc<B>(1);
+    auto *out = b.alloc<B>(D), *hyper = b.alloc<B>(HC*D), *base = bf(HC*D), *inj = bf(HC);
+    check_prefill_variants("WARPGRID_Q4_MOE_DECODE_PACKED", "gfx1100_nvfp4_moe_decode_exact", [&](int fill) {
+        CHECK_HIP(hipMemset(act, fill, K*I*sizeof(B)));
+        CHECK_HIP(hipMemset(sh_act, fill, I*sizeof(B)));
+        CHECK_HIP(hipMemset(logit, fill, sizeof(B)));
+        CHECK_HIP(hipMemset(out, fill, D*sizeof(B)));
+        CHECK_HIP(hipMemcpy(hyper, base, HC*D*sizeof(B), hipMemcpyDeviceToDevice));
+        ink::launch_qwen4_moe_shared_nvfp4(x, ids, weights, wg, sg, gs, wu, su, gs, wd, sd, gs,
+            shg, shu, shd, gl, act, sh_act, logit, out, hyper, inj, HC, 1, D, I, I, K, nullptr, 0, E);
+        CHECK_HIP(hipDeviceSynchronize());
+        std::vector<uint16_t> result;
+        for (auto [buf, size] : {std::pair{act, K*I}, {sh_act, I}, {logit, 1}, {out, D}, {hyper, HC*D}}) {
+            const auto bits = b.read(reinterpret_cast<uint16_t*>(buf), size);
+            for (auto v : bits) if ((v & 0x7f80) == 0x7f80) return std::vector<uint16_t>{};
+            result.insert(result.end(), bits.begin(), bits.end());
+        }
+        return result;
+    });
+}
+
 static void test_gfx1100_decode_experts() {
     constexpr size_t weights = 256 * 16, scales = 9 * 16, span = weights + scales;
     constexpr size_t stride = 3 * span + 16;
@@ -5361,6 +5410,50 @@ static void test_gfx1100_long_qsa() {
     CHECK_HIP(hipMemset(ck, 0x3f, groups*128*2));
     check_prefill_variants("WARPGRID_Q4_QSA_TILED", "gfx1100_long_qsa_ties_exact", run);
     check_prefill_variants("WARPGRID_Q4_QSA_DECODE_RADIX", "gfx1100_decode_qsa_ties_exact", decode);
+}
+
+static void test_gfx1100_decode_attention() {
+    constexpr int rows = 8196, dim = 16 * 256, kv = 2 * 256;
+    constexpr size_t capacity = 256 * 16 * 258;  // single-slot split workspace
+    PrefillBuffers b;
+    std::mt19937 rng(638);
+    auto bf = [&](int n, float scale) {
+        std::vector<__hip_bfloat16> data(n);
+        for (auto& v : data) v = h_f2bf((int(rng() % 8193) - 4096) * scale / 4096.0f);
+        return b.upload(data);
+    };
+    auto *q = bf(dim, 3), *gate = bf(dim, 2), *k = bf(rows * kv, 3), *v = bf(rows * kv, 1);
+    auto *iq = bf(4 * 128, 1), *ck = bf(rows / 4 * 128, 1);
+    auto *scores = b.alloc<float>(rows / 4), *scratch = b.alloc<float>(capacity);
+    auto* sel = b.alloc<int32_t>(512);
+    auto* out = b.alloc<__hip_bfloat16>(dim);
+    bool used = false, ok = true;
+    check_prefill_variants("WARPGRID_Q4_ATTN_DECODE", "gfx1100_decode_attention_exact", [&](int fill) {
+        std::vector<uint16_t> result;
+        for (int n : {1, 31, 127, 128, 511, 512, 1023, 2047, 2048, 2049, 2050, 2051, 2052, 8195}) {
+            auto run = [&](size_t available) {
+                CHECK_HIP(hipMemset(out, fill, dim * 2));
+                CHECK_HIP(hipMemset(scratch, 0xff, capacity * sizeof(float)));
+                ink::launch_qwen4_sparse_attn(q, gate, k, v, iq, ck, scores, sel, out,
+                    1, n - 1, 16, 2, 256, 4, 128, 4, 2048, nullptr, nullptr, {scratch, available});
+                CHECK_HIP(hipDeviceSynchronize());
+                return b.read(reinterpret_cast<uint16_t*>(out), dim);
+            };
+            const auto actual = run(capacity);
+            for (uint16_t bits : actual) ok &= (bits & 0x7f80) != 0x7f80;
+            result.insert(result.end(), actual.begin(), actual.end());
+            if (n == 8195) {
+                // Ensure we really exercised both kernels, including the fallback.
+                const bool touched = std::isfinite(b.read(scratch, 1)[0]);
+                if (fill == 0xa5) used = touched;
+                else ok &= !touched;
+                ok &= run(1) == actual;
+                ok &= !std::isfinite(b.read(scratch, 1)[0]);
+            }
+        }
+        return result;
+    });
+    check_true("gfx1100_decode_attention_workspace", used && ok);
 }
 
 // Poison the stage except for the token written by QK prep. The host copy
@@ -8223,6 +8316,8 @@ int main() {
         test_gfx1100_delta_prefill();
         test_gfx1100_projected_conv();
         test_gfx1100_decode_kv();
+        test_gfx1100_moe_decode();
+        test_gfx1100_decode_attention();
     }
     test_qwen4_rocm_wave5_fused_parity();
     test_inkling_mi350x_optimizations(prop.warpSize == 64);
