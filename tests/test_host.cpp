@@ -30010,6 +30010,384 @@ int main(int argc, char** argv) {
         mx_mse /= (double)(rows * cols);
         EXPECT_TRUE(mx_mse < 0.08);
     });
+    run_test("test_deepseek_server_thinking_budget_and_reserve_answer", []() {
+        struct MockThinkingBudgetBackend : public ink::ModelBackend {
+            std::atomic<int> draft_calls{0};
+            std::atomic<int> draft_sampled_calls{0};
+            std::atomic<int> verify_calls{0};
+            std::atomic<int> verify_sampled_calls{0};
+            std::atomic<int> verify_batch_calls{0};
+            std::atomic<int> max_verify_batch_width{0};
+            std::atomic<int> forward_logits_decode_calls{0};
+            std::atomic<int> commit_dspark_calls{0};
+            std::atomic<int> verify_after_close_calls{0};
+            std::atomic<int> hold_prefill_pending_target{0};
+            std::mutex gate_mu;
+            std::condition_variable gate_cv;
+            bool prefill_gate_entered = false;
+            ink::DeepSeekOpenAIServer* srv_ptr = nullptr;
+            int32_t tok_t = (int32_t)'T';
+            int32_t tok_a = (int32_t)'A';
+            int32_t tok_eos = 130;
+            int32_t tok_think_end = 135;
+            int answer_len_target = 1;
+            bool slot_closed[4] = {};
+            int slot_answer_count[4] = {};
+
+            MockThinkingBudgetBackend() {
+                max_slots = 4;
+                max_seq_len = 2048;
+                max_batch_tokens = 512;
+                num_kv_blocks = 64;
+                num_snapshots = 0;
+                draft_k = 0;
+            }
+            void reset_counters() {
+                draft_calls.store(0);
+                draft_sampled_calls.store(0);
+                verify_calls.store(0);
+                verify_sampled_calls.store(0);
+                verify_batch_calls.store(0);
+                max_verify_batch_width.store(0);
+                forward_logits_decode_calls.store(0);
+                commit_dspark_calls.store(0);
+                verify_after_close_calls.store(0);
+            }
+            static void record_max(std::atomic<int>& dst, int v) {
+                int prev = dst.load(std::memory_order_relaxed);
+                while (v > prev && !dst.compare_exchange_weak(prev, v, std::memory_order_relaxed)) {}
+            }
+            void maybe_hold_for_pending() {
+                int target = hold_prefill_pending_target.exchange(0, std::memory_order_acq_rel);
+                if (target <= 0 || !srv_ptr) return;
+                {
+                    std::lock_guard<std::mutex> lk(gate_mu);
+                    prefill_gate_entered = true;
+                }
+                gate_cv.notify_all();
+                auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+                while ((int)srv_ptr->pending_count() < target &&
+                       std::chrono::steady_clock::now() < deadline) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+            }
+            void arm_hold(int pending_target) {
+                {
+                    std::lock_guard<std::mutex> lk(gate_mu);
+                    prefill_gate_entered = false;
+                }
+                hold_prefill_pending_target.store(pending_target, std::memory_order_release);
+            }
+            void wait_hold_entered() {
+                std::unique_lock<std::mutex> lk(gate_mu);
+                gate_cv.wait_for(lk, std::chrono::milliseconds(2000), [&]() { return prefill_gate_entered; });
+            }
+            std::string arch_name() const override { return "deepseek_v41_tb_mock"; }
+            void load(const std::string&, int, int, int) override {}
+            void reset_cache(int slot_id) override {
+                if (slot_id >= 0 && slot_id < 4) {
+                    slot_closed[slot_id] = false;
+                    slot_answer_count[slot_id] = 0;
+                }
+            }
+            void commit_dspark_context(int, int, int, int) override {
+                commit_dspark_calls.fetch_add(1, std::memory_order_relaxed);
+            }
+            int max_dspark_slots() const override { return 4; }
+            bool supports_sampled_verify() const override { return true; }
+            int32_t step_slot_token(int slot_id, int32_t in_tok) {
+                if (slot_id >= 0 && slot_id < 4) {
+                    if (in_tok == tok_think_end) slot_closed[slot_id] = true;
+                    if (slot_closed[slot_id]) {
+                        if (slot_answer_count[slot_id] < answer_len_target) {
+                            slot_answer_count[slot_id]++;
+                            return tok_a;
+                        }
+                        return tok_eos;
+                    }
+                }
+                return tok_t;
+            }
+            int32_t forward_and_greedy(const int32_t* h_tokens, int T, int, int slot_id) override {
+                if (T > 1) {
+                    maybe_hold_for_pending();
+                    if (slot_id >= 0 && slot_id < 4) {
+                        slot_closed[slot_id] = false;
+                        slot_answer_count[slot_id] = 0;
+                    }
+                    return tok_t;
+                }
+                return step_slot_token(slot_id, h_tokens[0]);
+            }
+            void forward_batch_decode_greedy(const int32_t* h_tokens, const int32_t* h_slots,
+                                             const int32_t*, int B, int32_t* out) override {
+                for (int b = 0; b < B; ++b) out[b] = step_slot_token(h_slots[b], h_tokens[b]);
+            }
+            void forward_batch_decode_sampled(const int32_t* h_tokens, const int32_t* h_slots,
+                                              const int32_t*, int B, const float*, const float*,
+                                              std::mt19937* const*, int32_t* out, const int*) override {
+                for (int b = 0; b < B; ++b) out[b] = step_slot_token(h_slots[b], h_tokens[b]);
+            }
+            void forward_logits(const int32_t* h_tokens, int T, int,
+                                std::vector<float>& logits, int slot_id) override {
+                if (T > 1) {
+                    maybe_hold_for_pending();
+                    if (slot_id >= 0 && slot_id < 4) {
+                        slot_closed[slot_id] = false;
+                        slot_answer_count[slot_id] = 0;
+                    }
+                } else {
+                    forward_logits_decode_calls.fetch_add(1, std::memory_order_relaxed);
+                    if (slot_id >= 0 && slot_id < 4 && h_tokens[0] == tok_think_end) {
+                        slot_closed[slot_id] = true;
+                    }
+                }
+                logits.assign(160, -10.0f);
+                if (slot_id >= 0 && slot_id < 4 && slot_closed[slot_id]) {
+                    if (slot_answer_count[slot_id] < answer_len_target) {
+                        slot_answer_count[slot_id]++;
+                        logits[(size_t)tok_a] = 10.0f;
+                    } else {
+                        logits[(size_t)tok_eos] = 10.0f;
+                    }
+                } else {
+                    logits[(size_t)tok_t] = 10.0f;
+                    logits[(size_t)tok_think_end] = 8.0f;
+                }
+            }
+            void draft_tokens(int32_t, int, int num_draft, int32_t* h_out_drafts, int slot_id) override {
+                draft_calls.fetch_add(1, std::memory_order_relaxed);
+                const int32_t d = (slot_id >= 0 && slot_id < 4 && slot_closed[slot_id]) ? tok_a : tok_t;
+                for (int i = 0; i < num_draft; ++i) h_out_drafts[i] = d;
+            }
+            void forward_verify_greedy(const int32_t* h_tokens, int T, int, int32_t* h_out_tokens) override {
+                verify_calls.fetch_add(1, std::memory_order_relaxed);
+                if (slot_closed[0] || (T > 0 && h_tokens[0] == tok_think_end)) {
+                    verify_after_close_calls.fetch_add(1, std::memory_order_relaxed);
+                }
+                bool accepted_prefix = true;
+                for (int i = 0; i < T; ++i) {
+                    if (i > 0 && h_out_tokens[i - 1] != h_tokens[i]) accepted_prefix = false;
+                    h_out_tokens[i] = accepted_prefix ? step_slot_token(0, h_tokens[i]) : tok_eos;
+                }
+            }
+            void forward_batch_verify_greedy(const int32_t* h_tokens, const int32_t* h_slots,
+                                             const int32_t*, int B, int L, int32_t* h_out_tokens) override {
+                verify_batch_calls.fetch_add(1, std::memory_order_relaxed);
+                record_max(max_verify_batch_width, B);
+                for (int b = 0; b < B; ++b) {
+                    for (int i = 0; i < L; ++i) {
+                        h_out_tokens[b * L + i] = step_slot_token(h_slots[b], h_tokens[b * L + i]);
+                    }
+                }
+            }
+            void draft_tokens_sampled(int32_t, int, int num_draft, float, float, std::mt19937&,
+                                      int32_t* h_out_drafts, ink::DraftTokenDist* h_out_q, float*, int, int) override {
+                draft_sampled_calls.fetch_add(1, std::memory_order_relaxed);
+                for (int i = 0; i < num_draft; ++i) {
+                    h_out_drafts[i] = tok_t;
+                    if (h_out_q) {
+                        h_out_q[i] = {};
+                        h_out_q[i].count = 1;
+                        h_out_q[i].ids[0] = tok_t;
+                        h_out_q[i].probs[0] = 1.0f;
+                    }
+                }
+            }
+            ink::SpecVerifyResult forward_verify_sampled(
+                const int32_t* h_tokens, int T, int, float, float, std::mt19937&,
+                const std::vector<std::vector<std::pair<double, int32_t>>>*, int, int) override {
+                verify_sampled_calls.fetch_add(1, std::memory_order_relaxed);
+                if (T > 0 && h_tokens[0] == tok_think_end) slot_closed[0] = true;
+                ink::SpecVerifyResult res{};
+                res.accepted = slot_closed[0] ? 0 : std::max(0, std::min(2, T - 1));
+                res.next_token = step_slot_token(0, h_tokens[res.accepted]);
+                return res;
+            }
+        };
+
+        auto* tok = new ink::Tokenizer();
+        std::vector<std::string> vocab;
+        std::vector<int32_t> token_types;
+        for (int c = 0; c < 128; ++c) {
+            vocab.push_back(std::string(1, (char)c));
+            token_types.push_back(1);
+        }
+        const int32_t tok_bos = (int32_t)vocab.size();
+        vocab.push_back("<｜begin▁of▁sentence｜>"); token_types.push_back(3);
+        const int32_t tok_eos = (int32_t)vocab.size();
+        vocab.push_back("<｜end▁of▁sentence｜>"); token_types.push_back(3);
+        vocab.push_back("<｜System｜>"); token_types.push_back(3);
+        vocab.push_back("<｜User｜>"); token_types.push_back(3);
+        vocab.push_back("<｜Assistant｜>"); token_types.push_back(3);
+        const int32_t tok_think_start = (int32_t)vocab.size();
+        vocab.push_back("<think>"); token_types.push_back(3);
+        const int32_t tok_think_end = (int32_t)vocab.size();
+        vocab.push_back("</think>"); token_types.push_back(3);
+        tok->load_from_vectors(vocab, {}, token_types, tok_bos, tok_eos, ink::ChatFormat::DeepSeek);
+        tok->think_start_id = tok_think_start;
+        tok->think_end_id = tok_think_end;
+
+        auto* model = new MockThinkingBudgetBackend();
+        model->tok_eos = tok_eos;
+        model->tok_think_end = tok_think_end;
+        int port = cov::start_server<MockThinkingBudgetBackend>([&](int p) {
+            auto* s = new ink::DeepSeekOpenAIServer(
+                *model, *tok, "ds-tb", p, "", "", false, "", nullptr, 0.0f, 0, 0, 0);
+            model->srv_ptr = s;
+            return s;
+        });
+        EXPECT_TRUE(port > 0);
+
+        // 0. Baseline without thinking_budget exhausts max_tokens inside reasoning.
+        auto r_base = cov::http_req(port, "POST", "/v1/chat/completions",
+                                    cov::chat_body("base", "\"temperature\":0.0,\"max_tokens\":12"));
+        EXPECT_EQ(r_base.status, 200);
+        auto j_base = json::parse(r_base.body);
+        EXPECT_EQ(j_base["choices"].arr.at(0)["finish_reason"].as_str(), std::string("length"));
+        EXPECT_EQ(j_base["choices"].arr.at(0)["message"]["content"].as_str(), std::string(""));
+        EXPECT_EQ((int)j_base["choices"].arr.at(0)["message"]["reasoning_content"].as_str().size(), 12);
+
+        // 1a. Per-request thinking_budget with greedy decode closes </think> and emits answer.
+        auto r_g = cov::http_req(port, "POST", "/v1/chat/completions",
+                                 cov::chat_body("greedy", "\"temperature\":0.0,\"thinking_budget\":4,\"max_tokens\":24"));
+        EXPECT_EQ(r_g.status, 200);
+        auto j_g = json::parse(r_g.body);
+        EXPECT_EQ(j_g["choices"].arr.at(0)["finish_reason"].as_str(), std::string("stop"));
+        EXPECT_EQ(j_g["choices"].arr.at(0)["message"]["content"].as_str(), std::string("A"));
+        EXPECT_TRUE(!j_g["choices"].arr.at(0)["message"]["reasoning_content"].as_str().empty());
+        EXPECT_TRUE((int)j_g["choices"].arr.at(0)["message"]["reasoning_content"].as_str().size() <= 10);
+
+        // 1b. Per-request thinking_budget with sampled decode closes </think> and emits answer.
+        auto r_s = cov::http_req(port, "POST", "/v1/chat/completions",
+                                 cov::chat_body("sampled", "\"temperature\":0.5,\"top_p\":1.0,\"seed\":7,\"thinking_budget\":4,\"max_tokens\":32"));
+        EXPECT_EQ(r_s.status, 200);
+        auto j_s = json::parse(r_s.body);
+        EXPECT_EQ(j_s["choices"].arr.at(0)["finish_reason"].as_str(), std::string("stop"));
+        EXPECT_EQ(j_s["choices"].arr.at(0)["message"]["content"].as_str(), std::string("A"));
+        EXPECT_TRUE(!j_s["choices"].arr.at(0)["message"]["reasoning_content"].as_str().empty());
+
+        // 2. Anthropic-style thinking.budget_tokens is honored.
+        auto r_anth = cov::http_req(port, "POST", "/v1/chat/completions",
+                                    cov::chat_body("anth", "\"temperature\":0.0,\"thinking\":{\"budget_tokens\":4},\"max_tokens\":24"));
+        EXPECT_EQ(r_anth.status, 200);
+        auto j_anth = json::parse(r_anth.body);
+        EXPECT_EQ(j_anth["choices"].arr.at(0)["finish_reason"].as_str(), std::string("stop"));
+        EXPECT_EQ(j_anth["choices"].arr.at(0)["message"]["content"].as_str(), std::string("A"));
+
+        // 3. reserve_answer_tokens computes effective budget (24 - 16 = 8) and leaves room for answer.
+        auto r_res = cov::http_req(port, "POST", "/v1/chat/completions",
+                                   cov::chat_body("res", "\"temperature\":0.0,\"reserve_answer_tokens\":16,\"max_tokens\":24"));
+        EXPECT_EQ(r_res.status, 200);
+        auto j_res = json::parse(r_res.body);
+        EXPECT_EQ(j_res["choices"].arr.at(0)["finish_reason"].as_str(), std::string("stop"));
+        EXPECT_EQ(j_res["choices"].arr.at(0)["message"]["content"].as_str(), std::string("A"));
+        EXPECT_TRUE((int)j_res["choices"].arr.at(0)["message"]["reasoning_content"].as_str().size() <= 14);
+
+        // 4. enable_thinking=false leaves starts_in_thinking=false so bias never fires.
+        auto r_off = cov::http_req(
+            port, "POST", "/v1/chat/completions",
+            cov::chat_body("off", "\"temperature\":0.0,\"thinking_budget\":4,\"max_tokens\":10,\"chat_template_kwargs\":{\"enable_thinking\":false}"));
+        EXPECT_EQ(r_off.status, 200);
+        auto j_off = json::parse(r_off.body);
+        EXPECT_EQ(j_off["choices"].arr.at(0)["finish_reason"].as_str(), std::string("length"));
+        EXPECT_EQ(j_off["choices"].arr.at(0)["message"]["reasoning_content"].as_str(), std::string(""));
+        EXPECT_EQ(j_off["choices"].arr.at(0)["message"]["content"].as_str(), std::string("TTTTTTTTTT"));
+
+        // 5. Constructor defaults apply and can be explicitly overridden to 0 per request.
+        auto* def_model = new MockThinkingBudgetBackend();
+        def_model->tok_eos = tok_eos;
+        def_model->tok_think_end = tok_think_end;
+        int def_port = cov::start_server<MockThinkingBudgetBackend>([&](int p) {
+            auto* s = new ink::DeepSeekOpenAIServer(
+                *def_model, *tok, "ds-tb-def", p, "", "", false, "", nullptr, 0.0f, 0, 4, 16);
+            def_model->srv_ptr = s;
+            return s;
+        });
+        EXPECT_TRUE(def_port > 0);
+        auto r_def_on = cov::http_req(def_port, "POST", "/v1/chat/completions",
+                                      cov::chat_body("def-on", "\"temperature\":0.0,\"max_tokens\":24"));
+        EXPECT_EQ(r_def_on.status, 200);
+        EXPECT_EQ(json::parse(r_def_on.body)["choices"].arr.at(0)["finish_reason"].as_str(), std::string("stop"));
+        EXPECT_EQ(json::parse(r_def_on.body)["choices"].arr.at(0)["message"]["content"].as_str(), std::string("A"));
+
+        auto r_def_ovr = cov::http_req(
+            def_port, "POST", "/v1/chat/completions",
+            cov::chat_body("def-ovr", "\"temperature\":0.0,\"thinking_budget\":0,\"reserve_answer_tokens\":0,\"max_tokens\":12"));
+        EXPECT_EQ(r_def_ovr.status, 200);
+        EXPECT_EQ(json::parse(r_def_ovr.body)["choices"].arr.at(0)["finish_reason"].as_str(), std::string("length"));
+        EXPECT_EQ(json::parse(r_def_ovr.body)["choices"].arr.at(0)["message"]["content"].as_str(), std::string(""));
+
+        // 6. Speculative decode (draft_k = 3): greedy & sampled track tokens and exit cleanly before budget.
+        model->draft_k = 3;
+        model->reset_counters();
+        auto r_sg = cov::http_req(port, "POST", "/v1/chat/completions",
+                                  cov::chat_body("spec-g", "\"temperature\":0.0,\"thinking_budget\":12,\"max_tokens\":32"));
+        EXPECT_EQ(r_sg.status, 200);
+        auto j_sg = json::parse(r_sg.body);
+        EXPECT_EQ(j_sg["choices"].arr.at(0)["finish_reason"].as_str(), std::string("stop"));
+        EXPECT_EQ(j_sg["choices"].arr.at(0)["message"]["content"].as_str(), std::string("A"));
+        EXPECT_TRUE(model->draft_calls.load() > 0);
+        EXPECT_TRUE(model->verify_calls.load() > 0);
+        EXPECT_TRUE(model->forward_logits_decode_calls.load() > 0);
+
+        model->reset_counters();
+        auto r_ss = cov::http_req(port, "POST", "/v1/chat/completions",
+                                  cov::chat_body("spec-s", "\"temperature\":0.5,\"top_p\":1.0,\"seed\":13,\"thinking_budget\":12,\"max_tokens\":40"));
+        EXPECT_EQ(r_ss.status, 200);
+        auto j_ss = json::parse(r_ss.body);
+        EXPECT_EQ(j_ss["choices"].arr.at(0)["finish_reason"].as_str(), std::string("stop"));
+        EXPECT_EQ(j_ss["choices"].arr.at(0)["message"]["content"].as_str(), std::string("A"));
+        EXPECT_TRUE(model->draft_sampled_calls.load() > 0);
+        EXPECT_TRUE(model->verify_sampled_calls.load() > 0);
+        EXPECT_TRUE(model->forward_logits_decode_calls.load() > 0);
+
+        // 7. Multi-slot batched spec (B = 2): budgeted request closes cleanly while unbudgeted peer completes normally.
+        model->reset_counters();
+        model->arm_hold(2);
+        cov::HttpResp blk, b_bud, b_unb;
+        std::thread tblk([&]() {
+            blk = cov::http_req(port, "POST", "/v1/chat/completions",
+                                cov::chat_body("blk", "\"temperature\":0.0,\"max_tokens\":1"));
+        });
+        model->wait_hold_entered();
+        std::thread t1([&]() {
+            b_bud = cov::http_req(port, "POST", "/v1/chat/completions",
+                                  cov::chat_body("b-bud", "\"temperature\":0.0,\"thinking_budget\":12,\"max_tokens\":36"));
+        });
+        std::thread t2([&]() {
+            b_unb = cov::http_req(port, "POST", "/v1/chat/completions",
+                                  cov::chat_body("b-unb", "\"temperature\":0.0,\"thinking_budget\":0,\"max_tokens\":16"));
+        });
+        tblk.join();
+        t1.join();
+        t2.join();
+        EXPECT_EQ(blk.status, 200);
+        EXPECT_EQ(b_bud.status, 200);
+        EXPECT_EQ(b_unb.status, 200);
+        auto jb_bud = json::parse(b_bud.body);
+        auto jb_unb = json::parse(b_unb.body);
+        EXPECT_EQ(jb_bud["choices"].arr.at(0)["finish_reason"].as_str(), std::string("stop"));
+        EXPECT_EQ(jb_bud["choices"].arr.at(0)["message"]["content"].as_str(), std::string("A"));
+        EXPECT_EQ(jb_unb["choices"].arr.at(0)["finish_reason"].as_str(), std::string("length"));
+        EXPECT_EQ(jb_unb["choices"].arr.at(0)["message"]["content"].as_str(), std::string(""));
+        EXPECT_TRUE(model->verify_batch_calls.load() > 0);
+        EXPECT_TRUE(model->max_verify_batch_width.load() >= 2);
+
+        // 8. DSpark speculative decoding resumes immediately after biased </think> closes.
+        model->answer_len_target = 6;
+        model->reset_counters();
+        auto r_res_ds = cov::http_req(
+            port, "POST", "/v1/chat/completions",
+            cov::chat_body("spec-resume", "\"temperature\":0.0,\"thinking_budget\":12,\"max_tokens\":48"));
+        EXPECT_EQ(r_res_ds.status, 200);
+        auto j_res_ds = json::parse(r_res_ds.body);
+        EXPECT_EQ(j_res_ds["choices"].arr.at(0)["finish_reason"].as_str(), std::string("stop"));
+        EXPECT_EQ(j_res_ds["choices"].arr.at(0)["message"]["content"].as_str(), std::string("AAAAAA"));
+        EXPECT_TRUE(model->commit_dspark_calls.load() > 0);
+        EXPECT_TRUE(model->forward_logits_decode_calls.load() > 0);
+        EXPECT_TRUE(model->verify_after_close_calls.load() > 0);
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

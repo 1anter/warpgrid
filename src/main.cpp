@@ -1781,7 +1781,8 @@ int main(int argc, char** argv) {
             ink::DeepSeekOpenAIServer server(*ds, tok, served_name, port, otlp_endpoint, api_key,
                                              dashboard, dashboard_cors_origin,
                                              ds_ssd_cache.enabled() ? &ds_ssd_cache : nullptr,
-                                             ds_default_temp, ds_default_top_k);
+                                             ds_default_temp, ds_default_top_k,
+                                             default_thinking_budget, default_reserve_answer_tokens);
             server.set_bind_host(bind_host);
             ink::SignalShutdownGuard sig_guard(server);
             server.run();

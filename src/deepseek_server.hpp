@@ -74,6 +74,8 @@ class DeepSeekOpenAIServer : public HttpServerBase {
     DeepSeekSsdSlotCache* ssd_cache_ = nullptr;
     float default_temp_ = 1.0f;
     int default_top_k_ = kDefaultTopK;
+    int default_thinking_budget_ = 0;
+    int default_reserve_answer_tokens_ = 0;
     mutable std::once_flag json_vocab_once_;
     JsonSchemaVocabIndex json_vocab_index_;
 
@@ -87,6 +89,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
         int top_k = kDefaultTopK;
         uint32_t seed = 42;
         std::mt19937 rng{42};
+        ThinkingBudgetTracker think_tracker;
         std::unique_ptr<JsonSchemaMatcher> grammar;
         bool grammar_active() const { return grammar && grammar->is_active(); }
         bool grammar_constraining() const { return grammar && grammar->is_constraining(); }
@@ -126,8 +129,10 @@ class DeepSeekOpenAIServer : public HttpServerBase {
     bool ssd_profile_dirty_ = false;
     std::thread worker_;
 
-    static int32_t sample_token(const std::vector<float>& logits, float temp, float top_p, std::mt19937& rng, int top_k = 0) {
-        return ink::sample_token(logits, temp, top_p, rng, 0.0f, -1, 0.0f, top_k);
+    static int32_t sample_token(const std::vector<float>& logits, float temp, float top_p,
+                                std::mt19937& rng, int top_k = 0,
+                                int32_t bias_tok = -1, float bias_val = 0.0f) {
+        return ink::sample_token(logits, temp, top_p, rng, 0.0f, bias_tok, bias_val, top_k);
     }
 
     void worker_loop() {
@@ -1007,7 +1012,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                 for (size_t idx = 0; idx < active.size() && bp_idx.size() < kMaxBatchPrefillReqs; ++idx) {
                     const auto& r = active[idx];
                     if (r->prefill_done || r->cancelled || !r->prefill_initialized || !r->images.empty()) continue;
-                    if (r->temperature > 0.0f || r->grammar_active() || r->cp_shared > 0 || r->cp_end > 0 || r->cp_ssd > 0) continue;
+                    if (r->temperature > 0.0f || r->grammar_active() || r->think_tracker.end_message_bias() > 0.0f || r->cp_shared > 0 || r->cp_end > 0 || r->cp_ssd > 0) continue;
                     int plen = (int)r->prompt_ids.size();
                     int rem = plen - r->pos;
                     if (rem <= 0 || rem > kShortBatchPrefillMaxTokens) continue;
@@ -1041,6 +1046,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                             int32_t first_tok = bp_out[(size_t)j];
                             r->prefill_done = true;
                             r->last_tok = first_tok;
+                            r->think_tracker.on_token(first_tok);
                             r->generated = 1;
                             r->push_token(first_tok);
                             bool finished_on_first = (first_tok == tok_.eos_id || r->generated >= r->max_tokens);
@@ -1113,12 +1119,14 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                 bool last = (p + n == plen);
                 model_.set_prefill_decoder_suffix(encoder_only, encoder_only ? 0 : splan.suffix_origin);
                 int32_t first_tok = 0;
-                if (last && (r->temperature > 0.0f || r->grammar_constraining())) {
+                const float prefill_tb = last ? r->think_tracker.end_message_bias() : 0.0f;
+                if (last && (r->temperature > 0.0f || r->grammar_constraining() || prefill_tb > 0.0f)) {
                     model_.forward_logits(r->prompt_ids.data() + p, n, p, logits, r->slot_id);
                     if (r->grammar_constraining()) {
                         r->grammar->apply_mask(logits.data(), (int)logits.size());
                     }
-                    first_tok = sample_token(logits, r->temperature, r->top_p, r->rng, r->top_k);
+                    const int32_t prefill_btok = (prefill_tb > 0.0f) ? r->think_tracker.end_message_id : -1;
+                    first_tok = sample_token(logits, r->temperature, r->top_p, r->rng, r->top_k, prefill_btok, prefill_tb);
                 } else {
                     first_tok = model_.forward_and_greedy(r->prompt_ids.data() + p, n, p, r->slot_id);
                 }
@@ -1129,6 +1137,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                 if (last) {
                     r->prefill_done = true;
                     r->last_tok = first_tok;
+                    r->think_tracker.on_token(first_tok);
                     if (r->grammar) r->grammar->on_token(first_tok);
                     r->generated = 1;
                     r->push_token(first_tok);
@@ -1217,6 +1226,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
             if (!any_prefilling && active.size() == 1 && (!has_pending || pool_blocked_admission || defer_prefill_for_decode || (int)active.size() >= max_slots) &&
                 active[0]->slot_id == 0 && active[0]->dspark_ready && model_.draft_k > 0 &&
                 !active[0]->grammar_active() &&
+                !active[0]->think_tracker.may_trigger_within(std::max(model_.draft_k, 7) + 1) &&
                 (active[0]->temperature <= 0.0f || model_.supports_sampled_verify()))
             {
                 invalidate_batch_draft_cache();
@@ -1339,12 +1349,14 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     }
                     bool done = false;
                     for (int j = 0; j < acc && !done && r->generated < r->max_tokens; ++j) {
+                        r->think_tracker.on_token(drafts[j]);
                         r->push_token(drafts[j]);
                         r->generated++;
                         if (drafts[j] == tok_.eos_id) done = true;
                     }
                     if (!done && r->generated < r->max_tokens) {
                         r->last_tok = bonus_tok;
+                        r->think_tracker.on_token(r->last_tok);
                         r->push_token(r->last_tok);
                         r->generated++;
                         if (r->last_tok == tok_.eos_id) done = true;
@@ -1610,12 +1622,14 @@ class DeepSeekOpenAIServer : public HttpServerBase {
 
                 bool done = false;
                 for (int j = 0; j < acc && !done && r->generated < r->max_tokens; ++j) {
+                    r->think_tracker.on_token(accepted_toks[j]);
                     r->push_token(accepted_toks[j]);
                     r->generated++;
                     if (accepted_toks[j] == tok_.eos_id) done = true;
                 }
                 if (!done && r->generated < r->max_tokens) {
                     r->last_tok = bonus_tok;
+                    r->think_tracker.on_token(r->last_tok);
                     r->push_token(r->last_tok);
                     r->generated++;
                     if (r->last_tok == tok_.eos_id) done = true;
@@ -1679,6 +1693,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     auto& r = active[b];
                     if (r->cancelled || r->slot_id >= model_.max_dspark_slots() ||
                         r->grammar_active() ||
+                        r->think_tracker.may_trigger_within(model_.draft_k + 1) ||
                         !r->dspark_ready || (r->temperature > 0.0f && !model_.supports_sampled_verify())) {
                         all_ds = false;
                         break;
@@ -1931,12 +1946,14 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                         slot_dspark_written[r->slot_id] = r->pos + emitted;
                         bool done = false;
                         for (int j = 0; j < acc && !done && r->generated < r->max_tokens; ++j) {
+                            r->think_tracker.on_token(drafts[b][j]);
                             r->push_token(drafts[b][j]);
                             r->generated++;
                             if (drafts[b][j] == tok_.eos_id) done = true;
                         }
                         if (!done && r->generated < r->max_tokens) {
                             r->last_tok = bonus_tok;
+                            r->think_tracker.on_token(r->last_tok);
                             r->push_token(r->last_tok);
                             r->generated++;
                             if (r->last_tok == tok_.eos_id) done = true;
@@ -1965,7 +1982,8 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     if (batch_chained && !any_finished && (int)active.size() == B) {
                         bool cache_ok = true;
                         for (int b = 0; b < B; ++b) {
-                            if (active[b]->cancelled || active[b]->pos + draft_L >= model_.max_seq_len) {
+                            if (active[b]->cancelled || active[b]->pos + draft_L >= model_.max_seq_len ||
+                                active[b]->think_tracker.may_trigger_within(draft_L + 1)) {
                                 cache_ok = false;
                                 break;
                             }
@@ -2046,15 +2064,27 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     auto& r = active[batch_idx[b]];
                     all_toks[b] = r->last_tok;
                     all_pos[b] = r->pos;
-                    if ((r->temperature > 0.0f && !can_batch_sampled) || r->grammar_constraining()) {
-                        r->dspark_ready = false;
-                        slot_dspark_valid[r->slot_id] = false;
-                        slot_dspark_start[r->slot_id] = -1;
+                    const float tb = r->think_tracker.end_message_bias();
+                    if ((r->temperature > 0.0f && !can_batch_sampled) || r->grammar_constraining() || tb > 0.0f) {
+                        const bool keep_ds_logit = (tb > 0.0f && !r->grammar_constraining() &&
+                                                    (r->temperature <= 0.0f || can_batch_sampled) &&
+                                                    r->dspark_ready && model_.draft_k > 0 &&
+                                                    r->slot_id >= 0 && r->slot_id < model_.max_dspark_slots());
+                        if (!keep_ds_logit) {
+                            r->dspark_ready = false;
+                            slot_dspark_valid[r->slot_id] = false;
+                            slot_dspark_start[r->slot_id] = -1;
+                        }
                         model_.forward_logits(&all_toks[b], 1, r->pos, logits, r->slot_id);
+                        if (keep_ds_logit) {
+                            model_.commit_dspark_context(1, r->pos, r->slot_id, 0);
+                            slot_dspark_written[r->slot_id] = r->pos + 1;
+                        }
                         if (r->grammar_constraining()) {
                             r->grammar->apply_mask(logits.data(), (int)logits.size());
                         }
-                        all_out[b] = sample_token(logits, r->temperature, r->top_p, r->rng, r->top_k);
+                        const int32_t btok = (tb > 0.0f) ? r->think_tracker.end_message_id : -1;
+                        all_out[b] = sample_token(logits, r->temperature, r->top_p, r->rng, r->top_k, btok, tb);
                     } else {
                         batched_pos_in_batch.push_back(b);
                     }
@@ -2133,6 +2163,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                         continue;
                     }
                     r->last_tok = all_out[b];
+                    r->think_tracker.on_token(r->last_tok);
                     if (r->grammar) r->grammar->on_token(r->last_tok);
                     r->pos += 1;
                     r->generated += 1;
@@ -2204,13 +2235,11 @@ class DeepSeekOpenAIServer : public HttpServerBase {
         }
         auto st = std::make_shared<RequestState>();
         st->max_tokens = resolve_requested_max_tokens(req, model_.max_seq_len);
-        st->temperature = req.contains("temperature") ? (float)req["temperature"].as_double(default_temp_) : default_temp_;
-        st->top_p = req.contains("top_p") ? (float)req["top_p"].as_double(1.0) : 1.0f;
-        st->top_k = default_top_k_;
-        if (req.contains("top_k") && req["top_k"].is_number()) {
-            st->top_k = std::max(0, req["top_k"].as_int(st->top_k));
-        }
-        st->seed = req.contains("seed") ? (uint32_t)req["seed"].as_i64(42) : 42;
+        auto sp = parse_sampling_params(req, default_temp_, 1.0f, default_thinking_budget_, default_top_k_);
+        st->temperature = sp.temperature;
+        st->top_p = sp.top_p;
+        st->top_k = sp.top_k;
+        st->seed = sp.seed;
         st->rng.seed(st->seed);
         st->t_start = std::chrono::steady_clock::now();
         st->start_unix_ns = now_unix_ns();
@@ -2230,6 +2259,14 @@ class DeepSeekOpenAIServer : public HttpServerBase {
         for (const auto& img : st->images) img_counts.push_back(img.num_tokens());
         std::string prompt = tok_.render_chat_for_format(req, img_counts.empty() ? nullptr : &img_counts);
         st->prompt_ids = tok_.encode(prompt);
+        const int32_t think_start = (tok_.think_start_id >= 0) ? tok_.think_start_id : tok_.thinking_id;
+        const int32_t think_end = (tok_.think_end_id >= 0) ? tok_.think_end_id : tok_.thinking_end_id;
+        const bool starts_in_thinking =
+            (tok_.chat_format == ChatFormat::DeepSeek &&
+             ((prompt.size() >= 7 && prompt.rfind("<think>") == prompt.size() - 7) ||
+              (prompt.size() >= 8 && prompt.rfind("<think>\n") == prompt.size() - 8))) ||
+            (think_start >= 0 && !st->prompt_ids.empty() && st->prompt_ids.back() == think_start);
+        st->think_tracker.configure(think_start, think_end, tok_.end_message_id, starts_in_thinking);
         if (rf_cfg.type != ResponseFormatType::Text) {
             const ToolGrammarMode tg_mode = resolve_tool_grammar_mode(req);
             if (tg_mode != ToolGrammarMode::SkipJsonForToolCall) {
@@ -2271,6 +2308,9 @@ class DeepSeekOpenAIServer : public HttpServerBase {
         }
         st->req_id = next_req_id_.fetch_add(1, std::memory_order_relaxed);
         st->max_tokens = clamped_max_tokens;
+        const int reserve_ans = parse_reserve_answer_tokens(req, default_reserve_answer_tokens_);
+        st->think_tracker.budget = compute_effective_thinking_budget(
+            sp.thinking_budget, clamped_max_tokens, reserve_ans);
 
         if (stream) {
             if (!send_sse_headers(fd)) return;
@@ -2621,9 +2661,10 @@ class DeepSeekOpenAIServer : public HttpServerBase {
     }
 
     void log_listening() const override {
-        fprintf(stderr, "[warpgrid] Listening on %s:%d (version: %s, model: %s, max_slots=%d, continuous batching ON, auth=%s, dashboard=%s, default_temp=%.2f, default_top_k=%d)\n",
+        fprintf(stderr, "[warpgrid] Listening on %s:%d (version: %s, model: %s, max_slots=%d, continuous batching ON, auth=%s, dashboard=%s, default_temp=%.2f, default_top_k=%d, thinking_budget=%d, reserve_answer=%d)\n",
                 bind_host_.c_str(), port_, warpgrid_version(), served_name_.c_str(), model_.max_slots, api_key_.empty() ? "OFF" : "ON",
-                dashboard_enabled_ ? "ON (/dashboard)" : "OFF", default_temp_, default_top_k_);
+                dashboard_enabled_ ? "ON (/dashboard)" : "OFF", default_temp_, default_top_k_,
+                default_thinking_budget_, default_reserve_answer_tokens_);
     }
 
 public:
@@ -2632,7 +2673,9 @@ public:
                  bool dashboard_enabled = false, std::string dashboard_cors_origin = "",
                  DeepSeekSsdSlotCache* ssd_cache = nullptr,
                  float default_temp = 1.0f,
-                 int default_top_k = kDefaultTopK)
+                 int default_top_k = kDefaultTopK,
+                 int default_thinking_budget = 0,
+                 int default_reserve_answer_tokens = 0)
         : HttpServerBase(
               std::move(name), port, std::move(otlp_endpoint), std::move(api_key),
               dashboard_enabled, std::move(dashboard_cors_origin),
@@ -2648,7 +2691,9 @@ public:
           tok_(t),
           ssd_cache_(ssd_cache),
           default_temp_(clamp_finite_float(default_temp, 0.0f, 100.0f, 1.0f)),
-          default_top_k_(std::max(0, default_top_k)) {
+          default_top_k_(std::max(0, default_top_k)),
+          default_thinking_budget_(std::max(0, default_thinking_budget)),
+          default_reserve_answer_tokens_(std::max(0, default_reserve_answer_tokens)) {
         set_keepalive_interval_ms(kDefaultDeepSeekKeepaliveMs);
     }
 
