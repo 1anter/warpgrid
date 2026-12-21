@@ -138,6 +138,7 @@ class OpenAIServer : public HttpServerBase {
         std::atomic<int> spec_drafted{0};
         std::atomic<int> spec_accepted{0};
         std::atomic<bool> used_dflash2{false};
+        DFlash2BypassGuard df2_bypass_guard;
     };
 
     struct ReapDumpRequest {
@@ -1217,8 +1218,21 @@ class OpenAIServer : public HttpServerBase {
                 static const bool vcap_enabled = !(getenv("WARPGRID_DFLASH2_VCAP") != nullptr && atoi(getenv("WARPGRID_DFLASH2_VCAP")) == 0);
                 static const int force_verify_k = (getenv("WARPGRID_BATCH_K") != nullptr) ? atoi(getenv("WARPGRID_BATCH_K")) : 0;
                 int verify_k = cur_k;
+                bool skip_df2_pre_draft = false;
+                if (is_df2 && vcap_enabled && force_verify_k <= 0) {
+                    if (should_probe_vcap_t1(true, true, force_verify_k, r->pos, vcap_cost_tracker)) {
+                        vcap_cost_tracker.mark_t1_probed(r->pos);
+                        skip_df2_pre_draft = true;
+                        verify_k = 0;
+                    } else if (r->df2_bypass_guard.should_skip_spec()) {
+                        r->df2_bypass_guard.on_skipped_step();
+                        skip_df2_pre_draft = true;
+                        verify_k = 0;
+                    }
+                }
                 auto t_vcap0 = std::chrono::steady_clock::now();
-                if (is_df2 && r->temperature > 0.0f) {
+                if (skip_df2_pre_draft) {
+                } else if (is_df2 && r->temperature > 0.0f) {
                     DFlash2SelectParams sel_p{};
                     sel_p.inv_temp = 1.0f / r->temperature;
                     sel_p.top_p = r->top_p;
@@ -1301,7 +1315,9 @@ class OpenAIServer : public HttpServerBase {
                     }
                 }
                 if (verify_k <= 0) {
-                    // SPEC-21: Zero-overhead fallthrough on N-gram miss -> normal T=1 sub-graphed decode
+                    if (is_df2 && !skip_df2_pre_draft && vcap_enabled && force_verify_k <= 0) {
+                        r->df2_bypass_guard.observe_bypass();
+                    }
                     skip_batched_spec = true;
                 } else {
                 verify_in[0] = r->last_tok;
@@ -1369,7 +1385,13 @@ class OpenAIServer : public HttpServerBase {
                 if (is_df2) {
                     double round_ms = std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - t_vcap0).count();
-                    vcap_cost_tracker.observe(1, verify_k + 1, r->pos, round_ms, model_.tp_size);
+                    if (round_ms >= 0.5) {
+                        vcap_cost_tracker.observe(1, verify_k + 1, r->pos, round_ms, model_.tp_size);
+                        if (vcap_enabled && force_verify_k <= 0 && vcap_cost_tracker.has_entry(1, 1, r->pos)) {
+                            double t1_ms = vcap_cost_tracker.cost_ms(1, 1, r->pos, model_.tp_size);
+                            r->df2_bypass_guard.observe_spec_round(emitted, round_ms, t1_ms);
+                        }
+                    }
                 }
 
                 bool done = false;
@@ -1505,6 +1527,20 @@ class OpenAIServer : public HttpServerBase {
                             }
                         }
                     } else {
+                        bool skip_b1_pre_draft = false;
+                        if (is_df2 && B == 1 && vcap_enabled && force_verify_k <= 0) {
+                            auto& r0 = active[dec_indices[0]];
+                            if (should_probe_vcap_t1(true, true, force_verify_k, r0->pos, vcap_cost_tracker)) {
+                                vcap_cost_tracker.mark_t1_probed(r0->pos);
+                                skip_b1_pre_draft = true;
+                                batch_k = 0;
+                            } else if (r0->df2_bypass_guard.should_skip_spec()) {
+                                r0->df2_bypass_guard.on_skipped_step();
+                                skip_b1_pre_draft = true;
+                                batch_k = 0;
+                            }
+                        }
+                        if (!skip_b1_pre_draft) {
                         int max_non_df2_k = 0;
                         for (int b = 0; b < B; ++b) {
                             auto& r = active[dec_indices[b]];
@@ -1522,6 +1558,8 @@ class OpenAIServer : public HttpServerBase {
                                 if (got > max_non_df2_k) max_non_df2_k = got;
                             }
                         }
+                        double b_draft_ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t_vcap_batch0).count();
                         if (!is_df2) {
                             batch_k = std::min(batch_k, max_non_df2_k);
                             L = batch_k + 1;
@@ -1535,18 +1573,24 @@ class OpenAIServer : public HttpServerBase {
                                         confs[(size_t)b * draft_k_batch + j] = h_batch_q[(size_t)b * draft_k_batch + j].pre_conf;
                                     }
                                 }
-                                batch_k = select_vcap_verify_k(B, draft_k_batch, eff_rem, model_.max_batch_tokens, confs, draft_k_batch, max_seq_pos, model_.tp_size, &vcap_cost_tracker);
+                                batch_k = select_vcap_verify_k(B, draft_k_batch, eff_rem, model_.max_batch_tokens, confs, draft_k_batch, max_seq_pos, model_.tp_size, &vcap_cost_tracker, B == 1, b_draft_ms);
+                                if (B == 1 && batch_k <= 0) {
+                                    active[dec_indices[0]]->df2_bypass_guard.observe_bypass();
+                                }
                             }
                             L = batch_k + 1;
                         }
-                        for (int b = 0; b < B; ++b) {
-                            auto& r = active[dec_indices[b]];
-                            verify_in[b * L + 0] = r->last_tok;
-                            for (int j = 0; j < batch_k; ++j) verify_in[b * L + j + 1] = drafts[b][j];
-                            if (is_df2 && r->temperature > 0.0f) {
-                                b_q_vecs[b] = draft_token_dists_to_vec(h_batch_q + (size_t)b * draft_k_batch, batch_k);
-                                b_q_ptrs[b] = &b_q_vecs[b];
+                        if (batch_k > 0) {
+                            for (int b = 0; b < B; ++b) {
+                                auto& r = active[dec_indices[b]];
+                                verify_in[b * L + 0] = r->last_tok;
+                                for (int j = 0; j < batch_k; ++j) verify_in[b * L + j + 1] = drafts[b][j];
+                                if (is_df2 && r->temperature > 0.0f) {
+                                    b_q_vecs[b] = draft_token_dists_to_vec(h_batch_q + (size_t)b * draft_k_batch, batch_k);
+                                    b_q_ptrs[b] = &b_q_vecs[b];
+                                }
                             }
+                        }
                         }
                     }
                     if (batch_k > 0) {
@@ -1610,6 +1654,8 @@ class OpenAIServer : public HttpServerBase {
                     int32_t rb_lens[kMaxDFlash2Slots], rb_slots[kMaxDFlash2Slots];
                     int c_n = 0;
                     int rb_n = 0;
+                    std::shared_ptr<RequestState> b0_req = (B == 1) ? active[dec_indices[0]] : nullptr;
+                    int b0_emitted = 0;
                     for (int b = B - 1; b >= 0; --b) {
                         auto& r = active[dec_indices[b]];
                         int acc = 0;
@@ -1626,6 +1672,7 @@ class OpenAIServer : public HttpServerBase {
                         }
                         int rem_b = r->max_tokens - r->generated;
                         int emitted = std::min(acc + 1, std::max(1, rem_b));
+                        if (b == 0) b0_emitted = emitted;
                         r->spec_steps.fetch_add(1, std::memory_order_relaxed);
                         r->spec_drafted.fetch_add(batch_k, std::memory_order_relaxed);
                         r->spec_accepted.fetch_add(acc, std::memory_order_relaxed);
@@ -1683,7 +1730,14 @@ class OpenAIServer : public HttpServerBase {
                     if (is_df2) {
                         double round_ms = std::chrono::duration<double, std::milli>(
                             std::chrono::steady_clock::now() - t_vcap_batch0).count();
-                        vcap_cost_tracker.observe(B, L, max_seq_pos, round_ms, model_.tp_size);
+                        if (round_ms >= 0.5) {
+                            vcap_cost_tracker.observe(B, L, max_seq_pos, round_ms, model_.tp_size);
+                            if (B == 1 && b0_req && vcap_enabled && force_verify_k <= 0 &&
+                                vcap_cost_tracker.has_entry(1, 1, max_seq_pos)) {
+                                double t1_ms = vcap_cost_tracker.cost_ms(1, 1, max_seq_pos, model_.tp_size);
+                                b0_req->df2_bypass_guard.observe_spec_round(b0_emitted, round_ms, t1_ms);
+                            }
+                        }
                     }
                     continue;
                     } // if (batch_k > 0)
@@ -1813,7 +1867,9 @@ class OpenAIServer : public HttpServerBase {
                 if (B == 1 && !model_.dflash2_dir.empty()) {
                     double plain_ms = std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - t_plain0).count();
-                    vcap_cost_tracker.observe(1, 1, h_pos[0], plain_ms, model_.tp_size);
+                    if (plain_ms >= 0.5) {
+                        vcap_cost_tracker.observe(1, 1, h_pos[0], plain_ms, model_.tp_size);
+                    }
                 }
 
                 for (int b = B - 1; b >= 0; --b) {

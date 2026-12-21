@@ -133,6 +133,8 @@ public:
     __nv_bfloat16* d_k = nullptr;
     __nv_bfloat16* d_v = nullptr;
     __nv_bfloat16* d_attn_out = nullptr;
+    float* d_attn_part_o = nullptr;
+    float* d_attn_part_ml = nullptr;
     __nv_bfloat16* d_proj_out = nullptr;
     __nv_bfloat16* d_mlp_g = nullptr;
     __nv_bfloat16* d_mlp_u = nullptr;

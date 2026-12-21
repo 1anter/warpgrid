@@ -7762,6 +7762,71 @@ int main() {
     run_test("test_qwen4_moe_fp8_b128_cuda_parity", test_qwen4_moe_fp8_b128_cuda_parity);
     run_test("test_qwen4_fp8_decode_hillclimb_parity", test_qwen4_fp8_decode_hillclimb_parity);
     run_test("test_dflash2_single_pass_topk32_and_distributed_merge_cuda", test_dflash2_single_pass_topk32_and_distributed_merge_cuda);
+    run_test("test_dflash2_block_attn_splitk_and_swa_wrap_cuda", []() {
+        const int n_heads = 24, n_kv = 8, hd = 128;
+        const int q_dim = n_heads * hd, kv_dim = n_kv * hd;
+        const int max_blk = 16, max_cap = 8192, max_splits = 16;
+        auto to_bf16 = [](float x) -> __nv_bfloat16 { return __float2bfloat16(x); };
+        auto fill_vec = [&](size_t n, uint32_t seed) {
+            std::vector<__nv_bfloat16> v(n);
+            for (size_t i = 0; i < n; ++i) {
+                seed = seed * 1664525u + 1013904223u;
+                v[i] = to_bf16(((float)(seed >> 8) / 16777216.0f - 0.5f) * 0.4f);
+            }
+            return v;
+        };
+        auto h_q = fill_vec((size_t)max_blk * q_dim, 11u);
+        auto h_kb = fill_vec((size_t)max_blk * kv_dim, 22u);
+        auto h_vb = fill_vec((size_t)max_blk * kv_dim, 33u);
+        auto h_kc = fill_vec((size_t)max_cap * kv_dim, 44u);
+        auto h_vc = fill_vec((size_t)max_cap * kv_dim, 55u);
+
+        __nv_bfloat16 *d_q = nullptr, *d_kb = nullptr, *d_vb = nullptr, *d_kc = nullptr, *d_vc = nullptr;
+        __nv_bfloat16 *d_o_ref = nullptr, *d_o_sk = nullptr;
+        float *d_po = nullptr, *d_pml = nullptr;
+        int32_t* d_ap = nullptr;
+        cudaMalloc(&d_q, h_q.size() * sizeof(__nv_bfloat16));
+        cudaMalloc(&d_kb, h_kb.size() * sizeof(__nv_bfloat16));
+        cudaMalloc(&d_vb, h_vb.size() * sizeof(__nv_bfloat16));
+        cudaMalloc(&d_kc, h_kc.size() * sizeof(__nv_bfloat16));
+        cudaMalloc(&d_vc, h_vc.size() * sizeof(__nv_bfloat16));
+        cudaMalloc(&d_o_ref, (size_t)max_blk * q_dim * sizeof(__nv_bfloat16));
+        cudaMalloc(&d_o_sk, (size_t)max_blk * q_dim * sizeof(__nv_bfloat16));
+        cudaMalloc(&d_po, (size_t)max_splits * max_blk * q_dim * sizeof(float));
+        cudaMalloc(&d_pml, (size_t)max_splits * max_blk * n_heads * 2 * sizeof(float));
+        cudaMalloc(&d_ap, sizeof(int32_t));
+        cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_kb, h_kb.data(), h_kb.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_vb, h_vb.data(), h_vb.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_kc, h_kc.data(), h_kc.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_vc, h_vc.data(), h_vc.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice);
+
+        struct Case { int apos, blk, cap, win, splits; };
+        Case cases[4] = {
+            {17, 4, 4096, 4096, 8},
+            {5000, 4, 4096, 4096, 8},
+            {8192, 4, 8192, 0, 16},
+            {6000, 16, 8192, 0, 16}
+        };
+        std::vector<__nv_bfloat16> h_ref((size_t)max_blk * q_dim), h_sk((size_t)max_blk * q_dim);
+        for (const auto& c : cases) {
+            cudaMemcpy(d_ap, &c.apos, sizeof(int32_t), cudaMemcpyHostToDevice);
+            ink::dflash2_cuda::launch_block_attn(
+                d_q, d_kb, d_vb, d_kc, d_vc, d_o_ref, d_ap, c.blk, c.cap, c.win, n_heads, n_kv, hd, 0);
+            ink::dflash2_cuda::launch_block_attn_splitk(
+                d_q, d_kb, d_vb, d_kc, d_vc, d_po, d_pml, d_o_sk, d_ap, c.blk, c.cap, c.win, n_heads, n_kv, hd, c.splits, 0);
+            cudaDeviceSynchronize();
+            cudaMemcpy(h_ref.data(), d_o_ref, (size_t)c.blk * q_dim * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost);
+            cudaMemcpy(h_sk.data(), d_o_sk, (size_t)c.blk * q_dim * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost);
+            float max_err = 0.0f;
+            for (size_t i = 0; i < (size_t)c.blk * q_dim; ++i) {
+                max_err = std::max(max_err, std::fabs(__bfloat162float(h_ref[i]) - __bfloat162float(h_sk[i])));
+            }
+            EXPECT_TRUE(max_err < 2e-3f);
+        }
+        cudaFree(d_q); cudaFree(d_kb); cudaFree(d_vb); cudaFree(d_kc); cudaFree(d_vc);
+        cudaFree(d_o_ref); cudaFree(d_o_sk); cudaFree(d_po); cudaFree(d_pml); cudaFree(d_ap);
+    });
     printf("CUDA DFlash2 tests: %d passed, %d skipped, %d failed\n", g_passed, g_skipped, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

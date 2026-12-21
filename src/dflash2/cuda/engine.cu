@@ -270,6 +270,8 @@ void DFlash2CudaEngine::load(const DFlash2CudaLoadOptions& opts, DFlash2CudaTarg
     d_k = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * (size_t)blk * (size_t)kv_dim));
     d_v = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * (size_t)blk * (size_t)kv_dim));
     d_attn_out = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * (size_t)blk * (size_t)q_dim));
+    d_attn_part_o = reinterpret_cast<float*>(gpu_alloc(sizeof(float) * 16u * (size_t)blk * (size_t)q_dim));
+    d_attn_part_ml = reinterpret_cast<float*>(gpu_alloc(sizeof(float) * 16u * (size_t)blk * (size_t)n_q_heads_local * 2u));
     d_proj_out = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * (size_t)blk * (size_t)D));
     if (opts.allocate_default_mlp_scratch) {
         d_mlp_g = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * (size_t)blk * (size_t)inter_local));
@@ -488,9 +490,16 @@ void DFlash2CudaEngine::run_draft_backbone(int B, int nd, int slot_id, const int
         if (hooks.block_attn) {
             hooks.block_attn(l, d_q, d_k, d_v, kc, vc, d_attn_out, d_ap, B, cap, win, stream);
         } else {
-            dflash2_cuda::launch_block_attn(
-                d_q, d_k, d_v, kc, vc, d_attn_out, d_ap, B, cap, win,
-                n_q_heads_local, n_kv_heads_local, cfg.head_dim, stream);
+            const int n_splits = dflash2_cuda::select_block_attn_splits(cap, win, cfg.head_dim);
+            if (n_splits > 1 && d_attn_part_o && d_attn_part_ml) {
+                dflash2_cuda::launch_block_attn_splitk(
+                    d_q, d_k, d_v, kc, vc, d_attn_part_o, d_attn_part_ml, d_attn_out, d_ap, B, cap, win,
+                    n_q_heads_local, n_kv_heads_local, cfg.head_dim, n_splits, stream);
+            } else {
+                dflash2_cuda::launch_block_attn(
+                    d_q, d_k, d_v, kc, vc, d_attn_out, d_ap, B, cap, win,
+                    n_q_heads_local, n_kv_heads_local, cfg.head_dim, stream);
+            }
         }
 
         if (hooks.o_proj) {

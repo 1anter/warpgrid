@@ -637,6 +637,7 @@ inline double vcap_prior_round_cost_ms(int batch_size, int L, int max_seq_pos = 
 class VcapCostTracker {
     AdaptiveKLatencyTracker tracker_;
     double prior_scale_ = 1.0;
+    uint32_t t1_probed_mask_ = 0u;
 public:
     explicit VcapCostTracker(double alpha = AdaptiveKLatencyTracker::kDefaultAlpha)
         : tracker_(alpha) {}
@@ -646,11 +647,29 @@ public:
     void reset() {
         tracker_.reset();
         prior_scale_ = 1.0;
+        t1_probed_mask_ = 0u;
+    }
+
+    void mark_t1_probed(int max_seq_pos) {
+        int b = adaptive_k_ctx_bucket(max_seq_pos);
+        if (b >= 0 && b < 32) t1_probed_mask_ |= (1u << b);
+    }
+
+    bool t1_probed(int max_seq_pos) const {
+        int b = adaptive_k_ctx_bucket(max_seq_pos);
+        return (b >= 0 && b < 32) && ((t1_probed_mask_ & (1u << b)) != 0u);
     }
 
     bool has_entry(int batch_size, int L, int max_seq_pos = 0) const {
         int total_rows = std::max(1, batch_size) * std::max(1, L);
         return tracker_.has_entry(batch_size, total_rows, adaptive_k_ctx_bucket(max_seq_pos));
+    }
+
+    bool has_spec_entry(int batch_size, int max_seq_pos = 0, int max_l = 16) const {
+        for (int l = 2; l <= max_l; ++l) {
+            if (has_entry(batch_size, l, max_seq_pos)) return true;
+        }
+        return false;
     }
 
     double cost_ms(int batch_size, int L, int max_seq_pos = 0, int tp_size = 1) const {
@@ -694,9 +713,11 @@ inline int select_vcap_verify_k(
     double best_rate = -1.0;
     int best_k = 1;
     if (allow_bypass && batch_size == 1 && cost_tracker != nullptr &&
-        cost_tracker->has_entry(1, 1, max_seq_pos)) {
-        double t1_cost = cost_tracker->cost_ms(1, 1, max_seq_pos, tp_size) + std::max(0.0, bypass_overhead_ms);
-        if (t1_cost > 0.0) {
+        cost_tracker->has_entry(1, 1, max_seq_pos) &&
+        cost_tracker->has_spec_entry(1, max_seq_pos, limit + 1)) {
+        double raw_t1 = cost_tracker->cost_ms(1, 1, max_seq_pos, tp_size);
+        double t1_cost = raw_t1 + std::max(0.0, bypass_overhead_ms);
+        if (raw_t1 >= 1.0 && t1_cost > 0.0) {
             best_rate = 1.0 / t1_cost;
             best_k = 0;
         }
@@ -727,6 +748,64 @@ inline int select_vcap_verify_k(
     }
     return best_k;
 }
+
+inline bool should_probe_vcap_t1(
+    bool is_df2,
+    bool vcap_enabled,
+    int force_verify_k,
+    int pos,
+    const VcapCostTracker& tracker) {
+    return is_df2 && vcap_enabled && force_verify_k <= 0 &&
+           tracker.has_spec_entry(1, pos) &&
+           !tracker.has_entry(1, 1, pos) &&
+           !tracker.t1_probed(pos);
+}
+
+class DFlash2BypassGuard {
+    int consecutive_slow_ = 0;
+    int cooldown_remaining_ = 0;
+    int probe_streak_ = 0;
+public:
+    static constexpr int kSlowTrigger = 3;
+    static constexpr int kBaseCooldown = 16;
+    static constexpr int kMaxCooldown = 64;
+    static constexpr double kMinSpeedRatio = 0.95;
+
+    bool should_skip_spec() const { return cooldown_remaining_ > 0; }
+    int cooldown_remaining() const { return cooldown_remaining_; }
+    int consecutive_slow() const { return consecutive_slow_; }
+
+    void on_skipped_step() {
+        if (cooldown_remaining_ > 0) --cooldown_remaining_;
+    }
+
+    void observe_bypass() {
+        ++consecutive_slow_;
+        if (consecutive_slow_ >= kSlowTrigger) {
+            ++probe_streak_;
+            cooldown_remaining_ = std::min(kMaxCooldown, kBaseCooldown << std::min(2, probe_streak_ - 1));
+            consecutive_slow_ = 0;
+        }
+    }
+
+    void observe_spec_round(int emitted, double round_ms, double t1_ms) {
+        if (emitted <= 0 || round_ms < 1.0 || t1_ms < 1.0) return;
+        double spec_tps = static_cast<double>(emitted) / round_ms;
+        double t1_tps = 1.0 / t1_ms;
+        if (spec_tps < kMinSpeedRatio * t1_tps) {
+            observe_bypass();
+        } else {
+            consecutive_slow_ = 0;
+            probe_streak_ = 0;
+        }
+    }
+
+    void reset() {
+        consecutive_slow_ = 0;
+        cooldown_remaining_ = 0;
+        probe_streak_ = 0;
+    }
+};
 
 inline int select_batch_verify_k(bool is_dflash2, int batch_size, int max_draft_k, int min_rem, int max_batch_tokens = 2048) {
     if (batch_size <= 0 || max_draft_k <= 0 || min_rem <= 0) return 0;

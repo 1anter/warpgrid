@@ -31040,6 +31040,38 @@ int main(int argc, char** argv) {
         EXPECT_EQ(get_reasoning(j_on["choices"].arr.at(0)["message"]), std::string("step"));
         EXPECT_EQ(j_on["choices"].arr.at(0)["message"]["content"].as_str(), std::string("391"));
     });
+    run_test("vcap_t1_probe_and_dflash2_bypass_guard", []() {
+        ink::VcapCostTracker tracker;
+        const int pos_16k = 16384;
+        EXPECT_TRUE(!ink::should_probe_vcap_t1(true, true, 0, pos_16k, tracker));
+        tracker.observe(1, 4, pos_16k, 75.0, 1);
+        EXPECT_TRUE(ink::should_probe_vcap_t1(true, true, 0, pos_16k, tracker));
+        EXPECT_TRUE(!ink::should_probe_vcap_t1(false, true, 0, pos_16k, tracker));
+        EXPECT_TRUE(!ink::should_probe_vcap_t1(true, false, 0, pos_16k, tracker));
+        EXPECT_TRUE(!ink::should_probe_vcap_t1(true, true, 3, pos_16k, tracker));
+        tracker.observe(1, 1, pos_16k, 28.0, 1);
+        EXPECT_TRUE(!ink::should_probe_vcap_t1(true, true, 0, pos_16k, tracker));
+        tracker.observe(1, 4, 40000, 85.0, 1);
+        EXPECT_TRUE(ink::should_probe_vcap_t1(true, true, 0, 40000, tracker));
+        tracker.mark_t1_probed(40000);
+        EXPECT_TRUE(!ink::should_probe_vcap_t1(true, true, 0, 40000, tracker));
+
+        ink::DFlash2BypassGuard guard;
+        EXPECT_TRUE(!guard.should_skip_spec());
+        guard.observe_spec_round(1, 80.0, 28.0);
+        guard.observe_spec_round(1, 80.0, 28.0);
+        EXPECT_TRUE(!guard.should_skip_spec());
+        guard.observe_spec_round(1, 80.0, 28.0);
+        EXPECT_TRUE(guard.should_skip_spec());
+        EXPECT_EQ(guard.cooldown_remaining(), ink::DFlash2BypassGuard::kBaseCooldown);
+        for (int i = 0; i < ink::DFlash2BypassGuard::kBaseCooldown; ++i) {
+            guard.on_skipped_step();
+        }
+        EXPECT_TRUE(!guard.should_skip_spec());
+        guard.observe_spec_round(3, 50.0, 28.0);
+        EXPECT_TRUE(!guard.should_skip_spec());
+        EXPECT_EQ(guard.consecutive_slow(), 0);
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }
