@@ -1310,6 +1310,137 @@ inline NemoChonkMetalPrefixCachePlan nemochonk_plan_rocm_prefix_cache(
     return plan;
 }
 
+struct NemoChonkCudaPrefixCachePlan {
+    size_t one_snap_bytes = 0;
+    size_t bytes_per_kv_block = 0;
+    size_t reserve_bytes = 0;
+    size_t total_alloc_bytes = 0;
+    int num_snapshots = 0;
+    int num_kv_blocks = 0;
+    bool include_dspark = false;
+};
+
+inline NemoChonkCudaPrefixCachePlan nemochonk_plan_cuda_prefix_cache(
+    const NemoChonkConfig& cfg,
+    const NemoChonkTpPlan& tp_plan,
+    int max_seq_len,
+    int max_slots,
+    int kv_block_size,
+    size_t idx_row_bytes,
+    size_t kv_row_bytes,
+    bool mtp_loaded,
+    size_t df2_snap_bytes,
+    size_t free_vram_bytes,
+    bool disable_prefix_cache = false,
+    int env_snapshots = -1,
+    double env_prefix_gb = -1.0) {
+    NemoChonkCudaPrefixCachePlan out{};
+    if (disable_prefix_cache || kv_block_size <= 0 || max_seq_len <= 0 || max_slots <= 0) return out;
+    if (env_snapshots == 0) return out;
+
+    const int conv_state_len = std::max(0, cfg.gdp.conv_kernel_size - 1);
+    const size_t q_dim_loc = (size_t)tp_plan.gdp_h_local * (size_t)cfg.gdp.qk_head_dim;
+    const size_t k_dim_loc = (size_t)tp_plan.gdp_h_local * (size_t)cfg.gdp.num_householder * (size_t)cfg.gdp.qk_head_dim;
+    const size_t v_dim_loc = (size_t)tp_plan.gdp_h_local * (size_t)cfg.gdp.num_householder * (size_t)cfg.gdp.v_head_dim;
+    const size_t conv_bytes = (q_dim_loc + k_dim_loc + v_dim_loc) * (size_t)conv_state_len * 2u;
+    const size_t ssm_bytes = (size_t)tp_plan.gdp_h_local * (size_t)cfg.gdp.v_head_dim * (size_t)cfg.gdp.qk_head_dim * 4u;
+    const size_t mtp_h_bytes = mtp_loaded ? ((size_t)cfg.dim * 2u) : 0u;
+    out.one_snap_bytes = (size_t)cfg.num_gdp_blocks * (conv_bytes + ssm_bytes) + mtp_h_bytes + df2_snap_bytes;
+
+    const size_t n_dsa_idx = (size_t)cfg.num_dsa_indexers + (mtp_loaded ? 1u : 0u);
+    const size_t n_dsa_kv = (size_t)cfg.num_dsa_blocks + (mtp_loaded ? 1u : 0u);
+    out.bytes_per_kv_block = (size_t)kv_block_size * (n_dsa_idx * idx_row_bytes + n_dsa_kv * kv_row_bytes);
+    if (out.bytes_per_kv_block == 0u || out.one_snap_bytes == 0u) return out;
+
+    constexpr size_t kGiB = 1024ull * 1024ull * 1024ull;
+    constexpr size_t kReserveCap = 2ull * kGiB;
+    out.reserve_bytes = std::min(kReserveCap, free_vram_bytes / 3u);
+    const size_t usable_bytes = (free_vram_bytes > out.reserve_bytes) ? (free_vram_bytes - out.reserve_bytes) : 0u;
+    const size_t prefix_budget_bytes = (usable_bytes * 3u) / 4u;
+
+    const int blocks_per_seq = (max_seq_len + kv_block_size - 1) / kv_block_size;
+    const int desired_blocks = std::max(blocks_per_seq, max_slots * blocks_per_seq);
+    const int min_blocks = blocks_per_seq;
+    const size_t min_pool_bytes = (size_t)min_blocks * out.bytes_per_kv_block;
+
+    int req_snaps = 0;
+    if (env_snapshots > 0) {
+        req_snaps = std::clamp(env_snapshots, 1, 64);
+    } else if (prefix_budget_bytes >= out.one_snap_bytes + min_pool_bytes) {
+        const size_t snap_budget = prefix_budget_bytes / 4u;
+        const size_t raw = snap_budget / out.one_snap_bytes;
+        if (raw >= 1u) {
+            req_snaps = std::clamp((int)raw, 1, 64);
+        } else {
+            req_snaps = (prefix_budget_bytes >= 2u * out.one_snap_bytes + min_pool_bytes) ? 2 : 1;
+        }
+    } else {
+        return out;
+    }
+
+    size_t snap_total_bytes = (size_t)req_snaps * out.one_snap_bytes;
+    if (snap_total_bytes + min_pool_bytes > usable_bytes) {
+        if (usable_bytes <= min_pool_bytes) return out;
+        req_snaps = (int)((usable_bytes - min_pool_bytes) / out.one_snap_bytes);
+        if (req_snaps <= 0) return out;
+        snap_total_bytes = (size_t)req_snaps * out.one_snap_bytes;
+    }
+
+    const size_t max_pool_by_usable = usable_bytes - snap_total_bytes;
+    const size_t rem_for_pool_bytes = (prefix_budget_bytes > snap_total_bytes)
+        ? (prefix_budget_bytes - snap_total_bytes)
+        : max_pool_by_usable;
+    size_t cap_bytes = std::min((size_t)(4ull * kGiB), rem_for_pool_bytes);
+    if (env_prefix_gb > 0.0 && std::isfinite(env_prefix_gb)) {
+        const double req_bytes_d = std::max(0.25, env_prefix_gb) * (double)kGiB;
+        const size_t req_bytes = (req_bytes_d >= (double)max_pool_by_usable)
+            ? max_pool_by_usable
+            : (size_t)req_bytes_d;
+        cap_bytes = std::min(max_pool_by_usable, req_bytes);
+    }
+
+    const int cap_blocks = (int)(cap_bytes / out.bytes_per_kv_block);
+    if (cap_blocks < min_blocks) return out;
+
+    out.num_snapshots = req_snaps;
+    out.num_kv_blocks = std::max(min_blocks, std::min(desired_blocks, cap_blocks));
+    out.total_alloc_bytes = (size_t)out.num_snapshots * out.one_snap_bytes +
+                            (size_t)out.num_kv_blocks * out.bytes_per_kv_block;
+    out.include_dspark = (df2_snap_bytes > 0u);
+    return out;
+}
+
+struct NemoChonkBlockCopyRun {
+    int logical_start = 0;
+    int phys_start = 0;
+    int count = 0;
+};
+
+inline std::vector<NemoChonkBlockCopyRun> nemochonk_coalesce_block_runs(
+    const int32_t* block_table,
+    int b_start,
+    int b_end,
+    int num_kv_blocks) {
+    std::vector<NemoChonkBlockCopyRun> runs;
+    if (!block_table || b_start >= b_end || num_kv_blocks <= 0) return runs;
+    for (int b = std::max(0, b_start); b < b_end; ) {
+        const int32_t phys = block_table[b];
+        if (phys < 0 || phys >= num_kv_blocks) {
+            ++b;
+            continue;
+        }
+        int run = 1;
+        while (b + run < b_end) {
+            const int32_t next_phys = block_table[b + run];
+            if (next_phys != phys + run || next_phys >= num_kv_blocks) break;
+            ++run;
+        }
+        runs.push_back(NemoChonkBlockCopyRun{b, phys, run});
+        b += run;
+    }
+    return runs;
+}
+
 struct NemoChonkMtpExpertPlan {
     int num_experts = 0;
     int e_start = 0;

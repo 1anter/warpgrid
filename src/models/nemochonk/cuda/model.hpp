@@ -7,6 +7,7 @@
 #include "models/nemochonk/cuda/dsa_kernels.cuh"
 #include "cuda/kernels_exl3.cuh"
 #include "ngram_suffix_drafter.hpp"
+#include "prefix_cache.hpp"
 #include "reap_profile.hpp"
 #include "safetensors.hpp"
 #include <cublas_v2.h>
@@ -188,6 +189,22 @@ struct NemoChonkSlotState {
     int32_t chain_draft_pos = -1;
     int32_t chain_draft_k = 0;
     int32_t chain_drafts[16] = {};
+    std::vector<int32_t> block_table;
+    int prefilled_pos = 0;
+    int saved_blocks = 0;
+};
+
+struct NemoChonkCudaBoundarySnapshot {
+    int pos = 0;
+    bool df2_valid = false;
+    bool mtp_valid = false;
+    std::vector<__nv_bfloat16*> gdp_q_conv;
+    std::vector<__nv_bfloat16*> gdp_k_conv;
+    std::vector<__nv_bfloat16*> gdp_v_conv;
+    std::vector<float*> gdp_ssm;
+    __nv_bfloat16* mtp_last_hidden = nullptr;
+    std::vector<__nv_bfloat16*> df2_k_cache;
+    std::vector<__nv_bfloat16*> df2_v_cache;
 };
 
 class NemoChonkModel : public ModelBackend {
@@ -242,6 +259,11 @@ public:
     int df2_aux_stride = 0;
     std::vector<int> df2_precommitted_len;
     std::vector<NemoChonkSlotState> slots;
+    std::vector<uint8_t*> kv_pool_dsa_idx_k;
+    std::vector<uint8_t*> kv_pool_dsa_kv;
+    uint8_t* kv_pool_mtp_idx_k = nullptr;
+    uint8_t* kv_pool_mtp_kv = nullptr;
+    std::vector<NemoChonkCudaBoundarySnapshot> snapshots;
     std::vector<NgramSuffixDrafter> ngram_drafters;
     std::vector<__nv_bfloat16**> d_gdp_q_conv_ptrs;
     std::vector<__nv_bfloat16**> d_gdp_k_conv_ptrs;
@@ -383,9 +405,12 @@ public:
 
     bool ssd_cache_enabled() const { return false; }
     bool ssd_only_snapshots() const { return false; }
-    bool snapshots_include_dspark() const { return false; }
+    bool snapshots_include_dspark() const { return df2.loaded && num_snapshots > 0; }
     bool supports_ragged_prefill() const { return false; }
     int inplace_prefix_max_truncate() const { return 0; }
+    void set_slot_block_table(int slot_id, const int32_t* blocks, int num_blocks) override;
+    void save_boundary_snapshot(int slot_id, int snap_id) override;
+    void restore_boundary_snapshot(int slot_id, int snap_id) override;
     int dspark_swa_window() const { return df2.loaded ? df2.swa_window : 0; }
     int dspark_kv_capacity() const { return df2.loaded ? df2.max_kv_cap : 0; }
     int max_dspark_slots() const override { return (df2.loaded || mtp.loaded || spec_ngram) ? max_slots : 0; }
@@ -446,6 +471,19 @@ public:
         if (spec_ngram && slot_id >= 0 && slot_id < (int)ngram_drafters.size()) {
             ngram_drafters[(size_t)slot_id].restore_history(toks);
         }
+    }
+    bool spec_seed_history(int slot_id, const int32_t* tokens, int n) {
+        if (df2.loaded || slot_id < 0 || slot_id >= max_slots) return false;
+        bool seeded = false;
+        if (spec_ngram && tokens && n > 0 && slot_id < (int)ngram_drafters.size()) {
+            std::vector<int32_t> hist(tokens, tokens + n);
+            ngram_drafters[(size_t)slot_id].restore_history(hist);
+            seeded = true;
+        }
+        if (mtp.loaded && slot_id < (int)slots.size() && slots[(size_t)slot_id].mtp_context_valid) {
+            seeded = true;
+        }
+        return seeded;
     }
     using ModelBackend::draft_tokens_batch;
     using ModelBackend::forward_batch_decode_sampled;
@@ -535,6 +573,9 @@ private:
     void execute_batch_decode_logits_local(const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions, int B, std::vector<float>* h_logits_flat);
     void bcast_tp_cmd(const DsTpStepCmd& cmd, const int32_t* tokens = nullptr, int n_toks = 0);
     void execute_reset_cache_local(int slot_id);
+    void execute_set_slot_block_table_local(int slot_id, const int32_t* blocks, int num_blocks);
+    void execute_save_boundary_snapshot_local(int slot_id, int snap_id);
+    void execute_restore_boundary_snapshot_local(int slot_id, int snap_id);
     int32_t execute_forward_greedy_local(const int32_t* h_tokens, int T, int start_pos, int slot_id);
     void execute_forward_logits_local(const int32_t* h_tokens, int T, int start_pos, std::vector<float>* h_logits, int slot_id);
 };

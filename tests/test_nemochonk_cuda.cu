@@ -2049,6 +2049,98 @@ static void test_mtp_tree_select_and_sampled_draft_kernels() {
     ++g_pass;
 }
 
+static void test_nemochonk_cuda_prefix_cache_snapshot_roundtrip() {
+    using namespace ink;
+    const int kv_block_size = 64;
+    const int num_kv_blocks = 16;
+    const int n_blocks = 5;
+    const size_t blk_idx_bytes = (size_t)kv_block_size * (size_t)kNemoChonkIndexerRowBytes;
+    const size_t blk_kv_bytes = (size_t)kv_block_size * (size_t)kNemoChonkKvRowBytes;
+    const size_t slot_idx_bytes = (size_t)n_blocks * blk_idx_bytes;
+    const size_t slot_kv_bytes = (size_t)n_blocks * blk_kv_bytes;
+    const size_t pool_idx_bytes = (size_t)num_kv_blocks * blk_idx_bytes;
+    const size_t pool_kv_bytes = (size_t)num_kv_blocks * blk_kv_bytes;
+
+    std::vector<int32_t> blk_tbl = {3, 4, 10, 11, 1};
+    std::vector<uint8_t> h_src_idx(slot_idx_bytes);
+    std::vector<uint8_t> h_src_kv(slot_kv_bytes);
+    for (size_t i = 0; i < slot_idx_bytes; ++i) h_src_idx[i] = (uint8_t)((i * 37u + 11u) & 0xFFu);
+    for (size_t i = 0; i < slot_kv_bytes; ++i) h_src_kv[i] = (uint8_t)((i * 73u + 19u) & 0xFFu);
+
+    uint8_t *d_slot0_idx = nullptr, *d_slot0_kv = nullptr;
+    uint8_t *d_slot1_idx = nullptr, *d_slot1_kv = nullptr;
+    uint8_t *d_pool_idx = nullptr, *d_pool_kv = nullptr;
+    CHECK_CUDA(cudaMalloc(&d_slot0_idx, slot_idx_bytes));
+    CHECK_CUDA(cudaMalloc(&d_slot0_kv, slot_kv_bytes));
+    CHECK_CUDA(cudaMalloc(&d_slot1_idx, slot_idx_bytes));
+    CHECK_CUDA(cudaMalloc(&d_slot1_kv, slot_kv_bytes));
+    CHECK_CUDA(cudaMalloc(&d_pool_idx, pool_idx_bytes));
+    CHECK_CUDA(cudaMalloc(&d_pool_kv, pool_kv_bytes));
+
+    cudaStream_t st = nullptr;
+    CHECK_CUDA(cudaStreamCreate(&st));
+    CHECK_CUDA(cudaMemcpyAsync(d_slot0_idx, h_src_idx.data(), slot_idx_bytes, cudaMemcpyHostToDevice, st));
+    CHECK_CUDA(cudaMemcpyAsync(d_slot0_kv, h_src_kv.data(), slot_kv_bytes, cudaMemcpyHostToDevice, st));
+    CHECK_CUDA(cudaMemsetAsync(d_slot1_idx, 0, slot_idx_bytes, st));
+    CHECK_CUDA(cudaMemsetAsync(d_slot1_kv, 0, slot_kv_bytes, st));
+    CHECK_CUDA(cudaMemsetAsync(d_pool_idx, 0, pool_idx_bytes, st));
+    CHECK_CUDA(cudaMemsetAsync(d_pool_kv, 0, pool_kv_bytes, st));
+
+    const auto save_runs_part1 = nemochonk_coalesce_block_runs(blk_tbl.data(), 0, 2, num_kv_blocks);
+    const auto save_runs_part2 = nemochonk_coalesce_block_runs(blk_tbl.data(), 2, n_blocks, num_kv_blocks);
+    for (const auto& run : save_runs_part1) {
+        CHECK_CUDA(cudaMemcpyAsync(
+            d_pool_idx + (size_t)run.phys_start * blk_idx_bytes,
+            d_slot0_idx + (size_t)run.logical_start * blk_idx_bytes,
+            (size_t)run.count * blk_idx_bytes, cudaMemcpyDeviceToDevice, st));
+        CHECK_CUDA(cudaMemcpyAsync(
+            d_pool_kv + (size_t)run.phys_start * blk_kv_bytes,
+            d_slot0_kv + (size_t)run.logical_start * blk_kv_bytes,
+            (size_t)run.count * blk_kv_bytes, cudaMemcpyDeviceToDevice, st));
+    }
+    for (const auto& run : save_runs_part2) {
+        CHECK_CUDA(cudaMemcpyAsync(
+            d_pool_idx + (size_t)run.phys_start * blk_idx_bytes,
+            d_slot0_idx + (size_t)run.logical_start * blk_idx_bytes,
+            (size_t)run.count * blk_idx_bytes, cudaMemcpyDeviceToDevice, st));
+        CHECK_CUDA(cudaMemcpyAsync(
+            d_pool_kv + (size_t)run.phys_start * blk_kv_bytes,
+            d_slot0_kv + (size_t)run.logical_start * blk_kv_bytes,
+            (size_t)run.count * blk_kv_bytes, cudaMemcpyDeviceToDevice, st));
+    }
+
+    const auto restore_runs = nemochonk_coalesce_block_runs(blk_tbl.data(), 0, n_blocks, num_kv_blocks);
+    for (const auto& run : restore_runs) {
+        CHECK_CUDA(cudaMemcpyAsync(
+            d_slot1_idx + (size_t)run.logical_start * blk_idx_bytes,
+            d_pool_idx + (size_t)run.phys_start * blk_idx_bytes,
+            (size_t)run.count * blk_idx_bytes, cudaMemcpyDeviceToDevice, st));
+        CHECK_CUDA(cudaMemcpyAsync(
+            d_slot1_kv + (size_t)run.logical_start * blk_kv_bytes,
+            d_pool_kv + (size_t)run.phys_start * blk_kv_bytes,
+            (size_t)run.count * blk_kv_bytes, cudaMemcpyDeviceToDevice, st));
+    }
+
+    std::vector<uint8_t> h_dst_idx(slot_idx_bytes, 0);
+    std::vector<uint8_t> h_dst_kv(slot_kv_bytes, 0);
+    CHECK_CUDA(cudaMemcpyAsync(h_dst_idx.data(), d_slot1_idx, slot_idx_bytes, cudaMemcpyDeviceToHost, st));
+    CHECK_CUDA(cudaMemcpyAsync(h_dst_kv.data(), d_slot1_kv, slot_kv_bytes, cudaMemcpyDeviceToHost, st));
+    CHECK_CUDA(cudaStreamSynchronize(st));
+
+    if (h_dst_idx != h_src_idx || h_dst_kv != h_src_kv) {
+        fprintf(stderr, "[FAIL] test_nemochonk_cuda_prefix_cache_snapshot_roundtrip byte mismatch\n");
+        ++g_fail;
+    } else {
+        printf("[PASS] test_nemochonk_cuda_prefix_cache_snapshot_roundtrip\n");
+        ++g_pass;
+    }
+
+    cudaStreamDestroy(st);
+    cudaFree(d_slot0_idx); cudaFree(d_slot0_kv);
+    cudaFree(d_slot1_idx); cudaFree(d_slot1_kv);
+    cudaFree(d_pool_idx); cudaFree(d_pool_kv);
+}
+
 int main() {
     test_wide_residual();
     test_gdp_kernels();
@@ -2066,6 +2158,7 @@ int main() {
     test_dsa_tree_indexer_masking();
     test_mtp_greedy_accept_setup_and_gdp_rollback();
     test_mtp_tree_select_and_sampled_draft_kernels();
+    test_nemochonk_cuda_prefix_cache_snapshot_roundtrip();
     printf("NemoChonk CUDA kernel tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

@@ -26882,6 +26882,118 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(env_custom.num_kv_blocks >= 256);
         EXPECT_TRUE(env_custom.include_dspark);
     });
+    run_test("nemochonk_cuda_prefix_cache_plan_tp1_and_tp2", []() {
+        ink::NemoChonkConfig nano;
+        nano.dim = 3072;
+        nano.n_layers = 40;
+        nano.head_dim = 256;
+        nano.n_heads = 16;
+        nano.n_kv_heads = 1;
+        nano.hybrid_layer_pattern =
+            "M-M-M-M-*M-M-M-M-*M-M-M-M-*M-M-M-M-*M-M-M-M-*M-M-M-M-*M-M-M-M-*M-M-M-M-*";
+        nano.gdp.n_qk_heads = 24;
+        nano.gdp.n_v_heads = 24;
+        nano.gdp.qk_head_dim = 128;
+        nano.gdp.v_head_dim = 64;
+        nano.gdp.conv_kernel_size = 4;
+        nano.gdp.num_householder = 3;
+        nano.build_block_layout();
+
+        const auto tp1 = ink::NemoChonkTpPlan::make(nano, 1, 0);
+        const auto tp2_r0 = ink::NemoChonkTpPlan::make(nano, 2, 0);
+        const auto tp2_r1 = ink::NemoChonkTpPlan::make(nano, 2, 1);
+
+        constexpr size_t kGiB = 1024ull * 1024ull * 1024ull;
+        const size_t spark_free = (size_t)(10.79 * (double)kGiB);
+        const size_t df2_snap_tp1 = 5ull * 2048ull * 512ull * 4ull;
+        const size_t df2_snap_tp2 = df2_snap_tp1 / 2u;
+
+        const auto p1 = ink::nemochonk_plan_cuda_prefix_cache(
+            nano, tp1, 131072, 4, ink::kKvBlockSize, 132u, 528u, false, df2_snap_tp1,
+            spark_free, false, -1, -1.0);
+        EXPECT_TRUE(p1.num_snapshots >= 8);
+        EXPECT_TRUE(p1.num_kv_blocks >= 2048);
+        EXPECT_TRUE(p1.include_dspark);
+        EXPECT_TRUE(p1.total_alloc_bytes + p1.reserve_bytes <= spark_free);
+
+        const auto p2_r0 = ink::nemochonk_plan_cuda_prefix_cache(
+            nano, tp2_r0, 131072, 4, ink::kKvBlockSize, 132u, 528u, false, df2_snap_tp2,
+            spark_free, false, -1, -1.0);
+        const auto p2_r1 = ink::nemochonk_plan_cuda_prefix_cache(
+            nano, tp2_r1, 131072, 4, ink::kKvBlockSize, 132u, 528u, false, df2_snap_tp2,
+            spark_free, false, -1, -1.0);
+        EXPECT_EQ(p2_r0.one_snap_bytes, p2_r1.one_snap_bytes);
+        EXPECT_TRUE(p2_r0.one_snap_bytes < p1.one_snap_bytes);
+        EXPECT_EQ(p2_r0.num_snapshots, p2_r1.num_snapshots);
+        EXPECT_EQ(p2_r0.num_kv_blocks, p2_r1.num_kv_blocks);
+
+        const auto disabled = ink::nemochonk_plan_cuda_prefix_cache(
+            nano, tp1, 131072, 4, ink::kKvBlockSize, 132u, 528u, false, df2_snap_tp1,
+            spark_free, true, -1, -1.0);
+        EXPECT_EQ(disabled.num_snapshots, 0);
+        EXPECT_EQ(disabled.num_kv_blocks, 0);
+
+        const auto tight_ok = ink::nemochonk_plan_cuda_prefix_cache(
+            nano, tp1, 32768, 2, ink::kKvBlockSize, 132u, 528u, false, df2_snap_tp1,
+            2ull * kGiB, false, -1, -1.0);
+        EXPECT_TRUE(tight_ok.num_snapshots >= 1);
+        EXPECT_TRUE(tight_ok.num_kv_blocks >= 512);
+        EXPECT_TRUE(tight_ok.total_alloc_bytes + tight_ok.reserve_bytes <= 2ull * kGiB);
+
+        const auto capacity_guard = ink::nemochonk_plan_cuda_prefix_cache(
+            nano, tp1, 131072, 4, ink::kKvBlockSize, 132u, 528u, false, df2_snap_tp1,
+            1ull * kGiB, false, -1, -1.0);
+        EXPECT_EQ(capacity_guard.num_snapshots, 0);
+        EXPECT_EQ(capacity_guard.num_kv_blocks, 0);
+
+        const auto oom_guard = ink::nemochonk_plan_cuda_prefix_cache(
+            nano, tp1, 32768, 2, ink::kKvBlockSize, 132u, 528u, false, df2_snap_tp1,
+            64ull * 1024ull * 1024ull, false, -1, -1.0);
+        EXPECT_EQ(oom_guard.num_snapshots, 0);
+        EXPECT_EQ(oom_guard.num_kv_blocks, 0);
+
+        const auto env_off = ink::nemochonk_plan_cuda_prefix_cache(
+            nano, tp1, 32768, 2, ink::kKvBlockSize, 132u, 528u, false, df2_snap_tp1,
+            spark_free, false, 0, -1.0);
+        EXPECT_EQ(env_off.num_snapshots, 0);
+        EXPECT_EQ(env_off.num_kv_blocks, 0);
+
+        const auto env_custom = ink::nemochonk_plan_cuda_prefix_cache(
+            nano, tp1, 65536, 4, ink::kKvBlockSize, 132u, 528u, true, df2_snap_tp1,
+            spark_free, false, 10, 0.5);
+        EXPECT_EQ(env_custom.num_snapshots, 10);
+        EXPECT_TRUE(env_custom.num_kv_blocks >= 1024);
+        EXPECT_TRUE(env_custom.total_alloc_bytes + env_custom.reserve_bytes <= spark_free);
+    });
+    run_test("nemochonk_block_copy_run_coalescing", []() {
+        const std::vector<int32_t> tbl = {10, 11, 12, 5, 6, -1, 20, 99, 21, 22};
+        const auto runs = ink::nemochonk_coalesce_block_runs(tbl.data(), 0, (int)tbl.size(), 64);
+        EXPECT_EQ((int)runs.size(), 4);
+        EXPECT_EQ(runs[0].logical_start, 0);
+        EXPECT_EQ(runs[0].phys_start, 10);
+        EXPECT_EQ(runs[0].count, 3);
+        EXPECT_EQ(runs[1].logical_start, 3);
+        EXPECT_EQ(runs[1].phys_start, 5);
+        EXPECT_EQ(runs[1].count, 2);
+        EXPECT_EQ(runs[2].logical_start, 6);
+        EXPECT_EQ(runs[2].phys_start, 20);
+        EXPECT_EQ(runs[2].count, 1);
+        EXPECT_EQ(runs[3].logical_start, 8);
+        EXPECT_EQ(runs[3].phys_start, 21);
+        EXPECT_EQ(runs[3].count, 2);
+
+        const auto inc = ink::nemochonk_coalesce_block_runs(tbl.data(), 4, 10, 64);
+        EXPECT_EQ((int)inc.size(), 3);
+        EXPECT_EQ(inc[0].logical_start, 4);
+        EXPECT_EQ(inc[0].phys_start, 6);
+        EXPECT_EQ(inc[0].count, 1);
+        EXPECT_EQ(inc[1].logical_start, 6);
+        EXPECT_EQ(inc[2].logical_start, 8);
+        EXPECT_EQ(inc[2].count, 2);
+
+        const auto empty_runs = ink::nemochonk_coalesce_block_runs(tbl.data(), 5, 5, 64);
+        EXPECT_EQ((int)empty_runs.size(), 0);
+    });
     run_test("nemochonk_radix_cross_slot_prefix_sharing", []() {
         ink::RadixPrefixCache pc;
         pc.init(2048, 16);
