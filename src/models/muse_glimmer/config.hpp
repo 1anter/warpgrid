@@ -1,5 +1,6 @@
 #pragma once
 #include "json.hpp"
+#include "sampling.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -239,6 +240,39 @@ inline void muse_glimmer_logit_softcap_cpu(float* logits, int vocab, float outpu
             logits[i] *= output_multiplier;
         }
     }
+}
+
+inline int muse_glimmer_dflash2_tap_layer_idx(int target_layer_id) {
+    return target_layer_id - 1;
+}
+
+inline int muse_glimmer_default_draft_k(int requested_k, int block_size) {
+    const int max_k = std::max(1, block_size - 1);
+    if (requested_k <= 0) return max_k;
+    return std::min(requested_k, max_k);
+}
+
+inline float muse_glimmer_dflash2_embed_eps() {
+    return -1.0f;
+}
+
+inline DFlash2SelectParams muse_glimmer_dflash2_resolve_select_params(
+    const DFlash2SelectParams* user_sp, float output_multiplier, float target_logit_softcap) {
+    DFlash2SelectParams sp{};
+    sp.inv_temp = 0.0f;
+    sp.top_p = 1.0f;
+    sp.top_k = 0;
+    sp.softcap = 0.0f;
+    sp.min_p = 0.0f;
+    if (!user_sp || user_sp->inv_temp <= 0.0f) {
+        return sp;
+    }
+    sp = *user_sp;
+    const float mult = (output_multiplier > 0.0f) ? output_multiplier : 1.0f;
+    const float eff_cap = (sp.softcap > 0.0f) ? sp.softcap : target_logit_softcap;
+    sp.inv_temp = user_sp->inv_temp * mult;
+    sp.softcap = (eff_cap > 0.0f) ? (eff_cap / mult) : 0.0f;
+    return sp;
 }
 
 }

@@ -26202,6 +26202,62 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(std::fabs(logits[2] - cap) <= 1e-4f);
         EXPECT_TRUE(std::fabs(logits[3] - (-cap)) <= 1e-4f);
     });
+    run_test("muse_glimmer_dflash2_cuda_parity_helpers", []() {
+        EXPECT_EQ(ink::muse_glimmer_dflash2_tap_layer_idx(1), 0);
+        EXPECT_EQ(ink::muse_glimmer_dflash2_tap_layer_idx(13), 12);
+        EXPECT_EQ(ink::muse_glimmer_dflash2_tap_layer_idx(25), 24);
+        EXPECT_EQ(ink::muse_glimmer_dflash2_tap_layer_idx(37), 36);
+        EXPECT_EQ(ink::muse_glimmer_dflash2_tap_layer_idx(49), 48);
+
+        EXPECT_EQ(ink::muse_glimmer_default_draft_k(0, 16), 15);
+        EXPECT_EQ(ink::muse_glimmer_default_draft_k(-1, 16), 15);
+        EXPECT_EQ(ink::muse_glimmer_default_draft_k(7, 16), 7);
+        EXPECT_EQ(ink::muse_glimmer_default_draft_k(32, 16), 15);
+        EXPECT_TRUE(ink::muse_glimmer_dflash2_embed_eps() < 0.0f);
+
+        const float mult = 0.19611613513818404f;
+        const float cap = 20.0f;
+        auto sp_null = ink::muse_glimmer_dflash2_resolve_select_params(nullptr, mult, cap);
+        EXPECT_TRUE(sp_null.inv_temp == 0.0f);
+        EXPECT_TRUE(sp_null.softcap == 0.0f);
+        EXPECT_TRUE(sp_null.top_p == 1.0f);
+        EXPECT_EQ(sp_null.top_k, 0);
+
+        ink::DFlash2SelectParams user_greedy{};
+        user_greedy.inv_temp = 0.0f;
+        user_greedy.top_p = 0.9f;
+        user_greedy.top_k = 20;
+        user_greedy.softcap = cap;
+        auto sp_greedy = ink::muse_glimmer_dflash2_resolve_select_params(&user_greedy, mult, cap);
+        EXPECT_TRUE(sp_greedy.inv_temp == 0.0f);
+        EXPECT_TRUE(sp_greedy.softcap == 0.0f);
+
+        ink::DFlash2SelectParams user_stoch{};
+        user_stoch.inv_temp = 1.0f / 0.6f;
+        user_stoch.top_p = 0.95f;
+        user_stoch.top_k = 40;
+        user_stoch.min_p = 0.05f;
+        user_stoch.softcap = 0.0f;
+        user_stoch.use_keyed_coupling = 1;
+        user_stoch.keyed_seed = 0xCAFEBABEULL;
+        user_stoch.keyed_base_pos = 77u;
+        user_stoch.u[0] = 0.42f;
+        auto sp_stoch = ink::muse_glimmer_dflash2_resolve_select_params(&user_stoch, mult, cap);
+        EXPECT_TRUE(std::fabs(sp_stoch.inv_temp - user_stoch.inv_temp * mult) <= 1e-5f);
+        EXPECT_TRUE(std::fabs(sp_stoch.softcap - cap / mult) <= 1e-3f);
+        EXPECT_TRUE(std::fabs(sp_stoch.top_p - 0.95f) <= 1e-6f);
+        EXPECT_EQ(sp_stoch.top_k, 40);
+        EXPECT_TRUE(std::fabs(sp_stoch.min_p - 0.05f) <= 1e-6f);
+        EXPECT_EQ(sp_stoch.use_keyed_coupling, 1);
+        EXPECT_EQ(sp_stoch.keyed_seed, 0xCAFEBABEULL);
+        EXPECT_EQ(sp_stoch.keyed_base_pos, 77u);
+        EXPECT_TRUE(std::fabs(sp_stoch.u[0] - 0.42f) <= 1e-6f);
+
+        const float raw = 190.0f;
+        const float scaled_score = (std::tanh(raw / sp_stoch.softcap) * sp_stoch.softcap) * sp_stoch.inv_temp;
+        const float target_score = (cap * std::tanh(raw * mult / cap)) * user_stoch.inv_temp;
+        EXPECT_TRUE(std::fabs(scaled_score - target_score) <= 1e-4f);
+    });
     run_test("muse_glimmer_chat_template", []() {
         ink::Tokenizer tok;
         tok.set_chat_template(ink::Tokenizer::ChatTemplate::MuseGlimmer);

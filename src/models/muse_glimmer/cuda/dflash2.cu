@@ -1,4 +1,5 @@
 #include "models/muse_glimmer/cuda/dflash2.hpp"
+#include "models/muse_glimmer/config.hpp"
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -56,7 +57,7 @@ MuseGlimmerDf2Nvfp4 MuseGlimmerDFlash2::load_nvfp4(SafetensorsFile& st, const st
 
 void MuseGlimmerDFlash2::nvfp4_linear(
     const __nv_bfloat16* X, const MuseGlimmerDf2Nvfp4& W, __nv_bfloat16* Y, int M, cudaStream_t st) {
-    if (M <= 4) {
+    if (M <= 1 || (M <= 16 && (W.K & 127) != 0)) {
         launch_mg_nvfp4_gemv(X, W.fp4, W.sc, W.global_scale, Y, M, W.N, W.K, st);
         return;
     }
@@ -154,7 +155,7 @@ void MuseGlimmerDFlash2::load(
         dflash2_cuda::launch_fill_block_tokens(d_anchor_tok, mid, engine.d_df2_tokens, B, st);
         launch_mg_embed_norm_nvfp4(
             engine.d_df2_tokens, target_embed_fp4, target_embed_sc, target_embed_gscale,
-            d_res, B, hidden_size, vocab_size, target_rms_eps, st);
+            d_res, B, hidden_size, vocab_size, muse_glimmer_dflash2_embed_eps(), st);
     };
     hooks.fc_proj = [this](const __nv_bfloat16* X, __nv_bfloat16* Y, int M, cudaStream_t st) {
         nvfp4_linear(X, df2_fc, Y, M, st);
@@ -179,7 +180,7 @@ void MuseGlimmerDFlash2::load(
     };
     hooks.mlp_forward = [this](int l, const __nv_bfloat16* X, __nv_bfloat16* Y, int B, cudaStream_t st) {
         const auto& lw = layers[(size_t)l];
-        if (B <= 4) {
+        if (B <= 16) {
             launch_mg_nvfp4_gate_up_swiglu(
                 X,
                 lw.gate_proj.fp4, lw.gate_proj.sc, lw.gate_proj.global_scale,
@@ -218,13 +219,8 @@ void MuseGlimmerDFlash2::load(
     hooks.sel_hproj = [this](const __nv_bfloat16* d_x, __nv_bfloat16* d_h_sel, int nd, cudaStream_t) {
         engine.bf16_linear(d_x, df2_sel_hproj, d_h_sel, nd, sel_rank, hidden_size);
     };
-    hooks.resolve_select_params = [this](const DFlash2SelectParams*) {
-        DFlash2SelectParams sp{};
-        sp.inv_temp = 0.0f;
-        sp.top_p = 1.0f;
-        sp.top_k = 0;
-        sp.softcap = target_logit_softcap;
-        return sp;
+    hooks.resolve_select_params = [this](const DFlash2SelectParams* user_sp) {
+        return muse_glimmer_dflash2_resolve_select_params(user_sp, target_output_mult, target_logit_softcap);
     };
     hooks.select_path = [](const int32_t* d_at, const float* d_top_v, const int32_t* d_top_i,
                            const __nv_bfloat16* d_h_sel, const __nv_bfloat16* d_pred_cb, const __nv_bfloat16* d_succ_cb,
@@ -262,6 +258,10 @@ void MuseGlimmerDFlash2::load(
     const int n_taps = (int)target_layer_ids.size();
     draft_vocab_size = std::min(65536, vocab_size);
     auto hot_map = build_hot_draft_vocab_map(vocab_size, draft_vocab_size, tokenizer_json_path, 200000);
+    if (hot_map.empty()) {
+        hot_map.resize((size_t)vocab_size);
+        for (int i = 0; i < vocab_size; ++i) hot_map[(size_t)i] = i;
+    }
     draft_vocab_size = (int)hot_map.size();
     d_draft_to_target = reinterpret_cast<int32_t*>(engine.gpu_alloc((size_t)draft_vocab_size * sizeof(int32_t)));
     MGDF_CHECK_CUDA(cudaMemcpy(d_draft_to_target, hot_map.data(), (size_t)draft_vocab_size * sizeof(int32_t), cudaMemcpyHostToDevice));

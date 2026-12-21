@@ -498,12 +498,178 @@ static void test_nvfp4_cublaslt_prefill(cudaStream_t stream) {
     cudaFree(d_x_fp4); cudaFree(d_x_sc_swiz); cudaFree(d_ws);
 }
 
+static void test_embed_raw_vs_norm(cudaStream_t stream) {
+    std::mt19937 rng(99);
+    std::uniform_int_distribution<int> bdist(0, 255);
+    const int V = 16, D = 256, T = 2;
+    std::vector<uint8_t> h_fp4((size_t)V * (D / 2)), h_sc((size_t)V * (D / 16));
+    for (auto& b : h_fp4) b = (uint8_t)bdist(rng);
+    for (auto& s : h_sc) s = f32_to_e4m3_host(0.1f + 0.3f * ((float)bdist(rng) / 255.0f));
+    const float gscale = 0.05f;
+    const int32_t h_toks[2] = {3, 11};
+
+    int32_t* d_toks = nullptr;
+    uint8_t *d_fp4 = nullptr, *d_sc = nullptr;
+    __nv_bfloat16 *d_raw = nullptr, *d_norm = nullptr;
+    cudaMalloc(&d_toks, T * sizeof(int32_t));
+    cudaMalloc(&d_fp4, h_fp4.size());
+    cudaMalloc(&d_sc, h_sc.size());
+    cudaMalloc(&d_raw, T * D * sizeof(__nv_bfloat16));
+    cudaMalloc(&d_norm, T * D * sizeof(__nv_bfloat16));
+    cudaMemcpy(d_toks, h_toks, T * sizeof(int32_t), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_fp4, h_fp4.data(), h_fp4.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_sc, h_sc.data(), h_sc.size(), cudaMemcpyHostToDevice);
+
+    launch_mg_embed_norm_nvfp4(d_toks, d_fp4, d_sc, gscale, d_raw, T, D, V, -1.0f, stream);
+    launch_mg_embed_norm_nvfp4(d_toks, d_fp4, d_sc, gscale, d_norm, T, D, V, 1e-5f, stream);
+    cudaStreamSynchronize(stream);
+
+    std::vector<__nv_bfloat16> got_raw(T * D), got_norm(T * D);
+    cudaMemcpy(got_raw.data(), d_raw, T * D * 2, cudaMemcpyDeviceToHost);
+    cudaMemcpy(got_norm.data(), d_norm, T * D * 2, cudaMemcpyDeviceToHost);
+
+    float max_raw = 0.0f, max_norm = 0.0f;
+    for (int t = 0; t < T; ++t) {
+        int tok = h_toks[t];
+        std::vector<float> ref(D);
+        double ss = 0.0;
+        for (int b = 0; b < D / 16; ++b) {
+            float sc = e4m3_to_f32_host(h_sc[tok * (D / 16) + b]) * gscale;
+            for (int i = 0; i < 8; ++i) {
+                uint8_t byte = h_fp4[tok * (D / 2) + b * 8 + i];
+                ref[b * 16 + 2 * i] = e2m1_host(byte & 0xFu) * sc;
+                ref[b * 16 + 2 * i + 1] = e2m1_host((byte >> 4) & 0xFu) * sc;
+            }
+        }
+        for (int i = 0; i < D; ++i) {
+            max_raw = std::max(max_raw, std::fabs(__bfloat162float(got_raw[t * D + i]) - ref[i]));
+            ss += (double)ref[i] * (double)ref[i];
+        }
+        float inv_rms = 1.0f / std::sqrt((float)(ss / (double)D) + 1e-5f);
+        for (int i = 0; i < D; ++i) {
+            max_norm = std::max(max_norm, std::fabs(__bfloat162float(got_norm[t * D + i]) - ref[i] * inv_rms));
+        }
+    }
+    check_tol("mg_embed_raw_eps_neg", max_raw, 0.01f);
+    check_tol("mg_embed_norm_eps_1e5", max_norm, 0.02f);
+    cudaFree(d_toks); cudaFree(d_fp4); cudaFree(d_sc); cudaFree(d_raw); cudaFree(d_norm);
+}
+
+static void test_nvfp4_fused_and_tc(cudaStream_t stream) {
+    std::mt19937 rng(321);
+    std::uniform_real_distribution<float> xdist(-0.5f, 0.5f);
+    std::uniform_int_distribution<int> bdist(0, 255);
+    const int K = 6656, N = 256, M_max = 16;
+    std::vector<__nv_bfloat16> h_x(M_max * K);
+    std::vector<float> hf_x(M_max * K);
+    for (int i = 0; i < M_max * K; ++i) {
+        h_x[i] = __float2bfloat16(xdist(rng));
+        hf_x[i] = __bfloat162float(h_x[i]);
+    }
+    auto make_w = [&](std::vector<uint8_t>& fp4, std::vector<uint8_t>& sc) {
+        fp4.resize((size_t)N * (K / 2));
+        sc.resize((size_t)N * (K / 16));
+        for (auto& b : fp4) b = (uint8_t)bdist(rng);
+        for (auto& s : sc) s = f32_to_e4m3_host(0.05f + 0.2f * ((float)bdist(rng) / 255.0f));
+    };
+    std::vector<uint8_t> wg_fp4, wg_sc, wu_fp4, wu_sc;
+    make_w(wg_fp4, wg_sc);
+    make_w(wu_fp4, wu_sc);
+    const float gsg = 0.02f, gsu = 0.015f;
+
+    auto ref_mat = [&](const std::vector<uint8_t>& fp4, const std::vector<uint8_t>& sc, float gs) {
+        std::vector<float> out(M_max * N, 0.0f);
+        for (int m = 0; m < M_max; ++m) {
+            for (int n = 0; n < N; ++n) {
+                float acc = 0.0f;
+                for (int b = 0; b < K / 16; ++b) {
+                    float s = e4m3_to_f32_host(sc[n * (K / 16) + b]);
+                    float bsum = 0.0f;
+                    for (int i = 0; i < 8; ++i) {
+                        uint8_t byte = fp4[n * (K / 2) + b * 8 + i];
+                        bsum += hf_x[m * K + b * 16 + 2 * i] * e2m1_host(byte & 0xFu);
+                        bsum += hf_x[m * K + b * 16 + 2 * i + 1] * e2m1_host((byte >> 4) & 0xFu);
+                    }
+                    acc += bsum * s;
+                }
+                out[m * N + n] = acc * gs;
+            }
+        }
+        return out;
+    };
+    auto ref_g = ref_mat(wg_fp4, wg_sc, gsg);
+    auto ref_u = ref_mat(wu_fp4, wu_sc, gsu);
+
+    __nv_bfloat16 *d_x = nullptr, *d_out = nullptr;
+    uint8_t *dg_fp4 = nullptr, *dg_sc = nullptr, *du_fp4 = nullptr, *du_sc = nullptr;
+    float* d_logits = nullptr;
+    cudaMalloc(&d_x, M_max * K * 2);
+    cudaMalloc(&d_out, M_max * N * 2);
+    cudaMalloc(&dg_fp4, wg_fp4.size());
+    cudaMalloc(&dg_sc, wg_sc.size());
+    cudaMalloc(&du_fp4, wu_fp4.size());
+    cudaMalloc(&du_sc, wu_sc.size());
+    cudaMalloc(&d_logits, M_max * N * 4);
+    cudaMemcpy(d_x, h_x.data(), M_max * K * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dg_fp4, wg_fp4.data(), wg_fp4.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dg_sc, wg_sc.data(), wg_sc.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(du_fp4, wu_fp4.data(), wu_fp4.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(du_sc, wu_sc.data(), wu_sc.size(), cudaMemcpyHostToDevice);
+
+    for (int M : {1, 4, 8, 16}) {
+        launch_mg_nvfp4_gate_up_swiglu(d_x, dg_fp4, dg_sc, gsg, du_fp4, du_sc, gsu, d_out, M, N, K, stream);
+        cudaStreamSynchronize(stream);
+        std::vector<__nv_bfloat16> got(M * N);
+        cudaMemcpy(got.data(), d_out, M * N * 2, cudaMemcpyDeviceToHost);
+        float md = 0.0f;
+        for (int i = 0; i < M * N; ++i) {
+            float g = ref_g[i];
+            float r = (g / (1.0f + std::exp(-g))) * ref_u[i];
+            md = std::max(md, std::fabs(__bfloat162float(got[i]) - r));
+        }
+        char label[64];
+        snprintf(label, sizeof(label), "mg_nvfp4_gate_up_swiglu_M%d", M);
+        check_tol(label, md, 0.08f);
+    }
+
+    for (int M : {2, 8, 16}) {
+        launch_mg_nvfp4_bf16_tc_gemm(d_x, dg_fp4, dg_sc, gsg, d_out, M, N, K, stream);
+        cudaStreamSynchronize(stream);
+        std::vector<__nv_bfloat16> got(M * N);
+        cudaMemcpy(got.data(), d_out, M * N * 2, cudaMemcpyDeviceToHost);
+        float md = 0.0f;
+        for (int i = 0; i < M * N; ++i) {
+            md = std::max(md, std::fabs(__bfloat162float(got[i]) - ref_g[i]));
+        }
+        char label[64];
+        snprintf(label, sizeof(label), "mg_nvfp4_tc_gemm_M%d", M);
+        check_tol(label, md, 0.08f);
+
+        launch_mg_nvfp4_lm_head_softcap(d_x, dg_fp4, dg_sc, gsg, 0.196116f, 20.0f, d_logits, M, N, K, stream);
+        cudaStreamSynchronize(stream);
+        std::vector<float> got_l(M * N);
+        cudaMemcpy(got_l.data(), d_logits, M * N * 4, cudaMemcpyDeviceToHost);
+        float mdl = 0.0f;
+        for (int i = 0; i < M * N; ++i) {
+            float r = 20.0f * std::tanh(ref_g[i] * (0.196116f / 20.0f));
+            mdl = std::max(mdl, std::fabs(got_l[i] - r));
+        }
+        snprintf(label, sizeof(label), "mg_nvfp4_lm_head_softcap_M%d", M);
+        check_tol(label, mdl, 0.02f);
+    }
+
+    cudaFree(d_x); cudaFree(d_out); cudaFree(dg_fp4); cudaFree(dg_sc);
+    cudaFree(du_fp4); cudaFree(du_sc); cudaFree(d_logits);
+}
+
 int main() {
     cudaStream_t stream;
     cudaStreamCreate(&stream);
     measure_bw_ceiling(stream);
+    test_embed_raw_vs_norm(stream);
     test_norms(stream);
     test_nvfp4_gemv_and_bench(stream);
+    test_nvfp4_fused_and_tc(stream);
     test_nvfp4_cublaslt_prefill(stream);
     cudaStreamDestroy(stream);
     printf("=== Summary: %d PASS, %d FAIL ===\n", g_pass, g_fail);

@@ -314,12 +314,7 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         const int n_taps = (int)df2.target_layer_ids.size();
         d_aux_taps = reinterpret_cast<__nv_bfloat16*>(
             gpu_alloc(sizeof(__nv_bfloat16) * (size_t)n_taps * (size_t)aux_stride * (size_t)D));
-        const int max_k = std::max(1, df2.block_size - 1);
-        if (draft_k <= 0) {
-            draft_k = std::min(3, max_k);
-        } else if (draft_k > max_k) {
-            draft_k = max_k;
-        }
+        draft_k = muse_glimmer_default_draft_k(draft_k, df2.block_size);
     }
 
     MG_CHECK_CUDA(cudaStreamSynchronize(stream));
@@ -415,7 +410,7 @@ void MuseGlimmerModel::linear_proj_nvfp4_lt(
 
 void MuseGlimmerModel::linear_proj(
     int M, const __nv_bfloat16* A, const MuseGlimmerNvfp4Weight& W, __nv_bfloat16* C) {
-    if (M <= 4) {
+    if (M <= 1 || (M <= 16 && (W.K & 127) != 0)) {
         launch_mg_nvfp4_gemv(A, W.fp4, W.sc, W.global_scale, C, M, W.N, W.K, stream);
         return;
     }
@@ -481,7 +476,7 @@ void MuseGlimmerModel::forward_tokens_gpu(int T, int start_pos, int slot_id, boo
         const auto& lw = layers[l];
 
         timed(prof.qkvg_ms, [&]() {
-            if (T <= 6) {
+            if (T <= 16) {
                 launch_mg_nvfp4_gemv_qkvg(
                     d_norm,
                     lw.q_proj.fp4, lw.q_proj.sc, lw.q_proj.global_scale, Qdim, d_q,
@@ -489,7 +484,7 @@ void MuseGlimmerModel::forward_tokens_gpu(int T, int start_pos, int slot_id, boo
                     lw.v_proj.fp4, lw.v_proj.sc, lw.v_proj.global_scale, KVdim, d_v,
                     lw.gate_proj.fp4, lw.gate_proj.sc, lw.gate_proj.global_scale, Qdim, d_gate,
                     T, D, stream);
-            } else if (T >= 16 && !all_logits && use_nvfp4_tc_attn && lw.q_proj.sc_swiz &&
+            } else if (T >= 256 && !all_logits && use_nvfp4_tc_attn && lw.q_proj.sc_swiz &&
                        lw.k_proj.sc_swiz && lw.v_proj.sc_swiz && lw.gate_proj.sc_swiz) {
                 linear_proj_nvfp4_lt(T, d_norm, lw.q_proj, d_q, false);
                 linear_proj_nvfp4_lt(T, d_norm, lw.k_proj, d_k, true);
@@ -516,7 +511,7 @@ void MuseGlimmerModel::forward_tokens_gpu(int T, int start_pos, int slot_id, boo
         });
 
         timed(prof.oproj_ms, [&]() {
-            if (T >= 16 && !all_logits && use_nvfp4_tc_attn && lw.o_proj.sc_swiz) {
+            if (T >= 256 && !all_logits && use_nvfp4_tc_attn && lw.o_proj.sc_swiz) {
                 linear_proj_nvfp4_lt(T, d_attn_out, lw.o_proj, d_sub_out, false);
             } else {
                 linear_proj(T, d_attn_out, lw.o_proj, d_sub_out);
@@ -530,10 +525,10 @@ void MuseGlimmerModel::forward_tokens_gpu(int T, int start_pos, int slot_id, boo
                 T, D, cfg.post_norm_eps, cfg.rms_norm_eps, true, stream);
         });
 
-        const bool use_mlp_nvfp4 = (T >= 16 && !all_logits && use_nvfp4_tc_prefill &&
+        const bool use_mlp_nvfp4 = (T >= 256 && !all_logits && use_nvfp4_tc_prefill &&
                                     lw.mlp_gate_proj.sc_swiz && lw.mlp_up_proj.sc_swiz && lw.mlp_down_proj.sc_swiz);
         timed(prof.mlp_gu_ms, [&]() {
-            if (T <= 6) {
+            if (T <= 16 && !use_mlp_nvfp4) {
                 launch_mg_nvfp4_gate_up_swiglu(
                     d_norm,
                     lw.mlp_gate_proj.fp4, lw.mlp_gate_proj.sc, lw.mlp_gate_proj.global_scale,
@@ -586,7 +581,7 @@ void MuseGlimmerModel::forward_tokens_gpu(int T, int start_pos, int slot_id, boo
 
         if (df2.loaded && d_aux_taps) {
             for (size_t ti = 0; ti < df2.target_layer_ids.size(); ++ti) {
-                if (df2.target_layer_ids[ti] == l) {
+                if (muse_glimmer_dflash2_tap_layer_idx(df2.target_layer_ids[ti]) == l) {
                     __nv_bfloat16* dst = d_aux_taps + ti * (size_t)aux_stride * (size_t)D;
                     MG_CHECK_CUDA(cudaMemcpyAsync(
                         dst, d_hidden, sizeof(__nv_bfloat16) * (size_t)T * (size_t)D,
@@ -761,7 +756,7 @@ void MuseGlimmerModel::forward_batch_decode_kernels_gpu(int B) {
         }
         if (df2.loaded && d_aux_taps) {
             for (size_t ti = 0; ti < df2.target_layer_ids.size(); ++ti) {
-                if (df2.target_layer_ids[ti] == l) {
+                if (muse_glimmer_dflash2_tap_layer_idx(df2.target_layer_ids[ti]) == l) {
                     __nv_bfloat16* dst = d_aux_taps + ti * (size_t)aux_stride * (size_t)D;
                     MG_CHECK_CUDA(cudaMemcpyAsync(
                         dst, d_hidden, sizeof(__nv_bfloat16) * (size_t)B * (size_t)D,
