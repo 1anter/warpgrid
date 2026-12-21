@@ -29731,6 +29731,75 @@ int main(int argc, char** argv) {
         EXPECT_EQ(ink::nemochonk_mtp_chain_next_b(100, 1, 3, 1024), 0);
         EXPECT_EQ(ink::nemochonk_mtp_chain_next_b(100, 4, 0, 1024), 0);
     });
+    run_test("rocm_exl3_dq8_bit_extract_all_rates_and_splitk", []() {
+        uint64_t rng = 0x9e3779b97f4a7c15ULL;
+        auto next_u32 = [&]() -> uint32_t {
+            rng ^= rng >> 12;
+            rng ^= rng << 25;
+            rng ^= rng >> 27;
+            return (uint32_t)((rng * 0x2545F4914F6CDD1DULL) >> 32);
+        };
+        for (uint32_t bx2 = 2u; bx2 <= 16u; ++bx2) {
+            uint32_t nwords = ink::exl3_tile_words(bx2);
+            std::vector<uint32_t> tile_w(nwords);
+            for (uint32_t i = 0; i < nwords; ++i) tile_w[i] = next_u32();
+            float ref_tile[16][16];
+            ink::exl3_decode_tile_cpu(tile_w.data(), (int)bx2, ref_tile);
+            for (uint32_t lane = 0; lane < 32u; ++lane) {
+                uint16_t states[8];
+                ink::exl3_extract_dq8_states_cpu(tile_w.data(), lane, bx2, states);
+                uint32_t r0 = (lane & 3u) * 2u;
+                uint32_t c0 = lane >> 2;
+                uint32_t rows[8] = {r0, r0 + 1u, r0 + 8u, r0 + 9u, r0, r0 + 1u, r0 + 8u, r0 + 9u};
+                uint32_t cols[8] = {c0, c0, c0, c0, c0 + 8u, c0 + 8u, c0 + 8u, c0 + 8u};
+                for (uint32_t j = 0; j < 8u; ++j) {
+                    float got = ink::exl3_decode_mul1_f32(states[j]);
+                    EXPECT_EQ(got, ref_tile[rows[j]][cols[j]]);
+                }
+            }
+        }
+        EXPECT_EQ(ink::exl3_choose_rocm_split_k(1024u, 192u, 40u), 1u);
+        EXPECT_EQ(ink::exl3_choose_rocm_split_k(24u, 192u, 40u), 16u);
+        EXPECT_EQ(ink::exl3_choose_rocm_split_k(16u, 192u, 40u), 16u);
+        EXPECT_EQ(ink::exl3_choose_rocm_split_k(6u, 192u, 40u), 32u);
+        EXPECT_EQ(ink::exl3_choose_rocm_split_k(80u, 48u, 40u), 4u);
+        EXPECT_EQ(ink::exl3_choose_rocm_split_k(16u, 192u, 304u), 64u);
+        EXPECT_EQ(ink::exl3_choose_rocm_split_k(16u, 4u, 40u), 1u);
+    });
+    run_test("rocm_uma_gtt_vram_budget_calculation", []() {
+        const size_t GiB = 1ull << 30;
+        const size_t MiB = 1ull << 20;
+        size_t uma = ink::nemochonk_rocm_uma_vram_budget_bytes(
+            95u * GiB, 96u * GiB, true, 24u * GiB, 25u * MiB, nullptr);
+        EXPECT_EQ(uma, 95u * GiB + (24u * GiB - 25u * MiB - 2u * GiB));
+
+        size_t dgpu = ink::nemochonk_rocm_uma_vram_budget_bytes(
+            95u * GiB, 96u * GiB, false, 24u * GiB, 25u * MiB, nullptr);
+        EXPECT_EQ(dgpu, 95u * GiB);
+
+        size_t tight_gtt = ink::nemochonk_rocm_uma_vram_budget_bytes(
+            95u * GiB, 96u * GiB, true, 2u * GiB, 512u * MiB, nullptr);
+        EXPECT_EQ(tight_gtt, 95u * GiB);
+
+        size_t ovr = ink::nemochonk_rocm_uma_vram_budget_bytes(
+            95u * GiB, 96u * GiB, true, 24u * GiB, 0u, "116");
+        EXPECT_EQ(ovr, 116u * GiB);
+
+        size_t bad_ovr = ink::nemochonk_rocm_uma_vram_budget_bytes(
+            95u * GiB, 96u * GiB, true, 24u * GiB, 0u, "-5");
+        EXPECT_EQ(bad_ovr, 117u * GiB);
+
+        size_t ram_capped = ink::nemochonk_rocm_uma_vram_budget_bytes(
+            95u * GiB, 96u * GiB, true, 24u * GiB, 0u, nullptr, 10u * GiB);
+        EXPECT_EQ(ram_capped, 95u * GiB + 8u * GiB);
+
+        EXPECT_TRUE(!ink::nemochonk_rocm_uma_should_spill_managed(false, 512u * MiB, 256u * MiB));
+        EXPECT_TRUE(!ink::nemochonk_rocm_uma_should_spill_managed(true, 4u * GiB, 2u * GiB));
+        EXPECT_TRUE(!ink::nemochonk_rocm_uma_should_spill_managed(true, 3u * GiB, 2u * GiB));
+        EXPECT_TRUE(ink::nemochonk_rocm_uma_should_spill_managed(true, 2u * GiB, 1500u * MiB));
+        EXPECT_TRUE(ink::nemochonk_rocm_uma_should_spill_managed(true, 1u * GiB, 64u * MiB));
+        EXPECT_TRUE(ink::nemochonk_rocm_uma_should_spill_managed(true, 10u * GiB, SIZE_MAX));
+    });
     run_test("nemochonk_mtp_tree_topology_and_commit_invariants", []() {
         for (int sz = 2; sz <= 8; ++sz) {
             auto topo = ink::nemochonk_mtp_tree_topology(sz);

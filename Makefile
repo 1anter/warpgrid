@@ -164,7 +164,7 @@ src/models/nemochonk/rocm/dsa_kernels.o: src/models/nemochonk/rocm/dsa_kernels.h
 
 src/models/nemochonk/rocm/dflash2.o: src/models/nemochonk/rocm/dflash2.hip src/models/nemochonk/rocm/dflash2.hpp src/dflash2/rocm/engine.hpp src/dflash2/rocm/kernels.hpp src/dflash2/config.hpp src/models/nemochonk/rocm/kernels.hpp src/models/nemochonk/config.hpp src/safetensors.hpp src/sampling.hpp src/json.hpp
 	$(HIPCC) $(HIPFLAGS) -x hip -c src/models/nemochonk/rocm/dflash2.hip -o src/models/nemochonk/rocm/dflash2.o
-src/rocm/kernels_exl3.o: src/rocm/kernels_exl3.hip src/rocm/kernels_exl3.hpp
+src/rocm/kernels_exl3.o: src/rocm/kernels_exl3.hip src/rocm/kernels_exl3.hpp src/exl3_math.hpp
 	$(HIPCC) $(HIPFLAGS) -x hip -c src/rocm/kernels_exl3.hip -o src/rocm/kernels_exl3.o
 
 src/rocm/deepseek_v41_kernels.o: src/rocm/deepseek_v41_kernels.hip src/rocm/deepseek_v41_kernels.hpp
