@@ -1866,7 +1866,8 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
     d_router_logits = reinterpret_cast<float*>(gpu_alloc((size_t)Tmax * (size_t)router_logits_w * sizeof(float)));
     d_moe_ids = reinterpret_cast<int32_t*>(gpu_alloc((size_t)Tmax * cfg.moe.num_experts_per_tok * sizeof(int32_t)));
     d_moe_slot_ids = reinterpret_cast<int32_t*>(gpu_alloc((size_t)Tmax * cfg.moe.num_experts_per_tok * sizeof(int32_t)));
-    const int max_vram_slots = std::max(1, std::max(cold_plan.n_hot + cold_plan.n_dyn_slots, mtp.loaded ? mtp.e_count : 0));
+    const int max_vram_slots = std::max(1, std::max(tp_plan.e_count, std::max(cold_plan.n_hot + cold_plan.n_dyn_slots, mtp.loaded ? mtp.e_count : 0)));
+    d_moe_grp_num_active = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t)));
     d_moe_grp_slots = reinterpret_cast<int32_t*>(gpu_alloc((size_t)max_vram_slots * sizeof(int32_t)));
     d_moe_grp_offsets = reinterpret_cast<int32_t*>(gpu_alloc((size_t)(max_vram_slots + 1) * sizeof(int32_t)));
     d_moe_grp_toks = reinterpret_cast<int32_t*>(gpu_alloc((size_t)Tmax * cfg.moe.num_experts_per_tok * sizeof(int32_t)));
@@ -3059,6 +3060,24 @@ void NemoChonkModel::run_moe_routed_experts(
             }
         }
     } else {
+        // Gate resident MXFP4 GPU grouping on T >= 16: at T <= 8 (e.g. c=1 MTP k=3 or c=4 decode
+        // with 128 experts, topk=6), >90% of active routes are singletons and the extra grouping
+        // kernel + 16 KB dynamic smem lowers occupancy, whereas T >= 16 amortizes weight loads.
+        if (T >= 16 && !do_reap && e_count_use > 0 && e_count_use <= 1024) {
+            const int K_exp = cfg.moe.num_experts_per_tok;
+            const int max_active = std::min(T * K_exp, e_count_use);
+            launch_nemochonk_moe_group_slots_gpu(
+                d_moe_slot_ids, d_moe_grp_num_active,
+                d_moe_grp_slots, d_moe_grp_offsets, d_moe_grp_toks, d_moe_grp_ks,
+                T, K_exp, e_count_use, stream);
+            launch_nemochonk_mxfp4_expert_grouped(
+                d_h_lat, d_moe_grp_slots, d_moe_grp_offsets, d_moe_grp_toks, d_moe_grp_ks, d_moe_wts,
+                bw.exp_w1, bw.exp_w1_scale, bw.exp_w2, bw.exp_w2_scale,
+                d_moe_inter, d_y_lat_f32, d_y_lat,
+                T, K_exp, max_active, cfg.moe.expert_hidden_dim, cfg.moe.expert_latent_dim,
+                cfg.clamped_relu2_scale, false, stream, d_moe_grp_num_active);
+            return;
+        }
         launch_nemochonk_mxfp4_expert_w1_clamped_relu2(
             d_h_lat, d_moe_slot_ids, bw.exp_w1, bw.exp_w1_scale, d_moe_inter,
             T, cfg.moe.num_experts_per_tok, cfg.moe.expert_hidden_dim, cfg.moe.expert_latent_dim,

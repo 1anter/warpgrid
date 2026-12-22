@@ -331,6 +331,7 @@ public:
     float* d_router_logits = nullptr;
     int32_t* d_moe_ids = nullptr;
     int32_t* d_moe_slot_ids = nullptr;
+    int32_t* d_moe_grp_num_active = nullptr;
     int32_t* d_moe_grp_slots = nullptr;
     int32_t* d_moe_grp_offsets = nullptr;
     int32_t* d_moe_grp_toks = nullptr;

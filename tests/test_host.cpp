@@ -31953,6 +31953,320 @@ int main(int argc, char** argv) {
         EXPECT_EQ(pr.take(2), 1);
         EXPECT_TRUE(!pr.any());
     });
+    run_test("tree_dflash2_vcap_probe_and_bypass_guard", []() {
+        struct TreeDf2GuardServerModel : cov::ScriptedModel {
+            int dflash2_tree_size = 8;
+            int accept_depth = 0;
+            int tree_sleep_ms = 6;
+            int t1_sleep_ms = 2;
+            int tree_draft_calls = 0;
+            int tree_verify_calls = 0;
+            int plain_decode_calls = 0;
+            int chain_draft_calls = 0;
+
+            bool supports_dflash2_tree() const { return true; }
+            int max_dspark_slots() const { return max_slots; }
+            void set_slot_block_table(int, const int32_t*, int) {}
+            void commit_dspark_context(int, int, int = 0, int = 0) {}
+
+            int32_t forward_and_greedy(const int32_t*, int T, int, int = 0) {
+                if (T == 1) {
+                    plain_decode_calls++;
+                    if (t1_sleep_ms > 0) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(t1_sleep_ms));
+                    }
+                }
+                return 7;
+            }
+
+            void forward_batch_decode_greedy(const int32_t*, const int*, const int*, int B, int32_t* out) {
+                if (B == 1) {
+                    plain_decode_calls++;
+                    if (t1_sleep_ms > 0) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(t1_sleep_ms));
+                    }
+                }
+                for (int b = 0; b < B; ++b) out[b] = 7;
+            }
+
+            void draft_tokens(int32_t, int, int k, int32_t* h_out_drafts, int = 0,
+                              const ink::DFlash2SelectParams* = nullptr, ink::DraftTokenDist* = nullptr) {
+                chain_draft_calls++;
+                for (int i = 0; i < k; ++i) h_out_drafts[i] = 7;
+            }
+
+            int draft_dflash2_tree(int32_t anchor, int, int, int tree_cap, ink::DFlash2TreeResult* out,
+                                   int = 0, const ink::DFlash2SelectParams* = nullptr) {
+                tree_draft_calls++;
+                const int n = std::min(tree_cap, 4);
+                out->num_nodes = n;
+                for (int i = 0; i < n; ++i) {
+                    out->token_id[i] = (i == 0) ? anchor : 7;
+                    out->parent[i] = (i == 0) ? -1 : (i - 1);
+                    out->depth[i] = i;
+                    out->ancestor_mask[i] = (1u << (i + 1)) - 1u;
+                    out->node_score[i] = 0.0f;
+                }
+                return n;
+            }
+
+            void forward_verify_tree_greedy(const ink::DFlash2TreeResult& tree, int, int32_t* out_argmax, int = 0) {
+                tree_verify_calls++;
+                if (tree_sleep_ms > 0) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(tree_sleep_ms));
+                }
+                for (int i = 0; i < tree.num_nodes; ++i) {
+                    out_argmax[i] = (i < accept_depth) ? 7 : 8;
+                }
+            }
+
+            ink::SpecTreeVerifyResult forward_verify_tree_sampled(
+                const ink::DFlash2TreeResult&, int, float, float, std::mt19937&,
+                ink::ThinkingBudgetTracker*, int, float, ink::DryRepetitionTracker*, int = 0) {
+                ink::SpecTreeVerifyResult vr{};
+                vr.accepted = 0;
+                vr.next_token = 8;
+                vr.path_nodes[0] = 0;
+                return vr;
+            }
+
+            void commit_dflash2_tree_path(const int32_t*, int, int, int = 0) {}
+        };
+
+        auto& fx = cov::server_fixture();
+
+        auto* slow_m = new TreeDf2GuardServerModel();
+        slow_m->cfg = fx.model->cfg;
+        slow_m->max_slots = 2;
+        slow_m->num_snapshots = 0;
+        slow_m->max_seq_len = 4096;
+        slow_m->num_kv_blocks = 256;
+        slow_m->max_batch_tokens = 512;
+        slow_m->draft_k = 4;
+        slow_m->dflash2_dir = "mock_df2";
+        slow_m->accept_depth = 0;
+        slow_m->tree_sleep_ms = 25;
+        slow_m->t1_sleep_ms = 3;
+
+        const int slow_port = cov::start_server<TreeDf2GuardServerModel>([&](int p) {
+            return new ink::OpenAIServer<TreeDf2GuardServerModel>(*slow_m, *fx.tok, "tree-df2-slow", p);
+        });
+        EXPECT_TRUE(slow_port > 0);
+        auto r_slow = cov::http_req(
+            slow_port, "POST", "/v1/chat/completions",
+            R"({"model":"tree-df2-slow","max_tokens":24,"temperature":0,"messages":[{"role":"user","content":"hi"}]})");
+        EXPECT_EQ(r_slow.status, 200);
+        EXPECT_TRUE(slow_m->plain_decode_calls >= 1 + ink::DFlash2BypassGuard::kBaseCooldown);
+        EXPECT_TRUE(slow_m->tree_draft_calls <= 8);
+        EXPECT_EQ(slow_m->chain_draft_calls, 0);
+
+        auto* fast_m = new TreeDf2GuardServerModel();
+        fast_m->cfg = fx.model->cfg;
+        fast_m->max_slots = 2;
+        fast_m->num_snapshots = 0;
+        fast_m->max_seq_len = 4096;
+        fast_m->num_kv_blocks = 256;
+        fast_m->max_batch_tokens = 512;
+        fast_m->draft_k = 4;
+        fast_m->dflash2_dir = "mock_df2";
+        fast_m->accept_depth = 3;
+        fast_m->tree_sleep_ms = 6;
+        fast_m->t1_sleep_ms = 3;
+
+        const int fast_port = cov::start_server<TreeDf2GuardServerModel>([&](int p) {
+            return new ink::OpenAIServer<TreeDf2GuardServerModel>(*fast_m, *fx.tok, "tree-df2-fast", p);
+        });
+        EXPECT_TRUE(fast_port > 0);
+        auto r_fast = cov::http_req(
+            fast_port, "POST", "/v1/chat/completions",
+            R"({"model":"tree-df2-fast","max_tokens":24,"temperature":0,"messages":[{"role":"user","content":"hi"}]})");
+        EXPECT_EQ(r_fast.status, 200);
+        EXPECT_EQ(fast_m->plain_decode_calls, 1);
+        EXPECT_TRUE(fast_m->tree_draft_calls >= 5);
+        EXPECT_EQ(fast_m->chain_draft_calls, 0);
+    });
+    run_test("cuda_mxfp4_grouped_and_mixed_exl3_w1_parity", []() {
+        auto decode_e2m1 = [](uint8_t nib) -> float {
+            static constexpr float lut[16] = {
+                0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+                -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+            };
+            return lut[nib & 0x0Fu];
+        };
+        auto clamped_relu2 = [](float x, float clamp_scale) -> float {
+            if (x <= 0.0f) return 0.0f;
+            float y = x * x;
+            return (clamp_scale > 0.0f && y > clamp_scale) ? clamp_scale : y;
+        };
+
+        const int e_count = 16;
+        const int topk = 4;
+        const int D_lat = 64;
+        const int I = 64;
+        const float clamp_scale = 7.0f;
+        std::mt19937 rng(1337);
+        std::uniform_real_distribution<float> fdist(-0.5f, 0.5f);
+
+        std::vector<uint8_t> w1((size_t)e_count * I * (D_lat / 2));
+        std::vector<uint8_t> w2((size_t)e_count * D_lat * (I / 2));
+        for (auto& b : w1) b = (uint8_t)(rng() & 0xFFu);
+        for (auto& b : w2) b = (uint8_t)(rng() & 0xFFu);
+
+        for (int T : {1, 2, 16, 48}) {
+            std::vector<float> h_lat((size_t)T * D_lat);
+            for (auto& v : h_lat) v = fdist(rng);
+            std::vector<int32_t> slot_ids((size_t)T * topk);
+            std::vector<float> topk_wts((size_t)T * topk);
+            for (int t = 0; t < T; ++t) {
+                for (int k = 0; k < topk; ++k) {
+                    int32_t sid = ((t + k) % 7 == 0 && T > 1) ? -1 : ((t * 3 + k * 5) % e_count);
+                    slot_ids[(size_t)t * topk + k] = sid;
+                    topk_wts[(size_t)t * topk + k] = 0.25f * (float)(k + 1);
+                }
+            }
+
+            std::vector<float> ref_inter((size_t)T * topk * I, 0.0f);
+            std::vector<float> ref_y((size_t)T * D_lat, 0.0f);
+            for (int t = 0; t < T; ++t) {
+                for (int k = 0; k < topk; ++k) {
+                    int32_t sid = slot_ids[(size_t)t * topk + k];
+                    if (sid < 0 || sid >= e_count) continue;
+                    for (int row = 0; row < I; ++row) {
+                        float acc = 0.0f;
+                        const uint8_t* wr = w1.data() + ((size_t)sid * I + row) * (D_lat / 2);
+                        for (int d = 0; d < D_lat; d += 2) {
+                            uint8_t byte = wr[d >> 1];
+                            acc += h_lat[(size_t)t * D_lat + d] * decode_e2m1(byte & 0x0Fu);
+                            acc += h_lat[(size_t)t * D_lat + d + 1] * decode_e2m1(byte >> 4);
+                        }
+                        ref_inter[((size_t)t * topk + k) * I + row] = clamped_relu2(acc, clamp_scale);
+                    }
+                    for (int row = 0; row < D_lat; ++row) {
+                        float acc = 0.0f;
+                        const uint8_t* wr = w2.data() + ((size_t)sid * D_lat + row) * (I / 2);
+                        for (int c = 0; c < I; c += 2) {
+                            uint8_t byte = wr[c >> 1];
+                            acc += ref_inter[((size_t)t * topk + k) * I + c] * decode_e2m1(byte & 0x0Fu);
+                            acc += ref_inter[((size_t)t * topk + k) * I + c + 1] * decode_e2m1(byte >> 4);
+                        }
+                        ref_y[(size_t)t * D_lat + row] += acc * topk_wts[(size_t)t * topk + k];
+                    }
+                }
+            }
+
+            std::vector<int32_t> counts(e_count, 0);
+            for (int i = 0; i < T * topk; ++i) {
+                int32_t sid = slot_ids[i];
+                if (sid >= 0 && sid < e_count) counts[sid]++;
+            }
+            std::vector<int32_t> grp_slots, grp_offsets;
+            std::vector<int32_t> slot_to_grp(e_count, -1);
+            int off = 0;
+            for (int s = 0; s < e_count; ++s) {
+                if (counts[s] > 0) {
+                    slot_to_grp[s] = (int32_t)grp_slots.size();
+                    grp_slots.push_back(s);
+                    grp_offsets.push_back(off);
+                    off += counts[s];
+                }
+            }
+            grp_offsets.push_back(off);
+            std::vector<int32_t> cursor = grp_offsets;
+            std::vector<int32_t> grp_toks(off), grp_ks(off);
+            for (int i = 0; i < T * topk; ++i) {
+                int32_t sid = slot_ids[i];
+                if (sid >= 0 && sid < e_count) {
+                    int pos = cursor[slot_to_grp[sid]]++;
+                    grp_toks[pos] = i / topk;
+                    grp_ks[pos] = i % topk;
+                }
+            }
+
+            std::vector<float> grp_inter((size_t)T * topk * I, 0.0f);
+            std::vector<float> grp_y((size_t)T * D_lat, 0.0f);
+            for (size_t e = 0; e < grp_slots.size(); ++e) {
+                int sid = grp_slots[e];
+                int m0 = grp_offsets[e];
+                int m1 = grp_offsets[e + 1];
+                for (int p0 = m0; p0 < m1; p0 += 8) {
+                    int m = std::min(8, m1 - p0);
+                    for (int row = 0; row < I; ++row) {
+                        float acc[8] = {};
+                        const uint8_t* wr = w1.data() + ((size_t)sid * I + row) * (D_lat / 2);
+                        for (int d = 0; d < D_lat; d += 2) {
+                            uint8_t byte = wr[d >> 1];
+                            float w0 = decode_e2m1(byte & 0x0Fu);
+                            float w1v = decode_e2m1(byte >> 4);
+                            for (int u = 0; u < m; ++u) {
+                                int t = grp_toks[p0 + u];
+                                acc[u] += h_lat[(size_t)t * D_lat + d] * w0 + h_lat[(size_t)t * D_lat + d + 1] * w1v;
+                            }
+                        }
+                        for (int u = 0; u < m; ++u) {
+                            int t = grp_toks[p0 + u];
+                            int k = grp_ks[p0 + u];
+                            grp_inter[((size_t)t * topk + k) * I + row] = clamped_relu2(acc[u], clamp_scale);
+                        }
+                    }
+                    for (int row = 0; row < D_lat; ++row) {
+                        float acc[8] = {};
+                        const uint8_t* wr = w2.data() + ((size_t)sid * D_lat + row) * (I / 2);
+                        for (int c = 0; c < I; c += 2) {
+                            uint8_t byte = wr[c >> 1];
+                            float w0 = decode_e2m1(byte & 0x0Fu);
+                            float w1v = decode_e2m1(byte >> 4);
+                            for (int u = 0; u < m; ++u) {
+                                int t = grp_toks[p0 + u];
+                                int k = grp_ks[p0 + u];
+                                const float* x = grp_inter.data() + ((size_t)t * topk + k) * I;
+                                acc[u] += x[c] * w0 + x[c + 1] * w1v;
+                            }
+                        }
+                        for (int u = 0; u < m; ++u) {
+                            int t = grp_toks[p0 + u];
+                            int k = grp_ks[p0 + u];
+                            grp_y[(size_t)t * D_lat + row] += acc[u] * topk_wts[(size_t)t * topk + k];
+                        }
+                    }
+                }
+            }
+
+            float max_diff = 0.0f;
+            for (size_t i = 0; i < ref_y.size(); ++i) {
+                max_diff = std::max(max_diff, std::fabs(ref_y[i] - grp_y[i]));
+            }
+            EXPECT_TRUE(max_diff <= 1e-3f);
+        }
+
+        const int T_mix = 40;
+        const int slots_mix = T_mix * topk;
+        std::vector<int32_t> sorted_slots(slots_mix);
+        for (int i = 0; i < slots_mix; ++i) sorted_slots[i] = (i * 17 + 3) % slots_mix;
+        std::vector<float> unsorted_xh((size_t)slots_mix * 4);
+        std::vector<float> sorted_xh((size_t)slots_mix * 4);
+        for (int pos = 0; pos < slots_mix; ++pos) {
+            int sl = sorted_slots[pos];
+            for (int c = 0; c < 4; ++c) {
+                float val = (float)((sl * 5 + c) % 29) * 0.125f;
+                unsorted_xh[(size_t)sl * 4 + c] = val;
+                sorted_xh[(size_t)pos * 4 + c] = val;
+            }
+        }
+        std::vector<float> out_unsorted((size_t)T_mix * 4, 0.0f);
+        std::vector<float> out_sorted((size_t)T_mix * 4, 0.0f);
+        for (int pos = 0; pos < slots_mix; ++pos) {
+            int sl = sorted_slots[pos];
+            int tok = sl / topk;
+            float rw = 0.2f + 0.1f * (float)(sl % topk);
+            for (int c = 0; c < 4; ++c) {
+                out_unsorted[(size_t)tok * 4 + c] += unsorted_xh[(size_t)sl * 4 + c] * rw;
+                out_sorted[(size_t)tok * 4 + c] += sorted_xh[(size_t)pos * 4 + c] * rw;
+            }
+        }
+        for (size_t i = 0; i < out_unsorted.size(); ++i) {
+            EXPECT_TRUE(std::fabs(out_unsorted[i] - out_sorted[i]) <= 1e-6f);
+        }
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

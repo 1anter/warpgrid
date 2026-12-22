@@ -264,6 +264,18 @@ void launch_nemochonk_mxfp4_expert_w2_accum(
     float* y_lat_f32 = nullptr,
     bool accumulate = false);
 
+void launch_nemochonk_moe_group_slots_gpu(
+    const int32_t* slot_ids,
+    int32_t* d_num_active,
+    int32_t* grp_slots,
+    int32_t* grp_offsets,
+    int32_t* grp_toks,
+    int32_t* grp_ks,
+    int T,
+    int topk,
+    int e_count,
+    cudaStream_t stream);
+
 void launch_nemochonk_mxfp4_expert_grouped(
     const __nv_bfloat16* h_lat,
     const int32_t* grp_slots,
@@ -285,7 +297,8 @@ void launch_nemochonk_mxfp4_expert_grouped(
     int D_lat,
     float clamp_scale,
     bool accumulate,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const int32_t* d_num_active = nullptr);
 
 void launch_nemochonk_argmax_f32(
     const float* logits,

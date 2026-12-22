@@ -1112,6 +1112,8 @@ class OpenAIServer : public HttpServerBase {
                     }
                 }
                 }
+                static const bool vcap_enabled = !(getenv("WARPGRID_DFLASH2_VCAP") != nullptr && atoi(getenv("WARPGRID_DFLASH2_VCAP")) == 0);
+                static const int force_verify_k = (getenv("WARPGRID_BATCH_K") != nullptr) ? atoi(getenv("WARPGRID_BATCH_K")) : 0;
                 if constexpr (requires(ModelT& m, DFlash2TreeResult& t, int32_t* argmax, const int32_t* path, std::mt19937& g) {
                     { m.supports_dflash2_tree() } -> std::convertible_to<bool>;
                     m.draft_dflash2_tree(0, 0, 1, 2, &t, 0, nullptr);
@@ -1121,6 +1123,19 @@ class OpenAIServer : public HttpServerBase {
                     m.dflash2_tree_size;
                 }) {
                 if (is_df2 && model_.supports_dflash2_tree() && !r->grammar_active()) {
+                    bool skip_tree_df2 = false;
+                    if (vcap_enabled && force_verify_k <= 0) {
+                        if (should_probe_vcap_t1(true, true, force_verify_k, r->pos, vcap_cost_tracker)) {
+                            vcap_cost_tracker.mark_t1_probed(r->pos);
+                            skip_tree_df2 = true;
+                        } else if (r->df2_bypass_guard.should_skip_spec()) {
+                            r->df2_bypass_guard.on_skipped_step();
+                            skip_tree_df2 = true;
+                        }
+                    }
+                    if (skip_tree_df2) {
+                        skip_batched_spec = true;
+                    } else {
                     const int tree_cap = std::min(std::clamp(model_.dflash2_tree_size, 2, kMaxDf2TreeNodes),
                                                   std::max(0, model_.max_seq_len - r->pos));
                     if (tree_cap >= 2) {
@@ -1142,6 +1157,7 @@ class OpenAIServer : public HttpServerBase {
                             sel_p.keyed_seed = (static_cast<uint64_t>(r->rng()) << 32) | static_cast<uint64_t>(r->rng());
                             sel_ptr = &sel_p;
                         }
+                        auto t_vcap0 = std::chrono::steady_clock::now();
                         DFlash2TreeResult tree{};
                         const int n_nodes = model_.draft_dflash2_tree(r->last_tok, r->pos, cur_k, tree_cap, &tree, r->slot_id, sel_ptr);
                         if (n_nodes >= 2) {
@@ -1172,6 +1188,15 @@ class OpenAIServer : public HttpServerBase {
                             }
                             model_.commit_dflash2_tree_path(vr.path_nodes, emitted, r->pos, r->slot_id);
                             slot_dspark_written[r->slot_id] = r->pos + emitted;
+                            double round_ms = std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - t_vcap0).count();
+                            if (round_ms >= 0.5) {
+                                vcap_cost_tracker.observe(1, n_nodes, r->pos, round_ms, model_.tp_size);
+                                if (vcap_enabled && force_verify_k <= 0 && vcap_cost_tracker.has_entry(1, 1, r->pos)) {
+                                    double t1_ms = vcap_cost_tracker.cost_ms(1, 1, r->pos, model_.tp_size);
+                                    r->df2_bypass_guard.observe_spec_round(emitted, round_ms, t1_ms);
+                                }
+                            }
 
                             bool done = false;
                             for (int j = 0; j < vr.accepted && !done && r->generated < r->max_tokens; ++j) {
@@ -1201,8 +1226,10 @@ class OpenAIServer : public HttpServerBase {
                             continue;
                         }
                     }
+                    }
                 }
                 }
+                if (!skip_batched_spec) {
                 int32_t drafts[kMaxDraftTokens], verify_in[kMaxDraftTokens], verify_out[kMaxDraftTokens];
                 if (!ensure_blocks(r->slot_id, r->pos + cur_k + 1)) {
                     finish_active_at(0, "KV cache block pool exhausted",
@@ -1213,8 +1240,6 @@ class OpenAIServer : public HttpServerBase {
                 DraftTokenDist h_q_dists[kMaxDraftTokens] = {};
                 std::vector<std::vector<std::pair<double, int32_t>>> q_vec;
                 const std::vector<std::vector<std::pair<double, int32_t>>>* q_ptr = nullptr;
-                static const bool vcap_enabled = !(getenv("WARPGRID_DFLASH2_VCAP") != nullptr && atoi(getenv("WARPGRID_DFLASH2_VCAP")) == 0);
-                static const int force_verify_k = (getenv("WARPGRID_BATCH_K") != nullptr) ? atoi(getenv("WARPGRID_BATCH_K")) : 0;
                 int verify_k = cur_k;
                 bool skip_df2_pre_draft = false;
                 if (is_df2 && vcap_enabled && force_verify_k <= 0) {
@@ -1418,7 +1443,8 @@ class OpenAIServer : public HttpServerBase {
                     active.clear();
                 }
                 continue;
-                } // else (verify_k > 0)
+                }
+                }
                 }
             }
 
