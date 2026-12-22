@@ -114,6 +114,7 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "../src/auth.hpp"
 #include "../src/auto_optimize.hpp"
 #include "../src/host_test_filter.hpp"
+#include "../src/ha_proxy.hpp"
 #include "../src/pp_comm.hpp"
 #include "../src/bf16x.hpp"
 #include "../src/ds_cold_moe.hpp"
@@ -37133,6 +37134,458 @@ int main(int argc, char** argv) {
         }
 
         EXPECT_TRUE(received);
+    });
+
+    run_test("ha_proxy_build_continuation_request", []() {
+        const std::string orig =
+            R"({"model":"qwen4-35b","temperature":0.7,"top_p":0.9,"max_tokens":10,"stream":true,)"
+            R"("tools":[{"type":"function","function":{"name":"get_weather"}}],)"
+            R"("messages":[{"role":"system","content":"You are helpful."},{"role":"user","content":"Say hi"}]})";
+
+        bool ok = false;
+        const std::string cont_str = ink::build_continuation_request(
+            orig, "Hello from Head0, ", "Let me think", 3, &ok);
+        EXPECT_TRUE(ok);
+        auto j = json::parse(cont_str);
+        EXPECT_EQ(j["model"].as_str(), std::string("qwen4-35b"));
+        EXPECT_TRUE(std::abs(j["temperature"].as_double() - 0.7) < 1e-6);
+        EXPECT_TRUE(std::abs(j["top_p"].as_double() - 0.9) < 1e-6);
+        EXPECT_EQ(j["max_tokens"].as_int(), 7);
+        EXPECT_TRUE(j["stream"].as_bool());
+        EXPECT_TRUE(j["tools"].is_array() && j["tools"].arr.size() == 1);
+        EXPECT_EQ(j["tools"].arr[0]["function"]["name"].as_str(), std::string("get_weather"));
+        EXPECT_TRUE(j["messages"].is_array() && j["messages"].arr.size() == 3);
+        EXPECT_EQ(j["messages"].arr[0]["role"].as_str(), std::string("system"));
+        EXPECT_EQ(j["messages"].arr[1]["role"].as_str(), std::string("user"));
+        EXPECT_EQ(j["messages"].arr[2]["role"].as_str(), std::string("assistant"));
+        EXPECT_EQ(j["messages"].arr[2]["content"].as_str(), std::string("Hello from Head0, "));
+        EXPECT_EQ(j["messages"].arr[2]["reasoning_content"].as_str(), std::string("Let me think"));
+
+        bool ok_clamp = false;
+        const std::string clamped_str = ink::build_continuation_request(
+            orig, "Already emitted many chunks", "", 50, &ok_clamp);
+        EXPECT_TRUE(ok_clamp);
+        auto j_clamped = json::parse(clamped_str);
+        EXPECT_EQ(j_clamped["max_tokens"].as_int(), 1);
+        EXPECT_TRUE(!j_clamped["messages"].arr[2].contains("reasoning_content"));
+
+        bool ok_bad = true;
+        EXPECT_TRUE(ink::build_continuation_request("{not valid json", "hi", "", 1, &ok_bad).empty());
+        EXPECT_TRUE(!ok_bad);
+
+        std::vector<ink::HaProxyBackend> parsed;
+        std::string parse_err;
+        EXPECT_TRUE(ink::parse_ha_proxy_backends("127.0.0.1:8080, 127.0.0.1:8081", parsed, parse_err));
+        EXPECT_EQ(parsed.size(), (size_t)2);
+        EXPECT_EQ(parsed[0].host, std::string("127.0.0.1"));
+        EXPECT_EQ(parsed[0].port, 8080);
+        EXPECT_EQ(parsed[1].port, 8081);
+
+        ink::ha_proxy_detail::SseSpliceState st;
+        ink::ha_proxy_detail::inspect_sse_data_payload(
+            R"({"choices":[{"delta":{"reasoning":"step 1 "}}]})", 4096, st);
+        ink::ha_proxy_detail::inspect_sse_data_payload(
+            R"({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"tc1"}]}}]})", 4096, st);
+        EXPECT_EQ(st.accumulated_reasoning, std::string("step 1 "));
+        EXPECT_EQ(st.emitted_chunks, 1);
+        EXPECT_TRUE(st.saw_tool_calls);
+
+        ink::ha_proxy_detail::ParsedHttpRequest auth_req;
+        EXPECT_TRUE(!ink::ha_proxy_detail::check_proxy_auth(auth_req, "k-secret"));
+        auth_req.headers.emplace_back("Authorization", "Bearer k-secret");
+        EXPECT_TRUE(ink::ha_proxy_detail::check_proxy_auth(auth_req, "k-secret"));
+    });
+
+    run_test("ha_proxy_sse_stream_splicing_mid_stream_head_kill", []() {
+#ifdef _WIN32
+        ink::win32::ensure_winsock();
+#endif
+        auto make_listener = [](int& out_port) -> ink::socket_t {
+            ink::socket_t fd = ::socket(AF_INET, SOCK_STREAM, 0);
+            if (fd == ink::kInvalidSocket) return ink::kInvalidSocket;
+            int yes = 1;
+            ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&yes), sizeof(yes));
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            addr.sin_port = 0;
+            if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+                ink::ha_proxy_detail::close_socket_fd(fd);
+                return ink::kInvalidSocket;
+            }
+            if (::listen(fd, 16) != 0) {
+                ink::ha_proxy_detail::close_socket_fd(fd);
+                return ink::kInvalidSocket;
+            }
+            socklen_t len = sizeof(addr);
+            ::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len);
+            out_port = ntohs(addr.sin_port);
+            return fd;
+        };
+
+        auto read_http_req = [](ink::socket_t fd, std::string& req_line, std::string& body) -> bool {
+            std::string raw;
+            char buf[2048];
+            size_t hdr_end = std::string::npos;
+            while (hdr_end == std::string::npos && raw.size() < 65536) {
+                ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+                if (n <= 0) return false;
+                raw.append(buf, static_cast<size_t>(n));
+                hdr_end = raw.find("\r\n\r\n");
+            }
+            if (hdr_end == std::string::npos) return false;
+            size_t line_end = raw.find("\r\n");
+            req_line = raw.substr(0, line_end);
+            size_t cl = 0;
+            std::string hdrs = raw.substr(0, hdr_end);
+            for (size_t pos = 0; pos < hdrs.size(); ) {
+                size_t nl = hdrs.find("\r\n", pos);
+                std::string line = hdrs.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
+                pos = (nl == std::string::npos) ? hdrs.size() : nl + 2;
+                if (line.size() > 15 && ::strncasecmp(line.c_str(), "Content-Length:", 15) == 0) {
+                    cl = static_cast<size_t>(std::strtoull(line.c_str() + 15, nullptr, 10));
+                }
+            }
+            body = raw.substr(hdr_end + 4);
+            while (body.size() < cl) {
+                ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+                if (n <= 0) break;
+                body.append(buf, static_cast<size_t>(n));
+            }
+            return true;
+        };
+
+        auto send_str = [](ink::socket_t fd, const std::string& s) {
+            ink::ha_proxy_detail::send_all(fd, s);
+        };
+
+        auto http_request = [&](int port, const std::string& raw_req) -> std::string {
+            ink::socket_t fd = ::socket(AF_INET, SOCK_STREAM, 0);
+            if (fd == ink::kInvalidSocket) return {};
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            addr.sin_port = htons(static_cast<uint16_t>(port));
+            if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+                ink::ha_proxy_detail::close_socket_fd(fd);
+                return {};
+            }
+            send_str(fd, raw_req);
+            std::string resp;
+            char buf[4096];
+            while (true) {
+                ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+                if (n <= 0) break;
+                resp.append(buf, static_cast<size_t>(n));
+            }
+            ink::ha_proxy_detail::close_socket_fd(fd);
+            return resp;
+        };
+
+        int head0_port = 0, head1_port = 0;
+        ink::socket_t head0_listen = make_listener(head0_port);
+        ink::socket_t head1_listen = make_listener(head1_port);
+        EXPECT_TRUE(head0_listen != ink::kInvalidSocket && head1_listen != ink::kInvalidSocket);
+
+        std::atomic<bool> stop_mocks{false};
+        std::atomic<bool> head0_alive{true};
+        std::atomic<bool> head1_healthy{false};
+        std::mutex cont_mu;
+        std::string head1_received_body;
+
+        std::thread head0_thread([&]() {
+            while (!stop_mocks.load()) {
+                timeval tv{0, 50000};
+                fd_set rfds;
+                FD_ZERO(&rfds);
+                FD_SET(head0_listen, &rfds);
+                if (::select(static_cast<int>(head0_listen) + 1, &rfds, nullptr, nullptr, &tv) <= 0) continue;
+                ink::socket_t cfd = ::accept(head0_listen, nullptr, nullptr);
+                if (cfd == ink::kInvalidSocket) continue;
+                if (!head0_alive.load()) {
+                    ink::ha_proxy_detail::close_socket_fd(cfd);
+                    continue;
+                }
+                std::string rl, body;
+                if (read_http_req(cfd, rl, body)) {
+                    if (rl.find("GET /health ") == 0) {
+                        send_str(cfd, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}");
+                    } else if (rl.find("POST /v1/chat/completions ") == 0) {
+                        send_str(cfd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n");
+                        send_str(cfd, ": keepalive\n\n");
+                        send_str(cfd, "data: {\"id\":\"c0\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello \"},\"finish_reason\":null}]}\n\n");
+                        send_str(cfd, "data: {\"id\":\"c0\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"from \"},\"finish_reason\":null}]}\n\n");
+                        send_str(cfd, "data: {\"id\":\"c0\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Head0, \"},\"finish_reason\":null}]}\n\n");
+                        send_str(cfd, "data: {\"id\":\"c0\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"trunc");
+                        head0_alive.store(false);
+                        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+                        head1_healthy.store(true);
+                    }
+                }
+                ink::ha_proxy_detail::close_socket_fd(cfd);
+            }
+        });
+
+        std::thread head1_thread([&]() {
+            while (!stop_mocks.load()) {
+                timeval tv{0, 50000};
+                fd_set rfds;
+                FD_ZERO(&rfds);
+                FD_SET(head1_listen, &rfds);
+                if (::select(static_cast<int>(head1_listen) + 1, &rfds, nullptr, nullptr, &tv) <= 0) continue;
+                ink::socket_t cfd = ::accept(head1_listen, nullptr, nullptr);
+                if (cfd == ink::kInvalidSocket) continue;
+                std::string rl, body;
+                if (read_http_req(cfd, rl, body)) {
+                    if (rl.find("GET /health ") == 0) {
+                        if (head1_healthy.load()) {
+                            send_str(cfd, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}");
+                        } else {
+                            send_str(cfd, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        }
+                    } else if (rl.find("POST /v1/chat/completions ") == 0) {
+                        {
+                            std::lock_guard<std::mutex> lk(cont_mu);
+                            head1_received_body = body;
+                        }
+                        send_str(cfd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n");
+                        send_str(cfd, "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"continued \"},\"finish_reason\":null}]}\n\n");
+                        send_str(cfd, "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"by Head1!\"},\"finish_reason\":\"stop\"}]}\n\n");
+                        send_str(cfd, "data: [DONE]\n\n");
+                    }
+                }
+                ink::ha_proxy_detail::close_socket_fd(cfd);
+            }
+        });
+
+        struct MockCleanup {
+            std::atomic<bool>& stop_flag;
+            std::thread& t0;
+            std::thread& t1;
+            ink::socket_t& fd0;
+            ink::socket_t& fd1;
+            ~MockCleanup() {
+                stop_flag.store(true);
+                if (t0.joinable()) t0.join();
+                if (t1.joinable()) t1.join();
+                ink::ha_proxy_detail::close_socket_fd(fd0);
+                ink::ha_proxy_detail::close_socket_fd(fd1);
+            }
+        } cleanup{stop_mocks, head0_thread, head1_thread, head0_listen, head1_listen};
+
+        ink::HaProxyConfig cfg;
+        cfg.bind_host = "127.0.0.1";
+        cfg.port = 0;
+        cfg.backends = {{"127.0.0.1", head0_port}, {"127.0.0.1", head1_port}};
+        cfg.failover_timeout_ms = 5000;
+        cfg.health_interval_ms = 100;
+        cfg.probe_timeout_ms = 500;
+
+        ink::HaProxyServer proxy(cfg);
+        EXPECT_TRUE(proxy.start());
+        const int proxy_port = proxy.bound_port();
+        EXPECT_TRUE(proxy_port > 0);
+
+        const std::string req_body =
+            R"({"model":"qwen4","max_tokens":20,"stream":true,"messages":[{"role":"user","content":"Hi"}]})";
+        const std::string raw_req =
+            "POST /v1/chat/completions HTTP/1.1\r\n"
+            "Host: 127.0.0.1\r\n"
+            "Content-Type: application/json\r\n"
+            "Content-Length: " + std::to_string(req_body.size()) + "\r\n"
+            "Connection: close\r\n\r\n" + req_body;
+
+        const std::string resp = http_request(proxy_port, raw_req);
+        EXPECT_TRUE(resp.find("HTTP/1.1 200 OK") == 0);
+
+        std::string combined;
+        bool saw_done = false;
+        size_t pos = resp.find("\r\n\r\n");
+        EXPECT_TRUE(pos != std::string::npos);
+        if (pos != std::string::npos) {
+            std::string body = resp.substr(pos + 4);
+            size_t lp = 0;
+            while (lp < body.size()) {
+                size_t nl = body.find('\n', lp);
+                std::string line = body.substr(lp, nl == std::string::npos ? std::string::npos : nl - lp);
+                lp = (nl == std::string::npos) ? body.size() : nl + 1;
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                if (line.rfind("data: ", 0) == 0) {
+                    std::string payload = line.substr(6);
+                    if (payload == "[DONE]") {
+                        saw_done = true;
+                    } else {
+                        auto cj = json::parse(payload);
+                        if (cj["choices"].is_array() && !cj["choices"].arr.empty()) {
+                            const auto& d = cj["choices"].arr[0]["delta"];
+                            if (d.contains("content") && d["content"].is_string()) {
+                                combined += d["content"].as_str();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        EXPECT_EQ(combined, std::string("Hello from Head0, continued by Head1!"));
+        EXPECT_TRUE(saw_done);
+
+        {
+            std::lock_guard<std::mutex> lk(cont_mu);
+            EXPECT_TRUE(!head1_received_body.empty());
+            auto cj = json::parse(head1_received_body);
+            EXPECT_EQ(cj["max_tokens"].as_int(), 17);
+            EXPECT_EQ(cj["messages"].arr.size(), (size_t)2);
+            EXPECT_EQ(cj["messages"].arr[1]["role"].as_str(), std::string("assistant"));
+            EXPECT_EQ(cj["messages"].arr[1]["content"].as_str(), std::string("Hello from Head0, "));
+        }
+
+        const std::string status_resp = http_request(
+            proxy_port,
+            "GET /proxy/status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        size_t sp = status_resp.find("\r\n\r\n");
+        EXPECT_TRUE(sp != std::string::npos);
+        if (sp != std::string::npos) {
+            auto sj = json::parse(status_resp.substr(sp + 4));
+            EXPECT_EQ(sj["spliced_streams"].as_i64(), 1);
+            EXPECT_TRUE(sj["failover_count"].as_i64() >= 1);
+            EXPECT_EQ(sj["active_leader_idx"].as_int(), 1);
+        }
+
+        proxy.stop();
+    });
+
+    run_test("ha_proxy_non_streaming_failover_and_health", []() {
+#ifdef _WIN32
+        ink::win32::ensure_winsock();
+#endif
+        auto make_listener = [](int& out_port) -> ink::socket_t {
+            ink::socket_t fd = ::socket(AF_INET, SOCK_STREAM, 0);
+            if (fd == ink::kInvalidSocket) return ink::kInvalidSocket;
+            int yes = 1;
+            ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&yes), sizeof(yes));
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            addr.sin_port = 0;
+            if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+                ink::ha_proxy_detail::close_socket_fd(fd);
+                return ink::kInvalidSocket;
+            }
+            if (::listen(fd, 16) != 0) {
+                ink::ha_proxy_detail::close_socket_fd(fd);
+                return ink::kInvalidSocket;
+            }
+            socklen_t len = sizeof(addr);
+            ::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len);
+            out_port = ntohs(addr.sin_port);
+            return fd;
+        };
+
+        auto send_str = [](ink::socket_t fd, const std::string& s) {
+            ink::ha_proxy_detail::send_all(fd, s);
+        };
+
+        auto http_request = [&](int port, const std::string& raw_req) -> std::string {
+            ink::socket_t fd = ::socket(AF_INET, SOCK_STREAM, 0);
+            if (fd == ink::kInvalidSocket) return {};
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            addr.sin_port = htons(static_cast<uint16_t>(port));
+            if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+                ink::ha_proxy_detail::close_socket_fd(fd);
+                return {};
+            }
+            send_str(fd, raw_req);
+            std::string resp;
+            char buf[4096];
+            while (true) {
+                ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+                if (n <= 0) break;
+                resp.append(buf, static_cast<size_t>(n));
+            }
+            ink::ha_proxy_detail::close_socket_fd(fd);
+            return resp;
+        };
+
+        int dead_port = 0;
+        ink::socket_t dead_listen = make_listener(dead_port);
+        ink::ha_proxy_detail::close_socket_fd(dead_listen);
+
+        int head1_port = 0;
+        ink::socket_t head1_listen = make_listener(head1_port);
+        EXPECT_TRUE(head1_listen != ink::kInvalidSocket);
+
+        std::atomic<bool> stop_mock{false};
+        std::atomic<bool> head1_up{true};
+
+        std::thread head1_thread([&]() {
+            while (!stop_mock.load()) {
+                timeval tv{0, 50000};
+                fd_set rfds;
+                FD_ZERO(&rfds);
+                FD_SET(head1_listen, &rfds);
+                if (::select(static_cast<int>(head1_listen) + 1, &rfds, nullptr, nullptr, &tv) <= 0) continue;
+                ink::socket_t cfd = ::accept(head1_listen, nullptr, nullptr);
+                if (cfd == ink::kInvalidSocket) continue;
+                char buf[2048];
+                ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+                if (n > 0) {
+                    std::string req(buf, static_cast<size_t>(n));
+                    if (!head1_up.load()) {
+                        send_str(cfd, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    } else if (req.rfind("GET /health ", 0) == 0) {
+                        send_str(cfd, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}");
+                    } else if (req.rfind("GET /v1/models ", 0) == 0) {
+                        const std::string body = R"({"object":"list","data":[{"id":"head1-model"}]})";
+                        send_str(cfd, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                                          std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
+                    }
+                }
+                ink::ha_proxy_detail::close_socket_fd(cfd);
+            }
+        });
+
+        struct MockCleanup1 {
+            std::atomic<bool>& stop_flag;
+            std::thread& t1;
+            ink::socket_t& fd1;
+            ~MockCleanup1() {
+                stop_flag.store(true);
+                if (t1.joinable()) t1.join();
+                ink::ha_proxy_detail::close_socket_fd(fd1);
+            }
+        } cleanup{stop_mock, head1_thread, head1_listen};
+
+        ink::HaProxyConfig cfg;
+        cfg.bind_host = "127.0.0.1";
+        cfg.port = 0;
+        cfg.backends = {{"127.0.0.1", dead_port}, {"127.0.0.1", head1_port}};
+        cfg.failover_timeout_ms = 2000;
+        cfg.health_interval_ms = 100;
+        cfg.probe_timeout_ms = 300;
+
+        ink::HaProxyServer proxy(cfg);
+        EXPECT_TRUE(proxy.start());
+        const int proxy_port = proxy.bound_port();
+        EXPECT_TRUE(proxy_port > 0);
+
+        const std::string health_ok = http_request(
+            proxy_port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        EXPECT_TRUE(health_ok.find("HTTP/1.1 200 OK") == 0);
+
+        const std::string models_resp = http_request(
+            proxy_port, "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        EXPECT_TRUE(models_resp.find("HTTP/1.1 200 OK") == 0);
+        EXPECT_TRUE(models_resp.find("head1-model") != std::string::npos);
+
+        head1_up.store(false);
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        const std::string health_down = http_request(
+            proxy_port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        EXPECT_TRUE(health_down.find("HTTP/1.1 503") == 0);
+
+        proxy.stop();
     });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());

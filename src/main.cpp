@@ -22,6 +22,7 @@
 #endif
 #endif
 #include "cache_reclaim.hpp"
+#include "ha_proxy.hpp"
 #include "pp_comm.hpp"
 #include "auto_optimize.hpp"
 #include "ds_cold_moe.hpp"
@@ -1518,6 +1519,10 @@ int main(int argc, char** argv) {
     std::string tp_master = "127.0.0.1:29500";
     ink::PpConfig pp_cfg;
     bool pp_listen_host_explicit = false;
+    bool proxy_mode = false;
+    std::string proxy_backends_spec;
+    int proxy_failover_timeout_ms = 15000;
+    int proxy_health_interval_ms = 1000;
     std::string rank_cache_dir;
     std::vector<std::string> expert_peers;
     int expert_peer_deadline_ms = ink::kExpertPoolDefaultDeadlineMs;
@@ -1800,6 +1805,38 @@ int main(int argc, char** argv) {
         else if (a == "--pp-local-fallback") {
             pp_cfg.local_fallback = true;
         }
+        else if (a == "--proxy") {
+            proxy_mode = true;
+        }
+        else if (a == "--proxy-backends") {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Error: --proxy-backends requires <host:port,host:port,...>\n");
+                return 1;
+            }
+            proxy_backends_spec = argv[++i];
+        }
+        else if (a == "--proxy-failover-timeout-ms") {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Error: --proxy-failover-timeout-ms requires an integer in 500..120000\n");
+                return 1;
+            }
+            try { proxy_failover_timeout_ms = std::stoi(argv[++i]); } catch (...) { proxy_failover_timeout_ms = -1; }
+            if (proxy_failover_timeout_ms < 500 || proxy_failover_timeout_ms > 120000) {
+                fprintf(stderr, "Error: --proxy-failover-timeout-ms must be in 500..120000\n");
+                return 1;
+            }
+        }
+        else if (a == "--proxy-health-interval-ms") {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Error: --proxy-health-interval-ms requires an integer in 100..30000\n");
+                return 1;
+            }
+            try { proxy_health_interval_ms = std::stoi(argv[++i]); } catch (...) { proxy_health_interval_ms = -1; }
+            if (proxy_health_interval_ms < 100 || proxy_health_interval_ms > 30000) {
+                fprintf(stderr, "Error: --proxy-health-interval-ms must be in 100..30000\n");
+                return 1;
+            }
+        }
         else if (a == "--rank-cache" && i + 1 < argc) { rank_cache_dir = argv[++i]; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::RankCacheDir); }
         else if (a == "--cold-moe-pct" || a == "--cold-moe-cache-mb" || a == "--moe-nvme-dir" || a == "--hot-experts" || a == "--export-expert-profile") {
             std::string cm_err;
@@ -1964,6 +2001,10 @@ int main(int argc, char** argv) {
                     "  --pp-role <head|worker|tail> --pp-layers <start-end|auto> --pp-next <host:port> --pp-listen <[host:]port>\n"
                     "  --pp-timeout-ms <N>    Pipeline parallelism TCP timeout in ms (default: 5000)\n"
                     "  --pp-local-fallback    Allow PP head node to execute remaining layers locally on peer failure\n"
+                    "  --proxy                Run CPU-only stateless OpenAI-compatible HA failover & SSE stream-splicing proxy\n"
+                    "  --proxy-backends <list> Comma-separated cluster Head candidates (<host:port,host:port,...>)\n"
+                    "  --proxy-failover-timeout-ms <N> Max time to wait for backup Head mid-stream (default: 15000, 500..120000)\n"
+                    "  --proxy-health-interval-ms <N>  Background /health probe cadence in ms (default: 1000, 100..30000)\n"
                     "  --rank-cache <dir>     Pre-sharded per-rank weight cache directory for fast TP cold starts\n"
                     "  --rank-cache-max-gb N  Optional disk quota in GiB for .wgrc rank caches (0 = unlimited)\n"
                     "  --cold-moe-pct <0..50> Offload N%% of DeepSeek EXL3 MoE experts per layer to local NVMe (default: 0 = off)\n"
@@ -2155,6 +2196,20 @@ int main(int argc, char** argv) {
             ink::log_cache_reclaim_result("prune", ds_cold_moe.nvme_dir, r);
         }
         return 0;
+    }
+    if (proxy_mode) {
+        ink::HaProxyConfig proxy_cfg;
+        proxy_cfg.bind_host = bind_host;
+        proxy_cfg.port = port;
+        proxy_cfg.api_key = api_key;
+        proxy_cfg.failover_timeout_ms = proxy_failover_timeout_ms;
+        proxy_cfg.health_interval_ms = proxy_health_interval_ms;
+        std::string parse_err;
+        if (!ink::parse_ha_proxy_backends(proxy_backends_spec, proxy_cfg.backends, parse_err)) {
+            fprintf(stderr, "Error: --proxy requires valid --proxy-backends: %s\n", parse_err.c_str());
+            return 1;
+        }
+        return ink::run_ha_proxy_cli(std::move(proxy_cfg));
     }
 #if !defined(WARPGRID_NO_CUDA) && !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
     if (!ds_tp_worker_no_model && model_dir.empty()) {
