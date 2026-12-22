@@ -1961,4 +1961,88 @@ struct NemoChonkDf2PendingRollbacks {
     }
 };
 
+struct NemoChonkKeyResolver {
+    bool is_hf = false;
+    std::string hf_root;
+
+    template <typename HasFn>
+    static NemoChonkKeyResolver detect(HasFn&& has) {
+        NemoChonkKeyResolver r;
+        if (has("model.language_model.layers.0.attention_norm.weight")) {
+            r.is_hf = true;
+            r.hf_root = "model.language_model";
+        } else if (has("model.layers.0.attention_norm.weight")) {
+            r.is_hf = true;
+            r.hf_root = "model";
+        }
+        return r;
+    }
+
+    template <typename HasFn>
+    std::string embed_exl3_base(HasFn&& has) const {
+        if (is_hf && has(hf_root + ".embed_tokens.trellis")) {
+            return hf_root + ".embed_tokens";
+        }
+        if (has("model.language_model.embed_tokens.trellis")) {
+            return "model.language_model.embed_tokens";
+        }
+        if (has("model.embed_tokens.trellis")) {
+            return "model.embed_tokens";
+        }
+        return {};
+    }
+
+    template <typename HasFn>
+    std::string embed_weight(HasFn&& has) const {
+        if (has("tok_embeddings.weight")) return "tok_embeddings.weight";
+        if (has("mm_embeddings.tok_embeddings.weight")) return "mm_embeddings.tok_embeddings.weight";
+        if (is_hf && has(hf_root + ".embed_tokens.weight")) return hf_root + ".embed_tokens.weight";
+        if (has("model.language_model.embed_tokens.weight")) return "model.language_model.embed_tokens.weight";
+        if (has("model.embed_tokens.weight")) return "model.embed_tokens.weight";
+        return is_hf ? (hf_root + ".embed_tokens.weight") : "tok_embeddings.weight";
+    }
+
+    std::string final_read_logit() const {
+        return is_hf ? (hf_root + ".wide_residual_readout.read_logit") : "wide_residual_readout.read_logit";
+    }
+
+    std::string final_norm() const {
+        return is_hf ? (hf_root + ".norm.weight") : "norm.weight";
+    }
+
+    template <typename HasFn>
+    std::string lm_head_base(HasFn&& has) const {
+        return (has("output.weight") || has("output.trellis")) ? "output" : "lm_head";
+    }
+
+    std::string hf_layer_prefix(size_t block_idx) const {
+        return hf_root + ".layers." + std::to_string(block_idx);
+    }
+
+    std::string attn_prefix(size_t block_idx, int mixer_sublayer) const {
+        return is_hf ? (hf_layer_prefix(block_idx) + ".mixer") : ("layers." + std::to_string(mixer_sublayer) + ".attention");
+    }
+
+    std::string wq(const std::string& ap) const { return is_hf ? (ap + ".q_proj") : (ap + ".wq"); }
+    std::string wk(const std::string& ap) const { return is_hf ? (ap + ".k_proj") : (ap + ".wk"); }
+    std::string wv(const std::string& ap) const { return is_hf ? (ap + ".v_proj") : (ap + ".wv"); }
+    std::string wo(const std::string& ap) const { return is_hf ? (ap + ".o_proj") : (ap + ".wo"); }
+    std::string wo_gate(const std::string& ap) const { return is_hf ? (ap + ".o_gate_proj") : (ap + ".wo_gate"); }
+    std::string w_decay(const std::string& ap) const { return is_hf ? (ap + ".decay_proj") : (ap + ".w_decay"); }
+    std::string w_beta(const std::string& ap) const { return is_hf ? (ap + ".beta_proj") : (ap + ".w_beta"); }
+    std::string a_log(const std::string& ap) const { return is_hf ? (ap + ".A_log") : (ap + ".decay.A_log"); }
+    std::string dt_bias(const std::string& ap) const { return is_hf ? (ap + ".dt_bias") : (ap + ".decay.dt_bias"); }
+    std::string indexer_prefix(const std::string& ap) const { return is_hf ? (ap + ".indexer_") : (ap + ".indexer."); }
+
+    template <typename HasFn>
+    static bool mtp_is_hf(HasFn&& has) {
+        return has("mtp.fc.weight") || has("mtp.fc.trellis");
+    }
+
+    template <typename HasFn>
+    static bool has_mtp_weights(HasFn&& has) {
+        return mtp_is_hf(has) || has("mtp_linear.weight") || has("mtp_linear.trellis");
+    }
+};
+
 }

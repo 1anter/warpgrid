@@ -34285,6 +34285,118 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(html.find("id=\"pipeline-parallel-nodes-tbody\"") != std::string::npos);
         EXPECT_TRUE(html.find("function renderPipelineParallel(") != std::string::npos);
     });
+
+    run_test("nemochonk_tensor_key_resolution_mistral_and_hf", []() {
+        auto make_has = [](const std::vector<std::string>& keys) {
+            return [keys](const std::string& k) {
+                return std::find(keys.begin(), keys.end(), k) != keys.end();
+            };
+        };
+
+        {
+            auto has = make_has({
+                "tok_embeddings.weight",
+                "output.weight",
+                "layers.0.attention_norm.weight",
+                "mtp_linear.weight"
+            });
+            auto r = ink::NemoChonkKeyResolver::detect(has);
+            EXPECT_TRUE(!r.is_hf);
+            EXPECT_EQ(r.hf_root, std::string(""));
+            EXPECT_EQ(r.embed_exl3_base(has), std::string(""));
+            EXPECT_EQ(r.embed_weight(has), std::string("tok_embeddings.weight"));
+            EXPECT_EQ(r.final_read_logit(), std::string("wide_residual_readout.read_logit"));
+            EXPECT_EQ(r.final_norm(), std::string("norm.weight"));
+            EXPECT_EQ(r.lm_head_base(has), std::string("output"));
+            std::string ap = r.attn_prefix(2, 4);
+            EXPECT_EQ(ap, std::string("layers.4.attention"));
+            EXPECT_EQ(r.wq(ap), std::string("layers.4.attention.wq"));
+            EXPECT_EQ(r.wk(ap), std::string("layers.4.attention.wk"));
+            EXPECT_EQ(r.wv(ap), std::string("layers.4.attention.wv"));
+            EXPECT_EQ(r.wo(ap), std::string("layers.4.attention.wo"));
+            EXPECT_EQ(r.wo_gate(ap), std::string("layers.4.attention.wo_gate"));
+            EXPECT_EQ(r.w_decay(ap), std::string("layers.4.attention.w_decay"));
+            EXPECT_EQ(r.w_beta(ap), std::string("layers.4.attention.w_beta"));
+            EXPECT_EQ(r.a_log(ap), std::string("layers.4.attention.decay.A_log"));
+            EXPECT_EQ(r.dt_bias(ap), std::string("layers.4.attention.decay.dt_bias"));
+            EXPECT_EQ(r.indexer_prefix(ap), std::string("layers.4.attention.indexer."));
+            EXPECT_TRUE(!ink::NemoChonkKeyResolver::mtp_is_hf(has));
+            EXPECT_TRUE(ink::NemoChonkKeyResolver::has_mtp_weights(has));
+        }
+
+        {
+            auto has = make_has({
+                "mm_embeddings.tok_embeddings.weight",
+                "output.trellis",
+                "layers.0.attention_norm.weight"
+            });
+            auto r = ink::NemoChonkKeyResolver::detect(has);
+            EXPECT_TRUE(!r.is_hf);
+            EXPECT_EQ(r.embed_weight(has), std::string("mm_embeddings.tok_embeddings.weight"));
+            EXPECT_EQ(r.lm_head_base(has), std::string("output"));
+            EXPECT_TRUE(!ink::NemoChonkKeyResolver::has_mtp_weights(has));
+        }
+
+        {
+            auto has = make_has({
+                "model.language_model.layers.0.attention_norm.weight",
+                "model.language_model.embed_tokens.trellis",
+                "model.language_model.embed_tokens.signs",
+                "lm_head.trellis",
+                "mtp.fc.trellis"
+            });
+            auto r = ink::NemoChonkKeyResolver::detect(has);
+            EXPECT_TRUE(r.is_hf);
+            EXPECT_EQ(r.hf_root, std::string("model.language_model"));
+            EXPECT_EQ(r.embed_exl3_base(has), std::string("model.language_model.embed_tokens"));
+            EXPECT_EQ(r.final_read_logit(), std::string("model.language_model.wide_residual_readout.read_logit"));
+            EXPECT_EQ(r.final_norm(), std::string("model.language_model.norm.weight"));
+            EXPECT_EQ(r.lm_head_base(has), std::string("lm_head"));
+            EXPECT_EQ(r.hf_layer_prefix(5), std::string("model.language_model.layers.5"));
+            std::string ap = r.attn_prefix(5, 10);
+            EXPECT_EQ(ap, std::string("model.language_model.layers.5.mixer"));
+            EXPECT_EQ(r.wq(ap), std::string("model.language_model.layers.5.mixer.q_proj"));
+            EXPECT_EQ(r.wk(ap), std::string("model.language_model.layers.5.mixer.k_proj"));
+            EXPECT_EQ(r.wv(ap), std::string("model.language_model.layers.5.mixer.v_proj"));
+            EXPECT_EQ(r.wo(ap), std::string("model.language_model.layers.5.mixer.o_proj"));
+            EXPECT_EQ(r.wo_gate(ap), std::string("model.language_model.layers.5.mixer.o_gate_proj"));
+            EXPECT_EQ(r.w_decay(ap), std::string("model.language_model.layers.5.mixer.decay_proj"));
+            EXPECT_EQ(r.w_beta(ap), std::string("model.language_model.layers.5.mixer.beta_proj"));
+            EXPECT_EQ(r.a_log(ap), std::string("model.language_model.layers.5.mixer.A_log"));
+            EXPECT_EQ(r.dt_bias(ap), std::string("model.language_model.layers.5.mixer.dt_bias"));
+            EXPECT_EQ(r.indexer_prefix(ap), std::string("model.language_model.layers.5.mixer.indexer_"));
+            EXPECT_TRUE(ink::NemoChonkKeyResolver::mtp_is_hf(has));
+            EXPECT_TRUE(ink::NemoChonkKeyResolver::has_mtp_weights(has));
+        }
+
+        {
+            auto has = make_has({
+                "model.layers.0.attention_norm.weight",
+                "model.embed_tokens.weight",
+                "lm_head.weight"
+            });
+            auto r = ink::NemoChonkKeyResolver::detect(has);
+            EXPECT_TRUE(r.is_hf);
+            EXPECT_EQ(r.hf_root, std::string("model"));
+            EXPECT_EQ(r.embed_exl3_base(has), std::string(""));
+            EXPECT_EQ(r.embed_weight(has), std::string("model.embed_tokens.weight"));
+            EXPECT_EQ(r.final_read_logit(), std::string("model.wide_residual_readout.read_logit"));
+            EXPECT_EQ(r.final_norm(), std::string("model.norm.weight"));
+            EXPECT_EQ(r.lm_head_base(has), std::string("lm_head"));
+            EXPECT_EQ(r.hf_layer_prefix(3), std::string("model.layers.3"));
+            EXPECT_EQ(r.attn_prefix(3, 6), std::string("model.layers.3.mixer"));
+        }
+
+        {
+            auto has = make_has({
+                "model.layers.0.attention_norm.weight",
+                "model.embed_tokens.trellis",
+                "model.embed_tokens.signs"
+            });
+            auto r = ink::NemoChonkKeyResolver::detect(has);
+            EXPECT_EQ(r.embed_exl3_base(has), std::string("model.embed_tokens"));
+        }
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }
