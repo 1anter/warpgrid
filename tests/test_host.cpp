@@ -145,6 +145,7 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "../src/safetensors.hpp"
 #include "../src/sampling.hpp"
 #include "../src/dspark_sampled_chain.hpp"
+#include "../src/elastic_decode.hpp"
 #include "../src/ssd_prefix_cache.hpp"
 #include "../src/rank_cache.hpp"
 #include "../src/cache_reclaim.hpp"
@@ -32533,6 +32534,249 @@ int main(int argc, char** argv) {
             float emp = static_cast<float>(counts[v]) / static_cast<float>(trials);
             EXPECT_TRUE(std::fabs(emp - target_p[v]) < 0.01f);
         }
+    });
+    run_test("elastic_decode_tap_ring_wrap_flush_and_c1_c4_c1_parity", []() {
+        EXPECT_EQ(ink::mtp_tap_ring_bytes(16, 3072, true), 18874368u);
+        EXPECT_EQ(ink::mtp_tap_ring_bytes(16, 3072, false), 6291456u);
+
+        ink::MtpTapRingState ring;
+        ring.reset();
+        EXPECT_TRUE(ring.empty());
+        EXPECT_TRUE(!ring.needs_flush_before_push());
+
+        const int D = 8;
+        std::vector<uint16_t> fc((size_t)D * (size_t)(3 * D), 0u);
+        for (int i = 0; i < D; ++i) {
+            fc[(size_t)i * (size_t)(3 * D) + (size_t)i] = ink::nemochonk_f32_to_bf16_rn(0.25f);
+            fc[(size_t)i * (size_t)(3 * D) + (size_t)(D + i)] = ink::nemochonk_f32_to_bf16_rn(0.5f);
+        }
+
+        auto synth_row = [&](int pos, std::vector<uint16_t>& t0, std::vector<uint16_t>& t1, std::vector<uint16_t>& hf) {
+            t0.resize(D);
+            t1.resize(D);
+            hf.resize(D);
+            std::vector<uint16_t> r0(D), r1(D);
+            for (int d = 0; d < D; ++d) {
+                r0[(size_t)d] = ink::nemochonk_f32_to_bf16_rn(0.1f * (float)((pos * 3 + d) % 11) - 0.4f);
+                r1[(size_t)d] = ink::nemochonk_f32_to_bf16_rn(0.15f * (float)((pos * 5 + d) % 9) - 0.5f);
+                hf[(size_t)d] = ink::nemochonk_f32_to_bf16_rn(0.2f * (float)((pos * 7 + d) % 13) - 0.6f);
+            }
+            ink::nemochonk_eagle3_unit_rmsnorm_bf16(r0.data(), t0.data(), D, 1e-5f);
+            ink::nemochonk_eagle3_unit_rmsnorm_bf16(r1.data(), t1.data(), D, 1e-5f);
+        };
+
+        auto commit_hash = [&](int32_t tok, const std::vector<uint16_t>& prev_h) -> uint64_t {
+            uint64_t h = 1469598103934665603ULL ^ (uint64_t)(uint32_t)tok;
+            for (uint16_t v : prev_h) {
+                h = (h ^ (uint64_t)v) * 1099511628211ULL;
+            }
+            return h;
+        };
+
+        const int prefill_len = 6;
+        const int c4_plain_steps = 80;
+        std::vector<uint64_t> eager_kv((size_t)(prefill_len + c4_plain_steps), 0u);
+        std::vector<uint64_t> ring_kv((size_t)(prefill_len + c4_plain_steps), 0u);
+        std::vector<uint16_t> eager_last_h(D, 0u);
+        std::vector<uint16_t> ring_last_h(D, 0u);
+
+        for (int p = 0; p < prefill_len; ++p) {
+            std::vector<uint16_t> t0, t1, hf, fused(D);
+            synth_row(p, t0, t1, hf);
+            ink::nemochonk_eagle3_fuse_3tap_bf16(t0.data(), t1.data(), hf.data(), fc.data(), fused.data(), D, 1e-5f);
+            if (p > 0) {
+                eager_kv[(size_t)(p - 1)] = commit_hash(100 + p, eager_last_h);
+                ring_kv[(size_t)(p - 1)] = commit_hash(100 + p, ring_last_h);
+            }
+            eager_last_h = fused;
+            ring_last_h = fused;
+        }
+        ring.last_committed_pos = prefill_len - 1;
+
+        std::vector<std::vector<uint16_t>> ring_t0(ink::kMtpTapRingCap);
+        std::vector<std::vector<uint16_t>> ring_t1(ink::kMtpTapRingCap);
+        std::vector<std::vector<uint16_t>> ring_hf(ink::kMtpTapRingCap);
+        int flush_count = 0;
+
+        auto do_flush = [&]() {
+            ink::MtpTapRingFlushSegment segs[ink::kMtpTapRingCap];
+            int nseg = ring.plan_flush(segs, ink::kMtpTapRingCap);
+            if (nseg == 0) return;
+            ++flush_count;
+            for (int s = 0; s < nseg; ++s) {
+                const auto& seg = segs[s];
+                std::vector<std::vector<uint16_t>> fused_batch((size_t)seg.len, std::vector<uint16_t>(D, 0u));
+                for (int i = 0; i < seg.len; ++i) {
+                    int idx = seg.ring_start + i;
+                    ink::nemochonk_eagle3_fuse_3tap_bf16(
+                        ring_t0[(size_t)idx].data(), ring_t1[(size_t)idx].data(),
+                        ring_hf[(size_t)idx].data(), fc.data(), fused_batch[(size_t)i].data(), D, 1e-5f);
+                }
+                for (int i = 0; i < seg.len; ++i) {
+                    int idx = seg.ring_start + i;
+                    int32_t p = ring.positions[idx];
+                    if (p > 0) {
+                        const auto& prev_h = (i == 0) ? ring_last_h : fused_batch[(size_t)(i - 1)];
+                        ring_kv[(size_t)(p - 1)] = commit_hash(ring.tokens[idx], prev_h);
+                    }
+                }
+                ring_last_h = fused_batch[(size_t)(seg.len - 1)];
+            }
+            ring.mark_flushed();
+        };
+
+        for (int step = 0; step < c4_plain_steps; ++step) {
+            int p = prefill_len + step;
+            int32_t tok = 100 + p;
+            std::vector<uint16_t> t0, t1, hf, fused(D);
+            synth_row(p, t0, t1, hf);
+            ink::nemochonk_eagle3_fuse_3tap_bf16(t0.data(), t1.data(), hf.data(), fc.data(), fused.data(), D, 1e-5f);
+            eager_kv[(size_t)(p - 1)] = commit_hash(tok, eager_last_h);
+            eager_last_h = fused;
+
+            if (ring.needs_flush_before_push()) {
+                do_flush();
+            }
+            int slot_idx = ring.push_slot(tok, p);
+            EXPECT_TRUE(slot_idx >= 0 && slot_idx < ink::kMtpTapRingCap);
+            ring_t0[(size_t)slot_idx] = t0;
+            ring_t1[(size_t)slot_idx] = t1;
+            ring_hf[(size_t)slot_idx] = hf;
+        }
+        EXPECT_TRUE(flush_count >= 1);
+        do_flush();
+        EXPECT_TRUE(ring.empty());
+        EXPECT_EQ(ring.last_committed_pos, prefill_len + c4_plain_steps - 1);
+
+        for (int p = 0; p < prefill_len + c4_plain_steps - 1; ++p) {
+            EXPECT_EQ(ring_kv[(size_t)p], eager_kv[(size_t)p]);
+        }
+        for (int d = 0; d < D; ++d) {
+            EXPECT_EQ(ring_last_h[(size_t)d], eager_last_h[(size_t)d]);
+        }
+
+        ring.reset();
+        ring.head = 60;
+        for (int i = 0; i < 10; ++i) {
+            int idx = ring.push_slot(500 + i, 200 + i);
+            EXPECT_EQ(idx, (60 + i) % ink::kMtpTapRingCap);
+        }
+        ink::MtpTapRingFlushSegment wrap_segs[4];
+        int wrap_n = ring.plan_flush(wrap_segs, 4);
+        EXPECT_EQ(wrap_n, 2);
+        EXPECT_EQ(wrap_segs[0].ring_start, 60);
+        EXPECT_EQ(wrap_segs[0].len, 4);
+        EXPECT_EQ(wrap_segs[0].first_pos, 200);
+        EXPECT_EQ(wrap_segs[1].ring_start, 0);
+        EXPECT_EQ(wrap_segs[1].len, 6);
+        EXPECT_EQ(wrap_segs[1].first_pos, 204);
+    });
+    run_test("elastic_decode_solo_k_ema_adaptation_and_hysteresis", []() {
+        ink::ElasticSoloKController ctrl(3);
+        EXPECT_EQ(ctrl.current_k(), 3);
+        EXPECT_TRUE(!ctrl.is_paused());
+
+        ctrl.observe_spec_round(3, 0, 1, 28.0);
+        ctrl.observe_spec_round(3, 0, 1, 28.0);
+        EXPECT_EQ(ctrl.current_k(), 3);
+
+        for (int i = 0; i < 18 && !ctrl.is_paused(); ++i) {
+            int k = ctrl.current_k();
+            EXPECT_TRUE(k >= 1 && k <= 3);
+            ctrl.observe_spec_round(k, 0, 1, 25.0 + 2.0 * (double)k);
+        }
+        EXPECT_TRUE(ctrl.is_paused());
+        EXPECT_EQ(ctrl.current_k(), 0);
+        int cd1 = ctrl.pause_steps_remaining();
+        EXPECT_TRUE(cd1 >= ink::ElasticSoloKController::kMinPauseCooldown &&
+                    cd1 <= ink::ElasticSoloKController::kMaxPauseCooldown);
+
+        for (int i = 0; i < cd1; ++i) {
+            ctrl.observe_plain_step(20.0);
+        }
+        EXPECT_EQ(ctrl.current_k(), 1);
+        EXPECT_TRUE(!ctrl.is_paused());
+
+        ctrl.observe_spec_round(1, 0, 1, 26.0);
+        EXPECT_TRUE(ctrl.is_paused());
+        int cd2 = ctrl.pause_steps_remaining();
+        EXPECT_TRUE(cd2 > cd1 && cd2 <= ink::ElasticSoloKController::kMaxPauseCooldown);
+
+        for (int i = 0; i < cd2; ++i) {
+            ctrl.observe_plain_step(20.0);
+        }
+        EXPECT_EQ(ctrl.current_k(), 1);
+
+        for (int i = 0; i < 8; ++i) {
+            int k = ctrl.current_k();
+            ctrl.observe_spec_round(k, k, k + 1, 22.0 + 1.5 * (double)k);
+        }
+        EXPECT_EQ(ctrl.current_k(), 3);
+        EXPECT_TRUE(ctrl.ema_accept_rate() > 0.7);
+    });
+    run_test("elastic_decode_heterogeneous_packed_layout_and_rollback", []() {
+        std::vector<ink::HeterogeneousVerifySlotRequest> reqs = {
+            {0, 100, 3, 64, 4096, false, true},
+            {1, 250, 3, 64, 4096, true, true},
+            {2, 42,  1, 64, 4096, false, true},
+            {3, 512, 0, 64, 4096, false, true},
+        };
+        auto plan = ink::build_heterogeneous_packed_plan(reqs, 3, 64);
+        EXPECT_EQ(plan.batch_size, 4);
+        EXPECT_EQ(plan.total_rows, 8);
+        EXPECT_TRUE(plan.any_speculating);
+        EXPECT_EQ(plan.slot_k[0], 3);
+        EXPECT_EQ(plan.slot_k[1], 0);
+        EXPECT_EQ(plan.slot_k[2], 1);
+        EXPECT_EQ(plan.slot_k[3], 0);
+        EXPECT_EQ(plan.slot_lens[0], 4);
+        EXPECT_EQ(plan.slot_lens[1], 1);
+        EXPECT_EQ(plan.slot_lens[2], 2);
+        EXPECT_EQ(plan.slot_lens[3], 1);
+        EXPECT_EQ(plan.slot_offsets[0], 0);
+        EXPECT_EQ(plan.slot_offsets[1], 4);
+        EXPECT_EQ(plan.slot_offsets[2], 5);
+        EXPECT_EQ(plan.slot_offsets[3], 7);
+
+        const std::vector<int32_t> exp_slots = {0, 0, 0, 0, 1, 2, 2, 3};
+        const std::vector<int32_t> exp_pos = {100, 101, 102, 103, 250, 42, 43, 512};
+        EXPECT_EQ(plan.row_slots.size(), exp_slots.size());
+        EXPECT_EQ(plan.row_positions.size(), exp_pos.size());
+        for (size_t i = 0; i < exp_slots.size(); ++i) {
+            EXPECT_EQ(plan.row_slots[i], exp_slots[i]);
+            EXPECT_EQ(plan.row_positions[i], exp_pos[i]);
+        }
+
+        double state[4] = {1.0, 2.0, 3.0, 4.0};
+        double ckpt[4][4] = {};
+        double ref_state[4] = {1.0, 2.0, 3.0, 4.0};
+        const int emitted[4] = {2, 1, 2, 1};
+        for (int b = 0; b < 4; ++b) {
+            for (int t = 0; t < plan.slot_lens[b]; ++t) {
+                int row = plan.slot_offsets[b] + t;
+                double x = 0.01 * (double)(plan.row_positions[row] + 1);
+                state[b] = state[b] * 0.9 + x;
+                ckpt[b][t] = state[b];
+                if (t < emitted[b]) {
+                    ref_state[b] = ref_state[b] * 0.9 + x;
+                }
+            }
+            if (emitted[b] < plan.slot_lens[b]) {
+                state[b] = ckpt[b][emitted[b] - 1];
+            }
+        }
+        for (int b = 0; b < 4; ++b) {
+            EXPECT_TRUE(std::fabs(state[b] - ref_state[b]) < 1e-12);
+        }
+
+        std::vector<ink::HeterogeneousVerifySlotRequest> big_reqs;
+        for (int s = 0; s < 16; ++s) {
+            big_reqs.push_back({s, 100 + s * 10, 3, 64, 4096, false, true});
+        }
+        auto tight = ink::build_heterogeneous_packed_plan(big_reqs, 3, 24);
+        EXPECT_EQ(tight.batch_size, 16);
+        EXPECT_TRUE(tight.total_rows <= 24);
+        EXPECT_TRUE(tight.any_speculating);
     });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());

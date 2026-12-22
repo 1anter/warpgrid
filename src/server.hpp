@@ -1,4 +1,5 @@
 #pragma once
+#include "elastic_decode.hpp"
 #include "http_server_common.hpp"
 #include "json_schema_grammar.hpp"
 #include "loop_guard.hpp"
@@ -62,6 +63,36 @@ inline bool try_forward_verify_commit_draft_compat(
         (void)model; (void)h_verify_in; (void)T; (void)start_pos; (void)next_B;
         (void)h_verify_out; (void)h_next_drafts; (void)h_next_probs; (void)slot_id;
         return false;
+    }
+}
+
+template <typename M>
+inline bool supports_mtp_tap_ring_compat(const M& model) {
+    if constexpr (requires { { model.supports_mtp_tap_ring() } -> std::convertible_to<bool>; }) {
+        return model.supports_mtp_tap_ring();
+    } else {
+        (void)model;
+        return false;
+    }
+}
+
+template <typename M>
+inline bool supports_heterogeneous_batch_verify_compat(const M& model) {
+    if constexpr (requires { { model.supports_heterogeneous_batch_verify() } -> std::convertible_to<bool>; }) {
+        return model.supports_heterogeneous_batch_verify();
+    } else {
+        (void)model;
+        return false;
+    }
+}
+
+template <typename M>
+inline int max_packed_verify_tokens_compat(const M& model) {
+    if constexpr (requires { { model.max_packed_verify_tokens() } -> std::convertible_to<int>; }) {
+        return model.max_packed_verify_tokens();
+    } else {
+        (void)model;
+        return kSampledVerifyMaxRows;
     }
 }
 
@@ -139,6 +170,7 @@ class OpenAIServer : public HttpServerBase {
         std::atomic<int> spec_accepted{0};
         std::atomic<bool> used_dflash2{false};
         DFlash2BypassGuard df2_bypass_guard;
+        ElasticSoloKController elastic_k{kElasticMaxDraftK};
     };
 
     struct ReapDumpRequest {
@@ -1021,8 +1053,14 @@ class OpenAIServer : public HttpServerBase {
                     continue;
                 }
                 int ctx_rem = std::max(0, model_.max_seq_len - r->pos - 1);
+                const bool use_elastic_solo = !is_df2 && supports_mtp_tap_ring_compat(model_);
                 int cur_k = is_df2 ? std::min(model_.draft_k, ctx_rem)
-                                   : std::min(std::min(r->dyn_k, model_.draft_k), std::min(rem, ctx_rem));
+                                   : (use_elastic_solo
+                                          ? std::min({r->elastic_k.current_k(), model_.draft_k, rem, ctx_rem})
+                                          : std::min(std::min(r->dyn_k, model_.draft_k), std::min(rem, ctx_rem)));
+                if (use_elastic_solo && cur_k == 0) {
+                    skip_batched_spec = true;
+                }
                 if (cur_k >= 1) {
                 if constexpr (requires(ModelT& m, DFlash2TreeResult& t, int32_t* argmax, const int32_t* path, std::mt19937& g) {
                     { m.supports_mtp_tree() } -> std::convertible_to<bool>;
@@ -1381,11 +1419,18 @@ class OpenAIServer : public HttpServerBase {
                 r->spec_drafted.fetch_add(verify_k, std::memory_order_relaxed);
                 r->spec_accepted.fetch_add(acc, std::memory_order_relaxed);
                 if (is_df2) r->used_dflash2.store(true, std::memory_order_relaxed);
-                if (!is_df2 && verify_k > 0) {
-                    if (acc == verify_k && r->dyn_k < model_.draft_k) r->dyn_k++;
-                    else if (acc <= verify_k - 2 && r->dyn_k > 3) r->dyn_k--;
-                }
                 int emitted = std::min(acc + 1, std::max(1, rem));
+                if (!is_df2 && verify_k > 0) {
+                    if (use_elastic_solo) {
+                        double round_ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t_vcap0).count();
+                        r->elastic_k.observe_spec_round(verify_k, acc, emitted, round_ms);
+                        r->dyn_k = r->elastic_k.current_k();
+                    } else {
+                        if (acc == verify_k && r->dyn_k < model_.draft_k) r->dyn_k++;
+                        else if (acc <= verify_k - 2 && r->dyn_k > 3) r->dyn_k--;
+                    }
+                }
                 if (!chained && emitted < verify_k + 1) model_.rollback_conv_states(emitted);
                 if (use_inplace_cache && (r->images.empty() || !r->cache_keys.empty())) {
                     slot_inplace_hwm[r->slot_id] = std::max(slot_inplace_hwm[r->slot_id], r->pos + verify_k + 1);
@@ -1451,6 +1496,259 @@ class OpenAIServer : public HttpServerBase {
             // 3b. Batched DSpark speculative decode for B = 1..2 active sequences on DSpark slots (0..1)!
             if (!skip_batched_spec && can_run_batched_speculative((int)dec_indices.size(), model_.max_dspark_slots(), model_.draft_k)) {
                 int B = (int)dec_indices.size();
+                if constexpr (requires(ModelT& m, const int32_t* t, const int32_t* s, const int32_t* p, const int32_t* l, int b, int32_t* out, std::vector<float>& logits_out) {
+                    { m.supports_heterogeneous_batch_verify() } -> std::convertible_to<bool>;
+                    m.forward_batch_verify_ragged_greedy(t, s, p, l, b, out);
+                    m.forward_batch_verify_ragged_logits(t, s, p, l, b, logits_out);
+                }) {
+                if (model_.dflash2_dir.empty() && model_.supports_heterogeneous_batch_verify() && B <= kMaxDFlash2Slots) {
+                    for (int k = B - 1; k >= 0; --k) {
+                        if (active[dec_indices[k]]->cancelled.load(std::memory_order_relaxed)) {
+                            finish_active_at(dec_indices[k]);
+                            dec_indices.erase(dec_indices.begin() + k);
+                            for (size_t m = (size_t)k; m < dec_indices.size(); ++m) dec_indices[m]--;
+                        }
+                    }
+                    B = (int)dec_indices.size();
+                    if (B == 0) continue;
+                    std::vector<HeterogeneousVerifySlotRequest> h_reqs((size_t)B);
+                    bool any_stochastic = false;
+                    bool any_grammar = false;
+                    for (int b = 0; b < B; ++b) {
+                        auto& r = active[dec_indices[b]];
+                        bool gram_block = r->grammar_constraining() ||
+                                          (r->grammar_active() && r->last_tok == r->grammar->trigger_token_id());
+                        h_reqs[(size_t)b].slot_id = r->slot_id;
+                        h_reqs[(size_t)b].pos = r->pos;
+                        h_reqs[(size_t)b].desired_k = r->elastic_k.current_k();
+                        h_reqs[(size_t)b].rem_tokens = std::max(1, r->max_tokens - r->generated);
+                        h_reqs[(size_t)b].ctx_rem = std::max(0, model_.max_seq_len - r->pos - 1);
+                        h_reqs[(size_t)b].grammar_constraining = gram_block;
+                        h_reqs[(size_t)b].mtp_ready = can_use_speculative_slot(
+                            r->dspark_ready, model_.draft_k, r->slot_id,
+                            model_.max_dspark_slots(), r->cancelled, r->temperature);
+                        if (r->grammar_constraining()) any_grammar = true;
+                        if (r->temperature > 0.0f || r->think_tracker.may_trigger_within(model_.draft_k + 1) || r->dry_tracker.is_armed()) {
+                            any_stochastic = true;
+                        }
+                    }
+                    int max_k_slot = model_.effective_batch_draft_k(B, model_.draft_k, any_stochastic);
+                    int max_rows = std::min(kSampledVerifyMaxRows, max_packed_verify_tokens_compat(model_));
+                    auto plan = build_heterogeneous_packed_plan(h_reqs, max_k_slot, max_rows);
+                    if (plan.any_speculating) {
+                        bool blocks_ok = true;
+                        for (int b = 0; b < B; ++b) {
+                            auto& r = active[dec_indices[b]];
+                            if (!ensure_blocks(r->slot_id, r->pos + plan.slot_lens[(size_t)b])) {
+                                blocks_ok = false;
+                                break;
+                            }
+                        }
+                        if (blocks_ok) {
+                            int32_t drafts[kMaxDFlash2Slots][kMaxDraftTokens] = {};
+                            DraftTokenDist h_batch_q[kMaxDFlash2Slots * kMaxDraftTokens] = {};
+                            std::vector<std::vector<std::pair<double, int32_t>>> b_q_vecs[kMaxDFlash2Slots];
+                            const std::vector<std::vector<std::pair<double, int32_t>>>* b_q_ptrs[kMaxDFlash2Slots] = {};
+                            auto t_het0 = std::chrono::steady_clock::now();
+                            bool any_drafted = false;
+                            for (int b = 0; b < B; ++b) {
+                                int kb = plan.slot_k[(size_t)b];
+                                if (kb <= 0) continue;
+                                auto& r = active[dec_indices[b]];
+                                int got = 0;
+                                bool drafted_sampled = false;
+                                if constexpr (requires(ModelT& m, const DFlash2SelectParams& sp, int32_t* d, DraftTokenDist* q) {
+                                    { m.supports_mtp_sampled_draft() } -> std::convertible_to<bool>;
+                                    m.draft_mtp_sampled_tokens(0, 0, 1, sp, d, q, 0);
+                                }) {
+                                    if (r->temperature > 0.0f && model_.supports_mtp_sampled_draft() && !r->grammar_active()) {
+                                        DFlash2SelectParams sel_p{};
+                                        sel_p.inv_temp = 1.0f / r->temperature;
+                                        sel_p.top_p = r->top_p;
+                                        sel_p.top_k = r->top_k;
+                                        sel_p.min_p = r->min_p;
+                                        sel_p.softcap = model_.cfg.final_logit_softcapping;
+                                        sel_p.keyed_seed = (static_cast<uint64_t>(r->rng()) << 32) | static_cast<uint64_t>(r->rng());
+                                        got = model_.draft_mtp_sampled_tokens(
+                                            r->last_tok, r->pos, kb, sel_p, drafts[b],
+                                            h_batch_q + (size_t)b * kMaxDraftTokens, r->slot_id);
+                                        if (got > 0) {
+                                            b_q_vecs[b] = draft_token_dists_to_vec(h_batch_q + (size_t)b * kMaxDraftTokens, got);
+                                            b_q_ptrs[b] = &b_q_vecs[b];
+                                            drafted_sampled = true;
+                                        }
+                                    }
+                                }
+                                if (!drafted_sampled) {
+                                    got = try_draft_tokens_compat(model_, r->last_tok, r->pos, kb, drafts[b], r->slot_id);
+                                }
+                                if (got < 0) got = 0;
+                                if (got > kb) got = kb;
+                                if (r->grammar_active() && got > 0) {
+                                    int32_t trig = r->grammar->trigger_token_id();
+                                    for (int j = 0; j < got; ++j) {
+                                        if (drafts[b][j] == trig) {
+                                            got = 0;
+                                            break;
+                                        }
+                                    }
+                                }
+                                plan.slot_k[(size_t)b] = got;
+                                plan.slot_lens[(size_t)b] = got + 1;
+                                if (got > 0) any_drafted = true;
+                            }
+                            if (any_drafted) {
+                                int total_rows = 0;
+                                int32_t verify_in[kSampledVerifyMaxRows] = {};
+                                int32_t verify_out[kSampledVerifyMaxRows] = {};
+                                int32_t h_slots[kMaxDFlash2Slots] = {};
+                                int32_t h_pos[kMaxDFlash2Slots] = {};
+                                for (int b = 0; b < B; ++b) {
+                                    auto& r = active[dec_indices[b]];
+                                    plan.slot_offsets[(size_t)b] = total_rows;
+                                    h_slots[b] = r->slot_id;
+                                    h_pos[b] = r->pos;
+                                    verify_in[total_rows] = r->last_tok;
+                                    for (int j = 0; j < plan.slot_k[(size_t)b]; ++j) {
+                                        verify_in[total_rows + j + 1] = drafts[b][j];
+                                    }
+                                    if (!any_stochastic && plan.slot_k[(size_t)b] > 0 &&
+                                        r->dry_tracker.may_penalize_block(drafts[b], plan.slot_k[(size_t)b])) {
+                                        any_stochastic = true;
+                                    }
+                                    total_rows += plan.slot_lens[(size_t)b];
+                                }
+                                int min_pos = h_pos[0];
+                                for (int b = 1; b < B; ++b) min_pos = std::min(min_pos, h_pos[b]);
+                                int common_pages = use_inplace_cache ? 0
+                                    : compute_common_prefix_pages(slot_blocks, h_slots, B, min_pos, model_.cfg.rel_extent);
+                                model_.set_common_prefix_pages(common_pages);
+                                const bool use_logits_path = any_stochastic || any_grammar;
+                                if (!use_logits_path) {
+                                    model_.forward_batch_verify_ragged_greedy(
+                                        verify_in, h_slots, h_pos, plan.slot_lens.data(), B, verify_out);
+                                } else {
+                                    model_.forward_batch_verify_ragged_logits(
+                                        verify_in, h_slots, h_pos, plan.slot_lens.data(), B, verify_logits);
+                                }
+                                const size_t V = (size_t)model_.cfg.unpadded_vocab_size;
+                                double round_ms = std::chrono::duration<double, std::milli>(
+                                    std::chrono::steady_clock::now() - t_het0).count();
+                                int32_t c_counts[kMaxDFlash2Slots], c_starts[kMaxDFlash2Slots], c_slots[kMaxDFlash2Slots], c_aux_offs[kMaxDFlash2Slots];
+                                int32_t rb_lens[kMaxDFlash2Slots], rb_slots[kMaxDFlash2Slots];
+                                int c_n = 0;
+                                int rb_n = 0;
+                                std::vector<std::pair<int32_t, float>> dry_pens;
+                                for (int b = B - 1; b >= 0; --b) {
+                                    auto& r = active[dec_indices[b]];
+                                    const int kb = plan.slot_k[(size_t)b];
+                                    const int Lb = plan.slot_lens[(size_t)b];
+                                    const int off = plan.slot_offsets[(size_t)b];
+                                    int acc = 0;
+                                    int32_t next_tok = 0;
+                                    if (!use_logits_path) {
+                                        for (int j = 0; j < kb; ++j) {
+                                            if (verify_out[off + j] == drafts[b][j]) ++acc;
+                                            else break;
+                                        }
+                                        next_tok = verify_out[off + acc];
+                                    } else if (kb == 0) {
+                                        float* row_logits = verify_logits.data() + (size_t)off * V;
+                                        if (r->grammar_constraining()) {
+                                            r->grammar->apply_mask(row_logits, model_.cfg.unpadded_vocab_size);
+                                        }
+                                        float tb = r->think_tracker.end_message_bias();
+                                        int32_t btok = (tb > 0.0f) ? r->think_tracker.end_message_id : -1;
+                                        const std::vector<std::pair<int32_t, float>>* dp = nullptr;
+                                        if (r->dry_tracker.is_armed()) {
+                                            r->dry_tracker.compute_penalties(nullptr, 0, dry_pens);
+                                            if (!dry_pens.empty()) dp = &dry_pens;
+                                        }
+                                        next_tok = sample_token(
+                                            row_logits, model_.cfg.unpadded_vocab_size,
+                                            r->temperature, r->top_p, r->rng,
+                                            model_.cfg.final_logit_softcapping,
+                                            btok, tb, r->top_k, r->min_p, dp);
+                                    } else {
+                                        float* row_logits = verify_logits.data() + (size_t)off * V;
+                                        auto sr = speculative_verify_sequence(
+                                            row_logits, kb, model_.cfg.unpadded_vocab_size, drafts[b],
+                                            r->temperature, r->top_p, r->rng,
+                                            model_.cfg.final_logit_softcapping,
+                                            b_q_ptrs[b], &r->think_tracker, r->top_k, r->min_p, &r->dry_tracker);
+                                        acc = sr.accepted;
+                                        next_tok = sr.next_token;
+                                    }
+                                    int rem_b = r->max_tokens - r->generated;
+                                    int emitted = std::min(acc + 1, std::max(1, rem_b));
+                                    if (kb > 0) {
+                                        r->spec_steps.fetch_add(1, std::memory_order_relaxed);
+                                        r->spec_drafted.fetch_add(kb, std::memory_order_relaxed);
+                                        r->spec_accepted.fetch_add(acc, std::memory_order_relaxed);
+                                        r->elastic_k.observe_spec_round(kb, acc, emitted, round_ms);
+                                        r->dyn_k = r->elastic_k.current_k();
+                                    } else {
+                                        r->elastic_k.observe_plain_step(round_ms);
+                                        r->dyn_k = r->elastic_k.current_k();
+                                    }
+                                    if (emitted < Lb) {
+                                        rb_lens[rb_n] = emitted;
+                                        rb_slots[rb_n] = r->slot_id;
+                                        ++rb_n;
+                                    }
+                                    if (use_inplace_cache && (r->images.empty() || !r->cache_keys.empty())) {
+                                        slot_inplace_hwm[r->slot_id] = std::max(slot_inplace_hwm[r->slot_id], r->pos + Lb);
+                                        slot_inplace_toks[r->slot_id].insert(
+                                            slot_inplace_toks[r->slot_id].end(),
+                                            verify_in + off,
+                                            verify_in + off + emitted);
+                                    }
+                                    c_counts[c_n] = emitted;
+                                    c_starts[c_n] = r->pos;
+                                    c_slots[c_n] = r->slot_id;
+                                    c_aux_offs[c_n] = off;
+                                    ++c_n;
+                                    slot_dspark_written[r->slot_id] = r->pos + emitted;
+                                    bool done = false;
+                                    for (int j = 0; j < acc && !done && r->generated < r->max_tokens; ++j) {
+                                        r->think_tracker.on_token(drafts[b][j]);
+                                        r->dry_tracker.on_token(drafts[b][j]);
+                                        if (r->grammar) r->grammar->on_token(drafts[b][j]);
+                                        r->push_token(drafts[b][j]);
+                                        r->generated++;
+                                        if (tok_.is_stop_token(drafts[b][j])) done = true;
+                                    }
+                                    if (!done && r->generated < r->max_tokens) {
+                                        r->last_tok = next_tok;
+                                        r->think_tracker.on_token(r->last_tok);
+                                        r->dry_tracker.on_token(r->last_tok);
+                                        if (r->grammar) r->grammar->on_token(r->last_tok);
+                                        r->push_token(r->last_tok);
+                                        r->generated++;
+                                        if (tok_.is_stop_token(r->last_tok)) done = true;
+                                    }
+                                    r->pos += emitted;
+                                    publish_slot(r, kb > 0);
+                                    if (done || r->generated >= r->max_tokens || r->cancelled.load(std::memory_order_relaxed)) {
+                                        r->mark_done();
+                                        release_slot(r->slot_id);
+                                        active.erase(active.begin() + (ptrdiff_t)dec_indices[b]);
+                                    }
+                                }
+                                if (rb_n > 0) {
+                                    model_.rollback_conv_states_batch(rb_lens, rb_slots, rb_n);
+                                }
+                                if (c_n > 0) {
+                                    model_.commit_dspark_context_batch(c_counts, c_starts, c_slots, c_aux_offs, c_n);
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    skip_batched_spec = true;
+                }
+                }
+                if (!skip_batched_spec) {
                 bool all_ds = true;
                 bool any_stochastic = false;
                 int min_rem = 1000000;
@@ -1767,6 +2065,7 @@ class OpenAIServer : public HttpServerBase {
                     } // if (batch_k > 0)
                     }
                 }
+                }
             }
 
             // 4. Parallel continuous-batching decode step across ALL ready-to-decode sequences!
@@ -1800,12 +2099,13 @@ class OpenAIServer : public HttpServerBase {
                 std::vector<uint8_t> keep_ds(B, 0);
                 bool any_stochastic = false;
                 bool any_grammar = false;
+                const bool has_mtp_tap_ring = supports_mtp_tap_ring_compat(model_);
                 for (int b = 0; b < B; ++b) {
                     auto& r = active[batch_idx[b]];
                     keep_ds[b] = (!r->grammar_constraining() && r->dspark_ready && r->slot_id < model_.max_dspark_slots() && model_.draft_k > 0 &&
                                   B <= model_.max_batch_tokens &&
                                   slot_dspark_valid[r->slot_id] && slot_dspark_written[r->slot_id] == r->pos) ? 1 : 0;
-                    if (!keep_ds[b]) {
+                    if (!keep_ds[b] && !has_mtp_tap_ring) {
                         r->dspark_ready = false;
                         slot_dspark_valid[r->slot_id] = false;
                         slot_dspark_start[r->slot_id] = -1;
@@ -1886,11 +2186,20 @@ class OpenAIServer : public HttpServerBase {
                     if (keep_ds[b]) {
                         model_.commit_dspark_context(1, h_pos[b], h_slots[b], b);
                         slot_dspark_written[h_slots[b]] = h_pos[b] + 1;
+                    } else if (has_mtp_tap_ring) {
+                        slot_dspark_written[h_slots[b]] = h_pos[b] + 1;
+                    }
+                }
+                double plain_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t_plain0).count();
+                if (has_mtp_tap_ring) {
+                    for (int b = 0; b < B; ++b) {
+                        auto& r = active[batch_idx[b]];
+                        r->elastic_k.observe_plain_step(plain_ms);
+                        r->dyn_k = r->elastic_k.current_k();
                     }
                 }
                 if (B == 1 && !model_.dflash2_dir.empty()) {
-                    double plain_ms = std::chrono::duration<double, std::milli>(
-                        std::chrono::steady_clock::now() - t_plain0).count();
                     if (plain_ms >= 0.5) {
                         vcap_cost_tracker.observe(1, 1, h_pos[0], plain_ms, model_.tp_size);
                     }

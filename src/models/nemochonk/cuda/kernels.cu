@@ -3932,4 +3932,353 @@ void launch_nemochonk_map_ids_i32(
     nemochonk_map_ids_i32_kernel<<<(count + 255) / 256, 256, 0, stream>>>(ids, row_to_vocab, count);
 }
 
+namespace {
+
+__global__ void nemochonk_gdp_conv1d_silu_ragged_batch_kernel(
+    const __nv_bfloat16* __restrict__ x_in,
+    const __nv_bfloat16* __restrict__ w_conv,
+    __nv_bfloat16* const* __restrict__ conv_state_ptrs,
+    __nv_bfloat16* const* __restrict__ conv_ckpt_ptrs,
+    const int32_t* __restrict__ d_slots,
+    const int32_t* __restrict__ d_offsets,
+    const int32_t* __restrict__ d_lens,
+    __nv_bfloat16* __restrict__ x_out,
+    int C,
+    int kernel_size) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    const int b = blockIdx.y;
+    const int sid = d_slots[b];
+    const int off = d_offsets[b];
+    const int L = d_lens[b];
+    if (L <= 0) return;
+
+    const int state_len = kernel_size - 1;
+    const __nv_bfloat16* wc = w_conv + (int64_t)c * kernel_size;
+    __nv_bfloat16* st = conv_state_ptrs[sid] + (int64_t)c * state_len;
+    __nv_bfloat16* ckpt_base = conv_ckpt_ptrs ? conv_ckpt_ptrs[sid] : nullptr;
+
+    const float w0 = __bfloat162float(wc[0]);
+    const float w1 = __bfloat162float(wc[1]);
+    const float w2 = __bfloat162float(wc[2]);
+    const float w3 = __bfloat162float(wc[3]);
+
+    __nv_bfloat16 s0 = st[0];
+    __nv_bfloat16 s1 = st[1];
+    __nv_bfloat16 s2 = st[2];
+
+    for (int t = 0; t < L; ++t) {
+        const int row = off + t;
+        const __nv_bfloat16 xt = x_in[(int64_t)row * C + c];
+        const float acc = __bfloat162float(s0) * w0 +
+                          __bfloat162float(s1) * w1 +
+                          __bfloat162float(s2) * w2 +
+                          __bfloat162float(xt) * w3;
+        x_out[(int64_t)row * C + c] = __float2bfloat16(d_silu(acc));
+        s0 = s1;
+        s1 = s2;
+        s2 = xt;
+        if (ckpt_base && L > 1) {
+            __nv_bfloat16* ck = ckpt_base + ((int64_t)t * C + c) * state_len;
+            ck[0] = s0;
+            ck[1] = s1;
+            ck[2] = s2;
+        }
+    }
+    st[0] = s0;
+    st[1] = s1;
+    st[2] = s2;
+}
+
+__global__ void nemochonk_gdp_recurrence_ragged_batch_kernel(
+    const __nv_bfloat16* __restrict__ q,
+    const __nv_bfloat16* __restrict__ k,
+    const __nv_bfloat16* __restrict__ v,
+    const __nv_bfloat16* __restrict__ decay_in,
+    const __nv_bfloat16* __restrict__ beta_in,
+    const float* __restrict__ A_log,
+    const float* __restrict__ dt_bias,
+    float* const* __restrict__ ssm_state_ptrs,
+    float* const* __restrict__ ssm_ckpt_ptrs,
+    const int32_t* __restrict__ d_slots,
+    const int32_t* __restrict__ d_offsets,
+    const int32_t* __restrict__ d_lens,
+    __nv_bfloat16* __restrict__ out,
+    int n_heads,
+    int d_k,
+    int d_v,
+    int num_householder,
+    bool has_lower_bound,
+    float lower_bound) {
+    const int h = blockIdx.x;
+    const int b = blockIdx.y;
+    if (h >= n_heads) return;
+    const int sid = d_slots[b];
+    const int off = d_offsets[b];
+    const int L = d_lens[b];
+    if (L <= 0) return;
+
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+
+    __shared__ float s_q[128];
+    __shared__ float s_k[4][128];
+    __shared__ float s_v[4][64];
+    __shared__ float s_beta[4];
+    __shared__ float s_decay_mult;
+    __shared__ float s_red[32];
+
+    float* S_h = ssm_state_ptrs[sid] + (int64_t)h * d_v * d_k;
+    float* ckpt_base = ssm_ckpt_ptrs ? ssm_ckpt_ptrs[sid] : nullptr;
+    float s_reg[8][4];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        int r = warp + i * 8;
+        if (r < d_v) {
+            float4 fv = reinterpret_cast<const float4*>(S_h + (int64_t)r * d_k)[lane];
+            s_reg[i][0] = fv.x;
+            s_reg[i][1] = fv.y;
+            s_reg[i][2] = fv.z;
+            s_reg[i][3] = fv.w;
+        }
+    }
+
+    const float a_exp = expf(A_log[h]);
+    const float dt_b = dt_bias[h];
+    const float inv_sqrt_dk = rsqrtf((float)d_k);
+
+    for (int t = 0; t < L; ++t) {
+        const int row = off + t;
+        if (threadIdx.x == 0) {
+            float dec = __bfloat162float(decay_in[(int64_t)row * n_heads + h]);
+            float g = -a_exp * d_softplus(dec + dt_b);
+            if (has_lower_bound && g < lower_bound) g = lower_bound;
+            s_decay_mult = expf(g);
+            for (int j = 0; j < num_householder; ++j) {
+                float bv = __bfloat162float(beta_in[((int64_t)row * n_heads + h) * num_householder + j]);
+                s_beta[j] = d_sigmoid(bv);
+            }
+        }
+        if (threadIdx.x < d_k) {
+            s_q[threadIdx.x] = __bfloat162float(q[((int64_t)row * n_heads + h) * d_k + threadIdx.x]);
+        }
+        __syncthreads();
+
+        float q_sq = (threadIdx.x < d_k) ? (s_q[threadIdx.x] * s_q[threadIdx.x]) : 0.0f;
+        float q_norm = sqrtf(block_sum(q_sq, s_red)) + 1e-6f;
+        if (threadIdx.x < d_k) s_q[threadIdx.x] /= q_norm;
+
+        for (int j = 0; j < num_householder; ++j) {
+            if (threadIdx.x < d_k) {
+                s_k[j][threadIdx.x] = __bfloat162float(
+                    k[(((int64_t)row * n_heads + h) * num_householder + j) * d_k + threadIdx.x]);
+            }
+            if (threadIdx.x < d_v) {
+                s_v[j][threadIdx.x] = __bfloat162float(
+                    v[(((int64_t)row * n_heads + h) * num_householder + j) * d_v + threadIdx.x]);
+            }
+            __syncthreads();
+            float k_sq = (threadIdx.x < d_k) ? (s_k[j][threadIdx.x] * s_k[j][threadIdx.x]) : 0.0f;
+            float k_norm = sqrtf(block_sum(k_sq, s_red)) + 1e-6f;
+            if (threadIdx.x < d_k) s_k[j][threadIdx.x] /= k_norm;
+        }
+        __syncthreads();
+
+        float dm = s_decay_mult;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            s_reg[i][0] *= dm;
+            s_reg[i][1] *= dm;
+            s_reg[i][2] *= dm;
+            s_reg[i][3] *= dm;
+        }
+
+        int c0 = lane * 4;
+        for (int j = 0; j < num_householder; ++j) {
+            float k0 = s_k[j][c0 + 0];
+            float k1 = s_k[j][c0 + 1];
+            float k2 = s_k[j][c0 + 2];
+            float k3 = s_k[j][c0 + 3];
+            float bj = s_beta[j];
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                int r = warp + i * 8;
+                if (r < d_v) {
+                    float dot = s_reg[i][0] * k0 + s_reg[i][1] * k1 + s_reg[i][2] * k2 + s_reg[i][3] * k3;
+                    dot = warp_sum(dot);
+                    float err = bj * (s_v[j][r] - dot);
+                    s_reg[i][0] = fmaf(err, k0, s_reg[i][0]);
+                    s_reg[i][1] = fmaf(err, k1, s_reg[i][1]);
+                    s_reg[i][2] = fmaf(err, k2, s_reg[i][2]);
+                    s_reg[i][3] = fmaf(err, k3, s_reg[i][3]);
+                }
+            }
+        }
+
+        float q0 = s_q[c0 + 0];
+        float q1 = s_q[c0 + 1];
+        float q2 = s_q[c0 + 2];
+        float q3 = s_q[c0 + 3];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            int r = warp + i * 8;
+            if (r < d_v) {
+                float dot = s_reg[i][0] * q0 + s_reg[i][1] * q1 + s_reg[i][2] * q2 + s_reg[i][3] * q3;
+                dot = warp_sum(dot);
+                if (lane == 0) {
+                    out[((int64_t)row * n_heads + h) * d_v + r] = __float2bfloat16(dot * inv_sqrt_dk);
+                }
+            }
+        }
+        if (ckpt_base && L > 1) {
+            float* C_h = ckpt_base + ((int64_t)t * n_heads + h) * d_v * d_k;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                int r = warp + i * 8;
+                if (r < d_v) {
+                    float4 fv = make_float4(s_reg[i][0], s_reg[i][1], s_reg[i][2], s_reg[i][3]);
+                    reinterpret_cast<float4*>(C_h + (int64_t)r * d_k)[lane] = fv;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        int r = warp + i * 8;
+        if (r < d_v) {
+            float4 fv = make_float4(s_reg[i][0], s_reg[i][1], s_reg[i][2], s_reg[i][3]);
+            reinterpret_cast<float4*>(S_h + (int64_t)r * d_k)[lane] = fv;
+        }
+    }
+}
+
+__global__ void nemochonk_mtp_tap_ring_push_batch_kernel(
+    const __nv_bfloat16* __restrict__ d_e3_taps,
+    const __nv_bfloat16* __restrict__ d_h_final,
+    __nv_bfloat16* const* __restrict__ d_ring_ptrs,
+    const int32_t* __restrict__ d_slots,
+    const int32_t* __restrict__ d_write_indices,
+    int D,
+    bool has_3tap) {
+    const int b = blockIdx.x;
+    const int widx = d_write_indices[b];
+    if (widx < 0) return;
+    const int sid = d_slots[b];
+    __nv_bfloat16* ring = d_ring_ptrs[sid];
+    if (!ring) return;
+    if (has_3tap) {
+        const __nv_bfloat16* src_t = d_e3_taps + static_cast<size_t>(b) * 3u * static_cast<size_t>(D);
+        const __nv_bfloat16* src_h = d_h_final + static_cast<size_t>(b) * static_cast<size_t>(D);
+        __nv_bfloat16* dst = ring + static_cast<size_t>(widx) * 3u * static_cast<size_t>(D);
+        for (int d = threadIdx.x; d < D; d += blockDim.x) {
+            dst[d] = src_t[d];
+            dst[D + d] = src_t[D + d];
+            dst[2 * D + d] = src_h[d];
+        }
+    } else {
+        const __nv_bfloat16* src_h = d_h_final + static_cast<size_t>(b) * static_cast<size_t>(D);
+        __nv_bfloat16* dst = ring + static_cast<size_t>(widx) * static_cast<size_t>(D);
+        for (int d = threadIdx.x; d < D; d += blockDim.x) {
+            dst[d] = src_h[d];
+        }
+    }
+}
+
+__global__ void nemochonk_mtp_tap_ring_extract_h_kernel(
+    const __nv_bfloat16* __restrict__ d_ring_base,
+    __nv_bfloat16* __restrict__ d_out_h,
+    int ring_start,
+    int D,
+    bool has_3tap) {
+    const int t = blockIdx.x;
+    const size_t stride = has_3tap ? (3u * static_cast<size_t>(D)) : static_cast<size_t>(D);
+    const size_t h_off = has_3tap ? (2u * static_cast<size_t>(D)) : 0u;
+    const __nv_bfloat16* src = d_ring_base + static_cast<size_t>(ring_start + t) * stride + h_off;
+    __nv_bfloat16* dst = d_out_h + static_cast<size_t>(t) * static_cast<size_t>(D);
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        dst[d] = src[d];
+    }
+}
+
+}
+
+void launch_nemochonk_gdp_conv1d_silu_ragged_batch(
+    const __nv_bfloat16* x_in,
+    const __nv_bfloat16* w_conv,
+    __nv_bfloat16* const* conv_state_ptrs,
+    __nv_bfloat16* const* conv_ckpt_ptrs,
+    const int32_t* d_slots,
+    const int32_t* d_offsets,
+    const int32_t* d_lens,
+    __nv_bfloat16* x_out,
+    int B,
+    int C,
+    int kernel_size,
+    cudaStream_t stream) {
+    if (B <= 0 || C <= 0) return;
+    dim3 grid((C + 255) / 256, B);
+    nemochonk_gdp_conv1d_silu_ragged_batch_kernel<<<grid, 256, 0, stream>>>(
+        x_in, w_conv, conv_state_ptrs, conv_ckpt_ptrs, d_slots, d_offsets, d_lens, x_out, C, kernel_size);
+}
+
+void launch_nemochonk_gdp_recurrence_ragged_batch(
+    const __nv_bfloat16* q,
+    const __nv_bfloat16* k,
+    const __nv_bfloat16* v,
+    const __nv_bfloat16* decay_in,
+    const __nv_bfloat16* beta_in,
+    const float* A_log,
+    const float* dt_bias,
+    float* const* ssm_state_ptrs,
+    float* const* ssm_ckpt_ptrs,
+    const int32_t* d_slots,
+    const int32_t* d_offsets,
+    const int32_t* d_lens,
+    __nv_bfloat16* out,
+    int B,
+    int n_heads,
+    int d_k,
+    int d_v,
+    int num_householder,
+    bool has_lower_bound,
+    float lower_bound,
+    cudaStream_t stream) {
+    if (B <= 0 || n_heads <= 0) return;
+    dim3 grid(n_heads, B);
+    nemochonk_gdp_recurrence_ragged_batch_kernel<<<grid, 256, 0, stream>>>(
+        q, k, v, decay_in, beta_in, A_log, dt_bias, ssm_state_ptrs, ssm_ckpt_ptrs,
+        d_slots, d_offsets, d_lens, out,
+        n_heads, d_k, d_v, num_householder, has_lower_bound, lower_bound);
+}
+
+void launch_nemochonk_mtp_tap_ring_push_batch(
+    const __nv_bfloat16* d_e3_taps,
+    const __nv_bfloat16* d_h_final,
+    __nv_bfloat16* const* d_ring_ptrs,
+    const int32_t* d_slots,
+    const int32_t* d_write_indices,
+    int B,
+    int D,
+    bool has_3tap,
+    cudaStream_t stream) {
+    if (B <= 0 || D <= 0) return;
+    nemochonk_mtp_tap_ring_push_batch_kernel<<<B, 256, 0, stream>>>(
+        d_e3_taps, d_h_final, d_ring_ptrs, d_slots, d_write_indices, D, has_3tap);
+}
+
+void launch_nemochonk_mtp_tap_ring_extract_h(
+    const __nv_bfloat16* d_ring_base,
+    __nv_bfloat16* d_out_h,
+    int ring_start,
+    int N,
+    int D,
+    bool has_3tap,
+    cudaStream_t stream) {
+    if (N <= 0 || D <= 0) return;
+    nemochonk_mtp_tap_ring_extract_h_kernel<<<N, 256, 0, stream>>>(
+        d_ring_base, d_out_h, ring_start, D, has_3tap);
+}
+
 }
