@@ -26,6 +26,8 @@ public:
     int num_snapshots = 0;
     int inplace_max_trunc_ = 0;
     int tp_size = 1;
+    int tp_rank = 0;
+    std::string tp_master;
     int draft_k = 0;
     bool spec_ngram = false;
     bool profile_stages = false;

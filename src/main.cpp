@@ -1410,8 +1410,9 @@ int main(int argc, char** argv) {
             ++i;
         }
         else if (a == "--pp-layers") {
-            if (i + 1 >= argc || !ink::parse_pp_layer_range(argv[i + 1], pp_cfg.layer_start, pp_cfg.layer_end)) {
-                fprintf(stderr, "Error: --pp-layers requires <start-end> (e.g. 0-23)\n");
+            if (i + 1 >= argc ||
+                !ink::parse_pp_layer_spec(argv[i + 1], pp_cfg.layer_start, pp_cfg.layer_end, pp_cfg.auto_layers)) {
+                fprintf(stderr, "Error: --pp-layers requires <start-end> (e.g. 0-23) or auto\n");
                 return 1;
             }
             ++i;
@@ -1605,7 +1606,7 @@ int main(int argc, char** argv) {
                     "  --expert-peer-deadline-ms <N>  Per-layer Expert Pool RPC deadline in ms before local failover (default: 20)\n"
                     "  --expert-bank-serve <port> Start stateless Expert Pool bank server on <port> for this model\n"
                     "  --expert-bank-layers <start-end>  Optional layer range served by --expert-bank-serve (default: all layers)\n"
-                    "  --pp-role <head|worker|tail> --pp-layers <start-end> --pp-next <host:port> --pp-listen <port>\n"
+                    "  --pp-role <head|worker|tail> --pp-layers <start-end|auto> --pp-next <host:port> --pp-listen <port>\n"
                     "  --pp-timeout-ms <N>    Pipeline parallelism TCP timeout in ms (default: 5000)\n"
                     "  --pp-local-fallback    Allow PP head node to execute remaining layers locally on peer failure\n"
                     "  --rank-cache <dir>     Pre-sharded per-rank weight cache directory for fast TP cold starts\n"
@@ -1734,8 +1735,8 @@ int main(int argc, char** argv) {
     }
 
     if (pp_cfg.enabled()) {
-        if (pp_cfg.layer_end < pp_cfg.layer_start) {
-            fprintf(stderr, "Error: --pp-role requires --pp-layers <start-end>\n");
+        if (!pp_cfg.auto_layers && pp_cfg.layer_end < pp_cfg.layer_start) {
+            fprintf(stderr, "Error: --pp-role requires --pp-layers <start-end|auto>\n");
             return 1;
         }
         if ((pp_cfg.role == ink::PpRole::Head || pp_cfg.role == ink::PpRole::Worker) &&
@@ -3170,6 +3171,9 @@ int main(int argc, char** argv) {
             tok.set_chat_template(ink::Tokenizer::ChatTemplate::MuseGlimmer);
 
             ink::MuseGlimmerModel mgmodel;
+            mgmodel.tp_size = tp_size;
+            mgmodel.tp_rank = tp_rank;
+            mgmodel.tp_master = tp_master;
 #if defined(WARPGRID_ROCM)
             mgmodel.use_hip_graph = !no_graph;
 #else
@@ -3180,12 +3184,18 @@ int main(int argc, char** argv) {
             mgmodel.draft_k = (draft_k > 0) ? draft_k : (!dflash2_dir.empty() ? 3 : (spec_ngram ? 5 : 0));
             if (pp_cfg.enabled()) {
                 pp_cfg.listen_host = bind_host;
+                pp_cfg.tp_size = static_cast<uint32_t>(std::max(1, tp_size));
                 mgmodel.pp_cfg = pp_cfg;
             }
             int mg_chunk = max_chunk_explicit ? max_chunk : 2048;
             mgmodel.load(model_dir, max_seq, mg_chunk, max_slots);
+            if (tp_size > 1 && tp_rank > 0) {
+                mgmodel.run_tp_worker_loop();
+                return 0;
+            }
             if (pp_cfg.role == ink::PpRole::Worker || pp_cfg.role == ink::PpRole::Tail) {
                 mgmodel.run_pp_worker_loop();
+                mgmodel.shutdown_tp_workers();
                 return 0;
             }
 
@@ -3206,6 +3216,7 @@ int main(int argc, char** argv) {
                 printf("Prefill %d tokens (chunk=%d): %.3f s -> %.1f tok/s, KV %.1f MB\n",
                        bench_prefill, mgmodel.max_batch_tokens, s, bench_prefill / s,
                        mgmodel.kv_bytes_allocated() / 1e6);
+                mgmodel.shutdown_tp_workers();
                 return 0;
             }
 
@@ -3328,6 +3339,7 @@ int main(int argc, char** argv) {
                     printf("Decode (%d tok): %.1f ms (%.1f tok/s)\n", gen_steps, ds * 1e3, gen_steps / std::max(ds, 1e-9));
                 }
                 printf("Output: %s\n", text.c_str());
+                mgmodel.shutdown_tp_workers();
                 return 0;
             }
 
@@ -3351,6 +3363,7 @@ int main(int argc, char** argv) {
             }
             ink::SignalShutdownGuard sig_guard(server);
             server.run();
+            mgmodel.shutdown_tp_workers();
             return 0;
         }
 #endif
@@ -3361,6 +3374,9 @@ int main(int argc, char** argv) {
             tok.set_chat_template(ink::Tokenizer::ChatTemplate::MuseGlimmer);
 
             ink::MuseGlimmerModel mgmodel;
+            mgmodel.tp_size = tp_size;
+            mgmodel.tp_rank = tp_rank;
+            mgmodel.tp_master = tp_master;
 #if defined(WARPGRID_ROCM)
             mgmodel.use_hip_graph = !no_graph;
 #elif !defined(WARPGRID_METAL)
@@ -3376,6 +3392,7 @@ int main(int argc, char** argv) {
             }
             if (pp_cfg.enabled()) {
                 pp_cfg.listen_host = bind_host;
+                pp_cfg.tp_size = static_cast<uint32_t>(std::max(1, tp_size));
                 mgmodel.pp_cfg = pp_cfg;
             }
 #if defined(WARPGRID_METAL)
@@ -3384,8 +3401,13 @@ int main(int argc, char** argv) {
             int mg_chunk = max_chunk_explicit ? max_chunk : 1024;
 #endif
             mgmodel.load(model_dir, max_seq, mg_chunk, max_slots);
+            if (tp_size > 1 && tp_rank > 0) {
+                mgmodel.run_tp_worker_loop();
+                return 0;
+            }
             if (pp_cfg.role == ink::PpRole::Worker || pp_cfg.role == ink::PpRole::Tail) {
                 mgmodel.run_pp_worker_loop();
+                mgmodel.shutdown_tp_workers();
                 return 0;
             }
 
@@ -3406,6 +3428,7 @@ int main(int argc, char** argv) {
                 printf("Prefill %d tokens (chunk=%d): %.3f s -> %.1f tok/s, KV %.1f MB\n",
                        bench_prefill, mgmodel.max_batch_tokens, s, bench_prefill / s,
                        mgmodel.kv_bytes_allocated() / 1e6);
+                mgmodel.shutdown_tp_workers();
                 return 0;
             }
 
@@ -3515,6 +3538,7 @@ int main(int argc, char** argv) {
                     printf("Decode (%d tok): %.1f ms (%.1f tok/s)\n", gen_steps, ds * 1e3, gen_steps / std::max(ds, 1e-9));
                 }
                 printf("Output: %s\n", text.c_str());
+                mgmodel.shutdown_tp_workers();
                 return 0;
             }
 
@@ -3538,6 +3562,7 @@ int main(int argc, char** argv) {
             }
             ink::SignalShutdownGuard sig_guard(server);
             server.run();
+            mgmodel.shutdown_tp_workers();
             return 0;
         }
 #endif // !WARPGRID_NO_CUDA

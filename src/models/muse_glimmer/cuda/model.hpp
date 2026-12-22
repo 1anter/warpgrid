@@ -1,4 +1,5 @@
 #pragma once
+#include "ds_tp_comm.hpp"
 #include "models/muse_glimmer/config.hpp"
 #include "models/muse_glimmer/cuda/dflash2.hpp"
 #include "models/muse_glimmer/cuda/kernels.cuh"
@@ -86,6 +87,17 @@ public:
     int num_snapshots = 0;
     int inplace_max_trunc_ = 0;
     int tp_size = 1;
+    int tp_rank = 0;
+    std::string tp_master;
+    DsTpNcclComm tp_comm;
+    bool tp_workers_shutdown_ = false;
+    bool tp_failed_over_ = false;
+    int tp_q_heads_ = 0;
+    int tp_q_head_start_ = 0;
+    int tp_kv_heads_ = 0;
+    int tp_kv_head_start_ = 0;
+    int tp_inter_local_ = 0;
+    int tp_inter_start_ = 0;
     int draft_k = 0;
     bool spec_ngram = false;
     std::string dflash2_dir;
@@ -277,14 +289,43 @@ public:
     void reset_profile();
     void print_profile();
     void print_loop_stats() const {}
-    void run_tp_worker_loop() {}
-    void shutdown_tp_workers() {}
+    void run_tp_worker_loop();
+    void shutdown_tp_workers();
     void run_pp_worker_loop();
 
 private:
+    enum class MgTpOp : int32_t {
+        Shutdown = 0,
+        ResetCache = 1,
+        ForwardGreedy = 2,
+        ForwardLogits = 3,
+        ForwardBatchDecodeGreedy = 4,
+        ForwardBatchDecodeLogits = 5,
+        PpForwardAct = 6,
+        PpForwardBatchAct = 7,
+    };
+    struct MgTpCmd {
+        MgTpOp op = MgTpOp::Shutdown;
+        int32_t T = 0;
+        int32_t start_pos = 0;
+        int32_t slot_id = 0;
+        uint32_t flags = 0;
+    };
     void* gpu_alloc(size_t bytes);
     __nv_bfloat16* load_bf16_tensor(const std::string& name);
     MuseGlimmerNvfp4Weight load_nvfp4_tensor(const std::string& prefix, int N, int K, bool need_swiz = false);
+    MuseGlimmerNvfp4Weight load_nvfp4_tensor_sharded(
+        const std::string& prefix, int full_N, int full_K,
+        int row_start, int local_N, int col_start, int local_K, bool need_swiz = false);
+    void reset_cache_local(int slot_id);
+    int32_t forward_and_greedy_impl(const int32_t* h_tokens, int T, int start_pos, int slot_id);
+    void forward_logits_impl(const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits, int slot_id);
+    void forward_batch_decode_greedy_impl(
+        const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+        int B, int32_t* h_out_tokens);
+    void forward_batch_decode_logits_impl(
+        const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+        int B, std::vector<float>& h_logits_flat);
     void linear_proj(int M, const __nv_bfloat16* A, const MuseGlimmerNvfp4Weight& W, __nv_bfloat16* C);
     void linear_proj_nvfp4_lt(int M, const __nv_bfloat16* A, const MuseGlimmerNvfp4Weight& W, __nv_bfloat16* C, bool reuse_quant_x = false);
     void forward_tokens_gpu(int T, int start_pos, int slot_id, bool graph_t1, bool all_logits = false,

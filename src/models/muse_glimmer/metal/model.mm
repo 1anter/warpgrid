@@ -1339,75 +1339,170 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     const uint32_t Qdim = (uint32_t)(cfg.num_attention_heads * cfg.head_dim);
     const uint32_t KVdim = (uint32_t)(cfg.num_key_value_heads * cfg.head_dim);
 
+    if (tp_size > 1) {
+        throw std::runtime_error("--tp-size > 1 is not supported on Metal");
+    }
     pp_layer_start = 0;
     pp_layer_end = cfg.num_hidden_layers - 1;
-    bool need_embed = true;
-    bool need_lm_head = true;
-    int load_start = 0;
-    int load_end = cfg.num_hidden_layers - 1;
+    const int sliding_kv_cap = cfg.sliding_kv_cap_for(max_seq_len, max_batch_tokens);
+    inplace_max_trunc_ = cfg.inplace_max_truncate_for(max_seq_len, max_batch_tokens);
+
+    auto load_weights_for_range = [&](int ls, int le, uint64_t& mem_used, uint64_t& mem_total) -> bool {
+        pp_layer_start = ls;
+        pp_layer_end = le;
+        if (pp_layer_start < 0 || pp_layer_end < pp_layer_start || pp_layer_end >= cfg.num_hidden_layers) {
+            return false;
+        }
+        if (pp_cfg.enabled()) {
+            if (pp_cfg.role == PpRole::Head && pp_layer_start != 0) return false;
+            if (pp_cfg.role == PpRole::Tail && pp_layer_end != cfg.num_hidden_layers - 1) return false;
+        }
+        const bool load_all_local = (pp_cfg.enabled() && pp_cfg.role == PpRole::Head && pp_cfg.local_fallback);
+        const bool need_embed = (!pp_cfg.enabled()) || (pp_cfg.role == PpRole::Head);
+        const bool need_lm_head = (!pp_cfg.enabled()) || (pp_cfg.role == PpRole::Tail) || load_all_local;
+        const int load_start = (!pp_cfg.enabled() || load_all_local) ? 0 : pp_layer_start;
+        const int load_end = (!pp_cfg.enabled() || load_all_local) ? (cfg.num_hidden_layers - 1) : pp_layer_end;
+
+        impl_->weight_bytes_total = 0;
+        if (need_embed) {
+            impl_->embed_tokens = impl_->load_nvfp4(st, lm_prefix + ".embed_tokens", (uint32_t)cfg.vocab_size, D);
+        }
+        if (need_lm_head) {
+            impl_->lm_head = impl_->load_nvfp4(st, "lm_head", (uint32_t)cfg.vocab_size, D);
+            impl_->final_norm = impl_->load_bf16(st, lm_prefix + ".norm.weight");
+        }
+
+        impl_->layers.resize((size_t)cfg.num_hidden_layers);
+        impl_->kv_bytes_total = 0;
+        for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+            auto& lw = impl_->layers[(size_t)l];
+            lw.is_sliding = cfg.is_sliding(l);
+            lw.rope_theta = cfg.rope_theta_for_layer(l);
+            lw.kv_cap = lw.is_sliding ? (uint32_t)sliding_kv_cap : (uint32_t)max_seq_len;
+            lw.slot_stride = (uint64_t)lw.kv_cap * (uint64_t)KVdim;
+            if (l < load_start || l > load_end) continue;
+
+            const std::string lp = lm_prefix + ".layers." + std::to_string(l);
+            lw.input_layernorm = impl_->load_bf16(st, lp + ".input_layernorm.weight");
+            lw.post_attention_layernorm = impl_->load_bf16(st, lp + ".post_attention_layernorm.weight");
+            lw.pre_feedforward_layernorm = impl_->load_bf16(st, lp + ".pre_feedforward_layernorm.weight");
+            lw.post_feedforward_layernorm = impl_->load_bf16(st, lp + ".post_feedforward_layernorm.weight");
+
+            lw.q_proj = impl_->load_nvfp4(st, lp + ".self_attn.q_proj", Qdim, D);
+            lw.k_proj = impl_->load_nvfp4(st, lp + ".self_attn.k_proj", KVdim, D);
+            lw.v_proj = impl_->load_nvfp4(st, lp + ".self_attn.v_proj", KVdim, D);
+            lw.gate_proj = impl_->load_nvfp4(st, lp + ".self_attn.gate_proj", Qdim, D);
+            lw.o_proj = impl_->load_nvfp4(st, lp + ".self_attn.o_proj", D, Qdim);
+
+            lw.mlp_gate_proj = impl_->load_nvfp4(st, lp + ".mlp.gate_proj", I, D);
+            lw.mlp_up_proj = impl_->load_nvfp4(st, lp + ".mlp.up_proj", I, D);
+            lw.mlp_down_proj = impl_->load_nvfp4(st, lp + ".mlp.down_proj", D, I);
+
+            const size_t kv_bytes = (size_t)max_slots * (size_t)lw.slot_stride * 2u;
+            lw.k_cache = impl_->alloc_private(kv_bytes);
+            lw.v_cache = impl_->alloc_private(kv_bytes);
+            impl_->kv_bytes_total += kv_bytes * 2u;
+        }
+        mem_used = (uint64_t)[impl_->dev currentAllocatedSize];
+        mem_total = (uint64_t)[impl_->dev recommendedMaxWorkingSetSize];
+        return true;
+    };
+
     if (pp_cfg.enabled()) {
         if (!dflash2_dir.empty() || spec_ngram || draft_k > 0) {
             throw std::runtime_error("PP mode does not yet support speculative decoding (--dflash2 / --spec-ngram / --draft-k)");
         }
-        pp_layer_start = pp_cfg.layer_start;
-        pp_layer_end = pp_cfg.layer_end;
-        if (pp_layer_start < 0 || pp_layer_end < pp_layer_start || pp_layer_end >= cfg.num_hidden_layers) {
-            throw std::runtime_error("Invalid --pp-layers range for MuseGlimmer");
+        if (!pp_cfg.auto_layers) {
+            if (pp_cfg.layer_start < 0 || pp_cfg.layer_end < pp_cfg.layer_start || pp_cfg.layer_end >= cfg.num_hidden_layers) {
+                throw std::runtime_error("Invalid --pp-layers range for MuseGlimmer");
+            }
+            if (pp_cfg.role == PpRole::Head && pp_cfg.layer_start != 0) {
+                throw std::runtime_error("PP head stage must start at layer 0");
+            }
+            if (pp_cfg.role == PpRole::Tail && pp_cfg.layer_end != cfg.num_hidden_layers - 1) {
+                throw std::runtime_error("PP tail stage must end at last layer");
+            }
         }
-        if (pp_cfg.role == PpRole::Head && pp_layer_start != 0) {
-            throw std::runtime_error("PP head stage must start at layer 0");
+        const uint64_t tot_mem = (uint64_t)[impl_->dev recommendedMaxWorkingSetSize];
+        const uint64_t cur_alloc = (uint64_t)[impl_->dev currentAllocatedSize];
+        const uint64_t raw_free = (tot_mem > cur_alloc) ? (tot_mem - cur_alloc) : tot_mem;
+        const size_t est_max_L = (size_t)std::max(max_slots, 16);
+        const size_t est_max_T = (size_t)std::max(max_batch_tokens, std::max(max_slots, 16));
+        const bool est_load_all = (pp_cfg.role == PpRole::Head && pp_cfg.local_fallback);
+        const uint64_t embed_b = (pp_cfg.role == PpRole::Head)
+            ? (((uint64_t)cfg.vocab_size * (uint64_t)D * 9ull) / 16ull) : 0ull;
+        const uint64_t lm_b = (pp_cfg.role == PpRole::Tail || est_load_all)
+            ? ((((uint64_t)cfg.vocab_size * (uint64_t)D * 9ull) / 16ull) + (uint64_t)D * 2ull) : 0ull;
+        const uint64_t act_b = (uint64_t)est_max_T *
+            (uint64_t)(3u * D + 3u * Qdim + 2u * KVdim + 3u * I) * 2ull;
+        const uint64_t log_b = (uint64_t)est_max_L * (uint64_t)cfg.vocab_size * sizeof(float);
+        const uint64_t fixed_reserve = embed_b + lm_b + act_b + log_b;
+        pp_cfg.total_mem_bytes = tot_mem;
+        pp_cfg.free_mem_bytes = (raw_free > fixed_reserve) ? (raw_free - fixed_reserve) : 0ull;
+        pp_cfg.tp_size = 1u;
+        pp_comm = std::make_unique<PpComm>(pp_cfg);
+        PpHandshakeInfo hs{};
+        hs.stage_rank = (pp_cfg.role == PpRole::Head) ? 0u : ((pp_cfg.role == PpRole::Worker) ? 1u : 2u);
+        hs.world_size = (pp_cfg.role == PpRole::Worker) ? 3u : 2u;
+        hs.model_digest_u64 = compute_pp_model_digest(
+            "muse_glimmer", cfg.vocab_size, cfg.hidden_size, cfg.intermediate_size,
+            cfg.num_hidden_layers, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim);
+        hs.hidden_dim = (uint32_t)cfg.hidden_size;
+        hs.num_streams = 1u;
+        hs.layer_start = pp_cfg.auto_layers ? 0 : pp_cfg.layer_start;
+        hs.layer_end = pp_cfg.auto_layers ? -1 : pp_cfg.layer_end;
+        hs.num_hidden_layers = cfg.num_hidden_layers;
+        hs.vocab_size = (uint32_t)cfg.vocab_size;
+        hs.free_mem_bytes = pp_cfg.free_mem_bytes;
+        hs.bw_gbps = pp_cfg.bw_gbps;
+        hs.flags = pp_encode_handshake_flags(PpBackendId::Metal, pp_cfg.auto_layers, 1u, tot_mem);
+        if (pp_cfg.role == PpRole::Head) {
+            pp_comm->connect_downstream(hs);
+        } else if (pp_cfg.role == PpRole::Worker) {
+            (void)pp_comm->bind_listener();
+            pp_comm->connect_downstream(hs);
+            pp_comm->accept_upstream(hs);
+        } else if (pp_cfg.role == PpRole::Tail) {
+            (void)pp_comm->bind_listener();
+            pp_comm->accept_upstream(hs);
         }
-        if (pp_cfg.role == PpRole::Tail && pp_layer_end != cfg.num_hidden_layers - 1) {
-            throw std::runtime_error("PP tail stage must end at last layer");
+        if (pp_comm->has_standby_stage()) {
+            const uint64_t w_elems = 3ull * (uint64_t)Qdim * (uint64_t)D +
+                                     2ull * (uint64_t)KVdim * (uint64_t)D +
+                                     3ull * (uint64_t)I * (uint64_t)D;
+            const uint64_t w_bytes = (w_elems * 9ull) / 16ull;
+            const uint64_t avg_kv_cap = (uint64_t)(
+                (uint64_t)cfg.num_sliding_layers() * (uint64_t)sliding_kv_cap +
+                (uint64_t)cfg.num_full_layers() * (uint64_t)max_seq_len) /
+                (uint64_t)std::max(1, cfg.num_hidden_layers);
+            const uint64_t kv_per_layer = 4ull * (uint64_t)max_slots * avg_kv_cap * (uint64_t)KVdim;
+            const uint64_t bytes_per_layer = std::max<uint64_t>(1ull, w_bytes + kv_per_layer);
+            PpAssignLayersHeader assigned{};
+            bool ok = false;
+            if (pp_cfg.role == PpRole::Head) {
+                ok = pp_comm->negotiate_auto_layer_assignment(bytes_per_layer, assigned, load_weights_for_range);
+            } else {
+                ok = pp_comm->wait_and_apply_layer_assignment(assigned, load_weights_for_range);
+            }
+            if (!ok) {
+                throw std::runtime_error("PP auto layer assignment failed");
+            }
+            pp_cfg.layer_start = assigned.layer_start;
+            pp_cfg.layer_end = assigned.layer_end;
+        } else {
+            uint64_t mu = 0, mt = 0;
+            if (!load_weights_for_range(pp_cfg.layer_start, pp_cfg.layer_end, mu, mt)) {
+                throw std::runtime_error("Invalid --pp-layers range for MuseGlimmer");
+            }
+            if (!pp_comm->sync_ready_barrier()) {
+                throw std::runtime_error("PP post-load readiness barrier failed");
+            }
         }
-        const bool load_all_local = (pp_cfg.role == PpRole::Head && pp_cfg.local_fallback);
-        need_embed = (pp_cfg.role == PpRole::Head);
-        need_lm_head = (pp_cfg.role == PpRole::Tail) || load_all_local;
-        load_start = load_all_local ? 0 : pp_layer_start;
-        load_end = load_all_local ? (cfg.num_hidden_layers - 1) : pp_layer_end;
-    }
-
-    impl_->weight_bytes_total = 0;
-    if (need_embed) {
-        impl_->embed_tokens = impl_->load_nvfp4(st, lm_prefix + ".embed_tokens", (uint32_t)cfg.vocab_size, D);
-    }
-    if (need_lm_head) {
-        impl_->lm_head = impl_->load_nvfp4(st, "lm_head", (uint32_t)cfg.vocab_size, D);
-        impl_->final_norm = impl_->load_bf16(st, lm_prefix + ".norm.weight");
-    }
-
-    const int sliding_kv_cap = cfg.sliding_kv_cap_for(max_seq_len, max_batch_tokens);
-    inplace_max_trunc_ = cfg.inplace_max_truncate_for(max_seq_len, max_batch_tokens);
-    impl_->layers.resize((size_t)cfg.num_hidden_layers);
-    impl_->kv_bytes_total = 0;
-    for (int l = 0; l < cfg.num_hidden_layers; ++l) {
-        auto& lw = impl_->layers[(size_t)l];
-        lw.is_sliding = cfg.is_sliding(l);
-        lw.rope_theta = cfg.rope_theta_for_layer(l);
-        lw.kv_cap = lw.is_sliding ? (uint32_t)sliding_kv_cap : (uint32_t)max_seq_len;
-        lw.slot_stride = (uint64_t)lw.kv_cap * (uint64_t)KVdim;
-        if (l < load_start || l > load_end) continue;
-
-        const std::string lp = lm_prefix + ".layers." + std::to_string(l);
-        lw.input_layernorm = impl_->load_bf16(st, lp + ".input_layernorm.weight");
-        lw.post_attention_layernorm = impl_->load_bf16(st, lp + ".post_attention_layernorm.weight");
-        lw.pre_feedforward_layernorm = impl_->load_bf16(st, lp + ".pre_feedforward_layernorm.weight");
-        lw.post_feedforward_layernorm = impl_->load_bf16(st, lp + ".post_feedforward_layernorm.weight");
-
-        lw.q_proj = impl_->load_nvfp4(st, lp + ".self_attn.q_proj", Qdim, D);
-        lw.k_proj = impl_->load_nvfp4(st, lp + ".self_attn.k_proj", KVdim, D);
-        lw.v_proj = impl_->load_nvfp4(st, lp + ".self_attn.v_proj", KVdim, D);
-        lw.gate_proj = impl_->load_nvfp4(st, lp + ".self_attn.gate_proj", Qdim, D);
-        lw.o_proj = impl_->load_nvfp4(st, lp + ".self_attn.o_proj", D, Qdim);
-
-        lw.mlp_gate_proj = impl_->load_nvfp4(st, lp + ".mlp.gate_proj", I, D);
-        lw.mlp_up_proj = impl_->load_nvfp4(st, lp + ".mlp.up_proj", I, D);
-        lw.mlp_down_proj = impl_->load_nvfp4(st, lp + ".mlp.down_proj", D, I);
-
-        const size_t kv_bytes = (size_t)max_slots * (size_t)lw.slot_stride * 2u;
-        lw.k_cache = impl_->alloc_private(kv_bytes);
-        lw.v_cache = impl_->alloc_private(kv_bytes);
-        impl_->kv_bytes_total += kv_bytes * 2u;
+        pp_slot_history.assign((size_t)max_slots, {});
+        pp_slot_needs_replay.assign((size_t)max_slots, false);
+    } else {
+        uint64_t mu = 0, mt = 0;
+        (void)load_weights_for_range(0, cfg.num_hidden_layers - 1, mu, mt);
     }
 
     const size_t max_T = (size_t)std::max(max_batch_tokens, std::max(max_slots, 16));
@@ -1570,37 +1665,6 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         fprintf(stderr,
                 "[warpgrid] MuseGlimmer DFlash2 loaded: %d layers, block=%d, mask=%d, taps=%u, window=%d, draft_k=%d\n",
                 impl_->df2_num_layers, impl_->df2_block, impl_->df2_mask_id, n_taps, impl_->df2_window, draft_k);
-    }
-
-    if (pp_cfg.enabled()) {
-        pp_cfg.free_mem_bytes = (uint64_t)[impl_->dev recommendedMaxWorkingSetSize];
-        pp_comm = std::make_unique<PpComm>(pp_cfg);
-        PpHandshakeInfo hs{};
-        hs.stage_rank = (pp_cfg.role == PpRole::Head) ? 0u : ((pp_cfg.role == PpRole::Worker) ? 1u : 2u);
-        hs.world_size = (pp_cfg.role == PpRole::Worker) ? 3u : 2u;
-        hs.model_digest_u64 = compute_pp_model_digest(
-            "muse_glimmer", cfg.vocab_size, cfg.hidden_size, cfg.intermediate_size,
-            cfg.num_hidden_layers, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim);
-        hs.hidden_dim = (uint32_t)cfg.hidden_size;
-        hs.num_streams = 1u;
-        hs.layer_start = pp_layer_start;
-        hs.layer_end = pp_layer_end;
-        hs.num_hidden_layers = cfg.num_hidden_layers;
-        hs.vocab_size = (uint32_t)cfg.vocab_size;
-        hs.free_mem_bytes = pp_cfg.free_mem_bytes;
-        hs.bw_gbps = pp_cfg.bw_gbps;
-        if (pp_cfg.role == PpRole::Head) {
-            pp_comm->connect_downstream(hs);
-        } else if (pp_cfg.role == PpRole::Worker) {
-            (void)pp_comm->bind_listener();
-            pp_comm->connect_downstream(hs);
-            pp_comm->accept_upstream(hs);
-        } else if (pp_cfg.role == PpRole::Tail) {
-            (void)pp_comm->bind_listener();
-            pp_comm->accept_upstream(hs);
-        }
-        pp_slot_history.assign((size_t)max_slots, {});
-        pp_slot_needs_replay.assign((size_t)max_slots, false);
     }
 
     impl_->model_load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
