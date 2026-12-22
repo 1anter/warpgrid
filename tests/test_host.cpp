@@ -121,6 +121,7 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "../src/csa2_paged_pool.hpp"
 #include "../src/csa2_indexer_tile.hpp"
 #include "../src/expert_pool.hpp"
+#include "../src/cluster_discovery.hpp"
 #include "models/inkling/config.hpp"
 #include "models/qwen4/config.hpp"
 #include "models/qwen4/rocm/cold_moe_offload.hpp"
@@ -36899,6 +36900,239 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(pp_fn != std::string::npos);
         EXPECT_TRUE(html.find("cluster_gpu_mem_used_bytes", pp_fn) != std::string::npos);
         EXPECT_TRUE(html.find("gpu_mem_used_bytes", pp_fn) != std::string::npos);
+    });
+    run_test("cluster_discovery_beacon_serialize_parse_and_filter", [] {
+        ink::ClusterNodeAnnouncement a;
+        a.node_id = "node-alpha-01";
+        a.role = "expert_bank";
+        a.backend = "cuda";
+        a.address = "10.0.0.11:9100";
+        a.model_digest = 0xDEADBEEFCAFE1234ULL;
+        a.quant_format = "nvfp4";
+        a.free_vram_bytes = 64ULL << 30;
+        a.total_vram_bytes = 96ULL << 30;
+        a.bw_gbps = 1792.5;
+        a.az_hint = "us-east-1a";
+        a.last_seen_ms = 10000;
+        a.ttl_ms = 5000;
+
+        const std::string pkt = ink::encode_cluster_beacon(a);
+        EXPECT_TRUE(pkt.rfind("WGD1\n", 0) == 0);
+
+        ink::ClusterNodeAnnouncement decoded;
+        EXPECT_TRUE(ink::decode_cluster_beacon(pkt.data(), pkt.size(), decoded));
+        EXPECT_EQ(decoded.node_id, a.node_id);
+        EXPECT_EQ(decoded.role, a.role);
+        EXPECT_EQ(decoded.backend, a.backend);
+        EXPECT_EQ(decoded.address, a.address);
+        EXPECT_EQ(decoded.model_digest, a.model_digest);
+        EXPECT_EQ(decoded.quant_format, a.quant_format);
+        EXPECT_EQ(decoded.free_vram_bytes, a.free_vram_bytes);
+        EXPECT_EQ(decoded.total_vram_bytes, a.total_vram_bytes);
+        EXPECT_TRUE(std::abs(decoded.bw_gbps - a.bw_gbps) < 1e-3);
+        EXPECT_EQ(decoded.az_hint, a.az_hint);
+        EXPECT_EQ(decoded.ttl_ms, a.ttl_ms);
+
+        ink::ClusterNodeAnnouncement bad;
+        const std::string wrong_magic = "BAD1\n{\"node_id\":\"x\",\"role\":\"expert_bank\",\"address\":\"127.0.0.1:1\"}";
+        EXPECT_TRUE(!ink::decode_cluster_beacon(wrong_magic.data(), wrong_magic.size(), bad));
+        const std::string huge_digest = "WGD1\n{\"node_id\":\"x\",\"role\":\"expert_bank\",\"address\":\"10.0.0.1:9100\",\"model_digest\":1e100}";
+        EXPECT_TRUE(!ink::decode_cluster_beacon(huge_digest.data(), huge_digest.size(), bad));
+        ink::ClusterNodeAnnouncement custom_ttl;
+        EXPECT_TRUE(ink::parse_cluster_announcement_json(
+            "{\"node_id\":\"x\",\"role\":\"expert_bank\",\"address\":\"10.0.0.1:9100\"}", custom_ttl, 4321));
+        EXPECT_EQ(custom_ttl.ttl_ms, (int64_t)4321);
+
+        ink::ClusterNodeAnnouncement b = a;
+        b.node_id = "node-beta-02";
+        b.address = "10.0.0.12:9100";
+        b.bw_gbps = 3200.0;
+        b.az_hint = "us-east-1b";
+        b.last_seen_ms = 11000;
+
+        ink::ClusterNodeAnnouncement c = a;
+        c.node_id = "node-gamma-03";
+        c.address = "10.0.0.13:9100";
+        c.bw_gbps = 2400.0;
+        c.az_hint = "us-east-1a";
+        c.last_seen_ms = 11500;
+
+        ink::ClusterNodeAnnouncement stale = a;
+        stale.node_id = "node-stale-04";
+        stale.address = "10.0.0.14:9100";
+        stale.bw_gbps = 9999.0;
+        stale.last_seen_ms = 4000;
+        stale.ttl_ms = 5000;
+
+        ink::ClusterNodeAnnouncement wrong_digest = a;
+        wrong_digest.node_id = "node-digest-05";
+        wrong_digest.address = "10.0.0.15:9100";
+        wrong_digest.model_digest = 0x1111222233334444ULL;
+
+        ink::ClusterNodeAnnouncement wrong_role = a;
+        wrong_role.node_id = "node-role-06";
+        wrong_role.address = "10.0.0.16:9100";
+        wrong_role.role = "pp_tail";
+
+        const std::vector<ink::ClusterNodeAnnouncement> all{a, b, c, stale, wrong_digest, wrong_role};
+        const auto sorted = ink::filter_and_sort_cluster_nodes(all, "expert_bank", 0xDEADBEEFCAFE1234ULL, "us-east-1a", 12000);
+        EXPECT_EQ(sorted.size(), (size_t)3);
+        EXPECT_EQ(sorted[0].node_id, std::string("node-gamma-03"));
+        EXPECT_EQ(sorted[1].node_id, std::string("node-alpha-01"));
+        EXPECT_EQ(sorted[2].node_id, std::string("node-beta-02"));
+
+        const auto addrs = ink::extract_cluster_addresses(sorted);
+        EXPECT_EQ(addrs.size(), (size_t)3);
+        EXPECT_EQ(addrs[0], std::string("10.0.0.13:9100"));
+        EXPECT_EQ(addrs[1], std::string("10.0.0.11:9100"));
+        EXPECT_EQ(addrs[2], std::string("10.0.0.12:9100"));
+    });
+    run_test("cluster_discovery_seed_server_register_and_discover_tcp", [] {
+        ink::ClusterSeedServerConfig scfg;
+        scfg.bind_host = "127.0.0.1";
+        scfg.port = 0;
+        scfg.default_ttl_ms = 5000;
+        ink::ClusterSeedServer server(scfg);
+        EXPECT_TRUE(server.start());
+        const uint16_t port = server.bound_port();
+        EXPECT_TRUE(port > 0);
+
+        ink::ClusterSeedClient client("127.0.0.1:" + std::to_string(port), 2000);
+        const uint64_t digest_d = 0xA1B2C3D4E5F60718ULL;
+
+        ink::ClusterNodeAnnouncement eb_slow;
+        eb_slow.node_id = "eb-slow";
+        eb_slow.role = "expert_bank";
+        eb_slow.backend = "metal";
+        eb_slow.address = "10.1.0.2:9200";
+        eb_slow.model_digest = digest_d;
+        eb_slow.quant_format = "q4_k";
+        eb_slow.free_vram_bytes = 32ULL << 30;
+        eb_slow.total_vram_bytes = 64ULL << 30;
+        eb_slow.bw_gbps = 546.0;
+        eb_slow.ttl_ms = 5000;
+
+        ink::ClusterNodeAnnouncement eb_fast = eb_slow;
+        eb_fast.node_id = "eb-fast";
+        eb_fast.backend = "cuda";
+        eb_fast.address = "10.1.0.3:9200";
+        eb_fast.bw_gbps = 1792.0;
+
+        ink::ClusterNodeAnnouncement eb_other = eb_slow;
+        eb_other.node_id = "eb-other-digest";
+        eb_other.address = "10.1.0.4:9200";
+        eb_other.model_digest = 0x9999888877776666ULL;
+
+        ink::ClusterNodeAnnouncement pp_tail = eb_slow;
+        pp_tail.node_id = "pp-tail-1";
+        pp_tail.role = "pp_tail";
+        pp_tail.address = "10.1.0.5:9201";
+
+        std::string err;
+        EXPECT_TRUE(client.register_node(eb_slow, &err));
+        EXPECT_TRUE(client.register_node(eb_fast, &err));
+        EXPECT_TRUE(client.register_node(eb_other, &err));
+        EXPECT_TRUE(client.register_node(pp_tail, &err));
+
+        std::vector<ink::ClusterNodeAnnouncement> found;
+        EXPECT_TRUE(client.discover("expert_bank", digest_d, found, "", &err));
+        EXPECT_EQ(found.size(), (size_t)2);
+        EXPECT_EQ(found[0].node_id, std::string("eb-fast"));
+        EXPECT_EQ(found[0].address, std::string("10.1.0.3:9200"));
+        EXPECT_EQ(found[1].node_id, std::string("eb-slow"));
+        EXPECT_EQ(found[1].address, std::string("10.1.0.2:9200"));
+
+        ink::ClusterNodeAnnouncement ephemeral = eb_slow;
+        ephemeral.node_id = "eb-ephemeral";
+        ephemeral.address = "10.1.0.9:9200";
+        ephemeral.bw_gbps = 4000.0;
+        ephemeral.ttl_ms = 120;
+        EXPECT_TRUE(client.register_node(ephemeral, &err));
+
+        found.clear();
+        EXPECT_TRUE(client.discover("expert_bank", digest_d, found, "", &err));
+        EXPECT_EQ(found.size(), (size_t)3);
+        EXPECT_EQ(found[0].node_id, std::string("eb-ephemeral"));
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(220));
+        found.clear();
+        EXPECT_TRUE(client.discover("expert_bank", digest_d, found, "", &err));
+        EXPECT_EQ(found.size(), (size_t)2);
+        EXPECT_EQ(found[0].node_id, std::string("eb-fast"));
+        EXPECT_EQ(found[1].node_id, std::string("eb-slow"));
+
+        server.stop();
+    });
+    run_test("cluster_discovery_udp_loopback_multicast_or_unicast", [] {
+        const uint64_t digest_u = 0x55AA33CC11EE7799ULL;
+        ink::ClusterNodeAnnouncement ann;
+        ann.node_id = ink::generate_cluster_node_id();
+        ann.role = "expert_bank";
+        ann.backend = "metal";
+        ann.address = "127.0.0.1:9345";
+        ann.model_digest = digest_u;
+        ann.quant_format = "nvfp4";
+        ann.free_vram_bytes = 48ULL << 30;
+        ann.total_vram_bytes = 64ULL << 30;
+        ann.bw_gbps = 800.0;
+        ann.az_hint = "lan-a";
+        ann.ttl_ms = 5000;
+
+        bool received = false;
+
+        ink::LanDiscoveryConfig mcast_cfg;
+        mcast_cfg.multicast_group = ink::kClusterDiscoveryMulticastGroup;
+        mcast_cfg.port = 19199;
+        mcast_cfg.interval_ms = 50;
+        mcast_cfg.multicast_ttl = 1;
+        mcast_cfg.multicast_loopback = true;
+
+        ink::LanDiscoveryListener mcast_listener(mcast_cfg);
+        if (mcast_listener.start() && mcast_listener.multicast_joined()) {
+            ink::LanDiscoveryBroadcaster mcast_broadcaster(mcast_cfg, ann);
+            if (mcast_broadcaster.start()) {
+                for (int attempt = 0; attempt < 15 && !received; ++attempt) {
+                    auto addrs = mcast_listener.discover_addresses("expert_bank", digest_u, "lan-a");
+                    if (!addrs.empty() && addrs[0] == ann.address) {
+                        received = true;
+                        break;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+                }
+                mcast_broadcaster.stop();
+            }
+            mcast_listener.stop();
+        }
+
+        if (!received) {
+            ink::LanDiscoveryConfig ucfg;
+            ucfg.port = 0;
+            ucfg.interval_ms = 40;
+            ucfg.unicast_target = "127.0.0.1";
+
+            ink::LanDiscoveryListener ulistener(ucfg);
+            EXPECT_TRUE(ulistener.start());
+            const uint16_t uport = ulistener.bound_port();
+            EXPECT_TRUE(uport > 0);
+
+            ink::LanDiscoveryConfig bcfg = ucfg;
+            bcfg.port = uport;
+            ink::LanDiscoveryBroadcaster ubroadcaster(bcfg, ann);
+            EXPECT_TRUE(ubroadcaster.start());
+
+            for (int attempt = 0; attempt < 25 && !received; ++attempt) {
+                auto addrs = ulistener.discover_addresses("expert_bank", digest_u, "lan-a");
+                if (!addrs.empty() && addrs[0] == ann.address) {
+                    received = true;
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            }
+            ubroadcaster.stop();
+            ulistener.stop();
+        }
+
+        EXPECT_TRUE(received);
     });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());

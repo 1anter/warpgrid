@@ -26,6 +26,13 @@
 #include "auto_optimize.hpp"
 #include "ds_cold_moe.hpp"
 #include "expert_pool.hpp"
+#include "cluster_discovery.hpp"
+
+struct ClusterDiscoveryOptions {
+    bool discover = false;
+    std::string seed_addr;
+    int wait_ms = ink::kClusterDiscoveryDefaultWaitMs;
+};
 #include "lifecycle.hpp"
 #include "generic_model.hpp"
 #include "model_family.hpp"
@@ -1019,6 +1026,37 @@ inline uint64_t estimate_nemochonk_moe_bytes_per_layer(
             cfg.moe.num_experts_per_tok).raw_expert_bytes;
 }
 
+static void start_cluster_node_announcer(
+    ink::ClusterNodeAnnouncer& announcer,
+    const ClusterDiscoveryOptions& disc_opts,
+    const std::string& role,
+    const std::string& bind_host,
+    uint16_t bound_port,
+    uint16_t backend_id,
+    uint64_t model_digest,
+    const std::string& quant_format) {
+    if (!disc_opts.discover && disc_opts.seed_addr.empty()) return;
+    ink::ClusterNodeAnnouncement ann;
+    ann.node_id = ink::generate_cluster_node_id();
+    ann.role = role;
+    ann.backend = ink::expert_pool_backend_name(backend_id);
+    ann.address = ink::detect_advertisable_host(bind_host) + ":" + std::to_string(bound_port);
+    ann.model_digest = model_digest;
+    ann.quant_format = quant_format;
+    ann.ttl_ms = ink::kClusterDiscoveryDefaultTtlMs;
+    auto sample_vram = [](ink::ClusterNodeAnnouncement& a) {
+        ink::GpuMemoryInfo gm{};
+        if (ink::read_gpu_memory_info(gm) && gm.available) {
+            uint64_t tot = gm.vram_total_bytes + gm.gtt_total_bytes;
+            uint64_t used = gm.vram_used_bytes + gm.gtt_used_bytes;
+            a.total_vram_bytes = tot;
+            a.free_vram_bytes = (tot > used) ? (tot - used) : 0ULL;
+        }
+    };
+    sample_vram(ann);
+    announcer.start(disc_opts.discover, disc_opts.seed_addr, std::move(ann), sample_vram);
+}
+
 template <typename ModelT, typename LoadFn>
 int run_expert_bank_standby_server(
     ModelT& model,
@@ -1031,7 +1069,8 @@ int run_expert_bank_standby_server(
     uint64_t pool_digest,
     const std::string& pool_quant,
     const std::string& api_key,
-    LoadFn&& load_fn) {
+    LoadFn&& load_fn,
+    const ClusterDiscoveryOptions& disc_opts = {}) {
     if (!api_key.empty()) {
         fprintf(stderr, "[expert-pool] Error: --expert-bank-serve does not support --api-key authentication; bind to a private/loopback interface without --api-key\n");
         return 1;
@@ -1090,10 +1129,15 @@ int run_expert_bank_standby_server(
             model_label, bind_host.c_str(), static_cast<unsigned>(bank_server.bound_port()),
             static_cast<unsigned long long>(pool_digest), pool_quant.c_str(),
             ink::expert_pool_backend_name(scfg.backend_id));
+    ink::ClusterNodeAnnouncer announcer;
+    start_cluster_node_announcer(
+        announcer, disc_opts, "expert_bank", bind_host, bank_server.bound_port(),
+        scfg.backend_id, pool_digest, pool_quant);
     while (!g_expert_bank_stop) {
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
     fprintf(stderr, "[expert-pool] received signal %d, shutting down standby bank server\n", static_cast<int>(g_expert_bank_stop));
+    announcer.stop();
     bank_server.stop();
     return 0;
 }
@@ -1110,7 +1154,8 @@ int run_expert_bank_server(
     const std::string& layers_spec,
     uint64_t pool_digest,
     const std::string& pool_quant,
-    const std::string& api_key) {
+    const std::string& api_key,
+    const ClusterDiscoveryOptions& disc_opts = {}) {
     if (!api_key.empty()) {
         fprintf(stderr, "[expert-pool] Error: --expert-bank-serve does not support --api-key authentication; bind to a private/loopback interface without --api-key\n");
         return 1;
@@ -1157,10 +1202,15 @@ int run_expert_bank_server(
             model_label, bind_host.c_str(), static_cast<unsigned>(bank_server.bound_port()),
             l_start, l_end, static_cast<unsigned long long>(pool_digest), pool_quant.c_str(),
             ink::expert_pool_backend_name(scfg.backend_id));
+    ink::ClusterNodeAnnouncer announcer;
+    start_cluster_node_announcer(
+        announcer, disc_opts, "expert_bank", bind_host, bank_server.bound_port(),
+        scfg.backend_id, pool_digest, pool_quant);
     while (!g_expert_bank_stop) {
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
     fprintf(stderr, "[expert-pool] received signal %d, shutting down bank server\n", static_cast<int>(g_expert_bank_stop));
+    announcer.stop();
     bank_server.stop();
     return 0;
 }
@@ -1223,9 +1273,13 @@ ExpertPoolGuard<ModelT> connect_and_plan_expert_peers(
     int deadline_ms,
     uint64_t pool_digest,
     const std::string& pool_quant,
-    int tp_size_primary) {
+    int tp_size_primary,
+    const ClusterDiscoveryOptions& disc_opts = {}) {
     ExpertPoolGuard<ModelT> guard;
     if (peers.empty()) return guard;
+    const auto resolved_peers = ink::resolve_expert_peers_with_discovery(
+        peers, disc_opts.discover, disc_opts.seed_addr, pool_digest, disc_opts.wait_ms);
+    if (resolved_peers.empty()) return guard;
     ink::ExpertPoolClientConfig ccfg;
     ccfg.weight_digest_u64 = pool_digest;
     ccfg.hidden_dim = hidden_dim;
@@ -1234,7 +1288,7 @@ ExpertPoolGuard<ModelT> connect_and_plan_expert_peers(
     ccfg.default_deadline_ms = deadline_ms;
     guard.client = std::make_unique<ink::ExpertPoolClient>(ccfg);
     int connected_peers = 0;
-    for (const auto& peer_addr : peers) {
+    for (const auto& peer_addr : resolved_peers) {
         if (guard.client->add_peer(peer_addr, true)) {
             ++connected_peers;
             fprintf(stderr, "[expert-pool] connected peer %s (digest=0x%016llx deadline=%dms)\n",
@@ -1284,9 +1338,13 @@ ExpertPoolGuard<ModelT> attach_expert_peers(
     const std::vector<std::string>& peers,
     int deadline_ms,
     uint64_t pool_digest,
-    const std::string& pool_quant) {
+    const std::string& pool_quant,
+    const ClusterDiscoveryOptions& disc_opts = {}) {
     ExpertPoolGuard<ModelT> guard;
     if (peers.empty()) return guard;
+    const auto resolved_peers = ink::resolve_expert_peers_with_discovery(
+        peers, disc_opts.discover, disc_opts.seed_addr, pool_digest, disc_opts.wait_ms);
+    if (resolved_peers.empty()) return guard;
     ink::ExpertPoolClientConfig ccfg;
     ccfg.weight_digest_u64 = pool_digest;
     ccfg.hidden_dim = hidden_dim;
@@ -1294,7 +1352,7 @@ ExpertPoolGuard<ModelT> attach_expert_peers(
     ccfg.quant_format = pool_quant;
     ccfg.default_deadline_ms = deadline_ms;
     guard.client = std::make_unique<ink::ExpertPoolClient>(ccfg);
-    for (const auto& peer_addr : peers) {
+    for (const auto& peer_addr : resolved_peers) {
         if (guard.client->add_peer(peer_addr, true)) {
             fprintf(stderr, "[expert-pool] connected peer %s (digest=0x%016llx deadline=%dms)\n",
                     peer_addr.c_str(), static_cast<unsigned long long>(pool_digest), deadline_ms);
@@ -1465,6 +1523,8 @@ int main(int argc, char** argv) {
     int expert_peer_deadline_ms = ink::kExpertPoolDefaultDeadlineMs;
     int expert_bank_serve_port = 0;
     std::string expert_bank_layers_spec;
+    ClusterDiscoveryOptions cluster_disc_opts;
+    int cluster_seed_serve_port = 0;
     ink::DsColdMoeConfig ds_cold_moe;
     ink::CacheRetentionConfig cache_retention;
     std::string prefill_mode = "exact";
@@ -1605,10 +1665,53 @@ int main(int argc, char** argv) {
         else if (a == "--tp-master" && i + 1 < argc) tp_master = argv[++i];
         else if (a == "--expert-peer") {
             if (i + 1 >= argc) {
-                fprintf(stderr, "Error: --expert-peer requires <host:port>\n");
+                fprintf(stderr, "Error: --expert-peer requires <host:port|auto>\n");
                 return 1;
             }
             expert_peers.push_back(argv[++i]);
+        }
+        else if (a == "--discover") {
+            cluster_disc_opts.discover = true;
+        }
+        else if (a == "--seed") {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Error: --seed requires <host:port>\n");
+                return 1;
+            }
+            std::string sh;
+            uint16_t sp = 0;
+            if (!ink::parse_cluster_host_port(argv[i + 1], sh, sp)) {
+                fprintf(stderr, "Error: --seed requires <host:port> with port in 1..65535\n");
+                return 1;
+            }
+            cluster_disc_opts.seed_addr = argv[++i];
+        }
+        else if (a == "--seed-serve") {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Error: --seed-serve requires <port>\n");
+                return 1;
+            }
+            int p = 0;
+            try { p = std::stoi(argv[++i]); } catch (...) { p = -1; }
+            if (p <= 0 || p > 65535) {
+                fprintf(stderr, "Error: --seed-serve port must be in 1..65535\n");
+                return 1;
+            }
+            cluster_seed_serve_port = p;
+        }
+        else if (a == "--discover-wait-ms") {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Error: --discover-wait-ms requires <int>\n");
+                return 1;
+            }
+            int ms = 0;
+            try { ms = std::stoi(argv[++i]); } catch (...) { ms = -1; }
+            if (ms < ink::kClusterDiscoveryMinWaitMs || ms > ink::kClusterDiscoveryMaxWaitMs) {
+                fprintf(stderr, "Error: --discover-wait-ms must be in %d..%d\n",
+                        ink::kClusterDiscoveryMinWaitMs, ink::kClusterDiscoveryMaxWaitMs);
+                return 1;
+            }
+            cluster_disc_opts.wait_ms = ms;
         }
         else if (a == "--expert-peer-deadline-ms") {
             if (i + 1 >= argc) {
@@ -1850,10 +1953,14 @@ int main(int argc, char** argv) {
                     "  --dry-multiplier <F>   Opt-in DRY repetition penalty (default: 0.0 = off; disabled at temp=0)\n"
                     "  --dry-allowed-length N Minimum repeated n-gram length before DRY triggers (default: 3; use 8 for prose)\n"
                     "  --tp-size <N> --tp-rank <R> --tp-master <host:port>  Tensor parallelism\n"
-                    "  --expert-peer <host:port>  Repeatable stateless Expert Pool peer for remote routed MoE evaluation\n"
+                    "  --expert-peer <host:port|auto>  Repeatable stateless Expert Pool peer (or 'auto' for discovery)\n"
                     "  --expert-peer-deadline-ms <N>  Per-layer Expert Pool RPC deadline in ms before local failover (default: 20)\n"
                     "  --expert-bank-serve <port> Start stateless Expert Pool bank server on <port> for this model\n"
                     "  --expert-bank-layers <start-end|auto>  Layer range served by --expert-bank-serve ('auto' for standby dynamic assignment; default: all layers)\n"
+                    "  --discover             Enable zero-config LAN UDP multicast announcement/discovery (239.255.77.71:9199)\n"
+                    "  --seed <host:port>     Register with or discover peers from a TCP cluster seed registry\n"
+                    "  --seed-serve <port>    Run standalone lightweight TCP cluster seed registry server on <port>\n"
+                    "  --discover-wait-ms <N> Discovery collection window in ms before primary connects (default: 2500, range: 100..60000)\n"
                     "  --pp-role <head|worker|tail> --pp-layers <start-end|auto> --pp-next <host:port> --pp-listen <[host:]port>\n"
                     "  --pp-timeout-ms <N>    Pipeline parallelism TCP timeout in ms (default: 5000)\n"
                     "  --pp-local-fallback    Allow PP head node to execute remaining layers locally on peer failure\n"
@@ -2012,6 +2119,28 @@ int main(int argc, char** argv) {
     (void)rank_cache_dir;
     (void)ds_cold_moe;
     (void)cache_retention;
+    if (cluster_seed_serve_port > 0) {
+        ink::ClusterSeedServerConfig scfg;
+        scfg.bind_host = bind_host;
+        scfg.port = static_cast<uint16_t>(cluster_seed_serve_port);
+        ink::ClusterSeedServer seed_server(scfg);
+        ink::reset_shutdown_signal();
+        ink::install_shutdown_signal_handlers();
+        if (!seed_server.start()) {
+            fprintf(stderr, "[cluster-discovery] failed to start seed registry on %s:%d\n",
+                    bind_host.c_str(), cluster_seed_serve_port);
+            return 1;
+        }
+        fprintf(stderr, "[cluster-discovery] seed registry listening on %s:%u\n",
+                bind_host.c_str(), static_cast<unsigned>(seed_server.bound_port()));
+        while (ink::shutdown_signal_received() == 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        fprintf(stderr, "[cluster-discovery] received signal %d, shutting down seed registry\n",
+                ink::shutdown_signal_received());
+        seed_server.stop();
+        return 0;
+    }
     if (cache_retention.prune_caches && model_dir.empty() &&
         (!rank_cache_dir.empty() || !ds_cold_moe.nvme_dir.empty())) {
         ink::CacheReclaimer reclaimer(cache_retention);
@@ -2201,11 +2330,11 @@ int main(int argc, char** argv) {
                     *ds, "DeepSeek-V4.1", ds->cfg.num_hidden_layers,
                     static_cast<uint32_t>(ds->cfg.hidden_size), static_cast<uint32_t>(ds->cfg.n_routed_experts),
                     bind_host, expert_bank_serve_port, expert_bank_layers_spec,
-                    ds_pool_digest, ds_pool_quant, api_key);
+                    ds_pool_digest, ds_pool_quant, api_key, cluster_disc_opts);
             }
             auto ds_expert_pool_guard = attach_expert_peers(
                 *ds, static_cast<uint32_t>(ds->cfg.hidden_size), static_cast<uint32_t>(ds->cfg.n_routed_experts),
-                expert_peers, expert_peer_deadline_ms, ds_pool_digest, ds_pool_quant);
+                expert_peers, expert_peer_deadline_ms, ds_pool_digest, ds_pool_quant, cluster_disc_opts);
             ink::Tokenizer tok;
             if (ds_kind == Ds41Kind::Exl3) {
                 tok.load(model_dir + "/tokenizer.json");
@@ -2506,13 +2635,13 @@ int main(int argc, char** argv) {
                     qmodel, "Qwen4", qmodel.cfg.num_hidden_layers,
                     static_cast<uint32_t>(qmodel.cfg.hidden_size), static_cast<uint32_t>(qmodel.cfg.num_experts),
                     bind_host, expert_bank_serve_port, expert_bank_layers_spec,
-                    q4_pool_digest, q4_pool_quant, api_key);
+                    q4_pool_digest, q4_pool_quant, api_key, cluster_disc_opts);
                 qmodel.shutdown_tp_workers();
                 return rc;
             }
             auto q4_expert_pool_guard = attach_expert_peers(
                 qmodel, static_cast<uint32_t>(qmodel.cfg.hidden_size), static_cast<uint32_t>(qmodel.cfg.num_experts),
-                expert_peers, expert_peer_deadline_ms, q4_pool_digest, q4_pool_quant);
+                expert_peers, expert_peer_deadline_ms, q4_pool_digest, q4_pool_quant, cluster_disc_opts);
 
             if (!dump_imatrix_path.empty()) {
 #if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
@@ -3101,7 +3230,8 @@ int main(int argc, char** argv) {
                         nmodel.expert_bank_layer_start = ls;
                         nmodel.expert_bank_layer_end = le;
                         nmodel.load(model_dir, 128, nc_chunk, 1);
-                    });
+                    },
+                    cluster_disc_opts);
                 nmodel.shutdown_tp_workers();
                 return rc;
             }
@@ -3128,7 +3258,8 @@ int main(int argc, char** argv) {
                     nmodel, num_blocks, est_bpl,
                     static_cast<uint32_t>(meta_cfg.moe.expert_latent_dim),
                     static_cast<uint32_t>(meta_cfg.moe.num_experts),
-                    expert_peers, expert_peer_deadline_ms, pre_digest, pre_quant, tp_size);
+                    expert_peers, expert_peer_deadline_ms, pre_digest, pre_quant, tp_size,
+                    cluster_disc_opts);
             }
             nmodel.load(model_dir, nc_max_seq, nc_chunk, nc_slots);
             if (tp_size > 1 && tp_rank > 0) {
@@ -3145,7 +3276,7 @@ int main(int argc, char** argv) {
                     nmodel, "NemoChonk", static_cast<int>(nmodel.cfg.blocks.size()),
                     static_cast<uint32_t>(nmodel.cfg.moe.expert_latent_dim), static_cast<uint32_t>(nmodel.cfg.moe.num_experts),
                     bind_host, expert_bank_serve_port, expert_bank_layers_spec,
-                    pool_digest, pool_quant, api_key);
+                    pool_digest, pool_quant, api_key, cluster_disc_opts);
                 nmodel.shutdown_tp_workers();
                 return rc;
             }
@@ -3317,7 +3448,8 @@ int main(int argc, char** argv) {
                         nmodel.expert_bank_layer_start = ls;
                         nmodel.expert_bank_layer_end = le;
                         nmodel.load(model_dir, 128, nc_chunk, 1);
-                    });
+                    },
+                    cluster_disc_opts);
                 nmodel.shutdown_tp_workers();
                 return rc;
             }
@@ -3344,7 +3476,8 @@ int main(int argc, char** argv) {
                     nmodel, num_blocks, est_bpl,
                     static_cast<uint32_t>(meta_cfg.moe.expert_latent_dim),
                     static_cast<uint32_t>(meta_cfg.moe.num_experts),
-                    expert_peers, expert_peer_deadline_ms, pre_digest, pre_quant, tp_size);
+                    expert_peers, expert_peer_deadline_ms, pre_digest, pre_quant, tp_size,
+                    cluster_disc_opts);
             }
             nmodel.load(model_dir, nc_max_seq, nc_chunk, nc_slots);
             if (tp_size > 1 && tp_rank > 0) {
@@ -3361,7 +3494,7 @@ int main(int argc, char** argv) {
                     nmodel, "NemoChonk", static_cast<int>(nmodel.cfg.blocks.size()),
                     static_cast<uint32_t>(nmodel.cfg.moe.expert_latent_dim), static_cast<uint32_t>(nmodel.cfg.moe.num_experts),
                     bind_host, expert_bank_serve_port, expert_bank_layers_spec,
-                    pool_digest, pool_quant, api_key);
+                    pool_digest, pool_quant, api_key, cluster_disc_opts);
                 nmodel.shutdown_tp_workers();
                 return rc;
             }
@@ -3502,7 +3635,16 @@ int main(int argc, char** argv) {
                 return 0;
             }
             if (pp_cfg.role == ink::PpRole::Worker || pp_cfg.role == ink::PpRole::Tail) {
+                ink::ClusterNodeAnnouncer pp_announcer;
+                const uint64_t pp_digest = ink::compute_expert_pool_weight_digest(
+                    model_dir, mgmodel.cfg.hidden_size, 0, "dense");
+                start_cluster_node_announcer(
+                    pp_announcer, cluster_disc_opts,
+                    pp_cfg.role == ink::PpRole::Tail ? "pp_tail" : "pp_worker",
+                    pp_cfg.listen_host, static_cast<uint16_t>(pp_cfg.listen_port),
+                    current_build_expert_pool_backend_id(), pp_digest, "dense");
                 mgmodel.run_pp_worker_loop();
+                pp_announcer.stop();
                 mgmodel.shutdown_tp_workers();
                 return 0;
             }
@@ -3714,7 +3856,16 @@ int main(int argc, char** argv) {
                 return 0;
             }
             if (pp_cfg.role == ink::PpRole::Worker || pp_cfg.role == ink::PpRole::Tail) {
+                ink::ClusterNodeAnnouncer pp_announcer;
+                const uint64_t pp_digest = ink::compute_expert_pool_weight_digest(
+                    model_dir, mgmodel.cfg.hidden_size, 0, "dense");
+                start_cluster_node_announcer(
+                    pp_announcer, cluster_disc_opts,
+                    pp_cfg.role == ink::PpRole::Tail ? "pp_tail" : "pp_worker",
+                    pp_cfg.listen_host, static_cast<uint16_t>(pp_cfg.listen_port),
+                    current_build_expert_pool_backend_id(), pp_digest, "dense");
                 mgmodel.run_pp_worker_loop();
+                pp_announcer.stop();
                 mgmodel.shutdown_tp_workers();
                 return 0;
             }
