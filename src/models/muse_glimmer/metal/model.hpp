@@ -156,6 +156,18 @@ public:
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
+    std::string lm_prefix_;
+    int sliding_kv_cap_ = 2048;
+    uint64_t pp_bytes_per_layer_ = 1ull;
+
+    bool load_pp_layer_range(int ls, int le, bool need_tail_head, uint64_t& mem_used, uint64_t& mem_total);
+    void reset_cache_kv_only(int slot_id);
+    bool try_pp_rebalance_on_head(uint32_t dead_stage_rank);
+    void pp_record_slot_tokens(int slot_id, int start_pos, const int32_t* toks, int n);
+    void pp_replay_slot_if_needed(int slot_id, int target_pos);
+    int32_t pp_replay_slot_pipeline_greedy(int slot_id);
+    void pp_replay_slot_pipeline_logits(int slot_id, std::vector<float>& h_logits);
+    int32_t pp_replay_slot_pipeline_sampled(int slot_id, const PpSamplingParams& sp);
 };
 
 }

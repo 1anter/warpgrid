@@ -315,6 +315,7 @@ private:
         PpForwardBatchAct = 7,
         ForwardSampled = 8,
         ForwardBatchDecodeSampled = 9,
+        PpRebalance = 10,
     };
     struct MgTpCmd {
         MgTpOp op = MgTpOp::Shutdown;
@@ -324,6 +325,8 @@ private:
         uint32_t flags = 0;
     };
     void* gpu_alloc(size_t bytes);
+    void gpu_free(void* ptr);
+    void release_nvfp4_weight(MuseGlimmerNvfp4Weight& w);
     __nv_bfloat16* load_bf16_tensor(const std::string& name);
     MuseGlimmerNvfp4Weight load_nvfp4_tensor(const std::string& prefix, int N, int K, bool need_swiz = false);
     MuseGlimmerNvfp4Weight load_nvfp4_tensor_sharded(
@@ -354,6 +357,18 @@ private:
                                   int B, bool do_argmax,
                                   int layer_begin = 0, int layer_end = -1,
                                   bool run_embed = true, bool run_lm_head = true);
+    std::string lm_prefix_;
+    int sliding_kv_cap_ = 2048;
+    uint64_t pp_bytes_per_layer_ = 1ull;
+
+    bool load_pp_layer_range(int ls, int le, bool need_tail_head, uint64_t& out_used, uint64_t& out_total);
+    void reset_cache_kv_only(int slot_id);
+    void pp_record_slot_tokens(int slot_id, int start_pos, const int32_t* toks, int n);
+    void pp_apply_rebalanced_range(int new_ls, int new_le, bool promoted_to_tail);
+    void pp_replay_slot_if_needed(int slot_id, int target_pos);
+    int32_t pp_replay_slot_pipeline_greedy(int slot_id);
+    void pp_replay_slot_pipeline_logits(int slot_id, std::vector<float>& h_logits);
+    int32_t pp_replay_slot_pipeline_sampled(int slot_id, const PpSamplingParams& sp);
     void destroy_graphs();
 };
 
