@@ -903,7 +903,7 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
         nc_hip_check(
             hipHostMalloc(reinterpret_cast<void**>(&h_cold_stage_pinned), (size_t)cold_stage_slots * cold_plan.aligned_expert_bytes),
             "hipHostMalloc_cold_stage");
-        const int cold_tmax = std::max(max_chunk, std::max(kMaxVerifyT, max_slots));
+        const int cold_tmax = std::max({max_chunk, kMaxVerifyT, max_slots, kMaxPackedVerifyRows});
         nc_hip_check(
             hipHostMalloc(reinterpret_cast<void**>(&h_cold_ids_pinned), (size_t)cold_tmax * (size_t)cfg.moe.num_experts_per_tok * sizeof(int32_t)),
             "hipHostMalloc_cold_ids");
@@ -1681,6 +1681,11 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
             sl.mtp_idx_k_cache = reinterpret_cast<uint8_t*>(gpu_alloc((size_t)max_seq_len * kNemoChonkIndexerRowBytes));
             sl.mtp_kv_cache = reinterpret_cast<uint8_t*>(gpu_alloc((size_t)max_seq_len * kNemoChonkKvRowBytes));
             sl.mtp_last_hidden = reinterpret_cast<__hip_bfloat16*>(gpu_alloc((size_t)D * sizeof(__hip_bfloat16)));
+            if (!df2.loaded && tp_size == 1) {
+                const size_t ring_taps = mtp.has_3tap ? 3u : 1u;
+                sl.mtp_tap_ring = reinterpret_cast<__hip_bfloat16*>(
+                    gpu_alloc((size_t)kMtpTapRingCap * ring_taps * (size_t)D * sizeof(__hip_bfloat16)));
+            }
         }
         if (spec_enabled && cfg.num_gdp_blocks > 0) {
             const size_t ptr_b = (size_t)cfg.num_gdp_blocks * sizeof(__hip_bfloat16*);
@@ -1727,6 +1732,45 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
         nc_hip_check(hipMemcpy(d_gdp_v_conv_ptrs[(size_t)g], hv.data(), (size_t)max_slots * sizeof(__hip_bfloat16*), hipMemcpyHostToDevice), "ptr_v");
         nc_hip_check(hipMemcpy(d_gdp_ssm_ptrs[(size_t)g], hs.data(), (size_t)max_slots * sizeof(float*), hipMemcpyHostToDevice), "ptr_s");
     }
+    if (spec_enabled && cfg.num_gdp_blocks > 0) {
+        d_ckpt_q_conv_ptrs.resize((size_t)cfg.num_gdp_blocks, nullptr);
+        d_ckpt_k_conv_ptrs.resize((size_t)cfg.num_gdp_blocks, nullptr);
+        d_ckpt_v_conv_ptrs.resize((size_t)cfg.num_gdp_blocks, nullptr);
+        d_ckpt_ssm_ptrs.resize((size_t)cfg.num_gdp_blocks, nullptr);
+        for (int g = 0; g < cfg.num_gdp_blocks; ++g) {
+            std::vector<__hip_bfloat16*> hq((size_t)max_slots), hk((size_t)max_slots), hv((size_t)max_slots);
+            std::vector<float*> hs((size_t)max_slots);
+            for (int s = 0; s < max_slots; ++s) {
+                hq[(size_t)s] = slots[(size_t)s].ckpt_q_conv[(size_t)g];
+                hk[(size_t)s] = slots[(size_t)s].ckpt_k_conv[(size_t)g];
+                hv[(size_t)s] = slots[(size_t)s].ckpt_v_conv[(size_t)g];
+                hs[(size_t)s] = slots[(size_t)s].ckpt_ssm[(size_t)g];
+            }
+            d_ckpt_q_conv_ptrs[(size_t)g] = reinterpret_cast<__hip_bfloat16**>(gpu_alloc((size_t)max_slots * sizeof(__hip_bfloat16*)));
+            d_ckpt_k_conv_ptrs[(size_t)g] = reinterpret_cast<__hip_bfloat16**>(gpu_alloc((size_t)max_slots * sizeof(__hip_bfloat16*)));
+            d_ckpt_v_conv_ptrs[(size_t)g] = reinterpret_cast<__hip_bfloat16**>(gpu_alloc((size_t)max_slots * sizeof(__hip_bfloat16*)));
+            d_ckpt_ssm_ptrs[(size_t)g] = reinterpret_cast<float**>(gpu_alloc((size_t)max_slots * sizeof(float*)));
+            nc_hip_check(hipMemcpy(d_ckpt_q_conv_ptrs[(size_t)g], hq.data(), (size_t)max_slots * sizeof(__hip_bfloat16*), hipMemcpyHostToDevice), "cptr_q");
+            nc_hip_check(hipMemcpy(d_ckpt_k_conv_ptrs[(size_t)g], hk.data(), (size_t)max_slots * sizeof(__hip_bfloat16*), hipMemcpyHostToDevice), "cptr_k");
+            nc_hip_check(hipMemcpy(d_ckpt_v_conv_ptrs[(size_t)g], hv.data(), (size_t)max_slots * sizeof(__hip_bfloat16*), hipMemcpyHostToDevice), "cptr_v");
+            nc_hip_check(hipMemcpy(d_ckpt_ssm_ptrs[(size_t)g], hs.data(), (size_t)max_slots * sizeof(float*), hipMemcpyHostToDevice), "cptr_s");
+        }
+    }
+    max_packed_verify_rows = (mtp.loaded && !df2.loaded && tp_size == 1)
+        ? std::min(kMaxPackedVerifyRows, std::max(kMaxVerifyT, max_slots * (kElasticMaxDraftK + 1)))
+        : kMaxVerifyT;
+    if (mtp.loaded && !df2.loaded && tp_size == 1) {
+        std::vector<__hip_bfloat16*> hring((size_t)max_slots, nullptr);
+        for (int s = 0; s < max_slots; ++s) hring[(size_t)s] = slots[(size_t)s].mtp_tap_ring;
+        d_mtp_tap_ring_ptrs = reinterpret_cast<__hip_bfloat16**>(gpu_alloc((size_t)max_slots * sizeof(__hip_bfloat16*)));
+        nc_hip_check(hipMemcpy(d_mtp_tap_ring_ptrs, hring.data(), (size_t)max_slots * sizeof(__hip_bfloat16*), hipMemcpyHostToDevice), "ptr_mtp_ring");
+        d_mtp_ring_widx = reinterpret_cast<int32_t*>(gpu_alloc((size_t)max_slots * sizeof(int32_t)));
+        d_ragged_slots = reinterpret_cast<int32_t*>(gpu_alloc((size_t)max_slots * sizeof(int32_t)));
+        d_ragged_offsets = reinterpret_cast<int32_t*>(gpu_alloc((size_t)max_slots * sizeof(int32_t)));
+        d_ragged_lens = reinterpret_cast<int32_t*>(gpu_alloc((size_t)max_slots * sizeof(int32_t)));
+        d_packed_row_slots = reinterpret_cast<int32_t*>(gpu_alloc((size_t)max_packed_verify_rows * sizeof(int32_t)));
+        d_packed_row_pos = reinterpret_cast<int32_t*>(gpu_alloc((size_t)max_packed_verify_rows * sizeof(int32_t)));
+    }
     d_dsa_idx_k_ptrs.resize((size_t)cfg.num_dsa_indexers, nullptr);
     for (int ix = 0; ix < cfg.num_dsa_indexers; ++ix) {
         std::vector<uint8_t*> hp((size_t)max_slots);
@@ -1746,7 +1790,10 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
     batch_graph_captured.assign((size_t)(max_slots + 1), false);
     batch_graph_warmed.assign((size_t)(max_slots + 1), false);
 
-    const int Tmax = std::max(max_chunk, std::max(kMaxVerifyT, max_slots));
+    const int elastic_min_t = supports_mtp_tap_ring()
+        ? std::max(kMtpTapRingCap, max_packed_verify_rows)
+        : 0;
+    const int Tmax = std::max({max_chunk, kMaxVerifyT, max_slots, elastic_min_t});
     d_tok_ids = reinterpret_cast<int32_t*>(gpu_alloc((size_t)Tmax * sizeof(int32_t)));
     d_decode_pos = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t)));
     d_verify_pos = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t)));
@@ -1838,13 +1885,13 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
     d_y_lat_f32 = reinterpret_cast<float*>(gpu_alloc((size_t)Tmax * cfg.moe.expert_latent_dim * sizeof(float)));
     d_y_lat = reinterpret_cast<__hip_bfloat16*>(gpu_alloc((size_t)Tmax * cfg.moe.expert_latent_dim * sizeof(__hip_bfloat16)));
     d_y_lat_normed = reinterpret_cast<__hip_bfloat16*>(gpu_alloc((size_t)Tmax * cfg.moe.expert_latent_dim * sizeof(__hip_bfloat16)));
-    const int logits_rows = std::max(max_slots, spec_enabled ? kMaxVerifyT : 1);
+    const int logits_rows = std::max(max_slots, spec_enabled ? max_packed_verify_rows : 1);
     d_logits_local = reinterpret_cast<float*>(gpu_alloc((size_t)logits_rows * (size_t)tp_plan.vocab_local * sizeof(float)));
     d_logits = d_logits_local;
     if (spec_enabled) {
-        d_verify_h = reinterpret_cast<__hip_bfloat16*>(gpu_alloc((size_t)kMaxVerifyT * (size_t)D * sizeof(__hip_bfloat16)));
-        d_verify_argmax = reinterpret_cast<int32_t*>(gpu_alloc((size_t)kMaxVerifyT * sizeof(int32_t)));
-        nc_hip_check(hipHostMalloc(&h_verify_logits_pinned, (size_t)kMaxVerifyT * (size_t)cfg.vocab_size * sizeof(float)), "verify_logits_pinned");
+        d_verify_h = reinterpret_cast<__hip_bfloat16*>(gpu_alloc((size_t)max_packed_verify_rows * (size_t)D * sizeof(__hip_bfloat16)));
+        d_verify_argmax = reinterpret_cast<int32_t*>(gpu_alloc((size_t)max_packed_verify_rows * sizeof(int32_t)));
+        nc_hip_check(hipHostMalloc(&h_verify_logits_pinned, (size_t)max_packed_verify_rows * (size_t)cfg.vocab_size * sizeof(float)), "verify_logits_pinned");
     }
     if (df2.loaded) {
         df2_aux_stride = Tmax;
@@ -1999,6 +2046,8 @@ void NemoChonkModel::execute_reset_cache_local(int slot_id) {
     sl.verify_pending = false;
     sl.last_draft_skipped_mtp = false;
     sl.mtp_context_valid = true;
+    sl.mtp_ring.reset();
+    sl.mtp_last_pos = -1;
     sl.chain_draft_valid = false;
     if (slot_id < (int)ngram_drafters.size()) {
         ngram_drafters[(size_t)slot_id].reset();
@@ -2046,6 +2095,9 @@ void NemoChonkModel::save_boundary_snapshot(int slot_id, int snap_id) {
 
     auto& sl = slots[(size_t)slot_id];
     auto& sn = snapshots[(size_t)snap_id];
+    if (supports_mtp_tap_ring() && !sl.mtp_ring.empty()) {
+        flush_mtp_tap_ring(slot_id);
+    }
     const auto& blk_tbl = slot_block_table[(size_t)slot_id];
     const int n_blocks = std::min(slot_prefilled_pos[(size_t)slot_id] / kKvBlockSize, (int)blk_tbl.size());
     const int b_start = std::min(slot_saved_blocks[(size_t)slot_id], n_blocks);
@@ -2197,8 +2249,12 @@ void NemoChonkModel::restore_boundary_snapshot(int slot_id, int snap_id) {
             sl.mtp_last_hidden, sn.mtp_last_hidden,
             (size_t)cfg.dim * sizeof(__hip_bfloat16), hipMemcpyDeviceToDevice, stream), "pc_rest_mtp_h");
         sl.mtp_context_valid = true;
+        sl.mtp_ring.reset();
+        sl.mtp_last_pos = n_blocks * kKvBlockSize - 1;
     } else {
         sl.mtp_context_valid = false;
+        sl.mtp_ring.reset();
+        sl.mtp_last_pos = -1;
     }
     if (df2.loaded && sn.df2_valid && !kv_pool_df2_k.empty()) {
         const size_t df2_kv_dim = (size_t)(df2.cfg.num_kv_heads * df2.cfg.head_dim);
@@ -3507,6 +3563,7 @@ void NemoChonkModel::run_forward_chunk(
             d_mtp_h + (size_t)(T - 1) * (size_t)D,
             (size_t)D * sizeof(__hip_bfloat16),
             hipMemcpyDeviceToDevice, stream), "mtp_save_last_h");
+        sl.mtp_last_pos = start_pos + T - 1;
         return;
     }
 
@@ -3514,16 +3571,114 @@ void NemoChonkModel::run_forward_chunk(
         const __hip_bfloat16* last_stream = d_streams + (int64_t)(T - 1) * R * D;
         launch_nemochonk_wide_residual_read_rmsnorm(last_stream, d_final_read_logit, d_final_norm, d_norm, 1, D, R, eps, stream);
         lm_head_proj(1, d_norm, d_logits_local);
-        if (mtp.loaded) {
+        if (mtp.loaded && d_pos_ptr == nullptr) {
             if (mtp.has_3tap && d_e3_taps != nullptr) {
                 run_eagle3_fuse_in_place(1, d_norm, d_e3_taps + (size_t)(T - 1) * 3u * (size_t)D);
             }
             nc_hip_check(hipMemcpyAsync(sl.mtp_last_hidden, d_norm, (size_t)D * sizeof(__hip_bfloat16), hipMemcpyDeviceToDevice, stream), "mtp_save_h1");
+            sl.mtp_last_pos = start_pos + T - 1;
         }
         if (!need_full_logits) {
             launch_nemochonk_argmax_f32(d_logits_local, d_argmax, cfg.vocab_size, stream);
         }
     }
+}
+
+void NemoChonkModel::flush_mtp_tap_ring(int slot_id) {
+    if (!supports_mtp_tap_ring() || slot_id < 0 || slot_id >= max_slots) return;
+    auto& sl = slots[(size_t)slot_id];
+    if (sl.mtp_ring.empty() || !sl.mtp_tap_ring) return;
+    const int D = cfg.dim;
+    MtpTapRingFlushSegment segs[kMtpTapRingCap];
+    const int n_seg = sl.mtp_ring.plan_flush(segs, kMtpTapRingCap);
+    for (int s = 0; s < n_seg; ++s) {
+        const auto& seg = segs[s];
+        const int N = seg.len;
+        if (N <= 0) continue;
+        if (seg.first_pos > 0 && sl.mtp_last_pos >= 0 && seg.first_pos != sl.mtp_last_pos + 1) {
+            sl.mtp_context_valid = false;
+            sl.mtp_ring.reset();
+            sl.mtp_last_pos = -1;
+            return;
+        }
+        nc_hip_check(hipMemcpyAsync(
+            d_tok_ids,
+            sl.mtp_ring.tokens + seg.ring_start,
+            (size_t)N * sizeof(int32_t),
+            hipMemcpyHostToDevice, stream), "mtp_ring_toks");
+        launch_nemochonk_mtp_tap_ring_extract_h(
+            sl.mtp_tap_ring, d_mtp_h, seg.ring_start, N, D, mtp.has_3tap, stream);
+        if (mtp.has_3tap) {
+            run_eagle3_fuse_in_place(
+                N, d_mtp_h, sl.mtp_tap_ring + (size_t)seg.ring_start * 3u * (size_t)D);
+        }
+        if (seg.first_pos > 0) {
+            nc_hip_check(hipMemcpyAsync(
+                d_mixer_out, sl.mtp_last_hidden,
+                (size_t)D * sizeof(__hip_bfloat16),
+                hipMemcpyDeviceToDevice, stream), "mtp_ring_prev0");
+            if (N > 1) {
+                nc_hip_check(hipMemcpyAsync(
+                    d_mixer_out + (size_t)D, d_mtp_h,
+                    (size_t)(N - 1) * (size_t)D * sizeof(__hip_bfloat16),
+                    hipMemcpyDeviceToDevice, stream), "mtp_ring_prevN");
+            }
+            run_mtp_kv_commit(N, seg.first_pos - 1, d_tok_ids, d_mixer_out, slot_id);
+        } else if (N > 1) {
+            run_mtp_kv_commit(N - 1, 0, d_tok_ids + 1, d_mtp_h, slot_id);
+        }
+        nc_hip_check(hipMemcpyAsync(
+            sl.mtp_last_hidden,
+            d_mtp_h + (size_t)(N - 1) * (size_t)D,
+            (size_t)D * sizeof(__hip_bfloat16),
+            hipMemcpyDeviceToDevice, stream), "mtp_ring_last_h");
+        sl.mtp_last_pos = seg.first_pos + N - 1;
+    }
+    sl.mtp_ring.mark_flushed();
+}
+
+void NemoChonkModel::record_mtp_tap_ring_batch(
+    const int32_t* h_tokens,
+    const int32_t* h_slots,
+    const int32_t* h_positions,
+    int B) {
+    if (!supports_mtp_tap_ring() || B <= 0 || !d_mtp_tap_ring_ptrs || !d_mtp_ring_widx) return;
+    std::vector<int32_t> h_widx((size_t)B, -1);
+    bool any_push = false;
+    for (int b = 0; b < B; ++b) {
+        const int sid = h_slots[b];
+        if (sid >= 0 && sid < max_slots) {
+            auto& sl = slots[(size_t)sid];
+            if (sl.mtp_context_valid && sl.mtp_tap_ring) {
+                const int32_t pos = h_positions[b];
+                bool contiguous = true;
+                if (!sl.mtp_ring.empty()) {
+                    const int last_idx = (sl.mtp_ring.head + sl.mtp_ring.count - 1) % kMtpTapRingCap;
+                    if (pos != sl.mtp_ring.positions[last_idx] + 1) contiguous = false;
+                } else if (sl.mtp_last_pos >= 0 && pos != sl.mtp_last_pos + 1) {
+                    contiguous = false;
+                } else if (sl.mtp_last_pos < 0 && pos > 0) {
+                    contiguous = false;
+                }
+                if (!contiguous) {
+                    sl.mtp_context_valid = false;
+                    sl.mtp_ring.reset();
+                    sl.mtp_last_pos = -1;
+                    continue;
+                }
+                h_widx[(size_t)b] = sl.mtp_ring.push_slot(h_tokens[b], pos);
+                if (h_widx[(size_t)b] >= 0) any_push = true;
+            }
+        }
+    }
+    if (!any_push) return;
+    nc_hip_check(hipMemcpyAsync(
+        d_mtp_ring_widx, h_widx.data(),
+        (size_t)B * sizeof(int32_t),
+        hipMemcpyHostToDevice, stream), "mtp_ring_widx");
+    launch_nemochonk_mtp_tap_ring_push_batch(
+        d_e3_taps, d_norm, d_mtp_tap_ring_ptrs, d_batch_slots, d_mtp_ring_widx,
+        B, cfg.dim, mtp.has_3tap, stream);
 }
 
 void NemoChonkModel::run_mtp_kv_commit(
@@ -3898,6 +4053,10 @@ int NemoChonkModel::draft_mtp_sampled_tokens(
     if (!mtp.loaded || df2.loaded || num_draft <= 0 || max_k <= 0 || slot_id < 0 || slot_id >= max_slots) return 0;
     auto& sl = slots[(size_t)slot_id];
     if (!sl.mtp_context_valid) return 0;
+    if (supports_mtp_tap_ring() && !sl.mtp_ring.empty()) {
+        flush_mtp_tap_ring(slot_id);
+        if (!sl.mtp_context_valid) return 0;
+    }
     const int k = std::min(num_draft, max_k);
     execute_draft_sampled_local(anchor_tok, anchor_pos, k, sel_params, h_out_drafts, h_out_q, slot_id);
     return k;
@@ -3913,6 +4072,10 @@ int NemoChonkModel::draft_mtp_tree(
     if (!mtp.loaded || df2.loaded || !h_out_tree || slot_id < 0 || slot_id >= max_slots) return 0;
     auto& sl = slots[(size_t)slot_id];
     if (!sl.mtp_context_valid) return 0;
+    if (supports_mtp_tap_ring() && !sl.mtp_ring.empty()) {
+        flush_mtp_tap_ring(slot_id);
+        if (!sl.mtp_context_valid) return 0;
+    }
     const int sz = std::clamp(tree_size, 2, kMaxMtpTreeNodes);
     if (!nemochonk_mtp_tree_can_draft(anchor_pos, sz, max_seq_len)) return 0;
     execute_draft_mtp_tree_local(anchor_tok, anchor_pos, sz, sel_params, h_out_tree, slot_id);
@@ -3927,6 +4090,9 @@ void NemoChonkModel::execute_verify_local(
     int slot_id) {
     int Tv = std::min(T, kMaxVerifyT);
     auto& sl = slots[(size_t)slot_id];
+    if (supports_mtp_tap_ring() && !sl.mtp_ring.empty()) {
+        flush_mtp_tap_ring(slot_id);
+    }
     sl.verify_pending = true;
     sl.chain_draft_valid = false;
     if (spec_ngram && slot_id >= 0 && slot_id < (int)ngram_drafters.size()) {
@@ -3969,6 +4135,9 @@ void NemoChonkModel::execute_verify_logits_local(
     int slot_id) {
     int Tv = std::min(T, kMaxVerifyT);
     auto& sl = slots[(size_t)slot_id];
+    if (supports_mtp_tap_ring() && !sl.mtp_ring.empty()) {
+        flush_mtp_tap_ring(slot_id);
+    }
     sl.verify_pending = true;
     sl.chain_draft_valid = false;
     if (spec_ngram && slot_id >= 0 && slot_id < (int)ngram_drafters.size()) {
@@ -4054,6 +4223,9 @@ void NemoChonkModel::execute_verify_tree_local(
     int slot_id) {
     int Tv = std::min(T, kMaxVerifyT);
     auto& sl = slots[(size_t)slot_id];
+    if (supports_mtp_tap_ring() && !sl.mtp_ring.empty()) {
+        flush_mtp_tap_ring(slot_id);
+    }
     sl.verify_pending = true;
     sl.chain_draft_valid = false;
     nc_hip_check(hipMemcpyAsync(d_tok_ids, h_tokens, (size_t)Tv * sizeof(int32_t), hipMemcpyHostToDevice, stream), "tree_ver_toks");
@@ -4097,6 +4269,9 @@ void NemoChonkModel::execute_verify_tree_logits_local(
     int slot_id) {
     int Tv = std::min(T, kMaxVerifyT);
     auto& sl = slots[(size_t)slot_id];
+    if (supports_mtp_tap_ring() && !sl.mtp_ring.empty()) {
+        flush_mtp_tap_ring(slot_id);
+    }
     sl.verify_pending = true;
     sl.chain_draft_valid = false;
     nc_hip_check(hipMemcpyAsync(d_tok_ids, h_tokens, (size_t)Tv * sizeof(int32_t), hipMemcpyHostToDevice, stream), "tree_vlg_toks");
@@ -4193,6 +4368,7 @@ void NemoChonkModel::execute_tree_commit_local(const int32_t* path_nodes, int em
             }
             run_mtp_kv_commit(acc, anchor_pos, d_tok_ids + 1, d_verify_h, slot_id);
         }
+        sl.mtp_last_pos = anchor_pos + emitted - 1;
     }
 }
 
@@ -4305,6 +4481,9 @@ void NemoChonkModel::execute_verify_commit_draft_local(
             nc_hip_check(hipMemcpyAsync(h_next_drafts, d_mtp_tok, (size_t)next_B * sizeof(int32_t), hipMemcpyDeviceToHost, stream), "mtpc_out_d");
         }
         nc_hip_check(hipStreamSynchronize(stream), "mtpc_sync");
+        int acc = 0;
+        while (acc + 1 < T && h_verify_out[acc] == h_verify_in[acc + 1]) ++acc;
+        sl.mtp_last_pos = start_pos + acc;
     }
 }
 
@@ -4323,6 +4502,10 @@ bool NemoChonkModel::forward_verify_commit_draft(
     if (T < 2 || T > kMaxVerifyT) return false;
     auto& sl = slots[(size_t)slot_id];
     if (!sl.mtp_context_valid || sl.last_draft_skipped_mtp) return false;
+    if (supports_mtp_tap_ring() && !sl.mtp_ring.empty()) {
+        flush_mtp_tap_ring(slot_id);
+        if (!sl.mtp_context_valid) return false;
+    }
     if (start_pos < 0 || start_pos + T > max_seq_len) return false;
     const int safe_next_b = nemochonk_mtp_chain_next_b(start_pos, T, std::min(next_B, kMaxVerifyT - 1), max_seq_len);
     if (next_B > 0 && safe_next_b < next_B) return false;
@@ -4387,6 +4570,10 @@ int NemoChonkModel::try_draft_tokens(int32_t anchor_tok, int anchor_pos, int num
         return plan.total_drafts;
     }
     sl.last_draft_skipped_mtp = false;
+    if (supports_mtp_tap_ring() && !sl.mtp_ring.empty()) {
+        flush_mtp_tap_ring(slot_id);
+        if (!sl.mtp_context_valid) return plan.use_ngram;
+    }
     int32_t prefix[kMaxVerifyT];
     prefix[0] = anchor_tok;
     for (int i = 0; i < plan.use_ngram; ++i) prefix[i + 1] = h_out_drafts[i];
@@ -4460,8 +4647,7 @@ void NemoChonkModel::commit_dspark_context(int count, int start_pos, int slot_id
         df2.store_context_kv(d_aux_taps + (size_t)aux_tok_offset * (size_t)cfg.dim, df2_aux_stride, count, start_pos, slot_id);
         return;
     }
-    (void)aux_tok_offset;
-    if ((!mtp.loaded && !spec_ngram) || count < 1 || count > kMaxVerifyT) return;
+    if ((!mtp.loaded && !spec_ngram) || count < 1 || count > max_packed_verify_rows) return;
     auto& sl = slots[(size_t)slot_id];
     if (!sl.verify_pending) return;
     if (spec_ngram && slot_id >= 0 && slot_id < (int)ngram_drafters.size()) {
@@ -4476,18 +4662,22 @@ void NemoChonkModel::commit_dspark_context(int count, int start_pos, int slot_id
     sl.verify_pending = false;
     sl.last_draft_skipped_mtp = false;
     const int D = cfg.dim;
+    const int row_off = (aux_tok_offset >= 0 && aux_tok_offset + count <= max_packed_verify_rows) ? aux_tok_offset : 0;
+    const int32_t* slot_toks = d_tok_ids + row_off;
+    const __hip_bfloat16* slot_vh = d_verify_h + (size_t)row_off * (size_t)D;
     int acc = count - 1;
     if (skip_flag && start_pos > 0) {
-        run_mtp_kv_commit(1, start_pos - 1, d_tok_ids, sl.mtp_last_hidden, slot_id);
+        run_mtp_kv_commit(1, start_pos - 1, slot_toks, sl.mtp_last_hidden, slot_id);
     }
     if (acc > 0) {
-        run_mtp_kv_commit(acc, start_pos, d_tok_ids + 1, d_verify_h, slot_id);
+        run_mtp_kv_commit(acc, start_pos, slot_toks + 1, slot_vh, slot_id);
     }
     nc_hip_check(hipMemcpyAsync(
         sl.mtp_last_hidden,
-        d_verify_h + (size_t)acc * (size_t)D,
+        slot_vh + (size_t)acc * (size_t)D,
         (size_t)D * sizeof(__hip_bfloat16),
         hipMemcpyDeviceToDevice, stream), "mtp_commit_h");
+    sl.mtp_last_pos = start_pos + acc;
 }
 
 void NemoChonkModel::commit_dspark_context_batch(
@@ -4591,7 +4781,10 @@ int32_t NemoChonkModel::execute_forward_greedy_local(const int32_t* h_tokens, in
         ngram_drafters[(size_t)slot_id].observe(start_pos, h_tokens, T);
     }
 
-    if (T == 1 && use_cuda_graph && cold_plan.n_cold == 0 && !mtp.loaded) {
+    if (T == 1 && use_cuda_graph && cold_plan.n_cold == 0 && (!mtp.loaded || supports_mtp_tap_ring())) {
+        if (supports_mtp_tap_ring() && sl.mtp_context_valid && sl.mtp_ring.needs_flush_before_push()) {
+            flush_mtp_tap_ring(slot_id);
+        }
         invalidate_graphs_if_scratch_changed();
         nc_hip_check(hipMemcpyAsync(d_tok_ids, h_tokens, sizeof(int32_t), hipMemcpyHostToDevice, stream), "copy_tok_1");
         int32_t pos_val = start_pos;
@@ -4611,6 +4804,11 @@ int32_t NemoChonkModel::execute_forward_greedy_local(const int32_t* h_tokens, in
             }
             nc_hip_check(hipGraphLaunch(sl.decode_graph_exec, stream), "graph_launch");
         }
+        if (supports_mtp_tap_ring() && sl.mtp_context_valid) {
+            int32_t sid_val = slot_id;
+            nc_hip_check(hipMemcpyAsync(d_batch_slots, &sid_val, sizeof(int32_t), hipMemcpyHostToDevice, stream), "ring_sid_1");
+            record_mtp_tap_ring_batch(h_tokens, &sid_val, &pos_val, 1);
+        }
         int32_t out_tok = 0;
         nc_hip_check(hipMemcpyAsync(&out_tok, d_argmax, sizeof(int32_t), hipMemcpyDeviceToHost, stream), "copy_argmax");
         nc_hip_check(hipStreamSynchronize(stream), "decode_sync");
@@ -4621,6 +4819,10 @@ int32_t NemoChonkModel::execute_forward_greedy_local(const int32_t* h_tokens, in
             }
         }
         return out_tok;
+    }
+
+    if (supports_mtp_tap_ring() && !sl.mtp_ring.empty()) {
+        flush_mtp_tap_ring(slot_id);
     }
 
     if (df2.loaded && slot_id >= 0 && slot_id < (int)df2_precommitted_len.size()) {
@@ -4664,6 +4866,9 @@ void NemoChonkModel::execute_forward_logits_local(const int32_t* h_tokens, int T
     }
     if (df2.loaded && slot_id >= 0 && slot_id < (int)df2_precommitted_len.size()) {
         df2_precommitted_len[(size_t)slot_id] = 0;
+    }
+    if (slot_id >= 0 && slot_id < (int)slots.size() && supports_mtp_tap_ring() && !slots[(size_t)slot_id].mtp_ring.empty()) {
+        flush_mtp_tap_ring(slot_id);
     }
     int offset = 0;
     while (offset < T) {
@@ -4748,6 +4953,13 @@ void NemoChonkModel::run_batch_decode_step(int B, bool need_full_logits) {
             }
         } else {
             launch_nemochonk_wide_residual_read_rmsnorm(d_streams, bw.attn_read_logit, bw.attn_norm, d_norm, B, D, R, eps, stream);
+        }
+        if (mtp.has_3tap && d_e3_taps != nullptr) {
+            if ((int)b == kNemoChonkEagle3TapBlock0) {
+                launch_nemochonk_eagle3_pack_tap_unit_rmsnorm_bf16(d_norm, d_e3_taps, B, D, 0, eps, stream);
+            } else if ((int)b == kNemoChonkEagle3TapBlock1) {
+                launch_nemochonk_eagle3_pack_tap_unit_rmsnorm_bf16(d_norm, d_e3_taps, B, D, 1, eps, stream);
+            }
         }
 
         if (bw.spec.mixer == NemoChonkMixerType::GDP) {
@@ -4999,7 +5211,13 @@ void NemoChonkModel::execute_batch_decode_greedy_local(
     for (int b = 0; b < B; ++b) {
         int sid = h_slots[b];
         if (sid >= 0 && sid < (int)slots.size()) {
-            slots[(size_t)sid].mtp_context_valid = false;
+            if (supports_mtp_tap_ring()) {
+                if (slots[(size_t)sid].mtp_context_valid && slots[(size_t)sid].mtp_ring.needs_flush_before_push()) {
+                    flush_mtp_tap_ring(sid);
+                }
+            } else {
+                slots[(size_t)sid].mtp_context_valid = false;
+            }
             slots[(size_t)sid].chain_draft_valid = false;
         }
         if (spec_ngram && sid >= 0 && sid < (int)ngram_drafters.size()) {
@@ -5030,6 +5248,9 @@ void NemoChonkModel::execute_batch_decode_greedy_local(
     } else {
         run_batch_decode_step(B, false);
     }
+    if (supports_mtp_tap_ring()) {
+        record_mtp_tap_ring_batch(h_tokens, h_slots, h_positions, B);
+    }
 
     if (h_out_tokens) {
         nc_hip_check(hipMemcpyAsync(h_out_tokens, d_batch_argmax, (size_t)B * sizeof(int32_t), hipMemcpyDeviceToHost, stream), "bdec_out");
@@ -5056,7 +5277,13 @@ void NemoChonkModel::execute_batch_decode_logits_local(
     for (int b = 0; b < B; ++b) {
         int sid = h_slots[b];
         if (sid >= 0 && sid < (int)slots.size()) {
-            slots[(size_t)sid].mtp_context_valid = false;
+            if (supports_mtp_tap_ring()) {
+                if (slots[(size_t)sid].mtp_context_valid && slots[(size_t)sid].mtp_ring.needs_flush_before_push()) {
+                    flush_mtp_tap_ring(sid);
+                }
+            } else {
+                slots[(size_t)sid].mtp_context_valid = false;
+            }
             slots[(size_t)sid].chain_draft_valid = false;
         }
         if (spec_ngram && sid >= 0 && sid < (int)ngram_drafters.size()) {
@@ -5067,6 +5294,9 @@ void NemoChonkModel::execute_batch_decode_logits_local(
     nc_hip_check(hipMemcpyAsync(d_batch_slots, h_slots, (size_t)B * sizeof(int32_t), hipMemcpyHostToDevice, stream), "blog_slots");
     nc_hip_check(hipMemcpyAsync(d_batch_pos, h_positions, (size_t)B * sizeof(int32_t), hipMemcpyHostToDevice, stream), "blog_pos");
     run_batch_decode_step(B, true);
+    if (supports_mtp_tap_ring()) {
+        record_mtp_tap_ring_batch(h_tokens, h_slots, h_positions, B);
+    }
 
     if (h_logits_flat) {
         h_logits_flat->resize((size_t)B * (size_t)cfg.vocab_size);
@@ -5248,6 +5478,379 @@ bool NemoChonkModel::eval_routed_experts(
     nc_hip_check(hipMemcpyAsync(h_out_bf16, d_y_lat, lat_elems * sizeof(uint16_t), hipMemcpyDeviceToHost, stream), "pool_srv_out_d2h");
     nc_hip_check(hipStreamSynchronize(stream), "pool_srv_sync");
     return true;
+}
+
+void NemoChonkModel::run_batch_verify_ragged_step(int B, int total_rows, bool need_full_logits) {
+    const int D = cfg.dim;
+    const int R = cfg.num_residuals;
+    const float eps = cfg.norm_eps;
+    const int q_dim_loc = tp_plan.gdp_h_local * cfg.gdp.qk_head_dim;
+    const int k_dim_loc = tp_plan.gdp_h_local * cfg.gdp.num_householder * cfg.gdp.qk_head_dim;
+    const int v_dim_loc = tp_plan.gdp_h_local * cfg.gdp.num_householder * cfg.gdp.v_head_dim;
+
+    launch_nemochonk_embed_broadcast(d_tok_ids, d_tok_embeddings, d_streams, total_rows, D, R, stream);
+
+    for (size_t b = 0; b < blocks.size(); ++b) {
+        auto& bw = blocks[b];
+        if (bw.spec.ffn == NemoChonkFfnType::MoE) {
+            launch_nemochonk_wide_residual_read_rmsnorm_dual(
+                d_streams, bw.attn_read_logit, bw.attn_norm, d_norm,
+                bw.sc_read_logit, bw.sc_norm, d_sc_norm, total_rows, D, R, eps, stream);
+        } else {
+            launch_nemochonk_wide_residual_read_rmsnorm(d_streams, bw.attn_read_logit, bw.attn_norm, d_norm, total_rows, D, R, eps, stream);
+        }
+        if (mtp.has_3tap && d_e3_taps != nullptr) {
+            if ((int)b == kNemoChonkEagle3TapBlock0) {
+                launch_nemochonk_eagle3_pack_tap_unit_rmsnorm_bf16(d_norm, d_e3_taps, total_rows, D, 0, eps, stream);
+            } else if ((int)b == kNemoChonkEagle3TapBlock1) {
+                launch_nemochonk_eagle3_pack_tap_unit_rmsnorm_bf16(d_norm, d_e3_taps, total_rows, D, 1, eps, stream);
+            }
+        }
+
+        if (bw.spec.mixer == NemoChonkMixerType::GDP) {
+            int g = bw.spec.gdp_idx;
+            const int out_dim_loc = tp_plan.gdp_h_local * cfg.gdp.v_head_dim;
+            if (bw.w_qkvg.rows > 0) {
+                linear_proj(total_rows, d_norm, bw.w_qkvg, d_qkvg);
+                launch_nemochonk_split_4_bf16(d_qkvg, d_q, d_k, d_v, d_gate, total_rows, q_dim_loc, k_dim_loc, v_dim_loc, out_dim_loc, stream);
+            } else {
+                linear_proj(total_rows, d_norm, bw.wq, d_q);
+                linear_proj(total_rows, d_norm, bw.wk, d_k);
+                linear_proj(total_rows, d_norm, bw.wv, d_v);
+                linear_proj(total_rows, d_norm, bw.wo_gate, d_gate);
+            }
+            if (bw.w_db.rows > 0) {
+                linear_proj(total_rows, d_norm, bw.w_db, d_db);
+                launch_nemochonk_split_2_bf16(d_db, d_decay, d_beta, total_rows, tp_plan.gdp_h_local, tp_plan.gdp_h_local * cfg.gdp.num_householder, stream);
+            } else {
+                linear_proj(total_rows, d_norm, bw.w_decay, d_decay);
+                linear_proj(total_rows, d_norm, bw.w_beta, d_beta);
+            }
+
+            __hip_bfloat16* const* cq = (g < (int)d_ckpt_q_conv_ptrs.size()) ? d_ckpt_q_conv_ptrs[(size_t)g] : nullptr;
+            __hip_bfloat16* const* ck = (g < (int)d_ckpt_k_conv_ptrs.size()) ? d_ckpt_k_conv_ptrs[(size_t)g] : nullptr;
+            __hip_bfloat16* const* cv = (g < (int)d_ckpt_v_conv_ptrs.size()) ? d_ckpt_v_conv_ptrs[(size_t)g] : nullptr;
+            float* const* cs = (g < (int)d_ckpt_ssm_ptrs.size()) ? d_ckpt_ssm_ptrs[(size_t)g] : nullptr;
+
+            launch_nemochonk_gdp_conv1d_silu_ragged_batch(
+                d_q, bw.q_conv1d, d_gdp_q_conv_ptrs[(size_t)g], cq,
+                d_ragged_slots, d_ragged_offsets, d_ragged_lens, d_q_conv, B, q_dim_loc, cfg.gdp.conv_kernel_size, stream);
+            launch_nemochonk_gdp_conv1d_silu_ragged_batch(
+                d_k, bw.k_conv1d, d_gdp_k_conv_ptrs[(size_t)g], ck,
+                d_ragged_slots, d_ragged_offsets, d_ragged_lens, d_k_conv, B, k_dim_loc, cfg.gdp.conv_kernel_size, stream);
+            launch_nemochonk_gdp_conv1d_silu_ragged_batch(
+                d_v, bw.v_conv1d, d_gdp_v_conv_ptrs[(size_t)g], cv,
+                d_ragged_slots, d_ragged_offsets, d_ragged_lens, d_v_conv, B, v_dim_loc, cfg.gdp.conv_kernel_size, stream);
+
+            launch_nemochonk_gdp_recurrence_ragged_batch(
+                d_q_conv, d_k_conv, d_v_conv, d_decay, d_beta,
+                bw.A_log, bw.dt_bias, d_gdp_ssm_ptrs[(size_t)g], cs,
+                d_ragged_slots, d_ragged_offsets, d_ragged_lens, d_attn_out,
+                B, tp_plan.gdp_h_local, cfg.gdp.qk_head_dim, cfg.gdp.v_head_dim,
+                cfg.gdp.num_householder, cfg.gdp.has_decay_lower_bound, cfg.gdp.decay_lower_bound, stream);
+
+            launch_nemochonk_gdp_gated_rmsnorm(
+                d_attn_out, d_gate, bw.o_norm, d_attn_normed,
+                total_rows, tp_plan.gdp_h_local, cfg.gdp.v_head_dim, eps, stream);
+
+            linear_proj(total_rows, d_attn_normed, bw.wo, d_mixer_out);
+        } else {
+            int d_idx = bw.spec.dsa_idx;
+            if (bw.spec.dsa_sharing == NemoChonkDsaSharing::Full) {
+                int ix = bw.spec.dsa_indexer_idx;
+                launch_nemochonk_layernorm_bf16(d_norm, bw.idx_q_norm_w, bw.idx_q_norm_b, d_idx_qin, total_rows, D, cfg.dsa.norm_eps, stream);
+                linear_proj(total_rows, d_idx_qin, bw.idx_wq_b, d_idx_q);
+                linear_proj(total_rows, d_norm, bw.idx_wk, d_idx_k);
+                linear_proj(total_rows, d_norm, bw.idx_weights_proj, d_idx_w);
+
+                float w_scale = 1.0f / std::sqrt((float)cfg.dsa.head_dim * (float)cfg.dsa.n_heads);
+                launch_nemochonk_indexer_q_quant_scale(
+                    d_idx_q, d_idx_w, d_idx_q_fp8, d_idx_w_scaled,
+                    total_rows, cfg.dsa.n_heads, cfg.dsa.head_dim, w_scale, 1e-10f, stream);
+                launch_nemochonk_indexer_k_norm_cache_write(
+                    d_idx_k, bw.idx_k_norm_w, bw.idx_k_norm_b, nullptr,
+                    total_rows, 0, d_packed_row_pos, cfg.dsa.head_dim, cfg.dsa.norm_eps, 1e-10f, stream,
+                    d_dsa_idx_k_ptrs[(size_t)ix], d_packed_row_slots);
+                launch_nemochonk_indexer_score_topk(
+                    d_idx_q_fp8, d_idx_w_scaled, nullptr,
+                    d_idx_scores, d_topk_indices,
+                    total_rows, 0, d_packed_row_pos, cfg.dsa.n_heads, cfg.dsa.head_dim, cfg.dsa.topk, max_seq_len, stream,
+                    d_dsa_idx_k_ptrs[(size_t)ix], d_packed_row_slots);
+            }
+
+            const int dsa_q_dim_loc = tp_plan.dsa_h_local * cfg.head_dim;
+            const int dsa_kv_dim = cfg.n_kv_heads * cfg.head_dim;
+            if (bw.w_qkv.rows > 0) {
+                linear_proj(total_rows, d_norm, bw.w_qkv, d_qkvg);
+                launch_nemochonk_split_4_bf16(d_qkvg, d_q, d_k, d_v, nullptr, total_rows, dsa_q_dim_loc, dsa_kv_dim, dsa_kv_dim, 0, stream);
+            } else {
+                linear_proj(total_rows, d_norm, bw.wq, d_q);
+                linear_proj(total_rows, d_norm, bw.wk, d_k);
+                linear_proj(total_rows, d_norm, bw.wv, d_v);
+            }
+
+            launch_nemochonk_kv_fp8_cache_write(
+                d_k, d_v, nullptr, total_rows, 0, d_packed_row_pos, cfg.head_dim, 0.0f, stream,
+                d_dsa_kv_ptrs[(size_t)d_idx], d_packed_row_slots);
+
+            float attn_scale = 1.0f / std::sqrt((float)cfg.head_dim);
+            launch_nemochonk_sparse_mqa_attn(
+                d_q, nullptr, d_topk_indices, d_attn_out,
+                total_rows, tp_plan.dsa_h_local, cfg.head_dim, cfg.dsa.topk, attn_scale, stream,
+                d_dsa_kv_ptrs[(size_t)d_idx], d_packed_row_slots,
+                d_dsa_splitk_out, d_dsa_splitk_ml, kDsaSplitkMaxT);
+
+            linear_proj(total_rows, d_attn_out, bw.wo, d_mixer_out);
+        }
+
+        launch_nemochonk_wide_residual_write(
+            d_streams, d_mixer_out, nullptr, bw.attn_write_logit, bw.attn_ret_logit,
+            total_rows, D, R, cfg.max_forget, stream);
+
+        if (bw.spec.ffn == NemoChonkFfnType::Dense) {
+            launch_nemochonk_wide_residual_read_rmsnorm(d_streams, bw.ffn_read_logit, bw.ffn_norm, d_norm, total_rows, D, R, eps, stream);
+            linear_proj(total_rows, d_norm, bw.dense_w1, d_dense_inter, true);
+            linear_proj(total_rows, d_dense_inter, bw.dense_w2, d_ffn_out);
+            launch_nemochonk_wide_residual_write(
+                d_streams, d_ffn_out, nullptr, bw.ffn_write_logit, bw.ffn_ret_logit,
+                total_rows, D, R, cfg.max_forget, stream);
+        } else if (bw.spec.ffn == NemoChonkFfnType::MoE) {
+            launch_nemochonk_wide_residual_read_rmsnorm(d_streams, bw.ffn_read_logit, bw.ffn_norm, d_norm, total_rows, D, R, eps, stream);
+
+            linear_proj(total_rows, d_norm, bw.shared_w1, d_dense_inter, true);
+            linear_proj(total_rows, d_dense_inter, bw.shared_w2, d_shared_out);
+
+            linear_bf16_to_f32(total_rows, d_sc_norm, bw.gate_w, d_router_logits, cfg.moe.num_experts, D);
+            launch_nemochonk_moe_router_topk(
+                d_router_logits, bw.router_biases, d_moe_ids, d_moe_wts,
+                total_rows, cfg.moe.num_experts, cfg.moe.num_experts_per_tok, cfg.moe.routed_scale,
+                cfg.moe.router_bias_space == NemoChonkRouterBiasSpace::Logit, stream,
+                d_moe_slot_ids, tp_plan.e_start, tp_plan.e_count);
+            linear_proj(total_rows, d_sc_norm, bw.down_proj, d_h_lat);
+            if (bw.has_exl3_experts()) {
+                run_moe_routed_experts(bw, total_rows, true);
+            } else if (cold_plan.n_cold > 0) {
+                if (total_rows > 4) {
+                    run_cold_moe_prefill(bw, total_rows);
+                } else {
+                    const int K_exp = cfg.moe.num_experts_per_tok;
+                    int t0 = 0;
+                    while (t0 < total_rows) {
+                        int t_sub = std::min(4, total_rows - t0);
+                        if (!resolve_cold_slots(bw, t0, t_sub)) {
+                            t_sub = 1;
+                            resolve_cold_slots(bw, t0, 1);
+                        }
+                        launch_nemochonk_mxfp4_expert_w1_clamped_relu2(
+                            d_h_lat + (size_t)t0 * cfg.moe.expert_latent_dim,
+                            d_moe_slot_ids + (size_t)t0 * K_exp,
+                            bw.exp_w1, bw.exp_w1_scale, d_moe_inter,
+                            t_sub, K_exp, cfg.moe.expert_hidden_dim, cfg.moe.expert_latent_dim,
+                            cfg.clamped_relu2_scale, stream);
+                        launch_nemochonk_mxfp4_expert_w2_accum(
+                            d_moe_inter,
+                            d_moe_slot_ids + (size_t)t0 * K_exp,
+                            d_moe_wts + (size_t)t0 * K_exp,
+                            bw.exp_w2, bw.exp_w2_scale,
+                            d_y_lat + (size_t)t0 * cfg.moe.expert_latent_dim,
+                            t_sub, K_exp, cfg.moe.expert_latent_dim, cfg.moe.expert_hidden_dim,
+                            stream, d_y_lat_f32);
+                        t0 += t_sub;
+                    }
+                }
+            } else if (total_rows >= 16 && cfg.moe.num_experts <= 512) {
+                launch_nemochonk_moe_group_tokens(
+                    d_moe_slot_ids, d_moe_exp_offsets, d_moe_sorted_pairs,
+                    total_rows, cfg.moe.num_experts_per_tok, cfg.moe.num_experts, stream);
+                launch_nemochonk_mxfp4_expert_w1_grouped(
+                    d_h_lat, d_moe_exp_offsets, d_moe_sorted_pairs,
+                    bw.exp_w1, bw.exp_w1_scale, d_moe_inter,
+                    cfg.moe.num_experts, cfg.moe.num_experts_per_tok,
+                    cfg.moe.expert_hidden_dim, cfg.moe.expert_latent_dim,
+                    cfg.clamped_relu2_scale, stream);
+                launch_nemochonk_mxfp4_expert_w2_grouped(
+                    d_moe_inter, d_moe_exp_offsets, d_moe_sorted_pairs, d_moe_wts,
+                    bw.exp_w2, bw.exp_w2_scale, d_y_lat_f32, d_y_lat,
+                    total_rows, cfg.moe.num_experts, cfg.moe.num_experts_per_tok,
+                    cfg.moe.expert_latent_dim, cfg.moe.expert_hidden_dim, stream);
+            } else if (total_rows >= 2 && cfg.moe.num_experts <= 512) {
+                int max_active = std::min(total_rows * cfg.moe.num_experts_per_tok, cfg.moe.num_experts);
+                launch_nemochonk_moe_group_tokens_compact(
+                    d_moe_slot_ids, d_moe_active_experts, d_moe_exp_offsets,
+                    d_moe_sorted_pairs, d_moe_num_active,
+                    total_rows, cfg.moe.num_experts_per_tok, cfg.moe.num_experts, stream);
+                launch_nemochonk_mxfp4_expert_w1_grouped_small(
+                    d_h_lat, d_moe_active_experts, d_moe_exp_offsets,
+                    d_moe_sorted_pairs, d_moe_num_active,
+                    bw.exp_w1, bw.exp_w1_scale, d_moe_inter,
+                    max_active, cfg.moe.num_experts_per_tok,
+                    cfg.moe.expert_hidden_dim, cfg.moe.expert_latent_dim,
+                    cfg.clamped_relu2_scale, stream);
+                launch_nemochonk_mxfp4_expert_w2_grouped_small(
+                    d_moe_inter, d_moe_active_experts, d_moe_exp_offsets,
+                    d_moe_sorted_pairs, d_moe_num_active, d_moe_wts,
+                    bw.exp_w2, bw.exp_w2_scale, d_y_lat_f32, d_y_lat,
+                    total_rows, max_active, cfg.moe.num_experts_per_tok,
+                    cfg.moe.expert_latent_dim, cfg.moe.expert_hidden_dim, stream);
+            } else {
+                launch_nemochonk_mxfp4_expert_w1_clamped_relu2(
+                    d_h_lat, d_moe_slot_ids, bw.exp_w1, bw.exp_w1_scale, d_moe_inter,
+                    total_rows, cfg.moe.num_experts_per_tok, cfg.moe.expert_hidden_dim, cfg.moe.expert_latent_dim,
+                    cfg.clamped_relu2_scale, stream);
+                launch_nemochonk_mxfp4_expert_w2_accum(
+                    d_moe_inter, d_moe_slot_ids, d_moe_wts, bw.exp_w2, bw.exp_w2_scale, d_y_lat,
+                    total_rows, cfg.moe.num_experts_per_tok, cfg.moe.expert_latent_dim, cfg.moe.expert_hidden_dim,
+                    stream, d_y_lat_f32);
+            }
+            launch_nemochonk_rmsnorm_bf16(
+                d_y_lat, bw.routed_norm, d_y_lat_normed, total_rows, cfg.moe.expert_latent_dim, eps, stream);
+            linear_proj(total_rows, d_y_lat_normed, bw.up_proj, d_ffn_out);
+
+            launch_nemochonk_wide_residual_write(
+                d_streams, d_ffn_out, d_shared_out, bw.ffn_write_logit, bw.ffn_ret_logit,
+                total_rows, D, R, cfg.max_forget, stream);
+        }
+    }
+
+    launch_nemochonk_wide_residual_read_rmsnorm(d_streams, d_final_read_logit, d_final_norm, d_verify_h, total_rows, D, R, eps, stream);
+    lm_head_proj(total_rows, d_verify_h, d_logits_local);
+    if (!need_full_logits) {
+        launch_nemochonk_argmax_f32_batch(d_logits_local, d_verify_argmax, total_rows, cfg.vocab_size, stream);
+    }
+    if (mtp.has_3tap) {
+        run_eagle3_fuse_in_place(total_rows, d_verify_h);
+    }
+}
+
+void NemoChonkModel::forward_batch_verify_ragged_greedy(
+    const int32_t* h_tokens,
+    const int32_t* h_slots,
+    const int32_t* h_positions,
+    const int32_t* h_lens,
+    int B,
+    int32_t* h_out_tokens) {
+    if (B <= 0) return;
+    int total_rows = 0;
+    for (int b = 0; b < B; ++b) total_rows += h_lens[b];
+    if (total_rows <= 0) return;
+    if (!supports_heterogeneous_batch_verify() || B > max_slots || total_rows > max_packed_verify_rows ||
+        !d_ragged_slots || !d_ragged_offsets || !d_ragged_lens || !d_packed_row_slots || !d_packed_row_pos) {
+        int off = 0;
+        for (int b = 0; b < B; ++b) {
+            forward_verify_greedy_slot(h_tokens + off, h_lens[b], h_positions[b], h_out_tokens + off, h_slots[b]);
+            off += h_lens[b];
+        }
+        return;
+    }
+
+    std::vector<int32_t> h_offsets((size_t)B);
+    std::vector<int32_t> h_row_slots((size_t)total_rows);
+    std::vector<int32_t> h_row_pos((size_t)total_rows);
+    int off = 0;
+    for (int b = 0; b < B; ++b) {
+        const int sid = h_slots[b];
+        const int L = h_lens[b];
+        h_offsets[(size_t)b] = off;
+        if (sid >= 0 && sid < (int)slots.size()) {
+            auto& sl = slots[(size_t)sid];
+            if (!sl.mtp_ring.empty()) {
+                flush_mtp_tap_ring(sid);
+            }
+            sl.verify_pending = true;
+            sl.chain_draft_valid = false;
+            if (L == 1) sl.last_draft_skipped_mtp = true;
+        }
+        if (spec_ngram && sid >= 0 && sid < (int)ngram_drafters.size()) {
+            ngram_drafters[(size_t)sid].observe(h_positions[b], h_tokens + off, L);
+        }
+        for (int t = 0; t < L; ++t) {
+            h_row_slots[(size_t)(off + t)] = sid;
+            h_row_pos[(size_t)(off + t)] = h_positions[b] + t;
+        }
+        off += L;
+    }
+
+    nc_hip_check(hipMemcpyAsync(d_tok_ids, h_tokens, (size_t)total_rows * sizeof(int32_t), hipMemcpyHostToDevice, stream), "rver_toks");
+    nc_hip_check(hipMemcpyAsync(d_ragged_slots, h_slots, (size_t)B * sizeof(int32_t), hipMemcpyHostToDevice, stream), "rver_slots");
+    nc_hip_check(hipMemcpyAsync(d_ragged_offsets, h_offsets.data(), (size_t)B * sizeof(int32_t), hipMemcpyHostToDevice, stream), "rver_offs");
+    nc_hip_check(hipMemcpyAsync(d_ragged_lens, h_lens, (size_t)B * sizeof(int32_t), hipMemcpyHostToDevice, stream), "rver_lens");
+    nc_hip_check(hipMemcpyAsync(d_packed_row_slots, h_row_slots.data(), (size_t)total_rows * sizeof(int32_t), hipMemcpyHostToDevice, stream), "rver_rslots");
+    nc_hip_check(hipMemcpyAsync(d_packed_row_pos, h_row_pos.data(), (size_t)total_rows * sizeof(int32_t), hipMemcpyHostToDevice, stream), "rver_rpos");
+
+    run_batch_verify_ragged_step(B, total_rows, false);
+
+    if (h_out_tokens) {
+        nc_hip_check(hipMemcpyAsync(h_out_tokens, d_verify_argmax, (size_t)total_rows * sizeof(int32_t), hipMemcpyDeviceToHost, stream), "rver_out");
+        nc_hip_check(hipStreamSynchronize(stream), "rver_sync");
+    }
+}
+
+void NemoChonkModel::forward_batch_verify_ragged_logits(
+    const int32_t* h_tokens,
+    const int32_t* h_slots,
+    const int32_t* h_positions,
+    const int32_t* h_lens,
+    int B,
+    std::vector<float>& h_logits_flat) {
+    if (B <= 0) return;
+    int total_rows = 0;
+    for (int b = 0; b < B; ++b) total_rows += h_lens[b];
+    if (total_rows <= 0) return;
+    h_logits_flat.resize((size_t)total_rows * (size_t)cfg.vocab_size);
+    if (!supports_heterogeneous_batch_verify() || B > max_slots || total_rows > max_packed_verify_rows ||
+        !d_ragged_slots || !d_ragged_offsets || !d_ragged_lens || !d_packed_row_slots || !d_packed_row_pos) {
+        int off = 0;
+        for (int b = 0; b < B; ++b) {
+            execute_verify_logits_local(
+                h_tokens + off, h_lens[b], h_positions[b],
+                h_logits_flat.data() + (size_t)off * (size_t)cfg.vocab_size,
+                h_slots[b]);
+            off += h_lens[b];
+        }
+        return;
+    }
+
+    std::vector<int32_t> h_offsets((size_t)B);
+    std::vector<int32_t> h_row_slots((size_t)total_rows);
+    std::vector<int32_t> h_row_pos((size_t)total_rows);
+    int off = 0;
+    for (int b = 0; b < B; ++b) {
+        const int sid = h_slots[b];
+        const int L = h_lens[b];
+        h_offsets[(size_t)b] = off;
+        if (sid >= 0 && sid < (int)slots.size()) {
+            auto& sl = slots[(size_t)sid];
+            if (!sl.mtp_ring.empty()) {
+                flush_mtp_tap_ring(sid);
+            }
+            sl.verify_pending = true;
+            sl.chain_draft_valid = false;
+            if (L == 1) sl.last_draft_skipped_mtp = true;
+        }
+        if (spec_ngram && sid >= 0 && sid < (int)ngram_drafters.size()) {
+            ngram_drafters[(size_t)sid].observe(h_positions[b], h_tokens + off, L);
+        }
+        for (int t = 0; t < L; ++t) {
+            h_row_slots[(size_t)(off + t)] = sid;
+            h_row_pos[(size_t)(off + t)] = h_positions[b] + t;
+        }
+        off += L;
+    }
+
+    nc_hip_check(hipMemcpyAsync(d_tok_ids, h_tokens, (size_t)total_rows * sizeof(int32_t), hipMemcpyHostToDevice, stream), "rvlg_toks");
+    nc_hip_check(hipMemcpyAsync(d_ragged_slots, h_slots, (size_t)B * sizeof(int32_t), hipMemcpyHostToDevice, stream), "rvlg_slots");
+    nc_hip_check(hipMemcpyAsync(d_ragged_offsets, h_offsets.data(), (size_t)B * sizeof(int32_t), hipMemcpyHostToDevice, stream), "rvlg_offs");
+    nc_hip_check(hipMemcpyAsync(d_ragged_lens, h_lens, (size_t)B * sizeof(int32_t), hipMemcpyHostToDevice, stream), "rvlg_lens");
+    nc_hip_check(hipMemcpyAsync(d_packed_row_slots, h_row_slots.data(), (size_t)total_rows * sizeof(int32_t), hipMemcpyHostToDevice, stream), "rvlg_rslots");
+    nc_hip_check(hipMemcpyAsync(d_packed_row_pos, h_row_pos.data(), (size_t)total_rows * sizeof(int32_t), hipMemcpyHostToDevice, stream), "rvlg_rpos");
+
+    run_batch_verify_ragged_step(B, total_rows, true);
+
+    nc_hip_check(hipMemcpyAsync(
+        h_logits_flat.data(), d_logits_local,
+        (size_t)total_rows * (size_t)cfg.vocab_size * sizeof(float),
+        hipMemcpyDeviceToHost, stream), "rvlg_copy");
+    nc_hip_check(hipStreamSynchronize(stream), "rvlg_sync");
 }
 
 }

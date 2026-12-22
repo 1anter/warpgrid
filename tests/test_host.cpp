@@ -34498,7 +34498,7 @@ int main(int argc, char** argv) {
                 ink::PpMsgType mt{};
                 ink::PpActivationHeader ah{};
                 std::vector<uint16_t> act;
-                if (!tail.recv_next_upstream_message(mt, &ah, &act, nullptr, nullptr, nullptr, 2000)) break;
+                if (!tail.recv_next_upstream_message(mt, &ah, &act, nullptr, nullptr, nullptr, nullptr, 2000)) break;
                 if (mt != ink::PpMsgType::PP_MSG_ACTIVATIONS) break;
                 if (ah.flags & ink::kPpActFlagWantLogits) {
                     std::vector<float> logits(1024u, 0.25f);
@@ -34616,7 +34616,7 @@ int main(int argc, char** argv) {
             ink::PpMsgType mt{};
             ink::PpActivationHeader ah{};
             std::vector<uint16_t> act;
-            (void)worker.recv_next_upstream_message(mt, &ah, &act, nullptr, nullptr, nullptr, 2000);
+            (void)worker.recv_next_upstream_message(mt, &ah, &act, nullptr, nullptr, nullptr, nullptr, 2000);
             worker.close_all();
         });
 
@@ -34700,7 +34700,7 @@ int main(int argc, char** argv) {
             ink::PpMsgType mt{};
             ink::PpActivationHeader ah{};
             std::vector<uint16_t> act;
-            if (tail.recv_next_upstream_message(mt, &ah, &act, nullptr, nullptr, nullptr, 2000) &&
+            if (tail.recv_next_upstream_message(mt, &ah, &act, nullptr, nullptr, nullptr, nullptr, 2000) &&
                 mt == ink::PpMsgType::PP_MSG_ACTIVATIONS) {
                 (void)tail.send_token_return(ah.req_seq, ah.slot_id, 7, 1);
             }

@@ -1,4 +1,5 @@
 #pragma once
+#include "elastic_decode.hpp"
 #include "expert_pool.hpp"
 #include "model_backend.hpp"
 #include "models/nemochonk/config.hpp"
@@ -183,6 +184,9 @@ struct NemoChonkSlotState {
     uint8_t* mtp_idx_k_cache = nullptr;
     uint8_t* mtp_kv_cache = nullptr;
     __hip_bfloat16* mtp_last_hidden = nullptr;
+    __hip_bfloat16* mtp_tap_ring = nullptr;
+    MtpTapRingState mtp_ring;
+    int mtp_last_pos = -1;
     bool verify_pending = false;
     bool last_draft_skipped_mtp = false;
     bool mtp_context_valid = true;
@@ -303,6 +307,18 @@ public:
     std::vector<__hip_bfloat16**> d_gdp_k_conv_ptrs;
     std::vector<__hip_bfloat16**> d_gdp_v_conv_ptrs;
     std::vector<float**> d_gdp_ssm_ptrs;
+    std::vector<__hip_bfloat16**> d_ckpt_q_conv_ptrs;
+    std::vector<__hip_bfloat16**> d_ckpt_k_conv_ptrs;
+    std::vector<__hip_bfloat16**> d_ckpt_v_conv_ptrs;
+    std::vector<float**> d_ckpt_ssm_ptrs;
+    __hip_bfloat16** d_mtp_tap_ring_ptrs = nullptr;
+    int32_t* d_mtp_ring_widx = nullptr;
+    int32_t* d_ragged_slots = nullptr;
+    int32_t* d_ragged_offsets = nullptr;
+    int32_t* d_ragged_lens = nullptr;
+    int32_t* d_packed_row_slots = nullptr;
+    int32_t* d_packed_row_pos = nullptr;
+    int max_packed_verify_rows = kMaxVerifyT;
     std::vector<uint8_t**> d_dsa_idx_k_ptrs;
     std::vector<uint8_t**> d_dsa_kv_ptrs;
     std::vector<hipGraph_t> batch_graphs;
@@ -457,8 +473,22 @@ public:
     int dspark_swa_window() const { return df2.loaded ? df2.swa_window : 0; }
     int dspark_kv_capacity() const { return df2.loaded ? df2.max_kv_cap : 0; }
     int max_dspark_slots() const override { return (df2.loaded || mtp.loaded || spec_ngram) ? max_slots : 0; }
+    bool supports_mtp_tap_ring() const { return mtp.loaded && !df2.loaded && tp_size == 1; }
+    bool supports_heterogeneous_batch_verify() const { return mtp.loaded && !df2.loaded && tp_size == 1; }
+    int max_packed_verify_tokens() const { return max_packed_verify_rows; }
     int effective_batch_draft_k(int B, int requested_k, bool = false) const {
-        return ((df2.loaded || mtp.loaded || spec_ngram) && B == 1 && requested_k > 0) ? std::min(requested_k, draft_k) : 0;
+        if (requested_k <= 0 || B <= 0) return 0;
+        if (df2.loaded) {
+            return (B == 1) ? std::min(requested_k, draft_k) : 0;
+        }
+        if (mtp.loaded && tp_size == 1 && B <= max_slots) {
+            return (B == 1) ? std::min(requested_k, draft_k)
+                            : std::min(requested_k, std::min(draft_k, kElasticMaxDraftK));
+        }
+        if ((mtp.loaded || spec_ngram) && B == 1) {
+            return std::min(requested_k, draft_k);
+        }
+        return 0;
     }
     int forward_spec_step_greedy(int32_t anchor_tok, int anchor_pos, int k_draft, int32_t* h_out_tokens, int slot_id = 0);
     int try_draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id = 0);
@@ -522,10 +552,22 @@ public:
     void forward_batch_verify_greedy(
         const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
         int B, int L, int32_t* h_out_tokens) override {
+        if (B <= 0 || L <= 0) return;
+        if (supports_heterogeneous_batch_verify() && B > 1) {
+            std::vector<int32_t> h_lens((size_t)B, L);
+            forward_batch_verify_ragged_greedy(h_tokens, h_slots, h_positions, h_lens.data(), B, h_out_tokens);
+            return;
+        }
         for (int b = 0; b < B; ++b) {
             forward_verify_greedy_slot(h_tokens + b * L, L, h_positions[b], h_out_tokens + b * L, h_slots[b]);
         }
     }
+    void forward_batch_verify_ragged_greedy(
+        const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+        const int32_t* h_lens, int B, int32_t* h_out_tokens) override;
+    void forward_batch_verify_ragged_logits(
+        const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+        const int32_t* h_lens, int B, std::vector<float>& h_logits_flat);
     SpecVerifyResult forward_verify_sampled(
         const int32_t* h_tokens, int T, int start_pos, float temperature, float top_p,
         std::mt19937& rng, const ThinkingBudgetTracker* think_tracker,
@@ -597,6 +639,9 @@ private:
     void run_eagle3_fuse_in_place(int T, __hip_bfloat16* d_h, const __hip_bfloat16* taps_base = nullptr);
     void run_forward_chunk(int T, int start_pos, const int32_t* d_pos_ptr, int slot_id, bool compute_logits, bool need_full_logits, bool save_verify_ckpts = false, bool all_t_logits = false, const int32_t* d_tree_parent_ptr = nullptr, const uint32_t* d_tree_ancestor_mask_ptr = nullptr);
     void run_batch_decode_step(int B, bool need_full_logits);
+    void run_batch_verify_ragged_step(int B, int total_rows, bool need_full_logits);
+    void flush_mtp_tap_ring(int slot_id);
+    void record_mtp_tap_ring_batch(const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions, int B);
     void run_mtp_kv_commit(int T, int mtp_pos, const int32_t* d_toks, const __hip_bfloat16* d_prev_h, int slot_id, const int32_t* d_mtp_pos_ptr = nullptr);
     void run_mtp_step(int T, int mtp_pos, const int32_t* d_toks, const __hip_bfloat16* d_prev_h, __hip_bfloat16* d_out_h, int32_t* d_out_tok, int slot_id, const int32_t* d_mtp_pos_ptr = nullptr, const uint32_t* d_tree_ancestor_mask_ptr = nullptr);
     void run_mtp_topk16(int M);

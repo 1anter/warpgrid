@@ -161,6 +161,63 @@ void launch_nemochonk_gdp_recurrence_batch(
     float lower_bound,
     hipStream_t stream);
 
+void launch_nemochonk_gdp_conv1d_silu_ragged_batch(
+    const __hip_bfloat16* x_in,
+    const __hip_bfloat16* w_conv,
+    __hip_bfloat16* const* conv_state_ptrs,
+    __hip_bfloat16* const* conv_ckpt_ptrs,
+    const int32_t* d_slots,
+    const int32_t* d_offsets,
+    const int32_t* d_lens,
+    __hip_bfloat16* x_out,
+    int B,
+    int C,
+    int kernel_size,
+    hipStream_t stream);
+
+void launch_nemochonk_gdp_recurrence_ragged_batch(
+    const __hip_bfloat16* q,
+    const __hip_bfloat16* k,
+    const __hip_bfloat16* v,
+    const __hip_bfloat16* decay_in,
+    const __hip_bfloat16* beta_in,
+    const float* A_log,
+    const float* dt_bias,
+    float* const* ssm_state_ptrs,
+    float* const* ssm_ckpt_ptrs,
+    const int32_t* d_slots,
+    const int32_t* d_offsets,
+    const int32_t* d_lens,
+    __hip_bfloat16* out,
+    int B,
+    int n_heads,
+    int d_k,
+    int d_v,
+    int num_householder,
+    bool has_lower_bound,
+    float lower_bound,
+    hipStream_t stream);
+
+void launch_nemochonk_mtp_tap_ring_push_batch(
+    const __hip_bfloat16* d_e3_taps,
+    const __hip_bfloat16* d_h_final,
+    __hip_bfloat16* const* d_ring_ptrs,
+    const int32_t* d_slots,
+    const int32_t* d_write_indices,
+    int B,
+    int D,
+    bool has_3tap,
+    hipStream_t stream);
+
+void launch_nemochonk_mtp_tap_ring_extract_h(
+    const __hip_bfloat16* d_ring_base,
+    __hip_bfloat16* d_out_h,
+    int ring_start,
+    int N,
+    int D,
+    bool has_3tap,
+    hipStream_t stream);
+
 void launch_nemochonk_gdp_conv1d_silu(
     const __hip_bfloat16* x_in,
     const __hip_bfloat16* w_conv,
