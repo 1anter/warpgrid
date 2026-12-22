@@ -2,6 +2,7 @@
 #include "win32_compat.hpp"
 #include "auth.hpp"
 #include "dashboard_html.hpp"
+#include "expert_pool.hpp"
 #include "json.hpp"
 #include "reap_profile.hpp"
 #include "telemetry.hpp"
@@ -304,6 +305,8 @@ public:
     void set_model_display_name(std::string display_name) {
         metrics_.set_model_display_name(std::move(display_name));
     }
+
+    void set_expert_pool_client(const ExpertPoolClient* client);
 
     const std::string& bind_host() const {
         return bind_host_;
@@ -1051,6 +1054,51 @@ protected:
     virtual void on_request_stop() {}
     virtual void log_listening() const = 0;
 };
+
+inline std::function<bool(ExpertPoolStatusSnapshot&)> make_expert_pool_status_sampler(const ExpertPoolClient* client) {
+    if (!client) return {};
+    return [client](ExpertPoolStatusSnapshot& out) -> bool {
+        const auto snap = client->snapshot_telemetry();
+        out.online_peers = snap.totals.online_peers;
+        out.degraded_peers = snap.totals.degraded_peers;
+        out.offline_peers = snap.totals.offline_peers;
+        out.total_peers = snap.totals.total_peers;
+        out.peers_gpu_mem_used_bytes = snap.totals.cluster_gpu_mem_used_bytes;
+        out.peers_gpu_mem_total_bytes = snap.totals.cluster_gpu_mem_total_bytes;
+        out.cluster_bw_gbps = snap.totals.cluster_bw_gbps;
+        out.remote_hits = snap.totals.remote_hits;
+        out.local_fallbacks = snap.totals.local_fallbacks;
+        out.timeouts = snap.totals.timeouts;
+        out.reconnects = snap.totals.reconnects;
+        out.late_replies_dropped = snap.totals.late_replies_dropped;
+        out.exposed_wait_ms_ema = snap.totals.exposed_wait_ms_ema;
+        out.peers.reserve(snap.peers.size());
+        for (const auto& p : snap.peers) {
+            ExpertPoolStatusNode n;
+            n.address = p.address;
+            n.role = p.role;
+            n.backend = expert_pool_backend_name(p.backend_id);
+            n.status = expert_pool_node_status_name(p.status);
+            n.layer_start = p.layer_start;
+            n.layer_end = p.layer_end;
+            n.gpu_mem_used_bytes = p.gpu_mem_used_bytes;
+            n.gpu_mem_total_bytes = p.gpu_mem_total_bytes;
+            n.bw_gbps = p.bw_gbps;
+            n.remote_hits = p.remote_hits;
+            n.local_fallbacks = p.local_fallbacks;
+            n.timeouts = p.timeouts;
+            n.reconnects = p.reconnects;
+            n.late_replies_dropped = p.late_replies_dropped;
+            n.exposed_wait_ms_ema = p.exposed_wait_ms_ema;
+            out.peers.push_back(std::move(n));
+        }
+        return out.total_peers > 0;
+    };
+}
+
+inline void HttpServerBase::set_expert_pool_client(const ExpertPoolClient* client) {
+    metrics_.set_expert_pool_sampler(make_expert_pool_status_sampler(client));
+}
 
 namespace detail {
 inline std::atomic<int>& shutdown_signal_slot() {

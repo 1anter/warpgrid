@@ -1,5 +1,6 @@
 #pragma once
 #include "certified_lm_head.hpp"
+#include "expert_pool.hpp"
 #include "ngram_suffix_drafter.hpp"
 #include "models/qwen4/config.hpp"
 #include "models/qwen4/hicache_policy.hpp"
@@ -1008,6 +1009,23 @@ private:
     void stream_embed(const int32_t* h_tokens, int T);
     void stream_ple(const Qwen4PLEWeights& ple, int slot_id, const int32_t* h_tokens, int T);
     void stream_moe(int layer, int T);
+
+public:
+    void set_expert_pool(ExpertPoolClient* pool, int deadline_ms = kExpertPoolDefaultDeadlineMs);
+    std::string expert_pool_quant_format() const;
+    bool eval_routed_experts(
+        int layer_idx, int T, int K,
+        const uint16_t* act_bf16, const int32_t* ids, const float* weights,
+        uint16_t* out_bf16);
+
+private:
+    ExpertPoolClient* expert_pool_ = nullptr;
+    int expert_pool_deadline_ms_ = kExpertPoolDefaultDeadlineMs;
+    std::mutex expert_pool_eval_mu_;
+    std::vector<uint16_t> h_pool_act_in_;
+    std::vector<int32_t> h_pool_ids_;
+    std::vector<float> h_pool_wts_;
+    std::vector<uint16_t> h_pool_out_;
 };
 
 } // namespace ink

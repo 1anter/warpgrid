@@ -208,6 +208,29 @@ struct DeepSeekV41Model::Impl {
     std::vector<int32_t*> d_batch_topk_sel;
     float** d_taps_ptrs = nullptr;
     std::unordered_map<int, hipGraphExec_t> decode_graphs;
+    ExpertPoolClient* expert_pool = nullptr;
+    int expert_pool_deadline_ms = kExpertPoolDefaultDeadlineMs;
+    std::mutex expert_pool_eval_mu;
+    std::vector<float> h_pool_f32;
+    std::vector<uint16_t> h_pool_act_in;
+    std::vector<int32_t> h_pool_ids;
+    std::vector<float> h_pool_wts;
+    std::vector<uint16_t> h_pool_out;
+
+    static inline uint16_t ds_f32_to_bf16(float v) {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &v, sizeof(bits));
+        uint32_t lsb = (bits >> 16) & 1u;
+        bits += 0x7FFFu + lsb;
+        return static_cast<uint16_t>(bits >> 16);
+    }
+
+    static inline float ds_bf16_to_f32(uint16_t h) {
+        uint32_t bits = static_cast<uint32_t>(h) << 16;
+        float v = 0.0f;
+        std::memcpy(&v, &bits, sizeof(v));
+        return v;
+    }
     std::unordered_map<int, int> decode_graph_warmup;
     std::unordered_map<int, hipGraphExec_t> batch_graphs;
     std::unordered_map<int, int> batch_graph_warmup;
@@ -732,29 +755,73 @@ struct DeepSeekV41Model::Impl {
                     d_router_logits, lw.router_bias, d_topk_ids, d_topk_w,
                     (uint32_t)T, (uint32_t)cfg.n_routed_experts, (uint32_t)cfg.num_experts_per_tok,
                     lw.router_bias ? 1u : 0u, cfg.route_scale, stream, router_top_p, (uint32_t)router_min_k);
-                rocm_exl3::launch_exl3_moe_gate_up_swiglu(
-                    d_norm,
-                    lw.ffn_gate_exps.ptr, lw.ffn_gate_exps.exl3_suh, lw.ffn_gate_exps.exl3_svh,
-                    lw.ffn_gate_exps.exl3_bits_x2, lw.ffn_gate_exps.group_stride_bytes,
-                    lw.ffn_up_exps.ptr, lw.ffn_up_exps.exl3_suh, lw.ffn_up_exps.exl3_svh,
-                    lw.ffn_up_exps.exl3_bits_x2, lw.ffn_up_exps.group_stride_bytes,
-                    d_topk_ids, d_xh, d_moe_act,
-                    (uint32_t)T, (uint32_t)cfg.num_experts_per_tok, lw.ffn_gate_exps.rows, D,
-                    lw.ffn_gate_exps.e_start, lw.ffn_gate_exps.e_count, cfg.swiglu_clamp_exp, stream,
-                    d_moe_gtmp, d_moe_utmp, lw.ffn_gate_exps.exl3_n_major);
-                rocm_exl3::launch_exl3_moe_down_accum(
-                    d_moe_act,
-                    lw.ffn_down_exps.ptr, lw.ffn_down_exps.exl3_suh, lw.ffn_down_exps.exl3_svh,
-                    lw.ffn_down_exps.exl3_bits_x2, lw.ffn_down_exps.group_stride_bytes,
-                    d_topk_ids, d_topk_w, d_xh, d_sub,
-                    (uint32_t)T, (uint32_t)cfg.num_experts_per_tok, D, lw.ffn_down_exps.cols,
-                    lw.ffn_down_exps.e_start, lw.ffn_down_exps.e_count, stream,
-                    lw.ffn_down_exps.exl3_n_major, true);
-                if (comm.tp_size > 1) {
-                    comm.allreduce_sum_f32(d_sub, (size_t)T * D, stream);
+                const bool use_expert_pool = (expert_pool != nullptr && comm.tp_size == 1 && expert_pool->has_peer_for_layer(l));
+                bool remote_moe_ok = false;
+                bool pool_shexp_done = false;
+                if (use_expert_pool) {
+                    const size_t act_elems = static_cast<size_t>(T) * static_cast<size_t>(D);
+                    const size_t route_elems = static_cast<size_t>(T) * static_cast<size_t>(cfg.num_experts_per_tok);
+                    h_pool_f32.resize(act_elems);
+                    h_pool_act_in.resize(act_elems);
+                    h_pool_ids.resize(route_elems);
+                    h_pool_wts.resize(route_elems);
+                    h_pool_out.resize(act_elems);
+                    hip_check(hipMemcpyAsync(h_pool_f32.data(), d_norm, act_elems * sizeof(float), hipMemcpyDeviceToHost, stream), "ep_d2h_norm");
+                    hip_check(hipMemcpyAsync(h_pool_ids.data(), d_topk_ids, route_elems * sizeof(int32_t), hipMemcpyDeviceToHost, stream), "ep_d2h_ids");
+                    hip_check(hipMemcpyAsync(h_pool_wts.data(), d_topk_w, route_elems * sizeof(float), hipMemcpyDeviceToHost, stream), "ep_d2h_wts");
+                    hip_check(hipStreamSynchronize(stream), "ep_sync_router");
+                    for (size_t i = 0; i < act_elems; ++i) {
+                        h_pool_act_in[i] = ds_f32_to_bf16(h_pool_f32[i]);
+                    }
+                    uint64_t pool_seq = expert_pool->submit_async(
+                        l, T, cfg.num_experts_per_tok,
+                        h_pool_act_in.data(), h_pool_ids.data(), h_pool_wts.data());
+                    if (lw.shexp_gate.valid() && lw.shexp_up.valid() && lw.shexp_down.valid()) {
+                        rocm_exl3::launch_exl3_dense_gate_up_swiglu(
+                            d_norm,
+                            lw.shexp_gate.ptr, lw.shexp_gate.exl3_suh, lw.shexp_gate.exl3_svh, lw.shexp_gate.exl3_bits_x2,
+                            lw.shexp_up.ptr, lw.shexp_up.exl3_suh, lw.shexp_up.exl3_svh, lw.shexp_up.exl3_bits_x2,
+                            d_xh, d_shexp_g, d_shexp_u, d_shexp_act,
+                            (uint32_t)T, lw.shexp_gate.rows, D, cfg.swiglu_clamp_shexp, stream,
+                            lw.shexp_gate.exl3_n_major);
+                        run_linear(lw.shexp_down, d_shexp_act, d_shexp_out, (uint32_t)T);
+                        pool_shexp_done = true;
+                    }
+                    remote_moe_ok = expert_pool->await_or_fallback(pool_seq, h_pool_out.data(), expert_pool_deadline_ms);
+                    if (remote_moe_ok) {
+                        for (size_t i = 0; i < act_elems; ++i) {
+                            h_pool_f32[i] = ds_bf16_to_f32(h_pool_out[i]);
+                        }
+                        hip_check(hipMemcpyAsync(d_sub, h_pool_f32.data(), act_elems * sizeof(float), hipMemcpyHostToDevice, stream), "ep_h2d_sub");
+                    }
+                }
+                if (!remote_moe_ok) {
+                    rocm_exl3::launch_exl3_moe_gate_up_swiglu(
+                        d_norm,
+                        lw.ffn_gate_exps.ptr, lw.ffn_gate_exps.exl3_suh, lw.ffn_gate_exps.exl3_svh,
+                        lw.ffn_gate_exps.exl3_bits_x2, lw.ffn_gate_exps.group_stride_bytes,
+                        lw.ffn_up_exps.ptr, lw.ffn_up_exps.exl3_suh, lw.ffn_up_exps.exl3_svh,
+                        lw.ffn_up_exps.exl3_bits_x2, lw.ffn_up_exps.group_stride_bytes,
+                        d_topk_ids, d_xh, d_moe_act,
+                        (uint32_t)T, (uint32_t)cfg.num_experts_per_tok, lw.ffn_gate_exps.rows, D,
+                        lw.ffn_gate_exps.e_start, lw.ffn_gate_exps.e_count, cfg.swiglu_clamp_exp, stream,
+                        d_moe_gtmp, d_moe_utmp, lw.ffn_gate_exps.exl3_n_major);
+                    rocm_exl3::launch_exl3_moe_down_accum(
+                        d_moe_act,
+                        lw.ffn_down_exps.ptr, lw.ffn_down_exps.exl3_suh, lw.ffn_down_exps.exl3_svh,
+                        lw.ffn_down_exps.exl3_bits_x2, lw.ffn_down_exps.group_stride_bytes,
+                        d_topk_ids, d_topk_w, d_xh, d_sub,
+                        (uint32_t)T, (uint32_t)cfg.num_experts_per_tok, D, lw.ffn_down_exps.cols,
+                        lw.ffn_down_exps.e_start, lw.ffn_down_exps.e_count, stream,
+                        lw.ffn_down_exps.exl3_n_major, true);
+                    if (comm.tp_size > 1) {
+                        comm.allreduce_sum_f32(d_sub, (size_t)T * D, stream);
+                    }
                 }
                 pmark(prof_moe_ms, tp);
-                if (lw.shexp_gate.valid() && lw.shexp_up.valid() && lw.shexp_down.valid()) {
+                if (pool_shexp_done) {
+                    rocm_ds41::launch_add_f32(d_sub, d_shexp_out, (uint32_t)T * D, stream);
+                } else if (lw.shexp_gate.valid() && lw.shexp_up.valid() && lw.shexp_down.valid()) {
                     rocm_exl3::launch_exl3_dense_gate_up_swiglu(
                         d_norm,
                         lw.shexp_gate.ptr, lw.shexp_gate.exl3_suh, lw.shexp_gate.exl3_svh, lw.shexp_gate.exl3_bits_x2,
@@ -1773,7 +1840,7 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
     impl_->prefill_encoder_only = false;
     impl_->prefill_suffix_origin = 0;
 
-    if (T == 1 && !req_encoder_only && !impl_->has_engram && tp_size <= 1 && use_cuda_graph && !profile_stages) {
+    if (T == 1 && !req_encoder_only && !impl_->has_engram && tp_size <= 1 && use_cuda_graph && !profile_stages && impl_->expert_pool == nullptr) {
         auto& sc = impl_->slots[(size_t)slot_id];
         if ((int)sc.token_hist.size() < start_pos + 1) sc.token_hist.resize((size_t)(start_pos + 1), 0);
         sc.token_hist[(size_t)start_pos] = h_tokens[0];
@@ -1918,7 +1985,7 @@ void DeepSeekV41Model::forward_batch_decode_greedy(
         h_out_tokens[0] = forward_and_greedy(&h_tokens[0], 1, h_positions[0], h_slots[0]);
         return;
     }
-    if (!impl_->has_engram && tp_size <= 1 && B <= impl_->max_chunk && !profile_stages) {
+    if (!impl_->has_engram && tp_size <= 1 && B <= impl_->max_chunk && !profile_stages && impl_->expert_pool == nullptr) {
         std::vector<int32_t> flat_trows((size_t)B, 0);
         for (int b = 0; b < B; ++b) {
             int sid = h_slots[b];
@@ -2451,5 +2518,61 @@ void DeepSeekV41Model::print_profile() const {
 
 void DeepSeekV41Model::enable_imatrix_capture(bool) {}
 void DeepSeekV41Model::save_imatrix(const std::string&) const {}
+
+void DeepSeekV41Model::set_expert_pool(ExpertPoolClient* pool, int deadline_ms) {
+    impl_->expert_pool = pool;
+    impl_->expert_pool_deadline_ms = (deadline_ms > 0) ? deadline_ms : kExpertPoolDefaultDeadlineMs;
+}
+
+std::string DeepSeekV41Model::expert_pool_quant_format() const {
+    return "exl3";
+}
+
+bool DeepSeekV41Model::eval_routed_experts(
+    int layer_idx, int T, int K,
+    const uint16_t* act_bf16, const int32_t* ids, const float* weights,
+    uint16_t* out_bf16) {
+    if (!impl_ || !act_bf16 || !ids || !weights || !out_bf16) return false;
+    if (layer_idx < 0 || layer_idx >= static_cast<int>(impl_->layers.size())) return false;
+    if (T <= 0 || T > impl_->max_chunk || K <= 0 || K != cfg.num_experts_per_tok) return false;
+    if (impl_->comm.tp_size > 1) return false;
+    const auto& lw = impl_->layers[static_cast<size_t>(layer_idx)];
+    if (!lw.ffn_gate_exps.valid() || !lw.ffn_up_exps.valid() || !lw.ffn_down_exps.valid()) return false;
+    std::lock_guard<std::mutex> lk(impl_->expert_pool_eval_mu);
+    const uint32_t D = static_cast<uint32_t>(cfg.hidden_size);
+    const size_t act_elems = static_cast<size_t>(T) * static_cast<size_t>(D);
+    const size_t route_elems = static_cast<size_t>(T) * static_cast<size_t>(K);
+    impl_->h_pool_f32.resize(act_elems);
+    for (size_t i = 0; i < act_elems; ++i) {
+        impl_->h_pool_f32[i] = Impl::ds_bf16_to_f32(act_bf16[i]);
+    }
+    hip_check(hipMemcpyAsync(impl_->d_norm, impl_->h_pool_f32.data(), act_elems * sizeof(float), hipMemcpyHostToDevice, impl_->stream), "ep_eval_h2d_norm");
+    hip_check(hipMemcpyAsync(impl_->d_topk_ids, ids, route_elems * sizeof(int32_t), hipMemcpyHostToDevice, impl_->stream), "ep_eval_h2d_ids");
+    hip_check(hipMemcpyAsync(impl_->d_topk_w, weights, route_elems * sizeof(float), hipMemcpyHostToDevice, impl_->stream), "ep_eval_h2d_wts");
+    rocm_exl3::launch_exl3_moe_gate_up_swiglu(
+        impl_->d_norm,
+        lw.ffn_gate_exps.ptr, lw.ffn_gate_exps.exl3_suh, lw.ffn_gate_exps.exl3_svh,
+        lw.ffn_gate_exps.exl3_bits_x2, lw.ffn_gate_exps.group_stride_bytes,
+        lw.ffn_up_exps.ptr, lw.ffn_up_exps.exl3_suh, lw.ffn_up_exps.exl3_svh,
+        lw.ffn_up_exps.exl3_bits_x2, lw.ffn_up_exps.group_stride_bytes,
+        impl_->d_topk_ids, impl_->d_xh, impl_->d_moe_act,
+        static_cast<uint32_t>(T), static_cast<uint32_t>(K), lw.ffn_gate_exps.rows, D,
+        lw.ffn_gate_exps.e_start, lw.ffn_gate_exps.e_count, cfg.swiglu_clamp_exp, impl_->stream,
+        impl_->d_moe_gtmp, impl_->d_moe_utmp, lw.ffn_gate_exps.exl3_n_major);
+    rocm_exl3::launch_exl3_moe_down_accum(
+        impl_->d_moe_act,
+        lw.ffn_down_exps.ptr, lw.ffn_down_exps.exl3_suh, lw.ffn_down_exps.exl3_svh,
+        lw.ffn_down_exps.exl3_bits_x2, lw.ffn_down_exps.group_stride_bytes,
+        impl_->d_topk_ids, impl_->d_topk_w, impl_->d_xh, impl_->d_sub,
+        static_cast<uint32_t>(T), static_cast<uint32_t>(K), D, lw.ffn_down_exps.cols,
+        lw.ffn_down_exps.e_start, lw.ffn_down_exps.e_count, impl_->stream,
+        lw.ffn_down_exps.exl3_n_major, true);
+    hip_check(hipMemcpyAsync(impl_->h_pool_f32.data(), impl_->d_sub, act_elems * sizeof(float), hipMemcpyDeviceToHost, impl_->stream), "ep_eval_d2h_sub");
+    hip_check(hipStreamSynchronize(impl_->stream), "ep_eval_sync");
+    for (size_t i = 0; i < act_elems; ++i) {
+        out_bf16[i] = Impl::ds_f32_to_bf16(impl_->h_pool_f32[i]);
+    }
+    return true;
+}
 
 }

@@ -1,5 +1,6 @@
 #pragma once
 #include "expert_offload.hpp"
+#include "expert_pool.hpp"
 #include "models/qwen4/config.hpp"
 #include "models/qwen4/rocm/cold_moe_offload.hpp"
 #include "prefix_cache.hpp"
@@ -769,6 +770,12 @@ public:
     void print_loop_stats() const {}
     void run_tp_worker_loop() {}
     void shutdown_tp_workers() {}
+    void set_expert_pool(ExpertPoolClient* pool, int deadline_ms = kExpertPoolDefaultDeadlineMs);
+    std::string expert_pool_quant_format() const;
+    bool eval_routed_experts(
+        int layer_idx, int T, int K,
+        const uint16_t* act_bf16, const int32_t* ids, const float* weights,
+        uint16_t* out_bf16);
 
     struct StageProfile {
         double hc_ms = 0, ple_ms = 0, lin_proj_ms = 0, deltanet_ms = 0;
@@ -810,6 +817,13 @@ private:
     void forward_verify_step_gpu(int slot_id, int L);
     void forward_batch_decode_step_gpu(int B);
     void forward_batch_decode_step(const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions, int B);
+    ExpertPoolClient* expert_pool_ = nullptr;
+    int expert_pool_deadline_ms_ = kExpertPoolDefaultDeadlineMs;
+    std::mutex expert_pool_eval_mu_;
+    std::vector<uint16_t> h_pool_act_in_;
+    std::vector<int32_t> h_pool_ids_;
+    std::vector<float> h_pool_wts_;
+    std::vector<uint16_t> h_pool_out_;
 };
 
 } // namespace ink

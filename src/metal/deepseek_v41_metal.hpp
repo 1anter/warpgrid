@@ -4,6 +4,7 @@
 #include "../ds_cold_moe.hpp"
 #include "../engram.hpp"
 #include "../exl3_format.hpp"
+#include "../expert_pool.hpp"
 #include "../gguf.hpp"
 #include "../model_backend.hpp"
 #include "../tokenizer.hpp"
@@ -92,6 +93,12 @@ struct DeepSeekV41Model : public ModelBackend {
     bool is_router_pruned() const override { return router_top_p < 1.0f; }
     void reset_profile() override;
     void print_profile() const override;
+    void set_expert_pool(ExpertPoolClient* pool, int deadline_ms = kExpertPoolDefaultDeadlineMs);
+    std::string expert_pool_quant_format() const;
+    bool eval_routed_experts(
+        int layer_idx, int T, int K,
+        const uint16_t* act_bf16, const int32_t* ids, const float* weights,
+        uint16_t* out_bf16);
 
 private:
     struct Impl;

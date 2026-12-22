@@ -5688,9 +5688,10 @@ void Qwen4Model::forward_hidden(const int32_t* h_tokens, int T, int start_pos, i
 
         // 6. Sparse MoE (256 experts, top-8: 3-Tier Hybrid, Q3_G32, or NVFP4) + Gated Shared Expert
         // Overlap Shared Expert on aux_stream during stream_experts (T<=7) or SPEC-14C tiered Q3 MoE (T=1)
-        const bool overlap_shared_stream = (stream_experts && T <= 7 && tp_size == 1 && aux_stream != nullptr);
+        const bool use_expert_pool = (expert_pool_ != nullptr && tp_size == 1 && expert_pool_->has_peer_for_layer(l));
+        const bool overlap_shared_stream = (!use_expert_pool && stream_experts && T <= 7 && tp_size == 1 && aux_stream != nullptr);
         const bool overlap_shared_aux =
-            (!stream_experts && tiered_moe_q3 && T == 1 && tp_size == 1 && aux_stream != nullptr && (D % 8) == 0 && (sh_inter % 8) == 0);
+            (!use_expert_pool && !stream_experts && tiered_moe_q3 && T == 1 && tp_size == 1 && aux_stream != nullptr && (D % 8) == 0 && (sh_inter % 8) == 0);
         const bool overlap_shared = overlap_shared_stream || overlap_shared_aux;
         if (overlap_shared_stream) {
             Q4_CUDA_CHECK(cudaEventRecord(fork_ev, stream));
@@ -5713,7 +5714,42 @@ void Qwen4Model::forward_hidden(const int32_t* h_tokens, int T, int start_pos, i
         }
 
         mark_start();
-        if (stream_experts) {
+        bool pool_shared_done = false;
+        if (use_expert_pool) {
+            gemm_bf16(T, E, D, d_mixed, lw.moe_gate, d_router_logits);
+            launch_qwen4_moe_router(d_router_logits, d_topk_ids, d_topk_weights, T, E, K, cfg.norm_topk_prob, stream);
+            const size_t act_elems = static_cast<size_t>(T) * static_cast<size_t>(D);
+            const size_t route_elems = static_cast<size_t>(T) * static_cast<size_t>(K);
+            h_pool_act_in_.resize(act_elems);
+            h_pool_ids_.resize(route_elems);
+            h_pool_wts_.resize(route_elems);
+            h_pool_out_.resize(act_elems);
+            Q4_CUDA_CHECK(cudaMemcpyAsync(h_pool_act_in_.data(), d_mixed, act_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream));
+            Q4_CUDA_CHECK(cudaMemcpyAsync(h_pool_ids_.data(), d_topk_ids, route_elems * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+            Q4_CUDA_CHECK(cudaMemcpyAsync(h_pool_wts_.data(), d_topk_weights, route_elems * sizeof(float), cudaMemcpyDeviceToHost, stream));
+            Q4_CUDA_CHECK(cudaStreamSynchronize(stream));
+            uint64_t pool_seq = expert_pool_->submit_async(l, T, K, h_pool_act_in_.data(), h_pool_ids_.data(), h_pool_wts_.data());
+            if (!overlap_shared) {
+                if (lw.shared_gate_up_proj != nullptr || lw.shared_gate_up_fp4.fp4 != nullptr) {
+                    linear_proj(T, 2 * sh_inter, D, d_mixed, lw.shared_gate_up_proj, lw.shared_gate_up_fp4, d_shared_gate_up, &lw.shared_gate_up_mxfp8, mlp_mixed_mxfp8);
+                    launch_qwen4_swiglu_stacked(d_shared_gate_up, d_shared_gate, T, sh_inter, stream);
+                } else {
+                    linear_proj(T, sh_inter, D, d_mixed, lw.shared_gate_proj, lw.shared_gate_fp4, d_shared_gate);
+                    linear_proj(T, sh_inter, D, d_mixed, lw.shared_up_proj,   lw.shared_up_fp4,   d_shared_up);
+                    launch_qwen4_swiglu(d_shared_gate, d_shared_up, d_shared_gate, T * sh_inter, stream);
+                }
+                linear_proj(T, D, sh_inter, d_shared_gate, lw.shared_down_proj, lw.shared_down_fp4, d_shared_out, &lw.shared_down_mxfp8, false);
+                gemm_bf16(T, 1, D, d_mixed, lw.shared_expert_gate, d_shared_glogit);
+                pool_shared_done = true;
+            }
+            if (expert_pool_->await_or_fallback(pool_seq, h_pool_out_.data(), expert_pool_deadline_ms_)) {
+                Q4_CUDA_CHECK(cudaMemcpyAsync(d_sub_out, h_pool_out_.data(), act_elems * sizeof(uint16_t), cudaMemcpyHostToDevice, stream));
+            } else if (stream_experts) {
+                stream_moe(l, T);
+            } else {
+                run_moe_layer(l, T, stream);
+            }
+        } else if (stream_experts) {
             if (capture_imatrix && d_imatrix_moe) {
                 launch_qwen4_imatrix_accum_bf16(d_mixed, d_imatrix_moe + static_cast<size_t>(l) * D, T, D, stream);
             }
@@ -5746,7 +5782,7 @@ void Qwen4Model::forward_hidden(const int32_t* h_tokens, int T, int start_pos, i
         mark_start();
         if (overlap_shared) {
             Q4_CUDA_CHECK(cudaStreamWaitEvent(stream, join_ev, 0));
-        } else {
+        } else if (!pool_shared_done) {
             if (lw.shared_gate_up_proj != nullptr || lw.shared_gate_up_fp4.fp4 != nullptr) {
                 linear_proj(T, 2 * sh_inter, D, d_mixed, lw.shared_gate_up_proj, lw.shared_gate_up_fp4, d_shared_gate_up, &lw.shared_gate_up_mxfp8, mlp_mixed_mxfp8);
                 launch_qwen4_swiglu_stacked(d_shared_gate_up, d_shared_gate, T, sh_inter, stream);
@@ -8166,6 +8202,12 @@ void Qwen4Model::forward_batch_decode_greedy(
         h_out_tokens[0] = forward_and_greedy(&h_tokens[0], 1, h_positions[0], h_slots[0]);
         return;
     }
+    if (expert_pool_ != nullptr) {
+        for (int b = 0; b < B; ++b) {
+            h_out_tokens[b] = forward_and_greedy(&h_tokens[b], 1, h_positions[b], h_slots[b]);
+        }
+        return;
+    }
     bool any_mrope = false;
     for (int b = 0; b < B; ++b) {
         if (h_slots[b] >= 0 && h_slots[b] < (int)slots.size() && slots[h_slots[b]].mrope_prompt_len > 0) {
@@ -8202,6 +8244,16 @@ void Qwen4Model::forward_batch_decode_logits(
     if (B <= 0) return;
     if (B == 1) {
         forward_logits(&h_tokens[0], 1, h_positions[0], h_logits_flat, h_slots[0]);
+        return;
+    }
+    if (expert_pool_ != nullptr) {
+        h_logits_flat.resize(static_cast<size_t>(B) * static_cast<size_t>(cfg.vocab_size));
+        std::vector<float> row;
+        for (int b = 0; b < B; ++b) {
+            forward_logits(&h_tokens[b], 1, h_positions[b], row, h_slots[b]);
+            std::memcpy(h_logits_flat.data() + static_cast<size_t>(b) * static_cast<size_t>(cfg.vocab_size),
+                        row.data(), static_cast<size_t>(cfg.vocab_size) * sizeof(float));
+        }
         return;
     }
     bool any_mrope = false;
@@ -8899,6 +8951,43 @@ void Qwen4Model::run_tp_worker_loop() {
                 break;
         }
     }
+}
+
+void Qwen4Model::set_expert_pool(ExpertPoolClient* pool, int deadline_ms) {
+    expert_pool_ = pool;
+    expert_pool_deadline_ms_ = (deadline_ms > 0) ? deadline_ms : kExpertPoolDefaultDeadlineMs;
+    if (expert_pool_ != nullptr) {
+        use_cuda_graph = false;
+        use_tiered_graphs = false;
+    }
+}
+
+std::string Qwen4Model::expert_pool_quant_format() const {
+    if (checkpoint_moe_fp8) return "fp8";
+    if (checkpoint_moe_mixed_q3_q2) return "q3_q2";
+    if (checkpoint_moe_q3) return "q3";
+    if (checkpoint_moe_q2) return "q2";
+    return "nvfp4";
+}
+
+bool Qwen4Model::eval_routed_experts(
+    int layer_idx, int T, int K,
+    const uint16_t* act_bf16, const int32_t* ids, const float* weights,
+    uint16_t* out_bf16) {
+    if (!act_bf16 || !ids || !weights || !out_bf16) return false;
+    if (layer_idx < 0 || layer_idx >= static_cast<int>(layers.size())) return false;
+    if (T <= 0 || T > max_batch_tokens || K <= 0 || K != cfg.num_experts_per_tok) return false;
+    if (tp_size > 1 || stream_experts) return false;
+    std::lock_guard<std::mutex> lk(expert_pool_eval_mu_);
+    const size_t act_elems = static_cast<size_t>(T) * static_cast<size_t>(cfg.hidden_size);
+    const size_t route_elems = static_cast<size_t>(T) * static_cast<size_t>(K);
+    Q4_CUDA_CHECK(cudaMemcpyAsync(d_mixed, act_bf16, act_elems * sizeof(uint16_t), cudaMemcpyHostToDevice, stream));
+    Q4_CUDA_CHECK(cudaMemcpyAsync(d_topk_ids, ids, route_elems * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    Q4_CUDA_CHECK(cudaMemcpyAsync(d_topk_weights, weights, route_elems * sizeof(float), cudaMemcpyHostToDevice, stream));
+    run_moe_layer(layer_idx, T, stream);
+    Q4_CUDA_CHECK(cudaMemcpyAsync(out_bf16, d_sub_out, act_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream));
+    Q4_CUDA_CHECK(cudaStreamSynchronize(stream));
+    return true;
 }
 
 } // namespace ink

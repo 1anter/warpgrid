@@ -308,6 +308,26 @@ struct DeepSeekV41Model::Impl {
     DsColdMoePlan cold_plan;
     DsColdMoeStoreReader cold_reader;
     size_t cold_lru_cap = 512;
+    ExpertPoolClient* expert_pool = nullptr;
+    int expert_pool_deadline_ms = kExpertPoolDefaultDeadlineMs;
+    std::mutex expert_pool_eval_mu;
+    std::vector<uint16_t> h_pool_act_in;
+    std::vector<uint16_t> h_pool_out;
+
+    static inline uint16_t f32_to_bf16_rn(float v) {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &v, sizeof(bits));
+        uint32_t lsb = (bits >> 16) & 1u;
+        bits += 0x7FFFu + lsb;
+        return static_cast<uint16_t>(bits >> 16);
+    }
+
+    static inline float bf16_to_f32(uint16_t h) {
+        uint32_t bits = static_cast<uint32_t>(h) << 16;
+        float v = 0.0f;
+        std::memcpy(&v, &bits, sizeof(v));
+        return v;
+    }
     std::list<ColdExpertLruSlot> cold_lru;
     std::unordered_map<uint64_t, std::list<ColdExpertLruSlot>::iterator> cold_lru_map;
     uint64_t cold_hits = 0;
@@ -1050,30 +1070,89 @@ struct DeepSeekV41Model::Impl {
 
             encode_rmsnorm(enc, b_hidden, lw.ffn_norm, b_norm, (uint32_t)T, D, cfg.rms_norm_eps);
 
-            encode_linear(enc, lw.ffn_gate_shexp, b_norm, b_ffn_gate, (uint32_t)T);
-            encode_linear(enc, lw.ffn_up_shexp, b_norm, b_ffn_up, (uint32_t)T);
-            DsSwigluParams sw_sh{(uint32_t)T * lw.ffn_gate_shexp.rows, cfg.swiglu_clamp_shexp};
-            [enc setComputePipelineState:p_swiglu];
-            [enc setBuffer:b_ffn_gate offset:0 atIndex:0];
-            [enc setBuffer:b_ffn_up offset:0 atIndex:1];
-            [enc setBuffer:b_ffn_act offset:0 atIndex:2];
-            [enc setBytes:&sw_sh length:sizeof(sw_sh) atIndex:3];
-            [enc dispatchThreads:MTLSizeMake(sw_sh.n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            encode_linear(enc, lw.ffn_down_shexp, b_ffn_act, b_sub_out, (uint32_t)T);
+            const bool use_expert_pool = (expert_pool != nullptr && expert_pool->has_peer_for_layer(l));
+            bool remote_moe_ok = false;
+            if (use_expert_pool) {
+                encode_linear(enc, lw.router, b_norm, b_router_logits, (uint32_t)T);
+                DsRouterParams rtp{(uint32_t)T, (uint32_t)cfg.n_routed_experts, top_k,
+                                   lw.router_bias != nil ? 1u : 0u, cfg.route_scale,
+                                   self.router_top_p, (uint32_t)std::max(0, self.router_min_k)};
+                [enc setComputePipelineState:p_router];
+                [enc setBuffer:b_router_logits offset:0 atIndex:0];
+                [enc setBuffer:(lw.router_bias != nil ? lw.router_bias : b_dummy) offset:0 atIndex:1];
+                [enc setBuffer:b_topk_ids offset:0 atIndex:2];
+                [enc setBuffer:b_topk_w offset:0 atIndex:3];
+                [enc setBytes:&rtp length:sizeof(rtp) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake((uint32_t)T, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
 
-            encode_linear(enc, lw.router, b_norm, b_router_logits, (uint32_t)T);
-            DsRouterParams rtp{(uint32_t)T, (uint32_t)cfg.n_routed_experts, top_k,
-                               lw.router_bias != nil ? 1u : 0u, cfg.route_scale,
-                               self.router_top_p, (uint32_t)std::max(0, self.router_min_k)};
-            [enc setComputePipelineState:p_router];
-            [enc setBuffer:b_router_logits offset:0 atIndex:0];
-            [enc setBuffer:(lw.router_bias != nil ? lw.router_bias : b_dummy) offset:0 atIndex:1];
-            [enc setBuffer:b_topk_ids offset:0 atIndex:2];
-            [enc setBuffer:b_topk_w offset:0 atIndex:3];
-            [enc setBytes:&rtp length:sizeof(rtp) atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake((uint32_t)T, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                const size_t act_elems = static_cast<size_t>(T) * static_cast<size_t>(D);
+                h_pool_act_in.resize(act_elems);
+                h_pool_out.resize(act_elems);
+                const float* norm_p = static_cast<const float*>(b_norm.contents);
+                for (size_t i = 0; i < act_elems; ++i) {
+                    h_pool_act_in[i] = f32_to_bf16_rn(norm_p[i]);
+                }
+                uint64_t pool_seq = expert_pool->submit_async(
+                    l, T, static_cast<int>(top_k),
+                    h_pool_act_in.data(),
+                    static_cast<const int32_t*>(b_topk_ids.contents),
+                    static_cast<const float*>(b_topk_w.contents));
 
-            if (!cold_plan.active()) {
+                cb = [queue commandBuffer];
+                enc = [cb computeCommandEncoder];
+                encode_linear(enc, lw.ffn_gate_shexp, b_norm, b_ffn_gate, (uint32_t)T);
+                encode_linear(enc, lw.ffn_up_shexp, b_norm, b_ffn_up, (uint32_t)T);
+                DsSwigluParams sw_sh{(uint32_t)T * lw.ffn_gate_shexp.rows, cfg.swiglu_clamp_shexp};
+                [enc setComputePipelineState:p_swiglu];
+                [enc setBuffer:b_ffn_gate offset:0 atIndex:0];
+                [enc setBuffer:b_ffn_up offset:0 atIndex:1];
+                [enc setBuffer:b_ffn_act offset:0 atIndex:2];
+                [enc setBytes:&sw_sh length:sizeof(sw_sh) atIndex:3];
+                [enc dispatchThreads:MTLSizeMake(sw_sh.n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                encode_linear(enc, lw.ffn_down_shexp, b_ffn_act, b_sub_out, (uint32_t)T);
+                [enc endEncoding];
+                [cb commit];
+
+                remote_moe_ok = expert_pool->await_or_fallback(pool_seq, h_pool_out.data(), expert_pool_deadline_ms);
+                [cb waitUntilCompleted];
+                if (remote_moe_ok) {
+                    float* sub_p = static_cast<float*>(b_sub_out.contents);
+                    for (size_t i = 0; i < act_elems; ++i) {
+                        sub_p[i] += bf16_to_f32(h_pool_out[i]);
+                    }
+                }
+                cb = [queue commandBuffer];
+                enc = [cb computeCommandEncoder];
+            } else {
+                encode_linear(enc, lw.ffn_gate_shexp, b_norm, b_ffn_gate, (uint32_t)T);
+                encode_linear(enc, lw.ffn_up_shexp, b_norm, b_ffn_up, (uint32_t)T);
+                DsSwigluParams sw_sh{(uint32_t)T * lw.ffn_gate_shexp.rows, cfg.swiglu_clamp_shexp};
+                [enc setComputePipelineState:p_swiglu];
+                [enc setBuffer:b_ffn_gate offset:0 atIndex:0];
+                [enc setBuffer:b_ffn_up offset:0 atIndex:1];
+                [enc setBuffer:b_ffn_act offset:0 atIndex:2];
+                [enc setBytes:&sw_sh length:sizeof(sw_sh) atIndex:3];
+                [enc dispatchThreads:MTLSizeMake(sw_sh.n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                encode_linear(enc, lw.ffn_down_shexp, b_ffn_act, b_sub_out, (uint32_t)T);
+
+                encode_linear(enc, lw.router, b_norm, b_router_logits, (uint32_t)T);
+                DsRouterParams rtp{(uint32_t)T, (uint32_t)cfg.n_routed_experts, top_k,
+                                   lw.router_bias != nil ? 1u : 0u, cfg.route_scale,
+                                   self.router_top_p, (uint32_t)std::max(0, self.router_min_k)};
+                [enc setComputePipelineState:p_router];
+                [enc setBuffer:b_router_logits offset:0 atIndex:0];
+                [enc setBuffer:(lw.router_bias != nil ? lw.router_bias : b_dummy) offset:0 atIndex:1];
+                [enc setBuffer:b_topk_ids offset:0 atIndex:2];
+                [enc setBuffer:b_topk_w offset:0 atIndex:3];
+                [enc setBytes:&rtp length:sizeof(rtp) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake((uint32_t)T, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            }
+
+            if (remote_moe_ok) {
+            } else if (!cold_plan.active()) {
                 if (T < 16) {
                     encode_hot_moe_experts(enc, lw, (uint32_t)T, D, top_k, cfg.swiglu_clamp_exp);
                 } else {
@@ -2135,5 +2214,48 @@ void DeepSeekV41Model::forward_batch_decode_sampled(
 int DeepSeekV41Model::max_dspark_slots() const { return max_slots; }
 void DeepSeekV41Model::reset_profile() {}
 void DeepSeekV41Model::print_profile() const {}
+
+void DeepSeekV41Model::set_expert_pool(ExpertPoolClient* pool, int deadline_ms) {
+    impl_->expert_pool = pool;
+    impl_->expert_pool_deadline_ms = (deadline_ms > 0) ? deadline_ms : kExpertPoolDefaultDeadlineMs;
+}
+
+std::string DeepSeekV41Model::expert_pool_quant_format() const {
+    return "exl3";
+}
+
+bool DeepSeekV41Model::eval_routed_experts(
+    int layer_idx, int T, int K,
+    const uint16_t* act_bf16, const int32_t* ids, const float* weights,
+    uint16_t* out_bf16) {
+    if (!impl_ || !act_bf16 || !ids || !weights || !out_bf16) return false;
+    if (layer_idx < 0 || layer_idx >= static_cast<int>(impl_->layers.size())) return false;
+    if (T <= 0 || T > max_batch_tokens || K <= 0 || K != cfg.num_experts_per_tok) return false;
+    if (impl_->cold_plan.active()) return false;
+    std::lock_guard<std::mutex> lk(impl_->expert_pool_eval_mu);
+    const auto& lw = impl_->layers[static_cast<size_t>(layer_idx)];
+    const uint32_t D = static_cast<uint32_t>(cfg.hidden_size);
+    const size_t act_elems = static_cast<size_t>(T) * static_cast<size_t>(D);
+    float* norm_p = static_cast<float*>(impl_->b_norm.contents);
+    for (size_t i = 0; i < act_elems; ++i) {
+        norm_p[i] = Impl::bf16_to_f32(act_bf16[i]);
+    }
+    std::memset(impl_->b_sub_out.contents, 0, act_elems * sizeof(float));
+    std::memcpy(impl_->b_topk_ids.contents, ids, static_cast<size_t>(T) * static_cast<size_t>(K) * sizeof(int32_t));
+    std::memcpy(impl_->b_topk_w.contents, weights, static_cast<size_t>(T) * static_cast<size_t>(K) * sizeof(float));
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        impl_->encode_hot_moe_experts(enc, lw, static_cast<uint32_t>(T), D, static_cast<uint32_t>(K), cfg.swiglu_clamp_exp);
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+    }
+    const float* sub_p = static_cast<const float*>(impl_->b_sub_out.contents);
+    for (size_t i = 0; i < act_elems; ++i) {
+        out_bf16[i] = Impl::f32_to_bf16_rn(sub_p[i]);
+    }
+    return true;
+}
 
 }

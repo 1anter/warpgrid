@@ -1,4 +1,5 @@
 #pragma once
+#include "expert_pool.hpp"
 #include "models/qwen4/config.hpp"
 #include "models/qwen4/loop_sidecar.hpp"
 #include "prefix_cache.hpp"
@@ -187,6 +188,12 @@ public:
     Qwen4LoopStats get_loop_stats() const;
     void run_tp_worker_loop() {}
     void shutdown_tp_workers() {}
+    void set_expert_pool(ExpertPoolClient* pool, int deadline_ms = kExpertPoolDefaultDeadlineMs);
+    std::string expert_pool_quant_format() const;
+    bool eval_routed_experts(
+        int layer_idx, int T, int K,
+        const uint16_t* act_bf16, const int32_t* ids, const float* weights,
+        uint16_t* out_bf16);
 
 private:
     std::unique_ptr<Impl> impl_;

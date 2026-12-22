@@ -3434,10 +3434,40 @@ int Qwen4Model::forward_hidden(const int32_t* tokens, int count, int first_pos, 
 
         mark_start();
         gemm_bf16(T, E, D, d_mixed, lw.moe_gate, d_router_logits);
-        const bool mapped = T == 1 && lw.moe_cold && !lw.moe_is_fp8 && d_mapped_route && !save_verify_snaps && !df2.loaded;
+        const bool use_expert_pool = (expert_pool_ != nullptr && tp_size == 1 && expert_pool_->has_peer_for_layer(l));
+        const bool mapped = !use_expert_pool && T == 1 && lw.moe_cold && !lw.moe_is_fp8 && d_mapped_route && !save_verify_snaps && !df2.loaded;
         auto* route_ids = mapped ? d_mapped_route : d_topk_ids;
         launch_qwen4_moe_router(d_router_logits, route_ids, d_topk_weights, T, E, K, cfg.norm_topk_prob, stream);
-        if (lw.moe_cold) {
+        bool pool_remote_ok = false;
+        bool pool_shared_done = false;
+        if (use_expert_pool) {
+            const size_t act_elems = static_cast<size_t>(T) * static_cast<size_t>(D);
+            const size_t route_elems = static_cast<size_t>(T) * static_cast<size_t>(K);
+            h_pool_act_in_.resize(act_elems);
+            h_pool_ids_.resize(route_elems);
+            h_pool_wts_.resize(route_elems);
+            h_pool_out_.resize(act_elems);
+            Q4_HIP_CHECK(hipMemcpyAsync(h_pool_act_in_.data(), d_mixed, act_elems * sizeof(uint16_t), hipMemcpyDeviceToHost, stream));
+            Q4_HIP_CHECK(hipMemcpyAsync(h_pool_ids_.data(), route_ids, route_elems * sizeof(int32_t), hipMemcpyDeviceToHost, stream));
+            Q4_HIP_CHECK(hipMemcpyAsync(h_pool_wts_.data(), d_topk_weights, route_elems * sizeof(float), hipMemcpyDeviceToHost, stream));
+            Q4_HIP_CHECK(hipStreamSynchronize(stream));
+            uint64_t pool_seq = expert_pool_->submit_async(l, T, K, h_pool_act_in_.data(), h_pool_ids_.data(), h_pool_wts_.data());
+            linear_proj(T, sh_inter, D, d_mixed, lw.shared_gate_proj, lw.shared_gate_fp4, d_shared_gate);
+            linear_proj(T, sh_inter, D, d_mixed, lw.shared_up_proj, lw.shared_up_fp4, d_shared_up);
+            launch_qwen4_swiglu(d_shared_gate, d_shared_up, d_shared_gate, T * sh_inter, stream);
+            linear_proj(T, D, sh_inter, d_shared_gate, lw.shared_down_proj, lw.shared_down_fp4, d_shared_out);
+            gemm_bf16(T, 1, D, d_mixed, lw.shared_expert_gate, d_shared_glogit);
+            pool_shared_done = true;
+            if (expert_pool_->await_or_fallback(pool_seq, h_pool_out_.data(), expert_pool_deadline_ms_)) {
+                Q4_HIP_CHECK(hipMemcpyAsync(d_sub_out, h_pool_out_.data(), act_elems * sizeof(uint16_t), hipMemcpyHostToDevice, stream));
+                launch_qwen4_add_gated_shared(d_sub_out, d_shared_out, d_shared_glogit, T, D, stream);
+                launch_qwen4_hc_inject(cur_hyper, d_sub_out, cur_hc_inj, cur_hyper, T, hc, D, stream);
+                pool_remote_ok = true;
+                sync_mark(prof.moe_ms, ev0, ev1);
+            }
+        }
+        if (pool_remote_ok) {
+        } else if (lw.moe_cold) {
             auto* pool_ids = mapped ? d_mapped_route : d_topk_pool_ids;
             stage_cold_moe(lw, l, T, route_ids, pool_ids);
             if (T <= 8 && (D % 32) == 0 && (inter % 32) == 0 && (sh_inter % 8) == 0) {
@@ -3577,9 +3607,11 @@ int Qwen4Model::forward_hidden(const int32_t* tokens, int count, int first_pos, 
         // Shared expert + HC inject: the fused kernel (T<=8 resident, or any cold
         // T<=8) already folds both in; run them separately only when the routed
         // MoE launch above did not (cold middle path and resident middle path).
-        if (!(T <= 8 && (D % 32) == 0 && (inter % 32) == 0 && (sh_inter % 8) == 0)) {
+        if (!pool_remote_ok && !(T <= 8 && (D % 32) == 0 && (inter % 32) == 0 && (sh_inter % 8) == 0)) {
             mark_start();
-            if (T <= 8 && !fast_fp8 && (D % 8) == 0 && (sh_inter % 8) == 0) {
+            if (pool_shared_done) {
+                launch_qwen4_add_gated_shared(d_sub_out, d_shared_out, d_shared_glogit, T, D, stream);
+            } else if (T <= 8 && !fast_fp8 && (D % 8) == 0 && (sh_inter % 8) == 0) {
                 launch_qwen4_shared_gate_up_swiglu(
                     d_mixed, lw.shared_gate_proj, lw.shared_up_proj, lw.shared_expert_gate,
                     d_shared_gate, d_shared_glogit, T, sh_inter, D, stream);
@@ -5493,6 +5525,12 @@ void Qwen4Model::forward_batch_decode_greedy(
         h_out_tokens[0] = forward_and_greedy(&h_tokens[0], 1, h_positions[0], h_slots[0]);
         return;
     }
+    if (expert_pool_ != nullptr) {
+        for (int b = 0; b < B; ++b) {
+            h_out_tokens[b] = forward_and_greedy(&h_tokens[b], 1, h_positions[b], h_slots[b]);
+        }
+        return;
+    }
     for (int b = 0; b < B; ++b) {
         ngram_observe(h_slots[b], h_positions[b], &h_tokens[b], 1);
     }
@@ -5508,6 +5546,16 @@ void Qwen4Model::forward_batch_decode_logits(
     if (B <= 0) return;
     if (B == 1) {
         forward_logits(&h_tokens[0], 1, h_positions[0], h_logits_flat, h_slots[0]);
+        return;
+    }
+    if (expert_pool_ != nullptr) {
+        h_logits_flat.resize(static_cast<size_t>(B) * static_cast<size_t>(cfg.vocab_size));
+        std::vector<float> row;
+        for (int b = 0; b < B; ++b) {
+            forward_logits(&h_tokens[b], 1, h_positions[b], row, h_slots[b]);
+            std::memcpy(h_logits_flat.data() + static_cast<size_t>(b) * static_cast<size_t>(cfg.vocab_size),
+                        row.data(), static_cast<size_t>(cfg.vocab_size) * sizeof(float));
+        }
         return;
     }
     for (int b = 0; b < B; ++b) {
@@ -5811,6 +5859,57 @@ void Qwen4Model::rollback_conv_states_batch(const int32_t* h_accepted_lens, cons
     for (int b = 0; b < B; ++b) {
         rollback_conv_states(h_accepted_lens[b], h_slot_ids[b]);
     }
+}
+
+void Qwen4Model::set_expert_pool(ExpertPoolClient* pool, int deadline_ms) {
+    expert_pool_ = pool;
+    expert_pool_deadline_ms_ = (deadline_ms > 0) ? deadline_ms : kExpertPoolDefaultDeadlineMs;
+    if (expert_pool_ != nullptr) {
+        use_cuda_graph = false;
+    }
+}
+
+std::string Qwen4Model::expert_pool_quant_format() const {
+    if (layers.empty()) return "nvfp4";
+    return layers[0].moe_is_fp8 ? "fp8" : "nvfp4";
+}
+
+bool Qwen4Model::eval_routed_experts(
+    int layer_idx, int T, int K,
+    const uint16_t* act_bf16, const int32_t* ids, const float* weights,
+    uint16_t* out_bf16) {
+    if (!act_bf16 || !ids || !weights || !out_bf16) return false;
+    if (layer_idx < 0 || layer_idx >= static_cast<int>(layers.size())) return false;
+    if (T <= 0 || T > max_batch_tokens || K <= 0 || K != cfg.num_experts_per_tok) return false;
+    if (tp_size > 1) return false;
+    const auto& lw = layers[static_cast<size_t>(layer_idx)];
+    if (lw.moe_cold) return false;
+    std::lock_guard<std::mutex> lk(expert_pool_eval_mu_);
+    const int D = cfg.hidden_size;
+    const int inter = cfg.moe_intermediate_size;
+    const size_t act_elems = static_cast<size_t>(T) * static_cast<size_t>(D);
+    const size_t route_elems = static_cast<size_t>(T) * static_cast<size_t>(K);
+    Q4_HIP_CHECK(hipMemcpyAsync(d_mixed, act_bf16, act_elems * sizeof(uint16_t), hipMemcpyHostToDevice, stream));
+    Q4_HIP_CHECK(hipMemcpyAsync(d_topk_ids, ids, route_elems * sizeof(int32_t), hipMemcpyHostToDevice, stream));
+    Q4_HIP_CHECK(hipMemcpyAsync(d_topk_weights, weights, route_elems * sizeof(float), hipMemcpyHostToDevice, stream));
+    if (lw.moe_is_fp8) {
+        launch_qwen4_moe_fp8(
+            d_mixed, d_topk_ids, d_topk_weights,
+            lw.w_gate, reinterpret_cast<const float*>(lw.w_gate_sc),
+            lw.w_up,   reinterpret_cast<const float*>(lw.w_up_sc),
+            lw.w_down, reinterpret_cast<const float*>(lw.w_down_sc),
+            d_moe_act, d_sub_out, T, D, inter, K, stream, e_start_loc, e_count_loc);
+    } else {
+        launch_qwen4_moe_nvfp4(
+            d_mixed, d_topk_ids, d_topk_weights,
+            lw.w_gate, lw.w_gate_sc, lw.w_gate_gs,
+            lw.w_up,   lw.w_up_sc,   lw.w_up_gs,
+            lw.w_down, lw.w_down_sc, lw.w_down_gs,
+            d_moe_act, d_sub_out, T, D, inter, K, stream, e_start_loc, e_count_loc);
+    }
+    Q4_HIP_CHECK(hipMemcpyAsync(out_bf16, d_sub_out, act_elems * sizeof(uint16_t), hipMemcpyDeviceToHost, stream));
+    Q4_HIP_CHECK(hipStreamSynchronize(stream));
+    return true;
 }
 
 } // namespace ink

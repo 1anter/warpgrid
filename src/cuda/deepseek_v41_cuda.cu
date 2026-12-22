@@ -661,6 +661,29 @@ struct DeepSeekV41Model::Impl {
     float* b_ffn_act = nullptr;
     float* b_shexp_xh = nullptr;
     uint32_t shexp_inter_cap = 0u;
+    ExpertPoolClient* expert_pool = nullptr;
+    int expert_pool_deadline_ms = kExpertPoolDefaultDeadlineMs;
+    std::mutex expert_pool_eval_mu;
+    std::vector<float> h_pool_f32;
+    std::vector<uint16_t> h_pool_act_in;
+    std::vector<int32_t> h_pool_ids;
+    std::vector<float> h_pool_wts;
+    std::vector<uint16_t> h_pool_out;
+
+    static inline uint16_t ds_f32_to_bf16(float v) {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &v, sizeof(bits));
+        uint32_t lsb = (bits >> 16) & 1u;
+        bits += 0x7FFFu + lsb;
+        return static_cast<uint16_t>(bits >> 16);
+    }
+
+    static inline float ds_bf16_to_f32(uint16_t h) {
+        uint32_t bits = static_cast<uint32_t>(h) << 16;
+        float v = 0.0f;
+        std::memcpy(&v, &bits, sizeof(v));
+        return v;
+    }
     static constexpr uint32_t kPrecommitCap = 24u;
     int dspark_precommitted_pos = -1;
     int dspark_precommitted_T = 0;
@@ -9964,7 +9987,50 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
                                     lw.ffn_gate_exps.exl3_bits == lw.ffn_up_exps.exl3_bits &&
                                     lw.ffn_gate_exps.e_count <= 512u)));
 
-        if (T >= 32 && (impl_->shexp_tp || tp_size <= 1 || tp_rank == 0) &&
+        const bool use_expert_pool = (impl_->expert_pool != nullptr && tp_size == 1 && impl_->expert_pool->has_peer_for_layer(l));
+        bool remote_moe_ok = false;
+        if (use_expert_pool) {
+            cuda_gguf::launch_hc_pre(impl_->b_streams_a, pre_attn, impl_->b_hidden, (uint32_t)T, (uint32_t)D, hc, impl_->stream);
+            cuda_gguf::launch_rmsnorm(impl_->b_hidden, lw.ffn_norm, impl_->b_norm, (uint32_t)T, (uint32_t)D, cfg.rms_norm_eps, impl_->stream);
+            impl_->run_linear(lw.router, impl_->b_norm, impl_->b_router_logits, (uint32_t)T);
+            bool use_vl_bias_ep = chunk_has_img && lw.router_bias_vl != nullptr;
+            cuda_gguf::launch_router_sqrtsoftplus_topk(
+                impl_->b_router_logits, lw.router_bias ? lw.router_bias : impl_->b_dummy_bias,
+                impl_->b_topk_ids, impl_->b_topk_w, (uint32_t)T, (uint32_t)cfg.n_routed_experts,
+                top_k_u, lw.router_bias ? 1u : 0u, cfg.route_scale, impl_->stream,
+                router_top_p, (uint32_t)std::max(0, router_min_k),
+                use_vl_bias_ep ? impl_->b_image_mask : nullptr,
+                use_vl_bias_ep ? lw.router_bias_vl : nullptr);
+            const size_t act_elems = static_cast<size_t>(T) * static_cast<size_t>(D);
+            const size_t route_elems = static_cast<size_t>(T) * static_cast<size_t>(top_k_u);
+            impl_->h_pool_f32.resize(act_elems);
+            impl_->h_pool_act_in.resize(act_elems);
+            impl_->h_pool_ids.resize(route_elems);
+            impl_->h_pool_wts.resize(route_elems);
+            impl_->h_pool_out.resize(act_elems);
+            cuda_check(cudaMemcpyAsync(impl_->h_pool_f32.data(), impl_->b_norm, act_elems * sizeof(float), cudaMemcpyDeviceToHost, impl_->stream), "ep_d2h_norm");
+            cuda_check(cudaMemcpyAsync(impl_->h_pool_ids.data(), impl_->b_topk_ids, route_elems * sizeof(int32_t), cudaMemcpyDeviceToHost, impl_->stream), "ep_d2h_ids");
+            cuda_check(cudaMemcpyAsync(impl_->h_pool_wts.data(), impl_->b_topk_w, route_elems * sizeof(float), cudaMemcpyDeviceToHost, impl_->stream), "ep_d2h_wts");
+            cuda_check(cudaStreamSynchronize(impl_->stream), "ep_sync_router");
+            for (size_t i = 0; i < act_elems; ++i) {
+                impl_->h_pool_act_in[i] = Impl::ds_f32_to_bf16(impl_->h_pool_f32[i]);
+            }
+            uint64_t pool_seq = impl_->expert_pool->submit_async(
+                l, T, static_cast<int>(top_k_u),
+                impl_->h_pool_act_in.data(), impl_->h_pool_ids.data(), impl_->h_pool_wts.data());
+            impl_->run_gate_up_swiglu(lw.ffn_gate_shexp, lw.ffn_up_shexp, impl_->b_norm, impl_->b_ffn_act,
+                                      (uint32_t)T, cfg.swiglu_clamp_shexp);
+            impl_->run_linear(lw.ffn_down_shexp, impl_->b_ffn_act, impl_->b_sub_out, (uint32_t)T);
+            remote_moe_ok = impl_->expert_pool->await_or_fallback(pool_seq, impl_->h_pool_out.data(), impl_->expert_pool_deadline_ms);
+            if (remote_moe_ok) {
+                cuda_check(cudaMemcpyAsync(impl_->h_pool_f32.data(), impl_->b_sub_out, act_elems * sizeof(float), cudaMemcpyDeviceToHost, impl_->stream), "ep_d2h_sub");
+                cuda_check(cudaStreamSynchronize(impl_->stream), "ep_sync_sub");
+                for (size_t i = 0; i < act_elems; ++i) {
+                    impl_->h_pool_f32[i] += Impl::ds_bf16_to_f32(impl_->h_pool_out[i]);
+                }
+                cuda_check(cudaMemcpyAsync(impl_->b_sub_out, impl_->h_pool_f32.data(), act_elems * sizeof(float), cudaMemcpyHostToDevice, impl_->stream), "ep_h2d_sub");
+            }
+        } else if (T >= 32 && (impl_->shexp_tp || tp_size <= 1 || tp_rank == 0) &&
             lw.ffn_gate_shexp.is_exl3() && lw.ffn_up_shexp.is_exl3() &&
             lw.ffn_gate_shexp.rows == lw.ffn_up_shexp.rows &&
             lw.ffn_gate_shexp.cols == (uint32_t)D && lw.ffn_up_shexp.cols == (uint32_t)D &&
@@ -10023,25 +10089,27 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
         }
         prof_mark(impl_->prof.shexp_ms, t_prof);
 
-        if (norm_is_bf16) {
-            cuda_gguf::launch_gemv_xbf16(
-                lw.router.type, reinterpret_cast<const uint16_t*>(impl_->b_norm),
-                lw.router.ptr, impl_->b_router_logits,
-                (uint32_t)T, lw.router.rows, lw.router.cols, impl_->stream);
-        } else {
-            impl_->run_linear(lw.router, impl_->b_norm, impl_->b_router_logits, (uint32_t)T);
+        if (!use_expert_pool) {
+            if (norm_is_bf16) {
+                cuda_gguf::launch_gemv_xbf16(
+                    lw.router.type, reinterpret_cast<const uint16_t*>(impl_->b_norm),
+                    lw.router.ptr, impl_->b_router_logits,
+                    (uint32_t)T, lw.router.rows, lw.router.cols, impl_->stream);
+            } else {
+                impl_->run_linear(lw.router, impl_->b_norm, impl_->b_router_logits, (uint32_t)T);
+            }
+            bool use_vl_bias = chunk_has_img && lw.router_bias_vl != nullptr;
+            cuda_gguf::launch_router_sqrtsoftplus_topk(
+                impl_->b_router_logits, lw.router_bias ? lw.router_bias : impl_->b_dummy_bias,
+                impl_->b_topk_ids, impl_->b_topk_w, (uint32_t)T, (uint32_t)cfg.n_routed_experts,
+                (uint32_t)cfg.num_experts_per_tok, lw.router_bias ? 1u : 0u, cfg.route_scale, impl_->stream,
+                router_top_p, (uint32_t)std::max(0, router_min_k),
+                use_vl_bias ? impl_->b_image_mask : nullptr,
+                use_vl_bias ? lw.router_bias_vl : nullptr);
         }
-        bool use_vl_bias = chunk_has_img && lw.router_bias_vl != nullptr;
-        cuda_gguf::launch_router_sqrtsoftplus_topk(
-            impl_->b_router_logits, lw.router_bias ? lw.router_bias : impl_->b_dummy_bias,
-            impl_->b_topk_ids, impl_->b_topk_w, (uint32_t)T, (uint32_t)cfg.n_routed_experts,
-            (uint32_t)cfg.num_experts_per_tok, lw.router_bias ? 1u : 0u, cfg.route_scale, impl_->stream,
-            router_top_p, (uint32_t)std::max(0, router_min_k),
-            use_vl_bias ? impl_->b_image_mask : nullptr,
-            use_vl_bias ? lw.router_bias_vl : nullptr);
 
         bool moe_accum_in_ar_bf16 = false;
-        if (top_k_u > 0u && lw.ffn_gate_exps.groups > 0u) {
+        if (!remote_moe_ok && top_k_u > 0u && lw.ffn_gate_exps.groups > 0u) {
             if (lw.ffn_gate_exps.is_exl3()) {
                 uint64_t* layer_hits = impl_->d_expert_hit_counts
                     ? (impl_->d_expert_hit_counts + (size_t)l * (size_t)cfg.n_routed_experts)
@@ -13918,6 +13986,72 @@ void DeepSeekV41Model::enable_imatrix_capture(bool enable) {
 void DeepSeekV41Model::save_imatrix(const std::string& path) const {
     (void)path;
     throw std::runtime_error("--dump-imatrix is not supported for DeepSeek GGUF models");
+}
+
+void DeepSeekV41Model::set_expert_pool(ExpertPoolClient* pool, int deadline_ms) {
+    impl_->expert_pool = pool;
+    impl_->expert_pool_deadline_ms = (deadline_ms > 0) ? deadline_ms : kExpertPoolDefaultDeadlineMs;
+    if (impl_->expert_pool != nullptr) {
+        impl_->graphs_disabled = true;
+    }
+}
+
+std::string DeepSeekV41Model::expert_pool_quant_format() const {
+    if (!impl_ || impl_->layers.empty()) return "exl3";
+    return impl_->layers[0].ffn_gate_exps.is_exl3() ? "exl3" : "gguf";
+}
+
+bool DeepSeekV41Model::eval_routed_experts(
+    int layer_idx, int T, int K,
+    const uint16_t* act_bf16, const int32_t* ids, const float* weights,
+    uint16_t* out_bf16) {
+    if (!impl_ || !act_bf16 || !ids || !weights || !out_bf16) return false;
+    if (layer_idx < 0 || layer_idx >= static_cast<int>(impl_->layers.size())) return false;
+    if (T <= 0 || T > max_batch_tokens || K <= 0 || K != cfg.num_experts_per_tok) return false;
+    if (tp_size > 1 || impl_->cold_moe_plan.active()) return false;
+    const auto& lw = impl_->layers[static_cast<size_t>(layer_idx)];
+    if (!lw.ffn_gate_exps.is_exl3() || lw.ffn_gate_exps.groups == 0u) return false;
+    std::lock_guard<std::mutex> lk(impl_->expert_pool_eval_mu);
+    const uint32_t D = static_cast<uint32_t>(cfg.hidden_size);
+    const size_t act_elems = static_cast<size_t>(T) * static_cast<size_t>(D);
+    const size_t route_elems = static_cast<size_t>(T) * static_cast<size_t>(K);
+    impl_->h_pool_f32.resize(act_elems);
+    for (size_t i = 0; i < act_elems; ++i) {
+        impl_->h_pool_f32[i] = Impl::ds_bf16_to_f32(act_bf16[i]);
+    }
+    cuda_check(cudaMemcpyAsync(impl_->b_norm, impl_->h_pool_f32.data(), act_elems * sizeof(float), cudaMemcpyHostToDevice, impl_->stream), "ep_eval_h2d_norm");
+    cuda_check(cudaMemsetAsync(impl_->b_sub_out, 0, act_elems * sizeof(float), impl_->stream), "ep_eval_zero_sub");
+    cuda_check(cudaMemcpyAsync(impl_->b_topk_ids, ids, route_elems * sizeof(int32_t), cudaMemcpyHostToDevice, impl_->stream), "ep_eval_h2d_ids");
+    cuda_check(cudaMemcpyAsync(impl_->b_topk_w, weights, route_elems * sizeof(float), cudaMemcpyHostToDevice, impl_->stream), "ep_eval_h2d_wts");
+    bool act_is_f16_xh = false;
+    cuda_exl3::Exl3ParitySplit parity_split{};
+    bool has_parity = Impl::make_parity_split(lw, parity_split);
+    cuda_exl3::launch_exl3_moe_gate_up_swiglu(
+        impl_->b_norm,
+        lw.ffn_gate_exps.ptr, lw.ffn_gate_exps.exl3_suh, lw.ffn_gate_exps.exl3_svh,
+        lw.ffn_gate_exps.exl3_bits, lw.ffn_gate_exps.group_stride_bytes,
+        lw.ffn_up_exps.ptr, lw.ffn_up_exps.exl3_suh, lw.ffn_up_exps.exl3_svh,
+        lw.ffn_up_exps.exl3_bits, lw.ffn_up_exps.group_stride_bytes,
+        impl_->b_topk_ids, impl_->b_exl3_xh, impl_->b_ffn_act,
+        static_cast<uint32_t>(T), static_cast<uint32_t>(K), lw.ffn_gate_exps.rows, lw.ffn_gate_exps.cols,
+        lw.ffn_gate_exps.e_start, lw.ffn_gate_exps.e_count, cfg.swiglu_clamp_exp, impl_->stream,
+        impl_->b_ffn_gate, impl_->b_ffn_up, nullptr, &act_is_f16_xh, false,
+        false, nullptr, has_parity ? &parity_split : nullptr);
+    cuda_exl3::launch_exl3_moe_down_accum(
+        impl_->b_ffn_act,
+        lw.ffn_down_exps.ptr, lw.ffn_down_exps.exl3_suh, lw.ffn_down_exps.exl3_svh,
+        lw.ffn_down_exps.exl3_bits, lw.ffn_down_exps.group_stride_bytes,
+        impl_->b_topk_ids, impl_->b_topk_w, impl_->b_exl3_xh, impl_->b_sub_out,
+        static_cast<uint32_t>(T), static_cast<uint32_t>(K), lw.ffn_down_exps.rows, lw.ffn_down_exps.cols,
+        lw.ffn_down_exps.e_start, lw.ffn_down_exps.e_count, impl_->stream,
+        lw.ffn_gate_exps.exl3_bits == lw.ffn_up_exps.exl3_bits, act_is_f16_xh,
+        nullptr, has_parity ? &parity_split : nullptr);
+    cuda_check(cudaMemcpyAsync(impl_->h_pool_f32.data(), impl_->b_sub_out, act_elems * sizeof(float), cudaMemcpyDeviceToHost, impl_->stream), "ep_eval_d2h_sub");
+    cuda_check(cudaStreamSynchronize(impl_->stream), "ep_eval_sync");
+    for (size_t i = 0; i < act_elems; ++i) {
+        out_bf16[i] = Impl::ds_f32_to_bf16(impl_->h_pool_f32[i]);
+    }
+    return true;
 }
 
 }

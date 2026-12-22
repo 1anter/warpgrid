@@ -33689,6 +33689,281 @@ int main(int argc, char** argv) {
             EXPECT_EQ(outputs[i], ref_outputs[i]);
         }
     });
+    run_test("expert_pool_telemetry_per_node_and_cluster_totals", []() {
+        const uint64_t digest = 0x55AA55AA12345678ULL;
+        const int D = 32;
+        const int E = 8;
+        const int K = 2;
+        constexpr uint64_t GiB = 1024ULL * 1024ULL * 1024ULL;
+        std::atomic<int> peer1_delay_ms{0};
+
+        auto eval_ok = [](int, int T, int, const uint16_t* act, const int32_t*, const float*, uint16_t* out) {
+            std::memcpy(out, act, (size_t)T * (size_t)D * sizeof(uint16_t));
+            return true;
+        };
+        auto eval_peer1 = [&](int, int T, int, const uint16_t* act, const int32_t*, const float*, uint16_t* out) {
+            int d = peer1_delay_ms.load();
+            if (d > 0) std::this_thread::sleep_for(std::chrono::milliseconds(d));
+            std::memcpy(out, act, (size_t)T * (size_t)D * sizeof(uint16_t));
+            return true;
+        };
+
+        ink::ExpertPoolServerConfig scfg0;
+        scfg0.bind_host = "127.0.0.1";
+        scfg0.port = 0;
+        scfg0.weight_digest_u64 = digest;
+        scfg0.hidden_dim = (uint32_t)D;
+        scfg0.num_experts = (uint32_t)E;
+        scfg0.layer_start = 0;
+        scfg0.layer_end = 15;
+        scfg0.quant_format = "exl3";
+        scfg0.backend_id = static_cast<uint16_t>(ink::ExpertPoolBackendId::Cuda);
+        scfg0.gpu_mem_used_bytes = 40ULL * GiB;
+        scfg0.gpu_mem_total_bytes = 128ULL * GiB;
+        scfg0.bw_gbps = 273.0f;
+
+        ink::ExpertPoolServerConfig scfg1 = scfg0;
+        scfg1.layer_start = 16;
+        scfg1.layer_end = 31;
+        scfg1.backend_id = static_cast<uint16_t>(ink::ExpertPoolBackendId::Rocm);
+        scfg1.gpu_mem_used_bytes = 30ULL * GiB;
+        scfg1.gpu_mem_total_bytes = 96ULL * GiB;
+        scfg1.bw_gbps = 256.0f;
+
+        ink::ExpertPoolServer srv0(scfg0, eval_ok);
+        auto srv1 = std::make_unique<ink::ExpertPoolServer>(scfg1, eval_peer1);
+        EXPECT_TRUE(srv0.start());
+        EXPECT_TRUE(srv1->start());
+
+        ink::ExpertPoolClientConfig ccfg;
+        ccfg.weight_digest_u64 = digest;
+        ccfg.hidden_dim = (uint32_t)D;
+        ccfg.num_experts = (uint32_t)E;
+        ccfg.quant_format = "exl3";
+        ccfg.default_deadline_ms = 500;
+        ccfg.reconnect_initial_ms = 500;
+        ccfg.reconnect_max_ms = 500;
+
+        ink::ExpertPoolClient client(ccfg);
+        EXPECT_TRUE(client.add_peer("127.0.0.1:" + std::to_string(srv0.bound_port())));
+        EXPECT_TRUE(client.add_peer("127.0.0.1:" + std::to_string(srv1->bound_port())));
+
+        std::vector<uint16_t> act((size_t)D, ink::nemochonk_f32_to_bf16_rn(1.0f));
+        std::vector<int32_t> ids = {0, 1};
+        std::vector<float> wts = {0.5f, 0.5f};
+        std::vector<uint16_t> out((size_t)D, 0u);
+
+        for (int i = 0; i < 2; ++i) {
+            uint64_t s = client.submit_async(3, 1, K, act.data(), ids.data(), wts.data());
+            EXPECT_TRUE(client.await_or_fallback(s, out.data(), 500));
+        }
+        {
+            uint64_t s = client.submit_async(20, 1, K, act.data(), ids.data(), wts.data());
+            EXPECT_TRUE(client.await_or_fallback(s, out.data(), 500));
+        }
+
+        auto snap_ok = client.snapshot_telemetry();
+        EXPECT_EQ(snap_ok.peers.size(), (size_t)2);
+        EXPECT_EQ(snap_ok.totals.total_peers, 2u);
+        EXPECT_EQ(snap_ok.totals.online_peers, 2u);
+        EXPECT_EQ(snap_ok.totals.degraded_peers, 0u);
+        EXPECT_EQ(snap_ok.totals.offline_peers, 0u);
+        EXPECT_EQ(snap_ok.totals.remote_hits, 3u);
+        EXPECT_EQ(snap_ok.peers[0].remote_hits + snap_ok.peers[1].remote_hits, snap_ok.totals.remote_hits);
+        EXPECT_EQ(snap_ok.peers[0].remote_hits, 2u);
+        EXPECT_EQ(snap_ok.peers[1].remote_hits, 1u);
+        EXPECT_EQ(snap_ok.peers[0].backend_id, static_cast<uint16_t>(ink::ExpertPoolBackendId::Cuda));
+        EXPECT_EQ(snap_ok.peers[1].backend_id, static_cast<uint16_t>(ink::ExpertPoolBackendId::Rocm));
+        EXPECT_EQ(snap_ok.totals.cluster_gpu_mem_used_bytes, 70ULL * GiB);
+        EXPECT_EQ(snap_ok.totals.cluster_gpu_mem_total_bytes, 224ULL * GiB);
+
+        peer1_delay_ms.store(120);
+        uint64_t s_to = client.submit_async(20, 1, K, act.data(), ids.data(), wts.data());
+        EXPECT_TRUE(!client.await_or_fallback(s_to, out.data(), 10));
+
+        auto snap_deg = client.snapshot_telemetry();
+        EXPECT_EQ(snap_deg.totals.online_peers, 1u);
+        EXPECT_EQ(snap_deg.totals.degraded_peers, 1u);
+        EXPECT_EQ(snap_deg.totals.offline_peers, 0u);
+        EXPECT_EQ(snap_deg.peers[0].status, ink::ExpertPoolNodeStatus::Online);
+        EXPECT_EQ(snap_deg.peers[1].status, ink::ExpertPoolNodeStatus::Degraded);
+        EXPECT_EQ(snap_deg.peers[1].timeouts, 1u);
+        EXPECT_EQ(snap_deg.peers[1].local_fallbacks, 1u);
+        EXPECT_EQ(snap_deg.totals.timeouts, 1u);
+        EXPECT_EQ(snap_deg.totals.local_fallbacks, 1u);
+        EXPECT_EQ(snap_deg.totals.cluster_gpu_mem_used_bytes, 40ULL * GiB);
+        EXPECT_EQ(snap_deg.totals.cluster_gpu_mem_total_bytes, 128ULL * GiB);
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(160));
+        peer1_delay_ms.store(0);
+        srv1->stop();
+        srv1.reset();
+        uint64_t s_off = client.submit_async(20, 1, K, act.data(), ids.data(), wts.data());
+        EXPECT_TRUE(!client.await_or_fallback(s_off, out.data(), 200));
+
+        auto snap_off = client.snapshot_telemetry();
+        EXPECT_EQ(snap_off.totals.online_peers, 1u);
+        EXPECT_EQ(snap_off.totals.offline_peers, 1u);
+        EXPECT_EQ(snap_off.peers[1].status, ink::ExpertPoolNodeStatus::Offline);
+        EXPECT_EQ(snap_off.peers[0].local_fallbacks + snap_off.peers[1].local_fallbacks, snap_off.totals.local_fallbacks);
+
+        client.stop();
+        srv0.stop();
+    });
+    run_test("expert_pool_status_json_and_dashboard_html", []() {
+        constexpr uint64_t GiB = 1024ULL * 1024ULL * 1024ULL;
+        ink::ServerMetrics m_inactive("DeepSeek-V4.1", "metal", 4, 32768, false, false, "v0.10.5");
+        auto j_inactive = json::parse(m_inactive.format_status_json());
+        EXPECT_TRUE(j_inactive.obj.count("expert_pool") == 0);
+
+        const uint64_t digest = 0xCAFEBABE11223344ULL;
+        const int D = 32;
+        const int E = 8;
+        auto eval_ok = [](int, int T, int, const uint16_t* act, const int32_t*, const float*, uint16_t* out) {
+            std::memcpy(out, act, (size_t)T * (size_t)D * sizeof(uint16_t));
+            return true;
+        };
+
+        ink::ExpertPoolServerConfig scfg0;
+        scfg0.bind_host = "127.0.0.1";
+        scfg0.port = 0;
+        scfg0.weight_digest_u64 = digest;
+        scfg0.hidden_dim = (uint32_t)D;
+        scfg0.num_experts = (uint32_t)E;
+        scfg0.layer_start = 0;
+        scfg0.layer_end = 15;
+        scfg0.quant_format = "exl3";
+        scfg0.backend_id = static_cast<uint16_t>(ink::ExpertPoolBackendId::Cuda);
+        scfg0.gpu_mem_used_bytes = 40ULL * GiB;
+        scfg0.gpu_mem_total_bytes = 128ULL * GiB;
+        scfg0.bw_gbps = 273.0f;
+
+        ink::ExpertPoolServerConfig scfg1 = scfg0;
+        scfg1.layer_start = 16;
+        scfg1.layer_end = 31;
+        scfg1.backend_id = static_cast<uint16_t>(ink::ExpertPoolBackendId::Rocm);
+        scfg1.gpu_mem_used_bytes = 30ULL * GiB;
+        scfg1.gpu_mem_total_bytes = 96ULL * GiB;
+        scfg1.bw_gbps = 256.0f;
+
+        ink::ExpertPoolServer srv0(scfg0, eval_ok);
+        ink::ExpertPoolServer srv1(scfg1, eval_ok);
+        EXPECT_TRUE(srv0.start());
+        EXPECT_TRUE(srv1.start());
+
+        ink::ExpertPoolClientConfig ccfg;
+        ccfg.weight_digest_u64 = digest;
+        ccfg.hidden_dim = (uint32_t)D;
+        ccfg.num_experts = (uint32_t)E;
+        ccfg.quant_format = "exl3";
+        ink::ExpertPoolClient client(ccfg);
+        EXPECT_TRUE(client.add_peer("127.0.0.1:" + std::to_string(srv0.bound_port())));
+        EXPECT_TRUE(client.add_peer("127.0.0.1:" + std::to_string(srv1.bound_port())));
+
+        ink::ServerMetrics m("DeepSeek-V4.1", "metal", 4, 32768, false, false, "v0.10.5");
+        m.set_gpu_memory_sampler([&](ink::GpuMemoryInfo& info) {
+            info.available = true;
+            info.vram_used_bytes = 50ULL * GiB;
+            info.vram_total_bytes = 128ULL * GiB;
+            return true;
+        });
+        m.set_expert_pool_sampler(ink::make_expert_pool_status_sampler(&client));
+
+        auto j = json::parse(m.format_status_json());
+        EXPECT_TRUE(j.obj.count("expert_pool") == 1);
+        const auto& ep = j["expert_pool"];
+        EXPECT_EQ(ep["totals"]["online_peers"].as_int(), 2);
+        EXPECT_EQ(ep["totals"]["total_peers"].as_int(), 2);
+        EXPECT_EQ(static_cast<uint64_t>(ep["totals"]["cluster_gpu_mem_used_bytes"].as_double()), 120ULL * GiB);
+        EXPECT_EQ(static_cast<uint64_t>(ep["totals"]["cluster_gpu_mem_total_bytes"].as_double()), 352ULL * GiB);
+        EXPECT_EQ(ep["nodes"].arr.size(), (size_t)3);
+        EXPECT_EQ(ep["nodes"].arr[0]["role"].as_str(), std::string("primary"));
+        EXPECT_EQ(ep["nodes"].arr[0]["backend"].as_str(), std::string("metal"));
+        EXPECT_EQ(ep["nodes"].arr[0]["status"].as_str(), std::string("online"));
+        EXPECT_EQ(ep["nodes"].arr[1]["role"].as_str(), std::string("peer"));
+        EXPECT_EQ(ep["nodes"].arr[1]["backend"].as_str(), std::string("cuda"));
+        EXPECT_EQ(ep["nodes"].arr[1]["layer_start"].as_int(), 0);
+        EXPECT_EQ(ep["nodes"].arr[1]["layer_end"].as_int(), 15);
+        EXPECT_EQ(ep["nodes"].arr[2]["backend"].as_str(), std::string("rocm"));
+        EXPECT_EQ(ep["nodes"].arr[2]["layer_start"].as_int(), 16);
+        EXPECT_EQ(ep["nodes"].arr[2]["layer_end"].as_int(), 31);
+
+        const std::string html(ink::kDashboardHtml);
+        EXPECT_TRUE(html.find("id=\"expert-pool-section\"") != std::string::npos);
+        EXPECT_TRUE(html.find("id=\"expert-pool-totals-stats\"") != std::string::npos);
+        EXPECT_TRUE(html.find("id=\"expert-pool-nodes-tbody\"") != std::string::npos);
+        EXPECT_TRUE(html.find("function renderExpertPool(") != std::string::npos);
+
+        client.stop();
+        srv0.stop();
+        srv1.stop();
+    });
+    run_test("expert_pool_proportional_capacity_splits", []() {
+        constexpr uint64_t GiB = 1024ULL * 1024ULL * 1024ULL;
+        const uint64_t bytes_per_layer = 2ULL * GiB;
+
+        {
+            std::vector<ink::ExpertPoolCapacityNode> nodes = {
+                {"metal", 546.0, 200ULL * GiB},
+                {"cuda", 273.0, 200ULL * GiB},
+                {"rocm", 273.0, 200ULL * GiB},
+            };
+            auto splits = ink::compute_proportional_expert_layer_splits(60, bytes_per_layer, nodes);
+            EXPECT_EQ(splits.size(), (size_t)3);
+            EXPECT_EQ(splits[0].num_layers, 30);
+            EXPECT_EQ(splits[1].num_layers, 15);
+            EXPECT_EQ(splits[2].num_layers, 15);
+            EXPECT_EQ(splits[0].layer_start, 0);
+            EXPECT_EQ(splits[0].layer_end, 29);
+            EXPECT_EQ(splits[1].layer_start, 30);
+            EXPECT_EQ(splits[1].layer_end, 44);
+            EXPECT_EQ(splits[2].layer_start, 45);
+            EXPECT_EQ(splits[2].layer_end, 59);
+        }
+        {
+            std::vector<ink::ExpertPoolCapacityNode> nodes = {
+                {"metal", 546.0, 20ULL * GiB},
+                {"cuda", 273.0, 100ULL * GiB},
+                {"rocm", 273.0, 100ULL * GiB},
+            };
+            auto splits = ink::compute_proportional_expert_layer_splits(60, bytes_per_layer, nodes);
+            EXPECT_EQ(splits.size(), (size_t)3);
+            EXPECT_EQ(splits[0].num_layers, 10);
+            EXPECT_EQ(splits[1].num_layers, 25);
+            EXPECT_EQ(splits[2].num_layers, 25);
+            EXPECT_EQ(splits[0].layer_start, 0);
+            EXPECT_EQ(splits[0].layer_end, 9);
+            EXPECT_EQ(splits[1].layer_start, 10);
+            EXPECT_EQ(splits[1].layer_end, 34);
+            EXPECT_EQ(splits[2].layer_start, 35);
+            EXPECT_EQ(splits[2].layer_end, 59);
+        }
+        {
+            std::vector<ink::ExpertPoolCapacityNode> nodes = {
+                {"small_a", 500.0, 10ULL * GiB},
+                {"small_b", 500.0, 12ULL * GiB},
+            };
+            auto splits = ink::compute_proportional_expert_layer_splits(60, bytes_per_layer, nodes);
+            EXPECT_EQ(splits[0].num_layers, 5);
+            EXPECT_EQ(splits[1].num_layers, 6);
+            EXPECT_EQ(splits[0].layer_start, 0);
+            EXPECT_EQ(splits[0].layer_end, 4);
+            EXPECT_EQ(splits[1].layer_start, 5);
+            EXPECT_EQ(splits[1].layer_end, 10);
+        }
+        {
+            std::vector<ink::ExpertPoolCapacityNode> nodes = {
+                {"zero", 500.0, 0ULL},
+                {"ok", 250.0, 40ULL * GiB},
+            };
+            auto splits = ink::compute_proportional_expert_layer_splits(10, bytes_per_layer, nodes);
+            EXPECT_EQ(splits[0].num_layers, 0);
+            EXPECT_TRUE(splits[0].layer_end < splits[0].layer_start);
+            EXPECT_EQ(splits[1].num_layers, 10);
+            EXPECT_EQ(splits[1].layer_start, 0);
+            EXPECT_EQ(splits[1].layer_end, 9);
+        }
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

@@ -304,6 +304,41 @@ struct GpuMemoryInfo {
     uint64_t gtt_total_bytes = 0;
 };
 
+struct ExpertPoolStatusNode {
+    std::string address;
+    std::string role = "peer";
+    std::string backend = "unknown";
+    std::string status = "offline";
+    int32_t layer_start = 0;
+    int32_t layer_end = -1;
+    uint64_t gpu_mem_used_bytes = 0;
+    uint64_t gpu_mem_total_bytes = 0;
+    double bw_gbps = 0.0;
+    uint64_t remote_hits = 0;
+    uint64_t local_fallbacks = 0;
+    uint64_t timeouts = 0;
+    uint64_t reconnects = 0;
+    uint64_t late_replies_dropped = 0;
+    double exposed_wait_ms_ema = 0.0;
+};
+
+struct ExpertPoolStatusSnapshot {
+    uint32_t online_peers = 0;
+    uint32_t degraded_peers = 0;
+    uint32_t offline_peers = 0;
+    uint32_t total_peers = 0;
+    uint64_t peers_gpu_mem_used_bytes = 0;
+    uint64_t peers_gpu_mem_total_bytes = 0;
+    double cluster_bw_gbps = 0.0;
+    uint64_t remote_hits = 0;
+    uint64_t local_fallbacks = 0;
+    uint64_t timeouts = 0;
+    uint64_t reconnects = 0;
+    uint64_t late_replies_dropped = 0;
+    double exposed_wait_ms_ema = 0.0;
+    std::vector<ExpertPoolStatusNode> peers;
+};
+
 using GpuMemoryQueryFn = bool (*)(GpuMemoryInfo&);
 
 inline std::atomic<GpuMemoryQueryFn>& gpu_memory_query_provider() {
@@ -606,6 +641,18 @@ class ServerMetrics {
     CacheStorageMetrics cache_storage_;
     std::string model_display_name_;
     std::function<bool(GpuMemoryInfo&)> gpu_mem_sampler_;
+    std::function<bool(ExpertPoolStatusSnapshot&)> expert_pool_sampler_;
+
+    bool sample_expert_pool(ExpertPoolStatusSnapshot& out) const {
+        std::function<bool(ExpertPoolStatusSnapshot&)> sampler;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            sampler = expert_pool_sampler_;
+        }
+        if (!sampler) return false;
+        out = ExpertPoolStatusSnapshot{};
+        return sampler(out);
+    }
 
     GpuMemoryInfo sample_gpu_memory() const {
         std::function<bool(GpuMemoryInfo&)> sampler;
@@ -939,6 +986,11 @@ public:
         gpu_mem_sampler_ = std::move(fn);
     }
 
+    void set_expert_pool_sampler(std::function<bool(ExpertPoolStatusSnapshot&)> fn) {
+        std::lock_guard<std::mutex> lk(mu_);
+        expert_pool_sampler_ = std::move(fn);
+    }
+
     void set_model_display_name(std::string display_name) {
         std::lock_guard<std::mutex> lk(mu_);
         model_display_name_ = std::move(display_name);
@@ -1144,6 +1196,67 @@ public:
             sv["tool_buf_bytes"] = json::Value{json::Value::Number, false, (double)sl.tool_buf_bytes};
             sv["recent_text"] = json::Value{json::Value::String, false, 0, sl.recent_text};
             root["slots"].arr.push_back(std::move(sv));
+        }
+
+        ExpertPoolStatusSnapshot ep_snap;
+        if (sample_expert_pool(ep_snap) && ep_snap.total_peers > 0) {
+            const uint64_t primary_used = gpu_mem.vram_used_bytes + gpu_mem.gtt_used_bytes;
+            const uint64_t primary_total = gpu_mem.vram_total_bytes + gpu_mem.gtt_total_bytes;
+            json::Value& jep = root["expert_pool"];
+            json::Value& jt = jep["totals"];
+            jt["online_peers"] = json::Value{json::Value::Number, false, static_cast<double>(ep_snap.online_peers)};
+            jt["degraded_peers"] = json::Value{json::Value::Number, false, static_cast<double>(ep_snap.degraded_peers)};
+            jt["offline_peers"] = json::Value{json::Value::Number, false, static_cast<double>(ep_snap.offline_peers)};
+            jt["total_peers"] = json::Value{json::Value::Number, false, static_cast<double>(ep_snap.total_peers)};
+            jt["cluster_gpu_mem_used_bytes"] = json::Value{json::Value::Number, false, static_cast<double>(primary_used + ep_snap.peers_gpu_mem_used_bytes)};
+            jt["cluster_gpu_mem_total_bytes"] = json::Value{json::Value::Number, false, static_cast<double>(primary_total + ep_snap.peers_gpu_mem_total_bytes)};
+            jt["cluster_bw_gbps"] = json::Value{json::Value::Number, false, ep_snap.cluster_bw_gbps};
+            jt["remote_hits"] = json::Value{json::Value::Number, false, static_cast<double>(ep_snap.remote_hits)};
+            jt["local_fallbacks"] = json::Value{json::Value::Number, false, static_cast<double>(ep_snap.local_fallbacks)};
+            jt["timeouts"] = json::Value{json::Value::Number, false, static_cast<double>(ep_snap.timeouts)};
+            jt["reconnects"] = json::Value{json::Value::Number, false, static_cast<double>(ep_snap.reconnects)};
+            jt["late_replies_dropped"] = json::Value{json::Value::Number, false, static_cast<double>(ep_snap.late_replies_dropped)};
+            jt["exposed_wait_ms_ema"] = json::Value{json::Value::Number, false, ep_snap.exposed_wait_ms_ema};
+
+            jep["nodes"].type = json::Value::Array;
+            {
+                json::Value pnode;
+                pnode["address"] = json::Value{json::Value::String, false, 0, "local"};
+                pnode["role"] = json::Value{json::Value::String, false, 0, "primary"};
+                pnode["backend"] = json::Value{json::Value::String, false, 0, backend_};
+                pnode["status"] = json::Value{json::Value::String, false, 0, "online"};
+                pnode["layer_start"] = json::Value{json::Value::Number, false, 0.0};
+                pnode["layer_end"] = json::Value{json::Value::Number, false, -1.0};
+                pnode["gpu_mem_used_bytes"] = json::Value{json::Value::Number, false, static_cast<double>(primary_used)};
+                pnode["gpu_mem_total_bytes"] = json::Value{json::Value::Number, false, static_cast<double>(primary_total)};
+                pnode["bw_gbps"] = json::Value{json::Value::Number, false, 0.0};
+                pnode["remote_hits"] = json::Value{json::Value::Number, false, 0.0};
+                pnode["local_fallbacks"] = json::Value{json::Value::Number, false, static_cast<double>(ep_snap.local_fallbacks)};
+                pnode["timeouts"] = json::Value{json::Value::Number, false, 0.0};
+                pnode["reconnects"] = json::Value{json::Value::Number, false, 0.0};
+                pnode["late_replies_dropped"] = json::Value{json::Value::Number, false, 0.0};
+                pnode["exposed_wait_ms_ema"] = json::Value{json::Value::Number, false, ep_snap.exposed_wait_ms_ema};
+                jep["nodes"].arr.push_back(std::move(pnode));
+            }
+            for (const auto& pn : ep_snap.peers) {
+                json::Value jn;
+                jn["address"] = json::Value{json::Value::String, false, 0, pn.address};
+                jn["role"] = json::Value{json::Value::String, false, 0, pn.role};
+                jn["backend"] = json::Value{json::Value::String, false, 0, pn.backend};
+                jn["status"] = json::Value{json::Value::String, false, 0, pn.status};
+                jn["layer_start"] = json::Value{json::Value::Number, false, static_cast<double>(pn.layer_start)};
+                jn["layer_end"] = json::Value{json::Value::Number, false, static_cast<double>(pn.layer_end)};
+                jn["gpu_mem_used_bytes"] = json::Value{json::Value::Number, false, static_cast<double>(pn.gpu_mem_used_bytes)};
+                jn["gpu_mem_total_bytes"] = json::Value{json::Value::Number, false, static_cast<double>(pn.gpu_mem_total_bytes)};
+                jn["bw_gbps"] = json::Value{json::Value::Number, false, pn.bw_gbps};
+                jn["remote_hits"] = json::Value{json::Value::Number, false, static_cast<double>(pn.remote_hits)};
+                jn["local_fallbacks"] = json::Value{json::Value::Number, false, static_cast<double>(pn.local_fallbacks)};
+                jn["timeouts"] = json::Value{json::Value::Number, false, static_cast<double>(pn.timeouts)};
+                jn["reconnects"] = json::Value{json::Value::Number, false, static_cast<double>(pn.reconnects)};
+                jn["late_replies_dropped"] = json::Value{json::Value::Number, false, static_cast<double>(pn.late_replies_dropped)};
+                jn["exposed_wait_ms_ema"] = json::Value{json::Value::Number, false, pn.exposed_wait_ms_ema};
+                jep["nodes"].arr.push_back(std::move(jn));
+            }
         }
         return json::dump(root);
     }

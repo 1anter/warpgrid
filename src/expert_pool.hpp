@@ -33,11 +33,58 @@
 namespace ink {
 
 static constexpr uint32_t kExpertPoolMagic = 0x57474550u;
-static constexpr uint16_t kExpertPoolProtocolVersion = 1u;
+static constexpr uint16_t kExpertPoolProtocolVersion = 2u;
 static constexpr int kExpertPoolDefaultDeadlineMs = 20;
 static constexpr uint32_t kExpertPoolMaxTokens = 4096u;
 static constexpr uint32_t kExpertPoolMaxTopK = 64u;
 static constexpr uint32_t kExpertPoolMaxHiddenDim = 65536u;
+
+enum class ExpertPoolBackendId : uint16_t {
+    Unknown = 0,
+    Metal = 1,
+    Cuda = 2,
+    Rocm = 3,
+    Cpu = 4,
+};
+
+inline const char* expert_pool_backend_name(uint16_t backend_id) {
+    switch (static_cast<ExpertPoolBackendId>(backend_id)) {
+        case ExpertPoolBackendId::Metal: return "metal";
+        case ExpertPoolBackendId::Cuda: return "cuda";
+        case ExpertPoolBackendId::Rocm: return "rocm";
+        case ExpertPoolBackendId::Cpu: return "cpu";
+        default: return "unknown";
+    }
+}
+
+inline uint16_t expert_pool_backend_id_from_name(const std::string& name) {
+    std::string low;
+    low.reserve(name.size());
+    for (char c : name) {
+        if (c >= 'A' && c <= 'Z') low.push_back(static_cast<char>(c - 'A' + 'a'));
+        else low.push_back(c);
+    }
+    if (low == "metal") return static_cast<uint16_t>(ExpertPoolBackendId::Metal);
+    if (low == "cuda") return static_cast<uint16_t>(ExpertPoolBackendId::Cuda);
+    if (low == "rocm" || low == "hip") return static_cast<uint16_t>(ExpertPoolBackendId::Rocm);
+    if (low == "cpu") return static_cast<uint16_t>(ExpertPoolBackendId::Cpu);
+    return static_cast<uint16_t>(ExpertPoolBackendId::Unknown);
+}
+
+enum class ExpertPoolNodeStatus : uint8_t {
+    Online = 0,
+    Degraded = 1,
+    Offline = 2,
+};
+
+inline const char* expert_pool_node_status_name(ExpertPoolNodeStatus s) {
+    switch (s) {
+        case ExpertPoolNodeStatus::Online: return "online";
+        case ExpertPoolNodeStatus::Degraded: return "degraded";
+        case ExpertPoolNodeStatus::Offline: return "offline";
+    }
+    return "offline";
+}
 
 enum class ExpertPoolStatus : uint32_t {
     Ok = 0,
@@ -50,15 +97,20 @@ enum class ExpertPoolStatus : uint32_t {
 struct ExpertPoolHandshake {
     uint32_t magic = kExpertPoolMagic;
     uint16_t protocol_version = kExpertPoolProtocolVersion;
-    uint16_t reserved = 0;
+    uint16_t backend_id = 0;
     uint64_t weight_digest_u64 = 0;
     uint32_t hidden_dim = 0;
     uint32_t num_experts = 0;
     int32_t layer_start = 0;
     int32_t layer_end = 0;
     char quant_format[32] = {};
+    uint64_t gpu_mem_used_bytes = 0;
+    uint64_t gpu_mem_total_bytes = 0;
+    float bw_gbps = 0.0f;
+    uint32_t reserved2 = 0;
+    uint64_t reserved3 = 0;
 };
-static_assert(sizeof(ExpertPoolHandshake) == 64, "ExpertPoolHandshake size mismatch");
+static_assert(sizeof(ExpertPoolHandshake) == 96, "ExpertPoolHandshake size mismatch");
 
 struct ExpertPoolRpcRequestHeader {
     uint64_t request_seq = 0;
@@ -88,6 +140,181 @@ struct ExpertPoolTelemetry {
     double exposed_wait_ms_ema = 0.0;
 };
 
+struct ExpertPoolPeerTelemetry {
+    std::string address;
+    std::string role = "peer";
+    uint16_t backend_id = 0;
+    ExpertPoolNodeStatus status = ExpertPoolNodeStatus::Offline;
+    int32_t layer_start = 0;
+    int32_t layer_end = -1;
+    uint64_t gpu_mem_used_bytes = 0;
+    uint64_t gpu_mem_total_bytes = 0;
+    float bw_gbps = 0.0f;
+    uint64_t remote_hits = 0;
+    uint64_t local_fallbacks = 0;
+    uint64_t timeouts = 0;
+    uint64_t reconnects = 0;
+    uint64_t late_replies_dropped = 0;
+    double exposed_wait_ms_ema = 0.0;
+};
+
+struct ExpertPoolClusterTotals {
+    uint32_t online_peers = 0;
+    uint32_t degraded_peers = 0;
+    uint32_t offline_peers = 0;
+    uint32_t total_peers = 0;
+    uint64_t cluster_gpu_mem_used_bytes = 0;
+    uint64_t cluster_gpu_mem_total_bytes = 0;
+    float cluster_bw_gbps = 0.0f;
+    uint64_t remote_hits = 0;
+    uint64_t local_fallbacks = 0;
+    uint64_t timeouts = 0;
+    uint64_t reconnects = 0;
+    uint64_t late_replies_dropped = 0;
+    double exposed_wait_ms_ema = 0.0;
+};
+
+struct ExpertPoolTelemetrySnapshot {
+    ExpertPoolClusterTotals totals;
+    std::vector<ExpertPoolPeerTelemetry> peers;
+};
+
+struct ExpertPoolCapacityNode {
+    std::string id;
+    double bw_gbps = 0.0;
+    uint64_t free_mem_bytes = 0;
+};
+
+struct ExpertPoolLayerSplit {
+    std::string id;
+    int layer_start = 0;
+    int layer_end = -1;
+    int num_layers = 0;
+};
+
+inline std::vector<ExpertPoolLayerSplit> compute_proportional_expert_layer_splits(
+    int num_moe_layers,
+    uint64_t bytes_per_layer,
+    const std::vector<ExpertPoolCapacityNode>& nodes) {
+    const size_t n = nodes.size();
+    std::vector<ExpertPoolLayerSplit> out(n);
+    for (size_t i = 0; i < n; ++i) {
+        out[i].id = nodes[i].id;
+    }
+    if (num_moe_layers <= 0 || n == 0) return out;
+
+    std::vector<int> caps(n, num_moe_layers);
+    int total_cap = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (bytes_per_layer > 0) {
+            uint64_t max_l = nodes[i].free_mem_bytes / bytes_per_layer;
+            caps[i] = static_cast<int>(std::min<uint64_t>(static_cast<uint64_t>(num_moe_layers), max_l));
+        }
+        total_cap += caps[i];
+    }
+    int remaining = std::min(num_moe_layers, total_cap);
+    if (remaining <= 0) return out;
+
+    std::vector<double> weights(n, 0.0);
+    bool any_bw = false;
+    for (size_t i = 0; i < n; ++i) {
+        if (caps[i] > 0 && nodes[i].bw_gbps > 0.0) any_bw = true;
+    }
+    for (size_t i = 0; i < n; ++i) {
+        if (caps[i] <= 0) continue;
+        if (any_bw) {
+            weights[i] = std::max(0.0, nodes[i].bw_gbps);
+        } else if (nodes[i].free_mem_bytes > 0) {
+            weights[i] = static_cast<double>(nodes[i].free_mem_bytes);
+        } else {
+            weights[i] = 1.0;
+        }
+    }
+
+    std::vector<int> assigned(n, 0);
+    std::vector<bool> capped(n, false);
+    for (size_t i = 0; i < n; ++i) {
+        if (caps[i] <= 0) capped[i] = true;
+    }
+
+    while (remaining > 0) {
+        double sum_w = 0.0;
+        size_t active_cnt = 0;
+        for (size_t i = 0; i < n; ++i) {
+            if (!capped[i]) {
+                sum_w += weights[i];
+                ++active_cnt;
+            }
+        }
+        if (active_cnt == 0) break;
+
+        bool clamped_any = false;
+        for (size_t i = 0; i < n; ++i) {
+            if (capped[i]) continue;
+            double share = (sum_w > 0.0)
+                ? (static_cast<double>(remaining) * (weights[i] / sum_w))
+                : (static_cast<double>(remaining) / static_cast<double>(active_cnt));
+            int avail = caps[i] - assigned[i];
+            if (share >= static_cast<double>(avail)) {
+                assigned[i] = caps[i];
+                remaining -= avail;
+                capped[i] = true;
+                clamped_any = true;
+            }
+        }
+        if (clamped_any) continue;
+
+        struct RemItem {
+            size_t idx;
+            double frac;
+            double w;
+        };
+        std::vector<RemItem> rems;
+        rems.reserve(active_cnt);
+        int floor_sum = 0;
+        for (size_t i = 0; i < n; ++i) {
+            if (capped[i]) continue;
+            double share = (sum_w > 0.0)
+                ? (static_cast<double>(remaining) * (weights[i] / sum_w))
+                : (static_cast<double>(remaining) / static_cast<double>(active_cnt));
+            int fl = static_cast<int>(share);
+            int avail = caps[i] - assigned[i];
+            if (fl > avail) fl = avail;
+            assigned[i] += fl;
+            floor_sum += fl;
+            rems.push_back(RemItem{i, share - static_cast<double>(fl), weights[i]});
+        }
+        remaining -= floor_sum;
+        std::sort(rems.begin(), rems.end(), [](const RemItem& a, const RemItem& b) {
+            if (a.frac != b.frac) return a.frac > b.frac;
+            if (a.w != b.w) return a.w > b.w;
+            return a.idx < b.idx;
+        });
+        for (const auto& item : rems) {
+            if (remaining <= 0) break;
+            if (assigned[item.idx] < caps[item.idx]) {
+                assigned[item.idx] += 1;
+                --remaining;
+            }
+        }
+        break;
+    }
+
+    int cursor = 0;
+    for (size_t i = 0; i < n; ++i) {
+        out[i].num_layers = assigned[i];
+        if (assigned[i] > 0) {
+            out[i].layer_start = cursor;
+            out[i].layer_end = cursor + assigned[i] - 1;
+            cursor += assigned[i];
+        } else {
+            out[i].layer_start = 0;
+            out[i].layer_end = -1;
+        }
+    }
+    return out;
+}
+
 struct ExpertPoolServerConfig {
     std::string bind_host = "0.0.0.0";
     uint16_t port = 0;
@@ -97,6 +324,11 @@ struct ExpertPoolServerConfig {
     int32_t layer_start = 0;
     int32_t layer_end = 0;
     std::string quant_format;
+    uint16_t backend_id = 0;
+    uint64_t gpu_mem_used_bytes = 0;
+    uint64_t gpu_mem_total_bytes = 0;
+    float bw_gbps = 0.0f;
+    std::function<void(uint64_t& used_bytes, uint64_t& total_bytes)> gpu_mem_sampler;
 };
 
 struct ExpertPoolClientConfig {
@@ -692,12 +924,21 @@ private:
         ExpertPoolHandshake hs{};
         hs.magic = kExpertPoolMagic;
         hs.protocol_version = kExpertPoolProtocolVersion;
+        hs.backend_id = cfg_.backend_id;
         hs.weight_digest_u64 = cfg_.weight_digest_u64;
         hs.hidden_dim = cfg_.hidden_dim;
         hs.num_experts = cfg_.num_experts;
         hs.layer_start = cfg_.layer_start;
         hs.layer_end = cfg_.layer_end;
         std::snprintf(hs.quant_format, sizeof(hs.quant_format), "%s", cfg_.quant_format.c_str());
+        uint64_t mem_used = cfg_.gpu_mem_used_bytes;
+        uint64_t mem_total = cfg_.gpu_mem_total_bytes;
+        if (cfg_.gpu_mem_sampler) {
+            cfg_.gpu_mem_sampler(mem_used, mem_total);
+        }
+        hs.gpu_mem_used_bytes = mem_used;
+        hs.gpu_mem_total_bytes = mem_total;
+        hs.bw_gbps = cfg_.bw_gbps;
 
         if (!expert_pool_detail::send_all(cfd, &hs, sizeof(hs), &stop_flag_)) {
             remove_client_fd(cfd);
@@ -810,9 +1051,14 @@ public:
         auto peer = std::make_unique<PeerState>();
         peer->host = host;
         peer->port = port;
+        peer->address = host_port;
         peer->fd = fd;
         peer->layer_start = hs.layer_start;
         peer->layer_end = hs.layer_end;
+        peer->backend_id = hs.backend_id;
+        peer->gpu_mem_used_bytes = hs.gpu_mem_used_bytes;
+        peer->gpu_mem_total_bytes = hs.gpu_mem_total_bytes;
+        peer->bw_gbps = hs.bw_gbps;
         peer->connected.store(true, std::memory_order_release);
         peer->degraded.store(false, std::memory_order_release);
 
@@ -960,12 +1206,14 @@ public:
 
             double wait_ms = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - t0).count();
-            update_wait_ema_locked(wait_ms);
+            update_wait_ema_locked(wait_ms, entry->peer);
 
             if (!finished) {
                 entry->fenced = true;
                 if (entry->peer) {
                     entry->peer->degraded.store(true, std::memory_order_release);
+                    entry->peer->timeouts.fetch_add(1u, std::memory_order_relaxed);
+                    entry->peer->local_fallbacks.fetch_add(1u, std::memory_order_relaxed);
                 }
                 timeouts_.fetch_add(1u, std::memory_order_relaxed);
                 local_fallbacks_.fetch_add(1u, std::memory_order_relaxed);
@@ -974,12 +1222,18 @@ public:
 
             pending_.erase(seq);
             if (!entry->ok || entry->out_bf16.size() != entry->expected_elems) {
+                if (entry->peer) {
+                    entry->peer->local_fallbacks.fetch_add(1u, std::memory_order_relaxed);
+                }
                 local_fallbacks_.fetch_add(1u, std::memory_order_relaxed);
                 return false;
             }
         }
 
         std::memcpy(out_bf16, entry->out_bf16.data(), entry->expected_elems * sizeof(uint16_t));
+        if (entry->peer) {
+            entry->peer->remote_hits.fetch_add(1u, std::memory_order_relaxed);
+        }
         remote_hits_.fetch_add(1u, std::memory_order_relaxed);
         return true;
     }
@@ -996,6 +1250,56 @@ public:
             t.exposed_wait_ms_ema = exposed_wait_ms_ema_;
         }
         return t;
+    }
+
+    ExpertPoolTelemetrySnapshot snapshot_telemetry() const {
+        ExpertPoolTelemetrySnapshot snap{};
+        {
+            std::lock_guard<std::mutex> plk(peers_mu_);
+            std::lock_guard<std::mutex> rlk(pending_mu_);
+            snap.peers.reserve(peers_.size());
+            snap.totals.total_peers = static_cast<uint32_t>(peers_.size());
+            snap.totals.remote_hits = remote_hits_.load(std::memory_order_relaxed);
+            snap.totals.local_fallbacks = local_fallbacks_.load(std::memory_order_relaxed);
+            snap.totals.timeouts = timeouts_.load(std::memory_order_relaxed);
+            snap.totals.reconnects = reconnects_.load(std::memory_order_relaxed);
+            snap.totals.late_replies_dropped = late_replies_dropped_.load(std::memory_order_relaxed);
+            snap.totals.exposed_wait_ms_ema = exposed_wait_ms_ema_;
+            for (const auto& p : peers_) {
+                ExpertPoolPeerTelemetry pt{};
+                pt.address = p->address;
+                pt.role = "peer";
+                pt.backend_id = p->backend_id;
+                const bool conn = p->connected.load(std::memory_order_acquire);
+                const bool deg = p->degraded.load(std::memory_order_acquire);
+                if (!conn) {
+                    pt.status = ExpertPoolNodeStatus::Offline;
+                    snap.totals.offline_peers += 1u;
+                } else if (deg) {
+                    pt.status = ExpertPoolNodeStatus::Degraded;
+                    snap.totals.degraded_peers += 1u;
+                } else {
+                    pt.status = ExpertPoolNodeStatus::Online;
+                    snap.totals.online_peers += 1u;
+                    snap.totals.cluster_gpu_mem_used_bytes += p->gpu_mem_used_bytes;
+                    snap.totals.cluster_gpu_mem_total_bytes += p->gpu_mem_total_bytes;
+                    snap.totals.cluster_bw_gbps += p->bw_gbps;
+                }
+                pt.layer_start = p->layer_start;
+                pt.layer_end = p->layer_end;
+                pt.gpu_mem_used_bytes = p->gpu_mem_used_bytes;
+                pt.gpu_mem_total_bytes = p->gpu_mem_total_bytes;
+                pt.bw_gbps = p->bw_gbps;
+                pt.remote_hits = p->remote_hits.load(std::memory_order_relaxed);
+                pt.local_fallbacks = p->local_fallbacks.load(std::memory_order_relaxed);
+                pt.timeouts = p->timeouts.load(std::memory_order_relaxed);
+                pt.reconnects = p->reconnects.load(std::memory_order_relaxed);
+                pt.late_replies_dropped = p->late_replies_dropped.load(std::memory_order_relaxed);
+                pt.exposed_wait_ms_ema = p->exposed_wait_ms_ema;
+                snap.peers.push_back(std::move(pt));
+            }
+        }
+        return snap;
     }
 
     int default_deadline_ms() const { return cfg_.default_deadline_ms; }
@@ -1028,11 +1332,23 @@ private:
     struct PeerState {
         std::string host;
         uint16_t port = 0;
+        std::string address;
         int32_t layer_start = 0;
         int32_t layer_end = 0;
+        uint16_t backend_id = 0;
+        uint64_t gpu_mem_used_bytes = 0;
+        uint64_t gpu_mem_total_bytes = 0;
+        float bw_gbps = 0.0f;
         socket_t fd = kInvalidSocket;
         std::atomic<bool> connected{false};
         std::atomic<bool> degraded{false};
+        std::atomic<uint64_t> remote_hits{0};
+        std::atomic<uint64_t> local_fallbacks{0};
+        std::atomic<uint64_t> timeouts{0};
+        std::atomic<uint64_t> reconnects{0};
+        std::atomic<uint64_t> late_replies_dropped{0};
+        double exposed_wait_ms_ema = 0.0;
+        bool ema_initialized = false;
         std::mutex mu;
         std::condition_variable cv;
         std::deque<PeerJob> queue;
@@ -1058,12 +1374,20 @@ private:
     std::atomic<uint64_t> reconnects_{0};
     std::atomic<uint64_t> late_replies_dropped_{0};
 
-    void update_wait_ema_locked(double ms) {
+    void update_wait_ema_locked(double ms, PeerState* peer) {
         if (!ema_initialized_) {
             exposed_wait_ms_ema_ = ms;
             ema_initialized_ = true;
         } else {
             exposed_wait_ms_ema_ = 0.2 * ms + 0.8 * exposed_wait_ms_ema_;
+        }
+        if (peer) {
+            if (!peer->ema_initialized) {
+                peer->exposed_wait_ms_ema = ms;
+                peer->ema_initialized = true;
+            } else {
+                peer->exposed_wait_ms_ema = 0.2 * ms + 0.8 * peer->exposed_wait_ms_ema;
+            }
         }
     }
 
@@ -1102,6 +1426,7 @@ private:
         if (it->second->fenced) {
             late_replies_dropped_.fetch_add(1u, std::memory_order_relaxed);
             if (it->second->peer) {
+                it->second->peer->late_replies_dropped.fetch_add(1u, std::memory_order_relaxed);
                 it->second->peer->degraded.store(false, std::memory_order_release);
             }
             pending_.erase(it);
@@ -1150,6 +1475,10 @@ private:
                             std::lock_guard<std::mutex> plk(peers_mu_);
                             peer->layer_start = hs.layer_start;
                             peer->layer_end = hs.layer_end;
+                            peer->backend_id = hs.backend_id;
+                            peer->gpu_mem_used_bytes = hs.gpu_mem_used_bytes;
+                            peer->gpu_mem_total_bytes = hs.gpu_mem_total_bytes;
+                            peer->bw_gbps = hs.bw_gbps;
                         }
                         {
                             std::lock_guard<std::mutex> lk(peer->mu);
@@ -1157,6 +1486,7 @@ private:
                         }
                         peer->degraded.store(false, std::memory_order_release);
                         peer->connected.store(true, std::memory_order_release);
+                        peer->reconnects.fetch_add(1u, std::memory_order_relaxed);
                         reconnects_.fetch_add(1u, std::memory_order_relaxed);
                         backoff_ms = std::max(10, cfg_.reconnect_initial_ms);
                         continue;

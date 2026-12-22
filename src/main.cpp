@@ -907,8 +907,23 @@ void expert_bank_signal_handler(int) {
     g_expert_bank_stop.store(true);
 }
 
-int run_nemochonk_expert_bank_server(
-    ink::NemoChonkModel& nmodel,
+inline uint16_t current_build_expert_pool_backend_id() {
+#if defined(WARPGRID_METAL)
+    return static_cast<uint16_t>(ink::ExpertPoolBackendId::Metal);
+#elif defined(WARPGRID_ROCM)
+    return static_cast<uint16_t>(ink::ExpertPoolBackendId::Rocm);
+#else
+    return static_cast<uint16_t>(ink::ExpertPoolBackendId::Cuda);
+#endif
+}
+
+template <typename ModelT>
+int run_expert_bank_server(
+    ModelT& model,
+    const char* model_label,
+    int n_layers,
+    uint32_t hidden_dim,
+    uint32_t num_experts,
     const std::string& bind_host,
     int port,
     const std::string& layers_spec,
@@ -917,41 +932,48 @@ int run_nemochonk_expert_bank_server(
     const std::string& api_key) {
     if (!api_key.empty()) {
         fprintf(stderr, "[expert-pool] Error: --expert-bank-serve does not support --api-key authentication; bind to a private/loopback interface without --api-key\n");
-        nmodel.shutdown_tp_workers();
         return 1;
     }
-    if (nmodel.tp_size > 1) {
+    if (model.tp_size > 1) {
         fprintf(stderr, "[expert-pool] Error: --expert-bank-serve is not supported with --tp-size > 1\n");
-        nmodel.shutdown_tp_workers();
         return 1;
     }
     int l_start = 0;
-    int l_end = std::max(0, nmodel.cfg.n_layers - 1);
+    int l_end = std::max(0, n_layers - 1);
     if (!layers_spec.empty()) {
         ink::parse_expert_pool_layer_range(layers_spec, l_start, l_end);
-        l_end = std::min(l_end, std::max(0, nmodel.cfg.n_layers - 1));
+        l_end = std::min(l_end, std::max(0, n_layers - 1));
     }
     ink::ExpertPoolServerConfig scfg;
     scfg.bind_host = bind_host;
     scfg.port = static_cast<uint16_t>(port);
     scfg.weight_digest_u64 = pool_digest;
-    scfg.hidden_dim = static_cast<uint32_t>(nmodel.cfg.moe.expert_latent_dim);
-    scfg.num_experts = static_cast<uint32_t>(nmodel.cfg.moe.num_experts);
+    scfg.hidden_dim = hidden_dim;
+    scfg.num_experts = num_experts;
     scfg.layer_start = l_start;
     scfg.layer_end = l_end;
     scfg.quant_format = pool_quant;
+    scfg.backend_id = current_build_expert_pool_backend_id();
+    scfg.gpu_mem_sampler = [](uint64_t& used, uint64_t& total) {
+        ink::GpuMemoryInfo gm{};
+        if (ink::read_gpu_memory_info(gm) && gm.available) {
+            used = gm.vram_used_bytes + gm.gtt_used_bytes;
+            total = gm.vram_total_bytes + gm.gtt_total_bytes;
+        }
+    };
     ink::ExpertPoolServer bank_server(
         scfg,
-        [&nmodel](int layer_idx, int T, int K, const uint16_t* act, const int32_t* ids, const float* wts, uint16_t* out) {
-            return nmodel.eval_routed_experts(layer_idx, T, K, act, ids, wts, out);
+        [&model](int layer_idx, int T, int K, const uint16_t* act, const int32_t* ids, const float* wts, uint16_t* out) {
+            return model.eval_routed_experts(layer_idx, T, K, act, ids, wts, out);
         });
     if (!bank_server.start()) {
         fprintf(stderr, "[expert-pool] failed to start bank server on %s:%d\n", bind_host.c_str(), port);
         return 1;
     }
-    fprintf(stderr, "[expert-pool] serving NemoChonk routed experts on %s:%u layers=%d-%d digest=0x%016llx quant=%s\n",
-            bind_host.c_str(), static_cast<unsigned>(bank_server.bound_port()),
-            l_start, l_end, static_cast<unsigned long long>(pool_digest), pool_quant.c_str());
+    fprintf(stderr, "[expert-pool] serving %s routed experts on %s:%u layers=%d-%d digest=0x%016llx quant=%s backend=%s\n",
+            model_label, bind_host.c_str(), static_cast<unsigned>(bank_server.bound_port()),
+            l_start, l_end, static_cast<unsigned long long>(pool_digest), pool_quant.c_str(),
+            ink::expert_pool_backend_name(scfg.backend_id));
     g_expert_bank_stop.store(false);
     std::signal(SIGINT, expert_bank_signal_handler);
     std::signal(SIGTERM, expert_bank_signal_handler);
@@ -959,22 +981,22 @@ int run_nemochonk_expert_bank_server(
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
     bank_server.stop();
-    nmodel.shutdown_tp_workers();
     return 0;
 }
 
-struct NemoChonkExpertPoolGuard {
-    ink::NemoChonkModel* model = nullptr;
+template <typename ModelT>
+struct ExpertPoolGuard {
+    ModelT* model = nullptr;
     std::unique_ptr<ink::ExpertPoolClient> client;
 
-    NemoChonkExpertPoolGuard() = default;
-    NemoChonkExpertPoolGuard(const NemoChonkExpertPoolGuard&) = delete;
-    NemoChonkExpertPoolGuard& operator=(const NemoChonkExpertPoolGuard&) = delete;
-    NemoChonkExpertPoolGuard(NemoChonkExpertPoolGuard&& o) noexcept
+    ExpertPoolGuard() = default;
+    ExpertPoolGuard(const ExpertPoolGuard&) = delete;
+    ExpertPoolGuard& operator=(const ExpertPoolGuard&) = delete;
+    ExpertPoolGuard(ExpertPoolGuard&& o) noexcept
         : model(o.model), client(std::move(o.client)) {
         o.model = nullptr;
     }
-    NemoChonkExpertPoolGuard& operator=(NemoChonkExpertPoolGuard&& o) noexcept {
+    ExpertPoolGuard& operator=(ExpertPoolGuard&& o) noexcept {
         if (this != &o) {
             reset();
             model = o.model;
@@ -1004,23 +1026,26 @@ struct NemoChonkExpertPoolGuard {
         }
     }
 
-    ~NemoChonkExpertPoolGuard() {
+    ~ExpertPoolGuard() {
         reset();
     }
 };
 
-NemoChonkExpertPoolGuard attach_nemochonk_expert_peers(
-    ink::NemoChonkModel& nmodel,
+template <typename ModelT>
+ExpertPoolGuard<ModelT> attach_expert_peers(
+    ModelT& model,
+    uint32_t hidden_dim,
+    uint32_t num_experts,
     const std::vector<std::string>& peers,
     int deadline_ms,
     uint64_t pool_digest,
     const std::string& pool_quant) {
-    NemoChonkExpertPoolGuard guard;
+    ExpertPoolGuard<ModelT> guard;
     if (peers.empty()) return guard;
     ink::ExpertPoolClientConfig ccfg;
     ccfg.weight_digest_u64 = pool_digest;
-    ccfg.hidden_dim = static_cast<uint32_t>(nmodel.cfg.moe.expert_latent_dim);
-    ccfg.num_experts = static_cast<uint32_t>(nmodel.cfg.moe.num_experts);
+    ccfg.hidden_dim = hidden_dim;
+    ccfg.num_experts = num_experts;
     ccfg.quant_format = pool_quant;
     ccfg.default_deadline_ms = deadline_ms;
     guard.client = std::make_unique<ink::ExpertPoolClient>(ccfg);
@@ -1037,8 +1062,8 @@ NemoChonkExpertPoolGuard attach_nemochonk_expert_peers(
         }
     }
     if (connected_peers > 0) {
-        guard.model = &nmodel;
-        nmodel.set_expert_pool(guard.client.get(), deadline_ms);
+        guard.model = &model;
+        model.set_expert_pool(guard.client.get(), deadline_ms);
     }
     return guard;
 }
@@ -1919,6 +1944,19 @@ int main(int argc, char** argv) {
                 ds->run_tp_worker();
                 return 0;
             }
+            const std::string ds_pool_quant = ds->expert_pool_quant_format();
+            const uint64_t ds_pool_digest = ink::compute_expert_pool_weight_digest(
+                model_dir, ds->cfg.hidden_size, ds->cfg.n_routed_experts, ds_pool_quant);
+            if (expert_bank_serve_port > 0) {
+                return run_expert_bank_server(
+                    *ds, "DeepSeek-V4.1", ds->cfg.num_hidden_layers,
+                    static_cast<uint32_t>(ds->cfg.hidden_size), static_cast<uint32_t>(ds->cfg.n_routed_experts),
+                    bind_host, expert_bank_serve_port, expert_bank_layers_spec,
+                    ds_pool_digest, ds_pool_quant, api_key);
+            }
+            auto ds_expert_pool_guard = attach_expert_peers(
+                *ds, static_cast<uint32_t>(ds->cfg.hidden_size), static_cast<uint32_t>(ds->cfg.n_routed_experts),
+                expert_peers, expert_peer_deadline_ms, ds_pool_digest, ds_pool_quant);
             ink::Tokenizer tok;
             if (ds_kind == Ds41Kind::Exl3) {
                 tok.load(model_dir + "/tokenizer.json");
@@ -2074,6 +2112,7 @@ int main(int argc, char** argv) {
             server.set_bind_host(bind_host);
             server.set_model_display_name(ink::resolve_dashboard_model_name(
                 served_name, served_name_explicit, model_dir));
+            server.set_expert_pool_client(ds_expert_pool_guard.client.get());
             ink::SignalShutdownGuard sig_guard(server);
             server.run();
             return 0;
@@ -2210,6 +2249,21 @@ int main(int argc, char** argv) {
                 qmodel.run_tp_worker_loop();
                 return 0;
             }
+            const std::string q4_pool_quant = qmodel.expert_pool_quant_format();
+            const uint64_t q4_pool_digest = ink::compute_expert_pool_weight_digest(
+                model_dir, qmodel.cfg.hidden_size, qmodel.cfg.num_experts, q4_pool_quant);
+            if (expert_bank_serve_port > 0) {
+                int rc = run_expert_bank_server(
+                    qmodel, "Qwen4", qmodel.cfg.num_hidden_layers,
+                    static_cast<uint32_t>(qmodel.cfg.hidden_size), static_cast<uint32_t>(qmodel.cfg.num_experts),
+                    bind_host, expert_bank_serve_port, expert_bank_layers_spec,
+                    q4_pool_digest, q4_pool_quant, api_key);
+                qmodel.shutdown_tp_workers();
+                return rc;
+            }
+            auto q4_expert_pool_guard = attach_expert_peers(
+                qmodel, static_cast<uint32_t>(qmodel.cfg.hidden_size), static_cast<uint32_t>(qmodel.cfg.num_experts),
+                expert_peers, expert_peer_deadline_ms, q4_pool_digest, q4_pool_quant);
 
             if (!dump_imatrix_path.empty()) {
 #if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
@@ -2672,6 +2726,7 @@ int main(int argc, char** argv) {
                 server.set_model_display_name(ink::resolve_dashboard_model_name(
                     served_name, served_name_explicit, model_dir));
                 server.set_prefill_scout(scout_cfg);
+                server.set_expert_pool_client(q4_expert_pool_guard.client.get());
                 ink::SignalShutdownGuard sig_guard(server);
                 server.run();
             }
@@ -2803,12 +2858,18 @@ int main(int argc, char** argv) {
                 model_dir, nmodel.cfg.moe.expert_latent_dim, nmodel.cfg.moe.num_experts, pool_quant);
 
             if (expert_bank_serve_port > 0) {
-                return run_nemochonk_expert_bank_server(
-                    nmodel, bind_host, expert_bank_serve_port, expert_bank_layers_spec, pool_digest, pool_quant, api_key);
+                int rc = run_expert_bank_server(
+                    nmodel, "NemoChonk", nmodel.cfg.n_layers,
+                    static_cast<uint32_t>(nmodel.cfg.moe.expert_latent_dim), static_cast<uint32_t>(nmodel.cfg.moe.num_experts),
+                    bind_host, expert_bank_serve_port, expert_bank_layers_spec,
+                    pool_digest, pool_quant, api_key);
+                nmodel.shutdown_tp_workers();
+                return rc;
             }
 
-            auto expert_pool_guard = attach_nemochonk_expert_peers(
-                nmodel, expert_peers, expert_peer_deadline_ms, pool_digest, pool_quant);
+            auto expert_pool_guard = attach_expert_peers(
+                nmodel, static_cast<uint32_t>(nmodel.cfg.moe.expert_latent_dim), static_cast<uint32_t>(nmodel.cfg.moe.num_experts),
+                expert_peers, expert_peer_deadline_ms, pool_digest, pool_quant);
 
             if (bench_mode) {
                 std::string prompt = "<s>[INST]What is the capital of France?[/INST]";
@@ -2900,6 +2961,7 @@ int main(int argc, char** argv) {
                 server.set_model_display_name(ink::resolve_dashboard_model_name(
                     served_name, served_name_explicit, model_dir));
                 server.set_prefill_scout(scout_cfg);
+                server.set_expert_pool_client(expert_pool_guard.client.get());
                 ink::SignalShutdownGuard sig_guard(server);
                 server.run();
             }
@@ -2982,12 +3044,18 @@ int main(int argc, char** argv) {
                 model_dir, nmodel.cfg.moe.expert_latent_dim, nmodel.cfg.moe.num_experts, pool_quant);
 
             if (expert_bank_serve_port > 0) {
-                return run_nemochonk_expert_bank_server(
-                    nmodel, bind_host, expert_bank_serve_port, expert_bank_layers_spec, pool_digest, pool_quant, api_key);
+                int rc = run_expert_bank_server(
+                    nmodel, "NemoChonk", nmodel.cfg.n_layers,
+                    static_cast<uint32_t>(nmodel.cfg.moe.expert_latent_dim), static_cast<uint32_t>(nmodel.cfg.moe.num_experts),
+                    bind_host, expert_bank_serve_port, expert_bank_layers_spec,
+                    pool_digest, pool_quant, api_key);
+                nmodel.shutdown_tp_workers();
+                return rc;
             }
 
-            auto expert_pool_guard = attach_nemochonk_expert_peers(
-                nmodel, expert_peers, expert_peer_deadline_ms, pool_digest, pool_quant);
+            auto expert_pool_guard = attach_expert_peers(
+                nmodel, static_cast<uint32_t>(nmodel.cfg.moe.expert_latent_dim), static_cast<uint32_t>(nmodel.cfg.moe.num_experts),
+                expert_peers, expert_peer_deadline_ms, pool_digest, pool_quant);
 
             if (bench_mode) {
                 std::string prompt = "<s>[INST]What is the capital of France?[/INST]";
@@ -3078,6 +3146,7 @@ int main(int argc, char** argv) {
                 server.set_model_display_name(ink::resolve_dashboard_model_name(
                     served_name, served_name_explicit, model_dir));
                 server.set_prefill_scout(scout_cfg);
+                server.set_expert_pool_client(expert_pool_guard.client.get());
                 ink::SignalShutdownGuard sig_guard(server);
                 server.run();
             }

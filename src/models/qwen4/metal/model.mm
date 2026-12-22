@@ -674,6 +674,9 @@ struct Qwen4Model::Impl {
     id<MTLBuffer> b_shared_up = nil;
     id<MTLBuffer> b_shared_out = nil;
     id<MTLBuffer> b_shared_glogit = nil;
+    ExpertPoolClient* expert_pool = nullptr;
+    int expert_pool_deadline_ms = kExpertPoolDefaultDeadlineMs;
+    std::mutex expert_pool_eval_mu;
 
     // LM head logits
     id<MTLBuffer> b_logits = nil;
@@ -3761,8 +3764,9 @@ struct Qwen4Model::Impl {
                 [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             }
+            const bool use_expert_pool = (expert_pool != nullptr && expert_pool->has_peer_for_layer(l));
             const bool use_fused_shared_t1 =
-                (T >= 1u && T <= 8u && !lw.moe_cold && sh_inter <= 512u && (sh_inter & 3u) == 0u && (D & 3u) == 0u &&
+                (!use_expert_pool && T >= 1u && T <= 8u && !lw.moe_cold && sh_inter <= 512u && (sh_inter & 3u) == 0u && (D & 3u) == 0u &&
                  !lw.shared_gate_proj.is_nvfp4 && !lw.shared_up_proj.is_nvfp4 && !lw.shared_down_proj.is_nvfp4 &&
                  !lw.shared_expert_gate.is_fp8 && !lw.shared_expert_gate.is_nvfp4 &&
                  (lw.shared_gate_proj.is_fp8 == lw.shared_up_proj.is_fp8));
@@ -3838,7 +3842,34 @@ struct Qwen4Model::Impl {
             const uint32_t moe_gu_tiles = (moe_is_q || moe_is_fp8) ? ((inter + 3u) / 4u) : ((inter + 7u) / 8u);
             const uint32_t moe_dn_tiles = (moe_is_q || moe_is_fp8) ? ((D + 3u) / 4u) : ((D + 7u) / 8u);
             bool shared_dispatched = false;
-            if (lw.moe_cold) {
+            bool remote_moe_ok = false;
+            if (use_expert_pool) {
+                [enc endEncoding];
+                commit_and_wait(cb);
+                uint64_t pool_seq = expert_pool->submit_async(
+                    l,
+                    static_cast<int>(T),
+                    static_cast<int>(K),
+                    static_cast<const uint16_t*>(b_mixed.contents),
+                    static_cast<const int32_t*>(b_topk_ids.contents),
+                    static_cast<const float*>(b_topk_weights.contents));
+                cb = [queue commandBuffer];
+                enc = [cb computeCommandEncoder];
+                encode_shared_expert(enc);
+                [enc endEncoding];
+                [cb commit];
+                shared_dispatched = true;
+                remote_moe_ok = expert_pool->await_or_fallback(
+                    pool_seq,
+                    static_cast<uint16_t*>(b_sub_out.contents),
+                    expert_pool_deadline_ms);
+                [cb waitUntilCompleted];
+                cb = [queue commandBuffer];
+                enc = [cb computeCommandEncoder];
+            }
+            if (remote_moe_ok) {
+                prof_mark(kProfMoE);
+            } else if (lw.moe_cold) {
                 // Flush router outputs to host, stage missing experts via LRU pool + pread(), then run MoE.
                 [enc endEncoding];
                 commit_and_wait(cb);
@@ -9521,6 +9552,88 @@ void Qwen4Model::prepare_slot_vision(
             sl.mrope_delta = mrope.mrope_delta;
         }
     }
+}
+
+void Qwen4Model::set_expert_pool(ExpertPoolClient* pool, int deadline_ms) {
+    impl_->expert_pool = pool;
+    impl_->expert_pool_deadline_ms = (deadline_ms > 0) ? deadline_ms : kExpertPoolDefaultDeadlineMs;
+}
+
+std::string Qwen4Model::expert_pool_quant_format() const {
+    if (!impl_ || impl_->layers.empty()) return "nvfp4";
+    bool any_fp8 = false;
+    bool any_q3 = false;
+    bool any_q2 = false;
+    for (const auto& lw : impl_->layers) {
+        if (lw.moe_is_fp8) any_fp8 = true;
+        if (lw.moe_is_q3) any_q3 = true;
+        if (lw.moe_is_q2) any_q2 = true;
+    }
+    if (any_fp8) return "fp8";
+    if (any_q3 && any_q2) return "q3_q2";
+    if (any_q3) return "q3";
+    if (any_q2) return "q2";
+    return "nvfp4";
+}
+
+bool Qwen4Model::eval_routed_experts(
+    int layer_idx, int T, int K,
+    const uint16_t* act_bf16, const int32_t* ids, const float* weights,
+    uint16_t* out_bf16) {
+    if (!impl_ || !act_bf16 || !ids || !weights || !out_bf16) return false;
+    if (layer_idx < 0 || layer_idx >= static_cast<int>(impl_->layers.size())) return false;
+    if (T <= 0 || T > max_batch_tokens || K <= 0 || K != cfg.num_experts_per_tok) return false;
+    const auto& lw = impl_->layers[static_cast<size_t>(layer_idx)];
+    if (lw.moe_cold || lw.w_gate == nil || lw.w_up == nil || lw.w_down == nil) return false;
+    std::lock_guard<std::mutex> lk(impl_->expert_pool_eval_mu);
+    const uint32_t D = static_cast<uint32_t>(cfg.hidden_size);
+    const uint32_t inter = static_cast<uint32_t>(cfg.moe_intermediate_size);
+    const uint32_t E = static_cast<uint32_t>(cfg.num_experts);
+    const uint32_t Tu = static_cast<uint32_t>(T);
+    const uint32_t Ku = static_cast<uint32_t>(K);
+    std::memcpy(impl_->b_mixed.contents, act_bf16, static_cast<size_t>(T) * D * sizeof(uint16_t));
+    std::memcpy(impl_->b_topk_ids.contents, ids, static_cast<size_t>(T) * Ku * sizeof(int32_t));
+    std::memcpy(impl_->b_topk_weights.contents, weights, static_cast<size_t>(T) * Ku * sizeof(float));
+    const bool moe_is_q = lw.moe_is_q2 || lw.moe_is_q3;
+    const bool moe_is_fp8 = lw.moe_is_fp8;
+    id<MTLComputePipelineState> pso_moe_gu = moe_is_fp8 ? impl_->pso_moe_fp8_gate_up : (lw.moe_is_q3 ? impl_->pso_moe_q3_gate_up : (lw.moe_is_q2 ? impl_->pso_moe_q2_gate_up : impl_->pso_moe_nvfp4_gate_up_2row));
+    id<MTLComputePipelineState> pso_moe_dn = moe_is_fp8 ? impl_->pso_moe_fp8_down : (lw.moe_is_q3 ? impl_->pso_moe_q3_down : (lw.moe_is_q2 ? impl_->pso_moe_q2_down : impl_->pso_moe_nvfp4_down_2row));
+    const uint32_t moe_gu_tiles = (moe_is_q || moe_is_fp8) ? ((inter + 3u) / 4u) : ((inter + 7u) / 8u);
+    const uint32_t moe_dn_tiles = (moe_is_q || moe_is_fp8) ? ((D + 3u) / 4u) : ((D + 7u) / 8u);
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        Q4MoeNvfp4Params p{D, inter, Ku, E};
+        [enc setComputePipelineState:pso_moe_gu];
+        [enc setBuffer:impl_->b_mixed offset:0 atIndex:0];
+        [enc setBuffer:impl_->b_topk_ids offset:0 atIndex:1];
+        [enc setBuffer:lw.w_gate offset:0 atIndex:2];
+        [enc setBuffer:lw.w_gate_sc offset:0 atIndex:3];
+        [enc setBuffer:lw.w_gate_gs offset:0 atIndex:4];
+        [enc setBuffer:lw.w_up offset:0 atIndex:5];
+        [enc setBuffer:lw.w_up_sc offset:0 atIndex:6];
+        [enc setBuffer:lw.w_up_gs offset:0 atIndex:7];
+        [enc setBuffer:impl_->b_moe_act offset:0 atIndex:8];
+        [enc setBytes:&p length:sizeof(p) atIndex:9];
+        [enc dispatchThreadgroups:MTLSizeMake(Tu * Ku, moe_gu_tiles, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        [enc setComputePipelineState:pso_moe_dn];
+        [enc setBuffer:impl_->b_moe_act offset:0 atIndex:0];
+        [enc setBuffer:impl_->b_topk_ids offset:0 atIndex:1];
+        [enc setBuffer:impl_->b_topk_weights offset:0 atIndex:2];
+        [enc setBuffer:lw.w_down offset:0 atIndex:3];
+        [enc setBuffer:lw.w_down_sc offset:0 atIndex:4];
+        [enc setBuffer:lw.w_down_gs offset:0 atIndex:5];
+        [enc setBuffer:impl_->b_sub_out offset:0 atIndex:6];
+        [enc setBytes:&p length:sizeof(p) atIndex:7];
+        [enc dispatchThreadgroups:MTLSizeMake(Tu, moe_dn_tiles, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc endEncoding];
+        impl_->commit_and_wait(cb);
+    }
+    std::memcpy(out_bf16, impl_->b_sub_out.contents, static_cast<size_t>(T) * D * sizeof(uint16_t));
+    return true;
 }
 
 } // namespace ink
