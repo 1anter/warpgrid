@@ -24,6 +24,7 @@
 #include "cache_reclaim.hpp"
 #include "auto_optimize.hpp"
 #include "ds_cold_moe.hpp"
+#include "expert_pool.hpp"
 #include "lifecycle.hpp"
 #include "generic_model.hpp"
 #include "model_family.hpp"
@@ -35,6 +36,7 @@
 #include "vulkan/vulkan_mobile_plan.hpp"
 #include <algorithm>
 #include <chrono>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -895,6 +897,154 @@ static int q4_vram_fit_max_seq(const std::string& model_dir, int requested, int 
 }
 #endif
 
+#if !defined(WARPGRID_NO_CUDA)
+namespace {
+
+static std::atomic<bool> g_expert_bank_stop{false};
+
+void expert_bank_signal_handler(int) {
+    g_expert_bank_stop.store(true);
+}
+
+int run_nemochonk_expert_bank_server(
+    ink::NemoChonkModel& nmodel,
+    const std::string& bind_host,
+    int port,
+    const std::string& layers_spec,
+    uint64_t pool_digest,
+    const std::string& pool_quant,
+    const std::string& api_key) {
+    if (!api_key.empty()) {
+        fprintf(stderr, "[expert-pool] Error: --expert-bank-serve does not support --api-key authentication; bind to a private/loopback interface without --api-key\n");
+        nmodel.shutdown_tp_workers();
+        return 1;
+    }
+    if (nmodel.tp_size > 1) {
+        fprintf(stderr, "[expert-pool] Error: --expert-bank-serve is not supported with --tp-size > 1\n");
+        nmodel.shutdown_tp_workers();
+        return 1;
+    }
+    int l_start = 0;
+    int l_end = std::max(0, nmodel.cfg.n_layers - 1);
+    if (!layers_spec.empty()) {
+        ink::parse_expert_pool_layer_range(layers_spec, l_start, l_end);
+        l_end = std::min(l_end, std::max(0, nmodel.cfg.n_layers - 1));
+    }
+    ink::ExpertPoolServerConfig scfg;
+    scfg.bind_host = bind_host;
+    scfg.port = static_cast<uint16_t>(port);
+    scfg.weight_digest_u64 = pool_digest;
+    scfg.hidden_dim = static_cast<uint32_t>(nmodel.cfg.moe.expert_latent_dim);
+    scfg.num_experts = static_cast<uint32_t>(nmodel.cfg.moe.num_experts);
+    scfg.layer_start = l_start;
+    scfg.layer_end = l_end;
+    scfg.quant_format = pool_quant;
+    ink::ExpertPoolServer bank_server(
+        scfg,
+        [&nmodel](int layer_idx, int T, int K, const uint16_t* act, const int32_t* ids, const float* wts, uint16_t* out) {
+            return nmodel.eval_routed_experts(layer_idx, T, K, act, ids, wts, out);
+        });
+    if (!bank_server.start()) {
+        fprintf(stderr, "[expert-pool] failed to start bank server on %s:%d\n", bind_host.c_str(), port);
+        return 1;
+    }
+    fprintf(stderr, "[expert-pool] serving NemoChonk routed experts on %s:%u layers=%d-%d digest=0x%016llx quant=%s\n",
+            bind_host.c_str(), static_cast<unsigned>(bank_server.bound_port()),
+            l_start, l_end, static_cast<unsigned long long>(pool_digest), pool_quant.c_str());
+    g_expert_bank_stop.store(false);
+    std::signal(SIGINT, expert_bank_signal_handler);
+    std::signal(SIGTERM, expert_bank_signal_handler);
+    while (!g_expert_bank_stop.load()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    bank_server.stop();
+    nmodel.shutdown_tp_workers();
+    return 0;
+}
+
+struct NemoChonkExpertPoolGuard {
+    ink::NemoChonkModel* model = nullptr;
+    std::unique_ptr<ink::ExpertPoolClient> client;
+
+    NemoChonkExpertPoolGuard() = default;
+    NemoChonkExpertPoolGuard(const NemoChonkExpertPoolGuard&) = delete;
+    NemoChonkExpertPoolGuard& operator=(const NemoChonkExpertPoolGuard&) = delete;
+    NemoChonkExpertPoolGuard(NemoChonkExpertPoolGuard&& o) noexcept
+        : model(o.model), client(std::move(o.client)) {
+        o.model = nullptr;
+    }
+    NemoChonkExpertPoolGuard& operator=(NemoChonkExpertPoolGuard&& o) noexcept {
+        if (this != &o) {
+            reset();
+            model = o.model;
+            client = std::move(o.client);
+            o.model = nullptr;
+        }
+        return *this;
+    }
+
+    void reset() {
+        if (model) {
+            model->set_expert_pool(nullptr);
+            model = nullptr;
+        }
+        if (client) {
+            auto st = client->stats();
+            if (st.remote_hits > 0 || st.local_fallbacks > 0 || st.timeouts > 0) {
+                fprintf(stderr, "[expert-pool] stats: remote_hits=%llu local_fallbacks=%llu timeouts=%llu reconnects=%llu exposed_wait_ema=%.2fms\n",
+                        static_cast<unsigned long long>(st.remote_hits),
+                        static_cast<unsigned long long>(st.local_fallbacks),
+                        static_cast<unsigned long long>(st.timeouts),
+                        static_cast<unsigned long long>(st.reconnects),
+                        st.exposed_wait_ms_ema);
+            }
+            client->stop();
+            client.reset();
+        }
+    }
+
+    ~NemoChonkExpertPoolGuard() {
+        reset();
+    }
+};
+
+NemoChonkExpertPoolGuard attach_nemochonk_expert_peers(
+    ink::NemoChonkModel& nmodel,
+    const std::vector<std::string>& peers,
+    int deadline_ms,
+    uint64_t pool_digest,
+    const std::string& pool_quant) {
+    NemoChonkExpertPoolGuard guard;
+    if (peers.empty()) return guard;
+    ink::ExpertPoolClientConfig ccfg;
+    ccfg.weight_digest_u64 = pool_digest;
+    ccfg.hidden_dim = static_cast<uint32_t>(nmodel.cfg.moe.expert_latent_dim);
+    ccfg.num_experts = static_cast<uint32_t>(nmodel.cfg.moe.num_experts);
+    ccfg.quant_format = pool_quant;
+    ccfg.default_deadline_ms = deadline_ms;
+    guard.client = std::make_unique<ink::ExpertPoolClient>(ccfg);
+    int connected_peers = 0;
+    for (const auto& peer_addr : peers) {
+        if (guard.client->add_peer(peer_addr)) {
+            ++connected_peers;
+            fprintf(stderr, "[expert-pool] connected peer %s (digest=0x%016llx deadline=%dms)\n",
+                    peer_addr.c_str(), static_cast<unsigned long long>(pool_digest), deadline_ms);
+        } else {
+            fprintf(stderr, "[expert-pool] warning: peer %s unreachable or digest/dims mismatch (expected digest=0x%016llx dim=%u E=%u quant=%s)\n",
+                    peer_addr.c_str(), static_cast<unsigned long long>(pool_digest),
+                    ccfg.hidden_dim, ccfg.num_experts, pool_quant.c_str());
+        }
+    }
+    if (connected_peers > 0) {
+        guard.model = &nmodel;
+        nmodel.set_expert_pool(guard.client.get(), deadline_ms);
+    }
+    return guard;
+}
+
+}
+#endif
+
 int main(int argc, char** argv) {
     if (argc >= 2) {
         std::string cmd = argv[1];
@@ -1040,6 +1190,10 @@ int main(int argc, char** argv) {
     int tp_rank = 0;
     std::string tp_master = "127.0.0.1:29500";
     std::string rank_cache_dir;
+    std::vector<std::string> expert_peers;
+    int expert_peer_deadline_ms = ink::kExpertPoolDefaultDeadlineMs;
+    int expert_bank_serve_port = 0;
+    std::string expert_bank_layers_spec;
     ink::DsColdMoeConfig ds_cold_moe;
     ink::CacheRetentionConfig cache_retention;
     std::string prefill_mode = "exact";
@@ -1178,6 +1332,49 @@ int main(int argc, char** argv) {
         else if (a == "--tp-size" && i + 1 < argc) tp_size = std::stoi(argv[++i]);
         else if (a == "--tp-rank" && i + 1 < argc) tp_rank = std::stoi(argv[++i]);
         else if (a == "--tp-master" && i + 1 < argc) tp_master = argv[++i];
+        else if (a == "--expert-peer") {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Error: --expert-peer requires <host:port>\n");
+                return 1;
+            }
+            expert_peers.push_back(argv[++i]);
+        }
+        else if (a == "--expert-peer-deadline-ms") {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Error: --expert-peer-deadline-ms requires <int>\n");
+                return 1;
+            }
+            int ms = std::stoi(argv[++i]);
+            if (ms <= 0 || ms > 60000) {
+                fprintf(stderr, "Error: --expert-peer-deadline-ms must be in 1..60000\n");
+                return 1;
+            }
+            expert_peer_deadline_ms = ms;
+        }
+        else if (a == "--expert-bank-serve") {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Error: --expert-bank-serve requires <port>\n");
+                return 1;
+            }
+            int p = std::stoi(argv[++i]);
+            if (p <= 0 || p > 65535) {
+                fprintf(stderr, "Error: --expert-bank-serve port must be in 1..65535\n");
+                return 1;
+            }
+            expert_bank_serve_port = p;
+        }
+        else if (a == "--expert-bank-layers") {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Error: --expert-bank-layers requires <start-end>\n");
+                return 1;
+            }
+            expert_bank_layers_spec = argv[++i];
+            int ls = 0, le = 0;
+            if (!ink::parse_expert_pool_layer_range(expert_bank_layers_spec, ls, le)) {
+                fprintf(stderr, "Error: invalid --expert-bank-layers '%s' (expected <start-end>)\n", expert_bank_layers_spec.c_str());
+                return 1;
+            }
+        }
         else if (a == "--rank-cache" && i + 1 < argc) { rank_cache_dir = argv[++i]; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::RankCacheDir); }
         else if (a == "--cold-moe-pct" || a == "--cold-moe-cache-mb" || a == "--moe-nvme-dir" || a == "--hot-experts" || a == "--export-expert-profile") {
             std::string cm_err;
@@ -1331,6 +1528,10 @@ int main(int argc, char** argv) {
                     "  --dry-multiplier <F>   Opt-in DRY repetition penalty (default: 0.0 = off; disabled at temp=0)\n"
                     "  --dry-allowed-length N Minimum repeated n-gram length before DRY triggers (default: 3; use 8 for prose)\n"
                     "  --tp-size <N> --tp-rank <R> --tp-master <host:port>  Tensor parallelism\n"
+                    "  --expert-peer <host:port>  Repeatable stateless Expert Pool peer for remote routed MoE evaluation\n"
+                    "  --expert-peer-deadline-ms <N>  Per-layer Expert Pool RPC deadline in ms before local failover (default: 20)\n"
+                    "  --expert-bank-serve <port> Start stateless Expert Pool bank server on <port> for this model\n"
+                    "  --expert-bank-layers <start-end>  Optional layer range served by --expert-bank-serve (default: all layers)\n"
                     "  --rank-cache <dir>     Pre-sharded per-rank weight cache directory for fast TP cold starts\n"
                     "  --rank-cache-max-gb N  Optional disk quota in GiB for .wgrc rank caches (0 = unlimited)\n"
                     "  --cold-moe-pct <0..50> Offload N%% of DeepSeek EXL3 MoE experts per layer to local NVMe (default: 0 = off)\n"
@@ -2509,11 +2710,34 @@ int main(int argc, char** argv) {
             int nc_chunk = max_chunk_explicit ? max_chunk : 2048;
 #endif
             int nc_slots = (bench_mode && !max_slots_explicit) ? 1 : max_slots;
-            nmodel.load(model_dir, max_seq, nc_chunk, nc_slots);
+            int nc_max_seq = max_seq;
+            if (expert_bank_serve_port > 0) {
+                int ls = 0, le = 100000;
+                if (!expert_bank_layers_spec.empty()) {
+                    ink::parse_expert_pool_layer_range(expert_bank_layers_spec, ls, le);
+                }
+                nmodel.expert_bank_layer_start = ls;
+                nmodel.expert_bank_layer_end = le;
+                nc_max_seq = 128;
+                nc_slots = 1;
+            }
+            nmodel.load(model_dir, nc_max_seq, nc_chunk, nc_slots);
             if (tp_size > 1 && tp_rank > 0) {
                 nmodel.run_tp_worker_loop();
                 return 0;
             }
+
+            const std::string pool_quant = nmodel.expert_pool_quant_format();
+            const uint64_t pool_digest = ink::compute_expert_pool_weight_digest(
+                model_dir, nmodel.cfg.moe.expert_latent_dim, nmodel.cfg.moe.num_experts, pool_quant);
+
+            if (expert_bank_serve_port > 0) {
+                return run_nemochonk_expert_bank_server(
+                    nmodel, bind_host, expert_bank_serve_port, expert_bank_layers_spec, pool_digest, pool_quant, api_key);
+            }
+
+            auto expert_pool_guard = attach_nemochonk_expert_peers(
+                nmodel, expert_peers, expert_peer_deadline_ms, pool_digest, pool_quant);
 
             if (bench_mode) {
                 std::string prompt = "<s>[INST]What is the capital of France?[/INST]";
@@ -2665,11 +2889,34 @@ int main(int argc, char** argv) {
             int nc_chunk = max_chunk_explicit ? max_chunk : 2048;
 #endif
             int nc_slots = (bench_mode && !max_slots_explicit) ? 1 : max_slots;
-            nmodel.load(model_dir, max_seq, nc_chunk, nc_slots);
+            int nc_max_seq = max_seq;
+            if (expert_bank_serve_port > 0) {
+                int ls = 0, le = 100000;
+                if (!expert_bank_layers_spec.empty()) {
+                    ink::parse_expert_pool_layer_range(expert_bank_layers_spec, ls, le);
+                }
+                nmodel.expert_bank_layer_start = ls;
+                nmodel.expert_bank_layer_end = le;
+                nc_max_seq = 128;
+                nc_slots = 1;
+            }
+            nmodel.load(model_dir, nc_max_seq, nc_chunk, nc_slots);
             if (tp_size > 1 && tp_rank > 0) {
                 nmodel.run_tp_worker_loop();
                 return 0;
             }
+
+            const std::string pool_quant = nmodel.expert_pool_quant_format();
+            const uint64_t pool_digest = ink::compute_expert_pool_weight_digest(
+                model_dir, nmodel.cfg.moe.expert_latent_dim, nmodel.cfg.moe.num_experts, pool_quant);
+
+            if (expert_bank_serve_port > 0) {
+                return run_nemochonk_expert_bank_server(
+                    nmodel, bind_host, expert_bank_serve_port, expert_bank_layers_spec, pool_digest, pool_quant, api_key);
+            }
+
+            auto expert_pool_guard = attach_nemochonk_expert_peers(
+                nmodel, expert_peers, expert_peer_deadline_ms, pool_digest, pool_quant);
 
             if (bench_mode) {
                 std::string prompt = "<s>[INST]What is the capital of France?[/INST]";

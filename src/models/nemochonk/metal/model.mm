@@ -594,6 +594,10 @@ struct NemoChonkModel::Impl {
     id<MTLBuffer> d_chain_next_anchor = nil;
     id<MTLBuffer> d_chain_mtp_pos = nil;
 
+    ExpertPoolClient* expert_pool = nullptr;
+    int expert_pool_deadline_ms = kExpertPoolDefaultDeadlineMs;
+    std::mutex expert_pool_eval_mu;
+
     bool df2_loaded = false;
     NemoChonkDFlash2Config df2_cfg;
     int df2_hot_vocab = 65536;
@@ -1768,19 +1772,14 @@ struct NemoChonkModel::Impl {
         }
     }
 
-    void run_moe_routed(
-        __strong id<MTLCommandBuffer>& cb,
-        __strong id<MTLComputeCommandEncoder>& enc,
+    void encode_moe_router_and_down(
+        id<MTLComputeCommandEncoder> enc,
         const NemoChonkConfig& cfg,
         MetalBlockWeights& bw,
         id<MTLBuffer> moe_in,
         int T,
-        int e_count_override = -1) {
-        const int E = (e_count_override > 0) ? e_count_override : cfg.moe.num_experts;
+        int E) {
         const int K = cfg.moe.num_experts_per_tok;
-        const int I = cfg.moe.expert_hidden_dim;
-        const int D_lat = cfg.moe.expert_latent_dim;
-
         encode_linear_bf16_f32(enc, T, moe_in, 0, bw.gate_w, d_router_logits, 0, E, cfg.dim);
         NcRouterParams rtp{
             (uint32_t)T, (uint32_t)E, (uint32_t)K, cfg.moe.routed_scale,
@@ -1796,6 +1795,26 @@ struct NemoChonkModel::Impl {
         [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
         encode_linear(enc, T, moe_in, 0, bw.down_proj, d_h_lat, 0, false);
+    }
+
+    void run_moe_routed(
+        __strong id<MTLCommandBuffer>& cb,
+        __strong id<MTLComputeCommandEncoder>& enc,
+        const NemoChonkConfig& cfg,
+        MetalBlockWeights& bw,
+        id<MTLBuffer> moe_in,
+        int T,
+        int e_count_override = -1,
+        bool skip_router_and_down = false,
+        bool skip_routed_norm_and_up = false) {
+        const int E = (e_count_override > 0) ? e_count_override : cfg.moe.num_experts;
+        const int K = cfg.moe.num_experts_per_tok;
+        const int I = cfg.moe.expert_hidden_dim;
+        const int D_lat = cfg.moe.expert_latent_dim;
+
+        if (!skip_router_and_down) {
+            encode_moe_router_and_down(enc, cfg, bw, moe_in, T, E);
+        }
 
         const bool use_cold = (cold_plan.n_cold > 0) && (bw.spec.moe_idx < cfg.num_moe_blocks);
         if (use_cold) {
@@ -2220,8 +2239,10 @@ struct NemoChonkModel::Impl {
             [enc dispatchThreadgroups:MTLSizeMake(D_lat, T, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         }
 
-        encode_rmsnorm(enc, d_y_lat, 0, bw.routed_norm, d_y_lat_normed, 0, T, D_lat, cfg.norm_eps);
-        encode_linear(enc, T, d_y_lat_normed, 0, bw.up_proj, d_ffn_out, 0, false);
+        if (!skip_routed_norm_and_up) {
+            encode_rmsnorm(enc, d_y_lat, 0, bw.routed_norm, d_y_lat_normed, 0, T, D_lat, cfg.norm_eps);
+            encode_linear(enc, T, d_y_lat_normed, 0, bw.up_proj, d_ffn_out, 0, false);
+        }
     }
 
     void encode_dsa_mixer(
@@ -2785,8 +2806,21 @@ struct NemoChonkModel::Impl {
 
         for (size_t b = 0; b < blocks.size(); ++b) {
             auto& bw = blocks[b];
+            uint64_t pool_seq = 0u;
             if (bw.spec.ffn == NemoChonkFfnType::MoE) {
                 encode_wide_read2(enc, d_streams, bw.attn_read_logit, bw.attn_norm, d_norm, bw.sc_read_logit, bw.sc_norm, d_sc_norm, T, D, R, eps);
+                if (expert_pool != nullptr && expert_pool->has_peer_for_layer((int)b)) {
+                    encode_moe_router_and_down(enc, cfg, bw, d_sc_norm, T, cfg.moe.num_experts);
+                    [enc endEncoding];
+                    commit_and_wait(cb);
+                    pool_seq = expert_pool->submit_async(
+                        (int)b, T, cfg.moe.num_experts_per_tok,
+                        reinterpret_cast<const uint16_t*>(d_h_lat.contents),
+                        reinterpret_cast<const int32_t*>(d_moe_ids.contents),
+                        reinterpret_cast<const float*>(d_moe_wts.contents));
+                    cb = [queue commandBuffer];
+                    enc = [cb computeCommandEncoder];
+                }
             } else {
                 encode_wide_read(enc, d_streams, 0, bw.attn_read_logit, bw.attn_norm, d_norm, 0, T, D, R, eps);
             }
@@ -2823,7 +2857,24 @@ struct NemoChonkModel::Impl {
                 encode_wide_read(enc, d_streams, 0, bw.ffn_read_logit, bw.ffn_norm, d_norm, 0, T, D, R, eps);
                 encode_linear(enc, T, d_norm, 0, bw.shared_w1, d_dense_inter, 0, false, cfg.clamped_relu2_scale);
                 encode_linear(enc, T, d_dense_inter, 0, bw.shared_w2, d_shared_out, 0, false);
-                run_moe_routed(cb, enc, cfg, bw, d_sc_norm, T);
+                if (pool_seq != 0u) {
+                    [enc endEncoding];
+                    [cb commit];
+                    bool remote_ok = expert_pool->await_or_fallback(
+                        pool_seq,
+                        reinterpret_cast<uint16_t*>(d_y_lat.contents),
+                        expert_pool_deadline_ms);
+                    cb = [queue commandBuffer];
+                    enc = [cb computeCommandEncoder];
+                    if (remote_ok) {
+                        encode_rmsnorm(enc, d_y_lat, 0, bw.routed_norm, d_y_lat_normed, 0, T, cfg.moe.expert_latent_dim, cfg.norm_eps);
+                        encode_linear(enc, T, d_y_lat_normed, 0, bw.up_proj, d_ffn_out, 0, false);
+                    } else {
+                        run_moe_routed(cb, enc, cfg, bw, d_sc_norm, T, -1, true, false);
+                    }
+                } else {
+                    run_moe_routed(cb, enc, cfg, bw, d_sc_norm, T);
+                }
                 encode_wide_write(enc, d_streams, d_ffn_out, d_shared_out, bw.ffn_write_logit, bw.ffn_ret_logit, T, D, R, cfg.max_forget);
             }
             if (df2_loaded && b_aux_taps != nil) {
@@ -2914,8 +2965,21 @@ struct NemoChonkModel::Impl {
 
         for (size_t b = 0; b < blocks.size(); ++b) {
             auto& bw = blocks[b];
+            uint64_t pool_seq = 0u;
             if (bw.spec.ffn == NemoChonkFfnType::MoE) {
                 encode_wide_read2(enc, d_streams, bw.attn_read_logit, bw.attn_norm, d_norm, bw.sc_read_logit, bw.sc_norm, d_sc_norm, B, D, R, eps);
+                if (expert_pool != nullptr && expert_pool->has_peer_for_layer((int)b)) {
+                    encode_moe_router_and_down(enc, cfg, bw, d_sc_norm, B, cfg.moe.num_experts);
+                    [enc endEncoding];
+                    commit_and_wait(cb);
+                    pool_seq = expert_pool->submit_async(
+                        (int)b, B, cfg.moe.num_experts_per_tok,
+                        reinterpret_cast<const uint16_t*>(d_h_lat.contents),
+                        reinterpret_cast<const int32_t*>(d_moe_ids.contents),
+                        reinterpret_cast<const float*>(d_moe_wts.contents));
+                    cb = [queue commandBuffer];
+                    enc = [cb computeCommandEncoder];
+                }
             } else {
                 encode_wide_read(enc, d_streams, 0, bw.attn_read_logit, bw.attn_norm, d_norm, 0, B, D, R, eps);
             }
@@ -2944,7 +3008,24 @@ struct NemoChonkModel::Impl {
                 encode_wide_read(enc, d_streams, 0, bw.ffn_read_logit, bw.ffn_norm, d_norm, 0, B, D, R, eps);
                 encode_linear(enc, B, d_norm, 0, bw.shared_w1, d_dense_inter, 0, false, cfg.clamped_relu2_scale);
                 encode_linear(enc, B, d_dense_inter, 0, bw.shared_w2, d_shared_out, 0, false);
-                run_moe_routed(cb, enc, cfg, bw, d_sc_norm, B);
+                if (pool_seq != 0u) {
+                    [enc endEncoding];
+                    [cb commit];
+                    bool remote_ok = expert_pool->await_or_fallback(
+                        pool_seq,
+                        reinterpret_cast<uint16_t*>(d_y_lat.contents),
+                        expert_pool_deadline_ms);
+                    cb = [queue commandBuffer];
+                    enc = [cb computeCommandEncoder];
+                    if (remote_ok) {
+                        encode_rmsnorm(enc, d_y_lat, 0, bw.routed_norm, d_y_lat_normed, 0, B, cfg.moe.expert_latent_dim, cfg.norm_eps);
+                        encode_linear(enc, B, d_y_lat_normed, 0, bw.up_proj, d_ffn_out, 0, false);
+                    } else {
+                        run_moe_routed(cb, enc, cfg, bw, d_sc_norm, B, -1, true, false);
+                    }
+                } else {
+                    run_moe_routed(cb, enc, cfg, bw, d_sc_norm, B);
+                }
                 encode_wide_write(enc, d_streams, d_ffn_out, d_shared_out, bw.ffn_write_logit, bw.ffn_ret_logit, B, D, R, cfg.max_forget);
             }
             if (df2_loaded && b_aux_taps != nil) {
@@ -3128,6 +3209,7 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
             int ms = bw.spec.mixer_sublayer;
             int fs = bw.spec.ffn_sublayer;
             std::string hf_lp = "model.language_model.layers." + std::to_string(b);
+            if (expert_bank_layer_start >= 0) continue;
 
             if (is_hf) {
                 bw.attn_read_logit = impl->upload_f32(st, hf_lp + ".attention_connection.reader.read_logit");
@@ -4162,6 +4244,7 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
         for (size_t b = 0; b < impl->blocks.size(); ++b) {
             auto& bw = impl->blocks[b];
             if (bw.spec.ffn != NemoChonkFfnType::MoE) continue;
+            if (expert_bank_layer_start >= 0 && ((int)b < expert_bank_layer_start || (int)b > expert_bank_layer_end)) continue;
             int ms = bw.spec.mixer_sublayer;
             int fs = bw.spec.ffn_sublayer;
             if (is_hf) {
@@ -5634,6 +5717,49 @@ int NemoChonkModel::forward_spec_step_greedy(int32_t anchor_tok, int anchor_pos,
     }
     commit_dspark_context(emitted, anchor_pos, slot_id, 0);
     return emitted;
+}
+
+void NemoChonkModel::set_expert_pool(ExpertPoolClient* pool, int deadline_ms) {
+    impl->expert_pool = pool;
+    impl->expert_pool_deadline_ms = (deadline_ms > 0) ? deadline_ms : kExpertPoolDefaultDeadlineMs;
+}
+
+std::string NemoChonkModel::expert_pool_quant_format() const {
+    for (const auto& bw : impl->blocks) {
+        if (bw.spec.ffn != NemoChonkFfnType::MoE) continue;
+        if (bw.has_exl3_experts()) return "exl3";
+        if (bw.exp_w1 != nil) return "mxfp4";
+    }
+    return "mxfp4";
+}
+
+bool NemoChonkModel::eval_routed_experts(
+    int block_idx, int T, int K,
+    const uint16_t* h_lat_bf16, const int32_t* h_ids, const float* h_wts,
+    uint16_t* h_out_bf16) {
+    if (tp_size > 1) return false;
+    if (!h_lat_bf16 || !h_ids || !h_wts || !h_out_bf16) return false;
+    if (block_idx < 0 || static_cast<size_t>(block_idx) >= impl->blocks.size()) return false;
+    if (T <= 0 || T > max_chunk || K != cfg.moe.num_experts_per_tok) return false;
+    auto& bw = impl->blocks[(size_t)block_idx];
+    if (bw.spec.ffn != NemoChonkFfnType::MoE) return false;
+    if (!bw.has_exl3_experts() && bw.exp_w1 == nil) return false;
+
+    std::lock_guard<std::mutex> lk(impl->expert_pool_eval_mu);
+    const size_t lat_elems = (size_t)T * (size_t)cfg.moe.expert_latent_dim;
+    const size_t route_elems = (size_t)T * (size_t)K;
+    @autoreleasepool {
+        std::memcpy(impl->d_h_lat.contents, h_lat_bf16, lat_elems * sizeof(uint16_t));
+        std::memcpy(impl->d_moe_ids.contents, h_ids, route_elems * sizeof(int32_t));
+        std::memcpy(impl->d_moe_wts.contents, h_wts, route_elems * sizeof(float));
+        id<MTLCommandBuffer> cb = [impl->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        impl->run_moe_routed(cb, enc, cfg, bw, impl->d_sc_norm, T, -1, true, true);
+        [enc endEncoding];
+        impl->commit_and_wait(cb);
+        std::memcpy(h_out_bf16, impl->d_y_lat.contents, lat_elems * sizeof(uint16_t));
+    }
+    return true;
 }
 
 }

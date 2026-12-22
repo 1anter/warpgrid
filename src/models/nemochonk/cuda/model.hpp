@@ -1,6 +1,7 @@
 #pragma once
 #include "ds_tp_comm.hpp"
 #include "elastic_decode.hpp"
+#include "expert_pool.hpp"
 #include "model_backend.hpp"
 #include "models/nemochonk/config.hpp"
 #include "models/nemochonk/cuda/dflash2.cuh"
@@ -15,6 +16,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
+#include <mutex>
 #include <random>
 #include <string>
 #include <utility>
@@ -238,6 +240,8 @@ public:
     std::string tp_master = "127.0.0.1:29500";
     DsTpNcclComm tp_comm;
     int cold_moe_pct = 0;
+    int expert_bank_layer_start = -1;
+    int expert_bank_layer_end = -1;
     std::string moe_nvme_dir;
     std::string rank_cache_dir;
     std::string mtp_model_dir;
@@ -605,8 +609,21 @@ public:
         }
     }
     template <typename... Args> void forward_ragged_prefill_greedy(Args&&...) {}
+    void set_expert_pool(ExpertPoolClient* pool, int deadline_ms = kExpertPoolDefaultDeadlineMs);
+    std::string expert_pool_quant_format() const;
+    bool eval_routed_experts(
+        int block_idx, int T, int K,
+        const uint16_t* h_lat_bf16, const int32_t* h_ids, const float* h_wts,
+        uint16_t* h_out_bf16);
 
 private:
+    ExpertPoolClient* expert_pool_ = nullptr;
+    int expert_pool_deadline_ms_ = kExpertPoolDefaultDeadlineMs;
+    std::vector<uint16_t> h_pool_lat_in_;
+    std::vector<int32_t> h_pool_ids_;
+    std::vector<float> h_pool_wts_;
+    std::vector<uint16_t> h_pool_lat_out_;
+    std::mutex expert_pool_eval_mu_;
     void* gpu_alloc(size_t bytes);
     void send_peer_blob(const void* data, size_t bytes);
     void recv_peer_blob(void* data, size_t bytes);

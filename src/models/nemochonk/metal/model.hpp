@@ -1,4 +1,5 @@
 #pragma once
+#include "expert_pool.hpp"
 #include "model_backend.hpp"
 #include "models/nemochonk/config.hpp"
 #include "ngram_suffix_drafter.hpp"
@@ -38,6 +39,8 @@ public:
     int tp_rank = 0;
     std::string tp_master = "127.0.0.1:29500";
     int cold_moe_pct = 0;
+    int expert_bank_layer_start = -1;
+    int expert_bank_layer_end = -1;
     std::string moe_nvme_dir;
     std::string rank_cache_dir;
     bool fast_fp8 = false;
@@ -60,6 +63,12 @@ public:
     ~NemoChonkModel() override;
 
     std::string arch_name() const override { return "nemochonk"; }
+    void set_expert_pool(ExpertPoolClient* pool, int deadline_ms = kExpertPoolDefaultDeadlineMs);
+    std::string expert_pool_quant_format() const;
+    bool eval_routed_experts(
+        int block_idx, int T, int K,
+        const uint16_t* h_lat_bf16, const int32_t* h_ids, const float* h_wts,
+        uint16_t* h_out_bf16);
     void load(const std::string& model_path, int max_seq = 32768, int max_chunk = 512, int n_slots = 1) override;
     void reset_cache(int slot_id = 0) override;
     void run_tp_worker_loop() {}

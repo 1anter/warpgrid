@@ -1,0 +1,1243 @@
+#pragma once
+#include "win32_compat.hpp"
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+#ifndef _WIN32
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+
+namespace ink {
+
+static constexpr uint32_t kExpertPoolMagic = 0x57474550u;
+static constexpr uint16_t kExpertPoolProtocolVersion = 1u;
+static constexpr int kExpertPoolDefaultDeadlineMs = 20;
+static constexpr uint32_t kExpertPoolMaxTokens = 4096u;
+static constexpr uint32_t kExpertPoolMaxTopK = 64u;
+static constexpr uint32_t kExpertPoolMaxHiddenDim = 65536u;
+
+enum class ExpertPoolStatus : uint32_t {
+    Ok = 0,
+    InvalidRequest = 1,
+    DigestMismatch = 2,
+    LayerOutOfRange = 3,
+    BackendError = 4,
+};
+
+struct ExpertPoolHandshake {
+    uint32_t magic = kExpertPoolMagic;
+    uint16_t protocol_version = kExpertPoolProtocolVersion;
+    uint16_t reserved = 0;
+    uint64_t weight_digest_u64 = 0;
+    uint32_t hidden_dim = 0;
+    uint32_t num_experts = 0;
+    int32_t layer_start = 0;
+    int32_t layer_end = 0;
+    char quant_format[32] = {};
+};
+static_assert(sizeof(ExpertPoolHandshake) == 64, "ExpertPoolHandshake size mismatch");
+
+struct ExpertPoolRpcRequestHeader {
+    uint64_t request_seq = 0;
+    int32_t layer_idx = 0;
+    uint32_t T = 0;
+    uint32_t K = 0;
+    uint32_t reserved = 0;
+    uint64_t weight_digest_tag = 0;
+};
+static_assert(sizeof(ExpertPoolRpcRequestHeader) == 32, "ExpertPoolRpcRequestHeader size mismatch");
+
+struct ExpertPoolRpcResponseHeader {
+    uint64_t request_seq = 0;
+    uint32_t status = 0;
+    uint32_t T = 0;
+    uint32_t hidden_dim = 0;
+    uint32_t reserved = 0;
+};
+static_assert(sizeof(ExpertPoolRpcResponseHeader) == 24, "ExpertPoolRpcResponseHeader size mismatch");
+
+struct ExpertPoolTelemetry {
+    uint64_t remote_hits = 0;
+    uint64_t local_fallbacks = 0;
+    uint64_t timeouts = 0;
+    uint64_t reconnects = 0;
+    uint64_t late_replies_dropped = 0;
+    double exposed_wait_ms_ema = 0.0;
+};
+
+struct ExpertPoolServerConfig {
+    std::string bind_host = "0.0.0.0";
+    uint16_t port = 0;
+    uint64_t weight_digest_u64 = 0;
+    uint32_t hidden_dim = 0;
+    uint32_t num_experts = 0;
+    int32_t layer_start = 0;
+    int32_t layer_end = 0;
+    std::string quant_format;
+};
+
+struct ExpertPoolClientConfig {
+    uint64_t weight_digest_u64 = 0;
+    uint32_t hidden_dim = 0;
+    uint32_t num_experts = 0;
+    std::string quant_format;
+    int default_deadline_ms = kExpertPoolDefaultDeadlineMs;
+    int connect_timeout_ms = 1000;
+    int reconnect_initial_ms = 50;
+    int reconnect_max_ms = 2000;
+};
+
+using ExpertPoolEvalFn = std::function<bool(
+    int layer_idx,
+    int T,
+    int K,
+    const uint16_t* act_bf16,
+    const int32_t* ids,
+    const float* weights,
+    uint16_t* out_bf16)>;
+
+inline bool parse_expert_pool_layer_range(const std::string& spec, int& start_out, int& end_out) {
+    if (spec.empty()) return false;
+    auto parse_nonneg = [](const std::string& s, int& out) -> bool {
+        if (s.empty()) return false;
+        for (char c : s) {
+            if (c < '0' || c > '9') return false;
+        }
+        try {
+            long long v = std::stoll(s);
+            if (v < 0 || v > 100000) return false;
+            out = static_cast<int>(v);
+            return true;
+        } catch (...) {
+            return false;
+        }
+    };
+    size_t dash = spec.find('-');
+    if (dash == std::string::npos) {
+        int v = 0;
+        if (!parse_nonneg(spec, v)) return false;
+        start_out = v;
+        end_out = v;
+        return true;
+    }
+    int a = 0, b = 0;
+    if (!parse_nonneg(spec.substr(0, dash), a)) return false;
+    if (!parse_nonneg(spec.substr(dash + 1), b)) return false;
+    if (a > b) return false;
+    start_out = a;
+    end_out = b;
+    return true;
+}
+
+inline uint64_t compute_expert_pool_weight_digest(
+    const std::string& model_dir,
+    int hidden_dim,
+    int num_experts,
+    const std::string& quant_format) {
+    uint64_t h = 14695981039346656037ULL;
+    auto mix_bytes = [&h](const void* data, size_t n) {
+        const auto* p = static_cast<const uint8_t*>(data);
+        for (size_t i = 0; i < n; ++i) {
+            h ^= static_cast<uint64_t>(p[i]);
+            h *= 1099511628211ULL;
+        }
+    };
+    auto mix_file = [&mix_bytes](const std::string& path) {
+        std::ifstream f(path, std::ios::binary);
+        if (!f) return;
+        char buf[4096];
+        while (f.read(buf, sizeof(buf)) || f.gcount() > 0) {
+            mix_bytes(buf, static_cast<size_t>(f.gcount()));
+        }
+    };
+    uint32_t d = static_cast<uint32_t>(hidden_dim);
+    uint32_t e = static_cast<uint32_t>(num_experts);
+    mix_bytes(&d, sizeof(d));
+    mix_bytes(&e, sizeof(e));
+    mix_bytes(quant_format.data(), quant_format.size());
+    if (!model_dir.empty()) {
+        mix_file(model_dir + "/config.json");
+        mix_file(model_dir + "/params.json");
+        mix_file(model_dir + "/model.safetensors.index.json");
+        mix_file(model_dir + "/consolidated.safetensors.index.json");
+        std::error_code ec;
+        std::vector<std::pair<std::string, std::string>> shard_paths;
+        const std::filesystem::path base_path(model_dir);
+        for (const auto& entry : std::filesystem::recursive_directory_iterator(base_path, ec)) {
+            if (ec) break;
+            if (!entry.is_regular_file(ec)) continue;
+            auto p = entry.path();
+            if (p.extension() == ".safetensors") {
+                std::error_code rec;
+                auto rel = std::filesystem::relative(p, base_path, rec);
+                std::string rel_s = rec ? p.filename().string() : rel.generic_string();
+                shard_paths.emplace_back(std::move(rel_s), p.string());
+            }
+        }
+        std::sort(shard_paths.begin(), shard_paths.end());
+        for (const auto& sp_pair : shard_paths) {
+            const std::string& fname = sp_pair.first;
+            const std::string& sp = sp_pair.second;
+            mix_bytes(fname.data(), fname.size());
+            std::ifstream sf(sp, std::ios::binary | std::ios::ate);
+            if (!sf) continue;
+            std::streamoff fsize = sf.tellg();
+            if (fsize < 8) continue;
+            uint64_t fsize_u64 = static_cast<uint64_t>(fsize);
+            mix_bytes(&fsize_u64, sizeof(fsize_u64));
+            sf.seekg(0, std::ios::beg);
+            uint64_t hdr_len = 0;
+            sf.read(reinterpret_cast<char*>(&hdr_len), sizeof(hdr_len));
+            if (sf.gcount() != static_cast<std::streamsize>(sizeof(hdr_len))) continue;
+            mix_bytes(&hdr_len, sizeof(hdr_len));
+            const uint64_t max_hdr = std::min<uint64_t>(hdr_len, 16ULL * 1024ULL * 1024ULL);
+            std::vector<char> chunk(65536);
+            uint64_t hdr_rem = max_hdr;
+            while (hdr_rem > 0) {
+                size_t to_read = static_cast<size_t>(std::min<uint64_t>(hdr_rem, chunk.size()));
+                sf.read(chunk.data(), static_cast<std::streamsize>(to_read));
+                std::streamsize got = sf.gcount();
+                if (got <= 0) break;
+                mix_bytes(chunk.data(), static_cast<size_t>(got));
+                hdr_rem -= static_cast<uint64_t>(got);
+            }
+            const uint64_t data_start = 8ULL + hdr_len;
+            if (data_start < fsize_u64) {
+                const uint64_t data_len = fsize_u64 - data_start;
+                const uint64_t sample_offsets[3] = {
+                    data_start,
+                    data_start + data_len / 2ULL,
+                    data_start + (data_len > chunk.size() ? data_len - chunk.size() : 0ULL)
+                };
+                for (uint64_t off : sample_offsets) {
+                    if (off >= fsize_u64) continue;
+                    size_t to_read = static_cast<size_t>(std::min<uint64_t>(fsize_u64 - off, chunk.size()));
+                    sf.clear();
+                    sf.seekg(static_cast<std::streamoff>(off), std::ios::beg);
+                    sf.read(chunk.data(), static_cast<std::streamsize>(to_read));
+                    if (sf.gcount() > 0) {
+                        mix_bytes(chunk.data(), static_cast<size_t>(sf.gcount()));
+                    }
+                }
+            }
+        }
+    }
+    return h == 0u ? 1u : h;
+}
+
+namespace expert_pool_detail {
+
+inline void set_socket_opts(socket_t fd) {
+    int one = 1;
+    ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof(one));
+#ifdef SO_NOSIGPIPE
+    ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, reinterpret_cast<const char*>(&one), sizeof(one));
+#endif
+}
+
+inline void shutdown_only(socket_t fd) {
+    if (fd == kInvalidSocket) return;
+#ifdef _WIN32
+    ::shutdown(fd, SD_BOTH);
+#else
+    ::shutdown(fd, SHUT_RDWR);
+#endif
+}
+
+inline void shutdown_and_close(socket_t fd) {
+    if (fd == kInvalidSocket) return;
+    shutdown_only(fd);
+    ink::win32::close_socket(fd);
+}
+
+inline bool parse_host_port(const std::string& host_port, std::string& host_out, uint16_t& port_out) {
+    if (host_port.empty()) return false;
+    std::string h;
+    std::string p_str;
+    if (host_port.front() == '[') {
+        size_t rb = host_port.find(']');
+        if (rb == std::string::npos || rb + 2 > host_port.size() || host_port[rb + 1] != ':') return false;
+        h = host_port.substr(1, rb - 1);
+        p_str = host_port.substr(rb + 2);
+    } else {
+        size_t colon = host_port.rfind(':');
+        if (colon == std::string::npos) return false;
+        h = host_port.substr(0, colon);
+        p_str = host_port.substr(colon + 1);
+    }
+    if (h.empty() || p_str.empty()) return false;
+    for (char c : p_str) {
+        if (c < '0' || c > '9') return false;
+    }
+    try {
+        long long p = std::stoll(p_str);
+        if (p <= 0 || p > 65535) return false;
+        host_out = h;
+        port_out = static_cast<uint16_t>(p);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+inline bool send_all_poll_dynamic(
+    socket_t fd,
+    const void* buf,
+    size_t n,
+    const std::atomic<bool>* stop_flag,
+    const std::atomic<int>* dynamic_timeout_ms) {
+    const auto* p = static_cast<const uint8_t*>(buf);
+    size_t sent = 0;
+    const auto t0 = std::chrono::steady_clock::now();
+#ifdef MSG_NOSIGNAL
+    const int flags = MSG_NOSIGNAL;
+#else
+    const int flags = 0;
+#endif
+    while (sent < n) {
+        if (stop_flag && stop_flag->load(std::memory_order_relaxed)) return false;
+        int wait_ms = 25;
+        if (dynamic_timeout_ms) {
+            int cur_timeout = dynamic_timeout_ms->load(std::memory_order_acquire);
+            if (cur_timeout >= 0) {
+                int elapsed = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - t0).count());
+                int rem = cur_timeout - elapsed;
+                if (rem <= 0) return false;
+                wait_ms = std::min(wait_ms, rem);
+            }
+        }
+        pollfd pfd{};
+        pfd.fd = fd;
+        pfd.events = POLLOUT;
+#ifdef _WIN32
+        int pr = ::WSAPoll(&pfd, 1, wait_ms);
+#else
+        int pr = ::poll(&pfd, 1, wait_ms);
+#endif
+        if (pr == 0) continue;
+        if (pr < 0) {
+#ifndef _WIN32
+            if (errno == EINTR) continue;
+#endif
+            return false;
+        }
+        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) return false;
+        auto r = ::send(fd, reinterpret_cast<const char*>(p + sent), static_cast<int>(std::min<size_t>(n - sent, 1u << 20)), flags);
+        if (r > 0) {
+            sent += static_cast<size_t>(r);
+            continue;
+        }
+        if (r < 0) {
+#ifndef _WIN32
+            if (errno == EINTR) continue;
+#endif
+            return false;
+        }
+        return false;
+    }
+    return true;
+}
+
+inline bool send_all(socket_t fd, const void* buf, size_t n, const std::atomic<bool>* stop_flag = nullptr) {
+    return send_all_poll_dynamic(fd, buf, n, stop_flag, nullptr);
+}
+
+inline bool recv_all_poll_dynamic(
+    socket_t fd,
+    void* buf,
+    size_t n,
+    const std::atomic<bool>* stop_flag,
+    const std::atomic<int>* dynamic_timeout_ms) {
+    auto* p = static_cast<uint8_t*>(buf);
+    size_t got = 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    while (got < n) {
+        if (stop_flag && stop_flag->load(std::memory_order_relaxed)) return false;
+        int wait_ms = 25;
+        if (dynamic_timeout_ms) {
+            int cur_timeout = dynamic_timeout_ms->load(std::memory_order_acquire);
+            if (cur_timeout >= 0) {
+                int elapsed = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - t0).count());
+                int rem = cur_timeout - elapsed;
+                if (rem <= 0) return false;
+                wait_ms = std::min(wait_ms, rem);
+            }
+        }
+        pollfd pfd{};
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+#ifdef _WIN32
+        int pr = ::WSAPoll(&pfd, 1, wait_ms);
+#else
+        int pr = ::poll(&pfd, 1, wait_ms);
+#endif
+        if (pr == 0) continue;
+        if (pr < 0) {
+#ifndef _WIN32
+            if (errno == EINTR) continue;
+#endif
+            return false;
+        }
+        if (pfd.revents & (POLLERR | POLLNVAL)) return false;
+        auto r = ::recv(fd, reinterpret_cast<char*>(p + got), static_cast<int>(std::min<size_t>(n - got, 1u << 20)), 0);
+        if (r > 0) {
+            got += static_cast<size_t>(r);
+            continue;
+        }
+        if (r < 0) {
+#ifndef _WIN32
+            if (errno == EINTR) continue;
+#endif
+            return false;
+        }
+        return false;
+    }
+    return true;
+}
+
+inline bool recv_all_poll(
+    socket_t fd,
+    void* buf,
+    size_t n,
+    const std::atomic<bool>* stop_flag,
+    int total_timeout_ms = -1) {
+    if (total_timeout_ms < 0) {
+        return recv_all_poll_dynamic(fd, buf, n, stop_flag, nullptr);
+    }
+    std::atomic<int> fixed_timeout{total_timeout_ms};
+    return recv_all_poll_dynamic(fd, buf, n, stop_flag, &fixed_timeout);
+}
+
+inline socket_t connect_tcp_with_timeout(
+    const std::string& host,
+    uint16_t port,
+    int timeout_ms,
+    const std::atomic<bool>* stop_flag) {
+    struct addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo* res = nullptr;
+    std::string port_s = std::to_string(port);
+    if (::getaddrinfo(host.c_str(), port_s.c_str(), &hints, &res) != 0 || res == nullptr) {
+        return kInvalidSocket;
+    }
+
+    socket_t out_fd = kInvalidSocket;
+    for (struct addrinfo* rp = res; rp != nullptr; rp = rp->ai_next) {
+        if (stop_flag && stop_flag->load(std::memory_order_relaxed)) break;
+        socket_t fd = ::socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+        if (fd == kInvalidSocket) continue;
+        set_socket_opts(fd);
+
+#ifdef _WIN32
+        u_long nb = 1;
+        ::ioctlsocket(fd, FIONBIO, &nb);
+        int cr = ::connect(fd, rp->ai_addr, static_cast<int>(rp->ai_addrlen));
+        bool in_progress = (cr != 0 && ::WSAGetLastError() == WSAEWOULDBLOCK);
+#else
+        int flags = ::fcntl(fd, F_GETFL, 0);
+        if (flags >= 0) ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+        int cr = ::connect(fd, rp->ai_addr, rp->ai_addrlen);
+        bool in_progress = (cr != 0 && errno == EINPROGRESS);
+#endif
+        bool connected = (cr == 0);
+        if (in_progress) {
+            auto t0 = std::chrono::steady_clock::now();
+            while (true) {
+                if (stop_flag && stop_flag->load(std::memory_order_relaxed)) break;
+                int elapsed = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - t0).count());
+                int rem = timeout_ms - elapsed;
+                if (rem <= 0) break;
+                pollfd pfd{};
+                pfd.fd = fd;
+                pfd.events = POLLOUT;
+#ifdef _WIN32
+                int pr = ::WSAPoll(&pfd, 1, std::min(25, rem));
+#else
+                int pr = ::poll(&pfd, 1, std::min(25, rem));
+#endif
+                if (pr == 0) continue;
+                if (pr > 0) {
+                    int so_err = 0;
+                    socklen_t len = sizeof(so_err);
+                    if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&so_err), &len) == 0 && so_err == 0) {
+                        connected = true;
+                    }
+                }
+                break;
+            }
+        }
+
+        if (connected) {
+#ifdef _WIN32
+            u_long blk = 0;
+            ::ioctlsocket(fd, FIONBIO, &blk);
+#else
+            if (flags >= 0) ::fcntl(fd, F_SETFL, flags);
+#endif
+            out_fd = fd;
+            break;
+        }
+        ink::win32::close_socket(fd);
+    }
+
+    ::freeaddrinfo(res);
+    return out_fd;
+}
+
+}
+
+class ExpertPoolServer {
+public:
+    ExpertPoolServer(ExpertPoolServerConfig cfg, ExpertPoolEvalFn eval_fn)
+        : cfg_(std::move(cfg)), eval_fn_(std::move(eval_fn)) {}
+
+    ~ExpertPoolServer() {
+        stop();
+    }
+
+    ExpertPoolServer(const ExpertPoolServer&) = delete;
+    ExpertPoolServer& operator=(const ExpertPoolServer&) = delete;
+
+    bool start() {
+        if (running_.load(std::memory_order_acquire)) return true;
+        if (!eval_fn_ || cfg_.hidden_dim == 0 || cfg_.hidden_dim > kExpertPoolMaxHiddenDim ||
+            cfg_.num_experts == 0 || cfg_.layer_start < 0 || cfg_.layer_end < cfg_.layer_start) {
+            return false;
+        }
+
+        socket_t lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (lfd == kInvalidSocket) return false;
+
+        int one = 1;
+        ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&one), sizeof(one));
+
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(cfg_.port);
+        if (cfg_.bind_host.empty() || cfg_.bind_host == "0.0.0.0") {
+            addr.sin_addr.s_addr = INADDR_ANY;
+        } else if (::inet_pton(AF_INET, cfg_.bind_host.c_str(), &addr.sin_addr) != 1) {
+            ink::win32::close_socket(lfd);
+            return false;
+        }
+
+        if (::bind(lfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+            ink::win32::close_socket(lfd);
+            return false;
+        }
+        if (::listen(lfd, 16) != 0) {
+            ink::win32::close_socket(lfd);
+            return false;
+        }
+
+        sockaddr_in bound{};
+        socklen_t blen = sizeof(bound);
+        if (::getsockname(lfd, reinterpret_cast<sockaddr*>(&bound), &blen) == 0) {
+            bound_port_.store(ntohs(bound.sin_port), std::memory_order_release);
+        }
+
+        listen_fd_ = lfd;
+        stop_flag_.store(false, std::memory_order_release);
+        running_.store(true, std::memory_order_release);
+        accept_thread_ = std::thread([this]() { accept_loop(); });
+        return true;
+    }
+
+    void stop() {
+        bool was_running = running_.exchange(false, std::memory_order_acq_rel);
+        stop_flag_.store(true, std::memory_order_release);
+        if (listen_fd_ != kInvalidSocket) {
+            expert_pool_detail::shutdown_only(listen_fd_);
+        }
+        {
+            std::lock_guard<std::mutex> lk(clients_mu_);
+            for (socket_t cfd : active_client_fds_) {
+                expert_pool_detail::shutdown_only(cfd);
+            }
+        }
+        if (accept_thread_.joinable()) {
+            accept_thread_.join();
+        }
+        if (listen_fd_ != kInvalidSocket) {
+            ink::win32::close_socket(listen_fd_);
+            listen_fd_ = kInvalidSocket;
+        }
+        std::vector<ClientWorker> workers;
+        {
+            std::lock_guard<std::mutex> lk(clients_mu_);
+            workers.swap(client_workers_);
+            active_client_fds_.clear();
+        }
+        for (auto& cw : workers) {
+            if (cw.thread.joinable()) cw.thread.join();
+        }
+        (void)was_running;
+    }
+
+    uint16_t bound_port() const {
+        return bound_port_.load(std::memory_order_acquire);
+    }
+
+    bool is_running() const {
+        return running_.load(std::memory_order_acquire);
+    }
+
+private:
+    struct ClientWorker {
+        std::shared_ptr<std::atomic<bool>> done;
+        std::thread thread;
+    };
+
+    ExpertPoolServerConfig cfg_;
+    ExpertPoolEvalFn eval_fn_;
+    socket_t listen_fd_ = kInvalidSocket;
+    std::atomic<uint16_t> bound_port_{0};
+    std::atomic<bool> running_{false};
+    std::atomic<bool> stop_flag_{false};
+    std::thread accept_thread_;
+    std::mutex clients_mu_;
+    std::vector<socket_t> active_client_fds_;
+    std::vector<ClientWorker> client_workers_;
+
+    void reap_finished_clients() {
+        std::vector<ClientWorker> finished;
+        {
+            std::lock_guard<std::mutex> lk(clients_mu_);
+            auto it = client_workers_.begin();
+            while (it != client_workers_.end()) {
+                if (it->done && it->done->load(std::memory_order_acquire)) {
+                    finished.push_back(std::move(*it));
+                    it = client_workers_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        for (auto& cw : finished) {
+            if (cw.thread.joinable()) cw.thread.join();
+        }
+    }
+
+    void accept_loop() {
+        while (!stop_flag_.load(std::memory_order_acquire)) {
+            reap_finished_clients();
+            pollfd pfd{};
+            pfd.fd = listen_fd_;
+            pfd.events = POLLIN;
+#ifdef _WIN32
+            int pr = ::WSAPoll(&pfd, 1, 25);
+#else
+            int pr = ::poll(&pfd, 1, 25);
+#endif
+            if (pr <= 0) continue;
+            if (pfd.revents & (POLLERR | POLLNVAL)) break;
+            sockaddr_in cli{};
+            socklen_t clen = sizeof(cli);
+            socket_t cfd = ::accept(listen_fd_, reinterpret_cast<sockaddr*>(&cli), &clen);
+            if (cfd == kInvalidSocket) continue;
+            expert_pool_detail::set_socket_opts(cfd);
+            std::lock_guard<std::mutex> lk(clients_mu_);
+            if (stop_flag_.load(std::memory_order_acquire)) {
+                expert_pool_detail::shutdown_and_close(cfd);
+                break;
+            }
+            active_client_fds_.push_back(cfd);
+            auto done_flag = std::make_shared<std::atomic<bool>>(false);
+            client_workers_.push_back(ClientWorker{
+                done_flag,
+                std::thread([this, cfd, done_flag]() {
+                    handle_client(cfd);
+                    done_flag->store(true, std::memory_order_release);
+                })
+            });
+        }
+    }
+
+    void remove_client_fd(socket_t cfd) {
+        std::lock_guard<std::mutex> lk(clients_mu_);
+        auto it = std::find(active_client_fds_.begin(), active_client_fds_.end(), cfd);
+        if (it != active_client_fds_.end()) {
+            active_client_fds_.erase(it);
+        }
+    }
+
+    void handle_client(socket_t cfd) {
+        ExpertPoolHandshake hs{};
+        hs.magic = kExpertPoolMagic;
+        hs.protocol_version = kExpertPoolProtocolVersion;
+        hs.weight_digest_u64 = cfg_.weight_digest_u64;
+        hs.hidden_dim = cfg_.hidden_dim;
+        hs.num_experts = cfg_.num_experts;
+        hs.layer_start = cfg_.layer_start;
+        hs.layer_end = cfg_.layer_end;
+        std::snprintf(hs.quant_format, sizeof(hs.quant_format), "%s", cfg_.quant_format.c_str());
+
+        if (!expert_pool_detail::send_all(cfd, &hs, sizeof(hs), &stop_flag_)) {
+            remove_client_fd(cfd);
+            expert_pool_detail::shutdown_and_close(cfd);
+            return;
+        }
+
+        std::vector<uint16_t> act_buf;
+        std::vector<int32_t> ids_buf;
+        std::vector<float> wts_buf;
+        std::vector<uint16_t> out_buf;
+
+        while (!stop_flag_.load(std::memory_order_acquire)) {
+            ExpertPoolRpcRequestHeader req{};
+            if (!expert_pool_detail::recv_all_poll(cfd, &req, sizeof(req), &stop_flag_)) break;
+
+            if (req.T == 0u || req.T > kExpertPoolMaxTokens || req.K == 0u || req.K > kExpertPoolMaxTopK) {
+                break;
+            }
+            const size_t act_elems = static_cast<size_t>(req.T) * static_cast<size_t>(cfg_.hidden_dim);
+            const size_t route_elems = static_cast<size_t>(req.T) * static_cast<size_t>(req.K);
+            act_buf.resize(act_elems);
+            ids_buf.resize(route_elems);
+            wts_buf.resize(route_elems);
+
+            if (!expert_pool_detail::recv_all_poll(cfd, act_buf.data(), act_elems * sizeof(uint16_t), &stop_flag_)) break;
+            if (!expert_pool_detail::recv_all_poll(cfd, ids_buf.data(), route_elems * sizeof(int32_t), &stop_flag_)) break;
+            if (!expert_pool_detail::recv_all_poll(cfd, wts_buf.data(), route_elems * sizeof(float), &stop_flag_)) break;
+
+            ExpertPoolRpcResponseHeader resp{};
+            resp.request_seq = req.request_seq;
+            resp.T = req.T;
+            resp.hidden_dim = cfg_.hidden_dim;
+
+            if (req.weight_digest_tag != cfg_.weight_digest_u64) {
+                resp.status = static_cast<uint32_t>(ExpertPoolStatus::DigestMismatch);
+                if (!expert_pool_detail::send_all(cfd, &resp, sizeof(resp), &stop_flag_)) break;
+                continue;
+            }
+            if (req.layer_idx < cfg_.layer_start || req.layer_idx > cfg_.layer_end) {
+                resp.status = static_cast<uint32_t>(ExpertPoolStatus::LayerOutOfRange);
+                if (!expert_pool_detail::send_all(cfd, &resp, sizeof(resp), &stop_flag_)) break;
+                continue;
+            }
+
+            bool ids_ok = true;
+            for (int32_t eid : ids_buf) {
+                if (eid < 0 || static_cast<uint32_t>(eid) >= cfg_.num_experts) {
+                    ids_ok = false;
+                    break;
+                }
+            }
+            if (!ids_ok) {
+                resp.status = static_cast<uint32_t>(ExpertPoolStatus::InvalidRequest);
+                if (!expert_pool_detail::send_all(cfd, &resp, sizeof(resp), &stop_flag_)) break;
+                continue;
+            }
+
+            out_buf.resize(act_elems);
+            bool ok = eval_fn_(
+                req.layer_idx,
+                static_cast<int>(req.T),
+                static_cast<int>(req.K),
+                act_buf.data(),
+                ids_buf.data(),
+                wts_buf.data(),
+                out_buf.data());
+
+            if (!ok) {
+                resp.status = static_cast<uint32_t>(ExpertPoolStatus::BackendError);
+                if (!expert_pool_detail::send_all(cfd, &resp, sizeof(resp), &stop_flag_)) break;
+                continue;
+            }
+
+            resp.status = static_cast<uint32_t>(ExpertPoolStatus::Ok);
+            if (!expert_pool_detail::send_all(cfd, &resp, sizeof(resp), &stop_flag_)) break;
+            if (!expert_pool_detail::send_all(cfd, out_buf.data(), act_elems * sizeof(uint16_t), &stop_flag_)) break;
+        }
+
+        remove_client_fd(cfd);
+        expert_pool_detail::shutdown_and_close(cfd);
+    }
+};
+
+class ExpertPoolClient {
+public:
+    explicit ExpertPoolClient(ExpertPoolClientConfig cfg) : cfg_(std::move(cfg)) {}
+
+    ~ExpertPoolClient() {
+        stop();
+    }
+
+    ExpertPoolClient(const ExpertPoolClient&) = delete;
+    ExpertPoolClient& operator=(const ExpertPoolClient&) = delete;
+
+    bool add_peer(const std::string& host_port) {
+        std::string host;
+        uint16_t port = 0;
+        if (!expert_pool_detail::parse_host_port(host_port, host, port)) return false;
+
+        socket_t fd = expert_pool_detail::connect_tcp_with_timeout(host, port, cfg_.connect_timeout_ms, &stop_flag_);
+        if (fd == kInvalidSocket) return false;
+
+        ExpertPoolHandshake hs{};
+        if (!read_and_validate_handshake(fd, hs)) {
+            expert_pool_detail::shutdown_and_close(fd);
+            return false;
+        }
+
+        auto peer = std::make_unique<PeerState>();
+        peer->host = host;
+        peer->port = port;
+        peer->fd = fd;
+        peer->layer_start = hs.layer_start;
+        peer->layer_end = hs.layer_end;
+        peer->connected.store(true, std::memory_order_release);
+        peer->degraded.store(false, std::memory_order_release);
+
+        PeerState* peer_ptr = peer.get();
+        {
+            std::lock_guard<std::mutex> lk(peers_mu_);
+            peers_.push_back(std::move(peer));
+        }
+        peer_ptr->worker = std::thread([this, peer_ptr]() { peer_worker_loop(peer_ptr); });
+        return true;
+    }
+
+    void stop() {
+        stop_flag_.store(true, std::memory_order_release);
+        std::vector<PeerState*> raw_peers;
+        {
+            std::lock_guard<std::mutex> lk(peers_mu_);
+            for (auto& p : peers_) raw_peers.push_back(p.get());
+        }
+        for (PeerState* p : raw_peers) {
+            {
+                std::lock_guard<std::mutex> lk(p->mu);
+                if (p->fd != kInvalidSocket) {
+                    expert_pool_detail::shutdown_only(p->fd);
+                }
+            }
+            p->cv.notify_all();
+        }
+        for (PeerState* p : raw_peers) {
+            if (p->worker.joinable()) p->worker.join();
+            std::lock_guard<std::mutex> lk(p->mu);
+            if (p->fd != kInvalidSocket) {
+                ink::win32::close_socket(p->fd);
+                p->fd = kInvalidSocket;
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(pending_mu_);
+            for (auto& kv : pending_) {
+                kv.second->done = true;
+                kv.second->ok = false;
+            }
+        }
+        pending_cv_.notify_all();
+    }
+
+    bool has_peer_for_layer(int layer_idx) const {
+        std::lock_guard<std::mutex> lk(peers_mu_);
+        for (const auto& p : peers_) {
+            if (p->connected.load(std::memory_order_acquire) &&
+                !p->degraded.load(std::memory_order_acquire) &&
+                layer_idx >= p->layer_start && layer_idx <= p->layer_end) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    uint64_t submit_async(
+        int layer_idx,
+        int T,
+        int K,
+        const uint16_t* act_bf16,
+        const int32_t* ids,
+        const float* weights) {
+        if (stop_flag_.load(std::memory_order_acquire)) return 0u;
+        if (T <= 0 || static_cast<uint32_t>(T) > kExpertPoolMaxTokens ||
+            K <= 0 || static_cast<uint32_t>(K) > kExpertPoolMaxTopK ||
+            !act_bf16 || !ids || !weights) {
+            return 0u;
+        }
+
+        PeerState* chosen = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(peers_mu_);
+            for (const auto& p : peers_) {
+                if (p->connected.load(std::memory_order_acquire) &&
+                    !p->degraded.load(std::memory_order_acquire) &&
+                    layer_idx >= p->layer_start && layer_idx <= p->layer_end) {
+                    chosen = p.get();
+                    break;
+                }
+            }
+        }
+        if (!chosen) return 0u;
+
+        const uint64_t seq = next_seq_.fetch_add(1u, std::memory_order_relaxed);
+        const size_t act_elems = static_cast<size_t>(T) * static_cast<size_t>(cfg_.hidden_dim);
+        const size_t route_elems = static_cast<size_t>(T) * static_cast<size_t>(K);
+
+        auto entry = std::make_shared<PendingRpc>();
+        entry->seq = seq;
+        entry->expected_elems = act_elems;
+        entry->peer = chosen;
+        entry->recv_timeout_ms.store(std::max(2000, cfg_.default_deadline_ms + 500), std::memory_order_release);
+
+        PeerJob job{};
+        job.seq = seq;
+        job.layer_idx = layer_idx;
+        job.T = static_cast<uint32_t>(T);
+        job.K = static_cast<uint32_t>(K);
+        job.act_bf16.assign(act_bf16, act_bf16 + act_elems);
+        job.ids.assign(ids, ids + route_elems);
+        job.weights.assign(weights, weights + route_elems);
+        job.pending = entry;
+
+        {
+            std::lock_guard<std::mutex> lk(pending_mu_);
+            pending_[seq] = entry;
+        }
+        {
+            std::lock_guard<std::mutex> lk(chosen->mu);
+            chosen->queue.push_back(std::move(job));
+        }
+        chosen->cv.notify_one();
+        return seq;
+    }
+
+    bool await_or_fallback(uint64_t seq, uint16_t* out_bf16, int deadline_ms = -1) {
+        if (seq == 0u || !out_bf16) {
+            local_fallbacks_.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+        const int eff_deadline = (deadline_ms > 0) ? deadline_ms : cfg_.default_deadline_ms;
+        const auto t0 = std::chrono::steady_clock::now();
+
+        std::shared_ptr<PendingRpc> entry;
+        {
+            std::unique_lock<std::mutex> lk(pending_mu_);
+            auto it = pending_.find(seq);
+            if (it == pending_.end()) {
+                local_fallbacks_.fetch_add(1u, std::memory_order_relaxed);
+                return false;
+            }
+            entry = it->second;
+            int desired_recv_ms = std::max(2000, eff_deadline + 500);
+            int cur_recv_ms = entry->recv_timeout_ms.load(std::memory_order_acquire);
+            while (desired_recv_ms > cur_recv_ms &&
+                   !entry->recv_timeout_ms.compare_exchange_weak(cur_recv_ms, desired_recv_ms, std::memory_order_acq_rel)) {
+            }
+            bool finished = pending_cv_.wait_for(
+                lk,
+                std::chrono::milliseconds(eff_deadline),
+                [&]() { return entry->done; });
+
+            double wait_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t0).count();
+            update_wait_ema_locked(wait_ms);
+
+            if (!finished) {
+                entry->fenced = true;
+                if (entry->peer) {
+                    entry->peer->degraded.store(true, std::memory_order_release);
+                }
+                timeouts_.fetch_add(1u, std::memory_order_relaxed);
+                local_fallbacks_.fetch_add(1u, std::memory_order_relaxed);
+                return false;
+            }
+
+            pending_.erase(seq);
+            if (!entry->ok || entry->out_bf16.size() != entry->expected_elems) {
+                local_fallbacks_.fetch_add(1u, std::memory_order_relaxed);
+                return false;
+            }
+        }
+
+        std::memcpy(out_bf16, entry->out_bf16.data(), entry->expected_elems * sizeof(uint16_t));
+        remote_hits_.fetch_add(1u, std::memory_order_relaxed);
+        return true;
+    }
+
+    ExpertPoolTelemetry stats() const {
+        ExpertPoolTelemetry t{};
+        t.remote_hits = remote_hits_.load(std::memory_order_relaxed);
+        t.local_fallbacks = local_fallbacks_.load(std::memory_order_relaxed);
+        t.timeouts = timeouts_.load(std::memory_order_relaxed);
+        t.reconnects = reconnects_.load(std::memory_order_relaxed);
+        t.late_replies_dropped = late_replies_dropped_.load(std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lk(pending_mu_);
+            t.exposed_wait_ms_ema = exposed_wait_ms_ema_;
+        }
+        return t;
+    }
+
+    int default_deadline_ms() const { return cfg_.default_deadline_ms; }
+
+private:
+    struct PeerState;
+
+    struct PendingRpc {
+        uint64_t seq = 0;
+        size_t expected_elems = 0;
+        PeerState* peer = nullptr;
+        std::atomic<int> recv_timeout_ms{2000};
+        bool done = false;
+        bool ok = false;
+        bool fenced = false;
+        std::vector<uint16_t> out_bf16;
+    };
+
+    struct PeerJob {
+        uint64_t seq = 0;
+        int layer_idx = 0;
+        uint32_t T = 0;
+        uint32_t K = 0;
+        std::vector<uint16_t> act_bf16;
+        std::vector<int32_t> ids;
+        std::vector<float> weights;
+        std::shared_ptr<PendingRpc> pending;
+    };
+
+    struct PeerState {
+        std::string host;
+        uint16_t port = 0;
+        int32_t layer_start = 0;
+        int32_t layer_end = 0;
+        socket_t fd = kInvalidSocket;
+        std::atomic<bool> connected{false};
+        std::atomic<bool> degraded{false};
+        std::mutex mu;
+        std::condition_variable cv;
+        std::deque<PeerJob> queue;
+        std::thread worker;
+    };
+
+    ExpertPoolClientConfig cfg_;
+    std::atomic<bool> stop_flag_{false};
+    std::atomic<uint64_t> next_seq_{1u};
+
+    mutable std::mutex peers_mu_;
+    std::vector<std::unique_ptr<PeerState>> peers_;
+
+    mutable std::mutex pending_mu_;
+    std::condition_variable pending_cv_;
+    std::unordered_map<uint64_t, std::shared_ptr<PendingRpc>> pending_;
+    double exposed_wait_ms_ema_ = 0.0;
+    bool ema_initialized_ = false;
+
+    std::atomic<uint64_t> remote_hits_{0};
+    std::atomic<uint64_t> local_fallbacks_{0};
+    std::atomic<uint64_t> timeouts_{0};
+    std::atomic<uint64_t> reconnects_{0};
+    std::atomic<uint64_t> late_replies_dropped_{0};
+
+    void update_wait_ema_locked(double ms) {
+        if (!ema_initialized_) {
+            exposed_wait_ms_ema_ = ms;
+            ema_initialized_ = true;
+        } else {
+            exposed_wait_ms_ema_ = 0.2 * ms + 0.8 * exposed_wait_ms_ema_;
+        }
+    }
+
+    bool read_and_validate_handshake(socket_t fd, ExpertPoolHandshake& hs) {
+        if (!expert_pool_detail::recv_all_poll(fd, &hs, sizeof(hs), &stop_flag_, cfg_.connect_timeout_ms)) {
+            return false;
+        }
+        if (hs.magic != kExpertPoolMagic || hs.protocol_version != kExpertPoolProtocolVersion) return false;
+        if (hs.weight_digest_u64 != cfg_.weight_digest_u64) return false;
+        if (hs.hidden_dim != cfg_.hidden_dim || hs.num_experts != cfg_.num_experts) return false;
+        if (hs.layer_start < 0 || hs.layer_end < hs.layer_start) return false;
+        if (!cfg_.quant_format.empty()) {
+            hs.quant_format[sizeof(hs.quant_format) - 1] = '\0';
+            if (cfg_.quant_format != std::string(hs.quant_format)) return false;
+        }
+        return true;
+    }
+
+    void fail_rpc(uint64_t seq) {
+        std::lock_guard<std::mutex> lk(pending_mu_);
+        auto it = pending_.find(seq);
+        if (it == pending_.end()) return;
+        if (it->second->fenced) {
+            pending_.erase(it);
+            return;
+        }
+        it->second->done = true;
+        it->second->ok = false;
+        pending_cv_.notify_all();
+    }
+
+    void complete_rpc(uint64_t seq, bool ok, std::vector<uint16_t>&& out) {
+        std::lock_guard<std::mutex> lk(pending_mu_);
+        auto it = pending_.find(seq);
+        if (it == pending_.end()) return;
+        if (it->second->fenced) {
+            late_replies_dropped_.fetch_add(1u, std::memory_order_relaxed);
+            if (it->second->peer) {
+                it->second->peer->degraded.store(false, std::memory_order_release);
+            }
+            pending_.erase(it);
+            return;
+        }
+        it->second->out_bf16 = std::move(out);
+        it->second->ok = ok;
+        it->second->done = true;
+        pending_cv_.notify_all();
+    }
+
+    void fail_all_queued(PeerState* peer) {
+        std::deque<PeerJob> dropped;
+        {
+            std::lock_guard<std::mutex> lk(peer->mu);
+            dropped.swap(peer->queue);
+        }
+        for (const auto& j : dropped) {
+            fail_rpc(j.seq);
+        }
+    }
+
+    void sleep_interruptible_ms(int ms) {
+        int rem = ms;
+        while (rem > 0 && !stop_flag_.load(std::memory_order_acquire)) {
+            int step = std::min(rem, 10);
+            std::this_thread::sleep_for(std::chrono::milliseconds(step));
+            rem -= step;
+        }
+    }
+
+    void peer_worker_loop(PeerState* peer) {
+        int backoff_ms = std::max(10, cfg_.reconnect_initial_ms);
+
+        while (!stop_flag_.load(std::memory_order_acquire)) {
+            if (!peer->connected.load(std::memory_order_acquire)) {
+                sleep_interruptible_ms(backoff_ms);
+                if (stop_flag_.load(std::memory_order_acquire)) break;
+
+                socket_t nfd = expert_pool_detail::connect_tcp_with_timeout(
+                    peer->host, peer->port, cfg_.connect_timeout_ms, &stop_flag_);
+                if (nfd != kInvalidSocket) {
+                    ExpertPoolHandshake hs{};
+                    if (read_and_validate_handshake(nfd, hs)) {
+                        {
+                            std::lock_guard<std::mutex> plk(peers_mu_);
+                            peer->layer_start = hs.layer_start;
+                            peer->layer_end = hs.layer_end;
+                        }
+                        {
+                            std::lock_guard<std::mutex> lk(peer->mu);
+                            peer->fd = nfd;
+                        }
+                        peer->degraded.store(false, std::memory_order_release);
+                        peer->connected.store(true, std::memory_order_release);
+                        reconnects_.fetch_add(1u, std::memory_order_relaxed);
+                        backoff_ms = std::max(10, cfg_.reconnect_initial_ms);
+                        continue;
+                    }
+                    expert_pool_detail::shutdown_and_close(nfd);
+                }
+                backoff_ms = std::min(std::max(backoff_ms * 2, 10), std::max(cfg_.reconnect_max_ms, backoff_ms));
+                continue;
+            }
+
+            PeerJob job{};
+            {
+                std::unique_lock<std::mutex> lk(peer->mu);
+                peer->cv.wait_for(lk, std::chrono::milliseconds(25), [&]() {
+                    return stop_flag_.load(std::memory_order_acquire) || !peer->queue.empty();
+                });
+                if (stop_flag_.load(std::memory_order_acquire)) break;
+                if (peer->queue.empty()) continue;
+                job = std::move(peer->queue.front());
+                peer->queue.pop_front();
+            }
+
+            socket_t fd = kInvalidSocket;
+            {
+                std::lock_guard<std::mutex> lk(peer->mu);
+                fd = peer->fd;
+            }
+
+            ExpertPoolRpcRequestHeader req{};
+            req.request_seq = job.seq;
+            req.layer_idx = job.layer_idx;
+            req.T = job.T;
+            req.K = job.K;
+            req.weight_digest_tag = cfg_.weight_digest_u64;
+
+            const std::atomic<int>* dyn_timeout = job.pending ? &job.pending->recv_timeout_ms : nullptr;
+            bool io_ok = (fd != kInvalidSocket) &&
+                         expert_pool_detail::send_all_poll_dynamic(fd, &req, sizeof(req), &stop_flag_, dyn_timeout) &&
+                         expert_pool_detail::send_all_poll_dynamic(fd, job.act_bf16.data(), job.act_bf16.size() * sizeof(uint16_t), &stop_flag_, dyn_timeout) &&
+                         expert_pool_detail::send_all_poll_dynamic(fd, job.ids.data(), job.ids.size() * sizeof(int32_t), &stop_flag_, dyn_timeout) &&
+                         expert_pool_detail::send_all_poll_dynamic(fd, job.weights.data(), job.weights.size() * sizeof(float), &stop_flag_, dyn_timeout);
+
+            ExpertPoolRpcResponseHeader resp{};
+            std::vector<uint16_t> out_buf;
+            if (io_ok) {
+                io_ok = expert_pool_detail::recv_all_poll_dynamic(fd, &resp, sizeof(resp), &stop_flag_, dyn_timeout);
+            }
+            if (io_ok) {
+                if (resp.request_seq != job.seq) {
+                    io_ok = false;
+                } else if (resp.status == static_cast<uint32_t>(ExpertPoolStatus::Ok)) {
+                    if (resp.T != job.T || resp.hidden_dim != cfg_.hidden_dim) {
+                        io_ok = false;
+                    } else {
+                        out_buf.resize(static_cast<size_t>(resp.T) * static_cast<size_t>(resp.hidden_dim));
+                        io_ok = expert_pool_detail::recv_all_poll_dynamic(
+                            fd, out_buf.data(), out_buf.size() * sizeof(uint16_t), &stop_flag_, dyn_timeout);
+                    }
+                } else {
+                    complete_rpc(job.seq, false, {});
+                    continue;
+                }
+            }
+
+            if (io_ok) {
+                complete_rpc(job.seq, true, std::move(out_buf));
+            } else {
+                peer->connected.store(false, std::memory_order_release);
+                peer->degraded.store(true, std::memory_order_release);
+                {
+                    std::lock_guard<std::mutex> lk(peer->mu);
+                    if (peer->fd != kInvalidSocket) {
+                        expert_pool_detail::shutdown_and_close(peer->fd);
+                        peer->fd = kInvalidSocket;
+                    }
+                }
+                fail_rpc(job.seq);
+                fail_all_queued(peer);
+            }
+        }
+    }
+};
+
+}

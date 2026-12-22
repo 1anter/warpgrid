@@ -119,6 +119,7 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "../src/ds_slot_state_format.hpp"
 #include "../src/csa2_paged_pool.hpp"
 #include "../src/csa2_indexer_tile.hpp"
+#include "../src/expert_pool.hpp"
 #include "models/inkling/config.hpp"
 #include "models/qwen4/config.hpp"
 #include "models/qwen4/rocm/cold_moe_offload.hpp"
@@ -32777,6 +32778,371 @@ int main(int argc, char** argv) {
         EXPECT_EQ(tight.batch_size, 16);
         EXPECT_TRUE(tight.total_rows <= 24);
         EXPECT_TRUE(tight.any_speculating);
+    });
+    run_test("expert_pool_parse_layer_range_and_digest", []() {
+        int s = -1, e = -1;
+        EXPECT_TRUE(ink::parse_expert_pool_layer_range("0-15", s, e));
+        EXPECT_EQ(s, 0);
+        EXPECT_EQ(e, 15);
+        EXPECT_TRUE(ink::parse_expert_pool_layer_range("7", s, e));
+        EXPECT_EQ(s, 7);
+        EXPECT_EQ(e, 7);
+        EXPECT_TRUE(!ink::parse_expert_pool_layer_range("", s, e));
+        EXPECT_TRUE(!ink::parse_expert_pool_layer_range("10-5", s, e));
+        EXPECT_TRUE(!ink::parse_expert_pool_layer_range("-1-4", s, e));
+        EXPECT_TRUE(!ink::parse_expert_pool_layer_range("abc", s, e));
+        uint64_t d1 = ink::compute_expert_pool_weight_digest("", 1536, 128, "exl3");
+        uint64_t d2 = ink::compute_expert_pool_weight_digest("", 1536, 128, "exl3");
+        uint64_t d3 = ink::compute_expert_pool_weight_digest("", 1536, 128, "mxfp4");
+        EXPECT_EQ(d1, d2);
+        EXPECT_TRUE(d1 != d3);
+
+        namespace fs = std::filesystem;
+        fs::path tmp_base = fs::temp_directory_path() / ("wg_ep_digest_" + std::to_string(::getpid()));
+        fs::path dir_a = tmp_base / "a";
+        fs::path dir_b = tmp_base / "b";
+        std::error_code ec;
+        fs::remove_all(tmp_base, ec);
+        fs::create_directories(dir_a, ec);
+        fs::create_directories(dir_b, ec);
+        auto write_ckpt = [](const fs::path& dir, uint8_t fill_byte) {
+            {
+                std::ofstream f(dir / "config.json", std::ios::binary);
+                f << "{\"hidden_size\":1536}";
+            }
+            {
+                std::ofstream f(dir / "model.safetensors.index.json", std::ios::binary);
+                f << "{\"weight_map\":{\"w\":\"model.safetensors\"}}";
+            }
+            {
+                std::ofstream f(dir / "model.safetensors", std::ios::binary);
+                std::string hdr = "{\"w\":{\"dtype\":\"BF16\",\"shape\":[4],\"data_offsets\":[0,8]}}";
+                uint64_t hlen = hdr.size();
+                f.write(reinterpret_cast<const char*>(&hlen), sizeof(hlen));
+                f.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+                uint8_t payload[8];
+                std::memset(payload, fill_byte, sizeof(payload));
+                f.write(reinterpret_cast<const char*>(payload), sizeof(payload));
+            }
+        };
+        write_ckpt(dir_a, 0x11u);
+        write_ckpt(dir_b, 0x22u);
+        uint64_t da = ink::compute_expert_pool_weight_digest(dir_a.string(), 1536, 128, "exl3");
+        uint64_t db = ink::compute_expert_pool_weight_digest(dir_b.string(), 1536, 128, "exl3");
+        EXPECT_TRUE(da != db);
+        fs::remove_all(tmp_base, ec);
+    });
+    run_test("expert_pool_loopback_parity_t1_and_t8", []() {
+        const uint64_t digest = 0xA1B2C3D4E5F60718ULL;
+        const int D = 64;
+        const int E = 16;
+        const int K = 4;
+        auto mock_eval = [](int layer_idx, int T, int K_in, const uint16_t* act, const int32_t* ids, const float* wts, uint16_t* out) -> bool {
+            for (int t = 0; t < T; ++t) {
+                for (int d = 0; d < D; ++d) {
+                    float x = ink::nemochonk_bf16_to_f32(act[(size_t)t * (size_t)D + (size_t)d]);
+                    float acc = 0.0f;
+                    for (int k = 0; k < K_in; ++k) {
+                        int eid = ids[(size_t)t * (size_t)K_in + (size_t)k];
+                        float w = wts[(size_t)t * (size_t)K_in + (size_t)k];
+                        float scale = 1.0f + 0.01f * (float)(layer_idx + 1) + 0.003f * (float)(eid + 1);
+                        acc += w * (x * scale + 0.001f * (float)((d + eid) & 7));
+                    }
+                    out[(size_t)t * (size_t)D + (size_t)d] = ink::nemochonk_f32_to_bf16_rn(acc);
+                }
+            }
+            return true;
+        };
+
+        ink::ExpertPoolServerConfig scfg;
+        scfg.bind_host = "127.0.0.1";
+        scfg.port = 0;
+        scfg.weight_digest_u64 = digest;
+        scfg.hidden_dim = (uint32_t)D;
+        scfg.num_experts = (uint32_t)E;
+        scfg.layer_start = 0;
+        scfg.layer_end = 15;
+        scfg.quant_format = "exl3";
+
+        ink::ExpertPoolServer server(scfg, mock_eval);
+        EXPECT_TRUE(server.start());
+        const uint16_t port = server.bound_port();
+        EXPECT_TRUE(port > 0);
+
+        ink::ExpertPoolClientConfig ccfg;
+        ccfg.weight_digest_u64 = digest;
+        ccfg.hidden_dim = (uint32_t)D;
+        ccfg.num_experts = (uint32_t)E;
+        ccfg.quant_format = "exl3";
+        ccfg.default_deadline_ms = 500;
+
+        ink::ExpertPoolClient client(ccfg);
+        EXPECT_TRUE(client.add_peer("127.0.0.1:" + std::to_string(port)));
+        EXPECT_TRUE(client.has_peer_for_layer(0));
+        EXPECT_TRUE(client.has_peer_for_layer(15));
+        EXPECT_TRUE(!client.has_peer_for_layer(16));
+
+        for (int T : {1, 8}) {
+            std::vector<uint16_t> act((size_t)T * (size_t)D);
+            std::vector<int32_t> ids((size_t)T * (size_t)K);
+            std::vector<float> wts((size_t)T * (size_t)K);
+            for (int t = 0; t < T; ++t) {
+                for (int d = 0; d < D; ++d) {
+                    act[(size_t)t * (size_t)D + (size_t)d] = ink::nemochonk_f32_to_bf16_rn(0.1f * (float)(t + 1) - 0.02f * (float)(d % 11));
+                }
+                for (int k = 0; k < K; ++k) {
+                    ids[(size_t)t * (size_t)K + (size_t)k] = (t * 3 + k * 5) % E;
+                    wts[(size_t)t * (size_t)K + (size_t)k] = 0.25f;
+                }
+            }
+            const int layer = (T == 1) ? 3 : 11;
+            std::vector<uint16_t> ref_out((size_t)T * (size_t)D, 0u);
+            mock_eval(layer, T, K, act.data(), ids.data(), wts.data(), ref_out.data());
+
+            uint64_t seq = client.submit_async(layer, T, K, act.data(), ids.data(), wts.data());
+            EXPECT_TRUE(seq != 0u);
+            std::vector<uint16_t> remote_out((size_t)T * (size_t)D, 0u);
+            EXPECT_TRUE(client.await_or_fallback(seq, remote_out.data(), 500));
+            for (size_t idx = 0; idx < ref_out.size(); ++idx) {
+                EXPECT_EQ(remote_out[idx], ref_out[idx]);
+            }
+        }
+
+        auto st = client.stats();
+        EXPECT_EQ(st.remote_hits, 2u);
+        EXPECT_EQ(st.local_fallbacks, 0u);
+        EXPECT_EQ(st.timeouts, 0u);
+        EXPECT_TRUE(st.exposed_wait_ms_ema >= 0.0);
+
+        client.stop();
+        server.stop();
+    });
+    run_test("expert_pool_weight_digest_and_dim_mismatch_rejected", []() {
+        ink::ExpertPoolServerConfig scfg;
+        scfg.bind_host = "127.0.0.1";
+        scfg.port = 0;
+        scfg.weight_digest_u64 = 0x1122334455667788ULL;
+        scfg.hidden_dim = 64;
+        scfg.num_experts = 16;
+        scfg.layer_start = 0;
+        scfg.layer_end = 7;
+        scfg.quant_format = "exl3";
+
+        ink::ExpertPoolServer server(scfg, [](int, int T, int, const uint16_t* act, const int32_t*, const float*, uint16_t* out) {
+            std::memcpy(out, act, (size_t)T * 64u * sizeof(uint16_t));
+            return true;
+        });
+        EXPECT_TRUE(server.start());
+        const std::string addr = "127.0.0.1:" + std::to_string(server.bound_port());
+
+        {
+            ink::ExpertPoolClientConfig ccfg;
+            ccfg.weight_digest_u64 = 0x9988776655443322ULL;
+            ccfg.hidden_dim = 64;
+            ccfg.num_experts = 16;
+            ccfg.quant_format = "exl3";
+            ink::ExpertPoolClient client(ccfg);
+            EXPECT_TRUE(!client.add_peer(addr));
+            EXPECT_TRUE(!client.has_peer_for_layer(0));
+            client.stop();
+        }
+        {
+            ink::ExpertPoolClientConfig ccfg;
+            ccfg.weight_digest_u64 = scfg.weight_digest_u64;
+            ccfg.hidden_dim = 128;
+            ccfg.num_experts = 16;
+            ccfg.quant_format = "exl3";
+            ink::ExpertPoolClient client(ccfg);
+            EXPECT_TRUE(!client.add_peer(addr));
+            EXPECT_TRUE(!client.has_peer_for_layer(0));
+            client.stop();
+        }
+        {
+            ink::ExpertPoolClientConfig ccfg;
+            ccfg.weight_digest_u64 = scfg.weight_digest_u64;
+            ccfg.hidden_dim = 64;
+            ccfg.num_experts = 32;
+            ccfg.quant_format = "exl3";
+            ink::ExpertPoolClient client(ccfg);
+            EXPECT_TRUE(!client.add_peer(addr));
+            EXPECT_TRUE(!client.has_peer_for_layer(0));
+            client.stop();
+        }
+        server.stop();
+    });
+    run_test("expert_pool_mid_stream_disconnect_and_late_reply_fencing", []() {
+        const uint64_t digest = 0xDEADBEEFCAFEBABEULL;
+        const int D = 32;
+        const int E = 8;
+        const int K = 2;
+        std::atomic<int> mode{0};
+        std::atomic<bool> in_eval{false};
+
+        ink::ExpertPoolServerConfig scfg;
+        scfg.bind_host = "127.0.0.1";
+        scfg.port = 0;
+        scfg.weight_digest_u64 = digest;
+        scfg.hidden_dim = (uint32_t)D;
+        scfg.num_experts = (uint32_t)E;
+        scfg.layer_start = 0;
+        scfg.layer_end = 7;
+        scfg.quant_format = "exl3";
+
+        ink::ExpertPoolServer server(scfg, [&](int, int T, int, const uint16_t* act, const int32_t*, const float*, uint16_t* out) {
+            int m = mode.load();
+            if (m == 1) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(80));
+            } else if (m == 2) {
+                in_eval.store(true);
+                std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            }
+            for (int i = 0; i < T * D; ++i) out[i] = act[i];
+            return true;
+        });
+        EXPECT_TRUE(server.start());
+        const std::string addr = "127.0.0.1:" + std::to_string(server.bound_port());
+
+        ink::ExpertPoolClientConfig ccfg;
+        ccfg.weight_digest_u64 = digest;
+        ccfg.hidden_dim = (uint32_t)D;
+        ccfg.num_experts = (uint32_t)E;
+        ccfg.quant_format = "exl3";
+        ccfg.reconnect_initial_ms = 25;
+        ccfg.reconnect_max_ms = 100;
+
+        ink::ExpertPoolClient client(ccfg);
+        EXPECT_TRUE(client.add_peer(addr));
+
+        std::vector<uint16_t> act((size_t)D, ink::nemochonk_f32_to_bf16_rn(1.5f));
+        std::vector<int32_t> ids = {1, 3};
+        std::vector<float> wts = {0.5f, 0.5f};
+
+        mode.store(1);
+        uint64_t slow_seq = client.submit_async(0, 1, K, act.data(), ids.data(), wts.data());
+        EXPECT_TRUE(slow_seq != 0u);
+        std::vector<uint16_t> sentinel_out((size_t)D, 0x5A5Au);
+        EXPECT_TRUE(!client.await_or_fallback(slow_seq, sentinel_out.data(), 10));
+        std::this_thread::sleep_for(std::chrono::milliseconds(120));
+        for (uint16_t v : sentinel_out) EXPECT_EQ(v, 0x5A5Au);
+        auto st1 = client.stats();
+        EXPECT_TRUE(st1.timeouts >= 1u);
+        EXPECT_TRUE(st1.local_fallbacks >= 1u);
+        EXPECT_TRUE(st1.late_replies_dropped >= 1u);
+
+        mode.store(0);
+        for (int i = 0; i < 40 && !client.has_peer_for_layer(0); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        EXPECT_TRUE(client.has_peer_for_layer(0));
+
+        mode.store(2);
+        in_eval.store(false);
+        uint64_t disc_seq = client.submit_async(0, 1, K, act.data(), ids.data(), wts.data());
+        EXPECT_TRUE(disc_seq != 0u);
+        for (int i = 0; i < 50 && !in_eval.load(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        server.stop();
+        std::vector<uint16_t> out_after_disc((size_t)D, 0x3C3Cu);
+        EXPECT_TRUE(!client.await_or_fallback(disc_seq, out_after_disc.data(), 500));
+        for (uint16_t v : out_after_disc) EXPECT_EQ(v, 0x3C3Cu);
+        auto st2 = client.stats();
+        EXPECT_TRUE(st2.local_fallbacks >= 2u);
+
+        client.stop();
+    });
+    run_test("expert_pool_hot_plug_reconnect_and_multi_peer_routing", []() {
+        const uint64_t digest = 0x0102030405060708ULL;
+        const int D = 32;
+        const int E = 8;
+        const int K = 2;
+        auto eval_a = [](int layer_idx, int T, int, const uint16_t* act, const int32_t*, const float*, uint16_t* out) {
+            for (int i = 0; i < T * D; ++i) {
+                float v = ink::nemochonk_bf16_to_f32(act[i]) + (float)(layer_idx + 1);
+                out[i] = ink::nemochonk_f32_to_bf16_rn(v);
+            }
+            return true;
+        };
+        auto eval_b = [](int layer_idx, int T, int, const uint16_t* act, const int32_t*, const float*, uint16_t* out) {
+            for (int i = 0; i < T * D; ++i) {
+                float v = ink::nemochonk_bf16_to_f32(act[i]) + 100.0f + (float)layer_idx;
+                out[i] = ink::nemochonk_f32_to_bf16_rn(v);
+            }
+            return true;
+        };
+
+        ink::ExpertPoolServerConfig scfg_a;
+        scfg_a.bind_host = "127.0.0.1";
+        scfg_a.port = 0;
+        scfg_a.weight_digest_u64 = digest;
+        scfg_a.hidden_dim = (uint32_t)D;
+        scfg_a.num_experts = (uint32_t)E;
+        scfg_a.layer_start = 0;
+        scfg_a.layer_end = 7;
+        scfg_a.quant_format = "exl3";
+
+        ink::ExpertPoolServerConfig scfg_b = scfg_a;
+        scfg_b.layer_start = 8;
+        scfg_b.layer_end = 15;
+
+        auto server_a = std::make_unique<ink::ExpertPoolServer>(scfg_a, eval_a);
+        ink::ExpertPoolServer server_b(scfg_b, eval_b);
+        EXPECT_TRUE(server_a->start());
+        EXPECT_TRUE(server_b.start());
+        const uint16_t port_a = server_a->bound_port();
+        const uint16_t port_b = server_b.bound_port();
+
+        ink::ExpertPoolClientConfig ccfg;
+        ccfg.weight_digest_u64 = digest;
+        ccfg.hidden_dim = (uint32_t)D;
+        ccfg.num_experts = (uint32_t)E;
+        ccfg.quant_format = "exl3";
+        ccfg.reconnect_initial_ms = 20;
+        ccfg.reconnect_max_ms = 80;
+
+        ink::ExpertPoolClient client(ccfg);
+        EXPECT_TRUE(client.add_peer("127.0.0.1:" + std::to_string(port_a)));
+        EXPECT_TRUE(client.add_peer("127.0.0.1:" + std::to_string(port_b)));
+
+        std::vector<uint16_t> act((size_t)D, ink::nemochonk_f32_to_bf16_rn(2.0f));
+        std::vector<int32_t> ids = {0, 1};
+        std::vector<float> wts = {0.5f, 0.5f};
+        std::vector<uint16_t> out((size_t)D, 0u);
+
+        uint64_t s1 = client.submit_async(2, 1, K, act.data(), ids.data(), wts.data());
+        EXPECT_TRUE(client.await_or_fallback(s1, out.data(), 500));
+        EXPECT_EQ(out[0], ink::nemochonk_f32_to_bf16_rn(5.0f));
+
+        uint64_t s2 = client.submit_async(12, 1, K, act.data(), ids.data(), wts.data());
+        EXPECT_TRUE(client.await_or_fallback(s2, out.data(), 500));
+        EXPECT_EQ(out[0], ink::nemochonk_f32_to_bf16_rn(114.0f));
+
+        server_a->stop();
+        server_a.reset();
+
+        uint64_t s_down = client.submit_async(2, 1, K, act.data(), ids.data(), wts.data());
+        EXPECT_TRUE(!client.await_or_fallback(s_down, out.data(), 200));
+        EXPECT_TRUE(client.stats().local_fallbacks >= 1u);
+
+        scfg_a.port = port_a;
+        server_a = std::make_unique<ink::ExpertPoolServer>(scfg_a, eval_a);
+        EXPECT_TRUE(server_a->start());
+
+        for (int i = 0; i < 80 && !client.has_peer_for_layer(2); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        EXPECT_TRUE(client.has_peer_for_layer(2));
+        EXPECT_TRUE(client.stats().reconnects >= 1u);
+
+        uint64_t s3 = client.submit_async(2, 1, K, act.data(), ids.data(), wts.data());
+        EXPECT_TRUE(s3 != 0u);
+        EXPECT_TRUE(client.await_or_fallback(s3, out.data(), 500));
+        EXPECT_EQ(out[0], ink::nemochonk_f32_to_bf16_rn(5.0f));
+        EXPECT_EQ(client.stats().remote_hits, 3u);
+
+        client.stop();
+        server_a->stop();
+        server_b.stop();
     });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());

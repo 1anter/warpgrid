@@ -1,4 +1,5 @@
 #pragma once
+#include "expert_pool.hpp"
 #include "model_backend.hpp"
 #include "models/nemochonk/config.hpp"
 #include "models/nemochonk/rocm/dflash2.hpp"
@@ -12,6 +13,7 @@
 #include <hip/hip_runtime.h>
 #include <hipblas/hipblas.h>
 #include <cstdint>
+#include <mutex>
 #include <random>
 #include <string>
 #include <unordered_map>
@@ -255,6 +257,8 @@ public:
     int tp_rank = 0;
     std::string tp_master = "127.0.0.1:29500";
     int cold_moe_pct = 0;
+    int expert_bank_layer_start = -1;
+    int expert_bank_layer_end = -1;
     std::string moe_nvme_dir;
     bool fast_fp8 = false;
     bool draft_nvfp4 = false;
@@ -557,8 +561,21 @@ public:
         }
     }
     template <typename... Args> void forward_ragged_prefill_greedy(Args&&...) {}
+    void set_expert_pool(ExpertPoolClient* pool, int deadline_ms = kExpertPoolDefaultDeadlineMs);
+    std::string expert_pool_quant_format() const;
+    bool eval_routed_experts(
+        int block_idx, int T, int K,
+        const uint16_t* h_lat_bf16, const int32_t* h_ids, const float* h_wts,
+        uint16_t* h_out_bf16);
 
 private:
+    ExpertPoolClient* expert_pool_ = nullptr;
+    int expert_pool_deadline_ms_ = kExpertPoolDefaultDeadlineMs;
+    std::vector<uint16_t> h_pool_lat_in_;
+    std::vector<int32_t> h_pool_ids_;
+    std::vector<float> h_pool_wts_;
+    std::vector<uint16_t> h_pool_lat_out_;
+    std::mutex expert_pool_eval_mu_;
     void* gpu_alloc(size_t bytes);
     void gpu_free(void* ptr);
     void maybe_quantize_mtp_mxfp4(NemoChonkLinearWeight& W);
