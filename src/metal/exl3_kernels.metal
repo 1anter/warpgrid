@@ -683,6 +683,38 @@ kernel void exl3_moe_slot_hadamard128_pre_f32_to_f16(
     *reinterpret_cast<device half4*>(xh + off) = half4(half(v0), half(v1), half(v2), half(v3));
 }
 
+kernel void exl3_moe_slot_hadamard128_pre_f32_to_f16_var(
+    device const float* act        [[buffer(0)]],
+    device const half* suh         [[buffer(1)]],
+    device const int* topk_ids     [[buffer(2)]],
+    device half* xh                [[buffer(3)]],
+    constant Exl3MoeParams& p      [[buffer(4)]],
+    device const uint* exp_inter   [[buffer(5)]],
+    device const ulong* exp_ioff   [[buffer(6)]],
+    uint2 tgid                     [[threadgroup_position_in_grid]],
+    uint lane                      [[thread_index_in_simdgroup]])
+{
+    uint blk = tgid.x;
+    uint slot = tgid.y;
+    uint total_slots = p.T * p.top_k;
+    uint k0 = blk * 128u + lane * 4u;
+    if (slot >= total_slots || k0 >= p.K) return;
+    int eid = topk_ids[slot];
+    if (eid < int(p.e_start) || eid >= int(p.e_start + p.e_count)) return;
+    uint le = uint(eid) - p.e_start;
+    uint K_e = exp_inter[le];
+    if (k0 >= K_e) return;
+    ulong off = ulong(slot) * ulong(p.K) + ulong(k0);
+    float4 xv = *reinterpret_cast<device const float4*>(act + off);
+    half4 sv = *reinterpret_cast<device const half4*>(suh + exp_ioff[le] + ulong(k0));
+    float v0 = xv.x * float(sv.x);
+    float v1 = xv.y * float(sv.y);
+    float v2 = xv.z * float(sv.z);
+    float v3 = xv.w * float(sv.w);
+    exl3_fwht128_f4(v0, v1, v2, v3, lane);
+    *reinterpret_cast<device half4*>(xh + off) = half4(half(v0), half(v1), half(v2), half(v3));
+}
+
 kernel void exl3_moe_gemv_from_xh_f16(
     device const half* xh       [[buffer(0)]],
     device const uint* trellis  [[buffer(1)]],
@@ -1133,6 +1165,142 @@ kernel void exl3_moe_gemv_from_xh_f16_clamped_relu2_mixed(
     }
 }
 
+kernel void exl3_moe_gemv_from_xh_f16_var(
+    device const half* xh          [[buffer(0)]],
+    device const uchar* trellis_b  [[buffer(1)]],
+    device const half* svh         [[buffer(2)]],
+    device const int* topk_ids     [[buffer(3)]],
+    device float* y                [[buffer(4)]],
+    constant Exl3MoeParams& p      [[buffer(5)]],
+    device const uchar* exp_bx2    [[buffer(6)]],
+    device const ulong* exp_off    [[buffer(7)]],
+    device const uint* exp_inter   [[buffer(8)]],
+    uint2 tgid                     [[threadgroup_position_in_grid]],
+    uint sg_id                     [[simdgroup_index_in_threadgroup]],
+    uint lane                      [[thread_index_in_simdgroup]])
+{
+    uint n_blk = tgid.x;
+    uint slot = tgid.y;
+    if (slot >= p.T * p.top_k || n_blk * 128u >= p.N) return;
+    int eid = topk_ids[slot];
+    if (eid < int(p.e_start) || eid >= int(p.e_start + p.e_count)) return;
+    uint le = uint(eid) - p.e_start;
+
+    uint bx2 = uint(exp_bx2[le]);
+    uint nwords = bx2 * 4u;
+    uint K_e = exp_inter[le];
+    uint tiles_k = K_e >> 4u;
+    uint tiles_n = p.N >> 4u;
+    uint tn = n_blk * 8u + sg_id;
+    uint c0 = lane >> 2u;
+
+    device const half* xm = xh + ulong(slot) * ulong(p.K);
+    device const uint* tbase = reinterpret_cast<device const uint*>(trellis_b + exp_off[le]);
+    float acc_lo = 0.0f;
+    float acc_hi = 0.0f;
+
+    if (tn < tiles_n) {
+        exl3_gemv_kloop_f16(xm, tbase, tiles_n, tn, 0u, tiles_k, bx2, nwords, lane, acc_lo, acc_hi);
+    }
+
+    acc_lo += simd_shuffle_xor(acc_lo, 1);
+    acc_lo += simd_shuffle_xor(acc_lo, 2);
+    acc_hi += simd_shuffle_xor(acc_hi, 1);
+    acc_hi += simd_shuffle_xor(acc_hi, 2);
+
+    threadgroup float s_yh[128];
+    if ((lane & 3u) == 0u) {
+        s_yh[sg_id * 16u + c0] = acc_lo;
+        s_yh[sg_id * 16u + c0 + 8u] = acc_hi;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg_id == 0u) {
+        uint n0 = n_blk * 128u + lane * 4u;
+        float v0 = s_yh[lane * 4u + 0u];
+        float v1 = s_yh[lane * 4u + 1u];
+        float v2 = s_yh[lane * 4u + 2u];
+        float v3 = s_yh[lane * 4u + 3u];
+        exl3_fwht128_f4(v0, v1, v2, v3, lane);
+        if (n0 < p.N) {
+            half4 sv = *reinterpret_cast<device const half4*>(svh + ulong(le) * ulong(p.N) + ulong(n0));
+            *reinterpret_cast<device float4*>(y + ulong(slot) * ulong(p.N) + ulong(n0)) =
+                float4(v0 * float(sv.x), v1 * float(sv.y), v2 * float(sv.z), v3 * float(sv.w));
+        }
+    }
+}
+
+kernel void exl3_moe_gemv_from_xh_f16_clamped_relu2_var(
+    device const half* xh          [[buffer(0)]],
+    device const uchar* trellis_b  [[buffer(1)]],
+    device const half* svh         [[buffer(2)]],
+    device const int* topk_ids     [[buffer(3)]],
+    device float* y                [[buffer(4)]],
+    constant Exl3MoeParams& p      [[buffer(5)]],
+    device const uchar* exp_bx2    [[buffer(6)]],
+    device const ulong* exp_off    [[buffer(7)]],
+    device const uint* exp_inter   [[buffer(8)]],
+    device const ulong* exp_ioff   [[buffer(9)]],
+    uint2 tgid                     [[threadgroup_position_in_grid]],
+    uint sg_id                     [[simdgroup_index_in_threadgroup]],
+    uint lane                      [[thread_index_in_simdgroup]])
+{
+    uint n_blk = tgid.x;
+    uint slot = tgid.y;
+    if (slot >= p.T * p.top_k || n_blk * 128u >= p.N) return;
+    int eid = topk_ids[slot];
+    if (eid < int(p.e_start) || eid >= int(p.e_start + p.e_count)) return;
+    uint le = uint(eid) - p.e_start;
+
+    uint N_e = exp_inter[le];
+    if (n_blk * 128u >= N_e) return;
+
+    uint bx2 = uint(exp_bx2[le]);
+    uint nwords = bx2 * 4u;
+    uint tiles_k = p.K >> 4u;
+    uint tiles_n = N_e >> 4u;
+    uint tn = n_blk * 8u + sg_id;
+    uint c0 = lane >> 2u;
+
+    device const half* xm = xh + ulong(slot) * ulong(p.K);
+    device const uint* tbase = reinterpret_cast<device const uint*>(trellis_b + exp_off[le]);
+    float acc_lo = 0.0f;
+    float acc_hi = 0.0f;
+
+    if (tn < tiles_n) {
+        exl3_gemv_kloop_f16(xm, tbase, tiles_n, tn, 0u, tiles_k, bx2, nwords, lane, acc_lo, acc_hi);
+    }
+
+    acc_lo += simd_shuffle_xor(acc_lo, 1);
+    acc_lo += simd_shuffle_xor(acc_lo, 2);
+    acc_hi += simd_shuffle_xor(acc_hi, 1);
+    acc_hi += simd_shuffle_xor(acc_hi, 2);
+
+    threadgroup float s_yh[128];
+    if ((lane & 3u) == 0u) {
+        s_yh[sg_id * 16u + c0] = acc_lo;
+        s_yh[sg_id * 16u + c0 + 8u] = acc_hi;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg_id == 0u) {
+        uint n0 = n_blk * 128u + lane * 4u;
+        float v0 = s_yh[lane * 4u + 0u];
+        float v1 = s_yh[lane * 4u + 1u];
+        float v2 = s_yh[lane * 4u + 2u];
+        float v3 = s_yh[lane * 4u + 3u];
+        exl3_fwht128_f4(v0, v1, v2, v3, lane);
+        if (n0 < N_e) {
+            half4 sv = *reinterpret_cast<device const half4*>(svh + exp_ioff[le] + ulong(n0));
+            *reinterpret_cast<device float4*>(y + ulong(slot) * ulong(p.N) + ulong(n0)) = float4(
+                exl3_clamped_relu2(v0 * float(sv.x), p.clamp_val),
+                exl3_clamped_relu2(v1 * float(sv.y), p.clamp_val),
+                exl3_clamped_relu2(v2 * float(sv.z), p.clamp_val),
+                exl3_clamped_relu2(v3 * float(sv.w), p.clamp_val));
+        }
+    }
+}
+
 kernel void exl3_moe_down_reduce_to_bf16(
     device const float* slot_out [[buffer(0)]],
     device const int* topk_ids   [[buffer(1)]],
@@ -1502,6 +1670,56 @@ kernel void exl3_moe_gemv_splitk_from_xh_f16_mixed(
     }
 }
 
+kernel void exl3_moe_gemv_splitk_from_xh_f16_var(
+    device const half* xh          [[buffer(0)]],
+    device const uchar* trellis_b  [[buffer(1)]],
+    device const int* topk_ids     [[buffer(2)]],
+    device float* yh_partial       [[buffer(3)]],
+    constant Exl3MoeSplitKParams& p [[buffer(4)]],
+    device const uchar* exp_bx2    [[buffer(5)]],
+    device const ulong* exp_off    [[buffer(6)]],
+    device const uint* exp_inter   [[buffer(7)]],
+    uint3 tgid                     [[threadgroup_position_in_grid]],
+    uint sg_id                     [[simdgroup_index_in_threadgroup]],
+    uint lane                      [[thread_index_in_simdgroup]])
+{
+    uint total_slots = p.T * p.top_k;
+    uint slot = tgid.y;
+    uint sk = tgid.z;
+    uint tiles_n = p.N >> 4u;
+    uint tn = tgid.x * 4u + sg_id;
+    if (slot >= total_slots || sk >= p.split_k || tn >= tiles_n) return;
+    int eid = topk_ids[slot];
+    if (eid < int(p.e_start) || eid >= int(p.e_start + p.e_count)) return;
+    uint le = uint(eid) - p.e_start;
+
+    uint bx2 = uint(exp_bx2[le]);
+    uint nwords = bx2 * 4u;
+    uint K_e = exp_inter[le];
+    uint tiles_k = K_e >> 4u;
+    uint tk_per = (tiles_k + p.split_k - 1u) / p.split_k;
+    uint tk_start = sk * tk_per;
+    uint tk_end = min(tiles_k, tk_start + tk_per);
+    uint c0 = lane >> 2u;
+
+    device const half* xm = xh + ulong(slot) * ulong(p.K);
+    device const uint* tbase = reinterpret_cast<device const uint*>(trellis_b + exp_off[le]);
+    float acc_lo = 0.0f;
+    float acc_hi = 0.0f;
+    if (tk_start < tk_end) {
+        exl3_gemv_kloop_f16(xm, tbase, tiles_n, tn, tk_start, tk_end, bx2, nwords, lane, acc_lo, acc_hi);
+    }
+    acc_lo += simd_shuffle_xor(acc_lo, 1);
+    acc_lo += simd_shuffle_xor(acc_lo, 2);
+    acc_hi += simd_shuffle_xor(acc_hi, 1);
+    acc_hi += simd_shuffle_xor(acc_hi, 2);
+    if ((lane & 3u) == 0u) {
+        ulong out_off = (ulong(sk) * ulong(total_slots) + ulong(slot)) * ulong(p.N) + ulong(tn * 16u);
+        yh_partial[out_off + c0] = acc_lo;
+        yh_partial[out_off + c0 + 8u] = acc_hi;
+    }
+}
+
 kernel void exl3_moe_w2_post_splitk_reduce_bf16(
     device const float* yh_partial [[buffer(0)]],
     device const half* svh         [[buffer(1)]],
@@ -1571,7 +1789,10 @@ inline void exl3_moe_grouped_small_impl(
     threadgroup float* s_yh,
     uint2 tgid,
     uint sg_id,
-    uint lane)
+    uint lane,
+    uint N_e,
+    uint K_e,
+    ulong svh_base_off)
 {
     uint start = uint(expert_offsets[eid]);
     uint end = uint(expert_offsets[eid + 1u]);
@@ -1579,10 +1800,10 @@ inline void exl3_moe_grouped_small_impl(
     if (count == 0u) return;
 
     uint n_blk = tgid.x;
-    if (n_blk * 128u >= p.N) return;
+    if (n_blk * 128u >= N_e) return;
 
-    uint tiles_k = p.K >> 4u;
-    uint tiles_n = p.N >> 4u;
+    uint tiles_k = K_e >> 4u;
+    uint tiles_n = N_e >> 4u;
     uint tn = n_blk * 8u + sg_id;
     uint nwords = bx2 * 4u;
     uint r0 = (lane & 3u) * 2u;
@@ -1699,8 +1920,8 @@ inline void exl3_moe_grouped_small_impl(
             float v2 = s_yh[sg_id * 128u + lane * 4u + 2u];
             float v3 = s_yh[sg_id * 128u + lane * 4u + 3u];
             exl3_fwht128_f4(v0, v1, v2, v3, lane);
-            if (n0 < p.N) {
-                half4 sv = *reinterpret_cast<device const half4*>(svh + ulong(eid) * ulong(p.N) + ulong(n0));
+            if (n0 < N_e) {
+                half4 sv = *reinterpret_cast<device const half4*>(svh + svh_base_off + ulong(n0));
                 float o0 = v0 * float(sv.x);
                 float o1 = v1 * float(sv.y);
                 float o2 = v2 * float(sv.z);
@@ -1738,7 +1959,10 @@ inline void exl3_moe_grouped_impl(
     uint2 tgid,
     uint tid,
     uint sg_id,
-    uint lane)
+    uint lane,
+    uint N_e,
+    uint K_e,
+    ulong svh_base_off)
 {
     uint start = uint(expert_offsets[eid]);
     uint end = uint(expert_offsets[eid + 1u]);
@@ -1747,15 +1971,15 @@ inline void exl3_moe_grouped_impl(
 
     if (count <= 4u) {
         exl3_moe_grouped_small_impl(xh, expert_offsets, sorted_pair_idx, active_experts, active_count,
-                                    tbase, svh, y, p, eid, bx2, apply_relu2, sC, tgid, sg_id, lane);
+                                    tbase, svh, y, p, eid, bx2, apply_relu2, sC, tgid, sg_id, lane, N_e, K_e, svh_base_off);
         return;
     }
 
     uint n_blk = tgid.x;
     uint n0 = n_blk * 128u;
-    if (n0 >= p.N) return;
+    if (n0 >= N_e) return;
 
-    uint tiles_n = p.N >> 4u;
+    uint tiles_n = N_e >> 4u;
     uint nwords = bx2 * 4u;
     uint r0 = (lane & 3u) * 2u;
     uint c0 = lane >> 2u;
@@ -1803,12 +2027,12 @@ inline void exl3_moe_grouped_impl(
         }
 #endif
 
-        for (uint k0 = 0u; k0 < p.K; k0 += 32u) {
+        for (uint k0 = 0u; k0 < K_e; k0 += 32u) {
             {
                 uint mr = tid >> 3u;
                 uint kc = (tid & 7u) * 4u;
                 threadgroup half4* da = reinterpret_cast<threadgroup half4*>(sA + mr * 32u + kc);
-                if (mr < tile_m && k0 + kc < p.K) {
+                if (mr < tile_m && k0 + kc < K_e) {
                     uint slot = uint(sorted_pair_idx[start + m_off + mr]);
                     *da = *reinterpret_cast<device const half4*>(xh + ulong(slot) * ulong(p.K) + ulong(k0 + kc));
                 } else {
@@ -1821,7 +2045,7 @@ inline void exl3_moe_grouped_impl(
                 uint tk = (k0 >> 4u) + ksub;
                 uint kb = ksub * 16u;
                 uint nb = sg_id * 16u;
-                if (tn < tiles_n && tk * 16u < p.K) {
+                if (tn < tiles_n && tk * 16u < K_e) {
                     device const uint* tptr = tbase + (ulong(tk) * ulong(tiles_n) + ulong(tn)) * ulong(nwords);
                     half4 w_lo, w_hi;
                     exl3_dq8_shfl(tptr, lane, bx2, nwords, align, inv,
@@ -1881,14 +2105,14 @@ inline void exl3_moe_grouped_impl(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         uint gn = n0 + lane * 4u;
-        half4 sv = (gn < p.N) ? *reinterpret_cast<device const half4*>(svh + ulong(eid) * ulong(p.N) + ulong(gn)) : half4(0.0h);
+        half4 sv = (gn < N_e) ? *reinterpret_cast<device const half4*>(svh + svh_base_off + ulong(gn)) : half4(0.0h);
         for (uint mr = sg_id; mr < tile_m; mr += 8u) {
             float v0 = sC[mr * 128u + lane * 4u + 0u];
             float v1 = sC[mr * 128u + lane * 4u + 1u];
             float v2 = sC[mr * 128u + lane * 4u + 2u];
             float v3 = sC[mr * 128u + lane * 4u + 3u];
             exl3_fwht128_f4(v0, v1, v2, v3, lane);
-            if (gn < p.N) {
+            if (gn < N_e) {
                 float o0 = v0 * float(sv.x);
                 float o1 = v1 * float(sv.y);
                 float o2 = v2 * float(sv.z);
@@ -1928,7 +2152,7 @@ kernel void exl3_moe_w1_grouped_small(
     uint eid = uint(active_experts[act_idx]);
     device const uint* tbase = trellis + ulong(eid) * ulong(p.stride_words);
     exl3_moe_grouped_small_impl(xh, expert_offsets, sorted_pair_idx, active_experts, active_count,
-                                tbase, svh, y, p, eid, kBitsX2, true, s_yh, tgid, sg_id, lane);
+                                tbase, svh, y, p, eid, kBitsX2, true, s_yh, tgid, sg_id, lane, p.N, p.K, ulong(eid) * ulong(p.N));
 }
 
 kernel void exl3_moe_w2_grouped_small(
@@ -1951,7 +2175,7 @@ kernel void exl3_moe_w2_grouped_small(
     uint eid = uint(active_experts[act_idx]);
     device const uint* tbase = trellis + ulong(eid) * ulong(p.stride_words);
     exl3_moe_grouped_small_impl(xh, expert_offsets, sorted_pair_idx, active_experts, active_count,
-                                tbase, svh, y, p, eid, kBitsX2, false, s_yh, tgid, sg_id, lane);
+                                tbase, svh, y, p, eid, kBitsX2, false, s_yh, tgid, sg_id, lane, p.N, p.K, ulong(eid) * ulong(p.N));
 }
 
 kernel void exl3_moe_w1_grouped_small_mixed(
@@ -1976,7 +2200,7 @@ kernel void exl3_moe_w1_grouped_small_mixed(
     uint eid = uint(active_experts[act_idx]);
     device const uint* tbase = reinterpret_cast<device const uint*>(trellis_b + exp_off[eid]);
     exl3_moe_grouped_small_impl(xh, expert_offsets, sorted_pair_idx, active_experts, active_count,
-                                tbase, svh, y, p, eid, uint(exp_bx2[eid]), true, s_yh, tgid, sg_id, lane);
+                                tbase, svh, y, p, eid, uint(exp_bx2[eid]), true, s_yh, tgid, sg_id, lane, p.N, p.K, ulong(eid) * ulong(p.N));
 }
 
 kernel void exl3_moe_w2_grouped_small_mixed(
@@ -2001,7 +2225,7 @@ kernel void exl3_moe_w2_grouped_small_mixed(
     uint eid = uint(active_experts[act_idx]);
     device const uint* tbase = reinterpret_cast<device const uint*>(trellis_b + exp_off[eid]);
     exl3_moe_grouped_small_impl(xh, expert_offsets, sorted_pair_idx, active_experts, active_count,
-                                tbase, svh, y, p, eid, uint(exp_bx2[eid]), false, s_yh, tgid, sg_id, lane);
+                                tbase, svh, y, p, eid, uint(exp_bx2[eid]), false, s_yh, tgid, sg_id, lane, p.N, p.K, ulong(eid) * ulong(p.N));
 }
 
 kernel void exl3_moe_w1_grouped(
@@ -2027,7 +2251,7 @@ kernel void exl3_moe_w1_grouped(
     uint eid = uint(active_experts[act_idx]);
     device const uint* tbase = trellis + ulong(eid) * ulong(p.stride_words);
     exl3_moe_grouped_impl(xh, expert_offsets, sorted_pair_idx, active_experts, active_count,
-                          tbase, svh, y, p, eid, kBitsX2, true, sA, sB, sC, tgid, tid, sg_id, lane);
+                          tbase, svh, y, p, eid, kBitsX2, true, sA, sB, sC, tgid, tid, sg_id, lane, p.N, p.K, ulong(eid) * ulong(p.N));
 }
 
 kernel void exl3_moe_w2_grouped(
@@ -2053,7 +2277,7 @@ kernel void exl3_moe_w2_grouped(
     uint eid = uint(active_experts[act_idx]);
     device const uint* tbase = trellis + ulong(eid) * ulong(p.stride_words);
     exl3_moe_grouped_impl(xh, expert_offsets, sorted_pair_idx, active_experts, active_count,
-                          tbase, svh, y, p, eid, kBitsX2, false, sA, sB, sC, tgid, tid, sg_id, lane);
+                          tbase, svh, y, p, eid, kBitsX2, false, sA, sB, sC, tgid, tid, sg_id, lane, p.N, p.K, ulong(eid) * ulong(p.N));
 }
 
 kernel void exl3_moe_w1_grouped_mixed(
@@ -2081,7 +2305,7 @@ kernel void exl3_moe_w1_grouped_mixed(
     uint eid = uint(active_experts[act_idx]);
     device const uint* tbase = reinterpret_cast<device const uint*>(trellis_b + exp_off[eid]);
     exl3_moe_grouped_impl(xh, expert_offsets, sorted_pair_idx, active_experts, active_count,
-                          tbase, svh, y, p, eid, uint(exp_bx2[eid]), true, sA, sB, sC, tgid, tid, sg_id, lane);
+                          tbase, svh, y, p, eid, uint(exp_bx2[eid]), true, sA, sB, sC, tgid, tid, sg_id, lane, p.N, p.K, ulong(eid) * ulong(p.N));
 }
 
 kernel void exl3_moe_w2_grouped_mixed(
@@ -2109,5 +2333,121 @@ kernel void exl3_moe_w2_grouped_mixed(
     uint eid = uint(active_experts[act_idx]);
     device const uint* tbase = reinterpret_cast<device const uint*>(trellis_b + exp_off[eid]);
     exl3_moe_grouped_impl(xh, expert_offsets, sorted_pair_idx, active_experts, active_count,
-                          tbase, svh, y, p, eid, uint(exp_bx2[eid]), false, sA, sB, sC, tgid, tid, sg_id, lane);
+                          tbase, svh, y, p, eid, uint(exp_bx2[eid]), false, sA, sB, sC, tgid, tid, sg_id, lane, p.N, p.K, ulong(eid) * ulong(p.N));
+}
+
+kernel void exl3_moe_w1_grouped_small_var(
+    device const half* xh            [[buffer(0)]],
+    device const int* expert_offsets [[buffer(1)]],
+    device const int* sorted_pair_idx [[buffer(2)]],
+    device const int* active_experts [[buffer(3)]],
+    device const uint* active_count  [[buffer(4)]],
+    device const uchar* trellis_b    [[buffer(5)]],
+    device const half* svh           [[buffer(6)]],
+    device float* y                  [[buffer(7)]],
+    constant Exl3MoeGroupedParams& p [[buffer(8)]],
+    device const uchar* exp_bx2      [[buffer(9)]],
+    device const ulong* exp_off      [[buffer(10)]],
+    device const uint* exp_inter     [[buffer(11)]],
+    device const ulong* exp_ioff     [[buffer(12)]],
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint sg_id                       [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]])
+{
+    threadgroup float s_yh[4 * 128];
+    uint act_idx = tgid.y;
+    if (act_idx >= active_count[0]) return;
+    uint eid = uint(active_experts[act_idx]);
+    device const uint* tbase = reinterpret_cast<device const uint*>(trellis_b + exp_off[eid]);
+    exl3_moe_grouped_small_impl(xh, expert_offsets, sorted_pair_idx, active_experts, active_count,
+                                tbase, svh, y, p, eid, uint(exp_bx2[eid]), true, s_yh, tgid, sg_id, lane,
+                                exp_inter[eid], p.K, exp_ioff[eid]);
+}
+
+kernel void exl3_moe_w2_grouped_small_var(
+    device const half* xh            [[buffer(0)]],
+    device const int* expert_offsets [[buffer(1)]],
+    device const int* sorted_pair_idx [[buffer(2)]],
+    device const int* active_experts [[buffer(3)]],
+    device const uint* active_count  [[buffer(4)]],
+    device const uchar* trellis_b    [[buffer(5)]],
+    device const half* svh           [[buffer(6)]],
+    device float* y                  [[buffer(7)]],
+    constant Exl3MoeGroupedParams& p [[buffer(8)]],
+    device const uchar* exp_bx2      [[buffer(9)]],
+    device const ulong* exp_off      [[buffer(10)]],
+    device const uint* exp_inter     [[buffer(11)]],
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint sg_id                       [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]])
+{
+    threadgroup float s_yh[4 * 128];
+    uint act_idx = tgid.y;
+    if (act_idx >= active_count[0]) return;
+    uint eid = uint(active_experts[act_idx]);
+    device const uint* tbase = reinterpret_cast<device const uint*>(trellis_b + exp_off[eid]);
+    exl3_moe_grouped_small_impl(xh, expert_offsets, sorted_pair_idx, active_experts, active_count,
+                                tbase, svh, y, p, eid, uint(exp_bx2[eid]), false, s_yh, tgid, sg_id, lane,
+                                p.N, exp_inter[eid], ulong(eid) * ulong(p.N));
+}
+
+kernel void exl3_moe_w1_grouped_var(
+    device const half* xh            [[buffer(0)]],
+    device const int* expert_offsets [[buffer(1)]],
+    device const int* sorted_pair_idx [[buffer(2)]],
+    device const int* active_experts [[buffer(3)]],
+    device const uint* active_count  [[buffer(4)]],
+    device const uchar* trellis_b    [[buffer(5)]],
+    device const half* svh           [[buffer(6)]],
+    device float* y                  [[buffer(7)]],
+    constant Exl3MoeGroupedParams& p [[buffer(8)]],
+    device const uchar* exp_bx2      [[buffer(9)]],
+    device const ulong* exp_off      [[buffer(10)]],
+    device const uint* exp_inter     [[buffer(11)]],
+    device const ulong* exp_ioff     [[buffer(12)]],
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_index_in_threadgroup]],
+    uint sg_id                       [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]])
+{
+    threadgroup half sA[32 * 32];
+    threadgroup half sB[32 * 128];
+    threadgroup float sC[32 * 128];
+    uint act_idx = tgid.y;
+    if (act_idx >= active_count[0]) return;
+    uint eid = uint(active_experts[act_idx]);
+    device const uint* tbase = reinterpret_cast<device const uint*>(trellis_b + exp_off[eid]);
+    exl3_moe_grouped_impl(xh, expert_offsets, sorted_pair_idx, active_experts, active_count,
+                          tbase, svh, y, p, eid, uint(exp_bx2[eid]), true, sA, sB, sC, tgid, tid, sg_id, lane,
+                          exp_inter[eid], p.K, exp_ioff[eid]);
+}
+
+kernel void exl3_moe_w2_grouped_var(
+    device const half* xh            [[buffer(0)]],
+    device const int* expert_offsets [[buffer(1)]],
+    device const int* sorted_pair_idx [[buffer(2)]],
+    device const int* active_experts [[buffer(3)]],
+    device const uint* active_count  [[buffer(4)]],
+    device const uchar* trellis_b    [[buffer(5)]],
+    device const half* svh           [[buffer(6)]],
+    device float* y                  [[buffer(7)]],
+    constant Exl3MoeGroupedParams& p [[buffer(8)]],
+    device const uchar* exp_bx2      [[buffer(9)]],
+    device const ulong* exp_off      [[buffer(10)]],
+    device const uint* exp_inter     [[buffer(11)]],
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_index_in_threadgroup]],
+    uint sg_id                       [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]])
+{
+    threadgroup half sA[32 * 32];
+    threadgroup half sB[32 * 128];
+    threadgroup float sC[32 * 128];
+    uint act_idx = tgid.y;
+    if (act_idx >= active_count[0]) return;
+    uint eid = uint(active_experts[act_idx]);
+    device const uint* tbase = reinterpret_cast<device const uint*>(trellis_b + exp_off[eid]);
+    exl3_moe_grouped_impl(xh, expert_offsets, sorted_pair_idx, active_experts, active_count,
+                          tbase, svh, y, p, eid, uint(exp_bx2[eid]), false, sA, sB, sC, tgid, tid, sg_id, lane,
+                          p.N, exp_inter[eid], ulong(eid) * ulong(p.N));
 }

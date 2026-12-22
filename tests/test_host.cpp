@@ -15288,6 +15288,74 @@ static void test_exl3_1bpw_and_per_expert_mixed_bit_layout() {
     EXPECT_EQ(cold_1bpw.w2_bytes, 4096u);
     EXPECT_EQ(cold_1bpw.n_cold, 128);
     EXPECT_EQ(cold_1bpw.n_hot, 384);
+
+    const std::vector<uint8_t> var_bits = {4u, 6u, 4u, 8u};
+    const std::vector<uint32_t> var_inter = {128u, 256u, 384u, 512u};
+    const auto vw1 = ink::exl3_build_variable_expert_layout(128u, true, var_bits, var_inter);
+    EXPECT_TRUE(!vw1.is_uniform);
+    EXPECT_TRUE(!vw1.is_uniform_bits);
+    EXPECT_TRUE(!vw1.is_uniform_inter);
+    EXPECT_EQ(vw1.max_inter, 512u);
+    EXPECT_EQ(vw1.max_bits_x2, 8u);
+    EXPECT_EQ(vw1.uniform_bits_x2, 0u);
+    EXPECT_EQ(vw1.uniform_inter, 0u);
+    EXPECT_EQ(vw1.uniform_stride_bytes, 0u);
+    EXPECT_EQ(vw1.offsets.size(), 4u);
+    EXPECT_EQ(vw1.inter_offsets.size(), 4u);
+    const uint64_t b0 = ink::exl3_matrix_trellis_bytes(128u, 128u, 4u);
+    const uint64_t b1 = ink::exl3_matrix_trellis_bytes(256u, 128u, 6u);
+    const uint64_t b2 = ink::exl3_matrix_trellis_bytes(384u, 128u, 4u);
+    const uint64_t b3 = ink::exl3_matrix_trellis_bytes(512u, 128u, 8u);
+    EXPECT_EQ(vw1.offsets[0], 0ull);
+    EXPECT_EQ(vw1.offsets[1], b0);
+    EXPECT_EQ(vw1.offsets[2], b0 + b1);
+    EXPECT_EQ(vw1.offsets[3], b0 + b1 + b2);
+    EXPECT_EQ(vw1.total_bytes, b0 + b1 + b2 + b3);
+    EXPECT_EQ(vw1.inter_offsets[0], 0ull);
+    EXPECT_EQ(vw1.inter_offsets[1], 128ull);
+    EXPECT_EQ(vw1.inter_offsets[2], 384ull);
+    EXPECT_EQ(vw1.inter_offsets[3], 768ull);
+    EXPECT_EQ(vw1.total_inter_elems, 1280ull);
+
+    const std::vector<uint8_t> ubits_var_inter_b = {4u, 4u, 4u, 4u};
+    const auto vw_ub = ink::exl3_build_variable_expert_layout(128u, false, ubits_var_inter_b, var_inter);
+    EXPECT_TRUE(!vw_ub.is_uniform);
+    EXPECT_TRUE(vw_ub.is_uniform_bits);
+    EXPECT_TRUE(!vw_ub.is_uniform_inter);
+    EXPECT_EQ(vw_ub.uniform_bits_x2, 4u);
+    EXPECT_EQ(vw_ub.uniform_stride_bytes, 0u);
+    EXPECT_EQ(vw_ub.max_inter, 512u);
+
+    const std::vector<uint32_t> uinter = {256u, 256u, 256u, 256u};
+    const auto vu = ink::exl3_build_variable_expert_layout(128u, true, ubits_var_inter_b, uinter);
+    EXPECT_TRUE(vu.is_uniform);
+    EXPECT_TRUE(vu.is_uniform_bits);
+    EXPECT_TRUE(vu.is_uniform_inter);
+    EXPECT_EQ(vu.uniform_bits_x2, 4u);
+    EXPECT_EQ(vu.uniform_inter, 256u);
+    EXPECT_EQ(vu.uniform_stride_bytes, ink::exl3_matrix_trellis_bytes(256u, 128u, 4u));
+    EXPECT_EQ(vu.total_inter_elems, 1024ull);
+
+    const auto vm = ink::exl3_build_variable_expert_layout(128u, true, var_bits, uinter);
+    EXPECT_TRUE(!vm.is_uniform);
+    EXPECT_TRUE(!vm.is_uniform_bits);
+    EXPECT_TRUE(vm.is_uniform_inter);
+    EXPECT_EQ(vm.uniform_inter, 256u);
+
+    EXPECT_EQ(ink::exl3_validate_expert_hidden_dim({8, 16, 32}, {16, 8, 32}, {256}, {256}, 128u, "ok"), 256u);
+    auto expect_throws = [](auto&& fn) {
+        bool threw = false;
+        try { fn(); } catch (const std::exception&) { threw = true; }
+        EXPECT_TRUE(threw);
+    };
+    expect_throws([&]() { (void)ink::exl3_validate_expert_hidden_dim({8, 4, 32}, {4, 8, 32}, {64}, {64}, 128u, "lt128"); });
+    expect_throws([&]() { (void)ink::exl3_validate_expert_hidden_dim({8, 12, 32}, {12, 8, 32}, {192}, {192}, 128u, "not128"); });
+    expect_throws([&]() { (void)ink::exl3_validate_expert_hidden_dim({8, 16, 32}, {8, 8, 32}, {256}, {256}, 128u, "w1_w2_mismatch"); });
+    expect_throws([&]() { (void)ink::exl3_validate_expert_hidden_dim({8, 16, 32}, {16, 8, 32}, {128}, {256}, 128u, "svh_mismatch"); });
+    expect_throws([&]() { (void)ink::exl3_validate_expert_hidden_dim({8, 16, 32}, {16, 8, 32}, {256}, {128}, 128u, "suh_mismatch"); });
+    expect_throws([&]() { (void)ink::exl3_validate_expert_hidden_dim({4, 16, 32}, {16, 8, 32}, {256}, {256}, 128u, "latent_mismatch"); });
+    expect_throws([&]() { (void)ink::exl3_build_variable_expert_layout(128u, true, {4u}, {192u}); });
+    expect_throws([&]() { (void)ink::exl3_build_variable_expert_layout(128u, true, {4u, 4u}, {128u}); });
 }
 
 static void test_ergo_cold_tail_router_pruning() {

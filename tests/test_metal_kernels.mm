@@ -14418,6 +14418,294 @@ int main() {
                 EXPECT_TRUE(max_err < 0.08f);
             }
         });
+        run_test("exl3_var_inter_moe_w1_w2_parity", []() {
+            struct Exl3MoeParams { uint32_t T, top_k, N, K, e_start, e_count, stride_words; float clamp_val; };
+            struct Exl3MoeSplitKParams { uint32_t T, top_k, N, K, e_start, e_count, stride_words, split_k; float clamp_val; };
+            struct Exl3MoeGroupedParams { uint32_t T, top_k, E, N, K, stride_words; float clamp_val; };
+            struct NcMoeGroupSortParams { uint32_t T, K, E; };
+
+            auto p_moe_pre_bf16 = g_ctx.pso("exl3_moe_hadamard128_pre_bf16_to_f16");
+            auto p_moe_slot_pre_var = g_ctx.pso("exl3_moe_slot_hadamard128_pre_f32_to_f16_var");
+            auto p_moe_w1_var = g_ctx.pso("exl3_moe_gemv_from_xh_f16_clamped_relu2_var");
+            auto p_moe_w2_var = g_ctx.pso("exl3_moe_gemv_from_xh_f16_var");
+            auto p_moe_w2_sk_var = g_ctx.pso("exl3_moe_gemv_splitk_from_xh_f16_var");
+            auto p_moe_w2_post_red = g_ctx.pso("exl3_moe_w2_post_splitk_reduce_bf16");
+            auto p_moe_down_bf16 = g_ctx.pso("exl3_moe_down_reduce_to_bf16");
+            auto p_sort = g_ctx.pso("nc_moe_group_sort");
+            auto p_moe_w1_gs_var = g_ctx.pso("exl3_moe_w1_grouped_small_var");
+            auto p_moe_w2_gs_var = g_ctx.pso("exl3_moe_w2_grouped_small_var");
+            auto p_moe_w1_grp_var = g_ctx.pso("exl3_moe_w1_grouped_var");
+            auto p_moe_w2_grp_var = g_ctx.pso("exl3_moe_w2_grouped_var");
+            EXPECT_TRUE(p_moe_pre_bf16 != nil && p_moe_slot_pre_var != nil && p_moe_w1_var != nil &&
+                        p_moe_w2_var != nil && p_moe_w2_sk_var != nil && p_moe_w2_post_red != nil &&
+                        p_moe_down_bf16 != nil && p_sort != nil && p_moe_w1_gs_var != nil &&
+                        p_moe_w2_gs_var != nil && p_moe_w1_grp_var != nil && p_moe_w2_grp_var != nil);
+
+            auto f16_bits = [](float f) -> uint16_t { return ink::exl3_f32_to_f16_bits(f); };
+            auto clamped_relu2 = [](float x, float scale) -> float {
+                if (x <= 0.0f) return 0.0f;
+                if (scale <= 0.0f) return x * x;
+                float c = scale * std::tanh(std::min(x / scale, 20.0f));
+                float cb = bf16_to_f32(f32_to_bf16(c));
+                return cb * cb;
+            };
+
+            std::mt19937 rng(202622u);
+            std::uniform_real_distribution<float> dist(-0.20f, 0.20f);
+            std::uniform_int_distribution<uint32_t> udist(0u, 0xffffffffu);
+
+            const uint32_t E = 4u, top_k = 2u, D_lat = 128u;
+            const std::vector<uint32_t> e_inter = {128u, 256u, 384u, 512u};
+            const std::vector<std::vector<uint8_t>> bit_cases = {
+                {4u, 4u, 4u, 4u},
+                {4u, 6u, 10u, 12u}
+            };
+
+            for (const auto& e_bx2 : bit_cases) {
+                const auto w1_layout = ink::exl3_build_variable_expert_layout(D_lat, true, e_bx2, e_inter);
+                const auto w2_layout = ink::exl3_build_variable_expert_layout(D_lat, false, e_bx2, e_inter);
+                const uint32_t max_I = w1_layout.max_inter;
+
+                std::vector<uint8_t> h_w1_b((size_t)w1_layout.total_bytes), h_w2_b((size_t)w2_layout.total_bytes);
+                for (size_t j = 0; j < h_w1_b.size(); j += 4u) {
+                    uint32_t v = udist(rng);
+                    std::memcpy(h_w1_b.data() + j, &v, 4u);
+                }
+                for (size_t j = 0; j < h_w2_b.size(); j += 4u) {
+                    uint32_t v = udist(rng);
+                    std::memcpy(h_w2_b.data() + j, &v, 4u);
+                }
+
+                std::vector<uint16_t> h_w1_suh(E * D_lat), h_w1_svh((size_t)w1_layout.total_inter_elems);
+                std::vector<uint16_t> h_w2_suh((size_t)w2_layout.total_inter_elems), h_w2_svh(E * D_lat);
+                for (auto& v : h_w1_suh) v = f16_bits(dist(rng) + 0.5f);
+                for (auto& v : h_w1_svh) v = f16_bits(dist(rng) + 0.5f);
+                for (auto& v : h_w2_suh) v = f16_bits(dist(rng) + 0.5f);
+                for (auto& v : h_w2_svh) v = f16_bits(dist(rng) + 0.5f);
+
+                auto b_w1_b = g_ctx.buf(h_w1_b.size(), h_w1_b.data());
+                auto b_w2_b = g_ctx.buf(h_w2_b.size(), h_w2_b.data());
+                auto b_w1_suh = g_ctx.buf(h_w1_suh.size() * 2, h_w1_suh.data());
+                auto b_w1_svh = g_ctx.buf(h_w1_svh.size() * 2, h_w1_svh.data());
+                auto b_w2_suh = g_ctx.buf(h_w2_suh.size() * 2, h_w2_suh.data());
+                auto b_w2_svh = g_ctx.buf(h_w2_svh.size() * 2, h_w2_svh.data());
+                auto b_bx2 = g_ctx.buf(E, e_bx2.data());
+                auto b_w1_off = g_ctx.buf(E * sizeof(uint64_t), w1_layout.offsets.data());
+                auto b_w2_off = g_ctx.buf(E * sizeof(uint64_t), w2_layout.offsets.data());
+                auto b_inter_dim = g_ctx.buf(E * sizeof(uint32_t), e_inter.data());
+                auto b_inter_off = g_ctx.buf(E * sizeof(uint64_t), w1_layout.inter_offsets.data());
+
+                for (uint32_t T : {1u, 4u, 32u}) {
+                    std::vector<uint16_t> h_x_bf16(T * D_lat);
+                    std::vector<float> h_x_f32(T * D_lat);
+                    for (size_t i = 0; i < h_x_bf16.size(); ++i) {
+                        h_x_bf16[i] = f32_to_bf16(dist(rng));
+                        h_x_f32[i] = bf16_to_f32(h_x_bf16[i]);
+                    }
+                    std::vector<int32_t> h_ids(T * top_k);
+                    std::vector<float> h_wts(T * top_k);
+                    for (uint32_t t = 0; t < T; ++t) {
+                        h_ids[t * top_k + 0u] = (int32_t)((t * 2u) % E);
+                        h_ids[t * top_k + 1u] = (int32_t)((t * 2u + 1u) % E);
+                        h_wts[t * top_k + 0u] = 0.6f;
+                        h_wts[t * top_k + 1u] = 0.4f;
+                    }
+
+                    std::vector<float> h_ref_out(T * D_lat, 0.0f);
+                    for (uint32_t t = 0; t < T; ++t) {
+                        for (uint32_t k = 0; k < top_k; ++k) {
+                            uint32_t e = (uint32_t)h_ids[t * top_k + k];
+                            uint32_t Ie = e_inter[e];
+                            uint64_t ioff = w1_layout.inter_offsets[e];
+                            std::vector<float> inter(Ie, 0.0f), y2(D_lat, 0.0f);
+                            ink::exl3_gemv_cpu(
+                                h_x_f32.data() + t * D_lat,
+                                reinterpret_cast<const uint32_t*>(h_w1_b.data() + w1_layout.offsets[e]),
+                                h_w1_suh.data() + e * D_lat,
+                                h_w1_svh.data() + ioff,
+                                inter.data(), 1u, Ie, D_lat, (int)e_bx2[e]);
+                            for (uint32_t i = 0; i < Ie; ++i) inter[i] = clamped_relu2(inter[i], 16.0f);
+                            ink::exl3_gemv_cpu(
+                                inter.data(),
+                                reinterpret_cast<const uint32_t*>(h_w2_b.data() + w2_layout.offsets[e]),
+                                h_w2_suh.data() + ioff,
+                                h_w2_svh.data() + e * D_lat,
+                                y2.data(), 1u, D_lat, Ie, (int)e_bx2[e]);
+                            for (uint32_t d = 0; d < D_lat; ++d) {
+                                h_ref_out[t * D_lat + d] += h_wts[t * top_k + k] * y2[d];
+                            }
+                        }
+                    }
+
+                    auto b_x = g_ctx.buf(h_x_bf16.size() * 2, h_x_bf16.data());
+                    auto b_ids = g_ctx.buf(h_ids.size() * 4, h_ids.data());
+                    auto b_wts = g_ctx.buf(h_wts.size() * 4, h_wts.data());
+                    auto b_xh = g_ctx.buf((size_t)T * top_k * std::max(D_lat, max_I) * 2);
+                    auto b_inter = g_ctx.buf((size_t)T * top_k * max_I * 4);
+                    auto b_pair = g_ctx.buf((size_t)T * top_k * D_lat * 4);
+                    auto b_out = g_ctx.buf((size_t)T * D_lat * 2);
+                    auto b_exp_off = g_ctx.buf((E + 1u) * 4);
+                    auto b_sorted = g_ctx.buf((size_t)T * top_k * 4);
+                    auto b_act = g_ctx.buf(E * 4);
+                    auto b_act_cnt = g_ctx.buf(4);
+
+                    id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    Exl3MoeParams mp1{T, top_k, max_I, D_lat, 0u, E, 0u, 16.0f};
+                    [enc setComputePipelineState:p_moe_pre_bf16];
+                    [enc setBuffer:b_x offset:0 atIndex:0];
+                    [enc setBuffer:b_w1_suh offset:0 atIndex:1];
+                    [enc setBuffer:b_ids offset:0 atIndex:2];
+                    [enc setBuffer:b_xh offset:0 atIndex:3];
+                    [enc setBytes:&mp1 length:sizeof(mp1) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake(D_lat / 128u, T * top_k, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+                    if (T == 1u) {
+                        [enc setComputePipelineState:p_moe_w1_var];
+                        [enc setBuffer:b_xh offset:0 atIndex:0];
+                        [enc setBuffer:b_w1_b offset:0 atIndex:1];
+                        [enc setBuffer:b_w1_svh offset:0 atIndex:2];
+                        [enc setBuffer:b_ids offset:0 atIndex:3];
+                        [enc setBuffer:b_inter offset:0 atIndex:4];
+                        [enc setBytes:&mp1 length:sizeof(mp1) atIndex:5];
+                        [enc setBuffer:b_bx2 offset:0 atIndex:6];
+                        [enc setBuffer:b_w1_off offset:0 atIndex:7];
+                        [enc setBuffer:b_inter_dim offset:0 atIndex:8];
+                        [enc setBuffer:b_inter_off offset:0 atIndex:9];
+                        [enc dispatchThreadgroups:MTLSizeMake((max_I + 127u) / 128u, T * top_k, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                        Exl3MoeParams mp2{T, top_k, D_lat, max_I, 0u, E, 0u, 0.0f};
+                        [enc setComputePipelineState:p_moe_slot_pre_var];
+                        [enc setBuffer:b_inter offset:0 atIndex:0];
+                        [enc setBuffer:b_w2_suh offset:0 atIndex:1];
+                        [enc setBuffer:b_ids offset:0 atIndex:2];
+                        [enc setBuffer:b_xh offset:0 atIndex:3];
+                        [enc setBytes:&mp2 length:sizeof(mp2) atIndex:4];
+                        [enc setBuffer:b_inter_dim offset:0 atIndex:5];
+                        [enc setBuffer:b_inter_off offset:0 atIndex:6];
+                        [enc dispatchThreadgroups:MTLSizeMake(max_I / 128u, T * top_k, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+                        const uint32_t sk2 = 4u;
+                        auto b_yh2 = g_ctx.buf((size_t)sk2 * T * top_k * D_lat * 4);
+                        Exl3MoeSplitKParams msk2{T, top_k, D_lat, max_I, 0u, E, 0u, sk2, 0.0f};
+                        [enc setComputePipelineState:p_moe_w2_sk_var];
+                        [enc setBuffer:b_xh offset:0 atIndex:0];
+                        [enc setBuffer:b_w2_b offset:0 atIndex:1];
+                        [enc setBuffer:b_ids offset:0 atIndex:2];
+                        [enc setBuffer:b_yh2 offset:0 atIndex:3];
+                        [enc setBytes:&msk2 length:sizeof(msk2) atIndex:4];
+                        [enc setBuffer:b_bx2 offset:0 atIndex:5];
+                        [enc setBuffer:b_w2_off offset:0 atIndex:6];
+                        [enc setBuffer:b_inter_dim offset:0 atIndex:7];
+                        [enc dispatchThreadgroups:MTLSizeMake((D_lat / 16u + 3u) / 4u, T * top_k, sk2) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                        [enc setComputePipelineState:p_moe_w2_post_red];
+                        [enc setBuffer:b_yh2 offset:0 atIndex:0];
+                        [enc setBuffer:b_w2_svh offset:0 atIndex:1];
+                        [enc setBuffer:b_ids offset:0 atIndex:2];
+                        [enc setBuffer:b_wts offset:0 atIndex:3];
+                        [enc setBuffer:b_out offset:0 atIndex:4];
+                        [enc setBytes:&msk2 length:sizeof(msk2) atIndex:5];
+                        [enc dispatchThreadgroups:MTLSizeMake(D_lat / 128u, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+                        [enc setComputePipelineState:p_moe_w2_var];
+                        [enc setBuffer:b_xh offset:0 atIndex:0];
+                        [enc setBuffer:b_w2_b offset:0 atIndex:1];
+                        [enc setBuffer:b_w2_svh offset:0 atIndex:2];
+                        [enc setBuffer:b_ids offset:0 atIndex:3];
+                        [enc setBuffer:b_pair offset:0 atIndex:4];
+                        [enc setBytes:&mp2 length:sizeof(mp2) atIndex:5];
+                        [enc setBuffer:b_bx2 offset:0 atIndex:6];
+                        [enc setBuffer:b_w2_off offset:0 atIndex:7];
+                        [enc setBuffer:b_inter_dim offset:0 atIndex:8];
+                        [enc dispatchThreadgroups:MTLSizeMake((D_lat + 127u) / 128u, T * top_k, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    } else {
+                        NcMoeGroupSortParams sp{T, top_k, E};
+                        [enc setComputePipelineState:p_sort];
+                        [enc setBuffer:b_ids offset:0 atIndex:0];
+                        [enc setBuffer:b_exp_off offset:0 atIndex:1];
+                        [enc setBuffer:b_sorted offset:0 atIndex:2];
+                        [enc setBuffer:b_act offset:0 atIndex:3];
+                        [enc setBuffer:b_act_cnt offset:0 atIndex:4];
+                        [enc setBytes:&sp length:sizeof(sp) atIndex:5];
+                        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                        const uint32_t max_act = std::min(E, T * top_k);
+                        Exl3MoeGroupedParams gp1{T, top_k, E, max_I, D_lat, 0u, 16.0f};
+                        id<MTLComputePipelineState> pw1 = (T >= 16u) ? p_moe_w1_grp_var : p_moe_w1_gs_var;
+                        [enc setComputePipelineState:pw1];
+                        [enc setBuffer:b_xh offset:0 atIndex:0];
+                        [enc setBuffer:b_exp_off offset:0 atIndex:1];
+                        [enc setBuffer:b_sorted offset:0 atIndex:2];
+                        [enc setBuffer:b_act offset:0 atIndex:3];
+                        [enc setBuffer:b_act_cnt offset:0 atIndex:4];
+                        [enc setBuffer:b_w1_b offset:0 atIndex:5];
+                        [enc setBuffer:b_w1_svh offset:0 atIndex:6];
+                        [enc setBuffer:b_inter offset:0 atIndex:7];
+                        [enc setBytes:&gp1 length:sizeof(gp1) atIndex:8];
+                        [enc setBuffer:b_bx2 offset:0 atIndex:9];
+                        [enc setBuffer:b_w1_off offset:0 atIndex:10];
+                        [enc setBuffer:b_inter_dim offset:0 atIndex:11];
+                        [enc setBuffer:b_inter_off offset:0 atIndex:12];
+                        [enc dispatchThreadgroups:MTLSizeMake((max_I + 127u) / 128u, max_act, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                        Exl3MoeParams mp2{T, top_k, D_lat, max_I, 0u, E, 0u, 0.0f};
+                        [enc setComputePipelineState:p_moe_slot_pre_var];
+                        [enc setBuffer:b_inter offset:0 atIndex:0];
+                        [enc setBuffer:b_w2_suh offset:0 atIndex:1];
+                        [enc setBuffer:b_ids offset:0 atIndex:2];
+                        [enc setBuffer:b_xh offset:0 atIndex:3];
+                        [enc setBytes:&mp2 length:sizeof(mp2) atIndex:4];
+                        [enc setBuffer:b_inter_dim offset:0 atIndex:5];
+                        [enc setBuffer:b_inter_off offset:0 atIndex:6];
+                        [enc dispatchThreadgroups:MTLSizeMake(max_I / 128u, T * top_k, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+                        Exl3MoeGroupedParams gp2{T, top_k, E, D_lat, max_I, 0u, 0.0f};
+                        id<MTLComputePipelineState> pw2 = (T >= 16u) ? p_moe_w2_grp_var : p_moe_w2_gs_var;
+                        [enc setComputePipelineState:pw2];
+                        [enc setBuffer:b_xh offset:0 atIndex:0];
+                        [enc setBuffer:b_exp_off offset:0 atIndex:1];
+                        [enc setBuffer:b_sorted offset:0 atIndex:2];
+                        [enc setBuffer:b_act offset:0 atIndex:3];
+                        [enc setBuffer:b_act_cnt offset:0 atIndex:4];
+                        [enc setBuffer:b_w2_b offset:0 atIndex:5];
+                        [enc setBuffer:b_w2_svh offset:0 atIndex:6];
+                        [enc setBuffer:b_pair offset:0 atIndex:7];
+                        [enc setBytes:&gp2 length:sizeof(gp2) atIndex:8];
+                        [enc setBuffer:b_bx2 offset:0 atIndex:9];
+                        [enc setBuffer:b_w2_off offset:0 atIndex:10];
+                        [enc setBuffer:b_inter_dim offset:0 atIndex:11];
+                        [enc dispatchThreadgroups:MTLSizeMake((D_lat + 127u) / 128u, max_act, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                        [enc setComputePipelineState:p_moe_down_bf16];
+                        [enc setBuffer:b_pair offset:0 atIndex:0];
+                        [enc setBuffer:b_ids offset:0 atIndex:1];
+                        [enc setBuffer:b_wts offset:0 atIndex:2];
+                        [enc setBuffer:b_out offset:0 atIndex:3];
+                        [enc setBytes:&mp2 length:sizeof(mp2) atIndex:4];
+                        [enc dispatchThreads:MTLSizeMake(D_lat, T, 1) threadsPerThreadgroup:MTLSizeMake(std::min<uint32_t>(D_lat, 256u), 1, 1)];
+                    }
+                    [enc endEncoding];
+                    EXPECT_TRUE(g_ctx.run_cb(cb));
+
+                    const uint16_t* got = (const uint16_t*)b_out.contents;
+                    float max_err = 0.0f;
+                    for (uint32_t i = 0; i < T * D_lat; ++i) {
+                        max_err = std::max(max_err, std::fabs(bf16_to_f32(got[i]) - h_ref_out[i]));
+                    }
+                    EXPECT_TRUE(max_err < 0.08f);
+                    if (T == 1u) {
+                        const float* p_got = (const float*)b_pair.contents;
+                        float max_err_non_sk = 0.0f;
+                        for (uint32_t d = 0; d < D_lat; ++d) {
+                            float acc = h_wts[0] * p_got[d] + h_wts[1] * p_got[D_lat + d];
+                            max_err_non_sk = std::max(max_err_non_sk, std::fabs(acc - h_ref_out[d]));
+                        }
+                        EXPECT_TRUE(max_err_non_sk < 0.08f);
+                    }
+                }
+            }
+        });
         run_test("nemochonk_grouped_small_moe_batch4_parity", []() {
             auto p_sort = g_ctx.pso("nc_moe_group_sort");
             auto p_w1s = g_ctx.pso("nc_mxfp4_expert_w1_grouped_small");

@@ -4,6 +4,7 @@
 #include "models/muse_glimmer/config.hpp"
 #include "models/muse_glimmer/rocm/kernels.hpp"
 #include "exl3_math.hpp"
+#include "exl3_format.hpp"
 #include "rocm/kernels_exl3.hpp"
 #include "rocm/deepseek_v41_kernels.hpp"
 #include "models/nemochonk/config.hpp"
@@ -5797,6 +5798,177 @@ static void test_rocm_exl3_mixed_bit_moe_parity() {
     CHECK_HIP(hipFree(d_w2_suh)); CHECK_HIP(hipFree(d_w2_svh));
 }
 
+static void test_rocm_exl3_var_inter_moe_parity() {
+    std::mt19937 rng(9129u);
+    std::uniform_int_distribution<uint32_t> u32dist(0u, 0xffffffffu);
+    std::uniform_real_distribution<float> fdist(-0.15f, 0.15f);
+
+    const uint32_t E = 4u;
+    const uint32_t top_k = 2u;
+    const uint32_t D_lat = 128u;
+    const float clamp_scale = 8.0f;
+    const std::vector<uint32_t> h_inter = {128u, 256u, 384u, 512u};
+    const std::vector<uint8_t> h_w1_bx2 = {2u, 4u, 6u, 8u};
+    const std::vector<uint8_t> h_w2_bx2 = {6u, 2u, 8u, 4u};
+
+    const auto w1_layout = ink::exl3_build_variable_expert_layout(D_lat, true, h_w1_bx2, h_inter);
+    const auto w2_layout = ink::exl3_build_variable_expert_layout(D_lat, false, h_w2_bx2, h_inter);
+    const uint32_t max_I = w1_layout.max_inter;
+
+    std::vector<uint8_t> h_w1_buf((size_t)w1_layout.total_bytes);
+    std::vector<uint8_t> h_w2_buf((size_t)w2_layout.total_bytes);
+    for (size_t j = 0; j < h_w1_buf.size(); j += 4u) {
+        uint32_t v = u32dist(rng);
+        std::memcpy(h_w1_buf.data() + j, &v, 4u);
+    }
+    for (size_t j = 0; j < h_w2_buf.size(); j += 4u) {
+        uint32_t v = u32dist(rng);
+        std::memcpy(h_w2_buf.data() + j, &v, 4u);
+    }
+
+    std::vector<uint16_t> h_w1_suh((size_t)E * D_lat);
+    std::vector<uint16_t> h_w1_svh((size_t)w1_layout.total_inter_elems);
+    std::vector<uint16_t> h_w2_suh((size_t)w2_layout.total_inter_elems);
+    std::vector<uint16_t> h_w2_svh((size_t)E * D_lat);
+    for (auto& s : h_w1_suh) s = ink::exl3_f32_to_f16_bits(fdist(rng) + 1.0f);
+    for (auto& s : h_w1_svh) s = ink::exl3_f32_to_f16_bits(fdist(rng) + 1.0f);
+    for (auto& s : h_w2_suh) s = ink::exl3_f32_to_f16_bits(fdist(rng) + 1.0f);
+    for (auto& s : h_w2_svh) s = ink::exl3_f32_to_f16_bits(fdist(rng) + 1.0f);
+
+    uint8_t *d_w1_tr = nullptr, *d_w2_tr = nullptr, *d_w1_bx2 = nullptr, *d_w2_bx2 = nullptr;
+    uint64_t *d_w1_off = nullptr, *d_w2_off = nullptr, *d_inter_off = nullptr;
+    uint32_t *d_inter = nullptr;
+    uint16_t *d_w1_suh = nullptr, *d_w1_svh = nullptr, *d_w2_suh = nullptr, *d_w2_svh = nullptr;
+    CHECK_HIP(hipMalloc(&d_w1_tr, h_w1_buf.size()));
+    CHECK_HIP(hipMalloc(&d_w2_tr, h_w2_buf.size()));
+    CHECK_HIP(hipMalloc(&d_w1_bx2, E));
+    CHECK_HIP(hipMalloc(&d_w2_bx2, E));
+    CHECK_HIP(hipMalloc(&d_w1_off, E * sizeof(uint64_t)));
+    CHECK_HIP(hipMalloc(&d_w2_off, E * sizeof(uint64_t)));
+    CHECK_HIP(hipMalloc(&d_inter, E * sizeof(uint32_t)));
+    CHECK_HIP(hipMalloc(&d_inter_off, E * sizeof(uint64_t)));
+    CHECK_HIP(hipMalloc(&d_w1_suh, h_w1_suh.size() * sizeof(uint16_t)));
+    CHECK_HIP(hipMalloc(&d_w1_svh, h_w1_svh.size() * sizeof(uint16_t)));
+    CHECK_HIP(hipMalloc(&d_w2_suh, h_w2_suh.size() * sizeof(uint16_t)));
+    CHECK_HIP(hipMalloc(&d_w2_svh, h_w2_svh.size() * sizeof(uint16_t)));
+    CHECK_HIP(hipMemcpy(d_w1_tr, h_w1_buf.data(), h_w1_buf.size(), hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemcpy(d_w2_tr, h_w2_buf.data(), h_w2_buf.size(), hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemcpy(d_w1_bx2, h_w1_bx2.data(), E, hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemcpy(d_w2_bx2, h_w2_bx2.data(), E, hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemcpy(d_w1_off, w1_layout.offsets.data(), E * sizeof(uint64_t), hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemcpy(d_w2_off, w2_layout.offsets.data(), E * sizeof(uint64_t), hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemcpy(d_inter, h_inter.data(), E * sizeof(uint32_t), hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemcpy(d_inter_off, w1_layout.inter_offsets.data(), E * sizeof(uint64_t), hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemcpy(d_w1_suh, h_w1_suh.data(), h_w1_suh.size() * sizeof(uint16_t), hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemcpy(d_w1_svh, h_w1_svh.data(), h_w1_svh.size() * sizeof(uint16_t), hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemcpy(d_w2_suh, h_w2_suh.data(), h_w2_suh.size() * sizeof(uint16_t), hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemcpy(d_w2_svh, h_w2_svh.data(), h_w2_svh.size() * sizeof(uint16_t), hipMemcpyHostToDevice));
+
+    for (uint32_t T : {1u, 4u, 20u, 64u}) {
+        std::vector<uint16_t> h_x_bf16((size_t)T * D_lat);
+        std::vector<float> h_x_f32((size_t)T * D_lat);
+        for (size_t i = 0; i < h_x_f32.size(); ++i) {
+            uint16_t b = ink::exl3_f32_to_bf16_rn_bits(fdist(rng));
+            h_x_bf16[i] = b;
+            uint32_t u = (uint32_t)b << 16;
+            float fv = 0.0f;
+            std::memcpy(&fv, &u, sizeof(fv));
+            h_x_f32[i] = fv;
+        }
+        std::vector<int32_t> h_ids((size_t)T * top_k);
+        std::vector<float> h_wts((size_t)T * top_k);
+        for (uint32_t t = 0; t < T; ++t) {
+            h_ids[(size_t)t * top_k + 0u] = (int32_t)((t * 2u) % E);
+            h_ids[(size_t)t * top_k + 1u] = (int32_t)((t * 2u + 1u) % E);
+            h_wts[(size_t)t * top_k + 0u] = 0.6f;
+            h_wts[(size_t)t * top_k + 1u] = 0.4f;
+        }
+
+        std::vector<float> ref_out((size_t)T * D_lat, 0.0f);
+        for (uint32_t t = 0; t < T; ++t) {
+            for (uint32_t k = 0; k < top_k; ++k) {
+                uint32_t e = (uint32_t)h_ids[(size_t)t * top_k + k];
+                uint32_t Ie = h_inter[e];
+                uint64_t ioff = w1_layout.inter_offsets[e];
+                float w = h_wts[(size_t)t * top_k + k];
+                std::vector<float> inter(Ie, 0.0f);
+                ink::exl3_gemv_cpu(
+                    h_x_f32.data() + (size_t)t * D_lat,
+                    reinterpret_cast<const uint32_t*>(h_w1_buf.data() + w1_layout.offsets[e]),
+                    h_w1_suh.data() + (size_t)e * D_lat,
+                    h_w1_svh.data() + ioff,
+                    inter.data(), 1u, Ie, D_lat, (int)h_w1_bx2[e]);
+                for (uint32_t i = 0; i < Ie; ++i) {
+                    float v = inter[i];
+                    if (v <= 0.0f) {
+                        inter[i] = 0.0f;
+                    } else {
+                        float c = clamp_scale * std::tanh(std::min(v / clamp_scale, 20.0f));
+                        uint16_t cb = ink::exl3_f32_to_bf16_rn_bits(c);
+                        uint32_t cu = (uint32_t)cb << 16;
+                        float cf = 0.0f;
+                        std::memcpy(&cf, &cu, sizeof(cf));
+                        inter[i] = cf * cf;
+                    }
+                }
+                std::vector<float> y2(D_lat, 0.0f);
+                ink::exl3_gemv_cpu(
+                    inter.data(),
+                    reinterpret_cast<const uint32_t*>(h_w2_buf.data() + w2_layout.offsets[e]),
+                    h_w2_suh.data() + ioff,
+                    h_w2_svh.data() + (size_t)e * D_lat,
+                    y2.data(), 1u, D_lat, Ie, (int)h_w2_bx2[e]);
+                for (uint32_t d = 0; d < D_lat; ++d) {
+                    ref_out[(size_t)t * D_lat + d] += w * y2[d];
+                }
+            }
+        }
+
+        uint16_t* d_x = nullptr;
+        int32_t* d_ids = nullptr;
+        float *d_wts = nullptr, *d_inter_buf = nullptr, *d_out = nullptr;
+        CHECK_HIP(hipMalloc(&d_x, h_x_bf16.size() * sizeof(uint16_t)));
+        CHECK_HIP(hipMalloc(&d_ids, h_ids.size() * sizeof(int32_t)));
+        CHECK_HIP(hipMalloc(&d_wts, h_wts.size() * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_inter_buf, (size_t)T * top_k * max_I * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_out, (size_t)T * D_lat * sizeof(float)));
+        CHECK_HIP(hipMemcpy(d_x, h_x_bf16.data(), h_x_bf16.size() * sizeof(uint16_t), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_ids, h_ids.data(), h_ids.size() * sizeof(int32_t), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_wts, h_wts.data(), h_wts.size() * sizeof(float), hipMemcpyHostToDevice));
+
+        ink::rocm_exl3::launch_exl3_moe_w1_clamped_relu2(
+            d_x, d_w1_tr, d_w1_suh, d_w1_svh, 0u, 0u, d_ids, nullptr, d_inter_buf,
+            T, top_k, max_I, D_lat, 0u, E, clamp_scale, nullptr, false,
+            d_w1_bx2, d_w1_off, h_w1_bx2.data(), w1_layout.offsets.data(),
+            d_inter, d_inter_off, h_inter.data(), w1_layout.inter_offsets.data());
+        ink::rocm_exl3::launch_exl3_moe_down_accum(
+            d_inter_buf, d_w2_tr, d_w2_suh, d_w2_svh, 0u, 0u, d_ids, d_wts, nullptr, d_out,
+            T, top_k, D_lat, max_I, 0u, E, nullptr, false, true,
+            d_w2_bx2, d_w2_off, h_w2_bx2.data(), w2_layout.offsets.data(),
+            d_inter, d_inter_off, h_inter.data(), w2_layout.inter_offsets.data());
+        CHECK_HIP(hipDeviceSynchronize());
+
+        std::vector<float> got_out((size_t)T * D_lat);
+        CHECK_HIP(hipMemcpy(got_out.data(), d_out, got_out.size() * sizeof(float), hipMemcpyDeviceToHost));
+        char label[96];
+        std::snprintf(label, sizeof(label), "rocm_exl3_var_inter_moe_parity_T%u", T);
+        check_close(label, got_out, ref_out, 0.25f, 5e-2f);
+
+        CHECK_HIP(hipFree(d_x));
+        CHECK_HIP(hipFree(d_ids));
+        CHECK_HIP(hipFree(d_wts));
+        CHECK_HIP(hipFree(d_inter_buf));
+        CHECK_HIP(hipFree(d_out));
+    }
+
+    CHECK_HIP(hipFree(d_w1_tr)); CHECK_HIP(hipFree(d_w2_tr));
+    CHECK_HIP(hipFree(d_w1_bx2)); CHECK_HIP(hipFree(d_w2_bx2));
+    CHECK_HIP(hipFree(d_w1_off)); CHECK_HIP(hipFree(d_w2_off));
+    CHECK_HIP(hipFree(d_inter)); CHECK_HIP(hipFree(d_inter_off));
+    CHECK_HIP(hipFree(d_w1_suh)); CHECK_HIP(hipFree(d_w1_svh));
+    CHECK_HIP(hipFree(d_w2_suh)); CHECK_HIP(hipFree(d_w2_svh));
+}
+
 static void test_deepseek_v41_rocm_kernels_parity() {
     std::mt19937 rng(8882u);
     std::uniform_real_distribution<float> fdist(-1.0f, 1.0f);
@@ -8576,6 +8748,7 @@ int main() {
     test_inkling_wave2_rocm_parity(is_gfx950);
     test_rocm_exl3_bits_x2_all_rates();
     test_rocm_exl3_mixed_bit_moe_parity();
+    test_rocm_exl3_var_inter_moe_parity();
     test_deepseek_v41_rocm_kernels_parity();
     test_muse_glimmer_rocm_kernels_parity();
     test_qwen4_chunked_deltanet_gfx11_parity();

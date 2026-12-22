@@ -114,9 +114,13 @@ struct NemoChonkBlockWeights {
     uint64_t* d_exp_w1_offsets = nullptr;
     uint8_t* d_exp_w2_bits_x2 = nullptr;
     uint64_t* d_exp_w2_offsets = nullptr;
+    uint32_t* d_exp_inter = nullptr;
+    uint64_t* d_exp_inter_offsets = nullptr;
+    uint32_t exp_max_inter = 0;
     bool exp_w1_mixed = false;
     bool exp_w2_mixed = false;
-    bool has_exl3_experts() const { return exp_w1_trellis != nullptr && (exp_w1_bits > 0 || exp_w1_mixed); }
+    bool exp_var_inter = false;
+    bool has_exl3_experts() const { return exp_w1_trellis != nullptr && (exp_w1_bits > 0 || exp_w1_mixed || exp_var_inter); }
     NemoChonkColdLayerCache cold_cache;
 };
 
