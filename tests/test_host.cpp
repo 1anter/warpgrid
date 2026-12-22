@@ -34696,6 +34696,52 @@ int main(int argc, char** argv) {
         std::vector<bool> all_local(40, false);
         EXPECT_EQ(ink::nemochonk_effective_layer_cold_moe_pct(10, 40, all_local, true), 40);
     });
+    run_test("expert_pool_should_skip_primary_exl3_layer", []() {
+        constexpr uint64_t GiB = 1024ULL * 1024ULL * 1024ULL;
+        constexpr uint64_t MiB = 1024ULL * 1024ULL;
+
+        EXPECT_TRUE(!ink::should_skip_primary_exl3_layer(false, 0ULL, 26ULL * GiB, 2ULL * GiB));
+        EXPECT_TRUE(!ink::should_skip_primary_exl3_layer(false, 10ULL * GiB, 13ULL * GiB, 2ULL * GiB));
+
+        EXPECT_TRUE(!ink::should_skip_primary_exl3_layer(true, 60ULL * GiB, 13ULL * GiB, 2ULL * GiB));
+        EXPECT_TRUE(!ink::should_skip_primary_exl3_layer(true, 15ULL * GiB, 13ULL * GiB, 2ULL * GiB));
+        EXPECT_TRUE(ink::should_skip_primary_exl3_layer(true, 15ULL * GiB - 1ULL, 13ULL * GiB, 2ULL * GiB));
+
+        EXPECT_TRUE(ink::should_skip_primary_exl3_layer(true, 10ULL * GiB, 13ULL * GiB, 2ULL * GiB));
+        EXPECT_TRUE(ink::should_skip_primary_exl3_layer(true, 1ULL * GiB, 512ULL * MiB, 2ULL * GiB));
+        EXPECT_TRUE(!ink::should_skip_primary_exl3_layer(true, 2ULL * GiB, 0ULL, 2ULL * GiB));
+        EXPECT_TRUE(ink::should_skip_primary_exl3_layer(true, 20ULL * GiB, UINT64_MAX - 10ULL, 1024ULL));
+
+        const uint64_t digest = 0x1122334455667788ULL;
+        auto eval_fn = [](int, int T, int, const uint16_t* act, const int32_t*, const float*, uint16_t* out) {
+            std::memcpy(out, act, (size_t)T * 32u * sizeof(uint16_t));
+            return true;
+        };
+        ink::ExpertPoolServerConfig scfg;
+        scfg.bind_host = "127.0.0.1";
+        scfg.port = 0;
+        scfg.weight_digest_u64 = digest;
+        scfg.hidden_dim = 32;
+        scfg.num_experts = 8;
+        scfg.layer_start = 4;
+        scfg.layer_end = 7;
+        scfg.max_chunk = 16;
+        scfg.quant_format = "exl3";
+        ink::ExpertPoolServer srv(scfg, eval_fn);
+        EXPECT_TRUE(srv.start());
+
+        ink::ExpertPoolClientConfig ccfg;
+        ccfg.weight_digest_u64 = digest;
+        ccfg.hidden_dim = 32;
+        ccfg.num_experts = 8;
+        ccfg.quant_format = "exl3";
+        ink::ExpertPoolClient client(ccfg);
+        EXPECT_TRUE(client.add_peer("127.0.0.1:" + std::to_string(srv.bound_port())));
+        EXPECT_EQ(client.max_tokens_for_layer(5), 16);
+        EXPECT_EQ(client.max_tokens_for_layer(0), 0);
+        client.stop();
+        srv.stop();
+    });
     run_test("expert_pool_t_scaled_deadline_and_degraded_hysteresis", []() {
         EXPECT_EQ(ink::effective_expert_pool_deadline_ms(20, 1), 20);
         EXPECT_EQ(ink::effective_expert_pool_deadline_ms(20, 4), 20);

@@ -1435,6 +1435,20 @@ public:
         return false;
     }
 
+    int max_tokens_for_layer(int layer_idx) const {
+        const int64_t now_ms = steady_now_ms();
+        std::lock_guard<std::mutex> lk(peers_mu_);
+        uint32_t best = 0u;
+        for (const auto& p : peers_) {
+            if (!peer_accepts_request_locked(p.get(), layer_idx, now_ms, 1)) continue;
+            const uint32_t cap = (p->max_chunk > 0u)
+                ? std::min<uint32_t>(p->max_chunk, kExpertPoolMaxTokens)
+                : kExpertPoolMaxTokens;
+            if (cap > best) best = cap;
+        }
+        return static_cast<int>(best);
+    }
+
     std::vector<bool> peer_owned_layer_mask(int num_layers) const {
         std::vector<bool> mask(static_cast<size_t>(std::max(0, num_layers)), false);
         if (num_layers <= 0) return mask;

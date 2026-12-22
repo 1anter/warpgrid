@@ -404,6 +404,7 @@ public:
     __nv_bfloat16* d_fp8_dequant_bf16 = nullptr;
     size_t fp8_dequant_cap_elems = 0;
     bool has_exl3_weights = false;
+    bool has_skipped_peer_exl3_layers = false;
     float* d_exl3_xh = nullptr;
     float* d_exl3_y_f32 = nullptr;
     int32_t* d_mtp_tok = nullptr;
@@ -474,7 +475,9 @@ public:
     int dspark_kv_capacity() const { return df2.loaded ? df2.max_kv_cap : 0; }
     int max_dspark_slots() const override { return (df2.loaded || mtp.loaded || spec_ngram) ? max_slots : 0; }
     bool supports_mtp_tap_ring() const { return mtp.loaded && !df2.loaded && tp_size == 1; }
-    bool supports_heterogeneous_batch_verify() const { return mtp.loaded && !df2.loaded && tp_size == 1; }
+    bool supports_heterogeneous_batch_verify() const {
+        return mtp.loaded && !df2.loaded && tp_size == 1 && !has_skipped_peer_exl3_layers;
+    }
     int max_packed_verify_tokens() const { return max_packed_verify_rows; }
     int effective_batch_draft_k(int B, int requested_k, bool = false) const {
         if (requested_k <= 0 || B <= 0) return 0;

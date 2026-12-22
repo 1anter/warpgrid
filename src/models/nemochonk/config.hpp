@@ -768,6 +768,16 @@ inline int nemochonk_effective_layer_cold_moe_pct(
     return 0;
 }
 
+inline bool should_skip_primary_exl3_layer(
+    bool peer_owned,
+    uint64_t free_vram_bytes,
+    uint64_t estimated_remaining_exl3_bytes,
+    uint64_t kv_reserve_bytes) {
+    if (!peer_owned) return false;
+    if (free_vram_bytes < kv_reserve_bytes) return true;
+    return estimated_remaining_exl3_bytes > (free_vram_bytes - kv_reserve_bytes);
+}
+
 struct NemoChonkMetalColdBudget {
     int cold_pct = 0;
     int dyn_slots = 0;
