@@ -99,6 +99,12 @@ struct Exl3Scratch {
     size_t moe_tile_count_elems = 0;
     int32_t* moe_tile_meta = nullptr;
     int32_t* moe_num_active = nullptr;
+    uint32_t last_compact_kind = 0u;
+    const int32_t* last_compact_topk_ids = nullptr;
+    uint32_t last_compact_slots = 0u;
+    uint32_t last_compact_e_start = 0u;
+    uint32_t last_compact_e_count = 0u;
+    hipStream_t last_compact_stream = nullptr;
     uint32_t cu_count = 0u;
     int gfx11_wmma = -1;
     uint64_t generation = 1ull;
@@ -178,65 +184,79 @@ struct Exl3Scratch {
     }
 
     void ensure_moe_compact(size_t e_count, size_t slots) {
+        bool grew = false;
         if (e_count > moe_active_experts_elems) {
             if (moe_active_experts) (void)hipFree(moe_active_experts);
             exl3_hip_alloc(reinterpret_cast<void**>(&moe_active_experts), e_count * sizeof(int32_t), "exl3_moe_active_experts");
             moe_active_experts_elems = e_count;
             ++generation;
+            grew = true;
         }
         if (e_count + 1u > moe_active_offsets_elems) {
             if (moe_active_offsets) (void)hipFree(moe_active_offsets);
             exl3_hip_alloc(reinterpret_cast<void**>(&moe_active_offsets), (e_count + 1u) * sizeof(int32_t), "exl3_moe_active_offsets");
             moe_active_offsets_elems = e_count + 1u;
             ++generation;
+            grew = true;
         }
         if (slots > moe_sorted_slots_elems) {
             if (moe_sorted_slots) (void)hipFree(moe_sorted_slots);
             exl3_hip_alloc(reinterpret_cast<void**>(&moe_sorted_slots), slots * sizeof(int32_t), "exl3_moe_sorted_slots");
             moe_sorted_slots_elems = slots;
             ++generation;
+            grew = true;
         }
         if (!moe_num_active) {
             exl3_hip_alloc(reinterpret_cast<void**>(&moe_num_active), sizeof(int32_t), "exl3_moe_num_active");
             ++generation;
+            grew = true;
         }
+        if (grew) last_compact_kind = 0u;
     }
 
     void ensure_moe_tiles(size_t slots, size_t max_tiles) {
+        bool grew = false;
         if (slots > moe_sorted_slots_elems) {
             if (moe_sorted_slots) (void)hipFree(moe_sorted_slots);
             exl3_hip_alloc(reinterpret_cast<void**>(&moe_sorted_slots), slots * sizeof(int32_t), "exl3_moe_sorted_slots");
             moe_sorted_slots_elems = slots;
             ++generation;
+            grew = true;
         }
         if (slots > moe_sorted_experts_elems) {
             if (moe_sorted_experts) (void)hipFree(moe_sorted_experts);
             exl3_hip_alloc(reinterpret_cast<void**>(&moe_sorted_experts), slots * sizeof(int32_t), "exl3_moe_sorted_experts");
             moe_sorted_experts_elems = slots;
             ++generation;
+            grew = true;
         }
         if (max_tiles > moe_tile_expert_elems) {
             if (moe_tile_expert) (void)hipFree(moe_tile_expert);
             exl3_hip_alloc(reinterpret_cast<void**>(&moe_tile_expert), max_tiles * sizeof(int32_t), "exl3_moe_tile_expert");
             moe_tile_expert_elems = max_tiles;
             ++generation;
+            grew = true;
         }
         if (max_tiles > moe_tile_start_elems) {
             if (moe_tile_start) (void)hipFree(moe_tile_start);
             exl3_hip_alloc(reinterpret_cast<void**>(&moe_tile_start), max_tiles * sizeof(int32_t), "exl3_moe_tile_start");
             moe_tile_start_elems = max_tiles;
             ++generation;
+            grew = true;
         }
         if (max_tiles > moe_tile_count_elems) {
             if (moe_tile_count) (void)hipFree(moe_tile_count);
             exl3_hip_alloc(reinterpret_cast<void**>(&moe_tile_count), max_tiles * sizeof(int32_t), "exl3_moe_tile_count");
             moe_tile_count_elems = max_tiles;
             ++generation;
+            grew = true;
         }
         if (!moe_tile_meta) {
             exl3_hip_alloc(reinterpret_cast<void**>(&moe_tile_meta), 2u * sizeof(int32_t), "exl3_moe_tile_meta");
             ++generation;
+            grew = true;
         }
+        if (grew) last_compact_kind = 0u;
     }
 
     uint32_t get_cu_count(int dev) {
@@ -282,6 +302,12 @@ struct Exl3Scratch {
         if (moe_tile_meta) { (void)hipFree(moe_tile_meta); moe_tile_meta = nullptr; }
         if (moe_num_active) { (void)hipFree(moe_num_active); moe_num_active = nullptr; }
         if (blas) { (void)hipblasDestroy(blas); blas = nullptr; }
+        last_compact_kind = 0u;
+        last_compact_topk_ids = nullptr;
+        last_compact_slots = 0u;
+        last_compact_e_start = 0u;
+        last_compact_e_count = 0u;
+        last_compact_stream = nullptr;
         cu_count = 0u;
         gfx11_wmma = -1;
         ++generation;
@@ -2996,6 +3022,7 @@ void launch_exl3_moe_gate_up_swiglu(const float* x,
     if (slots == 0u || N == 0u || K == 0u || e_count == 0u) return;
     int dev = 0;
     auto& sc = get_scratch(&dev);
+    sc.last_compact_kind = 0u;
     uint32_t cu_count = sc.get_cu_count(dev);
     (void)xh_scratch;
 
@@ -3107,7 +3134,8 @@ void launch_exl3_moe_down_accum(const float* act,
                                 const uint8_t* d_exp_bits_x2, const uint64_t* d_exp_offsets,
                                 const uint8_t* h_exp_bits_x2, const uint64_t* h_exp_offsets,
                                 const uint32_t* d_exp_inter, const uint64_t* d_exp_inter_offsets,
-                                const uint32_t* h_exp_inter, const uint64_t* h_exp_inter_offsets) {
+                                const uint32_t* h_exp_inter, const uint64_t* h_exp_inter_offsets,
+                                bool reuse_compact) {
     uint32_t slots = T * top_k;
     if (slots == 0u || N == 0u || K == 0u || e_count == 0u) return;
     int dev = 0;
@@ -3122,10 +3150,20 @@ void launch_exl3_moe_down_accum(const float* act,
         }
         uint32_t max_tiles = exl3_rocm_moe_wmma_max_tiles(slots, e_count, 32u);
         sc.ensure_moe_tiles(slots, max_tiles);
-        k_exl3_moe_group_compact_tiled<<<1u, 256u, 0, stream>>>(
-            topk_ids, sc.moe_tile_expert, sc.moe_tile_start, sc.moe_tile_count,
-            sc.moe_sorted_slots, sc.moe_sorted_experts, sc.moe_tile_meta,
-            slots, e_start, e_count);
+        const bool can_reuse = reuse_compact &&
+                               sc.last_compact_kind == 2u &&
+                               sc.last_compact_topk_ids == topk_ids &&
+                               sc.last_compact_slots == slots &&
+                               sc.last_compact_e_start == e_start &&
+                               sc.last_compact_e_count == e_count &&
+                               sc.last_compact_stream == stream;
+        if (!can_reuse) {
+            k_exl3_moe_group_compact_tiled<<<1u, 256u, 0, stream>>>(
+                topk_ids, sc.moe_tile_expert, sc.moe_tile_start, sc.moe_tile_count,
+                sc.moe_sorted_slots, sc.moe_sorted_experts, sc.moe_tile_meta,
+                slots, e_start, e_count);
+        }
+        sc.last_compact_kind = 0u;
         uint16_t* xh_sorted = sc.ensure_xh_f16((size_t)slots * K);
         uint32_t sw_pre = std::min<uint32_t>(8u, slots);
         dim3 pre_grid((slots + sw_pre - 1u) / sw_pre, K >> 7);
@@ -3239,9 +3277,19 @@ void launch_exl3_moe_down_accum(const float* act,
     uint32_t n_blks = (N + 127u) >> 7;
     if (T >= 2u && e_count <= 512u) {
         sc.ensure_moe_compact(e_count, slots);
-        k_exl3_moe_group_compact<<<1u, 256u, 0, stream>>>(
-            topk_ids, sc.moe_active_experts, sc.moe_active_offsets, sc.moe_sorted_slots, sc.moe_num_active,
-            slots, e_start, e_count);
+        const bool can_reuse = reuse_compact &&
+                               sc.last_compact_kind == 1u &&
+                               sc.last_compact_topk_ids == topk_ids &&
+                               sc.last_compact_slots == slots &&
+                               sc.last_compact_e_start == e_start &&
+                               sc.last_compact_e_count == e_count &&
+                               sc.last_compact_stream == stream;
+        if (!can_reuse) {
+            k_exl3_moe_group_compact<<<1u, 256u, 0, stream>>>(
+                topk_ids, sc.moe_active_experts, sc.moe_active_offsets, sc.moe_sorted_slots, sc.moe_num_active,
+                slots, e_start, e_count);
+        }
+        sc.last_compact_kind = 0u;
         uint32_t max_active = std::min<uint32_t>(slots, e_count);
         dim3 ggrid(n_blks, max_active);
         if (mixed) {
@@ -3377,6 +3425,7 @@ void launch_exl3_moe_w1_clamped_relu2(const uint16_t* x_bf16,
     if (slots == 0u || N == 0u || K == 0u || e_count == 0u) return;
     int dev = 0;
     auto& sc = get_scratch(&dev);
+    sc.last_compact_kind = 0u;
     uint32_t cu_count = sc.get_cu_count(dev);
     (void)xh_scratch;
     const bool var_inter = (d_exp_inter != nullptr && d_exp_inter_offsets != nullptr);
@@ -3389,6 +3438,12 @@ void launch_exl3_moe_w1_clamped_relu2(const uint16_t* x_bf16,
             topk_ids, sc.moe_tile_expert, sc.moe_tile_start, sc.moe_tile_count,
             sc.moe_sorted_slots, sc.moe_sorted_experts, sc.moe_tile_meta,
             slots, e_start, e_count);
+        sc.last_compact_kind = 2u;
+        sc.last_compact_topk_ids = topk_ids;
+        sc.last_compact_slots = slots;
+        sc.last_compact_e_start = e_start;
+        sc.last_compact_e_count = e_count;
+        sc.last_compact_stream = stream;
         uint16_t* xh_sorted = sc.ensure_xh_f16((size_t)slots * K);
         uint32_t sw_pre = std::min<uint32_t>(8u, slots);
         dim3 pre_grid((slots + sw_pre - 1u) / sw_pre, K >> 7);
@@ -3497,6 +3552,12 @@ void launch_exl3_moe_w1_clamped_relu2(const uint16_t* x_bf16,
         k_exl3_moe_group_compact<<<1u, 256u, 0, stream>>>(
             topk_ids, sc.moe_active_experts, sc.moe_active_offsets, sc.moe_sorted_slots, sc.moe_num_active,
             slots, e_start, e_count);
+        sc.last_compact_kind = 1u;
+        sc.last_compact_topk_ids = topk_ids;
+        sc.last_compact_slots = slots;
+        sc.last_compact_e_start = e_start;
+        sc.last_compact_e_count = e_count;
+        sc.last_compact_stream = stream;
         uint32_t max_active = std::min<uint32_t>(slots, e_count);
         dim3 ggrid(n_blks, max_active);
         if (mixed) {
@@ -3546,6 +3607,33 @@ void launch_exl3_moe_w1_clamped_relu2(const uint16_t* x_bf16,
     k_moe_splitk_reduce_fwht128_svh<true><<<red_grid, sw * 32u, 0, stream>>>(
         partial, w1_svh, topk_ids, out_act, slots, N, split_k, e_start, e_count, clamp_scale,
         d_exp_inter, d_exp_inter_offsets);
+}
+
+void preallocate_exl3_gemv_scratch(uint32_t max_M, uint32_t max_N, uint32_t max_K) {
+    if (max_M == 0u || max_N == 0u || max_K == 0u) return;
+    int dev = 0;
+    auto& sc = get_scratch(&dev);
+    uint32_t cu_count = sc.get_cu_count(dev);
+    uint32_t n_blks = (max_N + 127u) >> 7;
+    if (max_M >= 16u) {
+        sc.ensure_blas();
+        sc.ensure_w_f16((size_t)max_N * max_K);
+        sc.ensure_yh_f32((size_t)max_M * max_N);
+    }
+    uint32_t small_m = std::min<uint32_t>(max_M, 15u);
+    size_t max_splitk_elems = 0u;
+    for (uint32_t m = 1u; m <= small_m; ++m) {
+        uint32_t sk = (m >= 2u && m <= 8u)
+            ? choose_split_k(n_blks, max_K >> 4, cu_count)
+            : choose_split_k(n_blks * m, max_K >> 4, cu_count);
+        if (sk > 1u) {
+            size_t elems = (size_t)m * sk * max_N;
+            if (elems > max_splitk_elems) max_splitk_elems = elems;
+        }
+    }
+    if (max_splitk_elems > 0u) {
+        sc.ensure_splitk(max_splitk_elems);
+    }
 }
 
 uint64_t get_exl3_rocm_scratch_generation() {

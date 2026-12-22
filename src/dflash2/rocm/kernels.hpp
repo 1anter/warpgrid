@@ -102,6 +102,32 @@ void launch_block_attn(
     int head_dim,
     hipStream_t stream);
 
+inline int select_block_attn_splits(int cap, int window_size, int head_dim) {
+    if (head_dim != 128) return 1;
+    if (window_size == 0 && cap >= 1024) return 16;
+    if (window_size >= 512 && cap >= 512) return 8;
+    return 1;
+}
+
+void launch_block_attn_splitk(
+    const __hip_bfloat16* q_blk,
+    const __hip_bfloat16* k_blk,
+    const __hip_bfloat16* v_blk,
+    const __hip_bfloat16* k_cache,
+    const __hip_bfloat16* v_cache,
+    float* part_o,
+    float* part_ml,
+    __hip_bfloat16* out,
+    const int32_t* d_anchor_pos,
+    int blk,
+    int cap,
+    int window_size,
+    int n_heads,
+    int n_kv_heads,
+    int head_dim,
+    int num_splits,
+    hipStream_t stream);
+
 void launch_swiglu_inplace(
     __hip_bfloat16* gate_out,
     const __hip_bfloat16* up,

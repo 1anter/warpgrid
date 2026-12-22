@@ -119,6 +119,8 @@ public:
     __hip_bfloat16* d_k = nullptr;
     __hip_bfloat16* d_v = nullptr;
     __hip_bfloat16* d_attn_out = nullptr;
+    float* d_attn_part_o = nullptr;
+    float* d_attn_part_ml = nullptr;
     __hip_bfloat16* d_proj_out = nullptr;
     __hip_bfloat16* d_mlp_g = nullptr;
     __hip_bfloat16* d_mlp_u = nullptr;
@@ -142,6 +144,7 @@ public:
     void bf16_linear(const __hip_bfloat16* X, const __hip_bfloat16* W, __hip_bfloat16* Y, int M, int N, int K);
 
     void load(const DFlash2RocmLoadOptions& opts, DFlash2RocmTargetHooks target_hooks);
+    void invalidate_draft_graphs();
     void reset_slot(int slot_id);
     void store_context_kv(const __hip_bfloat16* aux_taps, int aux_stride, int T, int start_pos, int slot_id = 0);
     int draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id = 0,

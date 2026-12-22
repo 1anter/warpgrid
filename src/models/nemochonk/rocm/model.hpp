@@ -360,6 +360,10 @@ public:
     float* d_idx_w_scaled = nullptr;
     float* d_idx_scores = nullptr;
     int32_t* d_topk_indices = nullptr;
+    static constexpr int kDsaSplitkMaxT = 16;
+    static constexpr int kDsaSplitkMaxSplits = 16;
+    float* d_dsa_splitk_out = nullptr;
+    float* d_dsa_splitk_ml = nullptr;
 
     __hip_bfloat16* d_dense_inter = nullptr;
     float* d_router_logits = nullptr;

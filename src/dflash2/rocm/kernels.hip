@@ -4,6 +4,15 @@
 namespace ink::dflash2_rocm {
 namespace {
 
+__device__ __forceinline__ float df2_wave32_sum(float v) {
+    v += __shfl_xor(v, 16, 32);
+    v += __shfl_xor(v, 8, 32);
+    v += __shfl_xor(v, 4, 32);
+    v += __shfl_xor(v, 2, 32);
+    v += __shfl_xor(v, 1, 32);
+    return v;
+}
+
 __device__ __forceinline__ float df2_warp_sum(float v) {
     for (int off = warpSize >> 1; off > 0; off >>= 1) {
         v += __shfl_xor(v, off);
@@ -365,6 +374,222 @@ __global__ void block_attn_kernel(
         __hip_bfloat16* o_ptr = out + ((int64_t)t * n_heads + h) * head_dim;
         o_ptr[d] = __float2bfloat16(acc / l_val);
     }
+}
+
+__global__ void block_attn_splitk_kernel(
+    const __hip_bfloat16* __restrict__ q_blk,
+    const __hip_bfloat16* __restrict__ k_cache,
+    const __hip_bfloat16* __restrict__ v_cache,
+    float* __restrict__ part_o,
+    float* __restrict__ part_ml,
+    const int32_t* __restrict__ d_anchor_pos,
+    int blk,
+    int cap,
+    int window_size,
+    int n_heads,
+    int n_kv_heads,
+    int head_dim,
+    int num_splits) {
+    const int kv_h = blockIdx.x;
+    const int sp = blockIdx.y;
+    const int t_base = blockIdx.z * 4;
+    if (kv_h >= n_kv_heads || sp >= num_splits || t_base >= blk) return;
+
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int t = t_base + wid;
+    const int G = n_heads / n_kv_heads;
+    const float inv_sqrt_d = rsqrtf((float)head_dim);
+    const int64_t kv_stride = (int64_t)n_kv_heads * head_dim;
+
+    const int apos = *d_anchor_pos;
+    const int q_pos_min = apos + t_base;
+    int c_min = (window_size > 0 && q_pos_min + 1 > window_size) ? (q_pos_min + 1 - window_size) : 0;
+    if (apos > cap && apos - cap > c_min) c_min = apos - cap;
+    const int c_end = apos;
+    const int total_ctx = (c_end > c_min) ? (c_end - c_min) : 0;
+    const int chunk = (total_ctx + num_splits - 1) / num_splits;
+    const int s_beg = c_min + sp * chunk;
+    const int s_end = (s_beg + chunk < c_end) ? (s_beg + chunk) : c_end;
+
+    int c_start_t = c_min;
+    if (t < blk) {
+        const int q_pos_t = apos + t;
+        c_start_t = (window_size > 0 && q_pos_t + 1 > window_size) ? (q_pos_t + 1 - window_size) : 0;
+        if (apos > cap && apos - cap > c_start_t) c_start_t = apos - cap;
+    }
+
+    __shared__ __hip_bfloat16 s_k[4 * 128];
+    __shared__ __hip_bfloat16 s_v[4 * 128];
+
+    for (int g_base = 0; g_base < G; g_base += 4) {
+        const int g_cnt = (G - g_base < 4) ? (G - g_base) : 4;
+        float q0[4], q1[4], q2[4], q3[4];
+        float a0[4], a1[4], a2[4], a3[4];
+        float mv[4], lv[4];
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            mv[g] = -3.402823466e38f;
+            lv[g] = 0.0f;
+            a0[g] = 0.0f; a1[g] = 0.0f; a2[g] = 0.0f; a3[g] = 0.0f;
+            if (t < blk && g < g_cnt) {
+                const int h = kv_h * G + g_base + g;
+                const __hip_bfloat16* qp = q_blk + ((int64_t)t * n_heads + h) * head_dim;
+                q0[g] = __bfloat162float(qp[lane]);
+                q1[g] = __bfloat162float(qp[lane + 32]);
+                q2[g] = __bfloat162float(qp[lane + 64]);
+                q3[g] = __bfloat162float(qp[lane + 96]);
+            } else {
+                q0[g] = 0.0f; q1[g] = 0.0f; q2[g] = 0.0f; q3[g] = 0.0f;
+            }
+        }
+
+        int slot = (s_beg < s_end) ? (s_beg % cap) : 0;
+        for (int kp_tile = s_beg; kp_tile < s_end; kp_tile += 4) {
+            const int n_tile = (s_end - kp_tile < 4) ? (s_end - kp_tile) : 4;
+            if (wid < n_tile) {
+                int r_slot = slot + wid;
+                if (r_slot >= cap) r_slot -= cap;
+                const __hip_bfloat16* kp_ptr = k_cache + (int64_t)r_slot * kv_stride + kv_h * head_dim;
+                const __hip_bfloat16* vp_ptr = v_cache + (int64_t)r_slot * kv_stride + kv_h * head_dim;
+                const int off = wid * 128;
+                s_k[off + lane] = kp_ptr[lane];
+                s_k[off + lane + 32] = kp_ptr[lane + 32];
+                s_k[off + lane + 64] = kp_ptr[lane + 64];
+                s_k[off + lane + 96] = kp_ptr[lane + 96];
+                s_v[off + lane] = vp_ptr[lane];
+                s_v[off + lane + 32] = vp_ptr[lane + 32];
+                s_v[off + lane + 64] = vp_ptr[lane + 64];
+                s_v[off + lane + 96] = vp_ptr[lane + 96];
+            }
+            slot += n_tile;
+            if (slot >= cap) slot -= cap;
+            __syncthreads();
+
+            if (t < blk) {
+                for (int u = 0; u < n_tile; ++u) {
+                    if (kp_tile + u < c_start_t) continue;
+                    const int off = u * 128;
+                    const float k0 = __bfloat162float(s_k[off + lane]);
+                    const float k1 = __bfloat162float(s_k[off + lane + 32]);
+                    const float k2 = __bfloat162float(s_k[off + lane + 64]);
+                    const float k3 = __bfloat162float(s_k[off + lane + 96]);
+                    const float v0 = __bfloat162float(s_v[off + lane]);
+                    const float v1 = __bfloat162float(s_v[off + lane + 32]);
+                    const float v2 = __bfloat162float(s_v[off + lane + 64]);
+                    const float v3 = __bfloat162float(s_v[off + lane + 96]);
+                    for (int g = 0; g < g_cnt; ++g) {
+                        float dot = fmaf(q0[g], k0, 0.0f);
+                        dot = fmaf(q1[g], k1, dot);
+                        dot = fmaf(q2[g], k2, dot);
+                        dot = fmaf(q3[g], k3, dot);
+                        dot = df2_wave32_sum(dot) * inv_sqrt_d;
+                        const float mn = fmaxf(mv[g], dot);
+                        const float al = (lv[g] > 0.0f) ? expf(mv[g] - mn) : 0.0f;
+                        const float pr = expf(dot - mn);
+                        lv[g] = lv[g] * al + pr;
+                        a0[g] = fmaf(pr, v0, a0[g] * al);
+                        a1[g] = fmaf(pr, v1, a1[g] * al);
+                        a2[g] = fmaf(pr, v2, a2[g] * al);
+                        a3[g] = fmaf(pr, v3, a3[g] * al);
+                        mv[g] = mn;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+
+        if (t < blk) {
+            for (int g = 0; g < g_cnt; ++g) {
+                const int h = kv_h * G + g_base + g;
+                const int64_t base = ((int64_t)sp * blk + t) * n_heads + h;
+                float* po = part_o + base * head_dim;
+                po[lane] = a0[g];
+                po[lane + 32] = a1[g];
+                po[lane + 64] = a2[g];
+                po[lane + 96] = a3[g];
+                if (lane == 0) {
+                    part_ml[base * 2] = mv[g];
+                    part_ml[base * 2 + 1] = lv[g];
+                }
+            }
+        }
+    }
+}
+
+__global__ void block_attn_reduce_kernel(
+    const __hip_bfloat16* __restrict__ q_blk,
+    const __hip_bfloat16* __restrict__ k_blk,
+    const __hip_bfloat16* __restrict__ v_blk,
+    const float* __restrict__ part_o,
+    const float* __restrict__ part_ml,
+    __hip_bfloat16* __restrict__ out,
+    int blk,
+    int n_heads,
+    int n_kv_heads,
+    int head_dim,
+    int num_splits) {
+    const int h = blockIdx.x;
+    const int t = blockIdx.y;
+    const int lane = threadIdx.x;
+    if (h >= n_heads || t >= blk || lane >= 32) return;
+
+    const int kv_h = h / (n_heads / n_kv_heads);
+    const float inv_sqrt_d = rsqrtf((float)head_dim);
+    const int64_t kv_stride = (int64_t)n_kv_heads * head_dim;
+
+    float m_val = -3.402823466e38f;
+    float l_val = 0.0f;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+
+    for (int sp = 0; sp < num_splits; ++sp) {
+        const int64_t base = ((int64_t)sp * blk + t) * n_heads + h;
+        const float m_s = part_ml[base * 2];
+        const float l_s = part_ml[base * 2 + 1];
+        if (l_s <= 0.0f) continue;
+        const float m_new = fmaxf(m_val, m_s);
+        const float a_old = (l_val > 0.0f) ? expf(m_val - m_new) : 0.0f;
+        const float a_new = expf(m_s - m_new);
+        l_val = l_val * a_old + l_s * a_new;
+        m_val = m_new;
+        const float* po = part_o + base * head_dim;
+        a0 = a0 * a_old + po[lane] * a_new;
+        a1 = a1 * a_old + po[lane + 32] * a_new;
+        a2 = a2 * a_old + po[lane + 64] * a_new;
+        a3 = a3 * a_old + po[lane + 96] * a_new;
+    }
+
+    const __hip_bfloat16* qp = q_blk + ((int64_t)t * n_heads + h) * head_dim;
+    const float q0 = __bfloat162float(qp[lane]);
+    const float q1 = __bfloat162float(qp[lane + 32]);
+    const float q2 = __bfloat162float(qp[lane + 64]);
+    const float q3 = __bfloat162float(qp[lane + 96]);
+
+    for (int j = 0; j < blk; ++j) {
+        const __hip_bfloat16* kp_ptr = k_blk + (int64_t)j * kv_stride + kv_h * head_dim;
+        const __hip_bfloat16* vp_ptr = v_blk + (int64_t)j * kv_stride + kv_h * head_dim;
+        float dot = fmaf(q0, __bfloat162float(kp_ptr[lane]), 0.0f);
+        dot = fmaf(q1, __bfloat162float(kp_ptr[lane + 32]), dot);
+        dot = fmaf(q2, __bfloat162float(kp_ptr[lane + 64]), dot);
+        dot = fmaf(q3, __bfloat162float(kp_ptr[lane + 96]), dot);
+        dot = df2_wave32_sum(dot) * inv_sqrt_d;
+        const float mn = fmaxf(m_val, dot);
+        const float al = (l_val > 0.0f) ? expf(m_val - mn) : 0.0f;
+        const float pr = expf(dot - mn);
+        l_val = l_val * al + pr;
+        a0 = fmaf(pr, __bfloat162float(vp_ptr[lane]), a0 * al);
+        a1 = fmaf(pr, __bfloat162float(vp_ptr[lane + 32]), a1 * al);
+        a2 = fmaf(pr, __bfloat162float(vp_ptr[lane + 64]), a2 * al);
+        a3 = fmaf(pr, __bfloat162float(vp_ptr[lane + 96]), a3 * al);
+        m_val = mn;
+    }
+
+    const float inv_l = 1.0f / l_val;
+    __hip_bfloat16* op = out + ((int64_t)t * n_heads + h) * head_dim;
+    op[lane] = __float2bfloat16(a0 * inv_l);
+    op[lane + 32] = __float2bfloat16(a1 * inv_l);
+    op[lane + 64] = __float2bfloat16(a2 * inv_l);
+    op[lane + 96] = __float2bfloat16(a3 * inv_l);
 }
 
 __global__ void swiglu_inplace_kernel(
@@ -785,6 +1010,40 @@ void launch_block_attn(
         block_attn_kernel, dim3(n_heads, blk), dim3(head_dim), 0, stream,
         q_blk, k_blk, v_blk, k_cache, v_cache, out, d_anchor_pos,
         blk, cap, window_size, n_heads, n_kv_heads, head_dim);
+}
+
+void launch_block_attn_splitk(
+    const __hip_bfloat16* q_blk,
+    const __hip_bfloat16* k_blk,
+    const __hip_bfloat16* v_blk,
+    const __hip_bfloat16* k_cache,
+    const __hip_bfloat16* v_cache,
+    float* part_o,
+    float* part_ml,
+    __hip_bfloat16* out,
+    const int32_t* d_anchor_pos,
+    int blk,
+    int cap,
+    int window_size,
+    int n_heads,
+    int n_kv_heads,
+    int head_dim,
+    int num_splits,
+    hipStream_t stream) {
+    if (head_dim != 128 || num_splits <= 1 || !part_o || !part_ml) {
+        launch_block_attn(
+            q_blk, k_blk, v_blk, k_cache, v_cache, out, d_anchor_pos,
+            blk, cap, window_size, n_heads, n_kv_heads, head_dim, stream);
+        return;
+    }
+    hipLaunchKernelGGL(
+        block_attn_splitk_kernel, dim3(n_kv_heads, num_splits, (blk + 3) / 4), dim3(128), 0, stream,
+        q_blk, k_cache, v_cache, part_o, part_ml, d_anchor_pos,
+        blk, cap, window_size, n_heads, n_kv_heads, head_dim, num_splits);
+    hipLaunchKernelGGL(
+        block_attn_reduce_kernel, dim3(n_heads, blk), dim3(32), 0, stream,
+        q_blk, k_blk, v_blk, part_o, part_ml, out,
+        blk, n_heads, n_kv_heads, head_dim, num_splits);
 }
 
 void launch_swiglu_inplace(

@@ -1411,7 +1411,7 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
     }
 
     if (will_load_df2) {
-        df2.use_hip_graph = use_cuda_graph && !lm_head.is_exl3();
+        df2.use_hip_graph = use_cuda_graph;
         df2.load(
             dflash2_dir,
             d_tok_embeddings,
@@ -1448,6 +1448,7 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
             df2.target_lm_exl3_suh = lm_head.exl3_suh;
             df2.target_lm_exl3_svh = lm_head.exl3_svh;
             df2.target_lm_exl3_bits_x2 = bx2;
+            df2.preallocate_exl3_lm_head_scratch();
         }
         draft_k = (draft_k > 0) ? std::min(draft_k, std::min(df2.cfg.block_size - 1, kMaxVerifyT - 1))
                                 : std::min(3, std::min(df2.cfg.block_size - 1, kMaxVerifyT - 1));
@@ -1796,6 +1797,12 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
     d_idx_w_scaled = reinterpret_cast<float*>(gpu_alloc((size_t)Tmax * max_idx_h * sizeof(float)));
     d_idx_scores = reinterpret_cast<float*>(gpu_alloc((size_t)Tmax * (size_t)max_seq_len * sizeof(float)));
     d_topk_indices = reinterpret_cast<int32_t*>(gpu_alloc((size_t)Tmax * (size_t)max_idx_topk * sizeof(int32_t)));
+    if (cfg.head_dim == 256 && (tp_plan.dsa_h_local & 7) == 0 && tp_plan.dsa_h_local > 0) {
+        d_dsa_splitk_out = reinterpret_cast<float*>(gpu_alloc(
+            (size_t)kDsaSplitkMaxT * (size_t)tp_plan.dsa_h_local * (size_t)kDsaSplitkMaxSplits * 256u * sizeof(float)));
+        d_dsa_splitk_ml = reinterpret_cast<float*>(gpu_alloc(
+            (size_t)kDsaSplitkMaxT * (size_t)tp_plan.dsa_h_local * (size_t)kDsaSplitkMaxSplits * 2u * sizeof(float)));
+    }
 
     int max_inter = std::max(tp_plan.dense_i_local, tp_plan.shared_i_local);
     d_dense_inter = reinterpret_cast<__hip_bfloat16*>(gpu_alloc((size_t)Tmax * max_inter * sizeof(__hip_bfloat16)));
@@ -2560,7 +2567,8 @@ void NemoChonkModel::run_cold_moe_prefill(NemoChonkBlockWeights& bw, int T) {
                 bw.exp_w2_mixed ? bw.h_exp_w2_offsets.data() : nullptr,
                 bw.d_exp_inter, bw.d_exp_inter_offsets,
                 bw.exp_var_inter ? bw.h_exp_inter.data() : nullptr,
-                bw.exp_var_inter ? bw.h_exp_inter_offsets.data() : nullptr);
+                bw.exp_var_inter ? bw.h_exp_inter_offsets.data() : nullptr,
+                true);
             launch_nemochonk_f32_to_bf16(d_y_lat_f32, d_y_lat, T * cfg.moe.expert_latent_dim, stream);
             return;
         }
@@ -2745,6 +2753,9 @@ void NemoChonkModel::invalidate_graphs_if_scratch_changed() {
     if (!has_exl3_weights) return;
     uint64_t eg = rocm_exl3::get_exl3_rocm_scratch_generation();
     if (eg == hip_graph_exl3_gen) return;
+    if (df2.loaded) {
+        df2.engine.invalidate_draft_graphs();
+    }
     for (auto& sl : slots) {
         if (sl.decode_graph_exec) { (void)hipGraphExecDestroy(sl.decode_graph_exec); sl.decode_graph_exec = nullptr; }
         if (sl.decode_graph) { (void)hipGraphDestroy(sl.decode_graph); sl.decode_graph = nullptr; }
@@ -2857,7 +2868,8 @@ void NemoChonkModel::run_moe_routed_experts(
                     bw.exp_w2_mixed ? bw.h_exp_w2_offsets.data() : nullptr,
                     bw.d_exp_inter, bw.d_exp_inter_offsets,
                     bw.exp_var_inter ? bw.h_exp_inter.data() : nullptr,
-                    bw.exp_var_inter ? bw.h_exp_inter_offsets.data() : nullptr);
+                    bw.exp_var_inter ? bw.h_exp_inter_offsets.data() : nullptr,
+                    true);
                 launch_nemochonk_f32_to_bf16(
                     d_y_lat_f32 + (size_t)t0 * (size_t)D_lat,
                     d_y_lat + (size_t)t0 * (size_t)D_lat, t_sub * D_lat, stream);
@@ -2890,7 +2902,8 @@ void NemoChonkModel::run_moe_routed_experts(
             bw.exp_w2_mixed ? bw.h_exp_w2_offsets.data() : nullptr,
             bw.d_exp_inter, bw.d_exp_inter_offsets,
             bw.exp_var_inter ? bw.h_exp_inter.data() : nullptr,
-            bw.exp_var_inter ? bw.h_exp_inter_offsets.data() : nullptr);
+            bw.exp_var_inter ? bw.h_exp_inter_offsets.data() : nullptr,
+            true);
         launch_nemochonk_f32_to_bf16(d_y_lat_f32, d_y_lat, T * D_lat, stream);
         return;
     }
@@ -3271,7 +3284,8 @@ void NemoChonkModel::run_forward_chunk(
             float attn_scale = 1.0f / std::sqrt((float)cfg.head_dim);
             launch_nemochonk_sparse_mqa_attn(
                 dq_in, sl.dsa_kv_cache[(size_t)d_idx], d_topk_indices, d_attn_out,
-                T, tp_plan.dsa_h_local, cfg.head_dim, cfg.dsa.topk, attn_scale, stream);
+                T, tp_plan.dsa_h_local, cfg.head_dim, cfg.dsa.topk, attn_scale, stream,
+                nullptr, nullptr, d_dsa_splitk_out, d_dsa_splitk_ml, kDsaSplitkMaxT);
 
             linear_proj(T, d_attn_out, bw.wo, d_mixer_out);
         }
@@ -3546,7 +3560,8 @@ void NemoChonkModel::run_mtp_step(
     float attn_scale = 1.0f / std::sqrt((float)cfg.head_dim);
     launch_nemochonk_sparse_mqa_attn(
         d_q, sl.mtp_kv_cache, d_topk_indices, d_attn_out,
-        T, tp_plan.dsa_h_local, cfg.head_dim, cfg.mtp.dsa_topk, attn_scale, stream);
+        T, tp_plan.dsa_h_local, cfg.head_dim, cfg.mtp.dsa_topk, attn_scale, stream,
+        nullptr, nullptr, d_dsa_splitk_out, d_dsa_splitk_ml, kDsaSplitkMaxT);
 
     linear_proj(T, d_attn_out, ml.wo, d_mixer_out);
     launch_nemochonk_residual_add_bf16(d_mtp_res, d_mixer_out, nullptr, T * D, stream);
@@ -4296,8 +4311,11 @@ void NemoChonkModel::execute_rollback_local(int accepted_len, int slot_id) {
 int NemoChonkModel::try_draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id) {
     if (df2.loaded) {
         if (!h_out_drafts || num_draft <= 0 || slot_id < 0 || slot_id >= max_slots) return 0;
+        invalidate_graphs_if_scratch_changed();
         int nd = std::min(num_draft, std::min(df2.cfg.block_size - 1, kMaxVerifyT - 1));
-        return df2.draft_tokens(anchor_tok, anchor_pos, nd, h_out_drafts, slot_id, nullptr, nullptr);
+        int got = df2.draft_tokens(anchor_tok, anchor_pos, nd, h_out_drafts, slot_id, nullptr, nullptr);
+        if (has_exl3_weights) hip_graph_exl3_gen = rocm_exl3::get_exl3_rocm_scratch_generation();
+        return got;
     }
     if ((!mtp.loaded && !spec_ngram) || num_draft <= 0) return 0;
     int k = std::min(num_draft, kMaxVerifyT - 1);
@@ -4328,8 +4346,10 @@ int NemoChonkModel::try_draft_tokens(int32_t anchor_tok, int anchor_pos, int num
 void NemoChonkModel::draft_tokens(int32_t anchor_tok, int anchor_pos, int k, int32_t* h_out_drafts, int slot_id,
                                   const DFlash2SelectParams* sel_params, DraftTokenDist* h_out_q) {
     if (df2.loaded) {
+        invalidate_graphs_if_scratch_changed();
         int nd = std::min(k, std::min(df2.cfg.block_size - 1, kMaxVerifyT - 1));
         int got = df2.draft_tokens(anchor_tok, anchor_pos, nd, h_out_drafts, slot_id, sel_params, h_out_q);
+        if (has_exl3_weights) hip_graph_exl3_gen = rocm_exl3::get_exl3_rocm_scratch_generation();
         for (int i = got; i < k; ++i) {
             h_out_drafts[i] = anchor_tok;
             if (h_out_q) {
@@ -4737,7 +4757,8 @@ void NemoChonkModel::run_batch_decode_step(int B, bool need_full_logits) {
             launch_nemochonk_sparse_mqa_attn(
                 d_q, nullptr, d_topk_indices, d_attn_out,
                 B, tp_plan.dsa_h_local, cfg.head_dim, cfg.dsa.topk, attn_scale, stream,
-                d_dsa_kv_ptrs[(size_t)d_idx], d_batch_slots);
+                d_dsa_kv_ptrs[(size_t)d_idx], d_batch_slots,
+                d_dsa_splitk_out, d_dsa_splitk_ml, kDsaSplitkMaxT);
 
             linear_proj(B, d_attn_out, bw.wo, d_mixer_out);
         }

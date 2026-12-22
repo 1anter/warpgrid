@@ -212,6 +212,8 @@ void DFlash2RocmEngine::load(const DFlash2RocmLoadOptions& opts, DFlash2RocmTarg
     d_k = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * (size_t)blk * (size_t)kv_dim));
     d_v = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * (size_t)blk * (size_t)kv_dim));
     d_attn_out = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * (size_t)blk * (size_t)q_dim));
+    d_attn_part_o = reinterpret_cast<float*>(gpu_alloc(sizeof(float) * 16u * (size_t)blk * (size_t)q_dim));
+    d_attn_part_ml = reinterpret_cast<float*>(gpu_alloc(sizeof(float) * 16u * (size_t)blk * (size_t)cfg.num_heads * 2u));
     d_proj_out = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * (size_t)blk * (size_t)D));
     if (opts.allocate_default_mlp_scratch) {
         d_mlp_g = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(sizeof(__hip_bfloat16) * (size_t)blk * (size_t)cfg.intermediate_size));
@@ -239,6 +241,17 @@ void DFlash2RocmEngine::load(const DFlash2RocmLoadOptions& opts, DFlash2RocmTarg
     swa_window = dflash2_server_swa_window(cfg);
     DF2_CHECK_HIP(hipStreamSynchronize(stream));
     loaded = true;
+}
+
+void DFlash2RocmEngine::invalidate_draft_graphs() {
+    for (auto& slot_graphs : draft_graphs) {
+        for (auto& ge : slot_graphs) {
+            if (ge) {
+                (void)hipGraphExecDestroy(ge);
+                ge = nullptr;
+            }
+        }
+    }
 }
 
 void DFlash2RocmEngine::reset_slot(int slot_id) {
@@ -375,9 +388,16 @@ int DFlash2RocmEngine::draft_tokens(
             if (hooks.block_attn) {
                 hooks.block_attn(l, d_q, d_k, d_v, kc, vc, d_attn_out, d_ap, B, cap, win, stream);
             } else {
-                dflash2_rocm::launch_block_attn(
-                    d_q, d_k, d_v, kc, vc, d_attn_out, d_ap, B, cap, win,
-                    cfg.num_heads, cfg.num_kv_heads, cfg.head_dim, stream);
+                const int n_splits = dflash2_rocm::select_block_attn_splits(cap, win, cfg.head_dim);
+                if (n_splits > 1 && d_attn_part_o && d_attn_part_ml) {
+                    dflash2_rocm::launch_block_attn_splitk(
+                        d_q, d_k, d_v, kc, vc, d_attn_part_o, d_attn_part_ml, d_attn_out, d_ap, B, cap, win,
+                        cfg.num_heads, cfg.num_kv_heads, cfg.head_dim, n_splits, stream);
+                } else {
+                    dflash2_rocm::launch_block_attn(
+                        d_q, d_k, d_v, kc, vc, d_attn_out, d_ap, B, cap, win,
+                        cfg.num_heads, cfg.num_kv_heads, cfg.head_dim, stream);
+                }
             }
 
             if (hooks.o_proj) {

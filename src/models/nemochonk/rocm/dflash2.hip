@@ -117,6 +117,15 @@ void NemoChonkDFlash2Rocm::reset_slot(int slot_id) {
     engine.reset_slot(slot_id);
 }
 
+void NemoChonkDFlash2Rocm::preallocate_exl3_lm_head_scratch() {
+    if (!loaded || !target_lm_exl3_trellis || target_lm_exl3_bits_x2 == 0u) return;
+    if (!d_lm_exl3_xh) {
+        d_lm_exl3_xh = reinterpret_cast<uint16_t*>(engine.gpu_alloc((size_t)cfg.block_size * (size_t)cfg.hidden_size * sizeof(uint16_t)));
+    }
+    const uint32_t max_nd = (uint32_t)std::max(1, cfg.block_size - 1);
+    rocm_exl3::preallocate_exl3_gemv_scratch(max_nd, (uint32_t)hot_vocab, (uint32_t)cfg.hidden_size);
+}
+
 void NemoChonkDFlash2Rocm::store_context_kv(
     const __hip_bfloat16* aux_taps, int aux_stride, int T, int start_pos, int slot_id) {
     engine.store_context_kv(aux_taps, aux_stride, T, start_pos, slot_id);
