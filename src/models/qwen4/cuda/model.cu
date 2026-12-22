@@ -1169,6 +1169,23 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
     }
     if (tp_size > 1) {
         tp_comm.init(tp_size, tp_rank, tp_master);
+        uint32_t mask_len = (tp_rank == 0) ? static_cast<uint32_t>(peer_owned_layers.size()) : 0u;
+        if (tp_rank == 0) {
+            tp_comm.ctrl.broadcast_bytes(&mask_len, sizeof(mask_len));
+            if (mask_len > 0u) {
+                std::vector<uint8_t> mb(mask_len, 0u);
+                for (uint32_t i = 0; i < mask_len; ++i) mb[i] = peer_owned_layers[i] ? 1u : 0u;
+                tp_comm.ctrl.broadcast_bytes(mb.data(), mb.size());
+            }
+        } else {
+            tp_comm.ctrl.recv_bytes(&mask_len, sizeof(mask_len));
+            peer_owned_layers.assign(mask_len, false);
+            if (mask_len > 0u) {
+                std::vector<uint8_t> mb(mask_len, 0u);
+                tp_comm.ctrl.recv_bytes(mb.data(), mb.size());
+                for (uint32_t i = 0; i < mask_len; ++i) peer_owned_layers[i] = (mb[i] != 0u);
+            }
+        }
         if (!tp_comm.has_gpu_rdma()) {
             use_cuda_graph = false;
         }
@@ -5688,7 +5705,10 @@ void Qwen4Model::forward_hidden(const int32_t* h_tokens, int T, int start_pos, i
 
         // 6. Sparse MoE (256 experts, top-8: 3-Tier Hybrid, Q3_G32, or NVFP4) + Gated Shared Expert
         // Overlap Shared Expert on aux_stream during stream_experts (T<=7) or SPEC-14C tiered Q3 MoE (T=1)
-        const bool use_expert_pool = (expert_pool_ != nullptr && tp_size == 1 && expert_pool_->has_peer_for_layer(l));
+        const bool tp_pool_layer = (tp_size > 1 && is_peer_owned_layer(l));
+        const bool use_expert_pool =
+            (tp_size == 1 && expert_pool_ != nullptr && expert_pool_->has_peer_for_layer(l, T)) ||
+            tp_pool_layer;
         const bool overlap_shared_stream = (!use_expert_pool && stream_experts && T <= 7 && tp_size == 1 && aux_stream != nullptr);
         const bool overlap_shared_aux =
             (!use_expert_pool && !stream_experts && tiered_moe_q3 && T == 1 && tp_size == 1 && aux_stream != nullptr && (D % 8) == 0 && (sh_inter % 8) == 0);
@@ -5716,19 +5736,24 @@ void Qwen4Model::forward_hidden(const int32_t* h_tokens, int T, int start_pos, i
         mark_start();
         bool pool_shared_done = false;
         if (use_expert_pool) {
-            gemm_bf16(T, E, D, d_mixed, lw.moe_gate, d_router_logits);
-            launch_qwen4_moe_router(d_router_logits, d_topk_ids, d_topk_weights, T, E, K, cfg.norm_topk_prob, stream);
             const size_t act_elems = static_cast<size_t>(T) * static_cast<size_t>(D);
             const size_t route_elems = static_cast<size_t>(T) * static_cast<size_t>(K);
-            h_pool_act_in_.resize(act_elems);
-            h_pool_ids_.resize(route_elems);
-            h_pool_wts_.resize(route_elems);
-            h_pool_out_.resize(act_elems);
-            Q4_CUDA_CHECK(cudaMemcpyAsync(h_pool_act_in_.data(), d_mixed, act_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream));
-            Q4_CUDA_CHECK(cudaMemcpyAsync(h_pool_ids_.data(), d_topk_ids, route_elems * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
-            Q4_CUDA_CHECK(cudaMemcpyAsync(h_pool_wts_.data(), d_topk_weights, route_elems * sizeof(float), cudaMemcpyDeviceToHost, stream));
-            Q4_CUDA_CHECK(cudaStreamSynchronize(stream));
-            uint64_t pool_seq = expert_pool_->submit_async(l, T, K, h_pool_act_in_.data(), h_pool_ids_.data(), h_pool_wts_.data());
+            uint64_t pool_seq = 0u;
+            bool pool_early_routed = false;
+            if (tp_rank == 0 && expert_pool_ != nullptr && expert_pool_->has_peer_for_layer(l, T)) {
+                gemm_bf16(T, E, D, d_mixed, lw.moe_gate, d_router_logits);
+                launch_qwen4_moe_router(d_router_logits, d_topk_ids, d_topk_weights, T, E, K, cfg.norm_topk_prob, stream);
+                h_pool_act_in_.resize(act_elems);
+                h_pool_ids_.resize(route_elems);
+                h_pool_wts_.resize(route_elems);
+                h_pool_out_.resize(act_elems);
+                Q4_CUDA_CHECK(cudaMemcpyAsync(h_pool_act_in_.data(), d_mixed, act_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream));
+                Q4_CUDA_CHECK(cudaMemcpyAsync(h_pool_ids_.data(), d_topk_ids, route_elems * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+                Q4_CUDA_CHECK(cudaMemcpyAsync(h_pool_wts_.data(), d_topk_weights, route_elems * sizeof(float), cudaMemcpyDeviceToHost, stream));
+                Q4_CUDA_CHECK(cudaStreamSynchronize(stream));
+                pool_seq = expert_pool_->submit_async(l, T, K, h_pool_act_in_.data(), h_pool_ids_.data(), h_pool_wts_.data());
+                pool_early_routed = true;
+            }
             if (!overlap_shared) {
                 if (lw.shared_gate_up_proj != nullptr || lw.shared_gate_up_fp4.fp4 != nullptr) {
                     linear_proj(T, 2 * sh_inter, D, d_mixed, lw.shared_gate_up_proj, lw.shared_gate_up_fp4, d_shared_gate_up, &lw.shared_gate_up_mxfp8, mlp_mixed_mxfp8);
@@ -5742,12 +5767,38 @@ void Qwen4Model::forward_hidden(const int32_t* h_tokens, int T, int start_pos, i
                 gemm_bf16(T, 1, D, d_mixed, lw.shared_expert_gate, d_shared_glogit);
                 pool_shared_done = true;
             }
-            if (expert_pool_->await_or_fallback(pool_seq, h_pool_out_.data(), expert_pool_deadline_ms_)) {
-                Q4_CUDA_CHECK(cudaMemcpyAsync(d_sub_out, h_pool_out_.data(), act_elems * sizeof(uint16_t), cudaMemcpyHostToDevice, stream));
-            } else if (stream_experts) {
-                stream_moe(l, T);
+            bool remote_moe_ok = false;
+            if (tp_size == 1) {
+                if (pool_seq != 0u && expert_pool_->await_or_fallback(pool_seq, h_pool_out_.data(), expert_pool_deadline_ms_)) {
+                    Q4_CUDA_CHECK(cudaMemcpyAsync(d_sub_out, h_pool_out_.data(), act_elems * sizeof(uint16_t), cudaMemcpyHostToDevice, stream));
+                    remote_moe_ok = true;
+                }
             } else {
-                run_moe_layer(l, T, stream);
+                uint8_t remote_ok = 0u;
+                if (tp_rank == 0) {
+                    if (pool_seq != 0u && expert_pool_->await_or_fallback(pool_seq, h_pool_out_.data(), expert_pool_deadline_ms_)) {
+                        Q4_CUDA_CHECK(cudaMemcpyAsync(d_sub_out, h_pool_out_.data(), act_elems * sizeof(uint16_t), cudaMemcpyHostToDevice, stream));
+                        remote_ok = 1u;
+                    }
+                    tp_comm.ctrl.broadcast_bytes(&remote_ok, 1);
+                } else {
+                    tp_comm.ctrl.recv_bytes(&remote_ok, 1);
+                    if (remote_ok != 0u) {
+                        Q4_CUDA_CHECK(cudaMemsetAsync(d_sub_out, 0, act_elems * sizeof(uint16_t), stream));
+                    }
+                }
+                remote_moe_ok = (remote_ok != 0u);
+            }
+            if (!remote_moe_ok) {
+                if (!pool_early_routed) {
+                    gemm_bf16(T, E, D, d_mixed, lw.moe_gate, d_router_logits);
+                    launch_qwen4_moe_router(d_router_logits, d_topk_ids, d_topk_weights, T, E, K, cfg.norm_topk_prob, stream);
+                }
+                if (stream_experts) {
+                    stream_moe(l, T);
+                } else {
+                    run_moe_layer(l, T, stream);
+                }
             }
         } else if (stream_experts) {
             if (capture_imatrix && d_imatrix_moe) {

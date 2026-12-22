@@ -124,6 +124,8 @@ struct NemoChonkBlockWeights {
     bool exp_w2_mixed = false;
     bool exp_var_inter = false;
     bool has_exl3_experts() const { return exp_w1_trellis != nullptr && (exp_w1_bits > 0 || exp_w1_mixed || exp_var_inter); }
+    NemoChonkColdMoePlan cold_plan;
+    size_t cold_file_base_offset = 0;
     NemoChonkColdLayerCache cold_cache;
 };
 
@@ -240,8 +242,14 @@ public:
     std::string tp_master = "127.0.0.1:29500";
     DsTpNcclComm tp_comm;
     int cold_moe_pct = 0;
+    bool auto_peer_cold_moe = false;
+    std::vector<bool> peer_owned_layers;
     int expert_bank_layer_start = -1;
     int expert_bank_layer_end = -1;
+    bool is_peer_owned_layer(int b) const {
+        return b >= 0 && static_cast<size_t>(b) < peer_owned_layers.size() &&
+               peer_owned_layers[static_cast<size_t>(b)];
+    }
     std::string moe_nvme_dir;
     std::string rank_cache_dir;
     std::string mtp_model_dir;

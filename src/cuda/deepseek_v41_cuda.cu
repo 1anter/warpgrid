@@ -5383,6 +5383,29 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
     cuda_check(cudaEventCreateWithFlags(&impl_->ev_worker_h2d_done, cudaEventDisableTiming), "cudaEventCreate(worker_h2d_done)");
     if (tp_size > 1) {
         impl_->comm.init(tp_size, tp_rank, tp_master);
+        uint32_t mask_len = (tp_rank == 0) ? static_cast<uint32_t>(peer_owned_layers.size()) : 0u;
+        if (tp_rank == 0) {
+            impl_->comm.ctrl.broadcast_bytes(&mask_len, sizeof(mask_len));
+            if (mask_len > 0u) {
+                std::vector<uint8_t> mb(mask_len, 0u);
+                for (uint32_t i = 0; i < mask_len; ++i) mb[i] = peer_owned_layers[i] ? 1u : 0u;
+                impl_->comm.ctrl.broadcast_bytes(mb.data(), mb.size());
+            }
+        } else {
+            impl_->comm.ctrl.recv_bytes(&mask_len, sizeof(mask_len));
+            peer_owned_layers.assign(mask_len, false);
+            if (mask_len > 0u) {
+                std::vector<uint8_t> mb(mask_len, 0u);
+                impl_->comm.ctrl.recv_bytes(mb.data(), mb.size());
+                for (uint32_t i = 0; i < mask_len; ++i) peer_owned_layers[i] = (mb[i] != 0u);
+            }
+        }
+        for (bool v : peer_owned_layers) {
+            if (v) {
+                impl_->graphs_disabled = true;
+                break;
+            }
+        }
     }
 
     ShardedSafetensors st_exl3;
@@ -9987,48 +10010,88 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
                                     lw.ffn_gate_exps.exl3_bits == lw.ffn_up_exps.exl3_bits &&
                                     lw.ffn_gate_exps.e_count <= 512u)));
 
-        const bool use_expert_pool = (impl_->expert_pool != nullptr && tp_size == 1 && impl_->expert_pool->has_peer_for_layer(l));
+        const bool tp_pool_layer =
+            (tp_size > 1 && l >= 0 && static_cast<size_t>(l) < peer_owned_layers.size() &&
+             peer_owned_layers[static_cast<size_t>(l)]);
+        const bool use_expert_pool =
+            (tp_size == 1 && impl_->expert_pool != nullptr && impl_->expert_pool->has_peer_for_layer(l, T)) ||
+            tp_pool_layer;
         bool remote_moe_ok = false;
         if (use_expert_pool) {
             cuda_gguf::launch_hc_pre(impl_->b_streams_a, pre_attn, impl_->b_hidden, (uint32_t)T, (uint32_t)D, hc, impl_->stream);
             cuda_gguf::launch_rmsnorm(impl_->b_hidden, lw.ffn_norm, impl_->b_norm, (uint32_t)T, (uint32_t)D, cfg.rms_norm_eps, impl_->stream);
-            impl_->run_linear(lw.router, impl_->b_norm, impl_->b_router_logits, (uint32_t)T);
-            bool use_vl_bias_ep = chunk_has_img && lw.router_bias_vl != nullptr;
-            cuda_gguf::launch_router_sqrtsoftplus_topk(
-                impl_->b_router_logits, lw.router_bias ? lw.router_bias : impl_->b_dummy_bias,
-                impl_->b_topk_ids, impl_->b_topk_w, (uint32_t)T, (uint32_t)cfg.n_routed_experts,
-                top_k_u, lw.router_bias ? 1u : 0u, cfg.route_scale, impl_->stream,
-                router_top_p, (uint32_t)std::max(0, router_min_k),
-                use_vl_bias_ep ? impl_->b_image_mask : nullptr,
-                use_vl_bias_ep ? lw.router_bias_vl : nullptr);
             const size_t act_elems = static_cast<size_t>(T) * static_cast<size_t>(D);
             const size_t route_elems = static_cast<size_t>(T) * static_cast<size_t>(top_k_u);
-            impl_->h_pool_f32.resize(act_elems);
-            impl_->h_pool_act_in.resize(act_elems);
-            impl_->h_pool_ids.resize(route_elems);
-            impl_->h_pool_wts.resize(route_elems);
-            impl_->h_pool_out.resize(act_elems);
-            cuda_check(cudaMemcpyAsync(impl_->h_pool_f32.data(), impl_->b_norm, act_elems * sizeof(float), cudaMemcpyDeviceToHost, impl_->stream), "ep_d2h_norm");
-            cuda_check(cudaMemcpyAsync(impl_->h_pool_ids.data(), impl_->b_topk_ids, route_elems * sizeof(int32_t), cudaMemcpyDeviceToHost, impl_->stream), "ep_d2h_ids");
-            cuda_check(cudaMemcpyAsync(impl_->h_pool_wts.data(), impl_->b_topk_w, route_elems * sizeof(float), cudaMemcpyDeviceToHost, impl_->stream), "ep_d2h_wts");
-            cuda_check(cudaStreamSynchronize(impl_->stream), "ep_sync_router");
-            for (size_t i = 0; i < act_elems; ++i) {
-                impl_->h_pool_act_in[i] = Impl::ds_f32_to_bf16(impl_->h_pool_f32[i]);
+            uint64_t pool_seq = 0u;
+            bool pool_early_routed = false;
+            if (tp_rank == 0 && impl_->expert_pool != nullptr && impl_->expert_pool->has_peer_for_layer(l, T)) {
+                impl_->run_linear(lw.router, impl_->b_norm, impl_->b_router_logits, (uint32_t)T);
+                bool use_vl_bias_ep = chunk_has_img && lw.router_bias_vl != nullptr;
+                cuda_gguf::launch_router_sqrtsoftplus_topk(
+                    impl_->b_router_logits, lw.router_bias ? lw.router_bias : impl_->b_dummy_bias,
+                    impl_->b_topk_ids, impl_->b_topk_w, (uint32_t)T, (uint32_t)cfg.n_routed_experts,
+                    top_k_u, lw.router_bias ? 1u : 0u, cfg.route_scale, impl_->stream,
+                    router_top_p, (uint32_t)std::max(0, router_min_k),
+                    use_vl_bias_ep ? impl_->b_image_mask : nullptr,
+                    use_vl_bias_ep ? lw.router_bias_vl : nullptr);
+                impl_->h_pool_f32.resize(act_elems);
+                impl_->h_pool_act_in.resize(act_elems);
+                impl_->h_pool_ids.resize(route_elems);
+                impl_->h_pool_wts.resize(route_elems);
+                impl_->h_pool_out.resize(act_elems);
+                cuda_check(cudaMemcpyAsync(impl_->h_pool_f32.data(), impl_->b_norm, act_elems * sizeof(float), cudaMemcpyDeviceToHost, impl_->stream), "ep_d2h_norm");
+                cuda_check(cudaMemcpyAsync(impl_->h_pool_ids.data(), impl_->b_topk_ids, route_elems * sizeof(int32_t), cudaMemcpyDeviceToHost, impl_->stream), "ep_d2h_ids");
+                cuda_check(cudaMemcpyAsync(impl_->h_pool_wts.data(), impl_->b_topk_w, route_elems * sizeof(float), cudaMemcpyDeviceToHost, impl_->stream), "ep_d2h_wts");
+                cuda_check(cudaStreamSynchronize(impl_->stream), "ep_sync_router");
+                for (size_t i = 0; i < act_elems; ++i) {
+                    impl_->h_pool_act_in[i] = Impl::ds_f32_to_bf16(impl_->h_pool_f32[i]);
+                }
+                pool_seq = impl_->expert_pool->submit_async(
+                    l, T, static_cast<int>(top_k_u),
+                    impl_->h_pool_act_in.data(), impl_->h_pool_ids.data(), impl_->h_pool_wts.data());
+                pool_early_routed = true;
             }
-            uint64_t pool_seq = impl_->expert_pool->submit_async(
-                l, T, static_cast<int>(top_k_u),
-                impl_->h_pool_act_in.data(), impl_->h_pool_ids.data(), impl_->h_pool_wts.data());
-            impl_->run_gate_up_swiglu(lw.ffn_gate_shexp, lw.ffn_up_shexp, impl_->b_norm, impl_->b_ffn_act,
-                                      (uint32_t)T, cfg.swiglu_clamp_shexp);
-            impl_->run_linear(lw.ffn_down_shexp, impl_->b_ffn_act, impl_->b_sub_out, (uint32_t)T);
-            remote_moe_ok = impl_->expert_pool->await_or_fallback(pool_seq, impl_->h_pool_out.data(), impl_->expert_pool_deadline_ms);
-            if (remote_moe_ok) {
+            if (impl_->shexp_tp || tp_size <= 1 || tp_rank == 0) {
+                impl_->run_gate_up_swiglu(lw.ffn_gate_shexp, lw.ffn_up_shexp, impl_->b_norm, impl_->b_ffn_act,
+                                          (uint32_t)T, cfg.swiglu_clamp_shexp);
+                impl_->run_linear(lw.ffn_down_shexp, impl_->b_ffn_act, impl_->b_sub_out, (uint32_t)T);
+            } else {
+                cuda_gguf::launch_zero(impl_->b_sub_out, (uint32_t)((size_t)T * D), impl_->stream);
+            }
+            if (tp_size == 1) {
+                remote_moe_ok = (pool_seq != 0u) &&
+                    impl_->expert_pool->await_or_fallback(pool_seq, impl_->h_pool_out.data(), impl_->expert_pool_deadline_ms);
+            } else {
+                uint8_t remote_ok = 0u;
+                if (tp_rank == 0) {
+                    if (pool_seq != 0u &&
+                        impl_->expert_pool->await_or_fallback(pool_seq, impl_->h_pool_out.data(), impl_->expert_pool_deadline_ms)) {
+                        remote_ok = 1u;
+                    }
+                    impl_->comm.ctrl.broadcast_bytes(&remote_ok, 1);
+                } else {
+                    impl_->comm.ctrl.recv_bytes(&remote_ok, 1);
+                }
+                remote_moe_ok = (remote_ok != 0u);
+            }
+            if (remote_moe_ok && tp_rank == 0) {
                 cuda_check(cudaMemcpyAsync(impl_->h_pool_f32.data(), impl_->b_sub_out, act_elems * sizeof(float), cudaMemcpyDeviceToHost, impl_->stream), "ep_d2h_sub");
                 cuda_check(cudaStreamSynchronize(impl_->stream), "ep_sync_sub");
                 for (size_t i = 0; i < act_elems; ++i) {
                     impl_->h_pool_f32[i] += Impl::ds_bf16_to_f32(impl_->h_pool_out[i]);
                 }
                 cuda_check(cudaMemcpyAsync(impl_->b_sub_out, impl_->h_pool_f32.data(), act_elems * sizeof(float), cudaMemcpyHostToDevice, impl_->stream), "ep_h2d_sub");
+            }
+            if (!remote_moe_ok && !pool_early_routed) {
+                impl_->run_linear(lw.router, impl_->b_norm, impl_->b_router_logits, (uint32_t)T);
+                bool use_vl_bias_ep = chunk_has_img && lw.router_bias_vl != nullptr;
+                cuda_gguf::launch_router_sqrtsoftplus_topk(
+                    impl_->b_router_logits, lw.router_bias ? lw.router_bias : impl_->b_dummy_bias,
+                    impl_->b_topk_ids, impl_->b_topk_w, (uint32_t)T, (uint32_t)cfg.n_routed_experts,
+                    top_k_u, lw.router_bias ? 1u : 0u, cfg.route_scale, impl_->stream,
+                    router_top_p, (uint32_t)std::max(0, router_min_k),
+                    use_vl_bias_ep ? impl_->b_image_mask : nullptr,
+                    use_vl_bias_ep ? lw.router_bias_vl : nullptr);
             }
         } else if (T >= 32 && (impl_->shexp_tp || tp_size <= 1 || tp_rank == 0) &&
             lw.ffn_gate_shexp.is_exl3() && lw.ffn_up_shexp.is_exl3() &&

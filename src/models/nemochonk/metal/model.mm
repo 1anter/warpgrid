@@ -345,6 +345,7 @@ struct MetalBlockWeights {
     bool exp_w2_mixed = false;
     bool exp_var_inter = false;
     bool has_exl3_experts() const { return exp_w1_trellis != nil && (exp_w1_bits_x2 > 0u || exp_w1_mixed || exp_var_inter); }
+    NemoChonkColdMoePlan cold_plan;
     MetalColdCache cold_cache;
 };
 
@@ -1436,7 +1437,7 @@ struct NemoChonkModel::Impl {
         MetalBlockWeights& bw,
         const std::vector<std::pair<int, int>>& miss_loads) {
         if (miss_loads.empty()) return;
-        const auto& cp = cold_plan;
+        const auto& cp = bw.cold_plan;
         const auto& locs = bw.cold_cache.cold_locs;
         std::atomic<bool> failed{false};
         std::mutex err_mu;
@@ -1510,6 +1511,7 @@ struct NemoChonkModel::Impl {
     }
 
     bool resolve_cold_slots(MetalBlockWeights& bw, int tok_offset, int T_sub, int K) {
+        const auto& cp = bw.cold_plan;
         const int n = T_sub * K;
         const int base = tok_offset * K;
         const int32_t* h_ids = reinterpret_cast<const int32_t*>(d_moe_ids.contents) + base;
@@ -1517,29 +1519,29 @@ struct NemoChonkModel::Impl {
 
         if (T_sub > 1) {
             std::vector<int32_t> uniq;
-            uniq.reserve((size_t)cold_plan.n_dyn_slots);
+            uniq.reserve((size_t)cp.n_dyn_slots);
             for (int i = 0; i < n; ++i) {
                 int32_t e = h_ids[i];
-                if (e < cold_plan.n_hot || e >= cold_plan.e_count) continue;
-                int32_t ci = e - cold_plan.n_hot;
+                if (e < cp.n_hot || e >= cp.e_count) continue;
+                int32_t ci = e - cp.n_hot;
                 bool seen = false;
                 for (int32_t u : uniq) {
                     if (u == ci) { seen = true; break; }
                 }
                 if (!seen) {
-                    if ((int)uniq.size() >= cold_plan.n_dyn_slots) return false;
+                    if ((int)uniq.size() >= cp.n_dyn_slots) return false;
                     uniq.push_back(ci);
                 }
             }
         }
 
         auto& cc = bw.cold_cache;
-        std::vector<uint8_t> locked((size_t)cold_plan.n_dyn_slots, 0u);
+        std::vector<uint8_t> locked((size_t)cp.n_dyn_slots, 0u);
         for (int i = 0; i < n; ++i) {
             int32_t e = h_ids[i];
-            if (e < cold_plan.n_hot || e >= cold_plan.e_count) continue;
-            int32_t ci = e - cold_plan.n_hot;
-            for (int s = 0; s < cold_plan.n_dyn_slots; ++s) {
+            if (e < cp.n_hot || e >= cp.e_count) continue;
+            int32_t ci = e - cp.n_hot;
+            for (int s = 0; s < cp.n_dyn_slots; ++s) {
                 if (cc.slot_expert[(size_t)s] == ci) {
                     locked[(size_t)s] = 1u;
                     break;
@@ -1550,18 +1552,18 @@ struct NemoChonkModel::Impl {
         std::vector<std::pair<int, int>> miss_loads;
         for (int i = 0; i < n; ++i) {
             int32_t e = h_ids[i];
-            if (e < 0 || e >= cold_plan.e_count) {
+            if (e < 0 || e >= cp.e_count) {
                 h_slots[i] = -1;
                 continue;
             }
-            if (e < cold_plan.n_hot) {
+            if (e < cp.n_hot) {
                 h_slots[i] = e;
                 if (cold_hits_ptr) ++(*cold_hits_ptr);
                 continue;
             }
-            int32_t ci = e - cold_plan.n_hot;
+            int32_t ci = e - cp.n_hot;
             int hit = -1;
-            for (int s = 0; s < cold_plan.n_dyn_slots; ++s) {
+            for (int s = 0; s < cp.n_dyn_slots; ++s) {
                 if (cc.slot_expert[(size_t)s] == ci) {
                     hit = s;
                     break;
@@ -1570,14 +1572,14 @@ struct NemoChonkModel::Impl {
             if (hit < 0) {
                 if (cold_misses_ptr) ++(*cold_misses_ptr);
                 int victim = -1;
-                for (int s = 0; s < cold_plan.n_dyn_slots; ++s) {
+                for (int s = 0; s < cp.n_dyn_slots; ++s) {
                     if (locked[(size_t)s]) continue;
                     if (victim < 0 || cc.slot_stamp[(size_t)s] < cc.slot_stamp[(size_t)victim]) {
                         victim = s;
                     }
                 }
                 if (victim < 0) victim = 0;
-                miss_loads.push_back({cold_plan.n_hot + victim, ci});
+                miss_loads.push_back({cp.n_hot + victim, ci});
                 cc.slot_expert[(size_t)victim] = ci;
                 hit = victim;
             } else {
@@ -1585,7 +1587,7 @@ struct NemoChonkModel::Impl {
             }
             locked[(size_t)hit] = 1u;
             cc.slot_stamp[(size_t)hit] = ++cc.tick;
-            h_slots[i] = cold_plan.n_hot + hit;
+            h_slots[i] = cp.n_hot + hit;
         }
 
         load_cold_misses_parallel(bw, miss_loads);
@@ -1596,10 +1598,11 @@ struct NemoChonkModel::Impl {
         const NemoChonkConfig& cfg,
         MetalBlockWeights& bw,
         int T) {
+        const auto& cp = bw.cold_plan;
         const int K = cfg.moe.num_experts_per_tok;
         const int I = cfg.moe.expert_hidden_dim;
         const int D_lat = cfg.moe.expert_latent_dim;
-        const int vram_slots = cold_plan.n_hot + cold_plan.n_dyn_slots;
+        const int vram_slots = cp.n_hot + cp.n_dyn_slots;
         const size_t n = (size_t)T * (size_t)K;
 
         const int32_t* h_ids = reinterpret_cast<const int32_t*>(d_moe_ids.contents);
@@ -1607,18 +1610,18 @@ struct NemoChonkModel::Impl {
         std::memset(d_moe_pair_out.contents, 0, n * (size_t)D_lat * sizeof(float));
 
         std::vector<int32_t> uniq_cold;
-        std::vector<uint8_t> seen_cold((size_t)cold_plan.n_cold, 0u);
+        std::vector<uint8_t> seen_cold((size_t)cp.n_cold, 0u);
         bool has_hot = false;
         for (size_t i = 0; i < n; ++i) {
             int32_t e = h_ids[i];
-            if (e >= 0 && e < cold_plan.n_hot) {
+            if (e >= 0 && e < cp.n_hot) {
                 d_slots[i] = e;
                 has_hot = true;
                 if (cold_hits_ptr) ++(*cold_hits_ptr);
             } else {
                 d_slots[i] = -1;
-                if (e >= cold_plan.n_hot && e < cold_plan.e_count) {
-                    int32_t ci = e - cold_plan.n_hot;
+                if (e >= cp.n_hot && e < cp.e_count) {
+                    int32_t ci = e - cp.n_hot;
                     if (!seen_cold[(size_t)ci]) {
                         seen_cold[(size_t)ci] = 1u;
                         uniq_cold.push_back(ci);
@@ -1745,23 +1748,23 @@ struct NemoChonkModel::Impl {
         }
 
         auto& cc = bw.cold_cache;
-        std::vector<uint8_t> is_cached((size_t)cold_plan.n_cold, 0u);
-        for (int s = 0; s < cold_plan.n_dyn_slots; ++s) {
+        std::vector<uint8_t> is_cached((size_t)cp.n_cold, 0u);
+        for (int s = 0; s < cp.n_dyn_slots; ++s) {
             int32_t ci = cc.slot_expert[(size_t)s];
-            if (ci >= 0 && ci < cold_plan.n_cold) is_cached[(size_t)ci] = 1u;
+            if (ci >= 0 && ci < cp.n_cold) is_cached[(size_t)ci] = 1u;
         }
         std::stable_partition(uniq_cold.begin(), uniq_cold.end(), [&](int32_t ci) {
             return is_cached[(size_t)ci] != 0u;
         });
 
-        std::vector<int32_t> cold_to_slot((size_t)cold_plan.n_cold, -1);
-        const int wave_cap = std::max(1, cold_plan.n_dyn_slots);
+        std::vector<int32_t> cold_to_slot((size_t)cp.n_cold, -1);
+        const int wave_cap = std::max(1, cp.n_dyn_slots);
         for (size_t w0 = 0; w0 < uniq_cold.size(); w0 += (size_t)wave_cap) {
             size_t w1 = std::min(uniq_cold.size(), w0 + (size_t)wave_cap);
-            std::vector<uint8_t> locked((size_t)cold_plan.n_dyn_slots, 0u);
+            std::vector<uint8_t> locked((size_t)cp.n_dyn_slots, 0u);
             for (size_t wi = w0; wi < w1; ++wi) {
                 int32_t ci = uniq_cold[wi];
-                for (int s = 0; s < cold_plan.n_dyn_slots; ++s) {
+                for (int s = 0; s < cp.n_dyn_slots; ++s) {
                     if (cc.slot_expert[(size_t)s] == ci) {
                         locked[(size_t)s] = 1u;
                         break;
@@ -1773,7 +1776,7 @@ struct NemoChonkModel::Impl {
             for (size_t wi = w0; wi < w1; ++wi) {
                 int32_t ci = uniq_cold[wi];
                 int hit = -1;
-                for (int s = 0; s < cold_plan.n_dyn_slots; ++s) {
+                for (int s = 0; s < cp.n_dyn_slots; ++s) {
                     if (cc.slot_expert[(size_t)s] == ci) {
                         hit = s;
                         break;
@@ -1782,14 +1785,14 @@ struct NemoChonkModel::Impl {
                 if (hit < 0) {
                     if (cold_misses_ptr) ++(*cold_misses_ptr);
                     int victim = -1;
-                    for (int s = 0; s < cold_plan.n_dyn_slots; ++s) {
+                    for (int s = 0; s < cp.n_dyn_slots; ++s) {
                         if (locked[(size_t)s]) continue;
                         if (victim < 0 || cc.slot_stamp[(size_t)s] < cc.slot_stamp[(size_t)victim]) {
                             victim = s;
                         }
                     }
                     if (victim < 0) victim = 0;
-                    miss_loads.push_back({cold_plan.n_hot + victim, ci});
+                    miss_loads.push_back({cp.n_hot + victim, ci});
                     cc.slot_expert[(size_t)victim] = ci;
                     hit = victim;
                 } else {
@@ -1797,13 +1800,13 @@ struct NemoChonkModel::Impl {
                 }
                 locked[(size_t)hit] = 1u;
                 cc.slot_stamp[(size_t)hit] = ++cc.tick;
-                cold_to_slot[(size_t)ci] = cold_plan.n_hot + hit;
+                cold_to_slot[(size_t)ci] = cp.n_hot + hit;
             }
             load_cold_misses_parallel(bw, miss_loads);
             for (size_t i = 0; i < n; ++i) {
                 int32_t e = h_ids[i];
-                if (e >= cold_plan.n_hot && e < cold_plan.e_count) {
-                    int32_t ci = e - cold_plan.n_hot;
+                if (e >= cp.n_hot && e < cp.e_count) {
+                    int32_t ci = e - cp.n_hot;
                     d_slots[i] = cold_to_slot[(size_t)ci];
                 } else {
                     d_slots[i] = -1;
@@ -1857,7 +1860,7 @@ struct NemoChonkModel::Impl {
             encode_moe_router_and_down(enc, cfg, bw, moe_in, T, E);
         }
 
-        const bool use_cold = (cold_plan.n_cold > 0) && (bw.spec.moe_idx < cfg.num_moe_blocks);
+        const bool use_cold = (bw.cold_plan.n_cold > 0) && (bw.spec.moe_idx < cfg.num_moe_blocks);
         if (use_cold) {
             [enc endEncoding];
             commit_and_wait(cb);
@@ -1886,7 +1889,7 @@ struct NemoChonkModel::Impl {
                     [enc dispatchThreadgroups:MTLSizeMake((D_lat + 255) / 256, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 }
             } else {
-                const int vram_slots = cold_plan.n_hot + cold_plan.n_dyn_slots;
+                const int vram_slots = bw.cold_plan.n_hot + bw.cold_plan.n_dyn_slots;
                 int t0 = 0;
                 while (t0 < T) {
                     int t_sub = std::min(4, T - t0);
@@ -3084,7 +3087,7 @@ struct NemoChonkModel::Impl {
             uint64_t pool_seq = 0u;
             if (bw.spec.ffn == NemoChonkFfnType::MoE) {
                 encode_wide_read2(enc, d_streams, bw.attn_read_logit, bw.attn_norm, d_norm, bw.sc_read_logit, bw.sc_norm, d_sc_norm, T, D, R, eps);
-                if (expert_pool != nullptr && expert_pool->has_peer_for_layer((int)b)) {
+                if (expert_pool != nullptr && expert_pool->has_peer_for_layer((int)b, T)) {
                     encode_moe_router_and_down(enc, cfg, bw, d_sc_norm, T, cfg.moe.num_experts);
                     [enc endEncoding];
                     commit_and_wait(cb);
@@ -3247,7 +3250,7 @@ struct NemoChonkModel::Impl {
             uint64_t pool_seq = 0u;
             if (bw.spec.ffn == NemoChonkFfnType::MoE) {
                 encode_wide_read2(enc, d_streams, bw.attn_read_logit, bw.attn_norm, d_norm, bw.sc_read_logit, bw.sc_norm, d_sc_norm, B, D, R, eps);
-                if (expert_pool != nullptr && expert_pool->has_peer_for_layer((int)b)) {
+                if (expert_pool != nullptr && expert_pool->has_peer_for_layer((int)b, B)) {
                     encode_moe_router_and_down(enc, cfg, bw, d_sc_norm, B, cfg.moe.num_experts);
                     [enc endEncoding];
                     commit_and_wait(cb);
@@ -4213,6 +4216,7 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
         size_t mtp_resident_exp_b = 0u;
         size_t dyn_slot_all_layers_b_scanned = 0u;
         std::vector<size_t> per_exp_across_layers((size_t)E, 0u);
+        size_t peer_fallback_reserve_b = 0u;
         if (routed_is_exl3) {
             auto scan_layer = [&](const SafetensorsFile& src_st, int n_exp_layer, bool track_per_exp, size_t& accum_bytes, auto&& tname_fn) {
                 size_t layer_max_w1_b = 0u, layer_max_w2_b = 0u;
@@ -4248,9 +4252,28 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
                         ((size_t)cfg.moe.expert_latent_dim + (size_t)layer_max_inter) * 2u * sizeof(uint16_t);
                 }
             };
+            const int k_min_scan = std::max(16, cfg.moe.num_experts_per_tok);
             for (size_t b = 0; b < cfg.blocks.size(); ++b) {
                 const auto& sp = cfg.blocks[b];
                 if (sp.ffn != NemoChonkFfnType::MoE) continue;
+                if (expert_bank_layer_start >= 0 && ((int)b < expert_bank_layer_start || (int)b > expert_bank_layer_end)) continue;
+                const bool peer_cold_blk =
+                    (expert_bank_layer_start < 0) &&
+                    (nemochonk_effective_layer_cold_moe_pct((int)b, cold_moe_pct, peer_owned_layers, auto_peer_cold_moe) == 100);
+                if (peer_cold_blk) {
+                    size_t blk_dummy = 0u;
+                    const size_t before_dyn = dyn_slot_all_layers_b_scanned;
+                    scan_layer(st, E, false, blk_dummy, [&](int e, const char* sfx) -> std::string {
+                        if (is_hf) {
+                            return "model.language_model.layers." + std::to_string(b) + ".ffn.experts." + std::to_string(e) + "." + sfx;
+                        }
+                        return find_block_tensor(st, sp.mixer_sublayer, sp.ffn_sublayer, "experts." + std::to_string(e) + "." + sfx);
+                    });
+                    (void)before_dyn;
+                    const size_t avg_eb = (E > 0) ? (blk_dummy / (size_t)E) : 0u;
+                    peer_fallback_reserve_b += (size_t)std::min(E, k_min_scan) * avg_eb;
+                    continue;
+                }
                 scan_layer(st, E, true, exact_full_exp_b, [&](int e, const char* sfx) -> std::string {
                     if (is_hf) {
                         return "model.language_model.layers." + std::to_string(b) + ".ffn.experts." + std::to_string(e) + "." + sfx;
@@ -4306,8 +4329,26 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
 
         const size_t rec_ws = (size_t)[impl->dev recommendedMaxWorkingSetSize];
         const size_t safe_budget = (rec_ws > 0u) ? (size_t)((double)rec_ws * 0.80) : (86ull * 1024ull * 1024ull * 1024ull);
-        const int num_target_moe_layers = cfg.num_moe_blocks;
-        const size_t fixed_with_mtp_bytes = impl->total_alloc_bytes + mtp_resident_exp_b;
+        int num_target_moe_layers = 0;
+        int num_peer_cold_moe_layers = 0;
+        for (size_t b = 0; b < cfg.blocks.size(); ++b) {
+            if (cfg.blocks[b].ffn != NemoChonkFfnType::MoE) continue;
+            if (expert_bank_layer_start >= 0) {
+                if ((int)b >= expert_bank_layer_start && (int)b <= expert_bank_layer_end) {
+                    ++num_target_moe_layers;
+                }
+            } else if (nemochonk_effective_layer_cold_moe_pct((int)b, cold_moe_pct, peer_owned_layers, auto_peer_cold_moe) == 100 &&
+                       !peer_owned_layers.empty()) {
+                ++num_peer_cold_moe_layers;
+            } else {
+                ++num_target_moe_layers;
+            }
+        }
+        if (num_target_moe_layers <= 0) num_target_moe_layers = 1;
+        const size_t mxfp4_peer_fallback_b = routed_is_exl3
+            ? 0u
+            : ((size_t)num_peer_cold_moe_layers * (size_t)std::min(E, std::max(16, cfg.moe.num_experts_per_tok)) * (w1_bytes + w1s_bytes + w2_bytes + w2s_bytes));
+        const size_t fixed_with_mtp_bytes = impl->total_alloc_bytes + mtp_resident_exp_b + mxfp4_peer_fallback_b + peer_fallback_reserve_b;
         if (routed_is_exl3) {
             std::vector<size_t> prefix_exp_b((size_t)E + 1u, 0u);
             for (int e = 0; e < E; ++e) {
@@ -4380,9 +4421,17 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
                 cold_budget.dyn_slots);
         }
 
+        bool any_peer_cold = false;
+        for (size_t b = 0; b < impl->blocks.size(); ++b) {
+            if (impl->blocks[b].spec.ffn != NemoChonkFfnType::MoE) continue;
+            if (nemochonk_effective_layer_cold_moe_pct((int)b, cold_moe_pct, peer_owned_layers, auto_peer_cold_moe) > 0) {
+                any_peer_cold = true;
+                break;
+            }
+        }
         std::vector<std::string> cold_shard_paths;
         size_t mtp_shard_offset = 0;
-        if (impl->cold_plan.n_cold > 0) {
+        if (impl->cold_plan.n_cold > 0 || any_peer_cold) {
             cold_shard_paths.reserve(st.num_shards() + (has_ext_mtp ? ext_mtp_st.num_shards() : 0));
             for (size_t si = 0; si < st.num_shards(); ++si) {
                 cold_shard_paths.push_back(st.shard_path(si));
@@ -4403,11 +4452,12 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
             return ColdSliceLoc{rs.shard_idx + shard_offset, rs.file_offset, rs.nbytes};
         };
 
-        auto load_routed_experts = [&](const SafetensorsFile& src_st, size_t shard_offset, MetalBlockWeights& target, int n_exp_layer, bool allow_cold, auto&& tname_fn) {
-            const auto& cp = impl->cold_plan;
-            const int n_hot = allow_cold ? cp.n_hot : n_exp_layer;
-            const int n_cold = allow_cold ? cp.n_cold : 0;
-            const int n_dyn = allow_cold ? cp.n_dyn_slots : 0;
+        auto load_routed_experts = [&](const SafetensorsFile& src_st, size_t shard_offset, MetalBlockWeights& target, int n_exp_layer, const NemoChonkColdMoePlan& blk_cp, auto&& tname_fn) {
+            target.cold_plan = blk_cp;
+            const auto& cp = target.cold_plan;
+            const int n_hot = cp.n_hot;
+            const int n_cold = cp.n_cold;
+            const int n_dyn = cp.n_dyn_slots;
             const int vram_slots = n_hot + n_dyn;
             const std::string probe_t = tname_fn(0, "w1.trellis");
             if (!probe_t.empty() && src_st.has(probe_t)) {
@@ -4648,26 +4698,46 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
             }
         };
 
+        bool any_peer_owned_mask = false;
+        for (bool v : peer_owned_layers) {
+            if (v) { any_peer_owned_mask = true; break; }
+        }
         for (size_t b = 0; b < impl->blocks.size(); ++b) {
             auto& bw = impl->blocks[b];
             if (bw.spec.ffn != NemoChonkFfnType::MoE) continue;
             if (expert_bank_layer_start >= 0 && ((int)b < expert_bank_layer_start || (int)b > expert_bank_layer_end)) continue;
+            NemoChonkColdMoePlan blk_cp = impl->cold_plan;
+            if (expert_bank_layer_start < 0 && any_peer_owned_mask) {
+                const int bp = nemochonk_effective_layer_cold_moe_pct((int)b, cold_moe_pct, peer_owned_layers, auto_peer_cold_moe);
+                if (impl->cold_plan.is_exl3) {
+                    blk_cp = impl->cold_plan;
+                    blk_cp.cold_pct = bp;
+                    blk_cp.n_cold = (bp > 0) ? ((E * bp) / 100) : 0;
+                    blk_cp.n_hot = E - blk_cp.n_cold;
+                    int k_min = std::max(16, cfg.moe.num_experts_per_tok);
+                    blk_cp.n_dyn_slots = (blk_cp.n_cold > 0) ? std::min(blk_cp.n_cold, k_min) : 0;
+                } else {
+                    blk_cp = NemoChonkColdMoePlan::make(E, bp, cfg.moe.expert_hidden_dim, cfg.moe.expert_latent_dim, cfg.moe.num_experts_per_tok);
+                }
+            }
             int ms = bw.spec.mixer_sublayer;
             int fs = bw.spec.ffn_sublayer;
             if (is_hf) {
                 std::string pfx = "model.language_model.layers." + std::to_string(b) + ".ffn.experts.";
-                load_routed_experts(st, 0u, bw, E, true, [&](int e, const char* sfx) {
+                load_routed_experts(st, 0u, bw, E, blk_cp, [&](int e, const char* sfx) {
                     return pfx + std::to_string(e) + "." + sfx;
                 });
             } else {
-                load_routed_experts(st, 0u, bw, E, true, [&](int e, const char* sfx) {
+                load_routed_experts(st, 0u, bw, E, blk_cp, [&](int e, const char* sfx) {
                     return find_block_tensor(st, ms, fs, "experts." + std::to_string(e) + "." + sfx);
                 });
             }
         }
         if (mtp.loaded) {
             std::string mp = mtp_is_hf ? "mtp.layers.0.ffn" : "mtp_layers.0";
-            load_routed_experts(mst, mtp_shard_offset, impl->mtp.layer, impl->mtp.num_experts, false, [&](int e, const char* sfx) {
+            NemoChonkColdMoePlan mtp_cp = NemoChonkColdMoePlan::make(
+                impl->mtp.num_experts, 0, cfg.moe.expert_hidden_dim, cfg.moe.expert_latent_dim, cfg.moe.num_experts_per_tok);
+            load_routed_experts(mst, mtp_shard_offset, impl->mtp.layer, impl->mtp.num_experts, mtp_cp, [&](int e, const char* sfx) {
                 return mp + ".experts." + std::to_string(e) + "." + sfx;
             });
         }

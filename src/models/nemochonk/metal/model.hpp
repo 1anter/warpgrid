@@ -40,6 +40,8 @@ public:
     int tp_rank = 0;
     std::string tp_master = "127.0.0.1:29500";
     int cold_moe_pct = 0;
+    bool auto_peer_cold_moe = false;
+    std::vector<bool> peer_owned_layers;
     int expert_bank_layer_start = -1;
     int expert_bank_layer_end = -1;
     std::string moe_nvme_dir;

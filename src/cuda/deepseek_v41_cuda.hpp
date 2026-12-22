@@ -21,6 +21,7 @@ struct DeepSeekV41Model : public ModelBackend {
     int tp_size = 1;
     int tp_rank = 0;
     std::string tp_master = "127.0.0.1:29500";
+    std::vector<bool> peer_owned_layers;
     std::string rank_cache_dir;
     DsColdMoeConfig cold_moe;
     CacheRetentionConfig cache_retention;

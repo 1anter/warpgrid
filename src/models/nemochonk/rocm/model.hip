@@ -712,6 +712,7 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
         for (size_t b = 0; b < cfg.blocks.size(); ++b) {
             const auto& sp = cfg.blocks[b];
             if (sp.ffn != NemoChonkFfnType::MoE) continue;
+            if (expert_bank_layer_start >= 0 && ((int)b < expert_bank_layer_start || (int)b > expert_bank_layer_end)) continue;
             scan_layer_experts(st, [&](int ge, const char* sfx) -> std::string {
                 if (is_hf) {
                     return "model.language_model.layers." + std::to_string(b) + ".ffn.experts." + std::to_string(ge) + "." + sfx;
@@ -794,7 +795,13 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
         auto base_exl3 = NemoChonkColdMoePlan::make_exl3(
             tp_plan.e_count, req_cold_pct, plan_inter, cfg.moe.expert_latent_dim,
             max_w1_bx2, max_w2_bx2, k_min);
-        const int n_moe_layers = cfg.num_moe_blocks;
+        int n_moe_layers = 0;
+        for (size_t b = 0; b < cfg.blocks.size(); ++b) {
+            if (cfg.blocks[b].ffn != NemoChonkFfnType::MoE) continue;
+            if (expert_bank_layer_start >= 0 && ((int)b < expert_bank_layer_start || (int)b > expert_bank_layer_end)) continue;
+            ++n_moe_layers;
+        }
+        if (n_moe_layers <= 0) n_moe_layers = 1;
         const size_t non_exp = nemochonk_estimate_non_expert_bytes(cfg, tp_plan, true, will_load_mtp);
         const size_t kv_b = (size_t)std::max(1, n_slots) * nemochonk_estimate_kv_bytes_per_slot(cfg, max_seq);
         const size_t fixed_b = non_exp + kv_b + df2_extra_bytes + mtp_resident_exp_b + (6ull << 30);
@@ -3211,7 +3218,7 @@ void NemoChonkModel::run_forward_chunk(
             launch_nemochonk_wide_residual_read_rmsnorm_dual(
                 d_streams, bw.attn_read_logit, bw.attn_norm, d_norm,
                 bw.sc_read_logit, bw.sc_norm, d_sc_norm, T, D, R, eps, stream);
-            if (expert_pool_ != nullptr && expert_pool_->has_peer_for_layer((int)b)) {
+            if (expert_pool_ != nullptr && expert_pool_->has_peer_for_layer((int)b, T)) {
                 const int K_exp = cfg.moe.num_experts_per_tok;
                 const int D_lat = cfg.moe.expert_latent_dim;
                 linear_bf16_to_f32(T, d_sc_norm, bw.gate_w, d_router_logits, cfg.moe.num_experts, D);
@@ -4918,7 +4925,7 @@ void NemoChonkModel::run_batch_decode_step(int B, bool need_full_logits) {
             launch_nemochonk_wide_residual_read_rmsnorm_dual(
                 d_streams, bw.attn_read_logit, bw.attn_norm, d_norm,
                 bw.sc_read_logit, bw.sc_norm, d_sc_norm, B, D, R, eps, stream);
-            if (expert_pool_ != nullptr && expert_pool_->has_peer_for_layer((int)b)) {
+            if (expert_pool_ != nullptr && expert_pool_->has_peer_for_layer((int)b, B)) {
                 const int K_exp = cfg.moe.num_experts_per_tok;
                 const int D_lat = cfg.moe.expert_latent_dim;
                 linear_bf16_to_f32(B, d_sc_norm, bw.gate_w, d_router_logits, cfg.moe.num_experts, D);

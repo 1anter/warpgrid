@@ -746,6 +746,28 @@ struct NemoChonkColdMoePlan {
     }
 };
 
+inline int nemochonk_effective_layer_cold_moe_pct(
+    int block_idx,
+    int global_cold_moe_pct,
+    const std::vector<bool>& peer_owned_layers,
+    bool auto_peer_offload = false) {
+    bool any_peer_owned = false;
+    for (bool v : peer_owned_layers) {
+        if (v) {
+            any_peer_owned = true;
+            break;
+        }
+    }
+    if (!any_peer_owned) return std::clamp(global_cold_moe_pct, 0, 100);
+    const bool is_peer_owned =
+        (block_idx >= 0 && static_cast<size_t>(block_idx) < peer_owned_layers.size() &&
+         peer_owned_layers[static_cast<size_t>(block_idx)]);
+    if (is_peer_owned) {
+        return (global_cold_moe_pct > 0 || auto_peer_offload) ? 100 : 0;
+    }
+    return 0;
+}
+
 struct NemoChonkMetalColdBudget {
     int cold_pct = 0;
     int dyn_slots = 0;

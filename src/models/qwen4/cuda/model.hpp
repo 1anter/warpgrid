@@ -470,6 +470,11 @@ public:
     int tp_rank = 0;
     std::string tp_master = "127.0.0.1:29500";
     TpNcclComm tp_comm;
+    std::vector<bool> peer_owned_layers;
+    bool is_peer_owned_layer(int l) const {
+        return l >= 0 && static_cast<size_t>(l) < peer_owned_layers.size() &&
+               peer_owned_layers[static_cast<size_t>(l)];
+    }
     // Per-rank sharded dimensions (equal to full cfg dims when tp_size == 1)
     int lin_kh_loc = 16;
     int lin_vh_loc = 32;
