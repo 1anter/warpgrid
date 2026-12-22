@@ -4,6 +4,7 @@
 #include "dashboard_html.hpp"
 #include "expert_pool.hpp"
 #include "json.hpp"
+#include "pp_comm.hpp"
 #include "reap_profile.hpp"
 #include "telemetry.hpp"
 #include "tokenizer.hpp"
@@ -307,6 +308,7 @@ public:
     }
 
     void set_expert_pool_client(const ExpertPoolClient* client);
+    void set_pipeline_parallel_comm(const PpComm* comm);
 
     const std::string& bind_host() const {
         return bind_host_;
@@ -1098,6 +1100,49 @@ inline std::function<bool(ExpertPoolStatusSnapshot&)> make_expert_pool_status_sa
 
 inline void HttpServerBase::set_expert_pool_client(const ExpertPoolClient* client) {
     metrics_.set_expert_pool_sampler(make_expert_pool_status_sampler(client));
+}
+
+inline std::function<bool(PipelineParallelStatusSnapshot&)> make_pipeline_parallel_status_sampler(const PpComm* comm) {
+    if (!comm) return {};
+    return [comm](PipelineParallelStatusSnapshot& out) -> bool {
+        if (!comm->config().enabled()) return false;
+        const auto snap = comm->snapshot_telemetry();
+        out.split_mode = snap.totals.split_mode;
+        out.stage_count = snap.totals.stage_count;
+        out.ready_stages = snap.totals.ready_stages;
+        out.fallback_stages = snap.totals.fallback_stages;
+        out.total_layers = snap.totals.total_layers;
+        out.total_handoffs = snap.totals.total_handoffs;
+        out.activations_sent = snap.totals.activations_sent;
+        out.activations_recv = snap.totals.activations_recv;
+        out.total_bytes_tx = snap.totals.total_bytes_tx;
+        out.total_bytes_rx = snap.totals.total_bytes_rx;
+        out.total_fallbacks = snap.totals.total_fallbacks;
+        out.stage_rtt_ema_ms = snap.totals.stage_rtt_ema_ms;
+        out.nodes.reserve(snap.nodes.size());
+        for (const auto& s : snap.nodes) {
+            PipelineParallelStatusNode n;
+            n.rank = s.rank;
+            n.role = s.role;
+            n.endpoint = s.endpoint;
+            n.backend = s.backend;
+            n.layer_start = s.layer_start;
+            n.layer_end = s.layer_end;
+            n.layer_count = s.layer_count;
+            n.status = s.status;
+            n.handoffs = s.handoffs;
+            n.bytes_tx = s.bytes_tx;
+            n.bytes_rx = s.bytes_rx;
+            n.rtt_ema_ms = s.rtt_ema_ms;
+            n.fallbacks = s.fallbacks;
+            out.nodes.push_back(std::move(n));
+        }
+        return out.stage_count > 0;
+    };
+}
+
+inline void HttpServerBase::set_pipeline_parallel_comm(const PpComm* comm) {
+    metrics_.set_pipeline_parallel_sampler(make_pipeline_parallel_status_sampler(comm));
 }
 
 namespace detail {

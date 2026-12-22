@@ -3346,6 +3346,9 @@ int main(int argc, char** argv) {
             server.set_model_display_name(ink::resolve_dashboard_model_name(
                 served_name, served_name_explicit, model_dir));
             server.set_prefill_scout(scout_cfg);
+            if (mgmodel.pp_comm) {
+                server.set_pipeline_parallel_comm(mgmodel.pp_comm.get());
+            }
             ink::SignalShutdownGuard sig_guard(server);
             server.run();
             return 0;
@@ -3530,6 +3533,9 @@ int main(int argc, char** argv) {
             server.set_model_display_name(ink::resolve_dashboard_model_name(
                 served_name, served_name_explicit, model_dir));
             server.set_prefill_scout(scout_cfg);
+            if (mgmodel.pp_comm) {
+                server.set_pipeline_parallel_comm(mgmodel.pp_comm.get());
+            }
             ink::SignalShutdownGuard sig_guard(server);
             server.run();
             return 0;

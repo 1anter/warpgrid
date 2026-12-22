@@ -33964,6 +33964,327 @@ int main(int argc, char** argv) {
             EXPECT_EQ(splits[1].layer_end, 9);
         }
     });
+    run_test("pp_comm_telemetry_snapshot_and_failover", []() {
+        const uint64_t digest = ink::compute_pp_model_digest("muse_glimmer", 1024, 16, 64, 48, 4, 2, 4);
+        ink::PpConfig tail_cfg;
+        tail_cfg.role = ink::PpRole::Tail;
+        tail_cfg.layer_start = 24;
+        tail_cfg.layer_end = 47;
+        tail_cfg.listen_host = "127.0.0.1";
+        tail_cfg.listen_port = 0;
+        tail_cfg.timeout_ms = 2000;
+
+        ink::PpComm tail(tail_cfg);
+        const int tail_port = tail.bind_listener();
+        EXPECT_TRUE(tail_port > 0);
+
+        ink::PpHandshakeInfo tail_hs{};
+        tail_hs.stage_rank = 1u;
+        tail_hs.world_size = 2u;
+        tail_hs.num_streams = 1u;
+        tail_hs.hidden_dim = 16u;
+        tail_hs.model_digest_u64 = digest;
+        tail_hs.layer_start = 24;
+        tail_hs.layer_end = 47;
+        tail_hs.num_hidden_layers = 48;
+        tail_hs.vocab_size = 1024u;
+        tail_hs.flags = static_cast<uint32_t>(ink::PpBackendId::Cuda);
+
+        std::thread tail_thread([&]() {
+            tail.accept_upstream(tail_hs);
+            for (int iter = 0; iter < 2; ++iter) {
+                ink::PpMsgType mt{};
+                ink::PpActivationHeader ah{};
+                std::vector<uint16_t> act;
+                if (!tail.recv_next_upstream_message(mt, &ah, &act, nullptr, nullptr, nullptr, 2000)) break;
+                if (mt != ink::PpMsgType::PP_MSG_ACTIVATIONS) break;
+                if (ah.flags & ink::kPpActFlagWantLogits) {
+                    std::vector<float> logits(1024u, 0.25f);
+                    (void)tail.send_logits_return(ah.req_seq, ah.slot_id, 1, 1024u, logits.data());
+                } else {
+                    (void)tail.send_token_return(ah.req_seq, ah.slot_id, 42 + iter, 1);
+                }
+            }
+        });
+
+        ink::PpConfig head_cfg;
+        head_cfg.role = ink::PpRole::Head;
+        head_cfg.layer_start = 0;
+        head_cfg.layer_end = 23;
+        head_cfg.next_host = "127.0.0.1";
+        head_cfg.next_port = tail_port;
+        head_cfg.timeout_ms = 2000;
+        head_cfg.local_fallback = true;
+
+        ink::PpComm head(head_cfg);
+        ink::PpHandshakeInfo head_hs = tail_hs;
+        head_hs.stage_rank = 0u;
+        head_hs.layer_start = 0;
+        head_hs.layer_end = 23;
+        head_hs.flags = static_cast<uint32_t>(ink::PpBackendId::Metal);
+        head.connect_downstream(head_hs);
+
+        std::vector<uint16_t> act(16u, 0x3F80u);
+        EXPECT_TRUE(head.send_activations(1u, 0, 0, 1, 0u, act.data()));
+        ink::PpTokenReturnMsg tr{};
+        EXPECT_TRUE(head.recv_token_return(tr));
+        EXPECT_EQ(tr.token_id, 42);
+
+        EXPECT_TRUE(head.send_activations(2u, 0, 1, 1, ink::kPpActFlagWantLogits, act.data()));
+        ink::PpLogitsReturnHeader lh{};
+        std::vector<float> logits;
+        EXPECT_TRUE(head.recv_logits_return(lh, logits));
+        EXPECT_EQ(lh.num_rows, 1);
+
+        tail_thread.join();
+
+        const auto snap = head.snapshot_telemetry();
+        EXPECT_EQ(snap.totals.split_mode, std::string("dense"));
+        EXPECT_EQ(snap.totals.stage_count, 2u);
+        EXPECT_EQ(snap.totals.ready_stages, 2u);
+        EXPECT_EQ(snap.totals.fallback_stages, 0u);
+        EXPECT_EQ(snap.totals.total_layers, 48u);
+        EXPECT_EQ(snap.totals.total_handoffs, 2u);
+        EXPECT_EQ(snap.totals.activations_sent, 2u);
+        EXPECT_TRUE(snap.totals.total_bytes_tx > 0u);
+        EXPECT_TRUE(snap.totals.total_bytes_rx > 0u);
+        EXPECT_EQ(snap.totals.total_fallbacks, 0u);
+        EXPECT_TRUE(snap.totals.stage_rtt_ema_ms >= 0.0);
+        EXPECT_EQ(snap.nodes.size(), (size_t)2);
+        EXPECT_EQ(snap.nodes[0].rank, 0u);
+        EXPECT_EQ(snap.nodes[0].role, std::string("head"));
+        EXPECT_EQ(snap.nodes[0].endpoint, std::string("local"));
+        EXPECT_EQ(snap.nodes[0].backend, std::string("metal"));
+        EXPECT_EQ(snap.nodes[0].layer_start, 0);
+        EXPECT_EQ(snap.nodes[0].layer_end, 23);
+        EXPECT_EQ(snap.nodes[0].layer_count, 24);
+        EXPECT_EQ(snap.nodes[0].status, std::string("READY"));
+        EXPECT_EQ(snap.nodes[1].rank, 1u);
+        EXPECT_EQ(snap.nodes[1].role, std::string("tail"));
+        EXPECT_EQ(snap.nodes[1].endpoint, std::string("127.0.0.1:") + std::to_string(tail_port));
+        EXPECT_EQ(snap.nodes[1].backend, std::string("cuda"));
+        EXPECT_EQ(snap.nodes[1].layer_start, 24);
+        EXPECT_EQ(snap.nodes[1].layer_end, 47);
+        EXPECT_EQ(snap.nodes[1].layer_count, 24);
+        EXPECT_EQ(snap.nodes[1].status, std::string("READY"));
+
+        const auto tail_snap = tail.snapshot_telemetry();
+        EXPECT_EQ(tail_snap.totals.split_mode, std::string("dense"));
+        EXPECT_EQ(tail_snap.totals.stage_count, 2u);
+        EXPECT_EQ(tail_snap.totals.activations_recv, 2u);
+
+        head.mark_failed_over();
+        const auto fb_snap = head.snapshot_telemetry();
+        EXPECT_EQ(fb_snap.totals.stage_count, 2u);
+        EXPECT_EQ(fb_snap.totals.ready_stages, 1u);
+        EXPECT_EQ(fb_snap.totals.fallback_stages, 1u);
+        EXPECT_EQ(fb_snap.totals.total_fallbacks, 1u);
+        EXPECT_EQ(fb_snap.nodes[0].status, std::string("READY"));
+        EXPECT_EQ(fb_snap.nodes[1].status, std::string("FAILOVER"));
+        EXPECT_EQ(fb_snap.nodes[1].fallbacks, 1u);
+    });
+    run_test("pp_comm_telemetry_3stage_roles_and_degraded_tail", []() {
+        const uint64_t digest = ink::compute_pp_model_digest("muse_glimmer", 512, 16, 64, 48, 4, 2, 4);
+        ink::PpConfig worker_cfg;
+        worker_cfg.role = ink::PpRole::Worker;
+        worker_cfg.layer_start = 16;
+        worker_cfg.layer_end = 31;
+        worker_cfg.listen_host = "127.0.0.1";
+        worker_cfg.listen_port = 0;
+        worker_cfg.timeout_ms = 2000;
+
+        ink::PpComm worker(worker_cfg);
+        const int worker_port = worker.bind_listener();
+        EXPECT_TRUE(worker_port > 0);
+
+        ink::PpHandshakeInfo worker_hs{};
+        worker_hs.stage_rank = 1u;
+        worker_hs.world_size = 3u;
+        worker_hs.num_streams = 1u;
+        worker_hs.hidden_dim = 16u;
+        worker_hs.model_digest_u64 = digest;
+        worker_hs.layer_start = 16;
+        worker_hs.layer_end = 31;
+        worker_hs.num_hidden_layers = 48;
+        worker_hs.vocab_size = 512u;
+        worker_hs.flags = static_cast<uint32_t>(ink::PpBackendId::Cuda);
+
+        std::thread worker_thread([&]() {
+            worker.accept_upstream(worker_hs);
+            ink::PpMsgType mt{};
+            ink::PpActivationHeader ah{};
+            std::vector<uint16_t> act;
+            (void)worker.recv_next_upstream_message(mt, &ah, &act, nullptr, nullptr, nullptr, 2000);
+            worker.close_all();
+        });
+
+        ink::PpConfig head_cfg;
+        head_cfg.role = ink::PpRole::Head;
+        head_cfg.layer_start = 0;
+        head_cfg.layer_end = 15;
+        head_cfg.next_host = "127.0.0.1";
+        head_cfg.next_port = worker_port;
+        head_cfg.timeout_ms = 1000;
+        head_cfg.local_fallback = false;
+
+        ink::PpComm head(head_cfg);
+        ink::PpHandshakeInfo head_hs = worker_hs;
+        head_hs.stage_rank = 0u;
+        head_hs.world_size = 2u;
+        head_hs.layer_start = 0;
+        head_hs.layer_end = 15;
+        head_hs.flags = static_cast<uint32_t>(ink::PpBackendId::Metal);
+        head.connect_downstream(head_hs);
+
+        const auto snap_ok = head.snapshot_telemetry();
+        EXPECT_EQ(snap_ok.totals.stage_count, 3u);
+        EXPECT_EQ(snap_ok.totals.ready_stages, 3u);
+        EXPECT_EQ(snap_ok.totals.total_layers, 48u);
+        EXPECT_EQ(snap_ok.nodes.size(), (size_t)3);
+        EXPECT_EQ(snap_ok.nodes[0].role, std::string("head"));
+        EXPECT_EQ(snap_ok.nodes[1].role, std::string("middle"));
+        EXPECT_EQ(snap_ok.nodes[1].layer_start, 16);
+        EXPECT_EQ(snap_ok.nodes[1].layer_end, 31);
+        EXPECT_EQ(snap_ok.nodes[2].role, std::string("tail"));
+        EXPECT_EQ(snap_ok.nodes[2].layer_start, 32);
+        EXPECT_EQ(snap_ok.nodes[2].layer_end, 47);
+        EXPECT_EQ(snap_ok.nodes[2].status, std::string("READY"));
+
+        std::vector<uint16_t> act(16u, 0x3F80u);
+        EXPECT_TRUE(head.send_activations(1u, 0, 0, 1, 0u, act.data()));
+        ink::PpTokenReturnMsg tr{};
+        EXPECT_TRUE(!head.recv_token_return(tr));
+        worker_thread.join();
+
+        const auto snap_deg = head.snapshot_telemetry();
+        EXPECT_EQ(snap_deg.totals.stage_count, 3u);
+        EXPECT_EQ(snap_deg.totals.ready_stages, 1u);
+        EXPECT_EQ(snap_deg.totals.fallback_stages, 0u);
+        EXPECT_EQ(snap_deg.nodes[0].status, std::string("READY"));
+        EXPECT_EQ(snap_deg.nodes[1].status, std::string("DEGRADED"));
+        EXPECT_EQ(snap_deg.nodes[2].status, std::string("DEGRADED"));
+    });
+    run_test("pipeline_parallel_status_json_and_dashboard_html", []() {
+        ink::ServerMetrics m_single("Muse-Glimmer-1.5", "metal", 4, 4096, false, false, "v0.10.4");
+        auto j_single = json::parse(m_single.format_status_json());
+        EXPECT_TRUE(j_single.obj.count("pipeline_parallel") == 0);
+        EXPECT_TRUE(j_single.obj.count("expert_pool") == 0);
+
+        const uint64_t digest = ink::compute_pp_model_digest("muse_glimmer", 512, 16, 64, 40, 4, 2, 4);
+        ink::PpConfig tail_cfg;
+        tail_cfg.role = ink::PpRole::Tail;
+        tail_cfg.layer_start = 20;
+        tail_cfg.layer_end = 39;
+        tail_cfg.listen_host = "127.0.0.1";
+        tail_cfg.listen_port = 0;
+        tail_cfg.timeout_ms = 2000;
+        ink::PpComm tail(tail_cfg);
+        const int tail_port = tail.bind_listener();
+
+        ink::PpHandshakeInfo tail_hs{};
+        tail_hs.stage_rank = 1u;
+        tail_hs.world_size = 2u;
+        tail_hs.num_streams = 1u;
+        tail_hs.hidden_dim = 16u;
+        tail_hs.model_digest_u64 = digest;
+        tail_hs.layer_start = 20;
+        tail_hs.layer_end = 39;
+        tail_hs.num_hidden_layers = 40;
+        tail_hs.vocab_size = 512u;
+        tail_hs.flags = static_cast<uint32_t>(ink::PpBackendId::Rocm);
+
+        std::thread t_srv([&]() {
+            tail.accept_upstream(tail_hs);
+            ink::PpMsgType mt{};
+            ink::PpActivationHeader ah{};
+            std::vector<uint16_t> act;
+            if (tail.recv_next_upstream_message(mt, &ah, &act, nullptr, nullptr, nullptr, 2000) &&
+                mt == ink::PpMsgType::PP_MSG_ACTIVATIONS) {
+                (void)tail.send_token_return(ah.req_seq, ah.slot_id, 7, 1);
+            }
+        });
+
+        ink::PpConfig head_cfg;
+        head_cfg.role = ink::PpRole::Head;
+        head_cfg.layer_start = 0;
+        head_cfg.layer_end = 19;
+        head_cfg.next_host = "127.0.0.1";
+        head_cfg.next_port = tail_port;
+        head_cfg.timeout_ms = 2000;
+        ink::PpComm head(head_cfg);
+        ink::PpHandshakeInfo head_hs = tail_hs;
+        head_hs.stage_rank = 0u;
+        head_hs.layer_start = 0;
+        head_hs.layer_end = 19;
+        head_hs.flags = static_cast<uint32_t>(ink::PpBackendId::Metal);
+        head.connect_downstream(head_hs);
+
+        std::vector<uint16_t> act(16u, 0x3F80u);
+        EXPECT_TRUE(head.send_activations(1u, 0, 0, 1, 0u, act.data()));
+        ink::PpTokenReturnMsg tr{};
+        EXPECT_TRUE(head.recv_token_return(tr));
+        t_srv.join();
+
+        ink::ServerMetrics m("Muse-Glimmer-1.5", "metal", 4, 4096, false, false, "v0.10.4");
+        m.set_pipeline_parallel_sampler(ink::make_pipeline_parallel_status_sampler(&head));
+        m.set_expert_pool_sampler([](ink::ExpertPoolStatusSnapshot& out) {
+            out.online_peers = 1;
+            out.total_peers = 1;
+            ink::ExpertPoolStatusNode n;
+            n.address = "127.0.0.1:9000";
+            n.role = "peer";
+            n.backend = "cuda";
+            n.status = "online";
+            n.layer_start = 0;
+            n.layer_end = 15;
+            out.peers.push_back(std::move(n));
+            return true;
+        });
+
+        auto j = json::parse(m.format_status_json());
+        EXPECT_TRUE(j.obj.count("pipeline_parallel") == 1);
+        const auto& pp = j["pipeline_parallel"];
+        EXPECT_EQ(pp["split_mode"].as_str(), std::string("dense"));
+        EXPECT_EQ(pp["totals"]["split_mode"].as_str(), std::string("dense"));
+        EXPECT_EQ(pp["totals"]["stage_count"].as_int(), 2);
+        EXPECT_EQ(pp["totals"]["ready_stages"].as_int(), 2);
+        EXPECT_EQ(pp["totals"]["fallback_stages"].as_int(), 0);
+        EXPECT_EQ(pp["totals"]["total_layers"].as_int(), 40);
+        EXPECT_EQ(pp["totals"]["total_handoffs"].as_int(), 1);
+        EXPECT_TRUE(pp["totals"]["total_bytes_tx"].as_double() > 0.0);
+        EXPECT_TRUE(pp["totals"]["total_bytes_rx"].as_double() > 0.0);
+        EXPECT_EQ(pp["totals"]["total_fallbacks"].as_int(), 0);
+        EXPECT_EQ(pp["nodes"].arr.size(), (size_t)2);
+        EXPECT_EQ(pp["nodes"].arr[0]["rank"].as_int(), 0);
+        EXPECT_EQ(pp["nodes"].arr[0]["role"].as_str(), std::string("head"));
+        EXPECT_EQ(pp["nodes"].arr[0]["endpoint"].as_str(), std::string("local"));
+        EXPECT_EQ(pp["nodes"].arr[0]["backend"].as_str(), std::string("metal"));
+        EXPECT_EQ(pp["nodes"].arr[0]["layer_start"].as_int(), 0);
+        EXPECT_EQ(pp["nodes"].arr[0]["layer_end"].as_int(), 19);
+        EXPECT_EQ(pp["nodes"].arr[0]["layer_count"].as_int(), 20);
+        EXPECT_EQ(pp["nodes"].arr[0]["status"].as_str(), std::string("READY"));
+        EXPECT_EQ(pp["nodes"].arr[1]["rank"].as_int(), 1);
+        EXPECT_EQ(pp["nodes"].arr[1]["role"].as_str(), std::string("tail"));
+        EXPECT_EQ(pp["nodes"].arr[1]["backend"].as_str(), std::string("rocm"));
+        EXPECT_EQ(pp["nodes"].arr[1]["layer_start"].as_int(), 20);
+        EXPECT_EQ(pp["nodes"].arr[1]["layer_end"].as_int(), 39);
+        EXPECT_EQ(pp["nodes"].arr[1]["layer_count"].as_int(), 20);
+        EXPECT_EQ(pp["nodes"].arr[1]["status"].as_str(), std::string("READY"));
+
+        EXPECT_TRUE(j.obj.count("expert_pool") == 1);
+        EXPECT_EQ(j["expert_pool"]["split_mode"].as_str(), std::string("moe"));
+        EXPECT_EQ(j["expert_pool"]["totals"]["split_mode"].as_str(), std::string("moe"));
+
+        const std::string html(ink::kDashboardHtml);
+        EXPECT_TRUE(html.find("Dense Split") != std::string::npos);
+        EXPECT_TRUE(html.find("MoE Split") != std::string::npos);
+        EXPECT_TRUE(html.find("id=\"expert-pool-split-badge\"") != std::string::npos);
+        EXPECT_TRUE(html.find("id=\"pipeline-parallel-section\"") != std::string::npos);
+        EXPECT_TRUE(html.find("id=\"pipeline-parallel-split-badge\"") != std::string::npos);
+        EXPECT_TRUE(html.find("id=\"pipeline-parallel-totals-stats\"") != std::string::npos);
+        EXPECT_TRUE(html.find("id=\"pipeline-parallel-nodes-tbody\"") != std::string::npos);
+        EXPECT_TRUE(html.find("function renderPipelineParallel(") != std::string::npos);
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

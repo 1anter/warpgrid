@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <numeric>
 #include <stdexcept>
 #include <string>
@@ -182,13 +183,25 @@ struct PpConfig {
 
 struct PpTelemetry {
     std::atomic<uint64_t> handoffs{0};
+    std::atomic<uint64_t> activations_sent{0};
+    std::atomic<uint64_t> activations_recv{0};
     std::atomic<uint64_t> bytes_sent{0};
     std::atomic<uint64_t> bytes_recv{0};
     std::atomic<uint64_t> errors{0};
+    std::atomic<uint64_t> fallbacks{0};
     std::atomic<uint64_t> handoff_ms_ema_bits{0};
+    std::atomic<uint64_t> rtt_samples{0};
+    std::atomic<uint64_t> rtt_ms_ema_bits{0};
 
     double handoff_ms_ema() const {
         uint64_t bits = handoff_ms_ema_bits.load(std::memory_order_relaxed);
+        double v = 0.0;
+        std::memcpy(&v, &bits, sizeof(double));
+        return v;
+    }
+
+    double rtt_ms_ema() const {
+        uint64_t bits = rtt_ms_ema_bits.load(std::memory_order_relaxed);
         double v = 0.0;
         std::memcpy(&v, &bits, sizeof(double));
         return v;
@@ -202,6 +215,92 @@ struct PpTelemetry {
         std::memcpy(&bits, &next, sizeof(double));
         handoff_ms_ema_bits.store(bits, std::memory_order_relaxed);
     }
+
+    void record_rtt_ms(double ms) {
+        if (ms < 0.0) ms = 0.0;
+        uint64_t count = rtt_samples.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        double cur = rtt_ms_ema();
+        double next = (count == 1u) ? ms : (0.8 * cur + 0.2 * ms);
+        uint64_t bits = 0;
+        std::memcpy(&bits, &next, sizeof(double));
+        rtt_ms_ema_bits.store(bits, std::memory_order_relaxed);
+    }
+};
+
+enum class PpBackendId : uint8_t {
+    Unknown = 0,
+    Cuda = 1,
+    Rocm = 2,
+    Metal = 3,
+    Cpu = 4,
+};
+
+inline const char* pp_backend_name(PpBackendId id) {
+    switch (id) {
+        case PpBackendId::Cuda: return "cuda";
+        case PpBackendId::Rocm: return "rocm";
+        case PpBackendId::Metal: return "metal";
+        case PpBackendId::Cpu: return "cpu";
+        default: return "unknown";
+    }
+}
+
+inline PpBackendId pp_backend_from_flags(uint32_t flags) {
+    switch (flags & 0xFu) {
+        case 1u: return PpBackendId::Cuda;
+        case 2u: return PpBackendId::Rocm;
+        case 3u: return PpBackendId::Metal;
+        case 4u: return PpBackendId::Cpu;
+        default: return PpBackendId::Unknown;
+    }
+}
+
+inline PpBackendId pp_detect_local_backend() {
+#if defined(WARPGRID_METAL)
+    return PpBackendId::Metal;
+#elif defined(WARPGRID_ROCM)
+    return PpBackendId::Rocm;
+#elif !defined(WARPGRID_NO_CUDA)
+    return PpBackendId::Cuda;
+#else
+    return PpBackendId::Cpu;
+#endif
+}
+
+struct PpStageTelemetryNode {
+    uint32_t rank = 0;
+    std::string role = "head";
+    std::string endpoint = "local";
+    std::string backend = "unknown";
+    int32_t layer_start = 0;
+    int32_t layer_end = -1;
+    int32_t layer_count = 0;
+    std::string status = "READY";
+    uint64_t handoffs = 0;
+    uint64_t bytes_tx = 0;
+    uint64_t bytes_rx = 0;
+    double rtt_ema_ms = 0.0;
+    uint64_t fallbacks = 0;
+};
+
+struct PpTelemetryTotals {
+    std::string split_mode = "dense";
+    uint32_t stage_count = 0;
+    uint32_t ready_stages = 0;
+    uint32_t fallback_stages = 0;
+    uint32_t total_layers = 0;
+    uint64_t total_handoffs = 0;
+    uint64_t activations_sent = 0;
+    uint64_t activations_recv = 0;
+    uint64_t total_bytes_tx = 0;
+    uint64_t total_bytes_rx = 0;
+    uint64_t total_fallbacks = 0;
+    double stage_rtt_ema_ms = 0.0;
+};
+
+struct PpTelemetrySnapshot {
+    PpTelemetryTotals totals;
+    std::vector<PpStageTelemetryNode> nodes;
 };
 
 inline bool parse_pp_role(const std::string& s, PpRole& out) {
@@ -481,11 +580,167 @@ public:
     const PpHandshakeInfo& local_info() const { return local_info_; }
 
     void mark_failed_over() {
-        failed_over_.store(true, std::memory_order_release);
+        const bool was_failed = failed_over_.exchange(true, std::memory_order_acq_rel);
+        if (!was_failed) {
+            telemetry_.fallbacks.fetch_add(1u, std::memory_order_relaxed);
+        }
+        {
+            std::lock_guard<std::mutex> lk(peer_mu_);
+            downstream_peer_.connected = false;
+        }
         if (downstream_fd_ != kInvalidSocket) {
             ink::win32::close_socket(downstream_fd_);
             downstream_fd_ = kInvalidSocket;
         }
+    }
+
+    PpTelemetrySnapshot snapshot_telemetry() const {
+        PpTelemetrySnapshot snap;
+        PpHandshakeInfo local_hs{};
+        PeerStageInfo up_peer{};
+        PeerStageInfo down_peer{};
+        {
+            std::lock_guard<std::mutex> lk(peer_mu_);
+            local_hs = local_info_;
+            up_peer = upstream_peer_;
+            down_peer = downstream_peer_;
+        }
+
+        const bool failed_over = failed_over_.load(std::memory_order_acquire);
+        const uint64_t sent_acts = telemetry_.activations_sent.load(std::memory_order_relaxed);
+        const uint64_t recv_acts = telemetry_.activations_recv.load(std::memory_order_relaxed);
+        const uint64_t handoffs = telemetry_.handoffs.load(std::memory_order_relaxed);
+        const uint64_t bytes_tx = telemetry_.bytes_sent.load(std::memory_order_relaxed);
+        const uint64_t bytes_rx = telemetry_.bytes_recv.load(std::memory_order_relaxed);
+        const uint64_t errors = telemetry_.errors.load(std::memory_order_relaxed);
+        const uint64_t fallbacks = telemetry_.fallbacks.load(std::memory_order_relaxed);
+        const double rtt_ema = (telemetry_.rtt_samples.load(std::memory_order_relaxed) > 0u)
+            ? telemetry_.rtt_ms_ema()
+            : telemetry_.handoff_ms_ema();
+
+        auto calc_layer_count = [](int32_t s, int32_t e) -> int32_t {
+            return (e >= s && s >= 0) ? (e - s + 1) : 0;
+        };
+        auto role_label = [](PpRole r) -> std::string {
+            switch (r) {
+                case PpRole::Head: return "head";
+                case PpRole::Worker: return "middle";
+                case PpRole::Tail: return "tail";
+                default: return "head";
+            }
+        };
+
+        if (up_peer.known) {
+            PpStageTelemetryNode un;
+            un.rank = up_peer.stage_rank;
+            un.role = (up_peer.layer_start == 0) ? "head" : "middle";
+            un.endpoint = up_peer.endpoint.empty() ? "upstream" : up_peer.endpoint;
+            un.backend = pp_backend_name(up_peer.backend);
+            un.layer_start = up_peer.layer_start;
+            un.layer_end = up_peer.layer_end;
+            un.layer_count = calc_layer_count(up_peer.layer_start, up_peer.layer_end);
+            un.status = up_peer.connected ? (errors > 0u ? "DEGRADED" : "READY") : "DEGRADED";
+            un.handoffs = recv_acts;
+            un.bytes_tx = bytes_rx;
+            un.bytes_rx = bytes_tx;
+            un.rtt_ema_ms = rtt_ema;
+            un.fallbacks = 0u;
+            snap.nodes.push_back(std::move(un));
+        }
+
+        PpStageTelemetryNode local_node;
+        const int32_t loc_start = (local_hs.layer_end >= local_hs.layer_start) ? local_hs.layer_start : cfg_.layer_start;
+        const int32_t loc_end = (local_hs.layer_end >= local_hs.layer_start) ? local_hs.layer_end : cfg_.layer_end;
+        local_node.rank = local_hs.stage_rank;
+        local_node.role = role_label(cfg_.role);
+        local_node.endpoint = "local";
+        PpBackendId loc_be = pp_backend_from_flags(local_hs.flags);
+        if (loc_be == PpBackendId::Unknown) loc_be = pp_detect_local_backend();
+        local_node.backend = pp_backend_name(loc_be);
+        local_node.layer_start = loc_start;
+        local_node.layer_end = loc_end;
+        local_node.layer_count = calc_layer_count(loc_start, loc_end);
+        local_node.status = "READY";
+        local_node.handoffs = (handoffs > 0u) ? handoffs : recv_acts;
+        local_node.bytes_tx = bytes_tx;
+        local_node.bytes_rx = bytes_rx;
+        local_node.rtt_ema_ms = rtt_ema;
+        local_node.fallbacks = 0u;
+        snap.nodes.push_back(std::move(local_node));
+
+        if (down_peer.known || (!cfg_.next_host.empty() && cfg_.next_port > 0)) {
+            PpStageTelemetryNode dn;
+            dn.rank = down_peer.known ? down_peer.stage_rank : (local_hs.stage_rank + 1u);
+            const int32_t d_start = down_peer.known ? down_peer.layer_start : (loc_end >= 0 ? loc_end + 1 : 0);
+            const int32_t d_end = down_peer.known ? down_peer.layer_end : (local_hs.num_hidden_layers > 0 ? local_hs.num_hidden_layers - 1 : -1);
+            const bool has_remaining_after_down =
+                (local_hs.num_hidden_layers > 0 && d_end >= 0 && d_end + 1 < local_hs.num_hidden_layers);
+            const bool is_tail = !has_remaining_after_down &&
+                                 ((local_hs.num_hidden_layers > 0 && d_end >= local_hs.num_hidden_layers - 1) ||
+                                  (cfg_.role == PpRole::Worker) ||
+                                  (local_hs.world_size <= 2u));
+            dn.role = is_tail ? "tail" : "middle";
+            dn.endpoint = !down_peer.endpoint.empty()
+                ? down_peer.endpoint
+                : (cfg_.next_host + ":" + std::to_string(cfg_.next_port));
+            dn.backend = pp_backend_name(down_peer.backend);
+            dn.layer_start = d_start;
+            dn.layer_end = d_end;
+            dn.layer_count = calc_layer_count(d_start, d_end);
+            if (failed_over) {
+                dn.status = "FAILOVER";
+            } else if (!down_peer.connected || errors > 0u) {
+                dn.status = "DEGRADED";
+            } else {
+                dn.status = "READY";
+            }
+            dn.handoffs = handoffs;
+            dn.bytes_tx = bytes_rx;
+            dn.bytes_rx = bytes_tx;
+            dn.rtt_ema_ms = rtt_ema;
+            dn.fallbacks = fallbacks;
+            snap.nodes.push_back(std::move(dn));
+
+            if (down_peer.known && local_hs.num_hidden_layers > 0 &&
+                down_peer.layer_end >= 0 && down_peer.layer_end + 1 < local_hs.num_hidden_layers) {
+                PpStageTelemetryNode tail_inferred;
+                tail_inferred.rank = down_peer.stage_rank + 1u;
+                tail_inferred.role = "tail";
+                tail_inferred.endpoint = "downstream";
+                tail_inferred.backend = "unknown";
+                tail_inferred.layer_start = down_peer.layer_end + 1;
+                tail_inferred.layer_end = local_hs.num_hidden_layers - 1;
+                tail_inferred.layer_count = calc_layer_count(tail_inferred.layer_start, tail_inferred.layer_end);
+                tail_inferred.status = failed_over
+                    ? "FAILOVER"
+                    : ((!down_peer.connected || errors > 0u) ? "DEGRADED" : "READY");
+                tail_inferred.handoffs = handoffs;
+                tail_inferred.rtt_ema_ms = rtt_ema;
+                tail_inferred.fallbacks = fallbacks;
+                snap.nodes.push_back(std::move(tail_inferred));
+            }
+        }
+
+        snap.totals.split_mode = "dense";
+        snap.totals.stage_count = static_cast<uint32_t>(snap.nodes.size());
+        uint32_t sum_layers = 0u;
+        for (const auto& n : snap.nodes) {
+            if (n.status == "READY") ++snap.totals.ready_stages;
+            else if (n.status == "FAILOVER") ++snap.totals.fallback_stages;
+            if (n.layer_count > 0) sum_layers += static_cast<uint32_t>(n.layer_count);
+        }
+        snap.totals.total_layers = (local_hs.num_hidden_layers > 0 &&
+                                    static_cast<uint32_t>(local_hs.num_hidden_layers) > sum_layers)
+            ? static_cast<uint32_t>(local_hs.num_hidden_layers)
+            : sum_layers;
+        snap.totals.total_handoffs = (handoffs > 0u) ? handoffs : recv_acts;
+        snap.totals.activations_sent = sent_acts;
+        snap.totals.activations_recv = recv_acts;
+        snap.totals.total_bytes_tx = bytes_tx;
+        snap.totals.total_bytes_rx = bytes_rx;
+        snap.totals.total_fallbacks = fallbacks;
+        snap.totals.stage_rtt_ema_ms = rtt_ema;
+        return snap;
     }
 
     void close_all() {
@@ -542,9 +797,15 @@ public:
         if (listen_fd_ == kInvalidSocket) {
             (void)bind_listener();
         }
-        local_info_ = local_hs;
-        local_info_.magic = kPpMagic;
-        local_info_.protocol_version = kPpProtocolVersion;
+        {
+            std::lock_guard<std::mutex> lk(peer_mu_);
+            local_info_ = local_hs;
+            local_info_.magic = kPpMagic;
+            local_info_.protocol_version = kPpProtocolVersion;
+            if ((local_info_.flags & 0xFu) == 0u) {
+                local_info_.flags |= static_cast<uint32_t>(pp_detect_local_backend());
+            }
+        }
 
         const auto deadline = std::chrono::steady_clock::now() +
                               std::chrono::milliseconds(std::max(100, cfg_.timeout_ms * 6));
@@ -592,6 +853,7 @@ public:
         ack.peer_stage_rank = local_info_.stage_rank;
         ack.peer_free_mem_bytes = local_info_.free_mem_bytes;
         ack.peer_bw_gbps = local_info_.bw_gbps;
+        ack.reserved = (local_info_.flags & 0xFu);
         (void)send_frame(upstream_fd_, PpMsgType::PP_MSG_HANDSHAKE_ACK, &ack, sizeof(ack), cfg_.timeout_ms);
 
         if (st != PpHandshakeStatus::Ok) {
@@ -602,15 +864,32 @@ public:
         }
         peer_upstream_free_mem_ = up_hs.free_mem_bytes;
         peer_upstream_bw_gbps_ = up_hs.bw_gbps;
+        {
+            std::string ep = format_peer_endpoint(upstream_fd_);
+            std::lock_guard<std::mutex> lk(peer_mu_);
+            upstream_peer_.known = true;
+            upstream_peer_.connected = true;
+            upstream_peer_.stage_rank = up_hs.stage_rank;
+            upstream_peer_.layer_start = up_hs.layer_start;
+            upstream_peer_.layer_end = up_hs.layer_end;
+            upstream_peer_.backend = pp_backend_from_flags(up_hs.flags);
+            upstream_peer_.endpoint = ep.empty() ? "upstream" : std::move(ep);
+        }
     }
 
     void connect_downstream(const PpHandshakeInfo& local_hs) {
 #ifdef _WIN32
         ink::win32::ensure_winsock();
 #endif
-        local_info_ = local_hs;
-        local_info_.magic = kPpMagic;
-        local_info_.protocol_version = kPpProtocolVersion;
+        {
+            std::lock_guard<std::mutex> lk(peer_mu_);
+            local_info_ = local_hs;
+            local_info_.magic = kPpMagic;
+            local_info_.protocol_version = kPpProtocolVersion;
+            if ((local_info_.flags & 0xFu) == 0u) {
+                local_info_.flags |= static_cast<uint32_t>(pp_detect_local_backend());
+            }
+        }
 
         const auto deadline = std::chrono::steady_clock::now() +
                               std::chrono::milliseconds(std::max(100, cfg_.timeout_ms));
@@ -662,6 +941,16 @@ public:
         }
         peer_downstream_free_mem_ = ack.peer_free_mem_bytes;
         peer_downstream_bw_gbps_ = ack.peer_bw_gbps;
+        {
+            std::lock_guard<std::mutex> lk(peer_mu_);
+            downstream_peer_.known = true;
+            downstream_peer_.connected = true;
+            downstream_peer_.stage_rank = ack.peer_stage_rank;
+            downstream_peer_.layer_start = ack.peer_layer_start;
+            downstream_peer_.layer_end = ack.peer_layer_end;
+            downstream_peer_.backend = pp_backend_from_flags(ack.reserved);
+            downstream_peer_.endpoint = cfg_.next_host + ":" + std::to_string(cfg_.next_port);
+        }
     }
 
     bool send_activations(uint64_t req_seq, int32_t slot_id, int32_t pos, int32_t T,
@@ -692,6 +981,9 @@ public:
         fh.payload_bytes = (uint32_t)(sizeof(PpActivationHeader) + data_bytes);
 
         auto t0 = std::chrono::steady_clock::now();
+        last_act_send_ns_.store(
+            static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(t0.time_since_epoch()).count()),
+            std::memory_order_relaxed);
         bool ok = send_exact_timeout(downstream_fd_, &fh, sizeof(fh), cfg_.timeout_ms) &&
                   send_exact_timeout(downstream_fd_, &ah, sizeof(ah), cfg_.timeout_ms) &&
                   send_exact_timeout(downstream_fd_, data, (size_t)data_bytes, cfg_.timeout_ms);
@@ -700,6 +992,7 @@ public:
             return false;
         }
         double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        telemetry_.activations_sent.fetch_add(1u, std::memory_order_relaxed);
         telemetry_.record_handoff_ms(ms);
         return true;
     }
@@ -761,6 +1054,7 @@ public:
         } else if (out_extra_tokens) {
             out_extra_tokens->clear();
         }
+        record_roundtrip_if_armed();
         return true;
     }
 
@@ -821,6 +1115,7 @@ public:
             telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
             return false;
         }
+        record_roundtrip_if_armed();
         return true;
     }
 
@@ -929,6 +1224,7 @@ public:
                 }
                 if (out_act_hdr) *out_act_hdr = ah;
                 if (out_act_data) *out_act_data = std::move(buf);
+                telemetry_.activations_recv.fetch_add(1u, std::memory_order_relaxed);
                 return true;
             }
             case PpMsgType::PP_MSG_RESET_SLOT: {
@@ -972,10 +1268,24 @@ public:
     }
 
 private:
+    struct PeerStageInfo {
+        bool known = false;
+        bool connected = false;
+        uint32_t stage_rank = 0;
+        int32_t layer_start = 0;
+        int32_t layer_end = -1;
+        PpBackendId backend = PpBackendId::Unknown;
+        std::string endpoint;
+    };
+
     PpConfig cfg_;
     PpHandshakeInfo local_info_{};
     PpTelemetry telemetry_;
     std::atomic<bool> failed_over_{false};
+    std::atomic<uint64_t> last_act_send_ns_{0};
+    mutable std::mutex peer_mu_;
+    PeerStageInfo upstream_peer_{};
+    PeerStageInfo downstream_peer_{};
 
     socket_t listen_fd_ = kInvalidSocket;
     socket_t upstream_fd_ = kInvalidSocket;
@@ -985,6 +1295,27 @@ private:
     float peer_downstream_bw_gbps_ = 0.0f;
     uint64_t peer_upstream_free_mem_ = 0;
     float peer_upstream_bw_gbps_ = 0.0f;
+
+    void record_roundtrip_if_armed() {
+        const uint64_t start_ns = last_act_send_ns_.exchange(0u, std::memory_order_relaxed);
+        if (start_ns == 0u) return;
+        const uint64_t now_ns = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count());
+        if (now_ns >= start_ns) {
+            telemetry_.record_rtt_ms(static_cast<double>(now_ns - start_ns) / 1e6);
+        }
+    }
+
+    static std::string format_peer_endpoint(socket_t fd) {
+        sockaddr_in addr{};
+        socklen_t len = sizeof(addr);
+        if (::getpeername(fd, reinterpret_cast<sockaddr*>(&addr), &len) != 0) return {};
+        char ip[INET_ADDRSTRLEN] = {0};
+        if (!::inet_ntop(AF_INET, &addr.sin_addr, ip, sizeof(ip))) return {};
+        return std::string(ip) + ":" + std::to_string(ntohs(addr.sin_port));
+    }
 
     void close_upstream() {
         if (upstream_fd_ != kInvalidSocket) {

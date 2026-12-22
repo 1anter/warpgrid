@@ -339,6 +339,38 @@ struct ExpertPoolStatusSnapshot {
     std::vector<ExpertPoolStatusNode> peers;
 };
 
+struct PipelineParallelStatusNode {
+    uint32_t rank = 0;
+    std::string role = "head";
+    std::string endpoint = "local";
+    std::string backend = "unknown";
+    int32_t layer_start = 0;
+    int32_t layer_end = -1;
+    int32_t layer_count = 0;
+    std::string status = "READY";
+    uint64_t handoffs = 0;
+    uint64_t bytes_tx = 0;
+    uint64_t bytes_rx = 0;
+    double rtt_ema_ms = 0.0;
+    uint64_t fallbacks = 0;
+};
+
+struct PipelineParallelStatusSnapshot {
+    std::string split_mode = "dense";
+    uint32_t stage_count = 0;
+    uint32_t ready_stages = 0;
+    uint32_t fallback_stages = 0;
+    uint32_t total_layers = 0;
+    uint64_t total_handoffs = 0;
+    uint64_t activations_sent = 0;
+    uint64_t activations_recv = 0;
+    uint64_t total_bytes_tx = 0;
+    uint64_t total_bytes_rx = 0;
+    uint64_t total_fallbacks = 0;
+    double stage_rtt_ema_ms = 0.0;
+    std::vector<PipelineParallelStatusNode> nodes;
+};
+
 using GpuMemoryQueryFn = bool (*)(GpuMemoryInfo&);
 
 inline std::atomic<GpuMemoryQueryFn>& gpu_memory_query_provider() {
@@ -642,6 +674,7 @@ class ServerMetrics {
     std::string model_display_name_;
     std::function<bool(GpuMemoryInfo&)> gpu_mem_sampler_;
     std::function<bool(ExpertPoolStatusSnapshot&)> expert_pool_sampler_;
+    std::function<bool(PipelineParallelStatusSnapshot&)> pipeline_parallel_sampler_;
 
     bool sample_expert_pool(ExpertPoolStatusSnapshot& out) const {
         std::function<bool(ExpertPoolStatusSnapshot&)> sampler;
@@ -651,6 +684,17 @@ class ServerMetrics {
         }
         if (!sampler) return false;
         out = ExpertPoolStatusSnapshot{};
+        return sampler(out);
+    }
+
+    bool sample_pipeline_parallel(PipelineParallelStatusSnapshot& out) const {
+        std::function<bool(PipelineParallelStatusSnapshot&)> sampler;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            sampler = pipeline_parallel_sampler_;
+        }
+        if (!sampler) return false;
+        out = PipelineParallelStatusSnapshot{};
         return sampler(out);
     }
 
@@ -991,6 +1035,11 @@ public:
         expert_pool_sampler_ = std::move(fn);
     }
 
+    void set_pipeline_parallel_sampler(std::function<bool(PipelineParallelStatusSnapshot&)> fn) {
+        std::lock_guard<std::mutex> lk(mu_);
+        pipeline_parallel_sampler_ = std::move(fn);
+    }
+
     void set_model_display_name(std::string display_name) {
         std::lock_guard<std::mutex> lk(mu_);
         model_display_name_ = std::move(display_name);
@@ -1203,7 +1252,9 @@ public:
             const uint64_t primary_used = gpu_mem.vram_used_bytes + gpu_mem.gtt_used_bytes;
             const uint64_t primary_total = gpu_mem.vram_total_bytes + gpu_mem.gtt_total_bytes;
             json::Value& jep = root["expert_pool"];
+            jep["split_mode"] = json::Value{json::Value::String, false, 0, "moe"};
             json::Value& jt = jep["totals"];
+            jt["split_mode"] = json::Value{json::Value::String, false, 0, "moe"};
             jt["online_peers"] = json::Value{json::Value::Number, false, static_cast<double>(ep_snap.online_peers)};
             jt["degraded_peers"] = json::Value{json::Value::Number, false, static_cast<double>(ep_snap.degraded_peers)};
             jt["offline_peers"] = json::Value{json::Value::Number, false, static_cast<double>(ep_snap.offline_peers)};
@@ -1256,6 +1307,48 @@ public:
                 jn["late_replies_dropped"] = json::Value{json::Value::Number, false, static_cast<double>(pn.late_replies_dropped)};
                 jn["exposed_wait_ms_ema"] = json::Value{json::Value::Number, false, pn.exposed_wait_ms_ema};
                 jep["nodes"].arr.push_back(std::move(jn));
+            }
+        }
+
+        PipelineParallelStatusSnapshot pp_snap;
+        if (sample_pipeline_parallel(pp_snap) && pp_snap.stage_count > 0) {
+            const std::string mode = pp_snap.split_mode.empty() ? std::string("dense") : pp_snap.split_mode;
+            json::Value& jpp = root["pipeline_parallel"];
+            jpp["split_mode"] = json::Value{json::Value::String, false, 0, mode};
+            json::Value& jt = jpp["totals"];
+            jt["split_mode"] = json::Value{json::Value::String, false, 0, mode};
+            jt["stage_count"] = json::Value{json::Value::Number, false, static_cast<double>(pp_snap.stage_count)};
+            jt["ready_stages"] = json::Value{json::Value::Number, false, static_cast<double>(pp_snap.ready_stages)};
+            jt["fallback_stages"] = json::Value{json::Value::Number, false, static_cast<double>(pp_snap.fallback_stages)};
+            jt["total_layers"] = json::Value{json::Value::Number, false, static_cast<double>(pp_snap.total_layers)};
+            jt["total_handoffs"] = json::Value{json::Value::Number, false, static_cast<double>(pp_snap.total_handoffs)};
+            jt["activations_sent"] = json::Value{json::Value::Number, false, static_cast<double>(pp_snap.activations_sent)};
+            jt["activations_recv"] = json::Value{json::Value::Number, false, static_cast<double>(pp_snap.activations_recv)};
+            jt["total_bytes_tx"] = json::Value{json::Value::Number, false, static_cast<double>(pp_snap.total_bytes_tx)};
+            jt["total_bytes_rx"] = json::Value{json::Value::Number, false, static_cast<double>(pp_snap.total_bytes_rx)};
+            jt["total_fallbacks"] = json::Value{json::Value::Number, false, static_cast<double>(pp_snap.total_fallbacks)};
+            jt["stage_rtt_ema_ms"] = json::Value{json::Value::Number, false,
+                std::isfinite(pp_snap.stage_rtt_ema_ms) ? pp_snap.stage_rtt_ema_ms : 0.0};
+
+            jpp["nodes"].type = json::Value::Array;
+            for (const auto& sn : pp_snap.nodes) {
+                json::Value jn;
+                jn["stage"] = json::Value{json::Value::Number, false, static_cast<double>(sn.rank)};
+                jn["rank"] = json::Value{json::Value::Number, false, static_cast<double>(sn.rank)};
+                jn["role"] = json::Value{json::Value::String, false, 0, sn.role};
+                jn["endpoint"] = json::Value{json::Value::String, false, 0, sn.endpoint};
+                jn["backend"] = json::Value{json::Value::String, false, 0, sn.backend};
+                jn["layer_start"] = json::Value{json::Value::Number, false, static_cast<double>(sn.layer_start)};
+                jn["layer_end"] = json::Value{json::Value::Number, false, static_cast<double>(sn.layer_end)};
+                jn["layer_count"] = json::Value{json::Value::Number, false, static_cast<double>(sn.layer_count)};
+                jn["status"] = json::Value{json::Value::String, false, 0, sn.status};
+                jn["handoffs"] = json::Value{json::Value::Number, false, static_cast<double>(sn.handoffs)};
+                jn["bytes_tx"] = json::Value{json::Value::Number, false, static_cast<double>(sn.bytes_tx)};
+                jn["bytes_rx"] = json::Value{json::Value::Number, false, static_cast<double>(sn.bytes_rx)};
+                jn["rtt_ema_ms"] = json::Value{json::Value::Number, false,
+                    std::isfinite(sn.rtt_ema_ms) ? sn.rtt_ema_ms : 0.0};
+                jn["fallbacks"] = json::Value{json::Value::Number, false, static_cast<double>(sn.fallbacks)};
+                jpp["nodes"].arr.push_back(std::move(jn));
             }
         }
         return json::dump(root);

@@ -47,6 +47,8 @@ html,body{margin:0;padding:0;height:100%;background:var(--bg);color:var(--text);
 .pill.err{background:var(--danger-soft);color:#b91c1c}
 .pill.ver{background:#0f172a;color:#f8fafc;border:1px solid #0f172a;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:.01em}
 .pill.neutral{background:var(--surface-alt);color:var(--muted);border:1px solid var(--border)}
+.pill.split-moe{background:#ede9fe;color:#5b21b6;border:1px solid #ddd6fe}
+.pill.split-dense{background:#e0f2fe;color:#0369a1;border:1px solid #bae6fd}
 .pill.model{background:var(--surface);color:var(--text);border:1px solid var(--border);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;max-width:480px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .dot{width:7px;height:7px;border-radius:50%;background:currentColor;display:inline-block}
 .controls{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
@@ -282,7 +284,10 @@ tbody tr:hover{background:#f8fbfa}
 
       <div class="card" id="expert-pool-section" style="display:none">
         <div class="section-head">
-          <h2>Expert Pool Cluster</h2>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <h2>Expert Pool Cluster</h2>
+            <span class="pill split-moe" id="expert-pool-split-badge">MoE Split</span>
+          </div>
           <span class="pill" id="expert-pool-peers-badge">0/0 Online</span>
         </div>
         <div class="stat-list" id="expert-pool-totals-stats"></div>
@@ -306,6 +311,35 @@ tbody tr:hover{background:#f8fbfa}
               </tr>
             </thead>
             <tbody id="expert-pool-nodes-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card" id="pipeline-parallel-section" style="display:none">
+        <div class="section-head">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <h2>Pipeline Parallel Cluster</h2>
+            <span class="pill split-dense" id="pipeline-parallel-split-badge">Dense Split</span>
+          </div>
+          <span class="pill" id="pipeline-parallel-stages-badge">0/0 Ready</span>
+        </div>
+        <div class="stat-list" id="pipeline-parallel-totals-stats"></div>
+        <div tabindex="0" role="region" aria-label="Pipeline Parallel Stages" class="table-wrapper" style="margin-top:14px">
+          <table>
+            <thead>
+              <tr>
+                <th>Stage / Role</th>
+                <th>Endpoint</th>
+                <th>Backend</th>
+                <th>Layers</th>
+                <th>Status</th>
+                <th>Handoffs</th>
+                <th>TX / RX</th>
+                <th>RTT EMA</th>
+                <th>Fallbacks</th>
+              </tr>
+            </thead>
+            <tbody id="pipeline-parallel-nodes-tbody"></tbody>
           </table>
         </div>
       </div>
@@ -1190,6 +1224,105 @@ tbody tr:hover{background:#f8fbfa}
     return true;
   }
 
+  function renderPipelineParallel(okSnaps){
+    const section = document.getElementById("pipeline-parallel-section");
+    let activePp = null;
+    for (const { snap } of okSnaps) {
+      const pp = (snap.data || {}).pipeline_parallel;
+      if (pp && pp.totals && num(pp.totals.stage_count) > 0) {
+        activePp = pp;
+        break;
+      }
+    }
+    if (!activePp) {
+      section.style.display = "none";
+      return false;
+    }
+    section.style.display = "";
+    const t = activePp.totals || {};
+    const ready = num(t.ready_stages);
+    const total = num(t.stage_count);
+    const fbStages = num(t.fallback_stages);
+    const splitBadge = document.getElementById("pipeline-parallel-split-badge");
+    const splitMode = String(activePp.split_mode || t.split_mode || "dense").toLowerCase();
+    splitBadge.textContent = splitMode === "moe" ? "MoE Split" : "Dense Split";
+    splitBadge.className = splitMode === "moe" ? "pill split-moe" : "pill split-dense";
+
+    const badge = document.getElementById("pipeline-parallel-stages-badge");
+    badge.textContent = fbStages > 0
+      ? (ready + "/" + total + " Ready (" + fbStages + " Failover)")
+      : (ready + "/" + total + " Ready");
+    badge.className = (fbStages > 0) ? "pill err" : (ready === total ? "pill" : "pill warn");
+
+    renderStatList("pipeline-parallel-totals-stats", [
+      ["Stages Ready", fmtNum(ready, 0) + " / " + fmtNum(total, 0) + (fbStages > 0 ? (" · " + fmtNum(fbStages, 0) + " failover") : ""), true],
+      ["Total Layers", fmtNum(t.total_layers, 0)],
+      ["Activation Handoffs", fmtNum(t.total_handoffs, 0)],
+      ["Traffic (TX / RX)", fmtBytes(t.total_bytes_tx) + " / " + fmtBytes(t.total_bytes_rx), true],
+      ["Stage RTT EMA", fmtNum(t.stage_rtt_ema_ms, 2) + " ms"],
+      ["Failovers", fmtNum(t.total_fallbacks, 0)]
+    ]);
+
+    const tbody = document.getElementById("pipeline-parallel-nodes-tbody");
+    const ppNodes = Array.isArray(activePp.nodes) ? activePp.nodes : [];
+    const rows = ppNodes.map(n => {
+      const tr = document.createElement("tr");
+      const th = document.createElement("th");
+      const roleStr = String(n.role || "stage");
+      const roleLabel = roleStr.charAt(0).toUpperCase() + roleStr.slice(1);
+      th.textContent = "Stage " + fmtNum(n.rank, 0) + " (" + roleLabel + ")";
+      tr.appendChild(th);
+
+      const tdEp = document.createElement("td");
+      tdEp.className = "mono";
+      tdEp.textContent = n.endpoint || "local";
+      tr.appendChild(tdEp);
+
+      const tdBackend = document.createElement("td");
+      const bPill = document.createElement("span");
+      bPill.className = "pill neutral";
+      bPill.textContent = formatBackendBadge(n.backend);
+      tdBackend.appendChild(bPill);
+      tr.appendChild(tdBackend);
+
+      const tdLayers = document.createElement("td");
+      tdLayers.className = "mono";
+      const ls = num(n.layer_start);
+      const le = num(n.layer_end);
+      const lc = num(n.layer_count);
+      tdLayers.textContent = (le >= ls && lc > 0) ? ("L" + ls + "\u2013" + le + " (" + fmtNum(lc, 0) + ")") : "—";
+      tr.appendChild(tdLayers);
+
+      const tdStatus = document.createElement("td");
+      const st = String(n.status || "DEGRADED").toUpperCase();
+      const sPill = document.createElement("span");
+      sPill.className = st === "READY" ? "pill" : (st === "FAILOVER" ? "pill err" : "pill warn");
+      sPill.textContent = st;
+      tdStatus.appendChild(sPill);
+      tr.appendChild(tdStatus);
+
+      const tdHandoffs = document.createElement("td");
+      tdHandoffs.textContent = fmtNum(n.handoffs, 0);
+      tr.appendChild(tdHandoffs);
+
+      const tdTraffic = document.createElement("td");
+      tdTraffic.className = "mono";
+      tdTraffic.textContent = fmtBytes(n.bytes_tx) + " / " + fmtBytes(n.bytes_rx);
+      tr.appendChild(tdTraffic);
+
+      const tdRtt = document.createElement("td");
+      tdRtt.textContent = fmtNum(n.rtt_ema_ms, 2) + " ms";
+      tr.appendChild(tdRtt);
+
+      const tdFb = document.createElement("td");
+      tdFb.textContent = fmtNum(n.fallbacks, 0);
+      tr.appendChild(tdFb);
+      return tr;
+    });
+    tbody.replaceChildren(...rows);
+    return true;
+  }
+
   function renderAll(){
     const activeList = selectedNodeId === "all" ? nodes : nodes.filter(n => n.id === selectedNodeId);
     const okSnaps = activeList.map(n => ({ node: n, snap: lastSnapshots[n.id] })).filter(x => x.snap && x.snap.ok);
@@ -1334,6 +1467,7 @@ tbody tr:hover{background:#f8fbfa}
     tsGrid.style.display = (coldVis || csVis) ? "" : "none";
     tsGrid.classList.toggle("single", (coldVis ? 1 : 0) + (csVis ? 1 : 0) === 1);
     renderExpertPool(okSnaps);
+    renderPipelineParallel(okSnaps);
 
     const bucketMap = new Map();
     for (const h of mergedHistory) {
