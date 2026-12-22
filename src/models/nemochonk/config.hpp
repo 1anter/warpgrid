@@ -1912,4 +1912,53 @@ inline void nemochonk_dequant_mxfp8_to_bf16(
     }
 }
 
+inline bool nemochonk_df2_can_gpu_select_path(
+    int nd,
+    int sel_rank,
+    int cand_k,
+    const DFlash2SelectParams* sel_params) {
+    if (nd <= 0 || nd > 16) return false;
+    if (sel_rank < 0 || sel_rank > 512) return false;
+    if (cand_k <= 0 || cand_k > 64) return false;
+    if (sel_params && sel_params->use_keyed_coupling != 0) return false;
+    return true;
+}
+
+struct NemoChonkDf2PendingRollbacks {
+    std::vector<int> lens;
+
+    void reset(int n_slots) {
+        lens.assign((size_t)std::max(0, n_slots), 0);
+    }
+
+    void defer(int slot_id, int accepted_len, int ck_w) {
+        if (slot_id < 0 || slot_id >= (int)lens.size()) return;
+        if (ck_w <= 0 || accepted_len <= 0 || accepted_len > ck_w) return;
+        lens[(size_t)slot_id] = accepted_len;
+    }
+
+    int take(int slot_id) {
+        if (slot_id < 0 || slot_id >= (int)lens.size()) return 0;
+        int v = lens[(size_t)slot_id];
+        lens[(size_t)slot_id] = 0;
+        return v;
+    }
+
+    void clear_slot(int slot_id) {
+        if (slot_id < 0 || slot_id >= (int)lens.size()) return;
+        lens[(size_t)slot_id] = 0;
+    }
+
+    bool any() const {
+        for (int v : lens) {
+            if (v > 0) return true;
+        }
+        return false;
+    }
+
+    int size() const {
+        return (int)lens.size();
+    }
+};
+
 }

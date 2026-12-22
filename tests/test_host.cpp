@@ -31921,6 +31921,38 @@ int main(int argc, char** argv) {
         EXPECT_EQ(ink::muse_glimmer_rocm_attn_num_splits(16, 40000, 0, true, true), 16);
         EXPECT_EQ(ink::muse_glimmer_rocm_attn_num_splits(17, 40000, 0, false, true), 1);
     });
+    run_test("nemochonk_metal_df2_async_rollback_and_gpu_select_helpers", []() {
+        EXPECT_TRUE(ink::nemochonk_df2_can_gpu_select_path(3, 256, 32, nullptr));
+        ink::DFlash2SelectParams sp{};
+        sp.inv_temp = 1.0f;
+        sp.top_p = 1.0f;
+        sp.min_p = 0.005f;
+        sp.use_keyed_coupling = 0;
+        EXPECT_TRUE(ink::nemochonk_df2_can_gpu_select_path(3, 256, 32, &sp));
+        EXPECT_TRUE(!ink::nemochonk_df2_can_gpu_select_path(0, 256, 32, &sp));
+        EXPECT_TRUE(!ink::nemochonk_df2_can_gpu_select_path(17, 256, 32, &sp));
+        EXPECT_TRUE(!ink::nemochonk_df2_can_gpu_select_path(3, 513, 32, &sp));
+        EXPECT_TRUE(!ink::nemochonk_df2_can_gpu_select_path(3, 256, 65, &sp));
+        sp.use_keyed_coupling = 1;
+        EXPECT_TRUE(!ink::nemochonk_df2_can_gpu_select_path(3, 256, 32, &sp));
+
+        ink::NemoChonkDf2PendingRollbacks pr;
+        pr.reset(4);
+        EXPECT_TRUE(!pr.any());
+        pr.defer(0, 2, 16);
+        EXPECT_TRUE(pr.any());
+        EXPECT_EQ(pr.take(0), 2);
+        EXPECT_TRUE(!pr.any());
+        EXPECT_EQ(pr.take(0), 0);
+
+        pr.defer(1, 3, 16);
+        pr.defer(2, 1, 16);
+        pr.clear_slot(1);
+        EXPECT_TRUE(pr.any());
+        EXPECT_EQ(pr.take(1), 0);
+        EXPECT_EQ(pr.take(2), 1);
+        EXPECT_TRUE(!pr.any());
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

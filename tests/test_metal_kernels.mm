@@ -15193,6 +15193,263 @@ int main() {
             }
             EXPECT_TRUE(max_err < 2e-3f);
         });
+        run_test("nemochonk_dflash2_select_path_gpu_parity", []() {
+            auto p_sel = g_ctx.pso("nc_df2_select_path");
+            EXPECT_TRUE(p_sel != nil);
+
+            struct NcDf2SelectPathParamsTest {
+                int32_t anchor_tok;
+                uint32_t nd;
+                uint32_t rank;
+                uint32_t cand_k;
+                uint32_t has_selector;
+                uint32_t write_q;
+                float inv_temp;
+                float top_p;
+                int32_t top_k;
+                float min_p;
+                float softcap;
+                float u[16];
+            };
+            static_assert(sizeof(ink::DraftTokenDist) == 136, "DraftTokenDist layout mismatch");
+
+            const int nd = 4;
+            const int rank = 256;
+            const int cand_k = 32;
+            const int vocab = 256;
+            const int32_t anchor_tok = 17;
+
+            std::mt19937 rng(20261222u);
+            std::uniform_real_distribution<float> ldist(-4.0f, 6.0f);
+            std::uniform_real_distribution<float> cbdist(-0.15f, 0.15f);
+
+            std::vector<float> h_top_v((size_t)nd * (size_t)cand_k);
+            std::vector<int32_t> h_top_i((size_t)nd * (size_t)cand_k);
+            std::vector<uint16_t> h_sel((size_t)nd * (size_t)rank);
+            std::vector<uint16_t> h_pred_cb((size_t)vocab * (size_t)rank);
+            std::vector<uint16_t> h_succ_cb((size_t)vocab * (size_t)rank);
+            for (int p = 0; p < nd; ++p) {
+                for (int k = 0; k < cand_k; ++k) {
+                    h_top_v[(size_t)p * (size_t)cand_k + (size_t)k] = ldist(rng) + (k == 0 ? 2.5f : 0.0f);
+                    h_top_i[(size_t)p * (size_t)cand_k + (size_t)k] = (p * 37 + k * 7 + 3) % vocab;
+                }
+            }
+            for (auto& x : h_sel) x = f32_to_bf16(cbdist(rng));
+            for (auto& x : h_pred_cb) x = f32_to_bf16(cbdist(rng));
+            for (auto& x : h_succ_cb) x = f32_to_bf16(cbdist(rng));
+
+            auto b_top_v = g_ctx.buf(h_top_v.size() * sizeof(float), h_top_v.data());
+            auto b_top_i = g_ctx.buf(h_top_i.size() * sizeof(int32_t), h_top_i.data());
+            auto b_h_sel = g_ctx.buf(h_sel.size() * sizeof(uint16_t), h_sel.data());
+            auto b_pred = g_ctx.buf(h_pred_cb.size() * sizeof(uint16_t), h_pred_cb.data());
+            auto b_succ = g_ctx.buf(h_succ_cb.size() * sizeof(uint16_t), h_succ_cb.data());
+            auto b_out_tok = g_ctx.buf((size_t)nd * sizeof(int32_t));
+            auto b_out_q = g_ctx.buf((size_t)nd * sizeof(ink::DraftTokenDist));
+
+            auto run_case = [&](float inv_temp, float top_p, int32_t top_k, float min_p, float softcap, bool use_sel, const float u_vals[4]) {
+                ink::DFlash2SelectParams sp{};
+                sp.inv_temp = inv_temp;
+                sp.top_p = top_p;
+                sp.top_k = top_k;
+                sp.min_p = min_p;
+                sp.softcap = softcap;
+                for (int i = 0; i < 4; ++i) sp.u[i] = u_vals[i];
+
+                int32_t ref_tok[4] = {};
+                ink::DraftTokenDist ref_q[4] = {};
+                ink::dflash2_select_path_host(
+                    anchor_tok, h_top_v.data(), h_top_i.data(),
+                    use_sel ? h_sel.data() : nullptr,
+                    use_sel ? h_pred_cb.data() : nullptr,
+                    use_sel ? h_succ_cb.data() : nullptr,
+                    nd, use_sel ? rank : 0, cand_k, ref_tok, ref_q, nullptr, &sp);
+
+                NcDf2SelectPathParamsTest gp{};
+                gp.anchor_tok = anchor_tok;
+                gp.nd = (uint32_t)nd;
+                gp.rank = (uint32_t)(use_sel ? rank : 0);
+                gp.cand_k = (uint32_t)cand_k;
+                gp.has_selector = use_sel ? 1u : 0u;
+                gp.write_q = 1u;
+                gp.inv_temp = inv_temp;
+                gp.top_p = top_p;
+                gp.top_k = top_k;
+                gp.min_p = min_p;
+                gp.softcap = softcap;
+                for (int i = 0; i < 4; ++i) gp.u[i] = u_vals[i];
+
+                id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:p_sel];
+                [enc setBuffer:b_top_v offset:0 atIndex:0];
+                [enc setBuffer:b_top_i offset:0 atIndex:1];
+                [enc setBuffer:b_h_sel offset:0 atIndex:2];
+                [enc setBuffer:b_pred offset:0 atIndex:3];
+                [enc setBuffer:b_succ offset:0 atIndex:4];
+                [enc setBuffer:b_out_tok offset:0 atIndex:5];
+                [enc setBuffer:b_out_q offset:0 atIndex:6];
+                [enc setBytes:&gp length:sizeof(gp) atIndex:7];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc endEncoding];
+                EXPECT_TRUE(g_ctx.run_cb(cb));
+
+                const int32_t* gpu_tok = (const int32_t*)b_out_tok.contents;
+                const ink::DraftTokenDist* gpu_q = (const ink::DraftTokenDist*)b_out_q.contents;
+                for (int p = 0; p < nd; ++p) {
+                    EXPECT_TRUE(gpu_tok[p] == ref_tok[p]);
+                    EXPECT_TRUE(gpu_q[p].count == ref_q[p].count);
+                    EXPECT_TRUE(std::fabs(gpu_q[p].pre_conf - ref_q[p].pre_conf) < 1e-4f);
+                    for (int k = 0; k < ref_q[p].count; ++k) {
+                        EXPECT_TRUE(gpu_q[p].ids[k] == ref_q[p].ids[k]);
+                        EXPECT_TRUE(std::fabs(gpu_q[p].probs[k] - ref_q[p].probs[k]) < 1e-4f);
+                    }
+                }
+            };
+
+            const float u0[4] = {0.13f, 0.71f, 0.42f, 0.89f};
+            const float u1[4] = {0.01f, 0.99f, 0.50f, 0.25f};
+            run_case(0.0f, 1.0f, 0, 0.0f, 0.0f, true, u0);
+            run_case(1.0f, 0.92f, 12, 0.005f, 30.0f, true, u0);
+            run_case(1.0f / 0.7f, 0.95f, 0, 0.02f, 0.0f, true, u1);
+            run_case(1.0f / 0.8f, 0.90f, 8, 0.01f, 0.0f, false, u0);
+        });
+        run_test("nemochonk_dflash2_async_fused_rollback_kv_commit_and_snapshot_safety", []() {
+            auto p_kv = g_ctx.pso("nc_df2_store_ring_kv");
+            auto p_attn = g_ctx.pso("nc_df2_block_attn");
+            EXPECT_TRUE(p_kv != nil && p_attn != nil);
+
+            const uint32_t H = 4u, KVH = 2u, HD = 128u, cap = 32u, B = 2u;
+            const uint32_t kv_dim = KVH * HD;
+            const uint32_t q_dim = H * HD;
+            const size_t state_bytes = 256u * sizeof(float);
+            const size_t kv_slot_bytes = (size_t)cap * (size_t)kv_dim * 2u;
+
+            std::mt19937 rng(777u);
+            std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+            std::vector<float> h_ckpt(4u * 256u);
+            for (auto& x : h_ckpt) x = dist(rng);
+            std::vector<uint16_t> h_k_in(3u * kv_dim), h_v_in(3u * kv_dim);
+            std::vector<uint16_t> h_qb(B * q_dim), h_kb(B * kv_dim), h_vb(B * kv_dim);
+            for (auto& x : h_k_in) x = f32_to_bf16(dist(rng));
+            for (auto& x : h_v_in) x = f32_to_bf16(dist(rng));
+            for (auto& x : h_qb) x = f32_to_bf16(dist(rng));
+            for (auto& x : h_kb) x = f32_to_bf16(dist(rng));
+            for (auto& x : h_vb) x = f32_to_bf16(dist(rng));
+
+            auto b_ckpt = g_ctx.buf(h_ckpt.size() * sizeof(float), h_ckpt.data());
+            auto b_live_async = g_ctx.buf(state_bytes);
+            auto b_live_sync = g_ctx.buf(state_bytes);
+            auto b_snap_state = g_ctx.buf(state_bytes);
+            auto b_k_in = g_ctx.buf(h_k_in.size() * 2u, h_k_in.data());
+            auto b_v_in = g_ctx.buf(h_v_in.size() * 2u, h_v_in.data());
+            auto b_kc_async = g_ctx.buf(kv_slot_bytes);
+            auto b_vc_async = g_ctx.buf(kv_slot_bytes);
+            auto b_kc_sync = g_ctx.buf(kv_slot_bytes);
+            auto b_vc_sync = g_ctx.buf(kv_slot_bytes);
+            auto b_snap_kc = g_ctx.buf(kv_slot_bytes);
+            auto b_snap_vc = g_ctx.buf(kv_slot_bytes);
+            auto b_qb = g_ctx.buf(h_qb.size() * 2u, h_qb.data());
+            auto b_kb = g_ctx.buf(h_kb.size() * 2u, h_kb.data());
+            auto b_vb = g_ctx.buf(h_vb.size() * 2u, h_vb.data());
+            auto b_out_async = g_ctx.buf(B * q_dim * 2u);
+            auto b_out_sync = g_ctx.buf(B * q_dim * 2u);
+
+            struct RingP { uint32_t T, start_pos, kv_cap, kv_dim; };
+            struct AttnP { uint32_t anchor_pos, B, kv_cap, window_size, n_heads, n_kv_heads, head_dim; };
+            RingP rp{2u, 0u, cap, kv_dim};
+            AttnP ap{2u, B, cap, 0u, H, KVH, HD};
+
+            {
+                id<MTLCommandBuffer> cb1 = [g_ctx.q commandBuffer];
+                id<MTLBlitCommandEncoder> bl = [cb1 blitCommandEncoder];
+                [bl copyFromBuffer:b_ckpt sourceOffset:state_bytes toBuffer:b_live_sync destinationOffset:0 size:state_bytes];
+                [bl endEncoding];
+                EXPECT_TRUE(g_ctx.run_cb(cb1));
+
+                id<MTLCommandBuffer> cb2 = [g_ctx.q commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb2 computeCommandEncoder];
+                [enc setComputePipelineState:p_kv];
+                [enc setBuffer:b_k_in offset:0 atIndex:0];
+                [enc setBuffer:b_v_in offset:0 atIndex:1];
+                [enc setBuffer:b_kc_sync offset:0 atIndex:2];
+                [enc setBuffer:b_vc_sync offset:0 atIndex:3];
+                [enc setBytes:&rp length:sizeof(rp) atIndex:4];
+                [enc dispatchThreads:MTLSizeMake(rp.T * kv_dim, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc endEncoding];
+                EXPECT_TRUE(g_ctx.run_cb(cb2));
+
+                id<MTLCommandBuffer> cb3 = [g_ctx.q commandBuffer];
+                id<MTLComputeCommandEncoder> enc3 = [cb3 computeCommandEncoder];
+                [enc3 setComputePipelineState:p_attn];
+                [enc3 setBuffer:b_qb offset:0 atIndex:0];
+                [enc3 setBuffer:b_kb offset:0 atIndex:1];
+                [enc3 setBuffer:b_vb offset:0 atIndex:2];
+                [enc3 setBuffer:b_kc_sync offset:0 atIndex:3];
+                [enc3 setBuffer:b_vc_sync offset:0 atIndex:4];
+                [enc3 setBuffer:b_out_sync offset:0 atIndex:5];
+                [enc3 setBytes:&ap length:sizeof(ap) atIndex:6];
+                [enc3 dispatchThreadgroups:MTLSizeMake(H, B, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                [enc3 endEncoding];
+                EXPECT_TRUE(g_ctx.run_cb(cb3));
+            }
+
+            {
+                id<MTLCommandBuffer> cb_fused = [g_ctx.q commandBuffer];
+                id<MTLBlitCommandEncoder> bl = [cb_fused blitCommandEncoder];
+                [bl copyFromBuffer:b_ckpt sourceOffset:state_bytes toBuffer:b_live_async destinationOffset:0 size:state_bytes];
+                [bl endEncoding];
+                id<MTLComputeCommandEncoder> enc = [cb_fused computeCommandEncoder];
+                [enc setComputePipelineState:p_kv];
+                [enc setBuffer:b_k_in offset:0 atIndex:0];
+                [enc setBuffer:b_v_in offset:0 atIndex:1];
+                [enc setBuffer:b_kc_async offset:0 atIndex:2];
+                [enc setBuffer:b_vc_async offset:0 atIndex:3];
+                [enc setBytes:&rp length:sizeof(rp) atIndex:4];
+                [enc dispatchThreads:MTLSizeMake(rp.T * kv_dim, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc endEncoding];
+                [cb_fused commit];
+
+                id<MTLCommandBuffer> cb_draft = [g_ctx.q commandBuffer];
+                id<MTLComputeCommandEncoder> enc_d = [cb_draft computeCommandEncoder];
+                [enc_d setComputePipelineState:p_attn];
+                [enc_d setBuffer:b_qb offset:0 atIndex:0];
+                [enc_d setBuffer:b_kb offset:0 atIndex:1];
+                [enc_d setBuffer:b_vb offset:0 atIndex:2];
+                [enc_d setBuffer:b_kc_async offset:0 atIndex:3];
+                [enc_d setBuffer:b_vc_async offset:0 atIndex:4];
+                [enc_d setBuffer:b_out_async offset:0 atIndex:5];
+                [enc_d setBytes:&ap length:sizeof(ap) atIndex:6];
+                [enc_d dispatchThreadgroups:MTLSizeMake(H, B, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                [enc_d endEncoding];
+                EXPECT_TRUE(g_ctx.run_cb(cb_draft));
+                EXPECT_TRUE(cb_fused.error == nil);
+
+                id<MTLCommandBuffer> cb_snap = [g_ctx.q commandBuffer];
+                id<MTLBlitCommandEncoder> bl_s = [cb_snap blitCommandEncoder];
+                [bl_s copyFromBuffer:b_live_async sourceOffset:0 toBuffer:b_snap_state destinationOffset:0 size:state_bytes];
+                [bl_s copyFromBuffer:b_kc_async sourceOffset:0 toBuffer:b_snap_kc destinationOffset:0 size:kv_slot_bytes];
+                [bl_s copyFromBuffer:b_vc_async sourceOffset:0 toBuffer:b_snap_vc destinationOffset:0 size:kv_slot_bytes];
+                [bl_s endEncoding];
+                EXPECT_TRUE(g_ctx.run_cb(cb_snap));
+
+                std::memset(b_live_async.contents, 0, state_bytes);
+                std::memset(b_kc_async.contents, 0, kv_slot_bytes);
+                std::memset(b_vc_async.contents, 0, kv_slot_bytes);
+
+                id<MTLCommandBuffer> cb_rest = [g_ctx.q commandBuffer];
+                id<MTLBlitCommandEncoder> bl_r = [cb_rest blitCommandEncoder];
+                [bl_r copyFromBuffer:b_snap_state sourceOffset:0 toBuffer:b_live_async destinationOffset:0 size:state_bytes];
+                [bl_r copyFromBuffer:b_snap_kc sourceOffset:0 toBuffer:b_kc_async destinationOffset:0 size:kv_slot_bytes];
+                [bl_r copyFromBuffer:b_snap_vc sourceOffset:0 toBuffer:b_vc_async destinationOffset:0 size:kv_slot_bytes];
+                [bl_r endEncoding];
+                EXPECT_TRUE(g_ctx.run_cb(cb_rest));
+            }
+
+            EXPECT_TRUE(std::memcmp(b_live_async.contents, b_live_sync.contents, state_bytes) == 0);
+            EXPECT_TRUE(std::memcmp(b_out_async.contents, b_out_sync.contents, B * q_dim * 2u) == 0);
+            EXPECT_TRUE(std::memcmp(b_kc_async.contents, b_kc_sync.contents, kv_slot_bytes) == 0);
+            EXPECT_TRUE(std::memcmp(b_vc_async.contents, b_vc_sync.contents, kv_slot_bytes) == 0);
+        });
         printf("Metal kernel tests: %d passed, %d failed\n", g_passed, g_failed);
         return g_failed == 0 ? 0 : 1;
     }

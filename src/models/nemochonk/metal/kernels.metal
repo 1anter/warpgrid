@@ -3554,6 +3554,202 @@ kernel void nc_df2_topk_merge(
     }
 }
 
+struct NcDf2SelectPathParams {
+    int anchor_tok;
+    uint nd;
+    uint rank;
+    uint cand_k;
+    uint has_selector;
+    uint write_q;
+    float inv_temp;
+    float top_p;
+    int top_k;
+    float min_p;
+    float softcap;
+    float u[16];
+};
+
+struct NcDf2DraftTokenDist {
+    float probs[16];
+    int ids[16];
+    int count;
+    float pre_conf;
+};
+
+kernel void nc_df2_select_path(
+    device const float* top_vals [[buffer(0)]],
+    device const int* top_ids [[buffer(1)]],
+    device const bfloat* h_sel [[buffer(2)]],
+    device const bfloat* pred_cb [[buffer(3)]],
+    device const bfloat* succ_cb [[buffer(4)]],
+    device int* out_drafts [[buffer(5)]],
+    device NcDf2DraftTokenDist* out_q [[buffer(6)]],
+    constant NcDf2SelectPathParams& p [[buffer(7)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]])
+{
+    threadgroup float s_pv[512];
+    threadgroup float s_scores[64];
+    threadgroup int s_cids[64];
+    threadgroup int s_pred;
+
+    if (tid == 0u) {
+        s_pred = p.anchor_tok;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint cand_k = max(1u, min(p.cand_k, 64u));
+    const uint rank = min(p.rank, 512u);
+    const bool use_selector = (p.has_selector != 0u && rank > 0u);
+    const float inv_cap = (p.softcap > 0.0f) ? (1.0f / p.softcap) : 0.0f;
+    const uint lane = tid & 31u;
+    const uint wid = tid >> 5u;
+    const uint nw = max(1u, (tg_size + 31u) >> 5u);
+
+    for (uint pos = 0u; pos < p.nd; ++pos) {
+        const long base_k = long(pos) * long(cand_k);
+        if (use_selector) {
+            const int pred = s_pred;
+            const long pr_off = long(pred) * long(rank);
+            const long hr_off = long(pos) * long(rank);
+            for (uint r = tid; r < rank; r += tg_size) {
+                s_pv[r] = float(pred_cb[pr_off + long(r)]) * float(h_sel[hr_off + long(r)]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (uint k = wid; k < cand_k; k += nw) {
+                const int cid = top_ids[base_k + long(k)];
+                const long sr_off = long(cid) * long(rank);
+                float acc = 0.0f;
+                for (uint r = lane; r < rank; r += 32u) {
+                    acc += s_pv[r] * float(succ_cb[sr_off + long(r)]);
+                }
+                const float corr = simd_sum(acc);
+                if (lane == 0u) {
+                    const float raw = top_vals[base_k + long(k)] + corr;
+                    s_scores[k] = (p.softcap > 0.0f) ? (tanh(raw * inv_cap) * p.softcap) : raw;
+                    s_cids[k] = cid;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        } else {
+            for (uint k = tid; k < cand_k; k += tg_size) {
+                const float raw = top_vals[base_k + long(k)];
+                s_scores[k] = (p.softcap > 0.0f) ? (tanh(raw * inv_cap) * p.softcap) : raw;
+                s_cids[k] = top_ids[base_k + long(k)];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        if (tid == 0u) {
+            float pre_conf = 0.0f;
+            if (p.write_q != 0u) {
+                float pre_max = s_scores[0];
+                for (uint k = 1u; k < cand_k; ++k) {
+                    if (s_scores[k] > pre_max) pre_max = s_scores[k];
+                }
+                const float conf_scale = (p.inv_temp > 0.0f) ? p.inv_temp : 1.0f;
+                float pre_sum = 0.0f;
+                for (uint k = 0u; k < cand_k; ++k) {
+                    pre_sum += exp((s_scores[k] - pre_max) * conf_scale);
+                }
+                pre_conf = (pre_sum > 0.0f) ? (1.0f / pre_sum) : 0.0f;
+            }
+
+            if (p.inv_temp <= 0.0f) {
+                float best_s = s_scores[0];
+                int best_tok = s_cids[0];
+                for (uint k = 1u; k < cand_k; ++k) {
+                    if (s_scores[k] > best_s || (s_scores[k] == best_s && s_cids[k] < best_tok)) {
+                        best_s = s_scores[k];
+                        best_tok = s_cids[k];
+                    }
+                }
+                out_drafts[pos] = best_tok;
+                if (p.write_q != 0u) {
+                    out_q[pos].count = 1;
+                    out_q[pos].ids[0] = best_tok;
+                    out_q[pos].probs[0] = 1.0f;
+                    out_q[pos].pre_conf = pre_conf;
+                }
+                s_pred = best_tok;
+            } else {
+                for (uint i = 1u; i < cand_k; ++i) {
+                    const float kv = s_scores[i];
+                    const int ki = s_cids[i];
+                    int j = int(i) - 1;
+                    while (j >= 0 && (s_scores[j] < kv || (s_scores[j] == kv && s_cids[j] > ki))) {
+                        s_scores[j + 1] = s_scores[j];
+                        s_cids[j + 1] = s_cids[j];
+                        --j;
+                    }
+                    s_scores[j + 1] = kv;
+                    s_cids[j + 1] = ki;
+                }
+
+                int keep = int(min(cand_k, 16u));
+                if (p.top_k > 0 && p.top_k < keep) keep = p.top_k;
+                const float max_s = s_scores[0];
+                float sum_w = 0.0f;
+                for (int k = 0; k < keep; ++k) {
+                    s_scores[k] = exp((s_scores[k] - max_s) * p.inv_temp);
+                    sum_w += s_scores[k];
+                }
+                if (p.min_p > 0.0f && keep > 1) {
+                    const float thresh = min(1.0f, p.min_p) * s_scores[0];
+                    int cut = 1;
+                    for (int k = 1; k < keep; ++k) {
+                        if (s_scores[k] >= thresh) cut = k + 1;
+                        else break;
+                    }
+                    keep = cut;
+                    sum_w = 0.0f;
+                    for (int k = 0; k < keep; ++k) sum_w += s_scores[k];
+                }
+                if (p.top_p > 0.0f && p.top_p < 1.0f && sum_w > 0.0f) {
+                    float cum = 0.0f;
+                    int cut = keep;
+                    for (int k = 0; k < keep; ++k) {
+                        cum += s_scores[k] / sum_w;
+                        if (cum >= p.top_p) {
+                            cut = k + 1;
+                            break;
+                        }
+                    }
+                    keep = cut;
+                    sum_w = 0.0f;
+                    for (int k = 0; k < keep; ++k) sum_w += s_scores[k];
+                }
+
+                const float inv_sum = (sum_w > 0.0f) ? (1.0f / sum_w) : 1.0f;
+                int chosen = s_cids[keep - 1];
+                const float u = (pos < 16u) ? p.u[pos] : 0.5f;
+                float acc_p = 0.0f;
+                bool picked = false;
+                for (int k = 0; k < keep; ++k) {
+                    const float pr = s_scores[k] * inv_sum;
+                    if (p.write_q != 0u) {
+                        out_q[pos].probs[k] = pr;
+                        out_q[pos].ids[k] = s_cids[k];
+                    }
+                    acc_p += pr;
+                    if (!picked && u < acc_p) {
+                        chosen = s_cids[k];
+                        picked = true;
+                    }
+                }
+                if (p.write_q != 0u) {
+                    out_q[pos].count = keep;
+                    out_q[pos].pre_conf = pre_conf;
+                }
+                out_drafts[pos] = chosen;
+                s_pred = chosen;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
 struct NcPackQkvgParams {
     uint T;
     uint q_dim;
