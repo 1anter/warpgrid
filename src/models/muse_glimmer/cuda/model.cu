@@ -695,8 +695,8 @@ void MuseGlimmerModel::forward_tokens_gpu(
 }
 
 void MuseGlimmerModel::pp_local_failover_replay(
-    const int32_t* h_tokens, int T, int start_pos, int slot_id, bool all_logits) {
-    if (start_pos == 0 && pp_layer_end + 1 < cfg.num_hidden_layers) {
+    const int32_t* h_tokens, int T, int start_pos, int slot_id, bool all_logits, bool force_full_replay) {
+    if (!force_full_replay && start_pos == 0 && pp_layer_end + 1 < cfg.num_hidden_layers) {
         forward_tokens_gpu(T, 0, slot_id, false, all_logits, pp_layer_end + 1, cfg.num_hidden_layers - 1, false, true);
         return;
     }
@@ -944,7 +944,8 @@ void MuseGlimmerModel::forward_logits(
     MG_CHECK_CUDA(cudaStreamSynchronize(stream));
 }
 
-void MuseGlimmerModel::forward_batch_decode_kernels_gpu(int B) {
+void MuseGlimmerModel::forward_batch_decode_kernels_gpu(
+    int B, int layer_begin, int layer_end, bool run_embed, bool run_lm_head) {
     const int D = cfg.hidden_size;
     const int I = cfg.intermediate_size;
     const int Hq = cfg.num_attention_heads;
@@ -952,14 +953,21 @@ void MuseGlimmerModel::forward_batch_decode_kernels_gpu(int B) {
     const int HD = cfg.head_dim;
     const int Qdim = Hq * HD;
     const int KVdim = Hkv * HD;
+    const int eff_begin = std::max(0, layer_begin);
+    const int eff_end = (layer_end < 0) ? (cfg.num_hidden_layers - 1)
+                                        : std::min(layer_end, cfg.num_hidden_layers - 1);
 
-    launch_mg_embed_norm_nvfp4(
-        d_tokens, embed_tokens.fp4, embed_tokens.sc, embed_tokens.global_scale,
-        d_hidden, B, D, cfg.vocab_size, cfg.rms_norm_eps, stream);
+    if (run_embed) {
+        launch_mg_embed_norm_nvfp4(
+            d_tokens, embed_tokens.fp4, embed_tokens.sc, embed_tokens.global_scale,
+            d_hidden, B, D, cfg.vocab_size, cfg.rms_norm_eps, stream);
+    }
 
-    launch_mg_rmsnorm(d_hidden, layers[0].input_layernorm, d_norm, B, D, cfg.rms_norm_eps, true, stream);
+    if (eff_begin <= eff_end) {
+        launch_mg_rmsnorm(d_hidden, layers[eff_begin].input_layernorm, d_norm, B, D, cfg.rms_norm_eps, true, stream);
+    }
 
-    for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+    for (int l = eff_begin; l <= eff_end; ++l) {
         const auto& lw = layers[l];
         __nv_bfloat16** k_ptrs_l = d_batch_k_ptrs + (size_t)l * (size_t)B;
         __nv_bfloat16** v_ptrs_l = d_batch_v_ptrs + (size_t)l * (size_t)B;
@@ -992,11 +1000,14 @@ void MuseGlimmerModel::forward_batch_decode_kernels_gpu(int B) {
             lw.mlp_up_proj.fp4, lw.mlp_up_proj.sc, lw.mlp_up_proj.global_scale,
             d_mlp_act, B, I, D, stream);
         linear_proj(B, d_mlp_act, lw.mlp_down_proj, d_sub_out);
-        if (l + 1 < cfg.num_hidden_layers) {
+        if (l < eff_end) {
             launch_mg_post_norm_res_pre_norm(
                 d_sub_out, lw.post_feedforward_layernorm, d_hidden,
                 layers[l + 1].input_layernorm, d_norm,
                 B, D, cfg.post_norm_eps, cfg.rms_norm_eps, true, stream);
+        } else if (!run_lm_head) {
+            launch_mg_centered_rmsnorm_residual_add(
+                d_sub_out, lw.post_feedforward_layernorm, d_hidden, B, D, cfg.post_norm_eps, stream);
         } else {
             launch_mg_post_norm_res_pre_norm(
                 d_sub_out, lw.post_feedforward_layernorm, d_hidden,
@@ -1015,15 +1026,23 @@ void MuseGlimmerModel::forward_batch_decode_kernels_gpu(int B) {
         }
     }
 
-    launch_mg_nvfp4_lm_head_softcap(
-        d_norm, lm_head.fp4, lm_head.sc, lm_head.global_scale,
-        cfg.output_multiplier, logit_softcap_,
-        d_logits_f32, B, cfg.vocab_size, D, stream);
+    if (run_lm_head) {
+        launch_mg_nvfp4_lm_head_softcap(
+            d_norm, lm_head.fp4, lm_head.sc, lm_head.global_scale,
+            cfg.output_multiplier, logit_softcap_,
+            d_logits_f32, B, cfg.vocab_size, D, stream);
+    }
 }
 
 void MuseGlimmerModel::forward_batch_decode_gpu(
-    const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions, int B, bool do_argmax) {
-    if (spec_ngram) {
+    const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+    int B, bool do_argmax, int layer_begin, int layer_end, bool run_embed, bool run_lm_head) {
+    const int eff_begin = std::max(0, layer_begin);
+    const int eff_end = (layer_end < 0) ? (cfg.num_hidden_layers - 1)
+                                        : std::min(layer_end, cfg.num_hidden_layers - 1);
+    const bool full_local = run_embed && run_lm_head &&
+                            eff_begin == 0 && eff_end == cfg.num_hidden_layers - 1;
+    if (run_embed && spec_ngram && h_tokens) {
         for (int b = 0; b < B; ++b) {
             const int sid = h_slots[b];
             if (sid >= 0 && sid < max_slots) {
@@ -1035,20 +1054,25 @@ void MuseGlimmerModel::forward_batch_decode_gpu(
             }
         }
     }
-    MG_CHECK_CUDA(cudaMemcpyAsync(d_tokens, h_tokens, (size_t)B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    if (run_embed && h_tokens) {
+        MG_CHECK_CUDA(cudaMemcpyAsync(d_tokens, h_tokens, (size_t)B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    }
     MG_CHECK_CUDA(cudaMemcpyAsync(d_batch_positions, h_positions, (size_t)B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
 
-    for (int l = 0; l < cfg.num_hidden_layers; ++l) {
-        for (int b = 0; b < B; ++b) {
-            h_batch_k_ptrs[(size_t)l * (size_t)B + (size_t)b] = slots[h_slots[b]].k_caches[l];
-            h_batch_v_ptrs[(size_t)l * (size_t)B + (size_t)b] = slots[h_slots[b]].v_caches[l];
+    if (eff_begin <= eff_end) {
+        for (int l = eff_begin; l <= eff_end; ++l) {
+            for (int b = 0; b < B; ++b) {
+                h_batch_k_ptrs[(size_t)l * (size_t)B + (size_t)b] = slots[h_slots[b]].k_caches[l];
+                h_batch_v_ptrs[(size_t)l * (size_t)B + (size_t)b] = slots[h_slots[b]].v_caches[l];
+            }
         }
+        const size_t ptr_off = (size_t)eff_begin * (size_t)B;
+        const size_t ptr_bytes = (size_t)(eff_end - eff_begin + 1) * (size_t)B * sizeof(__nv_bfloat16*);
+        MG_CHECK_CUDA(cudaMemcpyAsync(d_batch_k_ptrs + ptr_off, h_batch_k_ptrs.data() + ptr_off, ptr_bytes, cudaMemcpyHostToDevice, stream));
+        MG_CHECK_CUDA(cudaMemcpyAsync(d_batch_v_ptrs + ptr_off, h_batch_v_ptrs.data() + ptr_off, ptr_bytes, cudaMemcpyHostToDevice, stream));
     }
-    const size_t ptr_bytes = (size_t)cfg.num_hidden_layers * (size_t)B * sizeof(__nv_bfloat16*);
-    MG_CHECK_CUDA(cudaMemcpyAsync(d_batch_k_ptrs, h_batch_k_ptrs.data(), ptr_bytes, cudaMemcpyHostToDevice, stream));
-    MG_CHECK_CUDA(cudaMemcpyAsync(d_batch_v_ptrs, h_batch_v_ptrs.data(), ptr_bytes, cudaMemcpyHostToDevice, stream));
 
-    if (use_cuda_graph && B >= 2 && B <= max_slots && !profile_stages) {
+    if (full_local && use_cuda_graph && B >= 2 && B <= max_slots && !profile_stages) {
         if (!batch_decode_graphs[B]) {
             cudaGraph_t graph = nullptr;
             MG_CHECK_CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
@@ -1062,8 +1086,8 @@ void MuseGlimmerModel::forward_batch_decode_gpu(
         return;
     }
 
-    forward_batch_decode_kernels_gpu(B);
-    if (do_argmax) {
+    forward_batch_decode_kernels_gpu(B, eff_begin, eff_end, run_embed, run_lm_head);
+    if (run_lm_head && do_argmax) {
         launch_mg_argmax_f32(d_logits_f32, B, cfg.vocab_size, d_out_ids, stream);
     }
 }
@@ -1072,11 +1096,83 @@ void MuseGlimmerModel::forward_batch_decode_greedy(
     const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
     int B, int32_t* h_out_tokens) {
     if (B <= 0) return;
-    if (B == 1 || (pp_comm && pp_cfg.role == PpRole::Head && !pp_comm->is_failed_over())) {
-        for (int b = 0; b < B; ++b) {
-            h_out_tokens[b] = forward_and_greedy(h_tokens + b, 1, h_positions[b], h_slots[b]);
-        }
+    if (B == 1) {
+        h_out_tokens[0] = forward_and_greedy(h_tokens, 1, h_positions[0], h_slots[0]);
         return;
+    }
+    if (pp_comm && pp_cfg.role == PpRole::Head && pp_comm->is_failed_over()) {
+        for (int b = 0; b < B; ++b) {
+            const int sid = h_slots[b];
+            if (sid >= 0 && sid < (int)pp_slot_needs_replay.size() && pp_slot_needs_replay[sid]) {
+                pp_slot_needs_replay[sid] = false;
+                if (h_positions[b] > 0 && !pp_slot_history[sid].empty()) {
+                    if ((int)pp_slot_history[sid].size() > h_positions[b]) {
+                        pp_slot_history[sid].resize((size_t)h_positions[b]);
+                    }
+                    pp_local_failover_replay(nullptr, 0, h_positions[b], sid, false);
+                }
+            }
+        }
+    }
+    if (pp_comm && pp_cfg.role == PpRole::Head && !pp_comm->is_failed_over()) {
+        if (B > max_slots || B > kPpMaxBatchSize) {
+            for (int b = 0; b < B; ++b) {
+                h_out_tokens[b] = forward_and_greedy(h_tokens + b, 1, h_positions[b], h_slots[b]);
+            }
+            return;
+        }
+        for (int b = 0; b < B; ++b) {
+            const int sid = h_slots[b];
+            if (sid >= 0 && sid < (int)pp_slot_history.size()) {
+                if (h_positions[b] == 0) pp_slot_history[sid].clear();
+                if ((int)pp_slot_history[sid].size() > h_positions[b]) {
+                    pp_slot_history[sid].resize((size_t)h_positions[b]);
+                }
+                pp_slot_history[sid].push_back(h_tokens[b]);
+            }
+        }
+        forward_batch_decode_gpu(h_tokens, h_slots, h_positions, B, false, pp_layer_start, pp_layer_end, true, false);
+        const size_t elems = (size_t)B * (size_t)cfg.hidden_size;
+        if (pp_act_buf.size() < elems) pp_act_buf.resize(elems);
+        MG_CHECK_CUDA(cudaMemcpyAsync(pp_act_buf.data(), d_hidden, elems * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream));
+        MG_CHECK_CUDA(cudaStreamSynchronize(stream));
+        PpBatchTokenReturnHeader th{};
+        std::vector<int32_t> toks;
+        bool ok = pp_comm->send_batch_activations(++pp_req_seq, B, h_slots, h_positions, 0u, pp_act_buf.data()) &&
+                  pp_comm->recv_batch_token_return(th, toks) &&
+                  th.batch_size == B && (int)toks.size() == B;
+        if (ok) {
+            std::memcpy(h_out_tokens, toks.data(), (size_t)B * sizeof(int32_t));
+            return;
+        }
+        if (pp_cfg.local_fallback) {
+            fprintf(stderr, "[warpgrid-pp] downstream peer failed during batched decode; switching head to local fallback\n");
+            pp_comm->mark_failed_over();
+            std::vector<bool> in_batch(pp_slot_history.size(), false);
+            bool all_pos_zero = (pp_layer_end + 1 < cfg.num_hidden_layers);
+            for (int b = 0; b < B; ++b) {
+                if (h_slots[b] >= 0 && h_slots[b] < (int)in_batch.size()) in_batch[h_slots[b]] = true;
+                if (h_positions[b] != 0) all_pos_zero = false;
+            }
+            for (int s = 0; s < (int)pp_slot_history.size(); ++s) {
+                pp_slot_needs_replay[s] = (!in_batch[s] && !pp_slot_history[s].empty());
+            }
+            if (all_pos_zero) {
+                forward_batch_decode_gpu(nullptr, h_slots, h_positions, B, true,
+                                         pp_layer_end + 1, cfg.num_hidden_layers - 1, false, true);
+                MG_CHECK_CUDA(cudaMemcpyAsync(h_out_tokens, d_out_ids, (size_t)B * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+                MG_CHECK_CUDA(cudaStreamSynchronize(stream));
+                return;
+            }
+            for (int b = 0; b < B; ++b) {
+                pp_local_failover_replay(h_tokens + b, 1, h_positions[b], h_slots[b], false, true);
+                launch_mg_argmax_f32(d_logits_f32, 1, cfg.vocab_size, d_out_ids, stream);
+                MG_CHECK_CUDA(cudaMemcpyAsync(h_out_tokens + b, d_out_ids, sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+            }
+            MG_CHECK_CUDA(cudaStreamSynchronize(stream));
+            return;
+        }
+        throw std::runtime_error("PP downstream batched activation handoff failed");
     }
     forward_batch_decode_gpu(h_tokens, h_slots, h_positions, B, true);
     MG_CHECK_CUDA(cudaMemcpyAsync(h_out_tokens, d_out_ids, (size_t)B * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
@@ -1091,15 +1187,83 @@ void MuseGlimmerModel::forward_batch_decode_logits(
         forward_logits(h_tokens, 1, h_positions[0], h_logits_flat, h_slots[0]);
         return;
     }
-    if (pp_comm && pp_cfg.role == PpRole::Head && !pp_comm->is_failed_over()) {
-        h_logits_flat.resize((size_t)B * (size_t)cfg.vocab_size);
-        std::vector<float> row;
+    if (pp_comm && pp_cfg.role == PpRole::Head && pp_comm->is_failed_over()) {
         for (int b = 0; b < B; ++b) {
-            forward_logits(h_tokens + b, 1, h_positions[b], row, h_slots[b]);
-            std::memcpy(h_logits_flat.data() + (size_t)b * (size_t)cfg.vocab_size,
-                        row.data(), (size_t)cfg.vocab_size * sizeof(float));
+            const int sid = h_slots[b];
+            if (sid >= 0 && sid < (int)pp_slot_needs_replay.size() && pp_slot_needs_replay[sid]) {
+                pp_slot_needs_replay[sid] = false;
+                if (h_positions[b] > 0 && !pp_slot_history[sid].empty()) {
+                    if ((int)pp_slot_history[sid].size() > h_positions[b]) {
+                        pp_slot_history[sid].resize((size_t)h_positions[b]);
+                    }
+                    pp_local_failover_replay(nullptr, 0, h_positions[b], sid, false);
+                }
+            }
         }
-        return;
+    }
+    if (pp_comm && pp_cfg.role == PpRole::Head && !pp_comm->is_failed_over()) {
+        if (B > max_slots || B > kPpMaxBatchSize) {
+            h_logits_flat.resize((size_t)B * (size_t)cfg.vocab_size);
+            std::vector<float> row;
+            for (int b = 0; b < B; ++b) {
+                forward_logits(h_tokens + b, 1, h_positions[b], row, h_slots[b]);
+                std::memcpy(h_logits_flat.data() + (size_t)b * (size_t)cfg.vocab_size,
+                            row.data(), (size_t)cfg.vocab_size * sizeof(float));
+            }
+            return;
+        }
+        for (int b = 0; b < B; ++b) {
+            const int sid = h_slots[b];
+            if (sid >= 0 && sid < (int)pp_slot_history.size()) {
+                if (h_positions[b] == 0) pp_slot_history[sid].clear();
+                if ((int)pp_slot_history[sid].size() > h_positions[b]) {
+                    pp_slot_history[sid].resize((size_t)h_positions[b]);
+                }
+                pp_slot_history[sid].push_back(h_tokens[b]);
+            }
+        }
+        forward_batch_decode_gpu(h_tokens, h_slots, h_positions, B, false, pp_layer_start, pp_layer_end, true, false);
+        const size_t elems = (size_t)B * (size_t)cfg.hidden_size;
+        if (pp_act_buf.size() < elems) pp_act_buf.resize(elems);
+        MG_CHECK_CUDA(cudaMemcpyAsync(pp_act_buf.data(), d_hidden, elems * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream));
+        MG_CHECK_CUDA(cudaStreamSynchronize(stream));
+        PpBatchLogitsReturnHeader lh{};
+        bool ok = pp_comm->send_batch_activations(++pp_req_seq, B, h_slots, h_positions, kPpActFlagWantLogits, pp_act_buf.data()) &&
+                  pp_comm->recv_batch_logits_return(lh, h_logits_flat) &&
+                  lh.batch_size == B && lh.vocab_size == (uint32_t)cfg.vocab_size &&
+                  h_logits_flat.size() == (size_t)B * (size_t)cfg.vocab_size;
+        if (ok) return;
+        if (pp_cfg.local_fallback) {
+            fprintf(stderr, "[warpgrid-pp] downstream peer failed during batched decode; switching head to local fallback\n");
+            pp_comm->mark_failed_over();
+            std::vector<bool> in_batch(pp_slot_history.size(), false);
+            bool all_pos_zero = (pp_layer_end + 1 < cfg.num_hidden_layers);
+            for (int b = 0; b < B; ++b) {
+                if (h_slots[b] >= 0 && h_slots[b] < (int)in_batch.size()) in_batch[h_slots[b]] = true;
+                if (h_positions[b] != 0) all_pos_zero = false;
+            }
+            for (int s = 0; s < (int)pp_slot_history.size(); ++s) {
+                pp_slot_needs_replay[s] = (!in_batch[s] && !pp_slot_history[s].empty());
+            }
+            h_logits_flat.resize((size_t)B * (size_t)cfg.vocab_size);
+            if (all_pos_zero) {
+                forward_batch_decode_gpu(nullptr, h_slots, h_positions, B, false,
+                                         pp_layer_end + 1, cfg.num_hidden_layers - 1, false, true);
+                MG_CHECK_CUDA(cudaMemcpyAsync(
+                    h_logits_flat.data(), d_logits_f32, h_logits_flat.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
+                MG_CHECK_CUDA(cudaStreamSynchronize(stream));
+                return;
+            }
+            for (int b = 0; b < B; ++b) {
+                pp_local_failover_replay(h_tokens + b, 1, h_positions[b], h_slots[b], false, true);
+                MG_CHECK_CUDA(cudaMemcpyAsync(
+                    h_logits_flat.data() + (size_t)b * (size_t)cfg.vocab_size,
+                    d_logits_f32, (size_t)cfg.vocab_size * sizeof(float), cudaMemcpyDeviceToHost, stream));
+            }
+            MG_CHECK_CUDA(cudaStreamSynchronize(stream));
+            return;
+        }
+        throw std::runtime_error("PP downstream batched logits handoff failed");
     }
     forward_batch_decode_gpu(h_tokens, h_slots, h_positions, B, false);
     h_logits_flat.resize((size_t)B * (size_t)cfg.vocab_size);
@@ -1273,7 +1437,8 @@ void MuseGlimmerModel::run_pp_worker_loop() {
         PpResetSlotMsg rst{};
         PpRollbackSlotMsg rb{};
         PpHeartbeatMsg hb{};
-        if (!pp_comm->recv_next_upstream_message(mt, &ah, &act, &rst, &rb, &hb)) {
+        PpBatchActivationMsg batch{};
+        if (!pp_comm->recv_next_upstream_message(mt, &ah, &act, &rst, &rb, &hb, &batch)) {
             break;
         }
         if (mt == PpMsgType::PP_MSG_SHUTDOWN) {
@@ -1345,6 +1510,63 @@ void MuseGlimmerModel::run_pp_worker_loop() {
                     if (!pp_comm->recv_token_return(tr, &extra)) break;
                     if (!pp_comm->send_token_return(tr.req_seq, tr.slot_id, tr.token_id, tr.accepted_len,
                                                     extra.empty() ? nullptr : extra.data(), tr.num_tokens)) break;
+                }
+            }
+        } else if (mt == PpMsgType::PP_MSG_BATCH_ACTIVATIONS) {
+            const bool is_tail = (pp_cfg.role == PpRole::Tail);
+            const bool want_logits = (batch.hdr.flags & kPpActFlagWantLogits) != 0u;
+            const int B = batch.hdr.batch_size;
+            bool valid = (B >= 1 && B <= max_slots && B <= kPpMaxBatchSize &&
+                          batch.hdr.num_streams == 1u &&
+                          batch.hdr.hidden_dim == (uint32_t)cfg.hidden_size &&
+                          (int)batch.slot_ids.size() == B &&
+                          (int)batch.positions.size() == B &&
+                          batch.data.size() == (size_t)B * (size_t)cfg.hidden_size);
+            if (valid) {
+                for (int b = 0; b < B; ++b) {
+                    if (batch.slot_ids[(size_t)b] < 0 || batch.slot_ids[(size_t)b] >= max_slots ||
+                        batch.positions[(size_t)b] < 0 || batch.positions[(size_t)b] >= max_seq_len) {
+                        valid = false;
+                        break;
+                    }
+                }
+            }
+            if (!valid) {
+                fprintf(stderr, "[warpgrid-pp] invalid batch activation shape/slot (B=%d)\n", B);
+                break;
+            }
+            MG_CHECK_CUDA(cudaMemcpyAsync(d_hidden, batch.data.data(), batch.data.size() * sizeof(uint16_t), cudaMemcpyHostToDevice, stream));
+            forward_batch_decode_gpu(nullptr, batch.slot_ids.data(), batch.positions.data(), B,
+                                     is_tail && !want_logits, pp_layer_start, pp_layer_end, false, is_tail);
+            if (is_tail) {
+                if (want_logits) {
+                    std::vector<float> h_logits((size_t)B * (size_t)cfg.vocab_size);
+                    MG_CHECK_CUDA(cudaMemcpyAsync(h_logits.data(), d_logits_f32, h_logits.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
+                    MG_CHECK_CUDA(cudaStreamSynchronize(stream));
+                    if (!pp_comm->send_batch_logits_return(batch.hdr.req_seq, B, (uint32_t)cfg.vocab_size, h_logits.data())) break;
+                } else {
+                    std::vector<int32_t> toks((size_t)B);
+                    MG_CHECK_CUDA(cudaMemcpyAsync(toks.data(), d_out_ids, toks.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+                    MG_CHECK_CUDA(cudaStreamSynchronize(stream));
+                    if (!pp_comm->send_batch_token_return(batch.hdr.req_seq, B, toks.data())) break;
+                }
+            } else {
+                const size_t elems = (size_t)B * (size_t)cfg.hidden_size;
+                if (pp_act_buf.size() < elems) pp_act_buf.resize(elems);
+                MG_CHECK_CUDA(cudaMemcpyAsync(pp_act_buf.data(), d_hidden, elems * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream));
+                MG_CHECK_CUDA(cudaStreamSynchronize(stream));
+                if (!pp_comm->send_batch_activations(batch.hdr.req_seq, B, batch.slot_ids.data(),
+                                                     batch.positions.data(), batch.hdr.flags, pp_act_buf.data())) break;
+                if (want_logits) {
+                    PpBatchLogitsReturnHeader lh{};
+                    std::vector<float> h_logits;
+                    if (!pp_comm->recv_batch_logits_return(lh, h_logits)) break;
+                    if (!pp_comm->send_batch_logits_return(lh.req_seq, lh.batch_size, lh.vocab_size, h_logits.data())) break;
+                } else {
+                    PpBatchTokenReturnHeader th{};
+                    std::vector<int32_t> toks;
+                    if (!pp_comm->recv_batch_token_return(th, toks)) break;
+                    if (!pp_comm->send_batch_token_return(th.req_seq, th.batch_size, toks.data())) break;
                 }
             }
         }

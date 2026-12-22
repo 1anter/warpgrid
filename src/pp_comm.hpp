@@ -35,6 +35,10 @@ constexpr uint32_t kPpActFlagWantLogits = 1u << 0;
 constexpr uint32_t kPpActFlagAllLogits = 1u << 1;
 constexpr uint32_t kPpActFlagFp16 = 1u << 2;
 
+constexpr int32_t kPpMaxBatchSize = 256;
+constexpr uint32_t kPpMaxVocabSize = 1048576u;
+constexpr uint64_t kPpMaxPayloadBytes = 0x7FFFFFFFull;
+
 enum class PpRole : uint8_t {
     Disabled = 0,
     Head = 1,
@@ -53,6 +57,9 @@ enum class PpMsgType : uint16_t {
     PP_MSG_HEARTBEAT = 8,
     PP_MSG_HEARTBEAT_ACK = 9,
     PP_MSG_SHUTDOWN = 10,
+    PP_MSG_BATCH_ACTIVATIONS = 11,
+    PP_MSG_BATCH_TOKEN_RETURN = 12,
+    PP_MSG_BATCH_LOGITS_RETURN = 13,
 };
 
 enum class PpHandshakeStatus : uint32_t {
@@ -153,6 +160,36 @@ struct PpHeartbeatMsg {
     uint64_t timestamp_us = 0;
 };
 static_assert(sizeof(PpHeartbeatMsg) == 16, "PpHeartbeatMsg must be 16 bytes");
+
+struct PpBatchActivationHeader {
+    uint64_t req_seq = 0;
+    int32_t batch_size = 0;
+    uint32_t flags = 0;
+    uint32_t num_streams = 1;
+    uint32_t hidden_dim = 0;
+};
+static_assert(sizeof(PpBatchActivationHeader) == 24, "PpBatchActivationHeader must be 24 bytes");
+
+struct PpBatchTokenReturnHeader {
+    uint64_t req_seq = 0;
+    int32_t batch_size = 0;
+    uint32_t reserved = 0;
+};
+static_assert(sizeof(PpBatchTokenReturnHeader) == 16, "PpBatchTokenReturnHeader must be 16 bytes");
+
+struct PpBatchLogitsReturnHeader {
+    uint64_t req_seq = 0;
+    int32_t batch_size = 0;
+    uint32_t vocab_size = 0;
+};
+static_assert(sizeof(PpBatchLogitsReturnHeader) == 16, "PpBatchLogitsReturnHeader must be 16 bytes");
+
+struct PpBatchActivationMsg {
+    PpBatchActivationHeader hdr{};
+    std::vector<int32_t> slot_ids;
+    std::vector<int32_t> positions;
+    std::vector<uint16_t> data;
+};
 
 struct PpNodeCapacity {
     uint64_t free_mem_bytes = 0;
@@ -1119,6 +1156,176 @@ public:
         return true;
     }
 
+    bool send_batch_activations(uint64_t req_seq, int32_t batch_size, const int32_t* slot_ids,
+                                const int32_t* positions, uint32_t flags, const uint16_t* data) {
+        if (downstream_fd_ == kInvalidSocket || batch_size < 1 || batch_size > kPpMaxBatchSize ||
+            !slot_ids || !positions || !data ||
+            local_info_.num_streams == 0u || local_info_.hidden_dim == 0u) {
+            telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+        const uint64_t meta_bytes = (uint64_t)batch_size * 2ull * sizeof(int32_t);
+        const uint64_t max_act_bytes = kPpMaxPayloadBytes - sizeof(PpBatchActivationHeader) - meta_bytes;
+        const uint64_t max_act_elems = max_act_bytes / sizeof(uint16_t);
+        const uint64_t b_streams = (uint64_t)batch_size * (uint64_t)local_info_.num_streams;
+        if (b_streams == 0u || (uint64_t)local_info_.hidden_dim > max_act_elems / b_streams) {
+            telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+        const uint64_t data_bytes = b_streams * (uint64_t)local_info_.hidden_dim * sizeof(uint16_t);
+
+        PpBatchActivationHeader bh{};
+        bh.req_seq = req_seq;
+        bh.batch_size = batch_size;
+        bh.flags = flags;
+        bh.num_streams = local_info_.num_streams;
+        bh.hidden_dim = local_info_.hidden_dim;
+
+        PpFrameHeader fh{};
+        fh.magic = kPpMagic;
+        fh.version = kPpProtocolVersion;
+        fh.msg_type = (uint16_t)PpMsgType::PP_MSG_BATCH_ACTIVATIONS;
+        fh.payload_bytes = (uint32_t)(sizeof(PpBatchActivationHeader) + meta_bytes + data_bytes);
+
+        auto t0 = std::chrono::steady_clock::now();
+        const size_t idx_bytes = (size_t)batch_size * sizeof(int32_t);
+        bool ok = send_exact_timeout(downstream_fd_, &fh, sizeof(fh), cfg_.timeout_ms) &&
+                  send_exact_timeout(downstream_fd_, &bh, sizeof(bh), cfg_.timeout_ms) &&
+                  send_exact_timeout(downstream_fd_, slot_ids, idx_bytes, cfg_.timeout_ms) &&
+                  send_exact_timeout(downstream_fd_, positions, idx_bytes, cfg_.timeout_ms) &&
+                  send_exact_timeout(downstream_fd_, data, (size_t)data_bytes, cfg_.timeout_ms);
+        if (!ok) {
+            telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+        double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        telemetry_.record_handoff_ms(ms);
+        return true;
+    }
+
+    bool send_batch_token_return(uint64_t req_seq, int32_t batch_size, const int32_t* token_ids) {
+        if (upstream_fd_ == kInvalidSocket || batch_size < 1 || batch_size > kPpMaxBatchSize || !token_ids) {
+            telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+        const uint64_t tok_bytes = (uint64_t)batch_size * sizeof(int32_t);
+        PpBatchTokenReturnHeader th{};
+        th.req_seq = req_seq;
+        th.batch_size = batch_size;
+        PpFrameHeader fh{};
+        fh.magic = kPpMagic;
+        fh.version = kPpProtocolVersion;
+        fh.msg_type = (uint16_t)PpMsgType::PP_MSG_BATCH_TOKEN_RETURN;
+        fh.payload_bytes = (uint32_t)(sizeof(th) + tok_bytes);
+        bool ok = send_exact_timeout(upstream_fd_, &fh, sizeof(fh), cfg_.timeout_ms) &&
+                  send_exact_timeout(upstream_fd_, &th, sizeof(th), cfg_.timeout_ms) &&
+                  send_exact_timeout(upstream_fd_, token_ids, (size_t)tok_bytes, cfg_.timeout_ms);
+        if (!ok) telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+        return ok;
+    }
+
+    bool recv_batch_token_return(PpBatchTokenReturnHeader& out_hdr, std::vector<int32_t>& out_tokens) {
+        if (downstream_fd_ == kInvalidSocket) {
+            telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+        PpFrameHeader fh{};
+        if (!recv_exact_timeout(downstream_fd_, &fh, sizeof(fh), cfg_.timeout_ms) ||
+            fh.magic != kPpMagic || fh.version != kPpProtocolVersion ||
+            fh.msg_type != (uint16_t)PpMsgType::PP_MSG_BATCH_TOKEN_RETURN ||
+            fh.payload_bytes < sizeof(PpBatchTokenReturnHeader)) {
+            telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+        if (!recv_exact_timeout(downstream_fd_, &out_hdr, sizeof(out_hdr), cfg_.timeout_ms)) {
+            telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+        if (out_hdr.batch_size < 1 || out_hdr.batch_size > kPpMaxBatchSize) {
+            telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+        const uint64_t expected_bytes = (uint64_t)out_hdr.batch_size * sizeof(int32_t);
+        if (fh.payload_bytes - sizeof(PpBatchTokenReturnHeader) != expected_bytes) {
+            telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+        out_tokens.resize((size_t)out_hdr.batch_size);
+        if (!recv_exact_timeout(downstream_fd_, out_tokens.data(), (size_t)expected_bytes, cfg_.timeout_ms)) {
+            telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+        return true;
+    }
+
+    bool send_batch_logits_return(uint64_t req_seq, int32_t batch_size, uint32_t vocab_size, const float* logits) {
+        if (upstream_fd_ == kInvalidSocket || batch_size < 1 || batch_size > kPpMaxBatchSize ||
+            vocab_size == 0u || vocab_size > kPpMaxVocabSize || !logits) {
+            telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+        const uint64_t max_bytes = kPpMaxPayloadBytes - sizeof(PpBatchLogitsReturnHeader);
+        if ((uint64_t)vocab_size > (max_bytes / sizeof(float)) / (uint64_t)batch_size) {
+            telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+        const uint64_t bytes = (uint64_t)batch_size * (uint64_t)vocab_size * sizeof(float);
+        PpBatchLogitsReturnHeader lh{};
+        lh.req_seq = req_seq;
+        lh.batch_size = batch_size;
+        lh.vocab_size = vocab_size;
+        PpFrameHeader fh{};
+        fh.magic = kPpMagic;
+        fh.version = kPpProtocolVersion;
+        fh.msg_type = (uint16_t)PpMsgType::PP_MSG_BATCH_LOGITS_RETURN;
+        fh.payload_bytes = (uint32_t)(sizeof(lh) + bytes);
+        bool ok = send_exact_timeout(upstream_fd_, &fh, sizeof(fh), cfg_.timeout_ms) &&
+                  send_exact_timeout(upstream_fd_, &lh, sizeof(lh), cfg_.timeout_ms) &&
+                  send_exact_timeout(upstream_fd_, logits, (size_t)bytes, cfg_.timeout_ms);
+        if (!ok) telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+        return ok;
+    }
+
+    bool recv_batch_logits_return(PpBatchLogitsReturnHeader& out_hdr, std::vector<float>& out_logits) {
+        if (downstream_fd_ == kInvalidSocket) {
+            telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+        PpFrameHeader fh{};
+        if (!recv_exact_timeout(downstream_fd_, &fh, sizeof(fh), cfg_.timeout_ms) ||
+            fh.magic != kPpMagic || fh.version != kPpProtocolVersion ||
+            fh.msg_type != (uint16_t)PpMsgType::PP_MSG_BATCH_LOGITS_RETURN ||
+            fh.payload_bytes < sizeof(PpBatchLogitsReturnHeader)) {
+            telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+        if (!recv_exact_timeout(downstream_fd_, &out_hdr, sizeof(out_hdr), cfg_.timeout_ms)) {
+            telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+        if (out_hdr.batch_size < 1 || out_hdr.batch_size > kPpMaxBatchSize ||
+            out_hdr.vocab_size == 0u || out_hdr.vocab_size > kPpMaxVocabSize) {
+            telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+        const uint64_t max_bytes = kPpMaxPayloadBytes - sizeof(PpBatchLogitsReturnHeader);
+        if ((uint64_t)out_hdr.vocab_size > (max_bytes / sizeof(float)) / (uint64_t)out_hdr.batch_size) {
+            telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+        const uint64_t expected_bytes = (uint64_t)out_hdr.batch_size * (uint64_t)out_hdr.vocab_size * sizeof(float);
+        if (fh.payload_bytes - sizeof(PpBatchLogitsReturnHeader) != expected_bytes) {
+            telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+        out_logits.resize((size_t)out_hdr.batch_size * (size_t)out_hdr.vocab_size);
+        if (!recv_exact_timeout(downstream_fd_, out_logits.data(), (size_t)expected_bytes, cfg_.timeout_ms)) {
+            telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+        return true;
+    }
+
     bool send_reset_slot(int32_t slot_id, uint64_t req_seq = 0) {
         if (downstream_fd_ == kInvalidSocket) return false;
         PpResetSlotMsg m{};
@@ -1188,6 +1395,7 @@ public:
         PpResetSlotMsg* out_reset,
         PpRollbackSlotMsg* out_rollback,
         PpHeartbeatMsg* out_hb,
+        PpBatchActivationMsg* out_batch_act = nullptr,
         int wait_timeout_ms = -1) {
         if (upstream_fd_ == kInvalidSocket) return false;
         PpFrameHeader fh{};
@@ -1225,6 +1433,57 @@ public:
                 if (out_act_hdr) *out_act_hdr = ah;
                 if (out_act_data) *out_act_data = std::move(buf);
                 telemetry_.activations_recv.fetch_add(1u, std::memory_order_relaxed);
+                return true;
+            }
+            case PpMsgType::PP_MSG_BATCH_ACTIVATIONS: {
+                if (fh.payload_bytes < sizeof(PpBatchActivationHeader)) {
+                    telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+                    return false;
+                }
+                PpBatchActivationHeader bh{};
+                if (!recv_exact_timeout(upstream_fd_, &bh, sizeof(bh), cfg_.timeout_ms)) {
+                    telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+                    return false;
+                }
+                if (bh.batch_size < 1 || bh.batch_size > kPpMaxBatchSize ||
+                    bh.num_streams == 0u || bh.hidden_dim == 0u) {
+                    telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+                    return false;
+                }
+                const uint64_t meta_bytes = (uint64_t)bh.batch_size * 2ull * sizeof(int32_t);
+                if (fh.payload_bytes - sizeof(PpBatchActivationHeader) < meta_bytes) {
+                    telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+                    return false;
+                }
+                const uint64_t max_act_bytes = kPpMaxPayloadBytes - sizeof(PpBatchActivationHeader) - meta_bytes;
+                const uint64_t max_act_elems = max_act_bytes / sizeof(uint16_t);
+                const uint64_t b_streams = (uint64_t)bh.batch_size * (uint64_t)bh.num_streams;
+                if ((uint64_t)bh.hidden_dim > max_act_elems / b_streams) {
+                    telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+                    return false;
+                }
+                const uint64_t act_elems = b_streams * (uint64_t)bh.hidden_dim;
+                const uint64_t act_bytes = act_elems * sizeof(uint16_t);
+                if (fh.payload_bytes - sizeof(PpBatchActivationHeader) != meta_bytes + act_bytes) {
+                    telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+                    return false;
+                }
+                std::vector<int32_t> slot_ids((size_t)bh.batch_size);
+                std::vector<int32_t> positions((size_t)bh.batch_size);
+                std::vector<uint16_t> buf((size_t)act_elems);
+                const size_t idx_bytes = (size_t)bh.batch_size * sizeof(int32_t);
+                if (!recv_exact_timeout(upstream_fd_, slot_ids.data(), idx_bytes, cfg_.timeout_ms) ||
+                    !recv_exact_timeout(upstream_fd_, positions.data(), idx_bytes, cfg_.timeout_ms) ||
+                    !recv_exact_timeout(upstream_fd_, buf.data(), (size_t)act_bytes, cfg_.timeout_ms)) {
+                    telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+                    return false;
+                }
+                if (out_batch_act) {
+                    out_batch_act->hdr = bh;
+                    out_batch_act->slot_ids = std::move(slot_ids);
+                    out_batch_act->positions = std::move(positions);
+                    out_batch_act->data = std::move(buf);
+                }
                 return true;
             }
             case PpMsgType::PP_MSG_RESET_SLOT: {

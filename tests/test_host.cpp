@@ -33689,6 +33689,508 @@ int main(int argc, char** argv) {
             EXPECT_EQ(outputs[i], ref_outputs[i]);
         }
     });
+
+    run_test("pp_comm_loopback_2stage_batch_decode_tokens", []() {
+        const uint64_t digest = ink::compute_pp_model_digest("muse_glimmer", 64, 16, 64, 40, 4, 2, 4);
+        ink::PpConfig tail_cfg;
+        tail_cfg.role = ink::PpRole::Tail;
+        tail_cfg.listen_host = "127.0.0.1";
+        tail_cfg.listen_port = 0;
+        tail_cfg.layer_start = 24;
+        tail_cfg.layer_end = 39;
+        tail_cfg.timeout_ms = 2000;
+
+        ink::PpComm tail(tail_cfg);
+        const int port = tail.bind_listener();
+        EXPECT_TRUE(port > 0);
+
+        ink::PpHandshakeInfo tail_info{};
+        tail_info.stage_rank = 1;
+        tail_info.world_size = 2;
+        tail_info.model_digest_u64 = digest;
+        tail_info.hidden_dim = 16;
+        tail_info.num_streams = 1;
+        tail_info.layer_start = 24;
+        tail_info.layer_end = 39;
+        tail_info.num_hidden_layers = 40;
+        tail_info.vocab_size = 64;
+
+        std::string tail_err;
+        std::vector<int32_t> seen_slots;
+        std::vector<int32_t> seen_positions;
+        std::thread tail_thr([&]() {
+            try {
+                tail.accept_upstream(tail_info);
+                ink::PpMsgType mt{};
+                ink::PpBatchActivationMsg batch{};
+                EXPECT_TRUE(tail.recv_next_upstream_message(mt, nullptr, nullptr, nullptr, nullptr, nullptr, &batch));
+                EXPECT_EQ((int)mt, (int)ink::PpMsgType::PP_MSG_BATCH_ACTIVATIONS);
+                EXPECT_EQ(batch.hdr.batch_size, 4);
+                EXPECT_EQ(batch.hdr.hidden_dim, 16u);
+                EXPECT_EQ(batch.hdr.num_streams, 1u);
+                seen_slots = batch.slot_ids;
+                seen_positions = batch.positions;
+                std::vector<int32_t> out_toks(4, 0);
+                for (int b = 0; b < 4; ++b) {
+                    uint32_t sum = (uint32_t)batch.slot_ids[(size_t)b] * 7u + (uint32_t)batch.positions[(size_t)b] * 3u;
+                    for (int d = 0; d < 16; ++d) {
+                        sum += batch.data[(size_t)b * 16u + (size_t)d];
+                    }
+                    out_toks[(size_t)b] = (int32_t)(sum % 64u);
+                }
+                EXPECT_TRUE(tail.send_batch_token_return(batch.hdr.req_seq, 4, out_toks.data()));
+                ink::PpMsgType sd{};
+                EXPECT_TRUE(tail.recv_next_upstream_message(sd, nullptr, nullptr, nullptr, nullptr, nullptr, &batch));
+                EXPECT_EQ((int)sd, (int)ink::PpMsgType::PP_MSG_SHUTDOWN);
+            } catch (const std::exception& ex) {
+                tail_err = ex.what();
+            }
+        });
+
+        ink::PpConfig head_cfg;
+        head_cfg.role = ink::PpRole::Head;
+        head_cfg.next_host = "127.0.0.1";
+        head_cfg.next_port = port;
+        head_cfg.layer_start = 0;
+        head_cfg.layer_end = 23;
+        head_cfg.timeout_ms = 2000;
+
+        ink::PpComm head(head_cfg);
+        ink::PpHandshakeInfo head_info = tail_info;
+        head_info.stage_rank = 0;
+        head_info.layer_start = 0;
+        head_info.layer_end = 23;
+        head.connect_downstream(head_info);
+
+        const std::vector<int32_t> slots = {0, 3, 1, 2};
+        const std::vector<int32_t> positions = {5, 12, 0, 41};
+        std::vector<uint16_t> act(4u * 16u);
+        std::vector<int32_t> expected_toks(4, 0);
+        for (int b = 0; b < 4; ++b) {
+            uint32_t sum = (uint32_t)slots[(size_t)b] * 7u + (uint32_t)positions[(size_t)b] * 3u;
+            for (int d = 0; d < 16; ++d) {
+                uint16_t v = (uint16_t)((b * 31 + d * 5 + 3) & 0xFFFF);
+                act[(size_t)b * 16u + (size_t)d] = v;
+                sum += v;
+            }
+            expected_toks[(size_t)b] = (int32_t)(sum % 64u);
+        }
+
+        EXPECT_TRUE(head.send_batch_activations(401u, 4, slots.data(), positions.data(), 0u, act.data()));
+        ink::PpBatchTokenReturnHeader hdr{};
+        std::vector<int32_t> got_toks;
+        EXPECT_TRUE(head.recv_batch_token_return(hdr, got_toks));
+        EXPECT_EQ(hdr.req_seq, 401u);
+        EXPECT_EQ(hdr.batch_size, 4);
+        EXPECT_EQ(got_toks.size(), 4u);
+        for (int b = 0; b < 4; ++b) {
+            EXPECT_EQ(got_toks[(size_t)b], expected_toks[(size_t)b]);
+        }
+
+        EXPECT_TRUE(head.send_shutdown());
+        tail_thr.join();
+        EXPECT_EQ(tail_err, std::string());
+        EXPECT_EQ(seen_slots, slots);
+        EXPECT_EQ(seen_positions, positions);
+        EXPECT_EQ(head.telemetry().handoffs.load(), 1u);
+        EXPECT_EQ(head.telemetry().errors.load(), 0u);
+    });
+
+    run_test("pp_comm_loopback_3stage_batch_decode_tokens", []() {
+        const uint64_t digest = ink::compute_pp_model_digest("muse_glimmer", 64, 8, 32, 52, 4, 2, 2);
+        ink::PpConfig tail_cfg;
+        tail_cfg.role = ink::PpRole::Tail;
+        tail_cfg.listen_host = "127.0.0.1";
+        tail_cfg.listen_port = 0;
+        tail_cfg.layer_start = 40;
+        tail_cfg.layer_end = 51;
+        tail_cfg.timeout_ms = 2000;
+        ink::PpComm tail(tail_cfg);
+        const int tail_port = tail.bind_listener();
+
+        ink::PpConfig worker_cfg;
+        worker_cfg.role = ink::PpRole::Worker;
+        worker_cfg.listen_host = "127.0.0.1";
+        worker_cfg.listen_port = 0;
+        worker_cfg.next_host = "127.0.0.1";
+        worker_cfg.next_port = tail_port;
+        worker_cfg.layer_start = 24;
+        worker_cfg.layer_end = 39;
+        worker_cfg.timeout_ms = 2000;
+        ink::PpComm worker(worker_cfg);
+        const int worker_port = worker.bind_listener();
+
+        ink::PpHandshakeInfo base{};
+        base.world_size = 3;
+        base.model_digest_u64 = digest;
+        base.hidden_dim = 8;
+        base.num_streams = 1;
+        base.num_hidden_layers = 52;
+        base.vocab_size = 64;
+
+        std::string err_t, err_w;
+        std::thread tail_thr([&]() {
+            try {
+                auto ti = base;
+                ti.stage_rank = 2;
+                ti.layer_start = 40;
+                ti.layer_end = 51;
+                tail.accept_upstream(ti);
+                for (;;) {
+                    ink::PpMsgType mt{};
+                    ink::PpBatchActivationMsg batch{};
+                    if (!tail.recv_next_upstream_message(mt, nullptr, nullptr, nullptr, nullptr, nullptr, &batch)) break;
+                    if (mt == ink::PpMsgType::PP_MSG_SHUTDOWN) break;
+                    if (mt == ink::PpMsgType::PP_MSG_BATCH_ACTIVATIONS) {
+                        std::vector<int32_t> toks((size_t)batch.hdr.batch_size, 0);
+                        for (int b = 0; b < batch.hdr.batch_size; ++b) {
+                            uint32_t acc = (uint32_t)batch.slot_ids[(size_t)b] + (uint32_t)batch.positions[(size_t)b];
+                            for (int d = 0; d < 8; ++d) {
+                                acc += (uint32_t)(batch.data[(size_t)b * 8u + (size_t)d] + 2u);
+                            }
+                            toks[(size_t)b] = (int32_t)(acc % 64u);
+                        }
+                        EXPECT_TRUE(tail.send_batch_token_return(batch.hdr.req_seq, batch.hdr.batch_size, toks.data()));
+                    }
+                }
+            } catch (const std::exception& ex) {
+                err_t = ex.what();
+            }
+        });
+
+        std::thread worker_thr([&]() {
+            try {
+                auto wi = base;
+                wi.stage_rank = 1;
+                wi.layer_start = 24;
+                wi.layer_end = 39;
+                worker.connect_downstream(wi);
+                worker.accept_upstream(wi);
+                for (;;) {
+                    ink::PpMsgType mt{};
+                    ink::PpBatchActivationMsg batch{};
+                    if (!worker.recv_next_upstream_message(mt, nullptr, nullptr, nullptr, nullptr, nullptr, &batch)) break;
+                    if (mt == ink::PpMsgType::PP_MSG_SHUTDOWN) {
+                        (void)worker.send_shutdown();
+                        break;
+                    }
+                    if (mt == ink::PpMsgType::PP_MSG_BATCH_ACTIVATIONS) {
+                        for (uint16_t& v : batch.data) v = (uint16_t)(v + 1u);
+                        EXPECT_TRUE(worker.send_batch_activations(
+                            batch.hdr.req_seq, batch.hdr.batch_size,
+                            batch.slot_ids.data(), batch.positions.data(),
+                            batch.hdr.flags, batch.data.data()));
+                        ink::PpBatchTokenReturnHeader th{};
+                        std::vector<int32_t> toks;
+                        EXPECT_TRUE(worker.recv_batch_token_return(th, toks));
+                        EXPECT_TRUE(worker.send_batch_token_return(th.req_seq, th.batch_size, toks.data()));
+                    }
+                }
+            } catch (const std::exception& ex) {
+                err_w = ex.what();
+            }
+        });
+
+        ink::PpConfig head_cfg;
+        head_cfg.role = ink::PpRole::Head;
+        head_cfg.next_host = "127.0.0.1";
+        head_cfg.next_port = worker_port;
+        head_cfg.layer_start = 0;
+        head_cfg.layer_end = 23;
+        head_cfg.timeout_ms = 2000;
+        ink::PpComm head(head_cfg);
+        auto hi = base;
+        hi.stage_rank = 0;
+        hi.layer_start = 0;
+        hi.layer_end = 23;
+        head.connect_downstream(hi);
+
+        const std::vector<int32_t> slots = {2, 0, 3, 1};
+        const std::vector<int32_t> positions = {10, 20, 30, 40};
+        std::vector<uint16_t> act(4u * 8u);
+        std::vector<int32_t> expected(4, 0);
+        for (int b = 0; b < 4; ++b) {
+            uint32_t acc = (uint32_t)slots[(size_t)b] + (uint32_t)positions[(size_t)b];
+            for (int d = 0; d < 8; ++d) {
+                uint16_t v = (uint16_t)(b * 11 + d + 5);
+                act[(size_t)b * 8u + (size_t)d] = v;
+                acc += (uint32_t)(v + 3u);
+            }
+            expected[(size_t)b] = (int32_t)(acc % 64u);
+        }
+
+        EXPECT_TRUE(head.send_batch_activations(501u, 4, slots.data(), positions.data(), 0u, act.data()));
+        ink::PpBatchTokenReturnHeader th{};
+        std::vector<int32_t> got;
+        EXPECT_TRUE(head.recv_batch_token_return(th, got));
+        EXPECT_EQ(th.req_seq, 501u);
+        EXPECT_EQ(th.batch_size, 4);
+        EXPECT_EQ(got, expected);
+
+        EXPECT_TRUE(head.send_shutdown());
+        worker_thr.join();
+        tail_thr.join();
+        EXPECT_EQ(err_w, std::string());
+        EXPECT_EQ(err_t, std::string());
+    });
+
+    run_test("pp_comm_loopback_2stage_batch_decode_logits", []() {
+        const uint64_t digest = ink::compute_pp_model_digest("muse_glimmer", 32, 16, 64, 40, 4, 2, 4);
+        ink::PpConfig tail_cfg;
+        tail_cfg.role = ink::PpRole::Tail;
+        tail_cfg.listen_host = "127.0.0.1";
+        tail_cfg.listen_port = 0;
+        tail_cfg.layer_start = 24;
+        tail_cfg.layer_end = 39;
+        tail_cfg.timeout_ms = 2000;
+        ink::PpComm tail(tail_cfg);
+        const int port = tail.bind_listener();
+
+        ink::PpHandshakeInfo tail_info{};
+        tail_info.stage_rank = 1;
+        tail_info.world_size = 2;
+        tail_info.model_digest_u64 = digest;
+        tail_info.hidden_dim = 16;
+        tail_info.num_streams = 1;
+        tail_info.layer_start = 24;
+        tail_info.layer_end = 39;
+        tail_info.num_hidden_layers = 40;
+        tail_info.vocab_size = 32;
+
+        std::string tail_err;
+        std::thread tail_thr([&]() {
+            try {
+                tail.accept_upstream(tail_info);
+                ink::PpMsgType mt{};
+                ink::PpBatchActivationMsg batch{};
+                EXPECT_TRUE(tail.recv_next_upstream_message(mt, nullptr, nullptr, nullptr, nullptr, nullptr, &batch));
+                EXPECT_EQ((int)mt, (int)ink::PpMsgType::PP_MSG_BATCH_ACTIVATIONS);
+                EXPECT_TRUE((batch.hdr.flags & ink::kPpActFlagWantLogits) != 0u);
+                std::vector<float> logits((size_t)batch.hdr.batch_size * 32u, 0.0f);
+                for (int b = 0; b < batch.hdr.batch_size; ++b) {
+                    for (uint32_t v = 0; v < 32u; ++v) {
+                        logits[(size_t)b * 32u + (size_t)v] =
+                            (float)batch.slot_ids[(size_t)b] * 0.5f +
+                            (float)batch.positions[(size_t)b] * 0.25f +
+                            (float)v * 0.125f +
+                            (float)batch.data[(size_t)b * 16u + (size_t)(v % 16u)] * 0.01f;
+                    }
+                }
+                EXPECT_TRUE(tail.send_batch_logits_return(batch.hdr.req_seq, batch.hdr.batch_size, 32u, logits.data()));
+                ink::PpMsgType sd{};
+                EXPECT_TRUE(tail.recv_next_upstream_message(sd, nullptr, nullptr, nullptr, nullptr, nullptr, &batch));
+                EXPECT_EQ((int)sd, (int)ink::PpMsgType::PP_MSG_SHUTDOWN);
+            } catch (const std::exception& ex) {
+                tail_err = ex.what();
+            }
+        });
+
+        ink::PpConfig head_cfg;
+        head_cfg.role = ink::PpRole::Head;
+        head_cfg.next_host = "127.0.0.1";
+        head_cfg.next_port = port;
+        head_cfg.layer_start = 0;
+        head_cfg.layer_end = 23;
+        head_cfg.timeout_ms = 2000;
+        ink::PpComm head(head_cfg);
+        auto hi = tail_info;
+        hi.stage_rank = 0;
+        hi.layer_start = 0;
+        hi.layer_end = 23;
+        head.connect_downstream(hi);
+
+        const std::vector<int32_t> slots = {1, 0, 2, 3};
+        const std::vector<int32_t> positions = {4, 9, 15, 22};
+        std::vector<uint16_t> act(4u * 16u);
+        for (size_t i = 0; i < act.size(); ++i) act[i] = (uint16_t)(i + 1u);
+
+        EXPECT_TRUE(head.send_batch_activations(601u, 4, slots.data(), positions.data(), ink::kPpActFlagWantLogits, act.data()));
+        ink::PpBatchLogitsReturnHeader lh{};
+        std::vector<float> logits;
+        EXPECT_TRUE(head.recv_batch_logits_return(lh, logits));
+        EXPECT_EQ(lh.req_seq, 601u);
+        EXPECT_EQ(lh.batch_size, 4);
+        EXPECT_EQ(lh.vocab_size, 32u);
+        EXPECT_EQ(logits.size(), 4u * 32u);
+        for (int b = 0; b < 4; ++b) {
+            for (uint32_t v = 0; v < 32u; ++v) {
+                float exp_v = (float)slots[(size_t)b] * 0.5f +
+                              (float)positions[(size_t)b] * 0.25f +
+                              (float)v * 0.125f +
+                              (float)act[(size_t)b * 16u + (size_t)(v % 16u)] * 0.01f;
+                EXPECT_TRUE(std::fabs(logits[(size_t)b * 32u + (size_t)v] - exp_v) < 1e-5f);
+            }
+        }
+
+        EXPECT_TRUE(head.send_shutdown());
+        tail_thr.join();
+        EXPECT_EQ(tail_err, std::string());
+        EXPECT_EQ(head.telemetry().errors.load(), 0u);
+    });
+
+    run_test("pp_comm_batch_mid_batch_failover", []() {
+        const uint64_t digest = ink::compute_pp_model_digest("muse_glimmer", 32, 8, 16, 16, 4, 2, 2);
+        ink::PpConfig tcfg;
+        tcfg.role = ink::PpRole::Tail;
+        tcfg.listen_host = "127.0.0.1";
+        tcfg.listen_port = 0;
+        tcfg.layer_start = 8;
+        tcfg.layer_end = 15;
+        tcfg.timeout_ms = 150;
+        ink::PpComm tail(tcfg);
+        const int port = tail.bind_listener();
+
+        ink::PpHandshakeInfo info{};
+        info.stage_rank = 1;
+        info.world_size = 2;
+        info.model_digest_u64 = digest;
+        info.hidden_dim = 8;
+        info.num_streams = 1;
+        info.layer_start = 8;
+        info.layer_end = 15;
+        info.num_hidden_layers = 16;
+        info.vocab_size = 32;
+
+        std::thread tthr([&]() {
+            tail.accept_upstream(info);
+            ink::PpMsgType mt{};
+            ink::PpBatchActivationMsg batch{};
+            if (tail.recv_next_upstream_message(mt, nullptr, nullptr, nullptr, nullptr, nullptr, &batch) &&
+                mt == ink::PpMsgType::PP_MSG_BATCH_ACTIVATIONS) {
+                std::vector<int32_t> toks((size_t)batch.hdr.batch_size, 0);
+                for (int b = 0; b < batch.hdr.batch_size; ++b) {
+                    uint32_t s = 0;
+                    for (int d = 0; d < 8; ++d) s += batch.data[(size_t)b * 8u + (size_t)d];
+                    toks[(size_t)b] = (int32_t)((s + 7u) % 32u);
+                }
+                (void)tail.send_batch_token_return(batch.hdr.req_seq, batch.hdr.batch_size, toks.data());
+            }
+            tail.close_all();
+        });
+
+        ink::PpConfig hcfg;
+        hcfg.role = ink::PpRole::Head;
+        hcfg.next_host = "127.0.0.1";
+        hcfg.next_port = port;
+        hcfg.layer_start = 0;
+        hcfg.layer_end = 7;
+        hcfg.timeout_ms = 150;
+        hcfg.local_fallback = true;
+        ink::PpComm head(hcfg);
+        auto hi = info;
+        hi.stage_rank = 0;
+        hi.layer_start = 0;
+        hi.layer_end = 7;
+        head.connect_downstream(hi);
+
+        auto run_local_batch = [](const std::vector<uint16_t>& act, int B) -> std::vector<int32_t> {
+            std::vector<int32_t> out((size_t)B, 0);
+            for (int b = 0; b < B; ++b) {
+                uint32_t s = 0;
+                for (int d = 0; d < 8; ++d) s += act[(size_t)b * 8u + (size_t)d];
+                out[(size_t)b] = (int32_t)((s + 7u) % 32u);
+            }
+            return out;
+        };
+
+        const std::vector<int32_t> slots = {0, 1, 2, 3};
+        std::vector<std::vector<int32_t>> got_steps;
+        std::vector<std::vector<int32_t>> ref_steps;
+        for (int step = 0; step < 3; ++step) {
+            std::vector<int32_t> pos = {step, step + 1, step + 2, step + 3};
+            std::vector<uint16_t> act(4u * 8u, (uint16_t)(step + 2));
+            ref_steps.push_back(run_local_batch(act, 4));
+            std::vector<int32_t> out;
+            if (!head.is_failed_over()) {
+                ink::PpBatchTokenReturnHeader th{};
+                if (head.send_batch_activations((uint64_t)(step + 1), 4, slots.data(), pos.data(), 0u, act.data()) &&
+                    head.recv_batch_token_return(th, out)) {
+                } else if (head.config().local_fallback) {
+                    head.mark_failed_over();
+                    out = run_local_batch(act, 4);
+                }
+            } else {
+                out = run_local_batch(act, 4);
+            }
+            got_steps.push_back(std::move(out));
+        }
+
+        tthr.join();
+        EXPECT_TRUE(head.is_failed_over());
+        EXPECT_TRUE(head.telemetry().errors.load() >= 1u);
+        EXPECT_EQ(got_steps, ref_steps);
+    });
+
+    run_test("pp_comm_batch_bounds_and_validation", []() {
+        const uint64_t digest = ink::compute_pp_model_digest("muse_glimmer", 32, 8, 16, 16, 4, 2, 2);
+        ink::PpConfig tcfg;
+        tcfg.role = ink::PpRole::Tail;
+        tcfg.listen_host = "127.0.0.1";
+        tcfg.listen_port = 0;
+        tcfg.layer_start = 8;
+        tcfg.layer_end = 15;
+        tcfg.timeout_ms = 500;
+        ink::PpComm tail(tcfg);
+        const int port = tail.bind_listener();
+
+        ink::PpHandshakeInfo info{};
+        info.stage_rank = 1;
+        info.world_size = 2;
+        info.model_digest_u64 = digest;
+        info.hidden_dim = 8;
+        info.num_streams = 1;
+        info.layer_start = 8;
+        info.layer_end = 15;
+        info.num_hidden_layers = 16;
+        info.vocab_size = 32;
+
+        std::thread tthr([&]() {
+            tail.accept_upstream(info);
+            ink::PpMsgType mt{};
+            ink::PpBatchActivationMsg batch{};
+            (void)tail.recv_next_upstream_message(mt, nullptr, nullptr, nullptr, nullptr, nullptr, &batch);
+        });
+
+        ink::PpConfig hcfg;
+        hcfg.role = ink::PpRole::Head;
+        hcfg.next_host = "127.0.0.1";
+        hcfg.next_port = port;
+        hcfg.layer_start = 0;
+        hcfg.layer_end = 7;
+        hcfg.timeout_ms = 500;
+        ink::PpComm head(hcfg);
+        auto hi = info;
+        hi.stage_rank = 0;
+        hi.layer_start = 0;
+        hi.layer_end = 7;
+        head.connect_downstream(hi);
+
+        std::vector<int32_t> slots(1, 0);
+        std::vector<int32_t> pos(1, 0);
+        std::vector<uint16_t> act(8, 1);
+        std::vector<int32_t> toks(1, 0);
+        std::vector<float> logits(32, 0.0f);
+
+        EXPECT_TRUE(!head.send_batch_activations(1u, 0, slots.data(), pos.data(), 0u, act.data()));
+        EXPECT_TRUE(!head.send_batch_activations(2u, -1, slots.data(), pos.data(), 0u, act.data()));
+        EXPECT_TRUE(!head.send_batch_activations(3u, ink::kPpMaxBatchSize + 1, slots.data(), pos.data(), 0u, act.data()));
+        EXPECT_TRUE(!head.send_batch_activations(4u, 1, nullptr, pos.data(), 0u, act.data()));
+        EXPECT_TRUE(!head.send_batch_activations(5u, 1, slots.data(), nullptr, 0u, act.data()));
+        EXPECT_TRUE(!head.send_batch_activations(6u, 1, slots.data(), pos.data(), 0u, nullptr));
+
+        EXPECT_TRUE(!tail.send_batch_token_return(7u, 0, toks.data()));
+        EXPECT_TRUE(!tail.send_batch_token_return(8u, ink::kPpMaxBatchSize + 1, toks.data()));
+        EXPECT_TRUE(!tail.send_batch_token_return(9u, 1, nullptr));
+
+        EXPECT_TRUE(!tail.send_batch_logits_return(10u, 0, 32u, logits.data()));
+        EXPECT_TRUE(!tail.send_batch_logits_return(11u, ink::kPpMaxBatchSize + 1, 32u, logits.data()));
+        EXPECT_TRUE(!tail.send_batch_logits_return(12u, 1, 0u, logits.data()));
+        EXPECT_TRUE(!tail.send_batch_logits_return(13u, 1, ink::kPpMaxVocabSize + 1u, logits.data()));
+        EXPECT_TRUE(!tail.send_batch_logits_return(14u, 1, 32u, nullptr));
+
+        EXPECT_TRUE(head.send_shutdown());
+        tthr.join();
+    });
     run_test("expert_pool_telemetry_per_node_and_cluster_totals", []() {
         const uint64_t digest = 0x55AA55AA12345678ULL;
         const int D = 32;

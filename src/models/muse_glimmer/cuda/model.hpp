@@ -289,9 +289,14 @@ private:
     void linear_proj_nvfp4_lt(int M, const __nv_bfloat16* A, const MuseGlimmerNvfp4Weight& W, __nv_bfloat16* C, bool reuse_quant_x = false);
     void forward_tokens_gpu(int T, int start_pos, int slot_id, bool graph_t1, bool all_logits = false,
                             int layer_begin = 0, int layer_end = -1, bool run_embed = true, bool run_lm_head = true);
-    void pp_local_failover_replay(const int32_t* h_tokens, int T, int start_pos, int slot_id, bool all_logits);
-    void forward_batch_decode_kernels_gpu(int B);
-    void forward_batch_decode_gpu(const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions, int B, bool do_argmax);
+    void pp_local_failover_replay(const int32_t* h_tokens, int T, int start_pos, int slot_id, bool all_logits,
+                                  bool force_full_replay = false);
+    void forward_batch_decode_kernels_gpu(int B, int layer_begin = 0, int layer_end = -1,
+                                          bool run_embed = true, bool run_lm_head = true);
+    void forward_batch_decode_gpu(const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+                                  int B, bool do_argmax,
+                                  int layer_begin = 0, int layer_end = -1,
+                                  bool run_embed = true, bool run_lm_head = true);
     void destroy_graphs();
 };
 
