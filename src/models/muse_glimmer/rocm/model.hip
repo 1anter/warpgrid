@@ -486,6 +486,7 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
                 if (!load_stage_with_tp(pp_cfg.layer_start, pp_cfg.layer_end, mu, mt)) {
                     throw std::runtime_error("Invalid --pp-layers range for MuseGlimmer");
                 }
+                if (mt > 0u) pp_comm->set_local_gpu_mem(mu, mt);
                 if (!pp_comm->sync_ready_barrier()) {
                     throw std::runtime_error("PP post-load readiness barrier failed");
                 }

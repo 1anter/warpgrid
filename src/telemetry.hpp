@@ -347,7 +347,10 @@ struct PipelineParallelStatusNode {
     int32_t layer_start = 0;
     int32_t layer_end = -1;
     int32_t layer_count = 0;
+    uint32_t tp_size = 1;
     std::string status = "READY";
+    uint64_t gpu_mem_used_bytes = 0;
+    uint64_t gpu_mem_total_bytes = 0;
     uint64_t handoffs = 0;
     uint64_t bytes_tx = 0;
     uint64_t bytes_rx = 0;
@@ -361,6 +364,8 @@ struct PipelineParallelStatusSnapshot {
     uint32_t ready_stages = 0;
     uint32_t fallback_stages = 0;
     uint32_t total_layers = 0;
+    uint64_t cluster_gpu_mem_used_bytes = 0;
+    uint64_t cluster_gpu_mem_total_bytes = 0;
     uint64_t total_handoffs = 0;
     uint64_t activations_sent = 0;
     uint64_t activations_recv = 0;
@@ -1312,6 +1317,9 @@ public:
 
         PipelineParallelStatusSnapshot pp_snap;
         if (sample_pipeline_parallel(pp_snap) && pp_snap.stage_count > 0) {
+            const uint64_t local_gpu_used = gpu_mem.vram_used_bytes + gpu_mem.gtt_used_bytes;
+            const uint64_t local_gpu_total = gpu_mem.vram_total_bytes + gpu_mem.gtt_total_bytes;
+            const bool have_live_local_gpu = gpu_mem.available && local_gpu_total > 0u;
             const std::string mode = pp_snap.split_mode.empty() ? std::string("dense") : pp_snap.split_mode;
             json::Value& jpp = root["pipeline_parallel"];
             jpp["split_mode"] = json::Value{json::Value::String, false, 0, mode};
@@ -1330,8 +1338,18 @@ public:
             jt["stage_rtt_ema_ms"] = json::Value{json::Value::Number, false,
                 std::isfinite(pp_snap.stage_rtt_ema_ms) ? pp_snap.stage_rtt_ema_ms : 0.0};
 
+            uint64_t cluster_gpu_used = 0u;
+            uint64_t cluster_gpu_total = 0u;
             jpp["nodes"].type = json::Value::Array;
             for (const auto& sn : pp_snap.nodes) {
+                const bool use_live_local = (sn.endpoint == "local") && have_live_local_gpu &&
+                    (sn.tp_size <= 1u || sn.gpu_mem_total_bytes == 0u || local_gpu_total >= sn.gpu_mem_total_bytes);
+                const uint64_t node_used = use_live_local ? local_gpu_used : sn.gpu_mem_used_bytes;
+                const uint64_t node_total = use_live_local ? local_gpu_total : sn.gpu_mem_total_bytes;
+                if (sn.status == "READY") {
+                    cluster_gpu_used += node_used;
+                    cluster_gpu_total += node_total;
+                }
                 json::Value jn;
                 jn["stage"] = json::Value{json::Value::Number, false, static_cast<double>(sn.rank)};
                 jn["rank"] = json::Value{json::Value::Number, false, static_cast<double>(sn.rank)};
@@ -1342,6 +1360,8 @@ public:
                 jn["layer_end"] = json::Value{json::Value::Number, false, static_cast<double>(sn.layer_end)};
                 jn["layer_count"] = json::Value{json::Value::Number, false, static_cast<double>(sn.layer_count)};
                 jn["status"] = json::Value{json::Value::String, false, 0, sn.status};
+                jn["gpu_mem_used_bytes"] = json::Value{json::Value::Number, false, static_cast<double>(node_used)};
+                jn["gpu_mem_total_bytes"] = json::Value{json::Value::Number, false, static_cast<double>(node_total)};
                 jn["handoffs"] = json::Value{json::Value::Number, false, static_cast<double>(sn.handoffs)};
                 jn["bytes_tx"] = json::Value{json::Value::Number, false, static_cast<double>(sn.bytes_tx)};
                 jn["bytes_rx"] = json::Value{json::Value::Number, false, static_cast<double>(sn.bytes_rx)};
@@ -1350,6 +1370,12 @@ public:
                 jn["fallbacks"] = json::Value{json::Value::Number, false, static_cast<double>(sn.fallbacks)};
                 jpp["nodes"].arr.push_back(std::move(jn));
             }
+            if (pp_snap.nodes.empty()) {
+                cluster_gpu_used = pp_snap.cluster_gpu_mem_used_bytes;
+                cluster_gpu_total = pp_snap.cluster_gpu_mem_total_bytes;
+            }
+            jt["cluster_gpu_mem_used_bytes"] = json::Value{json::Value::Number, false, static_cast<double>(cluster_gpu_used)};
+            jt["cluster_gpu_mem_total_bytes"] = json::Value{json::Value::Number, false, static_cast<double>(cluster_gpu_total)};
         }
         return json::dump(root);
     }

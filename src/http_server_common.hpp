@@ -1112,6 +1112,8 @@ inline std::function<bool(PipelineParallelStatusSnapshot&)> make_pipeline_parall
         out.ready_stages = snap.totals.ready_stages;
         out.fallback_stages = snap.totals.fallback_stages;
         out.total_layers = snap.totals.total_layers;
+        out.cluster_gpu_mem_used_bytes = snap.totals.cluster_gpu_mem_used_bytes;
+        out.cluster_gpu_mem_total_bytes = snap.totals.cluster_gpu_mem_total_bytes;
         out.total_handoffs = snap.totals.total_handoffs;
         out.activations_sent = snap.totals.activations_sent;
         out.activations_recv = snap.totals.activations_recv;
@@ -1129,7 +1131,10 @@ inline std::function<bool(PipelineParallelStatusSnapshot&)> make_pipeline_parall
             n.layer_start = s.layer_start;
             n.layer_end = s.layer_end;
             n.layer_count = s.layer_count;
+            n.tp_size = s.tp_size;
             n.status = s.status;
+            n.gpu_mem_used_bytes = s.gpu_mem_used_bytes;
+            n.gpu_mem_total_bytes = s.gpu_mem_total_bytes;
             n.handoffs = s.handoffs;
             n.bytes_tx = s.bytes_tx;
             n.bytes_rx = s.bytes_rx;

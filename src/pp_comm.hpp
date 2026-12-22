@@ -42,6 +42,7 @@ constexpr uint32_t kPpMaxVocabSize = 1048576u;
 constexpr uint64_t kPpMaxPayloadBytes = 0x7FFFFFFFull;
 
 constexpr uint32_t kPpHandshakeFlagStandby = 1u << 4;
+constexpr uint32_t kPpHandshakeFlagAckChain = 1u << 5;
 constexpr uint32_t kPpHandshakeTpSizeShift = 8u;
 constexpr uint32_t kPpHandshakeTpSizeMask = 0xFFu;
 constexpr uint32_t kPpHandshakeTotalMemShift = 16u;
@@ -170,6 +171,12 @@ struct PpHeartbeatMsg {
     uint64_t timestamp_us = 0;
 };
 static_assert(sizeof(PpHeartbeatMsg) == 16, "PpHeartbeatMsg must be 16 bytes");
+
+struct PpStageMemReport {
+    uint64_t gpu_mem_used_bytes = 0;
+    uint64_t gpu_mem_total_bytes = 0;
+};
+static_assert(sizeof(PpStageMemReport) == 16, "PpStageMemReport must be 16 bytes");
 
 struct PpBatchActivationHeader {
     uint64_t req_seq = 0;
@@ -397,7 +404,7 @@ inline PpBackendId pp_detect_local_backend() {
 
 inline uint32_t pp_encode_handshake_flags(
     PpBackendId backend, bool standby, uint32_t tp_size = 1u, uint64_t total_mem_bytes = 0u) {
-    uint32_t f = static_cast<uint32_t>(backend) & 0xFu;
+    uint32_t f = (static_cast<uint32_t>(backend) & 0xFu) | kPpHandshakeFlagAckChain;
     if (standby) f |= kPpHandshakeFlagStandby;
     const uint32_t clamped_tp = std::min<uint32_t>(std::max<uint32_t>(1u, tp_size), 255u);
     f |= (clamped_tp & kPpHandshakeTpSizeMask) << kPpHandshakeTpSizeShift;
@@ -431,6 +438,8 @@ struct PpStageTelemetryNode {
     int32_t layer_count = 0;
     uint32_t tp_size = 1;
     std::string status = "READY";
+    uint64_t gpu_mem_used_bytes = 0;
+    uint64_t gpu_mem_total_bytes = 0;
     uint64_t handoffs = 0;
     uint64_t bytes_tx = 0;
     uint64_t bytes_rx = 0;
@@ -444,6 +453,8 @@ struct PpTelemetryTotals {
     uint32_t ready_stages = 0;
     uint32_t fallback_stages = 0;
     uint32_t total_layers = 0;
+    uint64_t cluster_gpu_mem_used_bytes = 0;
+    uint64_t cluster_gpu_mem_total_bytes = 0;
     uint64_t total_handoffs = 0;
     uint64_t activations_sent = 0;
     uint64_t activations_recv = 0;
@@ -888,18 +899,28 @@ public:
         }
     }
 
+    void set_local_gpu_mem(uint64_t used_bytes, uint64_t total_bytes) {
+        std::lock_guard<std::mutex> lk(peer_mu_);
+        local_gpu_mem_used_bytes_ = used_bytes;
+        local_gpu_mem_total_bytes_ = total_bytes;
+    }
+
     PpTelemetrySnapshot snapshot_telemetry() const {
         PpTelemetrySnapshot snap;
         PpHandshakeInfo local_hs{};
         PeerStageInfo up_peer{};
         PeerStageInfo down_peer{};
         std::vector<PeerStageInfo> down_chain;
+        uint64_t local_mem_used = 0u;
+        uint64_t local_mem_total = 0u;
         {
             std::lock_guard<std::mutex> lk(peer_mu_);
             local_hs = local_info_;
             up_peer = upstream_peer_;
             down_peer = downstream_peer_;
             down_chain = downstream_chain_;
+            local_mem_used = local_gpu_mem_used_bytes_;
+            local_mem_total = local_gpu_mem_total_bytes_;
         }
 
         const bool failed_over = failed_over_.load(std::memory_order_acquire);
@@ -937,6 +958,8 @@ public:
             un.layer_count = calc_layer_count(up_peer.layer_start, up_peer.layer_end);
             un.tp_size = up_peer.tp_size > 0u ? up_peer.tp_size : 1u;
             un.status = up_peer.connected ? (errors > 0u ? "DEGRADED" : "READY") : "DEGRADED";
+            un.gpu_mem_used_bytes = up_peer.gpu_mem_used_bytes;
+            un.gpu_mem_total_bytes = up_peer.gpu_mem_total_bytes;
             un.handoffs = recv_acts;
             un.bytes_tx = bytes_rx;
             un.bytes_rx = bytes_tx;
@@ -959,6 +982,15 @@ public:
         local_node.layer_count = calc_layer_count(loc_start, loc_end);
         local_node.tp_size = (cfg_.tp_size > 1u) ? cfg_.tp_size : pp_handshake_tp_size(local_hs.flags);
         local_node.status = "READY";
+        if (local_mem_total > 0u) {
+            local_node.gpu_mem_used_bytes = local_mem_used;
+            local_node.gpu_mem_total_bytes = local_mem_total;
+        } else {
+            uint64_t hs_total = pp_handshake_total_mem_bytes(local_hs.flags);
+            if (hs_total == 0u) hs_total = cfg_.total_mem_bytes;
+            const uint64_t hs_free = (local_hs.free_mem_bytes > 0u) ? local_hs.free_mem_bytes : cfg_.free_mem_bytes;
+            compute_mem_from_capacity(hs_total, hs_free, local_node.gpu_mem_used_bytes, local_node.gpu_mem_total_bytes);
+        }
         local_node.handoffs = (handoffs > 0u) ? handoffs : recv_acts;
         local_node.bytes_tx = bytes_tx;
         local_node.bytes_rx = bytes_rx;
@@ -990,6 +1022,8 @@ public:
                 } else {
                     dn.status = "READY";
                 }
+                dn.gpu_mem_used_bytes = dc.gpu_mem_used_bytes;
+                dn.gpu_mem_total_bytes = dc.gpu_mem_total_bytes;
                 dn.handoffs = handoffs;
                 if (idx == 0) {
                     dn.bytes_tx = bytes_rx;
@@ -1046,6 +1080,8 @@ public:
             } else {
                 dn.status = "READY";
             }
+            dn.gpu_mem_used_bytes = down_peer.gpu_mem_used_bytes;
+            dn.gpu_mem_total_bytes = down_peer.gpu_mem_total_bytes;
             dn.handoffs = handoffs;
             dn.bytes_tx = bytes_rx;
             dn.bytes_rx = bytes_tx;
@@ -1090,8 +1126,13 @@ public:
         snap.totals.stage_count = static_cast<uint32_t>(snap.nodes.size());
         uint32_t sum_layers = 0u;
         for (const auto& n : snap.nodes) {
-            if (n.status == "READY") ++snap.totals.ready_stages;
-            else if (n.status == "FAILOVER") ++snap.totals.fallback_stages;
+            if (n.status == "READY") {
+                ++snap.totals.ready_stages;
+                snap.totals.cluster_gpu_mem_used_bytes += n.gpu_mem_used_bytes;
+                snap.totals.cluster_gpu_mem_total_bytes += n.gpu_mem_total_bytes;
+            } else if (n.status == "FAILOVER") {
+                ++snap.totals.fallback_stages;
+            }
             if (n.layer_count > 0) sum_layers += static_cast<uint32_t>(n.layer_count);
         }
         snap.totals.total_layers = (local_hs.num_hidden_layers > 0 &&
@@ -1170,6 +1211,7 @@ public:
             if ((local_info_.flags & 0xFu) == 0u) {
                 local_info_.flags |= static_cast<uint32_t>(pp_detect_local_backend());
             }
+            local_info_.flags |= kPpHandshakeFlagAckChain;
         }
 
         const auto deadline = std::chrono::steady_clock::now() +
@@ -1227,24 +1269,15 @@ public:
         std::vector<PpStageCapacityInfo> relay_caps;
         if (st == PpHandshakeStatus::Ok) {
             std::lock_guard<std::mutex> lk(peer_mu_);
-            bool any_down_standby = false;
             for (const auto& dc : downstream_chain_) {
-                if (pp_handshake_is_standby(dc.flags)) {
-                    any_down_standby = true;
-                    break;
-                }
-            }
-            if (pp_handshake_is_standby(up_hs.flags) || pp_handshake_is_standby(local_info_.flags) || any_down_standby) {
-                for (const auto& dc : downstream_chain_) {
-                    PpStageCapacityInfo ci{};
-                    ci.stage_rank = dc.stage_rank;
-                    ci.layer_start = dc.layer_start;
-                    ci.layer_end = dc.layer_end;
-                    ci.flags = dc.flags;
-                    ci.free_mem_bytes = dc.free_mem_bytes;
-                    ci.bw_gbps = dc.bw_gbps;
-                    relay_caps.push_back(ci);
-                }
+                PpStageCapacityInfo ci{};
+                ci.stage_rank = dc.stage_rank;
+                ci.layer_start = dc.layer_start;
+                ci.layer_end = dc.layer_end;
+                ci.flags = dc.flags;
+                ci.free_mem_bytes = dc.free_mem_bytes;
+                ci.bw_gbps = dc.bw_gbps;
+                relay_caps.push_back(ci);
             }
         }
         if (relay_caps.empty()) {
@@ -1278,6 +1311,11 @@ public:
             upstream_peer_.tp_size = pp_handshake_tp_size(up_hs.flags);
             upstream_peer_.flags = up_hs.flags;
             upstream_peer_.free_mem_bytes = up_hs.free_mem_bytes;
+            compute_mem_from_capacity(
+                pp_handshake_total_mem_bytes(up_hs.flags),
+                up_hs.free_mem_bytes,
+                upstream_peer_.gpu_mem_used_bytes,
+                upstream_peer_.gpu_mem_total_bytes);
             upstream_peer_.bw_gbps = up_hs.bw_gbps;
             upstream_peer_.endpoint = ep.empty() ? "upstream" : std::move(ep);
         }
@@ -1295,6 +1333,7 @@ public:
             if ((local_info_.flags & 0xFu) == 0u) {
                 local_info_.flags |= static_cast<uint32_t>(pp_detect_local_backend());
             }
+            local_info_.flags |= kPpHandshakeFlagAckChain;
         }
 
         const auto deadline = std::chrono::steady_clock::now() +
@@ -1370,6 +1409,11 @@ public:
             downstream_peer_.tp_size = pp_handshake_tp_size(ack.reserved);
             downstream_peer_.flags = ack.reserved;
             downstream_peer_.free_mem_bytes = ack.peer_free_mem_bytes;
+            compute_mem_from_capacity(
+                pp_handshake_total_mem_bytes(ack.reserved),
+                ack.peer_free_mem_bytes,
+                downstream_peer_.gpu_mem_used_bytes,
+                downstream_peer_.gpu_mem_total_bytes);
             downstream_peer_.bw_gbps = ack.peer_bw_gbps;
             downstream_peer_.endpoint = cfg_.next_host + ":" + std::to_string(cfg_.next_port);
 
@@ -1386,6 +1430,11 @@ public:
                 pi.tp_size = pp_handshake_tp_size(ci.flags);
                 pi.flags = ci.flags;
                 pi.free_mem_bytes = ci.free_mem_bytes;
+                compute_mem_from_capacity(
+                    pp_handshake_total_mem_bytes(ci.flags),
+                    ci.free_mem_bytes,
+                    pi.gpu_mem_used_bytes,
+                    pi.gpu_mem_total_bytes);
                 pi.bw_gbps = ci.bw_gbps;
                 pi.endpoint = "downstream";
                 downstream_chain_.push_back(std::move(pi));
@@ -1414,7 +1463,7 @@ public:
         return ok;
     }
 
-    bool recv_assign_layers_ack(PpAssignLayersAckHeader& out_ack, int timeout_ms_override = -1) {
+    bool recv_assign_layers_ack_chain(std::vector<PpAssignLayersAckHeader>& out_acks, int timeout_ms_override = -1) {
         if (downstream_fd_ == kInvalidSocket) {
             telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
             return false;
@@ -1424,12 +1473,39 @@ public:
         if (!recv_exact_timeout(downstream_fd_, &fh, sizeof(fh), tmo) ||
             fh.magic != kPpMagic || fh.version != kPpProtocolVersion ||
             fh.msg_type != (uint16_t)PpMsgType::PP_MSG_ASSIGN_LAYERS_ACK ||
-            fh.payload_bytes != sizeof(PpAssignLayersAckHeader) ||
-            !recv_exact_timeout(downstream_fd_, &out_ack, sizeof(out_ack), tmo)) {
+            fh.payload_bytes < sizeof(PpAssignLayersAckHeader) ||
+            fh.payload_bytes > kPpMaxPayloadBytes ||
+            (fh.payload_bytes % sizeof(PpAssignLayersAckHeader)) != 0u) {
+            telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+        const size_t count = fh.payload_bytes / sizeof(PpAssignLayersAckHeader);
+        out_acks.resize(count);
+        if (!recv_exact_timeout(downstream_fd_, out_acks.data(), fh.payload_bytes, tmo)) {
             telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
             return false;
         }
         return true;
+    }
+
+    bool recv_assign_layers_ack(PpAssignLayersAckHeader& out_ack, int timeout_ms_override = -1) {
+        std::vector<PpAssignLayersAckHeader> acks;
+        if (!recv_assign_layers_ack_chain(acks, timeout_ms_override) || acks.empty()) {
+            return false;
+        }
+        out_ack = acks[0];
+        return true;
+    }
+
+    bool send_assign_layers_ack_chain(const std::vector<PpAssignLayersAckHeader>& acks) {
+        if (upstream_fd_ == kInvalidSocket || acks.empty()) {
+            telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+        const uint32_t bytes = static_cast<uint32_t>(acks.size() * sizeof(PpAssignLayersAckHeader));
+        bool ok = send_frame(upstream_fd_, PpMsgType::PP_MSG_ASSIGN_LAYERS_ACK, acks.data(), bytes, cfg_.timeout_ms);
+        if (!ok) telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+        return ok;
     }
 
     bool send_assign_layers_ack(const PpAssignLayersAckHeader& ack) {
@@ -1531,9 +1607,20 @@ public:
 
         uint64_t mem_used = 0, mem_total = cfg_.total_mem_bytes;
         const bool local_ok = loader(out_local_assign.layer_start, out_local_assign.layer_end, mem_used, mem_total);
-        PpAssignLayersAckHeader ack{};
-        const bool ack_ok = recv_assign_layers_ack(ack);
-        return local_ok && ack_ok && ack.status == static_cast<uint32_t>(PpHandshakeStatus::Ok);
+        std::vector<PpAssignLayersAckHeader> acks;
+        const bool ack_ok = recv_assign_layers_ack_chain(acks) && !acks.empty();
+        const bool status_ok = ack_ok && acks[0].status == static_cast<uint32_t>(PpHandshakeStatus::Ok);
+        {
+            std::lock_guard<std::mutex> lk(peer_mu_);
+            if (local_ok && mem_total > 0u) {
+                local_gpu_mem_used_bytes_ = mem_used;
+                local_gpu_mem_total_bytes_ = mem_total;
+            }
+            if (status_ok) {
+                apply_downstream_mem_acks_locked(acks);
+            }
+        }
+        return local_ok && status_ok;
     }
 
     template <typename LoaderFn>
@@ -1614,10 +1701,22 @@ public:
         const bool local_ok = loader(mine.layer_start, mine.layer_end, mem_used, mem_total);
 
         bool down_ok = true;
+        std::vector<PpAssignLayersAckHeader> down_acks;
         if (forwarded) {
-            PpAssignLayersAckHeader down_ack{};
-            down_ok = recv_assign_layers_ack(down_ack) &&
-                      down_ack.status == static_cast<uint32_t>(PpHandshakeStatus::Ok);
+            down_ok = recv_assign_layers_ack_chain(down_acks) && !down_acks.empty() &&
+                      down_acks[0].status == static_cast<uint32_t>(PpHandshakeStatus::Ok);
+        }
+        bool up_supports_ack_chain = false;
+        {
+            std::lock_guard<std::mutex> lk(peer_mu_);
+            up_supports_ack_chain = (upstream_peer_.flags & kPpHandshakeFlagAckChain) != 0u;
+            if (local_ok && mem_total > 0u) {
+                local_gpu_mem_used_bytes_ = mem_used;
+                local_gpu_mem_total_bytes_ = mem_total;
+            }
+            if (forwarded && down_ok) {
+                apply_downstream_mem_acks_locked(down_acks);
+            }
         }
 
         PpAssignLayersAckHeader ack{};
@@ -1628,7 +1727,13 @@ public:
         ack.layer_end = mine.layer_end;
         ack.gpu_mem_used_bytes = mem_used;
         ack.gpu_mem_total_bytes = mem_total;
-        if (!send_assign_layers_ack(ack)) return false;
+        std::vector<PpAssignLayersAckHeader> ack_chain;
+        ack_chain.reserve(1u + (up_supports_ack_chain ? down_acks.size() : 0u));
+        ack_chain.push_back(ack);
+        if (up_supports_ack_chain && forwarded && down_ok) {
+            ack_chain.insert(ack_chain.end(), down_acks.begin(), down_acks.end());
+        }
+        if (!send_assign_layers_ack_chain(ack_chain)) return false;
         return local_ok && down_ok;
     }
 
@@ -2046,11 +2151,24 @@ public:
         if (!recv_exact_timeout(downstream_fd_, &fh, sizeof(fh), tmo) ||
             fh.magic != kPpMagic || fh.version != kPpProtocolVersion ||
             fh.msg_type != (uint16_t)PpMsgType::PP_MSG_HEARTBEAT_ACK ||
-            fh.payload_bytes != sizeof(ack) ||
+            fh.payload_bytes < sizeof(ack) ||
+            fh.payload_bytes > kPpMaxPayloadBytes ||
+            ((fh.payload_bytes - sizeof(ack)) % sizeof(PpStageMemReport)) != 0u ||
             !recv_exact_timeout(downstream_fd_, &ack, sizeof(ack), tmo) ||
             ack.seq != seq) {
             telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
             return false;
+        }
+        const size_t report_count = (fh.payload_bytes - sizeof(ack)) / sizeof(PpStageMemReport);
+        if (report_count > 0u) {
+            std::vector<PpStageMemReport> reports(report_count);
+            if (!recv_exact_timeout(downstream_fd_, reports.data(),
+                                    report_count * sizeof(PpStageMemReport), tmo)) {
+                telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+                return false;
+            }
+            std::lock_guard<std::mutex> lk(peer_mu_);
+            apply_downstream_mem_reports_locked(reports);
         }
         return true;
     }
@@ -2062,7 +2180,36 @@ public:
         ack.timestamp_us = (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(
                                std::chrono::steady_clock::now().time_since_epoch())
                                .count();
-        return send_frame(upstream_fd_, PpMsgType::PP_MSG_HEARTBEAT_ACK, &ack, sizeof(ack), cfg_.timeout_ms);
+        std::vector<PpStageMemReport> reports;
+        {
+            std::lock_guard<std::mutex> lk(peer_mu_);
+            if ((upstream_peer_.flags & kPpHandshakeFlagAckChain) != 0u) {
+                PpStageMemReport local_rep{};
+                if (local_gpu_mem_total_bytes_ > 0u) {
+                    local_rep.gpu_mem_used_bytes = local_gpu_mem_used_bytes_;
+                    local_rep.gpu_mem_total_bytes = local_gpu_mem_total_bytes_;
+                } else {
+                    uint64_t hs_total = pp_handshake_total_mem_bytes(local_info_.flags);
+                    if (hs_total == 0u) hs_total = cfg_.total_mem_bytes;
+                    const uint64_t hs_free =
+                        (local_info_.free_mem_bytes > 0u) ? local_info_.free_mem_bytes : cfg_.free_mem_bytes;
+                    compute_mem_from_capacity(hs_total, hs_free, local_rep.gpu_mem_used_bytes, local_rep.gpu_mem_total_bytes);
+                }
+                reports.push_back(local_rep);
+                for (const auto& dc : downstream_chain_) {
+                    reports.push_back(PpStageMemReport{dc.gpu_mem_used_bytes, dc.gpu_mem_total_bytes});
+                }
+            }
+        }
+        if (reports.empty()) {
+            return send_frame(upstream_fd_, PpMsgType::PP_MSG_HEARTBEAT_ACK, &ack, sizeof(ack), cfg_.timeout_ms);
+        }
+        const size_t extra_bytes = reports.size() * sizeof(PpStageMemReport);
+        std::vector<uint8_t> pkt(sizeof(ack) + extra_bytes);
+        std::memcpy(pkt.data(), &ack, sizeof(ack));
+        std::memcpy(pkt.data() + sizeof(ack), reports.data(), extra_bytes);
+        return send_frame(upstream_fd_, PpMsgType::PP_MSG_HEARTBEAT_ACK, pkt.data(),
+                          static_cast<uint32_t>(pkt.size()), cfg_.timeout_ms);
     }
 
     bool send_shutdown() {
@@ -2255,12 +2402,16 @@ public:
                     st = PpHandshakeStatus::InvalidRange;
                 }
                 bool down_ok = true;
+                std::vector<PpAssignLayersAckHeader> down_acks;
                 if (st == PpHandshakeStatus::Ok && cfg_.role == PpRole::Worker && chain.size() > 1u) {
                     std::vector<PpAssignLayersHeader> rest(chain.begin() + 1, chain.end());
-                    PpAssignLayersAckHeader down_ack{};
                     down_ok = send_assign_layers(rest) &&
-                              recv_assign_layers_ack(down_ack) &&
-                              down_ack.status == static_cast<uint32_t>(PpHandshakeStatus::Ok);
+                              recv_assign_layers_ack_chain(down_acks) && !down_acks.empty() &&
+                              down_acks[0].status == static_cast<uint32_t>(PpHandshakeStatus::Ok);
+                    if (down_ok) {
+                        std::lock_guard<std::mutex> lk(peer_mu_);
+                        apply_downstream_mem_acks_locked(down_acks);
+                    }
                 }
                 PpAssignLayersAckHeader ack{};
                 ack.status = (st == PpHandshakeStatus::Ok && down_ok)
@@ -2268,8 +2419,22 @@ public:
                     : static_cast<uint32_t>(PpHandshakeStatus::InvalidRange);
                 ack.layer_start = local_info_.layer_start;
                 ack.layer_end = local_info_.layer_end;
-                ack.gpu_mem_total_bytes = cfg_.total_mem_bytes;
-                if (!send_assign_layers_ack(ack)) return false;
+                bool up_supports_ack_chain = false;
+                {
+                    std::lock_guard<std::mutex> lk(peer_mu_);
+                    up_supports_ack_chain = (upstream_peer_.flags & kPpHandshakeFlagAckChain) != 0u;
+                    ack.gpu_mem_used_bytes = local_gpu_mem_used_bytes_;
+                    ack.gpu_mem_total_bytes = (local_gpu_mem_total_bytes_ > 0u)
+                        ? local_gpu_mem_total_bytes_
+                        : cfg_.total_mem_bytes;
+                }
+                std::vector<PpAssignLayersAckHeader> ack_chain;
+                ack_chain.reserve(1u + (up_supports_ack_chain ? down_acks.size() : 0u));
+                ack_chain.push_back(ack);
+                if (up_supports_ack_chain && down_ok && !down_acks.empty()) {
+                    ack_chain.insert(ack_chain.end(), down_acks.begin(), down_acks.end());
+                }
+                if (!send_assign_layers_ack_chain(ack_chain)) return false;
                 return (st == PpHandshakeStatus::Ok && down_ok);
             }
             case PpMsgType::PP_MSG_SHUTDOWN: {
@@ -2293,9 +2458,47 @@ private:
         uint32_t tp_size = 1;
         uint32_t flags = 0;
         uint64_t free_mem_bytes = 0;
+        uint64_t gpu_mem_used_bytes = 0;
+        uint64_t gpu_mem_total_bytes = 0;
         float bw_gbps = 0.0f;
         std::string endpoint;
     };
+
+    static void compute_mem_from_capacity(
+        uint64_t total_bytes, uint64_t free_bytes, uint64_t& out_used, uint64_t& out_total) {
+        out_total = total_bytes;
+        if (total_bytes > 0u) {
+            out_used = (total_bytes >= free_bytes) ? (total_bytes - free_bytes) : 0u;
+        } else {
+            out_used = 0u;
+        }
+    }
+
+    void apply_downstream_mem_acks_locked(const std::vector<PpAssignLayersAckHeader>& acks) {
+        for (size_t i = 0; i < acks.size() && i < downstream_chain_.size(); ++i) {
+            if (acks[i].gpu_mem_total_bytes > 0u) {
+                downstream_chain_[i].gpu_mem_used_bytes = acks[i].gpu_mem_used_bytes;
+                downstream_chain_[i].gpu_mem_total_bytes = acks[i].gpu_mem_total_bytes;
+            }
+        }
+        if (!acks.empty() && acks[0].gpu_mem_total_bytes > 0u) {
+            downstream_peer_.gpu_mem_used_bytes = acks[0].gpu_mem_used_bytes;
+            downstream_peer_.gpu_mem_total_bytes = acks[0].gpu_mem_total_bytes;
+        }
+    }
+
+    void apply_downstream_mem_reports_locked(const std::vector<PpStageMemReport>& reports) {
+        for (size_t i = 0; i < reports.size() && i < downstream_chain_.size(); ++i) {
+            if (reports[i].gpu_mem_total_bytes > 0u) {
+                downstream_chain_[i].gpu_mem_used_bytes = reports[i].gpu_mem_used_bytes;
+                downstream_chain_[i].gpu_mem_total_bytes = reports[i].gpu_mem_total_bytes;
+            }
+        }
+        if (!reports.empty() && reports[0].gpu_mem_total_bytes > 0u) {
+            downstream_peer_.gpu_mem_used_bytes = reports[0].gpu_mem_used_bytes;
+            downstream_peer_.gpu_mem_total_bytes = reports[0].gpu_mem_total_bytes;
+        }
+    }
 
     PpConfig cfg_;
     PpHandshakeInfo local_info_{};
@@ -2306,6 +2509,8 @@ private:
     PeerStageInfo upstream_peer_{};
     PeerStageInfo downstream_peer_{};
     std::vector<PeerStageInfo> downstream_chain_;
+    uint64_t local_gpu_mem_used_bytes_ = 0;
+    uint64_t local_gpu_mem_total_bytes_ = 0;
 
     socket_t listen_fd_ = kInvalidSocket;
     socket_t upstream_fd_ = kInvalidSocket;

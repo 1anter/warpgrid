@@ -324,6 +324,10 @@ tbody tr:hover{background:#f8fbfa}
           <span class="pill" id="pipeline-parallel-stages-badge">0/0 Ready</span>
         </div>
         <div class="stat-list" id="pipeline-parallel-totals-stats"></div>
+        <div id="pipeline-parallel-vram-wrap" style="margin-top:12px">
+          <div class="kpi-sub" id="pipeline-parallel-vram-label">Cluster GPU Memory: —</div>
+          <div class="bar-track"><div class="bar-fill" id="pipeline-parallel-vram-bar" style="width:0%"></div></div>
+        </div>
         <div tabindex="0" role="region" aria-label="Pipeline Parallel Stages" class="table-wrapper" style="margin-top:14px">
           <table>
             <thead>
@@ -333,6 +337,7 @@ tbody tr:hover{background:#f8fbfa}
                 <th>Backend</th>
                 <th>Layers</th>
                 <th>Status</th>
+                <th>VRAM</th>
                 <th>Handoffs</th>
                 <th>TX / RX</th>
                 <th>RTT EMA</th>
@@ -1254,14 +1259,30 @@ tbody tr:hover{background:#f8fbfa}
       : (ready + "/" + total + " Ready");
     badge.className = (fbStages > 0) ? "pill err" : (ready === total ? "pill" : "pill warn");
 
+    const usedBytes = num(t.cluster_gpu_mem_used_bytes);
+    const totalBytes = num(t.cluster_gpu_mem_total_bytes);
+    const vramPct = totalBytes > 0 ? Math.min(100, 100 * usedBytes / totalBytes) : 0;
+
     renderStatList("pipeline-parallel-totals-stats", [
       ["Stages Ready", fmtNum(ready, 0) + " / " + fmtNum(total, 0) + (fbStages > 0 ? (" · " + fmtNum(fbStages, 0) + " failover") : ""), true],
       ["Total Layers", fmtNum(t.total_layers, 0)],
+      ["Cluster GPU Memory", totalBytes > 0 ? (fmtBytes(usedBytes) + " / " + fmtBytes(totalBytes) + " (" + fmtNum(vramPct, 0) + "%)") : "—", true],
       ["Activation Handoffs", fmtNum(t.total_handoffs, 0)],
       ["Traffic (TX / RX)", fmtBytes(t.total_bytes_tx) + " / " + fmtBytes(t.total_bytes_rx), true],
       ["Stage RTT EMA", fmtNum(t.stage_rtt_ema_ms, 2) + " ms"],
       ["Failovers", fmtNum(t.total_fallbacks, 0)]
     ]);
+
+    const vramWrap = document.getElementById("pipeline-parallel-vram-wrap");
+    if (totalBytes > 0) {
+      vramWrap.style.display = "";
+      document.getElementById("pipeline-parallel-vram-label").textContent =
+        "Cluster GPU Memory: " + fmtBytes(usedBytes) + " / " + fmtBytes(totalBytes) + " (" + fmtNum(vramPct, 0) + "%)";
+      document.getElementById("pipeline-parallel-vram-bar").style.width = vramPct.toFixed(1) + "%";
+    } else {
+      vramWrap.style.display = "none";
+      document.getElementById("pipeline-parallel-vram-bar").style.width = "0%";
+    }
 
     const tbody = document.getElementById("pipeline-parallel-nodes-tbody");
     const ppNodes = Array.isArray(activePp.nodes) ? activePp.nodes : [];
@@ -1300,6 +1321,26 @@ tbody tr:hover{background:#f8fbfa}
       sPill.textContent = st;
       tdStatus.appendChild(sPill);
       tr.appendChild(tdStatus);
+
+      const tdMem = document.createElement("td");
+      const nu = num(n.gpu_mem_used_bytes);
+      const nt = num(n.gpu_mem_total_bytes);
+      if (nt > 0) {
+        const npct = Math.min(100, 100 * nu / nt);
+        const lbl = document.createElement("div");
+        lbl.textContent = fmtBytes(nu) + " / " + fmtBytes(nt) + " (" + fmtNum(npct, 0) + "%)";
+        const track = document.createElement("div");
+        track.className = "bar-track";
+        track.style.marginTop = "4px";
+        const fill = document.createElement("div");
+        fill.className = "bar-fill";
+        fill.style.width = npct.toFixed(1) + "%";
+        track.appendChild(fill);
+        tdMem.append(lbl, track);
+      } else {
+        tdMem.textContent = "—";
+      }
+      tr.appendChild(tdMem);
 
       const tdHandoffs = document.createElement("td");
       tdHandoffs.textContent = fmtNum(n.handoffs, 0);

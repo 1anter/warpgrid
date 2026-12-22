@@ -36227,6 +36227,373 @@ int main(int argc, char** argv) {
 
         t_tail.join();
     });
+    run_test("pp_comm_vram_telemetry_2stage_and_failover", []() {
+        constexpr uint64_t GiB = 1024ull * 1024ull * 1024ull;
+        const uint64_t digest = ink::compute_pp_model_digest("muse_glimmer", 1024, 16, 64, 52, 4, 2, 4);
+
+        ink::PpConfig tail_cfg;
+        tail_cfg.role = ink::PpRole::Tail;
+        tail_cfg.auto_layers = true;
+        tail_cfg.listen_host = "127.0.0.1";
+        tail_cfg.listen_port = 0;
+        tail_cfg.timeout_ms = 2000;
+        tail_cfg.free_mem_bytes = 100ull * GiB;
+        tail_cfg.total_mem_bytes = 128ull * GiB;
+        tail_cfg.bw_gbps = 273.0f;
+        tail_cfg.tp_size = 1u;
+
+        ink::PpComm tail(tail_cfg);
+        const int tail_port = tail.bind_listener();
+        EXPECT_TRUE(tail_port > 0);
+
+        ink::PpHandshakeInfo tail_hs{};
+        tail_hs.stage_rank = 1u;
+        tail_hs.world_size = 2u;
+        tail_hs.num_streams = 1u;
+        tail_hs.hidden_dim = 16u;
+        tail_hs.model_digest_u64 = digest;
+        tail_hs.layer_start = 0;
+        tail_hs.layer_end = -1;
+        tail_hs.num_hidden_layers = 52;
+        tail_hs.vocab_size = 1024u;
+        tail_hs.free_mem_bytes = tail_cfg.free_mem_bytes;
+        tail_hs.bw_gbps = tail_cfg.bw_gbps;
+        tail_hs.flags = ink::pp_encode_handshake_flags(
+            ink::PpBackendId::Rocm, true, tail_cfg.tp_size, tail_cfg.total_mem_bytes);
+
+        std::string tail_err;
+        std::thread tail_thread([&]() {
+            try {
+                tail.accept_upstream(tail_hs);
+                ink::PpAssignLayersHeader assigned{};
+                bool ok = tail.wait_and_apply_layer_assignment(
+                    assigned,
+                    [&](int, int, uint64_t& mem_used, uint64_t& mem_total) -> bool {
+                        mem_used = 12ull * GiB;
+                        mem_total = tail_cfg.total_mem_bytes;
+                        return true;
+                    });
+                if (!ok) tail_err = "tail assign failed";
+            } catch (const std::exception& e) {
+                tail_err = e.what();
+            }
+        });
+
+        ink::PpConfig head_cfg;
+        head_cfg.role = ink::PpRole::Head;
+        head_cfg.auto_layers = true;
+        head_cfg.next_host = "127.0.0.1";
+        head_cfg.next_port = tail_port;
+        head_cfg.timeout_ms = 2000;
+        head_cfg.free_mem_bytes = 200ull * GiB;
+        head_cfg.total_mem_bytes = 256ull * GiB;
+        head_cfg.bw_gbps = 546.0f;
+        head_cfg.tp_size = 2u;
+
+        ink::PpComm head(head_cfg);
+        ink::PpHandshakeInfo head_hs = tail_hs;
+        head_hs.stage_rank = 0u;
+        head_hs.free_mem_bytes = head_cfg.free_mem_bytes;
+        head_hs.bw_gbps = head_cfg.bw_gbps;
+        head_hs.flags = ink::pp_encode_handshake_flags(
+            ink::PpBackendId::Cuda, true, head_cfg.tp_size, head_cfg.total_mem_bytes);
+
+        head.connect_downstream(head_hs);
+        const auto hs_snap = head.snapshot_telemetry();
+        EXPECT_EQ(hs_snap.nodes.size(), (size_t)2);
+        EXPECT_EQ(hs_snap.nodes[0].gpu_mem_used_bytes, 56ull * GiB);
+        EXPECT_EQ(hs_snap.nodes[0].gpu_mem_total_bytes, 256ull * GiB);
+        EXPECT_EQ(hs_snap.nodes[1].gpu_mem_used_bytes, 28ull * GiB);
+        EXPECT_EQ(hs_snap.nodes[1].gpu_mem_total_bytes, 128ull * GiB);
+        EXPECT_EQ(hs_snap.totals.cluster_gpu_mem_used_bytes, 84ull * GiB);
+        EXPECT_EQ(hs_snap.totals.cluster_gpu_mem_total_bytes, 384ull * GiB);
+
+        ink::PpAssignLayersHeader head_assigned{};
+        EXPECT_TRUE(head.negotiate_auto_layer_assignment(
+            512ull * 1024ull * 1024ull,
+            head_assigned,
+            [&](int, int, uint64_t& mem_used, uint64_t& mem_total) -> bool {
+                mem_used = 24ull * GiB;
+                mem_total = head_cfg.total_mem_bytes;
+                return true;
+            }));
+        tail_thread.join();
+        EXPECT_EQ(tail_err, std::string(""));
+
+        const auto post_snap = head.snapshot_telemetry();
+        EXPECT_EQ(post_snap.nodes.size(), (size_t)2);
+        EXPECT_EQ(post_snap.nodes[0].gpu_mem_used_bytes, 24ull * GiB);
+        EXPECT_EQ(post_snap.nodes[0].gpu_mem_total_bytes, 256ull * GiB);
+        EXPECT_EQ(post_snap.nodes[1].gpu_mem_used_bytes, 12ull * GiB);
+        EXPECT_EQ(post_snap.nodes[1].gpu_mem_total_bytes, 128ull * GiB);
+        EXPECT_EQ(post_snap.totals.cluster_gpu_mem_used_bytes, 36ull * GiB);
+        EXPECT_EQ(post_snap.totals.cluster_gpu_mem_total_bytes, 384ull * GiB);
+
+        head.set_local_gpu_mem(30ull * GiB, 256ull * GiB);
+        const auto override_snap = head.snapshot_telemetry();
+        EXPECT_EQ(override_snap.nodes[0].gpu_mem_used_bytes, 30ull * GiB);
+        EXPECT_EQ(override_snap.nodes[0].gpu_mem_total_bytes, 256ull * GiB);
+        EXPECT_EQ(override_snap.totals.cluster_gpu_mem_used_bytes, 42ull * GiB);
+        EXPECT_EQ(override_snap.totals.cluster_gpu_mem_total_bytes, 384ull * GiB);
+
+        head.mark_failed_over();
+        const auto fb_snap = head.snapshot_telemetry();
+        EXPECT_EQ(fb_snap.nodes[0].status, std::string("READY"));
+        EXPECT_EQ(fb_snap.nodes[1].status, std::string("FAILOVER"));
+        EXPECT_EQ(fb_snap.totals.cluster_gpu_mem_used_bytes, 30ull * GiB);
+        EXPECT_EQ(fb_snap.totals.cluster_gpu_mem_total_bytes, 256ull * GiB);
+
+        ink::ServerMetrics m_tp("Muse-Glimmer-1.5", "cuda", 4, 4096, false, false, "v0.10.4");
+        m_tp.set_gpu_memory_sampler([](ink::GpuMemoryInfo& out) {
+            out.available = true;
+            out.vram_used_bytes = 15ull * GiB;
+            out.vram_total_bytes = 128ull * GiB;
+            return true;
+        });
+        m_tp.set_pipeline_parallel_sampler(ink::make_pipeline_parallel_status_sampler(&head));
+        auto j_tp = json::parse(m_tp.format_status_json());
+        EXPECT_EQ(static_cast<uint64_t>(j_tp["pipeline_parallel"]["nodes"].arr[0]["gpu_mem_used_bytes"].as_double()), 30ull * GiB);
+        EXPECT_EQ(static_cast<uint64_t>(j_tp["pipeline_parallel"]["nodes"].arr[0]["gpu_mem_total_bytes"].as_double()), 256ull * GiB);
+        EXPECT_EQ(static_cast<uint64_t>(j_tp["pipeline_parallel"]["totals"]["cluster_gpu_mem_total_bytes"].as_double()), 256ull * GiB);
+    });
+    run_test("pp_comm_vram_telemetry_explicit_layers_sync_barrier_refresh", []() {
+        constexpr uint64_t GiB = 1024ull * 1024ull * 1024ull;
+        const uint64_t digest = ink::compute_pp_model_digest("muse_glimmer", 512, 16, 64, 40, 4, 2, 4);
+
+        ink::PpConfig tail_cfg;
+        tail_cfg.role = ink::PpRole::Tail;
+        tail_cfg.layer_start = 20;
+        tail_cfg.layer_end = 39;
+        tail_cfg.listen_host = "127.0.0.1";
+        tail_cfg.listen_port = 0;
+        tail_cfg.timeout_ms = 2000;
+        tail_cfg.free_mem_bytes = 110ull * GiB;
+        tail_cfg.total_mem_bytes = 128ull * GiB;
+        ink::PpComm tail(tail_cfg);
+        const int tail_port = tail.bind_listener();
+        EXPECT_TRUE(tail_port > 0);
+
+        ink::PpHandshakeInfo tail_hs{};
+        tail_hs.stage_rank = 1u;
+        tail_hs.world_size = 2u;
+        tail_hs.num_streams = 1u;
+        tail_hs.hidden_dim = 16u;
+        tail_hs.model_digest_u64 = digest;
+        tail_hs.layer_start = 20;
+        tail_hs.layer_end = 39;
+        tail_hs.num_hidden_layers = 40;
+        tail_hs.vocab_size = 512u;
+        tail_hs.free_mem_bytes = tail_cfg.free_mem_bytes;
+        tail_hs.flags = ink::pp_encode_handshake_flags(ink::PpBackendId::Rocm, false, 1u, tail_cfg.total_mem_bytes);
+
+        std::string tail_err;
+        std::thread tail_thread([&]() {
+            try {
+                tail.accept_upstream(tail_hs);
+                tail.set_local_gpu_mem(44ull * GiB, 128ull * GiB);
+                if (!tail.sync_ready_barrier()) tail_err = "tail barrier failed";
+            } catch (const std::exception& e) {
+                tail_err = e.what();
+            }
+        });
+
+        ink::PpConfig head_cfg;
+        head_cfg.role = ink::PpRole::Head;
+        head_cfg.layer_start = 0;
+        head_cfg.layer_end = 19;
+        head_cfg.next_host = "127.0.0.1";
+        head_cfg.next_port = tail_port;
+        head_cfg.timeout_ms = 2000;
+        head_cfg.free_mem_bytes = 50ull * GiB;
+        head_cfg.total_mem_bytes = 64ull * GiB;
+        ink::PpComm head(head_cfg);
+
+        ink::PpHandshakeInfo head_hs = tail_hs;
+        head_hs.stage_rank = 0u;
+        head_hs.layer_start = 0;
+        head_hs.layer_end = 19;
+        head_hs.free_mem_bytes = head_cfg.free_mem_bytes;
+        head_hs.flags = ink::pp_encode_handshake_flags(ink::PpBackendId::Metal, false, 1u, head_cfg.total_mem_bytes);
+
+        head.connect_downstream(head_hs);
+        head.set_local_gpu_mem(26ull * GiB, 64ull * GiB);
+        EXPECT_TRUE(head.sync_ready_barrier());
+        tail_thread.join();
+        EXPECT_EQ(tail_err, std::string(""));
+
+        const auto snap = head.snapshot_telemetry();
+        EXPECT_EQ(snap.nodes.size(), (size_t)2);
+        EXPECT_EQ(snap.nodes[0].gpu_mem_used_bytes, 26ull * GiB);
+        EXPECT_EQ(snap.nodes[0].gpu_mem_total_bytes, 64ull * GiB);
+        EXPECT_EQ(snap.nodes[1].gpu_mem_used_bytes, 44ull * GiB);
+        EXPECT_EQ(snap.nodes[1].gpu_mem_total_bytes, 128ull * GiB);
+        EXPECT_EQ(snap.totals.cluster_gpu_mem_used_bytes, 70ull * GiB);
+        EXPECT_EQ(snap.totals.cluster_gpu_mem_total_bytes, 192ull * GiB);
+    });
+    run_test("pp_comm_vram_telemetry_3stage_post_load_and_status_json", []() {
+        constexpr uint64_t GiB = 1024ull * 1024ull * 1024ull;
+        const uint64_t digest = ink::compute_pp_model_digest("muse_glimmer", 512, 16, 64, 52, 4, 2, 4);
+
+        ink::PpConfig tail_cfg;
+        tail_cfg.role = ink::PpRole::Tail;
+        tail_cfg.auto_layers = true;
+        tail_cfg.listen_host = "127.0.0.1";
+        tail_cfg.listen_port = 0;
+        tail_cfg.timeout_ms = 2000;
+        tail_cfg.free_mem_bytes = 80ull * GiB;
+        tail_cfg.total_mem_bytes = 96ull * GiB;
+        tail_cfg.bw_gbps = 273.0f;
+        tail_cfg.tp_size = 1u;
+
+        ink::PpComm tail(tail_cfg);
+        const int tail_port = tail.bind_listener();
+        EXPECT_TRUE(tail_port > 0);
+
+        ink::PpConfig worker_cfg;
+        worker_cfg.role = ink::PpRole::Worker;
+        worker_cfg.auto_layers = true;
+        worker_cfg.listen_host = "127.0.0.1";
+        worker_cfg.listen_port = 0;
+        worker_cfg.next_host = "127.0.0.1";
+        worker_cfg.next_port = tail_port;
+        worker_cfg.timeout_ms = 2000;
+        worker_cfg.free_mem_bytes = 80ull * GiB;
+        worker_cfg.total_mem_bytes = 128ull * GiB;
+        worker_cfg.bw_gbps = 546.0f;
+        worker_cfg.tp_size = 2u;
+
+        ink::PpComm worker(worker_cfg);
+        const int worker_port = worker.bind_listener();
+        EXPECT_TRUE(worker_port > 0);
+
+        auto make_hs = [&](uint16_t rank, uint16_t world, ink::PpBackendId be, const ink::PpConfig& c) {
+            ink::PpHandshakeInfo hs{};
+            hs.stage_rank = rank;
+            hs.world_size = world;
+            hs.num_streams = 1u;
+            hs.hidden_dim = 16u;
+            hs.model_digest_u64 = digest;
+            hs.layer_start = 0;
+            hs.layer_end = -1;
+            hs.num_hidden_layers = 52;
+            hs.vocab_size = 512u;
+            hs.free_mem_bytes = c.free_mem_bytes;
+            hs.bw_gbps = c.bw_gbps;
+            hs.flags = ink::pp_encode_handshake_flags(be, true, c.tp_size, c.total_mem_bytes);
+            return hs;
+        };
+
+        std::string tail_err, worker_err;
+        std::thread tail_thread([&]() {
+            try {
+                tail.accept_upstream(make_hs(2u, 3u, ink::PpBackendId::Rocm, tail_cfg));
+                ink::PpAssignLayersHeader ah{};
+                if (!tail.wait_and_apply_layer_assignment(
+                        ah,
+                        [&](int, int, uint64_t& used, uint64_t& tot) -> bool {
+                            used = 14ull * GiB;
+                            tot = tail_cfg.total_mem_bytes;
+                            return true;
+                        })) {
+                    tail_err = "tail assign failed";
+                }
+            } catch (const std::exception& e) {
+                tail_err = e.what();
+            }
+        });
+
+        std::thread worker_thread([&]() {
+            try {
+                auto whs = make_hs(1u, 3u, ink::PpBackendId::Cuda, worker_cfg);
+                worker.connect_downstream(whs);
+                worker.accept_upstream(whs);
+                ink::PpAssignLayersHeader ah{};
+                if (!worker.wait_and_apply_layer_assignment(
+                        ah,
+                        [&](int, int, uint64_t& used, uint64_t& tot) -> bool {
+                            used = 28ull * GiB;
+                            tot = worker_cfg.total_mem_bytes;
+                            return true;
+                        })) {
+                    worker_err = "worker assign failed";
+                }
+            } catch (const std::exception& e) {
+                worker_err = e.what();
+            }
+        });
+
+        ink::PpConfig head_cfg;
+        head_cfg.role = ink::PpRole::Head;
+        head_cfg.auto_layers = true;
+        head_cfg.next_host = "127.0.0.1";
+        head_cfg.next_port = worker_port;
+        head_cfg.timeout_ms = 2000;
+        head_cfg.free_mem_bytes = 10ull * GiB;
+        head_cfg.total_mem_bytes = 16ull * GiB;
+        head_cfg.bw_gbps = 576.0f;
+        head_cfg.tp_size = 1u;
+
+        ink::PpComm head(head_cfg);
+        head.connect_downstream(make_hs(0u, 3u, ink::PpBackendId::Metal, head_cfg));
+        ink::PpAssignLayersHeader head_ah{};
+        EXPECT_TRUE(head.negotiate_auto_layer_assignment(
+            1ull * GiB,
+            head_ah,
+            [&](int, int, uint64_t& used, uint64_t& tot) -> bool {
+                used = 10ull * GiB;
+                tot = head_cfg.total_mem_bytes;
+                return true;
+            }));
+
+        worker_thread.join();
+        tail_thread.join();
+        EXPECT_EQ(worker_err, std::string(""));
+        EXPECT_EQ(tail_err, std::string(""));
+
+        const auto snap = head.snapshot_telemetry();
+        EXPECT_EQ(snap.nodes.size(), (size_t)3);
+        EXPECT_EQ(snap.nodes[0].gpu_mem_used_bytes, 10ull * GiB);
+        EXPECT_EQ(snap.nodes[0].gpu_mem_total_bytes, 16ull * GiB);
+        EXPECT_EQ(snap.nodes[1].gpu_mem_used_bytes, 28ull * GiB);
+        EXPECT_EQ(snap.nodes[1].gpu_mem_total_bytes, 128ull * GiB);
+        EXPECT_EQ(snap.nodes[2].gpu_mem_used_bytes, 14ull * GiB);
+        EXPECT_EQ(snap.nodes[2].gpu_mem_total_bytes, 96ull * GiB);
+        EXPECT_EQ(snap.totals.cluster_gpu_mem_used_bytes, 52ull * GiB);
+        EXPECT_EQ(snap.totals.cluster_gpu_mem_total_bytes, 240ull * GiB);
+
+        ink::ServerMetrics m("Muse-Glimmer-1.5", "metal", 4, 4096, false, false, "v0.10.4");
+        m.set_gpu_memory_sampler([](ink::GpuMemoryInfo& out) {
+            out.available = true;
+            out.vram_used_bytes = 12ull * GiB;
+            out.vram_total_bytes = 16ull * GiB;
+            return true;
+        });
+        m.set_pipeline_parallel_sampler(ink::make_pipeline_parallel_status_sampler(&head));
+
+        auto j = json::parse(m.format_status_json());
+        EXPECT_TRUE(j.obj.count("pipeline_parallel") == 1);
+        const auto& pp = j["pipeline_parallel"];
+        EXPECT_EQ(static_cast<uint64_t>(pp["totals"]["cluster_gpu_mem_used_bytes"].as_double()), 54ull * GiB);
+        EXPECT_EQ(static_cast<uint64_t>(pp["totals"]["cluster_gpu_mem_total_bytes"].as_double()), 240ull * GiB);
+        EXPECT_EQ(pp["nodes"].arr.size(), (size_t)3);
+        EXPECT_EQ(static_cast<uint64_t>(pp["nodes"].arr[0]["gpu_mem_used_bytes"].as_double()), 12ull * GiB);
+        EXPECT_EQ(static_cast<uint64_t>(pp["nodes"].arr[0]["gpu_mem_total_bytes"].as_double()), 16ull * GiB);
+        EXPECT_EQ(static_cast<uint64_t>(pp["nodes"].arr[1]["gpu_mem_used_bytes"].as_double()), 28ull * GiB);
+        EXPECT_EQ(static_cast<uint64_t>(pp["nodes"].arr[1]["gpu_mem_total_bytes"].as_double()), 128ull * GiB);
+        EXPECT_EQ(static_cast<uint64_t>(pp["nodes"].arr[2]["gpu_mem_used_bytes"].as_double()), 14ull * GiB);
+        EXPECT_EQ(static_cast<uint64_t>(pp["nodes"].arr[2]["gpu_mem_total_bytes"].as_double()), 96ull * GiB);
+
+        const std::string html(ink::kDashboardHtml);
+        EXPECT_TRUE(html.find("id=\"pipeline-parallel-vram-wrap\"") != std::string::npos);
+        EXPECT_TRUE(html.find("id=\"pipeline-parallel-vram-label\"") != std::string::npos);
+        EXPECT_TRUE(html.find("id=\"pipeline-parallel-vram-bar\"") != std::string::npos);
+        EXPECT_TRUE(html.find("<th>VRAM</th>") != std::string::npos);
+        EXPECT_TRUE(html.find("Cluster GPU Memory") != std::string::npos);
+        const size_t pp_fn = html.find("function renderPipelineParallel(");
+        EXPECT_TRUE(pp_fn != std::string::npos);
+        EXPECT_TRUE(html.find("cluster_gpu_mem_used_bytes", pp_fn) != std::string::npos);
+        EXPECT_TRUE(html.find("gpu_mem_used_bytes", pp_fn) != std::string::npos);
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }
