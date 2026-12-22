@@ -1,4 +1,5 @@
 #include "models/nemochonk/rocm/model.hpp"
+#include "models/nemochonk/mtp_shortlist.hpp"
 #include "dflash2/rocm/kernels.hpp"
 #include "exl3_format.hpp"
 #include "exl3_math.hpp"
@@ -1395,12 +1396,44 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
     }
 
     if (will_load_mtp) {
+        NemoChonkEagle3Overlay e3_ov;
+        if (!eagle3_path.empty()) {
+            e3_ov.open(eagle3_path);
+            fprintf(stderr, "[warpgrid] NemoChonk ROCm EAGLE3 overlay: %s\n", eagle3_path.c_str());
+        }
+        auto up_mtp_bf16 = [&](const std::string& ov_key, const std::string& base_key) {
+            std::string k;
+            const SafetensorsFile* src = e3_ov.resolve_tensor(mst, ov_key, base_key, k);
+            return upload_bf16_from_tensor(*src, k);
+        };
+        auto up_mtp_rows = [&](const std::string& ov_base, const std::string& base_name,
+                               int rows, int cols, int rs, int rc, bool allow_fp8 = true) {
+            std::string b;
+            const SafetensorsFile* src = e3_ov.resolve_linear(mst, ov_base, base_name, b);
+            return upload_linear_rows(*src, b, rows, cols, rs, rc, allow_fp8);
+        };
+        auto up_mtp_cols = [&](const std::string& ov_base, const std::string& base_name,
+                               int rows, int cols, int cs, int cc, bool allow_fp8 = true) {
+            std::string b;
+            const SafetensorsFile* src = e3_ov.resolve_linear(mst, ov_base, base_name, b);
+            return upload_linear_cols(*src, b, rows, cols, cs, cc, allow_fp8);
+        };
+
         mtp.loaded = true;
         draft_k = std::min(draft_k, kMaxVerifyT - 1);
-        mtp.norm_e = upload_bf16_from_tensor(mst, mtp_is_hf ? "mtp.pre_fc_norm_embedding.weight" : "mtp_norm_e.weight");
-        mtp.norm_h = upload_bf16_from_tensor(mst, mtp_is_hf ? "mtp.pre_fc_norm_hidden.weight" : "mtp_norm_h.weight");
-        mtp.norm_out = upload_bf16_from_tensor(mst, mtp_is_hf ? "mtp.norm.weight" : "mtp_norm.weight");
-        mtp.mtp_linear = upload_linear_rows(mst, mtp_is_hf ? "mtp.fc" : "mtp_linear", D, 2 * D, 0, D);
+        mtp.norm_e = up_mtp_bf16("mtp_norm_e.weight", mtp_is_hf ? "mtp.pre_fc_norm_embedding.weight" : "mtp_norm_e.weight");
+        mtp.norm_h = up_mtp_bf16("mtp_norm_h.weight", mtp_is_hf ? "mtp.pre_fc_norm_hidden.weight" : "mtp_norm_h.weight");
+        mtp.norm_out = up_mtp_bf16("mtp_norm.weight", mtp_is_hf ? "mtp.norm.weight" : "mtp_norm.weight");
+        mtp.mtp_linear = up_mtp_rows("mtp_linear", mtp_is_hf ? "mtp.fc" : "mtp_linear", D, 2 * D, 0, D);
+
+        const SafetensorsFile* tap_st = nullptr;
+        if (e3_ov.has_3tap(mst, tap_st)) {
+            NemoChonkEagle3Overlay::validate_3tap_shape(*tap_st, D);
+            mtp.fc_3tap = upload_linear_rows(*tap_st, "mtp_fc_3tap", D, 3 * D, 0, D);
+            mtp.has_3tap = true;
+            fprintf(stderr, "[warpgrid] NemoChonk ROCm EAGLE3 3-Tap loaded: mtp_fc_3tap [%d x %d] (blocks {%d, %d, final})\n",
+                    D, 3 * D, kNemoChonkEagle3TapBlock0, kNemoChonkEagle3TapBlock1);
+        }
 
         auto& ml = mtp.layer;
         ml.spec.mixer = NemoChonkMixerType::DSA;
@@ -1409,36 +1442,37 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
         ml.spec.moe_idx = cfg.num_moe_blocks;
 
         std::string mp = mtp_is_hf ? "mtp.layers.0" : "mtp_layers.0";
-        ml.attn_norm = upload_bf16_from_tensor(mst, mp + ".attention_norm.weight");
+        ml.attn_norm = up_mtp_bf16("mtp_layers.0.attention_norm.weight", mp + ".attention_norm.weight");
         std::string ap = mtp_is_hf ? (mp + ".mixer") : (mp + ".attention");
-        ml.wq = upload_linear_rows(mst, mtp_is_hf ? (ap + ".q_proj") : (ap + ".wq"), cfg.n_heads * cfg.head_dim, D, 0, dsa_q_dim_loc);
-        ml.wk = upload_linear_rows(mst, mtp_is_hf ? (ap + ".k_proj") : (ap + ".wk"), dsa_kv_dim, D, 0, dsa_kv_dim);
-        ml.wv = upload_linear_rows(mst, mtp_is_hf ? (ap + ".v_proj") : (ap + ".wv"), dsa_kv_dim, D, 0, dsa_kv_dim);
-        ml.wo = upload_linear_cols(mst, mtp_is_hf ? (ap + ".o_proj") : (ap + ".wo"), D, cfg.n_heads * cfg.head_dim, 0, dsa_q_dim_loc);
+        ml.wq = up_mtp_rows("mtp_layers.0.attention.wq", mtp_is_hf ? (ap + ".q_proj") : (ap + ".wq"), cfg.n_heads * cfg.head_dim, D, 0, dsa_q_dim_loc);
+        ml.wk = up_mtp_rows("mtp_layers.0.attention.wk", mtp_is_hf ? (ap + ".k_proj") : (ap + ".wk"), dsa_kv_dim, D, 0, dsa_kv_dim);
+        ml.wv = up_mtp_rows("mtp_layers.0.attention.wv", mtp_is_hf ? (ap + ".v_proj") : (ap + ".wv"), dsa_kv_dim, D, 0, dsa_kv_dim);
+        ml.wo = up_mtp_cols("mtp_layers.0.attention.wo", mtp_is_hf ? (ap + ".o_proj") : (ap + ".wo"), D, cfg.n_heads * cfg.head_dim, 0, dsa_q_dim_loc);
 
         std::string ip = mtp_is_hf ? (ap + ".indexer_") : (ap + ".indexer.");
-        ml.idx_q_norm_w = upload_bf16_from_tensor(mst, ip + "q_input_norm.weight");
-        ml.idx_q_norm_b = upload_bf16_from_tensor(mst, ip + "q_input_norm.bias");
-        ml.idx_wq_b = upload_linear_rows(mst, ip + "wq_b", cfg.mtp.dsa_n_heads * cfg.mtp.dsa_head_dim, D, 0, cfg.mtp.dsa_n_heads * cfg.mtp.dsa_head_dim);
-        ml.idx_wk = upload_linear_rows(mst, ip + "wk", cfg.mtp.dsa_head_dim, D, 0, cfg.mtp.dsa_head_dim, false);
-        ml.idx_weights_proj = upload_linear_rows(mst, ip + "weights_proj", cfg.mtp.dsa_n_heads, D, 0, cfg.mtp.dsa_n_heads, false);
-        ml.idx_k_norm_w = upload_bf16_from_tensor(mst, ip + "k_norm.weight");
-        ml.idx_k_norm_b = upload_bf16_from_tensor(mst, ip + "k_norm.bias");
+        ml.idx_q_norm_w = up_mtp_bf16("mtp_layers.0.attention.indexer.q_input_norm.weight", ip + "q_input_norm.weight");
+        ml.idx_q_norm_b = up_mtp_bf16("mtp_layers.0.attention.indexer.q_input_norm.bias", ip + "q_input_norm.bias");
+        ml.idx_wq_b = up_mtp_rows("mtp_layers.0.attention.indexer.wq_b", ip + "wq_b", cfg.mtp.dsa_n_heads * cfg.mtp.dsa_head_dim, D, 0, cfg.mtp.dsa_n_heads * cfg.mtp.dsa_head_dim);
+        ml.idx_wk = up_mtp_rows("mtp_layers.0.attention.indexer.wk", ip + "wk", cfg.mtp.dsa_head_dim, D, 0, cfg.mtp.dsa_head_dim, false);
+        ml.idx_weights_proj = up_mtp_rows("mtp_layers.0.attention.indexer.weights_proj", ip + "weights_proj", cfg.mtp.dsa_n_heads, D, 0, cfg.mtp.dsa_n_heads, false);
+        ml.idx_k_norm_w = up_mtp_bf16("mtp_layers.0.attention.indexer.k_norm.weight", ip + "k_norm.weight");
+        ml.idx_k_norm_b = up_mtp_bf16("mtp_layers.0.attention.indexer.k_norm.bias", ip + "k_norm.bias");
 
-        ml.ffn_norm = upload_bf16_from_tensor(mst, mp + ".ffn_norm.weight");
+        ml.ffn_norm = up_mtp_bf16("mtp_layers.0.ffn_norm.weight", mp + ".ffn_norm.weight");
         std::string mfp = mtp_is_hf ? (mp + ".ffn") : mp;
-        if (mst.has(mfp + ".shortcut_moe_pre_norm.weight")) {
-            ml.sc_norm = upload_bf16_from_tensor(mst, mfp + ".shortcut_moe_pre_norm.weight");
+        if ((e3_ov.active() && e3_ov.st.has("mtp_layers.0.shortcut_moe_pre_norm.weight")) ||
+            mst.has(mfp + ".shortcut_moe_pre_norm.weight")) {
+            ml.sc_norm = up_mtp_bf16("mtp_layers.0.shortcut_moe_pre_norm.weight", mfp + ".shortcut_moe_pre_norm.weight");
         }
-        ml.gate_w = upload_bf16_from_tensor(mst, mfp + ".gate.weight");
+        ml.gate_w = up_mtp_bf16("mtp_layers.0.gate.weight", mfp + ".gate.weight");
         if (mst.has(mfp + ".router_biases")) {
             ml.router_biases = upload_f32_from_tensor(mst, mfp + ".router_biases");
         }
-        ml.down_proj = upload_linear_rows(mst, mfp + ".routed_expert_down_proj", cfg.moe.expert_latent_dim, D, 0, cfg.moe.expert_latent_dim);
-        ml.routed_norm = upload_bf16_from_tensor(mst, mfp + ".routed_expert_norm.weight");
-        ml.up_proj = upload_linear_rows(mst, mfp + ".routed_expert_up_proj", D, cfg.moe.expert_latent_dim, 0, D);
-        ml.shared_w1 = upload_linear_rows(mst, mtp_is_hf ? (mfp + ".shared_w1") : (mfp + ".shared_experts.w1"), cfg.moe.expert_hidden_dim, D, 0, tp_plan.shared_i_local);
-        ml.shared_w2 = upload_linear_cols(mst, mtp_is_hf ? (mfp + ".shared_w2") : (mfp + ".shared_experts.w2"), D, cfg.moe.expert_hidden_dim, 0, tp_plan.shared_i_local);
+        ml.down_proj = up_mtp_rows("mtp_layers.0.routed_expert_down_proj", mfp + ".routed_expert_down_proj", cfg.moe.expert_latent_dim, D, 0, cfg.moe.expert_latent_dim);
+        ml.routed_norm = up_mtp_bf16("mtp_layers.0.routed_expert_norm.weight", mfp + ".routed_expert_norm.weight");
+        ml.up_proj = up_mtp_rows("mtp_layers.0.routed_expert_up_proj", mfp + ".routed_expert_up_proj", D, cfg.moe.expert_latent_dim, 0, D);
+        ml.shared_w1 = up_mtp_rows("mtp_layers.0.shared_experts.w1", mtp_is_hf ? (mfp + ".shared_w1") : (mfp + ".shared_experts.w1"), cfg.moe.expert_hidden_dim, D, 0, tp_plan.shared_i_local);
+        ml.shared_w2 = up_mtp_cols("mtp_layers.0.shared_experts.w2", mtp_is_hf ? (mfp + ".shared_w2") : (mfp + ".shared_experts.w2"), D, cfg.moe.expert_hidden_dim, 0, tp_plan.shared_i_local);
         mtp.num_experts = mtp_ep.num_experts;
         mtp.e_start = mtp_ep.e_start;
         mtp.e_count = mtp_ep.e_count;
@@ -1449,6 +1483,7 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
         }, mtp.e_start, mtp.e_count, mtp_cold_plan);
         if (draft_nvfp4) {
             maybe_quantize_mtp_mxfp4(mtp.mtp_linear);
+            if (mtp.has_3tap) maybe_quantize_mtp_mxfp4(mtp.fc_3tap);
             maybe_quantize_mtp_mxfp4(ml.wq);
             maybe_quantize_mtp_mxfp4(ml.wk);
             maybe_quantize_mtp_mxfp4(ml.wv);
@@ -1458,6 +1493,57 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
             maybe_quantize_mtp_mxfp4(ml.down_proj);
             maybe_quantize_mtp_mxfp4(ml.up_proj);
             nc_hip_check(hipStreamSynchronize(stream), "mtp_mxfp4_sync");
+        }
+
+        const int dv = nemochonk_resolve_mtp_draft_vocab(cfg.vocab_size, mtp_draft_vocab);
+        if (dv > 0) {
+            auto ids = nemochonk_build_mtp_shortlist_ids(cfg.vocab_size, dv);
+            auto& dh = mtp.draft_head;
+            dh.rows = dv;
+            dh.cols = D;
+            dh.is_identity = nemochonk_is_identity_shortlist(ids);
+            if (!dh.is_identity) {
+                dh.d_row_to_vocab = reinterpret_cast<int32_t*>(gpu_alloc((size_t)dv * sizeof(int32_t)));
+                nc_hip_check(hipMemcpy(dh.d_row_to_vocab, ids.data(), (size_t)dv * sizeof(int32_t), hipMemcpyHostToDevice), "mtp_dh_ids");
+            }
+            if (lm_head.is_exl3() && dh.is_identity) {
+                const uint32_t bx2 = lm_head.exl3_bits_x2;
+                const size_t tile_bytes = (size_t)exl3_tile_bytes(bx2);
+                const size_t tk_cnt = (size_t)(D / 16);
+                const size_t full_row_b = (size_t)(cfg.vocab_size / 16) * tile_bytes;
+                const size_t hot_row_b = (size_t)(dv / 16) * tile_bytes;
+                dh.exl3_hot = NemoChonkLinearWeight{};
+                dh.exl3_hot.rows = dv;
+                dh.exl3_hot.cols = D;
+                dh.exl3_hot.exl3_bits_x2 = bx2;
+                dh.exl3_hot.exl3_suh = lm_head.exl3_suh;
+                dh.exl3_hot.exl3_svh = reinterpret_cast<uint16_t*>(gpu_alloc((size_t)dv * sizeof(uint16_t)));
+                nc_hip_check(hipMemcpy(dh.exl3_hot.exl3_svh, lm_head.exl3_svh, (size_t)dv * sizeof(uint16_t), hipMemcpyDeviceToDevice), "mtp_dh_svh");
+                dh.exl3_hot.exl3_trellis = reinterpret_cast<uint8_t*>(gpu_alloc(tk_cnt * hot_row_b));
+                nc_hip_check(hipMemcpy2D(
+                    dh.exl3_hot.exl3_trellis, hot_row_b,
+                    lm_head.exl3_trellis, full_row_b,
+                    hot_row_b, tk_cnt, hipMemcpyDeviceToDevice), "mtp_dh_t2d");
+                fprintf(stderr, "[warpgrid] NemoChonk ROCm MTP draft shortlist LM head: %d / %d rows (EXL3, %.1f MB)\n",
+                        dv, cfg.vocab_size, static_cast<double>(tk_cnt * hot_row_b) / (1024.0 * 1024.0));
+            } else if (st.has(lm_head_base + ".weight")) {
+                std::vector<uint8_t> h_q4;
+                std::vector<uint16_t> h_sc;
+                if (nemochonk_build_q4_draft_head_host(st, lm_head_base, D, ids, dh.is_identity, h_q4, h_sc)) {
+                    const size_t q4_bytes = h_q4.size();
+                    const size_t sc_bytes = h_sc.size() * sizeof(uint16_t);
+                    dh.d_q4_w = reinterpret_cast<uint8_t*>(gpu_alloc(q4_bytes));
+                    dh.d_q4_sc = reinterpret_cast<uint16_t*>(gpu_alloc(sc_bytes));
+                    nc_hip_check(hipMemcpy(dh.d_q4_w, h_q4.data(), q4_bytes, hipMemcpyHostToDevice), "mtp_dh_q4");
+                    nc_hip_check(hipMemcpy(dh.d_q4_sc, h_sc.data(), sc_bytes, hipMemcpyHostToDevice), "mtp_dh_sc");
+                    fprintf(stderr, "[warpgrid] NemoChonk ROCm MTP draft shortlist LM head: %d / %d rows (Q4_0, %.1f MB)\n",
+                            dv, cfg.vocab_size, static_cast<double>(q4_bytes + sc_bytes) / (1024.0 * 1024.0));
+                } else {
+                    dh = NemoChonkMtpDraftHead{};
+                }
+            } else {
+                dh = NemoChonkMtpDraftHead{};
+            }
         }
     }
     if (has_ext_mtp) ext_mtp_st.close_all();
@@ -1685,6 +1771,11 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
         d_mtp_h = reinterpret_cast<__hip_bfloat16*>(gpu_alloc((size_t)Tmax * (size_t)D * sizeof(__hip_bfloat16)));
         d_mtp_eh = reinterpret_cast<__hip_bfloat16*>(gpu_alloc((size_t)Tmax * 2 * (size_t)D * sizeof(__hip_bfloat16)));
         d_mtp_res = reinterpret_cast<__hip_bfloat16*>(gpu_alloc((size_t)Tmax * (size_t)D * sizeof(__hip_bfloat16)));
+        if (mtp.has_3tap) {
+            d_e3_taps = reinterpret_cast<__hip_bfloat16*>(gpu_alloc((size_t)Tmax * 3u * (size_t)D * sizeof(__hip_bfloat16)));
+            d_e3_hcat = reinterpret_cast<__hip_bfloat16*>(gpu_alloc((size_t)Tmax * 3u * (size_t)D * sizeof(__hip_bfloat16)));
+            d_e3_delta = reinterpret_cast<__hip_bfloat16*>(gpu_alloc((size_t)Tmax * (size_t)D * sizeof(__hip_bfloat16)));
+        }
         d_mtp_tok = reinterpret_cast<int32_t*>(gpu_alloc((size_t)kMaxVerifyT * sizeof(int32_t)));
         d_chain_acc = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t)));
         d_chain_emitted = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t)));
@@ -2864,6 +2955,48 @@ void NemoChonkModel::lm_head_proj(int T, const __hip_bfloat16* x, float* y) {
     linear_bf16_to_f32(T, x, lm_head.bf16, y, lm_head.rows, lm_head.cols);
 }
 
+void NemoChonkModel::mtp_draft_lm_head_proj(int T, const __hip_bfloat16* x, float* y) {
+    const auto& dh = mtp.draft_head;
+    if (dh.rows > 0) {
+        if (dh.d_q4_w != nullptr) {
+            launch_nemochonk_q4_linear_f32(x, dh.d_q4_w, dh.d_q4_sc, y, T, dh.rows, dh.cols, stream);
+            return;
+        }
+        if (dh.exl3_hot.is_exl3()) {
+            rocm_exl3::launch_hadamard128_pre_bf16_to_f16(
+                reinterpret_cast<const uint16_t*>(x), dh.exl3_hot.exl3_suh, d_exl3_xh_f16,
+                (uint32_t)T, (uint32_t)dh.exl3_hot.cols, stream);
+            rocm_exl3::launch_exl3_gemv_from_xh_f16(
+                d_exl3_xh_f16, dh.exl3_hot.exl3_trellis, dh.exl3_hot.exl3_svh, y,
+                (uint32_t)T, (uint32_t)dh.exl3_hot.rows, (uint32_t)dh.exl3_hot.cols, dh.exl3_hot.exl3_bits_x2, stream, false, false);
+            return;
+        }
+    }
+    lm_head_proj(T, x, y);
+}
+
+void NemoChonkModel::run_mtp_draft_argmax(const __hip_bfloat16* x, int32_t* d_out_tok) {
+    const auto& dh = mtp.draft_head;
+    if (dh.rows > 0) {
+        mtp_draft_lm_head_proj(1, x, d_logits_local);
+        launch_nemochonk_argmax_f32(d_logits_local, d_out_tok, dh.rows, stream);
+        if (!dh.is_identity && dh.d_row_to_vocab != nullptr) {
+            launch_nemochonk_map_ids_i32(d_out_tok, dh.d_row_to_vocab, 1, stream);
+        }
+        return;
+    }
+    lm_head_proj(1, x, d_logits_local);
+    launch_nemochonk_argmax_f32(d_logits_local, d_out_tok, cfg.vocab_size, stream);
+}
+
+void NemoChonkModel::run_eagle3_fuse_in_place(int T, __hip_bfloat16* d_h, const __hip_bfloat16* taps_base) {
+    if (!mtp.has_3tap || d_e3_taps == nullptr || T <= 0) return;
+    const __hip_bfloat16* src_taps = (taps_base != nullptr) ? taps_base : d_e3_taps;
+    launch_nemochonk_eagle3_build_hcat_bf16(src_taps, d_h, d_e3_hcat, T, cfg.dim, cfg.norm_eps, stream);
+    linear_proj(T, d_e3_hcat, mtp.fc_3tap, d_e3_delta);
+    launch_nemochonk_residual_add_bf16(d_h, d_e3_delta, nullptr, T * cfg.dim, stream);
+}
+
 void NemoChonkModel::run_forward_chunk(
     int T,
     int start_pos,
@@ -2908,6 +3041,13 @@ void NemoChonkModel::run_forward_chunk(
             }
         } else {
             launch_nemochonk_wide_residual_read_rmsnorm(d_streams, bw.attn_read_logit, bw.attn_norm, d_norm, T, D, R, eps, stream);
+        }
+        if (mtp.has_3tap && d_e3_taps != nullptr) {
+            if ((int)b == kNemoChonkEagle3TapBlock0) {
+                launch_nemochonk_eagle3_pack_tap_unit_rmsnorm_bf16(d_norm, d_e3_taps, T, D, 0, eps, stream);
+            } else if ((int)b == kNemoChonkEagle3TapBlock1) {
+                launch_nemochonk_eagle3_pack_tap_unit_rmsnorm_bf16(d_norm, d_e3_taps, T, D, 1, eps, stream);
+            }
         }
 
         if (bw.spec.mixer == NemoChonkMixerType::GDP) {
@@ -3174,11 +3314,23 @@ void NemoChonkModel::run_forward_chunk(
         if (!need_full_logits) {
             launch_nemochonk_argmax_f32_batch(d_logits_local, d_verify_argmax, T, cfg.vocab_size, stream);
         }
+        if (mtp.has_3tap) {
+            run_eagle3_fuse_in_place(T, d_verify_h);
+        }
         return;
     }
 
     if (mtp.loaded && !save_verify_ckpts && (T > 1 || d_pos_ptr == nullptr)) {
         launch_nemochonk_wide_residual_read_rmsnorm(d_streams, d_final_read_logit, d_final_norm, d_mtp_h, T, D, R, eps, stream);
+        if (compute_logits) {
+            lm_head_proj(1, d_mtp_h + (size_t)(T - 1) * (size_t)D, d_logits_local);
+            if (!need_full_logits) {
+                launch_nemochonk_argmax_f32(d_logits_local, d_argmax, cfg.vocab_size, stream);
+            }
+        }
+        if (mtp.has_3tap) {
+            run_eagle3_fuse_in_place(T, d_mtp_h);
+        }
         if (start_pos > 0) {
             run_mtp_kv_commit(1, start_pos - 1, d_tok_ids, sl.mtp_last_hidden, slot_id);
         }
@@ -3190,22 +3342,19 @@ void NemoChonkModel::run_forward_chunk(
             d_mtp_h + (size_t)(T - 1) * (size_t)D,
             (size_t)D * sizeof(__hip_bfloat16),
             hipMemcpyDeviceToDevice, stream), "mtp_save_last_h");
-        if (compute_logits) {
-            lm_head_proj(1, sl.mtp_last_hidden, d_logits_local);
-            if (!need_full_logits) {
-                launch_nemochonk_argmax_f32(d_logits_local, d_argmax, cfg.vocab_size, stream);
-            }
-        }
         return;
     }
 
     if (compute_logits) {
         const __hip_bfloat16* last_stream = d_streams + (int64_t)(T - 1) * R * D;
         launch_nemochonk_wide_residual_read_rmsnorm(last_stream, d_final_read_logit, d_final_norm, d_norm, 1, D, R, eps, stream);
+        lm_head_proj(1, d_norm, d_logits_local);
         if (mtp.loaded) {
+            if (mtp.has_3tap && d_e3_taps != nullptr) {
+                run_eagle3_fuse_in_place(1, d_norm, d_e3_taps + (size_t)(T - 1) * 3u * (size_t)D);
+            }
             nc_hip_check(hipMemcpyAsync(sl.mtp_last_hidden, d_norm, (size_t)D * sizeof(__hip_bfloat16), hipMemcpyDeviceToDevice, stream), "mtp_save_h1");
         }
-        lm_head_proj(1, d_norm, d_logits_local);
         if (!need_full_logits) {
             launch_nemochonk_argmax_f32(d_logits_local, d_argmax, cfg.vocab_size, stream);
         }
@@ -3337,8 +3486,7 @@ void NemoChonkModel::run_mtp_step(
         launch_nemochonk_rmsnorm_bf16(d_mtp_res, mtp.norm_out, d_out_h, T, D, eps, stream);
     }
     if (d_out_tok && d_out_h) {
-        lm_head_proj(1, d_out_h, d_logits_local);
-        launch_nemochonk_argmax_f32(d_logits_local, d_out_tok, cfg.vocab_size, stream);
+        run_mtp_draft_argmax(d_out_h, d_out_tok);
     }
 }
 
@@ -3409,6 +3557,16 @@ void NemoChonkModel::execute_draft_local(
 
 void NemoChonkModel::run_mtp_topk16(int M) {
     constexpr int kTopK = 16;
+    const auto& dh = mtp.draft_head;
+    if (dh.rows > 0) {
+        dflash2_rocm::launch_topk_f32(
+            d_logits_local, d_mtp_top_vals, d_mtp_top_ids, nullptr,
+            M, dh.rows, kTopK, stream);
+        if (!dh.is_identity && dh.d_row_to_vocab != nullptr) {
+            launch_nemochonk_map_ids_i32(d_mtp_top_ids, dh.d_row_to_vocab, M * kTopK, stream);
+        }
+        return;
+    }
     dflash2_rocm::launch_topk_f32(
         d_logits_local, d_mtp_top_vals, d_mtp_top_ids, nullptr,
         M, tp_plan.vocab_local, kTopK, stream);
@@ -3438,7 +3596,7 @@ void NemoChonkModel::execute_draft_sampled_local(
             const int32_t* in_tok = (i == 0) ? d_tok_ids : (d_mtp_tok + (i - 1));
             const __hip_bfloat16* prev_h = (i == 0) ? sl.mtp_last_hidden : d_mtp_h;
             run_mtp_step(1, use_dev_pos ? 0 : h_pos[i], in_tok, prev_h, d_mtp_h, nullptr, slot_id, use_dev_pos ? (d_mtp_pos + i) : nullptr);
-            lm_head_proj(1, d_mtp_h, d_logits_local);
+            mtp_draft_lm_head_proj(1, d_mtp_h, d_logits_local);
             run_mtp_topk16(1);
             launch_nemochonk_mtp_sample_step(
                 d_mtp_top_vals, d_mtp_top_ids, d_mtp_tok + i, d_mtp_q_out + i,
@@ -3506,7 +3664,7 @@ void NemoChonkModel::execute_draft_mtp_tree_local(
 
     auto run_body = [&](bool use_dev_pos) {
         run_mtp_step(1, base0, d_tok_ids, sl.mtp_last_hidden, d_mtp_tree_h0, nullptr, slot_id, use_dev_pos ? (d_mtp_pos + 0) : nullptr);
-        lm_head_proj(1, d_mtp_tree_h0, d_logits_local);
+        mtp_draft_lm_head_proj(1, d_mtp_tree_h0, d_logits_local);
         run_mtp_topk16(1);
         launch_nemochonk_mtp_tree_select_step0(
             d_tok_ids, d_mtp_top_vals, d_mtp_top_ids, d_mtp_tree_h0,
@@ -3517,7 +3675,7 @@ void NemoChonkModel::execute_draft_mtp_tree_local(
             run_mtp_step(
                 topo.step1_batch, base0 + 1, d_mtp_step1_toks, d_mtp_step1_h,
                 d_mtp_tree_h1, nullptr, slot_id, use_dev_pos ? (d_mtp_pos + 1) : nullptr, s1_mask);
-            lm_head_proj(topo.step1_batch, d_mtp_tree_h1, d_logits_local);
+            mtp_draft_lm_head_proj(topo.step1_batch, d_mtp_tree_h1, d_logits_local);
             run_mtp_topk16(topo.step1_batch);
             launch_nemochonk_mtp_tree_select_step1(
                 d_mtp_top_vals, d_mtp_top_ids, d_mtp_step2_tok, d_mtp_tree_out,
@@ -3527,7 +3685,7 @@ void NemoChonkModel::execute_draft_mtp_tree_local(
             run_mtp_step(
                 1, base0 + 2, d_mtp_step2_tok, d_mtp_tree_h1,
                 d_mtp_tree_h2, nullptr, slot_id, use_dev_pos ? (d_mtp_pos + 2) : nullptr);
-            lm_head_proj(1, d_mtp_tree_h2, d_logits_local);
+            mtp_draft_lm_head_proj(1, d_mtp_tree_h2, d_logits_local);
             run_mtp_topk16(1);
             launch_nemochonk_mtp_tree_select_step2(
                 d_mtp_top_vals, d_mtp_top_ids, d_mtp_tree_out,

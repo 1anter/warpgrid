@@ -19,7 +19,9 @@ struct NemoChonkMetalLinearView {
 
 struct NemoChonkMetalMtpView {
     bool loaded = false;
+    bool has_3tap = false;
     int num_experts = 0;
+    int draft_vocab = 0;
 };
 
 struct NemoChonkMetalDf2View {
@@ -41,6 +43,8 @@ public:
     bool fast_fp8 = false;
     bool draft_nvfp4 = false;
     bool spec_ngram = false;
+    std::string eagle3_path;
+    int mtp_draft_vocab = -1;
     bool use_cuda_graph = false;
     uint64_t cold_hits = 0;
     uint64_t cold_misses = 0;

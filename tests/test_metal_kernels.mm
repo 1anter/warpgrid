@@ -21,6 +21,7 @@
 #include "metal/metal_smallbox.hpp"
 #include "models/muse_glimmer/config.hpp"
 #include "models/nemochonk/config.hpp"
+#include "models/nemochonk/mtp_shortlist.hpp"
 #include <random>
 
 static int g_passed = 0;
@@ -15449,6 +15450,129 @@ int main() {
             EXPECT_TRUE(std::memcmp(b_out_async.contents, b_out_sync.contents, B * q_dim * 2u) == 0);
             EXPECT_TRUE(std::memcmp(b_kc_async.contents, b_kc_sync.contents, kv_slot_bytes) == 0);
             EXPECT_TRUE(std::memcmp(b_vc_async.contents, b_vc_sync.contents, kv_slot_bytes) == 0);
+        });
+        run_test("nemochonk_mtp_q4_shortlist_and_eagle3_taps_parity", []() {
+            auto p_q4 = g_ctx.pso("nc_q4_linear_f32");
+            auto p_tap = g_ctx.pso("nc_eagle3_pack_tap_unit_rmsnorm_bf16");
+            auto p_hcat = g_ctx.pso("nc_eagle3_build_hcat_bf16");
+            auto p_map = g_ctx.pso("nc_map_ids_i32");
+            EXPECT_TRUE(p_q4 != nil && p_tap != nil && p_hcat != nil && p_map != nil);
+
+            struct Q4P { uint32_t M, N, K; };
+            struct TapP { uint32_t T, D, tap_slot; float eps; };
+            struct HcatP { uint32_t T, D; float eps; };
+            struct MapP { uint32_t count; };
+
+            std::mt19937 rng(4242u);
+            std::normal_distribution<float> nd(0.0f, 0.25f);
+            const uint32_t N = 64u, K = 256u;
+            std::vector<uint8_t> h_q4((size_t)N * (K / 2u));
+            std::vector<uint16_t> h_sc((size_t)N * (K / 32u));
+            for (uint32_t r = 0; r < N; ++r) {
+                std::vector<uint16_t> row_bf16(K);
+                for (uint32_t c = 0; c < K; ++c) row_bf16[c] = ink::nemochonk_f32_to_bf16_rn(nd(rng));
+                ink::nemochonk_quantize_bf16_row_to_q4(row_bf16.data(), (int)K, h_q4.data() + (size_t)r * (K / 2u), h_sc.data() + (size_t)r * (K / 32u));
+            }
+            auto b_q4 = g_ctx.buf(h_q4.size(), h_q4.data());
+            auto b_sc = g_ctx.buf(h_sc.size() * 2u, h_sc.data());
+
+            for (uint32_t M : {1u, 3u}) {
+                std::vector<uint16_t> h_x((size_t)M * K);
+                std::vector<float> h_xf((size_t)M * K);
+                for (size_t i = 0; i < h_x.size(); ++i) {
+                    h_x[i] = ink::nemochonk_f32_to_bf16_rn(nd(rng));
+                    h_xf[i] = ink::nemochonk_bf16_to_f32(h_x[i]);
+                }
+                auto b_x = g_ctx.buf(h_x.size() * 2u, h_x.data());
+                auto b_y = g_ctx.buf((size_t)M * N * 4u);
+                id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                Q4P qp{M, N, K};
+                [enc setComputePipelineState:p_q4];
+                [enc setBuffer:b_x offset:0 atIndex:0];
+                [enc setBuffer:b_q4 offset:0 atIndex:1];
+                [enc setBuffer:b_sc offset:0 atIndex:2];
+                [enc setBuffer:b_y offset:0 atIndex:3];
+                [enc setBytes:&qp length:sizeof(qp) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake((N + 3u) / 4u, (M + 3u) / 4u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc endEncoding];
+                EXPECT_TRUE(g_ctx.run_cb(cb));
+                const float* gy = (const float*)b_y.contents;
+                for (uint32_t m = 0; m < M; ++m) {
+                    for (uint32_t r = 0; r < N; ++r) {
+                        float ref = ink::nemochonk_q4_row_dot_f32(h_q4.data() + (size_t)r * (K / 2u), h_sc.data() + (size_t)r * (K / 32u), h_xf.data() + (size_t)m * K, (int)K);
+                        EXPECT_TRUE(std::fabs(gy[(size_t)m * N + r] - ref) < 1e-3f);
+                    }
+                }
+            }
+
+            const uint32_t T = 2u, D = 128u;
+            const float eps = 1e-5f;
+            std::vector<uint16_t> h_s0(T * D), h_s1(T * D), h_hf(T * D);
+            for (size_t i = 0; i < (size_t)T * D; ++i) {
+                h_s0[i] = ink::nemochonk_f32_to_bf16_rn(nd(rng));
+                h_s1[i] = ink::nemochonk_f32_to_bf16_rn(nd(rng));
+                h_hf[i] = ink::nemochonk_f32_to_bf16_rn(nd(rng));
+            }
+            auto b_s0 = g_ctx.buf(h_s0.size() * 2u, h_s0.data());
+            auto b_s1 = g_ctx.buf(h_s1.size() * 2u, h_s1.data());
+            auto b_hf = g_ctx.buf(h_hf.size() * 2u, h_hf.data());
+            auto b_taps = g_ctx.buf((size_t)T * 3u * D * 2u);
+            auto b_hcat = g_ctx.buf((size_t)T * 3u * D * 2u);
+
+            std::vector<int32_t> h_ids = {2, 0, 3, 1};
+            std::vector<int32_t> h_lut = {100, 200, 300, 400};
+            auto b_ids = g_ctx.buf(h_ids.size() * 4u, h_ids.data());
+            auto b_lut = g_ctx.buf(h_lut.size() * 4u, h_lut.data());
+
+            id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            TapP tp0{T, D, 0u, eps};
+            [enc setComputePipelineState:p_tap];
+            [enc setBuffer:b_s0 offset:0 atIndex:0];
+            [enc setBuffer:b_taps offset:0 atIndex:1];
+            [enc setBytes:&tp0 length:sizeof(tp0) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            TapP tp1{T, D, 1u, eps};
+            [enc setBuffer:b_s1 offset:0 atIndex:0];
+            [enc setBytes:&tp1 length:sizeof(tp1) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            HcatP hp{T, D, eps};
+            [enc setComputePipelineState:p_hcat];
+            [enc setBuffer:b_taps offset:0 atIndex:0];
+            [enc setBuffer:b_hf offset:0 atIndex:1];
+            [enc setBuffer:b_hcat offset:0 atIndex:2];
+            [enc setBytes:&hp length:sizeof(hp) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            MapP mp{4u};
+            [enc setComputePipelineState:p_map];
+            [enc setBuffer:b_ids offset:0 atIndex:0];
+            [enc setBuffer:b_lut offset:0 atIndex:1];
+            [enc setBytes:&mp length:sizeof(mp) atIndex:2];
+            [enc dispatchThreads:MTLSizeMake(4, 1, 1) threadsPerThreadgroup:MTLSizeMake(4, 1, 1)];
+            [enc endEncoding];
+            EXPECT_TRUE(g_ctx.run_cb(cb));
+
+            const uint16_t* gh = (const uint16_t*)b_hcat.contents;
+            for (uint32_t t = 0; t < T; ++t) {
+                std::vector<uint16_t> u0(D), u1(D), ref_cat(3u * D);
+                ink::nemochonk_eagle3_unit_rmsnorm_bf16(h_s0.data() + t * D, u0.data(), (int)D, eps);
+                ink::nemochonk_eagle3_unit_rmsnorm_bf16(h_s1.data() + t * D, u1.data(), (int)D, eps);
+                ink::nemochonk_eagle3_build_hcat_bf16(u0.data(), u1.data(), h_hf.data() + t * D, ref_cat.data(), (int)D, eps);
+                for (uint32_t i = 0; i < 3u * D; ++i) {
+                    float a = ink::nemochonk_bf16_to_f32(gh[(size_t)t * 3u * D + i]);
+                    float b = ink::nemochonk_bf16_to_f32(ref_cat[i]);
+                    EXPECT_TRUE(std::fabs(a - b) < 2e-2f);
+                }
+            }
+            const int32_t* gids = (const int32_t*)b_ids.contents;
+            EXPECT_TRUE(gids[0] == 300);
+            EXPECT_TRUE(gids[1] == 100);
+            EXPECT_TRUE(gids[2] == 400);
+            EXPECT_TRUE(gids[3] == 200);
         });
         printf("Metal kernel tests: %d passed, %d failed\n", g_passed, g_failed);
         return g_failed == 0 ? 0 : 1;

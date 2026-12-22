@@ -330,7 +330,7 @@ static std::vector<std::string> normalize_path_flags(std::vector<std::string> in
         return a.lexically_normal().string();
     };
     auto is_path_flag = [](const std::string& f) {
-        return f == "--draft-model" || f == "--draft-vocab-file" || f == "--dflash2" ||
+        return f == "--draft-model" || f == "--draft-vocab-file" || f == "--dflash2" || f == "--eagle3" ||
                f == "--loop-sidecar" || f == "--dump-imatrix" || f == "--calib-file" || f == "--ssd-cache";
     };
     for (size_t i = 0; i < in.size(); ++i) {
@@ -971,6 +971,12 @@ int main(int argc, char** argv) {
     bool spec_ngram = false;
     std::string draft_vocab_file;
     std::string dflash2_dir;
+    std::string eagle3_path;
+    int mtp_draft_vocab = -1;
+    if (const char* ev = std::getenv("WARPGRID_MTP_DRAFT_VOCAB")) {
+        int v = std::atoi(ev);
+        if (v >= 0) mtp_draft_vocab = v;
+    }
     bool dflash2_tree = false;
     int dflash2_tree_size = 8;
     if (const char* dt = std::getenv("WARPGRID_DFLASH2_TREE"); dt && std::atoi(dt) != 0) {
@@ -1087,6 +1093,8 @@ int main(int argc, char** argv) {
         else if (a == "--spec-ngram") spec_ngram = true;
         else if (a == "--draft-vocab-file" && i + 1 < argc) draft_vocab_file = argv[++i];
         else if (a == "--dflash2" && i + 1 < argc) { dflash2_dir = argv[++i]; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::DFlash2); }
+        else if (a == "--eagle3" && i + 1 < argc) eagle3_path = argv[++i];
+        else if (a == "--mtp-draft-vocab" && i + 1 < argc) mtp_draft_vocab = std::max(0, std::stoi(argv[++i]));
         else if (a == "--dflash2-tree") dflash2_tree = true;
         else if (a == "--mtp-tree") mtp_tree = true;
         else if (a == "--dspark" && i + 1 < argc) { dspark_path = argv[++i]; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::DSpark); }
@@ -1308,6 +1316,8 @@ int main(int argc, char** argv) {
                     "  --max-chunk <N>        Prefill chunk size (default: 2048 for Qwen4, 512 otherwise)\n"
                     "  --max-slots <N>        Concurrent sequence slots (default: 4)\n"
                     "  --dflash2 <dir>        DFlash2 speculative drafter directory\n"
+                    "  --eagle3 <file>        EAGLE3-3Tap safetensors overlay for NemoChonk MTP\n"
+                    "  --mtp-draft-vocab <N>  Quantized MTP draft shortlist vocab size (default 65536, 0=full)\n"
                     "  --dflash2-tree         Enable Tree-DFlash2 speculative verification (NemoChonk CUDA)\n"
                     "  --dspark <path>        DeepSeek-V4.1 DSpark speculative drafter path\n"
                     "  --engram <path>        DeepSeek-V4.1 Engram sidecar GGUF path\n"
@@ -2477,7 +2487,9 @@ int main(int argc, char** argv) {
                 }
             }
 #endif
-            nmodel.draft_k = (draft_k > 0) ? draft_k : ((!dflash2_dir.empty() || mtp_tree) ? 3 : 0);
+            nmodel.eagle3_path = eagle3_path;
+            nmodel.mtp_draft_vocab = mtp_draft_vocab;
+            nmodel.draft_k = (draft_k > 0) ? draft_k : ((!dflash2_dir.empty() || !eagle3_path.empty() || mtp_tree) ? 3 : 0);
             nmodel.dflash2_tree = dflash2_tree;
             nmodel.dflash2_tree_size = dflash2_tree_size;
             nmodel.mtp_tree = mtp_tree;
@@ -2633,7 +2645,9 @@ int main(int argc, char** argv) {
                 }
             }
 #endif
-            nmodel.draft_k = (draft_k > 0) ? draft_k : ((!dflash2_dir.empty() || mtp_tree) ? 3 : 0);
+            nmodel.eagle3_path = eagle3_path;
+            nmodel.mtp_draft_vocab = mtp_draft_vocab;
+            nmodel.draft_k = (draft_k > 0) ? draft_k : ((!dflash2_dir.empty() || !eagle3_path.empty() || mtp_tree) ? 3 : 0);
             nmodel.dflash2_tree = dflash2_tree;
             nmodel.dflash2_tree_size = dflash2_tree_size;
             nmodel.mtp_tree = mtp_tree;

@@ -131,6 +131,7 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #endif
 #include "dflash2/config.hpp"
 #include "models/nemochonk/config.hpp"
+#include "models/nemochonk/mtp_shortlist.hpp"
 #include "models/ergo/hicache.hpp"
 #include "models/ergo/hot_experts.hpp"
 #include "models/ergo/cuda/cpu_expert.hpp"
@@ -32265,6 +32266,204 @@ int main(int argc, char** argv) {
         }
         for (size_t i = 0; i < out_unsorted.size(); ++i) {
             EXPECT_TRUE(std::fabs(out_unsorted[i] - out_sorted[i]) <= 1e-6f);
+        }
+    });
+    run_test("nemochonk_mtp_shortlist_plan_and_q4", []() {
+        EXPECT_EQ(ink::nemochonk_resolve_mtp_draft_vocab(262144, -1), 65536);
+        EXPECT_EQ(ink::nemochonk_resolve_mtp_draft_vocab(262144, 0), 0);
+        EXPECT_EQ(ink::nemochonk_resolve_mtp_draft_vocab(262144, 262144), 0);
+        EXPECT_EQ(ink::nemochonk_resolve_mtp_draft_vocab(262144, 32768), 32768);
+        EXPECT_EQ(ink::nemochonk_resolve_mtp_draft_vocab(262144, 65537), 65536);
+        EXPECT_EQ(ink::nemochonk_resolve_mtp_draft_vocab(262144, 1000), 896);
+        EXPECT_EQ(ink::nemochonk_resolve_mtp_draft_vocab(32000, -1), 0);
+        EXPECT_EQ(ink::nemochonk_resolve_mtp_draft_vocab(32000, 1024), 1024);
+        EXPECT_EQ(ink::nemochonk_f32_to_f16_rn(std::ldexp(1.0f, -15)), 0x0200u);
+        EXPECT_EQ(ink::nemochonk_f32_to_f16_rn(std::ldexp(1.0f, -24)), 0x0001u);
+
+        auto id_sl = ink::nemochonk_build_mtp_shortlist_ids(128, 32);
+        EXPECT_EQ(id_sl.size(), 32u);
+        EXPECT_TRUE(ink::nemochonk_is_identity_shortlist(id_sl));
+
+        std::vector<int32_t> custom = {100, 5, 100, -1, 999, 42, 7};
+        auto perm_sl = ink::nemochonk_build_mtp_shortlist_ids(128, 16, &custom);
+        EXPECT_EQ(perm_sl.size(), 16u);
+        EXPECT_TRUE(!ink::nemochonk_is_identity_shortlist(perm_sl));
+        EXPECT_EQ(perm_sl[0], 100);
+        EXPECT_EQ(perm_sl[1], 5);
+        EXPECT_EQ(perm_sl[2], 42);
+        EXPECT_EQ(perm_sl[3], 7);
+        EXPECT_EQ(perm_sl[4], 0);
+
+        const int cols = 256;
+        std::mt19937 rng(42);
+        std::normal_distribution<float> nd(0.0f, 0.25f);
+        std::vector<uint16_t> w_bf16((size_t)cols);
+        std::vector<float> x((size_t)cols);
+        float exact_dot = 0.0f;
+        for (int c = 0; c < cols; ++c) {
+            float wf = nd(rng);
+            w_bf16[(size_t)c] = ink::nemochonk_f32_to_bf16_rn(wf);
+            x[(size_t)c] = nd(rng);
+            exact_dot += ink::nemochonk_bf16_to_f32(w_bf16[(size_t)c]) * x[(size_t)c];
+        }
+        std::vector<uint8_t> q4((size_t)(cols / 2));
+        std::vector<uint16_t> sc((size_t)(cols / 32));
+        ink::nemochonk_quantize_bf16_row_to_q4(w_bf16.data(), cols, q4.data(), sc.data());
+        float q4_dot = ink::nemochonk_q4_row_dot_f32(q4.data(), sc.data(), x.data(), cols);
+        EXPECT_TRUE(std::fabs(q4_dot - exact_dot) < 0.25f);
+
+        std::vector<uint16_t> zero_row((size_t)cols, 0u);
+        ink::nemochonk_quantize_bf16_row_to_q4(zero_row.data(), cols, q4.data(), sc.data());
+        EXPECT_TRUE(std::fabs(ink::nemochonk_q4_row_dot_f32(q4.data(), sc.data(), x.data(), cols)) < 1e-6f);
+
+        std::vector<uint8_t> fp8_row((size_t)cols, 0x38u);
+        std::vector<float> fp8_sc((size_t)(cols / 32), 0.5f);
+        ink::nemochonk_quantize_fp8_row_to_q4(fp8_row.data(), fp8_sc.data(), nullptr, cols, q4.data(), sc.data());
+        float expected_fp8 = 0.0f;
+        for (float v : x) expected_fp8 += 0.5f * v;
+        float got_fp8 = ink::nemochonk_q4_row_dot_f32(q4.data(), sc.data(), x.data(), cols);
+        EXPECT_TRUE(std::fabs(got_fp8 - expected_fp8) < 0.05f);
+    });
+    run_test("nemochonk_eagle3_overlay_and_3tap_fusion", []() {
+        auto write_st = [](const std::string& path, const std::vector<std::tuple<std::string, std::string, std::vector<int64_t>, std::vector<uint8_t>>>& tensors) {
+            std::string hdr = "{";
+            size_t off = 0;
+            for (size_t i = 0; i < tensors.size(); ++i) {
+                const auto& [name, dtype, shape, bytes] = tensors[i];
+                if (i > 0) hdr += ",";
+                hdr += "\"" + name + "\":{\"dtype\":\"" + dtype + "\",\"shape\":[";
+                for (size_t j = 0; j < shape.size(); ++j) {
+                    if (j > 0) hdr += ",";
+                    hdr += std::to_string(shape[j]);
+                }
+                hdr += "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(off + bytes.size()) + "]}";
+                off += bytes.size();
+            }
+            hdr += "}";
+            uint64_t hlen = hdr.size();
+            std::ofstream f(path, std::ios::binary | std::ios::trunc);
+            f.write(reinterpret_cast<const char*>(&hlen), 8);
+            f.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+            for (const auto& t : tensors) {
+                const auto& bytes = std::get<3>(t);
+                f.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+            }
+        };
+
+        const int D = 16;
+        std::vector<uint8_t> vec_b((size_t)D * 2u, 0);
+        std::vector<uint8_t> mat_3tap((size_t)D * (size_t)(3 * D) * 2u, 0);
+        std::vector<uint8_t> mat_bad((size_t)D * (size_t)(2 * D) * 2u, 0);
+        const std::string base_path = (std::filesystem::temp_directory_path() / "wg_test_e3_base.safetensors").string();
+        const std::string ov_path = (std::filesystem::temp_directory_path() / "wg_test_e3_ov.safetensors").string();
+        const std::string bad_path = (std::filesystem::temp_directory_path() / "wg_test_e3_bad.safetensors").string();
+
+        write_st(base_path, {
+            {"mtp.pre_fc_norm_embedding.weight", "BF16", {D}, vec_b},
+            {"mtp.layers.0.mixer.indexer_wk.weight", "BF16", {D, D}, std::vector<uint8_t>((size_t)D * D * 2u, 0)},
+        });
+        write_st(ov_path, {
+            {"mtp_norm_e.weight", "BF16", {D}, vec_b},
+            {"mtp_fc_3tap.weight", "BF16", {D, 3 * D}, mat_3tap},
+        });
+        write_st(bad_path, {
+            {"mtp_fc_3tap.weight", "BF16", {D, 2 * D}, mat_bad},
+        });
+
+        {
+            SafetensorsFile base_st;
+            base_st.open(base_path);
+            ink::NemoChonkEagle3Overlay ov;
+            ov.open(ov_path);
+            EXPECT_TRUE(ov.active());
+
+            std::string chosen;
+            const SafetensorsFile* src = ov.resolve_tensor(base_st, "mtp_norm_e.weight", "mtp.pre_fc_norm_embedding.weight", chosen);
+            EXPECT_TRUE(src == &ov.st);
+            EXPECT_EQ(chosen, std::string("mtp_norm_e.weight"));
+
+            src = ov.resolve_linear(base_st, "mtp_layers.0.attention.indexer.wk", "mtp.layers.0.mixer.indexer_wk", chosen);
+            EXPECT_TRUE(src == &base_st);
+            EXPECT_EQ(chosen, std::string("mtp.layers.0.mixer.indexer_wk"));
+
+            const SafetensorsFile* tap_st = nullptr;
+            EXPECT_TRUE(ov.has_3tap(base_st, tap_st));
+            EXPECT_TRUE(tap_st == &ov.st);
+            ink::NemoChonkEagle3Overlay::validate_3tap_shape(*tap_st, D);
+
+            ink::NemoChonkEagle3Overlay bad_ov;
+            bad_ov.open(bad_path);
+            bool threw = false;
+            try {
+                ink::NemoChonkEagle3Overlay::validate_3tap_shape(bad_ov.st, D);
+            } catch (const std::exception&) {
+                threw = true;
+            }
+            EXPECT_TRUE(threw);
+        }
+
+        std::filesystem::remove(base_path);
+        std::filesystem::remove(ov_path);
+        std::filesystem::remove(bad_path);
+
+        std::vector<uint16_t> t0((size_t)D), t1((size_t)D), h_final((size_t)D);
+        std::vector<uint16_t> u0((size_t)D), u1((size_t)D);
+        for (int i = 0; i < D; ++i) {
+            t0[(size_t)i] = ink::nemochonk_f32_to_bf16_rn(0.5f * static_cast<float>(i - 7));
+            t1[(size_t)i] = ink::nemochonk_f32_to_bf16_rn(-0.25f * static_cast<float>(i - 3));
+            h_final[(size_t)i] = ink::nemochonk_f32_to_bf16_rn(0.1f * static_cast<float>(i + 1));
+        }
+        ink::nemochonk_eagle3_unit_rmsnorm_bf16(t0.data(), u0.data(), D, 1e-5f);
+        ink::nemochonk_eagle3_unit_rmsnorm_bf16(t1.data(), u1.data(), D, 1e-5f);
+        float rms0 = 0.0f;
+        for (int i = 0; i < D; ++i) {
+            float v = ink::nemochonk_bf16_to_f32(u0[(size_t)i]);
+            rms0 += v * v;
+        }
+        EXPECT_TRUE(std::fabs(std::sqrt(rms0 / D) - 1.0f) < 0.02f);
+
+        std::vector<uint16_t> fc_zero((size_t)D * (size_t)(3 * D), 0u);
+        std::vector<uint16_t> fused_zero((size_t)D);
+        ink::nemochonk_eagle3_fuse_3tap_bf16(u0.data(), u1.data(), h_final.data(), fc_zero.data(), fused_zero.data(), D, 1e-5f);
+        for (int i = 0; i < D; ++i) {
+            EXPECT_EQ(fused_zero[(size_t)i], h_final[(size_t)i]);
+        }
+
+        std::vector<uint16_t> fc_eye((size_t)D * (size_t)(3 * D), 0u);
+        for (int i = 0; i < D; ++i) {
+            fc_eye[(size_t)i * (size_t)(3 * D) + (size_t)i] = ink::nemochonk_f32_to_bf16_rn(0.25f);
+            fc_eye[(size_t)i * (size_t)(3 * D) + (size_t)(D + i)] = ink::nemochonk_f32_to_bf16_rn(0.5f);
+        }
+        std::vector<uint16_t> fused_eye((size_t)D);
+        ink::nemochonk_eagle3_fuse_3tap_bf16(u0.data(), u1.data(), h_final.data(), fc_eye.data(), fused_eye.data(), D, 1e-5f);
+        for (int i = 0; i < D; ++i) {
+            float exp_delta = 0.25f * ink::nemochonk_bf16_to_f32(u0[(size_t)i]) + 0.5f * ink::nemochonk_bf16_to_f32(u1[(size_t)i]);
+            float exp_v = ink::nemochonk_bf16_to_f32(h_final[(size_t)i]) + ink::nemochonk_bf16_to_f32(ink::nemochonk_f32_to_bf16_rn(exp_delta));
+            EXPECT_EQ(fused_eye[(size_t)i], ink::nemochonk_f32_to_bf16_rn(exp_v));
+        }
+    });
+    run_test("nemochonk_mtp_shortlist_lossless_rejection", []() {
+        const std::vector<float> target_p = {0.10f, 0.25f, 0.05f, 0.15f, 0.08f, 0.02f, 0.20f, 0.15f};
+        const std::vector<int32_t> shortlist = {1, 3, 6, 0};
+        const std::vector<float> shortlist_q = {0.40f, 0.30f, 0.20f, 0.10f};
+        std::vector<float> marginal;
+        ink::nemochonk_shortlist_rejection_marginal(target_p, shortlist, shortlist_q, marginal);
+        EXPECT_EQ(marginal.size(), target_p.size());
+        for (size_t v = 0; v < target_p.size(); ++v) {
+            EXPECT_TRUE(std::fabs(marginal[v] - target_p[v]) < 1e-6f);
+        }
+
+        std::mt19937 rng(1337);
+        const int trials = 80000;
+        std::vector<int> counts(target_p.size(), 0);
+        for (int t = 0; t < trials; ++t) {
+            int32_t tok = ink::nemochonk_shortlist_rejection_sample_step(target_p, shortlist, shortlist_q, rng);
+            EXPECT_TRUE(tok >= 0 && tok < static_cast<int32_t>(target_p.size()));
+            counts[(size_t)tok]++;
+        }
+        for (size_t v = 0; v < target_p.size(); ++v) {
+            float emp = static_cast<float>(counts[v]) / static_cast<float>(trials);
+            EXPECT_TRUE(std::fabs(emp - target_p[v]) < 0.01f);
         }
     });
     if (g_matched == 0) {

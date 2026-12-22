@@ -135,8 +135,19 @@ struct NemoChonkBlockWeights {
     NemoChonkColdLayerCache cold_cache;
 };
 
+struct NemoChonkMtpDraftHead {
+    int rows = 0;
+    int cols = 0;
+    bool is_identity = true;
+    int32_t* d_row_to_vocab = nullptr;
+    uint8_t* d_q4_w = nullptr;
+    uint16_t* d_q4_sc = nullptr;
+    NemoChonkLinearWeight exl3_hot;
+};
+
 struct NemoChonkMtpWeights {
     bool loaded = false;
+    bool has_3tap = false;
     int num_experts = 0;
     int e_start = 0;
     int e_count = 0;
@@ -144,7 +155,9 @@ struct NemoChonkMtpWeights {
     __hip_bfloat16* norm_h = nullptr;
     __hip_bfloat16* norm_out = nullptr;
     NemoChonkLinearWeight mtp_linear;
+    NemoChonkLinearWeight fc_3tap;
     NemoChonkBlockWeights layer;
+    NemoChonkMtpDraftHead draft_head;
 };
 
 struct NemoChonkSlotState {
@@ -239,6 +252,8 @@ public:
     bool fast_fp8 = false;
     bool draft_nvfp4 = false;
     bool spec_ngram = false;
+    std::string eagle3_path;
+    int mtp_draft_vocab = -1;
     double model_load_s = 0.0;
     uint64_t cold_hits = 0;
     uint64_t cold_misses = 0;
@@ -361,6 +376,9 @@ public:
     __hip_bfloat16* d_mtp_h = nullptr;
     __hip_bfloat16* d_mtp_eh = nullptr;
     __hip_bfloat16* d_mtp_res = nullptr;
+    __hip_bfloat16* d_e3_taps = nullptr;
+    __hip_bfloat16* d_e3_hcat = nullptr;
+    __hip_bfloat16* d_e3_delta = nullptr;
     __hip_bfloat16* d_fp8_dequant_bf16 = nullptr;
     size_t fp8_dequant_cap_elems = 0;
     bool has_exl3_weights = false;
@@ -546,6 +564,9 @@ private:
     void linear_proj(int T, const __hip_bfloat16* x, const NemoChonkLinearWeight& W, __hip_bfloat16* y, bool apply_clamped_relu2 = false);
     void linear_bf16_to_f32(int T, const __hip_bfloat16* x, const __hip_bfloat16* W, float* y, int N, int K);
     void lm_head_proj(int T, const __hip_bfloat16* x, float* y);
+    void mtp_draft_lm_head_proj(int T, const __hip_bfloat16* x, float* y);
+    void run_mtp_draft_argmax(const __hip_bfloat16* x, int32_t* d_out_tok);
+    void run_eagle3_fuse_in_place(int T, __hip_bfloat16* d_h, const __hip_bfloat16* taps_base = nullptr);
     void run_forward_chunk(int T, int start_pos, const int32_t* d_pos_ptr, int slot_id, bool compute_logits, bool need_full_logits, bool save_verify_ckpts = false, bool all_t_logits = false, const int32_t* d_tree_parent_ptr = nullptr, const uint32_t* d_tree_ancestor_mask_ptr = nullptr);
     void run_batch_decode_step(int B, bool need_full_logits);
     void run_mtp_kv_commit(int T, int mtp_pos, const int32_t* d_toks, const __hip_bfloat16* d_prev_h, int slot_id, const int32_t* d_mtp_pos_ptr = nullptr);

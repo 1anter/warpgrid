@@ -594,4 +594,38 @@ void launch_nemochonk_mxfp4_linear(
     bool apply_clamped_relu2 = false,
     float clamp_scale = 0.0f);
 
+void launch_nemochonk_q4_linear_f32(
+    const __hip_bfloat16* x,
+    const uint8_t* w_q4,
+    const uint16_t* w_sc_f16,
+    float* y_f32,
+    int M,
+    int N,
+    int K,
+    hipStream_t stream);
+
+void launch_nemochonk_eagle3_pack_tap_unit_rmsnorm_bf16(
+    const __hip_bfloat16* src,
+    __hip_bfloat16* dst,
+    int T,
+    int D,
+    int tap_slot,
+    float eps,
+    hipStream_t stream);
+
+void launch_nemochonk_eagle3_build_hcat_bf16(
+    const __hip_bfloat16* taps,
+    const __hip_bfloat16* h_final,
+    __hip_bfloat16* h_cat,
+    int T,
+    int D,
+    float eps,
+    hipStream_t stream);
+
+void launch_nemochonk_map_ids_i32(
+    int32_t* ids,
+    const int32_t* row_to_vocab,
+    int count,
+    hipStream_t stream);
+
 }

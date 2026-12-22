@@ -5316,4 +5316,212 @@ void launch_nemochonk_mxfp4_linear(
         x, w_mxfp4, w_scale_e8m0, y, N, K, apply_clamped_relu2, clamp_scale);
 }
 
+__device__ __forceinline__ float nc_q4_f16_to_f32(uint16_t h) {
+    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+    uint32_t exp = (h >> 10) & 0x1Fu;
+    uint32_t mant = h & 0x3FFu;
+    uint32_t bits = 0u;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            bits = sign;
+        } else {
+            exp = 113u;
+            while ((mant & 0x400u) == 0u) {
+                mant <<= 1;
+                --exp;
+            }
+            bits = sign | (exp << 23) | ((mant & 0x3FFu) << 13);
+        }
+    } else if (exp == 31u) {
+        bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    return __uint_as_float(bits);
+}
+
+__global__ void nemochonk_q4_linear_f32_kernel(
+    const __hip_bfloat16* __restrict__ X,
+    const uint8_t* __restrict__ W_q4,
+    const uint16_t* __restrict__ W_sc,
+    float* __restrict__ Y_f32,
+    int M,
+    int N,
+    int K) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int warps_per_block = blockDim.x >> 5;
+    const int n = blockIdx.x * warps_per_block + warp;
+    const int m = blockIdx.y;
+    if (n >= N || m >= M) return;
+
+    const int n_blocks = K >> 5;
+    const uint4* w_row = reinterpret_cast<const uint4*>(W_q4 + (int64_t)n * (K >> 1));
+    const uint16_t* s_row = W_sc + (int64_t)n * n_blocks;
+    const __hip_bfloat16* x_row = X + (int64_t)m * K;
+
+    float acc = 0.0f;
+    for (int blk = lane; blk < n_blocks; blk += 32) {
+        const float sc = nc_q4_f16_to_f32(s_row[blk]);
+        const uint4 wv = nc_nt_load_u4(w_row + blk);
+        const uint32_t words[4] = {wv.x, wv.y, wv.z, wv.w};
+        const __hip_bfloat16* xb = x_row + (blk << 5);
+        float blk_acc = 0.0f;
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const uint32_t w = words[g];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint32_t byte = (w >> (j * 8)) & 0xFFu;
+                const float x0 = __bfloat162float(xb[g * 8 + j * 2 + 0]);
+                const float x1 = __bfloat162float(xb[g * 8 + j * 2 + 1]);
+                blk_acc = fmaf(x0, static_cast<float>(static_cast<int>(byte & 0xFu) - 8), blk_acc);
+                blk_acc = fmaf(x1, static_cast<float>(static_cast<int>((byte >> 4) & 0xFu) - 8), blk_acc);
+            }
+        }
+        acc = fmaf(blk_acc, sc, acc);
+    }
+    acc = nc_wave32_sum(acc);
+    if (lane == 0) {
+        Y_f32[(int64_t)m * N + n] = acc;
+    }
+}
+
+__global__ void nemochonk_eagle3_pack_tap_unit_rmsnorm_bf16_kernel(
+    const __hip_bfloat16* __restrict__ src,
+    __hip_bfloat16* __restrict__ dst,
+    int T,
+    int D,
+    int tap_slot,
+    float eps) {
+    const int t = static_cast<int>(blockIdx.x);
+    if (t >= T) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int bdim = static_cast<int>(blockDim.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const __hip_bfloat16* srow = src + static_cast<size_t>(t) * D;
+    __hip_bfloat16* drow = dst + (static_cast<size_t>(t) * 3u + static_cast<size_t>(tap_slot)) * D;
+
+    float sq = 0.0f;
+    for (int d = tid; d < D; d += bdim) {
+        const float v = __bfloat162float(srow[d]);
+        sq = fmaf(v, v, sq);
+    }
+    sq = nc_wave32_sum(sq);
+    __shared__ float s_warp[8];
+    if (lane == 0) s_warp[warp] = sq;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (int w = 0; w < (bdim >> 5); ++w) tot += s_warp[w];
+        s_warp[0] = rsqrtf(tot / static_cast<float>(D) + eps);
+    }
+    __syncthreads();
+    const float inv = s_warp[0];
+    for (int d = tid; d < D; d += bdim) {
+        drow[d] = __float2bfloat16(__bfloat162float(srow[d]) * inv);
+    }
+}
+
+__global__ void nemochonk_eagle3_build_hcat_bf16_kernel(
+    const __hip_bfloat16* __restrict__ taps,
+    const __hip_bfloat16* __restrict__ h_final,
+    __hip_bfloat16* __restrict__ h_cat,
+    int T,
+    int D,
+    float eps) {
+    const int t = static_cast<int>(blockIdx.x);
+    if (t >= T) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int bdim = static_cast<int>(blockDim.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const __hip_bfloat16* t0 = taps + (static_cast<size_t>(t) * 3u + 0u) * D;
+    const __hip_bfloat16* t1 = taps + (static_cast<size_t>(t) * 3u + 1u) * D;
+    const __hip_bfloat16* t2 = h_final + static_cast<size_t>(t) * D;
+    __hip_bfloat16* dst = h_cat + static_cast<size_t>(t) * (3u * static_cast<size_t>(D));
+
+    float sq2 = 0.0f;
+    for (int d = tid; d < D; d += bdim) {
+        dst[d] = t0[d];
+        dst[D + d] = t1[d];
+        const float v2 = __bfloat162float(t2[d]);
+        sq2 = fmaf(v2, v2, sq2);
+    }
+    sq2 = nc_wave32_sum(sq2);
+    __shared__ float s_warp[8];
+    if (lane == 0) s_warp[warp] = sq2;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (int w = 0; w < (bdim >> 5); ++w) tot += s_warp[w];
+        s_warp[0] = rsqrtf(tot / static_cast<float>(D) + eps);
+    }
+    __syncthreads();
+    const float inv2 = s_warp[0];
+    for (int d = tid; d < D; d += bdim) {
+        dst[2 * D + d] = __float2bfloat16(__bfloat162float(t2[d]) * inv2);
+    }
+}
+
+__global__ void nemochonk_map_ids_i32_kernel(
+    int32_t* __restrict__ ids,
+    const int32_t* __restrict__ row_to_vocab,
+    int count) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) {
+        ids[i] = row_to_vocab[ids[i]];
+    }
+}
+
+void launch_nemochonk_q4_linear_f32(
+    const __hip_bfloat16* x,
+    const uint8_t* w_q4,
+    const uint16_t* w_sc_f16,
+    float* y_f32,
+    int M,
+    int N,
+    int K,
+    hipStream_t stream) {
+    if (M <= 0 || N <= 0 || K <= 0 || (K & 31) != 0) return;
+    dim3 grid((N + 3) / 4, M);
+    nemochonk_q4_linear_f32_kernel<<<grid, 128, 0, stream>>>(x, w_q4, w_sc_f16, y_f32, M, N, K);
+}
+
+void launch_nemochonk_eagle3_pack_tap_unit_rmsnorm_bf16(
+    const __hip_bfloat16* src,
+    __hip_bfloat16* dst,
+    int T,
+    int D,
+    int tap_slot,
+    float eps,
+    hipStream_t stream) {
+    if (T <= 0 || D <= 0) return;
+    nemochonk_eagle3_pack_tap_unit_rmsnorm_bf16_kernel<<<T, 256, 0, stream>>>(src, dst, T, D, tap_slot, eps);
+}
+
+void launch_nemochonk_eagle3_build_hcat_bf16(
+    const __hip_bfloat16* taps,
+    const __hip_bfloat16* h_final,
+    __hip_bfloat16* h_cat,
+    int T,
+    int D,
+    float eps,
+    hipStream_t stream) {
+    if (T <= 0 || D <= 0) return;
+    nemochonk_eagle3_build_hcat_bf16_kernel<<<T, 256, 0, stream>>>(taps, h_final, h_cat, T, D, eps);
+}
+
+void launch_nemochonk_map_ids_i32(
+    int32_t* ids,
+    const int32_t* row_to_vocab,
+    int count,
+    hipStream_t stream) {
+    if (count <= 0) return;
+    nemochonk_map_ids_i32_kernel<<<(count + 255) / 256, 256, 0, stream>>>(ids, row_to_vocab, count);
+}
+
 }

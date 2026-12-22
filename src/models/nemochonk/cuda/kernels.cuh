@@ -492,4 +492,38 @@ void launch_nemochonk_mtp_sample_step(
     int top_k_in,
     cudaStream_t stream);
 
+void launch_nemochonk_q4_linear_f32(
+    const __nv_bfloat16* x,
+    const uint8_t* w_q4,
+    const uint16_t* w_sc_f16,
+    float* y_f32,
+    int M,
+    int N,
+    int K,
+    cudaStream_t stream);
+
+void launch_nemochonk_eagle3_pack_tap_unit_rmsnorm_bf16(
+    const __nv_bfloat16* src,
+    __nv_bfloat16* dst,
+    int T,
+    int D,
+    int tap_slot,
+    float eps,
+    cudaStream_t stream);
+
+void launch_nemochonk_eagle3_build_hcat_bf16(
+    const __nv_bfloat16* taps,
+    const __nv_bfloat16* h_final,
+    __nv_bfloat16* h_cat,
+    int T,
+    int D,
+    float eps,
+    cudaStream_t stream);
+
+void launch_nemochonk_map_ids_i32(
+    int32_t* ids,
+    const int32_t* row_to_vocab,
+    int count,
+    cudaStream_t stream);
+
 }

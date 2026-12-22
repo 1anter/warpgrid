@@ -3935,3 +3935,207 @@ kernel void nc_nvfp4_linear_tiled(
         }
     }
 }
+
+struct NcQ4LinearParams {
+    uint M;
+    uint N;
+    uint K;
+};
+
+kernel void nc_q4_linear_f32(
+    device const bfloat* X [[buffer(0)]],
+    device const uchar* W_q4 [[buffer(1)]],
+    device const half* W_sc [[buffer(2)]],
+    device float* Y_f32 [[buffer(3)]],
+    constant NcQ4LinearParams& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tg_dims [[threads_per_threadgroup]])
+{
+    uint sg = tid >> 5u;
+    uint lane = tid & 31u;
+    uint rows_per_tg = tg_dims.x >> 5u;
+    uint n = tgid.x * rows_per_tg + sg;
+    uint m_base = tgid.y * 4u;
+    if (n >= p.N || m_base >= p.M) return;
+    uint m_cnt = min(4u, p.M - m_base);
+
+    uint n_blocks = p.K >> 5u;
+    device const uint4* w_row = reinterpret_cast<device const uint4*>(W_q4 + long(n) * long(p.K >> 1u));
+    device const half* s_row = W_sc + long(n) * long(n_blocks);
+
+    if (m_cnt == 1u) {
+        float a0 = 0.0f;
+        device const bfloat4* x0 = reinterpret_cast<device const bfloat4*>(X + long(m_base) * long(p.K));
+        for (uint blk = lane; blk < n_blocks; blk += 32u) {
+            float sc = float(s_row[blk]);
+            uint4 wv = w_row[blk];
+            uint words[4] = {wv.x, wv.y, wv.z, wv.w};
+            float blk_acc = 0.0f;
+            for (uint g = 0u; g < 4u; ++g) {
+                uint w = words[g];
+                float4 wa = float4(
+                    float(int(w & 0xFu) - 8),
+                    float(int((w >> 4u) & 0xFu) - 8),
+                    float(int((w >> 8u) & 0xFu) - 8),
+                    float(int((w >> 12u) & 0xFu) - 8));
+                float4 wb = float4(
+                    float(int((w >> 16u) & 0xFu) - 8),
+                    float(int((w >> 20u) & 0xFu) - 8),
+                    float(int((w >> 24u) & 0xFu) - 8),
+                    float(int((w >> 28u) & 0xFu) - 8));
+                uint o0 = blk * 8u + g * 2u;
+                blk_acc += dot(float4(x0[o0]), wa) + dot(float4(x0[o0 + 1u]), wb);
+            }
+            a0 = fma(blk_acc, sc, a0);
+        }
+        a0 = simd_sum(a0);
+        if (lane == 0u) {
+            Y_f32[long(m_base) * long(p.N) + long(n)] = a0;
+        }
+        return;
+    }
+
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    device const bfloat4* x0 = reinterpret_cast<device const bfloat4*>(X + long(m_base) * long(p.K));
+    device const bfloat4* x1 = reinterpret_cast<device const bfloat4*>(X + long(m_base + min(1u, m_cnt - 1u)) * long(p.K));
+    device const bfloat4* x2 = reinterpret_cast<device const bfloat4*>(X + long(m_base + min(2u, m_cnt - 1u)) * long(p.K));
+    device const bfloat4* x3 = reinterpret_cast<device const bfloat4*>(X + long(m_base + min(3u, m_cnt - 1u)) * long(p.K));
+    for (uint blk = lane; blk < n_blocks; blk += 32u) {
+        float sc = float(s_row[blk]);
+        uint4 wv = w_row[blk];
+        uint words[4] = {wv.x, wv.y, wv.z, wv.w};
+        float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+        for (uint g = 0u; g < 4u; ++g) {
+            uint w = words[g];
+            float4 wa = float4(
+                float(int(w & 0xFu) - 8),
+                float(int((w >> 4u) & 0xFu) - 8),
+                float(int((w >> 8u) & 0xFu) - 8),
+                float(int((w >> 12u) & 0xFu) - 8));
+            float4 wb = float4(
+                float(int((w >> 16u) & 0xFu) - 8),
+                float(int((w >> 20u) & 0xFu) - 8),
+                float(int((w >> 24u) & 0xFu) - 8),
+                float(int((w >> 28u) & 0xFu) - 8));
+            uint o0 = blk * 8u + g * 2u;
+            b0 += dot(float4(x0[o0]), wa) + dot(float4(x0[o0 + 1u]), wb);
+            if (m_cnt > 1u) b1 += dot(float4(x1[o0]), wa) + dot(float4(x1[o0 + 1u]), wb);
+            if (m_cnt > 2u) b2 += dot(float4(x2[o0]), wa) + dot(float4(x2[o0 + 1u]), wb);
+            if (m_cnt > 3u) b3 += dot(float4(x3[o0]), wa) + dot(float4(x3[o0 + 1u]), wb);
+        }
+        acc[0] = fma(b0, sc, acc[0]);
+        if (m_cnt > 1u) acc[1] = fma(b1, sc, acc[1]);
+        if (m_cnt > 2u) acc[2] = fma(b2, sc, acc[2]);
+        if (m_cnt > 3u) acc[3] = fma(b3, sc, acc[3]);
+    }
+    for (uint i = 0u; i < m_cnt; ++i) {
+        float v = simd_sum(acc[i]);
+        if (lane == 0u) {
+            Y_f32[long(m_base + i) * long(p.N) + long(n)] = v;
+        }
+    }
+}
+
+struct NcEagle3TapParams {
+    uint T;
+    uint D;
+    uint tap_slot;
+    float eps;
+};
+
+kernel void nc_eagle3_pack_tap_unit_rmsnorm_bf16(
+    device const bfloat* src [[buffer(0)]],
+    device bfloat* dst [[buffer(1)]],
+    constant NcEagle3TapParams& p [[buffer(2)]],
+    uint t [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]])
+{
+    if (t >= p.T) return;
+    device const bfloat* srow = src + long(t) * long(p.D);
+    device bfloat* drow = dst + (long(t) * 3L + long(p.tap_slot)) * long(p.D);
+    float sq = 0.0f;
+    for (uint d = tid; d < p.D; d += tg_size) {
+        float v = float(srow[d]);
+        sq = fma(v, v, sq);
+    }
+    sq = simd_sum(sq);
+    threadgroup float s_warp[8];
+    uint lane = tid & 31u;
+    uint sg = tid >> 5u;
+    if (lane == 0u) s_warp[sg] = sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float tot = 0.0f;
+        uint n_sg = (tg_size + 31u) >> 5u;
+        for (uint w = 0u; w < n_sg; ++w) tot += s_warp[w];
+        s_warp[0] = rsqrt(tot / float(p.D) + p.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = s_warp[0];
+    for (uint d = tid; d < p.D; d += tg_size) {
+        drow[d] = bfloat(float(srow[d]) * inv);
+    }
+}
+
+struct NcEagle3HcatParams {
+    uint T;
+    uint D;
+    float eps;
+};
+
+kernel void nc_eagle3_build_hcat_bf16(
+    device const bfloat* taps [[buffer(0)]],
+    device const bfloat* h_final [[buffer(1)]],
+    device bfloat* h_cat [[buffer(2)]],
+    constant NcEagle3HcatParams& p [[buffer(3)]],
+    uint t [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]])
+{
+    if (t >= p.T) return;
+    device const bfloat* t0 = taps + (long(t) * 3L + 0L) * long(p.D);
+    device const bfloat* t1 = taps + (long(t) * 3L + 1L) * long(p.D);
+    device const bfloat* t2 = h_final + long(t) * long(p.D);
+    device bfloat* dst = h_cat + long(t) * 3L * long(p.D);
+    float sq2 = 0.0f;
+    for (uint d = tid; d < p.D; d += tg_size) {
+        dst[d] = t0[d];
+        dst[p.D + d] = t1[d];
+        float v2 = float(t2[d]);
+        sq2 = fma(v2, v2, sq2);
+    }
+    sq2 = simd_sum(sq2);
+    threadgroup float s_warp[8];
+    uint lane = tid & 31u;
+    uint sg = tid >> 5u;
+    if (lane == 0u) s_warp[sg] = sq2;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float tot = 0.0f;
+        uint n_sg = (tg_size + 31u) >> 5u;
+        for (uint w = 0u; w < n_sg; ++w) tot += s_warp[w];
+        s_warp[0] = rsqrt(tot / float(p.D) + p.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv2 = s_warp[0];
+    for (uint d = tid; d < p.D; d += tg_size) {
+        dst[2u * p.D + d] = bfloat(float(t2[d]) * inv2);
+    }
+}
+
+struct NcMapIdsParams {
+    uint count;
+};
+
+kernel void nc_map_ids_i32(
+    device int* ids [[buffer(0)]],
+    device const int* row_to_vocab [[buffer(1)]],
+    constant NcMapIdsParams& p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid >= p.count) return;
+    int r = ids[gid];
+    ids[gid] = row_to_vocab[r];
+}
