@@ -22,6 +22,7 @@
 #endif
 #endif
 #include "cache_reclaim.hpp"
+#include "pp_comm.hpp"
 #include "auto_optimize.hpp"
 #include "ds_cold_moe.hpp"
 #include "expert_pool.hpp"
@@ -1189,6 +1190,7 @@ int main(int argc, char** argv) {
     int tp_size = 1;
     int tp_rank = 0;
     std::string tp_master = "127.0.0.1:29500";
+    ink::PpConfig pp_cfg;
     std::string rank_cache_dir;
     std::vector<std::string> expert_peers;
     int expert_peer_deadline_ms = ink::kExpertPoolDefaultDeadlineMs;
@@ -1375,6 +1377,52 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
+        else if (a == "--pp-role") {
+            if (i + 1 >= argc || !ink::parse_pp_role(argv[i + 1], pp_cfg.role)) {
+                fprintf(stderr, "Error: --pp-role requires one of: head | worker | tail\n");
+                return 1;
+            }
+            ++i;
+        }
+        else if (a == "--pp-layers") {
+            if (i + 1 >= argc || !ink::parse_pp_layer_range(argv[i + 1], pp_cfg.layer_start, pp_cfg.layer_end)) {
+                fprintf(stderr, "Error: --pp-layers requires <start-end> (e.g. 0-23)\n");
+                return 1;
+            }
+            ++i;
+        }
+        else if (a == "--pp-next") {
+            if (i + 1 >= argc || !ink::parse_pp_host_port(argv[i + 1], pp_cfg.next_host, pp_cfg.next_port)) {
+                fprintf(stderr, "Error: --pp-next requires <host:port>\n");
+                return 1;
+            }
+            ++i;
+        }
+        else if (a == "--pp-listen") {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Error: --pp-listen requires <port>\n");
+                return 1;
+            }
+            try { pp_cfg.listen_port = std::stoi(argv[++i]); } catch (...) { pp_cfg.listen_port = -1; }
+            if (pp_cfg.listen_port < 1 || pp_cfg.listen_port > 65535) {
+                fprintf(stderr, "Error: --pp-listen port must be in 1..65535\n");
+                return 1;
+            }
+        }
+        else if (a == "--pp-timeout-ms") {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Error: --pp-timeout-ms requires a positive integer\n");
+                return 1;
+            }
+            try { pp_cfg.timeout_ms = std::stoi(argv[++i]); } catch (...) { pp_cfg.timeout_ms = -1; }
+            if (pp_cfg.timeout_ms <= 0) {
+                fprintf(stderr, "Error: --pp-timeout-ms must be > 0\n");
+                return 1;
+            }
+        }
+        else if (a == "--pp-local-fallback") {
+            pp_cfg.local_fallback = true;
+        }
         else if (a == "--rank-cache" && i + 1 < argc) { rank_cache_dir = argv[++i]; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::RankCacheDir); }
         else if (a == "--cold-moe-pct" || a == "--cold-moe-cache-mb" || a == "--moe-nvme-dir" || a == "--hot-experts" || a == "--export-expert-profile") {
             std::string cm_err;
@@ -1532,6 +1580,9 @@ int main(int argc, char** argv) {
                     "  --expert-peer-deadline-ms <N>  Per-layer Expert Pool RPC deadline in ms before local failover (default: 20)\n"
                     "  --expert-bank-serve <port> Start stateless Expert Pool bank server on <port> for this model\n"
                     "  --expert-bank-layers <start-end>  Optional layer range served by --expert-bank-serve (default: all layers)\n"
+                    "  --pp-role <head|worker|tail> --pp-layers <start-end> --pp-next <host:port> --pp-listen <port>\n"
+                    "  --pp-timeout-ms <N>    Pipeline parallelism TCP timeout in ms (default: 5000)\n"
+                    "  --pp-local-fallback    Allow PP head node to execute remaining layers locally on peer failure\n"
                     "  --rank-cache <dir>     Pre-sharded per-rank weight cache directory for fast TP cold starts\n"
                     "  --rank-cache-max-gb N  Optional disk quota in GiB for .wgrc rank caches (0 = unlimited)\n"
                     "  --cold-moe-pct <0..50> Offload N%% of DeepSeek EXL3 MoE experts per layer to local NVMe (default: 0 = off)\n"
@@ -1655,6 +1706,26 @@ int main(int argc, char** argv) {
     } catch (const std::exception& e) {
         fprintf(stderr, "Error: %s\n", e.what());
         return 1;
+    }
+
+    if (pp_cfg.enabled()) {
+        if (pp_cfg.layer_end < pp_cfg.layer_start) {
+            fprintf(stderr, "Error: --pp-role requires --pp-layers <start-end>\n");
+            return 1;
+        }
+        if ((pp_cfg.role == ink::PpRole::Head || pp_cfg.role == ink::PpRole::Worker) &&
+            (pp_cfg.next_host.empty() || pp_cfg.next_port <= 0)) {
+            fprintf(stderr, "Error: --pp-role %s requires --pp-next <host:port>\n", ink::pp_role_name(pp_cfg.role));
+            return 1;
+        }
+        if ((pp_cfg.role == ink::PpRole::Worker || pp_cfg.role == ink::PpRole::Tail) && pp_cfg.listen_port <= 0) {
+            fprintf(stderr, "Error: --pp-role %s requires --pp-listen <port>\n", ink::pp_role_name(pp_cfg.role));
+            return 1;
+        }
+        if (!dflash2_dir.empty() || spec_ngram || draft_k > 0) {
+            fprintf(stderr, "Error: --pp-role does not yet support speculative decoding (--dflash2 / --spec-ngram / --draft-k)\n");
+            return 1;
+        }
     }
 
     const bool ds_tp_worker_no_model = (tp_size > 1 && tp_rank > 0 && model_dir.empty());
@@ -3038,8 +3109,16 @@ int main(int argc, char** argv) {
             mgmodel.dflash2_dir = dflash2_dir;
             mgmodel.spec_ngram = spec_ngram;
             mgmodel.draft_k = (draft_k > 0) ? draft_k : (!dflash2_dir.empty() ? 3 : (spec_ngram ? 5 : 0));
+            if (pp_cfg.enabled()) {
+                pp_cfg.listen_host = bind_host;
+                mgmodel.pp_cfg = pp_cfg;
+            }
             int mg_chunk = max_chunk_explicit ? max_chunk : 2048;
             mgmodel.load(model_dir, max_seq, mg_chunk, max_slots);
+            if (pp_cfg.role == ink::PpRole::Worker || pp_cfg.role == ink::PpRole::Tail) {
+                mgmodel.run_pp_worker_loop();
+                return 0;
+            }
 
             if (bench_prefill > 0) {
                 std::vector<int32_t> ptoks(bench_prefill);
@@ -3223,12 +3302,20 @@ int main(int argc, char** argv) {
             if (!bench_mode && bench_prefill == 0 && mgmodel.draft_k > max_mg_server_k) {
                 mgmodel.draft_k = max_mg_server_k;
             }
+            if (pp_cfg.enabled()) {
+                pp_cfg.listen_host = bind_host;
+                mgmodel.pp_cfg = pp_cfg;
+            }
 #if defined(WARPGRID_METAL)
             int mg_chunk = max_chunk_explicit ? max_chunk : 2048;
 #else
             int mg_chunk = max_chunk_explicit ? max_chunk : 1024;
 #endif
             mgmodel.load(model_dir, max_seq, mg_chunk, max_slots);
+            if (pp_cfg.role == ink::PpRole::Worker || pp_cfg.role == ink::PpRole::Tail) {
+                mgmodel.run_pp_worker_loop();
+                return 0;
+            }
 
             if (bench_prefill > 0) {
                 std::vector<int32_t> ptoks(bench_prefill);

@@ -1,6 +1,7 @@
 #pragma once
 #include "models/muse_glimmer/config.hpp"
 #include "ngram_drafter.hpp"
+#include "pp_comm.hpp"
 #include "prefix_cache.hpp"
 #include "runtime_profile.hpp"
 #include "safetensors.hpp"
@@ -29,6 +30,13 @@ public:
     bool spec_ngram = false;
     bool profile_stages = false;
     std::string dflash2_dir;
+    PpConfig pp_cfg;
+    std::unique_ptr<PpComm> pp_comm;
+    int pp_layer_start = 0;
+    int pp_layer_end = -1;
+    uint64_t pp_req_seq = 0;
+    std::vector<std::vector<int32_t>> pp_slot_history;
+    std::vector<bool> pp_slot_needs_replay;
 
     struct DFlash2Info {
         bool loaded = false;
@@ -131,6 +139,7 @@ public:
     void print_loop_stats() const {}
     void run_tp_worker_loop() {}
     void shutdown_tp_workers() {}
+    void run_pp_worker_loop();
 
 private:
     struct Impl;

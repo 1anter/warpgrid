@@ -805,7 +805,10 @@ struct MuseGlimmerModel::Impl {
 
     void run_forward_single_slot(const MuseGlimmerConfig& cfg, uint32_t T, uint32_t start_pos,
                                  uint32_t slot_id, bool all_logits, bool do_argmax, bool do_prof,
-                                 uint32_t aux_row_offset = 0u) {
+                                 uint32_t aux_row_offset = 0u,
+                                 int layer_begin = 0, int layer_end = -1,
+                                 bool run_embed = true, bool run_lm_head = true) {
+        const int eff_end = (layer_end < 0) ? (cfg.num_hidden_layers - 1) : layer_end;
         const uint32_t D = (uint32_t)cfg.hidden_size;
         const uint32_t I = (uint32_t)cfg.intermediate_size;
         const uint32_t Hq = (uint32_t)cfg.num_attention_heads;
@@ -820,24 +823,26 @@ struct MuseGlimmerModel::Impl {
                 id<MTLCommandBuffer> cb = [queue commandBuffer];
                 id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
 
-                MgEmbedParams ep{T, D, V, embed_tokens.gscale, cfg.rms_norm_eps};
-                [enc setComputePipelineState:p_embed];
-                [enc setBuffer:d_tokens offset:0 atIndex:0];
-                [enc setBuffer:embed_tokens.fp4 offset:0 atIndex:1];
-                [enc setBuffer:embed_tokens.sc offset:0 atIndex:2];
-                [enc setBuffer:d_hidden offset:0 atIndex:3];
-                [enc setBytes:&ep length:sizeof(ep) atIndex:4];
-                [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                if (run_embed) {
+                    MgEmbedParams ep{T, D, V, embed_tokens.gscale, cfg.rms_norm_eps};
+                    [enc setComputePipelineState:p_embed];
+                    [enc setBuffer:d_tokens offset:0 atIndex:0];
+                    [enc setBuffer:embed_tokens.fp4 offset:0 atIndex:1];
+                    [enc setBuffer:embed_tokens.sc offset:0 atIndex:2];
+                    [enc setBuffer:d_hidden offset:0 atIndex:3];
+                    [enc setBytes:&ep length:sizeof(ep) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
 
                 MgRmsNormParams rp0{T, D, cfg.rms_norm_eps, 1u, 1u};
                 [enc setComputePipelineState:p_rms];
                 [enc setBuffer:d_hidden offset:0 atIndex:0];
-                [enc setBuffer:layers[0].input_layernorm offset:0 atIndex:1];
+                [enc setBuffer:layers[(size_t)layer_begin].input_layernorm offset:0 atIndex:1];
                 [enc setBuffer:d_norm offset:0 atIndex:2];
                 [enc setBytes:&rp0 length:sizeof(rp0) atIndex:3];
                 [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-                for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+                for (int l = layer_begin; l <= eff_end; ++l) {
                     const auto& lw = layers[(size_t)l];
                     encode_qkvg(enc, T, lw, Qdim, KVdim, D);
 
@@ -871,7 +876,7 @@ struct MuseGlimmerModel::Impl {
                     encode_gate_up(enc, T, lw, I, D);
                     encode_linear(enc, T, d_mlp_act, lw.mlp_down_proj, d_sub_out);
 
-                    if (l + 1 < cfg.num_hidden_layers) {
+                    if (l < eff_end) {
                         MgPostNormResParams pnp2{T, D, cfg.post_norm_eps, cfg.rms_norm_eps, 1u};
                         [enc setComputePipelineState:p_post_pre];
                         [enc setBuffer:d_sub_out offset:0 atIndex:0];
@@ -881,6 +886,14 @@ struct MuseGlimmerModel::Impl {
                         [enc setBuffer:d_norm offset:0 atIndex:4];
                         [enc setBytes:&pnp2 length:sizeof(pnp2) atIndex:5];
                         [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+                    } else if (!run_lm_head) {
+                        MgPostNormResParams pnp2{T, D, cfg.post_norm_eps, cfg.rms_norm_eps, 0u};
+                        [enc setComputePipelineState:p_post_res];
+                        [enc setBuffer:d_sub_out offset:0 atIndex:0];
+                        [enc setBuffer:lw.post_feedforward_layernorm offset:0 atIndex:1];
+                        [enc setBuffer:d_hidden offset:0 atIndex:2];
+                        [enc setBytes:&pnp2 length:sizeof(pnp2) atIndex:3];
+                        [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                     } else if (all_logits) {
                         MgPostNormResParams pnp2{T, D, cfg.post_norm_eps, cfg.rms_norm_eps, 0u};
                         [enc setComputePipelineState:p_post_pre];
@@ -926,10 +939,12 @@ struct MuseGlimmerModel::Impl {
                     }
                 }
 
-                const uint32_t n_logits = all_logits ? T : 1u;
-                encode_lm_head(enc, n_logits, cfg);
-                if (do_argmax) {
-                    encode_argmax(enc, n_logits, V);
+                if (run_lm_head) {
+                    const uint32_t n_logits = all_logits ? T : 1u;
+                    encode_lm_head(enc, n_logits, cfg);
+                    if (do_argmax) {
+                        encode_argmax(enc, n_logits, V);
+                    }
                 }
 
                 [enc endEncoding];
@@ -1305,10 +1320,42 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     const uint32_t Qdim = (uint32_t)(cfg.num_attention_heads * cfg.head_dim);
     const uint32_t KVdim = (uint32_t)(cfg.num_key_value_heads * cfg.head_dim);
 
+    pp_layer_start = 0;
+    pp_layer_end = cfg.num_hidden_layers - 1;
+    bool need_embed = true;
+    bool need_lm_head = true;
+    int load_start = 0;
+    int load_end = cfg.num_hidden_layers - 1;
+    if (pp_cfg.enabled()) {
+        if (!dflash2_dir.empty() || spec_ngram || draft_k > 0) {
+            throw std::runtime_error("PP mode does not yet support speculative decoding (--dflash2 / --spec-ngram / --draft-k)");
+        }
+        pp_layer_start = pp_cfg.layer_start;
+        pp_layer_end = pp_cfg.layer_end;
+        if (pp_layer_start < 0 || pp_layer_end < pp_layer_start || pp_layer_end >= cfg.num_hidden_layers) {
+            throw std::runtime_error("Invalid --pp-layers range for MuseGlimmer");
+        }
+        if (pp_cfg.role == PpRole::Head && pp_layer_start != 0) {
+            throw std::runtime_error("PP head stage must start at layer 0");
+        }
+        if (pp_cfg.role == PpRole::Tail && pp_layer_end != cfg.num_hidden_layers - 1) {
+            throw std::runtime_error("PP tail stage must end at last layer");
+        }
+        const bool load_all_local = (pp_cfg.role == PpRole::Head && pp_cfg.local_fallback);
+        need_embed = (pp_cfg.role == PpRole::Head);
+        need_lm_head = (pp_cfg.role == PpRole::Tail) || load_all_local;
+        load_start = load_all_local ? 0 : pp_layer_start;
+        load_end = load_all_local ? (cfg.num_hidden_layers - 1) : pp_layer_end;
+    }
+
     impl_->weight_bytes_total = 0;
-    impl_->embed_tokens = impl_->load_nvfp4(st, lm_prefix + ".embed_tokens", (uint32_t)cfg.vocab_size, D);
-    impl_->lm_head = impl_->load_nvfp4(st, "lm_head", (uint32_t)cfg.vocab_size, D);
-    impl_->final_norm = impl_->load_bf16(st, lm_prefix + ".norm.weight");
+    if (need_embed) {
+        impl_->embed_tokens = impl_->load_nvfp4(st, lm_prefix + ".embed_tokens", (uint32_t)cfg.vocab_size, D);
+    }
+    if (need_lm_head) {
+        impl_->lm_head = impl_->load_nvfp4(st, "lm_head", (uint32_t)cfg.vocab_size, D);
+        impl_->final_norm = impl_->load_bf16(st, lm_prefix + ".norm.weight");
+    }
 
     const int sliding_kv_cap = cfg.sliding_kv_cap_for(max_seq_len, max_batch_tokens);
     inplace_max_trunc_ = cfg.inplace_max_truncate_for(max_seq_len, max_batch_tokens);
@@ -1320,6 +1367,7 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         lw.rope_theta = cfg.rope_theta_for_layer(l);
         lw.kv_cap = lw.is_sliding ? (uint32_t)sliding_kv_cap : (uint32_t)max_seq_len;
         lw.slot_stride = (uint64_t)lw.kv_cap * (uint64_t)KVdim;
+        if (l < load_start || l > load_end) continue;
 
         const std::string lp = lm_prefix + ".layers." + std::to_string(l);
         lw.input_layernorm = impl_->load_bf16(st, lp + ".input_layernorm.weight");
@@ -1350,7 +1398,9 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     impl_->d_slots = impl_->alloc_shared((size_t)max_slots * sizeof(int32_t));
     impl_->d_positions = impl_->alloc_shared((size_t)max_slots * sizeof(int32_t));
 
-    impl_->d_hidden = impl_->alloc_private(max_T * (size_t)D * 2u);
+    impl_->d_hidden = pp_cfg.enabled()
+                          ? impl_->alloc_shared(max_T * (size_t)D * 2u)
+                          : impl_->alloc_private(max_T * (size_t)D * 2u);
     impl_->d_norm = impl_->alloc_private(max_T * (size_t)D * 2u);
     impl_->d_q = impl_->alloc_private(max_T * (size_t)Qdim * 2u);
     impl_->d_k = impl_->alloc_private(max_T * (size_t)KVdim * 2u);
@@ -1503,6 +1553,37 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
                 impl_->df2_num_layers, impl_->df2_block, impl_->df2_mask_id, n_taps, impl_->df2_window, draft_k);
     }
 
+    if (pp_cfg.enabled()) {
+        pp_cfg.free_mem_bytes = (uint64_t)[impl_->dev recommendedMaxWorkingSetSize];
+        pp_comm = std::make_unique<PpComm>(pp_cfg);
+        PpHandshakeInfo hs{};
+        hs.stage_rank = (pp_cfg.role == PpRole::Head) ? 0u : ((pp_cfg.role == PpRole::Worker) ? 1u : 2u);
+        hs.world_size = (pp_cfg.role == PpRole::Worker) ? 3u : 2u;
+        hs.model_digest_u64 = compute_pp_model_digest(
+            "muse_glimmer", cfg.vocab_size, cfg.hidden_size, cfg.intermediate_size,
+            cfg.num_hidden_layers, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim);
+        hs.hidden_dim = (uint32_t)cfg.hidden_size;
+        hs.num_streams = 1u;
+        hs.layer_start = pp_layer_start;
+        hs.layer_end = pp_layer_end;
+        hs.num_hidden_layers = cfg.num_hidden_layers;
+        hs.vocab_size = (uint32_t)cfg.vocab_size;
+        hs.free_mem_bytes = pp_cfg.free_mem_bytes;
+        hs.bw_gbps = pp_cfg.bw_gbps;
+        if (pp_cfg.role == PpRole::Head) {
+            pp_comm->connect_downstream(hs);
+        } else if (pp_cfg.role == PpRole::Worker) {
+            (void)pp_comm->bind_listener();
+            pp_comm->connect_downstream(hs);
+            pp_comm->accept_upstream(hs);
+        } else if (pp_cfg.role == PpRole::Tail) {
+            (void)pp_comm->bind_listener();
+            pp_comm->accept_upstream(hs);
+        }
+        pp_slot_history.assign((size_t)max_slots, {});
+        pp_slot_needs_replay.assign((size_t)max_slots, false);
+    }
+
     impl_->model_load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     fprintf(stderr,
             "[warpgrid] MuseGlimmer Metal 4.0 loaded on %s: %d layers (%d sliding/%d full), D=%u, I=%u, "
@@ -1536,10 +1617,13 @@ void MuseGlimmerModel::reset_cache(int slot_id) {
     impl_->slot_ngram_hist[(size_t)slot_id].clear();
     impl_->slot_ngram_gate[(size_t)slot_id] = NgramGateState{};
     impl_->df2_precommitted_len[(size_t)slot_id] = 0;
+    if (slot_id < (int)pp_slot_history.size()) pp_slot_history[(size_t)slot_id].clear();
+    if (slot_id < (int)pp_slot_needs_replay.size()) pp_slot_needs_replay[(size_t)slot_id] = false;
     @autoreleasepool {
         id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
         id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
         for (const auto& lw : impl_->layers) {
+            if (lw.k_cache == nil || lw.v_cache == nil) continue;
             const size_t slot_bytes = (size_t)lw.slot_stride * 2u;
             const size_t off = (size_t)slot_id * slot_bytes;
             [bl fillBuffer:lw.k_cache range:NSMakeRange(off, slot_bytes) value:0];
@@ -1557,10 +1641,104 @@ void MuseGlimmerModel::reset_cache(int slot_id) {
         [cb commit];
         [cb waitUntilCompleted];
     }
+    if (pp_comm && pp_cfg.role == PpRole::Head && !pp_comm->is_failed_over()) {
+        if (!pp_comm->send_reset_slot(slot_id, ++pp_req_seq) && pp_cfg.local_fallback) {
+            pp_comm->mark_failed_over();
+            for (int s = 0; s < (int)pp_slot_history.size(); ++s) {
+                if (s != slot_id && !pp_slot_history[(size_t)s].empty()) pp_slot_needs_replay[(size_t)s] = true;
+            }
+        }
+    }
 }
 
 int32_t MuseGlimmerModel::forward_and_greedy(const int32_t* h_tokens, int T, int start_pos, int slot_id) {
     if (T <= 0) return 0;
+    if (pp_comm && pp_cfg.role == PpRole::Head && pp_comm->is_failed_over() &&
+        slot_id >= 0 && slot_id < (int)pp_slot_needs_replay.size() && pp_slot_needs_replay[(size_t)slot_id]) {
+        pp_slot_needs_replay[(size_t)slot_id] = false;
+        if (start_pos > 0 && !pp_slot_history[(size_t)slot_id].empty()) {
+            std::vector<int32_t> saved = pp_slot_history[(size_t)slot_id];
+            if ((int)saved.size() > start_pos) saved.resize((size_t)start_pos);
+            reset_cache(slot_id);
+            int rpos = 0;
+            while (rpos < (int)saved.size()) {
+                const int rn = std::min(max_batch_tokens, (int)saved.size() - rpos);
+                std::memcpy(impl_->d_tokens.contents, saved.data() + rpos, (size_t)rn * sizeof(int32_t));
+                impl_->run_forward_single_slot(cfg, (uint32_t)rn, (uint32_t)rpos, (uint32_t)slot_id,
+                                               false, false, false);
+                rpos += rn;
+            }
+        }
+    }
+    if (pp_comm && pp_cfg.role == PpRole::Head && !pp_comm->is_failed_over()) {
+        if (slot_id >= 0 && slot_id < (int)pp_slot_history.size()) {
+            auto& hist = pp_slot_history[(size_t)slot_id];
+            if (start_pos == 0) hist.clear();
+            if ((int)hist.size() > start_pos) hist.resize((size_t)start_pos);
+        }
+        int pos = start_pos;
+        int offset = 0;
+        int32_t tok = 0;
+        while (offset < T) {
+            const int n = std::min(max_batch_tokens, T - offset);
+            if (slot_id >= 0 && slot_id < (int)pp_slot_history.size()) {
+                auto& hist = pp_slot_history[(size_t)slot_id];
+                hist.insert(hist.end(), h_tokens + offset, h_tokens + offset + n);
+            }
+            std::memcpy(impl_->d_tokens.contents, h_tokens + offset, (size_t)n * sizeof(int32_t));
+            impl_->run_forward_single_slot(cfg, (uint32_t)n, (uint32_t)pos, (uint32_t)slot_id,
+                                           false, false, false, 0u, pp_layer_start, pp_layer_end, true, false);
+            const auto* act_ptr = reinterpret_cast<const uint16_t*>(impl_->d_hidden.contents);
+            PpTokenReturnMsg tr{};
+            if (!pp_comm->send_activations(++pp_req_seq, slot_id, pos, n, 0u, act_ptr) ||
+                !pp_comm->recv_token_return(tr)) {
+                if (pp_cfg.local_fallback) {
+                    fprintf(stderr, "[warpgrid-pp] downstream peer failed; switching head to local fallback\n");
+                    pp_comm->mark_failed_over();
+                    for (int s = 0; s < (int)pp_slot_history.size(); ++s) {
+                        if (s != slot_id && !pp_slot_history[(size_t)s].empty()) pp_slot_needs_replay[(size_t)s] = true;
+                    }
+                    if (pos == 0 && pp_layer_end + 1 < cfg.num_hidden_layers) {
+                        const bool is_last = (offset + n >= T);
+                        impl_->run_forward_single_slot(cfg, (uint32_t)n, 0u, (uint32_t)slot_id,
+                                                       false, is_last, false, 0u,
+                                                       pp_layer_end + 1, cfg.num_hidden_layers - 1, false, true);
+                        pos += n;
+                        offset += n;
+                    } else {
+                        std::vector<int32_t> saved = pp_slot_history[(size_t)slot_id];
+                        reset_cache(slot_id);
+                        int rpos = 0;
+                        while (rpos < (int)saved.size()) {
+                            const int rn = std::min(max_batch_tokens, (int)saved.size() - rpos);
+                            const bool rlast = (rpos + rn >= (int)saved.size()) && (offset + n >= T);
+                            std::memcpy(impl_->d_tokens.contents, saved.data() + rpos, (size_t)rn * sizeof(int32_t));
+                            impl_->run_forward_single_slot(cfg, (uint32_t)rn, (uint32_t)rpos, (uint32_t)slot_id,
+                                                           false, rlast, false);
+                            rpos += rn;
+                        }
+                        pos += n;
+                        offset += n;
+                    }
+                    while (offset < T) {
+                        const int rn = std::min(max_batch_tokens, T - offset);
+                        const bool rlast = (offset + rn >= T);
+                        std::memcpy(impl_->d_tokens.contents, h_tokens + offset, (size_t)rn * sizeof(int32_t));
+                        impl_->run_forward_single_slot(cfg, (uint32_t)rn, (uint32_t)pos, (uint32_t)slot_id,
+                                                       false, rlast, false);
+                        pos += rn;
+                        offset += rn;
+                    }
+                    return reinterpret_cast<const int32_t*>(impl_->d_out_ids.contents)[0];
+                }
+                throw std::runtime_error("PP downstream activation handoff failed");
+            }
+            tok = tr.token_id;
+            pos += n;
+            offset += n;
+        }
+        return tok;
+    }
     if (spec_ngram && slot_id >= 0 && slot_id < max_slots) {
         if (start_pos == 0) {
             impl_->slot_ngram_hist[(size_t)slot_id].clear();
@@ -1593,6 +1771,99 @@ int32_t MuseGlimmerModel::forward_and_greedy(const int32_t* h_tokens, int T, int
 void MuseGlimmerModel::forward_logits(
     const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits, int slot_id) {
     if (T <= 0) return;
+    if (pp_comm && pp_cfg.role == PpRole::Head && pp_comm->is_failed_over() &&
+        slot_id >= 0 && slot_id < (int)pp_slot_needs_replay.size() && pp_slot_needs_replay[(size_t)slot_id]) {
+        pp_slot_needs_replay[(size_t)slot_id] = false;
+        if (start_pos > 0 && !pp_slot_history[(size_t)slot_id].empty()) {
+            std::vector<int32_t> saved = pp_slot_history[(size_t)slot_id];
+            if ((int)saved.size() > start_pos) saved.resize((size_t)start_pos);
+            reset_cache(slot_id);
+            int rpos = 0;
+            while (rpos < (int)saved.size()) {
+                const int rn = std::min(max_batch_tokens, (int)saved.size() - rpos);
+                std::memcpy(impl_->d_tokens.contents, saved.data() + rpos, (size_t)rn * sizeof(int32_t));
+                impl_->run_forward_single_slot(cfg, (uint32_t)rn, (uint32_t)rpos, (uint32_t)slot_id,
+                                               false, false, false);
+                rpos += rn;
+            }
+        }
+    }
+    if (pp_comm && pp_cfg.role == PpRole::Head && !pp_comm->is_failed_over()) {
+        if (slot_id >= 0 && slot_id < (int)pp_slot_history.size()) {
+            auto& hist = pp_slot_history[(size_t)slot_id];
+            if (start_pos == 0) hist.clear();
+            if ((int)hist.size() > start_pos) hist.resize((size_t)start_pos);
+        }
+        int pos = start_pos;
+        int offset = 0;
+        while (offset < T) {
+            const int n = std::min(max_batch_tokens, T - offset);
+            const bool is_last = (offset + n >= T);
+            if (slot_id >= 0 && slot_id < (int)pp_slot_history.size()) {
+                auto& hist = pp_slot_history[(size_t)slot_id];
+                hist.insert(hist.end(), h_tokens + offset, h_tokens + offset + n);
+            }
+            std::memcpy(impl_->d_tokens.contents, h_tokens + offset, (size_t)n * sizeof(int32_t));
+            impl_->run_forward_single_slot(cfg, (uint32_t)n, (uint32_t)pos, (uint32_t)slot_id,
+                                           false, false, false, 0u, pp_layer_start, pp_layer_end, true, false);
+            const auto* act_ptr = reinterpret_cast<const uint16_t*>(impl_->d_hidden.contents);
+            const uint32_t flags = is_last ? kPpActFlagWantLogits : 0u;
+            bool ok = pp_comm->send_activations(++pp_req_seq, slot_id, pos, n, flags, act_ptr);
+            if (ok) {
+                if (is_last) {
+                    PpLogitsReturnHeader lh{};
+                    ok = pp_comm->recv_logits_return(lh, h_logits);
+                } else {
+                    PpTokenReturnMsg tr{};
+                    ok = pp_comm->recv_token_return(tr);
+                }
+            }
+            if (!ok) {
+                if (pp_cfg.local_fallback) {
+                    fprintf(stderr, "[warpgrid-pp] downstream peer failed; switching head to local fallback\n");
+                    pp_comm->mark_failed_over();
+                    for (int s = 0; s < (int)pp_slot_history.size(); ++s) {
+                        if (s != slot_id && !pp_slot_history[(size_t)s].empty()) pp_slot_needs_replay[(size_t)s] = true;
+                    }
+                    if (pos == 0 && pp_layer_end + 1 < cfg.num_hidden_layers) {
+                        impl_->run_forward_single_slot(cfg, (uint32_t)n, 0u, (uint32_t)slot_id,
+                                                       false, false, false, 0u,
+                                                       pp_layer_end + 1, cfg.num_hidden_layers - 1, false, true);
+                        pos += n;
+                        offset += n;
+                    } else {
+                        std::vector<int32_t> saved = pp_slot_history[(size_t)slot_id];
+                        reset_cache(slot_id);
+                        int rpos = 0;
+                        while (rpos < (int)saved.size()) {
+                            const int rn = std::min(max_batch_tokens, (int)saved.size() - rpos);
+                            std::memcpy(impl_->d_tokens.contents, saved.data() + rpos, (size_t)rn * sizeof(int32_t));
+                            impl_->run_forward_single_slot(cfg, (uint32_t)rn, (uint32_t)rpos, (uint32_t)slot_id,
+                                                           false, false, false);
+                            rpos += rn;
+                        }
+                        pos += n;
+                        offset += n;
+                    }
+                    while (offset < T) {
+                        const int rn = std::min(max_batch_tokens, T - offset);
+                        std::memcpy(impl_->d_tokens.contents, h_tokens + offset, (size_t)rn * sizeof(int32_t));
+                        impl_->run_forward_single_slot(cfg, (uint32_t)rn, (uint32_t)pos, (uint32_t)slot_id,
+                                                       false, false, false);
+                        pos += rn;
+                        offset += rn;
+                    }
+                    h_logits.resize((size_t)cfg.vocab_size);
+                    std::memcpy(h_logits.data(), impl_->d_logits_f32.contents, (size_t)cfg.vocab_size * sizeof(float));
+                    return;
+                }
+                throw std::runtime_error("PP downstream logits handoff failed");
+            }
+            pos += n;
+            offset += n;
+        }
+        return;
+    }
     if (spec_ngram && slot_id >= 0 && slot_id < max_slots) {
         if (start_pos == 0) {
             impl_->slot_ngram_hist[(size_t)slot_id].clear();
@@ -1627,8 +1898,10 @@ void MuseGlimmerModel::forward_batch_decode_greedy(
     const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
     int B, int32_t* h_out_tokens) {
     if (B <= 0) return;
-    if (B == 1) {
-        h_out_tokens[0] = forward_and_greedy(h_tokens, 1, h_positions[0], h_slots[0]);
+    if (B == 1 || (pp_comm && pp_cfg.role == PpRole::Head && !pp_comm->is_failed_over())) {
+        for (int b = 0; b < B; ++b) {
+            h_out_tokens[b] = forward_and_greedy(h_tokens + b, 1, h_positions[b], h_slots[b]);
+        }
         return;
     }
     if (spec_ngram) {
@@ -1656,6 +1929,16 @@ void MuseGlimmerModel::forward_batch_decode_logits(
     if (B <= 0) return;
     if (B == 1) {
         forward_logits(h_tokens, 1, h_positions[0], h_logits_flat, h_slots[0]);
+        return;
+    }
+    if (pp_comm && pp_cfg.role == PpRole::Head && !pp_comm->is_failed_over()) {
+        h_logits_flat.resize((size_t)B * (size_t)cfg.vocab_size);
+        std::vector<float> row;
+        for (int b = 0; b < B; ++b) {
+            forward_logits(h_tokens + b, 1, h_positions[b], row, h_slots[b]);
+            std::memcpy(h_logits_flat.data() + (size_t)b * (size_t)cfg.vocab_size,
+                        row.data(), (size_t)cfg.vocab_size * sizeof(float));
+        }
         return;
     }
     if (spec_ngram) {
@@ -2059,6 +2342,13 @@ void MuseGlimmerModel::forward_batch_verify_greedy(
 }
 
 void MuseGlimmerModel::rollback_conv_states(int accepted_len, int slot_id) {
+    if (pp_comm && pp_cfg.role == PpRole::Head && !pp_comm->is_failed_over() &&
+        slot_id >= 0 && slot_id < (int)pp_slot_history.size()) {
+        const int new_pos = (int)pp_slot_history[(size_t)slot_id].size();
+        if (!pp_comm->send_rollback_slot(slot_id, new_pos, ++pp_req_seq) && pp_cfg.local_fallback) {
+            pp_comm->mark_failed_over();
+        }
+    }
     if (!spec_ngram || slot_id < 0 || slot_id >= max_slots) return;
     const int committed = std::max(0, accepted_len);
     const size_t keep = impl_->slot_ngram_pre_verify_len[(size_t)slot_id] + (size_t)committed;
@@ -2187,6 +2477,89 @@ void MuseGlimmerModel::forward_batch_verify_sampled(
             res.next_token = sample_row(L - 1);
         }
         h_out_results[b] = res;
+    }
+}
+
+void MuseGlimmerModel::run_pp_worker_loop() {
+    if (!pp_comm || (pp_cfg.role != PpRole::Worker && pp_cfg.role != PpRole::Tail)) return;
+    fprintf(stderr, "[warpgrid-pp] MuseGlimmer Metal %s ready on layers %d-%d\n",
+            pp_role_name(pp_cfg.role), pp_layer_start, pp_layer_end);
+    for (;;) {
+        PpMsgType mt{};
+        PpActivationHeader ah{};
+        std::vector<uint16_t> act;
+        PpResetSlotMsg rst{};
+        PpRollbackSlotMsg rb{};
+        PpHeartbeatMsg hb{};
+        if (!pp_comm->recv_next_upstream_message(mt, &ah, &act, &rst, &rb, &hb)) {
+            break;
+        }
+        if (mt == PpMsgType::PP_MSG_SHUTDOWN) {
+            if (pp_cfg.role == PpRole::Worker) (void)pp_comm->send_shutdown();
+            break;
+        }
+        if (mt == PpMsgType::PP_MSG_HEARTBEAT) {
+            (void)pp_comm->send_heartbeat_ack(hb.seq);
+            continue;
+        }
+        if (mt == PpMsgType::PP_MSG_RESET_SLOT) {
+            reset_cache(rst.slot_id);
+            if (pp_cfg.role == PpRole::Worker) (void)pp_comm->send_reset_slot(rst.slot_id, rst.req_seq);
+            continue;
+        }
+        if (mt == PpMsgType::PP_MSG_ROLLBACK_SLOT) {
+            if (pp_cfg.role == PpRole::Worker) {
+                (void)pp_comm->send_rollback_slot(rb.slot_id, rb.new_pos, rb.req_seq);
+            }
+            continue;
+        }
+        if (mt == PpMsgType::PP_MSG_ACTIVATIONS) {
+            const bool is_tail = (pp_cfg.role == PpRole::Tail);
+            const bool want_logits = (ah.flags & kPpActFlagWantLogits) != 0u;
+            const bool all_logits = (ah.flags & kPpActFlagAllLogits) != 0u;
+            const int max_L = std::max(max_slots, 16);
+            const int max_T_cap = std::max(max_batch_tokens, max_L);
+            if (ah.T <= 0 || ah.T > max_T_cap || ah.num_streams != 1u ||
+                ah.hidden_dim != (uint32_t)cfg.hidden_size ||
+                ah.slot_id < 0 || ah.slot_id >= max_slots ||
+                ah.pos < 0 || ah.pos + ah.T > max_seq_len ||
+                (is_tail && all_logits && ah.T > max_L) ||
+                act.size() != (size_t)ah.T * (size_t)cfg.hidden_size) {
+                fprintf(stderr, "[warpgrid-pp] invalid activation shape/slot (T=%d pos=%d slot=%d)\n",
+                        ah.T, ah.pos, ah.slot_id);
+                break;
+            }
+            std::memcpy(impl_->d_hidden.contents, act.data(), act.size() * sizeof(uint16_t));
+            impl_->run_forward_single_slot(cfg, (uint32_t)ah.T, (uint32_t)ah.pos, (uint32_t)ah.slot_id,
+                                           all_logits, is_tail && !want_logits, false, 0u,
+                                           pp_layer_start, pp_layer_end, false, is_tail);
+            if (is_tail) {
+                const int n_rows = all_logits ? ah.T : 1;
+                if (want_logits) {
+                    const auto* lp = reinterpret_cast<const float*>(impl_->d_logits_f32.contents);
+                    if (!pp_comm->send_logits_return(ah.req_seq, ah.slot_id, n_rows, (uint32_t)cfg.vocab_size, lp)) break;
+                } else {
+                    const auto* tp = reinterpret_cast<const int32_t*>(impl_->d_out_ids.contents);
+                    if (!pp_comm->send_token_return(ah.req_seq, ah.slot_id, tp[0], ah.T,
+                                                    n_rows > 1 ? tp : nullptr, n_rows)) break;
+                }
+            } else {
+                const auto* out_ptr = reinterpret_cast<const uint16_t*>(impl_->d_hidden.contents);
+                if (!pp_comm->send_activations(ah.req_seq, ah.slot_id, ah.pos, ah.T, ah.flags, out_ptr)) break;
+                if (want_logits) {
+                    PpLogitsReturnHeader lh{};
+                    std::vector<float> h_logits;
+                    if (!pp_comm->recv_logits_return(lh, h_logits)) break;
+                    if (!pp_comm->send_logits_return(lh.req_seq, lh.slot_id, lh.num_rows, lh.vocab_size, h_logits.data())) break;
+                } else {
+                    PpTokenReturnMsg tr{};
+                    std::vector<int32_t> extra;
+                    if (!pp_comm->recv_token_return(tr, &extra)) break;
+                    if (!pp_comm->send_token_return(tr.req_seq, tr.slot_id, tr.token_id, tr.accepted_len,
+                                                    extra.empty() ? nullptr : extra.data(), tr.num_tokens)) break;
+                }
+            }
+        }
     }
 }
 

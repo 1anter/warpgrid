@@ -3,6 +3,7 @@
 #include "models/muse_glimmer/cuda/dflash2.hpp"
 #include "models/muse_glimmer/cuda/kernels.cuh"
 #include "ngram_drafter.hpp"
+#include "pp_comm.hpp"
 #include "prefix_cache.hpp"
 #include "runtime_profile.hpp"
 #include "safetensors.hpp"
@@ -12,6 +13,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
+#include <memory>
 #include <random>
 #include <string>
 #include <unordered_map>
@@ -87,6 +89,14 @@ public:
     int draft_k = 0;
     bool spec_ngram = false;
     std::string dflash2_dir;
+    PpConfig pp_cfg;
+    std::unique_ptr<PpComm> pp_comm;
+    int pp_layer_start = 0;
+    int pp_layer_end = -1;
+    uint64_t pp_req_seq = 0;
+    std::vector<std::vector<int32_t>> pp_slot_history;
+    std::vector<bool> pp_slot_needs_replay;
+    std::vector<uint16_t> pp_act_buf;
 
     MuseGlimmerNvfp4Weight embed_tokens;
     MuseGlimmerNvfp4Weight lm_head;
@@ -269,6 +279,7 @@ public:
     void print_loop_stats() const {}
     void run_tp_worker_loop() {}
     void shutdown_tp_workers() {}
+    void run_pp_worker_loop();
 
 private:
     void* gpu_alloc(size_t bytes);
@@ -276,7 +287,9 @@ private:
     MuseGlimmerNvfp4Weight load_nvfp4_tensor(const std::string& prefix, int N, int K, bool need_swiz = false);
     void linear_proj(int M, const __nv_bfloat16* A, const MuseGlimmerNvfp4Weight& W, __nv_bfloat16* C);
     void linear_proj_nvfp4_lt(int M, const __nv_bfloat16* A, const MuseGlimmerNvfp4Weight& W, __nv_bfloat16* C, bool reuse_quant_x = false);
-    void forward_tokens_gpu(int T, int start_pos, int slot_id, bool graph_t1, bool all_logits = false);
+    void forward_tokens_gpu(int T, int start_pos, int slot_id, bool graph_t1, bool all_logits = false,
+                            int layer_begin = 0, int layer_end = -1, bool run_embed = true, bool run_lm_head = true);
+    void pp_local_failover_replay(const int32_t* h_tokens, int T, int start_pos, int slot_id, bool all_logits);
     void forward_batch_decode_kernels_gpu(int B);
     void forward_batch_decode_gpu(const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions, int B, bool do_argmax);
     void destroy_graphs();

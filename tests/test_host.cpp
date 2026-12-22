@@ -114,6 +114,7 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "../src/auth.hpp"
 #include "../src/auto_optimize.hpp"
 #include "../src/host_test_filter.hpp"
+#include "../src/pp_comm.hpp"
 #include "../src/bf16x.hpp"
 #include "../src/ds_cold_moe.hpp"
 #include "../src/ds_slot_state_format.hpp"
@@ -33143,6 +33144,550 @@ int main(int argc, char** argv) {
         client.stop();
         server_a->stop();
         server_b.stop();
+    });
+
+    run_test("pp_comm_cli_parsing_and_digest", []() {
+        ink::PpRole role = ink::PpRole::Disabled;
+        EXPECT_TRUE(ink::parse_pp_role("head", role) && role == ink::PpRole::Head);
+        EXPECT_TRUE(ink::parse_pp_role("worker", role) && role == ink::PpRole::Worker);
+        EXPECT_TRUE(ink::parse_pp_role("tail", role) && role == ink::PpRole::Tail);
+        EXPECT_TRUE(!ink::parse_pp_role("invalid", role));
+
+        int s = -1, e = -1;
+        EXPECT_TRUE(ink::parse_pp_layer_range("0-23", s, e) && s == 0 && e == 23);
+        EXPECT_TRUE(ink::parse_pp_layer_range("24-39", s, e) && s == 24 && e == 39);
+        EXPECT_TRUE(!ink::parse_pp_layer_range("25-24", s, e));
+        EXPECT_TRUE(!ink::parse_pp_layer_range("-1-10", s, e));
+        EXPECT_TRUE(!ink::parse_pp_layer_range("abc", s, e));
+
+        std::string host;
+        int port = 0;
+        EXPECT_TRUE(ink::parse_pp_host_port("127.0.0.1:29600", host, port));
+        EXPECT_EQ(host, std::string("127.0.0.1"));
+        EXPECT_EQ(port, 29600);
+        EXPECT_TRUE(!ink::parse_pp_host_port("127.0.0.1:0", host, port));
+        EXPECT_TRUE(!ink::parse_pp_host_port("127.0.0.1", host, port));
+
+        uint64_t d1 = ink::compute_pp_model_digest("muse_glimmer", 202048, 6656, 19968, 52, 32, 2, 128);
+        uint64_t d2 = ink::compute_pp_model_digest("muse_glimmer", 202048, 6656, 19968, 52, 32, 2, 128);
+        uint64_t d3 = ink::compute_pp_model_digest("muse_glimmer", 202048, 4096, 19968, 52, 32, 2, 128);
+        EXPECT_EQ(d1, d2);
+        EXPECT_TRUE(d1 != d3);
+    });
+
+    run_test("pp_comm_proportional_layer_splits", []() {
+        constexpr uint64_t GiB = 1024ull * 1024ull * 1024ull;
+        const std::vector<ink::PpNodeCapacity> bw_nodes = {
+            {100ull * GiB, 576.0},
+            {100ull * GiB, 273.0},
+            {100ull * GiB, 256.0},
+        };
+        auto bw_splits = ink::compute_proportional_layer_splits(52, 512ull * 1024ull * 1024ull, bw_nodes);
+        EXPECT_EQ((int)bw_splits.size(), 3);
+        EXPECT_EQ(bw_splits[0].layer_start, 0);
+        EXPECT_EQ(bw_splits[2].layer_end, 51);
+        EXPECT_EQ(bw_splits[0].layer_end + 1, bw_splits[1].layer_start);
+        EXPECT_EQ(bw_splits[1].layer_end + 1, bw_splits[2].layer_start);
+        EXPECT_EQ(bw_splits[0].num_layers() + bw_splits[1].num_layers() + bw_splits[2].num_layers(), 52);
+        EXPECT_TRUE(bw_splits[0].num_layers() >= 26 && bw_splits[0].num_layers() <= 28);
+        EXPECT_TRUE(bw_splits[1].num_layers() >= 12 && bw_splits[1].num_layers() <= 14);
+        EXPECT_TRUE(bw_splits[2].num_layers() >= 11 && bw_splits[2].num_layers() <= 13);
+
+        const std::vector<ink::PpNodeCapacity> capped_nodes = {
+            {10ull * GiB, 576.0},
+            {40ull * GiB, 273.0},
+            {40ull * GiB, 256.0},
+        };
+        auto cap_splits = ink::compute_proportional_layer_splits(52, 1ull * GiB, capped_nodes);
+        EXPECT_EQ(cap_splits[0].num_layers(), 10);
+        EXPECT_EQ(cap_splits[0].layer_start, 0);
+        EXPECT_EQ(cap_splits[0].layer_end, 9);
+        EXPECT_EQ(cap_splits[1].layer_start, 10);
+        EXPECT_EQ(cap_splits[1].layer_end + 1, cap_splits[2].layer_start);
+        EXPECT_EQ(cap_splits[2].layer_end, 51);
+        EXPECT_TRUE(cap_splits[1].num_layers() <= 40);
+        EXPECT_TRUE(cap_splits[2].num_layers() <= 40);
+        EXPECT_TRUE(cap_splits[1].num_layers() >= cap_splits[2].num_layers());
+
+        bool threw = false;
+        try {
+            (void)ink::compute_proportional_layer_splits(52, 2ull * GiB, {{10ull * GiB, 500.0}, {10ull * GiB, 500.0}});
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        EXPECT_TRUE(threw);
+    });
+
+    run_test("pp_comm_loopback_2stage_parity", []() {
+        const uint64_t digest = ink::compute_pp_model_digest("muse_glimmer", 32, 16, 64, 40, 4, 2, 4);
+        ink::PpConfig tail_cfg;
+        tail_cfg.role = ink::PpRole::Tail;
+        tail_cfg.listen_host = "127.0.0.1";
+        tail_cfg.listen_port = 0;
+        tail_cfg.layer_start = 24;
+        tail_cfg.layer_end = 39;
+        tail_cfg.timeout_ms = 2000;
+        tail_cfg.free_mem_bytes = 64ull * 1024ull * 1024ull * 1024ull;
+        tail_cfg.bw_gbps = 273.0f;
+
+        ink::PpComm tail(tail_cfg);
+        const int port = tail.bind_listener();
+        EXPECT_TRUE(port > 0);
+
+        ink::PpHandshakeInfo tail_info{};
+        tail_info.stage_rank = 1;
+        tail_info.world_size = 2;
+        tail_info.model_digest_u64 = digest;
+        tail_info.hidden_dim = 16;
+        tail_info.num_streams = 2;
+        tail_info.layer_start = 24;
+        tail_info.layer_end = 39;
+        tail_info.num_hidden_layers = 40;
+        tail_info.vocab_size = 32;
+        tail_info.free_mem_bytes = tail_cfg.free_mem_bytes;
+        tail_info.bw_gbps = tail_cfg.bw_gbps;
+
+        std::string tail_err;
+        std::thread tail_thr([&]() {
+            try {
+                tail.accept_upstream(tail_info);
+                for (int iter = 0; iter < 3; ++iter) {
+                    ink::PpMsgType mt{};
+                    ink::PpActivationHeader ah{};
+                    std::vector<uint16_t> act;
+                    EXPECT_TRUE(tail.recv_next_upstream_message(mt, &ah, &act, nullptr, nullptr, nullptr));
+                    EXPECT_EQ((int)mt, (int)ink::PpMsgType::PP_MSG_ACTIVATIONS);
+                    uint32_t sum = 0;
+                    for (uint16_t v : act) sum += v;
+                    if (ah.flags & ink::kPpActFlagWantLogits) {
+                        std::vector<float> logits((size_t)ah.T * 32u, 0.0f);
+                        for (int r = 0; r < ah.T; ++r) {
+                            logits[(size_t)r * 32u + (size_t)((sum + (uint32_t)r) % 32u)] = 7.5f;
+                        }
+                        EXPECT_TRUE(tail.send_logits_return(ah.req_seq, ah.slot_id, ah.T, 32u, logits.data()));
+                    } else {
+                        int32_t tok = (int32_t)(sum % 32u);
+                        EXPECT_TRUE(tail.send_token_return(ah.req_seq, ah.slot_id, tok, ah.T));
+                    }
+                }
+                ink::PpMsgType sd{};
+                EXPECT_TRUE(tail.recv_next_upstream_message(sd, nullptr, nullptr, nullptr, nullptr, nullptr));
+                EXPECT_EQ((int)sd, (int)ink::PpMsgType::PP_MSG_SHUTDOWN);
+            } catch (const std::exception& ex) {
+                tail_err = ex.what();
+            }
+        });
+
+        ink::PpConfig head_cfg;
+        head_cfg.role = ink::PpRole::Head;
+        head_cfg.next_host = "127.0.0.1";
+        head_cfg.next_port = port;
+        head_cfg.layer_start = 0;
+        head_cfg.layer_end = 23;
+        head_cfg.timeout_ms = 2000;
+        head_cfg.free_mem_bytes = 96ull * 1024ull * 1024ull * 1024ull;
+        head_cfg.bw_gbps = 576.0f;
+
+        ink::PpComm head(head_cfg);
+        ink::PpHandshakeInfo head_info = tail_info;
+        head_info.stage_rank = 0;
+        head_info.layer_start = 0;
+        head_info.layer_end = 23;
+        head_info.free_mem_bytes = head_cfg.free_mem_bytes;
+        head_info.bw_gbps = head_cfg.bw_gbps;
+        head.connect_downstream(head_info);
+
+        EXPECT_EQ(head.peer_downstream_free_mem_bytes(), tail_cfg.free_mem_bytes);
+        EXPECT_TRUE(std::fabs(head.peer_downstream_bw_gbps() - 273.0f) < 1e-3f);
+
+        for (int T : {1, 16}) {
+            std::vector<uint16_t> act((size_t)T * 2u * 16u);
+            uint32_t expected_sum = 0;
+            for (size_t i = 0; i < act.size(); ++i) {
+                act[i] = (uint16_t)((i * 13u + (size_t)T) & 0xFFFFu);
+                expected_sum += act[i];
+            }
+            EXPECT_TRUE(head.send_activations(100u + (uint64_t)T, 1, 5, T, 0u, act.data()));
+            ink::PpTokenReturnMsg tr{};
+            EXPECT_TRUE(head.recv_token_return(tr));
+            EXPECT_EQ(tr.req_seq, 100u + (uint64_t)T);
+            EXPECT_EQ(tr.slot_id, 1);
+            EXPECT_EQ(tr.token_id, (int32_t)(expected_sum % 32u));
+            EXPECT_EQ(tr.accepted_len, T);
+        }
+
+        std::vector<uint16_t> act_l(16u * 2u * 16u, 3u);
+        uint32_t lsum = 16u * 2u * 16u * 3u;
+        EXPECT_TRUE(head.send_activations(200u, 2, 10, 16, ink::kPpActFlagWantLogits | ink::kPpActFlagAllLogits, act_l.data()));
+        ink::PpLogitsReturnHeader lh{};
+        std::vector<float> logits;
+        EXPECT_TRUE(head.recv_logits_return(lh, logits));
+        EXPECT_EQ(lh.req_seq, 200u);
+        EXPECT_EQ(lh.num_rows, 16);
+        EXPECT_EQ(lh.vocab_size, 32u);
+        EXPECT_TRUE(std::fabs(logits[(size_t)(lsum % 32u)] - 7.5f) < 1e-6f);
+
+        EXPECT_TRUE(head.send_shutdown());
+        tail_thr.join();
+        EXPECT_EQ(tail_err, std::string());
+        EXPECT_EQ(head.telemetry().handoffs.load(), 3u);
+        EXPECT_TRUE(head.telemetry().bytes_sent.load() > 0u);
+        EXPECT_TRUE(head.telemetry().bytes_recv.load() > 0u);
+        EXPECT_TRUE(head.telemetry().handoff_ms_ema() >= 0.0);
+        EXPECT_EQ(head.telemetry().errors.load(), 0u);
+    });
+
+    run_test("pp_comm_loopback_3stage_parity", []() {
+        const uint64_t digest = ink::compute_pp_model_digest("muse_glimmer", 64, 8, 32, 52, 4, 2, 2);
+        ink::PpConfig tail_cfg;
+        tail_cfg.role = ink::PpRole::Tail;
+        tail_cfg.listen_host = "127.0.0.1";
+        tail_cfg.listen_port = 0;
+        tail_cfg.layer_start = 40;
+        tail_cfg.layer_end = 51;
+        tail_cfg.timeout_ms = 2000;
+        ink::PpComm tail(tail_cfg);
+        const int tail_port = tail.bind_listener();
+
+        ink::PpConfig worker_cfg;
+        worker_cfg.role = ink::PpRole::Worker;
+        worker_cfg.listen_host = "127.0.0.1";
+        worker_cfg.listen_port = 0;
+        worker_cfg.next_host = "127.0.0.1";
+        worker_cfg.next_port = tail_port;
+        worker_cfg.layer_start = 24;
+        worker_cfg.layer_end = 39;
+        worker_cfg.timeout_ms = 2000;
+        ink::PpComm worker(worker_cfg);
+        const int worker_port = worker.bind_listener();
+
+        ink::PpHandshakeInfo base{};
+        base.world_size = 3;
+        base.model_digest_u64 = digest;
+        base.hidden_dim = 8;
+        base.num_streams = 1;
+        base.num_hidden_layers = 52;
+        base.vocab_size = 64;
+
+        std::string err_t, err_w;
+        std::thread tail_thr([&]() {
+            try {
+                auto ti = base;
+                ti.stage_rank = 2;
+                ti.layer_start = 40;
+                ti.layer_end = 51;
+                tail.accept_upstream(ti);
+                for (;;) {
+                    ink::PpMsgType mt{};
+                    ink::PpActivationHeader ah{};
+                    std::vector<uint16_t> act;
+                    if (!tail.recv_next_upstream_message(mt, &ah, &act, nullptr, nullptr, nullptr)) break;
+                    if (mt == ink::PpMsgType::PP_MSG_SHUTDOWN) break;
+                    if (mt == ink::PpMsgType::PP_MSG_ACTIVATIONS) {
+                        uint32_t acc = 0;
+                        for (uint16_t v : act) acc += (uint32_t)(v + 2u);
+                        EXPECT_TRUE(tail.send_token_return(ah.req_seq, ah.slot_id, (int32_t)(acc % 64u), ah.T));
+                    }
+                }
+            } catch (const std::exception& ex) {
+                err_t = ex.what();
+            }
+        });
+
+        std::thread worker_thr([&]() {
+            try {
+                auto wi = base;
+                wi.stage_rank = 1;
+                wi.layer_start = 24;
+                wi.layer_end = 39;
+                worker.connect_downstream(wi);
+                worker.accept_upstream(wi);
+                for (;;) {
+                    ink::PpMsgType mt{};
+                    ink::PpActivationHeader ah{};
+                    std::vector<uint16_t> act;
+                    if (!worker.recv_next_upstream_message(mt, &ah, &act, nullptr, nullptr, nullptr)) break;
+                    if (mt == ink::PpMsgType::PP_MSG_SHUTDOWN) {
+                        (void)worker.send_shutdown();
+                        break;
+                    }
+                    if (mt == ink::PpMsgType::PP_MSG_ACTIVATIONS) {
+                        for (uint16_t& v : act) v = (uint16_t)(v + 1u);
+                        EXPECT_TRUE(worker.send_activations(ah.req_seq, ah.slot_id, ah.pos, ah.T, ah.flags, act.data()));
+                        ink::PpTokenReturnMsg tr{};
+                        EXPECT_TRUE(worker.recv_token_return(tr));
+                        EXPECT_TRUE(worker.send_token_return(tr.req_seq, tr.slot_id, tr.token_id, tr.accepted_len));
+                    }
+                }
+            } catch (const std::exception& ex) {
+                err_w = ex.what();
+            }
+        });
+
+        ink::PpConfig head_cfg;
+        head_cfg.role = ink::PpRole::Head;
+        head_cfg.next_host = "127.0.0.1";
+        head_cfg.next_port = worker_port;
+        head_cfg.layer_start = 0;
+        head_cfg.layer_end = 23;
+        head_cfg.timeout_ms = 2000;
+        ink::PpComm head(head_cfg);
+        auto hi = base;
+        hi.stage_rank = 0;
+        hi.layer_start = 0;
+        hi.layer_end = 23;
+        head.connect_downstream(hi);
+
+        for (int T : {1, 16}) {
+            std::vector<uint16_t> act((size_t)T * 8u);
+            uint32_t expected = 0;
+            for (size_t i = 0; i < act.size(); ++i) {
+                act[i] = (uint16_t)(i + 5u);
+                expected += (uint32_t)(act[i] + 3u);
+            }
+            EXPECT_TRUE(head.send_activations((uint64_t)T, 0, 0, T, 0u, act.data()));
+            ink::PpTokenReturnMsg tr{};
+            EXPECT_TRUE(head.recv_token_return(tr));
+            EXPECT_EQ(tr.token_id, (int32_t)(expected % 64u));
+            EXPECT_EQ(tr.accepted_len, T);
+        }
+
+        EXPECT_TRUE(head.send_shutdown());
+        worker_thr.join();
+        tail_thr.join();
+        EXPECT_EQ(err_w, std::string());
+        EXPECT_EQ(err_t, std::string());
+    });
+
+    run_test("pp_comm_handshake_rejections", []() {
+        auto run_mismatch = [](uint64_t head_digest, uint32_t head_dim, int head_end, int tail_start) -> bool {
+            ink::PpConfig tcfg;
+            tcfg.role = ink::PpRole::Tail;
+            tcfg.listen_host = "127.0.0.1";
+            tcfg.listen_port = 0;
+            tcfg.layer_start = tail_start;
+            tcfg.layer_end = 39;
+            tcfg.timeout_ms = 1000;
+            ink::PpComm tail(tcfg);
+            const int port = tail.bind_listener();
+
+            ink::PpHandshakeInfo ti{};
+            ti.stage_rank = 1;
+            ti.world_size = 2;
+            ti.model_digest_u64 = 0x1122334455667788ull;
+            ti.hidden_dim = 64;
+            ti.num_streams = 1;
+            ti.layer_start = tail_start;
+            ti.layer_end = 39;
+            ti.num_hidden_layers = 40;
+            ti.vocab_size = 128;
+
+            bool tail_rejected = false;
+            std::thread tthr([&]() {
+                try {
+                    tail.accept_upstream(ti);
+                } catch (const std::exception&) {
+                    tail_rejected = true;
+                }
+            });
+
+            ink::PpConfig hcfg;
+            hcfg.role = ink::PpRole::Head;
+            hcfg.next_host = "127.0.0.1";
+            hcfg.next_port = port;
+            hcfg.layer_start = 0;
+            hcfg.layer_end = head_end;
+            hcfg.timeout_ms = 1000;
+            ink::PpComm head(hcfg);
+
+            ink::PpHandshakeInfo hi = ti;
+            hi.stage_rank = 0;
+            hi.model_digest_u64 = head_digest;
+            hi.hidden_dim = head_dim;
+            hi.layer_start = 0;
+            hi.layer_end = head_end;
+
+            bool head_rejected = false;
+            try {
+                head.connect_downstream(hi);
+            } catch (const std::exception&) {
+                head_rejected = true;
+            }
+            tthr.join();
+            return head_rejected && tail_rejected;
+        };
+
+        EXPECT_TRUE(run_mismatch(0xDEADBEEFull, 64, 23, 24));
+        EXPECT_TRUE(run_mismatch(0x1122334455667788ull, 32, 23, 24));
+        EXPECT_TRUE(run_mismatch(0x1122334455667788ull, 64, 24, 24));
+        EXPECT_TRUE(run_mismatch(0x1122334455667788ull, 64, 22, 24));
+    });
+
+    run_test("pp_comm_control_messages_reset_rollback_heartbeat", []() {
+        const uint64_t digest = ink::compute_pp_model_digest("muse_glimmer", 32, 8, 16, 20, 4, 2, 2);
+        ink::PpConfig tcfg;
+        tcfg.role = ink::PpRole::Tail;
+        tcfg.listen_host = "127.0.0.1";
+        tcfg.listen_port = 0;
+        tcfg.layer_start = 10;
+        tcfg.layer_end = 19;
+        tcfg.timeout_ms = 2000;
+        ink::PpComm tail(tcfg);
+        const int port = tail.bind_listener();
+
+        ink::PpHandshakeInfo info{};
+        info.stage_rank = 1;
+        info.world_size = 2;
+        info.model_digest_u64 = digest;
+        info.hidden_dim = 8;
+        info.num_streams = 1;
+        info.layer_start = 10;
+        info.layer_end = 19;
+        info.num_hidden_layers = 20;
+        info.vocab_size = 32;
+
+        int got_reset_slot = -1;
+        int got_rollback_slot = -1;
+        int got_rollback_pos = -1;
+        std::thread tthr([&]() {
+            tail.accept_upstream(info);
+            for (;;) {
+                ink::PpMsgType mt{};
+                ink::PpResetSlotMsg rst{};
+                ink::PpRollbackSlotMsg rb{};
+                ink::PpHeartbeatMsg hb{};
+                if (!tail.recv_next_upstream_message(mt, nullptr, nullptr, &rst, &rb, &hb)) break;
+                if (mt == ink::PpMsgType::PP_MSG_RESET_SLOT) {
+                    got_reset_slot = rst.slot_id;
+                } else if (mt == ink::PpMsgType::PP_MSG_ROLLBACK_SLOT) {
+                    got_rollback_slot = rb.slot_id;
+                    got_rollback_pos = rb.new_pos;
+                } else if (mt == ink::PpMsgType::PP_MSG_HEARTBEAT) {
+                    EXPECT_TRUE(tail.send_heartbeat_ack(hb.seq));
+                } else if (mt == ink::PpMsgType::PP_MSG_SHUTDOWN) {
+                    break;
+                }
+            }
+        });
+
+        ink::PpConfig hcfg;
+        hcfg.role = ink::PpRole::Head;
+        hcfg.next_host = "127.0.0.1";
+        hcfg.next_port = port;
+        hcfg.layer_start = 0;
+        hcfg.layer_end = 9;
+        hcfg.timeout_ms = 2000;
+        ink::PpComm head(hcfg);
+        auto hi = info;
+        hi.stage_rank = 0;
+        hi.layer_start = 0;
+        hi.layer_end = 9;
+        head.connect_downstream(hi);
+
+        EXPECT_TRUE(head.send_reset_slot(3));
+        EXPECT_TRUE(head.send_rollback_slot(3, 42));
+        EXPECT_TRUE(head.send_heartbeat_and_wait(7u, 1000));
+        EXPECT_TRUE(head.send_shutdown());
+        tthr.join();
+
+        EXPECT_EQ(got_reset_slot, 3);
+        EXPECT_EQ(got_rollback_slot, 3);
+        EXPECT_EQ(got_rollback_pos, 42);
+    });
+
+    run_test("pp_comm_timeout_disconnect_and_local_fallback", []() {
+        const uint64_t digest = ink::compute_pp_model_digest("muse_glimmer", 32, 8, 16, 16, 4, 2, 2);
+        ink::PpConfig tcfg;
+        tcfg.role = ink::PpRole::Tail;
+        tcfg.listen_host = "127.0.0.1";
+        tcfg.listen_port = 0;
+        tcfg.layer_start = 8;
+        tcfg.layer_end = 15;
+        tcfg.timeout_ms = 150;
+        ink::PpComm tail(tcfg);
+        const int port = tail.bind_listener();
+
+        ink::PpHandshakeInfo info{};
+        info.stage_rank = 1;
+        info.world_size = 2;
+        info.model_digest_u64 = digest;
+        info.hidden_dim = 8;
+        info.num_streams = 1;
+        info.layer_start = 8;
+        info.layer_end = 15;
+        info.num_hidden_layers = 16;
+        info.vocab_size = 32;
+
+        std::atomic<bool> stall_done{false};
+        std::thread tthr([&]() {
+            tail.accept_upstream(info);
+            ink::PpMsgType mt{};
+            ink::PpActivationHeader ah{};
+            std::vector<uint16_t> act;
+            if (tail.recv_next_upstream_message(mt, &ah, &act, nullptr, nullptr, nullptr)) {
+                uint32_t s = 0;
+                for (uint16_t v : act) s += v;
+                (void)tail.send_token_return(ah.req_seq, ah.slot_id, (int32_t)((s + 7u) % 32u), 1);
+            }
+            if (tail.recv_next_upstream_message(mt, &ah, &act, nullptr, nullptr, nullptr)) {
+                while (!stall_done.load()) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+            }
+            tail.close_all();
+        });
+
+        ink::PpConfig hcfg;
+        hcfg.role = ink::PpRole::Head;
+        hcfg.next_host = "127.0.0.1";
+        hcfg.next_port = port;
+        hcfg.layer_start = 0;
+        hcfg.layer_end = 7;
+        hcfg.timeout_ms = 120;
+        hcfg.local_fallback = true;
+        ink::PpComm head(hcfg);
+        auto hi = info;
+        hi.stage_rank = 0;
+        hi.layer_start = 0;
+        hi.layer_end = 7;
+        head.connect_downstream(hi);
+
+        auto run_tail_local = [](const std::vector<uint16_t>& act) -> int32_t {
+            uint32_t s = 0;
+            for (uint16_t v : act) s += v;
+            return (int32_t)((s + 7u) % 32u);
+        };
+
+        std::vector<int32_t> outputs;
+        std::vector<int32_t> ref_outputs;
+        for (int step = 0; step < 4; ++step) {
+            std::vector<uint16_t> act(8u, (uint16_t)(step + 1));
+            ref_outputs.push_back(run_tail_local(act));
+            int32_t tok = -1;
+            if (!head.is_failed_over()) {
+                ink::PpTokenReturnMsg tr{};
+                if (head.send_activations((uint64_t)(step + 1), 0, step, 1, 0u, act.data()) &&
+                    head.recv_token_return(tr)) {
+                    tok = tr.token_id;
+                } else if (head.config().local_fallback) {
+                    head.mark_failed_over();
+                    tok = run_tail_local(act);
+                }
+            } else {
+                tok = run_tail_local(act);
+            }
+            outputs.push_back(tok);
+        }
+
+        stall_done.store(true);
+        tthr.join();
+
+        EXPECT_TRUE(head.is_failed_over());
+        EXPECT_TRUE(head.telemetry().errors.load() >= 1u);
+        EXPECT_EQ(outputs.size(), ref_outputs.size());
+        for (size_t i = 0; i < outputs.size(); ++i) {
+            EXPECT_EQ(outputs[i], ref_outputs[i]);
+        }
     });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());

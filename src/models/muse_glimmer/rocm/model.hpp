@@ -4,6 +4,7 @@
 #include "models/muse_glimmer/rocm/kernels.hpp"
 #include "models/qwen4/rocm/kernels.hpp"
 #include "ngram_drafter.hpp"
+#include "pp_comm.hpp"
 #include "prefix_cache.hpp"
 #include "runtime_profile.hpp"
 #include "safetensors.hpp"
@@ -12,6 +13,7 @@
 #include <hip/hip_runtime.h>
 #include <hipblas/hipblas.h>
 #include <cstdint>
+#include <memory>
 #include <random>
 #include <string>
 #include <vector>
@@ -69,6 +71,14 @@ public:
     int draft_k = 0;
     bool spec_ngram = false;
     std::string dflash2_dir;
+    PpConfig pp_cfg;
+    std::unique_ptr<PpComm> pp_comm;
+    int pp_layer_start = 0;
+    int pp_layer_end = -1;
+    uint64_t pp_req_seq = 0;
+    std::vector<std::vector<int32_t>> pp_slot_history;
+    std::vector<bool> pp_slot_needs_replay;
+    std::vector<uint16_t> pp_act_buf;
     MuseGlimmerDFlash2Rocm df2;
     __hip_bfloat16* d_aux_taps = nullptr;
     int aux_taps_stride = 0;
@@ -254,13 +264,16 @@ public:
     void print_loop_stats() const {}
     void run_tp_worker_loop() {}
     void shutdown_tp_workers() {}
+    void run_pp_worker_loop();
 
 private:
     void* gpu_alloc(size_t bytes);
     __hip_bfloat16* load_bf16_tensor(const std::string& name);
     MuseGlimmerNvfp4Weight load_nvfp4_tensor(const std::string& prefix, int N, int K);
     void linear_proj(int M, const __hip_bfloat16* A, const MuseGlimmerNvfp4Weight& W, __hip_bfloat16* C);
-    void forward_tokens_gpu(int T, int start_pos, int slot_id, bool graph_t1, bool all_logits = false);
+    void forward_tokens_gpu(int T, int start_pos, int slot_id, bool graph_t1, bool all_logits = false,
+                            int layer_begin = 0, int layer_end = -1, bool run_embed = true, bool run_lm_head = true);
+    void pp_local_failover_replay(const int32_t* h_tokens, int T, int start_pos, int slot_id, bool all_logits);
     void forward_batch_decode_kernels_gpu(int B);
     void forward_batch_decode_gpu(const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions, int B, bool do_argmax);
     void destroy_graphs();
