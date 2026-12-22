@@ -35877,6 +35877,310 @@ int main(int argc, char** argv) {
         t_tail.join();
         EXPECT_TRUE(tail_rejected);
     });
+    run_test("pp_parse_listen_spec_valid_and_invalid", []() {
+        std::string host;
+        int port = 0;
+
+        host = "preset";
+        EXPECT_TRUE(ink::parse_pp_listen_spec("9200", host, port));
+        EXPECT_EQ(host, std::string(""));
+        EXPECT_EQ(port, 9200);
+
+        EXPECT_TRUE(ink::parse_pp_listen_spec("192.168.100.53:9200", host, port));
+        EXPECT_EQ(host, std::string("192.168.100.53"));
+        EXPECT_EQ(port, 9200);
+
+        EXPECT_TRUE(ink::parse_pp_listen_spec("0.0.0.0:9200", host, port));
+        EXPECT_EQ(host, std::string("0.0.0.0"));
+        EXPECT_EQ(port, 9200);
+
+        EXPECT_TRUE(ink::parse_pp_listen_spec("127.0.0.1:65535", host, port));
+        EXPECT_EQ(host, std::string("127.0.0.1"));
+        EXPECT_EQ(port, 65535);
+
+        EXPECT_TRUE(ink::parse_pp_listen_spec("1", host, port));
+        EXPECT_EQ(host, std::string(""));
+        EXPECT_EQ(port, 1);
+
+        EXPECT_TRUE(!ink::parse_pp_listen_spec("192.168.100.53:abc", host, port));
+        EXPECT_TRUE(!ink::parse_pp_listen_spec("0", host, port));
+        EXPECT_TRUE(!ink::parse_pp_listen_spec("70000", host, port));
+        EXPECT_TRUE(!ink::parse_pp_listen_spec("9200foo", host, port));
+        EXPECT_TRUE(!ink::parse_pp_listen_spec("", host, port));
+        EXPECT_TRUE(!ink::parse_pp_listen_spec(":9200", host, port));
+        EXPECT_TRUE(!ink::parse_pp_listen_spec("192.168.100.53:", host, port));
+        EXPECT_TRUE(!ink::parse_pp_listen_spec("-1", host, port));
+    });
+    run_test("pp_telemetry_2stage_and_3stage_rank_numbering", []() {
+        const uint64_t digest = ink::compute_pp_model_digest("muse_glimmer", 512, 16, 64, 52, 4, 2, 4);
+        {
+            ink::PpConfig tail_cfg;
+            tail_cfg.role = ink::PpRole::Tail;
+            tail_cfg.layer_start = 26;
+            tail_cfg.layer_end = 51;
+            tail_cfg.listen_host = "127.0.0.1";
+            tail_cfg.listen_port = 0;
+            tail_cfg.timeout_ms = 2000;
+            ink::PpComm tail(tail_cfg);
+            const int tail_port = tail.bind_listener();
+
+            ink::PpHandshakeInfo tail_hs{};
+            tail_hs.stage_rank = 2u;
+            tail_hs.world_size = 2u;
+            tail_hs.num_streams = 1u;
+            tail_hs.hidden_dim = 16u;
+            tail_hs.model_digest_u64 = digest;
+            tail_hs.layer_start = 26;
+            tail_hs.layer_end = 51;
+            tail_hs.num_hidden_layers = 52;
+            tail_hs.vocab_size = 512u;
+            tail_hs.flags = static_cast<uint32_t>(ink::PpBackendId::Cuda);
+
+            std::thread t_tail([&]() {
+                tail.accept_upstream(tail_hs);
+            });
+
+            ink::PpConfig head_cfg;
+            head_cfg.role = ink::PpRole::Head;
+            head_cfg.layer_start = 0;
+            head_cfg.layer_end = 25;
+            head_cfg.next_host = "127.0.0.1";
+            head_cfg.next_port = tail_port;
+            head_cfg.timeout_ms = 2000;
+            ink::PpComm head(head_cfg);
+            ink::PpHandshakeInfo head_hs = tail_hs;
+            head_hs.stage_rank = 0u;
+            head_hs.layer_start = 0;
+            head_hs.layer_end = 25;
+            head.connect_downstream(head_hs);
+            t_tail.join();
+
+            const auto head_snap = head.snapshot_telemetry();
+            EXPECT_EQ(head_snap.nodes.size(), (size_t)2);
+            EXPECT_EQ(head_snap.nodes[0].rank, 0u);
+            EXPECT_EQ(head_snap.nodes[0].role, std::string("head"));
+            EXPECT_EQ(head_snap.nodes[1].rank, 1u);
+            EXPECT_EQ(head_snap.nodes[1].role, std::string("tail"));
+
+            const auto tail_snap = tail.snapshot_telemetry();
+            EXPECT_EQ(tail_snap.nodes.size(), (size_t)2);
+            EXPECT_EQ(tail_snap.nodes[0].rank, 0u);
+            EXPECT_EQ(tail_snap.nodes[0].role, std::string("head"));
+            EXPECT_EQ(tail_snap.nodes[1].rank, 1u);
+            EXPECT_EQ(tail_snap.nodes[1].role, std::string("tail"));
+        }
+        {
+            ink::PpConfig tail_cfg;
+            tail_cfg.role = ink::PpRole::Tail;
+            tail_cfg.layer_start = 32;
+            tail_cfg.layer_end = 51;
+            tail_cfg.listen_host = "127.0.0.1";
+            tail_cfg.listen_port = 0;
+            tail_cfg.timeout_ms = 2000;
+            ink::PpComm tail(tail_cfg);
+            const int tail_port = tail.bind_listener();
+
+            ink::PpConfig worker_cfg;
+            worker_cfg.role = ink::PpRole::Worker;
+            worker_cfg.layer_start = 16;
+            worker_cfg.layer_end = 31;
+            worker_cfg.listen_host = "127.0.0.1";
+            worker_cfg.listen_port = 0;
+            worker_cfg.next_host = "127.0.0.1";
+            worker_cfg.next_port = tail_port;
+            worker_cfg.timeout_ms = 2000;
+            ink::PpComm worker(worker_cfg);
+            const int worker_port = worker.bind_listener();
+
+            ink::PpHandshakeInfo base_hs{};
+            base_hs.world_size = 3u;
+            base_hs.num_streams = 1u;
+            base_hs.hidden_dim = 16u;
+            base_hs.model_digest_u64 = digest;
+            base_hs.num_hidden_layers = 52;
+            base_hs.vocab_size = 512u;
+            base_hs.flags = static_cast<uint32_t>(ink::PpBackendId::Cuda);
+
+            ink::PpHandshakeInfo tail_hs = base_hs;
+            tail_hs.stage_rank = 2u;
+            tail_hs.layer_start = 32;
+            tail_hs.layer_end = 51;
+
+            ink::PpHandshakeInfo worker_hs = base_hs;
+            worker_hs.stage_rank = 1u;
+            worker_hs.layer_start = 16;
+            worker_hs.layer_end = 31;
+
+            std::thread t_tail([&]() {
+                tail.accept_upstream(tail_hs);
+            });
+            std::thread t_worker([&]() {
+                worker.connect_downstream(worker_hs);
+                worker.accept_upstream(worker_hs);
+            });
+
+            ink::PpConfig head_cfg;
+            head_cfg.role = ink::PpRole::Head;
+            head_cfg.layer_start = 0;
+            head_cfg.layer_end = 15;
+            head_cfg.next_host = "127.0.0.1";
+            head_cfg.next_port = worker_port;
+            head_cfg.timeout_ms = 2000;
+            ink::PpComm head(head_cfg);
+            ink::PpHandshakeInfo head_hs = base_hs;
+            head_hs.stage_rank = 0u;
+            head_hs.layer_start = 0;
+            head_hs.layer_end = 15;
+            head.connect_downstream(head_hs);
+
+            t_worker.join();
+            t_tail.join();
+
+            const auto head_snap = head.snapshot_telemetry();
+            EXPECT_EQ(head_snap.nodes.size(), (size_t)3);
+            EXPECT_EQ(head_snap.nodes[0].rank, 0u);
+            EXPECT_EQ(head_snap.nodes[0].role, std::string("head"));
+            EXPECT_EQ(head_snap.nodes[1].rank, 1u);
+            EXPECT_EQ(head_snap.nodes[1].role, std::string("middle"));
+            EXPECT_EQ(head_snap.nodes[2].rank, 2u);
+            EXPECT_EQ(head_snap.nodes[2].role, std::string("tail"));
+
+            const auto worker_snap = worker.snapshot_telemetry();
+            EXPECT_EQ(worker_snap.nodes.size(), (size_t)3);
+            EXPECT_EQ(worker_snap.nodes[0].rank, 0u);
+            EXPECT_EQ(worker_snap.nodes[1].rank, 1u);
+            EXPECT_EQ(worker_snap.nodes[2].rank, 2u);
+        }
+    });
+    run_test("pp_tail_side_sampling_single_and_batch_tcp", []() {
+        constexpr int kVocab = 4096;
+        constexpr uint32_t kHidden = 16u;
+        const uint64_t digest = ink::compute_pp_model_digest("muse_glimmer", kVocab, (int)kHidden, 64, 52, 4, 2, 4);
+
+        auto make_logits = [](int seed_off) -> std::vector<float> {
+            std::vector<float> l((size_t)kVocab);
+            for (int i = 0; i < kVocab; ++i) {
+                const int v = (i * 131 + seed_off * 977) % 1009;
+                l[(size_t)i] = -3.0f + 0.01f * (float)v;
+            }
+            l[(size_t)((seed_off * 73 + 17) % kVocab)] = 8.5f;
+            l[(size_t)((seed_off * 73 + 19) % kVocab)] = 8.3f;
+            l[(size_t)((seed_off * 73 + 23) % kVocab)] = 8.1f;
+            l[(size_t)((seed_off * 73 + 29) % kVocab)] = 7.9f;
+            return l;
+        };
+
+        ink::PpConfig tail_cfg;
+        tail_cfg.role = ink::PpRole::Tail;
+        tail_cfg.layer_start = 26;
+        tail_cfg.layer_end = 51;
+        tail_cfg.listen_host = "127.0.0.1";
+        tail_cfg.listen_port = 0;
+        tail_cfg.timeout_ms = 2000;
+        ink::PpComm tail(tail_cfg);
+        const int tail_port = tail.bind_listener();
+
+        ink::PpHandshakeInfo tail_hs{};
+        tail_hs.stage_rank = 1u;
+        tail_hs.world_size = 2u;
+        tail_hs.num_streams = 1u;
+        tail_hs.hidden_dim = kHidden;
+        tail_hs.model_digest_u64 = digest;
+        tail_hs.layer_start = 26;
+        tail_hs.layer_end = 51;
+        tail_hs.num_hidden_layers = 52;
+        tail_hs.vocab_size = (uint32_t)kVocab;
+        tail_hs.flags = static_cast<uint32_t>(ink::PpBackendId::Cuda);
+
+        std::thread t_tail([&]() {
+            tail.accept_upstream(tail_hs);
+            for (int iter = 0; iter < 2; ++iter) {
+                ink::PpMsgType mt{};
+                ink::PpActivationHeader ah{};
+                std::vector<uint16_t> act;
+                ink::PpBatchActivationMsg batch{};
+                ink::PpSamplingParams sp{};
+                if (!tail.recv_next_upstream_message(mt, &ah, &act, nullptr, nullptr, nullptr, &batch, 2000, &sp)) {
+                    break;
+                }
+                if (mt == ink::PpMsgType::PP_MSG_ACTIVATIONS) {
+                    const auto logits = make_logits(0);
+                    const int32_t tok = ink::pp_sample_token(logits.data(), kVocab, sp, 0.0f);
+                    (void)tail.send_token_return(ah.req_seq, ah.slot_id, tok, ah.T);
+                } else if (mt == ink::PpMsgType::PP_MSG_BATCH_ACTIVATIONS) {
+                    const int B = batch.hdr.batch_size;
+                    std::vector<int32_t> toks((size_t)B, 0);
+                    for (int b = 0; b < B; ++b) {
+                        const auto logits = make_logits(b + 1);
+                        toks[(size_t)b] = ink::pp_sample_token(logits.data(), kVocab, batch.sample_params[(size_t)b], 0.0f);
+                    }
+                    (void)tail.send_batch_token_return(batch.hdr.req_seq, B, toks.data());
+                }
+            }
+        });
+
+        ink::PpConfig head_cfg;
+        head_cfg.role = ink::PpRole::Head;
+        head_cfg.layer_start = 0;
+        head_cfg.layer_end = 25;
+        head_cfg.next_host = "127.0.0.1";
+        head_cfg.next_port = tail_port;
+        head_cfg.timeout_ms = 2000;
+        ink::PpComm head(head_cfg);
+        ink::PpHandshakeInfo head_hs = tail_hs;
+        head_hs.stage_rank = 0u;
+        head_hs.layer_start = 0;
+        head_hs.layer_end = 25;
+        head.connect_downstream(head_hs);
+
+        const uint64_t rx_before_single = head.telemetry().bytes_recv.load();
+        ink::PpSamplingParams single_sp{};
+        single_sp.temp = 0.85f;
+        single_sp.top_p = 0.9f;
+        single_sp.min_p = 0.05f;
+        single_sp.top_k = 32;
+        single_sp.seed = 0x123456789ABCDEF0ULL;
+        std::vector<uint16_t> act_single(kHidden, 0x3F80u);
+        EXPECT_TRUE(head.send_activations(1u, 0, 0, 1, ink::kPpActFlagTailSample, act_single.data(), &single_sp));
+        ink::PpTokenReturnMsg tr{};
+        EXPECT_TRUE(head.recv_token_return(tr));
+        const uint64_t rx_after_single = head.telemetry().bytes_recv.load();
+        const uint64_t single_rx_delta = rx_after_single - rx_before_single;
+        EXPECT_TRUE(single_rx_delta <= 64u);
+        EXPECT_TRUE(single_rx_delta < (uint64_t)kVocab * sizeof(float));
+        const auto expected_single_logits = make_logits(0);
+        const int32_t expected_single_tok = ink::pp_sample_token(expected_single_logits.data(), kVocab, single_sp, 0.0f);
+        EXPECT_EQ(tr.token_id, expected_single_tok);
+
+        constexpr int kB = 4;
+        const int32_t slots[kB] = {0, 1, 2, 3};
+        const int32_t positions[kB] = {5, 6, 7, 8};
+        ink::PpSamplingParams batch_sp[kB];
+        batch_sp[0] = {0.0f, 1.0f, 0.0f, 0, 111ULL};
+        batch_sp[1] = {0.7f, 0.95f, 0.0f, 40, 222ULL};
+        batch_sp[2] = {1.1f, 0.85f, 0.05f, 0, 333ULL};
+        batch_sp[3] = {0.9f, 0.9f, 0.02f, 16, 444ULL};
+        std::vector<uint16_t> act_batch((size_t)kB * (size_t)kHidden, 0x3F80u);
+        const uint64_t rx_before_batch = head.telemetry().bytes_recv.load();
+        EXPECT_TRUE(head.send_batch_activations(
+            2u, kB, slots, positions, ink::kPpActFlagTailSample, act_batch.data(), batch_sp));
+        ink::PpBatchTokenReturnHeader th{};
+        std::vector<int32_t> batch_toks;
+        EXPECT_TRUE(head.recv_batch_token_return(th, batch_toks));
+        const uint64_t rx_after_batch = head.telemetry().bytes_recv.load();
+        const uint64_t batch_rx_delta = rx_after_batch - rx_before_batch;
+        EXPECT_EQ(th.batch_size, kB);
+        EXPECT_EQ(batch_toks.size(), (size_t)kB);
+        EXPECT_TRUE(batch_rx_delta <= 64u);
+        EXPECT_TRUE(batch_rx_delta < (uint64_t)kB * (uint64_t)kVocab * sizeof(float));
+        for (int b = 0; b < kB; ++b) {
+            const auto logits = make_logits(b + 1);
+            const int32_t expected = ink::pp_sample_token(logits.data(), kVocab, batch_sp[b], 0.0f);
+            EXPECT_EQ(batch_toks[(size_t)b], expected);
+        }
+
+        t_tail.join();
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

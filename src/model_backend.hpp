@@ -333,6 +333,17 @@ public:
 
     virtual void forward_logits(const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits, int slot_id = 0) = 0;
 
+    virtual bool supports_tail_sampling() const { return false; }
+
+    virtual int32_t forward_and_sample(
+        const int32_t* h_tokens, int T, int start_pos,
+        float temp, float top_p, int top_k, float min_p,
+        std::mt19937& rng, int slot_id = 0) {
+        std::vector<float> logits;
+        forward_logits(h_tokens, T, start_pos, logits, slot_id);
+        return sample_token(logits, temp, top_p, rng, 0.0f, -1, 0.0f, top_k, min_p);
+    }
+
     virtual bool supports_sampled_verify() const { return false; }
 
     virtual void draft_tokens_sampled(

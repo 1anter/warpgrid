@@ -1,4 +1,5 @@
 #pragma once
+#include "sampling.hpp"
 #include "win32_compat.hpp"
 #include <algorithm>
 #include <atomic>
@@ -34,6 +35,7 @@ constexpr uint16_t kPpProtocolVersion = 1u;
 constexpr uint32_t kPpActFlagWantLogits = 1u << 0;
 constexpr uint32_t kPpActFlagAllLogits = 1u << 1;
 constexpr uint32_t kPpActFlagFp16 = 1u << 2;
+constexpr uint32_t kPpActFlagTailSample = 1u << 3;
 
 constexpr int32_t kPpMaxBatchSize = 256;
 constexpr uint32_t kPpMaxVocabSize = 1048576u;
@@ -192,10 +194,36 @@ struct PpBatchLogitsReturnHeader {
 };
 static_assert(sizeof(PpBatchLogitsReturnHeader) == 16, "PpBatchLogitsReturnHeader must be 16 bytes");
 
+struct PpSamplingParams {
+    float temp = 0.0f;
+    float top_p = 1.0f;
+    float min_p = 0.0f;
+    int32_t top_k = 0;
+    uint64_t seed = 0;
+};
+static_assert(sizeof(PpSamplingParams) == 24, "PpSamplingParams must be 24 bytes");
+
+inline uint64_t draw_pp_step_seed(std::mt19937& rng) {
+    const uint64_t lo = static_cast<uint64_t>(rng());
+    const uint64_t hi = static_cast<uint64_t>(rng());
+    return (hi << 32) | lo;
+}
+
+inline int32_t pp_sample_token(
+    const float* logits, int vocab_size, const PpSamplingParams& params, float softcap = 0.0f) {
+    if (params.temp <= 0.0f) {
+        return argmax_token(logits, vocab_size);
+    }
+    std::mt19937 step_rng(static_cast<uint32_t>(params.seed ^ (params.seed >> 32)));
+    return sample_token(logits, vocab_size, params.temp, params.top_p, step_rng,
+                        softcap, -1, 0.0f, params.top_k, params.min_p, nullptr);
+}
+
 struct PpBatchActivationMsg {
     PpBatchActivationHeader hdr{};
     std::vector<int32_t> slot_ids;
     std::vector<int32_t> positions;
+    std::vector<PpSamplingParams> sample_params;
     std::vector<uint16_t> data;
 };
 
@@ -510,6 +538,26 @@ inline bool parse_pp_host_port(const std::string& s, std::string& host_out, int&
     } catch (...) {
         return false;
     }
+}
+
+inline bool parse_pp_listen_spec(const std::string& s, std::string& host_out, int& port_out) {
+    if (s.empty()) return false;
+    const size_t colon = s.rfind(':');
+    if (colon == std::string::npos) {
+        for (char c : s) {
+            if (c < '0' || c > '9') return false;
+        }
+        try {
+            long long p = std::stoll(s);
+            if (p < 1 || p > 65535) return false;
+            host_out.clear();
+            port_out = (int)p;
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+    return parse_pp_host_port(s, host_out, port_out);
 }
 
 inline uint64_t compute_pp_model_digest(
@@ -1026,6 +1074,18 @@ public:
             }
         }
 
+        if (!snap.nodes.empty()) {
+            if (snap.nodes[0].role == "head") {
+                for (size_t i = 0; i < snap.nodes.size(); ++i) {
+                    snap.nodes[i].rank = static_cast<uint32_t>(i);
+                }
+            } else {
+                for (size_t i = 1; i < snap.nodes.size(); ++i) {
+                    snap.nodes[i].rank = snap.nodes[i - 1].rank + 1u;
+                }
+            }
+        }
+
         snap.totals.split_mode = "dense";
         snap.totals.stage_count = static_cast<uint32_t>(snap.nodes.size());
         uint32_t sum_layers = 0u;
@@ -1151,6 +1211,10 @@ public:
         }
 
         PpHandshakeStatus st = validate_pp_adjacent_handshake(up_hs, local_info_);
+        if (st == PpHandshakeStatus::Ok && cfg_.role != PpRole::Head) {
+            std::lock_guard<std::mutex> lk(peer_mu_);
+            local_info_.stage_rank = static_cast<uint16_t>(up_hs.stage_rank + 1u);
+        }
         PpHandshakeAck ack{};
         ack.status = (uint32_t)st;
         ack.peer_layer_start = local_info_.layer_start;
@@ -1593,14 +1657,21 @@ public:
     }
 
     bool send_activations(uint64_t req_seq, int32_t slot_id, int32_t pos, int32_t T,
-                          uint32_t flags, const uint16_t* data) {
+                          uint32_t flags, const uint16_t* data,
+                          const PpSamplingParams* sample_params = nullptr) {
         if (downstream_fd_ == kInvalidSocket || T <= 0 || !data) {
             telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
             return false;
         }
+        const bool tail_sample = (flags & kPpActFlagTailSample) != 0u;
+        if (tail_sample && (!sample_params || (flags & kPpActFlagWantLogits) != 0u)) {
+            telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+        const uint64_t sample_bytes = tail_sample ? sizeof(PpSamplingParams) : 0ull;
         const uint64_t elems = (uint64_t)T * (uint64_t)local_info_.num_streams * (uint64_t)local_info_.hidden_dim;
         const uint64_t data_bytes = elems * sizeof(uint16_t);
-        if (data_bytes > 0x7FFFFFFFull - sizeof(PpActivationHeader)) {
+        if (data_bytes > 0x7FFFFFFFull - sizeof(PpActivationHeader) - sample_bytes) {
             telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
             return false;
         }
@@ -1617,7 +1688,7 @@ public:
         fh.magic = kPpMagic;
         fh.version = kPpProtocolVersion;
         fh.msg_type = (uint16_t)PpMsgType::PP_MSG_ACTIVATIONS;
-        fh.payload_bytes = (uint32_t)(sizeof(PpActivationHeader) + data_bytes);
+        fh.payload_bytes = (uint32_t)(sizeof(PpActivationHeader) + sample_bytes + data_bytes);
 
         auto t0 = std::chrono::steady_clock::now();
         last_act_send_ns_.store(
@@ -1625,6 +1696,7 @@ public:
             std::memory_order_relaxed);
         bool ok = send_exact_timeout(downstream_fd_, &fh, sizeof(fh), cfg_.timeout_ms) &&
                   send_exact_timeout(downstream_fd_, &ah, sizeof(ah), cfg_.timeout_ms) &&
+                  (!tail_sample || send_exact_timeout(downstream_fd_, sample_params, sizeof(PpSamplingParams), cfg_.timeout_ms)) &&
                   send_exact_timeout(downstream_fd_, data, (size_t)data_bytes, cfg_.timeout_ms);
         if (!ok) {
             telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
@@ -1759,15 +1831,22 @@ public:
     }
 
     bool send_batch_activations(uint64_t req_seq, int32_t batch_size, const int32_t* slot_ids,
-                                const int32_t* positions, uint32_t flags, const uint16_t* data) {
+                                const int32_t* positions, uint32_t flags, const uint16_t* data,
+                                const PpSamplingParams* sample_params = nullptr) {
         if (downstream_fd_ == kInvalidSocket || batch_size < 1 || batch_size > kPpMaxBatchSize ||
             !slot_ids || !positions || !data ||
             local_info_.num_streams == 0u || local_info_.hidden_dim == 0u) {
             telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
             return false;
         }
+        const bool tail_sample = (flags & kPpActFlagTailSample) != 0u;
+        if (tail_sample && (!sample_params || (flags & kPpActFlagWantLogits) != 0u)) {
+            telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
         const uint64_t meta_bytes = (uint64_t)batch_size * 2ull * sizeof(int32_t);
-        const uint64_t max_act_bytes = kPpMaxPayloadBytes - sizeof(PpBatchActivationHeader) - meta_bytes;
+        const uint64_t sample_bytes = tail_sample ? ((uint64_t)batch_size * sizeof(PpSamplingParams)) : 0ull;
+        const uint64_t max_act_bytes = kPpMaxPayloadBytes - sizeof(PpBatchActivationHeader) - meta_bytes - sample_bytes;
         const uint64_t max_act_elems = max_act_bytes / sizeof(uint16_t);
         const uint64_t b_streams = (uint64_t)batch_size * (uint64_t)local_info_.num_streams;
         if (b_streams == 0u || (uint64_t)local_info_.hidden_dim > max_act_elems / b_streams) {
@@ -1787,7 +1866,7 @@ public:
         fh.magic = kPpMagic;
         fh.version = kPpProtocolVersion;
         fh.msg_type = (uint16_t)PpMsgType::PP_MSG_BATCH_ACTIVATIONS;
-        fh.payload_bytes = (uint32_t)(sizeof(PpBatchActivationHeader) + meta_bytes + data_bytes);
+        fh.payload_bytes = (uint32_t)(sizeof(PpBatchActivationHeader) + meta_bytes + sample_bytes + data_bytes);
 
         auto t0 = std::chrono::steady_clock::now();
         const size_t idx_bytes = (size_t)batch_size * sizeof(int32_t);
@@ -1795,6 +1874,7 @@ public:
                   send_exact_timeout(downstream_fd_, &bh, sizeof(bh), cfg_.timeout_ms) &&
                   send_exact_timeout(downstream_fd_, slot_ids, idx_bytes, cfg_.timeout_ms) &&
                   send_exact_timeout(downstream_fd_, positions, idx_bytes, cfg_.timeout_ms) &&
+                  (!tail_sample || send_exact_timeout(downstream_fd_, sample_params, (size_t)sample_bytes, cfg_.timeout_ms)) &&
                   send_exact_timeout(downstream_fd_, data, (size_t)data_bytes, cfg_.timeout_ms);
         if (!ok) {
             telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
@@ -2010,7 +2090,8 @@ public:
         PpRollbackSlotMsg* out_rollback,
         PpHeartbeatMsg* out_hb,
         PpBatchActivationMsg* out_batch_act = nullptr,
-        int wait_timeout_ms = -1) {
+        int wait_timeout_ms = -1,
+        PpSamplingParams* out_sample_params = nullptr) {
         if (upstream_fd_ == kInvalidSocket) return false;
         PpFrameHeader fh{};
         const int first_tmo = (wait_timeout_ms > 0) ? wait_timeout_ms : 0;
@@ -2033,9 +2114,24 @@ public:
                     telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
                     return false;
                 }
+                const bool tail_sample = (ah.flags & kPpActFlagTailSample) != 0u;
+                if (tail_sample && (ah.flags & kPpActFlagWantLogits) != 0u) {
+                    telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+                    return false;
+                }
+                const uint64_t sample_bytes = tail_sample ? sizeof(PpSamplingParams) : 0ull;
+                if (fh.payload_bytes < sizeof(PpActivationHeader) + sample_bytes) {
+                    telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+                    return false;
+                }
+                PpSamplingParams sp{};
+                if (tail_sample && !recv_exact_timeout(upstream_fd_, &sp, sizeof(sp), cfg_.timeout_ms)) {
+                    telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+                    return false;
+                }
                 const uint64_t expected = (uint64_t)std::max(0, ah.T) * (uint64_t)ah.num_streams *
                                           (uint64_t)ah.hidden_dim * sizeof(uint16_t);
-                if (fh.payload_bytes - sizeof(PpActivationHeader) != expected) {
+                if (fh.payload_bytes - sizeof(PpActivationHeader) - sample_bytes != expected) {
                     telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
                     return false;
                 }
@@ -2046,6 +2142,7 @@ public:
                 }
                 if (out_act_hdr) *out_act_hdr = ah;
                 if (out_act_data) *out_act_data = std::move(buf);
+                if (out_sample_params) *out_sample_params = sp;
                 telemetry_.activations_recv.fetch_add(1u, std::memory_order_relaxed);
                 return true;
             }
@@ -2064,12 +2161,18 @@ public:
                     telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
                     return false;
                 }
-                const uint64_t meta_bytes = (uint64_t)bh.batch_size * 2ull * sizeof(int32_t);
-                if (fh.payload_bytes - sizeof(PpBatchActivationHeader) < meta_bytes) {
+                const bool tail_sample = (bh.flags & kPpActFlagTailSample) != 0u;
+                if (tail_sample && (bh.flags & kPpActFlagWantLogits) != 0u) {
                     telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
                     return false;
                 }
-                const uint64_t max_act_bytes = kPpMaxPayloadBytes - sizeof(PpBatchActivationHeader) - meta_bytes;
+                const uint64_t meta_bytes = (uint64_t)bh.batch_size * 2ull * sizeof(int32_t);
+                const uint64_t sample_bytes = tail_sample ? ((uint64_t)bh.batch_size * sizeof(PpSamplingParams)) : 0ull;
+                if (fh.payload_bytes - sizeof(PpBatchActivationHeader) < meta_bytes + sample_bytes) {
+                    telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+                    return false;
+                }
+                const uint64_t max_act_bytes = kPpMaxPayloadBytes - sizeof(PpBatchActivationHeader) - meta_bytes - sample_bytes;
                 const uint64_t max_act_elems = max_act_bytes / sizeof(uint16_t);
                 const uint64_t b_streams = (uint64_t)bh.batch_size * (uint64_t)bh.num_streams;
                 if ((uint64_t)bh.hidden_dim > max_act_elems / b_streams) {
@@ -2078,16 +2181,18 @@ public:
                 }
                 const uint64_t act_elems = b_streams * (uint64_t)bh.hidden_dim;
                 const uint64_t act_bytes = act_elems * sizeof(uint16_t);
-                if (fh.payload_bytes - sizeof(PpBatchActivationHeader) != meta_bytes + act_bytes) {
+                if (fh.payload_bytes - sizeof(PpBatchActivationHeader) != meta_bytes + sample_bytes + act_bytes) {
                     telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
                     return false;
                 }
                 std::vector<int32_t> slot_ids((size_t)bh.batch_size);
                 std::vector<int32_t> positions((size_t)bh.batch_size);
+                std::vector<PpSamplingParams> sample_params(tail_sample ? (size_t)bh.batch_size : 0u);
                 std::vector<uint16_t> buf((size_t)act_elems);
                 const size_t idx_bytes = (size_t)bh.batch_size * sizeof(int32_t);
                 if (!recv_exact_timeout(upstream_fd_, slot_ids.data(), idx_bytes, cfg_.timeout_ms) ||
                     !recv_exact_timeout(upstream_fd_, positions.data(), idx_bytes, cfg_.timeout_ms) ||
+                    (tail_sample && !recv_exact_timeout(upstream_fd_, sample_params.data(), (size_t)sample_bytes, cfg_.timeout_ms)) ||
                     !recv_exact_timeout(upstream_fd_, buf.data(), (size_t)act_bytes, cfg_.timeout_ms)) {
                     telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
                     return false;
@@ -2096,6 +2201,7 @@ public:
                     out_batch_act->hdr = bh;
                     out_batch_act->slot_ids = std::move(slot_ids);
                     out_batch_act->positions = std::move(positions);
+                    out_batch_act->sample_params = std::move(sample_params);
                     out_batch_act->data = std::move(buf);
                 }
                 return true;

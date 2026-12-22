@@ -59,6 +59,16 @@ public:
 
     int32_t forward_and_greedy(const int32_t* h_tokens, int T, int start_pos, int slot_id = 0);
     void forward_logits(const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits, int slot_id = 0);
+    bool supports_tail_sampling() const {
+        return pp_cfg.enabled() && pp_cfg.role == PpRole::Head && pp_comm && !pp_comm->is_failed_over();
+    }
+    int32_t forward_and_sample(
+        const int32_t* h_tokens, int T, int start_pos,
+        float temp, float top_p, int top_k, float min_p,
+        std::mt19937& rng, int slot_id = 0);
+    int32_t forward_and_sample_with_params(
+        const int32_t* h_tokens, int T, int start_pos,
+        const PpSamplingParams& sp, int slot_id = 0);
 
     void forward_batch_decode_greedy(
         const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,

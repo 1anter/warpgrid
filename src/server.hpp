@@ -897,15 +897,31 @@ class OpenAIServer : public HttpServerBase {
                     model_.set_next_forward_is_prefill(true);
                 }
                 int32_t first_tok = 0;
-                if (last && (r->temperature > 0.0f || r->grammar_constraining())) {
-                    model_.forward_logits(r->prompt_ids.data() + p, n, p, logits, r->slot_id);
-                    if (r->grammar_constraining()) {
-                        r->grammar->apply_mask(logits.data(), (int)logits.size());
+                bool used_tail_sample = false;
+                if constexpr (requires(ModelT& m, const int32_t* toks, int len, int pos,
+                                       float temp, float top_p, int top_k, float min_p,
+                                       std::mt19937& rng, int slot) {
+                    { m.supports_tail_sampling() } -> std::convertible_to<bool>;
+                    { m.forward_and_sample(toks, len, pos, temp, top_p, top_k, min_p, rng, slot) } -> std::convertible_to<int32_t>;
+                }) {
+                    if (last && r->temperature > 0.0f && !r->grammar_constraining() && model_.supports_tail_sampling()) {
+                        first_tok = model_.forward_and_sample(
+                            r->prompt_ids.data() + p, n, p,
+                            r->temperature, r->top_p, r->top_k, r->min_p, r->rng, r->slot_id);
+                        used_tail_sample = true;
                     }
-                    first_tok = sample_token(logits, r->temperature, r->top_p, r->rng,
-                                             model_.cfg.final_logit_softcapping, -1, 0.0f, r->top_k, r->min_p);
-                } else {
-                    first_tok = model_.forward_and_greedy(r->prompt_ids.data() + p, n, p, r->slot_id);
+                }
+                if (!used_tail_sample) {
+                    if (last && (r->temperature > 0.0f || r->grammar_constraining())) {
+                        model_.forward_logits(r->prompt_ids.data() + p, n, p, logits, r->slot_id);
+                        if (r->grammar_constraining()) {
+                            r->grammar->apply_mask(logits.data(), (int)logits.size());
+                        }
+                        first_tok = sample_token(logits, r->temperature, r->top_p, r->rng,
+                                                 model_.cfg.final_logit_softcapping, -1, 0.0f, r->top_k, r->min_p);
+                    } else {
+                        first_tok = model_.forward_and_greedy(r->prompt_ids.data() + p, n, p, r->slot_id);
+                    }
                 }
                 if (encoder_only) {
                     r->decoder_suffix_origin = splan.suffix_origin;

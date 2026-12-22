@@ -184,6 +184,16 @@ public:
 
     int32_t forward_and_greedy(const int32_t* h_tokens, int T, int start_pos, int slot_id = 0);
     void forward_logits(const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits, int slot_id = 0);
+    bool supports_tail_sampling() const {
+        return pp_cfg.enabled() && pp_cfg.role == PpRole::Head && pp_comm && !pp_comm->is_failed_over();
+    }
+    int32_t forward_and_sample(
+        const int32_t* h_tokens, int T, int start_pos,
+        float temp, float top_p, int top_k, float min_p,
+        std::mt19937& rng, int slot_id = 0);
+    int32_t forward_and_sample_with_params(
+        const int32_t* h_tokens, int T, int start_pos,
+        const PpSamplingParams& sp, int slot_id = 0);
 
     void forward_batch_decode_greedy(
         const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
@@ -303,6 +313,8 @@ private:
         ForwardBatchDecodeLogits = 5,
         PpForwardAct = 6,
         PpForwardBatchAct = 7,
+        ForwardSampled = 8,
+        ForwardBatchDecodeSampled = 9,
     };
     struct MgTpCmd {
         MgTpOp op = MgTpOp::Shutdown;
@@ -319,10 +331,14 @@ private:
         int row_start, int local_N, int col_start, int local_K, bool need_swiz = false);
     void reset_cache_local(int slot_id);
     int32_t forward_and_greedy_impl(const int32_t* h_tokens, int T, int start_pos, int slot_id);
+    int32_t forward_and_sample_impl(const int32_t* h_tokens, int T, int start_pos, const PpSamplingParams& sp, int slot_id);
     void forward_logits_impl(const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits, int slot_id);
     void forward_batch_decode_greedy_impl(
         const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
         int B, int32_t* h_out_tokens);
+    void forward_batch_decode_tail_sampled_impl(
+        const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+        int B, const PpSamplingParams* sp, int32_t* h_out_tokens);
     void forward_batch_decode_logits_impl(
         const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
         int B, std::vector<float>& h_logits_flat);

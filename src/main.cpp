@@ -1459,6 +1459,7 @@ int main(int argc, char** argv) {
     int tp_rank = 0;
     std::string tp_master = "127.0.0.1:29500";
     ink::PpConfig pp_cfg;
+    bool pp_listen_host_explicit = false;
     std::string rank_cache_dir;
     std::vector<std::string> expert_peers;
     int expert_peer_deadline_ms = ink::kExpertPoolDefaultDeadlineMs;
@@ -1669,14 +1670,17 @@ int main(int argc, char** argv) {
             ++i;
         }
         else if (a == "--pp-listen") {
-            if (i + 1 >= argc) {
-                fprintf(stderr, "Error: --pp-listen requires <port>\n");
+            std::string lh;
+            int lp = 0;
+            if (i + 1 >= argc || !ink::parse_pp_listen_spec(argv[i + 1], lh, lp)) {
+                fprintf(stderr, "Error: --pp-listen requires <[host:]port> with port in 1..65535\n");
                 return 1;
             }
-            try { pp_cfg.listen_port = std::stoi(argv[++i]); } catch (...) { pp_cfg.listen_port = -1; }
-            if (pp_cfg.listen_port < 1 || pp_cfg.listen_port > 65535) {
-                fprintf(stderr, "Error: --pp-listen port must be in 1..65535\n");
-                return 1;
+            ++i;
+            pp_cfg.listen_port = lp;
+            if (!lh.empty()) {
+                pp_cfg.listen_host = lh;
+                pp_listen_host_explicit = true;
             }
         }
         else if (a == "--pp-timeout-ms") {
@@ -1850,7 +1854,7 @@ int main(int argc, char** argv) {
                     "  --expert-peer-deadline-ms <N>  Per-layer Expert Pool RPC deadline in ms before local failover (default: 20)\n"
                     "  --expert-bank-serve <port> Start stateless Expert Pool bank server on <port> for this model\n"
                     "  --expert-bank-layers <start-end|auto>  Layer range served by --expert-bank-serve ('auto' for standby dynamic assignment; default: all layers)\n"
-                    "  --pp-role <head|worker|tail> --pp-layers <start-end|auto> --pp-next <host:port> --pp-listen <port>\n"
+                    "  --pp-role <head|worker|tail> --pp-layers <start-end|auto> --pp-next <host:port> --pp-listen <[host:]port>\n"
                     "  --pp-timeout-ms <N>    Pipeline parallelism TCP timeout in ms (default: 5000)\n"
                     "  --pp-local-fallback    Allow PP head node to execute remaining layers locally on peer failure\n"
                     "  --rank-cache <dir>     Pre-sharded per-rank weight cache directory for fast TP cold starts\n"
@@ -1989,7 +1993,7 @@ int main(int argc, char** argv) {
             return 1;
         }
         if ((pp_cfg.role == ink::PpRole::Worker || pp_cfg.role == ink::PpRole::Tail) && pp_cfg.listen_port <= 0) {
-            fprintf(stderr, "Error: --pp-role %s requires --pp-listen <port>\n", ink::pp_role_name(pp_cfg.role));
+            fprintf(stderr, "Error: --pp-role %s requires --pp-listen <[host:]port>\n", ink::pp_role_name(pp_cfg.role));
             return 1;
         }
         if (!dflash2_dir.empty() || spec_ngram || draft_k > 0) {
@@ -3487,7 +3491,7 @@ int main(int argc, char** argv) {
             mgmodel.spec_ngram = spec_ngram;
             mgmodel.draft_k = (draft_k > 0) ? draft_k : (!dflash2_dir.empty() ? 3 : (spec_ngram ? 5 : 0));
             if (pp_cfg.enabled()) {
-                pp_cfg.listen_host = bind_host;
+                if (!pp_listen_host_explicit) pp_cfg.listen_host = bind_host;
                 pp_cfg.tp_size = static_cast<uint32_t>(std::max(1, tp_size));
                 mgmodel.pp_cfg = pp_cfg;
             }
@@ -3695,7 +3699,7 @@ int main(int argc, char** argv) {
                 mgmodel.draft_k = max_mg_server_k;
             }
             if (pp_cfg.enabled()) {
-                pp_cfg.listen_host = bind_host;
+                if (!pp_listen_host_explicit) pp_cfg.listen_host = bind_host;
                 pp_cfg.tp_size = static_cast<uint32_t>(std::max(1, tp_size));
                 mgmodel.pp_cfg = pp_cfg;
             }
