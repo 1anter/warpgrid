@@ -1,4 +1,5 @@
 #pragma once
+#include "elastic_decode.hpp"
 #include "expert_pool.hpp"
 #include "model_backend.hpp"
 #include "models/nemochonk/config.hpp"
@@ -58,6 +59,7 @@ public:
     NemoChonkMetalMtpView mtp;
     NemoChonkMetalDf2View df2;
     int max_chunk = 512;
+    int max_packed_verify_rows = kMaxVerifyT;
 
     NemoChonkModel();
     ~NemoChonkModel() override;
@@ -101,8 +103,22 @@ public:
     int dspark_swa_window() const { return df2.loaded ? df2.swa_window : 0; }
     int dspark_kv_capacity() const { return df2.loaded ? df2.kv_cap : 0; }
     int max_dspark_slots() const override { return (df2.loaded || mtp.loaded || spec_ngram) ? max_slots : 0; }
+    bool supports_mtp_tap_ring() const { return mtp.loaded && !df2.loaded && dflash2_dir.empty() && tp_size == 1; }
+    bool supports_heterogeneous_batch_verify() const { return mtp.loaded && !df2.loaded && dflash2_dir.empty() && tp_size == 1; }
+    int max_packed_verify_tokens() const { return max_packed_verify_rows; }
     int effective_batch_draft_k(int B, int requested_k, bool = false) const {
-        return ((df2.loaded || mtp.loaded || spec_ngram) && B == 1 && requested_k > 0) ? std::min(requested_k, draft_k) : 0;
+        if (requested_k <= 0 || B <= 0) return 0;
+        if (df2.loaded || !dflash2_dir.empty()) {
+            return (B == 1) ? std::min(requested_k, draft_k) : 0;
+        }
+        if (mtp.loaded && tp_size == 1 && B <= max_slots) {
+            return (B == 1) ? std::min(requested_k, draft_k)
+                            : std::min(requested_k, std::min(draft_k, kElasticMaxDraftK));
+        }
+        if ((mtp.loaded || spec_ngram) && B == 1) {
+            return std::min(requested_k, draft_k);
+        }
+        return 0;
     }
 
     int forward_spec_step_greedy(int32_t anchor_tok, int anchor_pos, int k_draft, int32_t* h_out_tokens, int slot_id = 0);
@@ -144,10 +160,22 @@ public:
     void forward_batch_verify_greedy(
         const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
         int B, int L, int32_t* h_out_tokens) override {
+        if (B <= 0 || L <= 0) return;
+        if (supports_heterogeneous_batch_verify() && B > 1) {
+            std::vector<int32_t> h_lens((size_t)B, L);
+            forward_batch_verify_ragged_greedy(h_tokens, h_slots, h_positions, h_lens.data(), B, h_out_tokens);
+            return;
+        }
         for (int b = 0; b < B; ++b) {
             forward_verify_greedy_slot(h_tokens + b * L, L, h_positions[b], h_out_tokens + b * L, h_slots[b]);
         }
     }
+    void forward_batch_verify_ragged_greedy(
+        const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+        const int32_t* h_lens, int B, int32_t* h_out_tokens) override;
+    void forward_batch_verify_ragged_logits(
+        const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+        const int32_t* h_lens, int B, std::vector<float>& h_logits_flat);
     SpecVerifyResult forward_verify_sampled(
         const int32_t* h_tokens, int T, int start_pos, float temperature, float top_p,
         std::mt19937& rng, const ThinkingBudgetTracker* think_tracker,
@@ -177,11 +205,7 @@ public:
     template <typename... Args> void prepare_slot_mrope(Args&&...) {}
     template <typename... Args> bool export_prefix_to_ssd(Args&&...) { return false; }
     template <typename... Args> bool import_prefix_from_ssd(Args&&...) { return false; }
-    void rollback_conv_states_batch(const int32_t* h_lens, const int32_t* h_slots, int B) {
-        for (int b = 0; b < B; ++b) {
-            rollback_conv_states(h_lens[b], h_slots[b]);
-        }
-    }
+    void rollback_conv_states_batch(const int32_t* h_lens, const int32_t* h_slots, int B);
     template <typename... Args> void forward_ragged_prefill_greedy(Args&&...) {}
 
 private:

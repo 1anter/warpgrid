@@ -45,6 +45,22 @@ struct MtpTapRingState {
     bool full() const { return count >= kMtpTapRingCap; }
     bool needs_flush_before_push() const { return count >= kMtpTapRingCap; }
 
+    int32_t expected_next_pos() const {
+        if (count > 0) {
+            const int last_idx = (head + count - 1) % kMtpTapRingCap;
+            return positions[last_idx] + 1;
+        }
+        return (last_committed_pos >= 0) ? (last_committed_pos + 1) : 0;
+    }
+
+    bool is_continuous_at(int32_t pos) const {
+        if (pos < 0) return false;
+        if (count > 0 || last_committed_pos >= 0) {
+            return pos == expected_next_pos();
+        }
+        return true;
+    }
+
     int push_slot(int32_t tok, int32_t pos) {
         if (count >= kMtpTapRingCap) return -1;
         const int idx = (head + count) % kMtpTapRingCap;

@@ -4139,3 +4139,297 @@ kernel void nc_map_ids_i32(
     int r = ids[gid];
     ids[gid] = row_to_vocab[r];
 }
+
+struct NcGdpQkvgConvRaggedParams {
+    uint B;
+    uint q_dim;
+    uint k_dim;
+    uint v_dim;
+    uint g_dim;
+    uint K;
+    uint save_ckpts;
+    uint slot_stride;
+    uint ckpt_slot_stride;
+    uint ckpt_width;
+};
+
+kernel void nc_gdp_qkvg_conv_split_ragged_batch(
+    device const bfloat* qkvg_in [[buffer(0)]],
+    device const bfloat* w_conv [[buffer(1)]],
+    device bfloat* conv_state [[buffer(2)]],
+    device bfloat* q_out [[buffer(3)]],
+    device bfloat* k_out [[buffer(4)]],
+    device bfloat* v_out [[buffer(5)]],
+    device bfloat* g_out [[buffer(6)]],
+    device bfloat* conv_ckpts [[buffer(7)]],
+    device const int* d_slots [[buffer(8)]],
+    device const int* d_offsets [[buffer(9)]],
+    device const int* d_lens [[buffer(10)]],
+    constant NcGdpQkvgConvRaggedParams& p [[buffer(11)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint conv_dim = p.q_dim + p.k_dim + p.v_dim;
+    uint total_dim = conv_dim + p.g_dim;
+    uint c = gid.x;
+    uint b = gid.y;
+    if (c >= total_dim || b >= p.B) return;
+
+    int sid = d_slots[b];
+    int off = d_offsets[b];
+    int L = d_lens[b];
+    if (sid < 0 || L <= 0) return;
+
+    if (c >= conv_dim) {
+        uint gc = c - conv_dim;
+        for (int t = 0; t < L; ++t) {
+            long row = long(off + t);
+            g_out[row * long(p.g_dim) + long(gc)] = qkvg_in[row * long(total_dim) + long(c)];
+        }
+        return;
+    }
+
+    uint state_len = p.K - 1u;
+    device const bfloat* wc = w_conv + long(c) * long(p.K);
+    float w0 = float(wc[0]);
+    float w1 = float(wc[1]);
+    float w2 = float(wc[2]);
+    float w3 = float(wc[3]);
+
+    device bfloat* st = conv_state + long(sid) * long(p.slot_stride) + long(c) * long(state_len);
+    device bfloat* ck_base = conv_ckpts + long(sid) * long(p.ckpt_slot_stride);
+    bfloat s0 = st[0], s1 = st[1], s2 = st[2];
+    for (int t = 0; t < L; ++t) {
+        long row = long(off + t);
+        bfloat xt = qkvg_in[row * long(total_dim) + long(c)];
+        float acc = float(s0) * w0 + float(s1) * w1 + float(s2) * w2 + float(xt) * w3;
+        bfloat out_v = bfloat(nc_silu(acc));
+        if (c < p.q_dim) q_out[row * long(p.q_dim) + long(c)] = out_v;
+        else if (c < p.q_dim + p.k_dim) k_out[row * long(p.k_dim) + long(c - p.q_dim)] = out_v;
+        else v_out[row * long(p.v_dim) + long(c - p.q_dim - p.k_dim)] = out_v;
+        s0 = s1; s1 = s2; s2 = xt;
+        if (p.save_ckpts != 0u && L > 1 && uint(t) < p.ckpt_width) {
+            device bfloat* ck = ck_base + (long(t) * long(conv_dim) + long(c)) * long(state_len);
+            ck[0] = s0; ck[1] = s1; ck[2] = s2;
+        }
+    }
+    st[0] = s0; st[1] = s1; st[2] = s2;
+}
+
+struct NcGdpRecRaggedParams {
+    uint B;
+    uint n_heads;
+    uint d_k;
+    uint d_v;
+    uint num_h;
+    uint has_lb;
+    float lb;
+    uint save_ckpts;
+    uint slot_stride;
+    uint ckpt_slot_stride;
+    uint ckpt_width;
+};
+
+kernel void nc_gdp_recurrence_ragged_batch(
+    device const bfloat* q [[buffer(0)]],
+    device const bfloat* k [[buffer(1)]],
+    device const bfloat* v [[buffer(2)]],
+    device const bfloat* decay_in [[buffer(3)]],
+    device const bfloat* beta_in [[buffer(4)]],
+    device const float* A_log [[buffer(5)]],
+    device const float* dt_bias [[buffer(6)]],
+    device float* ssm_state [[buffer(7)]],
+    device bfloat* out [[buffer(8)]],
+    device float* ssm_ckpts [[buffer(9)]],
+    device const int* d_slots [[buffer(10)]],
+    device const int* d_offsets [[buffer(11)]],
+    device const int* d_lens [[buffer(12)]],
+    constant NcGdpRecRaggedParams& p [[buffer(13)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tg_dims [[threads_per_threadgroup]])
+{
+    uint tg_size = tg_dims.x;
+    uint h = tgid.x;
+    uint b = tgid.y;
+    if (h >= p.n_heads || b >= p.B) return;
+
+    int sid = d_slots[b];
+    int off = d_offsets[b];
+    int L = d_lens[b];
+    if (sid < 0 || L <= 0) return;
+
+    uint sg = tid >> 5u;
+    uint lane = tid & 31u;
+
+    threadgroup float s_q[128];
+    threadgroup float s_k[4][128];
+    threadgroup float s_v[4][64];
+    threadgroup float s_beta[4];
+    threadgroup float s_decay_mult;
+    threadgroup float s_red[32];
+
+    device float* S_h = ssm_state + long(sid) * long(p.slot_stride) + long(h) * long(p.d_v) * long(p.d_k);
+    device float* ckpt_base = ssm_ckpts + long(sid) * long(p.ckpt_slot_stride);
+
+    float4 s_reg[8];
+    for (uint i = 0u; i < 8u; ++i) {
+        uint r = sg + i * 8u;
+        if (r < p.d_v) {
+            s_reg[i] = reinterpret_cast<device const float4*>(S_h + long(r) * long(p.d_k))[lane];
+        } else {
+            s_reg[i] = float4(0.0f);
+        }
+    }
+
+    float a_exp = exp(A_log[h]);
+    float dt_b = dt_bias[h];
+    float inv_sqrt_dk = rsqrt(float(p.d_k));
+
+    for (int t = 0; t < L; ++t) {
+        long row = long(off + t);
+        if (tid == 0u) {
+            float dec = float(decay_in[row * long(p.n_heads) + long(h)]);
+            float g = -a_exp * nc_softplus(dec + dt_b);
+            if (p.has_lb != 0u && g < p.lb) g = p.lb;
+            s_decay_mult = exp(g);
+            for (uint j = 0u; j < p.num_h; ++j) {
+                float bv = float(beta_in[(row * long(p.n_heads) + long(h)) * long(p.num_h) + long(j)]);
+                s_beta[j] = nc_sigmoid(bv);
+            }
+        }
+        if (tid < p.d_k) {
+            s_q[tid] = float(q[(row * long(p.n_heads) + long(h)) * long(p.d_k) + long(tid)]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float q_sq = (tid < p.d_k) ? (s_q[tid] * s_q[tid]) : 0.0f;
+        float q_norm = sqrt(nc_tg_sum(q_sq, s_red, tid, tg_size)) + 1e-6f;
+        if (tid < p.d_k) s_q[tid] /= q_norm;
+
+        for (uint j = 0u; j < p.num_h; ++j) {
+            if (tid < p.d_k) {
+                s_k[j][tid] = float(k[((row * long(p.n_heads) + long(h)) * long(p.num_h) + long(j)) * long(p.d_k) + long(tid)]);
+            }
+            if (tid < p.d_v) {
+                s_v[j][tid] = float(v[((row * long(p.n_heads) + long(h)) * long(p.num_h) + long(j)) * long(p.d_v) + long(tid)]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float k_sq = (tid < p.d_k) ? (s_k[j][tid] * s_k[j][tid]) : 0.0f;
+            float k_norm = sqrt(nc_tg_sum(k_sq, s_red, tid, tg_size)) + 1e-6f;
+            if (tid < p.d_k) s_k[j][tid] /= k_norm;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float dm = s_decay_mult;
+        for (uint i = 0u; i < 8u; ++i) s_reg[i] *= dm;
+
+        uint c0 = lane * 4u;
+        for (uint j = 0u; j < p.num_h; ++j) {
+            float4 kv = float4(s_k[j][c0], s_k[j][c0 + 1u], s_k[j][c0 + 2u], s_k[j][c0 + 3u]);
+            float bj = s_beta[j];
+            for (uint i = 0u; i < 8u; ++i) {
+                uint r = sg + i * 8u;
+                if (r < p.d_v) {
+                    float d = simd_sum(dot(s_reg[i], kv));
+                    float err = bj * (s_v[j][r] - d);
+                    s_reg[i] = fma(float4(err), kv, s_reg[i]);
+                }
+            }
+        }
+
+        float4 qv = float4(s_q[c0], s_q[c0 + 1u], s_q[c0 + 2u], s_q[c0 + 3u]);
+        for (uint i = 0u; i < 8u; ++i) {
+            uint r = sg + i * 8u;
+            if (r < p.d_v) {
+                float d = simd_sum(dot(s_reg[i], qv));
+                if (lane == 0u) {
+                    out[(row * long(p.n_heads) + long(h)) * long(p.d_v) + long(r)] = bfloat(d * inv_sqrt_dk);
+                }
+            }
+        }
+
+        if (p.save_ckpts != 0u && L > 1 && uint(t) < p.ckpt_width) {
+            device float* C_h = ckpt_base + (long(t) * long(p.n_heads) + long(h)) * long(p.d_v) * long(p.d_k);
+            for (uint i = 0u; i < 8u; ++i) {
+                uint r = sg + i * 8u;
+                if (r < p.d_v) {
+                    reinterpret_cast<device float4*>(C_h + long(r) * long(p.d_k))[lane] = s_reg[i];
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    for (uint i = 0u; i < 8u; ++i) {
+        uint r = sg + i * 8u;
+        if (r < p.d_v) {
+            reinterpret_cast<device float4*>(S_h + long(r) * long(p.d_k))[lane] = s_reg[i];
+        }
+    }
+}
+
+struct NcMtpTapRingPushParams {
+    uint B;
+    uint D;
+    uint has_3tap;
+    uint ring_cap;
+};
+
+kernel void nc_mtp_tap_ring_push_batch(
+    device const bfloat* d_e3_taps [[buffer(0)]],
+    device const bfloat* d_h_final [[buffer(1)]],
+    device bfloat* d_tap_ring [[buffer(2)]],
+    device const int* d_slots [[buffer(3)]],
+    device const int* d_write_indices [[buffer(4)]],
+    constant NcMtpTapRingPushParams& p [[buffer(5)]],
+    uint b [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]])
+{
+    if (b >= p.B) return;
+    int widx = d_write_indices[b];
+    if (widx < 0 || uint(widx) >= p.ring_cap) return;
+    int sid = d_slots[b];
+    if (sid < 0) return;
+
+    long taps_per_row = (p.has_3tap != 0u) ? 3L : 1L;
+    device bfloat* dst = d_tap_ring + (long(sid) * long(p.ring_cap) + long(widx)) * taps_per_row * long(p.D);
+    device const bfloat* src_h = d_h_final + long(b) * long(p.D);
+    if (p.has_3tap != 0u) {
+        device const bfloat* src_t = d_e3_taps + long(b) * 3L * long(p.D);
+        for (uint d = tid; d < p.D; d += tg_size) {
+            dst[d] = src_t[d];
+            dst[p.D + d] = src_t[p.D + d];
+            dst[2u * p.D + d] = src_h[d];
+        }
+    } else {
+        for (uint d = tid; d < p.D; d += tg_size) {
+            dst[d] = src_h[d];
+        }
+    }
+}
+
+struct NcMtpTapRingExtractParams {
+    uint N;
+    uint D;
+    uint ring_start;
+    uint has_3tap;
+};
+
+kernel void nc_mtp_tap_ring_extract_h(
+    device const bfloat* d_ring_base [[buffer(0)]],
+    device bfloat* d_out_h [[buffer(1)]],
+    constant NcMtpTapRingExtractParams& p [[buffer(2)]],
+    uint t [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]])
+{
+    if (t >= p.N) return;
+    long stride = (p.has_3tap != 0u) ? (3L * long(p.D)) : long(p.D);
+    long h_off = (p.has_3tap != 0u) ? (2L * long(p.D)) : 0L;
+    device const bfloat* src = d_ring_base + long(p.ring_start + t) * stride + h_off;
+    device bfloat* dst = d_out_h + long(t) * long(p.D);
+    for (uint d = tid; d < p.D; d += tg_size) {
+        dst[d] = src[d];
+    }
+}
