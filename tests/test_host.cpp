@@ -38674,6 +38674,458 @@ int main(int argc, char** argv) {
 
         proxy.stop();
     });
+    run_test("generic_model_dense_pp_2stage_parity_and_tail_sampling", []() {
+        const std::string gguf_path = "/tmp/warpgrid_test_generic_pp_2stage.gguf";
+        e7::TinySpec spec;
+        spec.arch = "llama";
+        spec.bias = false;
+        spec.template_kind = "llama3";
+        spec.layers = 6;
+        spec.seed = 20261;
+        (void)e7::build_tiny_gguf(spec, gguf_path);
+
+        ink::GenericTransformerModel baseline;
+        baseline.quiet = true;
+        baseline.n_threads = 2;
+        baseline.load(gguf_path, 256, 64, 4);
+
+        const std::vector<int32_t> prompt0 = {1, 4, 7, 11, 15, 2};
+        const std::vector<int32_t> prompt1 = {3, 8, 12, 19};
+
+        baseline.reset_cache(0);
+        int32_t base_first = baseline.forward_and_greedy(prompt0.data(), (int)prompt0.size(), 0, 0);
+        std::vector<int32_t> base_greedy{base_first};
+        int pos = (int)prompt0.size();
+        for (int s = 0; s < 4; ++s) {
+            int32_t cur = base_greedy.back();
+            base_greedy.push_back(baseline.forward_and_greedy(&cur, 1, pos++, 0));
+        }
+
+        baseline.reset_cache(0);
+        std::vector<float> base_logits;
+        baseline.forward_logits(prompt0.data(), (int)prompt0.size(), 0, base_logits, 0);
+
+        baseline.reset_cache(0);
+        std::mt19937 base_rng(98765u);
+        int32_t base_sampled_prefill = baseline.forward_and_sample(
+            prompt0.data(), (int)prompt0.size(), 0, 0.8f, 0.9f, 16, 0.02f, base_rng, 0);
+        std::mt19937 base_ref_rng(98765u);
+        ink::PpSamplingParams base_ref_sp{0.8f, 0.9f, 0.02f, 16, ink::draw_pp_step_seed(base_ref_rng)};
+        EXPECT_EQ(base_sampled_prefill, ink::pp_sample_token(
+            base_logits.data(), baseline.cfg.vocab_size, base_ref_sp, baseline.cfg.final_logit_softcapping));
+
+        baseline.reset_cache(0);
+        baseline.reset_cache(1);
+        int32_t base_b0_t0 = baseline.forward_and_greedy(prompt0.data(), (int)prompt0.size(), 0, 0);
+        int32_t base_b1_t0 = baseline.forward_and_greedy(prompt1.data(), (int)prompt1.size(), 0, 1);
+        int32_t b_toks[2] = {base_b0_t0, base_b1_t0};
+        int32_t b_slots[2] = {0, 1};
+        int32_t b_pos[2] = {(int)prompt0.size(), (int)prompt1.size()};
+        int32_t base_batch_greedy[2] = {};
+        baseline.forward_batch_decode_greedy(b_toks, b_slots, b_pos, 2, base_batch_greedy);
+
+        int32_t b_toks2[2] = {base_batch_greedy[0], base_batch_greedy[1]};
+        int32_t b_pos2[2] = {(int)prompt0.size() + 1, (int)prompt1.size() + 1};
+        std::mt19937 br0(111u), br1(222u);
+        std::mt19937* br_ptrs[2] = {&br0, &br1};
+        float b_temps[2] = {0.7f, 0.9f};
+        float b_top_ps[2] = {0.95f, 0.9f};
+        int b_top_ks[2] = {16, 12};
+        float b_min_ps[2] = {0.01f, 0.02f};
+        int32_t base_batch_sampled[2] = {};
+        baseline.forward_batch_decode_sampled(
+            b_toks2, b_slots, b_pos2, 2, b_temps, b_top_ps, br_ptrs, nullptr,
+            base_batch_sampled, b_top_ks, b_min_ps, nullptr);
+
+        std::atomic<int> tail_port{0};
+        std::string tail_err;
+        ink::GenericTransformerModel tail;
+        tail.quiet = true;
+        tail.n_threads = 2;
+        tail.pp_cfg.role = ink::PpRole::Tail;
+        tail.pp_cfg.layer_start = 3;
+        tail.pp_cfg.layer_end = 5;
+        tail.pp_cfg.listen_host = "127.0.0.1";
+        tail.pp_cfg.listen_port = 0;
+        tail.pp_cfg.timeout_ms = 5000;
+        tail.pp_bound_port_out = &tail_port;
+
+        std::thread tail_thr([&]() {
+            try {
+                tail.load(gguf_path, 256, 64, 4);
+                tail.run_pp_worker_loop();
+            } catch (const std::exception& ex) {
+                tail_err = ex.what();
+            }
+        });
+
+        for (int i = 0; i < 500 && tail_port.load(std::memory_order_acquire) == 0; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        EXPECT_TRUE(tail_port.load(std::memory_order_acquire) > 0);
+
+        ink::GenericTransformerModel head;
+        head.quiet = true;
+        head.n_threads = 2;
+        head.pp_cfg.role = ink::PpRole::Head;
+        head.pp_cfg.layer_start = 0;
+        head.pp_cfg.layer_end = 2;
+        head.pp_cfg.next_host = "127.0.0.1";
+        head.pp_cfg.next_port = tail_port.load(std::memory_order_acquire);
+        head.pp_cfg.timeout_ms = 5000;
+        head.load(gguf_path, 256, 64, 4);
+
+        EXPECT_TRUE(head.supports_tail_sampling());
+        EXPECT_EQ(head.pp_layer_start, 0);
+        EXPECT_EQ(head.pp_layer_end, 2);
+
+        head.reset_cache(0);
+        int32_t pp_first = head.forward_and_greedy(prompt0.data(), (int)prompt0.size(), 0, 0);
+        std::vector<int32_t> pp_greedy{pp_first};
+        pos = (int)prompt0.size();
+        for (int s = 0; s < 4; ++s) {
+            int32_t cur = pp_greedy.back();
+            pp_greedy.push_back(head.forward_and_greedy(&cur, 1, pos++, 0));
+        }
+        EXPECT_EQ(pp_greedy.size(), base_greedy.size());
+        for (size_t i = 0; i < base_greedy.size(); ++i) {
+            EXPECT_EQ(pp_greedy[i], base_greedy[i]);
+        }
+
+        head.reset_cache(0);
+        std::vector<float> pp_logits;
+        head.forward_logits(prompt0.data(), (int)prompt0.size(), 0, pp_logits, 0);
+        EXPECT_EQ(pp_logits.size(), base_logits.size());
+        float max_diff = 0.0f;
+        for (size_t i = 0; i < base_logits.size(); ++i) {
+            EXPECT_TRUE(!std::isnan(base_logits[i]) && !std::isnan(pp_logits[i]));
+            EXPECT_EQ(std::isfinite(base_logits[i]), std::isfinite(pp_logits[i]));
+            if (std::isfinite(base_logits[i])) {
+                max_diff = std::max(max_diff, std::fabs(base_logits[i] - pp_logits[i]));
+            } else {
+                EXPECT_TRUE(base_logits[i] < 0.0f && pp_logits[i] < 0.0f);
+            }
+        }
+        EXPECT_TRUE(max_diff < 1.5e-1f);
+
+        head.reset_cache(0);
+        std::mt19937 pp_rng(98765u);
+        int32_t pp_sampled_prefill = head.forward_and_sample(
+            prompt0.data(), (int)prompt0.size(), 0, 0.8f, 0.9f, 16, 0.02f, pp_rng, 0);
+        std::mt19937 ref_prefill_rng(98765u);
+        ink::PpSamplingParams ref_prefill_sp{0.8f, 0.9f, 0.02f, 16, ink::draw_pp_step_seed(ref_prefill_rng)};
+        int32_t ref_pp_sampled_prefill = ink::pp_sample_token(
+            pp_logits.data(), head.cfg.vocab_size, ref_prefill_sp, head.cfg.final_logit_softcapping);
+        EXPECT_EQ(pp_sampled_prefill, ref_pp_sampled_prefill);
+
+        head.reset_cache(0);
+        head.reset_cache(1);
+        int32_t pp_b0_t0 = head.forward_and_greedy(prompt0.data(), (int)prompt0.size(), 0, 0);
+        int32_t pp_b1_t0 = head.forward_and_greedy(prompt1.data(), (int)prompt1.size(), 0, 1);
+        EXPECT_EQ(pp_b0_t0, base_b0_t0);
+        EXPECT_EQ(pp_b1_t0, base_b1_t0);
+
+        int32_t pp_batch_greedy[2] = {};
+        head.forward_batch_decode_greedy(b_toks, b_slots, b_pos, 2, pp_batch_greedy);
+        EXPECT_EQ(pp_batch_greedy[0], base_batch_greedy[0]);
+        EXPECT_EQ(pp_batch_greedy[1], base_batch_greedy[1]);
+
+        std::vector<float> base_batch_logits, pp_batch_logits;
+        baseline.forward_batch_decode_logits(b_toks2, b_slots, b_pos2, 2, base_batch_logits);
+        head.forward_batch_decode_logits(b_toks2, b_slots, b_pos2, 2, pp_batch_logits);
+        EXPECT_EQ(pp_batch_logits.size(), base_batch_logits.size());
+        float max_batch_diff = 0.0f;
+        for (size_t i = 0; i < base_batch_logits.size(); ++i) {
+            EXPECT_TRUE(!std::isnan(base_batch_logits[i]) && !std::isnan(pp_batch_logits[i]));
+            EXPECT_EQ(std::isfinite(base_batch_logits[i]), std::isfinite(pp_batch_logits[i]));
+            if (std::isfinite(base_batch_logits[i])) {
+                max_batch_diff = std::max(max_batch_diff, std::fabs(base_batch_logits[i] - pp_batch_logits[i]));
+            } else {
+                EXPECT_TRUE(base_batch_logits[i] < 0.0f && pp_batch_logits[i] < 0.0f);
+            }
+        }
+        EXPECT_TRUE(max_batch_diff < 1.5e-1f);
+
+        std::mt19937 pr0(111u), pr1(222u);
+        std::mt19937* pr_ptrs[2] = {&pr0, &pr1};
+        int32_t pp_batch_sampled[2] = {};
+        head.forward_batch_decode_sampled(
+            b_toks2, b_slots, b_pos2, 2, b_temps, b_top_ps, pr_ptrs, nullptr,
+            pp_batch_sampled, b_top_ks, b_min_ps, nullptr);
+        std::mt19937 rr0(111u), rr1(222u);
+        std::mt19937* rr_ptrs[2] = {&rr0, &rr1};
+        for (int b = 0; b < 2; ++b) {
+            ink::PpSamplingParams sp_ref{b_temps[b], b_top_ps[b], b_min_ps[b], b_top_ks[b], ink::draw_pp_step_seed(*rr_ptrs[b])};
+            int32_t ref_tok = ink::pp_sample_token(
+                pp_batch_logits.data() + (size_t)b * (size_t)head.cfg.vocab_size,
+                head.cfg.vocab_size, sp_ref, head.cfg.final_logit_softcapping);
+            EXPECT_EQ(pp_batch_sampled[b], ref_tok);
+        }
+
+        ink::ThinkingBudgetTracker bias_tracker;
+        bias_tracker.budget = 1;
+        bias_tracker.end_message_id = 2;
+        bias_tracker.in_thinking = true;
+        bias_tracker.thinking_tokens = 1;
+        const ink::ThinkingBudgetTracker* trackers[2] = {nullptr, &bias_tracker};
+        std::mt19937 ir0(111u), ir1(222u);
+        std::mt19937* ir_ptrs[2] = {&ir0, &ir1};
+        int32_t indep_sampled[2] = {};
+        baseline.forward_batch_decode_sampled(
+            b_toks2, b_slots, b_pos2, 2, b_temps, b_top_ps, ir_ptrs, trackers,
+            indep_sampled, b_top_ks, b_min_ps, nullptr);
+        EXPECT_EQ(indep_sampled[0], base_batch_sampled[0]);
+        EXPECT_EQ(tail.kv_page_tokens, ink::kKvBlockSize);
+
+        const auto snap = head.pp_comm->snapshot_telemetry();
+        EXPECT_EQ(snap.totals.split_mode, std::string("dense"));
+        EXPECT_EQ(snap.totals.stage_count, 2u);
+        EXPECT_EQ(snap.totals.ready_stages, 2u);
+        EXPECT_EQ(snap.totals.total_layers, 6u);
+        EXPECT_TRUE(snap.totals.total_handoffs > 0u);
+        EXPECT_TRUE(snap.totals.cluster_gpu_mem_total_bytes > 0u);
+        EXPECT_EQ((int)snap.nodes.size(), 2);
+        EXPECT_EQ(snap.nodes[0].layer_start, 0);
+        EXPECT_EQ(snap.nodes[0].layer_end, 2);
+        EXPECT_EQ(snap.nodes[1].layer_start, 3);
+        EXPECT_EQ(snap.nodes[1].layer_end, 5);
+
+        (void)head.pp_comm->send_shutdown();
+        tail_thr.join();
+        EXPECT_TRUE(tail_err.empty());
+        std::remove(gguf_path.c_str());
+    });
+    run_test("generic_model_dense_pp_3stage_auto_split_and_self_healing_3_to_2_to_1", []() {
+        const std::string gguf_path = "/tmp/warpgrid_test_generic_pp_3stage.gguf";
+        e7::TinySpec spec;
+        spec.arch = "llama";
+        spec.bias = false;
+        spec.template_kind = "llama3";
+        spec.layers = 6;
+        spec.seed = 20262;
+        (void)e7::build_tiny_gguf(spec, gguf_path);
+
+        ink::GenericTransformerModel baseline;
+        baseline.quiet = true;
+        baseline.n_threads = 2;
+        baseline.load(gguf_path, 256, 64, 4);
+
+        const std::vector<int32_t> prompt = {2, 5, 9, 13, 17};
+        baseline.reset_cache(0);
+        std::vector<int32_t> base_seq;
+        base_seq.push_back(baseline.forward_and_greedy(prompt.data(), (int)prompt.size(), 0, 0));
+        int pos = (int)prompt.size();
+        for (int s = 0; s < 5; ++s) {
+            int32_t cur = base_seq.back();
+            base_seq.push_back(baseline.forward_and_greedy(&cur, 1, pos++, 0));
+        }
+
+        std::atomic<int> tail_port{0};
+        std::atomic<int> worker_port{0};
+        std::atomic<bool> kill_tail{false};
+        std::atomic<bool> kill_worker{false};
+        std::string tail_err, worker_err;
+
+        ink::GenericTransformerModel tail;
+        tail.quiet = true;
+        tail.n_threads = 2;
+        tail.pp_cfg.role = ink::PpRole::Tail;
+        tail.pp_cfg.auto_layers = true;
+        tail.pp_cfg.listen_host = "127.0.0.1";
+        tail.pp_cfg.listen_port = 0;
+        tail.pp_cfg.timeout_ms = 5000;
+        tail.pp_cfg.free_mem_bytes = 16ull << 30;
+        tail.pp_cfg.total_mem_bytes = 24ull << 30;
+        tail.pp_cfg.bw_gbps = 100.0f;
+        tail.pp_bound_port_out = &tail_port;
+
+        std::thread tail_thr([&]() {
+            try {
+                tail.load(gguf_path, 256, 64, 4);
+                tail.run_pp_worker_loop(&kill_tail);
+            } catch (const std::exception& ex) {
+                tail_err = ex.what();
+            }
+        });
+        for (int i = 0; i < 500 && tail_port.load(std::memory_order_acquire) == 0; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        EXPECT_TRUE(tail_port.load(std::memory_order_acquire) > 0);
+
+        ink::GenericTransformerModel worker;
+        worker.quiet = true;
+        worker.n_threads = 2;
+        worker.pp_cfg.role = ink::PpRole::Worker;
+        worker.pp_cfg.auto_layers = true;
+        worker.pp_cfg.listen_host = "127.0.0.1";
+        worker.pp_cfg.listen_port = 0;
+        worker.pp_cfg.next_host = "127.0.0.1";
+        worker.pp_cfg.next_port = tail_port.load(std::memory_order_acquire);
+        worker.pp_cfg.timeout_ms = 5000;
+        worker.pp_cfg.free_mem_bytes = 16ull << 30;
+        worker.pp_cfg.total_mem_bytes = 24ull << 30;
+        worker.pp_cfg.bw_gbps = 100.0f;
+        worker.pp_bound_port_out = &worker_port;
+
+        std::thread worker_thr([&]() {
+            try {
+                worker.load(gguf_path, 256, 64, 4);
+                worker.run_pp_worker_loop(&kill_worker);
+            } catch (const std::exception& ex) {
+                worker_err = ex.what();
+            }
+        });
+        for (int i = 0; i < 500 && worker_port.load(std::memory_order_acquire) == 0; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        EXPECT_TRUE(worker_port.load(std::memory_order_acquire) > 0);
+
+        ink::GenericTransformerModel head;
+        head.quiet = true;
+        head.n_threads = 2;
+        head.pp_cfg.role = ink::PpRole::Head;
+        head.pp_cfg.auto_layers = true;
+        head.pp_cfg.local_fallback = true;
+        head.pp_cfg.next_host = "127.0.0.1";
+        head.pp_cfg.next_port = worker_port.load(std::memory_order_acquire);
+        head.pp_cfg.timeout_ms = 5000;
+        head.pp_cfg.free_mem_bytes = 16ull << 30;
+        head.pp_cfg.total_mem_bytes = 24ull << 30;
+        head.pp_cfg.bw_gbps = 100.0f;
+        head.load(gguf_path, 256, 64, 4);
+
+        EXPECT_EQ(head.pp_layer_start, 0);
+        EXPECT_EQ(head.pp_layer_end, 1);
+        EXPECT_EQ(worker.pp_layer_start, 2);
+        EXPECT_EQ(worker.pp_layer_end, 3);
+        EXPECT_EQ(tail.pp_layer_start, 4);
+        EXPECT_EQ(tail.pp_layer_end, 5);
+
+        head.reset_cache(0);
+        std::vector<int32_t> pp_seq;
+        pp_seq.push_back(head.forward_and_greedy(prompt.data(), (int)prompt.size(), 0, 0));
+        pos = (int)prompt.size();
+        {
+            int32_t cur = pp_seq.back();
+            pp_seq.push_back(head.forward_and_greedy(&cur, 1, pos++, 0));
+        }
+        EXPECT_EQ(pp_seq[0], base_seq[0]);
+        EXPECT_EQ(pp_seq[1], base_seq[1]);
+
+        kill_tail.store(true, std::memory_order_release);
+        tail_thr.join();
+
+        for (int s = 0; s < 2; ++s) {
+            int32_t cur = pp_seq.back();
+            pp_seq.push_back(head.forward_and_greedy(&cur, 1, pos++, 0));
+        }
+        EXPECT_TRUE(!head.pp_comm->is_failed_over());
+        EXPECT_EQ(head.pp_layer_start, 0);
+        EXPECT_EQ(head.pp_layer_end, 2);
+        EXPECT_EQ(worker.pp_cfg.role, ink::PpRole::Tail);
+        EXPECT_EQ(worker.pp_layer_start, 3);
+        EXPECT_EQ(worker.pp_layer_end, 5);
+        EXPECT_EQ(pp_seq[2], base_seq[2]);
+        EXPECT_EQ(pp_seq[3], base_seq[3]);
+
+        kill_worker.store(true, std::memory_order_release);
+        worker_thr.join();
+
+        for (int s = 0; s < 2; ++s) {
+            int32_t cur = pp_seq.back();
+            pp_seq.push_back(head.forward_and_greedy(&cur, 1, pos++, 0));
+        }
+        EXPECT_TRUE(head.pp_comm->is_failed_over());
+        EXPECT_EQ(head.pp_layer_start, 0);
+        EXPECT_EQ(head.pp_layer_end, 5);
+        EXPECT_EQ(pp_seq[4], base_seq[4]);
+        EXPECT_EQ(pp_seq[5], base_seq[5]);
+
+        const auto snap = head.pp_comm->snapshot_telemetry();
+        EXPECT_TRUE(snap.totals.total_fallbacks >= 1u);
+        EXPECT_EQ(snap.nodes[0].layer_start, 0);
+        EXPECT_EQ(snap.nodes[0].layer_end, 5);
+
+        std::remove(gguf_path.c_str());
+    });
+    run_test("generic_model_dense_pp_status_endpoint_telemetry", []() {
+        const std::string gguf_path = "/tmp/warpgrid_test_generic_pp_status.gguf";
+        e7::TinySpec spec;
+        spec.arch = "llama";
+        spec.bias = false;
+        spec.template_kind = "llama3";
+        spec.layers = 6;
+        spec.seed = 20263;
+        (void)e7::build_tiny_gguf(spec, gguf_path);
+
+        std::atomic<int> tail_port{0};
+        std::string tail_err;
+        ink::GenericTransformerModel tail;
+        tail.quiet = true;
+        tail.n_threads = 2;
+        tail.pp_cfg.role = ink::PpRole::Tail;
+        tail.pp_cfg.layer_start = 3;
+        tail.pp_cfg.layer_end = 5;
+        tail.pp_cfg.listen_host = "127.0.0.1";
+        tail.pp_cfg.listen_port = 0;
+        tail.pp_cfg.timeout_ms = 5000;
+        tail.pp_bound_port_out = &tail_port;
+
+        std::thread tail_thr([&]() {
+            try {
+                tail.load(gguf_path, 256, 64, 4);
+                tail.run_pp_worker_loop();
+            } catch (const std::exception& ex) {
+                tail_err = ex.what();
+            }
+        });
+        for (int i = 0; i < 500 && tail_port.load(std::memory_order_acquire) == 0; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        EXPECT_TRUE(tail_port.load(std::memory_order_acquire) > 0);
+
+        auto* head = new ink::GenericTransformerModel();
+        head->quiet = true;
+        head->n_threads = 2;
+        head->pp_cfg.role = ink::PpRole::Head;
+        head->pp_cfg.layer_start = 0;
+        head->pp_cfg.layer_end = 2;
+        head->pp_cfg.next_host = "127.0.0.1";
+        head->pp_cfg.next_port = tail_port.load(std::memory_order_acquire);
+        head->pp_cfg.timeout_ms = 5000;
+        head->load(gguf_path, 256, 64, 4);
+
+        auto* tok = new ink::Tokenizer();
+        ink::configure_tokenizer_from_gguf(head->gguf, head->family_info, *tok, true);
+
+        const int port = cov::start_server<ink::GenericTransformerModel>([&](int p) {
+            auto* s = new ink::OpenAIServer<ink::GenericTransformerModel>(*head, *tok, "tiny-gguf-pp", p);
+            s->set_pipeline_parallel_comm(head->pp_comm.get());
+            return s;
+        });
+        EXPECT_TRUE(port > 0);
+
+        auto st = cov::http_req(port, "GET", "/status", "");
+        EXPECT_EQ(st.status, 200);
+        auto j = json::parse(st.body);
+        EXPECT_TRUE(j.contains("pipeline_parallel"));
+        const auto& jpp = j["pipeline_parallel"];
+        EXPECT_EQ(jpp["split_mode"].as_str(), std::string("dense"));
+        EXPECT_TRUE(jpp.contains("totals"));
+        const auto& jt = jpp["totals"];
+        EXPECT_EQ((int)jt["stage_count"].as_int(), 2);
+        EXPECT_EQ((int)jt["ready_stages"].as_int(), 2);
+        EXPECT_EQ((int)jt["total_layers"].as_int(), 6);
+        EXPECT_TRUE(jt["cluster_gpu_mem_total_bytes"].as_double() > 0.0);
+        EXPECT_EQ((int)jpp["nodes"].arr.size(), 2);
+        EXPECT_TRUE(jpp["nodes"].arr[0]["gpu_mem_total_bytes"].as_double() > 0.0);
+        EXPECT_TRUE(jpp["nodes"].arr[1]["gpu_mem_total_bytes"].as_double() > 0.0);
+
+        (void)head->pp_comm->send_shutdown();
+        tail_thr.join();
+        EXPECT_TRUE(tail_err.empty());
+        std::remove(gguf_path.c_str());
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

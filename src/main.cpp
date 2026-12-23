@@ -132,6 +132,9 @@ struct GenericRunOptions {
     int cold_moe_cache_mb = 64;
     std::string hot_experts_path;
     std::string export_expert_profile_path;
+    ink::PpConfig pp_cfg;
+    bool pp_listen_host_explicit = false;
+    ClusterDiscoveryOptions cluster_disc_opts;
 };
 
 // GGUF / non-Inkling, non-Qwen4 checkpoints: portable multi-threaded CPU engine (GenericTransformerModel).
@@ -163,7 +166,55 @@ int run_generic_model(GenericRunOptions o, const ink::ModelFamilyInfo& fam) {
     model.cold_moe_cache_mb = o.cold_moe_cache_mb;
     model.hot_experts_path = o.hot_experts_path;
     model.export_expert_profile_path = o.export_expert_profile_path;
+    if (o.pp_cfg.enabled()) {
+        if (!o.pp_listen_host_explicit) o.pp_cfg.listen_host = o.bind_host;
+        model.pp_cfg = o.pp_cfg;
+    }
     model.load(o.model_path, o.max_seq, o.max_chunk, o.max_slots);
+
+    if (o.pp_cfg.role == ink::PpRole::Worker || o.pp_cfg.role == ink::PpRole::Tail) {
+        ink::ClusterNodeAnnouncer pp_announcer;
+        if (o.cluster_disc_opts.discover || !o.cluster_disc_opts.seed_addr.empty()) {
+            ink::ClusterNodeAnnouncement ann;
+            ann.node_id = ink::generate_cluster_node_id();
+            ann.role = (o.pp_cfg.role == ink::PpRole::Tail) ? "pp_tail" : "pp_worker";
+            ann.backend = ink::pp_backend_name(ink::pp_detect_local_backend());
+            ann.address = ink::detect_advertisable_host(o.pp_cfg.listen_host) + ":" + std::to_string(o.pp_cfg.listen_port);
+            ann.model_digest = ink::compute_pp_model_digest(
+                model.cfg.arch, model.cfg.vocab_size, model.cfg.hidden_size, model.cfg.intermediate_size,
+                model.cfg.num_layers, model.cfg.num_heads, model.cfg.num_kv_heads, model.cfg.head_dim);
+            ann.quant_format = "dense";
+            ann.ttl_ms = ink::kClusterDiscoveryDefaultTtlMs;
+            auto sample_mem = [](ink::ClusterNodeAnnouncement& a) {
+                ink::GpuMemoryInfo gm{};
+                if (ink::read_gpu_memory_info(gm) && gm.available) {
+                    uint64_t tot = gm.vram_total_bytes + gm.gtt_total_bytes;
+                    uint64_t used = gm.vram_used_bytes + gm.gtt_used_bytes;
+                    a.total_vram_bytes = tot;
+                    a.free_vram_bytes = (tot > used) ? (tot - used) : 0ULL;
+                } else {
+#ifdef _WIN32
+                    a.total_vram_bytes = ink::win32::total_ram_bytes();
+                    a.free_vram_bytes = ink::win32::available_ram_bytes();
+#else
+                    double total_mib = 0.0, avail_mib = 0.0;
+                    if (ink::read_host_memory_mib(total_mib, avail_mib) && total_mib > 0.0) {
+                        a.total_vram_bytes = static_cast<uint64_t>(total_mib * 1024.0 * 1024.0);
+                        a.free_vram_bytes = static_cast<uint64_t>(std::max(0.0, avail_mib) * 1024.0 * 1024.0);
+                    } else {
+                        a.total_vram_bytes = ink::read_mem_total_bytes();
+                        a.free_vram_bytes = ink::read_mem_available_bytes();
+                    }
+#endif
+                }
+            };
+            sample_mem(ann);
+            pp_announcer.start(o.cluster_disc_opts.discover, o.cluster_disc_opts.seed_addr, std::move(ann), sample_mem);
+        }
+        model.run_pp_worker_loop();
+        pp_announcer.stop();
+        return 0;
+    }
 
     ink::Tokenizer tok;
     ink::configure_tokenizer_from_gguf(model.gguf, model.family_info, tok);
@@ -323,6 +374,9 @@ int run_generic_model(GenericRunOptions o, const ink::ModelFamilyInfo& fam) {
         server.set_bind_host(o.bind_host);
         server.set_model_display_name(ink::resolve_dashboard_model_name(
             o.served_name, o.served_name_explicit, o.model_path));
+        if (model.pp_comm) {
+            server.set_pipeline_parallel_comm(model.pp_comm.get());
+        }
         ink::SignalShutdownGuard sig_guard(server);
         server.run();
     }
@@ -2144,8 +2198,8 @@ int main(int argc, char** argv) {
             fprintf(stderr, "Error: --pp-role %s requires --pp-listen <[host:]port>\n", ink::pp_role_name(pp_cfg.role));
             return 1;
         }
-        if (!dflash2_dir.empty() || spec_ngram || draft_k > 0) {
-            fprintf(stderr, "Error: --pp-role does not yet support speculative decoding (--dflash2 / --spec-ngram / --draft-k)\n");
+        if (!dflash2_dir.empty() || !draft_model_path.empty() || spec_ngram || draft_k > 0) {
+            fprintf(stderr, "Error: --pp-role does not yet support speculative decoding (--dflash2 / --draft-model / --spec-ngram / --draft-k)\n");
             return 1;
         }
     }
@@ -4144,6 +4198,9 @@ int main(int argc, char** argv) {
                 o.cold_moe_cache_mb = ds_cold_moe.cache_mb >= 0 ? ds_cold_moe.cache_mb : 64;
                 o.hot_experts_path = ds_cold_moe.hot_experts_path;
                 o.export_expert_profile_path = ds_cold_moe.export_profile_path;
+                o.pp_cfg = pp_cfg;
+                o.pp_listen_host_explicit = pp_listen_host_explicit;
+                o.cluster_disc_opts = cluster_disc_opts;
                 return run_generic_model(std::move(o), fam);
             }
 #if defined(WARPGRID_NO_CUDA)

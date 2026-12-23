@@ -1673,18 +1673,21 @@ public:
     }
 
     void close_all() {
-        if (downstream_fd_ != kInvalidSocket) {
-            ink::win32::close_socket(downstream_fd_);
-            downstream_fd_ = kInvalidSocket;
-        }
-        if (upstream_fd_ != kInvalidSocket) {
-            ink::win32::close_socket(upstream_fd_);
-            upstream_fd_ = kInvalidSocket;
-        }
-        if (listen_fd_ != kInvalidSocket) {
-            ink::win32::close_socket(listen_fd_);
-            listen_fd_ = kInvalidSocket;
-        }
+        auto shutdown_and_close = [](socket_t& fd) {
+            if (fd != kInvalidSocket) {
+                socket_t s = fd;
+                fd = kInvalidSocket;
+#ifdef _WIN32
+                ::shutdown(s, SD_BOTH);
+#else
+                ::shutdown(s, SHUT_RDWR);
+#endif
+                ink::win32::close_socket(s);
+            }
+        };
+        shutdown_and_close(downstream_fd_);
+        shutdown_and_close(upstream_fd_);
+        shutdown_and_close(listen_fd_);
     }
 
     int bind_listener() {
