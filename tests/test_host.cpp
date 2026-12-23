@@ -17601,6 +17601,35 @@ int main(int argc, char** argv) {
         auto trunc_calls = ink::Tokenizer::parse_deepseek_dsml_calls(trunc);
         EXPECT_EQ((int)trunc_calls.size(), 0);
     });
+    run_test("test_deepseek_tool_choice_required", []() {
+        const std::string directive = "You MUST call at least one of the available tools above";
+        json::Value req_req = json::parse(R"({
+            "tool_choice": "required",
+            "tools": [{"type": "function", "function": {"name": "calculator", "description": "Eval math", "parameters": {"type": "object", "properties": {"expression": {"type": "string"}}, "required": ["expression"]}}}],
+            "messages": [{"role": "user", "content": "What is 7 times 8?"}]
+        })");
+        std::string p_req = ink::Tokenizer::render_deepseek_chat(req_req);
+        EXPECT_TRUE(p_req.find("calculator") != std::string::npos);
+        EXPECT_TRUE(p_req.find(directive) != std::string::npos);
+
+        json::Value req_auto = json::parse(R"({
+            "tool_choice": "auto",
+            "tools": [{"type": "function", "function": {"name": "calculator", "description": "Eval math", "parameters": {"type": "object", "properties": {"expression": {"type": "string"}}}}}],
+            "messages": [{"role": "user", "content": "What is 7 times 8?"}]
+        })");
+        std::string p_auto = ink::Tokenizer::render_deepseek_chat(req_auto);
+        EXPECT_TRUE(p_auto.find("calculator") != std::string::npos);
+        EXPECT_TRUE(p_auto.find(directive) == std::string::npos);
+
+        json::Value req_none = json::parse(R"({
+            "tool_choice": "none",
+            "tools": [{"type": "function", "function": {"name": "calculator", "description": "Eval math", "parameters": {"type": "object", "properties": {"expression": {"type": "string"}}}}}],
+            "messages": [{"role": "user", "content": "What is 7 times 8?"}]
+        })");
+        std::string p_none = ink::Tokenizer::render_deepseek_chat(req_none);
+        EXPECT_TRUE(p_none.find("### Available Tool Schemas") == std::string::npos);
+        EXPECT_TRUE(p_none.find(directive) == std::string::npos);
+    });
     run_test("test_slot_prefix_cache_routing_and_invariants", []() {
         ink::SlotPrefixCache pc;
         pc.init(4, 8192, 128, 2, 128);

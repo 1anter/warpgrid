@@ -3550,6 +3550,8 @@ public:
         }
         bool tool_choice_none = req.contains("tool_choice") && req["tool_choice"].is_string() &&
                                 req["tool_choice"].as_str() == "none";
+        bool tool_choice_required = req.contains("tool_choice") && req["tool_choice"].is_string() &&
+                                    req["tool_choice"].as_str() == "required";
         bool has_tools = !tool_choice_none && req.contains("tools") && req["tools"].is_array() && !req["tools"].arr.empty();
         bool effective_drop = drop_thinking && !has_tools;
 
@@ -3582,6 +3584,9 @@ public:
                 tb += json::dump(fn);
             }
             tb += "\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n";
+            if (tool_choice_required) {
+                tb += "\nYou MUST call at least one of the available tools above in your response using a <｜DSML｜ calls> block. Do not respond with plain text alone.\n";
+            }
             return tb;
         };
 
