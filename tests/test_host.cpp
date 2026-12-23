@@ -36150,6 +36150,234 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(snap_after.totals.total_fallbacks >= 1u);
         EXPECT_EQ(snap_after.totals.total_layers, 52u);
     });
+    run_test("pp_comm_head_direct_fallback_3_to_2_to_1_status_json", []() {
+        constexpr uint64_t GiB = 1024ull * 1024ull * 1024ull;
+        constexpr int kTotalLayers = 52;
+        const uint64_t digest = ink::compute_pp_model_digest("muse_glimmer", 512, 16, 64, kTotalLayers, 4, 2, 4);
+
+        ink::PpConfig tail_cfg;
+        tail_cfg.role = ink::PpRole::Tail;
+        tail_cfg.layer_start = 35;
+        tail_cfg.layer_end = 51;
+        tail_cfg.listen_host = "127.0.0.1";
+        tail_cfg.listen_port = 0;
+        tail_cfg.timeout_ms = 2000;
+        tail_cfg.free_mem_bytes = 64ull * GiB;
+        tail_cfg.total_mem_bytes = 64ull * GiB;
+        tail_cfg.bw_gbps = 400.0f;
+        ink::PpComm tail(tail_cfg);
+        const int tail_port = tail.bind_listener();
+        EXPECT_TRUE(tail_port > 0);
+
+        ink::PpConfig worker_cfg;
+        worker_cfg.role = ink::PpRole::Worker;
+        worker_cfg.layer_start = 17;
+        worker_cfg.layer_end = 34;
+        worker_cfg.listen_host = "127.0.0.1";
+        worker_cfg.listen_port = 0;
+        worker_cfg.next_host = "127.0.0.1";
+        worker_cfg.next_port = tail_port;
+        worker_cfg.timeout_ms = 2000;
+        worker_cfg.free_mem_bytes = 64ull * GiB;
+        worker_cfg.total_mem_bytes = 64ull * GiB;
+        worker_cfg.bw_gbps = 400.0f;
+        ink::PpComm worker(worker_cfg);
+        const int worker_port = worker.bind_listener();
+        EXPECT_TRUE(worker_port > 0);
+
+        auto make_hs = [&](uint16_t rank, uint16_t world, int ls, int le,
+                           ink::PpBackendId be, const ink::PpConfig& c) {
+            ink::PpHandshakeInfo hs{};
+            hs.stage_rank = rank;
+            hs.world_size = world;
+            hs.num_streams = 1u;
+            hs.hidden_dim = 16u;
+            hs.model_digest_u64 = digest;
+            hs.layer_start = ls;
+            hs.layer_end = le;
+            hs.num_hidden_layers = kTotalLayers;
+            hs.vocab_size = 512u;
+            hs.free_mem_bytes = c.free_mem_bytes;
+            hs.bw_gbps = c.bw_gbps;
+            hs.flags = ink::pp_encode_handshake_flags(be, false, 1u, c.total_mem_bytes);
+            return hs;
+        };
+
+        std::atomic<bool> kill_tail{false};
+        std::atomic<bool> kill_worker{false};
+        std::string tail_err;
+        std::thread tail_thread([&]() {
+            try {
+                tail.accept_upstream(make_hs(2u, 3u, 35, 51, ink::PpBackendId::Cuda, tail_cfg));
+                while (!kill_tail.load(std::memory_order_acquire)) {
+                    ink::PpMsgType mt{};
+                    ink::PpActivationHeader ah{};
+                    std::vector<uint16_t> act;
+                    if (!tail.recv_next_upstream_message(mt, &ah, &act, nullptr, nullptr, nullptr, nullptr, 100)) {
+                        continue;
+                    }
+                    if (mt == ink::PpMsgType::PP_MSG_ACTIVATIONS) {
+                        if (!tail.send_token_return(ah.req_seq, ah.slot_id, 101, ah.T)) {
+                            tail_err = "tail send_token_return failed";
+                            break;
+                        }
+                    } else if (mt == ink::PpMsgType::PP_MSG_SHUTDOWN) {
+                        break;
+                    }
+                }
+                tail.close_all();
+            } catch (const std::exception& e) {
+                tail_err = e.what();
+            }
+        });
+
+        std::string worker_err;
+        std::thread worker_thread([&]() {
+            try {
+                const auto whs = make_hs(1u, 3u, 17, 34, ink::PpBackendId::Rocm, worker_cfg);
+                worker.connect_downstream(whs);
+                worker.accept_upstream(whs);
+                bool is_tail = false;
+                while (!kill_worker.load(std::memory_order_acquire)) {
+                    ink::PpMsgType mt{};
+                    ink::PpActivationHeader ah{};
+                    std::vector<uint16_t> act;
+                    std::vector<ink::PpAssignLayersHeader> assign_chain;
+                    if (!worker.recv_next_upstream_message(
+                            mt, &ah, &act, nullptr, nullptr, nullptr, nullptr, 100, nullptr, &assign_chain)) {
+                        continue;
+                    }
+                    if (mt == ink::PpMsgType::PP_MSG_SHUTDOWN) {
+                        break;
+                    }
+                    if (mt == ink::PpMsgType::PP_MSG_ASSIGN_LAYERS) {
+                        ink::PpAssignLayersHeader assigned{};
+                        if (!worker.apply_rebalance_assignment(
+                                assign_chain, assigned,
+                                [&](int, int, bool promoted, uint64_t& used, uint64_t& tot) -> bool {
+                                    if (promoted) is_tail = true;
+                                    used = 26ull * GiB;
+                                    tot = worker_cfg.total_mem_bytes;
+                                    return true;
+                                })) {
+                            worker_err = "worker rebalance apply failed";
+                            break;
+                        }
+                        continue;
+                    }
+                    if (mt == ink::PpMsgType::PP_MSG_ACTIVATIONS) {
+                        if (is_tail) {
+                            if (!worker.send_token_return(ah.req_seq, ah.slot_id, 202, ah.T)) {
+                                worker_err = "promoted tail send_token_return failed";
+                                break;
+                            }
+                        } else {
+                            ink::PpTokenReturnMsg tr{};
+                            if (!worker.send_activations(ah.req_seq, ah.slot_id, ah.pos, ah.T, ah.flags, act.data()) ||
+                                !worker.recv_token_return(tr)) {
+                                worker.close_downstream_on_failure();
+                                const uint32_t dead_rank = worker.downstream_stage_rank();
+                                if (!worker.send_downstream_failed(ah.req_seq, dead_rank, dead_rank)) {
+                                    worker_err = "worker failed sending downstream_failed";
+                                    break;
+                                }
+                                continue;
+                            }
+                            if (!worker.send_token_return(tr.req_seq, tr.slot_id, tr.token_id, tr.accepted_len)) {
+                                worker_err = "worker forward token_return failed";
+                                break;
+                            }
+                        }
+                    }
+                }
+                worker.close_all();
+            } catch (const std::exception& e) {
+                worker_err = e.what();
+            }
+        });
+
+        ink::PpConfig head_cfg;
+        head_cfg.role = ink::PpRole::Head;
+        head_cfg.layer_start = 0;
+        head_cfg.layer_end = 16;
+        head_cfg.next_host = "127.0.0.1";
+        head_cfg.next_port = worker_port;
+        head_cfg.timeout_ms = 2000;
+        head_cfg.local_fallback = true;
+        head_cfg.free_mem_bytes = 64ull * GiB;
+        head_cfg.total_mem_bytes = 64ull * GiB;
+        head_cfg.bw_gbps = 400.0f;
+        ink::PpComm head(head_cfg);
+        head.connect_downstream(make_hs(0u, 3u, 0, 16, ink::PpBackendId::Metal, head_cfg));
+
+        ink::ServerMetrics metrics("Muse-Glimmer-1.5", "metal", 4, 4096, false, false, "v0.10.4");
+        metrics.set_pipeline_parallel_sampler(ink::make_pipeline_parallel_status_sampler(&head));
+
+        std::vector<uint16_t> act(16u, 0x3C00u);
+        EXPECT_TRUE(head.send_activations(1u, 0, 0, 1, 0u, act.data()));
+        ink::PpTokenReturnMsg tr1{};
+        EXPECT_TRUE(head.recv_token_return(tr1));
+        EXPECT_EQ(tr1.token_id, 101);
+
+        kill_tail.store(true, std::memory_order_release);
+        tail_thread.join();
+        EXPECT_EQ(tail_err, std::string(""));
+
+        EXPECT_TRUE(head.send_activations(2u, 0, 1, 1, 0u, act.data()));
+        ink::PpTokenReturnMsg tr2{};
+        EXPECT_TRUE(!head.recv_token_return(tr2));
+
+        ink::PpDownstreamFailedHeader df{};
+        EXPECT_TRUE(head.consume_downstream_failed(df));
+        int new_ls = -1, new_le = -1;
+        EXPECT_TRUE(head.rebalance_surviving_stages(kTotalLayers, 1ull * GiB, (int)df.failed_stage_rank, new_ls, new_le));
+        EXPECT_EQ(new_ls, 0);
+        EXPECT_EQ(new_le, 25);
+
+        auto j2 = json::parse(metrics.format_status_json());
+        const auto& pp2 = j2["pipeline_parallel"];
+        EXPECT_EQ(pp2["nodes"].arr[0]["layer_start"].as_int(), 0);
+        EXPECT_EQ(pp2["nodes"].arr[0]["layer_end"].as_int(), 25);
+        EXPECT_EQ(pp2["nodes"].arr[0]["layer_count"].as_int(), 26);
+        EXPECT_EQ(pp2["nodes"].arr[1]["status"].as_str(), std::string("READY"));
+        EXPECT_EQ(pp2["nodes"].arr[2]["status"].as_str(), std::string("FAILOVER"));
+        EXPECT_EQ(pp2["nodes"].arr[2]["layer_count"].as_int(), 0);
+
+        kill_worker.store(true, std::memory_order_release);
+        worker_thread.join();
+        EXPECT_EQ(worker_err, std::string(""));
+
+        ink::PpTokenReturnMsg tr3{};
+        const bool ok3 = head.send_activations(3u, 0, 2, 1, 0u, act.data()) && head.recv_token_return(tr3);
+        EXPECT_TRUE(!ok3);
+        head.mark_failed_over();
+
+        EXPECT_EQ(head.local_info().layer_start, 0);
+        EXPECT_EQ(head.local_info().layer_end, kTotalLayers - 1);
+        EXPECT_EQ(head.config().layer_start, 0);
+        EXPECT_EQ(head.config().layer_end, kTotalLayers - 1);
+
+        auto j1 = json::parse(metrics.format_status_json());
+        const auto& pp1 = j1["pipeline_parallel"];
+        EXPECT_EQ(pp1["totals"]["stage_count"].as_int(), 3);
+        EXPECT_EQ(pp1["totals"]["ready_stages"].as_int(), 1);
+        EXPECT_EQ(pp1["totals"]["fallback_stages"].as_int(), 2);
+        EXPECT_EQ(pp1["totals"]["total_layers"].as_int(), kTotalLayers);
+        EXPECT_EQ(pp1["nodes"].arr.size(), (size_t)3);
+        EXPECT_EQ(pp1["nodes"].arr[0]["role"].as_str(), std::string("head"));
+        EXPECT_EQ(pp1["nodes"].arr[0]["status"].as_str(), std::string("READY"));
+        EXPECT_EQ(pp1["nodes"].arr[0]["layer_start"].as_int(), 0);
+        EXPECT_EQ(pp1["nodes"].arr[0]["layer_end"].as_int(), kTotalLayers - 1);
+        EXPECT_EQ(pp1["nodes"].arr[0]["layer_count"].as_int(), kTotalLayers);
+        EXPECT_EQ(pp1["nodes"].arr[1]["status"].as_str(), std::string("FAILOVER"));
+        EXPECT_EQ(pp1["nodes"].arr[1]["layer_start"].as_int(), 0);
+        EXPECT_EQ(pp1["nodes"].arr[1]["layer_end"].as_int(), -1);
+        EXPECT_EQ(pp1["nodes"].arr[1]["layer_count"].as_int(), 0);
+        EXPECT_EQ(pp1["nodes"].arr[2]["status"].as_str(), std::string("FAILOVER"));
+        EXPECT_EQ(pp1["nodes"].arr[2]["layer_start"].as_int(), 0);
+        EXPECT_EQ(pp1["nodes"].arr[2]["layer_end"].as_int(), -1);
+        EXPECT_EQ(pp1["nodes"].arr[2]["layer_count"].as_int(), 0);
+    });
     run_test("pp_comm_rebalance_insufficient_vram_refusal", []() {
         constexpr uint64_t GiB = 1024ull * 1024ull * 1024ull;
         const uint64_t digest = ink::compute_pp_model_digest("muse_glimmer", 512, 16, 64, 52, 4, 2, 4);

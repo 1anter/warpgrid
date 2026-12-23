@@ -1017,13 +1017,10 @@ public:
                 cfg_.layer_end = total_layers - 1;
                 local_info_.layer_start = 0;
                 local_info_.layer_end = total_layers - 1;
-                local_info_.world_size = 1u;
-                for (auto& dc : downstream_chain_) {
-                    dc.connected = false;
-                    dc.failed_over = true;
-                    dc.layer_start = 0;
-                    dc.layer_end = -1;
+                if (local_info_.num_hidden_layers <= 0) {
+                    local_info_.num_hidden_layers = total_layers;
                 }
+                local_info_.world_size = 1u;
             }
             new_local_start = 0;
             new_local_end = total_layers - 1;
@@ -1242,13 +1239,36 @@ public:
     }
 
     void mark_failed_over() {
-        const bool was_failed = failed_over_.exchange(true, std::memory_order_acq_rel);
-        if (!was_failed) {
-            telemetry_.fallbacks.fetch_add(1u, std::memory_order_relaxed);
-        }
+        bool was_failed = false;
         {
             std::lock_guard<std::mutex> lk(peer_mu_);
+            const int32_t total_layers = infer_total_layers_locked();
+            if (cfg_.role == PpRole::Head) {
+                if (total_layers > 0) {
+                    cfg_.layer_start = 0;
+                    cfg_.layer_end = total_layers - 1;
+                    local_info_.layer_start = 0;
+                    local_info_.layer_end = total_layers - 1;
+                    if (local_info_.num_hidden_layers <= 0) {
+                        local_info_.num_hidden_layers = total_layers;
+                    }
+                }
+                local_info_.world_size = 1u;
+            }
             downstream_peer_.connected = false;
+            downstream_peer_.failed_over = true;
+            downstream_peer_.layer_start = 0;
+            downstream_peer_.layer_end = -1;
+            for (auto& dc : downstream_chain_) {
+                dc.connected = false;
+                dc.failed_over = true;
+                dc.layer_start = 0;
+                dc.layer_end = -1;
+            }
+            was_failed = failed_over_.exchange(true, std::memory_order_acq_rel);
+        }
+        if (!was_failed) {
+            telemetry_.fallbacks.fetch_add(1u, std::memory_order_relaxed);
         }
         if (downstream_fd_ != kInvalidSocket) {
             ink::win32::close_socket(downstream_fd_);
@@ -1270,6 +1290,10 @@ public:
         std::vector<PeerStageInfo> down_chain;
         uint64_t local_mem_used = 0u;
         uint64_t local_mem_total = 0u;
+        PpRole cfg_role = PpRole::Disabled;
+        int32_t cfg_layer_start = 0;
+        int32_t cfg_layer_end = -1;
+        bool failed_over = false;
         {
             std::lock_guard<std::mutex> lk(peer_mu_);
             local_hs = local_info_;
@@ -1278,9 +1302,12 @@ public:
             down_chain = downstream_chain_;
             local_mem_used = local_gpu_mem_used_bytes_;
             local_mem_total = local_gpu_mem_total_bytes_;
+            cfg_role = cfg_.role;
+            cfg_layer_start = cfg_.layer_start;
+            cfg_layer_end = cfg_.layer_end;
+            failed_over = failed_over_.load(std::memory_order_acquire);
         }
 
-        const bool failed_over = failed_over_.load(std::memory_order_acquire);
         const uint64_t sent_acts = telemetry_.activations_sent.load(std::memory_order_relaxed);
         const uint64_t recv_acts = telemetry_.activations_recv.load(std::memory_order_relaxed);
         const uint64_t handoffs = telemetry_.handoffs.load(std::memory_order_relaxed);
@@ -1327,10 +1354,14 @@ public:
         }
 
         PpStageTelemetryNode local_node;
-        const int32_t loc_start = (local_hs.layer_end >= local_hs.layer_start) ? local_hs.layer_start : cfg_.layer_start;
-        const int32_t loc_end = (local_hs.layer_end >= local_hs.layer_start) ? local_hs.layer_end : cfg_.layer_end;
+        int32_t loc_start = (local_hs.layer_end >= local_hs.layer_start) ? local_hs.layer_start : cfg_layer_start;
+        int32_t loc_end = (local_hs.layer_end >= local_hs.layer_start) ? local_hs.layer_end : cfg_layer_end;
+        if (failed_over && cfg_role == PpRole::Head && local_hs.num_hidden_layers > 0) {
+            loc_start = 0;
+            loc_end = local_hs.num_hidden_layers - 1;
+        }
         local_node.rank = local_hs.stage_rank;
-        local_node.role = role_label(cfg_.role);
+        local_node.role = role_label(cfg_role);
         local_node.endpoint = "local";
         PpBackendId loc_be = pp_backend_from_flags(local_hs.flags);
         if (loc_be == PpBackendId::Unknown) loc_be = pp_detect_local_backend();
@@ -1397,7 +1428,7 @@ public:
                 snap.nodes.push_back(std::move(dn));
             }
             const auto& last_dc = down_chain.back();
-            if (!last_dc.failed_over && local_hs.num_hidden_layers > 0 &&
+            if (!failed_over && !last_dc.failed_over && local_hs.num_hidden_layers > 0 &&
                 last_dc.layer_end >= 0 && last_dc.layer_end + 1 < local_hs.num_hidden_layers) {
                 PpStageTelemetryNode tail_inferred;
                 tail_inferred.rank = last_dc.stage_rank + 1u;
@@ -1418,25 +1449,26 @@ public:
             }
         } else if (down_peer.known || (!cfg_.next_host.empty() && cfg_.next_port > 0)) {
             PpStageTelemetryNode dn;
+            const bool stage_failed = failed_over || down_peer.failed_over;
             dn.rank = down_peer.known ? down_peer.stage_rank : (local_hs.stage_rank + 1u);
             const int32_t d_start = down_peer.known ? down_peer.layer_start : (loc_end >= 0 ? loc_end + 1 : 0);
             const int32_t d_end = down_peer.known ? down_peer.layer_end : (local_hs.num_hidden_layers > 0 ? local_hs.num_hidden_layers - 1 : -1);
             const bool has_remaining_after_down =
-                (local_hs.num_hidden_layers > 0 && d_end >= 0 && d_end + 1 < local_hs.num_hidden_layers);
+                (!stage_failed && local_hs.num_hidden_layers > 0 && d_end >= 0 && d_end + 1 < local_hs.num_hidden_layers);
             const bool is_tail = !has_remaining_after_down &&
                                  ((local_hs.num_hidden_layers > 0 && d_end >= local_hs.num_hidden_layers - 1) ||
-                                  (cfg_.role == PpRole::Worker) ||
+                                  (cfg_role == PpRole::Worker) ||
                                   (local_hs.world_size <= 2u));
             dn.role = is_tail ? "tail" : "middle";
             dn.endpoint = !down_peer.endpoint.empty()
                 ? down_peer.endpoint
                 : (cfg_.next_host + ":" + std::to_string(cfg_.next_port));
             dn.backend = pp_backend_name(down_peer.backend);
-            dn.layer_start = d_start;
-            dn.layer_end = d_end;
-            dn.layer_count = calc_layer_count(d_start, d_end);
+            dn.layer_start = stage_failed ? 0 : d_start;
+            dn.layer_end = stage_failed ? -1 : d_end;
+            dn.layer_count = stage_failed ? 0 : calc_layer_count(d_start, d_end);
             dn.tp_size = down_peer.known && down_peer.tp_size > 0u ? down_peer.tp_size : 1u;
-            if (failed_over) {
+            if (stage_failed) {
                 dn.status = "FAILOVER";
             } else if (!down_peer.connected || has_active_errors) {
                 dn.status = "DEGRADED";
@@ -1452,7 +1484,7 @@ public:
             dn.fallbacks = fallbacks;
             snap.nodes.push_back(std::move(dn));
 
-            if (down_peer.known && local_hs.num_hidden_layers > 0 &&
+            if (!stage_failed && down_peer.known && local_hs.num_hidden_layers > 0 &&
                 down_peer.layer_end >= 0 && down_peer.layer_end + 1 < local_hs.num_hidden_layers) {
                 PpStageTelemetryNode tail_inferred;
                 tail_inferred.rank = down_peer.stage_rank + 1u;
@@ -2871,6 +2903,22 @@ private:
         float bw_gbps = 0.0f;
         std::string endpoint;
     };
+
+    int32_t infer_total_layers_locked() const {
+        if (local_info_.num_hidden_layers > 0) {
+            return local_info_.num_hidden_layers;
+        }
+        int32_t max_end = -1;
+        if (local_info_.layer_end > max_end) max_end = local_info_.layer_end;
+        if (cfg_.layer_end > max_end) max_end = cfg_.layer_end;
+        if (downstream_peer_.known && downstream_peer_.layer_end > max_end) {
+            max_end = downstream_peer_.layer_end;
+        }
+        for (const auto& dc : downstream_chain_) {
+            if (dc.layer_end > max_end) max_end = dc.layer_end;
+        }
+        return (max_end >= 0) ? (max_end + 1) : 0;
+    }
 
     static void compute_mem_from_capacity(
         uint64_t total_bytes, uint64_t free_bytes, uint64_t& out_used, uint64_t& out_total) {
