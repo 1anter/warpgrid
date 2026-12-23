@@ -57,6 +57,8 @@ struct SlotTelemetry {
     int cached_tokens = 0;
     int generated = 0;
     bool dflash2_active = false;
+    std::string elastic_mode;
+    int elastic_k = 0;
     float temperature = 0.0f;
     std::string parse_mode;
     size_t tool_buf_bytes = 0;
@@ -1245,6 +1247,8 @@ public:
             sv["cached_tokens"] = json::Value{json::Value::Number, false, (double)sl.cached_tokens};
             sv["generated"] = json::Value{json::Value::Number, false, (double)sl.generated};
             sv["dflash2_active"] = json::Value{json::Value::Bool, sl.dflash2_active, 0};
+            sv["elastic_mode"] = json::Value{json::Value::String, false, 0, sl.elastic_mode.empty() ? std::string("off") : sl.elastic_mode};
+            sv["elastic_k"] = json::Value{json::Value::Number, false, (double)sl.elastic_k};
             sv["temperature"] = json::Value{json::Value::Number, false, (double)sl.temperature};
             sv["parse_mode"] = json::Value{json::Value::String, false, 0, sl.parse_mode};
             sv["tool_buf_bytes"] = json::Value{json::Value::Number, false, (double)sl.tool_buf_bytes};

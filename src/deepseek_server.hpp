@@ -1,5 +1,6 @@
 #pragma once
 #include "csa2_paged_pool.hpp"
+#include "elastic_decode.hpp"
 #include "http_server_common.hpp"
 #include "json_schema_grammar.hpp"
 #include "model_backend.hpp"
@@ -116,6 +117,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
         int decoder_suffix_origin = 0;
         int dyn_k = 3;
         float spec_ema = 2.5f;
+        ElasticDecodeController elastic_ctrl;
         std::atomic<int> spec_steps{0};
         std::atomic<int> spec_drafted{0};
         std::atomic<int> spec_accepted{0};
@@ -293,6 +295,15 @@ class DeepSeekOpenAIServer : public HttpServerBase {
         }
         publish_kv_usage();
 
+        auto ensure_elastic_ctrl = [&](const std::shared_ptr<RequestState>& r) {
+            if (!r->elastic_ctrl.configured()) {
+                r->elastic_ctrl.configure(
+                    model_.draft_k,
+                    elastic_policy_for(ElasticModelFamily::DeepSeekV41, !model_.dflash2_dir.empty()));
+                r->dyn_k = r->elastic_ctrl.current_solo_k();
+            }
+        };
+
         auto publish_slot = [&](const std::shared_ptr<RequestState>& r) {
             SlotTelemetry st;
             st.slot_id = r->slot_id;
@@ -302,6 +313,8 @@ class DeepSeekOpenAIServer : public HttpServerBase {
             st.cached_tokens = r->cached_tokens;
             st.generated = r->generated;
             st.dflash2_active = r->dspark_ready && !model_.dflash2_dir.empty();
+            st.elastic_mode = elastic_decode_mode_name(r->elastic_ctrl.last_mode());
+            st.elastic_k = r->elastic_ctrl.last_planned_k();
             st.temperature = r->temperature;
             metrics_.update_slot(st);
             publish_kv_usage();
@@ -1223,6 +1236,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
             }
 
             // 3. Single active request on slot 0 with DSpark enabled -> speculative decode!
+            bool skip_ds_batched_spec = false;
             if (!any_prefilling && active.size() == 1 && (!has_pending || pool_blocked_admission || defer_prefill_for_decode || (int)active.size() >= max_slots) &&
                 active[0]->slot_id == 0 && active[0]->dspark_ready && model_.draft_k > 0 &&
                 !active[0]->grammar_active() &&
@@ -1237,16 +1251,25 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     active.clear();
                     continue;
                 }
+                ensure_elastic_ctrl(r);
+                int ctx_rem_solo = std::max(0, model_.max_seq_len - r->pos - 1);
                 if (r->temperature > 0.0f) {
                     int rem_gen = r->max_tokens - r->generated;
-                    int cur_k = std::min(7, std::min(std::min(r->dyn_k, model_.draft_k), rem_gen));
-                    if (cur_k <= 0) {
+                    if (rem_gen <= 0) {
                         invalidate_c1_sampled_cache();
                         r->mark_done();
                         release_slot(r->slot_id);
                         active.clear();
                         continue;
                     }
+                    auto eplan_s = r->elastic_ctrl.plan_width(
+                        1, std::min(7, model_.draft_k), rem_gen, ctx_rem_solo, true, model_.max_batch_tokens);
+                    int cur_k = eplan_s.width;
+                    if (cur_k <= 0) {
+                        invalidate_c1_sampled_cache();
+                        skip_ds_batched_spec = true;
+                    }
+                    if (!skip_ds_batched_spec) {
                     int need_pos = std::min(model_.max_seq_len, r->pos + cur_k + 1);
                     if (!ensure_blocks(r->slot_id, need_pos)) {
                         invalidate_c1_sampled_cache();
@@ -1339,14 +1362,10 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                         c1_sampled_timing.drafted += cur_k;
                         c1_sampled_timing.accepted += acc;
                     }
-                    r->spec_ema = 0.7f * r->spec_ema + 0.3f * (float)acc;
-                    if (acc >= cur_k || r->spec_ema >= 2.6f) {
-                        r->dyn_k = std::min(model_.draft_k, r->dyn_k + 1);
-                    } else if (r->spec_ema < 1.25f) {
-                        r->dyn_k = std::max(2, r->dyn_k - 1);
-                    } else if (r->spec_ema < 2.1f && r->dyn_k > 3) {
-                        r->dyn_k = 3;
-                    }
+                    double sampled_round_ms = std::chrono::duration<double, std::milli>(t_s_after_commit - t_s0).count();
+                    r->elastic_ctrl.observe_spec_round(1, cur_k, acc, emitted, sampled_round_ms);
+                    r->dyn_k = r->elastic_ctrl.current_solo_k();
+                    r->spec_ema = (float)(r->elastic_ctrl.ema_accept_rate() * (double)std::max(1, cur_k));
                     bool done = false;
                     for (int j = 0; j < acc && !done && r->generated < r->max_tokens; ++j) {
                         r->think_tracker.on_token(drafts[j]);
@@ -1393,18 +1412,28 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                         active.clear();
                     }
                     continue;
+                    }
                 }
+                if (!skip_ds_batched_spec) {
                 invalidate_c1_sampled_cache();
                 bool is_df2 = !model_.dflash2_dir.empty();
                 bool use_conf_c1 = (!is_df2 && model_.has_dspark_confidence());
-                int conf_b = model_.draft_k;
-                int cur_k = std::min(is_df2 ? model_.draft_k : (use_conf_c1 ? conf_b : std::min(r->dyn_k, model_.draft_k)), r->max_tokens - r->generated);
-                if (cur_k <= 0) {
+                int rem_gen_g = r->max_tokens - r->generated;
+                if (rem_gen_g <= 0) {
                     r->mark_done();
                     release_slot(r->slot_id);
                     active.clear();
                     continue;
                 }
+                auto eplan_g = r->elastic_ctrl.plan_width(
+                    1, model_.draft_k, rem_gen_g, ctx_rem_solo, false, model_.max_batch_tokens);
+                int conf_b = model_.draft_k;
+                int cur_k = (eplan_g.width <= 0)
+                    ? 0
+                    : std::min(is_df2 ? eplan_g.width : (use_conf_c1 ? conf_b : eplan_g.width), rem_gen_g);
+                if (cur_k <= 0) {
+                    skip_ds_batched_spec = true;
+                } else {
                 int32_t drafts[kMaxDraftTokens], verify_in[kMaxDraftTokens], verify_out[kMaxDraftTokens];
                 int need_pos = std::min(model_.max_seq_len, r->pos + (model_.supports_dspark_tree() ? std::max(cur_k + 1, kMaxDraftTokens) : (cur_k + 1)));
                 if (!ensure_blocks(r->slot_id, need_pos)) {
@@ -1609,16 +1638,9 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     c1_timing.accepted += acc;
                 }
                 if (is_df2) r->used_dflash2.store(true, std::memory_order_relaxed);
-                if (!is_df2) {
-                    r->spec_ema = 0.7f * r->spec_ema + 0.3f * (float)acc;
-                    if (acc >= cur_k || r->spec_ema >= 2.6f) {
-                        r->dyn_k = std::min(model_.draft_k, r->dyn_k + 1);
-                    } else if (r->spec_ema < 1.25f) {
-                        r->dyn_k = std::max(2, r->dyn_k - 1);
-                    } else if (r->spec_ema < 2.1f && r->dyn_k > 3) {
-                        r->dyn_k = 3;
-                    }
-                }
+                r->elastic_ctrl.observe_spec_round(1, std::max(1, verify_T - 1), acc, emitted, round_ms);
+                r->dyn_k = r->elastic_ctrl.current_solo_k();
+                r->spec_ema = (float)(r->elastic_ctrl.ema_accept_rate() * (double)std::max(1, verify_T - 1));
 
                 bool done = false;
                 for (int j = 0; j < acc && !done && r->generated < r->max_tokens; ++j) {
@@ -1680,10 +1702,11 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     active.clear();
                 }
                 continue;
+                }
+                }
             }
 
-            // 3b. Batched DSpark speculative decode for B = 1..kMaxBatchSlots active sequences on DSpark slots!
-            if (!any_prefilling && active.size() >= 1 && (int)active.size() <= kMaxBatchSlots &&
+            if (!skip_ds_batched_spec && !any_prefilling && active.size() >= 1 && (int)active.size() <= kMaxBatchSlots &&
                 (!has_pending || pool_blocked_admission || defer_prefill_for_decode || (int)active.size() >= max_slots) && model_.draft_k > 0) {
                 int B = (int)active.size();
                 bool all_ds = true;
@@ -1701,10 +1724,29 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     if (r->temperature > 0.0f) any_sampled = true;
                     min_rem = std::min(min_rem, r->max_tokens - r->generated);
                 }
-                int conc_cap = (B == 1) ? model_.draft_k : ((B == 2) ? 3 : ((B == 3) ? 4 : ((B == 4) ? 3 : 2)));
+                int conc_cap = elastic_batch_draft_k(
+                    ElasticModelFamily::DeepSeekV41, !model_.dflash2_dir.empty(),
+                    B, model_.draft_k, any_sampled, model_.max_batch_verify_tokens());
                 int max_k_for_b = (B == 1) ? model_.draft_k : std::min(conc_cap, std::max(1, model_.max_batch_verify_tokens() / B - 1));
                 int batch_k = std::min(kMaxDraftTokens, std::min(max_k_for_b, std::min(model_.draft_k, min_rem)));
-                bool use_conf_ragged = (!any_sampled && B >= 2 && model_.has_dspark_confidence() && min_rem >= 1);
+                int slot_elastic_k[kMaxBatchSlots] = {};
+                bool any_slot_elastic = false;
+                if (all_ds && batch_k >= 1) {
+                    int elastic_bk = batch_k;
+                    for (int b = 0; b < B; ++b) {
+                        auto& r = active[b];
+                        ensure_elastic_ctrl(r);
+                        int rem_b = std::max(1, r->max_tokens - r->generated);
+                        int ctx_b = std::max(0, model_.max_seq_len - r->pos - 1);
+                        auto ep = r->elastic_ctrl.plan_width(
+                            B, model_.draft_k, rem_b, ctx_b, any_sampled, model_.max_batch_verify_tokens());
+                        slot_elastic_k[b] = ep.width;
+                        if (ep.width > 0) any_slot_elastic = true;
+                        elastic_bk = std::min(elastic_bk, ep.width);
+                    }
+                    batch_k = elastic_bk;
+                }
+                bool use_conf_ragged = (!any_sampled && B >= 2 && model_.has_dspark_confidence() && min_rem >= 1 && any_slot_elastic);
                 if (all_ds && (use_conf_ragged || (batch_k >= 1 && B * (batch_k + 1) <= kMaxBatchUniformVerifyTokens))) {
                     int32_t drafts[kMaxBatchSlots][kMaxDraftTokens];
                     float flat_probs[kMaxBatchVerifyTokens] = {};
@@ -1801,7 +1843,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                         int k_max[kMaxBatchSlots] = {};
                         for (int b = 0; b < B; ++b) {
                             int rem = active[b]->max_tokens - active[b]->generated;
-                            k_max[b] = std::min(draft_L, std::max(0, rem - 1));
+                            k_max[b] = std::min({draft_L, slot_elastic_k[b], std::max(0, rem - 1)});
                             float prod = 1.0f;
                             for (int j = 0; j < draft_L; ++j) {
                                 drafts[b][j] = flat_drafts[b * draft_L + j];
@@ -1935,7 +1977,15 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                             fb_slots[n_fb] = r->slot_id;
                             ++n_fb;
                         }
-                        r->spec_ema = 0.7f * r->spec_ema + 0.3f * (float)acc;
+                        double ds_batch_ms = std::chrono::duration<double, std::milli>(
+                            BClk::now() - t_batch_round0).count();
+                        if (k_b > 0) {
+                            r->elastic_ctrl.observe_spec_round(B, k_b, acc, emitted, ds_batch_ms);
+                        } else {
+                            r->elastic_ctrl.observe_plain_step(B, ds_batch_ms);
+                        }
+                        r->dyn_k = r->elastic_ctrl.current_solo_k();
+                        r->spec_ema = (float)(r->elastic_ctrl.ema_accept_rate() * (double)std::max(1, k_b));
                         if (!model_.dflash2_dir.empty()) r->used_dflash2.store(true, std::memory_order_relaxed);
                         if (emitted < L_b) model_.rollback_conv_states(emitted, r->slot_id);
                         commit_counts[n_commit] = emitted;
@@ -2056,6 +2106,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                 }
                 if (batch_idx.empty()) break;
                 const int total_B = (int)batch_idx.size();
+                auto t_ds_plain0 = std::chrono::steady_clock::now();
                 std::vector<int32_t> all_toks(total_B), all_pos(total_B), all_out(total_B);
                 std::vector<int> batched_pos_in_batch;
                 batched_pos_in_batch.reserve(total_B);
@@ -2147,6 +2198,16 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     }
                 }
 
+                double ds_plain_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t_ds_plain0).count();
+                if (model_.draft_k > 0) {
+                    for (int b = 0; b < total_B; ++b) {
+                        auto& r = active[batch_idx[b]];
+                        ensure_elastic_ctrl(r);
+                        r->elastic_ctrl.observe_plain_step(total_B, ds_plain_ms);
+                        r->dyn_k = r->elastic_ctrl.current_solo_k();
+                    }
+                }
                 for (int b = total_B - 1; b >= 0; --b) {
                     size_t ai = batch_idx[b];
                     auto& r = active[ai];

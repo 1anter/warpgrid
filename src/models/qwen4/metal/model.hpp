@@ -1,4 +1,5 @@
 #pragma once
+#include "elastic_decode.hpp"
 #include "expert_pool.hpp"
 #include "models/qwen4/config.hpp"
 #include "models/qwen4/loop_sidecar.hpp"
@@ -99,6 +100,13 @@ public:
     void fill_cold_moe_metrics(ColdMoeMetrics& cm) const;
     bool supports_ragged_prefill() const;
     int  max_dspark_slots() const;
+    ElasticDecodePolicy elastic_decode_policy() const {
+        return elastic_policy_for(ElasticModelFamily::Qwen4, !dflash2_dir.empty(), ngram_drafter_active());
+    }
+    int  effective_batch_draft_k(int batch_size, int requested_k, bool any_stochastic = false) const {
+        return elastic_batch_draft_k(
+            elastic_decode_policy(), batch_size, requested_k, any_stochastic, max_batch_tokens);
+    }
     bool spec_verify_ready() const;
     bool ngram_drafter_active() const;
     // Cache hit (in-place, snapshot or SSD): the slot holds prompt tokens [0, n) it did not forward.

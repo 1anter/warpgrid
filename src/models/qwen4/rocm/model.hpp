@@ -1,4 +1,5 @@
 #pragma once
+#include "elastic_decode.hpp"
 #include "expert_offload.hpp"
 #include "expert_pool.hpp"
 #include "models/qwen4/config.hpp"
@@ -712,11 +713,12 @@ public:
     bool spec_seed_history(int slot_id, const int32_t* h_tokens, int count);
     void ngram_observe(int slot_id, int start_pos, const int32_t* h_tokens, int count);
     int try_draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id = 0);
+    ElasticDecodePolicy elastic_decode_policy() const {
+        return elastic_policy_for(ElasticModelFamily::Qwen4, df2.loaded, spec_ngram);
+    }
     int  effective_batch_draft_k(int batch_size, int requested_k, bool any_stochastic = false) const {
-        if (batch_size <= 1 || requested_k <= 1) return requested_k;
-        if (any_stochastic) return 0;
-        if (batch_size <= 4) return std::min(requested_k, 3);
-        return std::min(requested_k, 2);
+        return elastic_batch_draft_k(
+            elastic_decode_policy(), batch_size, requested_k, any_stochastic, max_batch_tokens);
     }
     template <typename... Args> void clear_slot_vision(Args&&...) {}
     template <typename... Args> void prepare_slot_vision(Args&&...) {}

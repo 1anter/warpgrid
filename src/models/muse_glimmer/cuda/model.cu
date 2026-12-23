@@ -1013,7 +1013,7 @@ void MuseGlimmerModel::linear_proj(
 
 void MuseGlimmerModel::forward_tokens_gpu(
     int T, int start_pos, int slot_id, bool graph_t1, bool all_logits,
-    int layer_begin, int layer_end, bool run_embed, bool run_lm_head) {
+    int layer_begin, int layer_end, bool run_embed, bool run_lm_head, int aux_tok_offset) {
     const int eff_end = (layer_end < 0) ? (cfg.num_hidden_layers - 1) : layer_end;
     const int D = cfg.hidden_size;
     const int I = (tp_inter_local_ > 0) ? tp_inter_local_ : cfg.intermediate_size;
@@ -1173,9 +1173,10 @@ void MuseGlimmerModel::forward_tokens_gpu(
         });
 
         if (df2.loaded && d_aux_taps) {
+            const size_t aux_off = (size_t)std::max(0, aux_tok_offset);
             for (size_t ti = 0; ti < df2.target_layer_ids.size(); ++ti) {
                 if (muse_glimmer_dflash2_tap_layer_idx(df2.target_layer_ids[ti]) == l) {
-                    __nv_bfloat16* dst = d_aux_taps + ti * (size_t)aux_stride * (size_t)D;
+                    __nv_bfloat16* dst = d_aux_taps + (ti * (size_t)aux_stride + aux_off) * (size_t)D;
                     MG_CHECK_CUDA(cudaMemcpyAsync(
                         dst, d_hidden, sizeof(__nv_bfloat16) * (size_t)T * (size_t)D,
                         cudaMemcpyDeviceToDevice, stream));
@@ -2128,14 +2129,14 @@ int MuseGlimmerModel::try_draft_tokens(
 }
 
 void MuseGlimmerModel::forward_verify_greedy(
-    const int32_t* h_tokens, int L, int start_pos, int32_t* h_out_tokens, int slot_id) {
+    const int32_t* h_tokens, int L, int start_pos, int32_t* h_out_tokens, int slot_id, int aux_tok_offset) {
     if (L <= 0 || !h_tokens || !h_out_tokens) return;
     if (spec_ngram && slot_id >= 0 && slot_id < max_slots) {
         slot_ngram_pre_verify_len[slot_id] = slot_ngram_hist[slot_id].size();
         slot_ngram_hist[slot_id].insert(slot_ngram_hist[slot_id].end(), h_tokens, h_tokens + L);
     }
     MG_CHECK_CUDA(cudaMemcpyAsync(d_tokens, h_tokens, (size_t)L * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
-    if (use_cuda_graph && !profile_stages && L >= 2 && L <= 16 && slot_id >= 0 && slot_id < max_slots) {
+    if (aux_tok_offset == 0 && use_cuda_graph && !profile_stages && L >= 2 && L <= 16 && slot_id >= 0 && slot_id < max_slots) {
         MG_CHECK_CUDA(cudaMemcpyAsync(d_pos, &start_pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
         if (!verify_greedy_graphs[slot_id][L]) {
             cudaGraph_t graph = nullptr;
@@ -2148,7 +2149,7 @@ void MuseGlimmerModel::forward_verify_greedy(
         }
         MG_CHECK_CUDA(cudaGraphLaunch(verify_greedy_graphs[slot_id][L], stream));
     } else {
-        forward_tokens_gpu(L, start_pos, slot_id, false, true);
+        forward_tokens_gpu(L, start_pos, slot_id, false, true, 0, -1, true, true, aux_tok_offset);
         launch_mg_argmax_f32(d_logits_f32, L, cfg.vocab_size, d_out_ids, stream);
     }
     MG_CHECK_CUDA(cudaMemcpyAsync(h_out_tokens, d_out_ids, (size_t)L * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
@@ -2183,7 +2184,8 @@ SpecVerifyResult MuseGlimmerModel::forward_verify_sampled(
     const std::vector<std::vector<std::pair<double, int32_t>>>* draft_dists,
     float min_p,
     const DryRepetitionTracker* dry_tracker,
-    int slot_id) {
+    int slot_id,
+    int aux_tok_offset) {
     SpecVerifyResult res{};
     if (L <= 0 || !h_tokens) return res;
     if (spec_ngram && slot_id >= 0 && slot_id < max_slots) {
@@ -2191,7 +2193,7 @@ SpecVerifyResult MuseGlimmerModel::forward_verify_sampled(
         slot_ngram_hist[slot_id].insert(slot_ngram_hist[slot_id].end(), h_tokens, h_tokens + L);
     }
     MG_CHECK_CUDA(cudaMemcpyAsync(d_tokens, h_tokens, (size_t)L * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
-    if (use_cuda_graph && !profile_stages && L >= 2 && L <= 16 && slot_id >= 0 && slot_id < max_slots) {
+    if (aux_tok_offset == 0 && use_cuda_graph && !profile_stages && L >= 2 && L <= 16 && slot_id >= 0 && slot_id < max_slots) {
         MG_CHECK_CUDA(cudaMemcpyAsync(d_pos, &start_pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
         if (!verify_logits_graphs[slot_id][L]) {
             cudaGraph_t graph = nullptr;
@@ -2203,7 +2205,7 @@ SpecVerifyResult MuseGlimmerModel::forward_verify_sampled(
         }
         MG_CHECK_CUDA(cudaGraphLaunch(verify_logits_graphs[slot_id][L], stream));
     } else {
-        forward_tokens_gpu(L, start_pos, slot_id, false, true);
+        forward_tokens_gpu(L, start_pos, slot_id, false, true, 0, -1, true, true, aux_tok_offset);
     }
     std::vector<float> h_logits((size_t)L * (size_t)cfg.vocab_size);
     MG_CHECK_CUDA(cudaMemcpyAsync(

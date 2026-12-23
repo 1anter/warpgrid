@@ -32816,6 +32816,162 @@ int main(int argc, char** argv) {
         EXPECT_EQ(ring.last_committed_pos, -1);
         EXPECT_EQ(ring.expected_next_pos(), 0);
     });
+    run_test("elastic_decode_all_model_family_policies_and_batch_scaling", []() {
+        using F = ink::ElasticModelFamily;
+        EXPECT_EQ(std::string(ink::elastic_model_family_name(F::NemoChonk)), "nemochonk");
+        EXPECT_EQ(std::string(ink::elastic_model_family_name(F::Qwen4)), "qwen4");
+        EXPECT_EQ(std::string(ink::elastic_model_family_name(F::MuseGlimmer)), "muse_glimmer");
+        EXPECT_EQ(std::string(ink::elastic_model_family_name(F::Inkling2Mini)), "inkling2_mini");
+        EXPECT_EQ(std::string(ink::elastic_model_family_name(F::DeepSeekV41)), "deepseek_v41");
+        EXPECT_EQ(std::string(ink::elastic_model_family_name(F::Ergo)), "ergo");
+        EXPECT_EQ(std::string(ink::elastic_model_family_name(F::GenericGguf)), "generic_gguf");
+
+        EXPECT_EQ(std::string(ink::elastic_decode_mode_name(ink::ElasticDecodeMode::Off)), "off");
+        EXPECT_EQ(std::string(ink::elastic_decode_mode_name(ink::ElasticDecodeMode::SoloAdaptive)), "solo_adaptive");
+        EXPECT_EQ(std::string(ink::elastic_decode_mode_name(ink::ElasticDecodeMode::BatchElastic)), "batch_elastic");
+        EXPECT_EQ(std::string(ink::elastic_decode_mode_name(ink::ElasticDecodeMode::HeterogeneousPacked)), "heterogeneous_packed");
+        EXPECT_EQ(std::string(ink::elastic_decode_mode_name(ink::ElasticDecodeMode::Paused)), "paused");
+
+        EXPECT_EQ(ink::elastic_batch_draft_k(F::Qwen4, true, 1, 7, false, 2048), 7);
+        EXPECT_EQ(ink::elastic_batch_draft_k(F::Qwen4, true, 2, 7, false, 2048), 3);
+        EXPECT_EQ(ink::elastic_batch_draft_k(F::Qwen4, true, 4, 7, false, 2048), 3);
+        EXPECT_EQ(ink::elastic_batch_draft_k(F::Qwen4, true, 8, 7, false, 2048), 2);
+        EXPECT_EQ(ink::elastic_batch_draft_k(F::Qwen4, true, 2, 7, true, 2048), 0);
+
+        EXPECT_EQ(ink::elastic_batch_draft_k(F::MuseGlimmer, true, 1, 7, false, 2048), 7);
+        EXPECT_TRUE(ink::elastic_batch_draft_k(F::MuseGlimmer, true, 2, 7, false, 2048) >= 2);
+        EXPECT_TRUE(ink::elastic_batch_draft_k(F::MuseGlimmer, true, 4, 7, false, 2048) >= 1);
+        EXPECT_TRUE(ink::elastic_batch_draft_k(F::MuseGlimmer, true, 2, 7, true, 2048) >= 1);
+
+        EXPECT_EQ(ink::elastic_batch_draft_k(F::Inkling2Mini, true, 1, 7, false, 2048), 7);
+        EXPECT_TRUE(ink::elastic_batch_draft_k(F::Inkling2Mini, true, 2, 7, false, 2048) >= 3);
+        EXPECT_TRUE(ink::elastic_batch_draft_k(F::Inkling2Mini, true, 4, 7, true, 2048) >= 2);
+        EXPECT_TRUE(ink::elastic_batch_draft_k(F::Inkling2Mini, true, 8, 7, false, 2048) >= 1);
+
+        EXPECT_EQ(ink::elastic_batch_draft_k(F::DeepSeekV41, false, 1, 7, false, 2048), 7);
+        EXPECT_EQ(ink::elastic_batch_draft_k(F::DeepSeekV41, false, 2, 7, false, 2048), 3);
+        EXPECT_EQ(ink::elastic_batch_draft_k(F::DeepSeekV41, false, 4, 7, false, 2048), 3);
+        EXPECT_EQ(ink::elastic_batch_draft_k(F::DeepSeekV41, false, 8, 7, false, 2048), 2);
+
+        EXPECT_EQ(ink::elastic_batch_draft_k(F::Ergo, false, 1, 5, false, 2048), 5);
+        EXPECT_EQ(ink::elastic_batch_draft_k(F::Ergo, false, 2, 5, false, 2048), 0);
+
+        EXPECT_EQ(ink::elastic_batch_draft_k(F::GenericGguf, false, 1, 5, false, 2048), 5);
+        EXPECT_TRUE(ink::elastic_batch_draft_k(F::GenericGguf, false, 2, 5, false, 2048) >= 2);
+        EXPECT_TRUE(ink::elastic_batch_draft_k(F::GenericGguf, false, 4, 5, true, 2048) >= 1);
+
+        EXPECT_EQ(ink::elastic_batch_draft_k(F::Qwen4, true, 0, 7, false, 2048), 0);
+        EXPECT_EQ(ink::elastic_batch_draft_k(F::Qwen4, true, 2, 0, false, 2048), 0);
+        EXPECT_EQ(ink::elastic_batch_draft_k(F::Qwen4, true, 4, 7, false, 8), 1);
+        EXPECT_EQ(ink::elastic_batch_draft_k(F::Qwen4, true, 8, 7, false, 8), 0);
+    });
+    run_test("elastic_decode_controller_solo_ema_and_wave_recovery", []() {
+        auto ds_policy = ink::elastic_policy_for(ink::ElasticModelFamily::DeepSeekV41, false);
+        ink::ElasticDecodeController ctrl(7, ds_policy);
+        EXPECT_EQ(ctrl.max_k(), 7);
+        EXPECT_TRUE(ctrl.current_solo_k() >= 3 && ctrl.current_solo_k() <= 7);
+
+        for (int i = 0; i < 10; ++i) {
+            auto p = ctrl.plan_width(1, 7, 128, 4096, false, 2048);
+            EXPECT_EQ(p.mode, ink::ElasticDecodeMode::SoloAdaptive);
+            EXPECT_TRUE(p.width >= 1 && p.width <= 7);
+            ctrl.observe_spec_round(1, p.width, p.width, p.width + 1, 20.0);
+        }
+        EXPECT_EQ(ctrl.current_solo_k(), 7);
+
+        auto p_c4 = ctrl.plan_width(4, 7, 128, 4096, false, 2048);
+        EXPECT_EQ(p_c4.mode, ink::ElasticDecodeMode::BatchElastic);
+        EXPECT_EQ(p_c4.width, 3);
+        EXPECT_TRUE(!p_c4.resumed_solo);
+        ctrl.observe_spec_round(4, p_c4.width, 2, 3, 28.0);
+        ctrl.observe_plain_step(4, 45.0);
+        EXPECT_EQ(ctrl.ema_plain_ms(), 0.0);
+
+        auto p_resume = ctrl.plan_width(1, 7, 128, 4096, false, 2048);
+        EXPECT_EQ(p_resume.mode, ink::ElasticDecodeMode::SoloAdaptive);
+        EXPECT_EQ(p_resume.width, 7);
+        EXPECT_TRUE(p_resume.resumed_solo);
+
+        for (int i = 0; i < 32 && !ctrl.is_paused(); ++i) {
+            auto p = ctrl.plan_width(1, 7, 128, 4096, false, 2048);
+            if (p.width <= 0) break;
+            ctrl.observe_spec_round(1, p.width, 0, 1, 30.0);
+        }
+        EXPECT_TRUE(ctrl.is_paused());
+        auto p_paused = ctrl.plan_width(1, 7, 128, 4096, false, 2048);
+        EXPECT_EQ(p_paused.width, 0);
+        EXPECT_EQ(p_paused.mode, ink::ElasticDecodeMode::Paused);
+
+        int cd = ctrl.pause_steps_remaining();
+        for (int i = 0; i < cd; ++i) {
+            ctrl.observe_plain_step(1, 18.0);
+        }
+        EXPECT_TRUE(!ctrl.is_paused());
+        EXPECT_EQ(ctrl.current_solo_k(), 1);
+        EXPECT_TRUE(ctrl.ema_plain_ms() > 0.0);
+
+        auto df2_policy = ink::elastic_policy_for(ink::ElasticModelFamily::Qwen4, true);
+        ink::ElasticDecodeController df2_ctrl(7, df2_policy);
+        for (int i = 0; i < 32; ++i) {
+            auto p = df2_ctrl.plan_width(1, 7, 128, 4096, false, 2048);
+            EXPECT_TRUE(p.width >= 1);
+            df2_ctrl.observe_spec_round(1, p.width, 0, 1, 30.0);
+        }
+        EXPECT_TRUE(!df2_ctrl.is_paused());
+        EXPECT_EQ(df2_ctrl.current_solo_k(), 1);
+
+        auto p_clamp = df2_ctrl.plan_width(1, 7, 1, 4096, false, 2048);
+        EXPECT_EQ(p_clamp.width, 1);
+        auto p_ctx0 = df2_ctrl.plan_width(1, 7, 128, 0, false, 2048);
+        EXPECT_EQ(p_ctx0.width, 0);
+        EXPECT_EQ(p_ctx0.mode, ink::ElasticDecodeMode::Off);
+    });
+    run_test("elastic_decode_heterogeneous_slot_acceptance_and_telemetry", []() {
+        auto pol = ink::elastic_policy_for(ink::ElasticModelFamily::NemoChonk, false);
+        ink::ElasticDecodeController c0(3, pol);
+        ink::ElasticDecodeController c1(3, pol);
+        ink::ElasticDecodeController c2(3, pol);
+        ink::ElasticDecodeController c3(3, pol);
+
+        for (int i = 0; i < 4; ++i) c0.observe_spec_round(1, 3, 3, 4, 20.0);
+        for (int i = 0; i < 20 && !c1.is_paused(); ++i) {
+            int k = c1.current_solo_k();
+            if (k > 0) c1.observe_spec_round(1, k, 0, 1, 30.0);
+        }
+        for (int i = 0; i < 4; ++i) c3.observe_spec_round(1, 3, 0, 1, 28.0);
+
+        std::vector<ink::HeterogeneousVerifySlotRequest> reqs = {
+            {0, 100, c0.plan_width(4, 3, 64, 4096, false, 64, true).width, 64, 4096, false, true},
+            {1, 200, c1.plan_width(4, 3, 64, 4096, false, 64, true).width, 64, 4096, false, true},
+            {2, 300, c2.plan_width(4, 3, 64, 4096, false, 64, true).width, 64, 4096, true, true},
+            {3, 400, c3.plan_width(4, 3, 64, 4096, false, 64, true).width, 64, 4096, false, true},
+        };
+        auto plan = ink::build_heterogeneous_packed_plan(reqs, 3, 64);
+        EXPECT_EQ(plan.slot_k[0], 3);
+        EXPECT_EQ(plan.slot_k[1], 0);
+        EXPECT_EQ(plan.slot_k[2], 0);
+        EXPECT_TRUE(plan.slot_k[3] >= 1 && plan.slot_k[3] <= 2);
+        EXPECT_EQ(c0.last_mode(), ink::ElasticDecodeMode::HeterogeneousPacked);
+        EXPECT_EQ(c1.last_mode(), ink::ElasticDecodeMode::Paused);
+
+        ink::ServerMetrics metrics("test-model", "metal", 4, 4096, true, false, "dev");
+        ink::SlotTelemetry st;
+        st.slot_id = 0;
+        st.req_id = 7;
+        st.active = true;
+        st.pos = 128;
+        st.generated = 16;
+        st.dflash2_active = true;
+        st.elastic_mode = ink::elastic_decode_mode_name(c0.last_mode());
+        st.elastic_k = c0.last_planned_k();
+        metrics.update_slot(st);
+
+        auto parsed = json::parse(metrics.format_status_json());
+        EXPECT_TRUE(parsed["slots"].is_array());
+        EXPECT_TRUE(!parsed["slots"].arr.empty());
+        EXPECT_EQ(parsed["slots"].arr[0]["elastic_mode"].as_str(), std::string("heterogeneous_packed"));
+        EXPECT_EQ(parsed["slots"].arr[0]["elastic_k"].as_int(0), 3);
+    });
     run_test("expert_pool_parse_layer_range_and_digest", []() {
         int s = -1, e = -1;
         EXPECT_TRUE(ink::parse_expert_pool_layer_range("0-15", s, e));

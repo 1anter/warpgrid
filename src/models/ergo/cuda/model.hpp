@@ -1,4 +1,5 @@
 #pragma once
+#include "elastic_decode.hpp"
 #include "models/ergo/config.hpp"
 #include "models/ergo/hicache.hpp"
 #include "models/ergo/hot_experts.hpp"
@@ -268,7 +269,12 @@ public:
     int inplace_prefix_max_truncate() const { return max_chunk; }
     int max_dspark_slots() const { return dspark.loaded ? 1 : 0; }
     int dspark_swa_window() const { return dspark.loaded ? dspark.window_size : 0; }
-    int effective_batch_draft_k(int, int, bool = false) const { return 0; }
+    ElasticDecodePolicy elastic_decode_policy() const {
+        return elastic_policy_for(ElasticModelFamily::Ergo, false);
+    }
+    int effective_batch_draft_k(int, int, bool = false) const {
+        return 0;
+    }
     void fill_cold_moe_metrics(ColdMoeMetrics& cm) const;
     void fill_runtime_profile(RuntimeProfile& p) const;
 

@@ -32,6 +32,7 @@
 // natively (F32/Q4_0/Q4_1/Q8_0/Q4_K/Q6_K) are uploaded verbatim while they fit the device budget
 // (src/vulkan/vk_gguf_backend.hpp); Q/K/V and gate/up run as one fused batched-GEMM submit each. Every
 // other matrix, attention, norms, RoPE and the KV cache stay on this CPU engine.
+#include "elastic_decode.hpp"
 #include "gguf_loader.hpp"
 #include "hw_affinity.hpp"
 #include "memory_budget.hpp"
@@ -1649,6 +1650,14 @@ public:
     uint64_t ssd_model_fingerprint() const { return ssd_store_.model_fingerprint(); }
     bool supports_ragged_prefill() const { return false; }
     int max_dspark_slots() const { return draft_k > 0 ? max_slots : 0; }
+    ElasticDecodePolicy elastic_decode_policy() const {
+        return elastic_policy_for(ElasticModelFamily::GenericGguf, false, !has_draft_model());
+    }
+    int effective_batch_draft_k(int batch_size, int requested_k, bool any_stochastic = false) const {
+        if (draft_k <= 0) return 0;
+        return elastic_batch_draft_k(
+            elastic_decode_policy(), batch_size, requested_k, any_stochastic, max_batch_tokens);
+    }
     bool has_draft_model() const { return draft_model_ != nullptr; }
     template <typename... Args> void clear_slot_vision(Args&&...) {}
     template <typename... Args> void prepare_slot_vision(Args&&...) {}

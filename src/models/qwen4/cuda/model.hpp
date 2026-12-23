@@ -1,5 +1,6 @@
 #pragma once
 #include "certified_lm_head.hpp"
+#include "elastic_decode.hpp"
 #include "expert_pool.hpp"
 #include "ngram_suffix_drafter.hpp"
 #include "models/qwen4/config.hpp"
@@ -865,18 +866,20 @@ public:
     void fill_runtime_profile(RuntimeProfile& p) const; // startup only
     bool supports_ragged_prefill() const { return false; }
     int  max_dspark_slots() const { return (df2.loaded || spec_ngram) ? (batch_spec_enabled ? max_slots : 1) : 0; }
-    int  effective_batch_draft_k(int batch_size, int requested_k, bool any_stochastic = false) const {
-        if (batch_size <= 1 || requested_k <= 1) return requested_k;
-        // At B>=2, CUDA-graphed L=1 batched decode with float4 GDR + batched QSA + batched DFlash2 ctx
-        // consistently outperforms batched DFlash2 verify across both 1x and 2x DGX Spark (short & 8K ctx).
-        if (any_stochastic) return 0;
-        static const int max_spec_b = []() {
+    ElasticDecodePolicy elastic_decode_policy() const {
+        auto pol = elastic_policy_for(ElasticModelFamily::Qwen4, df2.loaded, spec_ngram);
+        static const int env_max_spec_b = []() {
             const char* env = std::getenv("WARPGRID_Q4_BATCH_SPEC_MAX_B");
-            return env ? std::atoi(env) : 1;
+            return env ? std::atoi(env) : -1;
         }();
-        if (batch_size > max_spec_b) return 0;
-        if (batch_size <= 4) return std::min(requested_k, 3);
-        return std::min(requested_k, 2);
+        if (env_max_spec_b >= 0) {
+            pol.max_batch_spec_b = env_max_spec_b;
+        }
+        return pol;
+    }
+    int  effective_batch_draft_k(int batch_size, int requested_k, bool any_stochastic = false) const {
+        return elastic_batch_draft_k(
+            elastic_decode_policy(), batch_size, requested_k, any_stochastic, max_batch_tokens);
     }
     void clear_slot_vision(int slot_id);
     void prepare_slot_mrope(int slot_id, const std::vector<PreprocessedImage>& images,

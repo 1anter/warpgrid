@@ -1,5 +1,6 @@
 #pragma once
 #include "ds_tp_comm.hpp"
+#include "elastic_decode.hpp"
 #include "models/muse_glimmer/config.hpp"
 #include "models/muse_glimmer/rocm/dflash2.hpp"
 #include "models/muse_glimmer/rocm/kernels.hpp"
@@ -201,10 +202,17 @@ public:
     }
     int dspark_swa_window() const { return df2.loaded ? df2.window_size : 0; }
     int dspark_kv_cap() const { return df2.loaded ? df2.kv_cap : 0; }
-    int effective_batch_draft_k(int batch_size, int requested_k, bool = false) const {
-        if (batch_size != 1 || requested_k <= 0) return 0;
-        if (df2.loaded) return std::min(requested_k, df2.block_size - 1);
-        return spec_ngram ? std::min(requested_k, 7) : 0;
+    ElasticDecodePolicy elastic_decode_policy() const {
+        auto pol = elastic_policy_for(ElasticModelFamily::MuseGlimmer, df2.loaded, spec_ngram);
+        if (df2.loaded && df2.block_size > 1) {
+            pol.max_solo_k = std::min(pol.max_solo_k, df2.block_size - 1);
+        }
+        return pol;
+    }
+    int effective_batch_draft_k(int batch_size, int requested_k, bool any_stochastic = false) const {
+        if (!df2.loaded && !spec_ngram) return 0;
+        return elastic_batch_draft_k(
+            elastic_decode_policy(), batch_size, requested_k, any_stochastic, max_batch_tokens);
     }
     void set_slot_block_table(int, const int32_t*, int) {}
     void set_common_prefix_pages(int) {}
@@ -233,13 +241,23 @@ public:
         }
         (void)try_draft_tokens(anchor_tok, anchor_pos, num_draft, h_out_drafts, slot_id);
     }
-    template <typename... Args> void draft_tokens_batch(Args&&...) {}
-    void forward_verify_greedy(const int32_t* h_tokens, int L, int start_pos, int32_t* h_out_tokens, int slot_id = 0);
+    void draft_tokens_batch(const int32_t* h_anchors, const int32_t* h_pos, const int32_t* h_slots,
+                            int B_seq, int num_draft, int32_t* h_out_drafts,
+                            const DFlash2SelectParams* h_sel_params = nullptr,
+                            DraftTokenDist* h_out_q = nullptr) {
+        for (int b = 0; b < B_seq; ++b) {
+            draft_tokens(h_anchors[b], h_pos[b], num_draft,
+                         h_out_drafts + (size_t)b * (size_t)num_draft, h_slots[b],
+                         h_sel_params ? &h_sel_params[b] : nullptr,
+                         h_out_q ? (h_out_q + (size_t)b * (size_t)num_draft) : nullptr);
+        }
+    }
+    void forward_verify_greedy(const int32_t* h_tokens, int L, int start_pos, int32_t* h_out_tokens, int slot_id = 0, int aux_tok_offset = 0);
     void forward_batch_verify_greedy(const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
                                      int B, int L, int32_t* h_out_tokens) {
         for (int b = 0; b < B; ++b) {
             forward_verify_greedy(h_tokens + (size_t)b * (size_t)L, L, h_positions[b],
-                                  h_out_tokens + (size_t)b * (size_t)L, h_slots[b]);
+                                  h_out_tokens + (size_t)b * (size_t)L, h_slots[b], b * L);
         }
     }
     SpecVerifyResult forward_verify_sampled(
@@ -250,7 +268,8 @@ public:
         const std::vector<std::vector<std::pair<double, int32_t>>>* draft_dists = nullptr,
         float min_p = 0.0f,
         const DryRepetitionTracker* dry_tracker = nullptr,
-        int slot_id = 0);
+        int slot_id = 0,
+        int aux_tok_offset = 0);
     void forward_batch_verify_sampled(
         const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
         int B, int L,
@@ -271,7 +290,8 @@ public:
                 draft_dists ? draft_dists[b] : nullptr,
                 min_ps ? min_ps[b] : 0.0f,
                 dry_trackers ? dry_trackers[b] : nullptr,
-                h_slots[b]);
+                h_slots[b],
+                b * L);
         }
     }
     void rollback_conv_states(int accepted_len, int slot_id = 0);
@@ -332,7 +352,8 @@ private:
         int B, std::vector<float>& h_logits_flat);
     void linear_proj(int M, const __hip_bfloat16* A, const MuseGlimmerNvfp4Weight& W, __hip_bfloat16* C);
     void forward_tokens_gpu(int T, int start_pos, int slot_id, bool graph_t1, bool all_logits = false,
-                            int layer_begin = 0, int layer_end = -1, bool run_embed = true, bool run_lm_head = true);
+                            int layer_begin = 0, int layer_end = -1, bool run_embed = true, bool run_lm_head = true,
+                            int aux_tok_offset = 0);
     void pp_local_failover_replay(const int32_t* h_tokens, int T, int start_pos, int slot_id, bool all_logits,
                                   bool force_full_replay = false);
     void forward_batch_decode_kernels_gpu(int B, int layer_begin = 0, int layer_end = -1,

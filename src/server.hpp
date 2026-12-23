@@ -96,6 +96,15 @@ inline int max_packed_verify_tokens_compat(const M& model) {
     }
 }
 
+template <typename M>
+inline ElasticDecodePolicy elastic_decode_policy_compat(const M& model) {
+    if constexpr (requires { { model.elastic_decode_policy() } -> std::convertible_to<ElasticDecodePolicy>; }) {
+        return model.elastic_decode_policy();
+    } else {
+        return elastic_policy_for(ElasticModelFamily::GenericGguf, !model.dflash2_dir.empty());
+    }
+}
+
 template <typename ModelT>
 class OpenAIServer : public HttpServerBase {
     ModelT& model_;
@@ -170,7 +179,7 @@ class OpenAIServer : public HttpServerBase {
         std::atomic<int> spec_accepted{0};
         std::atomic<bool> used_dflash2{false};
         DFlash2BypassGuard df2_bypass_guard;
-        ElasticSoloKController elastic_k{kElasticMaxDraftK};
+        ElasticDecodeController elastic_ctrl;
     };
 
     struct ReapDumpRequest {
@@ -272,6 +281,13 @@ class OpenAIServer : public HttpServerBase {
             return true;
         };
 
+        auto ensure_elastic_ctrl = [&](const std::shared_ptr<RequestState>& r) {
+            if (!r->elastic_ctrl.configured()) {
+                r->elastic_ctrl.configure(model_.draft_k, elastic_decode_policy_compat(model_));
+                r->dyn_k = r->elastic_ctrl.current_solo_k();
+            }
+        };
+
         auto publish_slot = [&](const std::shared_ptr<RequestState>& r, bool spec_active = false) {
             r->assigned_slot.store(r->slot_id, std::memory_order_release);
             SlotTelemetry st;
@@ -282,6 +298,8 @@ class OpenAIServer : public HttpServerBase {
             st.cached_tokens = r->cached_tokens;
             st.generated = r->generated;
             st.dflash2_active = spec_active && r->dspark_ready && !model_.dflash2_dir.empty();
+            st.elastic_mode = elastic_decode_mode_name(r->elastic_ctrl.last_mode());
+            st.elastic_k = r->elastic_ctrl.last_planned_k();
             st.temperature = r->temperature;
             metrics_.update_slot(st);
             metrics_.update_cold_moe_metrics(collect_cold_moe_metrics(model_));
@@ -1069,12 +1087,11 @@ class OpenAIServer : public HttpServerBase {
                     continue;
                 }
                 int ctx_rem = std::max(0, model_.max_seq_len - r->pos - 1);
-                const bool use_elastic_solo = !is_df2 && supports_mtp_tap_ring_compat(model_);
-                int cur_k = is_df2 ? std::min(model_.draft_k, ctx_rem)
-                                   : (use_elastic_solo
-                                          ? std::min({r->elastic_k.current_k(), model_.draft_k, rem, ctx_rem})
-                                          : std::min(std::min(r->dyn_k, model_.draft_k), std::min(rem, ctx_rem)));
-                if (use_elastic_solo && cur_k == 0) {
+                ensure_elastic_ctrl(r);
+                auto eplan = r->elastic_ctrl.plan_width(
+                    1, model_.draft_k, rem, ctx_rem, r->temperature > 0.0f, model_.max_batch_tokens);
+                int cur_k = eplan.width;
+                if (cur_k == 0) {
                     skip_batched_spec = true;
                 }
                 if (cur_k >= 1) {
@@ -1436,16 +1453,11 @@ class OpenAIServer : public HttpServerBase {
                 r->spec_accepted.fetch_add(acc, std::memory_order_relaxed);
                 if (is_df2) r->used_dflash2.store(true, std::memory_order_relaxed);
                 int emitted = std::min(acc + 1, std::max(1, rem));
-                if (!is_df2 && verify_k > 0) {
-                    if (use_elastic_solo) {
-                        double round_ms = std::chrono::duration<double, std::milli>(
-                            std::chrono::steady_clock::now() - t_vcap0).count();
-                        r->elastic_k.observe_spec_round(verify_k, acc, emitted, round_ms);
-                        r->dyn_k = r->elastic_k.current_k();
-                    } else {
-                        if (acc == verify_k && r->dyn_k < model_.draft_k) r->dyn_k++;
-                        else if (acc <= verify_k - 2 && r->dyn_k > 3) r->dyn_k--;
-                    }
+                if (verify_k > 0) {
+                    double round_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t_vcap0).count();
+                    r->elastic_ctrl.observe_spec_round(1, verify_k, acc, emitted, round_ms);
+                    r->dyn_k = r->elastic_ctrl.current_solo_k();
                 }
                 if (!chained && emitted < verify_k + 1) model_.rollback_conv_states(emitted);
                 if (use_inplace_cache && (r->images.empty() || !r->cache_keys.empty())) {
@@ -1532,11 +1544,12 @@ class OpenAIServer : public HttpServerBase {
                     bool any_grammar = false;
                     for (int b = 0; b < B; ++b) {
                         auto& r = active[dec_indices[b]];
+                        ensure_elastic_ctrl(r);
                         bool gram_block = r->grammar_constraining() ||
                                           (r->grammar_active() && r->last_tok == r->grammar->trigger_token_id());
                         h_reqs[(size_t)b].slot_id = r->slot_id;
                         h_reqs[(size_t)b].pos = r->pos;
-                        h_reqs[(size_t)b].desired_k = r->elastic_k.current_k();
+                        h_reqs[(size_t)b].desired_k = r->elastic_ctrl.current_solo_k();
                         h_reqs[(size_t)b].rem_tokens = std::max(1, r->max_tokens - r->generated);
                         h_reqs[(size_t)b].ctx_rem = std::max(0, model_.max_seq_len - r->pos - 1);
                         h_reqs[(size_t)b].grammar_constraining = gram_block;
@@ -1550,6 +1563,13 @@ class OpenAIServer : public HttpServerBase {
                     }
                     int max_k_slot = model_.effective_batch_draft_k(B, model_.draft_k, any_stochastic);
                     int max_rows = std::min(kSampledVerifyMaxRows, max_packed_verify_tokens_compat(model_));
+                    for (int b = 0; b < B; ++b) {
+                        auto& r = active[dec_indices[b]];
+                        auto ep = r->elastic_ctrl.plan_width(
+                            B, max_k_slot, h_reqs[(size_t)b].rem_tokens, h_reqs[(size_t)b].ctx_rem,
+                            any_stochastic, max_rows, true);
+                        h_reqs[(size_t)b].desired_k = ep.width;
+                    }
                     auto plan = build_heterogeneous_packed_plan(h_reqs, max_k_slot, max_rows);
                     if (plan.any_speculating) {
                         bool blocks_ok = true;
@@ -1701,11 +1721,11 @@ class OpenAIServer : public HttpServerBase {
                                         r->spec_steps.fetch_add(1, std::memory_order_relaxed);
                                         r->spec_drafted.fetch_add(kb, std::memory_order_relaxed);
                                         r->spec_accepted.fetch_add(acc, std::memory_order_relaxed);
-                                        r->elastic_k.observe_spec_round(kb, acc, emitted, round_ms);
-                                        r->dyn_k = r->elastic_k.current_k();
+                                        r->elastic_ctrl.observe_spec_round(B, kb, acc, emitted, round_ms);
+                                        r->dyn_k = r->elastic_ctrl.current_solo_k();
                                     } else {
-                                        r->elastic_k.observe_plain_step(round_ms);
-                                        r->dyn_k = r->elastic_k.current_k();
+                                        r->elastic_ctrl.observe_plain_step(B, round_ms);
+                                        r->dyn_k = r->elastic_ctrl.current_solo_k();
                                     }
                                     if (emitted < Lb) {
                                         rb_lens[rb_n] = emitted;
@@ -1789,6 +1809,19 @@ class OpenAIServer : public HttpServerBase {
                     batch_k = model_.effective_batch_draft_k(B, batch_k, any_stochastic);
                 } else if constexpr (requires(const ModelT& m) { m.effective_batch_draft_k(B, batch_k); }) {
                     batch_k = model_.effective_batch_draft_k(B, batch_k);
+                }
+                if (all_ds && batch_k >= 1) {
+                    int elastic_batch_k = batch_k;
+                    for (int b = 0; b < B; ++b) {
+                        auto& r = active[dec_indices[b]];
+                        ensure_elastic_ctrl(r);
+                        int rem_b = std::max(1, r->max_tokens - r->generated);
+                        int ctx_b = std::max(0, model_.max_seq_len - r->pos - 1);
+                        auto ep = r->elastic_ctrl.plan_width(
+                            B, batch_k, rem_b, ctx_b, any_stochastic, model_.max_batch_tokens);
+                        elastic_batch_k = std::min(elastic_batch_k, ep.width);
+                    }
+                    batch_k = elastic_batch_k;
                 }
                 if (all_ds && batch_k >= 1 && B <= kMaxDFlash2Slots && B * (batch_k + 1) <= kSampledVerifyMaxRows) {
                     int L = batch_k + 1;
@@ -1992,6 +2025,8 @@ class OpenAIServer : public HttpServerBase {
                     int32_t rb_lens[kMaxDFlash2Slots], rb_slots[kMaxDFlash2Slots];
                     int c_n = 0;
                     int rb_n = 0;
+                    double batch_round_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t_vcap_batch0).count();
                     std::shared_ptr<RequestState> b0_req = (B == 1) ? active[dec_indices[0]] : nullptr;
                     int b0_emitted = 0;
                     for (int b = B - 1; b >= 0; --b) {
@@ -2014,6 +2049,8 @@ class OpenAIServer : public HttpServerBase {
                         r->spec_steps.fetch_add(1, std::memory_order_relaxed);
                         r->spec_drafted.fetch_add(batch_k, std::memory_order_relaxed);
                         r->spec_accepted.fetch_add(acc, std::memory_order_relaxed);
+                        r->elastic_ctrl.observe_spec_round(B, batch_k, acc, emitted, batch_round_ms);
+                        r->dyn_k = r->elastic_ctrl.current_solo_k();
                         if (!model_.dflash2_dir.empty()) r->used_dflash2.store(true, std::memory_order_relaxed);
                         if (emitted < L) {
                             rb_lens[rb_n] = emitted;
@@ -2208,11 +2245,12 @@ class OpenAIServer : public HttpServerBase {
                 }
                 double plain_ms = std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - t_plain0).count();
-                if (has_mtp_tap_ring) {
+                if (model_.draft_k > 0) {
                     for (int b = 0; b < B; ++b) {
                         auto& r = active[batch_idx[b]];
-                        r->elastic_k.observe_plain_step(plain_ms);
-                        r->dyn_k = r->elastic_k.current_k();
+                        ensure_elastic_ctrl(r);
+                        r->elastic_ctrl.observe_plain_step(B, plain_ms);
+                        r->dyn_k = r->elastic_ctrl.current_solo_k();
                     }
                 }
                 if (B == 1 && !model_.dflash2_dir.empty()) {

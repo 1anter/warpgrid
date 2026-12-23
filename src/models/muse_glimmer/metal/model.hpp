@@ -1,4 +1,5 @@
 #pragma once
+#include "elastic_decode.hpp"
 #include "models/muse_glimmer/config.hpp"
 #include "ngram_drafter.hpp"
 #include "pp_comm.hpp"
@@ -89,10 +90,17 @@ public:
     int max_dspark_slots() const { return ((df2.loaded || spec_ngram) && draft_k > 0) ? max_slots : 0; }
     int dspark_swa_window() const { return df2.loaded ? df2.window : 0; }
     int dspark_kv_cap() const { return df2.loaded ? df2.kv_cap : 0; }
-    int effective_batch_draft_k(int batch_size, int requested_k, bool = false) const {
-        if (batch_size != 1 || requested_k <= 0) return 0;
-        if (df2.loaded) return std::min(requested_k, std::max(1, df2.block_size - 1));
-        return spec_ngram ? std::min(requested_k, 7) : 0;
+    ElasticDecodePolicy elastic_decode_policy() const {
+        auto pol = elastic_policy_for(ElasticModelFamily::MuseGlimmer, df2.loaded, spec_ngram);
+        if (df2.loaded && df2.block_size > 1) {
+            pol.max_solo_k = std::min(pol.max_solo_k, std::max(1, df2.block_size - 1));
+        }
+        return pol;
+    }
+    int effective_batch_draft_k(int batch_size, int requested_k, bool any_stochastic = false) const {
+        if (!df2.loaded && !spec_ngram) return 0;
+        return elastic_batch_draft_k(
+            elastic_decode_policy(), batch_size, requested_k, any_stochastic, max_batch_tokens);
     }
     void set_slot_block_table(int, const int32_t*, int) {}
     void set_common_prefix_pages(int) {}

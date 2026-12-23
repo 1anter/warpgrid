@@ -478,6 +478,9 @@ public:
     bool supports_mtp_tap_ring() const { return mtp.loaded && !df2.loaded && tp_size == 1; }
     bool supports_heterogeneous_batch_verify() const { return mtp.loaded && !df2.loaded && tp_size == 1; }
     int max_packed_verify_tokens() const { return max_packed_verify_rows; }
+    ElasticDecodePolicy elastic_decode_policy() const {
+        return elastic_policy_for(ElasticModelFamily::NemoChonk, df2.loaded, spec_ngram && !mtp.loaded && !df2.loaded);
+    }
     int effective_batch_draft_k(int B, int requested_k, bool = false) const {
         if (requested_k <= 0 || B <= 0) return 0;
         if (df2.loaded) {
