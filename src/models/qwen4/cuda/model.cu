@@ -2653,8 +2653,8 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
     // <=16.5 GiB GPUs or when --hicache-ram-gb > 0, deferred until after MoE RAM preload so
     // experts keep 100% first priority on both VRAM slots and DDR5 preload RAM!).
     // Preserve PR #118 Jetson streaming invariant: prefix cache stays disabled when stream_experts is active.
-    int prefix_cache_env = stream_experts ? 0 : -1;
-    if (const char* pc = std::getenv("WARPGRID_Q4_PREFIX_CACHE"); pc && !stream_experts) {
+    int prefix_cache_env = (stream_experts || !prefix_cache_enabled) ? 0 : -1;
+    if (const char* pc = std::getenv("WARPGRID_Q4_PREFIX_CACHE"); pc && !stream_experts && prefix_cache_enabled) {
         prefix_cache_env = (std::atoi(pc) != 0) ? 1 : 0;
     }
     bool prefix_gb_env_set = false;

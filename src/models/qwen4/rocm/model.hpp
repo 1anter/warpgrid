@@ -460,6 +460,7 @@ public:
     int max_batch_tokens = 512;
     int num_kv_blocks = 0;
     int num_snapshots = 0;
+    bool prefix_cache_enabled = true;
     int draft_k = 0;
     int tp_size = 1;
     int tp_rank = 0;

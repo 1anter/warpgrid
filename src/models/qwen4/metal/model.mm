@@ -6348,7 +6348,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         const Qwen4VerifySnapshotPlan verify_plan = plan_qwen4_verify_snapshots(vsin);
 
         // RadixPrefixCache paged KV block pool + boundary snapshots (budgeted against remaining wired budget)
-        {
+        if (prefix_cache_enabled) {
             double free_budget_gib = std::max(0.0, mem_plan.wired_budget_gib - mem_plan.est_total_gib);
             size_t conv_bytes = sizeof(uint16_t) * (size_t)(cfg.linear_conv_kernel_dim - 1) * lin_conv_dim;
             size_t ssm_bytes = sizeof(float) * (size_t)cfg.linear_num_value_heads *

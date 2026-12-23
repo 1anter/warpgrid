@@ -530,6 +530,10 @@ struct HiCachePlan {
     std::string reason;
 };
 
+inline bool resolve_prefix_cache_enabled(bool no_prefix_cache_flag, int expert_bank_serve_port) noexcept {
+    return !no_prefix_cache_flag && expert_bank_serve_port <= 0;
+}
+
 inline HiCachePlan compute_hicache_plan(const HiCacheBudgetRequest& req) {
     HiCachePlan plan;
     const uint64_t eff_slots_u64 = static_cast<uint64_t>(std::max(1, req.max_slots));

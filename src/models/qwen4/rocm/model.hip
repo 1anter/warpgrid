@@ -1853,8 +1853,8 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         hc_req.max_seq_len = max_seq_len;
         hc_req.bytes_per_block = bytes_per_block;
         hc_req.bytes_per_snapshot = bytes_per_snapshot;
-        int prefix_cache_env = (cache.prefix_gb <= 0.0) ? 0 : -1;
-        if (const char* pc = std::getenv("WARPGRID_Q4_PREFIX_CACHE"); pc && cache.prefix_gb > 0.0) {
+        int prefix_cache_env = (cache.prefix_gb <= 0.0 || !prefix_cache_enabled) ? 0 : -1;
+        if (const char* pc = std::getenv("WARPGRID_Q4_PREFIX_CACHE"); pc && cache.prefix_gb > 0.0 && prefix_cache_enabled) {
             prefix_cache_env = (std::atoi(pc) != 0) ? 1 : 0;
         }
         if (kv_stream && cache.prefix_gb > 0.0 &&

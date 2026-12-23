@@ -26,6 +26,7 @@
 #include "pp_comm.hpp"
 #include "auto_optimize.hpp"
 #include "ds_cold_moe.hpp"
+#include "hicache_policy.hpp"
 #include "expert_pool.hpp"
 #include "cluster_discovery.hpp"
 
@@ -2620,6 +2621,7 @@ int main(int argc, char** argv) {
 
             ink::Qwen4Model qmodel;
             qmodel.use_cuda_graph = !no_graph;
+            qmodel.prefix_cache_enabled = ink::resolve_prefix_cache_enabled(no_prefix_cache, expert_bank_serve_port);
 #if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
             qmodel.user_no_graph = no_graph;
             qmodel.fast_fp8 = dense_nvfp4;
@@ -3312,7 +3314,7 @@ int main(int argc, char** argv) {
             nmodel.draft_nvfp4 = draft_nvfp4;
             nmodel.spec_ngram = spec_ngram;
             nmodel.use_cuda_graph = !no_graph;
-            nmodel.prefix_cache_enabled = !no_prefix_cache;
+            nmodel.prefix_cache_enabled = ink::resolve_prefix_cache_enabled(no_prefix_cache, expert_bank_serve_port);
             nmodel.reap_profile_enabled = reap_profile_enabled;
             nmodel.reap_profile_out = reap_profile_out;
 #if defined(WARPGRID_METAL)
@@ -3532,7 +3534,7 @@ int main(int argc, char** argv) {
             nmodel.draft_nvfp4 = draft_nvfp4;
             nmodel.spec_ngram = spec_ngram;
             nmodel.use_cuda_graph = !no_graph;
-            nmodel.prefix_cache_enabled = !no_prefix_cache;
+            nmodel.prefix_cache_enabled = ink::resolve_prefix_cache_enabled(no_prefix_cache, expert_bank_serve_port);
             nmodel.reap_profile_enabled = reap_profile_enabled;
             nmodel.reap_profile_out = reap_profile_out;
 #ifdef WARPGRID_ROCM

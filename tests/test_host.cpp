@@ -38667,12 +38667,34 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(models_resp.find("head1-model") != std::string::npos);
 
         head1_up.store(false);
-        std::this_thread::sleep_for(std::chrono::milliseconds(250));
-        const std::string health_down = http_request(
-            proxy_port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        std::string health_down;
+        const auto down_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2500);
+        do {
+            health_down = http_request(
+                proxy_port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+            if (health_down.find("HTTP/1.1 503") == 0) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        } while (std::chrono::steady_clock::now() < down_deadline);
         EXPECT_TRUE(health_down.find("HTTP/1.1 503") == 0);
 
         proxy.stop();
+    });
+    run_test("prefix_cache_disabled_for_expert_bank_and_flag", []() {
+        EXPECT_TRUE(ink::resolve_prefix_cache_enabled(false, 0));
+        EXPECT_TRUE(!ink::resolve_prefix_cache_enabled(true, 0));
+        EXPECT_TRUE(!ink::resolve_prefix_cache_enabled(false, 9100));
+        EXPECT_TRUE(!ink::resolve_prefix_cache_enabled(true, 9100));
+
+        ink::HiCacheBudgetRequest req{};
+        req.vram_total_gib = 128.0;
+        req.max_slots = 4;
+        req.max_seq_len = 32768;
+        req.bytes_per_block = 2u * 1024u * 1024u;
+        req.bytes_per_snapshot = 32u * 1024u * 1024u;
+        req.prefix_cache_env = ink::resolve_prefix_cache_enabled(false, 9100) ? -1 : 0;
+        const auto plan = ink::compute_hicache_plan(req);
+        EXPECT_TRUE(!plan.enabled);
+        EXPECT_EQ(plan.num_snapshots, 0);
     });
     run_test("generic_model_dense_pp_2stage_parity_and_tail_sampling", []() {
         const std::string gguf_path = "/tmp/warpgrid_test_generic_pp_2stage.gguf";

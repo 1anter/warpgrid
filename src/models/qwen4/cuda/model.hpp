@@ -511,6 +511,7 @@ public:
     std::vector<std::vector<int32_t>> h_snap_ngram_toks;
     bool draft_nvfp4 = false;
     bool user_no_graph = false;
+    bool prefix_cache_enabled = true;
     bool batch_spec_enabled = true;
     bool low_mem = false;
     bool hybrid_moe = false;

@@ -33,6 +33,7 @@ public:
     int max_batch_tokens = 512;
     int num_kv_blocks = 0;
     int num_snapshots = 0;
+    bool prefix_cache_enabled = true;
     double hicache_ram_gb = -1.0;
     std::string ssd_cache_dir;
     double ssd_cache_gb = 8.0;
