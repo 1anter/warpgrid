@@ -1840,6 +1840,24 @@ bool MuseGlimmerModel::try_pp_rebalance_on_head(uint32_t dead_stage_rank) {
     return true;
 }
 
+bool MuseGlimmerModel::pp_fallback_head_after_replay_failure(int active_slot_id) {
+    int new_ls = 0, new_le = cfg.num_hidden_layers - 1;
+    if (!pp_comm || !pp_comm->try_local_fallback_after_replay_failure(cfg.num_hidden_layers, new_ls, new_le)) {
+        return false;
+    }
+    pp_layer_start = new_ls;
+    pp_layer_end = new_le;
+    pp_cfg.layer_start = new_ls;
+    pp_cfg.layer_end = new_le;
+    for (int s = 0; s < (int)pp_slot_history.size(); ++s) {
+        if (s != active_slot_id && !pp_slot_history[(size_t)s].empty()) {
+            pp_slot_needs_replay[(size_t)s] = true;
+        }
+    }
+    fprintf(stderr, "[warpgrid-pp] downstream peer failed during post-rebalance replay; switching head to local fallback\n");
+    return true;
+}
+
 void MuseGlimmerModel::pp_replay_slot_if_needed(int slot_id, int target_pos) {
     if (!pp_comm || pp_cfg.role != PpRole::Head) return;
     if (slot_id < 0 || slot_id >= (int)pp_slot_needs_replay.size() || !pp_slot_needs_replay[(size_t)slot_id]) return;
@@ -1847,32 +1865,40 @@ void MuseGlimmerModel::pp_replay_slot_if_needed(int slot_id, int target_pos) {
     if (target_pos <= 0 || pp_slot_history[(size_t)slot_id].empty()) return;
     std::vector<int32_t> saved = pp_slot_history[(size_t)slot_id];
     if ((int)saved.size() > target_pos) saved.resize((size_t)target_pos);
-    reset_cache_kv_only(slot_id);
-    if (pp_comm->is_failed_over()) {
-        int rpos = 0;
-        while (rpos < (int)saved.size()) {
-            const int rn = std::min(max_batch_tokens, (int)saved.size() - rpos);
-            std::memcpy(impl_->d_tokens.contents, saved.data() + rpos, (size_t)rn * sizeof(int32_t));
-            impl_->run_forward_single_slot(cfg, (uint32_t)rn, (uint32_t)rpos, (uint32_t)slot_id,
+    auto replay_local_kv = [&]() {
+        reset_cache_kv_only(slot_id);
+        int lpos = 0;
+        while (lpos < (int)saved.size()) {
+            const int ln = std::min(max_batch_tokens, (int)saved.size() - lpos);
+            std::memcpy(impl_->d_tokens.contents, saved.data() + lpos, (size_t)ln * sizeof(int32_t));
+            impl_->run_forward_single_slot(cfg, (uint32_t)ln, (uint32_t)lpos, (uint32_t)slot_id,
                                            false, false, false);
-            rpos += rn;
+            lpos += ln;
         }
-    } else {
-        (void)pp_comm->send_reset_slot(slot_id, ++pp_req_seq);
-        int rpos = 0;
-        while (rpos < (int)saved.size()) {
-            const int rn = std::min(max_batch_tokens, (int)saved.size() - rpos);
-            std::memcpy(impl_->d_tokens.contents, saved.data() + rpos, (size_t)rn * sizeof(int32_t));
-            impl_->run_forward_single_slot(cfg, (uint32_t)rn, (uint32_t)rpos, (uint32_t)slot_id,
-                                           false, false, false, 0u, pp_layer_start, pp_layer_end, true, false);
-            const auto* act_ptr = reinterpret_cast<const uint16_t*>(impl_->d_hidden.contents);
-            PpTokenReturnMsg tr{};
-            if (!pp_comm->send_activations(++pp_req_seq, slot_id, rpos, rn, 0u, act_ptr) ||
-                !pp_comm->recv_token_return(tr)) {
-                throw std::runtime_error("PP slot KV replay failed after rebalance");
+    };
+    if (pp_comm->is_failed_over()) {
+        replay_local_kv();
+        return;
+    }
+    reset_cache_kv_only(slot_id);
+    (void)pp_comm->send_reset_slot(slot_id, ++pp_req_seq);
+    int rpos = 0;
+    while (rpos < (int)saved.size()) {
+        const int rn = std::min(max_batch_tokens, (int)saved.size() - rpos);
+        std::memcpy(impl_->d_tokens.contents, saved.data() + rpos, (size_t)rn * sizeof(int32_t));
+        impl_->run_forward_single_slot(cfg, (uint32_t)rn, (uint32_t)rpos, (uint32_t)slot_id,
+                                       false, false, false, 0u, pp_layer_start, pp_layer_end, true, false);
+        const auto* act_ptr = reinterpret_cast<const uint16_t*>(impl_->d_hidden.contents);
+        PpTokenReturnMsg tr{};
+        if (!pp_comm->send_activations(++pp_req_seq, slot_id, rpos, rn, 0u, act_ptr) ||
+            !pp_comm->recv_token_return(tr)) {
+            if (pp_fallback_head_after_replay_failure(slot_id)) {
+                replay_local_kv();
+                return;
             }
-            rpos += rn;
+            throw std::runtime_error("PP slot KV replay failed after rebalance");
         }
+        rpos += rn;
     }
 }
 
@@ -1880,6 +1906,22 @@ int32_t MuseGlimmerModel::pp_replay_slot_pipeline_greedy(int slot_id) {
     if (slot_id < 0 || slot_id >= (int)pp_slot_history.size()) return 0;
     pp_slot_needs_replay[(size_t)slot_id] = false;
     const auto& saved = pp_slot_history[(size_t)slot_id];
+    auto replay_local_greedy = [&]() -> int32_t {
+        reset_cache_kv_only(slot_id);
+        int lpos = 0;
+        while (lpos < (int)saved.size()) {
+            const int ln = std::min(max_batch_tokens, (int)saved.size() - lpos);
+            const bool llast = (lpos + ln >= (int)saved.size());
+            std::memcpy(impl_->d_tokens.contents, saved.data() + lpos, (size_t)ln * sizeof(int32_t));
+            impl_->run_forward_single_slot(cfg, (uint32_t)ln, (uint32_t)lpos, (uint32_t)slot_id,
+                                           false, llast, false);
+            lpos += ln;
+        }
+        return saved.empty() ? 0 : reinterpret_cast<const int32_t*>(impl_->d_out_ids.contents)[0];
+    };
+    if (!pp_comm || pp_comm->is_failed_over()) {
+        return replay_local_greedy();
+    }
     reset_cache_kv_only(slot_id);
     (void)pp_comm->send_reset_slot(slot_id, ++pp_req_seq);
     int rpos = 0;
@@ -1893,6 +1935,9 @@ int32_t MuseGlimmerModel::pp_replay_slot_pipeline_greedy(int slot_id) {
         PpTokenReturnMsg tr{};
         if (!pp_comm->send_activations(++pp_req_seq, slot_id, rpos, rn, 0u, act_ptr) ||
             !pp_comm->recv_token_return(tr)) {
+            if (pp_fallback_head_after_replay_failure(slot_id)) {
+                return replay_local_greedy();
+            }
             throw std::runtime_error("PP slot greedy replay failed after rebalance");
         }
         tok = tr.token_id;
@@ -1905,6 +1950,23 @@ void MuseGlimmerModel::pp_replay_slot_pipeline_logits(int slot_id, std::vector<f
     if (slot_id < 0 || slot_id >= (int)pp_slot_history.size()) return;
     pp_slot_needs_replay[(size_t)slot_id] = false;
     const auto& saved = pp_slot_history[(size_t)slot_id];
+    auto replay_local_logits = [&]() {
+        reset_cache_kv_only(slot_id);
+        int lpos = 0;
+        while (lpos < (int)saved.size()) {
+            const int ln = std::min(max_batch_tokens, (int)saved.size() - lpos);
+            std::memcpy(impl_->d_tokens.contents, saved.data() + lpos, (size_t)ln * sizeof(int32_t));
+            impl_->run_forward_single_slot(cfg, (uint32_t)ln, (uint32_t)lpos, (uint32_t)slot_id,
+                                           false, false, false);
+            lpos += ln;
+        }
+        h_logits.resize((size_t)cfg.vocab_size);
+        std::memcpy(h_logits.data(), impl_->d_logits_f32.contents, (size_t)cfg.vocab_size * sizeof(float));
+    };
+    if (!pp_comm || pp_comm->is_failed_over()) {
+        replay_local_logits();
+        return;
+    }
     reset_cache_kv_only(slot_id);
     (void)pp_comm->send_reset_slot(slot_id, ++pp_req_seq);
     int rpos = 0;
@@ -1927,6 +1989,10 @@ void MuseGlimmerModel::pp_replay_slot_pipeline_logits(int slot_id, std::vector<f
             }
         }
         if (!ok) {
+            if (pp_fallback_head_after_replay_failure(slot_id)) {
+                replay_local_logits();
+                return;
+            }
             throw std::runtime_error("PP slot logits replay failed after rebalance");
         }
         rpos += rn;
@@ -1937,6 +2003,23 @@ int32_t MuseGlimmerModel::pp_replay_slot_pipeline_sampled(int slot_id, const PpS
     if (slot_id < 0 || slot_id >= (int)pp_slot_history.size()) return 0;
     pp_slot_needs_replay[(size_t)slot_id] = false;
     const auto& saved = pp_slot_history[(size_t)slot_id];
+    auto replay_local_sampled = [&]() -> int32_t {
+        reset_cache_kv_only(slot_id);
+        int lpos = 0;
+        while (lpos < (int)saved.size()) {
+            const int ln = std::min(max_batch_tokens, (int)saved.size() - lpos);
+            std::memcpy(impl_->d_tokens.contents, saved.data() + lpos, (size_t)ln * sizeof(int32_t));
+            impl_->run_forward_single_slot(cfg, (uint32_t)ln, (uint32_t)lpos, (uint32_t)slot_id,
+                                           false, false, false);
+            lpos += ln;
+        }
+        if (saved.empty()) return 0;
+        const auto* lp = reinterpret_cast<const float*>(impl_->d_logits_f32.contents);
+        return pp_sample_token(lp, cfg.vocab_size, sp, cfg.final_logit_softcapping);
+    };
+    if (!pp_comm || pp_comm->is_failed_over()) {
+        return replay_local_sampled();
+    }
     reset_cache_kv_only(slot_id);
     (void)pp_comm->send_reset_slot(slot_id, ++pp_req_seq);
     int rpos = 0;
@@ -1952,6 +2035,9 @@ int32_t MuseGlimmerModel::pp_replay_slot_pipeline_sampled(int slot_id, const PpS
         PpTokenReturnMsg tr{};
         if (!pp_comm->send_activations(++pp_req_seq, slot_id, rpos, rn, flags, act_ptr, is_last ? &sp : nullptr) ||
             !pp_comm->recv_token_return(tr)) {
+            if (pp_fallback_head_after_replay_failure(slot_id)) {
+                return replay_local_sampled();
+            }
             throw std::runtime_error("PP slot sampled replay failed after rebalance");
         }
         tok = tr.token_id;
@@ -1983,6 +2069,21 @@ int32_t MuseGlimmerModel::forward_and_greedy(const int32_t* h_tokens, int T, int
                         tok = pp_replay_slot_pipeline_greedy(slot_id);
                         pos += n;
                         offset += n;
+                        if (pp_comm->is_failed_over()) {
+                            while (offset < T) {
+                                const int rn = std::min(max_batch_tokens, T - offset);
+                                const bool rlast = (offset + rn >= T);
+                                std::memcpy(impl_->d_tokens.contents, h_tokens + offset, (size_t)rn * sizeof(int32_t));
+                                impl_->run_forward_single_slot(cfg, (uint32_t)rn, (uint32_t)pos, (uint32_t)slot_id,
+                                                               false, rlast, false);
+                                pos += rn;
+                                offset += rn;
+                                if (rlast) {
+                                    tok = reinterpret_cast<const int32_t*>(impl_->d_out_ids.contents)[0];
+                                }
+                            }
+                            return tok;
+                        }
                         continue;
                     }
                     pp_slot_needs_replay[(size_t)slot_id] = false;
@@ -2122,6 +2223,19 @@ void MuseGlimmerModel::forward_logits(
                         (void)pp_replay_slot_pipeline_greedy(slot_id);
                         pos += n;
                         offset += n;
+                        if (pp_comm->is_failed_over()) {
+                            while (offset < T) {
+                                const int rn = std::min(max_batch_tokens, T - offset);
+                                std::memcpy(impl_->d_tokens.contents, h_tokens + offset, (size_t)rn * sizeof(int32_t));
+                                impl_->run_forward_single_slot(cfg, (uint32_t)rn, (uint32_t)pos, (uint32_t)slot_id,
+                                                               false, false, false);
+                                pos += rn;
+                                offset += rn;
+                            }
+                            h_logits.resize((size_t)cfg.vocab_size);
+                            std::memcpy(h_logits.data(), impl_->d_logits_f32.contents, (size_t)cfg.vocab_size * sizeof(float));
+                            return;
+                        }
                         continue;
                     }
                     pp_slot_needs_replay[(size_t)slot_id] = false;
@@ -2267,6 +2381,18 @@ int32_t MuseGlimmerModel::forward_and_sample_with_params(
                         (void)pp_replay_slot_pipeline_greedy(slot_id);
                         pos += n;
                         offset += n;
+                        if (pp_comm->is_failed_over()) {
+                            while (offset < T) {
+                                const int rn = std::min(max_batch_tokens, T - offset);
+                                std::memcpy(impl_->d_tokens.contents, h_tokens + offset, (size_t)rn * sizeof(int32_t));
+                                impl_->run_forward_single_slot(cfg, (uint32_t)rn, (uint32_t)pos, (uint32_t)slot_id,
+                                                               false, false, false);
+                                pos += rn;
+                                offset += rn;
+                            }
+                            const auto* lp = reinterpret_cast<const float*>(impl_->d_logits_f32.contents);
+                            return pp_sample_token(lp, cfg.vocab_size, sp, cfg.final_logit_softcapping);
+                        }
                         continue;
                     }
                     pp_slot_needs_replay[(size_t)slot_id] = false;
@@ -2351,8 +2477,14 @@ void MuseGlimmerModel::forward_batch_decode_greedy(
         return;
     }
     if (pp_comm && pp_cfg.role == PpRole::Head) {
+        const bool was_failed_over = pp_comm->is_failed_over();
         for (int b = 0; b < B; ++b) {
             pp_replay_slot_if_needed(h_slots[b], h_positions[b]);
+        }
+        if (!was_failed_over && pp_comm->is_failed_over()) {
+            for (int b = 0; b < B; ++b) {
+                pp_replay_slot_if_needed(h_slots[b], h_positions[b]);
+            }
         }
     }
     if (pp_comm && pp_cfg.role == PpRole::Head && !pp_comm->is_failed_over()) {
@@ -2469,8 +2601,14 @@ void MuseGlimmerModel::forward_batch_decode_logits(
         return;
     }
     if (pp_comm && pp_cfg.role == PpRole::Head) {
+        const bool was_failed_over = pp_comm->is_failed_over();
         for (int b = 0; b < B; ++b) {
             pp_replay_slot_if_needed(h_slots[b], h_positions[b]);
+        }
+        if (!was_failed_over && pp_comm->is_failed_over()) {
+            for (int b = 0; b < B; ++b) {
+                pp_replay_slot_if_needed(h_slots[b], h_positions[b]);
+            }
         }
     }
     if (pp_comm && pp_cfg.role == PpRole::Head && !pp_comm->is_failed_over()) {
@@ -2620,86 +2758,95 @@ void MuseGlimmerModel::forward_batch_decode_sampled(
             }
             for (int b = 0; b < B; ++b) {
                 pp_replay_slot_if_needed(h_slots[b], h_positions[b]);
-                pp_record_slot_tokens(h_slots[b], h_positions[b], h_tokens + b, 1);
             }
-            std::memcpy(impl_->d_tokens.contents, h_tokens, (size_t)B * sizeof(int32_t));
-            std::memcpy(impl_->d_slots.contents, h_slots, (size_t)B * sizeof(int32_t));
-            std::memcpy(impl_->d_positions.contents, h_positions, (size_t)B * sizeof(int32_t));
-            impl_->run_forward_batch_decode(cfg, (uint32_t)B, false, pp_layer_start, pp_layer_end, true, false);
-            const auto* act_ptr = reinterpret_cast<const uint16_t*>(impl_->d_hidden.contents);
-            PpBatchTokenReturnHeader th{};
-            std::vector<int32_t> toks;
-            bool ok = pp_comm->send_batch_activations(
-                          ++pp_req_seq, B, h_slots, h_positions, kPpActFlagTailSample, act_ptr, sp.data()) &&
-                      pp_comm->recv_batch_token_return(th, toks) &&
-                      th.batch_size == B && (int)toks.size() == B;
-            if (ok) {
-                std::memcpy(h_out_tokens, toks.data(), (size_t)B * sizeof(int32_t));
-                return;
+            if (pp_comm->is_failed_over()) {
+                for (int b = 0; b < B; ++b) {
+                    pp_replay_slot_if_needed(h_slots[b], h_positions[b]);
+                }
             }
-            PpDownstreamFailedHeader df{};
-            if (pp_comm->wait_for_downstream_failed(df) && try_pp_rebalance_on_head(df.failed_stage_rank)) {
-                if (!pp_comm->is_failed_over()) {
+            if (!pp_comm->is_failed_over()) {
+                for (int b = 0; b < B; ++b) {
+                    pp_record_slot_tokens(h_slots[b], h_positions[b], h_tokens + b, 1);
+                }
+                std::memcpy(impl_->d_tokens.contents, h_tokens, (size_t)B * sizeof(int32_t));
+                std::memcpy(impl_->d_slots.contents, h_slots, (size_t)B * sizeof(int32_t));
+                std::memcpy(impl_->d_positions.contents, h_positions, (size_t)B * sizeof(int32_t));
+                impl_->run_forward_batch_decode(cfg, (uint32_t)B, false, pp_layer_start, pp_layer_end, true, false);
+                const auto* act_ptr = reinterpret_cast<const uint16_t*>(impl_->d_hidden.contents);
+                PpBatchTokenReturnHeader th{};
+                std::vector<int32_t> toks;
+                bool ok = pp_comm->send_batch_activations(
+                              ++pp_req_seq, B, h_slots, h_positions, kPpActFlagTailSample, act_ptr, sp.data()) &&
+                          pp_comm->recv_batch_token_return(th, toks) &&
+                          th.batch_size == B && (int)toks.size() == B;
+                if (ok) {
+                    std::memcpy(h_out_tokens, toks.data(), (size_t)B * sizeof(int32_t));
+                    return;
+                }
+                PpDownstreamFailedHeader df{};
+                if (pp_comm->wait_for_downstream_failed(df) && try_pp_rebalance_on_head(df.failed_stage_rank)) {
+                    if (!pp_comm->is_failed_over()) {
+                        for (int b = 0; b < B; ++b) {
+                            h_out_tokens[b] = pp_replay_slot_pipeline_sampled(h_slots[b], sp[(size_t)b]);
+                        }
+                        return;
+                    }
                     for (int b = 0; b < B; ++b) {
-                        h_out_tokens[b] = pp_replay_slot_pipeline_sampled(h_slots[b], sp[(size_t)b]);
+                        const int sid = h_slots[b];
+                        pp_slot_needs_replay[(size_t)sid] = false;
+                        const auto& saved = pp_slot_history[(size_t)sid];
+                        int rpos = 0;
+                        while (rpos < (int)saved.size()) {
+                            const int rn = std::min(max_batch_tokens, (int)saved.size() - rpos);
+                            std::memcpy(impl_->d_tokens.contents, saved.data() + rpos, (size_t)rn * sizeof(int32_t));
+                            impl_->run_forward_single_slot(cfg, (uint32_t)rn, (uint32_t)rpos, (uint32_t)sid, false, false, false);
+                            rpos += rn;
+                        }
+                        const auto* lp = reinterpret_cast<const float*>(impl_->d_logits_f32.contents);
+                        h_out_tokens[b] = pp_sample_token(lp, cfg.vocab_size, sp[(size_t)b], cfg.final_logit_softcapping);
                     }
                     return;
                 }
-                for (int b = 0; b < B; ++b) {
-                    const int sid = h_slots[b];
-                    pp_slot_needs_replay[(size_t)sid] = false;
-                    const auto& saved = pp_slot_history[(size_t)sid];
-                    int rpos = 0;
-                    while (rpos < (int)saved.size()) {
-                        const int rn = std::min(max_batch_tokens, (int)saved.size() - rpos);
-                        std::memcpy(impl_->d_tokens.contents, saved.data() + rpos, (size_t)rn * sizeof(int32_t));
-                        impl_->run_forward_single_slot(cfg, (uint32_t)rn, (uint32_t)rpos, (uint32_t)sid, false, false, false);
-                        rpos += rn;
-                    }
-                    const auto* lp = reinterpret_cast<const float*>(impl_->d_logits_f32.contents);
-                    h_out_tokens[b] = pp_sample_token(lp, cfg.vocab_size, sp[(size_t)b], cfg.final_logit_softcapping);
-                }
-                return;
-            }
-            if (pp_cfg.local_fallback) {
-                fprintf(stderr, "[warpgrid-pp] downstream peer failed during batched decode; switching head to local fallback\n");
-                pp_comm->mark_failed_over();
-                std::vector<bool> in_batch(pp_slot_history.size(), false);
-                bool all_pos_zero = (pp_layer_end + 1 < cfg.num_hidden_layers);
-                for (int b = 0; b < B; ++b) {
-                    if (h_slots[b] >= 0 && h_slots[b] < (int)in_batch.size()) in_batch[(size_t)h_slots[b]] = true;
-                    if (h_positions[b] != 0) all_pos_zero = false;
-                }
-                for (int s = 0; s < (int)pp_slot_history.size(); ++s) {
-                    pp_slot_needs_replay[(size_t)s] = (!in_batch[(size_t)s] && !pp_slot_history[(size_t)s].empty());
-                }
-                if (all_pos_zero) {
-                    impl_->run_forward_batch_decode(cfg, (uint32_t)B, false,
-                                                    pp_layer_end + 1, cfg.num_hidden_layers - 1, false, true);
-                    const auto* lp = reinterpret_cast<const float*>(impl_->d_logits_f32.contents);
+                if (pp_cfg.local_fallback) {
+                    fprintf(stderr, "[warpgrid-pp] downstream peer failed during batched decode; switching head to local fallback\n");
+                    pp_comm->mark_failed_over();
+                    std::vector<bool> in_batch(pp_slot_history.size(), false);
+                    bool all_pos_zero = (pp_layer_end + 1 < cfg.num_hidden_layers);
                     for (int b = 0; b < B; ++b) {
-                        h_out_tokens[b] = pp_sample_token(
-                            lp + (size_t)b * (size_t)cfg.vocab_size, cfg.vocab_size, sp[(size_t)b], cfg.final_logit_softcapping);
+                        if (h_slots[b] >= 0 && h_slots[b] < (int)in_batch.size()) in_batch[(size_t)h_slots[b]] = true;
+                        if (h_positions[b] != 0) all_pos_zero = false;
+                    }
+                    for (int s = 0; s < (int)pp_slot_history.size(); ++s) {
+                        pp_slot_needs_replay[(size_t)s] = (!in_batch[(size_t)s] && !pp_slot_history[(size_t)s].empty());
+                    }
+                    if (all_pos_zero) {
+                        impl_->run_forward_batch_decode(cfg, (uint32_t)B, false,
+                                                        pp_layer_end + 1, cfg.num_hidden_layers - 1, false, true);
+                        const auto* lp = reinterpret_cast<const float*>(impl_->d_logits_f32.contents);
+                        for (int b = 0; b < B; ++b) {
+                            h_out_tokens[b] = pp_sample_token(
+                                lp + (size_t)b * (size_t)cfg.vocab_size, cfg.vocab_size, sp[(size_t)b], cfg.final_logit_softcapping);
+                        }
+                        return;
+                    }
+                    for (int b = 0; b < B; ++b) {
+                        const int sid = h_slots[b];
+                        std::vector<int32_t> saved = pp_slot_history[(size_t)sid];
+                        reset_cache(sid);
+                        int rpos = 0;
+                        while (rpos < (int)saved.size()) {
+                            const int rn = std::min(max_batch_tokens, (int)saved.size() - rpos);
+                            std::memcpy(impl_->d_tokens.contents, saved.data() + rpos, (size_t)rn * sizeof(int32_t));
+                            impl_->run_forward_single_slot(cfg, (uint32_t)rn, (uint32_t)rpos, (uint32_t)sid, false, false, false);
+                            rpos += rn;
+                        }
+                        const auto* lp = reinterpret_cast<const float*>(impl_->d_logits_f32.contents);
+                        h_out_tokens[b] = pp_sample_token(lp, cfg.vocab_size, sp[(size_t)b], cfg.final_logit_softcapping);
                     }
                     return;
                 }
-                for (int b = 0; b < B; ++b) {
-                    const int sid = h_slots[b];
-                    std::vector<int32_t> saved = pp_slot_history[(size_t)sid];
-                    reset_cache(sid);
-                    int rpos = 0;
-                    while (rpos < (int)saved.size()) {
-                        const int rn = std::min(max_batch_tokens, (int)saved.size() - rpos);
-                        std::memcpy(impl_->d_tokens.contents, saved.data() + rpos, (size_t)rn * sizeof(int32_t));
-                        impl_->run_forward_single_slot(cfg, (uint32_t)rn, (uint32_t)rpos, (uint32_t)sid, false, false, false);
-                        rpos += rn;
-                    }
-                    const auto* lp = reinterpret_cast<const float*>(impl_->d_logits_f32.contents);
-                    h_out_tokens[b] = pp_sample_token(lp, cfg.vocab_size, sp[(size_t)b], cfg.final_logit_softcapping);
-                }
-                return;
+                throw std::runtime_error("PP downstream batched tail-sample handoff failed");
             }
-            throw std::runtime_error("PP downstream batched tail-sample handoff failed");
         }
     }
     std::vector<float> logits_flat;

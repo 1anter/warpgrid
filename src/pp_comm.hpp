@@ -1276,6 +1276,31 @@ public:
         }
     }
 
+    bool local_fallback_enabled() const noexcept {
+        return cfg_.local_fallback;
+    }
+
+    bool try_local_fallback_after_replay_failure(int total_layers, int& out_layer_start, int& out_layer_end) {
+        if (cfg_.role != PpRole::Head || !cfg_.local_fallback || total_layers <= 0) {
+            return false;
+        }
+        mark_failed_over();
+        {
+            std::lock_guard<std::mutex> lk(peer_mu_);
+            cfg_.layer_start = 0;
+            cfg_.layer_end = total_layers - 1;
+            local_info_.layer_start = 0;
+            local_info_.layer_end = total_layers - 1;
+            if (local_info_.num_hidden_layers <= 0) {
+                local_info_.num_hidden_layers = total_layers;
+            }
+            local_info_.world_size = 1u;
+        }
+        out_layer_start = 0;
+        out_layer_end = total_layers - 1;
+        return true;
+    }
+
     void set_local_gpu_mem(uint64_t used_bytes, uint64_t total_bytes) {
         std::lock_guard<std::mutex> lk(peer_mu_);
         local_gpu_mem_used_bytes_ = used_bytes;

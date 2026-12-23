@@ -386,6 +386,7 @@ private:
     void reset_cache_kv_only(int slot_id);
     void pp_record_slot_tokens(int slot_id, int start_pos, const int32_t* toks, int n);
     void pp_apply_rebalanced_range(int new_ls, int new_le, bool promoted_to_tail);
+    void pp_enter_local_fallback_after_replay_failure(int active_slot_id);
     void pp_replay_slot_if_needed(int slot_id, int target_pos);
     int32_t pp_replay_slot_pipeline_greedy(int slot_id);
     void pp_replay_slot_pipeline_logits(int slot_id, std::vector<float>& h_logits);
