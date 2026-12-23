@@ -1382,10 +1382,12 @@ int32_t MuseGlimmerModel::forward_and_greedy_impl(const int32_t* h_tokens, int T
                 if (!pp_comm || !pp_comm->send_activations(++pp_req_seq, slot_id, pos, n, 0u, pp_act_buf.data()) ||
                     !pp_comm->recv_token_return(tr)) {
                     PpDownstreamFailedHeader df{};
-                    if (pp_comm && pp_comm->wait_for_downstream_failed(df) &&
-                        pp_comm->rebalance_surviving_stages(
-                            cfg.num_hidden_layers, pp_bytes_per_layer_, (int)df.failed_stage_rank,
-                            rebal_rng[0], rebal_rng[1])) {
+                    const bool got_df = pp_comm && pp_comm->wait_for_downstream_failed(df);
+                    const uint32_t dead_rank = got_df ? df.failed_stage_rank : 1u;
+                    const bool truncate_beyond = got_df && (df.surviving_stages <= df.failed_stage_rank);
+                    if (pp_comm && pp_comm->rebalance_surviving_stages(
+                            cfg.num_hidden_layers, pp_bytes_per_layer_, (int)dead_rank,
+                            rebal_rng[0], rebal_rng[1], truncate_beyond)) {
                         pp_status = pp_comm->is_failed_over() ? 1u : 3u;
                     } else {
                         pp_status = pp_cfg.local_fallback ? 1u : 2u;
@@ -1560,10 +1562,12 @@ int32_t MuseGlimmerModel::forward_and_sample_impl(
                     !pp_comm->send_activations(++pp_req_seq, slot_id, pos, n, flags, pp_act_buf.data(), is_last ? &sp : nullptr) ||
                     !pp_comm->recv_token_return(tr)) {
                     PpDownstreamFailedHeader df{};
-                    if (pp_comm && pp_comm->wait_for_downstream_failed(df) &&
-                        pp_comm->rebalance_surviving_stages(
-                            cfg.num_hidden_layers, pp_bytes_per_layer_, (int)df.failed_stage_rank,
-                            rebal_rng[0], rebal_rng[1])) {
+                    const bool got_df = pp_comm && pp_comm->wait_for_downstream_failed(df);
+                    const uint32_t dead_rank = got_df ? df.failed_stage_rank : 1u;
+                    const bool truncate_beyond = got_df && (df.surviving_stages <= df.failed_stage_rank);
+                    if (pp_comm && pp_comm->rebalance_surviving_stages(
+                            cfg.num_hidden_layers, pp_bytes_per_layer_, (int)dead_rank,
+                            rebal_rng[0], rebal_rng[1], truncate_beyond)) {
                         pp_status = pp_comm->is_failed_over() ? 1u : 3u;
                     } else {
                         pp_status = pp_cfg.local_fallback ? 1u : 2u;
@@ -1705,10 +1709,12 @@ void MuseGlimmerModel::forward_logits_impl(
                 }
                 if (!ok) {
                     PpDownstreamFailedHeader df{};
-                    if (pp_comm && pp_comm->wait_for_downstream_failed(df) &&
-                        pp_comm->rebalance_surviving_stages(
-                            cfg.num_hidden_layers, pp_bytes_per_layer_, (int)df.failed_stage_rank,
-                            rebal_rng[0], rebal_rng[1])) {
+                    const bool got_df = pp_comm && pp_comm->wait_for_downstream_failed(df);
+                    const uint32_t dead_rank = got_df ? df.failed_stage_rank : 1u;
+                    const bool truncate_beyond = got_df && (df.surviving_stages <= df.failed_stage_rank);
+                    if (pp_comm && pp_comm->rebalance_surviving_stages(
+                            cfg.num_hidden_layers, pp_bytes_per_layer_, (int)dead_rank,
+                            rebal_rng[0], rebal_rng[1], truncate_beyond)) {
                         pp_status = pp_comm->is_failed_over() ? 1u : 3u;
                     } else {
                         pp_status = pp_cfg.local_fallback ? 1u : 2u;
@@ -2050,10 +2056,12 @@ void MuseGlimmerModel::forward_batch_decode_greedy_impl(
                 std::memcpy(h_out_tokens, toks.data(), (size_t)B * sizeof(int32_t));
             } else if (!ok) {
                 PpDownstreamFailedHeader df{};
-                if (pp_comm && pp_comm->wait_for_downstream_failed(df) &&
-                    pp_comm->rebalance_surviving_stages(
-                        cfg.num_hidden_layers, pp_bytes_per_layer_, (int)df.failed_stage_rank,
-                        rebal_rng[0], rebal_rng[1])) {
+                const bool got_df = pp_comm && pp_comm->wait_for_downstream_failed(df);
+                const uint32_t dead_rank = got_df ? df.failed_stage_rank : 1u;
+                const bool truncate_beyond = got_df && (df.surviving_stages <= df.failed_stage_rank);
+                if (pp_comm && pp_comm->rebalance_surviving_stages(
+                        cfg.num_hidden_layers, pp_bytes_per_layer_, (int)dead_rank,
+                        rebal_rng[0], rebal_rng[1], truncate_beyond)) {
                     pp_status = pp_comm->is_failed_over() ? 1u : 3u;
                 } else {
                     pp_status = pp_cfg.local_fallback ? 1u : 2u;
@@ -2190,10 +2198,12 @@ void MuseGlimmerModel::forward_batch_decode_logits_impl(
                       h_logits_flat.size() == (size_t)B * (size_t)cfg.vocab_size;
             if (!ok) {
                 PpDownstreamFailedHeader df{};
-                if (pp_comm && pp_comm->wait_for_downstream_failed(df) &&
-                    pp_comm->rebalance_surviving_stages(
-                        cfg.num_hidden_layers, pp_bytes_per_layer_, (int)df.failed_stage_rank,
-                        rebal_rng[0], rebal_rng[1])) {
+                const bool got_df = pp_comm && pp_comm->wait_for_downstream_failed(df);
+                const uint32_t dead_rank = got_df ? df.failed_stage_rank : 1u;
+                const bool truncate_beyond = got_df && (df.surviving_stages <= df.failed_stage_rank);
+                if (pp_comm && pp_comm->rebalance_surviving_stages(
+                        cfg.num_hidden_layers, pp_bytes_per_layer_, (int)dead_rank,
+                        rebal_rng[0], rebal_rng[1], truncate_beyond)) {
                     pp_status = pp_comm->is_failed_over() ? 1u : 3u;
                 } else {
                     pp_status = pp_cfg.local_fallback ? 1u : 2u;
@@ -2444,10 +2454,12 @@ void MuseGlimmerModel::forward_batch_decode_tail_sampled_impl(
             std::memcpy(h_out_tokens, toks.data(), (size_t)B * sizeof(int32_t));
         } else if (!ok) {
             PpDownstreamFailedHeader df{};
-            if (pp_comm && pp_comm->wait_for_downstream_failed(df) &&
-                pp_comm->rebalance_surviving_stages(
-                    cfg.num_hidden_layers, pp_bytes_per_layer_, (int)df.failed_stage_rank,
-                    rebal_rng[0], rebal_rng[1])) {
+            const bool got_df = pp_comm && pp_comm->wait_for_downstream_failed(df);
+            const uint32_t dead_rank = got_df ? df.failed_stage_rank : 1u;
+            const bool truncate_beyond = got_df && (df.surviving_stages <= df.failed_stage_rank);
+            if (pp_comm && pp_comm->rebalance_surviving_stages(
+                    cfg.num_hidden_layers, pp_bytes_per_layer_, (int)dead_rank,
+                    rebal_rng[0], rebal_rng[1], truncate_beyond)) {
                 pp_status = pp_comm->is_failed_over() ? 1u : 3u;
             } else {
                 pp_status = pp_cfg.local_fallback ? 1u : 2u;
@@ -2596,13 +2608,24 @@ void MuseGlimmerModel::run_pp_worker_loop() {
     if (!pp_comm || (pp_cfg.role != PpRole::Worker && pp_cfg.role != PpRole::Tail)) return;
     fprintf(stderr, "[warpgrid-pp] MuseGlimmer CUDA %s ready on layers %d-%d\n",
             pp_role_name(pp_cfg.role), pp_layer_start, pp_layer_end);
+    auto reconnect_upstream = [&]() -> bool {
+        fprintf(stderr, "[warpgrid-pp] upstream connection lost on %s; waiting for bypassed upstream reconnection...\n",
+                pp_role_name(pp_cfg.role));
+        if (!pp_comm->accept_upstream_reconnection()) return false;
+        fprintf(stderr, "[warpgrid-pp] accepted bypassed upstream reconnection on %s\n",
+                pp_role_name(pp_cfg.role));
+        return true;
+    };
     auto handle_downstream_failure = [&](uint64_t failed_req_seq) -> bool {
         PpDownstreamFailedHeader df{};
         if (pp_comm->consume_downstream_failed(df)) {
             return pp_comm->send_downstream_failed(df.req_seq, df.failed_stage_rank, df.surviving_stages);
         }
-        pp_comm->close_downstream_on_failure();
         const uint32_t dead_rank = pp_comm->downstream_stage_rank();
+        if (pp_comm->bypass_direct_downstream_on_failure()) {
+            const uint32_t surviving = pp_comm->local_info().stage_rank + pp_comm->active_stage_count();
+            return pp_comm->send_downstream_failed(failed_req_seq, dead_rank, surviving);
+        }
         return pp_comm->send_downstream_failed(failed_req_seq, dead_rank, dead_rank);
     };
     for (;;) {
@@ -2616,7 +2639,8 @@ void MuseGlimmerModel::run_pp_worker_loop() {
         PpSamplingParams sp{};
         std::vector<PpAssignLayersHeader> assign_chain;
         if (!pp_comm->recv_next_upstream_message(mt, &ah, &act, &rst, &rb, &hb, &batch, -1, &sp, &assign_chain)) {
-            break;
+            if (!reconnect_upstream()) break;
+            continue;
         }
         if (mt == PpMsgType::PP_MSG_SHUTDOWN) {
             if (pp_cfg.role == PpRole::Worker) (void)pp_comm->send_shutdown();
@@ -2697,24 +2721,29 @@ void MuseGlimmerModel::run_pp_worker_loop() {
             forward_tokens_gpu(ah.T, ah.pos, ah.slot_id, false, all_logits, pp_layer_start, pp_layer_end, false, is_tail);
             if (is_tail) {
                 const int n_rows = all_logits ? ah.T : 1;
+                bool sent_ok = false;
                 if (want_logits) {
                     std::vector<float> h_logits((size_t)n_rows * (size_t)cfg.vocab_size);
                     MG_CHECK_CUDA(cudaMemcpyAsync(h_logits.data(), d_logits_f32, h_logits.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
                     MG_CHECK_CUDA(cudaStreamSynchronize(stream));
-                    if (!pp_comm->send_logits_return(ah.req_seq, ah.slot_id, n_rows, (uint32_t)cfg.vocab_size, h_logits.data())) break;
+                    sent_ok = pp_comm->send_logits_return(ah.req_seq, ah.slot_id, n_rows, (uint32_t)cfg.vocab_size, h_logits.data());
                 } else if (tail_sample) {
                     std::vector<float> h_logits((size_t)cfg.vocab_size);
                     MG_CHECK_CUDA(cudaMemcpyAsync(h_logits.data(), d_logits_f32, h_logits.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
                     MG_CHECK_CUDA(cudaStreamSynchronize(stream));
                     const int32_t tok = pp_sample_token(h_logits.data(), cfg.vocab_size, sp, cfg.final_logit_softcapping);
-                    if (!pp_comm->send_token_return(ah.req_seq, ah.slot_id, tok, ah.T)) break;
+                    sent_ok = pp_comm->send_token_return(ah.req_seq, ah.slot_id, tok, ah.T);
                 } else {
                     launch_mg_argmax_f32(d_logits_f32, n_rows, cfg.vocab_size, d_out_ids, stream);
                     std::vector<int32_t> toks((size_t)n_rows);
                     MG_CHECK_CUDA(cudaMemcpyAsync(toks.data(), d_out_ids, toks.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
                     MG_CHECK_CUDA(cudaStreamSynchronize(stream));
-                    if (!pp_comm->send_token_return(ah.req_seq, ah.slot_id, toks[0], ah.T,
-                                                    n_rows > 1 ? toks.data() : nullptr, n_rows)) break;
+                    sent_ok = pp_comm->send_token_return(ah.req_seq, ah.slot_id, toks[0], ah.T,
+                                                         n_rows > 1 ? toks.data() : nullptr, n_rows);
+                }
+                if (!sent_ok) {
+                    if (!reconnect_upstream()) break;
+                    continue;
                 }
             } else {
                 const size_t elems = (size_t)ah.T * (size_t)cfg.hidden_size;
@@ -2723,26 +2752,32 @@ void MuseGlimmerModel::run_pp_worker_loop() {
                 MG_CHECK_CUDA(cudaStreamSynchronize(stream));
                 if (!pp_comm->send_activations(ah.req_seq, ah.slot_id, ah.pos, ah.T, ah.flags, pp_act_buf.data(),
                                                tail_sample ? &sp : nullptr)) {
-                    if (!handle_downstream_failure(ah.req_seq)) break;
+                    if (!handle_downstream_failure(ah.req_seq) && !reconnect_upstream()) break;
                     continue;
                 }
                 if (want_logits) {
                     PpLogitsReturnHeader lh{};
                     std::vector<float> h_logits;
                     if (!pp_comm->recv_logits_return(lh, h_logits)) {
-                        if (!handle_downstream_failure(ah.req_seq)) break;
+                        if (!handle_downstream_failure(ah.req_seq) && !reconnect_upstream()) break;
                         continue;
                     }
-                    if (!pp_comm->send_logits_return(lh.req_seq, lh.slot_id, lh.num_rows, lh.vocab_size, h_logits.data())) break;
+                    if (!pp_comm->send_logits_return(lh.req_seq, lh.slot_id, lh.num_rows, lh.vocab_size, h_logits.data())) {
+                        if (!reconnect_upstream()) break;
+                        continue;
+                    }
                 } else {
                     PpTokenReturnMsg tr{};
                     std::vector<int32_t> extra;
                     if (!pp_comm->recv_token_return(tr, &extra)) {
-                        if (!handle_downstream_failure(ah.req_seq)) break;
+                        if (!handle_downstream_failure(ah.req_seq) && !reconnect_upstream()) break;
                         continue;
                     }
                     if (!pp_comm->send_token_return(tr.req_seq, tr.slot_id, tr.token_id, tr.accepted_len,
-                                                    extra.empty() ? nullptr : extra.data(), tr.num_tokens)) break;
+                                                    extra.empty() ? nullptr : extra.data(), tr.num_tokens)) {
+                        if (!reconnect_upstream()) break;
+                        continue;
+                    }
                 }
             }
         } else if (mt == PpMsgType::PP_MSG_BATCH_ACTIVATIONS) {
@@ -2784,11 +2819,12 @@ void MuseGlimmerModel::run_pp_worker_loop() {
             forward_batch_decode_gpu(nullptr, batch.slot_ids.data(), batch.positions.data(), B,
                                      is_tail && !want_logits && !tail_sample, pp_layer_start, pp_layer_end, false, is_tail);
             if (is_tail) {
+                bool sent_ok = false;
                 if (want_logits) {
                     std::vector<float> h_logits((size_t)B * (size_t)cfg.vocab_size);
                     MG_CHECK_CUDA(cudaMemcpyAsync(h_logits.data(), d_logits_f32, h_logits.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
                     MG_CHECK_CUDA(cudaStreamSynchronize(stream));
-                    if (!pp_comm->send_batch_logits_return(batch.hdr.req_seq, B, (uint32_t)cfg.vocab_size, h_logits.data())) break;
+                    sent_ok = pp_comm->send_batch_logits_return(batch.hdr.req_seq, B, (uint32_t)cfg.vocab_size, h_logits.data());
                 } else if (tail_sample) {
                     std::vector<float> h_logits((size_t)B * (size_t)cfg.vocab_size);
                     MG_CHECK_CUDA(cudaMemcpyAsync(h_logits.data(), d_logits_f32, h_logits.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
@@ -2799,12 +2835,16 @@ void MuseGlimmerModel::run_pp_worker_loop() {
                             h_logits.data() + (size_t)b * (size_t)cfg.vocab_size, cfg.vocab_size,
                             batch.sample_params[(size_t)b], cfg.final_logit_softcapping);
                     }
-                    if (!pp_comm->send_batch_token_return(batch.hdr.req_seq, B, toks.data())) break;
+                    sent_ok = pp_comm->send_batch_token_return(batch.hdr.req_seq, B, toks.data());
                 } else {
                     std::vector<int32_t> toks((size_t)B);
                     MG_CHECK_CUDA(cudaMemcpyAsync(toks.data(), d_out_ids, toks.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
                     MG_CHECK_CUDA(cudaStreamSynchronize(stream));
-                    if (!pp_comm->send_batch_token_return(batch.hdr.req_seq, B, toks.data())) break;
+                    sent_ok = pp_comm->send_batch_token_return(batch.hdr.req_seq, B, toks.data());
+                }
+                if (!sent_ok) {
+                    if (!reconnect_upstream()) break;
+                    continue;
                 }
             } else {
                 const size_t elems = (size_t)B * (size_t)cfg.hidden_size;
@@ -2814,25 +2854,31 @@ void MuseGlimmerModel::run_pp_worker_loop() {
                 if (!pp_comm->send_batch_activations(batch.hdr.req_seq, B, batch.slot_ids.data(),
                                                      batch.positions.data(), batch.hdr.flags, pp_act_buf.data(),
                                                      tail_sample ? batch.sample_params.data() : nullptr)) {
-                    if (!handle_downstream_failure(batch.hdr.req_seq)) break;
+                    if (!handle_downstream_failure(batch.hdr.req_seq) && !reconnect_upstream()) break;
                     continue;
                 }
                 if (want_logits) {
                     PpBatchLogitsReturnHeader lh{};
                     std::vector<float> h_logits;
                     if (!pp_comm->recv_batch_logits_return(lh, h_logits)) {
-                        if (!handle_downstream_failure(batch.hdr.req_seq)) break;
+                        if (!handle_downstream_failure(batch.hdr.req_seq) && !reconnect_upstream()) break;
                         continue;
                     }
-                    if (!pp_comm->send_batch_logits_return(lh.req_seq, lh.batch_size, lh.vocab_size, h_logits.data())) break;
+                    if (!pp_comm->send_batch_logits_return(lh.req_seq, lh.batch_size, lh.vocab_size, h_logits.data())) {
+                        if (!reconnect_upstream()) break;
+                        continue;
+                    }
                 } else {
                     PpBatchTokenReturnHeader th{};
                     std::vector<int32_t> toks;
                     if (!pp_comm->recv_batch_token_return(th, toks)) {
-                        if (!handle_downstream_failure(batch.hdr.req_seq)) break;
+                        if (!handle_downstream_failure(batch.hdr.req_seq) && !reconnect_upstream()) break;
                         continue;
                     }
-                    if (!pp_comm->send_batch_token_return(th.req_seq, th.batch_size, toks.data())) break;
+                    if (!pp_comm->send_batch_token_return(th.req_seq, th.batch_size, toks.data())) {
+                        if (!reconnect_upstream()) break;
+                        continue;
+                    }
                 }
             }
         }

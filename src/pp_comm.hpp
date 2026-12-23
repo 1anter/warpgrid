@@ -30,7 +30,7 @@
 namespace ink {
 
 constexpr uint32_t kPpMagic = 0x57475050u;
-constexpr uint16_t kPpProtocolVersion = 1u;
+constexpr uint16_t kPpProtocolVersion = 2u;
 
 constexpr uint32_t kPpActFlagWantLogits = 1u << 0;
 constexpr uint32_t kPpActFlagAllLogits = 1u << 1;
@@ -46,6 +46,7 @@ constexpr uint64_t kPpMaxPayloadBytes = 0x7FFFFFFFull;
 
 constexpr uint32_t kPpHandshakeFlagStandby = 1u << 4;
 constexpr uint32_t kPpHandshakeFlagAckChain = 1u << 5;
+constexpr uint32_t kPpHandshakeFlagRebalanceBypass = 1u << 6;
 constexpr uint32_t kPpHandshakeTpSizeShift = 8u;
 constexpr uint32_t kPpHandshakeTpSizeMask = 0xFFu;
 constexpr uint32_t kPpHandshakeTotalMemShift = 16u;
@@ -271,9 +272,11 @@ struct PpStageCapacityInfo {
     uint32_t flags = 0;
     uint64_t free_mem_bytes = 0;
     float bw_gbps = 0.0f;
-    uint32_t reserved = 0;
+    uint16_t listen_port = 0;
+    uint16_t reserved = 0;
+    char listen_host[256] = {};
 };
-static_assert(sizeof(PpStageCapacityInfo) == 32, "PpStageCapacityInfo must be 32 bytes");
+static_assert(sizeof(PpStageCapacityInfo) == 288, "PpStageCapacityInfo must be 288 bytes");
 
 struct PpNodeCapacity {
     uint64_t free_mem_bytes = 0;
@@ -859,7 +862,9 @@ inline PpHandshakeStatus validate_pp_adjacent_handshake(
          downstream.layer_end >= downstream.num_hidden_layers)) {
         return PpHandshakeStatus::InvalidRange;
     }
-    if (!up_standby && !dn_standby && downstream.layer_start != upstream.layer_end + 1) {
+    const bool bypass_rebalance =
+        ((upstream.flags | downstream.flags) & kPpHandshakeFlagRebalanceBypass) != 0u;
+    if (!up_standby && !dn_standby && !bypass_rebalance && downstream.layer_start != upstream.layer_end + 1) {
         return PpHandshakeStatus::LayerRangeOverlapOrGap;
     }
     return PpHandshakeStatus::Ok;
@@ -883,7 +888,13 @@ inline const char* pp_handshake_status_str(PpHandshakeStatus st) {
 class PpComm {
 public:
     explicit PpComm(const PpConfig& cfg) : cfg_(cfg) {}
-    ~PpComm() { close_all(); }
+    ~PpComm() {
+        if (cfg_.role == PpRole::Head && !is_failed_over() && !shutdown_sent_ &&
+            downstream_fd_ != kInvalidSocket) {
+            (void)send_shutdown();
+        }
+        close_all();
+    }
 
     PpComm(const PpComm&) = delete;
     PpComm& operator=(const PpComm&) = delete;
@@ -921,6 +932,57 @@ public:
         return downstream_peer_.known ? downstream_peer_.stage_rank : (local_info_.stage_rank + 1u);
     }
 
+    bool is_upstream_connected() const {
+        std::lock_guard<std::mutex> lk(peer_mu_);
+        return upstream_fd_ != kInvalidSocket && upstream_peer_.connected;
+    }
+
+    bool bypass_direct_downstream_on_failure() {
+        size_t dead_idx = static_cast<size_t>(-1);
+        size_t next_idx = static_cast<size_t>(-1);
+        std::string target_host;
+        int target_port = 0;
+        {
+            std::lock_guard<std::mutex> lk(peer_mu_);
+            for (size_t i = 0; i < downstream_chain_.size(); ++i) {
+                if (downstream_chain_[i].failed_over) continue;
+                if (dead_idx == static_cast<size_t>(-1)) {
+                    dead_idx = i;
+                } else {
+                    next_idx = i;
+                    target_host = downstream_chain_[i].dial_host;
+                    target_port = downstream_chain_[i].dial_port;
+                    break;
+                }
+            }
+        }
+        if (next_idx == static_cast<size_t>(-1) || target_host.empty() || target_port <= 0) {
+            close_downstream_on_failure();
+            return false;
+        }
+        if (!connect_downstream_bypass(target_host, target_port)) {
+            close_downstream_on_failure();
+            return false;
+        }
+        {
+            std::lock_guard<std::mutex> lk(peer_mu_);
+            if (dead_idx < downstream_chain_.size()) {
+                downstream_chain_[dead_idx].connected = false;
+                downstream_chain_[dead_idx].failed_over = true;
+                downstream_chain_[dead_idx].layer_start = 0;
+                downstream_chain_[dead_idx].layer_end = -1;
+            }
+            if (next_idx < downstream_chain_.size()) {
+                downstream_chain_[next_idx].connected = true;
+                downstream_chain_[next_idx].failed_over = false;
+                downstream_peer_ = downstream_chain_[next_idx];
+            }
+            cfg_.next_host = target_host;
+            cfg_.next_port = target_port;
+        }
+        return true;
+    }
+
     void close_downstream_on_failure() {
         close_downstream();
         std::lock_guard<std::mutex> lk(peer_mu_);
@@ -952,6 +1014,21 @@ public:
         out = last_downstream_failed_;
         has_downstream_failed_ = false;
         last_downstream_failed_ = PpDownstreamFailedHeader{};
+        if (cfg_.role != PpRole::Head && out.failed_stage_rank > local_info_.stage_rank) {
+            const bool truncate_beyond = (out.surviving_stages <= out.failed_stage_rank);
+            std::lock_guard<std::mutex> lk(peer_mu_);
+            for (auto& dc : downstream_chain_) {
+                if (dc.failed_over) continue;
+                const bool is_dead = (dc.stage_rank == out.failed_stage_rank) ||
+                                     (truncate_beyond && dc.stage_rank > out.failed_stage_rank);
+                if (is_dead) {
+                    dc.connected = false;
+                    dc.failed_over = true;
+                    dc.layer_start = 0;
+                    dc.layer_end = -1;
+                }
+            }
+        }
         return true;
     }
 
@@ -977,12 +1054,14 @@ public:
 
     bool rebalance_surviving_stages(
         int total_layers, uint64_t bytes_per_layer, int dead_stage_rank,
-        int& new_local_start, int& new_local_end) {
+        int& new_local_start, int& new_local_end, bool truncate_beyond_dead = false) {
         if (cfg_.role != PpRole::Head || total_layers <= 0 || dead_stage_rank < 1) {
             return false;
         }
         std::vector<PpNodeCapacity> surviving_nodes;
         std::vector<size_t> surviving_chain_indices;
+        std::string bypass_host;
+        int bypass_port = 0;
         {
             std::lock_guard<std::mutex> lk(peer_mu_);
             PpNodeCapacity head_cap{};
@@ -992,7 +1071,11 @@ public:
             surviving_nodes.push_back(head_cap);
             for (size_t i = 0; i < downstream_chain_.size(); ++i) {
                 const auto& dc = downstream_chain_[i];
-                if (dc.failed_over || dc.stage_rank >= static_cast<uint32_t>(dead_stage_rank)) {
+                if (dc.failed_over || dc.stage_rank == static_cast<uint32_t>(dead_stage_rank)) {
+                    continue;
+                }
+                if (truncate_beyond_dead && dead_stage_rank > 1 &&
+                    dc.stage_rank > static_cast<uint32_t>(dead_stage_rank)) {
                     continue;
                 }
                 PpNodeCapacity c{};
@@ -1001,6 +1084,10 @@ public:
                 c.tp_size = dc.tp_size;
                 surviving_nodes.push_back(c);
                 surviving_chain_indices.push_back(i);
+                if (dead_stage_rank == 1 && bypass_host.empty()) {
+                    bypass_host = dc.dial_host;
+                    bypass_port = dc.dial_port;
+                }
             }
         }
 
@@ -1027,7 +1114,11 @@ public:
             return true;
         }
 
-        if (downstream_fd_ == kInvalidSocket) return false;
+        if (dead_stage_rank == 1) {
+            if (bypass_host.empty() || bypass_port <= 0) return false;
+        } else if (downstream_fd_ == kInvalidSocket) {
+            return false;
+        }
 
         std::vector<PpLayerSlice> splits;
         try {
@@ -1068,6 +1159,12 @@ public:
             down_assigns.push_back(h);
         }
 
+        if (dead_stage_rank == 1) {
+            if (!connect_downstream_bypass(bypass_host, bypass_port)) {
+                return false;
+            }
+        }
+
         if (!send_assign_layers(down_assigns)) return false;
         std::vector<PpAssignLayersAckHeader> down_acks;
         if (!recv_assign_layers_ack_chain(down_acks) || down_acks.empty() ||
@@ -1083,6 +1180,18 @@ public:
             local_info_.layer_end = splits[0].layer_end;
             local_info_.world_size = new_world;
             local_info_.stage_rank = 0u;
+            for (auto& dc : downstream_chain_) {
+                if (dc.failed_over) continue;
+                const bool is_dead = (dc.stage_rank == static_cast<uint32_t>(dead_stage_rank)) ||
+                                     (truncate_beyond_dead && dead_stage_rank > 1 &&
+                                      dc.stage_rank > static_cast<uint32_t>(dead_stage_rank));
+                if (is_dead) {
+                    dc.connected = false;
+                    dc.failed_over = true;
+                    dc.layer_start = 0;
+                    dc.layer_end = -1;
+                }
+            }
             for (size_t k = 0; k < surviving_chain_indices.size() && k < down_assigns.size(); ++k) {
                 auto& dc = downstream_chain_[surviving_chain_indices[k]];
                 dc.stage_rank = down_assigns[k].stage_rank;
@@ -1095,24 +1204,12 @@ public:
                     dc.gpu_mem_total_bytes = down_acks[k].gpu_mem_total_bytes;
                 }
             }
-            for (auto& dc : downstream_chain_) {
-                if (dc.stage_rank >= static_cast<uint32_t>(dead_stage_rank)) {
-                    dc.connected = false;
-                    dc.failed_over = true;
-                    dc.layer_start = 0;
-                    dc.layer_end = -1;
-                }
-            }
             if (!surviving_chain_indices.empty()) {
                 const auto& first = downstream_chain_[surviving_chain_indices[0]];
-                downstream_peer_.stage_rank = first.stage_rank;
-                downstream_peer_.layer_start = first.layer_start;
-                downstream_peer_.layer_end = first.layer_end;
-                downstream_peer_.connected = true;
-                downstream_peer_.failed_over = false;
-                if (first.gpu_mem_total_bytes > 0u) {
-                    downstream_peer_.gpu_mem_used_bytes = first.gpu_mem_used_bytes;
-                    downstream_peer_.gpu_mem_total_bytes = first.gpu_mem_total_bytes;
+                downstream_peer_ = first;
+                if (dead_stage_rank == 1 && !first.dial_host.empty() && first.dial_port > 0) {
+                    cfg_.next_host = first.dial_host;
+                    cfg_.next_port = first.dial_port;
                 }
             }
         }
@@ -1174,23 +1271,27 @@ public:
                 if (upstream_peer_.stage_rank == 0u) upstream_peer_.layer_start = 0;
             }
             if (!promote_to_tail) {
-                for (size_t i = 0; i < downstream_chain_.size() && (i + 1u) < chain.size(); ++i) {
-                    downstream_chain_[i].stage_rank = chain[i + 1u].stage_rank;
-                    downstream_chain_[i].layer_start = chain[i + 1u].layer_start;
-                    downstream_chain_[i].layer_end = chain[i + 1u].layer_end;
-                    downstream_chain_[i].connected = true;
-                    downstream_chain_[i].failed_over = false;
-                }
-                for (size_t i = chain.size() - 1u; i < downstream_chain_.size(); ++i) {
-                    downstream_chain_[i].connected = false;
-                    downstream_chain_[i].failed_over = true;
-                    downstream_chain_[i].layer_start = 0;
-                    downstream_chain_[i].layer_end = -1;
-                }
-                if (!downstream_chain_.empty() && chain.size() > 1u) {
-                    downstream_peer_.stage_rank = chain[1].stage_rank;
-                    downstream_peer_.layer_start = chain[1].layer_start;
-                    downstream_peer_.layer_end = chain[1].layer_end;
+                size_t assign_idx = 1u;
+                for (auto& dc : downstream_chain_) {
+                    if (dc.failed_over) continue;
+                    if (assign_idx < chain.size()) {
+                        dc.stage_rank = chain[assign_idx].stage_rank;
+                        dc.layer_start = chain[assign_idx].layer_start;
+                        dc.layer_end = chain[assign_idx].layer_end;
+                        dc.connected = true;
+                        dc.failed_over = false;
+                        if (assign_idx == 1u) {
+                            downstream_peer_.stage_rank = dc.stage_rank;
+                            downstream_peer_.layer_start = dc.layer_start;
+                            downstream_peer_.layer_end = dc.layer_end;
+                        }
+                        ++assign_idx;
+                    } else {
+                        dc.connected = false;
+                        dc.failed_over = true;
+                        dc.layer_start = 0;
+                        dc.layer_end = -1;
+                    }
                 }
             }
         }
@@ -1413,6 +1514,7 @@ public:
         snap.nodes.push_back(std::move(local_node));
 
         if (!down_chain.empty()) {
+            bool assigned_direct_bytes = false;
             for (size_t idx = 0; idx < down_chain.size(); ++idx) {
                 const auto& dc = down_chain[idx];
                 PpStageTelemetryNode dn;
@@ -1444,9 +1546,10 @@ public:
                 dn.gpu_mem_used_bytes = dc.gpu_mem_used_bytes;
                 dn.gpu_mem_total_bytes = dc.gpu_mem_total_bytes;
                 dn.handoffs = handoffs;
-                if (idx == 0) {
+                if (!stage_failed && !assigned_direct_bytes) {
                     dn.bytes_tx = bytes_rx;
                     dn.bytes_rx = bytes_tx;
+                    assigned_direct_bytes = true;
                 }
                 dn.rtt_ema_ms = rtt_ema;
                 dn.fallbacks = fallbacks;
@@ -1633,118 +1736,23 @@ public:
             }
             local_info_.flags |= kPpHandshakeFlagAckChain;
         }
+        std::string err;
+        if (!accept_upstream_impl(std::max(100, cfg_.timeout_ms * 6), err)) {
+            throw std::runtime_error(err.empty() ? "PpComm: accept_upstream failed" : err);
+        }
+    }
 
-        const auto deadline = std::chrono::steady_clock::now() +
-                              std::chrono::milliseconds(std::max(100, cfg_.timeout_ms * 6));
-        while (true) {
-            int rem_ms = remaining_ms(deadline);
-            if (rem_ms <= 0) {
-                telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
-                throw std::runtime_error("PpComm: timed out waiting for upstream peer");
-            }
-            if (!wait_fd(listen_fd_, false, rem_ms)) continue;
-            socket_t fd = ::accept(listen_fd_, nullptr, nullptr);
-            if (fd == kInvalidSocket) {
-#ifndef _WIN32
-                if (errno == EINTR) continue;
-#endif
-                telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
-                throw std::runtime_error("PpComm: accept() failed");
-            }
-            set_socket_opts(fd);
-            upstream_fd_ = fd;
-            break;
-        }
-
-        PpFrameHeader fh{};
-        if (!recv_exact_timeout(upstream_fd_, &fh, sizeof(fh), cfg_.timeout_ms) ||
-            fh.magic != kPpMagic || fh.version != kPpProtocolVersion ||
-            fh.msg_type != (uint16_t)PpMsgType::PP_MSG_HANDSHAKE ||
-            fh.payload_bytes != sizeof(PpHandshakeInfo)) {
-            telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
-            close_upstream();
-            throw std::runtime_error("PpComm: invalid upstream handshake frame");
-        }
-        PpHandshakeInfo up_hs{};
-        if (!recv_exact_timeout(upstream_fd_, &up_hs, sizeof(up_hs), cfg_.timeout_ms)) {
-            telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
-            close_upstream();
-            throw std::runtime_error("PpComm: failed reading upstream handshake payload");
-        }
-
-        PpHandshakeStatus st = validate_pp_adjacent_handshake(up_hs, local_info_);
-        if (st == PpHandshakeStatus::Ok && cfg_.role != PpRole::Head) {
-            std::lock_guard<std::mutex> lk(peer_mu_);
-            local_info_.stage_rank = static_cast<uint16_t>(up_hs.stage_rank + 1u);
-            for (size_t i = 0; i < downstream_chain_.size(); ++i) {
-                downstream_chain_[i].stage_rank = static_cast<uint32_t>(local_info_.stage_rank + 1u + i);
-            }
-            if (!downstream_chain_.empty()) {
-                downstream_peer_.stage_rank = downstream_chain_[0].stage_rank;
-            }
-        }
-        PpHandshakeAck ack{};
-        ack.status = (uint32_t)st;
-        ack.peer_layer_start = local_info_.layer_start;
-        ack.peer_layer_end = local_info_.layer_end;
-        ack.peer_stage_rank = local_info_.stage_rank;
-        ack.peer_free_mem_bytes = local_info_.free_mem_bytes;
-        ack.peer_bw_gbps = local_info_.bw_gbps;
-        ack.reserved = local_info_.flags;
-
-        std::vector<PpStageCapacityInfo> relay_caps;
-        if (st == PpHandshakeStatus::Ok) {
-            std::lock_guard<std::mutex> lk(peer_mu_);
-            for (const auto& dc : downstream_chain_) {
-                PpStageCapacityInfo ci{};
-                ci.stage_rank = dc.stage_rank;
-                ci.layer_start = dc.layer_start;
-                ci.layer_end = dc.layer_end;
-                ci.flags = dc.flags;
-                ci.free_mem_bytes = dc.free_mem_bytes;
-                ci.bw_gbps = dc.bw_gbps;
-                relay_caps.push_back(ci);
-            }
-        }
-        if (relay_caps.empty()) {
-            (void)send_frame(upstream_fd_, PpMsgType::PP_MSG_HANDSHAKE_ACK, &ack, sizeof(ack), cfg_.timeout_ms);
-        } else {
-            const size_t extra_bytes = relay_caps.size() * sizeof(PpStageCapacityInfo);
-            std::vector<uint8_t> pkt(sizeof(ack) + extra_bytes);
-            std::memcpy(pkt.data(), &ack, sizeof(ack));
-            std::memcpy(pkt.data() + sizeof(ack), relay_caps.data(), extra_bytes);
-            (void)send_frame(upstream_fd_, PpMsgType::PP_MSG_HANDSHAKE_ACK, pkt.data(),
-                             static_cast<uint32_t>(pkt.size()), cfg_.timeout_ms);
-        }
-
-        if (st != PpHandshakeStatus::Ok) {
-            telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
-            close_upstream();
-            throw std::runtime_error(std::string("PpComm: upstream handshake rejected: ") +
-                                     pp_handshake_status_str(st));
-        }
-        peer_upstream_free_mem_ = up_hs.free_mem_bytes;
-        peer_upstream_bw_gbps_ = up_hs.bw_gbps;
+    bool accept_upstream_reconnection(int wait_timeout_ms = -1) {
+        close_upstream();
         {
-            std::string ep = format_peer_endpoint(upstream_fd_);
             std::lock_guard<std::mutex> lk(peer_mu_);
-            upstream_peer_.known = true;
-            upstream_peer_.connected = true;
-            upstream_peer_.stage_rank = up_hs.stage_rank;
-            upstream_peer_.layer_start = up_hs.layer_start;
-            upstream_peer_.layer_end = up_hs.layer_end;
-            upstream_peer_.backend = pp_backend_from_flags(up_hs.flags);
-            upstream_peer_.tp_size = pp_handshake_tp_size(up_hs.flags);
-            upstream_peer_.flags = up_hs.flags;
-            upstream_peer_.free_mem_bytes = up_hs.free_mem_bytes;
-            compute_mem_from_capacity(
-                pp_handshake_total_mem_bytes(up_hs.flags),
-                up_hs.free_mem_bytes,
-                upstream_peer_.gpu_mem_used_bytes,
-                upstream_peer_.gpu_mem_total_bytes);
-            upstream_peer_.bw_gbps = up_hs.bw_gbps;
-            upstream_peer_.endpoint = ep.empty() ? "upstream" : std::move(ep);
+            upstream_peer_.connected = false;
         }
+        if (listen_fd_ == kInvalidSocket) {
+            return false;
+        }
+        std::string err;
+        return accept_upstream_impl(wait_timeout_ms, err);
     }
 
     void connect_downstream(const PpHandshakeInfo& local_hs) {
@@ -1777,6 +1785,7 @@ public:
         }
         set_socket_opts(fd);
         downstream_fd_ = fd;
+        shutdown_sent_ = false;
 
         if (!send_frame(downstream_fd_, PpMsgType::PP_MSG_HANDSHAKE, &local_info_, sizeof(local_info_), cfg_.timeout_ms)) {
             telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
@@ -1841,6 +1850,8 @@ public:
                 downstream_peer_.gpu_mem_used_bytes,
                 downstream_peer_.gpu_mem_total_bytes);
             downstream_peer_.bw_gbps = ack.peer_bw_gbps;
+            downstream_peer_.dial_host = cfg_.next_host;
+            downstream_peer_.dial_port = cfg_.next_port;
             downstream_peer_.endpoint = cfg_.next_host + ":" + std::to_string(cfg_.next_port);
 
             downstream_chain_.clear();
@@ -1862,7 +1873,14 @@ public:
                     pi.gpu_mem_used_bytes,
                     pi.gpu_mem_total_bytes);
                 pi.bw_gbps = ci.bw_gbps;
-                pi.endpoint = "downstream";
+                const size_t host_len = ::strnlen(ci.listen_host, sizeof(ci.listen_host));
+                if (host_len > 0u && ci.listen_port > 0u) {
+                    pi.dial_host.assign(ci.listen_host, host_len);
+                    pi.dial_port = static_cast<int>(ci.listen_port);
+                    pi.endpoint = pi.dial_host + ":" + std::to_string(pi.dial_port);
+                } else {
+                    pi.endpoint = "downstream";
+                }
                 downstream_chain_.push_back(std::move(pi));
             }
             for (size_t i = 0; i < downstream_chain_.size(); ++i) {
@@ -2656,7 +2674,9 @@ public:
                 }
                 reports.push_back(local_rep);
                 for (const auto& dc : downstream_chain_) {
-                    reports.push_back(PpStageMemReport{dc.gpu_mem_used_bytes, dc.gpu_mem_total_bytes});
+                    if (!dc.failed_over) {
+                        reports.push_back(PpStageMemReport{dc.gpu_mem_used_bytes, dc.gpu_mem_total_bytes});
+                    }
                 }
             }
         }
@@ -2673,6 +2693,7 @@ public:
 
     bool send_shutdown() {
         if (downstream_fd_ == kInvalidSocket) return false;
+        shutdown_sent_ = true;
         return send_frame(downstream_fd_, PpMsgType::PP_MSG_SHUTDOWN, nullptr, 0, cfg_.timeout_ms);
     }
 
@@ -2702,7 +2723,12 @@ public:
         if (upstream_fd_ == kInvalidSocket) return false;
         PpFrameHeader fh{};
         const int first_tmo = (wait_timeout_ms > 0) ? wait_timeout_ms : 0;
+        if (first_tmo > 0 && !wait_fd(upstream_fd_, false, first_tmo)) {
+            return false;
+        }
         if (!recv_exact_timeout(upstream_fd_, &fh, sizeof(fh), first_tmo)) {
+            std::lock_guard<std::mutex> lk(peer_mu_);
+            upstream_peer_.connected = false;
             return false;
         }
         if (fh.magic != kPpMagic || fh.version != kPpProtocolVersion) {
@@ -2926,8 +2952,229 @@ private:
         uint64_t gpu_mem_used_bytes = 0;
         uint64_t gpu_mem_total_bytes = 0;
         float bw_gbps = 0.0f;
+        std::string dial_host;
+        int dial_port = 0;
         std::string endpoint;
     };
+
+    bool accept_upstream_impl(int wait_timeout_ms, std::string& err_out) {
+        const bool has_deadline = (wait_timeout_ms > 0);
+        const auto deadline = std::chrono::steady_clock::now() +
+                              std::chrono::milliseconds(std::max(1, wait_timeout_ms));
+        while (true) {
+            int poll_ms = -1;
+            if (has_deadline) {
+                poll_ms = remaining_ms(deadline);
+                if (poll_ms <= 0) {
+                    telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+                    err_out = "PpComm: timed out waiting for upstream peer";
+                    return false;
+                }
+            }
+            if (!wait_fd(listen_fd_, false, poll_ms)) {
+                if (!has_deadline) {
+                    err_out = "PpComm: listener closed while waiting for upstream peer";
+                    return false;
+                }
+                continue;
+            }
+            socket_t fd = ::accept(listen_fd_, nullptr, nullptr);
+            if (fd == kInvalidSocket) {
+#ifndef _WIN32
+                if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+#endif
+                telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+                err_out = "PpComm: accept() failed";
+                return false;
+            }
+            set_socket_opts(fd);
+            upstream_fd_ = fd;
+            break;
+        }
+
+        PpFrameHeader fh{};
+        if (!recv_exact_timeout(upstream_fd_, &fh, sizeof(fh), cfg_.timeout_ms) ||
+            fh.magic != kPpMagic || fh.version != kPpProtocolVersion ||
+            fh.msg_type != (uint16_t)PpMsgType::PP_MSG_HANDSHAKE ||
+            fh.payload_bytes != sizeof(PpHandshakeInfo)) {
+            telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+            close_upstream();
+            err_out = "PpComm: invalid upstream handshake frame";
+            return false;
+        }
+        PpHandshakeInfo up_hs{};
+        if (!recv_exact_timeout(upstream_fd_, &up_hs, sizeof(up_hs), cfg_.timeout_ms)) {
+            telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+            close_upstream();
+            err_out = "PpComm: failed reading upstream handshake payload";
+            return false;
+        }
+
+        PpHandshakeInfo local_copy{};
+        {
+            std::lock_guard<std::mutex> lk(peer_mu_);
+            local_copy = local_info_;
+        }
+        PpHandshakeStatus st = validate_pp_adjacent_handshake(up_hs, local_copy);
+        if (st == PpHandshakeStatus::Ok && cfg_.role != PpRole::Head) {
+            std::lock_guard<std::mutex> lk(peer_mu_);
+            local_info_.stage_rank = static_cast<uint16_t>(up_hs.stage_rank + 1u);
+            uint32_t next_rank = static_cast<uint32_t>(local_info_.stage_rank + 1u);
+            bool set_direct = false;
+            for (auto& dc : downstream_chain_) {
+                if (dc.failed_over) continue;
+                dc.stage_rank = next_rank++;
+                if (!set_direct) {
+                    downstream_peer_.stage_rank = dc.stage_rank;
+                    set_direct = true;
+                }
+            }
+            local_copy = local_info_;
+        }
+        PpHandshakeAck ack{};
+        ack.status = (uint32_t)st;
+        ack.peer_layer_start = local_copy.layer_start;
+        ack.peer_layer_end = local_copy.layer_end;
+        ack.peer_stage_rank = local_copy.stage_rank;
+        ack.peer_free_mem_bytes = local_copy.free_mem_bytes;
+        ack.peer_bw_gbps = local_copy.bw_gbps;
+        ack.reserved = local_copy.flags;
+
+        std::vector<PpStageCapacityInfo> relay_caps;
+        if (st == PpHandshakeStatus::Ok) {
+            std::lock_guard<std::mutex> lk(peer_mu_);
+            for (const auto& dc : downstream_chain_) {
+                if (dc.failed_over) continue;
+                PpStageCapacityInfo ci{};
+                ci.stage_rank = dc.stage_rank;
+                ci.layer_start = dc.layer_start;
+                ci.layer_end = dc.layer_end;
+                ci.flags = dc.flags;
+                ci.free_mem_bytes = dc.free_mem_bytes;
+                ci.bw_gbps = dc.bw_gbps;
+                if (!dc.dial_host.empty() && dc.dial_host.size() < sizeof(ci.listen_host) &&
+                    dc.dial_port > 0 && dc.dial_port <= 65535) {
+                    std::memcpy(ci.listen_host, dc.dial_host.data(), dc.dial_host.size());
+                    ci.listen_host[dc.dial_host.size()] = '\0';
+                    ci.listen_port = static_cast<uint16_t>(dc.dial_port);
+                }
+                relay_caps.push_back(ci);
+            }
+        }
+        if (relay_caps.empty()) {
+            (void)send_frame(upstream_fd_, PpMsgType::PP_MSG_HANDSHAKE_ACK, &ack, sizeof(ack), cfg_.timeout_ms);
+        } else {
+            const size_t extra_bytes = relay_caps.size() * sizeof(PpStageCapacityInfo);
+            std::vector<uint8_t> pkt(sizeof(ack) + extra_bytes);
+            std::memcpy(pkt.data(), &ack, sizeof(ack));
+            std::memcpy(pkt.data() + sizeof(ack), relay_caps.data(), extra_bytes);
+            (void)send_frame(upstream_fd_, PpMsgType::PP_MSG_HANDSHAKE_ACK, pkt.data(),
+                             static_cast<uint32_t>(pkt.size()), cfg_.timeout_ms);
+        }
+
+        if (st != PpHandshakeStatus::Ok) {
+            telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+            close_upstream();
+            err_out = std::string("PpComm: upstream handshake rejected: ") + pp_handshake_status_str(st);
+            return false;
+        }
+        peer_upstream_free_mem_ = up_hs.free_mem_bytes;
+        peer_upstream_bw_gbps_ = up_hs.bw_gbps;
+        {
+            std::string ep = format_peer_endpoint(upstream_fd_);
+            std::lock_guard<std::mutex> lk(peer_mu_);
+            upstream_peer_.known = true;
+            upstream_peer_.connected = true;
+            upstream_peer_.stage_rank = up_hs.stage_rank;
+            upstream_peer_.layer_start = up_hs.layer_start;
+            upstream_peer_.layer_end = up_hs.layer_end;
+            upstream_peer_.backend = pp_backend_from_flags(up_hs.flags);
+            upstream_peer_.tp_size = pp_handshake_tp_size(up_hs.flags);
+            upstream_peer_.flags = up_hs.flags & ~kPpHandshakeFlagRebalanceBypass;
+            upstream_peer_.free_mem_bytes = up_hs.free_mem_bytes;
+            compute_mem_from_capacity(
+                pp_handshake_total_mem_bytes(up_hs.flags),
+                up_hs.free_mem_bytes,
+                upstream_peer_.gpu_mem_used_bytes,
+                upstream_peer_.gpu_mem_total_bytes);
+            upstream_peer_.bw_gbps = up_hs.bw_gbps;
+            upstream_peer_.endpoint = ep.empty() ? "upstream" : std::move(ep);
+        }
+        return true;
+    }
+
+    bool connect_downstream_bypass(const std::string& host, int port) {
+#ifdef _WIN32
+        ink::win32::ensure_winsock();
+#endif
+        close_downstream();
+        PpHandshakeInfo hs{};
+        {
+            std::lock_guard<std::mutex> lk(peer_mu_);
+            hs = local_info_;
+            hs.magic = kPpMagic;
+            hs.protocol_version = kPpProtocolVersion;
+            if ((hs.flags & 0xFu) == 0u) {
+                hs.flags |= static_cast<uint32_t>(pp_detect_local_backend());
+            }
+            hs.flags |= kPpHandshakeFlagAckChain | kPpHandshakeFlagRebalanceBypass;
+        }
+        const auto deadline = std::chrono::steady_clock::now() +
+                              std::chrono::milliseconds(std::max(100, cfg_.timeout_ms));
+        socket_t fd = kInvalidSocket;
+        while (true) {
+            fd = try_connect_once(host, port);
+            if (fd != kInvalidSocket) break;
+            if (remaining_ms(deadline) <= 0) {
+                telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        set_socket_opts(fd);
+        downstream_fd_ = fd;
+        shutdown_sent_ = false;
+
+        if (!send_frame(downstream_fd_, PpMsgType::PP_MSG_HANDSHAKE, &hs, sizeof(hs), cfg_.timeout_ms)) {
+            telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+            close_downstream();
+            return false;
+        }
+        PpFrameHeader fh{};
+        if (!recv_exact_timeout(downstream_fd_, &fh, sizeof(fh), cfg_.timeout_ms) ||
+            fh.magic != kPpMagic || fh.version != kPpProtocolVersion ||
+            fh.msg_type != (uint16_t)PpMsgType::PP_MSG_HANDSHAKE_ACK ||
+            fh.payload_bytes < sizeof(PpHandshakeAck) ||
+            ((fh.payload_bytes - sizeof(PpHandshakeAck)) % sizeof(PpStageCapacityInfo)) != 0u) {
+            telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+            close_downstream();
+            return false;
+        }
+        PpHandshakeAck ack{};
+        if (!recv_exact_timeout(downstream_fd_, &ack, sizeof(ack), cfg_.timeout_ms)) {
+            telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+            close_downstream();
+            return false;
+        }
+        const size_t extra_count = (fh.payload_bytes - sizeof(PpHandshakeAck)) / sizeof(PpStageCapacityInfo);
+        if (extra_count > 0u) {
+            std::vector<PpStageCapacityInfo> extra_caps(extra_count);
+            if (!recv_exact_timeout(downstream_fd_, extra_caps.data(),
+                                    extra_count * sizeof(PpStageCapacityInfo), cfg_.timeout_ms)) {
+                telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+                close_downstream();
+                return false;
+            }
+        }
+        if (ack.status != (uint32_t)PpHandshakeStatus::Ok) {
+            telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+            close_downstream();
+            return false;
+        }
+        peer_downstream_free_mem_ = ack.peer_free_mem_bytes;
+        peer_downstream_bw_gbps_ = ack.peer_bw_gbps;
+        return true;
+    }
 
     int32_t infer_total_layers_locked() const {
         if (local_info_.num_hidden_layers > 0) {
@@ -2956,11 +3203,15 @@ private:
     }
 
     void apply_downstream_mem_acks_locked(const std::vector<PpAssignLayersAckHeader>& acks) {
-        for (size_t i = 0; i < acks.size() && i < downstream_chain_.size(); ++i) {
-            if (acks[i].gpu_mem_total_bytes > 0u) {
-                downstream_chain_[i].gpu_mem_used_bytes = acks[i].gpu_mem_used_bytes;
-                downstream_chain_[i].gpu_mem_total_bytes = acks[i].gpu_mem_total_bytes;
+        size_t ack_idx = 0u;
+        for (auto& dc : downstream_chain_) {
+            if (dc.failed_over) continue;
+            if (ack_idx >= acks.size()) break;
+            if (acks[ack_idx].gpu_mem_total_bytes > 0u) {
+                dc.gpu_mem_used_bytes = acks[ack_idx].gpu_mem_used_bytes;
+                dc.gpu_mem_total_bytes = acks[ack_idx].gpu_mem_total_bytes;
             }
+            ++ack_idx;
         }
         if (!acks.empty() && acks[0].gpu_mem_total_bytes > 0u) {
             downstream_peer_.gpu_mem_used_bytes = acks[0].gpu_mem_used_bytes;
@@ -2969,11 +3220,15 @@ private:
     }
 
     void apply_downstream_mem_reports_locked(const std::vector<PpStageMemReport>& reports) {
-        for (size_t i = 0; i < reports.size() && i < downstream_chain_.size(); ++i) {
-            if (reports[i].gpu_mem_total_bytes > 0u) {
-                downstream_chain_[i].gpu_mem_used_bytes = reports[i].gpu_mem_used_bytes;
-                downstream_chain_[i].gpu_mem_total_bytes = reports[i].gpu_mem_total_bytes;
+        size_t rep_idx = 0u;
+        for (auto& dc : downstream_chain_) {
+            if (dc.failed_over) continue;
+            if (rep_idx >= reports.size()) break;
+            if (reports[rep_idx].gpu_mem_total_bytes > 0u) {
+                dc.gpu_mem_used_bytes = reports[rep_idx].gpu_mem_used_bytes;
+                dc.gpu_mem_total_bytes = reports[rep_idx].gpu_mem_total_bytes;
             }
+            ++rep_idx;
         }
         if (!reports.empty() && reports[0].gpu_mem_total_bytes > 0u) {
             downstream_peer_.gpu_mem_used_bytes = reports[0].gpu_mem_used_bytes;
@@ -2988,6 +3243,7 @@ private:
     std::atomic<uint64_t> errors_baseline_{0};
     std::atomic<uint64_t> last_act_send_ns_{0};
     bool has_downstream_failed_ = false;
+    bool shutdown_sent_ = false;
     PpDownstreamFailedHeader last_downstream_failed_{};
     mutable std::mutex peer_mu_;
     PeerStageInfo upstream_peer_{};
