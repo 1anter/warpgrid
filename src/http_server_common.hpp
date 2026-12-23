@@ -550,6 +550,28 @@ public:
         return send_all(fd, "data: " + chunk_json + "\n\n");
     }
 
+    static bool send_sse_tool_call_delta(socket_t fd, const std::string& served_name,
+                                         size_t index, const std::string& id,
+                                         const std::string& name,
+                                         const std::string& args_delta) {
+        std::string tc_json = "{\"index\":" + std::to_string(index);
+        if (!id.empty()) {
+            tc_json += ",\"id\":" + json::escape_str(id) + ",\"type\":\"function\"";
+        }
+        tc_json += ",\"function\":{";
+        bool need_comma = false;
+        if (!name.empty()) {
+            tc_json += "\"name\":" + json::escape_str(name);
+            need_comma = true;
+        }
+        if (need_comma) tc_json += ",";
+        tc_json += "\"arguments\":" + json::escape_str(args_delta) + "}}";
+        std::string chunk_json = "{\"id\":\"chatcmpl-warpgrid\",\"object\":\"chat.completion.chunk\",\"model\":"
+            + json::escape_str(served_name) + ",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":["
+            + tc_json + "]},\"finish_reason\":null}]}";
+        return send_all(fd, "data: " + chunk_json + "\n\n");
+    }
+
     static bool send_sse_done(socket_t fd, const std::string& served_name,
                               const std::string& finish_reason,
                               int prompt_len, int completion_tokens, int cached_tokens,
@@ -1242,6 +1264,13 @@ struct SseDeltaEmitter {
         if (!stream) return true;
         last_write = std::chrono::steady_clock::now();
         return HttpServerBase::send_sse_tool_call(fd, served_name, tc, index);
+    }
+
+    bool send_tool_call_delta(size_t index, const std::string& id,
+                              const std::string& name, const std::string& args_delta) {
+        if (!stream) return true;
+        last_write = std::chrono::steady_clock::now();
+        return HttpServerBase::send_sse_tool_call_delta(fd, served_name, index, id, name, args_delta);
     }
 
     bool maybe_keepalive() {

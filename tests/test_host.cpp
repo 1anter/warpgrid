@@ -17630,6 +17630,69 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(p_none.find("### Available Tool Schemas") == std::string::npos);
         EXPECT_TRUE(p_none.find(directive) == std::string::npos);
     });
+    run_test("test_deepseek_dsml_stream_parser", []() {
+        auto run_case = [](const std::string& input, size_t chunk_sz,
+                           const std::vector<std::string>& allowed,
+                           const std::vector<std::pair<std::string, std::string>>& expected,
+                           size_t min_frags) {
+            struct Ev { std::string kind; size_t idx; std::string text; };
+            std::vector<Ev> evs;
+            std::vector<std::pair<std::string, std::string>> done;
+            ink::DsmlStreamParser p(
+                [&](const std::string& name) {
+                    for (const auto& a : allowed) if (a == name) return true;
+                    return false;
+                },
+                [&](size_t idx, const std::string& name) { evs.push_back({"open", idx, name}); },
+                [&](size_t idx, const std::string& frag) { evs.push_back({"args", idx, frag}); },
+                [&](const std::string& name, const std::string& args) { done.push_back({name, args}); }
+            );
+            p.reset(0);
+            for (size_t i = 0; i < input.size(); i += chunk_sz) {
+                p.feed(input.substr(i, chunk_sz));
+            }
+            p.finish();
+            EXPECT_EQ((int)done.size(), (int)expected.size());
+            for (size_t i = 0; i < done.size(); ++i) {
+                EXPECT_EQ(done[i].first, expected[i].first);
+                EXPECT_EQ(done[i].second, expected[i].second);
+                std::string reasm;
+                size_t n_frags = 0;
+                for (const auto& e : evs) {
+                    if (e.kind == "args" && e.idx == i) {
+                        reasm += e.text;
+                        ++n_frags;
+                    }
+                }
+                EXPECT_EQ(reasm, expected[i].second);
+                EXPECT_TRUE(n_frags >= min_frags);
+            }
+        };
+
+        std::string c1 =
+            "\n<｜DSML｜ invoke name=\"write_file\">\n"
+            "<｜DSML｜ parameter name=\"path\" string=\"true\">a/b\"c\\d.txt</｜DSML｜ parameter>\n"
+            "<｜DSML｜ parameter name=\"content\" string=\"true\">line1\nline2\t<x> café</｜DSML｜ parameter>\n"
+            "<｜DSML｜ parameter name=\"count\" string=\"false\">42</｜DSML｜ parameter>\n"
+            "<｜DSML｜ parameter name=\"ok\" string=\"false\">true</｜DSML｜ parameter>\n"
+            "<｜DSML｜ parameter name=\"arr\" string=\"false\">[1,2,3]</｜DSML｜ parameter>\n"
+            "<｜DSML｜ parameter name=\"obj\" string=\"false\">{\"k\":\"v\"}</｜DSML｜ parameter>\n"
+            "</｜DSML｜ invoke>\n";
+        std::string e1 = "{\"path\":\"a/b\\\"c\\\\d.txt\",\"content\":\"line1\\nline2\\t<x> café\",\"count\":42,\"ok\":true,\"arr\":[1,2,3],\"obj\":{\"k\":\"v\"}}";
+        run_case(c1, 1, {"write_file"}, {{"write_file", e1}}, 20);
+        run_case(c1, 7, {"write_file"}, {{"write_file", e1}}, 20);
+        run_case(c1, 9999, {"write_file"}, {{"write_file", e1}}, 1);
+
+        std::string c2 =
+            "<｜DSML｜invoke name=\"disallowed\"><｜DSML｜parameter name=\"x\" string=\"true\">nope</｜DSML｜parameter></｜DSML｜invoke>"
+            "<｜DSML｜invoke name=\"calc\"><｜DSML｜parameter name=\"expr\" string=\"true\">7*8</｜DSML｜parameter></｜DSML｜invoke>"
+            "<｜DSML｜ invoke name=\"ping\"></｜DSML｜ invoke>";
+        run_case(c2, 1, {"calc", "ping"}, {{"calc", "{\"expr\":\"7*8\"}"}, {"ping", "{}"}}, 2);
+        run_case(c2, 3, {"calc", "ping"}, {{"calc", "{\"expr\":\"7*8\"}"}, {"ping", "{}"}}, 2);
+
+        std::string c3 = "<｜DSML｜ invoke name=\"calc\"><｜DSML｜ parameter name=\"expr\" string=\"true\">7*8";
+        run_case(c3, 2, {"calc"}, {}, 1);
+    });
     run_test("test_slot_prefix_cache_routing_and_invariants", []() {
         ink::SlotPrefixCache pc;
         pc.init(4, 8192, 128, 2, 128);

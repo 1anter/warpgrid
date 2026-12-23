@@ -2,6 +2,7 @@
 #include "csa2_paged_pool.hpp"
 #include "elastic_decode.hpp"
 #include "http_server_common.hpp"
+#include "dsml_stream.hpp"
 #include "json_schema_grammar.hpp"
 #include "model_backend.hpp"
 #include "prefix_cache.hpp"
@@ -2467,15 +2468,35 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                                 req["tool_choice"].as_str() == "none";
         const bool allow_dsml_tools = !offered_tools.empty() && !tool_choice_none;
 
-        auto finish_dsml_buf = [&]() {
-            if (tool_buf.empty()) return;
-            auto parsed = Tokenizer::parse_deepseek_dsml_calls(tool_buf);
-            for (const auto& kv : parsed) {
-                if (allow_dsml_tools && offered_tools.count(kv.first) > 0) {
-                    emit_tool_call(kv.first, kv.second);
+        DsmlStreamParser dsml_parser(
+            [&](const std::string& tname) {
+                return allow_dsml_tools && offered_tools.count(tname) > 0;
+            },
+            [&](size_t cidx, const std::string& fname) {
+                if (client_ok) {
+                    client_ok = sse.send_tool_call_delta(cidx, "call_" + std::to_string(cidx), fname, "");
                 }
+            },
+            [&](size_t cidx, const std::string& frag) {
+                if (client_ok) {
+                    client_ok = sse.send_tool_call_delta(cidx, "", "", frag);
+                }
+            },
+            [&](const std::string& fname, const std::string& fargs) {
+                json::Value tc;
+                tc["id"] = json::Value{json::Value::String, false, 0, "call_" + std::to_string(tool_calls.size())};
+                tc["type"] = json::Value{json::Value::String, false, 0, "function"};
+                tc["function"]["name"] = json::Value{json::Value::String, false, 0, fname};
+                tc["function"]["arguments"] = json::Value{json::Value::String, false, 0, fargs};
+                tool_calls.push_back(std::move(tc));
+            });
+
+        auto finish_dsml_buf = [&]() {
+            if (!tool_buf.empty()) {
+                dsml_parser.feed(tool_buf);
+                tool_buf.clear();
             }
-            tool_buf.clear();
+            dsml_parser.finish();
         };
 
         auto flush_dsml_pending = [&]() {
@@ -2557,6 +2578,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                             "</｜DSML｜ calls>", "</｜DSML｜calls>",
                             "</｜DSML｜ function_calls>", "</｜DSML｜function_calls>"
                         };
+                        bool closed_dsml = false;
                         for (const char* ct : kCloseTags) {
                             size_t cp = tool_buf.find(ct);
                             if (cp != std::string::npos) {
@@ -2565,7 +2587,27 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                                 finish_dsml_buf();
                                 mode = ParseMode::Content;
                                 if (!after.empty()) dsml_pending += after;
+                                closed_dsml = true;
                                 break;
+                            }
+                        }
+                        if (!closed_dsml && !tool_buf.empty()) {
+                            size_t hold = 0;
+                            size_t lt = tool_buf.rfind('<');
+                            if (lt != std::string::npos) {
+                                std::string tail = tool_buf.substr(lt);
+                                for (const char* ct : kCloseTags) {
+                                    size_t ct_len = std::strlen(ct);
+                                    if (tail.size() < ct_len && std::memcmp(ct, tail.data(), tail.size()) == 0) {
+                                        hold = std::max(hold, tail.size());
+                                    }
+                                }
+                            }
+                            size_t feed_len = tool_buf.size() - hold;
+                            if (feed_len > 0) {
+                                std::string seg = tool_buf.substr(0, feed_len);
+                                tool_buf.erase(0, feed_len);
+                                dsml_parser.feed(seg);
                             }
                         }
                     } else if (!allow_dsml_tools) {
@@ -2595,6 +2637,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                                 flush_utf8_buf("content", utf8_content_pending, full_content);
                                 tool_buf = dsml_pending.substr(op + std::strlen(ot));
                                 dsml_pending.clear();
+                                dsml_parser.reset(tool_calls.size());
                                 mode = ParseMode::DsmlTool;
                                 opened = true;
                                 break;
