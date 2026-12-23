@@ -2431,9 +2431,46 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
     {
         size_t pc_free_b = 0, pc_total_b = 0;
         cudaMemGetInfo(&pc_free_b, &pc_total_b);
-        size_t plan_free_b = pc_free_b;
+        // Unified-memory preflight (DGX Spark GB10 & friends): cudaMemGetInfo "free" on
+        // Linux is ~MemFree, which treats the loader's just-touched weight-file pages
+        // (~150 GiB of page cache) as unavailable even though prefix-pool allocation can
+        // evict those reclaimable pages. When the device total matches system RAM
+        // (unified memory), plan from /proc/meminfo MemAvailable instead. Override:
+        // WARPGRID_NC_PLAN_MEM_AVAIL=0/1 to force cuda-free / mem-available.
+        auto nc_meminfo_kb = [](const char* key) -> long long {
+            std::FILE* f = std::fopen("/proc/meminfo", "r");
+            if (!f) return -1;
+            char line[256];
+            long long v = -1;
+            const size_t klen = std::strlen(key);
+            while (std::fgets(line, sizeof(line), f)) {
+                if (std::strncmp(line, key, klen) == 0) { std::sscanf(line + klen, "%lld", &v); break; }
+            }
+            std::fclose(f);
+            return v;
+        };
+        const long long nc_mem_avail_kb = nc_meminfo_kb("MemAvailable:");
+        const long long nc_mem_total_kb = nc_meminfo_kb("MemTotal:");
+        bool nc_unified_mem = false;
+        if (nc_mem_total_kb > 0 && pc_total_b > 0) {
+            long long nc_dt = nc_mem_total_kb * 1024 - (long long)pc_total_b;
+            if (nc_dt < 0) nc_dt = -nc_dt;
+            nc_unified_mem = nc_dt <= (long long)pc_total_b / 10;
+        }
+        const char* nc_env_ma = std::getenv("WARPGRID_NC_PLAN_MEM_AVAIL");
+        const bool nc_use_mem_avail =
+            nc_mem_avail_kb > 0 && (nc_env_ma ? std::atoi(nc_env_ma) != 0 : nc_unified_mem);
+        size_t plan_free_b = nc_use_mem_avail ? (size_t)nc_mem_avail_kb * 1024ull : pc_free_b;
+        if (prefix_cache_enabled && tp_rank == 0) {
+            fprintf(stderr,
+                    "[nemochonk] pool-plan memory: cuda_free=%.2f GiB mem_available=%.2f GiB "
+                    "unified=%d using=%s\n",
+                    (double)pc_free_b / (1024.0 * 1024.0 * 1024.0),
+                    nc_mem_avail_kb > 0 ? (double)nc_mem_avail_kb / 1048576.0 : -1.0,
+                    (int)nc_unified_mem, nc_use_mem_avail ? "mem_available" : "cuda_free");
+        }
         if (tp_size > 1) {
-            uint64_t local_free_u64 = (uint64_t)pc_free_b;
+            uint64_t local_free_u64 = (uint64_t)plan_free_b;
             if (tp_rank == 0) {
                 for (int r = 1; r < tp_size; ++r) {
                     uint64_t peer_free_u64 = local_free_u64;
@@ -2535,8 +2572,24 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
                         num_snapshots, (double)num_snapshots * (double)pc_plan.one_snap_bytes / kGiB,
                         pc_plan.include_dspark ? 1 : 0, tp_size);
             }
-        } else if (!prefix_cache_enabled && tp_rank == 0) {
-            fprintf(stderr, "[nemochonk] RadixPrefixCache disabled (--no-prefix-cache)\n");
+        } else if (tp_rank == 0) {
+            if (!prefix_cache_enabled) {
+                fprintf(stderr, "[nemochonk] RadixPrefixCache disabled (--no-prefix-cache)\n");
+            } else {
+                constexpr double kGiB2 = 1024.0 * 1024.0 * 1024.0;
+                const size_t nc_min_blocks = (size_t)((max_seq + kKvBlockSize - 1) / kKvBlockSize);
+                if (env_snaps == 0) {
+                    fprintf(stderr, "[nemochonk] RadixPrefixCache DISABLED (WARPGRID_NC_SNAPSHOTS=0)\n");
+                } else {
+                    fprintf(stderr,
+                            "[nemochonk] RadixPrefixCache DISABLED: pool does not fit -- plan_free=%.2f GiB, "
+                            "min_pool=%.2f GiB (one %d-token sequence), bytes_per_block=%zu; raise available "
+                            "memory or reduce --max-seq-len\n",
+                            (double)plan_free_b / kGiB2,
+                            (double)nc_min_blocks * (double)pc_plan.bytes_per_kv_block / kGiB2,
+                            max_seq, pc_plan.bytes_per_kv_block);
+                }
+            }
         }
     }
 
