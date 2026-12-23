@@ -190,7 +190,11 @@ void launch_exl3_moe_gate_up_swiglu(const float* x,
                                     bool reuse_group_meta = false,
                                     bool x_is_bf16 = false,
                                     const Exl3FoldedShexp* folded_shexp = nullptr,
-                                    const Exl3ParitySplit* parity = nullptr);
+                                    const Exl3ParitySplit* parity = nullptr,
+                                    const uint8_t* gate_exp_bits_x2 = nullptr,
+                                    const uint64_t* gate_exp_offsets = nullptr,
+                                    const uint8_t* up_exp_bits_x2 = nullptr,
+                                    const uint64_t* up_exp_offsets = nullptr);
 
 void launch_exl3_moe_w1_clamped_relu2(
     const uint16_t* x_bf16,

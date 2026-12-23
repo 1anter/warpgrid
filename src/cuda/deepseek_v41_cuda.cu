@@ -143,7 +143,10 @@ struct CudaWeightBuf {
     bool exl3_n_major = false;
     const uint16_t* exl3_suh = nullptr;
     const uint16_t* exl3_svh = nullptr;
+    const uint8_t* exl3_exp_bits_x2 = nullptr;
+    const uint64_t* exl3_exp_offsets = nullptr;
     bool is_exl3() const { return exl3_bits > 0; }
+    bool is_exl3_mixed() const { return exl3_exp_bits_x2 != nullptr && exl3_exp_offsets != nullptr; }
     size_t weight_nbytes() const {
         if (!ptr || rows == 0u || cols == 0u) return 0u;
         if (is_exl3()) return ((size_t)rows * (size_t)cols * (size_t)exl3_bits) / 16u;
@@ -2869,19 +2872,98 @@ struct DeepSeekV41Model::Impl {
                                       uint32_t total_groups,
                                       bool shard_tp,
                                       bool replicate_tp = true) {
-        uint32_t hdr[3] = {0, 0, 0};
+        uint32_t hdr[4] = {0, 0, 0, 0};
+        std::vector<uint8_t> bits_arr;
         if (!replicate_tp || comm.tp_size <= 1 || comm.tp_rank == 0) {
             std::string p0 = prefix_before_idx + "0" + suffix_after_idx;
             const auto& mt = st.info(p0 + ".trellis");
             if (mt.shape.size() != 3) throw std::runtime_error("Expected 3D EXL3 trellis: " + p0);
             hdr[0] = (uint32_t)(mt.shape[1] * 16);
             hdr[1] = (uint32_t)(mt.shape[0] * 16);
-            hdr[2] = exl3_bits_x2_from_trellis_dim2(mt.shape[2], p0 + ".trellis");
+            uint32_t b0 = exl3_bits_x2_from_trellis_dim2(mt.shape[2], p0 + ".trellis");
+            uint32_t bmax = b0;
+            bool is_mixed = false;
+            bits_arr.resize(total_groups, static_cast<uint8_t>(b0));
+            for (uint32_t g = 1u; g < total_groups; ++g) {
+                std::string pg = prefix_before_idx + std::to_string(g) + suffix_after_idx;
+                const auto& mg = st.info(pg + ".trellis");
+                if (mg.shape.size() != 3 || (uint32_t)(mg.shape[1] * 16) != hdr[0] || (uint32_t)(mg.shape[0] * 16) != hdr[1]) {
+                    throw std::runtime_error("Mismatched EXL3 trellis shape: " + pg);
+                }
+                uint32_t bg = exl3_bits_x2_from_trellis_dim2(mg.shape[2], pg + ".trellis");
+                bits_arr[g] = static_cast<uint8_t>(bg);
+                if (bg != b0) is_mixed = true;
+                if (bg > bmax) bmax = bg;
+            }
+            hdr[2] = bmax;
+            hdr[3] = is_mixed ? 1u : 0u;
             if (replicate_tp && comm.tp_size > 1) comm.ctrl.broadcast_bytes(hdr, sizeof(hdr));
         } else {
             comm.ctrl.recv_bytes(hdr, sizeof(hdr));
         }
         uint32_t N = hdr[0], K = hdr[1], bits = hdr[2];
+        if (hdr[3] != 0u) {
+            if (replicate_tp && comm.tp_size > 1) {
+                if (comm.tp_rank != 0) bits_arr.resize(total_groups);
+                comm.ctrl.broadcast_bytes(bits_arr.data(), total_groups);
+            }
+            if (shard_tp && replicate_tp && comm.tp_size > 1) {
+                throw std::runtime_error("Mixed-bit EXL3 EP sharding not supported via load_st_exl3_groups");
+            }
+            std::vector<uint64_t> offsets(total_groups, 0u);
+            uint64_t total_t_bytes = 0u;
+            for (uint32_t g = 0u; g < total_groups; ++g) {
+                offsets[g] = total_t_bytes;
+                total_t_bytes += (uint64_t)(K / 16u) * (uint64_t)(N / 16u) * (uint64_t)((uint32_t)bits_arr[g] * 16u);
+            }
+            uint8_t* d_t = alloc_dev<uint8_t>(static_cast<size_t>(total_t_bytes));
+            uint16_t* d_suh = alloc_dev<uint16_t>((size_t)total_groups * K);
+            uint16_t* d_svh = alloc_dev<uint16_t>((size_t)total_groups * N);
+            uint8_t* d_bits = alloc_dev<uint8_t>((size_t)total_groups);
+            uint64_t* d_offs = alloc_dev<uint64_t>((size_t)total_groups);
+            std::vector<uint8_t> ht, hsu, hsv;
+            if (!replicate_tp || comm.tp_size <= 1 || comm.tp_rank == 0) {
+                ht.resize(static_cast<size_t>(total_t_bytes));
+                hsu.resize((size_t)total_groups * K * sizeof(uint16_t));
+                hsv.resize((size_t)total_groups * N * sizeof(uint16_t));
+                uint32_t nthr = std::min<uint32_t>(4u, total_groups);
+                run_parallel_workers(nthr, [&](uint32_t ti) {
+                    for (uint32_t g = ti; g < total_groups; g += nthr) {
+                        std::string pg = prefix_before_idx + std::to_string(g) + suffix_after_idx;
+                        size_t gb = (size_t)(K / 16u) * (size_t)(N / 16u) * (size_t)((uint32_t)bits_arr[g] * 16u);
+                        st.read_into(pg + ".trellis", ht.data() + offsets[g], gb);
+                        st.read_into(pg + ".suh", hsu.data() + (size_t)g * K * sizeof(uint16_t), (size_t)K * sizeof(uint16_t));
+                        st.read_into(pg + ".svh", hsv.data() + (size_t)g * N * sizeof(uint16_t), (size_t)N * sizeof(uint16_t));
+                    }
+                });
+            }
+            if (replicate_tp && comm.tp_size > 1) {
+                bcast_u8_from_host(ht.data(), d_t, static_cast<size_t>(total_t_bytes));
+                bcast_u8_from_host(hsu.data(), reinterpret_cast<uint8_t*>(d_suh), (size_t)total_groups * K * sizeof(uint16_t));
+                bcast_u8_from_host(hsv.data(), reinterpret_cast<uint8_t*>(d_svh), (size_t)total_groups * N * sizeof(uint16_t));
+            } else {
+                cuda_check(cudaMemcpy(d_t, ht.data(), static_cast<size_t>(total_t_bytes), cudaMemcpyHostToDevice), "exl3_grp_mix_t");
+                cuda_check(cudaMemcpy(d_suh, hsu.data(), (size_t)total_groups * K * sizeof(uint16_t), cudaMemcpyHostToDevice), "exl3_grp_mix_suh");
+                cuda_check(cudaMemcpy(d_svh, hsv.data(), (size_t)total_groups * N * sizeof(uint16_t), cudaMemcpyHostToDevice), "exl3_grp_mix_svh");
+            }
+            cuda_check(cudaMemcpy(d_bits, bits_arr.data(), total_groups, cudaMemcpyHostToDevice), "exl3_grp_mix_bits");
+            cuda_check(cudaMemcpy(d_offs, offsets.data(), total_groups * sizeof(uint64_t), cudaMemcpyHostToDevice), "exl3_grp_mix_offs");
+            CudaWeightBuf wb;
+            wb.ptr = d_t;
+            wb.owned = true;
+            wb.rows = N;
+            wb.cols = K;
+            wb.groups = total_groups;
+            wb.group_stride_bytes = 0u;
+            wb.e_start = 0u;
+            wb.e_count = total_groups;
+            wb.exl3_bits = bits;
+            wb.exl3_suh = d_suh;
+            wb.exl3_svh = d_svh;
+            wb.exl3_exp_bits_x2 = d_bits;
+            wb.exl3_exp_offsets = d_offs;
+            return wb;
+        }
         size_t one_t_bytes = (size_t)(K / 16u) * (size_t)(N / 16u) * (size_t)(bits * 16u);
 
         DsEpPlan plan = (shard_tp && replicate_tp) ? DsEpPlan::make((int)total_groups, comm.tp_size, comm.tp_rank)
@@ -2997,19 +3079,185 @@ struct DeepSeekV41Model::Impl {
                                          uint32_t total_groups,
                                          bool shard_col,
                                          int layer_idx = 0) {
-        uint32_t hdr[3] = {0, 0, 0};
+        uint32_t hdr[4] = {0, 0, 0, 0};
+        std::vector<uint8_t> bits_arr;
         if (comm.tp_size <= 1 || comm.tp_rank == 0) {
             std::string p0 = prefix_before_idx + "0" + suffix_after_idx;
             const auto& mt = st.info(p0 + ".trellis");
             if (mt.shape.size() != 3) throw std::runtime_error("Expected 3D EXL3 trellis: " + p0);
             hdr[0] = (uint32_t)(mt.shape[1] * 16);
             hdr[1] = (uint32_t)(mt.shape[0] * 16);
-            hdr[2] = exl3_bits_x2_from_trellis_dim2(mt.shape[2], p0 + ".trellis");
+            uint32_t b0 = exl3_bits_x2_from_trellis_dim2(mt.shape[2], p0 + ".trellis");
+            uint32_t bmax = b0;
+            bool is_mixed = false;
+            bits_arr.resize(total_groups, static_cast<uint8_t>(b0));
+            for (uint32_t g = 1u; g < total_groups; ++g) {
+                std::string pg = prefix_before_idx + std::to_string(g) + suffix_after_idx;
+                const auto& mg = st.info(pg + ".trellis");
+                if (mg.shape.size() != 3 || (uint32_t)(mg.shape[1] * 16) != hdr[0] || (uint32_t)(mg.shape[0] * 16) != hdr[1]) {
+                    throw std::runtime_error("Mismatched EXL3 trellis shape: " + pg);
+                }
+                uint32_t bg = exl3_bits_x2_from_trellis_dim2(mg.shape[2], pg + ".trellis");
+                bits_arr[g] = static_cast<uint8_t>(bg);
+                if (bg != b0) is_mixed = true;
+                if (bg > bmax) bmax = bg;
+            }
+            hdr[2] = bmax;
+            hdr[3] = is_mixed ? 1u : 0u;
             if (comm.tp_size > 1) comm.ctrl.broadcast_bytes(hdr, sizeof(hdr));
         } else {
             comm.ctrl.recv_bytes(hdr, sizeof(hdr));
         }
         uint32_t full_N = hdr[0], full_K = hdr[1], bits = hdr[2];
+        if (hdr[3] != 0u) {
+            if (comm.tp_size > 1) {
+                if (comm.tp_rank == 0) {
+                    comm.ctrl.broadcast_bytes(bits_arr.data(), total_groups);
+                } else {
+                    bits_arr.resize(total_groups);
+                    comm.ctrl.recv_bytes(bits_arr.data(), total_groups);
+                }
+            }
+            size_t full_tk = full_K / 16u;
+            size_t full_tn = full_N / 16u;
+            uint32_t shard_dim = shard_col ? full_K : full_N;
+            uint32_t total_blocks = shard_dim / 128u;
+            uint32_t base_blocks = total_blocks / (uint32_t)comm.tp_size;
+            uint32_t extra_blocks = total_blocks % (uint32_t)comm.tp_size;
+            uint32_t rot = (uint32_t)(layer_idx % comm.tp_size);
+
+            std::vector<uint32_t> r_off((size_t)comm.tp_size, 0u);
+            std::vector<uint32_t> r_len((size_t)comm.tp_size, 0u);
+            std::vector<uint32_t> r_local_N((size_t)comm.tp_size, full_N);
+            std::vector<uint32_t> r_local_K((size_t)comm.tp_size, full_K);
+            std::vector<std::vector<uint64_t>> r_t_off((size_t)comm.tp_size, std::vector<uint64_t>(total_groups, 0u));
+            std::vector<uint64_t> r_t_total((size_t)comm.tp_size, 0u);
+            uint32_t cur_blk = 0u;
+            size_t max_one_t_bytes = 1u;
+            for (int r = 0; r < comm.tp_size; ++r) {
+                uint32_t nb = base_blocks + ((((uint32_t)r + rot) % (uint32_t)comm.tp_size) < extra_blocks ? 1u : 0u);
+                r_off[(size_t)r] = cur_blk * 128u;
+                r_len[(size_t)r] = nb * 128u;
+                cur_blk += nb;
+                r_local_N[(size_t)r] = shard_col ? full_N : r_len[(size_t)r];
+                r_local_K[(size_t)r] = shard_col ? r_len[(size_t)r] : full_K;
+                uint64_t acc = 0u;
+                for (uint32_t g = 0u; g < total_groups; ++g) {
+                    r_t_off[(size_t)r][g] = acc;
+                    size_t tb = (size_t)((uint32_t)bits_arr[g] * 16u);
+                    uint64_t sz = (uint64_t)(r_local_K[(size_t)r] / 16u) * (uint64_t)(r_local_N[(size_t)r] / 16u) * (uint64_t)tb;
+                    acc += sz;
+                    if (sz > max_one_t_bytes) max_one_t_bytes = static_cast<size_t>(sz);
+                }
+                r_t_total[(size_t)r] = acc;
+            }
+            uint32_t local_N = r_local_N[(size_t)comm.tp_rank];
+            uint32_t local_K = r_local_K[(size_t)comm.tp_rank];
+            uint64_t local_t_total = r_t_total[(size_t)comm.tp_rank];
+            uint8_t* d_t = alloc_dev<uint8_t>(static_cast<size_t>(local_t_total));
+            uint16_t* d_suh = alloc_dev<uint16_t>((size_t)total_groups * local_K);
+            uint16_t* d_svh = alloc_dev<uint16_t>((size_t)total_groups * local_N);
+            uint8_t* d_bits = alloc_dev<uint8_t>((size_t)total_groups);
+            uint64_t* d_offs = alloc_dev<uint64_t>((size_t)total_groups);
+
+            uint32_t batch_g = std::max<uint32_t>(1u, (uint32_t)(xfer_stage_bytes / max_one_t_bytes));
+            std::vector<std::vector<uint8_t>> r_t_buf((size_t)comm.tp_size);
+            std::vector<std::vector<uint8_t>> r_su_buf((size_t)comm.tp_size);
+            std::vector<std::vector<uint8_t>> r_sv_buf((size_t)comm.tp_size);
+            if (comm.tp_rank == 0) {
+                for (int r = 0; r < comm.tp_size; ++r) {
+                    r_su_buf[(size_t)r].resize((size_t)total_groups * r_local_K[(size_t)r] * sizeof(uint16_t));
+                    r_sv_buf[(size_t)r].resize((size_t)total_groups * r_local_N[(size_t)r] * sizeof(uint16_t));
+                }
+            }
+            auto r_batch_bytes = [&](int r, uint32_t g0, uint32_t g1) -> uint64_t {
+                uint64_t end_off = (g1 < total_groups) ? r_t_off[(size_t)r][g1] : r_t_total[(size_t)r];
+                return end_off - r_t_off[(size_t)r][g0];
+            };
+            for (uint32_t g0 = 0; g0 < total_groups; g0 += batch_g) {
+                uint32_t cnt = std::min<uint32_t>(batch_g, total_groups - g0);
+                uint32_t g1 = g0 + cnt;
+                if (comm.tp_rank == 0) {
+                    for (int r = 0; r < comm.tp_size; ++r) {
+                        r_t_buf[(size_t)r].resize(static_cast<size_t>(r_batch_bytes(r, g0, g1)));
+                    }
+                    uint32_t nthr = std::min<uint32_t>(4u, cnt);
+                    run_parallel_workers(nthr, [&](uint32_t ti) {
+                        std::vector<uint8_t> tmp_t;
+                        std::vector<uint8_t> tmp_su((size_t)full_K * sizeof(uint16_t));
+                        std::vector<uint8_t> tmp_sv((size_t)full_N * sizeof(uint16_t));
+                        for (uint32_t j = ti; j < cnt; j += nthr) {
+                            uint32_t g = g0 + j;
+                            size_t tile_b = (size_t)((uint32_t)bits_arr[g] * 16u);
+                            size_t full_tb = full_tk * full_tn * tile_b;
+                            tmp_t.resize(full_tb);
+                            std::string pg = prefix_before_idx + std::to_string(g) + suffix_after_idx;
+                            st.read_into(pg + ".trellis", tmp_t.data(), full_tb);
+                            st.read_into(pg + ".suh", tmp_su.data(), tmp_su.size());
+                            st.read_into(pg + ".svh", tmp_sv.data(), tmp_sv.size());
+                            for (int r = 0; r < comm.tp_size; ++r) {
+                                uint32_t rl_K = r_local_K[(size_t)r];
+                                uint32_t rl_N = r_local_N[(size_t)r];
+                                uint32_t off_e = r_off[(size_t)r];
+                                uint64_t rel_off = r_t_off[(size_t)r][g] - r_t_off[(size_t)r][g0];
+                                uint64_t end_off = (g + 1u < total_groups) ? r_t_off[(size_t)r][g + 1u] : r_t_total[(size_t)r];
+                                size_t rt_b = static_cast<size_t>(end_off - r_t_off[(size_t)r][g]);
+                                uint8_t* dt = r_t_buf[(size_t)r].data() + rel_off;
+                                uint8_t* dsu = r_su_buf[(size_t)r].data() + (size_t)g * rl_K * sizeof(uint16_t);
+                                uint8_t* dsv = r_sv_buf[(size_t)r].data() + (size_t)g * rl_N * sizeof(uint16_t);
+                                if (shard_col) {
+                                    size_t off_b = (size_t)(off_e / 16u) * full_tn * tile_b;
+                                    std::memcpy(dt, tmp_t.data() + off_b, rt_b);
+                                    std::memcpy(dsu, tmp_su.data() + (size_t)off_e * sizeof(uint16_t), (size_t)rl_K * sizeof(uint16_t));
+                                    std::memcpy(dsv, tmp_sv.data(), (size_t)rl_N * sizeof(uint16_t));
+                                } else {
+                                    size_t row_full = full_tn * tile_b;
+                                    size_t row_loc = (size_t)(rl_N / 16u) * tile_b;
+                                    size_t col_off = (size_t)(off_e / 16u) * tile_b;
+                                    for (size_t tk = 0; tk < full_tk; ++tk) {
+                                        std::memcpy(dt + tk * row_loc, tmp_t.data() + tk * row_full + col_off, row_loc);
+                                    }
+                                    std::memcpy(dsu, tmp_su.data(), (size_t)rl_K * sizeof(uint16_t));
+                                    std::memcpy(dsv, tmp_sv.data() + (size_t)off_e * sizeof(uint16_t), (size_t)rl_N * sizeof(uint16_t));
+                                }
+                            }
+                        }
+                    });
+                    cuda_check(cudaMemcpy(d_t + r_t_off[0][g0], r_t_buf[0].data(), static_cast<size_t>(r_batch_bytes(0, g0, g1)), cudaMemcpyHostToDevice), "exl3_tp_mix_r0");
+                }
+                for (int r = 1; r < comm.tp_size; ++r) {
+                    send_u8_to_rank(r, comm.tp_rank == 0 ? r_t_buf[(size_t)r].data() : nullptr,
+                                    d_t + r_t_off[(size_t)r][g0], static_cast<size_t>(r_batch_bytes(r, g0, g1)));
+                }
+            }
+            if (comm.tp_rank == 0) {
+                cuda_check(cudaMemcpy(d_suh, r_su_buf[0].data(), (size_t)total_groups * r_local_K[0] * sizeof(uint16_t), cudaMemcpyHostToDevice), "exl3_tp_mix_su_r0");
+                cuda_check(cudaMemcpy(d_svh, r_sv_buf[0].data(), (size_t)total_groups * r_local_N[0] * sizeof(uint16_t), cudaMemcpyHostToDevice), "exl3_tp_mix_sv_r0");
+            }
+            for (int r = 1; r < comm.tp_size; ++r) {
+                send_u8_to_rank(r, comm.tp_rank == 0 ? r_su_buf[(size_t)r].data() : nullptr,
+                                reinterpret_cast<uint8_t*>(d_suh), (size_t)total_groups * r_local_K[(size_t)r] * sizeof(uint16_t));
+                send_u8_to_rank(r, comm.tp_rank == 0 ? r_sv_buf[(size_t)r].data() : nullptr,
+                                reinterpret_cast<uint8_t*>(d_svh), (size_t)total_groups * r_local_N[(size_t)r] * sizeof(uint16_t));
+            }
+            cuda_check(cudaMemcpy(d_bits, bits_arr.data(), total_groups, cudaMemcpyHostToDevice), "exl3_tp_mix_bits");
+            cuda_check(cudaMemcpy(d_offs, r_t_off[(size_t)comm.tp_rank].data(), total_groups * sizeof(uint64_t), cudaMemcpyHostToDevice), "exl3_tp_mix_offs");
+            CudaWeightBuf wb;
+            wb.ptr = d_t;
+            wb.owned = true;
+            wb.rows = local_N;
+            wb.cols = local_K;
+            wb.groups = total_groups;
+            wb.group_stride_bytes = 0u;
+            wb.e_start = 0u;
+            wb.e_count = total_groups;
+            wb.exl3_bits = bits;
+            wb.exl3_suh = d_suh;
+            wb.exl3_svh = d_svh;
+            wb.exl3_exp_bits_x2 = d_bits;
+            wb.exl3_exp_offsets = d_offs;
+            return wb;
+        }
         size_t tile_bytes = (size_t)bits * 16u;
         size_t full_tk = full_K / 16u;
         size_t full_tn = full_N / 16u;
@@ -6486,7 +6734,7 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
                     all_exl3_moe_fp8 = false;
                     break;
                 }
-                if (lw.ffn_gate_exps.exl3_bits > 8u) {
+                if (lw.ffn_gate_exps.exl3_bits > 8u || lw.ffn_gate_exps.is_exl3_mixed() || lw.ffn_up_exps.is_exl3_mixed()) {
                     all_exl3_moe_fp8 = false;
                 }
             }
@@ -8495,7 +8743,9 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
                                 (uint32_t)T, top_k_u, lw.ffn_gate_exps.rows, lw.ffn_gate_exps.cols,
                                 lw.ffn_gate_exps.e_start, lw.ffn_gate_exps.e_count, cfg.swiglu_clamp_exp, impl_->stream,
                                 impl_->b_ffn_gate, impl_->b_ffn_up, down_suh_fused, &act_is_f16_xh, fused_router_grp,
-                                false, fold_shexp ? &folded_shexp : nullptr, has_parity ? &parity_split : nullptr);
+                                false, fold_shexp ? &folded_shexp : nullptr, has_parity ? &parity_split : nullptr,
+                                lw.ffn_gate_exps.exl3_exp_bits_x2, lw.ffn_gate_exps.exl3_exp_offsets,
+                                lw.ffn_up_exps.exl3_exp_bits_x2, lw.ffn_up_exps.exl3_exp_offsets);
                             if (overlap_shexp) {
                                 cudaStreamWaitEvent(impl_->stream, impl_->ev_shexp_done, 0);
                             }
@@ -8507,7 +8757,8 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
                                 (uint32_t)T, top_k_u, lw.ffn_down_exps.rows, lw.ffn_down_exps.cols,
                                 lw.ffn_down_exps.e_start, lw.ffn_down_exps.e_count, impl_->stream,
                                 lw.ffn_gate_exps.exl3_bits == lw.ffn_up_exps.exl3_bits, act_is_f16_xh,
-                                fold_shexp ? &folded_shexp : nullptr, has_parity ? &parity_split : nullptr);
+                                fold_shexp ? &folded_shexp : nullptr, has_parity ? &parity_split : nullptr,
+                                false, lw.ffn_down_exps.exl3_exp_bits_x2, lw.ffn_down_exps.exl3_exp_offsets);
                             if (cold_dyn_layer) {
                                 impl_->run_exl3_moe_cold_dyn_cache(lw, (uint32_t)T, top_k_u, cfg.swiglu_clamp_exp,
                                                                    false, false, nullptr);
@@ -9984,6 +10235,8 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
         uint32_t top_k_u = (uint32_t)cfg.num_experts_per_tok;
         bool can_moe_down_bf16 = (T > 32 && top_k_u > 0u && lw.ffn_gate_exps.groups > 0u &&
                                   lw.ffn_gate_exps.is_exl3() && lw.ffn_down_exps.is_exl3() &&
+                                  !lw.ffn_gate_exps.is_exl3_mixed() && !lw.ffn_up_exps.is_exl3_mixed() &&
+                                  !lw.ffn_down_exps.is_exl3_mixed() &&
                                   lw.ffn_down_exps.e_count <= 512u &&
                                   (lw.ffn_down_exps.rows & 127u) == 0u && (lw.ffn_down_exps.cols & 127u) == 0u);
         bool use_big_rdma_ffn = false;
@@ -10216,7 +10469,9 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
                     (uint32_t)T, top_k_u, lw.ffn_gate_exps.rows, lw.ffn_gate_exps.cols,
                     lw.ffn_gate_exps.e_start, lw.ffn_gate_exps.e_count, cfg.swiglu_clamp_exp, impl_->stream,
                     impl_->b_ffn_gate, impl_->b_ffn_up, down_suh_fused, &act_is_f16_xh, false, norm_is_bf16,
-                    nullptr, has_parity ? &parity_split : nullptr);
+                    nullptr, has_parity ? &parity_split : nullptr,
+                    lw.ffn_gate_exps.exl3_exp_bits_x2, lw.ffn_gate_exps.exl3_exp_offsets,
+                    lw.ffn_up_exps.exl3_exp_bits_x2, lw.ffn_up_exps.exl3_exp_offsets);
                 if (will_use_moe_down_bf16) {
                     if (!shexp_wrote_ar_bf16) {
                         cuda_gguf::launch_f32_to_bf16(impl_->b_sub_out, ffn_ar_bf16, (size_t)T * D, impl_->stream);
@@ -10240,7 +10495,8 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
                         (uint32_t)T, top_k_u, lw.ffn_down_exps.rows, lw.ffn_down_exps.cols,
                         lw.ffn_down_exps.e_start, lw.ffn_down_exps.e_count, impl_->stream,
                         lw.ffn_gate_exps.exl3_bits == lw.ffn_up_exps.exl3_bits, act_is_f16_xh,
-                        nullptr, has_parity ? &parity_split : nullptr);
+                        nullptr, has_parity ? &parity_split : nullptr,
+                        false, lw.ffn_down_exps.exl3_exp_bits_x2, lw.ffn_down_exps.exl3_exp_offsets);
                 }
                 if (cold_dyn_layer) {
                     impl_->run_exl3_moe_cold_dyn_cache(lw, (uint32_t)T, top_k_u, cfg.swiglu_clamp_exp,
@@ -13592,7 +13848,9 @@ void DeepSeekV41Model::forward_batch_decode_greedy(
                         (uint32_t)B, top_k_u, lw.ffn_gate_exps.rows, lw.ffn_gate_exps.cols,
                         lw.ffn_gate_exps.e_start, lw.ffn_gate_exps.e_count, cfg.swiglu_clamp_exp, impl_->stream,
                         impl_->b_ffn_gate, impl_->b_ffn_up, down_suh_fused, &act_is_f16_xh, fused_batch_router,
-                        false, fold_shexp ? &folded_shexp : nullptr, has_parity ? &parity_split : nullptr);
+                        false, fold_shexp ? &folded_shexp : nullptr, has_parity ? &parity_split : nullptr,
+                        lw.ffn_gate_exps.exl3_exp_bits_x2, lw.ffn_gate_exps.exl3_exp_offsets,
+                        lw.ffn_up_exps.exl3_exp_bits_x2, lw.ffn_up_exps.exl3_exp_offsets);
                     if (overlap_shexp) {
                         cudaStreamWaitEvent(impl_->stream, impl_->ev_shexp_done, 0);
                     }
@@ -13604,7 +13862,8 @@ void DeepSeekV41Model::forward_batch_decode_greedy(
                         (uint32_t)B, top_k_u, lw.ffn_down_exps.rows, lw.ffn_down_exps.cols,
                         lw.ffn_down_exps.e_start, lw.ffn_down_exps.e_count, impl_->stream,
                         lw.ffn_gate_exps.exl3_bits == lw.ffn_up_exps.exl3_bits, act_is_f16_xh,
-                        fold_shexp ? &folded_shexp : nullptr, has_parity ? &parity_split : nullptr);
+                        fold_shexp ? &folded_shexp : nullptr, has_parity ? &parity_split : nullptr,
+                        false, lw.ffn_down_exps.exl3_exp_bits_x2, lw.ffn_down_exps.exl3_exp_offsets);
                     if (cold_batch_dyn) {
                         impl_->run_exl3_moe_cold_dyn_cache(lw, (uint32_t)B, top_k_u, cfg.swiglu_clamp_exp,
                                                            false, false, nullptr);
@@ -14099,7 +14358,9 @@ bool DeepSeekV41Model::eval_routed_experts(
         static_cast<uint32_t>(T), static_cast<uint32_t>(K), lw.ffn_gate_exps.rows, lw.ffn_gate_exps.cols,
         lw.ffn_gate_exps.e_start, lw.ffn_gate_exps.e_count, cfg.swiglu_clamp_exp, impl_->stream,
         impl_->b_ffn_gate, impl_->b_ffn_up, nullptr, &act_is_f16_xh, false,
-        false, nullptr, has_parity ? &parity_split : nullptr);
+        false, nullptr, has_parity ? &parity_split : nullptr,
+        lw.ffn_gate_exps.exl3_exp_bits_x2, lw.ffn_gate_exps.exl3_exp_offsets,
+        lw.ffn_up_exps.exl3_exp_bits_x2, lw.ffn_up_exps.exl3_exp_offsets);
     cuda_exl3::launch_exl3_moe_down_accum(
         impl_->b_ffn_act,
         lw.ffn_down_exps.ptr, lw.ffn_down_exps.exl3_suh, lw.ffn_down_exps.exl3_svh,
@@ -14108,7 +14369,8 @@ bool DeepSeekV41Model::eval_routed_experts(
         static_cast<uint32_t>(T), static_cast<uint32_t>(K), lw.ffn_down_exps.rows, lw.ffn_down_exps.cols,
         lw.ffn_down_exps.e_start, lw.ffn_down_exps.e_count, impl_->stream,
         lw.ffn_gate_exps.exl3_bits == lw.ffn_up_exps.exl3_bits, act_is_f16_xh,
-        nullptr, has_parity ? &parity_split : nullptr);
+        nullptr, has_parity ? &parity_split : nullptr,
+        false, lw.ffn_down_exps.exl3_exp_bits_x2, lw.ffn_down_exps.exl3_exp_offsets);
     cuda_check(cudaMemcpyAsync(impl_->h_pool_f32.data(), impl_->b_sub_out, act_elems * sizeof(float), cudaMemcpyDeviceToHost, impl_->stream), "ep_eval_d2h_sub");
     cuda_check(cudaStreamSynchronize(impl_->stream), "ep_eval_sync");
     for (size_t i = 0; i < act_elems; ++i) {

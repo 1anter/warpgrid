@@ -1330,6 +1330,11 @@ SplitKScratch& moe_splitk_scratch() {
     return s;
 }
 
+SplitKScratch& moe_prefill_splitk_scratch() {
+    static SplitKScratch s;
+    return s;
+}
+
 __global__ void k_exl3_splitk_reduce(const float* __restrict__ sk_buf, float* __restrict__ y,
                                      uint32_t elems, uint32_t sk) {
     uint32_t i4 = blockIdx.x * blockDim.x + threadIdx.x;
@@ -4743,7 +4748,7 @@ struct MoeGroupScratch {
     int32_t* ensure(size_t need_ints) {
         if (need_ints > cap_ints) {
             if (d_buf) cudaFree(d_buf);
-            size_t alloc_ints = std::max<size_t>(need_ints, 16384u);
+            size_t alloc_ints = std::max<size_t>(need_ints, 65536u);
             cudaMalloc(&d_buf, alloc_ints * sizeof(int32_t));
             cap_ints = alloc_ints;
         }
@@ -7486,6 +7491,77 @@ __global__ __launch_bounds__(128, 4) void k_exl3_moe_proj_4w_ksplit(
         n_blk, sk_id, e_N, K, sk_stride_elems, w_tk0, w_tk1, sm.w_smem[warp], sm.red_smem, out_N);
 }
 
+__global__ __launch_bounds__(128, 4) void k_exl3_moe_proj_4w_ksplit_mixed(
+    const __half* __restrict__ xh_g, const __half* __restrict__ xh_u,
+    const uint8_t* __restrict__ g_bytes, const uint16_t* __restrict__ g_svh,
+    const uint8_t* __restrict__ g_exp_bits_x2, const uint64_t* __restrict__ g_exp_offsets_b,
+    const uint8_t* __restrict__ u_bytes, const uint16_t* __restrict__ u_svh,
+    const uint8_t* __restrict__ u_exp_bits_x2, const uint64_t* __restrict__ u_exp_offsets_b,
+    const int32_t* __restrict__ num_active,
+    const int32_t* __restrict__ active_exps,
+    const int32_t* __restrict__ exp_offsets,
+    const int32_t* __restrict__ sorted_slots,
+    float* __restrict__ sk_g, float* __restrict__ sk_u,
+    uint32_t N, uint32_t K, uint32_t split_k, size_t sk_stride_elems) {
+    uint32_t n_blk = blockIdx.x;
+    uint32_t a_idx = blockIdx.y >> 1;
+    uint32_t mat = blockIdx.y & 1u;
+    uint32_t sk_id = blockIdx.z;
+
+    if ((int32_t)a_idx >= num_active[0]) return;
+    if (n_blk * 128u >= N) return;
+
+    uint32_t tiles_k = K >> 4;
+    uint32_t tk_per = (tiles_k + split_k - 1u) / split_k;
+    uint32_t cta_tk0 = sk_id * tk_per;
+    uint32_t cta_tk1 = min(tiles_k, cta_tk0 + tk_per);
+    if (cta_tk0 >= cta_tk1) return;
+
+    uint32_t warp = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t cta_ntk = cta_tk1 - cta_tk0;
+    uint32_t w_per = (cta_ntk + 3u) >> 2;
+    uint32_t w_tk0 = cta_tk0 + warp * w_per;
+    uint32_t w_tk1 = min(cta_tk1, w_tk0 + w_per);
+
+    __shared__ union {
+        alignas(16) uint32_t w_smem[4][8 * 16 * 4];
+        float red_smem[4][8][128];
+    } sm;
+
+    int32_t s_begin = exp_offsets[a_idx];
+    int32_t s_end = exp_offsets[a_idx + 1u];
+    int32_t M_e = s_end - s_begin;
+    if (M_e <= 0) return;
+
+    uint32_t le = (uint32_t)active_exps[a_idx];
+    const uint32_t bx2 = (uint32_t)(mat == 0u ? g_exp_bits_x2[le] : u_exp_bits_x2[le]);
+    const uint8_t* base_bytes = (mat == 0u ? g_bytes : u_bytes);
+    const uint64_t* off_arr = (mat == 0u ? g_exp_offsets_b : u_exp_offsets_b);
+    const uint32_t* w_ptr = reinterpret_cast<const uint32_t*>(base_bytes + (size_t)off_arr[le]);
+    const uint16_t* svh_ptr = (mat == 0u ? g_svh : u_svh) + (size_t)le * N + n_blk * 128u + lane * 4u;
+    const __half* xh = (mat == 0u) ? xh_g : xh_u;
+    float* sk_out = (mat == 0u) ? sk_g : sk_u;
+    switch (bx2) {
+        case 2u:  moe_proj_4w_ksplit_body<2>(xh, w_ptr, svh_ptr, sk_out, sorted_slots, false, 0u, s_begin, M_e, n_blk, sk_id, N, K, sk_stride_elems, w_tk0, w_tk1, sm.w_smem[warp], sm.red_smem, N); break;
+        case 3u:  moe_proj_4w_ksplit_body<3>(xh, w_ptr, svh_ptr, sk_out, sorted_slots, false, 0u, s_begin, M_e, n_blk, sk_id, N, K, sk_stride_elems, w_tk0, w_tk1, sm.w_smem[warp], sm.red_smem, N); break;
+        case 4u:  moe_proj_4w_ksplit_body<4>(xh, w_ptr, svh_ptr, sk_out, sorted_slots, false, 0u, s_begin, M_e, n_blk, sk_id, N, K, sk_stride_elems, w_tk0, w_tk1, sm.w_smem[warp], sm.red_smem, N); break;
+        case 5u:  moe_proj_4w_ksplit_body<5>(xh, w_ptr, svh_ptr, sk_out, sorted_slots, false, 0u, s_begin, M_e, n_blk, sk_id, N, K, sk_stride_elems, w_tk0, w_tk1, sm.w_smem[warp], sm.red_smem, N); break;
+        case 6u:  moe_proj_4w_ksplit_body<6>(xh, w_ptr, svh_ptr, sk_out, sorted_slots, false, 0u, s_begin, M_e, n_blk, sk_id, N, K, sk_stride_elems, w_tk0, w_tk1, sm.w_smem[warp], sm.red_smem, N); break;
+        case 7u:  moe_proj_4w_ksplit_body<7>(xh, w_ptr, svh_ptr, sk_out, sorted_slots, false, 0u, s_begin, M_e, n_blk, sk_id, N, K, sk_stride_elems, w_tk0, w_tk1, sm.w_smem[warp], sm.red_smem, N); break;
+        case 8u:  moe_proj_4w_ksplit_body<8>(xh, w_ptr, svh_ptr, sk_out, sorted_slots, false, 0u, s_begin, M_e, n_blk, sk_id, N, K, sk_stride_elems, w_tk0, w_tk1, sm.w_smem[warp], sm.red_smem, N); break;
+        case 9u:  moe_proj_4w_ksplit_body<9>(xh, w_ptr, svh_ptr, sk_out, sorted_slots, false, 0u, s_begin, M_e, n_blk, sk_id, N, K, sk_stride_elems, w_tk0, w_tk1, sm.w_smem[warp], sm.red_smem, N); break;
+        case 10u: moe_proj_4w_ksplit_body<10>(xh, w_ptr, svh_ptr, sk_out, sorted_slots, false, 0u, s_begin, M_e, n_blk, sk_id, N, K, sk_stride_elems, w_tk0, w_tk1, sm.w_smem[warp], sm.red_smem, N); break;
+        case 11u: moe_proj_4w_ksplit_body<11>(xh, w_ptr, svh_ptr, sk_out, sorted_slots, false, 0u, s_begin, M_e, n_blk, sk_id, N, K, sk_stride_elems, w_tk0, w_tk1, sm.w_smem[warp], sm.red_smem, N); break;
+        case 12u: moe_proj_4w_ksplit_body<12>(xh, w_ptr, svh_ptr, sk_out, sorted_slots, false, 0u, s_begin, M_e, n_blk, sk_id, N, K, sk_stride_elems, w_tk0, w_tk1, sm.w_smem[warp], sm.red_smem, N); break;
+        case 13u: moe_proj_4w_ksplit_body<13>(xh, w_ptr, svh_ptr, sk_out, sorted_slots, false, 0u, s_begin, M_e, n_blk, sk_id, N, K, sk_stride_elems, w_tk0, w_tk1, sm.w_smem[warp], sm.red_smem, N); break;
+        case 14u: moe_proj_4w_ksplit_body<14>(xh, w_ptr, svh_ptr, sk_out, sorted_slots, false, 0u, s_begin, M_e, n_blk, sk_id, N, K, sk_stride_elems, w_tk0, w_tk1, sm.w_smem[warp], sm.red_smem, N); break;
+        case 15u: moe_proj_4w_ksplit_body<15>(xh, w_ptr, svh_ptr, sk_out, sorted_slots, false, 0u, s_begin, M_e, n_blk, sk_id, N, K, sk_stride_elems, w_tk0, w_tk1, sm.w_smem[warp], sm.red_smem, N); break;
+        case 16u: moe_proj_4w_ksplit_body<16>(xh, w_ptr, svh_ptr, sk_out, sorted_slots, false, 0u, s_begin, M_e, n_blk, sk_id, N, K, sk_stride_elems, w_tk0, w_tk1, sm.w_smem[warp], sm.red_smem, N); break;
+        default: break;
+    }
+}
+
 template <int B>
 __device__ __forceinline__ void moe_down_4w_ksplit_body(
     const __half* __restrict__ xh,
@@ -8603,28 +8679,38 @@ void launch_exl3_moe_gate_up_swiglu(const float* x,
                                     bool reuse_group_meta,
                                     bool x_is_bf16,
                                     const Exl3FoldedShexp* folded_shexp,
-                                    const Exl3ParitySplit* parity) {
+                                    const Exl3ParitySplit* parity,
+                                    const uint8_t* gate_exp_bits_x2,
+                                    const uint64_t* gate_exp_offsets,
+                                    const uint8_t* up_exp_bits_x2,
+                                    const uint64_t* up_exp_offsets) {
     if (out_act_is_f16_xh != nullptr) *out_act_is_f16_xh = false;
     moe_group_scratch().last_out_act_fp8 = false;
+    moe_group_scratch().last_out_act_sorted = true;
     if (T == 0u || top_k == 0u || N == 0u || K == 0u || e_count == 0u) return;
+    const bool mixed = (gate_exp_bits_x2 != nullptr && gate_exp_offsets != nullptr &&
+                        up_exp_bits_x2 != nullptr && up_exp_offsets != nullptr);
+    if (mixed && parity != nullptr) {
+        throw std::runtime_error("EXL3 MoE mixed-bit experts do not support parity split");
+    }
     uint32_t odd_N = (parity && parity->odd_inter > 0u) ? parity->odd_inter : 0u;
     uint32_t N_max = (odd_N > 0u) ? std::max(N, odd_N) : N;
     if ((N & 127u) != 0u || (K & 127u) != 0u || (odd_N & 127u) != 0u) {
         throw std::runtime_error("EXL3 MoE gate_up requires N and K divisible by 128");
     }
     uint32_t slots = T * top_k;
-    bool use_folded = (parity == nullptr && folded_shexp != nullptr && T >= 1u && T <= 32u && (N / 128u) <= 24u && (K / 16u) >= 64u &&
+    bool use_folded = (!mixed && parity == nullptr && folded_shexp != nullptr && T >= 1u && T <= 32u && (N / 128u) <= 24u && (K / 16u) >= 64u &&
                        gate_bits == up_bits && e_count <= 512u &&
                        folded_shexp->gate_bits == folded_shexp->up_bits &&
                        down_suh != nullptr && out_act_is_f16_xh != nullptr);
     uint32_t total_slots = use_folded ? (slots + T) : slots;
-    if (gate_bits == up_bits && T >= 1u && e_count <= 512u) {
+    if ((mixed || gate_bits == up_bits) && T >= 1u && e_count <= 512u) {
         __half* xh_g = reinterpret_cast<__half*>(xh_scratch);
         __half* xh_u = xh_g + (size_t)total_slots * K;
         uint32_t wpb = hadamard_warps_per_block(total_slots);
         uint32_t max_act = std::min<uint32_t>(slots, e_count);
-        bool want_tiles = (T > 32u);
-        bool use_fp8_moe = (T >= 64u && !use_folded && gate_bits <= 8 && exl3_moe_fp8_enabled());
+        bool want_tiles = (!mixed && T > 32u);
+        bool use_fp8_moe = (!mixed && T >= 64u && !use_folded && gate_bits <= 8 && exl3_moe_fp8_enabled());
         uint32_t tile_m_step = (use_fp8_moe && T >= 2048u) ? 128u : 64u;
         uint32_t max_tiles = (tile_m_step == 128u) ? ((slots >> 7) + max_act + 1u) : ((slots >> 6) + max_act + 1u);
         uint32_t max_tiles_alloc = (slots >> 6) + max_act + 1u;
@@ -8755,14 +8841,20 @@ void launch_exl3_moe_gate_up_swiglu(const float* x,
                 nullptr, d_nt, d_ta, d_tm, d_ae, d_off, d_sl, out_act, N, K, clamp, parity);
             return;
         }
-        if (T <= 32u && (N_max / 128u) <= 24u && (K / 16u) >= 64u) {
+        if ((mixed || T <= 32u) && (N_max / 128u) <= 24u && (K / 16u) >= 64u) {
             uint32_t sk = (T <= 3u) ? 4u : ((T <= 10u) ? 2u : 1u);
             size_t sk_stride = (size_t)total_slots * N_max;
-            float* sk_buf = moe_splitk_scratch().ensure(2u * (size_t)sk * sk_stride);
+            float* sk_buf = (T > 32u ? moe_prefill_splitk_scratch() : moe_splitk_scratch()).ensure(2u * (size_t)sk * sk_stride);
             float* sk_g = sk_buf;
             float* sk_u = sk_buf + (size_t)sk * sk_stride;
             dim3 grid_sk(N_max / 128u, (max_act + (use_folded ? 1u : 0u)) * 2u, sk);
-            if (use_folded) {
+            if (mixed) {
+                k_exl3_moe_proj_4w_ksplit_mixed<<<grid_sk, 128, 0, stream>>>(
+                    xh_g, xh_u,
+                    gate_trellis, gate_svh, gate_exp_bits_x2, gate_exp_offsets,
+                    up_trellis, up_svh, up_exp_bits_x2, up_exp_offsets,
+                    d_na, d_ae, d_off, d_sl, sk_g, sk_u, N, K, sk, sk_stride);
+            } else if (use_folded) {
                 uint32_t sb = folded_shexp->gate_bits;
                 #define LAUNCH_FOLDED_PROJ(RB, SB) \
                     k_exl3_moe_proj_4w_ksplit<RB, SB><<<grid_sk, 128, 0, stream>>>( \
@@ -8818,6 +8910,9 @@ void launch_exl3_moe_gate_up_swiglu(const float* x,
             const uint16_t* fused_dsuh = (down_suh != nullptr && out_act_is_f16_xh != nullptr && (N & 127u) == 0u) ? down_suh : nullptr;
             if (fused_dsuh) {
                 *out_act_is_f16_xh = true;
+                moe_group_scratch().last_out_act_ptr = out_act;
+                moe_group_scratch().last_out_act_stream = stream;
+                moe_group_scratch().last_out_act_sorted = false;
                 k_exl3_moe_splitk_reduce_swiglu_dsuh<<<dim3(N_max / 128u, total_slots, 1u), 32, 0, stream>>>(
                     sk_g, sk_u, reinterpret_cast<__half*>(out_act), topk_ids, fused_dsuh,
                     d_na, d_off, d_sl, N, e_start, sk, sk_stride, clamp,
