@@ -8688,8 +8688,13 @@ void launch_exl3_moe_gate_up_swiglu(const float* x,
     moe_group_scratch().last_out_act_fp8 = false;
     moe_group_scratch().last_out_act_sorted = true;
     if (T == 0u || top_k == 0u || N == 0u || K == 0u || e_count == 0u) return;
+    const bool any_mixed = (gate_exp_bits_x2 != nullptr || gate_exp_offsets != nullptr ||
+                            up_exp_bits_x2 != nullptr || up_exp_offsets != nullptr);
     const bool mixed = (gate_exp_bits_x2 != nullptr && gate_exp_offsets != nullptr &&
                         up_exp_bits_x2 != nullptr && up_exp_offsets != nullptr);
+    if (any_mixed != mixed) {
+        throw std::runtime_error("EXL3 MoE gate_up partial mixed-bit inputs are not supported");
+    }
     if (mixed && parity != nullptr) {
         throw std::runtime_error("EXL3 MoE mixed-bit experts do not support parity split");
     }
@@ -8697,6 +8702,9 @@ void launch_exl3_moe_gate_up_swiglu(const float* x,
     uint32_t N_max = (odd_N > 0u) ? std::max(N, odd_N) : N;
     if ((N & 127u) != 0u || (K & 127u) != 0u || (odd_N & 127u) != 0u) {
         throw std::runtime_error("EXL3 MoE gate_up requires N and K divisible by 128");
+    }
+    if (mixed && ((N_max / 128u) > 24u || (K / 16u) < 64u || e_count > 512u)) {
+        throw std::runtime_error("EXL3 MoE mixed-bit experts require N <= 3072, K >= 1024, and e_count <= 512");
     }
     uint32_t slots = T * top_k;
     bool use_folded = (!mixed && parity == nullptr && folded_shexp != nullptr && T >= 1u && T <= 32u && (N / 128u) <= 24u && (K / 16u) >= 64u &&
@@ -10100,6 +10108,9 @@ void launch_exl3_moe_down_accum(const float* act,
                                 const uint32_t* d_exp_inter, const uint64_t* d_exp_inter_offsets) {
     if (T == 0u || top_k == 0u || N == 0u || K == 0u || e_count == 0u) return;
     const bool var_inter = (d_exp_inter != nullptr);
+    if ((d_exp_bits_x2 != nullptr) != (d_exp_offsets != nullptr)) {
+        throw std::runtime_error("EXL3 MoE down partial mixed-bit inputs are not supported");
+    }
     const bool mixed = (d_exp_bits_x2 != nullptr && d_exp_offsets != nullptr) || var_inter;
     if (unreduced_slots && e_count > 512u) {
         throw std::runtime_error("EXL3 MoE down unreduced_slots requires e_count <= 512");
